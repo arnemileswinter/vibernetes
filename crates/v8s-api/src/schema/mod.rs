@@ -5,7 +5,7 @@
 //! A [`Tables`] value is a set of immutable records. The built-in set is
 //! static data generated at build time ([`Tables::builtin`]); a
 //! CustomResourceDefinition version produces one at run time
-//! ([`Tables::from_openapi`]). Consumers navigate either through [`Schema`]
+//! ([`OwnedSchema::from_openapi`]). Consumers navigate either through [`Schema`]
 //! cursors and never see the difference.
 
 mod builder;
@@ -28,7 +28,14 @@ pub use validate::validate;
 
 use table::{Extra, NONE, Span, Str, field_flags, node_flags};
 
-impl Tables {
+/// A schema built at run time, with the table that holds it.
+#[derive(Clone, Debug)]
+pub struct OwnedSchema {
+    tables: Tables,
+    root: u32,
+}
+
+impl OwnedSchema {
     /// Builds the table for one self-contained OpenAPI v3 schema, such as the
     /// structural schema of a CustomResourceDefinition version.
     ///
@@ -39,19 +46,23 @@ impl Tables {
     pub fn from_openapi(schema: &Value) -> Result<Self, SchemaError> {
         let mut builder = builder::Builder::new();
         let root = builder.schema(schema)?;
-        debug_assert_eq!(root as usize, builder.nodes.len() - 1);
-        Ok(builder.finish())
+        Ok(Self {
+            tables: builder.finish(),
+            root,
+        })
     }
 
-    /// The schema [`Tables::from_openapi`] was given.
+    /// The schema this was built from.
     #[must_use]
     pub fn root(&self) -> Schema<'_> {
         Schema {
-            t: self,
-            id: u32::try_from(self.nodes.len().saturating_sub(1)).unwrap_or(NONE),
+            t: &self.tables,
+            id: self.root,
         }
     }
+}
 
+impl Tables {
     fn strs(&self, span: Span) -> impl ExactSizeIterator<Item = &str> + Clone {
         self.lists[span.range()].iter().map(|s| self.str(*s))
     }

@@ -9,13 +9,13 @@
 
 use serde_json::{Value, json};
 use v8s_api::schema::{
-    Kind, ListType, StrictError, Tables, apply_defaults, prune, prune_metadata, prune_nulls,
+    Kind, ListType, OwnedSchema, StrictError, apply_defaults, prune, prune_metadata, prune_nulls,
     strict_errors, validate,
 };
 use v8s_api::status::field::Path;
 
-fn table(schema: Value) -> Tables {
-    Tables::from_openapi(&schema).unwrap()
+fn table(schema: Value) -> OwnedSchema {
+    OwnedSchema::from_openapi(&schema).unwrap()
 }
 
 fn properties(names: &[&str]) -> Value {
@@ -706,6 +706,15 @@ fn schema_shape_is_reflected_in_the_table() {
 }
 
 #[test]
+fn root_is_the_given_schema_even_when_it_equals_a_nested_one() {
+    let same = table(json!({ "type": "object", "properties": { "a": { "type": "object" } } }));
+    assert_eq!(same.root().fields().len(), 1);
+    assert_eq!(same.root().child("a").unwrap().fields().len(), 0);
+    let nested = table(json!({ "items": { "items": {} } }));
+    assert!(nested.root().items().unwrap().items().is_some());
+}
+
+#[test]
 fn unsupported_schemas_are_rejected() {
     for (schema, message) in [
         (
@@ -729,10 +738,10 @@ fn unsupported_schemas_are_rejected() {
             "'maxLength' must be an integer",
         ),
     ] {
-        let error = Tables::from_openapi(&schema).unwrap_err();
+        let error = OwnedSchema::from_openapi(&schema).unwrap_err();
         assert_eq!(error.message, message, "{schema}");
     }
-    let error =
-        Tables::from_openapi(&json!({ "properties": { "a": { "type": "tuple" } } })).unwrap_err();
+    let error = OwnedSchema::from_openapi(&json!({ "properties": { "a": { "type": "tuple" } } }))
+        .unwrap_err();
     assert_eq!(error.to_string(), "a: unsupported type \"tuple\"");
 }

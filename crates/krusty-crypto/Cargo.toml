@@ -1,0 +1,13 @@
+[package]
+name = "krusty-crypto"
+description = "The only crate that names cryptographic primitives: algorithm ids, keys, signing, sealing, TLS policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

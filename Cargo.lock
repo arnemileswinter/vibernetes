@@ -41,6 +41,13 @@ name = "krusty-controllers"
 version = "0.0.0"
 
 [[package]]
+name = "krusty-crypto"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "krusty-node"
 version = "0.0.0"
 

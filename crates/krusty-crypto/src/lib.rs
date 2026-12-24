@@ -1,0 +1,8 @@
+//! Cryptography for the whole tree behind one seam.
+//!
+//! This is the only crate that may depend on cryptographic primitives or a
+//! TLS crypto provider. Every other crate names algorithms through the
+//! identifiers in [`alg`] and never through a concrete implementation, so an
+//! algorithm or provider swap stays inside this crate. One file per concern.
+
+pub mod alg;

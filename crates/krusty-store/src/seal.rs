@@ -10,7 +10,13 @@ pub trait Sealer: Send + Sync + 'static {
     fn needs_reseal(&self, envelope: &[u8]) -> bool;
 }
 
-/// Why a value could not be sealed or opened. Carries no key material.
+/// Why a value could not be sealed or opened. Must not carry key material.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct SealError(pub &'static str);
+#[error(transparent)]
+pub struct SealError(Box<dyn std::error::Error + Send + Sync>);
+
+impl SealError {
+    pub fn new(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self(source.into())
+    }
+}

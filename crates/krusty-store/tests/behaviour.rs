@@ -717,7 +717,7 @@ impl Sealer for ToySealer {
             Some((id, body)) if *id <= self.active => {
                 Ok(body.iter().map(|b| b ^ Self::mask(*id, path)).collect())
             }
-            _ => Err(SealError("unknown key")),
+            _ => Err(SealError::new("unknown key")),
         }
     }
 

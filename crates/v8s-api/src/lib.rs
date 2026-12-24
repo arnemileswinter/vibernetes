@@ -4,6 +4,7 @@ mod gofmt;
 pub mod ident;
 pub mod intstr;
 pub mod meta;
+pub mod quantity;
 pub mod schema;
 pub mod status;
 pub mod time;

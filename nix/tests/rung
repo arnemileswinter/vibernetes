@@ -204,15 +204,12 @@ def run_ginkgo(name, kubeconfig, out, log, args, extra):
     passes = [[tool("e2e.test")] + common + filters + ["--ginkgo.no-color"] + extra]
     if args.parallel > 1:
         # Serial tests cannot share the cluster with others: run them in a second pass.
-        skip = [f for f in filters if f.startswith("--ginkgo.skip=")]
-        focus = [f for f in filters if f.startswith("--ginkgo.focus=")]
-        parallel_skip = r"\[Serial\]" + (f"|{skip[0].split('=', 1)[1]}" if skip else "")
         passes = [
-            [tool("ginkgo"), f"--procs={args.parallel}", "--no-color", focus[0].replace("--ginkgo.", "--"),
-             f"--skip={parallel_skip}", tool("e2e.test"), "--"] + common + extra,
-            [tool("e2e.test")] + common + skip + ["--ginkgo.no-color", "--report-prefix=serial_",
-             focus[0].replace(f".*{CONFORMANCE}", rf".*\[Serial\].*{CONFORMANCE}").replace(
-                 f"={CONFORMANCE}", rf"=\[Serial\].*{CONFORMANCE}")] + extra,
+            [tool("ginkgo"), f"--procs={args.parallel}", "--no-color", "--label-filter=!Serial"]
+            + [f.replace("--ginkgo.", "--", 1) for f in filters]
+            + [tool("e2e.test"), "--"] + common + extra,
+            [tool("e2e.test")] + common + filters
+            + ["--ginkgo.no-color", "--ginkgo.label-filter=Serial", "--report-prefix=serial_"] + extra,
         ]
     for argv in passes:
         log.write(f"\n$ {' '.join(argv)}\n")
@@ -280,7 +277,6 @@ def main():
     tests = [c for c in cases if args.rung == "smoke" or TAG in c[0]]
     passed = sum(1 for c in tests if c[1] == "passed")
     failed = [c for c in tests if c[1] == "failed"]
-    skipped = sum(1 for c in tests if c[1] == "skipped")
     suite = [c for c in cases if c not in tests and c[1] == "failed"]
     failures = suite + failed
     (out / "failures.txt").write_text("".join(f"{name}\t{message}\n" for name, _, message in failures))
@@ -288,7 +284,7 @@ def main():
     verdict = "PASS" if passed == expected and not failures else "FAIL"
     summary = (
         f"{verdict} rung={args.rung} server={server} content-type={content_type} expected={expected} "
-        f"passed={passed} failed={len(failed)} skipped={skipped} suite-failures={len(suite)} "
+        f"passed={passed} failed={len(failed)} skipped={expected - passed - len(failed)} suite-failures={len(suite)} "
         f"seconds={int(time.monotonic() - started)} out={out}"
     )
     (out / "summary.txt").write_text(summary + "\n")

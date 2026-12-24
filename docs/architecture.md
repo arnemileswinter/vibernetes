@@ -1,9 +1,123 @@
 # Architecture
 
-Placeholder. Krustynetes is one binary composed of these components: an embedded
-MVCC key-value store with revisions and watches (`krusty-store`); API machinery
-(`krusty-api`); the HTTP API server with authentication, authorisation,
-admission, registry, CRDs and aggregation (`krusty-apiserver`); the built-in
-controllers (`krusty-controllers`); the pod scheduler (`krusty-scheduler`); the
-node agent speaking CRI to containerd (`krusty-node`); and the nftables service
-proxy (`krusty-proxy`). The `krustynetes` crate links them into the binary.
+Krustynetes is one binary that is a complete Kubernetes: API server, datastore, controllers, scheduler, node agent and service proxy. It targets Kubernetes v1.38 conformance on very small machines. Priorities, in order: conformance, security, memory, simplicity.
+
+## Budget
+
+The control plane (role `server`, including its own node agent) stays under 300 MB RSS on a 2-core, 2 GB x86-64 machine with no x86-64-v2 instructions and slow flash. An agent-only node stays under 100 MB on a 1 GB aarch64 board. Every design choice below is judged against these numbers; they are measured, not estimated.
+
+## Process model
+
+```
+krustynetes server   control plane + node agent in one process
+krustynetes agent    node agent + service proxy, joins a server
+```
+
+Inside `server` all components share one object cache and call each other in-process. There are no informers over HTTP, no per-component caches and no leader election. The cluster has one control-plane node; replicated control planes are a non-goal.
+
+```
+            HTTP/2 + TLS                     in-process
+ kubectl ───────────────┐          ┌──────────────────────────┐
+ agents  ───────────────┤          │ controllers  scheduler   │
+                        ▼          ▼            node agent    │
+                  ┌──────────────────────┐                    │
+                  │      apiserver       │◄───────────────────┘
+                  │ authn→authz→admission│
+                  │       registry       │
+                  └──────────┬───────────┘
+                             ▼
+                  ┌──────────────────────┐
+                  │        store         │  current state on disk,
+                  └──────────────────────┘  watch history in RAM
+```
+
+In-process callers use the same `registry` entry point as HTTP requests, with a system identity. Defaulting, validation and admission therefore hold for every write, whoever makes it. Nothing but the registry writes to the store.
+
+## Crates
+
+| Crate | Owns | Must not |
+|---|---|---|
+| `krusty-store` | Revisioned key-value state, compare-and-swap, range at a revision, watch, TTL, durability classes, encryption at rest | Know what a Kubernetes object is |
+| `krusty-api` | The type system: schema tables, object metadata, validation, pruning, defaulting hooks, selectors, quantities, patch, server-side apply, JSON⇄protobuf | Do I/O |
+| `krusty-apiserver` | TLS, authn, authz, admission, registry, CRDs, aggregation, discovery, OpenAPI, watch serving, PKI | Contain controller logic |
+| `krusty-controllers` | Built-in controllers | Touch the store directly |
+| `krusty-scheduler` | Pod placement | Touch the store directly |
+| `krusty-node` | CRI client, pod lifecycle, volumes, probes, node status, kubelet API, pod network | Depend on the apiserver crate |
+| `krusty-proxy` | Service dataplane in nftables | Depend on the apiserver crate |
+| `krustynetes` | CLI, configuration, wiring, process lifecycle | Contain logic |
+
+`krusty-controllers`, `krusty-scheduler`, `krusty-node` and `krusty-proxy` depend on one `Client` trait defined in `krusty-api` (get, list, watch, create, update, patch, delete, subresources). The server implements it in-process over the registry; agents implement it over HTTP/2. No component can tell which one it has.
+
+`krusty-api` logic (selectors, patch, apply, validation, quantities, transcoding) is pure: no I/O, no clock, no global state. Keep it `alloc`-only where that costs nothing.
+
+## Store
+
+The store persists **current state and one revision counter**. It keeps no history on disk and never compacts.
+
+- Every write takes the next revision. A key holds value bytes, create revision and mod revision.
+- Writes are compare-and-swap on mod revision. A transaction is one or more such operations committed atomically.
+- Recent events live in a bounded in-memory ring. A watch from a revision inside the ring replays from it; a revision older than the ring, or from before a restart, gets "compacted" and the client relists. The API layer maps that to HTTP 410.
+- A paginated list reads from a copy-on-write snapshot pinned at the first page's revision; snapshots expire after a bound and expired continue tokens get 410 with a fresh token.
+- Durability classes per key prefix: `durable` (acknowledged after fsync; writers are group-committed by one dedicated thread) and `volatile` (RAM only, bounded, TTL). Events are volatile. Leases are volatile and re-established after restart.
+- Values under configured prefixes (Secrets by default) are sealed with XChaCha20-Poly1305 before they reach the backend.
+- A store error is returned to the caller. The process never exits because the disk was slow.
+
+The backend is one trait with a small surface (get, range, atomic batch, snapshot). The on-disk engine behind it is chosen by benchmark on throttled storage; exactly one engine stays in the tree.
+
+## Type system
+
+One mechanism describes every resource, built-in or custom: a **schema table**.
+
+- Built-in tables are generated at build time from the vendored upstream v1.38 OpenAPI v3 documents and `generated.proto` files into compact static data. A CustomResourceDefinition produces the same structure at run time.
+- A table drives: strict decoding, pruning of unknown fields, structural validation, list-type and map-key semantics for server-side apply, merge keys for strategic merge patch, JSON⇄protobuf transcoding, and published OpenAPI and discovery.
+- Behaviour that upstream expresses in code rather than schema (defaulting, semantic validation, update rules, status and scale subresources, selectable fields, table columns) is a per-resource `Strategy`. A resource without special behaviour needs no code at all.
+- Objects on the request path are a dynamic value. Controllers, scheduler and node agent decode the typed view they need, when they need it.
+
+The registry is generic over tables and strategies. Adding a resource means adding schema input and, only if it has behaviour, a strategy.
+
+## Memory rules
+
+1. Objects at rest are canonical JSON bytes plus extracted metadata (namespace, name, UID, labels, selectable fields, owner references, deletion state). GET returns stored bytes. LIST streams stored bytes. Selectors run on the extracted metadata.
+2. A watch event is allocated once and shared by reference with every watcher. Each wire encoding of an event is produced at most once. Watcher queues are bounded; a watcher that falls behind is closed.
+3. Decoding happens for writes, conversion, table output and protobuf responses, and nowhere else.
+4. Discovery and OpenAPI documents are precomputed, compressed, and invalidated only by CRD and APIService changes.
+5. Every queue, cache, buffer and connection count has a bound stated in code.
+6. Tokio: a small fixed worker count, one OS thread for the store writer, a capped blocking pool.
+
+## Security model
+
+- TLS 1.3 everywhere (rustls with ring; no OpenSSL). ChaCha20-Poly1305 is preferred because target CPUs have no AES acceleration. The only plaintext listeners are loopback health endpoints.
+- The server creates its own CA hierarchy on first start: cluster CA, front-proxy CA, service-account signing key. Keys are files readable by the service user only.
+- Authentication: client certificates, bound service-account tokens (with issuer discovery and JWKS), bootstrap tokens, front-proxy headers for aggregation. Anonymous requests reach health and discovery endpoints only.
+- Authorization: Node authorizer, then RBAC, deny by default. RBAC escalation and bind checks are enforced.
+- Admission: NodeRestriction, ServiceAccount, NamespaceLifecycle, LimitRanger, ResourceQuota, Pod Security, Priority, RuntimeClass, DefaultTolerationSeconds, then admission policies (CEL) and webhooks.
+- Nodes join with a short-lived bootstrap token and obtain client and serving certificates through the CertificateSigningRequest API; certificates rotate automatically.
+- There is no network-reachable implicit admin. The admin kubeconfig is written to a root-only file on the server.
+- Request size, header size, connection count and watch count are limited. Audit logging never blocks a request.
+
+## Node
+
+The node agent speaks CRI (`runtime.v1`, bindings generated from the vendored proto) to an unmodified containerd with crun and never embeds a runtime. The runtime owns images, sandboxes, CNI invocation and log files. The agent owns pod lifecycle, volumes, probes, hooks, environment, `/etc/hosts`, pod cgroups (cgroup v2 only), node status and the kubelet API.
+
+Container state comes from CRI container events with a slow periodic relist as the safety net; neither alone is trusted.
+
+The kubelet API serves logs, exec, attach and port-forward over WebSocket (`v5.channel.k8s.io`) with client-certificate authentication and delegates authorization to the API server. Towards the runtime's streaming server the agent is an SPDY/3.1 client; that client is the only SPDY code in the tree.
+
+## Pod network
+
+The agent builds the pod network itself.
+
+- A node-IPAM controller assigns each node a pod CIDR. The agent writes the CNI configuration from it: stock `ptp`, `host-local` and `loopback` plugins.
+- Nodes form a kernel WireGuard mesh. Each node publishes its public key on its own Node object; the Node authorizer guarantees a node can write only that object. A peer's allowed IPs are exactly its pod CIDR and node address.
+- HostPort is DNAT in the agent's nftables table.
+- NetworkPolicy is not enforced.
+
+## Services and DNS
+
+The service proxy owns one nftables table and replaces its content in a single transaction per sync: verdict maps from service IP and port to per-service chains, random endpoint selection, timeout sets for session affinity, mark-based masquerade, reject rules for services without endpoints, and conntrack cleanup for removed UDP endpoints.
+
+Cluster DNS is CoreDNS, deployed by the server as an ordinary addon behind the `kube-dns` Service.
+
+## External interfaces
+
+Only upstream-defined interfaces are exposed: the Kubernetes API, CRI, CNI, and the kubelet API. Krustynetes adds no API groups and no annotations of its own.

@@ -1,0 +1,172 @@
+[
+ {
+  "doc": "{ \"title\": \"hello\" }",
+  "patch": "{ \"title\": \"goodbye\" }",
+  "result": "{\"title\":\"goodbye\"}"
+ },
+ {
+  "doc": "{ \"title\": null }",
+  "patch": "{ \"title\": {\"foo\": \"bar\", \"x\": null} }",
+  "result": "{\"title\":{\"foo\":\"bar\"}}"
+ },
+ {
+  "doc": "{\"a\": [ {\"b\":\"c\"} ] }",
+  "patch": "{\"a\": [1]}",
+  "result": "{\"a\":[1]}"
+ },
+ {
+  "doc": "{\"a\": [ {\"b\":\"c\"} ] }",
+  "patch": "{\"a\": [null, 1]}",
+  "result": "{\"a\":[null,1]}"
+ },
+ {
+  "doc": "{\"a\":[]}",
+  "patch": "{\"a\": [\"b\", null, null, {\"x\":null,\"y\":[{\"z\":null}]}]}",
+  "result": "{\"a\":[\"b\",null,null,{\"y\":[{}]}]}"
+ },
+ {
+  "doc": "{\"a\":{\"k\":1}}",
+  "patch": "{\"a\": [\"b\", null, {\"x\":null}]}",
+  "result": "{\"a\":[\"b\",null,{\"x\":null}]}"
+ },
+ {
+  "doc": "{\"a\":3}",
+  "patch": "{\"a\": {\"x\":null,\"y\":{\"z\":null,\"w\":1}}}",
+  "result": "{\"a\":{\"y\":{\"w\":1}}}"
+ },
+ {
+  "doc": "{}",
+  "patch": "{\"a\": {\"x\":null,\"y\":{\"z\":null,\"w\":1}}}",
+  "result": "{\"a\":{\"y\":{\"w\":1}}}"
+ },
+ {
+  "doc": "{\"a\":{\"x\":1,\"y\":{\"z\":2}}}",
+  "patch": "{\"a\": {\"x\":null,\"y\":{\"z\":null,\"w\":1},\"q\":null}}",
+  "result": "{\"a\":{\"y\":{\"w\":1}}}"
+ },
+ {
+  "doc": "{\"a\":1}",
+  "patch": "[1,null,{\"a\":null}]",
+  "result": "[1,null,{}]"
+ },
+ {
+  "doc": "{\"a\":1}",
+  "patch": "[]",
+  "result": "[]"
+ },
+ {
+  "doc": "{\"a\":1}",
+  "patch": "null",
+  "error": "Invalid JSON Patch"
+ },
+ {
+  "doc": "{\"a\":1}",
+  "patch": "3",
+  "error": "Invalid JSON Patch"
+ },
+ {
+  "doc": "{\"a\":1}",
+  "patch": "\"x\"",
+  "error": "Invalid JSON Patch"
+ },
+ {
+  "doc": "{\"a\":1}",
+  "patch": "true",
+  "error": "Invalid JSON Patch"
+ },
+ {
+  "doc": "{\"a\":1}",
+  "patch": "{",
+  "error": "Invalid JSON Patch"
+ },
+ {
+  "doc": "{\"a\":1}",
+  "patch": "",
+  "error": "Invalid JSON Patch"
+ },
+ {
+  "doc": "{\"a\":1}",
+  "patch": "{}",
+  "result": "{\"a\":1}"
+ },
+ {
+  "doc": "{\"a\":1}",
+  "patch": "{\"a\":null,\"b\":null}",
+  "result": "{}"
+ },
+ {
+  "doc": "{ \"array\": [\"one\", \"two\"] }",
+  "patch": "{ \"array\": [] }",
+  "result": "{\"array\":[]}"
+ },
+ {
+  "doc": "{ \"obj\": { \"title/escaped\": \"hello\" } }",
+  "patch": "{ \"obj\": { \"title/escaped\": \"goodbye\" } }",
+  "result": "{\"obj\":{\"title/escaped\":\"goodbye\"}}"
+ },
+ {
+  "doc": "{\"a\":\"b\"}",
+  "patch": "{\"a\":\"c\"}",
+  "result": "{\"a\":\"c\"}"
+ },
+ {
+  "doc": "{\"a\":\"b\"}",
+  "patch": "{\"b\":\"c\"}",
+  "result": "{\"a\":\"b\",\"b\":\"c\"}"
+ },
+ {
+  "doc": "{\"a\":\"b\"}",
+  "patch": "{\"a\":null}",
+  "result": "{}"
+ },
+ {
+  "doc": "{\"a\":\"b\",\"b\":\"c\"}",
+  "patch": "{\"a\":null}",
+  "result": "{\"b\":\"c\"}"
+ },
+ {
+  "doc": "{\"a\":[\"b\"]}",
+  "patch": "{\"a\":\"c\"}",
+  "result": "{\"a\":\"c\"}"
+ },
+ {
+  "doc": "{\"a\":\"c\"}",
+  "patch": "{\"a\":[\"b\"]}",
+  "result": "{\"a\":[\"b\"]}"
+ },
+ {
+  "doc": "{\"a\":{\"b\": \"c\"}}",
+  "patch": "{\"a\": {\"b\": \"d\",\"c\": null}}",
+  "result": "{\"a\":{\"b\":\"d\"}}"
+ },
+ {
+  "doc": "{\"a\":[{\"b\":\"c\"}]}",
+  "patch": "{\"a\":[1]}",
+  "result": "{\"a\":[1]}"
+ },
+ {
+  "doc": "[\"a\",\"b\"]",
+  "patch": "[\"c\",\"d\"]",
+  "result": "[\"c\",\"d\"]"
+ },
+ {
+  "doc": "{\"a\":\"b\"}",
+  "patch": "[\"c\"]",
+  "result": "[\"c\"]"
+ },
+ {
+  "doc": "{\"e\":null}",
+  "patch": "{\"a\":1}",
+  "result": "{\"a\":1,\"e\":null}"
+ },
+ {
+  "doc": "[1,2]",
+  "patch": "{\"a\":\"b\",\"c\":null}",
+  "result": "{\"a\":\"b\"}"
+ },
+ {
+  "doc": "{}",
+  "patch": "{\"a\":{\"bb\":{\"ccc\":null}}}",
+  "result": "{\"a\":{\"bb\":{}}}"
+ }
+]

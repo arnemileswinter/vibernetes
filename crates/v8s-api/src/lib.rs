@@ -5,6 +5,7 @@ mod gofmt;
 pub mod ident;
 pub mod intstr;
 pub mod meta;
+pub mod patch;
 pub mod quantity;
 pub mod schema;
 pub mod selector;

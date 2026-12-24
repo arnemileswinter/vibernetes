@@ -1,0 +1,908 @@
+[
+ {
+  "doc": "{ \"foo\": \"bar\"}",
+  "patch": "[\n         { \"op\": \"add\", \"path\": \"/baz\", \"value\": \"qux\" }\n     ]",
+  "limit": 100,
+  "result": "{\"baz\":\"qux\",\"foo\":\"bar\"}"
+ },
+ {
+  "doc": "{ \"foo\": [ \"bar\", \"baz\" ] }",
+  "patch": "[\n     { \"op\": \"add\", \"path\": \"/foo/1\", \"value\": \"qux\" }\n    ]",
+  "limit": 100,
+  "result": "{\"foo\":[\"bar\",\"qux\",\"baz\"]}"
+ },
+ {
+  "doc": "{ \"foo\": [ \"bar\", \"baz\" ] }",
+  "patch": "[\n     { \"op\": \"add\", \"path\": \"/foo/-1\", \"value\": \"qux\" }\n    ]",
+  "limit": 100,
+  "result": "{\"foo\":[\"bar\",\"baz\",\"qux\"]}"
+ },
+ {
+  "doc": "{ \"baz\": \"qux\", \"foo\": \"bar\" }",
+  "patch": "[ { \"op\": \"remove\", \"path\": \"/baz\" } ]",
+  "limit": 100,
+  "result": "{\"foo\":\"bar\"}"
+ },
+ {
+  "doc": "{ \"foo\": [ \"bar\", \"qux\", \"baz\" ] }",
+  "patch": "[ { \"op\": \"remove\", \"path\": \"/foo/1\" } ]",
+  "limit": 100,
+  "result": "{\"foo\":[\"bar\",\"baz\"]}"
+ },
+ {
+  "doc": "{ \"baz\": \"qux\", \"foo\": \"bar\" }",
+  "patch": "[ { \"op\": \"replace\", \"path\": \"/baz\", \"value\": \"boo\" } ]",
+  "limit": 100,
+  "result": "{\"baz\":\"boo\",\"foo\":\"bar\"}"
+ },
+ {
+  "doc": "{\n     \"foo\": {\n       \"bar\": \"baz\",\n       \"waldo\": \"fred\"\n     },\n     \"qux\": {\n       \"corge\": \"grault\"\n     }\n   }",
+  "patch": "[ { \"op\": \"move\", \"from\": \"/foo/waldo\", \"path\": \"/qux/thud\" } ]",
+  "limit": 100,
+  "result": "{\"foo\":{\"bar\":\"baz\"},\"qux\":{\"corge\":\"grault\",\"thud\":\"fred\"}}"
+ },
+ {
+  "doc": "{ \"foo\": [ \"all\", \"grass\", \"cows\", \"eat\" ] }",
+  "patch": "[ { \"op\": \"move\", \"from\": \"/foo/1\", \"path\": \"/foo/3\" } ]",
+  "limit": 100,
+  "result": "{\"foo\":[\"all\",\"cows\",\"eat\",\"grass\"]}"
+ },
+ {
+  "doc": "{ \"foo\": [ \"all\", \"grass\", \"cows\", \"eat\" ] }",
+  "patch": "[ { \"op\": \"move\", \"from\": \"/foo/1\", \"path\": \"/foo/2\" } ]",
+  "limit": 100,
+  "result": "{\"foo\":[\"all\",\"cows\",\"grass\",\"eat\"]}"
+ },
+ {
+  "doc": "{ \"foo\": \"bar\" }",
+  "patch": "[ { \"op\": \"add\", \"path\": \"/child\", \"value\": { \"grandchild\": { } } } ]",
+  "limit": 100,
+  "result": "{\"child\":{\"grandchild\":{}},\"foo\":\"bar\"}"
+ },
+ {
+  "doc": "{ \"foo\": [\"bar\"] }",
+  "patch": "[ { \"op\": \"add\", \"path\": \"/foo/-\", \"value\": [\"abc\", \"def\"] } ]",
+  "limit": 100,
+  "result": "{\"foo\":[\"bar\",[\"abc\",\"def\"]]}"
+ },
+ {
+  "doc": "{ \"foo\": \"bar\", \"qux\": { \"baz\": 1, \"bar\": null } }",
+  "patch": "[ { \"op\": \"remove\", \"path\": \"/qux/bar\" } ]",
+  "limit": 100,
+  "result": "{\"foo\":\"bar\",\"qux\":{\"baz\":1}}"
+ },
+ {
+  "doc": "{ \"foo\": \"bar\" }",
+  "patch": "[ { \"op\": \"add\", \"path\": \"/baz\", \"value\": null } ]",
+  "limit": 100,
+  "result": "{\"baz\":null,\"foo\":\"bar\"}"
+ },
+ {
+  "doc": "{ \"foo\": [\"bar\"]}",
+  "patch": "[ { \"op\": \"replace\", \"path\": \"/foo/0\", \"value\": \"baz\"}]",
+  "limit": 100,
+  "result": "{\"foo\":[\"baz\"]}"
+ },
+ {
+  "doc": "{ \"foo\": [\"bar\",\"baz\"]}",
+  "patch": "[ { \"op\": \"replace\", \"path\": \"/foo/0\", \"value\": \"bum\"}]",
+  "limit": 100,
+  "result": "{\"foo\":[\"bum\",\"baz\"]}"
+ },
+ {
+  "doc": "{ \"foo\": [\"bar\",\"qux\",\"baz\"]}",
+  "patch": "[ { \"op\": \"replace\", \"path\": \"/foo/1\", \"value\": \"bum\"}]",
+  "limit": 100,
+  "result": "{\"foo\":[\"bar\",\"bum\",\"baz\"]}"
+ },
+ {
+  "doc": "[ {\"foo\": [\"bar\",\"qux\",\"baz\"]}]",
+  "patch": "[ { \"op\": \"replace\", \"path\": \"/0/foo/0\", \"value\": \"bum\"}]",
+  "limit": 100,
+  "result": "[{\"foo\":[\"bum\",\"qux\",\"baz\"]}]"
+ },
+ {
+  "doc": "[ {\"foo\": [\"bar\",\"qux\",\"baz\"], \"bar\": [\"qux\",\"baz\"]}]",
+  "patch": "[ { \"op\": \"copy\", \"from\": \"/0/foo/0\", \"path\": \"/0/bar/0\"}]",
+  "limit": 100,
+  "result": "[{\"bar\":[\"bar\",\"qux\",\"baz\"],\"foo\":[\"bar\",\"qux\",\"baz\"]}]"
+ },
+ {
+  "doc": "[ {\"foo\": [\"bar\",\"qux\",\"baz\"], \"bar\": [\"qux\",\"baz\"]}]",
+  "patch": "[ { \"op\": \"copy\", \"from\": \"/0/foo/0\", \"path\": \"/0/bar\"}]",
+  "limit": 100,
+  "result": "[{\"bar\":\"bar\",\"foo\":[\"bar\",\"qux\",\"baz\"]}]"
+ },
+ {
+  "doc": "[ { \"foo\": {\"bar\": [\"qux\",\"baz\"]}, \"baz\": {\"qux\": \"bum\"}}]",
+  "patch": "[ { \"op\": \"copy\", \"from\": \"/0/foo/bar\", \"path\": \"/0/baz/bar\"}]",
+  "limit": 100,
+  "result": "[{\"baz\":{\"bar\":[\"qux\",\"baz\"],\"qux\":\"bum\"},\"foo\":{\"bar\":[\"qux\",\"baz\"]}}]"
+ },
+ {
+  "doc": "{ \"foo\": [\"bar\"]}",
+  "patch": "[{\"op\": \"copy\", \"path\": \"/foo/0\", \"from\": \"/foo\"}]",
+  "limit": 100,
+  "result": "{\"foo\":[[\"bar\"],\"bar\"]}"
+ },
+ {
+  "doc": "{ \"foo\": [\"bar\",\"qux\",\"baz\"]}",
+  "patch": "[ { \"op\": \"remove\", \"path\": \"/foo/-2\"}]",
+  "limit": 100,
+  "result": "{\"foo\":[\"bar\",\"baz\"]}"
+ },
+ {
+  "doc": "{ \"foo\": []}",
+  "patch": "[ { \"op\": \"add\", \"path\": \"/foo/-1\", \"value\": \"qux\"}]",
+  "limit": 100,
+  "result": "{\"foo\":[\"qux\"]}"
+ },
+ {
+  "doc": "{ \"bar\": [{\"baz\": null}]}",
+  "patch": "[ { \"op\": \"replace\", \"path\": \"/bar/0/baz\", \"value\": 1 } ]",
+  "limit": 100,
+  "result": "{\"bar\":[{\"baz\":1}]}"
+ },
+ {
+  "doc": "{ \"bar\": [{\"baz\": 1}]}",
+  "patch": "[ { \"op\": \"replace\", \"path\": \"/bar/0/baz\", \"value\": null } ]",
+  "limit": 100,
+  "result": "{\"bar\":[{\"baz\":null}]}"
+ },
+ {
+  "doc": "{ \"bar\": [null]}",
+  "patch": "[ { \"op\": \"replace\", \"path\": \"/bar/0\", \"value\": 1 } ]",
+  "limit": 100,
+  "result": "{\"bar\":[1]}"
+ },
+ {
+  "doc": "{ \"bar\": [1]}",
+  "patch": "[ { \"op\": \"replace\", \"path\": \"/bar/0\", \"value\": null } ]",
+  "limit": 100,
+  "result": "{\"bar\":[null]}"
+ },
+ {
+  "doc": "{ \"foo\": [\"A\", \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"] }",
+  "patch": "[ { \"op\": \"copy\", \"path\": \"/foo/-\", \"from\": \"/foo/1\" },\n\t\t   { \"op\": \"copy\", \"path\": \"/foo/-\", \"from\": \"/foo/1\" }]",
+  "limit": 100,
+  "result": "{\"foo\":[\"A\",\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"]}"
+ },
+ {
+  "doc": "{\n      \"id\": \"00000000-0000-0000-0000-000000000000\",\n      \"parentID\": \"00000000-0000-0000-0000-000000000000\"\n\t\t}",
+  "patch": "[\n {\n   \"op\": \"test\",\n   \"path\": \"\",\n   \"value\": {\n     \"id\": \"00000000-0000-0000-0000-000000000000\",\n     \"parentID\": \"00000000-0000-0000-0000-000000000000\"\n   }\n },\n {\n   \"op\": \"replace\",\n   \"path\": \"\",\n   \"value\": {\n     \"id\": \"759981e8-ec68-4639-a83e-513225914ecb\",\n     \"originalID\": \"bar\",\n     \"parentID\": \"00000000-0000-0000-0000-000000000000\"\n   }\n }\n\t\t]",
+  "limit": 100,
+  "result": "{\"id\":\"759981e8-ec68-4639-a83e-513225914ecb\",\"originalID\":\"bar\",\"parentID\":\"00000000-0000-0000-0000-000000000000\"}"
+ },
+ {
+  "doc": "{ \"foo\": \"bar\", \"qux\": { \"baz\": 1, \"bar\": null } }",
+  "patch": "[ { \"op\": \"remove\", \"path\": \"/qux/bar\" } ]",
+  "limit": 100,
+  "result": "{\"foo\":\"bar\",\"qux\":{\"baz\":1}}"
+ },
+ {
+  "doc": "{ \"foo\": \"bar\", \"qux\": { \"baz\": 1, \"bar\": null } }",
+  "patch": "[ { \"op\": \"replace\", \"path\": \"/qux/baz\", \"value\": null } ]",
+  "limit": 100,
+  "result": "{\"foo\":\"bar\",\"qux\":{\"bar\":null,\"baz\":null}}"
+ },
+ {
+  "doc": "{ \"foo\": \"bar\" }",
+  "patch": "[ { \"op\": \"add\", \"path\": \"/baz/bat\", \"value\": \"qux\" } ]",
+  "limit": 100,
+  "error": "add operation does not apply: doc is missing path: \"/baz/bat\": missing value"
+ },
+ {
+  "doc": "{ \"a\": { \"b\": { \"d\": 1 } } }",
+  "patch": "[ { \"op\": \"remove\", \"path\": \"/a/b/c\" } ]",
+  "limit": 100,
+  "error": "error in remove for path: '/a/b/c': Unable to remove nonexistent key: c: missing value"
+ },
+ {
+  "doc": "{ \"a\": { \"b\": { \"d\": 1 } } }",
+  "patch": "[ { \"op\": \"move\", \"from\": \"/a/b/c\", \"path\": \"/a/b/e\" } ]",
+  "limit": 100,
+  "error": "error in move for path: 'c': Unable to remove nonexistent key: c: missing value"
+ },
+ {
+  "doc": "{ \"a\": { \"b\": [1] } }",
+  "patch": "[ { \"op\": \"remove\", \"path\": \"/a/b/1\" } ]",
+  "limit": 100,
+  "error": "error in remove for path: '/a/b/1': Unable to access invalid index: 1: invalid index referenced"
+ },
+ {
+  "doc": "{ \"a\": { \"b\": [1] } }",
+  "patch": "[ { \"op\": \"move\", \"from\": \"/a/b/1\", \"path\": \"/a/b/2\" } ]",
+  "limit": 100,
+  "error": "error in move for path: '1': Unable to access invalid index: 1: invalid index referenced"
+ },
+ {
+  "doc": "{ \"foo\": \"bar\" }",
+  "patch": "[ { \"op\": \"add\", \"pathz\": \"/baz\", \"value\": \"qux\" } ]",
+  "limit": 100,
+  "error": "add operation failed to decode path: missing value"
+ },
+ {
+  "doc": "{ \"foo\": \"bar\" }",
+  "patch": "[ { \"op\": \"add\", \"path\": \"\", \"value\": \"qux\" } ]",
+  "limit": 100,
+  "error": "add operation does not apply: doc is missing path: \"\": missing value"
+ },
+ {
+  "doc": "{ \"foo\": [\"bar\",\"baz\"]}",
+  "patch": "[ { \"op\": \"replace\", \"path\": \"/foo/2\", \"value\": \"bum\"}]",
+  "limit": 100,
+  "error": "replace operation does not apply: doc is missing key: /foo/2: missing value"
+ },
+ {
+  "doc": "{ \"foo\": [\"bar\",\"baz\"]}",
+  "patch": "[ { \"op\": \"add\", \"path\": \"/foo/-4\", \"value\": \"bum\"}]",
+  "limit": 100,
+  "error": "error in add for path: '/foo/-4': Unable to access invalid index: -4: invalid index referenced"
+ },
+ {
+  "doc": "{ \"name\":{ \"foo\": \"bat\", \"qux\": \"bum\"}}",
+  "patch": "[ { \"op\": \"replace\", \"path\": \"/foo/bar\", \"value\":\"baz\"}]",
+  "limit": 100,
+  "error": "replace operation does not apply: doc is missing path: /foo/bar: missing value"
+ },
+ {
+  "doc": "{ \"foo\": [\"bar\"]}",
+  "patch": "[ {\"op\": \"add\", \"path\": \"/foo/2\", \"value\": \"bum\"}]",
+  "limit": 100,
+  "error": "error in add for path: '/foo/2': Unable to access invalid index: 2: invalid index referenced"
+ },
+ {
+  "doc": "{ \"foo\": []}",
+  "patch": "[ {\"op\": \"remove\", \"path\": \"/foo/-\"}]",
+  "limit": 100,
+  "error": "error in remove for path: '/foo/-': strconv.Atoi: parsing \"-\": invalid syntax"
+ },
+ {
+  "doc": "{ \"foo\": []}",
+  "patch": "[ {\"op\": \"remove\", \"path\": \"/foo/-1\"}]",
+  "limit": 100,
+  "error": "error in remove for path: '/foo/-1': Unable to access invalid index: -1: invalid index referenced"
+ },
+ {
+  "doc": "{ \"foo\": [\"bar\"]}",
+  "patch": "[ {\"op\": \"remove\", \"path\": \"/foo/-2\"}]",
+  "limit": 100,
+  "error": "error in remove for path: '/foo/-2': Unable to access invalid index: -2: invalid index referenced"
+ },
+ {
+  "doc": "{}",
+  "patch": "[ {\"op\":null,\"path\":\"\"} ]",
+  "limit": 100,
+  "error": "Unexpected kind: unknown"
+ },
+ {
+  "doc": "{}",
+  "patch": "[ {\"op\":\"add\",\"path\":null} ]",
+  "limit": 100,
+  "error": "add operation failed to decode path: missing value"
+ },
+ {
+  "doc": "{}",
+  "patch": "[ { \"op\": \"copy\", \"from\": null }]",
+  "limit": 100,
+  "error": "copy operation failed to decode from: operation, missing from field: missing value"
+ },
+ {
+  "doc": "{ \"foo\": [\"bar\"]}",
+  "patch": "[{\"op\": \"copy\", \"path\": \"/foo/6666666666\", \"from\": \"/\"}]",
+  "limit": 100,
+  "error": "error while adding value during copy: Unable to access invalid index: 6666666666: invalid index referenced"
+ },
+ {
+  "doc": "{ \"foo\": [\"bar\"]}",
+  "patch": "[{\"op\": \"copy\", \"path\": \"/foo/2\", \"from\": \"/foo/0\"}]",
+  "limit": 100,
+  "error": "error while adding value during copy: Unable to access invalid index: 2: invalid index referenced"
+ },
+ {
+  "doc": "{ \"foo\": [\"A\", \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"] }",
+  "patch": "[ { \"op\": \"copy\", \"path\": \"/foo/-\", \"from\": \"/foo/1\" },\n\t\t   { \"op\": \"copy\", \"path\": \"/foo/-\", \"from\": \"/foo/1\" }]",
+  "limit": 100,
+  "error": "Unable to complete the copy, the accumulated size increase of copy is 102, exceeding the limit 100"
+ },
+ {
+  "doc": "{ \"foo\": [ \"all\", \"grass\", \"cows\", \"eat\" ] }",
+  "patch": "[ { \"op\": \"move\", \"from\": \"/foo/1\", \"path\": \"/foo/4\" } ]",
+  "limit": 100,
+  "error": "error in move for path: '/foo/4': Unable to access invalid index: 4: invalid index referenced"
+ },
+ {
+  "doc": "{\n      \"baz\": \"qux\",\n      \"foo\": [ \"a\", 2, \"c\" ]\n    }",
+  "patch": "[\n      { \"op\": \"test\", \"path\": \"/baz\", \"value\": \"qux\" },\n      { \"op\": \"test\", \"path\": \"/foo/1\", \"value\": 2 }\n    ]",
+  "limit": 100,
+  "result": "{\"baz\":\"qux\",\"foo\":[\"a\",2,\"c\"]}"
+ },
+ {
+  "doc": "{ \"baz\": \"qux\" }",
+  "patch": "[ { \"op\": \"test\", \"path\": \"/baz\", \"value\": \"bar\" } ]",
+  "limit": 100,
+  "error": "testing value /baz failed: test failed"
+ },
+ {
+  "doc": "{\n      \"baz\": \"qux\",\n      \"foo\": [\"a\", 2, \"c\"]\n    }",
+  "patch": "[\n      { \"op\": \"test\", \"path\": \"/baz\", \"value\": \"qux\" },\n      { \"op\": \"test\", \"path\": \"/foo/1\", \"value\": \"c\" }\n    ]",
+  "limit": 100,
+  "error": "testing value /foo/1 failed: test failed"
+ },
+ {
+  "doc": "{ \"baz\": \"qux\" }",
+  "patch": "[ { \"op\": \"test\", \"path\": \"/foo\", \"value\": 42 } ]",
+  "limit": 100,
+  "error": "testing value /foo failed: test failed"
+ },
+ {
+  "doc": "{ \"baz\": \"qux\" }",
+  "patch": "[ { \"op\": \"test\", \"path\": \"/foo\", \"value\": null } ]",
+  "limit": 100,
+  "result": "{\"baz\":\"qux\"}"
+ },
+ {
+  "doc": "{ \"foo\": null }",
+  "patch": "[ { \"op\": \"test\", \"path\": \"/foo\", \"value\": null } ]",
+  "limit": 100,
+  "result": "{\"foo\":null}"
+ },
+ {
+  "doc": "{ \"foo\": {} }",
+  "patch": "[ { \"op\": \"test\", \"path\": \"/foo\", \"value\": null } ]",
+  "limit": 100,
+  "error": "testing value /foo failed: test failed"
+ },
+ {
+  "doc": "{ \"foo\": [] }",
+  "patch": "[ { \"op\": \"test\", \"path\": \"/foo\", \"value\": null } ]",
+  "limit": 100,
+  "error": "testing value /foo failed: test failed"
+ },
+ {
+  "doc": "{ \"baz/foo\": \"qux\" }",
+  "patch": "[ { \"op\": \"test\", \"path\": \"/baz~1foo\", \"value\": \"qux\"} ]",
+  "limit": 100,
+  "result": "{\"baz/foo\":\"qux\"}"
+ },
+ {
+  "doc": "{ \"foo\": [] }",
+  "patch": "[ { \"op\": \"test\", \"path\": \"/foo\"} ]",
+  "limit": 100,
+  "error": "testing value /foo failed: test failed"
+ },
+ {
+  "doc": "{ \"baz\": [] }",
+  "patch": "[ { \"op\": \"test\", \"path\": \"/foo\"} ]",
+  "limit": 100,
+  "result": "{\"baz\":[]}"
+ },
+ {
+  "doc": "{\"foo\":\"bar\"}",
+  "patch": "[{\"op\":\"replace\",\"path\":\"/baz\",\"value\":1}]",
+  "limit": 0,
+  "result": "{\"baz\":1,\"foo\":\"bar\"}"
+ },
+ {
+  "doc": "{\"foo\":\"bar\"}",
+  "patch": "[{\"op\":\"copy\",\"from\":\"/nope\",\"path\":\"/baz\"}]",
+  "limit": 0,
+  "result": "{\"baz\":null,\"foo\":\"bar\"}"
+ },
+ {
+  "doc": "{\"foo\":\"bar\"}",
+  "patch": "[{\"op\":\"move\",\"from\":\"/nope\",\"path\":\"/baz\"}]",
+  "limit": 0,
+  "error": "error in move for path: 'nope': Unable to remove nonexistent key: nope: missing value"
+ },
+ {
+  "doc": "{\"foo\":null}",
+  "patch": "[{\"op\":\"move\",\"from\":\"/foo\",\"path\":\"/baz\"}]",
+  "limit": 0,
+  "result": "{\"baz\":null}"
+ },
+ {
+  "doc": "{\"foo\":null}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/foo/bar\",\"value\":1}]",
+  "limit": 0,
+  "error": "add operation does not apply: doc is missing path: \"/foo/bar\": missing value"
+ },
+ {
+  "doc": "{\"foo\":\"bar\"}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/baz\"}]",
+  "limit": 0,
+  "result": "{\"baz\":null,\"foo\":\"bar\"}"
+ },
+ {
+  "doc": "{\"foo\":\"bar\"}",
+  "patch": "[{\"op\":\"replace\",\"path\":\"/foo\"}]",
+  "limit": 0,
+  "result": "{\"foo\":null}"
+ },
+ {
+  "doc": "{\"foo\":\"bar\"}",
+  "patch": "[{\"op\":\"add\",\"path\":\"baz/qux\",\"value\":1}]",
+  "limit": 0,
+  "result": "{\"foo\":\"bar\",\"qux\":1}"
+ },
+ {
+  "doc": "{\"foo\":\"bar\"}",
+  "patch": "[{\"op\":\"add\",\"path\":\"baz\",\"value\":1}]",
+  "limit": 0,
+  "error": "add operation does not apply: doc is missing path: \"baz\": missing value"
+ },
+ {
+  "doc": "{\"foo\":\"bar\"}",
+  "patch": "[{\"op\":\"replace\",\"path\":\"\",\"value\":{\"a\":1}}]",
+  "limit": 0,
+  "result": "{\"a\":1}"
+ },
+ {
+  "doc": "{\"foo\":\"bar\"}",
+  "patch": "[{\"op\":\"replace\",\"path\":\"\",\"value\":[1,2]},{\"op\":\"add\",\"path\":\"/-\",\"value\":3}]",
+  "limit": 0,
+  "result": "[1,2,3]"
+ },
+ {
+  "doc": "{\"foo\":\"bar\"}",
+  "patch": "[{\"op\":\"replace\",\"path\":\"\",\"value\":3}]",
+  "limit": 0,
+  "error": "replace operation value must be object or array: %!w(<nil>)"
+ },
+ {
+  "doc": "{\"foo\":\"bar\"}",
+  "patch": "[{\"op\":\"replace\",\"path\":\"\",\"value\":null}]",
+  "limit": 0,
+  "error": "replace operation value must be object or array: %!w(<nil>)"
+ },
+ {
+  "doc": "{\"foo\":\"bar\"}",
+  "patch": "[{\"op\":\"test\",\"path\":\"\",\"value\":{\"foo\":\"bar\"}}]",
+  "limit": 0,
+  "result": "{\"foo\":\"bar\"}"
+ },
+ {
+  "doc": "{\"foo\":\"bar\"}",
+  "patch": "[{\"op\":\"test\",\"path\":\"\",\"value\":{\"foo\":\"baz\"}}]",
+  "limit": 0,
+  "error": "testing value  failed: test failed"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/foo/abc\",\"value\":1}]",
+  "limit": 0,
+  "error": "error in add for path: '/foo/abc': value was not a proper array index: 'abc': strconv.Atoi: parsing \"abc\": invalid syntax"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/foo/99999999999999999999999\",\"value\":1}]",
+  "limit": 0,
+  "error": "error in add for path: '/foo/99999999999999999999999': value was not a proper array index: '99999999999999999999999': strconv.Atoi: parsing \"99999999999999999999999\": value out of range"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/foo/+1\",\"value\":9}]",
+  "limit": 0,
+  "result": "{\"foo\":[1,9,2,3]}"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/foo/01\",\"value\":9}]",
+  "limit": 0,
+  "result": "{\"foo\":[1,9,2,3]}"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/foo/-0\",\"value\":9}]",
+  "limit": 0,
+  "result": "{\"foo\":[9,1,2,3]}"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/foo/-4\",\"value\":9}]",
+  "limit": 0,
+  "result": "{\"foo\":[9,1,2,3]}"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/foo/-5\",\"value\":9}]",
+  "limit": 0,
+  "error": "error in add for path: '/foo/-5': Unable to access invalid index: -5: invalid index referenced"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/foo/4\",\"value\":9}]",
+  "limit": 0,
+  "error": "error in add for path: '/foo/4': Unable to access invalid index: 4: invalid index referenced"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"remove\",\"path\":\"/foo/abc\"}]",
+  "limit": 0,
+  "error": "error in remove for path: '/foo/abc': strconv.Atoi: parsing \"abc\": invalid syntax"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"remove\",\"path\":\"/foo/-1\"}]",
+  "limit": 0,
+  "result": "{\"foo\":[1,2]}"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"remove\",\"path\":\"/foo/-3\"}]",
+  "limit": 0,
+  "result": "{\"foo\":[2,3]}"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"remove\",\"path\":\"/foo/-4\"}]",
+  "limit": 0,
+  "error": "error in remove for path: '/foo/-4': Unable to access invalid index: -4: invalid index referenced"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"remove\",\"path\":\"/foo/3\"}]",
+  "limit": 0,
+  "error": "error in remove for path: '/foo/3': Unable to access invalid index: 3: invalid index referenced"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"replace\",\"path\":\"/foo/-1\",\"value\":9}]",
+  "limit": 0,
+  "result": "{\"foo\":[1,2,9]}"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"replace\",\"path\":\"/foo/-\",\"value\":9}]",
+  "limit": 0,
+  "error": "replace operation does not apply: doc is missing key: /foo/-: missing value"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"replace\",\"path\":\"/foo/-4\",\"value\":9}]",
+  "limit": 0,
+  "error": "replace operation does not apply: doc is missing key: /foo/-4: missing value"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"replace\",\"path\":\"/foo/x\",\"value\":9}]",
+  "limit": 0,
+  "error": "replace operation does not apply: doc is missing key: /foo/x: missing value"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"test\",\"path\":\"/foo/-1\",\"value\":3}]",
+  "limit": 0,
+  "result": "{\"foo\":[1,2,3]}"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"test\",\"path\":\"/foo/7\",\"value\":3}]",
+  "limit": 0,
+  "error": "error in test for path: '/foo/7': Unable to access invalid index: 7: invalid index referenced"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"test\",\"path\":\"/foo/0/x\",\"value\":3}]",
+  "limit": 0,
+  "error": "test operation does not apply: is missing path: /foo/0/x: missing value"
+ },
+ {
+  "doc": "{\"foo\":[1,2,3]}",
+  "patch": "[{\"op\":\"test\",\"path\":\"/foo\",\"value\":[1,2,3]}]",
+  "limit": 0,
+  "result": "{\"foo\":[1,2,3]}"
+ },
+ {
+  "doc": "{\"foo\":{\"a\":null}}",
+  "patch": "[{\"op\":\"test\",\"path\":\"/foo\",\"value\":{\"a\":null}}]",
+  "limit": 0,
+  "result": "{\"foo\":{\"a\":null}}"
+ },
+ {
+  "doc": "{\"foo\":1.0}",
+  "patch": "[{\"op\":\"test\",\"path\":\"/foo\",\"value\":1}]",
+  "limit": 0,
+  "error": "testing value /foo failed: test failed"
+ },
+ {
+  "doc": "{\"foo\":1}",
+  "patch": "[{\"op\":\"test\",\"path\":\"/foo\",\"value\":1}]",
+  "limit": 0,
+  "result": "{\"foo\":1}"
+ },
+ {
+  "doc": "{\"foo\":{\"a\":1}}",
+  "patch": "[{\"op\":\"test\",\"path\":\"/foo\",\"value\":[1]}]",
+  "limit": 0,
+  "error": "testing value /foo failed: test failed"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"copy\",\"from\":\"/foo/0\",\"path\":\"/foo/-\"},{\"op\":\"add\",\"path\":\"/foo/1/b\",\"value\":2}]",
+  "limit": 0,
+  "result": "{\"foo\":[{\"a\":1},{\"a\":1,\"b\":2}]}"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"copy\",\"from\":\"/foo\",\"path\":\"/foo/0/x\"}]",
+  "limit": 0,
+  "result": "{\"foo\":[{\"a\":1,\"x\":[{\"a\":1}]}]}"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"move\",\"from\":\"/foo\",\"path\":\"/foo/0/x\"}]",
+  "limit": 0,
+  "error": "move operation does not apply: doc is missing destination path: /foo/0/x: missing value"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"move\",\"from\":\"/foo/0\",\"path\":\"/bar\"}]",
+  "limit": 0,
+  "result": "{\"bar\":{\"a\":1},\"foo\":[]}"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"move\",\"from\":\"/foo/x\",\"path\":\"/bar\"}]",
+  "limit": 0,
+  "error": "error in move for path: 'x': strconv.Atoi: parsing \"x\": invalid syntax"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"move\",\"path\":\"/bar\"}]",
+  "limit": 0,
+  "error": "move operation failed to decode from: operation, missing from field: missing value"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"move\",\"from\":\"/foo\"}]",
+  "limit": 0,
+  "error": "move operation failed to decode path: operation missing path field: missing value"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"move\",\"from\":\"/foo\",\"path\":\"/x/y\"}]",
+  "limit": 0,
+  "error": "move operation does not apply: doc is missing destination path: /x/y: missing value"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"move\",\"from\":\"/x/y\",\"path\":\"/x\"}]",
+  "limit": 0,
+  "error": "move operation does not apply: doc is missing from path: /x/y: missing value"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"copy\",\"from\":\"/x/y\",\"path\":\"/x\"}]",
+  "limit": 0,
+  "error": "copy operation does not apply: doc is missing from path: /x/y: missing value"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"copy\",\"from\":\"/foo/5\",\"path\":\"/x\"}]",
+  "limit": 0,
+  "error": "error in copy for from: '/foo/5': Unable to access invalid index: 5: invalid index referenced"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"copy\",\"from\":\"/foo\",\"path\":\"/x/y\"}]",
+  "limit": 0,
+  "error": "copy operation does not apply: doc is missing destination path: /x/y: missing value"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"copy\",\"from\":\"/foo\",\"path\":\"/foo/9\"}]",
+  "limit": 0,
+  "error": "error while adding value during copy: Unable to access invalid index: 9: invalid index referenced"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"copy\",\"from\":\"/foo\"}]",
+  "limit": 0,
+  "error": "copy operation failed to decode path: missing value"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"copy\",\"from\":3,\"path\":\"/x\"}]",
+  "limit": 0,
+  "error": "copy operation failed to decode from: json: cannot unmarshal number into Go value of type string"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"replace\",\"path\":3,\"value\":1}]",
+  "limit": 0,
+  "error": "replace operation failed to decode path: json: cannot unmarshal number into Go value of type string"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"replace\",\"path\":\"/a/b\",\"value\":1}]",
+  "limit": 0,
+  "error": "replace operation does not apply: doc is missing path: /a/b: missing value"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"remove\",\"path\":3}]",
+  "limit": 0,
+  "error": "remove operation failed to decode path: missing value"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"remove\",\"path\":\"\"}]",
+  "limit": 0,
+  "error": "remove operation does not apply: doc is missing path: \"\": missing value"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"remove\",\"path\":\"/a/b\"}]",
+  "limit": 0,
+  "error": "remove operation does not apply: doc is missing path: \"/a/b\": missing value"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"test\",\"path\":3,\"value\":1}]",
+  "limit": 0,
+  "error": "test operation failed to decode path: json: cannot unmarshal number into Go value of type string"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"test\",\"path\":\"/a/b\",\"value\":1}]",
+  "limit": 0,
+  "error": "test operation does not apply: is missing path: /a/b: missing value"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":\"frob\",\"path\":\"/a/b\",\"value\":1}]",
+  "limit": 0,
+  "error": "Unexpected kind: frob"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"op\":3,\"path\":\"/a/b\",\"value\":1}]",
+  "limit": 0,
+  "error": "Unexpected kind: unknown"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[{\"path\":\"/a/b\",\"value\":1}]",
+  "limit": 0,
+  "error": "Unexpected kind: unknown"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "{\"op\":\"add\"}",
+  "limit": 0,
+  "error": "decode: json: cannot unmarshal object into Go value of type jsonpatch.Patch"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[\"x\"]",
+  "limit": 0,
+  "error": "decode: json: cannot unmarshal string into Go value of type jsonpatch.Operation"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[1]",
+  "limit": 0,
+  "error": "decode: json: cannot unmarshal number into Go value of type jsonpatch.Operation"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[[]]",
+  "limit": 0,
+  "error": "decode: json: cannot unmarshal array into Go value of type jsonpatch.Operation"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[null]",
+  "limit": 0,
+  "error": "Unexpected kind: unknown"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "null",
+  "limit": 0,
+  "result": "{\"foo\":[{\"a\":1}]}"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "\"x\"",
+  "limit": 0,
+  "error": "decode: json: cannot unmarshal string into Go value of type jsonpatch.Patch"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "3",
+  "limit": 0,
+  "error": "decode: json: cannot unmarshal number into Go value of type jsonpatch.Patch"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "true",
+  "limit": 0,
+  "error": "decode: json: cannot unmarshal bool into Go value of type jsonpatch.Patch"
+ },
+ {
+  "doc": "{\"foo\":[{\"a\":1}]}",
+  "patch": "[]",
+  "limit": 0,
+  "result": "{\"foo\":[{\"a\":1}]}"
+ },
+ {
+  "doc": "{\"a~b\":1,\"c/d\":2,\"~1\":3}",
+  "patch": "[{\"op\":\"remove\",\"path\":\"/a~0b\"},{\"op\":\"remove\",\"path\":\"/c~1d\"},{\"op\":\"remove\",\"path\":\"/~01\"}]",
+  "limit": 0,
+  "result": "{}"
+ },
+ {
+  "doc": "{\"a\":{\"\":{\"b\":1}}}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/a//c\",\"value\":2},{\"op\":\"add\",\"path\":\"/\",\"value\":5}]",
+  "limit": 0,
+  "result": "{\"\":5,\"a\":{\"\":{\"b\":1,\"c\":2}}}"
+ },
+ {
+  "doc": "{\"a\":\"str\"}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/a/b\",\"value\":2}]",
+  "limit": 0,
+  "error": "add operation does not apply: doc is missing path: \"/a/b\": missing value"
+ },
+ {
+  "doc": "{\"a\":[[1]]}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/a/0/-\",\"value\":2},{\"op\":\"add\",\"path\":\"/a/-1/0\",\"value\":0}]",
+  "limit": 0,
+  "result": "{\"a\":[[0,1,2]]}"
+ },
+ {
+  "doc": "{\"a\":{\"b\":1}}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/a\",\"value\":{\"c\":null}},{\"op\":\"test\",\"path\":\"/a/c\",\"value\":null},{\"op\":\"add\",\"path\":\"/a/c/d\",\"value\":1}]",
+  "limit": 0,
+  "error": "add operation does not apply: doc is missing path: \"/a/c/d\": missing value"
+ },
+ {
+  "doc": "{\"a\":{\"b\":1}}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/a\",\"value\":{\"c\":[null]}},{\"op\":\"copy\",\"from\":\"/a/c/0\",\"path\":\"/z\"}]",
+  "limit": 0,
+  "result": "{\"a\":{\"c\":[null]},\"z\":null}"
+ },
+ {
+  "doc": "{\"a\":{\"b\":1}}",
+  "patch": "[{\"OP\":\"add\",\"path\":\"/a\",\"value\":1}]",
+  "limit": 0,
+  "error": "Unexpected kind: unknown"
+ },
+ {
+  "doc": "{\"a\":{\"b\":1}}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/a\",\"value\":1,\"value\":2}]",
+  "limit": 0,
+  "result": "{\"a\":2}"
+ },
+ {
+  "doc": "{\"a\":{\"b\":1}}",
+  "patch": "[{\"op\":\"add\",\"path\":\"/a\",\"value\":1,\"extra\":2}]",
+  "limit": 0,
+  "result": "{\"a\":1}"
+ },
+ {
+  "doc": "{\"a\":[1,2,3]}",
+  "patch": "[{\"op\":\"move\",\"from\":\"/a/0\",\"path\":\"/a/2\"}]",
+  "limit": 0,
+  "result": "{\"a\":[2,3,1]}"
+ },
+ {
+  "doc": "{\"a\":[1,2,3]}",
+  "patch": "[{\"op\":\"move\",\"from\":\"/a/0\",\"path\":\"/a/-\"}]",
+  "limit": 0,
+  "result": "{\"a\":[2,3,1]}"
+ },
+ {
+  "doc": "{\"a\":[1,2,3]}",
+  "patch": "[{\"op\":\"move\",\"from\":\"/a/-\",\"path\":\"/a/0\"}]",
+  "limit": 0,
+  "error": "error in move for path: '-': strconv.Atoi: parsing \"-\": invalid syntax"
+ },
+ {
+  "doc": "{\"a\":[1,2,3]}",
+  "patch": "[{\"op\":\"move\",\"from\":\"/a/-1\",\"path\":\"/a/0\"}]",
+  "limit": 0,
+  "result": "{\"a\":[3,1,2]}"
+ }
+]

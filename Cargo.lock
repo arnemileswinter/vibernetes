@@ -1451,6 +1451,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "v8s-api",
  "v8s-crypto",
  "v8s-store",
 ]

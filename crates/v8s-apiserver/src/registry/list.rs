@@ -1,0 +1,433 @@
+//! List: selectors, pagination and the resource version rules.
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use v8s_api::ident::{GroupKind, ResourceScope};
+use v8s_api::meta::ObjectMeta;
+use v8s_api::selector::{FieldSelector, Selector};
+use v8s_api::status::field::{Error, ErrorList, Path};
+use v8s_api::status::{CAUSE_RESOURCE_VERSION_TOO_LARGE, Status, StatusCause};
+use v8s_api::value::Value;
+use v8s_store::{Range, RangeError};
+
+use super::resource::ResourceInfo;
+use super::strategy::Strategy;
+use super::{Registry, parse_resource_version};
+
+pub(super) const NOT_OLDER_THAN: &str = "NotOlderThan";
+const EXACT: &str = "Exact";
+/// Keys read per store call while a selector filters a page.
+const FILTER_BATCH: usize = 512;
+
+const INCONSISTENT_CONTINUE: &str = "The provided continue parameter is too old to display a \
+    consistent list result. You can start a new list without the continue parameter, or use \
+    the continue token in this response to retrieve the remainder of the results. Continuing \
+    with the provided token results in an inconsistent list - objects that were created, \
+    modified, or deleted between the time the first chunk was returned and now may show up in \
+    the list.";
+
+/// The query parameters of list and watch, in their wire syntax.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListOptions {
+    pub label_selector: Option<String>,
+    pub field_selector: Option<String>,
+    pub limit: Option<i64>,
+    pub continue_token: Option<String>,
+    pub resource_version: Option<String>,
+    pub resource_version_match: Option<String>,
+    pub allow_watch_bookmarks: bool,
+    pub send_initial_events: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct List {
+    /// The revision the list is consistent at.
+    pub revision: u64,
+    /// Stored bytes of the objects, in key order.
+    pub items: Vec<Bytes>,
+    pub(super) keys: Vec<Bytes>,
+    pub continue_token: Option<String>,
+    pub remaining: Option<u64>,
+}
+
+/// The selectors of a request, checked against what the resource supports.
+pub(super) struct Selection {
+    labels: Selector,
+    fields: FieldSelector,
+    /// A field selector names a field outside the metadata.
+    decodes: bool,
+    strategy: &'static dyn Strategy,
+}
+
+impl Selection {
+    pub fn parse(info: &ResourceInfo, options: &ListOptions) -> Result<Self, Status> {
+        let labels = match options.label_selector.as_deref() {
+            Some(text) => Selector::parse(text).map_err(|e| Status::bad_request(e.to_string()))?,
+            None => Selector::everything(),
+        };
+        let fields = match options.field_selector.as_deref() {
+            Some(text) => {
+                FieldSelector::parse(text).map_err(|e| Status::bad_request(e.to_string()))?
+            }
+            None => FieldSelector::everything(),
+        };
+        let mut decodes = false;
+        for requirement in fields.requirements() {
+            let field = &*requirement.field;
+            if matches!(field, "metadata.name" | "metadata.namespace") {
+                continue;
+            }
+            if !info.strategy.selectable_fields().contains(&field) {
+                return Err(Status::bad_request(format!(
+                    "field label not supported: {field}"
+                )));
+            }
+            decodes = true;
+        }
+        Ok(Self {
+            labels,
+            fields,
+            decodes,
+            strategy: info.strategy,
+        })
+    }
+
+    pub fn is_everything(&self) -> bool {
+        self.labels.is_empty() && self.fields.is_empty()
+    }
+
+    /// The object name the selector pins, if any.
+    fn name(&self) -> Option<&str> {
+        self.fields.requires_exact_match("metadata.name")
+    }
+
+    /// Whether stored bytes match. Bytes that do not parse match nothing.
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        if self.is_everything() {
+            return true;
+        }
+        let Ok(meta) = ObjectMeta::from_json(bytes) else {
+            return false;
+        };
+        if !self.labels.matches(&meta.labels) {
+            return false;
+        }
+        if self.fields.is_empty() {
+            return true;
+        }
+        let object: Value = if self.decodes {
+            match serde_json::from_slice(bytes) {
+                Ok(object) => object,
+                Err(_) => return false,
+            }
+        } else {
+            Value::Null
+        };
+        let values: Vec<(&str, String)> = self
+            .fields
+            .requirements()
+            .iter()
+            .map(|r| {
+                let value = match &*r.field {
+                    "metadata.name" => meta.name.to_string(),
+                    "metadata.namespace" => meta.namespace.to_string(),
+                    field => self.strategy.field(&object, field),
+                };
+                (&*r.field, value)
+            })
+            .collect();
+        self.fields.matches(|field| {
+            values
+                .iter()
+                .find(|(name, _)| *name == field)
+                .map(|(_, value)| value.as_str())
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ContinueToken {
+    v: String,
+    rv: i64,
+    start: String,
+}
+
+const TOKEN_VERSION: &str = "meta.k8s.io/v1";
+
+fn encode_continue(revision: i64, start: &str) -> String {
+    let token = ContinueToken {
+        v: TOKEN_VERSION.to_owned(),
+        rv: revision,
+        start: start.to_owned(),
+    };
+    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&token).unwrap_or_default())
+}
+
+fn decode_continue(token: &str) -> Result<ContinueToken, Status> {
+    let invalid = |why: &dyn std::fmt::Display| {
+        Status::bad_request(format!("continue key is not valid: {why}"))
+    };
+    let json = URL_SAFE_NO_PAD.decode(token).map_err(|e| invalid(&e))?;
+    let token: ContinueToken = serde_json::from_slice(&json).map_err(|e| invalid(&e))?;
+    if token.v != TOKEN_VERSION {
+        return Err(invalid(&format_args!(
+            "server does not recognize this encoded version {:?}",
+            token.v
+        )));
+    }
+    if token.rv == 0 || token.rv < -1 || token.start.is_empty() || token.start.contains('\0') {
+        return Err(invalid(
+            &"incorrect encoded start resourceVersion (version meta.k8s.io/v1)",
+        ));
+    }
+    Ok(token)
+}
+
+/// The token that continues an expired list from the same key at the current state,
+/// giving up consistency with the pages already returned. It goes into the 410 answer.
+#[must_use]
+pub fn inconsistent_continue(expired: &str) -> Option<String> {
+    let token = decode_continue(expired).ok()?;
+    Some(encode_continue(-1, &token.start))
+}
+
+fn too_large(requested: u64, current: u64) -> Status {
+    let mut status = Status::timeout(
+        &format!("Too large resource version: {requested}, current: {current}"),
+        1,
+    );
+    let mut details = status.details.take().unwrap_or_default();
+    details.causes = vec![StatusCause {
+        cause_type: CAUSE_RESOURCE_VERSION_TOO_LARGE.to_owned(),
+        message: "Too large resource version".to_owned(),
+        field: String::new(),
+    }];
+    status.details = Some(details);
+    status
+}
+
+/// Checks the combination of options as upstream validates `ListOptions`.
+pub(super) fn validate(options: &ListOptions, watch: bool) -> Result<(), Status> {
+    let mut errors = ErrorList::new();
+    let version = options.resource_version.as_deref().unwrap_or_default();
+    let version_match = options
+        .resource_version_match
+        .as_deref()
+        .unwrap_or_default();
+    let match_path = Path::new("resourceVersionMatch");
+    let initial_path = Path::new("sendInitialEvents");
+    if !version_match.is_empty() {
+        if watch && options.send_initial_events.is_none() {
+            errors.push(Error::forbidden(
+                &match_path,
+                "resourceVersionMatch is forbidden for watch unless sendInitialEvents is provided",
+            ));
+        }
+        if version.is_empty() {
+            errors.push(Error::forbidden(
+                &match_path,
+                "resourceVersionMatch is forbidden unless resourceVersion is provided",
+            ));
+        }
+        if options
+            .continue_token
+            .as_deref()
+            .is_some_and(|c| !c.is_empty())
+        {
+            errors.push(Error::forbidden(
+                &match_path,
+                "resourceVersionMatch is forbidden when continue is provided",
+            ));
+        }
+        if !matches!(version_match, NOT_OLDER_THAN | EXACT) {
+            errors.push(Error::not_supported(
+                &match_path,
+                version_match,
+                &[EXACT, NOT_OLDER_THAN],
+            ));
+        }
+        if version_match == EXACT && version == "0" {
+            errors.push(Error::forbidden(
+                &match_path,
+                "resourceVersionMatch \"exact\" is forbidden for resourceVersion \"0\"",
+            ));
+        }
+    }
+    if let Some(send) = options.send_initial_events {
+        if !watch {
+            errors.push(Error::forbidden(
+                &initial_path,
+                "sendInitialEvents is forbidden for list",
+            ));
+        } else if version_match != NOT_OLDER_THAN {
+            errors.push(Error::forbidden(
+                &match_path,
+                "sendInitialEvents requires setting resourceVersionMatch to NotOlderThan",
+            ));
+        } else if send && !options.allow_watch_bookmarks {
+            errors.push(Error::forbidden(
+                &initial_path,
+                "sendInitialEvents is forbidden for watch unless allowWatchBookmarks is set",
+            ));
+        }
+    }
+    if options.limit.is_some_and(|limit| limit < 0) {
+        errors.push(Error::invalid(
+            &Path::new("limit"),
+            options.limit.unwrap_or_default(),
+            "must be greater than or equal to 0",
+        ));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(Status::invalid(
+            &GroupKind::new("meta.k8s.io", "ListOptions"),
+            "",
+            &errors,
+        ))
+    }
+}
+
+impl Registry {
+    /// Lists the objects in `scope`.
+    ///
+    /// # Errors
+    /// The `Status` an HTTP client would receive. For an expired continue token the
+    /// answer should also carry [`inconsistent_continue`].
+    pub fn list(&self, scope: &ResourceScope, options: &ListOptions) -> Result<List, Status> {
+        let info = self.resource(&scope.gvr)?;
+        validate(options, false)?;
+        let selection = Selection::parse(info, options)?;
+        self.select(info, scope.namespace.as_deref(), &selection, options)
+    }
+
+    pub(super) fn select(
+        &self,
+        info: &ResourceInfo,
+        namespace: Option<&str>,
+        selection: &Selection,
+        options: &ListOptions,
+    ) -> Result<List, Status> {
+        let namespace = namespace.filter(|_| info.namespaced);
+        let prefix = info.prefix(namespace);
+        let limit = usize::try_from(options.limit.unwrap_or(0)).unwrap_or(0);
+        let current = self.store().revision();
+
+        let version = options.resource_version.as_deref().unwrap_or_default();
+        let token = options.continue_token.as_deref().filter(|t| !t.is_empty());
+        let mut after: Option<Bytes> = None;
+        let mut pinned: Option<u64> = None;
+        if let Some(token) = token {
+            if !version.is_empty() && version != "0" {
+                return Err(Status::bad_request(
+                    "specifying resource version is not allowed when using continue",
+                ));
+            }
+            let token = decode_continue(token)?;
+            let mut key = info.resource_prefix().as_bytes().to_vec();
+            key.extend_from_slice(token.start.as_bytes());
+            if !key.starts_with(&prefix) {
+                return Err(Status::bad_request(
+                    "continue key is not valid: the key is outside of the requested collection",
+                ));
+            }
+            after = Some(key.into());
+            pinned = u64::try_from(token.rv).ok();
+        } else if !version.is_empty() && version != "0" {
+            let requested = parse_resource_version(version)?;
+            if requested > current {
+                return Err(too_large(requested, current));
+            }
+            let exact = match options.resource_version_match.as_deref() {
+                Some(EXACT) => true,
+                Some(_) => false,
+                None => limit > 0,
+            };
+            if exact {
+                pinned = Some(requested);
+            }
+        }
+
+        // A pinned name is one lookup, whatever the size of the collection.
+        if let Some(name) = selection.name()
+            && after.is_none()
+            && pinned.is_none()
+            && (namespace.is_some() || !info.namespaced)
+        {
+            let key = info.key(namespace, name);
+            let found = self
+                .store()
+                .get(&key)
+                .filter(|value| selection.matches(&value.bytes));
+            return Ok(List {
+                revision: current,
+                items: found.iter().map(|v| v.bytes.clone()).collect(),
+                keys: found.iter().map(|_| key.clone()).collect(),
+                continue_token: None,
+                remaining: None,
+            });
+        }
+
+        let mut list = List {
+            revision: 0,
+            items: Vec::new(),
+            keys: Vec::new(),
+            continue_token: None,
+            remaining: None,
+        };
+        let filtered = !selection.is_everything();
+        loop {
+            let batch = match (limit, filtered) {
+                (0, _) => 0,
+                (_, false) => limit,
+                (_, true) => (limit - list.items.len()).max(FILTER_BATCH),
+            };
+            let range = Range {
+                prefix: &prefix,
+                after: after.as_deref(),
+                revision: pinned,
+                limit: batch,
+            };
+            let page = self.store().range(range).map_err(|error| match error {
+                RangeError::Compacted { .. } if token.is_some() => {
+                    Status::resource_expired(INCONSISTENT_CONTINUE)
+                }
+                RangeError::Compacted { current } => Status::resource_expired(format!(
+                    "too old resource version: {} ({current})",
+                    pinned.unwrap_or_default()
+                )),
+                RangeError::FutureRevision { current } => {
+                    too_large(pinned.unwrap_or_default(), current)
+                }
+            })?;
+            list.revision = page.revision;
+            pinned = Some(page.revision);
+            let mut more = page.remaining;
+            let count = page.items.len();
+            for (index, item) in page.items.into_iter().enumerate() {
+                after = Some(item.key.clone());
+                if selection.matches(&item.value.bytes) {
+                    list.items.push(item.value.bytes);
+                    list.keys.push(item.key);
+                    if limit > 0 && list.items.len() == limit {
+                        more += (count - index - 1) as u64;
+                        break;
+                    }
+                }
+            }
+            let full = limit > 0 && list.items.len() == limit;
+            if more == 0 || full {
+                if let (true, Some(last)) = (more > 0, &after) {
+                    let revision = i64::try_from(list.revision).unwrap_or(i64::MAX);
+                    let start = String::from_utf8_lossy(info.relative(last));
+                    list.continue_token = Some(encode_continue(revision, &start));
+                    list.remaining = (!filtered).then_some(more);
+                }
+                return Ok(list);
+            }
+        }
+    }
+}

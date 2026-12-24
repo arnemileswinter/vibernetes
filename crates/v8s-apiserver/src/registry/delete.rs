@@ -1,0 +1,259 @@
+//! Delete and delete-collection.
+
+use bytes::Bytes;
+use v8s_api::client::{DeleteOptions, PropagationPolicy};
+use v8s_api::ident::{GroupKind, ResourceRef, ResourceScope};
+use v8s_api::status::Status;
+use v8s_api::status::field::{Error, ErrorList, Path};
+use v8s_api::time::Time;
+use v8s_api::value::Value;
+use v8s_store::{Expect, Op, TxnError};
+
+use super::list::ListOptions;
+use super::objectmeta::{
+    FINALIZER_FOREGROUND, FINALIZER_ORPHAN, finalizers, is_deleting, meta_str, metadata, set_meta,
+};
+use super::write::encode;
+use super::{Registry, UserInfo, now, parse_resource_version, parse_stored, store_error};
+
+const DELETE_ATTEMPTS: usize = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deleted {
+    /// The object's last state, or its current state if it still exists.
+    pub object: Bytes,
+    /// The object still exists, waiting for finalizers or its grace period.
+    pub pending: bool,
+    /// The resource answers a completed delete with the object, not a `Status`.
+    pub returns_object: bool,
+}
+
+/// Applies a propagation policy to the garbage collector's finalizers.
+fn gc_finalizers(current: Vec<&str>, policy: Option<PropagationPolicy>) -> Vec<String> {
+    let (add, remove): (Option<&str>, &[&str]) = match policy {
+        None => (None, &[]),
+        Some(PropagationPolicy::Orphan) => (Some(FINALIZER_ORPHAN), &[FINALIZER_FOREGROUND]),
+        Some(PropagationPolicy::Foreground) => (Some(FINALIZER_FOREGROUND), &[FINALIZER_ORPHAN]),
+        Some(PropagationPolicy::Background) => (None, &[FINALIZER_ORPHAN, FINALIZER_FOREGROUND]),
+    };
+    let mut result: Vec<String> = current
+        .into_iter()
+        .filter(|f| !remove.contains(f))
+        .map(str::to_owned)
+        .collect();
+    if let Some(add) = add
+        && !result.iter().any(|f| f == add)
+    {
+        result.push(add.to_owned());
+    }
+    result
+}
+
+impl Registry {
+    /// Deletes the object, or marks it as deleting when something still holds it.
+    ///
+    /// # Errors
+    /// The `Status` an HTTP client would receive.
+    pub async fn delete(
+        &self,
+        _user: &UserInfo,
+        target: &ResourceRef,
+        options: &DeleteOptions,
+    ) -> Result<Deleted, Status> {
+        let info = self.resource(&target.gvr)?;
+        let strategy = info.strategy;
+        let resource = info.group_resource();
+        let name = target.name.as_str();
+        if !info.has_verb("delete") || target.subresource.is_some() {
+            return Err(Status::method_not_supported(&resource, "delete"));
+        }
+        if options.grace_period_seconds.is_some_and(|g| g < 0) {
+            let errors = ErrorList::from(Error::invalid(
+                &Path::new("gracePeriodSeconds"),
+                options.grace_period_seconds.unwrap_or_default(),
+                "must be a non-negative integer",
+            ));
+            let kind = GroupKind::new("", "DeleteOptions");
+            return Err(Status::invalid(&kind, "", &errors));
+        }
+        let key = info.key(target.namespace.as_deref(), name);
+        let preconditions = &options.preconditions;
+
+        for _ in 0..DELETE_ATTEMPTS {
+            let Some(current) = self.store().get(&key) else {
+                return Err(Status::not_found(&resource, name));
+            };
+            let mut object = parse_stored(&current.bytes)?;
+            if let Some(uid) = &preconditions.uid
+                && uid != meta_str(&object, "uid")
+            {
+                return Err(Status::conflict(
+                    &resource,
+                    name,
+                    format_args!(
+                        "Precondition failed: UID in precondition: {uid}, UID in object meta: {}",
+                        meta_str(&object, "uid")
+                    ),
+                ));
+            }
+            if let Some(version) = &preconditions.resource_version
+                && parse_resource_version(version)? != current.mod_revision
+            {
+                return Err(Status::conflict(
+                    &resource,
+                    name,
+                    format_args!(
+                        "Precondition failed: ResourceVersion in precondition: {version}, \
+                         ResourceVersion in object meta: {}",
+                        current.mod_revision
+                    ),
+                ));
+            }
+
+            let held = strategy.begin_delete(&mut object)?;
+            let remaining = gc_finalizers(finalizers(&object), options.propagation_policy);
+            let finalized = remaining.is_empty();
+            let list = (!finalized).then(|| Value::from(remaining));
+            set_meta(&mut object, "finalizers", list);
+            let grace = strategy
+                .grace_period(&object, options.grace_period_seconds)
+                .filter(|seconds| *seconds > 0);
+            let pending = held || !finalized || grace.is_some();
+
+            if pending {
+                let seconds = grace.unwrap_or(0);
+                let earlier = metadata(&object)
+                    .get("deletionGracePeriodSeconds")
+                    .and_then(Value::as_i64);
+                // A delete may shorten the grace period of an object on its way out but
+                // never extend it.
+                if !is_deleting(&object) || earlier.is_some_and(|e| seconds < e) {
+                    let at = Time::from_unix(now().unix().saturating_add(seconds));
+                    set_meta(
+                        &mut object,
+                        "deletionTimestamp",
+                        Some(at.to_string().into()),
+                    );
+                    if !held || grace.is_some() {
+                        set_meta(
+                            &mut object,
+                            "deletionGracePeriodSeconds",
+                            Some(seconds.into()),
+                        );
+                    }
+                }
+            }
+            let encoding = encode(&object)?;
+            let deleted = |revision| Deleted {
+                object: encoding.with_revision(revision),
+                pending,
+                returns_object: strategy.returns_deleted_object(),
+            };
+            let unchanged =
+                pending && encoding.with_revision(current.mod_revision) == current.bytes;
+            if options.dry_run || unchanged {
+                return Ok(deleted(current.mod_revision));
+            }
+            let expect = Expect::ModRevision(current.mod_revision);
+            let op = if pending {
+                Op::Put {
+                    key: key.clone(),
+                    value: encoding.bytes.clone(),
+                    revision_at: Some(encoding.rv_offset),
+                    expect,
+                    ttl: strategy.ttl(),
+                }
+            } else {
+                Op::Delete {
+                    key: key.clone(),
+                    last: Some(encoding.bytes.clone()),
+                    revision_at: Some(encoding.rv_offset),
+                    expect,
+                }
+            };
+            match self.commit(op).await {
+                Ok(revision) => return Ok(deleted(revision)),
+                Err(TxnError::Conflict { .. }) if preconditions.resource_version.is_some() => {
+                    return Err(Status::conflict(
+                        &resource,
+                        name,
+                        "the object has been modified; please apply your changes to the latest \
+                         version and try again",
+                    ));
+                }
+                Err(TxnError::Conflict { .. }) => {}
+                Err(error) => return Err(store_error(&error)),
+            }
+        }
+        Err(Status::conflict(
+            &resource,
+            name,
+            "the object is being modified too quickly to delete it",
+        ))
+    }
+
+    /// Deletes every object in `scope` that `selection` matches and returns their last
+    /// states. Objects that vanish on the way are skipped.
+    ///
+    /// # Errors
+    /// The `Status` an HTTP client would receive; objects deleted before the error stay
+    /// deleted.
+    pub async fn delete_collection(
+        &self,
+        user: &UserInfo,
+        scope: &ResourceScope,
+        selection: &ListOptions,
+        options: &DeleteOptions,
+    ) -> Result<Vec<Bytes>, Status> {
+        let info = self.resource(&scope.gvr)?;
+        if !info.has_verb("deletecollection") {
+            return Err(Status::method_not_supported(
+                &info.group_resource(),
+                "deletecollection",
+            ));
+        }
+        let listed = self.list(scope, selection)?;
+        let mut deleted = Vec::with_capacity(listed.items.len());
+        for key in &listed.keys {
+            let relative = String::from_utf8_lossy(info.relative(key));
+            let (namespace, name) = match relative.split_once('/') {
+                Some((namespace, name)) if info.namespaced => (Some(namespace), name),
+                _ => (None, &*relative),
+            };
+            let target = ResourceRef {
+                gvr: scope.gvr.clone(),
+                namespace: namespace.map(Into::into),
+                name: name.into(),
+                subresource: None,
+            };
+            match self.delete(user, &target, options).await {
+                Ok(result) => deleted.push(result.object),
+                Err(status) if status.is_not_found() => {}
+                Err(status) => return Err(status),
+            }
+        }
+        Ok(deleted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn propagation_policy_sets_the_collector_finalizers() {
+        use PropagationPolicy::{Background, Foreground, Orphan};
+        let own = "example.com/hold";
+        assert_eq!(gc_finalizers(vec![own], None), [own]);
+        assert_eq!(gc_finalizers(vec![own], Some(Orphan)), [own, "orphan"]);
+        assert_eq!(
+            gc_finalizers(vec!["orphan"], Some(Foreground)),
+            ["foregroundDeletion"]
+        );
+        assert_eq!(
+            gc_finalizers(vec![own, "orphan", "foregroundDeletion"], Some(Background)),
+            [own]
+        );
+        assert_eq!(gc_finalizers(vec!["orphan"], Some(Orphan)), ["orphan"]);
+    }
+}

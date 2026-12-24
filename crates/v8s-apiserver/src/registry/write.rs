@@ -1,0 +1,533 @@
+//! Create, update and the seam for patch.
+
+use bytes::Bytes;
+use v8s_api::ident::{GroupResource, ResourceRef, ResourceScope};
+use v8s_api::meta::StoreEncoding;
+use v8s_api::status::{Status, StatusCause};
+use v8s_api::value::{Value, to_canonical_bytes};
+use v8s_store::{Expect, Op, TxnError};
+
+use super::decode::{Decoded, decode};
+use super::objectmeta::{self, copy_meta, finalizers, is_deleting, meta_str, metadata, set_meta};
+use super::resource::ResourceInfo;
+use super::strategy::{Context, Generation};
+use super::{
+    FieldValidation, Registry, UserInfo, not_served, now, parse_resource_version, parse_stored,
+    store_error, stored_meta,
+};
+
+/// Attempts to find a free generated name, as upstream.
+const GENERATE_NAME_ATTEMPTS: usize = 8;
+/// Attempts to commit an unconditional update or a patch against concurrent writers.
+const UPDATE_ATTEMPTS: usize = 16;
+
+const MODIFIED: &str =
+    "the object has been modified; please apply your changes to the latest version and try again";
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WriteOptions {
+    /// Run everything but the commit.
+    pub dry_run: bool,
+    pub field_manager: Option<String>,
+    pub field_validation: FieldValidation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    /// The object as stored, or as it would have been stored for a dry run.
+    pub object: Bytes,
+    /// False when an existing object was updated.
+    pub created: bool,
+    /// One entry per `Warning` header the response should carry.
+    pub warnings: Vec<String>,
+}
+
+/// A function from the current object to its replacement.
+pub type Transform<'a> = &'a (dyn Fn(&Value) -> Result<Value, Status> + Send + Sync);
+
+enum Source<'a> {
+    Replace(Value),
+    Transform(Transform<'a>),
+}
+
+pub(super) fn encode(object: &Value) -> Result<StoreEncoding, Status> {
+    StoreEncoding::new(object).map_err(Status::internal_error)
+}
+
+/// The bytes of an object that was not committed: no resource version.
+fn uncommitted(mut object: Value) -> Bytes {
+    set_meta(&mut object, "resourceVersion", None);
+    to_canonical_bytes(&object)
+}
+
+fn conflict(resource: &GroupResource, name: &str) -> Status {
+    Status::conflict(resource, name, MODIFIED)
+}
+
+fn name_mismatch(object: &Value, name: &str) -> Status {
+    Status::bad_request(format!(
+        "the name of the object ({}) does not match the name on the URL ({name})",
+        meta_str(object, "name")
+    ))
+}
+
+/// Reconciles the namespace in the path with the one in the object.
+fn set_namespace(
+    info: &ResourceInfo,
+    object: &mut Value,
+    namespace: Option<&str>,
+) -> Result<(), Status> {
+    if !info.namespaced {
+        set_meta(object, "namespace", None);
+        return Ok(());
+    }
+    let Some(namespace) = namespace else {
+        return Err(Status::bad_request("namespace is required"));
+    };
+    let given = meta_str(object, "namespace");
+    if given.is_empty() {
+        set_meta(object, "namespace", Some(namespace.into()));
+    } else if given != namespace {
+        return Err(Status::bad_request(
+            "the namespace of the provided object does not match the namespace sent on the \
+             request",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether anything but type, metadata and status differs.
+fn spec_differs(a: &Value, b: &Value) -> bool {
+    const SKIP: [&str; 4] = ["apiVersion", "kind", "metadata", "status"];
+    let fields = |v: &Value| {
+        v.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| !SKIP.contains(&key.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect::<Vec<_>>()
+    };
+    fields(a) != fields(b)
+}
+
+/// Replaces every top-level field of `object` except the listed ones with that of `old`.
+fn keep_only(object: &mut Value, old: &Value, writable: &[&str]) {
+    let (Some(new), Some(old)) = (object.as_object_mut(), old.as_object()) else {
+        return;
+    };
+    new.retain(|key, _| writable.contains(&key.as_str()));
+    for (key, value) in old {
+        if !writable.contains(&key.as_str()) {
+            new.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+impl Registry {
+    /// Creates the object in `body`.
+    ///
+    /// # Errors
+    /// The `Status` an HTTP client would receive.
+    pub async fn create(
+        &self,
+        user: &UserInfo,
+        scope: &ResourceScope,
+        body: &[u8],
+        options: &WriteOptions,
+    ) -> Result<Written, Status> {
+        let info = self.resource(&scope.gvr)?;
+        if !info.has_verb("create") {
+            return Err(Status::method_not_supported(
+                &info.group_resource(),
+                "create",
+            ));
+        }
+        let decoded = decode(info, body, options.field_validation)?;
+        self.create_decoded(info, user, scope.namespace.as_deref(), decoded, options)
+            .await
+    }
+
+    async fn create_decoded(
+        &self,
+        info: &ResourceInfo,
+        user: &UserInfo,
+        namespace: Option<&str>,
+        decoded: Decoded,
+        options: &WriteOptions,
+    ) -> Result<Written, Status> {
+        let Decoded {
+            mut object,
+            warnings,
+        } = decoded;
+        let strategy = info.strategy;
+        let resource = info.group_resource();
+        let ctx = Context {
+            registry: self,
+            info,
+            user,
+            subresource: None,
+            now: now(),
+        };
+        if let Some(result) = strategy.review(&ctx, &mut object) {
+            if info.namespaced {
+                set_namespace(info, &mut object, namespace)?;
+            }
+            result?;
+            return Ok(Written {
+                object: to_canonical_bytes(&object),
+                created: true,
+                warnings,
+            });
+        }
+        set_namespace(info, &mut object, namespace)?;
+        if let (true, Some(namespace)) = (info.namespaced, namespace) {
+            self.namespace_accepts_content(&resource, namespace, meta_str(&object, "name"))?;
+        }
+
+        for key in [
+            "deletionTimestamp",
+            "deletionGracePeriodSeconds",
+            "selfLink",
+        ] {
+            set_meta(&mut object, key, None);
+        }
+        if strategy.generation() != Generation::Untracked {
+            set_meta(&mut object, "generation", Some(1.into()));
+        }
+        strategy.prepare_for_create(&ctx, &mut object);
+        set_meta(&mut object, "uid", Some(objectmeta::new_uid().into()));
+        set_meta(
+            &mut object,
+            "creationTimestamp",
+            Some(ctx.now.to_string().into()),
+        );
+        let base = meta_str(&object, "generateName").to_owned();
+        let generate = meta_str(&object, "name").is_empty() && !base.is_empty();
+        if generate {
+            let name = objectmeta::generate_name(&base);
+            set_meta(&mut object, "name", Some(name.into()));
+        }
+
+        let mut errors = objectmeta::validate(&object, info.namespaced, strategy.name_validator());
+        errors.append(strategy.validate(&ctx, &object));
+        if !errors.is_empty() {
+            let name = if generate {
+                ""
+            } else {
+                meta_str(&object, "name")
+            };
+            return Err(Status::invalid(&info.group_kind(), name, &errors));
+        }
+        strategy.admit(&ctx, &object, None)?;
+        strategy.canonicalize(&mut object);
+        if !meta_str(&object, "resourceVersion").is_empty() {
+            return Err(Status::bad_request(
+                "resourceVersion should not be set on objects to be created",
+            ));
+        }
+
+        // Uniqueness of a name, generated or not, rests on the store's check alone.
+        for attempt in 1..=GENERATE_NAME_ATTEMPTS {
+            let name = meta_str(&object, "name").to_owned();
+            let key = info.key(namespace, &name);
+            let exists = || {
+                if generate {
+                    Status::generate_name_conflict(&resource, &name, 1)
+                } else {
+                    Status::already_exists(&resource, &name)
+                }
+            };
+            if options.dry_run {
+                if self.store().get(&key).is_some() {
+                    return Err(exists());
+                }
+                return Ok(Written {
+                    object: uncommitted(object),
+                    created: true,
+                    warnings,
+                });
+            }
+            let encoding = encode(&object)?;
+            let put = Op::Put {
+                key,
+                value: encoding.bytes.clone(),
+                revision_at: Some(encoding.rv_offset),
+                expect: Expect::Absent,
+                ttl: strategy.ttl(),
+            };
+            match self.commit(put).await {
+                Ok(revision) => {
+                    return Ok(Written {
+                        object: encoding.with_revision(revision),
+                        created: true,
+                        warnings,
+                    });
+                }
+                Err(TxnError::Conflict { .. }) if generate && attempt < GENERATE_NAME_ATTEMPTS => {
+                    let name = objectmeta::generate_name(&base);
+                    set_meta(&mut object, "name", Some(name.into()));
+                }
+                Err(TxnError::Conflict { .. }) => return Err(exists()),
+                Err(error) => return Err(store_error(&error)),
+            }
+        }
+        Err(Status::internal_error("name generation did not terminate"))
+    }
+
+    /// New content needs an existing namespace that is not being deleted.
+    fn namespace_accepts_content(
+        &self,
+        resource: &GroupResource,
+        namespace: &str,
+        name: &str,
+    ) -> Result<(), Status> {
+        let namespaces = GroupResource::new("", "namespaces");
+        let key = format!("/core/namespaces/{namespace}");
+        let Some(stored) = self.store().get(key.as_bytes()) else {
+            return Err(Status::not_found(&namespaces, namespace));
+        };
+        if !stored_meta(&stored.bytes)?.is_deleting() {
+            return Ok(());
+        }
+        let mut status = Status::forbidden(
+            resource,
+            name,
+            format_args!(
+                "unable to create new content in namespace {namespace} because it is being \
+                 terminated"
+            ),
+        );
+        let mut details = status.details.take().unwrap_or_default();
+        details.causes = vec![StatusCause {
+            cause_type: "NamespaceTerminating".to_owned(),
+            message: format!("namespace {namespace} is being terminated"),
+            field: "metadata.namespace".to_owned(),
+        }];
+        status.details = Some(details);
+        Err(status)
+    }
+
+    /// Replaces the object, or the part of it the subresource in `target` owns, with
+    /// `body`.
+    ///
+    /// # Errors
+    /// The `Status` an HTTP client would receive.
+    pub async fn update(
+        &self,
+        user: &UserInfo,
+        target: &ResourceRef,
+        body: &[u8],
+        options: &WriteOptions,
+    ) -> Result<Written, Status> {
+        let info = self.resource(&target.gvr)?;
+        let Decoded { object, warnings } = decode(info, body, options.field_validation)?;
+        let mut written = self
+            .write(info, user, target, Source::Replace(object), options)
+            .await?;
+        written.warnings.extend(warnings);
+        Ok(written)
+    }
+
+    /// Replaces the object with what `transform` makes of its current state, retrying
+    /// when another writer gets in between. This is the seam patch and apply plug into.
+    ///
+    /// # Errors
+    /// The `Status` an HTTP client would receive.
+    pub async fn transform(
+        &self,
+        user: &UserInfo,
+        target: &ResourceRef,
+        transform: Transform<'_>,
+        options: &WriteOptions,
+    ) -> Result<Written, Status> {
+        let info = self.resource(&target.gvr)?;
+        self.write(info, user, target, Source::Transform(transform), options)
+            .await
+    }
+
+    async fn write(
+        &self,
+        info: &ResourceInfo,
+        user: &UserInfo,
+        target: &ResourceRef,
+        source: Source<'_>,
+        options: &WriteOptions,
+    ) -> Result<Written, Status> {
+        let strategy = info.strategy;
+        let resource = info.group_resource();
+        let name = target.name.as_str();
+        let namespace = target.namespace.as_deref();
+        let subresource = target.subresource.as_deref();
+        let key = info.key(namespace, name);
+        let ctx = Context {
+            registry: self,
+            info,
+            user,
+            subresource,
+            now: now(),
+        };
+
+        for _ in 0..UPDATE_ATTEMPTS {
+            let Some(current) = self.store().get(&key) else {
+                return match source {
+                    Source::Replace(object)
+                        if strategy.allow_create_on_update() && subresource.is_none() =>
+                    {
+                        if meta_str(&object, "name") != name {
+                            return Err(name_mismatch(&object, name));
+                        }
+                        let decoded = Decoded {
+                            object,
+                            warnings: Vec::new(),
+                        };
+                        Box::pin(self.create_decoded(info, user, namespace, decoded, options)).await
+                    }
+                    _ => Err(Status::not_found(&resource, name)),
+                };
+            };
+            let old = parse_stored(&current.bytes)?;
+            let mut warnings = Vec::new();
+            let (mut object, conditional) = match &source {
+                Source::Replace(object) => {
+                    let version = meta_str(object, "resourceVersion");
+                    (object.clone(), !version.is_empty() && version != "0")
+                }
+                Source::Transform(transform) => {
+                    let patched = transform(&old)?;
+                    let body = serde_json::to_vec(&patched).map_err(Status::internal_error)?;
+                    let decoded = decode(info, &body, options.field_validation)?;
+                    warnings = decoded.warnings;
+                    (decoded.object, false)
+                }
+            };
+
+            if meta_str(&object, "name") != name {
+                return Err(name_mismatch(&object, name));
+            }
+            set_namespace(info, &mut object, namespace)?;
+            let version = meta_str(&object, "resourceVersion");
+            if !version.is_empty()
+                && version != "0"
+                && parse_resource_version(version)? != current.mod_revision
+            {
+                return Err(conflict(&resource, name));
+            }
+            let (uid, old_uid) = (meta_str(&object, "uid"), meta_str(&old, "uid"));
+            if !uid.is_empty() && uid != old_uid {
+                return Err(Status::conflict(
+                    &resource,
+                    name,
+                    format_args!(
+                        "Precondition failed: UID in precondition: {uid}, UID in object meta: \
+                         {old_uid}"
+                    ),
+                ));
+            }
+
+            match subresource {
+                None if info.has_status() => {
+                    if let Some(top) = object.as_object_mut() {
+                        match old.get("status") {
+                            Some(status) => top.insert("status".to_owned(), status.clone()),
+                            None => top.remove("status"),
+                        };
+                    }
+                }
+                None => {}
+                Some("status") if info.has_status() => {
+                    keep_only(&mut object, &old, &["metadata", "status"]);
+                }
+                Some(other) => {
+                    object = strategy
+                        .update_subresource(other, object, &old)
+                        .ok_or_else(not_served)?;
+                }
+            }
+
+            copy_meta(&mut object, &old, "generation");
+            strategy.prepare_for_update(&ctx, &mut object, &old);
+            if meta_str(&object, "uid").is_empty() {
+                copy_meta(&mut object, &old, "uid");
+            }
+            for key in ["creationTimestamp", "deletionTimestamp"] {
+                if metadata(&old).contains_key(key) {
+                    copy_meta(&mut object, &old, key);
+                }
+            }
+            if !metadata(&object).contains_key("deletionGracePeriodSeconds") {
+                copy_meta(&mut object, &old, "deletionGracePeriodSeconds");
+            }
+            set_meta(&mut object, "selfLink", None);
+            if strategy.generation() == Generation::Spec
+                && subresource.is_none()
+                && spec_differs(&object, &old)
+            {
+                let generation = metadata(&old)
+                    .get("generation")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                set_meta(&mut object, "generation", Some((generation + 1).into()));
+            }
+
+            let mut errors =
+                objectmeta::validate(&object, info.namespaced, strategy.name_validator());
+            errors.append(objectmeta::validate_update(&object, &old));
+            errors.append(strategy.validate_update(&ctx, &object, &old));
+            if !errors.is_empty() {
+                return Err(Status::invalid(&info.group_kind(), name, &errors));
+            }
+            strategy.admit(&ctx, &object, Some(&old))?;
+            strategy.canonicalize(&mut object);
+
+            let encoding = encode(&object)?;
+            let unchanged = encoding.with_revision(current.mod_revision) == current.bytes;
+            if unchanged || options.dry_run {
+                return Ok(Written {
+                    object: encoding.with_revision(current.mod_revision),
+                    created: false,
+                    warnings,
+                });
+            }
+            // Removing the last finalizer of an object that is waiting to go completes
+            // its deletion.
+            let finished = is_deleting(&old)
+                && finalizers(&object).is_empty()
+                && metadata(&old)
+                    .get("deletionGracePeriodSeconds")
+                    .and_then(Value::as_i64)
+                    == Some(0);
+            let expect = Expect::ModRevision(current.mod_revision);
+            let op = if finished {
+                Op::Delete {
+                    key: key.clone(),
+                    last: Some(encoding.bytes.clone()),
+                    revision_at: Some(encoding.rv_offset),
+                    expect,
+                }
+            } else {
+                Op::Put {
+                    key: key.clone(),
+                    value: encoding.bytes.clone(),
+                    revision_at: Some(encoding.rv_offset),
+                    expect,
+                    ttl: strategy.ttl(),
+                }
+            };
+            match self.commit(op).await {
+                Ok(revision) => {
+                    return Ok(Written {
+                        object: encoding.with_revision(revision),
+                        created: false,
+                        warnings,
+                    });
+                }
+                Err(TxnError::Conflict { .. }) if conditional => {
+                    return Err(conflict(&resource, name));
+                }
+                Err(TxnError::Conflict { .. }) => {}
+                Err(error) => return Err(store_error(&error)),
+            }
+        }
+        Err(conflict(&resource, name))
+    }
+}

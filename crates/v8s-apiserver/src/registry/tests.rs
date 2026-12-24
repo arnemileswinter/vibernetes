@@ -1,0 +1,1073 @@
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use v8s_api::client::{DeleteOptions, Preconditions, PropagationPolicy};
+use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_api::status::{Reason, Status};
+use v8s_store::{Config, Memory, Store};
+
+use super::*;
+
+static CONFIGMAPS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "configmaps");
+static EVENTS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "events");
+static SECRETS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "secrets");
+static NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
+static DEPLOYMENTS: GroupVersionResource =
+    GroupVersionResource::from_static("apps", "v1", "deployments");
+
+struct Fixture {
+    registry: Registry,
+    user: UserInfo,
+}
+
+async fn fixture_with(config: Config) -> Fixture {
+    let store = Store::open(Box::new(Memory::new()), Registry::store_config(config)).unwrap();
+    let registry = Registry::new(store);
+    registry.bootstrap().await.unwrap();
+    Fixture {
+        registry,
+        user: UserInfo::system("test"),
+    }
+}
+
+async fn fixture() -> Fixture {
+    fixture_with(Config::default()).await
+}
+
+fn parse(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap()
+}
+
+fn scope(gvr: &GroupVersionResource) -> ResourceScope {
+    ResourceScope::namespaced(gvr.clone(), "default")
+}
+
+fn target(gvr: &GroupVersionResource, name: &str) -> ResourceRef {
+    scope(gvr).object(name)
+}
+
+impl Fixture {
+    async fn create(&self, gvr: &GroupVersionResource, body: Value) -> Result<Value, Status> {
+        self.registry
+            .create(
+                &self.user,
+                &scope(gvr),
+                body.to_string().as_bytes(),
+                &WriteOptions::default(),
+            )
+            .await
+            .map(|w| parse(&w.object))
+    }
+
+    async fn update(&self, target: &ResourceRef, body: &Value) -> Result<Value, Status> {
+        self.registry
+            .update(
+                &self.user,
+                target,
+                body.to_string().as_bytes(),
+                &WriteOptions::default(),
+            )
+            .await
+            .map(|w| parse(&w.object))
+    }
+
+    async fn configmap(&self, name: &str, labels: Value) -> Value {
+        self.create(
+            &CONFIGMAPS,
+            json!({"metadata": {"name": name, "labels": labels}, "data": {"k": "v"}}),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn get(&self, target: &ResourceRef) -> Result<Value, Status> {
+        self.registry.get(target).map(|bytes| parse(&bytes))
+    }
+
+    fn names(&self, options: &ListOptions) -> Vec<String> {
+        let list = self.registry.list(&scope(&CONFIGMAPS), options).unwrap();
+        list.items
+            .iter()
+            .map(|b| parse(b)["metadata"]["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+fn name_of(event: &WatchEvent) -> (&'static str, String) {
+    let (kind, bytes) = match event {
+        WatchEvent::Added(b) => ("ADDED", b),
+        WatchEvent::Modified(b) => ("MODIFIED", b),
+        WatchEvent::Deleted(b) => ("DELETED", b),
+        WatchEvent::Bookmark { .. } => return ("BOOKMARK", String::new()),
+        WatchEvent::Error(status) => return ("ERROR", status.message.clone()),
+    };
+    (
+        kind,
+        parse(bytes)["metadata"]["name"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    )
+}
+
+async fn next(watch: &mut Watch) -> (&'static str, String) {
+    let event = tokio::time::timeout(Duration::from_secs(5), watch.next())
+        .await
+        .expect("watch event in time")
+        .expect("watch still open");
+    name_of(&event)
+}
+
+#[tokio::test]
+async fn create_sets_server_fields_and_get_returns_stored_bytes() {
+    let f = fixture().await;
+    let created = f.configmap("a", json!({"app": "x"})).await;
+    let meta = &created["metadata"];
+    assert_eq!(created["kind"], "ConfigMap");
+    assert_eq!(created["apiVersion"], "v1");
+    assert_eq!(meta["namespace"], "default");
+    assert_eq!(meta["uid"].as_str().unwrap().len(), 36);
+    assert!(meta["creationTimestamp"].as_str().unwrap().ends_with('Z'));
+    assert!(
+        meta["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    assert!(meta.get("generation").is_none());
+    assert_eq!(f.get(&target(&CONFIGMAPS, "a")).unwrap(), created);
+
+    let again = f
+        .create(&CONFIGMAPS, json!({"metadata": {"name": "a"}}))
+        .await;
+    assert_eq!(again.unwrap_err().reason, Reason::AlreadyExists);
+    let missing = f.get(&target(&CONFIGMAPS, "nope")).unwrap_err();
+    assert_eq!(missing.message, "configmaps \"nope\" not found");
+}
+
+#[tokio::test]
+async fn create_checks_type_namespace_and_validity() {
+    let f = fixture().await;
+    let wrong_kind = f.create(
+        &CONFIGMAPS,
+        json!({"kind": "Secret", "metadata": {"name": "a"}}),
+    );
+    assert_eq!(wrong_kind.await.unwrap_err().code, 400);
+    let wrong_version = f.create(
+        &CONFIGMAPS,
+        json!({"apiVersion": "v2", "metadata": {"name": "a"}}),
+    );
+    assert!(
+        wrong_version
+            .await
+            .unwrap_err()
+            .message
+            .contains("does not match")
+    );
+    let other_namespace = f.create(
+        &CONFIGMAPS,
+        json!({"metadata": {"name": "a", "namespace": "other"}}),
+    );
+    assert_eq!(other_namespace.await.unwrap_err().code, 400);
+    let wrong_type = f.create(
+        &CONFIGMAPS,
+        json!({"metadata": {"name": "a"}, "data": {"k": 1}}),
+    );
+    assert_eq!(wrong_type.await.unwrap_err().code, 400);
+
+    let invalid = f
+        .create(&CONFIGMAPS, json!({"metadata": {"name": "Not_Valid"}}))
+        .await
+        .unwrap_err();
+    assert_eq!((invalid.code, invalid.reason), (422, Reason::Invalid));
+    let empty_key = f
+        .create(
+            &CONFIGMAPS,
+            json!({"metadata": {"name": "a"}, "data": {"": "v"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(empty_key.reason, Reason::Invalid);
+
+    let scope = ResourceScope::namespaced(CONFIGMAPS.clone(), "absent");
+    let no_namespace = f
+        .registry
+        .create(
+            &f.user,
+            &scope,
+            br#"{"metadata":{"name":"a"}}"#,
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(no_namespace.message, "namespaces \"absent\" not found");
+    let with_version = f.create(
+        &CONFIGMAPS,
+        json!({"metadata": {"name": "a", "resourceVersion": "5"}}),
+    );
+    assert_eq!(with_version.await.unwrap_err().code, 400);
+}
+
+#[tokio::test]
+async fn generate_name_appends_a_suffix() {
+    let f = fixture().await;
+    let body = json!({"metadata": {"generateName": "cm-"}});
+    let a = f.create(&CONFIGMAPS, body.clone()).await.unwrap();
+    let b = f.create(&CONFIGMAPS, body).await.unwrap();
+    let name = a["metadata"]["name"].as_str().unwrap();
+    assert!(name.starts_with("cm-") && name.len() == 8);
+    assert_ne!(a["metadata"]["name"], b["metadata"]["name"]);
+}
+
+#[tokio::test]
+async fn unknown_fields_warn_or_fail_and_are_dropped() {
+    let f = fixture().await;
+    let body = br#"{"metadata":{"name":"a"},"data":{"k":"v"},"bogus":1,"data":{"k":"w"}}"#;
+    let options = |field_validation| WriteOptions {
+        field_validation,
+        ..WriteOptions::default()
+    };
+    let strict = f
+        .registry
+        .create(
+            &f.user,
+            &scope(&CONFIGMAPS),
+            body,
+            &options(FieldValidation::Strict),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(strict.code, 400);
+    assert!(
+        strict.message.contains("strict decoding error"),
+        "{}",
+        strict.message
+    );
+    assert!(strict.message.contains("unknown field \"bogus\""));
+    assert!(strict.message.contains("duplicate field \"data\""));
+
+    let warned = f
+        .registry
+        .create(
+            &f.user,
+            &scope(&CONFIGMAPS),
+            body,
+            &options(FieldValidation::Warn),
+        )
+        .await
+        .unwrap();
+    assert_eq!(warned.warnings.len(), 2);
+    let stored = parse(&warned.object);
+    assert!(stored.get("bogus").is_none());
+    assert_eq!(stored["data"]["k"], "w");
+}
+
+#[tokio::test]
+async fn update_is_optimistic_and_guards_identity() {
+    let f = fixture().await;
+    let created = f.configmap("a", json!({})).await;
+    let at = target(&CONFIGMAPS, "a");
+
+    let mut changed = created.clone();
+    changed["data"]["k"] = "w".into();
+    let updated = f.update(&at, &changed).await.unwrap();
+    assert_eq!(updated["data"]["k"], "w");
+    assert_ne!(
+        updated["metadata"]["resourceVersion"],
+        created["metadata"]["resourceVersion"]
+    );
+    assert_eq!(updated["metadata"]["uid"], created["metadata"]["uid"]);
+
+    let stale = f.update(&at, &changed).await.unwrap_err();
+    assert_eq!(stale.reason, Reason::Conflict);
+    assert!(
+        stale
+            .message
+            .starts_with("Operation cannot be fulfilled on configmaps \"a\"")
+    );
+
+    let unconditional = json!({"metadata": {"name": "a"}, "data": {"k": "x"}});
+    let replaced = f.update(&at, &unconditional).await.unwrap();
+    assert_eq!(replaced["data"]["k"], "x");
+    assert_eq!(
+        replaced["metadata"]["creationTimestamp"],
+        created["metadata"]["creationTimestamp"]
+    );
+
+    let same = f.update(&at, &unconditional).await.unwrap();
+    assert_eq!(
+        same["metadata"]["resourceVersion"],
+        replaced["metadata"]["resourceVersion"]
+    );
+
+    let other_uid = json!({"metadata": {"name": "a", "uid": "0000"}});
+    assert_eq!(
+        f.update(&at, &other_uid).await.unwrap_err().reason,
+        Reason::Conflict
+    );
+    let renamed = json!({"metadata": {"name": "b"}});
+    assert_eq!(f.update(&at, &renamed).await.unwrap_err().code, 400);
+    let (zz, body) = (
+        target(&CONFIGMAPS, "zz"),
+        json!({"metadata": {"name": "zz"}}),
+    );
+    assert_eq!(f.update(&zz, &body).await.unwrap_err().code, 404);
+}
+
+#[tokio::test]
+async fn immutable_configmaps_and_secret_rules() {
+    let f = fixture().await;
+    f.create(
+        &CONFIGMAPS,
+        json!({"metadata": {"name": "frozen"}, "immutable": true, "data": {"k": "v"}}),
+    )
+    .await
+    .unwrap();
+    let change = json!({"metadata": {"name": "frozen"}, "immutable": true, "data": {"k": "w"}});
+    let refused = f
+        .update(&target(&CONFIGMAPS, "frozen"), &change)
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .message
+            .contains("field is immutable when `immutable` is set")
+    );
+
+    let secret = f
+        .create(
+            &SECRETS,
+            json!({"metadata": {"name": "s"}, "stringData": {"user": "admin"}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(secret["type"], "Opaque");
+    assert_eq!(secret["data"]["user"], "YWRtaW4=");
+    assert!(secret.get("stringData").is_none());
+    let retyped = json!({"metadata": {"name": "s"}, "type": "kubernetes.io/tls"});
+    let refused = f
+        .update(&target(&SECRETS, "s"), &retyped)
+        .await
+        .unwrap_err();
+    assert!(refused.message.contains("type: Invalid value"));
+    let tls = f.create(
+        &SECRETS,
+        json!({"metadata": {"name": "t"}, "type": "kubernetes.io/tls"}),
+    );
+    assert!(
+        tls.await
+            .unwrap_err()
+            .message
+            .contains("data[tls.crt]: Required value")
+    );
+}
+
+#[tokio::test]
+async fn generation_follows_the_spec_and_status_is_isolated() {
+    let f = fixture().await;
+    let created = f
+        .create(
+            &DEPLOYMENTS,
+            json!({"metadata": {"name": "d"}, "spec": {"replicas": 1}, "status": {"replicas": 9}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["metadata"]["generation"], 1);
+    let at = target(&DEPLOYMENTS, "d");
+
+    let mut body = json!({"metadata": {"name": "d", "labels": {"a": "b"}}, "spec": {"replicas": 1}, "status": {"replicas": 5}});
+    let labelled = f.update(&at, &body).await.unwrap();
+    assert_eq!(labelled["metadata"]["generation"], 1);
+    assert_eq!(labelled["status"]["replicas"], 9);
+
+    body["spec"]["replicas"] = 2.into();
+    body["metadata"]["generation"] = 40.into();
+    let scaled = f.update(&at, &body).await.unwrap();
+    assert_eq!(scaled["metadata"]["generation"], 2);
+
+    let status =
+        json!({"metadata": {"name": "d"}, "spec": {"replicas": 7}, "status": {"replicas": 2}});
+    let reported = f
+        .update(&at.clone().subresource("status"), &status)
+        .await
+        .unwrap();
+    assert_eq!(reported["status"]["replicas"], 2);
+    assert_eq!(reported["spec"]["replicas"], 2);
+    assert_eq!(reported["metadata"]["generation"], 2);
+
+    let no_status = target(&CONFIGMAPS, "x").subresource("status");
+    let body = json!({"metadata": {"name": "x"}});
+    assert_eq!(f.update(&no_status, &body).await.unwrap_err().code, 404);
+}
+
+#[tokio::test]
+async fn delete_honours_preconditions_and_finalizers() {
+    let f = fixture().await;
+    let created = f
+        .create(
+            &CONFIGMAPS,
+            json!({"metadata": {"name": "a", "finalizers": ["example.com/hold"]}}),
+        )
+        .await
+        .unwrap();
+    let at = target(&CONFIGMAPS, "a");
+    let wrong_uid = DeleteOptions {
+        preconditions: Preconditions {
+            uid: Some("nope".into()),
+            resource_version: None,
+        },
+        ..DeleteOptions::default()
+    };
+    let refused = f
+        .registry
+        .delete(&f.user, &at, &wrong_uid)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason, Reason::Conflict);
+    let wrong_version = DeleteOptions {
+        preconditions: Preconditions {
+            uid: None,
+            resource_version: Some("1".into()),
+        },
+        ..DeleteOptions::default()
+    };
+    assert!(
+        f.registry
+            .delete(&f.user, &at, &wrong_version)
+            .await
+            .is_err()
+    );
+
+    let dry = DeleteOptions {
+        dry_run: true,
+        ..DeleteOptions::default()
+    };
+    assert!(f.registry.delete(&f.user, &at, &dry).await.unwrap().pending);
+    assert!(
+        f.get(&at).unwrap()["metadata"]
+            .get("deletionTimestamp")
+            .is_none()
+    );
+
+    let held = f
+        .registry
+        .delete(&f.user, &at, &DeleteOptions::default())
+        .await
+        .unwrap();
+    assert!(held.pending);
+    let marked = parse(&held.object);
+    assert!(marked["metadata"]["deletionTimestamp"].is_string());
+    assert_eq!(marked["metadata"]["deletionGracePeriodSeconds"], 0);
+    let again = f
+        .registry
+        .delete(&f.user, &at, &DeleteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(again.object, held.object);
+
+    let mut more = marked.clone();
+    more["metadata"]["finalizers"] = json!(["example.com/hold", "example.com/more"]);
+    assert_eq!(
+        f.update(&at, &more).await.unwrap_err().reason,
+        Reason::Invalid
+    );
+
+    let mut released = marked;
+    released["metadata"]["finalizers"] = json!([]);
+    let last = f.update(&at, &released).await.unwrap();
+    assert_eq!(last["metadata"]["uid"], created["metadata"]["uid"]);
+    assert_eq!(f.get(&at).unwrap_err().code, 404);
+}
+
+#[tokio::test]
+async fn propagation_policy_becomes_a_finalizer() {
+    let f = fixture().await;
+    f.configmap("a", json!({})).await;
+    let foreground = DeleteOptions {
+        propagation_policy: Some(PropagationPolicy::Foreground),
+        ..DeleteOptions::default()
+    };
+    let at = target(&CONFIGMAPS, "a");
+    let result = f.registry.delete(&f.user, &at, &foreground).await.unwrap();
+    assert!(result.pending);
+    assert_eq!(
+        parse(&result.object)["metadata"]["finalizers"],
+        json!(["foregroundDeletion"])
+    );
+    let background = DeleteOptions {
+        propagation_policy: Some(PropagationPolicy::Background),
+        ..DeleteOptions::default()
+    };
+    assert!(
+        !f.registry
+            .delete(&f.user, &at, &background)
+            .await
+            .unwrap()
+            .pending
+    );
+}
+
+#[tokio::test]
+async fn namespaces_terminate_through_finalize() {
+    let f = fixture().await;
+    let scope = ResourceScope::all(NAMESPACES.clone());
+    let options = WriteOptions::default();
+    let created = f
+        .registry
+        .create(
+            &f.user,
+            &scope,
+            br#"{"metadata":{"name":"team"}}"#,
+            &options,
+        )
+        .await
+        .unwrap();
+    let namespace = parse(&created.object);
+    assert_eq!(namespace["spec"]["finalizers"], json!(["kubernetes"]));
+    assert_eq!(namespace["status"]["phase"], "Active");
+    assert_eq!(
+        namespace["metadata"]["labels"]["kubernetes.io/metadata.name"],
+        "team"
+    );
+
+    let at = scope.object("team");
+    let deleted = f
+        .registry
+        .delete(&f.user, &at, &DeleteOptions::default())
+        .await
+        .unwrap();
+    assert!(deleted.pending && deleted.returns_object);
+    let terminating = parse(&deleted.object);
+    assert_eq!(terminating["status"]["phase"], "Terminating");
+    assert!(
+        terminating["metadata"]
+            .get("deletionGracePeriodSeconds")
+            .is_none()
+    );
+
+    let inside = ResourceScope::namespaced(CONFIGMAPS.clone(), "team");
+    let refused = f
+        .registry
+        .create(&f.user, &inside, br#"{"metadata":{"name":"a"}}"#, &options)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 403);
+    assert_eq!(
+        refused.details.unwrap().causes[0].cause_type,
+        "NamespaceTerminating"
+    );
+
+    let mut finalized = terminating;
+    finalized["spec"]["finalizers"] = json!([]);
+    let body = finalized.to_string();
+    let finalize = at.clone().subresource("finalize");
+    f.registry
+        .update(&f.user, &finalize, body.as_bytes(), &options)
+        .await
+        .unwrap();
+    assert!(f.registry.get(&at).is_ok());
+    let gone = f
+        .registry
+        .delete(&f.user, &at, &DeleteOptions::default())
+        .await
+        .unwrap();
+    assert!(!gone.pending);
+    assert_eq!(f.registry.get(&at).unwrap_err().code, 404);
+
+    let immortal = f
+        .registry
+        .delete(&f.user, &scope.object("default"), &DeleteOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(immortal.code, 403);
+}
+
+#[tokio::test]
+async fn dry_run_persists_nothing() {
+    let f = fixture().await;
+    let dry = WriteOptions {
+        dry_run: true,
+        ..WriteOptions::default()
+    };
+    let before = f.registry.revision();
+    let written = f
+        .registry
+        .create(
+            &f.user,
+            &scope(&CONFIGMAPS),
+            br#"{"metadata":{"name":"a"}}"#,
+            &dry,
+        )
+        .await
+        .unwrap();
+    let object = parse(&written.object);
+    assert!(object["metadata"]["uid"].is_string());
+    assert!(object["metadata"].get("resourceVersion").is_none());
+    assert_eq!(f.registry.revision(), before);
+    assert_eq!(f.get(&target(&CONFIGMAPS, "a")).unwrap_err().code, 404);
+
+    f.configmap("b", json!({})).await;
+    let at = target(&CONFIGMAPS, "b");
+    let body = br#"{"metadata":{"name":"b"},"data":{"k":"changed"}}"#;
+    let updated = f.registry.update(&f.user, &at, body, &dry).await.unwrap();
+    assert_eq!(parse(&updated.object)["data"]["k"], "changed");
+    assert_eq!(f.get(&at).unwrap()["data"]["k"], "v");
+}
+
+#[tokio::test]
+async fn list_selects_by_labels_and_fields() {
+    let f = fixture().await;
+    f.configmap("a", json!({"tier": "web"})).await;
+    f.configmap("b", json!({"tier": "db"})).await;
+    f.configmap("c", json!({"tier": "web"})).await;
+    let with = |label: Option<&str>, field: Option<&str>| ListOptions {
+        label_selector: label.map(str::to_owned),
+        field_selector: field.map(str::to_owned),
+        ..ListOptions::default()
+    };
+    assert_eq!(f.names(&with(Some("tier=web"), None)), ["a", "c"]);
+    assert_eq!(f.names(&with(Some("tier in (db)"), None)), ["b"]);
+    assert_eq!(f.names(&with(None, Some("metadata.name=b"))), ["b"]);
+    assert_eq!(
+        f.names(&with(Some("tier=web"), Some("metadata.name!=a"))),
+        ["c"]
+    );
+    assert_eq!(
+        f.names(&with(Some("tier=web"), Some("metadata.name=b"))),
+        [""; 0]
+    );
+
+    let unknown = f
+        .registry
+        .list(&scope(&CONFIGMAPS), &with(None, Some("data.k=v")));
+    assert_eq!(
+        unknown.unwrap_err().message,
+        "field label not supported: data.k"
+    );
+    let bad = f
+        .registry
+        .list(&scope(&CONFIGMAPS), &with(Some("a in"), None));
+    assert_eq!(bad.unwrap_err().code, 400);
+
+    f.create(
+        &SECRETS,
+        json!({"metadata": {"name": "s"}, "type": "example.com/t"}),
+    )
+    .await
+    .unwrap();
+    f.create(&SECRETS, json!({"metadata": {"name": "o"}}))
+        .await
+        .unwrap();
+    let typed = f
+        .registry
+        .list(&scope(&SECRETS), &with(None, Some("type=example.com/t")))
+        .unwrap();
+    assert_eq!(typed.items.len(), 1);
+
+    let everywhere = f
+        .registry
+        .list(&ResourceScope::all(CONFIGMAPS.clone()), &with(None, None))
+        .unwrap();
+    assert_eq!(everywhere.items.len(), 3);
+}
+
+#[tokio::test]
+async fn list_pages_are_consistent_and_expire() {
+    let config = Config {
+        snapshot_ttl: Duration::from_millis(50),
+        ..Config::default()
+    };
+    let f = fixture_with(config).await;
+    for i in 0..5 {
+        f.configmap(&format!("cm-{i}"), json!({"odd": (i % 2).to_string()}))
+            .await;
+    }
+    let page = |limit, token: Option<String>| ListOptions {
+        limit: Some(limit),
+        continue_token: token,
+        ..ListOptions::default()
+    };
+    let scope = scope(&CONFIGMAPS);
+    let first = f.registry.list(&scope, &page(2, None)).unwrap();
+    assert_eq!((first.items.len(), first.remaining), (2, Some(3)));
+    f.configmap("cm-9", json!({})).await;
+    let second = f
+        .registry
+        .list(&scope, &page(2, first.continue_token.clone()))
+        .unwrap();
+    assert_eq!(second.revision, first.revision);
+    assert_eq!(second.remaining, Some(1));
+    let third = f
+        .registry
+        .list(&scope, &page(2, second.continue_token.clone()))
+        .unwrap();
+    assert_eq!(third.items.len(), 1);
+    assert!(third.continue_token.is_none() && third.remaining.is_none());
+
+    let filtered = ListOptions {
+        label_selector: Some("odd=0".into()),
+        ..page(2, None)
+    };
+    let even = f.registry.list(&scope, &filtered).unwrap();
+    assert_eq!(even.items.len(), 2);
+    assert!(even.continue_token.is_some() && even.remaining.is_none());
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    f.configmap("cm-a", json!({})).await;
+    let token = second.continue_token.unwrap();
+    let expired = f
+        .registry
+        .list(&scope, &page(2, Some(token.clone())))
+        .unwrap_err();
+    assert_eq!((expired.code, expired.reason), (410, Reason::Expired));
+    let fresh = inconsistent_continue(&token).unwrap();
+    let rest = f.registry.list(&scope, &page(10, Some(fresh))).unwrap();
+    assert_eq!(rest.items.len(), 3);
+    assert!(rest.revision > first.revision);
+
+    assert_eq!(
+        f.registry
+            .list(&scope, &page(2, Some("!!".into())))
+            .unwrap_err()
+            .code,
+        400
+    );
+}
+
+#[tokio::test]
+async fn list_resource_version_rules() {
+    let f = fixture().await;
+    f.configmap("a", json!({})).await;
+    let current = f.registry.revision();
+    let scope = scope(&CONFIGMAPS);
+    let at = |version: &str, version_match: Option<&str>| ListOptions {
+        resource_version: Some(version.to_owned()),
+        resource_version_match: version_match.map(str::to_owned),
+        ..ListOptions::default()
+    };
+    assert_eq!(
+        f.registry.list(&scope, &at("0", None)).unwrap().revision,
+        current
+    );
+    assert_eq!(
+        f.registry.list(&scope, &at("1", None)).unwrap().revision,
+        current
+    );
+    assert_eq!(
+        f.registry
+            .list(&scope, &at("1", Some("NotOlderThan")))
+            .unwrap()
+            .revision,
+        current
+    );
+    let exact = f
+        .registry
+        .list(&scope, &at(&current.to_string(), Some("Exact")))
+        .unwrap();
+    assert_eq!(exact.revision, current);
+    let old = f
+        .registry
+        .list(&scope, &at("1", Some("Exact")))
+        .unwrap_err();
+    assert_eq!(old.code, 410);
+    let future = f.registry.list(&scope, &at("999999", None)).unwrap_err();
+    assert_eq!((future.code, future.reason), (504, Reason::Timeout));
+    assert_eq!(
+        future.details.unwrap().causes[0].cause_type,
+        "ResourceVersionTooLarge"
+    );
+
+    for bad in [
+        at("0", Some("Exact")),
+        at("", Some("Exact")),
+        at("1", Some("Sometimes")),
+    ] {
+        assert_eq!(f.registry.list(&scope, &bad).unwrap_err().code, 422);
+    }
+    let not_for_list = ListOptions {
+        send_initial_events: Some(true),
+        ..ListOptions::default()
+    };
+    assert_eq!(
+        f.registry.list(&scope, &not_for_list).unwrap_err().code,
+        422
+    );
+    assert_eq!(
+        f.registry.list(&scope, &at("abc", None)).unwrap_err().code,
+        400
+    );
+}
+
+#[tokio::test]
+async fn watch_replays_state_then_follows_changes_in_order() {
+    let f = fixture().await;
+    let a = f.configmap("a", json!({})).await;
+    let scope = scope(&CONFIGMAPS);
+    let mut from_now = f.registry.watch(&scope, &ListOptions::default()).unwrap();
+    assert_eq!(next(&mut from_now).await, ("ADDED", "a".into()));
+
+    let resume = ListOptions {
+        resource_version: Some(
+            a["metadata"]["resourceVersion"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        ),
+        ..ListOptions::default()
+    };
+    let mut resumed = f.registry.watch(&scope, &resume).unwrap();
+
+    f.configmap("b", json!({})).await;
+    let at = target(&CONFIGMAPS, "b");
+    f.update(&at, &json!({"metadata": {"name": "b"}, "data": {"k": "2"}}))
+        .await
+        .unwrap();
+    let deleted = f
+        .registry
+        .delete(&f.user, &at, &DeleteOptions::default())
+        .await
+        .unwrap();
+    for watch in [&mut from_now, &mut resumed] {
+        assert_eq!(next(watch).await, ("ADDED", "b".into()));
+        assert_eq!(next(watch).await, ("MODIFIED", "b".into()));
+        let last = tokio::time::timeout(Duration::from_secs(5), watch.next()).await;
+        assert_eq!(
+            last.unwrap(),
+            Some(WatchEvent::Deleted(deleted.object.clone()))
+        );
+    }
+    let revision = parse(&deleted.object)["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>();
+    assert_eq!(revision.unwrap(), f.registry.revision());
+}
+
+#[tokio::test]
+async fn watch_selector_turns_changes_into_transitions() {
+    let f = fixture().await;
+    let scope = scope(&CONFIGMAPS);
+    let options = ListOptions {
+        label_selector: Some("watch=yes".into()),
+        resource_version: Some(f.registry.revision().to_string()),
+        ..ListOptions::default()
+    };
+    let mut watch = f.registry.watch(&scope, &options).unwrap();
+    let at = target(&CONFIGMAPS, "a");
+    let label = |value: &str, data: &str| json!({"metadata": {"name": "a", "labels": {"watch": value}}, "data": {"k": data}});
+    f.configmap("a", json!({"watch": "no"})).await;
+    f.update(&at, &label("yes", "1")).await.unwrap();
+    f.update(&at, &label("yes", "2")).await.unwrap();
+    let left = f.update(&at, &label("no", "3")).await.unwrap();
+    f.update(&at, &label("no", "4")).await.unwrap();
+    f.update(&at, &label("yes", "5")).await.unwrap();
+    f.registry
+        .delete(&f.user, &at, &DeleteOptions::default())
+        .await
+        .unwrap();
+
+    assert_eq!(next(&mut watch).await.0, "ADDED");
+    assert_eq!(next(&mut watch).await.0, "MODIFIED");
+    let Some(WatchEvent::Deleted(bytes)) = watch.next().await else {
+        panic!("expected the object to leave the selection");
+    };
+    let seen = parse(&bytes);
+    assert_eq!(seen["data"]["k"], "2");
+    assert_eq!(
+        seen["metadata"]["resourceVersion"],
+        left["metadata"]["resourceVersion"]
+    );
+    assert_eq!(next(&mut watch).await.0, "ADDED");
+    assert_eq!(next(&mut watch).await.0, "DELETED");
+}
+
+#[tokio::test]
+async fn watch_list_ends_initial_events_with_a_bookmark() {
+    let f = fixture().await;
+    f.configmap("a", json!({})).await;
+    let scope = scope(&CONFIGMAPS);
+    let options = ListOptions {
+        send_initial_events: Some(true),
+        resource_version_match: Some("NotOlderThan".into()),
+        resource_version: Some("0".into()),
+        allow_watch_bookmarks: true,
+        ..ListOptions::default()
+    };
+    let mut watch = f.registry.watch(&scope, &options).unwrap();
+    assert_eq!(next(&mut watch).await, ("ADDED", "a".into()));
+    let bookmark = watch.next().await.unwrap();
+    let expected = WatchEvent::Bookmark {
+        revision: f.registry.revision(),
+        initial_events_end: true,
+    };
+    assert_eq!(bookmark, expected);
+    f.configmap("b", json!({})).await;
+    assert_eq!(next(&mut watch).await, ("ADDED", "b".into()));
+
+    let without_match = ListOptions {
+        resource_version_match: None,
+        ..options.clone()
+    };
+    assert_eq!(
+        f.registry.watch(&scope, &without_match).err().unwrap().code,
+        422
+    );
+    let match_alone = ListOptions {
+        send_initial_events: None,
+        ..options
+    };
+    assert_eq!(
+        f.registry.watch(&scope, &match_alone).err().unwrap().code,
+        422
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_watch_gets_bookmarks_when_asked() {
+    let f = fixture().await;
+    let options = ListOptions {
+        allow_watch_bookmarks: true,
+        resource_version: Some(f.registry.revision().to_string()),
+        ..ListOptions::default()
+    };
+    let mut watch = f.registry.watch(&scope(&CONFIGMAPS), &options).unwrap();
+    let event = watch.next().await.unwrap();
+    let expected = WatchEvent::Bookmark {
+        revision: f.registry.revision(),
+        initial_events_end: false,
+    };
+    assert_eq!(event, expected);
+}
+
+#[tokio::test]
+async fn watch_from_a_forgotten_revision_reports_expiry_as_an_event() {
+    let config = Config {
+        ring_max_events: 2,
+        ..Config::default()
+    };
+    let f = fixture_with(config).await;
+    for name in ["a", "b", "c", "d"] {
+        f.configmap(name, json!({})).await;
+    }
+    let options = ListOptions {
+        resource_version: Some("1".into()),
+        ..ListOptions::default()
+    };
+    let mut watch = f.registry.watch(&scope(&CONFIGMAPS), &options).unwrap();
+    let Some(WatchEvent::Error(status)) = watch.next().await else {
+        panic!("expected an error event");
+    };
+    assert_eq!((status.code, status.reason), (410, Reason::Expired));
+    assert!(status.message.starts_with("too old resource version: 1 ("));
+    assert!(watch.next().await.is_none());
+
+    let future = ListOptions {
+        resource_version: Some("99999".into()),
+        ..ListOptions::default()
+    };
+    assert_eq!(
+        f.registry
+            .watch(&scope(&CONFIGMAPS), &future)
+            .err()
+            .unwrap()
+            .code,
+        504
+    );
+}
+
+#[tokio::test]
+async fn delete_collection_removes_the_selection() {
+    let f = fixture().await;
+    f.configmap("a", json!({"batch": "1"})).await;
+    f.configmap("b", json!({"batch": "1"})).await;
+    f.configmap("c", json!({"batch": "2"})).await;
+    let selection = ListOptions {
+        label_selector: Some("batch=1".into()),
+        ..ListOptions::default()
+    };
+    let deleted = f
+        .registry
+        .delete_collection(
+            &f.user,
+            &scope(&CONFIGMAPS),
+            &selection,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted.len(), 2);
+    assert_eq!(f.names(&ListOptions::default()), ["c"]);
+}
+
+#[tokio::test]
+async fn transform_retries_on_the_current_state() {
+    let f = fixture().await;
+    f.configmap("a", json!({})).await;
+    let at = target(&CONFIGMAPS, "a");
+    let add = |old: &Value| {
+        let mut new = old.clone();
+        new["data"]["added"] = "yes".into();
+        Ok(new)
+    };
+    let written = f
+        .registry
+        .transform(&f.user, &at, &add, &WriteOptions::default())
+        .await
+        .unwrap();
+    let object = parse(&written.object);
+    assert_eq!(object["data"], json!({"k": "v", "added": "yes"}));
+}
+
+#[tokio::test]
+async fn events_and_leases_are_volatile_and_secrets_sealed() {
+    let f = fixture().await;
+    let catalog = f.registry.catalog();
+    let class = |gvr: GroupVersionResource| catalog.get(&gvr).unwrap().strategy.storage_class();
+    assert_eq!(
+        class(GroupVersionResource::from_static("", "v1", "events")),
+        StorageClass::Volatile
+    );
+    assert_eq!(
+        class(GroupVersionResource::from_static(
+            "events.k8s.io",
+            "v1",
+            "events"
+        )),
+        StorageClass::Volatile
+    );
+    assert_eq!(
+        class(GroupVersionResource::from_static(
+            "coordination.k8s.io",
+            "v1",
+            "leases"
+        )),
+        StorageClass::Volatile
+    );
+    assert_eq!(class(SECRETS.clone()), StorageClass::Sealed);
+    assert_eq!(class(CONFIGMAPS.clone()), StorageClass::Durable);
+    assert!(
+        catalog
+            .get(&GroupVersionResource::from_static("", "v2", "configmaps"))
+            .is_none()
+    );
+    assert!(
+        catalog
+            .get(&GroupVersionResource::from_static(
+                "certificates.k8s.io",
+                "v1beta1",
+                "clustertrustbundles"
+            ))
+            .is_none()
+    );
+
+    let event = f
+        .create(
+            &EVENTS,
+            json!({"metadata": {"name": "e"}, "involvedObject": {"namespace": "default"}}),
+        )
+        .await
+        .unwrap();
+    assert!(event["metadata"]["resourceVersion"].is_string());
+}

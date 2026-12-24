@@ -1,0 +1,253 @@
+//! Per-resource behaviour. Everything a resource does differently from plain storage is a
+//! method here; the registry itself has no resource-specific code.
+//!
+//! A resource without special behaviour uses [`Plain`] and needs no code. To give a
+//! resource behaviour, add a file named after it in this directory with a type that
+//! implements [`Strategy`], and one line for it in [`for_resource`].
+
+mod configmap;
+mod event;
+mod lease;
+mod limitrange;
+mod namespace;
+mod node;
+mod priorityclass;
+mod resourcequota;
+mod runtimeclass;
+mod secret;
+mod serviceaccount;
+
+use std::time::Duration;
+
+use v8s_api::meta::validation::{ValidateNameFn, name_is_dns_subdomain};
+use v8s_api::status::Status;
+use v8s_api::status::field::ErrorList;
+use v8s_api::time::Time;
+use v8s_api::value::Value;
+
+use super::resource::{ResourceInfo, StorageClass};
+use super::{Registry, UserInfo};
+
+/// What a strategy may look at besides the object it is given.
+pub struct Context<'a> {
+    pub registry: &'a Registry,
+    pub info: &'a ResourceInfo,
+    pub user: &'a UserInfo,
+    /// The subresource an update goes through, if any.
+    pub subresource: Option<&'a str>,
+    pub now: Time,
+}
+
+/// When `metadata.generation` is set and incremented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Generation {
+    /// Never set.
+    Untracked,
+    /// 1 at creation, never changed.
+    Fixed,
+    /// 1 at creation, incremented when anything outside `metadata` and `status` changes.
+    Spec,
+}
+
+/// A column of the resource's table representation.
+#[derive(Debug, Clone, Copy)]
+pub struct Column {
+    pub name: &'static str,
+    /// OpenAPI type and format of the cells.
+    pub kind: &'static str,
+    pub format: &'static str,
+    pub description: &'static str,
+    /// 0 is always shown; higher values only in wide output.
+    pub priority: i32,
+}
+
+impl Column {
+    #[must_use]
+    pub const fn new(name: &'static str, kind: &'static str, description: &'static str) -> Self {
+        Self {
+            name,
+            kind,
+            format: "",
+            description,
+            priority: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn wide(mut self) -> Self {
+        self.priority = 1;
+        self
+    }
+}
+
+pub const NAME_COLUMN: Column = Column {
+    name: "Name",
+    kind: "string",
+    format: "name",
+    description: "Name must be unique within a namespace. Is required when creating resources, \
+                  although some resources may allow a client to request the generation of an \
+                  appropriate name automatically. Name is primarily intended for creation \
+                  idempotence and configuration definition. Cannot be updated. More info: \
+                  https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names",
+    priority: 0,
+};
+
+pub const AGE_COLUMN: Column = Column::new(
+    "Age",
+    "string",
+    "CreationTimestamp is a timestamp representing the server time when this object was \
+     created. It is not guaranteed to be set in happens-before order across separate \
+     operations. Clients may not set this value. It is represented in RFC3339 form and is in \
+     UTC.\n\nPopulated by the system. Read-only. Null for lists. More info: \
+     https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata",
+);
+
+const DEFAULT_COLUMNS: [Column; 2] = [NAME_COLUMN, AGE_COLUMN];
+
+pub trait Strategy: Send + Sync + 'static {
+    /// How object names are checked.
+    fn name_validator(&self) -> ValidateNameFn {
+        name_is_dns_subdomain
+    }
+
+    fn generation(&self) -> Generation {
+        Generation::Spec
+    }
+
+    fn storage_class(&self) -> StorageClass {
+        StorageClass::Durable
+    }
+
+    /// Objects expire this long after their last write. Volatile resources only.
+    fn ttl(&self) -> Option<Duration> {
+        None
+    }
+
+    /// An update of a missing object creates it.
+    fn allow_create_on_update(&self) -> bool {
+        false
+    }
+
+    /// A delete answers with the deleted object rather than a `Status`.
+    fn returns_deleted_object(&self) -> bool {
+        false
+    }
+
+    /// Fields a field selector may name besides `metadata.name` and `metadata.namespace`.
+    fn selectable_fields(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The value of a selectable field. The default reads the dotted path from the object.
+    fn field(&self, object: &Value, name: &str) -> String {
+        field_at(object, name)
+    }
+
+    /// Table columns. The first is the name; cells for it and for `Age` are filled in by
+    /// the table printer, [`Strategy::cells`] provides the ones in between.
+    fn columns(&self) -> &'static [Column] {
+        &DEFAULT_COLUMNS
+    }
+
+    /// Cells for the columns between `Name` and `Age`, then for those after `Age`.
+    fn cells(&self, _object: &Value) -> Vec<Value> {
+        Vec::new()
+    }
+
+    /// Sets defaults and drops what a client may not set, before validation.
+    fn prepare_for_create(&self, _ctx: &Context<'_>, _object: &mut Value) {}
+
+    fn prepare_for_update(&self, _ctx: &Context<'_>, _object: &mut Value, _old: &Value) {}
+
+    fn validate(&self, _ctx: &Context<'_>, _object: &Value) -> ErrorList {
+        ErrorList::new()
+    }
+
+    fn validate_update(&self, ctx: &Context<'_>, object: &Value, _old: &Value) -> ErrorList {
+        self.validate(ctx, object)
+    }
+
+    /// A check that fails the write with its own status instead of a validation error,
+    /// run after validation. `old` is `None` for a create.
+    fn admit(
+        &self,
+        _ctx: &Context<'_>,
+        _object: &Value,
+        _old: Option<&Value>,
+    ) -> Result<(), Status> {
+        Ok(())
+    }
+
+    /// Brings a valid object into the one form that is stored.
+    fn canonicalize(&self, _object: &mut Value) {}
+
+    /// The update a subresource other than `status` makes: the stored object with the
+    /// parts of `object` the subresource may write. `None` if there is no such subresource.
+    fn update_subresource(
+        &self,
+        _subresource: &str,
+        _object: Value,
+        _old: &Value,
+    ) -> Option<Value> {
+        None
+    }
+
+    /// The grace period of a delete, if the resource is deleted gracefully: the object
+    /// stays, marked as deleting, until it is deleted again with a period of zero.
+    fn grace_period(&self, _object: &Value, _requested: Option<i64>) -> Option<i64> {
+        None
+    }
+
+    /// Called when a delete passed its preconditions; an error refuses it. Returns true
+    /// if the object must outlive the request for a reason other than
+    /// `metadata.finalizers`; it may then record that in the object.
+    fn begin_delete(&self, _object: &mut Value) -> Result<bool, Status> {
+        Ok(false)
+    }
+
+    /// For resources that are not stored: computes the answer to a create into `object`.
+    fn review(&self, _ctx: &Context<'_>, _object: &mut Value) -> Option<Result<(), Status>> {
+        None
+    }
+}
+
+/// The strategy of resources without special behaviour.
+pub struct Plain;
+
+impl Strategy for Plain {}
+
+/// The value at a dotted path as a field selector sees it: scalars as text, anything else
+/// and absent values as the empty string.
+#[must_use]
+pub fn field_at(object: &Value, path: &str) -> String {
+    let mut value = object;
+    for key in path.split('.') {
+        match value.get(key) {
+            Some(next) => value = next,
+            None => return String::new(),
+        }
+    }
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy {
+    match (group, resource) {
+        ("", "configmaps") => &configmap::ConfigMap,
+        ("", "events") | ("events.k8s.io", "events") => &event::Event,
+        ("", "limitranges") => &limitrange::LimitRange,
+        ("", "namespaces") => &namespace::Namespace,
+        ("", "nodes") => &node::Node,
+        ("", "resourcequotas") => &resourcequota::ResourceQuota,
+        ("", "secrets") => &secret::Secret,
+        ("", "serviceaccounts") => &serviceaccount::ServiceAccount,
+        ("coordination.k8s.io", "leases") => &lease::Lease,
+        ("node.k8s.io", "runtimeclasses") => &runtimeclass::RuntimeClass,
+        ("scheduling.k8s.io", "priorityclasses") => &priorityclass::PriorityClass,
+        _ => &Plain,
+    }
+}

@@ -21,10 +21,9 @@
           ./vendor
         ];
       };
-    in
-    {
-      packages = forAllSystems (pkgs: rec {
-        krustynetes = pkgs.rustPlatform.buildRustPackage {
+      mkPackage =
+        pkgs:
+        pkgs.rustPlatform.buildRustPackage {
           pname = "krustynetes";
           inherit version;
           src = rustSrc;
@@ -36,6 +35,12 @@
             platforms = lib.platforms.linux;
           };
         };
+    in
+    {
+      packages = forAllSystems (pkgs: rec {
+        krustynetes = mkPackage pkgs;
+        # Linked statically against musl; this is what a release ships.
+        krustynetes-static = mkPackage pkgs.pkgsStatic;
         default = krustynetes;
       });
 

@@ -1,0 +1,109 @@
+{
+  description = "Krustynetes: a Kubernetes distribution in one Rust binary";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/1fbe61b5b2777efca71359c92e61e1a638760997";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      inherit (nixpkgs) lib;
+      forAllSystems =
+        f: lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system: f nixpkgs.legacyPackages.${system});
+      version = (lib.importTOML ./Cargo.toml).workspace.package.version;
+      rustSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./Cargo.toml
+          ./Cargo.lock
+          ./clippy.toml
+          ./rustfmt.toml
+          ./crates
+        ];
+      };
+    in
+    {
+      packages = forAllSystems (pkgs: rec {
+        krustynetes = pkgs.rustPlatform.buildRustPackage {
+          pname = "krustynetes";
+          inherit version;
+          src = rustSrc;
+          cargoLock.lockFile = ./Cargo.lock;
+          meta = {
+            description = "Kubernetes distribution in one Rust binary";
+            license = lib.licenses.asl20;
+            mainProgram = "krustynetes";
+            platforms = lib.platforms.linux;
+          };
+        };
+        default = krustynetes;
+      });
+
+      checks = forAllSystems (
+        pkgs:
+        let
+          package = self.packages.${pkgs.stdenv.hostPlatform.system}.krustynetes;
+        in
+        {
+          # Builds the release binary and runs the tests in its checkPhase.
+          inherit package;
+
+          clippy = package.overrideAttrs (old: {
+            pname = "krustynetes-clippy";
+            nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.clippy ];
+            buildPhase = "cargo clippy --workspace --all-targets --offline -- -D warnings";
+            doCheck = false;
+            installPhase = "touch $out";
+          });
+
+          fmt =
+            pkgs.runCommand "krustynetes-fmt"
+              {
+                nativeBuildInputs = [
+                  pkgs.cargo
+                  pkgs.rustfmt
+                  pkgs.nixfmt
+                ];
+              }
+              ''
+                cd ${rustSrc}
+                cargo fmt --all --check
+                nixfmt --check ${./flake.nix} ${./nix/module.nix}
+                touch $out
+              '';
+        }
+      );
+
+      devShells = forAllSystems (pkgs: {
+        default = pkgs.mkShell {
+          packages = with pkgs; [
+            rustc
+            cargo
+            clippy
+            rustfmt
+            rust-analyzer
+            cargo-deny
+            cargo-nextest
+            pkg-config
+            protobuf
+            kubectl
+            qemu_kvm
+          ];
+          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+          shellHook = ''
+            export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$HOME/.cache/krustynetes-target}"
+          '';
+        };
+      });
+
+      nixosModules.default =
+        { lib, pkgs, ... }:
+        {
+          imports = [ ./nix/module.nix ];
+          services.krustynetes.package =
+            lib.mkDefault
+              self.packages.${pkgs.stdenv.hostPlatform.system}.krustynetes;
+        };
+
+      formatter = forAllSystems (pkgs: pkgs.nixfmt);
+    };
+}

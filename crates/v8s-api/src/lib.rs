@@ -2,6 +2,7 @@
 
 mod gofmt;
 pub mod ident;
+pub mod intstr;
 pub mod meta;
 pub mod schema;
 pub mod status;

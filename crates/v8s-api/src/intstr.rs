@@ -3,6 +3,7 @@
 use core::fmt;
 use core::num::IntErrorKind;
 
+use crate::gofmt::quote;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -16,7 +17,9 @@ pub enum IntOrStringError {
     #[error("invalid value for IntOrString: invalid type: string is not a percentage")]
     NotPercentage,
     #[error(
-        "invalid value for IntOrString: invalid value {value:?}: strconv.Atoi: parsing {digits:?}: {cause}"
+        "invalid value for IntOrString: invalid value {}: strconv.Atoi: parsing {}: {cause}",
+        quote(value),
+        quote(digits)
     )]
     InvalidNumber {
         value: Box<str>,

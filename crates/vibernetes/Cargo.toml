@@ -1,6 +1,6 @@
 [package]
-name = "krusty-node"
-description = "Node agent: CRI, pod lifecycle, volumes, probes, streaming"
+name = "vibernetes"
+description = "Vibernetes: a Kubernetes distribution in one binary"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

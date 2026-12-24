@@ -1,4 +1,4 @@
-# Krustynetes
+# Vibernetes
 
 A Kubernetes distribution written from scratch in Rust. One binary: API server,
 embedded datastore, controllers, scheduler, node agent (CRI to containerd),
@@ -75,7 +75,7 @@ Before adding one:
 ### Security
 
 - TLS everywhere. Deny by default. Least privilege.
-- All cryptography goes through `krusty-crypto`. No other crate depends on a
+- All cryptography goes through `v8s-crypto`. No other crate depends on a
   crypto library.
 - Compare secrets in constant time. No secrets in logs.
 - Validate all input at the API boundary.
@@ -108,7 +108,7 @@ nix flake check --no-build # evaluates package, checks, module
 Machine constraints:
 
 - Use the shared target dir the dev shell exports (`CARGO_TARGET_DIR`,
-  default `~/.cache/krustynetes-target`). Never create a second target dir,
+  default `~/.cache/vibernetes-target`). Never create a second target dir,
   also not in worktrees, and never run cargo outside the dev shell.
 - Keep debug info lean: the dev profile uses line tables only and none for
   dependencies. Do not raise it.

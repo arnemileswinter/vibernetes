@@ -20,15 +20,15 @@ Automated:
 
 Needs a human: triage, minor and major updates, the nixpkgs pull request, merging the release pull request, publishing the advisory. To release dependency fixes without a human, enable auto-merge on the release pull request; this is off.
 
-Verify a download: `gh attestation verify <file> --repo <owner>/krustynetes`.
+Verify a download: `gh attestation verify <file> --repo <owner>/vibernetes`.
 
 ## Rotation
 
 Every key, certificate and sealed value names its algorithm and key, and verification accepts sets (see [architecture.md § Cryptography](architecture.md#cryptography)).
 
 - **Key or CA:** add the new one to the set, issue and seal with it, let old artefacts expire or be resealed on write, remove the old one.
-- **Algorithm:** add its identifier and implementation in `krusty-crypto`, then rotate as for a key. No other crate changes.
-- **Provider or library:** swap it inside `krusty-crypto` and adjust the wrappers in `deny.toml`.
+- **Algorithm:** add its identifier and implementation in `v8s-crypto`, then rotate as for a key. No other crate changes.
+- **Provider or library:** swap it inside `v8s-crypto` and adjust the wrappers in `deny.toml`.
 
 ## Repository settings
 

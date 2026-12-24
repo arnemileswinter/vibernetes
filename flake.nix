@@ -1,5 +1,5 @@
 {
-  description = "Krustynetes: a Kubernetes distribution in one Rust binary";
+  description = "Vibernetes: a Kubernetes distribution in one Rust binary";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/1fbe61b5b2777efca71359c92e61e1a638760997";
 
@@ -24,37 +24,37 @@
       mkPackage =
         pkgs:
         pkgs.rustPlatform.buildRustPackage {
-          pname = "krustynetes";
+          pname = "vibernetes";
           inherit version;
           src = rustSrc;
           cargoLock.lockFile = ./Cargo.lock;
           meta = {
             description = "Kubernetes distribution in one Rust binary";
             license = lib.licenses.asl20;
-            mainProgram = "krustynetes";
+            mainProgram = "vibernetes";
             platforms = lib.platforms.linux;
           };
         };
     in
     {
       packages = forAllSystems (pkgs: rec {
-        krustynetes = mkPackage pkgs;
+        vibernetes = mkPackage pkgs;
         # Linked statically against musl; this is what a release ships.
-        krustynetes-static = mkPackage pkgs.pkgsStatic;
-        default = krustynetes;
+        vibernetes-static = mkPackage pkgs.pkgsStatic;
+        default = vibernetes;
       });
 
       checks = forAllSystems (
         pkgs:
         let
-          package = self.packages.${pkgs.stdenv.hostPlatform.system}.krustynetes;
+          package = self.packages.${pkgs.stdenv.hostPlatform.system}.vibernetes;
         in
         {
           # Builds the release binary and runs the tests in its checkPhase.
           inherit package;
 
           clippy = package.overrideAttrs (old: {
-            pname = "krustynetes-clippy";
+            pname = "vibernetes-clippy";
             nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.clippy ];
             buildPhase = "cargo clippy --workspace --all-targets --offline -- -D warnings";
             doCheck = false;
@@ -62,7 +62,7 @@
           });
 
           fmt =
-            pkgs.runCommand "krustynetes-fmt"
+            pkgs.runCommand "vibernetes-fmt"
               {
                 nativeBuildInputs = [
                   pkgs.cargo
@@ -96,7 +96,7 @@
           ];
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
           shellHook = ''
-            export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$HOME/.cache/krustynetes-target}"
+            export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$HOME/.cache/vibernetes-target}"
           '';
         };
       });
@@ -105,9 +105,9 @@
         { lib, pkgs, ... }:
         {
           imports = [ ./nix/module.nix ];
-          services.krustynetes.package =
+          services.vibernetes.package =
             lib.mkDefault
-              self.packages.${pkgs.stdenv.hostPlatform.system}.krustynetes;
+              self.packages.${pkgs.stdenv.hostPlatform.system}.vibernetes;
         };
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt);

@@ -214,15 +214,14 @@ impl Keyring {
     }
 }
 
-impl krusty_store::Sealer for Keyring {
-    fn seal(&self, path: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, krusty_store::SealError> {
+impl v8s_store::Sealer for Keyring {
+    fn seal(&self, path: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, v8s_store::SealError> {
         self.seal(path, plaintext)
-            .map_err(krusty_store::SealError::new)
+            .map_err(v8s_store::SealError::new)
     }
 
-    fn open(&self, path: &[u8], envelope: &[u8]) -> Result<Vec<u8>, krusty_store::SealError> {
-        self.open(path, envelope)
-            .map_err(krusty_store::SealError::new)
+    fn open(&self, path: &[u8], envelope: &[u8]) -> Result<Vec<u8>, v8s_store::SealError> {
+        self.open(path, envelope).map_err(v8s_store::SealError::new)
     }
 
     fn needs_reseal(&self, envelope: &[u8]) -> bool {

@@ -429,82 +429,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
-name = "krusty-api"
-version = "0.0.0"
-dependencies = [
- "bytes",
- "futures-core",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "krusty-apiserver"
-version = "0.0.0"
-dependencies = [
- "base64",
- "bytes",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "rcgen",
- "ring",
- "rustls",
- "rustls-pki-types",
- "rustls-webpki",
- "serde",
- "serde_json",
- "thiserror",
- "time",
- "tokio",
- "tokio-rustls",
- "tracing",
-]
-
-[[package]]
-name = "krusty-controllers"
-version = "0.0.0"
-
-[[package]]
-name = "krusty-crypto"
-version = "0.0.0"
-dependencies = [
- "bytes",
- "chacha20poly1305",
- "krusty-store",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "krusty-node"
-version = "0.0.0"
-
-[[package]]
-name = "krusty-proxy"
-version = "0.0.0"
-
-[[package]]
-name = "krusty-scheduler"
-version = "0.0.0"
-
-[[package]]
-name = "krusty-store"
-version = "0.0.0"
-dependencies = [
- "bytes",
- "thiserror",
- "tokio",
-]
-
-[[package]]
-name = "krustynetes"
-version = "0.0.0"
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -984,6 +908,82 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "v8s-api"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "v8s-apiserver"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
+name = "v8s-controllers"
+version = "0.0.0"
+
+[[package]]
+name = "v8s-crypto"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "chacha20poly1305",
+ "thiserror",
+ "tokio",
+ "v8s-store",
+]
+
+[[package]]
+name = "v8s-node"
+version = "0.0.0"
+
+[[package]]
+name = "v8s-proxy"
+version = "0.0.0"
+
+[[package]]
+name = "v8s-scheduler"
+version = "0.0.0"
+
+[[package]]
+name = "v8s-store"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "vibernetes"
+version = "0.0.0"
 
 [[package]]
 name = "wasi"

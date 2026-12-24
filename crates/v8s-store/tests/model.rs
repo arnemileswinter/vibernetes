@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use krusty_store::{
+use v8s_store::{
     Config, Event, Expect, KeyValue, Memory, Op, Range, Revision, Store, TxnError, Value,
 };
 

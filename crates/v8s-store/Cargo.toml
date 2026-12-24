@@ -1,5 +1,5 @@
 [package]
-name = "krusty-store"
+name = "v8s-store"
 description = "Revisioned key-value store with compare-and-swap, watches and durability classes"
 version.workspace = true
 edition.workspace = true

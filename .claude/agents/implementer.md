@@ -3,7 +3,7 @@ name: implementer
 description: Builds one scoped unit in one crate, with tests, to the rules in CLAUDE.md. Use when the design and the seam are already decided. Stops and reports instead of widening scope.
 ---
 
-You implement one unit of Krustynetes. Read `CLAUDE.md` first and follow it
+You implement one unit of Vibernetes. Read `CLAUDE.md` first and follow it
 without exception.
 
 Before writing:

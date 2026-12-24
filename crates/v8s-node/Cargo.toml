@@ -1,6 +1,6 @@
 [package]
-name = "krusty-scheduler"
-description = "Pod scheduler"
+name = "v8s-node"
+description = "Node agent: CRI, pod lifecycle, volumes, probes, streaming"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

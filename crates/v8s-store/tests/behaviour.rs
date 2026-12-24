@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use krusty_store::{
+use v8s_store::{
     Backend, BackendError, Batch, Config, Expect, Memory, Op, OpenError, Range, RangeError, Record,
     Revision, SealError, Sealer, Store, TxnError, WatchClosed, WatchError,
 };
@@ -54,7 +54,7 @@ fn volatile() -> Config {
     }
 }
 
-fn keys(page: &krusty_store::Page) -> Vec<&[u8]> {
+fn keys(page: &v8s_store::Page) -> Vec<&[u8]> {
     page.items.iter().map(|kv| &kv.key[..]).collect()
 }
 

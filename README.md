@@ -1,4 +1,4 @@
-# Krustynetes
+# Vibernetes
 
 A Kubernetes distribution written from scratch in Rust. One binary contains the
 API server, an embedded datastore, the controllers, the scheduler, the node
@@ -36,10 +36,10 @@ cargo fmt --all
 
 ```nix
 {
-  inputs.krustynetes.url = "github:<owner>/krustynetes";
+  inputs.vibernetes.url = "github:arnemileswinter/vibernetes";
   # in a NixOS configuration:
-  # imports = [ krustynetes.nixosModules.default ];
-  # services.krustynetes = { enable = true; role = "server"; };
+  # imports = [ vibernetes.nixosModules.default ];
+  # services.vibernetes = { enable = true; role = "server"; };
 }
 ```
 
@@ -47,14 +47,14 @@ cargo fmt --all
 
 | Path | Content |
 | --- | --- |
-| `crates/krusty-store` | embedded MVCC key-value store with revisions and watches |
-| `crates/krusty-api` | API machinery: GVK/GVR, object metadata, schemas, selectors, patch, server-side apply |
-| `crates/krusty-apiserver` | HTTP API server: authn, authz, admission, registry, CRDs, aggregation |
-| `crates/krusty-controllers` | built-in controllers |
-| `crates/krusty-scheduler` | pod scheduler |
-| `crates/krusty-node` | node agent: CRI, pod lifecycle, volumes, probes, streaming |
-| `crates/krusty-proxy` | service proxy (nftables) |
-| `crates/krustynetes` | the binary |
+| `crates/v8s-store` | embedded MVCC key-value store with revisions and watches |
+| `crates/v8s-api` | API machinery: GVK/GVR, object metadata, schemas, selectors, patch, server-side apply |
+| `crates/v8s-apiserver` | HTTP API server: authn, authz, admission, registry, CRDs, aggregation |
+| `crates/v8s-controllers` | built-in controllers |
+| `crates/v8s-scheduler` | pod scheduler |
+| `crates/v8s-node` | node agent: CRI, pod lifecycle, volumes, probes, streaming |
+| `crates/v8s-proxy` | service proxy (nftables) |
+| `crates/vibernetes` | the binary |
 | `nix/module.nix` | NixOS module |
 | `docs/` | architecture and design documents |
 

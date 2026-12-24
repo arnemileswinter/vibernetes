@@ -1,6 +1,6 @@
 # Architecture
 
-Krustynetes is one binary that is a complete Kubernetes: API server, datastore, controllers, scheduler, node agent and service proxy. It targets Kubernetes v1.38 conformance on very small machines. Priorities, in order: conformance, security, memory, simplicity.
+Vibernetes is one binary that is a complete Kubernetes: API server, datastore, controllers, scheduler, node agent and service proxy. It targets Kubernetes v1.38 conformance on very small machines. Priorities, in order: conformance, security, memory, simplicity.
 
 ## Budget
 
@@ -9,8 +9,8 @@ The control plane (role `server`, including its own node agent) stays under 300 
 ## Process model
 
 ```
-krustynetes server   control plane + node agent in one process
-krustynetes agent    node agent + service proxy, joins a server
+vibernetes server   control plane + node agent in one process
+vibernetes agent    node agent + service proxy, joins a server
 ```
 
 Inside `server` all components share one object cache and call each other in-process. There are no informers over HTTP, no per-component caches and no leader election. The cluster has one control-plane node; replicated control planes are a non-goal.
@@ -37,19 +37,19 @@ In-process callers use the same `registry` entry point as HTTP requests, with a 
 
 | Crate | Owns | Must not |
 |---|---|---|
-| `krusty-crypto` | Algorithm identifiers, key generation, signing and verification over key sets, random, constant-time compare, the rustls provider and suite policy, `seal` | Do I/O or know Kubernetes |
-| `krusty-store` | Revisioned key-value state, compare-and-swap, range at a revision, watch, TTL, durability classes, encryption at rest | Know what a Kubernetes object is |
-| `krusty-api` | The type system: schema tables, object metadata, validation, pruning, defaulting hooks, selectors, quantities, patch, server-side apply, JSON⇄protobuf | Do I/O |
-| `krusty-apiserver` | TLS, authn, authz, admission, registry, CRDs, aggregation, discovery, OpenAPI, watch serving, PKI | Contain controller logic |
-| `krusty-controllers` | Built-in controllers | Touch the store directly |
-| `krusty-scheduler` | Pod placement | Touch the store directly |
-| `krusty-node` | CRI client, pod lifecycle, volumes, probes, node status, kubelet API, pod network | Depend on the apiserver crate |
-| `krusty-proxy` | Service dataplane in nftables | Depend on the apiserver crate |
-| `krustynetes` | CLI, configuration, wiring, process lifecycle | Contain logic |
+| `v8s-crypto` | Algorithm identifiers, key generation, signing and verification over key sets, random, constant-time compare, the rustls provider and suite policy, `seal` | Do I/O or know Kubernetes |
+| `v8s-store` | Revisioned key-value state, compare-and-swap, range at a revision, watch, TTL, durability classes, encryption at rest | Know what a Kubernetes object is |
+| `v8s-api` | The type system: schema tables, object metadata, validation, pruning, defaulting hooks, selectors, quantities, patch, server-side apply, JSON⇄protobuf | Do I/O |
+| `v8s-apiserver` | TLS, authn, authz, admission, registry, CRDs, aggregation, discovery, OpenAPI, watch serving, PKI | Contain controller logic |
+| `v8s-controllers` | Built-in controllers | Touch the store directly |
+| `v8s-scheduler` | Pod placement | Touch the store directly |
+| `v8s-node` | CRI client, pod lifecycle, volumes, probes, node status, kubelet API, pod network | Depend on the apiserver crate |
+| `v8s-proxy` | Service dataplane in nftables | Depend on the apiserver crate |
+| `vibernetes` | CLI, configuration, wiring, process lifecycle | Contain logic |
 
-`krusty-controllers`, `krusty-scheduler`, `krusty-node` and `krusty-proxy` depend on one `Client` trait defined in `krusty-api` (get, list, watch, create, update, patch, delete, subresources). The server implements it in-process over the registry; agents implement it over HTTP/2. No component can tell which one it has.
+`v8s-controllers`, `v8s-scheduler`, `v8s-node` and `v8s-proxy` depend on one `Client` trait defined in `v8s-api` (get, list, watch, create, update, patch, delete, subresources). The server implements it in-process over the registry; agents implement it over HTTP/2. No component can tell which one it has.
 
-`krusty-api` logic (selectors, patch, apply, validation, quantities, transcoding) is pure: no I/O, no clock, no global state. Keep it `alloc`-only where that costs nothing.
+`v8s-api` logic (selectors, patch, apply, validation, quantities, transcoding) is pure: no I/O, no clock, no global state. Keep it `alloc`-only where that costs nothing.
 
 ## Source layout
 
@@ -60,13 +60,13 @@ In-process callers use the same `registry` entry point as HTTP requests, with a 
 - The dependency direction is fixed and Cargo enforces it:
 
 ```
-krusty-store ◄── krusty-crypto        krusty-api
+v8s-store ◄── v8s-crypto        v8s-api
       └───────────────┼────────────────────┤
-               krusty-apiserver            ├── controllers, scheduler, node, proxy
-                      └──────── krustynetes ────────┘
+               v8s-apiserver            ├── controllers, scheduler, node, proxy
+                      └──────── vibernetes ────────┘
 ```
 
-`krusty-store` and `krusty-api` depend on no other crate of the tree. `krusty-crypto` depends on `krusty-store` only, to implement its sealing seam.
+`v8s-store` and `v8s-api` depend on no other crate of the tree. `v8s-crypto` depends on `v8s-store` only, to implement its sealing seam.
 
 ## Store
 
@@ -115,7 +115,7 @@ The registry is generic over tables and strategies. Adding a resource means addi
 
 ## Cryptography
 
-- Every primitive lives behind `krusty-crypto`. No other crate depends on a crypto library; `deny.toml` enforces it.
+- Every primitive lives behind `v8s-crypto`. No other crate depends on a crypto library; `deny.toml` enforces it.
 - Algorithms are identifiers in data, not types in signatures.
 - `seal` is a versioned, self-describing AEAD envelope: format version, algorithm id, key id, ciphertext.
 - Every persisted or transmitted cryptographic artefact names its algorithm and its key. Verification and opening accept sets of keys and algorithms.
@@ -146,7 +146,7 @@ Cluster DNS is CoreDNS, deployed by the server as an ordinary addon behind the `
 
 ## External interfaces
 
-Only upstream-defined interfaces are exposed: the Kubernetes API, CRI, CNI, and the kubelet API. Krustynetes adds no API groups and no annotations of its own.
+Only upstream-defined interfaces are exposed: the Kubernetes API, CRI, CNI, and the kubelet API. Vibernetes adds no API groups and no annotations of its own.
 
 ## Supply chain
 

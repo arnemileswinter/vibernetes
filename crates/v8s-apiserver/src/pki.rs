@@ -34,8 +34,8 @@ use crate::der;
 /// can be withdrawn by deleting that binding. `system:masters` bypasses
 /// authorization and can only be revoked by replacing the CA, so no
 /// credential for it is ever issued.
-pub const ADMIN_GROUP: &str = "krustynetes:cluster-admins";
-pub const ADMIN_USER: &str = "krustynetes-admin";
+pub const ADMIN_GROUP: &str = "vibernetes:cluster-admins";
+pub const ADMIN_USER: &str = "vibernetes-admin";
 /// Common name of the certificate the server presents to aggregated API servers.
 pub const FRONT_PROXY_CLIENT: &str = "front-proxy-client";
 
@@ -45,8 +45,8 @@ pub const LEAF_VALIDITY: Duration = Duration::from_secs(90 * 86400);
 /// Certificates are valid from slightly in the past to tolerate clock skew.
 const BACKDATE: Duration = Duration::from_secs(300);
 
-const CLUSTER_CA: (&str, &str) = ("ca", "krustynetes-ca");
-const FRONT_PROXY_CA: (&str, &str) = ("front-proxy-ca", "krustynetes-front-proxy-ca");
+const CLUSTER_CA: (&str, &str) = ("ca", "vibernetes-ca");
+const FRONT_PROXY_CA: (&str, &str) = ("front-proxy-ca", "vibernetes-front-proxy-ca");
 const SERVICE_ACCOUNT_KEY: &str = "sa.key";
 
 #[derive(Debug, Error)]
@@ -494,7 +494,7 @@ pub fn kubeconfig(server: &str, ca_pem: &str, cert_pem: &str, key_pem: &str) -> 
         "apiVersion: v1\n\
          kind: Config\n\
          clusters:\n\
-         - name: krustynetes\n  \
+         - name: vibernetes\n  \
            cluster:\n    \
              server: {server}\n    \
              certificate-authority-data: {}\n\
@@ -504,11 +504,11 @@ pub fn kubeconfig(server: &str, ca_pem: &str, cert_pem: &str, key_pem: &str) -> 
              client-certificate-data: {}\n    \
              client-key-data: {}\n\
          contexts:\n\
-         - name: krustynetes\n  \
+         - name: vibernetes\n  \
            context:\n    \
-             cluster: krustynetes\n    \
+             cluster: vibernetes\n    \
              user: admin\n\
-         current-context: krustynetes\n",
+         current-context: vibernetes\n",
         b64(ca_pem),
         b64(cert_pem),
         b64(key_pem),
@@ -654,7 +654,7 @@ pub(crate) mod tests {
             let mut id = [0u8; 8];
             SystemRandom::new().fill(&mut id).unwrap();
             let path = std::env::temp_dir().join(format!(
-                "krusty-apiserver-test-{:016x}",
+                "v8s-apiserver-test-{:016x}",
                 u64::from_ne_bytes(id)
             ));
             fs::DirBuilder::new().mode(0o700).create(&path).unwrap();

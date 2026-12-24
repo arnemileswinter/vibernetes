@@ -1,5 +1,5 @@
 [package]
-name = "krusty-api"
+name = "v8s-api"
 description = "API machinery: GVK/GVR, object metadata, schemas, selectors, patch, server-side apply"
 version.workspace = true
 edition.workspace = true

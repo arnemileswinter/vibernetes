@@ -21,16 +21,16 @@ allow = [
     "MPL-2.0",
 ]
 
-# The crypto seam: cryptography enters the tree through krusty-crypto only.
+# The crypto seam: cryptography enters the tree through v8s-crypto only.
 #
 # A `wrappers` entry lifts a ban only when every direct dependent of the banned
-# crate is listed. Listing krusty-crypto plus the third-party crates that
+# crate is listed. Listing v8s-crypto plus the third-party crates that
 # legitimately pull a primitive in therefore fails the check as soon as any
 # other workspace crate names the primitive itself. Never add a workspace crate
-# other than krusty-crypto to a wrappers list.
+# other than v8s-crypto to a wrappers list.
 #
 # cargo-deny cannot see which code builds a rustls configuration. That rustls
-# users take provider and suite policy from krusty-crypto is a review rule.
+# users take provider and suite policy from v8s-crypto is a review rule.
 [bans]
 multiple-versions = "warn"
 deny = [
@@ -41,45 +41,45 @@ deny = [
     { crate = "boring-sys", reason = "no OpenSSL derivatives" },
 
     # Providers.
-    { crate = "ring", wrappers = ["krusty-crypto", "rcgen", "rustls", "rustls-webpki"], reason = "use krusty-crypto" },
-    { crate = "aws-lc-rs", wrappers = ["krusty-crypto", "rcgen", "rustls", "rustls-webpki"], reason = "use krusty-crypto" },
-    { crate = "aws-lc-sys", wrappers = ["aws-lc-rs"], reason = "use krusty-crypto" },
-    { crate = "aws-lc-fips-sys", wrappers = ["aws-lc-rs"], reason = "use krusty-crypto" },
+    { crate = "ring", wrappers = ["v8s-crypto", "rcgen", "rustls", "rustls-webpki"], reason = "use v8s-crypto" },
+    { crate = "aws-lc-rs", wrappers = ["v8s-crypto", "rcgen", "rustls", "rustls-webpki"], reason = "use v8s-crypto" },
+    { crate = "aws-lc-sys", wrappers = ["aws-lc-rs"], reason = "use v8s-crypto" },
+    { crate = "aws-lc-fips-sys", wrappers = ["aws-lc-rs"], reason = "use v8s-crypto" },
 
     # AEAD and ciphers.
-    { crate = "chacha20poly1305", wrappers = ["krusty-crypto"], reason = "use krusty-crypto::seal" },
-    { crate = "aes-gcm", wrappers = ["krusty-crypto"], reason = "use krusty-crypto::seal" },
-    { crate = "chacha20", wrappers = ["krusty-crypto", "chacha20poly1305"], reason = "use krusty-crypto" },
-    { crate = "poly1305", wrappers = ["krusty-crypto", "chacha20poly1305"], reason = "use krusty-crypto" },
-    { crate = "aes", wrappers = ["krusty-crypto", "aes-gcm"], reason = "use krusty-crypto" },
+    { crate = "chacha20poly1305", wrappers = ["v8s-crypto"], reason = "use v8s-crypto::seal" },
+    { crate = "aes-gcm", wrappers = ["v8s-crypto"], reason = "use v8s-crypto::seal" },
+    { crate = "chacha20", wrappers = ["v8s-crypto", "chacha20poly1305"], reason = "use v8s-crypto" },
+    { crate = "poly1305", wrappers = ["v8s-crypto", "chacha20poly1305"], reason = "use v8s-crypto" },
+    { crate = "aes", wrappers = ["v8s-crypto", "aes-gcm"], reason = "use v8s-crypto" },
 
     # Signatures and key agreement.
-    { crate = "ed25519-dalek", wrappers = ["krusty-crypto"], reason = "use krusty-crypto" },
-    { crate = "curve25519-dalek", wrappers = ["krusty-crypto", "ed25519-dalek", "x25519-dalek"], reason = "use krusty-crypto" },
-    { crate = "x25519-dalek", wrappers = ["krusty-crypto"], reason = "use krusty-crypto" },
-    { crate = "ecdsa", wrappers = ["krusty-crypto", "p256", "p384"], reason = "use krusty-crypto" },
-    { crate = "p256", wrappers = ["krusty-crypto"], reason = "use krusty-crypto" },
-    { crate = "p384", wrappers = ["krusty-crypto"], reason = "use krusty-crypto" },
-    { crate = "rsa", wrappers = ["krusty-crypto"], reason = "use krusty-crypto" },
-    { crate = "jsonwebtoken", wrappers = ["krusty-crypto"], reason = "use krusty-crypto" },
+    { crate = "ed25519-dalek", wrappers = ["v8s-crypto"], reason = "use v8s-crypto" },
+    { crate = "curve25519-dalek", wrappers = ["v8s-crypto", "ed25519-dalek", "x25519-dalek"], reason = "use v8s-crypto" },
+    { crate = "x25519-dalek", wrappers = ["v8s-crypto"], reason = "use v8s-crypto" },
+    { crate = "ecdsa", wrappers = ["v8s-crypto", "p256", "p384"], reason = "use v8s-crypto" },
+    { crate = "p256", wrappers = ["v8s-crypto"], reason = "use v8s-crypto" },
+    { crate = "p384", wrappers = ["v8s-crypto"], reason = "use v8s-crypto" },
+    { crate = "rsa", wrappers = ["v8s-crypto"], reason = "use v8s-crypto" },
+    { crate = "jsonwebtoken", wrappers = ["v8s-crypto"], reason = "use v8s-crypto" },
 
     # Hashes, MACs and key derivation.
-    { crate = "sha1", wrappers = ["krusty-crypto"], reason = "use krusty-crypto" },
-    { crate = "sha2", wrappers = ["krusty-crypto", "ed25519-dalek", "p256", "p384", "rsa"], reason = "use krusty-crypto" },
-    { crate = "sha3", wrappers = ["krusty-crypto"], reason = "use krusty-crypto" },
-    { crate = "blake3", wrappers = ["krusty-crypto"], reason = "use krusty-crypto" },
+    { crate = "sha1", wrappers = ["v8s-crypto"], reason = "use v8s-crypto" },
+    { crate = "sha2", wrappers = ["v8s-crypto", "ed25519-dalek", "p256", "p384", "rsa"], reason = "use v8s-crypto" },
+    { crate = "sha3", wrappers = ["v8s-crypto"], reason = "use v8s-crypto" },
+    { crate = "blake3", wrappers = ["v8s-crypto"], reason = "use v8s-crypto" },
     { crate = "md-5", reason = "broken hash" },
-    { crate = "hmac", wrappers = ["krusty-crypto", "hkdf", "pbkdf2", "rfc6979"], reason = "use krusty-crypto" },
-    { crate = "hkdf", wrappers = ["krusty-crypto", "p256", "p384"], reason = "use krusty-crypto" },
-    { crate = "pbkdf2", wrappers = ["krusty-crypto"], reason = "use krusty-crypto" },
+    { crate = "hmac", wrappers = ["v8s-crypto", "hkdf", "pbkdf2", "rfc6979"], reason = "use v8s-crypto" },
+    { crate = "hkdf", wrappers = ["v8s-crypto", "p256", "p384"], reason = "use v8s-crypto" },
+    { crate = "pbkdf2", wrappers = ["v8s-crypto"], reason = "use v8s-crypto" },
 
     # Certificates.
-    { crate = "rcgen", wrappers = ["krusty-crypto"], reason = "use krusty-crypto" },
-    { crate = "rustls-webpki", wrappers = ["krusty-crypto", "rustls"], reason = "use krusty-crypto" },
+    { crate = "rcgen", wrappers = ["v8s-crypto"], reason = "use v8s-crypto" },
+    { crate = "rustls-webpki", wrappers = ["v8s-crypto", "rustls"], reason = "use v8s-crypto" },
 
     # Randomness and constant-time comparison.
-    { crate = "rand", wrappers = ["krusty-crypto", "num-bigint-dig"], reason = "use krusty-crypto for random" },
-    { crate = "subtle", wrappers = ["krusty-crypto", "aead", "aes-gcm", "crypto-bigint", "curve25519-dalek", "digest", "ed25519-dalek", "elliptic-curve", "ff", "group", "rfc6979", "rsa", "rustls", "sec1", "universal-hash"], reason = "use krusty-crypto for constant-time comparison" },
+    { crate = "rand", wrappers = ["v8s-crypto", "num-bigint-dig"], reason = "use v8s-crypto for random" },
+    { crate = "subtle", wrappers = ["v8s-crypto", "aead", "aes-gcm", "crypto-bigint", "curve25519-dalek", "digest", "ed25519-dalek", "elliptic-curve", "ff", "group", "rfc6979", "rsa", "rustls", "sec1", "universal-hash"], reason = "use v8s-crypto for constant-time comparison" },
 ]
 
 [sources]

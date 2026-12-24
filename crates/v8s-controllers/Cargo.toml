@@ -1,6 +1,6 @@
 [package]
-name = "krustynetes"
-description = "Krustynetes: a Kubernetes distribution in one binary"
+name = "v8s-controllers"
+description = "Built-in controllers"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

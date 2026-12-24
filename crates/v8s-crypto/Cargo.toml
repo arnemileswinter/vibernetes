@@ -1,5 +1,5 @@
 [package]
-name = "krusty-crypto"
+name = "v8s-crypto"
 description = "The only crate that names cryptographic primitives: algorithm ids, keys, signing, sealing, TLS policy"
 version.workspace = true
 edition.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 chacha20poly1305.workspace = true
-krusty-store = { path = "../krusty-store" }
+v8s-store = { path = "../v8s-store" }
 thiserror.workspace = true
 
 [dev-dependencies]

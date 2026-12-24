@@ -1,6 +1,6 @@
 [package]
-name = "krusty-proxy"
-description = "Service proxy (nftables)"
+name = "v8s-scheduler"
+description = "Pod scheduler"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

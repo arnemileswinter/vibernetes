@@ -1,5 +1,5 @@
 [package]
-name = "krusty-apiserver"
+name = "v8s-apiserver"
 description = "HTTP API server: authn, authz, admission, registry, CRDs, aggregation"
 version.workspace = true
 edition.workspace = true

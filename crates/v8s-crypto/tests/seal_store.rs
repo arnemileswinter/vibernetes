@@ -5,9 +5,9 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use krusty_crypto::alg::Aead;
-use krusty_crypto::seal::{Keyring, SealingKey};
-use krusty_store::{Backend, Batch, Config, Expect, Memory, Op, OpenError, Store};
+use v8s_crypto::alg::Aead;
+use v8s_crypto::seal::{Keyring, SealingKey};
+use v8s_store::{Backend, Batch, Config, Expect, Memory, Op, OpenError, Store};
 
 fn config(ring: Keyring) -> Config {
     Config {
@@ -21,7 +21,7 @@ fn key(id: &str, fill: u8) -> SealingKey {
     SealingKey::new(id, Aead::XChaCha20Poly1305, &[fill; 32]).unwrap()
 }
 
-fn records(disk: &Memory) -> Vec<krusty_store::Record> {
+fn records(disk: &Memory) -> Vec<v8s_store::Record> {
     let mut records = Vec::new();
     disk.clone()
         .load(&mut |record| records.push(record))

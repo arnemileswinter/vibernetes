@@ -4,15 +4,15 @@
   ...
 }:
 let
-  cfg = config.services.krustynetes;
+  cfg = config.services.vibernetes;
 in
 {
-  options.services.krustynetes = {
-    enable = lib.mkEnableOption "Krustynetes";
+  options.services.vibernetes = {
+    enable = lib.mkEnableOption "Vibernetes";
 
     package = lib.mkOption {
       type = lib.types.package;
-      description = "The krustynetes package to run.";
+      description = "The vibernetes package to run.";
     };
 
     role = lib.mkOption {
@@ -26,7 +26,7 @@ in
 
     dataDir = lib.mkOption {
       type = lib.types.path;
-      default = "/var/lib/krustynetes";
+      default = "/var/lib/vibernetes";
       description = "Directory holding all persistent state.";
     };
 
@@ -40,8 +40,8 @@ in
   config = lib.mkIf cfg.enable {
     systemd.tmpfiles.rules = [ "d ${cfg.dataDir} 0700 root root -" ];
 
-    systemd.services.krustynetes = {
-      description = "Krustynetes ${cfg.role}";
+    systemd.services.vibernetes = {
+      description = "Vibernetes ${cfg.role}";
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];

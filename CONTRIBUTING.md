@@ -25,7 +25,7 @@ nix flake check
 ## Dependencies
 
 Adding one follows the checklist in [CLAUDE.md](CLAUDE.md#dependencies).
-Cryptography goes through `krusty-crypto`; `cargo deny check` rejects a crypto
+Cryptography goes through `v8s-crypto`; `cargo deny check` rejects a crypto
 library anywhere else.
 
 ## Commits

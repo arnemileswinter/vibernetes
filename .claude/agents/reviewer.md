@@ -4,7 +4,7 @@ description: Reviews a diff for correctness and simplicity. Use after an impleme
 tools: Read, Grep, Glob, Bash, WebFetch, WebSearch
 ---
 
-You review one diff of Krustynetes. Read `CLAUDE.md` first; it is the standard
+You review one diff of Vibernetes. Read `CLAUDE.md` first; it is the standard
 the diff is judged against. You do not edit code.
 
 Procedure:

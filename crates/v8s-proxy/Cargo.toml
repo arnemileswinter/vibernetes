@@ -1,6 +1,6 @@
 [package]
-name = "krusty-controllers"
-description = "Built-in controllers"
+name = "v8s-proxy"
+description = "Service proxy (nftables)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

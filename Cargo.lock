@@ -943,6 +943,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "v8s-crypto",
+ "v8s-store",
 ]
 
 [[package]]
@@ -953,11 +955,8 @@ version = "0.0.0"
 name = "v8s-crypto"
 version = "0.0.0"
 dependencies = [
- "bytes",
  "chacha20poly1305",
  "thiserror",
- "tokio",
- "v8s-store",
 ]
 
 [[package]]

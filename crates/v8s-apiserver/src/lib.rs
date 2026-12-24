@@ -2,5 +2,6 @@
 
 mod der;
 pub mod pki;
+pub mod sealer;
 
 pub use der::DerError;

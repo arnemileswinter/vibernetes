@@ -43,6 +43,29 @@ When goals conflict, the higher one wins.
 - Target baseline x86-64 and aarch64. Do not raise `target-cpu` or require
   x86-64-v2 features.
 
+### Source layout
+
+- One crate per component, one module per feature. A module's top file starts
+  with its public surface.
+- One strategy file per resource, one file or module per controller, one file
+  per admission plugin, each named after what it implements.
+- No `utils`, `common` or `helpers` modules. A function lives with the type it
+  serves.
+- Keep each crate's public API small and re-export it from `lib.rs`.
+- Crate dependency direction is fixed (`docs/architecture.md` § Source
+  layout). Do not add an edge.
+
+### Dependencies
+
+Before adding one:
+
+- State the reason and what it replaces.
+- Check that it is maintained and has no open advisory.
+- Its licence is on the allow list in `deny.toml`.
+- Declare it in `[workspace.dependencies]` with `default-features = false`
+  and only the features used.
+- `cargo deny check` is green.
+
 ### Memory
 
 - Never hold deserialised objects where serialised bytes suffice.
@@ -52,6 +75,8 @@ When goals conflict, the higher one wins.
 ### Security
 
 - TLS everywhere. Deny by default. Least privilege.
+- All cryptography goes through `krusty-crypto`. No other crate depends on a
+  crypto library.
 - Compare secrets in constant time. No secrets in logs.
 - Validate all input at the API boundary.
 
@@ -60,7 +85,7 @@ When goals conflict, the higher one wins.
 - Conventional Commits: `feat(scope):`, `fix(scope):`, `docs:`, `test:`,
   `refactor:`, `perf:`, `build:`, `ci:`, `chore:`. Scope is the crate's short
   name (`store`, `api`, `apiserver`, `controllers`, `scheduler`, `node`,
-  `proxy`, `bin`) or `nix`.
+  `proxy`, `crypto`, `bin`) or `nix`.
 - Small atomic commits. Linear history: rebase, no merge commits.
 - Work on short-lived branches in git worktrees.
 - Never commit generated or scratch files.
@@ -87,10 +112,9 @@ Machine constraints:
   also not in worktrees, and never run cargo outside the dev shell.
 - Keep debug info lean: the dev profile uses line tables only and none for
   dependencies. Do not raise it.
-- Disk is scarce. Do not `nix build` the Rust package locally (it duplicates
-  every dependency in the Nix store); CI does that. Check free space before
-  anything large.
-- Builds share the machine with other agents: pass `-j2` to cargo.
+- When the machine is shared or small, pass `-j2` to cargo.
+- When disk is tight, do not `nix build` the Rust package locally (it
+  duplicates every dependency in the Nix store); CI does that.
 - nixpkgs is pinned in `flake.nix`; the toolchain comes from it. No overlays,
   no further flake inputs.
 

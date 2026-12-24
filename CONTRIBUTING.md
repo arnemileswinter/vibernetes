@@ -22,6 +22,12 @@ cargo deny check
 nix flake check
 ```
 
+## Dependencies
+
+Adding one follows the checklist in [CLAUDE.md](CLAUDE.md#dependencies).
+Cryptography goes through `krusty-crypto`; `cargo deny check` rejects a crypto
+library anywhere else.
+
 ## Commits
 
 Use [Conventional Commits](https://www.conventionalcommits.org/). release-please
@@ -30,7 +36,7 @@ derives version numbers and the changelog from them, so the type matters:
 - `feat(scope): ...` for a user-visible capability, `fix(scope): ...` for a bug fix.
 - `docs`, `test`, `refactor`, `perf`, `build`, `ci`, `chore` for everything else.
 - The scope is the crate's short name: `store`, `api`, `apiserver`,
-  `controllers`, `scheduler`, `node`, `proxy`, `bin`; or `nix`.
+  `controllers`, `scheduler`, `node`, `proxy`, `crypto`, `bin`; or `nix`.
 - Mark a breaking change with `!` after the scope and a `BREAKING CHANGE:` footer.
 
 Keep commits small and atomic. History is linear: rebase on `main`, no merge

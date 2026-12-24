@@ -37,6 +37,7 @@ In-process callers use the same `registry` entry point as HTTP requests, with a 
 
 | Crate | Owns | Must not |
 |---|---|---|
+| `krusty-crypto` | Algorithm identifiers, key generation, signing and verification over key sets, random, constant-time compare, the rustls provider and suite policy, `seal` | Do I/O or know Kubernetes |
 | `krusty-store` | Revisioned key-value state, compare-and-swap, range at a revision, watch, TTL, durability classes, encryption at rest | Know what a Kubernetes object is |
 | `krusty-api` | The type system: schema tables, object metadata, validation, pruning, defaulting hooks, selectors, quantities, patch, server-side apply, JSON⇄protobuf | Do I/O |
 | `krusty-apiserver` | TLS, authn, authz, admission, registry, CRDs, aggregation, discovery, OpenAPI, watch serving, PKI | Contain controller logic |
@@ -49,6 +50,23 @@ In-process callers use the same `registry` entry point as HTTP requests, with a 
 `krusty-controllers`, `krusty-scheduler`, `krusty-node` and `krusty-proxy` depend on one `Client` trait defined in `krusty-api` (get, list, watch, create, update, patch, delete, subresources). The server implements it in-process over the registry; agents implement it over HTTP/2. No component can tell which one it has.
 
 `krusty-api` logic (selectors, patch, apply, validation, quantities, transcoding) is pure: no I/O, no clock, no global state. Keep it `alloc`-only where that costs nothing.
+
+## Source layout
+
+- One crate per component, one module per feature. A module's top file starts with its public surface.
+- A resource's behaviour lives in exactly one strategy file named after the resource. A controller lives in one file or module named after it. Admission plugins are one per file.
+- There are no `utils`, `common` or `helpers` modules; a function lives with the type it serves.
+- Each crate's public API is small and re-exported from `lib.rs`.
+- The dependency direction is fixed and Cargo enforces it:
+
+```
+krusty-store ◄── krusty-crypto        krusty-api
+      └───────────────┼────────────────────┤
+               krusty-apiserver            ├── controllers, scheduler, node, proxy
+                      └──────── krustynetes ────────┘
+```
+
+`krusty-store` and `krusty-api` depend on no other crate of the tree. `krusty-crypto` depends on `krusty-store` only, to implement its sealing seam.
 
 ## Store
 
@@ -95,6 +113,14 @@ The registry is generic over tables and strategies. Adding a resource means addi
 - There is no network-reachable implicit admin. The admin kubeconfig is written to a root-only file on the server.
 - Request size, header size, connection count and watch count are limited. Audit logging never blocks a request.
 
+## Cryptography
+
+- Every primitive lives behind `krusty-crypto`. No other crate depends on a crypto library; `deny.toml` enforces it.
+- Algorithms are identifiers in data, not types in signatures.
+- `seal` is a versioned, self-describing AEAD envelope: format version, algorithm id, key id, ciphertext.
+- Every persisted or transmitted cryptographic artefact names its algorithm and its key. Verification and opening accept sets of keys and algorithms.
+- Algorithms, keys and CAs therefore rotate without a flag day: add the new one, verify both, reseal or reissue lazily, remove the old one.
+
 ## Node
 
 The node agent speaks CRI (`runtime.v1`, bindings generated from the vendored proto) to an unmodified containerd with crun and never embeds a runtime. The runtime owns images, sandboxes, CNI invocation and log files. The agent owns pod lifecycle, volumes, probes, hooks, environment, `/etc/hosts`, pod cgroups (cgroup v2 only), node status and the kubelet API.
@@ -121,3 +147,11 @@ Cluster DNS is CoreDNS, deployed by the server as an ordinary addon behind the `
 ## External interfaces
 
 Only upstream-defined interfaces are exposed: the Kubernetes API, CRI, CNI, and the kubelet API. Krustynetes adds no API groups and no annotations of its own.
+
+## Supply chain
+
+- Dependencies are minimal and audited by cargo-deny: advisories, licences, bans, sources.
+- `Cargo.lock` and `flake.lock` are committed; every build is from locked inputs.
+- A release carries static binaries for x86-64 and aarch64, a CycloneDX SBOM per binary, `SHA256SUMS`, and build provenance attestations.
+- Vendored upstream inputs (Kubernetes OpenAPI and proto, CRI proto) are versioned directories, replaced wholesale on a Kubernetes bump.
+- The response process is in [security.md](security.md).

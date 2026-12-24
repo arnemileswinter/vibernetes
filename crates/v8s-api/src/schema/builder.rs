@@ -288,9 +288,9 @@ impl<'d> Builder<'d> {
         }
         if let Some(additional) = s.get("additionalProperties") {
             let id = match additional {
-                // Values are kept but nothing inside them is known.
-                Value::Bool(true) => self.schema(&Value::Object(Map::new()))?,
-                Value::Bool(false) => NONE,
+                // Either way the keys are part of the schema and nothing
+                // inside their values is.
+                Value::Bool(_) => self.schema(&Value::Object(Map::new()))?,
                 schema => self.child("additionalProperties", schema, &mut extra)?,
             };
             if kind == Kind::Untyped {

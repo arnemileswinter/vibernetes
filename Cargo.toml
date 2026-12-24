@@ -18,6 +18,7 @@ http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["http1", "http2", "server-auto", "server-graceful", "tokio"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+regex-lite = { version = "0.1", default-features = false, features = ["std", "string"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"

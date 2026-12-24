@@ -10,13 +10,21 @@
 
 mod builder;
 mod builtin;
+mod default;
+mod prune;
+mod strict;
 mod table;
+mod validate;
 
 use serde_json::Value;
 
 pub use builder::SchemaError;
 pub use builtin::{Group, GroupVersion, Resource};
+pub use default::{apply_defaults, prune_nulls};
+pub use prune::{prune, prune_metadata};
+pub use strict::{StrictError, strict_errors};
 pub use table::{Kind, ListType, ProtoType, Tables};
+pub use validate::validate;
 
 use table::{Extra, NONE, Span, Str, field_flags, node_flags};
 
@@ -105,17 +113,30 @@ impl<'a> Schema<'a> {
         self.t.str(self.node().name)
     }
 
-    /// The declared fields, sorted by JSON name.
+    /// The node that describes this node's JSON objects: the schema inside a
+    /// schema-or kind, else the node itself.
+    fn object(self) -> Self {
+        match self.kind() {
+            Kind::SchemaOrBool | Kind::SchemaOrArray | Kind::SchemaOrStringArray => {
+                self.at(self.node().elem).unwrap_or(self)
+            }
+            _ => self,
+        }
+    }
+
+    /// The declared fields, sorted by JSON name. A schema-or kind has the
+    /// fields of its schema.
     pub fn fields(self) -> impl ExactSizeIterator<Item = Field<'a>> {
-        self.t.fields[self.node().fields.range()]
+        let t = self.t;
+        t.fields[self.object().node().fields.range()]
             .iter()
-            .map(move |f| Field { t: self.t, f })
+            .map(move |f| Field { t, f })
     }
 
     /// The declared field with this JSON name.
     #[must_use]
     pub fn field(self, name: &str) -> Option<Field<'a>> {
-        let fields = &self.t.fields[self.node().fields.range()];
+        let fields = &self.t.fields[self.object().node().fields.range()];
         let at = fields
             .binary_search_by(|f| self.t.str(f.name).cmp(name))
             .ok()?;
@@ -125,13 +146,12 @@ impl<'a> Schema<'a> {
         })
     }
 
-    /// The schema of array elements (list, untyped) or of the schema inside a
-    /// schema-or kind.
+    /// The schema of array elements.
     #[must_use]
     pub fn items(self) -> Option<Self> {
         match self.kind() {
-            Kind::Struct | Kind::Map => None,
-            _ => self.at(self.node().elem),
+            Kind::List | Kind::Untyped | Kind::SchemaOrArray => self.at(self.node().elem),
+            _ => None,
         }
     }
 
@@ -144,6 +164,13 @@ impl<'a> Schema<'a> {
             Kind::Untyped => self.at(self.extra().additional),
             _ => None,
         }
+    }
+
+    /// Whether JSON objects of this node have declared or map keys, as
+    /// opposed to a node whose values are not objects or are free-form.
+    #[must_use]
+    pub fn describes_objects(self) -> bool {
+        matches!(self.object().kind(), Kind::Struct | Kind::Map)
     }
 
     /// The schema of the value under `key` in an object: the declared field,

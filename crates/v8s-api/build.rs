@@ -247,11 +247,14 @@ fn attach_proto(
         let span = builder.nodes[builder.named[name] as usize].fields;
         for at in span.range() {
             let json_name = builder.strs[builder.fields[at].name.range()].to_owned();
-            if json_name == "apiVersion" || json_name == "kind" {
-                continue;
-            }
-            let (path, field) = proto_path(messages, &message, &json_name, &properties)
-                .ok_or_else(|| format!("{name}.{json_name} has no protobuf field"))?;
+            let Some((path, field)) = proto_path(messages, &message, &json_name, &properties)
+            else {
+                // Type information is not part of a message; the envelope carries it.
+                if json_name == "apiVersion" || json_name == "kind" {
+                    continue;
+                }
+                return Err(format!("{name}.{json_name} has no protobuf field").into());
+            };
             let wrapped = messages.get(&field.ty).is_some_and(|fields| {
                 matches!(fields.as_slice(), [only] if only.repeated && only.name == "items")
             });

@@ -8,6 +8,9 @@ pub mod discovery;
 pub mod framework;
 pub mod namespace;
 pub mod replicaset;
+pub mod root_ca_publisher;
+pub mod serviceaccount;
+pub mod serviceaccount_token;
 
 /// The wall clock controllers stamp objects with and measure object ages against.
 pub type Now = Arc<dyn Fn() -> Time + Send + Sync>;

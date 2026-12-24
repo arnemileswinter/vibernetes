@@ -1,0 +1,135 @@
+//! Publishes the bundle that verifies the API server as the `kube-root-ca.crt` ConfigMap of
+//! every namespace and keeps it that way.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use k8s_openapi::api::core::v1::ConfigMap;
+use tokio::sync::watch;
+use v8s_api::client::cache::{ObjectKey, Store};
+use v8s_api::client::{Client, WriteOptions};
+use v8s_api::ident::{GroupVersionResource, ResourceScope};
+use v8s_api::status::Status;
+
+use crate::serviceaccount::namespace_is_terminating;
+
+pub(crate) const CONFIG_MAPS: GroupVersionResource =
+    GroupVersionResource::from_static("", "v1", "configmaps");
+
+pub const CONFIG_MAP_NAME: &str = "kube-root-ca.crt";
+const DATA_KEY: &str = "ca.crt";
+const DESCRIPTION_ANNOTATION: &str = "kubernetes.io/description";
+const DESCRIPTION: &str = "Contains a CA bundle that can be used to verify the kube-apiserver \
+                           when using internal endpoints such as the internal service IP or \
+                           kubernetes.default.svc. No other usage is guaranteed across \
+                           distributions of Kubernetes clusters.";
+
+/// What the ConfigMap has to become, or `None` when it already publishes `root_ca`.
+fn published(current: &ConfigMap, root_ca: &str) -> Option<ConfigMap> {
+    let data = BTreeMap::from([(DATA_KEY.to_owned(), root_ca.to_owned())]);
+    let described = current
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(DESCRIPTION_ANNOTATION))
+        .is_some_and(|d| !d.is_empty());
+    if current.data.as_ref() == Some(&data) && described {
+        return None;
+    }
+    let mut new = current.clone();
+    new.data = Some(data);
+    new.metadata
+        .annotations
+        .get_or_insert_default()
+        .insert(DESCRIPTION_ANNOTATION.to_owned(), DESCRIPTION.to_owned());
+    Some(new)
+}
+
+fn encode(config_map: &ConfigMap) -> Result<Bytes, Status> {
+    serde_json::to_vec(config_map)
+        .map(Bytes::from)
+        .map_err(|e| Status::internal_error(format_args!("encoding request: {e}")))
+}
+
+pub struct RootCaPublisher {
+    client: Arc<dyn Client>,
+    config_maps: Arc<Store<ObjectKey>>,
+    /// PEM certificates. A new value is published to every namespace.
+    root_ca: watch::Receiver<Arc<str>>,
+}
+
+impl RootCaPublisher {
+    #[must_use]
+    pub fn new(
+        client: Arc<dyn Client>,
+        config_maps: Arc<Store<ObjectKey>>,
+        root_ca: watch::Receiver<Arc<str>>,
+    ) -> Self {
+        Self {
+            client,
+            config_maps,
+            root_ca,
+        }
+    }
+
+    /// Creates or corrects the ConfigMap of `namespace`.
+    ///
+    /// # Errors
+    /// When the write fails for another reason than the namespace being gone or terminating.
+    pub async fn sync(&self, namespace: &str) -> Result<(), Status> {
+        let root_ca = self.root_ca.borrow().clone();
+        let scope = ResourceScope::namespaced(CONFIG_MAPS, namespace);
+        let Some(current) = self
+            .config_maps
+            .get(&ObjectKey::new(namespace, CONFIG_MAP_NAME))
+        else {
+            let body = serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": CONFIG_MAP_NAME,
+                    "namespace": namespace,
+                    "annotations": {DESCRIPTION_ANNOTATION: DESCRIPTION},
+                },
+                "data": {DATA_KEY: &*root_ca},
+            });
+            return match self
+                .client
+                .create(
+                    &scope,
+                    Bytes::from(body.to_string()),
+                    &WriteOptions::default(),
+                )
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(status)
+                    if status.is_not_found()
+                        || status.is_already_exists()
+                        || namespace_is_terminating(&status) =>
+                {
+                    Ok(())
+                }
+                Err(status) => Err(status),
+            };
+        };
+        let current: ConfigMap = current
+            .decode()
+            .map_err(|e| Status::internal_error(format_args!("decoding ConfigMap: {e}")))?;
+        let Some(new) = published(&current, &root_ca) else {
+            return Ok(());
+        };
+        self.client
+            .update(
+                &scope.object(CONFIG_MAP_NAME),
+                encode(&new)?,
+                &WriteOptions::default(),
+            )
+            .await
+            .map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -37,12 +37,19 @@
         };
     in
     {
-      packages = forAllSystems (pkgs: rec {
-        vibernetes = mkPackage pkgs;
-        # Linked statically against musl; this is what a release ships.
-        vibernetes-static = mkPackage pkgs.pkgsStatic;
-        default = vibernetes;
-      });
+      packages = forAllSystems (
+        pkgs:
+        rec {
+          vibernetes = mkPackage pkgs;
+          # Linked statically against musl; this is what a release ships.
+          vibernetes-static = mkPackage pkgs.pkgsStatic;
+          default = vibernetes;
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
+          # Upstream conformance binaries at the Kubernetes version under test.
+          conformance-tools = pkgs.callPackage ./nix/conformance-tools.nix { };
+        }
+      );
 
       checks = forAllSystems (
         pkgs:

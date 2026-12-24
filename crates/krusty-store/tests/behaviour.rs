@@ -1,0 +1,819 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::await_holding_lock,
+    reason = "test helpers"
+)]
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use krusty_store::{
+    Backend, BackendError, Batch, Config, Expect, Memory, Op, OpenError, Range, RangeError, Record,
+    Revision, SealError, Sealer, Store, TxnError, WatchClosed, WatchError,
+};
+
+fn b(s: &str) -> Bytes {
+    Bytes::copy_from_slice(s.as_bytes())
+}
+
+fn put(key: &str, value: &str) -> Op {
+    Op::Put {
+        key: b(key),
+        value: b(value),
+        expect: Expect::Any,
+        ttl: None,
+    }
+}
+
+fn put_ttl(key: &str, value: &str, ttl: Duration) -> Op {
+    Op::Put {
+        key: b(key),
+        value: b(value),
+        expect: Expect::Any,
+        ttl: Some(ttl),
+    }
+}
+
+fn delete(key: &str) -> Op {
+    Op::Delete {
+        key: b(key),
+        expect: Expect::Any,
+    }
+}
+
+fn open(config: Config) -> Store {
+    Store::open(Box::new(Memory::new()), config).unwrap()
+}
+
+fn volatile() -> Config {
+    Config {
+        volatile_prefixes: vec![b("v/")],
+        ..Config::default()
+    }
+}
+
+fn keys(page: &krusty_store::Page) -> Vec<&[u8]> {
+    page.items.iter().map(|kv| &kv.key[..]).collect()
+}
+
+/// Wraps [`Memory`] to fail, stall and count commits on demand.
+#[derive(Clone, Default)]
+struct Faulty {
+    inner: Memory,
+    fail: Arc<AtomicBool>,
+    applies: Arc<AtomicUsize>,
+    gate: Arc<Mutex<()>>,
+}
+
+impl Backend for Faulty {
+    fn load(&mut self, sink: &mut dyn FnMut(Record)) -> Result<Revision, BackendError> {
+        self.inner.load(sink)
+    }
+
+    fn apply(&mut self, batch: &Batch) -> Result<(), BackendError> {
+        drop(self.gate.lock().unwrap());
+        self.applies.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(BackendError::new("disk on fire"));
+        }
+        self.inner.apply(batch)
+    }
+}
+
+#[tokio::test]
+async fn transaction_is_all_or_nothing() {
+    let store = open(Config::default());
+    let first = store.commit(vec![put("a", "1")]).await.unwrap();
+
+    let ops = vec![
+        put("b", "2"),
+        Op::Put {
+            key: b("a"),
+            value: b("3"),
+            expect: Expect::ModRevision(first + 7),
+            ttl: None,
+        },
+    ];
+    let Err(TxnError::Conflict {
+        op,
+        key,
+        current,
+        revision,
+    }) = store.commit(ops).await
+    else {
+        panic!("expected a conflict");
+    };
+    assert_eq!((op, key, revision), (1, b("a"), first));
+    assert_eq!(current.unwrap().bytes, b("1"));
+    assert_eq!(store.get(b"b"), None);
+    assert_eq!(store.revision(), first);
+
+    let second = store
+        .commit(vec![put("b", "2"), delete("a")])
+        .await
+        .unwrap();
+    assert_eq!(second, first + 1);
+    assert_eq!(store.get(b"b").unwrap().mod_revision, second);
+    assert_eq!(store.get(b"a"), None);
+}
+
+#[tokio::test]
+async fn update_keeps_create_revision_and_noop_keeps_revision() {
+    let store = open(Config::default());
+    let created = store.commit(vec![put("a", "1")]).await.unwrap();
+    let updated = store.commit(vec![put("a", "2")]).await.unwrap();
+    let value = store.get(b"a").unwrap();
+    assert_eq!(
+        (value.create_revision, value.mod_revision),
+        (created, updated)
+    );
+
+    assert_eq!(
+        store.commit(vec![delete("missing")]).await.unwrap(),
+        updated
+    );
+    assert_eq!(store.commit(Vec::new()).await.unwrap(), updated);
+    assert_eq!(store.revision(), updated);
+}
+
+#[tokio::test]
+async fn invalid_transactions_are_rejected() {
+    let store = open(volatile());
+    assert!(matches!(
+        store.commit(vec![put("", "x")]).await,
+        Err(TxnError::EmptyKey)
+    ));
+    let twice = vec![put("a", "1"), delete("a")];
+    assert!(matches!(
+        store.commit(twice).await,
+        Err(TxnError::DuplicateKey)
+    ));
+    let ttl = vec![put_ttl("durable", "1", Duration::from_secs(1))];
+    assert!(matches!(
+        store.commit(ttl).await,
+        Err(TxnError::TtlOnDurable)
+    ));
+    assert_eq!(store.count(b""), (0, store.revision()));
+}
+
+#[tokio::test]
+async fn pages_read_the_pinned_revision_while_writes_continue() {
+    let store = open(Config::default());
+    for i in 0..30 {
+        store
+            .commit(vec![put(&format!("p/{i:02}"), "old")])
+            .await
+            .unwrap();
+    }
+    store.commit(vec![put("q/other", "x")]).await.unwrap();
+    let full = store
+        .range(Range {
+            prefix: b"p/",
+            ..Range::default()
+        })
+        .unwrap();
+
+    let first = store
+        .range(Range {
+            prefix: b"p/",
+            limit: 7,
+            ..Range::default()
+        })
+        .unwrap();
+    assert_eq!(first.remaining, 23);
+    let mut items = first.items.clone();
+
+    let mut remaining = first.remaining;
+    let mut round = 0;
+    while remaining > 0 {
+        // Change keys on both sides of the cursor between pages.
+        store
+            .commit(vec![put(&format!("p/{:02}", round * 5), "new")])
+            .await
+            .unwrap();
+        store
+            .commit(vec![delete(&format!("p/{:02}", 29 - round))])
+            .await
+            .unwrap();
+        store
+            .commit(vec![put(&format!("p/{:02}x", 10 + round), "created")])
+            .await
+            .unwrap();
+        round += 1;
+
+        let after = items.last().unwrap().key.clone();
+        let range = Range {
+            prefix: b"p/",
+            after: Some(&after),
+            revision: Some(first.revision),
+            limit: 7,
+        };
+        let page = store.range(range).unwrap();
+        assert_eq!(page.revision, first.revision);
+        assert_eq!(page.remaining, remaining - page.items.len() as u64);
+        remaining = page.remaining;
+        items.extend(page.items);
+    }
+    assert_eq!(items, full.items);
+
+    let latest = store
+        .range(Range {
+            prefix: b"p/",
+            ..Range::default()
+        })
+        .unwrap();
+    assert_ne!(latest.items, full.items);
+    assert!(latest.revision > first.revision);
+}
+
+#[tokio::test]
+async fn unpinned_and_expired_revisions_are_compacted() {
+    let config = Config {
+        max_snapshots: 2,
+        snapshot_ttl: Duration::from_millis(60),
+        ..Config::default()
+    };
+    let store = open(config);
+    for i in 0..4 {
+        store
+            .commit(vec![put(&format!("p/{i}"), "x")])
+            .await
+            .unwrap();
+    }
+    let at = |revision| Range {
+        prefix: b"p/",
+        after: Some(b"p/0"),
+        revision: Some(revision),
+        limit: 1,
+    };
+
+    // A complete read pins nothing.
+    let whole = store
+        .range(Range {
+            prefix: b"p/",
+            ..Range::default()
+        })
+        .unwrap();
+    store.commit(vec![put("p/9", "x")]).await.unwrap();
+    let current = store.revision();
+    assert_eq!(
+        store.range(at(whole.revision)).unwrap_err(),
+        RangeError::Compacted { current }
+    );
+
+    // The third pin drops the oldest.
+    let mut pinned = Vec::new();
+    for i in 0..3 {
+        pinned.push(
+            store
+                .range(Range {
+                    prefix: b"p/",
+                    limit: 1,
+                    ..Range::default()
+                })
+                .unwrap(),
+        );
+        store
+            .commit(vec![put("p/9", &i.to_string())])
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        store.range(at(pinned[0].revision)),
+        Err(RangeError::Compacted { .. })
+    ));
+    assert_eq!(
+        keys(&store.range(at(pinned[1].revision)).unwrap()),
+        [b"p/1"]
+    );
+    assert_eq!(
+        keys(&store.range(at(pinned[2].revision)).unwrap()),
+        [b"p/1"]
+    );
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let current = store.revision();
+    let expired = store.range(at(pinned[2].revision)).unwrap_err();
+    assert_eq!(expired, RangeError::Compacted { current });
+    // Reading on from the same key at the current revision is what a fresh token does.
+    assert_eq!(keys(&store.range(at(current)).unwrap()), [b"p/1"]);
+
+    let future = store.range(at(current + 1)).unwrap_err();
+    assert_eq!(future, RangeError::FutureRevision { current });
+}
+
+#[tokio::test]
+async fn range_bounds() {
+    let store = open(Config::default());
+    for key in ["a", "a/1", "a/2", "a\u{ff}", "b/1"] {
+        store.commit(vec![put(key, "x")]).await.unwrap();
+    }
+    let range = |prefix: &'static str, after: Option<&'static str>| {
+        let after = after.map(str::as_bytes);
+        let page = store.range(Range {
+            prefix: prefix.as_bytes(),
+            after,
+            ..Range::default()
+        });
+        page.unwrap()
+            .items
+            .into_iter()
+            .map(|kv| String::from_utf8_lossy(&kv.key).into_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(range("a/", None), ["a/1", "a/2"]);
+    assert_eq!(range("a/", Some("a/1")), ["a/2"]);
+    assert_eq!(range("a/", Some("a/2")), Vec::<String>::new());
+    assert_eq!(range("a/", Some("a")), ["a/1", "a/2"]);
+    assert_eq!(range("a/", Some("b/0")), Vec::<String>::new());
+    assert_eq!(range("", Some("a/2")), ["a\u{ff}", "b/1"]);
+    assert_eq!(range("c", None), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn watch_filters_by_prefix_and_carries_previous_values() {
+    let store = open(Config::default());
+    let start = store.revision();
+    let mut watch = store.watch(b("a/"), start).unwrap();
+    assert_eq!(watch.progress(), Some(start));
+
+    store
+        .commit(vec![put("a/1", "one"), put("b/1", "other")])
+        .await
+        .unwrap();
+    let updated = store.commit(vec![put("a/1", "two")]).await.unwrap();
+    store.commit(vec![put("b/2", "other")]).await.unwrap();
+    let deleted = store.commit(vec![delete("a/1")]).await.unwrap();
+    assert_eq!(watch.progress(), None);
+
+    let create = watch.recv().await.unwrap();
+    assert_eq!(create.previous, None);
+    assert_eq!(create.current.as_ref().unwrap().bytes, b("one"));
+    let update = watch.recv().await.unwrap();
+    assert_eq!(update.revision, updated);
+    assert_eq!(update.previous, create.current);
+    let delete = watch.recv().await.unwrap();
+    assert_eq!((delete.revision, &delete.current), (deleted, &None));
+    assert_eq!(delete.previous, update.current);
+    assert_eq!(watch.progress(), Some(deleted));
+
+    // Progress moves with writes that do not match the prefix.
+    let other = store.commit(vec![put("b/3", "x")]).await.unwrap();
+    assert_eq!(watch.progress(), Some(other));
+
+    let future = store.watch(b("a/"), other + 1).err().unwrap();
+    assert_eq!(future, WatchError::FutureRevision { current: other });
+}
+
+#[tokio::test]
+async fn watch_older_than_the_ring_is_compacted() {
+    let store = open(Config {
+        ring_max_events: 4,
+        ..Config::default()
+    });
+    let start = store.revision();
+    let mut last = start;
+    for i in 0..3 {
+        // Two events per revision: a revision leaves the ring as a whole.
+        let ops = vec![put(&format!("a/{i}"), "x"), put(&format!("b/{i}"), "x")];
+        last = store.commit(ops).await.unwrap();
+    }
+    let error = store.watch(Bytes::new(), start).err().unwrap();
+    assert_eq!(
+        error,
+        WatchError::Compacted {
+            compacted: start + 1,
+            current: last
+        }
+    );
+
+    let mut watch = store.watch(Bytes::new(), start + 1).unwrap();
+    for want in [start + 2, start + 2, start + 3, start + 3] {
+        assert_eq!(watch.recv().await.unwrap().revision, want);
+    }
+    assert_eq!(watch.progress(), Some(last));
+}
+
+#[tokio::test]
+async fn ring_is_bounded_by_bytes() {
+    let store = open(Config {
+        ring_max_bytes: 10_000,
+        ..Config::default()
+    });
+    let start = store.revision();
+    let big = "x".repeat(4000);
+    for i in 0..4 {
+        store
+            .commit(vec![put(&format!("k/{i}"), &big)])
+            .await
+            .unwrap();
+    }
+    let Err(WatchError::Compacted { compacted, .. }) = store.watch(Bytes::new(), start) else {
+        panic!("expected compaction");
+    };
+    assert_eq!(compacted, start + 2);
+}
+
+#[tokio::test]
+async fn slow_watcher_is_closed_without_blocking_writes() {
+    let store = open(Config {
+        watch_queue: 3,
+        ..Config::default()
+    });
+    let start = store.revision();
+    let mut slow = store.watch(Bytes::new(), start).unwrap();
+    let other = store.watch(b("other/"), start).unwrap();
+    for i in 0..10 {
+        store
+            .commit(vec![put(&format!("k/{i}"), "x")])
+            .await
+            .unwrap();
+    }
+    for i in 0..3 {
+        assert_eq!(slow.recv().await.unwrap().key, b(&format!("k/{i}")));
+    }
+    assert_eq!(slow.progress(), None);
+    assert_eq!(slow.recv().await.unwrap_err(), WatchClosed::SlowConsumer);
+    assert_eq!(slow.progress(), None);
+
+    // A watcher with nothing to receive is unaffected, and replay is not limited by the queue.
+    assert_eq!(other.progress(), Some(store.revision()));
+    let mut replayed = store.watch(Bytes::new(), start).unwrap();
+    for _ in 0..10 {
+        replayed.recv().await.unwrap();
+    }
+    assert_eq!(replayed.progress(), Some(store.revision()));
+    drop(other);
+}
+
+#[tokio::test]
+async fn watcher_count_is_bounded_and_dropped_watchers_free_their_slot() {
+    let store = open(Config {
+        max_watchers: 2,
+        ..Config::default()
+    });
+    let first = store.watch(Bytes::new(), store.revision()).unwrap();
+    let _second = store.watch(Bytes::new(), store.revision()).unwrap();
+    let third = store.watch(Bytes::new(), store.revision()).err().unwrap();
+    assert_eq!(third, WatchError::TooManyWatchers);
+    drop(first);
+    store.watch(Bytes::new(), store.revision()).unwrap();
+}
+
+#[tokio::test]
+async fn ttl_expires_volatile_keys_with_a_delete_event() {
+    let store = open(volatile());
+    let mut watch = store.watch(b("v/"), store.revision()).unwrap();
+    let ttl = Duration::from_millis(60);
+    let written = store
+        .commit(vec![put_ttl("v/short", "x", ttl), put("v/forever", "x")])
+        .await
+        .unwrap();
+    store
+        .commit(vec![put_ttl("v/renewed", "x", ttl)])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    store
+        .commit(vec![put_ttl("v/renewed", "y", Duration::from_millis(500))])
+        .await
+        .unwrap();
+    store
+        .commit(vec![put_ttl("v/cleared", "x", ttl)])
+        .await
+        .unwrap();
+    store.commit(vec![put("v/cleared", "y")]).await.unwrap();
+
+    let mut expired = None;
+    while expired.is_none() {
+        let event = watch.recv().await.unwrap();
+        if event.current.is_none() {
+            expired = Some(event);
+        }
+    }
+    let expired = expired.unwrap();
+    assert_eq!(expired.key, b("v/short"));
+    assert_eq!(expired.previous.as_ref().unwrap().mod_revision, written);
+    assert_eq!(expired.revision, store.revision());
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let page = store
+        .range(Range {
+            prefix: b"v/",
+            ..Range::default()
+        })
+        .unwrap();
+    assert_eq!(keys(&page), [&b"v/cleared"[..], b"v/forever", b"v/renewed"]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(store.get(b"v/renewed"), None);
+}
+
+#[tokio::test]
+async fn volatile_keys_are_bounded() {
+    let store = open(Config {
+        volatile_max_bytes: 100,
+        ..volatile()
+    });
+    store
+        .commit(vec![put("v/a", &"x".repeat(60))])
+        .await
+        .unwrap();
+    let full = store.commit(vec![put("v/b", &"x".repeat(60))]).await;
+    assert!(matches!(full, Err(TxnError::VolatileFull)));
+    assert_eq!(store.get(b"v/b"), None);
+    // Durable keys do not count, and shrinking or replacing is always possible.
+    store
+        .commit(vec![put("d/a", &"x".repeat(500))])
+        .await
+        .unwrap();
+    store
+        .commit(vec![delete("v/a"), put("v/b", &"x".repeat(60))])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn restart_keeps_durable_keys_and_moves_past_every_old_revision() {
+    let disk = Memory::new();
+    let store = Store::open(Box::new(disk.clone()), volatile()).unwrap();
+    let created = store.commit(vec![put("d/a", "1")]).await.unwrap();
+    store.commit(vec![put("d/gone", "1")]).await.unwrap();
+    let updated = store
+        .commit(vec![put("d/a", "2"), delete("d/gone")])
+        .await
+        .unwrap();
+    let mut last = updated;
+    for i in 0..50 {
+        last = store
+            .commit(vec![put(&format!("v/{i}"), "lease")])
+            .await
+            .unwrap();
+    }
+    store.shutdown().await;
+    assert!(matches!(
+        store.commit(vec![put("d/a", "3")]).await,
+        Err(TxnError::Closed)
+    ));
+
+    let store = Store::open(Box::new(disk.clone()), volatile()).unwrap();
+    let value = store.get(b"d/a").unwrap();
+    assert_eq!(
+        (value.bytes, value.create_revision, value.mod_revision),
+        (b("2"), created, updated)
+    );
+    assert_eq!(store.count(b""), (1, store.revision()));
+    assert!(store.revision() > last);
+
+    // Nothing from before the restart can be watched from; a fresh list can.
+    let stale = store.watch(Bytes::new(), last).err().unwrap();
+    assert_eq!(
+        stale,
+        WatchError::Compacted {
+            compacted: store.revision(),
+            current: store.revision()
+        }
+    );
+    let mut watch = store.watch(Bytes::new(), store.revision()).unwrap();
+    let next = store.commit(vec![put("v/0", "lease")]).await.unwrap();
+    assert!(next > last);
+    assert_eq!(watch.recv().await.unwrap().previous, None);
+
+    // A restart without writes in between does not move the revision.
+    store.shutdown().await;
+    let store = Store::open(Box::new(disk.clone()), volatile()).unwrap();
+    let idle = store.revision();
+    assert!(idle > next);
+    store.shutdown().await;
+    let store = Store::open(Box::new(disk), volatile()).unwrap();
+    assert_eq!(store.revision(), idle);
+}
+
+#[tokio::test]
+async fn watch_ends_when_the_store_shuts_down() {
+    let store = open(Config::default());
+    let mut watch = store.watch(Bytes::new(), store.revision()).unwrap();
+    store.commit(vec![put("a", "1")]).await.unwrap();
+    store.shutdown().await;
+    assert_eq!(watch.recv().await.unwrap().key, b("a"));
+    assert_eq!(watch.recv().await.unwrap_err(), WatchClosed::StoreClosed);
+    let mut late = store.watch(Bytes::new(), store.revision()).unwrap();
+    assert_eq!(late.recv().await.unwrap_err(), WatchClosed::StoreClosed);
+    assert_eq!(store.get(b"a").unwrap().bytes, b("1"));
+}
+
+#[tokio::test]
+async fn backend_failure_is_an_error_and_leaves_no_trace() {
+    let backend = Faulty::default();
+    let store = Store::open(Box::new(backend.clone()), Config::default()).unwrap();
+    let first = store.commit(vec![put("a", "1")]).await.unwrap();
+    let mut watch = store.watch(Bytes::new(), first).unwrap();
+
+    backend.fail.store(true, Ordering::SeqCst);
+    let failed = store.commit(vec![put("a", "2"), put("b", "2")]).await;
+    assert!(matches!(failed, Err(TxnError::Backend(_))));
+    assert_eq!(store.revision(), first);
+    assert_eq!(store.get(b"a").unwrap().bytes, b("1"));
+    assert_eq!(store.get(b"b"), None);
+    assert_eq!(watch.progress(), Some(first));
+
+    backend.fail.store(false, Ordering::SeqCst);
+    let second = store.commit(vec![put("a", "3")]).await.unwrap();
+    assert_eq!(second, first + 1);
+    assert_eq!(watch.recv().await.unwrap().revision, second);
+}
+
+#[tokio::test]
+async fn commits_queued_during_a_slow_commit_share_the_next_one() {
+    let backend = Faulty::default();
+    let config = Config {
+        commit_queue: 64,
+        ..Config::default()
+    };
+    let store = Store::open(Box::new(backend.clone()), config).unwrap();
+    store.commit(vec![put("warm", "x")]).await.unwrap();
+    let before = backend.applies.load(Ordering::SeqCst);
+
+    let gate = backend.gate.lock().unwrap();
+    let commits: Vec<_> = (0..40)
+        .map(|i| {
+            let store = store.clone();
+            tokio::spawn(async move { store.commit(vec![put(&format!("k/{i}"), "x")]).await })
+        })
+        .collect();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    // The writer is stuck in the first commit; fill the queue until it overflows.
+    let mut overloaded = false;
+    for i in 0..200 {
+        match store
+            .clone()
+            .commit(vec![put(&format!("o/{i}"), "x")])
+            .now_or_pending()
+            .await
+        {
+            Some(Err(TxnError::Overloaded)) => {
+                overloaded = true;
+                break;
+            }
+            Some(other) => panic!("unexpected {other:?}"),
+            None => {}
+        }
+    }
+    assert!(overloaded);
+    drop(gate);
+
+    for commit in commits {
+        commit.await.unwrap().unwrap();
+    }
+    store.commit(vec![put("last", "x")]).await.unwrap();
+    let applies = backend.applies.load(Ordering::SeqCst) - before;
+    assert!(
+        applies <= 5,
+        "{applies} backend commits for over 100 transactions"
+    );
+}
+
+/// Polls a future once.
+trait NowOrPending: Future + Sized {
+    async fn now_or_pending(self) -> Option<Self::Output> {
+        let mut this = std::pin::pin!(self);
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(match this.as_mut().poll(cx) {
+                std::task::Poll::Ready(output) => Some(output),
+                std::task::Poll::Pending => None,
+            })
+        })
+        .await
+    }
+}
+
+impl<F: Future> NowOrPending for F {}
+
+/// Envelope: one key-id byte, then the plaintext with every byte XORed with the key id
+/// and the path length. Enough to tell sealed from plain and one key from another.
+struct ToySealer {
+    active: u8,
+}
+
+impl ToySealer {
+    fn mask(id: u8, path: &[u8]) -> u8 {
+        id ^ path.len() as u8
+    }
+}
+
+impl Sealer for ToySealer {
+    fn seal(&self, path: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+        let mask = Self::mask(self.active, path);
+        Ok(std::iter::once(self.active)
+            .chain(plaintext.iter().map(|b| b ^ mask))
+            .collect())
+    }
+
+    fn open(&self, path: &[u8], envelope: &[u8]) -> Result<Vec<u8>, SealError> {
+        match envelope.split_first() {
+            Some((id, body)) if *id <= self.active => {
+                Ok(body.iter().map(|b| b ^ Self::mask(*id, path)).collect())
+            }
+            _ => Err(SealError("unknown key")),
+        }
+    }
+
+    fn needs_reseal(&self, envelope: &[u8]) -> bool {
+        envelope.first() != Some(&self.active)
+    }
+}
+
+fn sealed(active: u8) -> Config {
+    Config {
+        sealer: Some(Arc::new(ToySealer { active })),
+        sealed_prefixes: vec![b("secrets/")],
+        ..Config::default()
+    }
+}
+
+fn stored(disk: &Memory, key: &str) -> Bytes {
+    let mut found = None;
+    disk.clone()
+        .load(&mut |record| {
+            if record.key == key.as_bytes() {
+                found = Some(record.value);
+            }
+        })
+        .unwrap();
+    found.unwrap()
+}
+
+#[tokio::test]
+async fn values_under_sealed_prefixes_reach_the_backend_sealed() {
+    let disk = Memory::new();
+    let store = Store::open(Box::new(disk.clone()), sealed(1)).unwrap();
+    let revision = store
+        .commit(vec![put("secrets/a", "hunter2"), put("plain/a", "hello")])
+        .await
+        .unwrap();
+    assert_eq!(store.get(b"secrets/a").unwrap().bytes, b("hunter2"));
+    let mut watch = store.watch(b("secrets/"), revision - 1).unwrap();
+    assert_eq!(
+        watch.recv().await.unwrap().current.as_ref().unwrap().bytes,
+        b("hunter2")
+    );
+    store.shutdown().await;
+
+    assert_eq!(stored(&disk, "plain/a"), b("hello"));
+    let envelope = stored(&disk, "secrets/a");
+    assert_eq!(envelope[0], 1);
+    assert!(!envelope.windows(7).any(|w| w == b"hunter2"));
+
+    let store = Store::open(Box::new(disk.clone()), sealed(1)).unwrap();
+    let value = store.get(b"secrets/a").unwrap();
+    assert_eq!((value.bytes, value.mod_revision), (b("hunter2"), revision));
+    store.shutdown().await;
+
+    // An envelope that cannot be opened fails the open and names the key.
+    let Err(OpenError::Unseal { key, .. }) = Store::open(Box::new(disk), sealed(0)) else {
+        panic!("expected an unseal error");
+    };
+    assert_eq!(key, b("secrets/a"));
+}
+
+#[tokio::test]
+async fn stale_envelopes_are_resealed_on_write_and_on_request() {
+    let disk = Memory::new();
+    let store = Store::open(Box::new(disk.clone()), sealed(1)).unwrap();
+    for key in ["secrets/a", "secrets/b", "secrets/c", "secrets/sub/d"] {
+        store.commit(vec![put(key, "old")]).await.unwrap();
+    }
+    store.shutdown().await;
+
+    let store = Store::open(Box::new(disk.clone()), sealed(2)).unwrap();
+    let before = store.revision();
+    let untouched = store.get(b"secrets/b").unwrap();
+    let mut watch = store.watch(Bytes::new(), before).unwrap();
+
+    // Any write seals with the active key.
+    store.commit(vec![put("secrets/a", "new")]).await.unwrap();
+    assert_eq!(stored(&disk, "secrets/a")[0], 2);
+    assert_eq!(stored(&disk, "secrets/b")[0], 1);
+
+    assert_eq!(store.reseal(b("secrets/sub/")).await.unwrap(), 1);
+    assert_eq!(stored(&disk, "secrets/sub/d")[0], 2);
+    assert_eq!(stored(&disk, "secrets/c")[0], 1);
+    assert_eq!(store.reseal(Bytes::new()).await.unwrap(), 2);
+    assert_eq!(stored(&disk, "secrets/b")[0], 2);
+    assert_eq!(stored(&disk, "secrets/c")[0], 2);
+    assert_eq!(store.reseal(Bytes::new()).await.unwrap(), 0);
+
+    // Resealing is invisible: same value, same revisions, no events.
+    assert_eq!(store.get(b"secrets/b").unwrap(), untouched);
+    assert_eq!(store.revision(), before + 1);
+    watch.recv().await.unwrap();
+    assert_eq!(watch.progress(), Some(before + 1));
+    store.shutdown().await;
+
+    let store = Store::open(Box::new(disk), sealed(2)).unwrap();
+    assert_eq!(store.get(b"secrets/b").unwrap(), untouched);
+    assert_eq!(store.reseal(Bytes::new()).await.unwrap(), 0);
+}

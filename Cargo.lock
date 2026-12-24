@@ -370,6 +370,11 @@ version = "0.0.0"
 [[package]]
 name = "krusty-store"
 version = "0.0.0"
+dependencies = [
+ "bytes",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "krustynetes"

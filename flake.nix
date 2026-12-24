@@ -80,9 +80,23 @@
               ''
                 cd ${rustSrc}
                 cargo fmt --all --check
-                nixfmt --check ${./flake.nix} ${./nix/module.nix}
+                nixfmt --check ${./flake.nix} ${./nix/module.nix} ${./nix/conformance-tools.nix} ${./nix/tests/cluster.nix}
                 touch $out
               '';
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
+          cluster = pkgs.testers.runNixOSTest (
+            import ./nix/tests/cluster.nix { module = self.nixosModules.default; }
+          );
+        }
+      );
+
+      # The dev-loop cluster runs the cargo-built binary and is driven by
+      # nix/tests/vm; see docs/testing.md.
+      legacyPackages.x86_64-linux.vm-cluster = nixpkgs.legacyPackages.x86_64-linux.testers.runNixOSTest (
+        import ./nix/tests/cluster.nix {
+          module = ./nix/module.nix;
+          dev = true;
         }
       );
 

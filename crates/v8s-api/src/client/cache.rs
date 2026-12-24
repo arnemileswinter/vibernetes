@@ -14,8 +14,11 @@
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::{Future, poll_fn};
 use std::ops::RangeBounds;
+use std::pin::pin;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
+use std::task::Poll;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
@@ -249,18 +252,25 @@ pub async fn reflect<K: Ord + Clone>(
 ) {
     let mut retry = RETRY_MIN;
     loop {
-        let event = tokio::select! {
-            event = source.next() => event,
-            () = changes.closed() => return,
+        let event = {
+            let mut next = pin!(source.next());
+            let mut closed = pin!(changes.closed());
+            let raced = poll_fn(|cx| match closed.as_mut().poll(cx) {
+                Poll::Ready(()) => Poll::Ready(None),
+                Poll::Pending => next.as_mut().poll(cx).map(Some),
+            });
+            match raced.await {
+                Some(event) => event,
+                None => return,
+            }
         };
         let batch = match event {
             Ok(ListWatchEvent::Replace(objects)) => store.replace(objects),
             Ok(ListWatchEvent::Apply(object)) => vec![store.apply(object)],
             Ok(ListWatchEvent::Delete(object)) => store.delete(&object).into_iter().collect(),
             Err(_) => {
-                tokio::select! {
-                    () = tokio::time::sleep(retry) => {}
-                    () = changes.closed() => return,
+                if tokio::time::timeout(retry, changes.closed()).await.is_ok() {
+                    return;
                 }
                 retry = (retry * 2).min(RETRY_MAX);
                 continue;

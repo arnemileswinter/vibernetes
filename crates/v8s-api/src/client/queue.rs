@@ -268,10 +268,7 @@ impl<K: Hash + Eq + Clone> WorkQueue<K> {
             };
             match deadline {
                 Some(deadline) => {
-                    tokio::select! {
-                        () = notified => {}
-                        () = tokio::time::sleep_until(deadline) => {}
-                    }
+                    let _ = tokio::time::timeout_at(deadline, notified).await;
                 }
                 None => notified.await,
             }

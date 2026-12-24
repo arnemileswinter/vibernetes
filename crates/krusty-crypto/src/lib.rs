@@ -6,3 +6,4 @@
 //! algorithm or provider swap stays inside this crate. One file per concern.
 
 pub mod alg;
+pub mod seal;

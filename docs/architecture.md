@@ -13,7 +13,9 @@ vibernetes server   control plane + node agent in one process
 vibernetes agent    node agent + service proxy, joins a server
 ```
 
-Inside `server` all components share one object cache and call each other in-process. There are no informers over HTTP, no per-component caches and no leader election. The cluster has one control-plane node; replicated control planes are a non-goal.
+Inside `server` all components share one object cache and call each other in-process. There are no informers over HTTP and no per-component caches.
+
+A control plane is one server or an odd number of replicated servers. Replication happens in the store and nowhere else: the server that holds store leadership runs the controllers and the scheduler, so there is no separate leader election. Every server serves the API; a follower answers reads from its own state and forwards writes to the leader.
 
 ```
             HTTP/2 + TLS                     in-process
@@ -79,6 +81,7 @@ The store persists **current state and one revision counter**. It keeps no histo
 - Durability classes per key prefix: `durable` (acknowledged after fsync; writers are group-committed by one dedicated thread) and `volatile` (RAM only, bounded, TTL). Events are volatile. Leases are volatile and re-established after restart.
 - Values under configured prefixes (Secrets by default) are sealed with XChaCha20-Poly1305 before they reach the backend.
 - A store error is returned to the caller. The process never exits because the disk was slow.
+- The write path is a log: the writer turns each transaction into one self-contained, deterministic batch (keys, values, the revision it takes) and applies batches strictly in order. A single server applies its own log; replicated servers agree on the log by consensus before applying it, and a follower that applies the same batches holds the same state and emits the same watch events. Nothing outside the store depends on which of the two is in use.
 
 The backend is one trait with a small surface (get, range, atomic batch, snapshot). The on-disk engine behind it is chosen by benchmark on throttled storage; exactly one engine stays in the tree.
 

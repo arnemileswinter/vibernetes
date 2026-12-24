@@ -6,6 +6,7 @@ pub mod intstr;
 pub mod meta;
 pub mod quantity;
 pub mod schema;
+pub mod selector;
 pub mod status;
 pub mod time;
 pub mod value;

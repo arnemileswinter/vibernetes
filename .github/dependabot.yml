@@ -1,14 +1,40 @@
 version: 2
 updates:
+  # Patch updates and security updates merge themselves once CI is green
+  # (workflows/dependabot-auto-merge.yml). `fix(deps)` makes them releasable.
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    allow:
+      - dependency-type: all
     commit-message:
-      prefix: build
+      prefix: fix(deps)
+    groups:
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      cargo-patch:
+        applies-to: version-updates
+        update-types: [patch]
+      cargo-minor:
+        applies-to: version-updates
+        update-types: [minor]
+
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     commit-message:
-      prefix: ci
+      prefix: ci(deps)
+    groups:
+      actions-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      actions:
+        applies-to: version-updates
+        patterns: ["*"]

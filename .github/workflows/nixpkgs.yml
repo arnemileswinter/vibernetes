@@ -1,0 +1,52 @@
+name: nixpkgs
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: nixpkgs
+  cancel-in-progress: false
+
+env:
+  CHANNEL: nixos-26.11
+  BRANCH: automation/nixpkgs
+
+jobs:
+  # flake.nix pins nixpkgs by revision, which Dependabot does not rewrite.
+  # This moves the pin to the head of the channel and opens a pull request.
+  bump:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
+          persist-credentials: true # pushes below
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: |
+          pin='github:NixOS/nixpkgs/[0-9a-f]{40}'
+          [[ $(grep -cE "$pin" flake.nix) == 1 ]]
+          new=$(git ls-remote https://github.com/NixOS/nixpkgs "refs/heads/$CHANNEL" | cut -f1)
+          [[ $new =~ ^[0-9a-f]{40}$ ]]
+          sed -i -E "s#$pin#github:NixOS/nixpkgs/$new#" flake.nix
+          if git diff --quiet flake.nix; then
+            exit 0
+          fi
+          nix flake lock
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$BRANCH"
+          git commit -m "build(nix): bump nixpkgs to ${new::12}" flake.nix flake.lock
+          git push --force origin "$BRANCH"
+          if [[ -z $(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number') ]]; then
+            gh pr create --head "$BRANCH" --fill \
+              --body "Moves the nixpkgs pin to the head of \`$CHANNEL\`. This changes the toolchain: review the CI result before merging."
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}

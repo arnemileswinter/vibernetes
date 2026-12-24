@@ -1,0 +1,205 @@
+//! Events about pods and the node, as `v1` Event objects.
+//!
+//! Recording never blocks and never fails the caller: events go through a bounded queue to
+//! one task that writes them, and are dropped when the queue is full or the API refuses them.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use k8s_openapi::api::core::v1::{Event, EventSource, ObjectReference};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use tokio::sync::mpsc;
+use v8s_api::client::{Client, Patch, WriteOptions};
+use v8s_api::ident::ResourceScope;
+
+use crate::Clock;
+use crate::api::{self, EVENTS};
+
+/// Events waiting to be written.
+const QUEUE_CAPACITY: usize = 256;
+/// Recently written events remembered so that a repetition bumps a count instead of
+/// creating another object.
+const DEDUP_CAPACITY: usize = 256;
+
+pub(crate) const NORMAL: &str = "Normal";
+#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod workers"))]
+pub(crate) const WARNING: &str = "Warning";
+
+struct Record {
+    object: ObjectReference,
+    type_: &'static str,
+    reason: String,
+    message: String,
+    unix_nanos: i64,
+}
+
+#[derive(Clone)]
+pub(crate) struct EventRecorder {
+    queue: mpsc::Sender<Record>,
+    clock: Clock,
+}
+
+struct Written {
+    key: (String, String, &'static str, String, String),
+    namespace: String,
+    name: String,
+    count: i32,
+}
+
+impl EventRecorder {
+    /// The recorder and the task that writes its events; the task ends when every clone of
+    /// the recorder is gone.
+    pub(crate) fn new(
+        client: Arc<dyn Client>,
+        clock: Clock,
+        node_name: &str,
+    ) -> (Self, impl Future<Output = ()> + Send + 'static) {
+        let (queue, records) = mpsc::channel(QUEUE_CAPACITY);
+        let recorder = Self { queue, clock };
+        (
+            recorder,
+            write_events(client, records, node_name.to_owned()),
+        )
+    }
+
+    pub(crate) fn record(
+        &self,
+        object: &ObjectReference,
+        type_: &'static str,
+        reason: &str,
+        message: impl Into<String>,
+    ) {
+        let record = Record {
+            object: object.clone(),
+            type_,
+            reason: reason.to_owned(),
+            message: message.into(),
+            unix_nanos: self.clock.unix_nanos(),
+        };
+        if self.queue.try_send(record).is_err() {
+            tracing::debug!(reason, "event dropped: queue full");
+        }
+    }
+}
+
+async fn write_events(client: Arc<dyn Client>, mut records: mpsc::Receiver<Record>, node: String) {
+    let mut written: VecDeque<Written> = VecDeque::with_capacity(DEDUP_CAPACITY);
+    // Names carry the time of the event; two events in the same nanosecond still differ.
+    let mut last_suffix = 0;
+    while let Some(record) = records.recv().await {
+        let key = (
+            record.object.uid.clone().unwrap_or_default(),
+            record.object.field_path.clone().unwrap_or_default(),
+            record.type_,
+            record.reason.clone(),
+            record.message.clone(),
+        );
+        let last = api::time_from_nanos(record.unix_nanos);
+        if let Some(seen) = written.iter_mut().find(|w| w.key == key) {
+            seen.count += 1;
+            let patch = serde_json::json!({"count": seen.count, "lastTimestamp": last});
+            let target = ResourceScope::namespaced(EVENTS, seen.namespace.as_str())
+                .object(seen.name.as_str());
+            let patch = Patch::merge(patch.to_string());
+            if let Err(error) = client.patch(&target, patch, &WriteOptions::default()).await {
+                tracing::debug!(%error, "event update failed");
+            }
+            continue;
+        }
+        let namespace = match record.object.namespace.as_deref() {
+            None | Some("") => "default".to_owned(),
+            Some(namespace) => namespace.to_owned(),
+        };
+        last_suffix = record.unix_nanos.max(last_suffix + 1);
+        let name = format!(
+            "{}.{last_suffix:x}",
+            record.object.name.as_deref().unwrap_or_default()
+        );
+        let event = Event {
+            metadata: ObjectMeta {
+                name: Some(name.clone()),
+                namespace: Some(namespace.clone()),
+                ..ObjectMeta::default()
+            },
+            involved_object: record.object,
+            reason: Some(record.reason),
+            message: Some(record.message),
+            type_: Some(record.type_.to_owned()),
+            source: Some(EventSource {
+                component: Some("kubelet".to_owned()),
+                host: Some(node.clone()),
+            }),
+            reporting_component: Some("kubelet".to_owned()),
+            reporting_instance: Some(node.clone()),
+            first_timestamp: Some(last.clone()),
+            last_timestamp: Some(last),
+            count: Some(1),
+            ..Event::default()
+        };
+        let scope = ResourceScope::namespaced(EVENTS, namespace.as_str());
+        match api::create(&*client, &scope, &event).await {
+            Ok(_) => {
+                if written.len() == DEDUP_CAPACITY {
+                    written.pop_front();
+                }
+                written.push_back(Written {
+                    key,
+                    namespace,
+                    name,
+                    count: 1,
+                });
+            }
+            Err(error) => tracing::debug!(%error, "event dropped"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use v8s_api::client::ListOptions;
+    use v8s_api::client::fake::FakeClient;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_events_are_counted() {
+        let client: Arc<dyn Client> = Arc::new(FakeClient::new());
+        let (recorder, task) = EventRecorder::new(client.clone(), Clock::starting_at(100), "n1");
+        let task = tokio::spawn(task);
+        let object = ObjectReference {
+            kind: Some("Pod".to_owned()),
+            namespace: Some("ns".to_owned()),
+            name: Some("web".to_owned()),
+            uid: Some("u1".to_owned()),
+            ..ObjectReference::default()
+        };
+        recorder.record(&object, WARNING, "BackOff", "Back-off restarting");
+        recorder.record(&object, WARNING, "BackOff", "Back-off restarting");
+        recorder.record(&object, NORMAL, "Pulled", "done");
+        drop(recorder);
+        task.await.unwrap();
+
+        let scope = ResourceScope::namespaced(EVENTS, "ns");
+        let list = client.list(&scope, &ListOptions::default()).await.unwrap();
+        let mut events: Vec<Event> = list.items.iter().map(|o| o.decode().unwrap()).collect();
+        events.sort_by_key(|e| e.reason.clone());
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].reason.as_deref(), Some("BackOff"));
+        assert_eq!(events[0].count, Some(2));
+        assert_eq!(events[0].type_.as_deref(), Some("Warning"));
+        assert_eq!(
+            events[0].source.as_ref().unwrap().host.as_deref(),
+            Some("n1")
+        );
+        assert_eq!(events[0].involved_object.uid.as_deref(), Some("u1"));
+        assert!(
+            events[0]
+                .metadata
+                .name
+                .as_ref()
+                .unwrap()
+                .starts_with("web.")
+        );
+        assert_eq!(events[1].count, Some(1));
+    }
+}

@@ -22,6 +22,7 @@ prost = { version = "0.14", default-features = false, features = ["derive", "std
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 regex-lite = { version = "0.1", default-features = false, features = ["std", "string"] }
 ring = "0.17"
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }

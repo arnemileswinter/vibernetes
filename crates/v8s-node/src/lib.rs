@@ -1,8 +1,16 @@
 //! Node agent: CRI, pod lifecycle, volumes, probes, streaming.
 
+mod agent;
+mod api;
 mod clock;
+mod config;
 pub mod cri;
+mod events;
+pub mod node;
 mod pod;
+mod sys;
 mod volume;
 
+pub use agent::Agent;
 pub use clock::Clock;
+pub use config::{Config, KUBERNETES_VERSION, Reserved, Taint};

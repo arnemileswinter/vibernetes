@@ -1,0 +1,324 @@
+use std::net::IpAddr;
+
+use v8s_api::client::fake::FakeClient;
+use v8s_api::time::Time;
+
+use super::*;
+use crate::config::{Reserved, Taint as ConfigTaint};
+use crate::cri::fake::FakeRuntime;
+
+fn machine() -> Machine {
+    Machine {
+        cpus: 4,
+        memory_bytes: 1_014_532 * 1024,
+        ephemeral_storage_bytes: 16 * 1024 * 1024 * 1024,
+        machine_id: "mid".to_owned(),
+        system_uuid: "uuid".to_owned(),
+        boot_id: "boot".to_owned(),
+        kernel_version: "6.12.1".to_owned(),
+        os_image: "NixOS".to_owned(),
+    }
+}
+
+struct Fixture {
+    client: Arc<FakeClient>,
+    runtime: Arc<FakeRuntime>,
+    lifecycle: NodeLifecycle<FakeRuntime>,
+}
+
+fn fixture(configure: impl FnOnce(&mut Config)) -> Fixture {
+    let clock = Clock::starting_at(1_000_000);
+    let client = Arc::new(FakeClient::new());
+    client.set_now(Time::from_unix(1_000_000));
+    let runtime = FakeRuntime::new(clock);
+    let ip: IpAddr = "192.168.1.7".parse().unwrap();
+    let mut config = Config::new("n1", vec![ip]);
+    configure(&mut config);
+    let dyn_client: Arc<dyn Client> = client.clone();
+    let (events, task) = EventRecorder::new(dyn_client.clone(), clock, "n1");
+    tokio::spawn(task);
+    let lifecycle = NodeLifecycle::new(
+        dyn_client,
+        runtime.clone(),
+        clock,
+        Arc::new(config),
+        machine(),
+        Arc::new(RuntimeHealth::default()),
+        events,
+    );
+    Fixture {
+        client,
+        runtime,
+        lifecycle,
+    }
+}
+
+async fn node(client: &FakeClient) -> Node {
+    client
+        .get(&ResourceRef::cluster(NODES, "n1"))
+        .await
+        .unwrap()
+        .decode()
+        .unwrap()
+}
+
+fn condition<'a>(node: &'a Node, type_: &str) -> &'a NodeCondition {
+    node.status
+        .as_ref()
+        .unwrap()
+        .conditions
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|c| c.type_ == type_)
+        .unwrap()
+}
+
+#[test]
+fn quantities_are_canonical() {
+    assert_eq!(binary_quantity(1_014_532 * 1024).0, "1014532Ki");
+    assert_eq!(binary_quantity(1 << 30).0, "1Gi");
+    assert_eq!(binary_quantity(1000).0, "1000");
+    assert_eq!(binary_quantity(0).0, "0");
+    assert_eq!(cpu_quantity(4000).0, "4");
+    assert_eq!(cpu_quantity(3800).0, "3800m");
+}
+
+#[tokio::test(start_paused = true)]
+async fn registers_with_labels_capacity_and_conditions() {
+    let mut f = fixture(|config| {
+        config.system_reserved = Reserved {
+            cpu_millis: 200,
+            memory_bytes: 50 * 1024 * 1024,
+            ephemeral_storage_bytes: 1024 * 1024 * 1024,
+        };
+        config
+            .node_labels
+            .insert("role".to_owned(), "edge".to_owned());
+        config.register_with_taints.push(ConfigTaint {
+            key: "dedicated".to_owned(),
+            value: "x".to_owned(),
+            effect: "NoSchedule".to_owned(),
+        });
+    });
+    f.lifecycle.register().await.unwrap();
+    let node = node(&f.client).await;
+    let labels = node.metadata.labels.as_ref().unwrap();
+    assert_eq!(labels["kubernetes.io/hostname"], "n1");
+    assert_eq!(labels["kubernetes.io/os"], "linux");
+    assert_eq!(labels["kubernetes.io/arch"], architecture());
+    assert_eq!(labels["role"], "edge");
+    let taints = node.spec.as_ref().unwrap().taints.as_ref().unwrap();
+    assert_eq!(taints[0].key, "dedicated");
+
+    let status = node.status.as_ref().unwrap();
+    let capacity = status.capacity.as_ref().unwrap();
+    assert_eq!(capacity["cpu"].0, "4");
+    assert_eq!(capacity["memory"].0, "1014532Ki");
+    assert_eq!(capacity["pods"].0, "110");
+    assert_eq!(capacity["ephemeral-storage"].0, "16Gi");
+    let allocatable = status.allocatable.as_ref().unwrap();
+    assert_eq!(allocatable["cpu"].0, "3800m");
+    // 1014532Ki - 50Mi reserved - 100Mi eviction threshold.
+    assert_eq!(allocatable["memory"].0, "860932Ki");
+    assert_eq!(allocatable["ephemeral-storage"].0, "15Gi");
+    let addresses = status.addresses.as_ref().unwrap();
+    assert_eq!(addresses[0].type_, "InternalIP");
+    assert_eq!(addresses[0].address, "192.168.1.7");
+    assert_eq!(addresses[1].type_, "Hostname");
+    let info = status.node_info.as_ref().unwrap();
+    assert_eq!(info.container_runtime_version, "fake://1.2.3");
+    assert_eq!(info.kubelet_version, "v1.38.0");
+    assert_eq!(info.kernel_version, "6.12.1");
+    assert_eq!(
+        status
+            .daemon_endpoints
+            .as_ref()
+            .unwrap()
+            .kubelet_endpoint
+            .as_ref()
+            .unwrap()
+            .port,
+        10250
+    );
+    let types: Vec<&str> = status
+        .conditions
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|c| c.type_.as_str())
+        .collect();
+    assert_eq!(
+        types,
+        ["MemoryPressure", "DiskPressure", "PIDPressure", "Ready"]
+    );
+    assert_eq!(condition(&node, "Ready").status, "True");
+    assert_eq!(condition(&node, "MemoryPressure").status, "False");
+    assert_eq!(
+        condition(&node, "Ready").message.as_deref(),
+        Some("kubelet is posting ready status")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn adopts_an_existing_node_and_restores_its_labels() {
+    let mut f = fixture(|_| {});
+    let existing = serde_json::json!({
+        "apiVersion": "v1", "kind": "Node",
+        "metadata": {"name": "n1", "labels": {"kubernetes.io/hostname": "old", "keep": "me"}},
+        "spec": {"podCIDR": "10.1.0.0/24"},
+    });
+    api::create(&*f.lifecycle.client, &ResourceScope::all(NODES), &existing)
+        .await
+        .unwrap();
+    f.lifecycle.register().await.unwrap();
+    let node = node(&f.client).await;
+    let labels = node.metadata.labels.as_ref().unwrap();
+    assert_eq!(labels["kubernetes.io/hostname"], "n1");
+    assert_eq!(labels["keep"], "me");
+    assert_eq!(node.spec.unwrap().pod_cidr.as_deref(), Some("10.1.0.0/24"));
+    assert!(!f.lifecycle.node_uid.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_follows_the_runtime() {
+    let mut f = fixture(|_| {});
+    f.runtime.set_ready(true, false);
+    f.lifecycle.register().await.unwrap();
+    let ready = condition(&node(&f.client).await, "Ready").clone();
+    assert_eq!(ready.status, "False");
+    assert_eq!(ready.reason.as_deref(), Some("KubeletNotReady"));
+    assert_eq!(
+        ready.message.as_deref(),
+        Some(
+            "container runtime network not ready: NetworkReady=false reason:NotReady message:not ready"
+        )
+    );
+
+    tokio::time::advance(Duration::from_secs(20)).await;
+    f.runtime.set_ready(true, true);
+    f.lifecycle.check_runtime().await;
+    f.lifecycle.sync_status().await.unwrap();
+    let after = node(&f.client).await;
+    let now_ready = condition(&after, "Ready");
+    assert_eq!(now_ready.status, "True");
+    assert_ne!(now_ready.last_transition_time, ready.last_transition_time);
+    assert_eq!(
+        condition(&after, "MemoryPressure").last_transition_time,
+        ready.last_transition_time
+    );
+
+    // The runtime stops answering: down once the threshold has passed.
+    for _ in 0..8 {
+        f.runtime.fail_next(
+            "Status",
+            cri::RuntimeError::new(cri::ErrorKind::Unavailable, "gone"),
+        );
+    }
+    tokio::time::advance(Duration::from_secs(31)).await;
+    f.lifecycle.check_runtime().await;
+    f.lifecycle.sync_status().await.unwrap();
+    assert_eq!(
+        condition(&node(&f.client).await, "Ready")
+            .message
+            .as_deref(),
+        Some("container runtime is down")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unchanged_status_is_posted_only_at_the_report_period() {
+    let mut f = fixture(|_| {});
+    f.lifecycle.register().await.unwrap();
+    let registered = f.client.revision();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    f.lifecycle.check_runtime().await;
+    f.lifecycle.sync_status().await.unwrap();
+    assert_eq!(f.client.revision(), registered);
+
+    tokio::time::advance(Duration::from_secs(300)).await;
+    f.lifecycle.check_runtime().await;
+    f.lifecycle.sync_status().await.unwrap();
+    assert_eq!(f.client.revision(), registered + 1);
+    let node = node(&f.client).await;
+    assert_ne!(
+        condition(&node, "Ready").last_heartbeat_time,
+        condition(&node, "Ready").last_transition_time
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreign_status_fields_and_conditions_survive() {
+    let mut f = fixture(|_| {});
+    f.lifecycle.register().await.unwrap();
+    let target = ResourceRef::cluster(NODES, "n1");
+    let mut value: Value = f.client.get(&target).await.unwrap().decode().unwrap();
+    value["status"]["volumesAttached"] = serde_json::json!([{"name": "v", "devicePath": "/d"}]);
+    value["status"]["conditions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"type": "NetworkUnavailable", "status": "False"}));
+    api::update(&*f.lifecycle.client, &target.subresource("status"), &value)
+        .await
+        .unwrap();
+    f.runtime.set_ready(false, true);
+    f.lifecycle.check_runtime().await;
+    f.lifecycle.sync_status().await.unwrap();
+    let node = node(&f.client).await;
+    assert_eq!(condition(&node, "Ready").status, "False");
+    assert_eq!(condition(&node, "NetworkUnavailable").status, "False");
+    assert_eq!(node.status.unwrap().volumes_attached.unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lease_is_created_then_renewed() {
+    let mut f = fixture(|_| {});
+    f.lifecycle.register().await.unwrap();
+    f.lifecycle.renew_lease().await.unwrap();
+    let target = ResourceRef::namespaced(LEASES, "kube-node-lease", "n1");
+    let lease: Lease = f.client.get(&target).await.unwrap().decode().unwrap();
+    let spec = lease.spec.unwrap();
+    assert_eq!(spec.holder_identity.as_deref(), Some("n1"));
+    assert_eq!(spec.lease_duration_seconds, Some(40));
+    let owner = &lease.metadata.owner_references.unwrap()[0];
+    assert_eq!(owner.kind, "Node");
+    assert_eq!(owner.uid, f.lifecycle.node_uid);
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    f.lifecycle.renew_lease().await.unwrap();
+    let renewed: Lease = f.client.get(&target).await.unwrap().decode().unwrap();
+    assert_eq!(
+        renewed
+            .spec
+            .unwrap()
+            .renew_time
+            .unwrap()
+            .0
+            .duration_since(spec.renew_time.unwrap().0)
+            .as_secs(),
+        10
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_registers_heartbeats_and_reports_readiness_changes() {
+    let f = fixture(|_| {});
+    let (client, runtime) = (f.client.clone(), f.runtime.clone());
+    let task = tokio::spawn(f.lifecycle.run());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(condition(&node(&client).await, "Ready").status, "True");
+    let lease = ResourceRef::namespaced(LEASES, "kube-node-lease", "n1");
+    let first: Lease = client.get(&lease).await.unwrap().decode().unwrap();
+
+    runtime.set_ready(false, true);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(condition(&node(&client).await, "Ready").status, "False");
+
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let later: Lease = client.get(&lease).await.unwrap().decode().unwrap();
+    assert_ne!(
+        later.spec.unwrap().renew_time,
+        first.spec.unwrap().renew_time
+    );
+    task.abort();
+}

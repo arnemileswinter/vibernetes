@@ -1,0 +1,596 @@
+//! The Node object of this machine: registration, status, and the lease heartbeat.
+
+mod machine;
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
+use k8s_openapi::api::core::v1::{
+    DaemonEndpoint, Node, NodeAddress, NodeCondition, NodeDaemonEndpoints, NodeSpec, NodeStatus,
+    NodeSystemInfo, ObjectReference, Taint,
+};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
+use serde_json::Value;
+use tokio::time::Instant;
+use v8s_api::client::{Client, Result};
+use v8s_api::ident::{ResourceRef, ResourceScope};
+use v8s_api::status::Status;
+
+pub use self::machine::{Machine, architecture};
+use crate::Clock;
+use crate::api::{self, LEASES, NODES};
+use crate::config::{Config, KUBERNETES_VERSION};
+use crate::cri::{self, Runtime, v1};
+use crate::events::{self, EventRecorder};
+
+/// How often the node status is computed and the lease renewed.
+const UPDATE_PERIOD: Duration = Duration::from_secs(10);
+/// An unchanged status is still posted this often.
+const REPORT_PERIOD: Duration = Duration::from_secs(300);
+/// How often the runtime is asked for its status.
+const RUNTIME_CHECK_PERIOD: Duration = Duration::from_secs(5);
+/// A runtime that has not answered for this long is down.
+const RUNTIME_DOWN_AFTER: Duration = Duration::from_secs(30);
+const LEASE_DURATION_SECONDS: i32 = 40;
+const LEASE_NAMESPACE: &str = "kube-node-lease";
+const STATUS_UPDATE_RETRIES: usize = 5;
+
+/// What the last runtime status checks found, shared with everything that must not start
+/// work on a runtime that is not ready.
+#[derive(Debug, Default)]
+pub(crate) struct RuntimeHealth(Mutex<Health>);
+
+#[derive(Debug, Default)]
+struct Health {
+    last_answer: Option<Instant>,
+    runtime_error: Option<String>,
+    network_error: Option<String>,
+}
+
+fn condition_error(status: &v1::RuntimeStatus, name: &str, what: &str) -> Option<String> {
+    match status.conditions.iter().find(|c| c.r#type == name) {
+        Some(condition) if condition.status => None,
+        Some(c) => Some(format!(
+            "{what} not ready: {name}=false reason:{} message:{}",
+            c.reason, c.message
+        )),
+        None => Some(format!("{what} not ready: {name} is not set")),
+    }
+}
+
+impl RuntimeHealth {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Health> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn observe(&self, status: &cri::Result<v1::RuntimeStatus>) {
+        let Ok(status) = status else { return };
+        let mut health = self.lock();
+        health.last_answer = Some(Instant::now());
+        health.runtime_error = condition_error(status, "RuntimeReady", "container runtime");
+        health.network_error = condition_error(status, "NetworkReady", "container runtime network");
+    }
+
+    pub(crate) fn runtime_error(&self) -> Option<String> {
+        let health = self.lock();
+        match health.last_answer {
+            None => Some("container runtime status check may not have completed yet".to_owned()),
+            Some(at) if at.elapsed() >= RUNTIME_DOWN_AFTER => {
+                Some("container runtime is down".to_owned())
+            }
+            Some(_) => health.runtime_error.clone(),
+        }
+    }
+
+    pub(crate) fn network_error(&self) -> Option<String> {
+        self.lock().network_error.clone()
+    }
+}
+
+fn binary_quantity(bytes: u64) -> Quantity {
+    const SUFFIXES: [&str; 6] = ["Ki", "Mi", "Gi", "Ti", "Pi", "Ei"];
+    let mut value = bytes;
+    let mut suffix = "";
+    for next in SUFFIXES {
+        if value == 0 || !value.is_multiple_of(1024) {
+            break;
+        }
+        value /= 1024;
+        suffix = next;
+    }
+    Quantity(format!("{value}{suffix}"))
+}
+
+fn cpu_quantity(millis: u64) -> Quantity {
+    if millis.is_multiple_of(1000) {
+        Quantity((millis / 1000).to_string())
+    } else {
+        Quantity(format!("{millis}m"))
+    }
+}
+
+/// What the node offers to pods, in the units the agent computes with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Allocatable {
+    pub cpu_millis: u64,
+    pub memory_bytes: u64,
+    pub ephemeral_storage_bytes: u64,
+    pub pods: u32,
+}
+
+impl Allocatable {
+    pub(crate) fn of(config: &Config, machine: &Machine) -> Self {
+        let cpu = config.system_reserved.cpu_millis + config.kube_reserved.cpu_millis;
+        let memory = config.system_reserved.memory_bytes
+            + config.kube_reserved.memory_bytes
+            + config.eviction_memory_bytes;
+        let storage = config.system_reserved.ephemeral_storage_bytes
+            + config.kube_reserved.ephemeral_storage_bytes;
+        Self {
+            cpu_millis: (u64::from(machine.cpus) * 1000).saturating_sub(cpu),
+            memory_bytes: machine.memory_bytes.saturating_sub(memory),
+            ephemeral_storage_bytes: machine.ephemeral_storage_bytes.saturating_sub(storage),
+            pods: config.max_pods,
+        }
+    }
+}
+
+fn pressure_condition(type_: &str, reason: &str, message: &str) -> NodeCondition {
+    NodeCondition {
+        type_: type_.to_owned(),
+        status: "False".to_owned(),
+        reason: Some(reason.to_owned()),
+        message: Some(message.to_owned()),
+        ..NodeCondition::default()
+    }
+}
+
+/// Registers the node and keeps its status and lease current.
+pub struct NodeLifecycle<R> {
+    client: Arc<dyn Client>,
+    runtime: Arc<R>,
+    clock: Clock,
+    config: Arc<Config>,
+    machine: Machine,
+    health: Arc<RuntimeHealth>,
+    events: EventRecorder,
+    runtime_version: String,
+    node_uid: String,
+    last_report: Option<Instant>,
+}
+
+impl<R: Runtime> NodeLifecycle<R> {
+    pub(crate) fn new(
+        client: Arc<dyn Client>,
+        runtime: Arc<R>,
+        clock: Clock,
+        config: Arc<Config>,
+        machine: Machine,
+        health: Arc<RuntimeHealth>,
+        events: EventRecorder,
+    ) -> Self {
+        Self {
+            client,
+            runtime,
+            clock,
+            config,
+            machine,
+            health,
+            events,
+            runtime_version: String::new(),
+            node_uid: String::new(),
+            last_report: None,
+        }
+    }
+
+    fn node_ref(&self) -> ResourceRef {
+        ResourceRef::cluster(NODES, self.config.node_name.as_str())
+    }
+
+    fn object_reference(&self) -> ObjectReference {
+        ObjectReference {
+            kind: Some("Node".to_owned()),
+            name: Some(self.config.node_name.clone()),
+            uid: Some(self.config.node_name.clone()),
+            ..ObjectReference::default()
+        }
+    }
+
+    fn default_labels(&self) -> BTreeMap<String, String> {
+        let arch = architecture();
+        let mut labels = BTreeMap::from([
+            (
+                "kubernetes.io/hostname".to_owned(),
+                self.config.hostname.clone(),
+            ),
+            ("kubernetes.io/os".to_owned(), "linux".to_owned()),
+            ("kubernetes.io/arch".to_owned(), arch.to_owned()),
+            ("beta.kubernetes.io/os".to_owned(), "linux".to_owned()),
+            ("beta.kubernetes.io/arch".to_owned(), arch.to_owned()),
+        ]);
+        labels.extend(self.config.node_labels.clone());
+        labels
+    }
+
+    /// The conditions as of now. `previous` supplies the transition times of conditions
+    /// whose status did not change.
+    fn conditions(&self, previous: &[NodeCondition]) -> Vec<NodeCondition> {
+        let now = api::time(self.clock.unix_seconds());
+        let errors: Vec<String> = [self.health.runtime_error(), self.health.network_error()]
+            .into_iter()
+            .flatten()
+            .collect();
+        let ready = if errors.is_empty() {
+            NodeCondition {
+                type_: "Ready".to_owned(),
+                status: "True".to_owned(),
+                reason: Some("KubeletReady".to_owned()),
+                message: Some("kubelet is posting ready status".to_owned()),
+                ..NodeCondition::default()
+            }
+        } else {
+            NodeCondition {
+                type_: "Ready".to_owned(),
+                status: "False".to_owned(),
+                reason: Some("KubeletNotReady".to_owned()),
+                message: Some(if errors.len() == 1 {
+                    errors[0].clone()
+                } else {
+                    format!("[{}]", errors.join(", "))
+                }),
+                ..NodeCondition::default()
+            }
+        };
+        let mut conditions = vec![
+            pressure_condition(
+                "MemoryPressure",
+                "KubeletHasSufficientMemory",
+                "kubelet has sufficient memory available",
+            ),
+            pressure_condition(
+                "DiskPressure",
+                "KubeletHasNoDiskPressure",
+                "kubelet has no disk pressure",
+            ),
+            pressure_condition(
+                "PIDPressure",
+                "KubeletHasSufficientPID",
+                "kubelet has sufficient PID available",
+            ),
+            ready,
+        ];
+        for condition in &mut conditions {
+            let unchanged = previous
+                .iter()
+                .find(|p| p.type_ == condition.type_ && p.status == condition.status);
+            condition.last_transition_time = unchanged
+                .and_then(|p| p.last_transition_time.clone())
+                .or_else(|| Some(now.clone()));
+            condition.last_heartbeat_time = Some(now.clone());
+        }
+        conditions
+    }
+
+    fn status(&self, previous: &[NodeCondition]) -> NodeStatus {
+        let allocatable = Allocatable::of(&self.config, &self.machine);
+        let resources = |cpu: u64, memory: u64, storage: u64| {
+            BTreeMap::from([
+                ("cpu".to_owned(), cpu_quantity(cpu)),
+                ("memory".to_owned(), binary_quantity(memory)),
+                ("ephemeral-storage".to_owned(), binary_quantity(storage)),
+                (
+                    "pods".to_owned(),
+                    Quantity(self.config.max_pods.to_string()),
+                ),
+            ])
+        };
+        let mut addresses: Vec<NodeAddress> = self
+            .config
+            .node_ips
+            .iter()
+            .map(|ip| NodeAddress {
+                type_: "InternalIP".to_owned(),
+                address: ip.to_string(),
+            })
+            .collect();
+        addresses.push(NodeAddress {
+            type_: "Hostname".to_owned(),
+            address: self.config.hostname.clone(),
+        });
+        NodeStatus {
+            addresses: Some(addresses),
+            capacity: Some(resources(
+                u64::from(self.machine.cpus) * 1000,
+                self.machine.memory_bytes,
+                self.machine.ephemeral_storage_bytes,
+            )),
+            allocatable: Some(resources(
+                allocatable.cpu_millis,
+                allocatable.memory_bytes,
+                allocatable.ephemeral_storage_bytes,
+            )),
+            conditions: Some(self.conditions(previous)),
+            daemon_endpoints: Some(NodeDaemonEndpoints {
+                kubelet_endpoint: Some(DaemonEndpoint {
+                    port: self.config.kubelet_port,
+                }),
+            }),
+            node_info: Some(NodeSystemInfo {
+                machine_id: self.machine.machine_id.clone(),
+                system_uuid: self.machine.system_uuid.clone(),
+                boot_id: self.machine.boot_id.clone(),
+                kernel_version: self.machine.kernel_version.clone(),
+                os_image: self.machine.os_image.clone(),
+                container_runtime_version: self.runtime_version.clone(),
+                kubelet_version: KUBERNETES_VERSION.to_owned(),
+                kube_proxy_version: String::new(),
+                operating_system: "linux".to_owned(),
+                architecture: architecture().to_owned(),
+                ..NodeSystemInfo::default()
+            }),
+            ..NodeStatus::default()
+        }
+    }
+
+    async fn check_runtime(&mut self) {
+        self.health.observe(&self.runtime.status().await);
+        if self.runtime_version.is_empty() {
+            match self.runtime.version().await {
+                Ok(version) => {
+                    self.runtime_version =
+                        format!("{}://{}", version.runtime_name, version.runtime_version);
+                }
+                Err(error) => tracing::warn!(%error, "container runtime version unavailable"),
+            }
+        }
+    }
+
+    /// Creates the Node object, or adopts the existing one of this name after restoring the
+    /// labels the agent owns.
+    ///
+    /// # Errors
+    /// The `Status` of the request that failed; the caller retries.
+    pub async fn register(&mut self) -> Result<()> {
+        self.check_runtime().await;
+        let taints: Vec<Taint> = self
+            .config
+            .register_with_taints
+            .iter()
+            .map(|taint| Taint {
+                key: taint.key.clone(),
+                value: Some(taint.value.clone()).filter(|v| !v.is_empty()),
+                effect: taint.effect.clone(),
+                time_added: None,
+            })
+            .collect();
+        let node = Node {
+            metadata: ObjectMeta {
+                name: Some(self.config.node_name.clone()),
+                labels: Some(self.default_labels()),
+                annotations: Some(BTreeMap::from([(
+                    "volumes.kubernetes.io/controller-managed-attach-detach".to_owned(),
+                    "true".to_owned(),
+                )])),
+                ..ObjectMeta::default()
+            },
+            spec: Some(NodeSpec {
+                taints: Some(taints).filter(|t| !t.is_empty()),
+                ..NodeSpec::default()
+            }),
+            status: Some(self.status(&[])),
+        };
+        let scope = ResourceScope::all(NODES);
+        let registered = match api::create(&*self.client, &scope, &node).await {
+            Ok(created) => created,
+            Err(status) if status.is_already_exists() => {
+                let existing = self.client.get(&self.node_ref()).await?;
+                let mut value: Value = existing.decode().map_err(Status::internal_error)?;
+                let labels = &mut value["metadata"]["labels"];
+                let mut changed = false;
+                for (key, want) in self.default_labels() {
+                    if labels.get(&key).and_then(Value::as_str) != Some(want.as_str()) {
+                        labels[key] = Value::String(want);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    api::update(&*self.client, &self.node_ref(), &value).await?
+                } else {
+                    existing
+                }
+            }
+            Err(status) => return Err(status),
+        };
+        self.node_uid = registered.meta.uid.to_string();
+        self.last_report = Some(Instant::now());
+        tracing::info!(node = %self.config.node_name, "node registered");
+        Ok(())
+    }
+
+    /// Posts the node status when it changed or the report period has passed.
+    ///
+    /// # Errors
+    /// The `Status` of the last failed attempt.
+    pub async fn sync_status(&mut self) -> Result<()> {
+        let mut last_error = None;
+        for _ in 0..STATUS_UPDATE_RETRIES {
+            match self.try_sync_status().await {
+                Ok(()) => return Ok(()),
+                Err(status) => last_error = Some(status),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Status::internal_error("node status was not updated")))
+    }
+
+    async fn try_sync_status(&mut self) -> Result<()> {
+        let existing = self.client.get(&self.node_ref()).await?;
+        let mut value: Value = existing.decode().map_err(Status::internal_error)?;
+        let previous: Vec<NodeCondition> = value
+            .get("status")
+            .and_then(|s| s.get("conditions"))
+            .and_then(|c| serde_json::from_value(c.clone()).ok())
+            .unwrap_or_default();
+        let wanted = self.status(&previous);
+        let conditions = wanted.conditions.clone().unwrap_or_default();
+        for condition in &conditions {
+            let before = previous.iter().find(|p| p.type_ == condition.type_);
+            if condition.type_ == "Ready"
+                && before.is_some_and(|before| before.status != condition.status)
+            {
+                let reason = if condition.status == "True" {
+                    "NodeReady"
+                } else {
+                    "NodeNotReady"
+                };
+                self.events.record(
+                    &self.object_reference(),
+                    events::NORMAL,
+                    reason,
+                    format!("Node {} status is now: {reason}", self.config.node_name),
+                );
+            }
+        }
+
+        let before = value.get("status").cloned().unwrap_or(Value::Null);
+        let mut owned = serde_json::to_value(&wanted).map_err(Status::internal_error)?;
+        let Some(owned) = owned.as_object_mut() else {
+            return Err(Status::internal_error("node status is not an object"));
+        };
+        // Conditions of other writers stay; ours replace their previous versions in place.
+        let mut merged: Vec<Value> = before
+            .get("conditions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        merged.retain(|c| {
+            let type_ = c.get("type").and_then(Value::as_str).unwrap_or_default();
+            !conditions.iter().any(|ours| ours.type_ == type_)
+        });
+        if let Some(Value::Array(ours)) = owned.remove("conditions") {
+            merged.extend(ours);
+        }
+        let mut after = match before.clone() {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        after.append(owned);
+        after.insert("conditions".to_owned(), Value::Array(merged));
+        let after = Value::Object(after);
+
+        let report_due = self
+            .last_report
+            .is_none_or(|at| at.elapsed() >= REPORT_PERIOD);
+        if !report_due && without_heartbeats(&before) == without_heartbeats(&after) {
+            return Ok(());
+        }
+        value["status"] = after;
+        api::update(
+            &*self.client,
+            &self.node_ref().subresource("status"),
+            &value,
+        )
+        .await?;
+        self.node_uid = existing.meta.uid.to_string();
+        self.last_report = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Creates or renews the node's lease.
+    ///
+    /// # Errors
+    /// The `Status` of the request that failed; the next renewal tries again.
+    pub async fn renew_lease(&self) -> Result<()> {
+        let scope = ResourceScope::namespaced(LEASES, LEASE_NAMESPACE);
+        let target = scope.object(self.config.node_name.as_str());
+        let spec = LeaseSpec {
+            holder_identity: Some(self.config.node_name.clone()),
+            lease_duration_seconds: Some(LEASE_DURATION_SECONDS),
+            renew_time: Some(api::micro_time(self.clock.unix_nanos())),
+            ..LeaseSpec::default()
+        };
+        let owner = OwnerReference {
+            api_version: "v1".to_owned(),
+            kind: "Node".to_owned(),
+            name: self.config.node_name.clone(),
+            uid: self.node_uid.clone(),
+            ..OwnerReference::default()
+        };
+        match self.client.get(&target).await {
+            Ok(existing) => {
+                let mut lease: Lease = existing.decode().map_err(Status::internal_error)?;
+                lease.spec = Some(spec);
+                if lease.metadata.owner_references.is_none() {
+                    lease.metadata.owner_references = Some(vec![owner]);
+                }
+                api::update(&*self.client, &target, &lease).await?;
+            }
+            Err(status) if status.is_not_found() => {
+                let lease = Lease {
+                    metadata: ObjectMeta {
+                        name: Some(self.config.node_name.clone()),
+                        namespace: Some(LEASE_NAMESPACE.to_owned()),
+                        owner_references: Some(vec![owner]),
+                        ..ObjectMeta::default()
+                    },
+                    spec: Some(spec),
+                };
+                api::create(&*self.client, &scope, &lease).await?;
+            }
+            Err(status) => return Err(status),
+        }
+        Ok(())
+    }
+
+    /// Registers the node, then keeps status and lease current until the task is dropped.
+    pub async fn run(mut self) {
+        let mut retry = Duration::from_millis(100);
+        while let Err(error) = self.register().await {
+            tracing::warn!(%error, "node registration failed");
+            tokio::time::sleep(retry).await;
+            retry = (retry * 2).min(Duration::from_secs(7));
+        }
+        let mut runtime_check = tokio::time::interval(RUNTIME_CHECK_PERIOD);
+        let mut update = tokio::time::interval(UPDATE_PERIOD);
+        let mut was_ready = false;
+        loop {
+            tokio::select! {
+                _ = runtime_check.tick() => {
+                    self.check_runtime().await;
+                    // Readiness is announced at once, not at the next period.
+                    let ready = self.health.runtime_error().is_none()
+                        && self.health.network_error().is_none();
+                    if ready != was_ready {
+                        was_ready = ready;
+                        update.reset_immediately();
+                    }
+                }
+                _ = update.tick() => {
+                    if let Err(error) = self.sync_status().await {
+                        tracing::warn!(%error, "node status update failed");
+                    }
+                    if let Err(error) = self.renew_lease().await {
+                        tracing::warn!(%error, "node lease renewal failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn without_heartbeats(status: &Value) -> Value {
+    let mut status = status.clone();
+    if let Some(conditions) = status.get_mut("conditions").and_then(Value::as_array_mut) {
+        for condition in conditions {
+            if let Some(condition) = condition.as_object_mut() {
+                condition.remove("lastHeartbeatTime");
+            }
+        }
+    }
+    status
+}
+
+#[cfg(test)]
+mod tests;

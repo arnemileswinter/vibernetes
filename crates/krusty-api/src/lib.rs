@@ -1,4 +1,7 @@
 //! API machinery: GVK/GVR, object metadata, schemas, selectors, patch, server-side apply.
 
+mod gofmt;
 pub mod ident;
+pub mod status;
 pub mod time;
+pub mod value;

@@ -18,6 +18,7 @@
           ./clippy.toml
           ./rustfmt.toml
           ./crates
+          ./vendor
         ];
       };
     in

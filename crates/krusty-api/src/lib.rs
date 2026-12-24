@@ -3,6 +3,7 @@
 mod gofmt;
 pub mod ident;
 pub mod meta;
+pub mod schema;
 pub mod status;
 pub mod time;
 pub mod value;

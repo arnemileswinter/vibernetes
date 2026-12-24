@@ -1,0 +1,181 @@
+{
+  "components": {
+    "schemas": {
+      "io.k8s.apimachinery.pkg.apis.meta.v1.Table": {
+        "type": "object",
+        "required": [
+          "columnDefinitions",
+          "rows"
+        ],
+        "properties": {
+          "apiVersion": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.ListMeta"
+          },
+          "columnDefinitions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.TableColumnDefinition"
+            }
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.TableRow"
+            }
+          }
+        },
+        "x-kubernetes-group-version-kind": [
+          {
+            "group": "meta.k8s.io",
+            "kind": "Table",
+            "version": "v1"
+          },
+          {
+            "group": "meta.k8s.io",
+            "kind": "Table",
+            "version": "v1beta1"
+          }
+        ]
+      },
+      "io.k8s.apimachinery.pkg.apis.meta.v1.TableColumnDefinition": {
+        "type": "object",
+        "required": [
+          "name",
+          "type",
+          "format",
+          "description",
+          "priority"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "format": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "io.k8s.apimachinery.pkg.apis.meta.v1.TableRow": {
+        "type": "object",
+        "required": [
+          "cells"
+        ],
+        "properties": {
+          "cells": {
+            "type": "array",
+            "items": {
+              "x-kubernetes-preserve-unknown-fields": true
+            }
+          },
+          "conditions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.TableRowCondition"
+            }
+          },
+          "object": {
+            "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.runtime.RawExtension"
+          }
+        }
+      },
+      "io.k8s.apimachinery.pkg.apis.meta.v1.TableRowCondition": {
+        "type": "object",
+        "required": [
+          "type",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "io.k8s.apimachinery.pkg.apis.meta.v1.PartialObjectMetadata": {
+        "type": "object",
+        "properties": {
+          "apiVersion": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"
+          }
+        },
+        "x-kubernetes-group-version-kind": [
+          {
+            "group": "meta.k8s.io",
+            "kind": "PartialObjectMetadata",
+            "version": "v1"
+          },
+          {
+            "group": "meta.k8s.io",
+            "kind": "PartialObjectMetadata",
+            "version": "v1beta1"
+          }
+        ]
+      },
+      "io.k8s.apimachinery.pkg.apis.meta.v1.PartialObjectMetadataList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "apiVersion": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "metadata": {
+            "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.ListMeta"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/io.k8s.apimachinery.pkg.apis.meta.v1.PartialObjectMetadata"
+            }
+          }
+        },
+        "x-kubernetes-group-version-kind": [
+          {
+            "group": "meta.k8s.io",
+            "kind": "PartialObjectMetadataList",
+            "version": "v1"
+          },
+          {
+            "group": "meta.k8s.io",
+            "kind": "PartialObjectMetadataList",
+            "version": "v1beta1"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -39,11 +39,13 @@ pub struct KeyValue {
 
 /// One key changed by the transaction committed at `revision`.
 ///
-/// `current` is `None` for a delete, `previous` is `None` for a create.
+/// `current` is `None` for a delete, `previous` is `None` for a create. `last`
+/// is the final value the deleter attached, if any; it was never stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
     pub revision: Revision,
     pub key: Bytes,
     pub current: Option<Value>,
     pub previous: Option<Value>,
+    pub last: Option<Bytes>,
 }

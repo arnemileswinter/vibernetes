@@ -20,6 +20,7 @@ fn b(s: &str) -> Bytes {
 
 fn put(key: &str, value: &str) -> Op {
     Op::Put {
+        revision_at: None,
         key: b(key),
         value: b(value),
         expect: Expect::Any,
@@ -29,6 +30,7 @@ fn put(key: &str, value: &str) -> Op {
 
 fn put_ttl(key: &str, value: &str, ttl: Duration) -> Op {
     Op::Put {
+        revision_at: None,
         key: b(key),
         value: b(value),
         expect: Expect::Any,
@@ -38,6 +40,8 @@ fn put_ttl(key: &str, value: &str, ttl: Duration) -> Op {
 
 fn delete(key: &str) -> Op {
     Op::Delete {
+        revision_at: None,
+        last: None,
         key: b(key),
         expect: Expect::Any,
     }
@@ -90,6 +94,7 @@ async fn transaction_is_all_or_nothing() {
     let ops = vec![
         put("b", "2"),
         Op::Put {
+            revision_at: None,
             key: b("a"),
             value: b("3"),
             expect: Expect::ModRevision(first + 7),
@@ -136,6 +141,76 @@ async fn update_keeps_create_revision_and_noop_keeps_revision() {
     );
     assert_eq!(store.commit(Vec::new()).await.unwrap(), updated);
     assert_eq!(store.revision(), updated);
+}
+
+#[tokio::test]
+async fn revision_is_spliced_into_values_and_final_states() {
+    let disk = Memory::new();
+    let store = Store::open(Box::new(disk.clone()), sealed(1)).unwrap();
+    let mut watch = store.watch(Bytes::new(), store.revision()).unwrap();
+    let object = |key: &str| Op::Put {
+        key: b(key),
+        value: b(r#"{"resourceVersion":"","spec":1}"#),
+        revision_at: Some(20),
+        expect: Expect::Any,
+        ttl: None,
+    };
+    let revision = store
+        .commit(vec![object("plain/a"), object("secrets/a")])
+        .await
+        .unwrap();
+    let want = b(&format!(r#"{{"resourceVersion":"{revision}","spec":1}}"#));
+    assert_eq!(store.get(b"plain/a").unwrap().bytes, want);
+    assert_eq!(
+        watch.recv().await.unwrap().current.as_ref().unwrap().bytes,
+        want
+    );
+    watch.recv().await.unwrap();
+
+    let gone = Op::Delete {
+        key: b("plain/a"),
+        last: Some(b(r#"{"rv":""}"#)),
+        revision_at: Some(7),
+        expect: Expect::ModRevision(revision),
+    };
+    let deleted = store.commit(vec![gone]).await.unwrap();
+    let event = watch.recv().await.unwrap();
+    assert_eq!(event.current, None);
+    assert_eq!(event.previous.as_ref().unwrap().bytes, want);
+    assert_eq!(event.last, Some(b(&format!(r#"{{"rv":"{deleted}"}}"#))));
+
+    let at = |value: &str, revision_at| Op::Put {
+        key: b("end"),
+        value: b(value),
+        revision_at: Some(revision_at),
+        expect: Expect::Any,
+        ttl: None,
+    };
+    assert!(matches!(
+        store.commit(vec![at("x", 2)]).await,
+        Err(TxnError::RevisionOffset)
+    ));
+    let nothing = Op::Delete {
+        key: b("end"),
+        last: None,
+        revision_at: Some(0),
+        expect: Expect::Any,
+    };
+    assert!(matches!(
+        store.commit(vec![nothing]).await,
+        Err(TxnError::RevisionOffset)
+    ));
+    store.commit(vec![at("x", 1)]).await.unwrap();
+    assert_eq!(
+        store.get(b"end").unwrap().bytes,
+        b(&format!("x{}", deleted + 1))
+    );
+
+    // The value is sealed and stored with its revision in place.
+    store.shutdown().await;
+    let store = Store::open(Box::new(disk), sealed(1)).unwrap();
+    assert_eq!(store.get(b"secrets/a").unwrap().bytes, want);
+    assert_eq!(store.get(b"plain/a"), None);
 }
 
 #[tokio::test]

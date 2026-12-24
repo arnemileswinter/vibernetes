@@ -35,7 +35,7 @@ impl Model {
         let revision = self.revision + 1;
         let mut events = Vec::new();
         for (index, op) in ops.iter().enumerate() {
-            let (Op::Put { key, expect, .. } | Op::Delete { key, expect }) = op;
+            let (Op::Put { key, expect, .. } | Op::Delete { key, expect, .. }) = op;
             let previous = self.keys.get(key).cloned();
             let met = match expect {
                 Expect::Any => true,
@@ -45,20 +45,35 @@ impl Model {
             if !met {
                 return Err((index, previous));
             }
-            let current = match op {
-                Op::Put { value, .. } => Some(Value {
-                    bytes: value.clone(),
-                    create_revision: previous.as_ref().map_or(revision, |v| v.create_revision),
-                    mod_revision: revision,
-                }),
+            let splice = |bytes: &Bytes, at: &Option<usize>| match at {
+                Some(at) => {
+                    let (head, tail) = bytes.split_at(*at);
+                    Bytes::from([head, revision.to_string().as_bytes(), tail].concat())
+                }
+                None => bytes.clone(),
+            };
+            let (current, last) = match op {
+                Op::Put {
+                    value, revision_at, ..
+                } => (
+                    Some(Value {
+                        bytes: splice(value, revision_at),
+                        create_revision: previous.as_ref().map_or(revision, |v| v.create_revision),
+                        mod_revision: revision,
+                    }),
+                    None,
+                ),
                 Op::Delete { .. } if previous.is_none() => continue,
-                Op::Delete { .. } => None,
+                Op::Delete {
+                    last, revision_at, ..
+                } => (None, last.as_ref().map(|last| splice(last, revision_at))),
             };
             events.push(Event {
                 revision,
                 key: key.clone(),
                 current,
                 previous,
+                last,
             });
         }
         if events.is_empty() {
@@ -87,6 +102,11 @@ impl Model {
     }
 }
 
+/// Half of the values get the revision spliced in somewhere in their eight bytes.
+fn offset(rng: &mut Rng) -> Option<usize> {
+    (rng.below(2) == 0).then(|| rng.below(9) as usize)
+}
+
 fn random_txn(rng: &mut Rng, model: &Model) -> Vec<Op> {
     let mut ops: Vec<Op> = Vec::new();
     for _ in 0..=rng.below(3) {
@@ -107,10 +127,18 @@ fn random_txn(rng: &mut Rng, model: &Model) -> Vec<Op> {
             _ => known.map_or(Expect::Absent, Expect::ModRevision),
         };
         if rng.below(4) == 0 {
-            ops.push(Op::Delete { key, expect });
+            let last = (rng.below(2) == 0).then(|| Bytes::from(rng.next().to_le_bytes().to_vec()));
+            let revision_at = last.as_ref().and(offset(rng));
+            ops.push(Op::Delete {
+                revision_at,
+                last,
+                key,
+                expect,
+            });
         } else {
             let value = Bytes::from(rng.next().to_le_bytes().to_vec());
             ops.push(Op::Put {
+                revision_at: offset(rng),
                 key,
                 value,
                 expect,
@@ -226,6 +254,7 @@ async fn concurrent_commits_get_distinct_increasing_revisions() {
         tokio::spawn(async move {
             let key = Bytes::from(format!("k/{i}"));
             let op = Op::Put {
+                revision_at: None,
                 key,
                 value: Bytes::from("x"),
                 expect: Expect::Absent,

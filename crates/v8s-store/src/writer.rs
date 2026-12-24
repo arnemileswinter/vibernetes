@@ -30,6 +30,8 @@ pub enum Expect {
     ModRevision(Revision),
 }
 
+/// `revision_at` makes the store insert the decimal revision of the commit
+/// into the value at that byte offset, so a value can carry its own revision.
 #[derive(Clone, Debug)]
 pub enum Op {
     /// `ttl` deletes the key that long after the commit unless it is written
@@ -37,11 +39,18 @@ pub enum Op {
     Put {
         key: Bytes,
         value: Bytes,
+        revision_at: Option<usize>,
         expect: Expect,
         ttl: Option<Duration>,
     },
     /// Deleting an absent key with [`Expect::Any`] succeeds and changes nothing.
-    Delete { key: Bytes, expect: Expect },
+    /// `last` is a final value that is not stored but travels with the event.
+    Delete {
+        key: Bytes,
+        last: Option<Bytes>,
+        revision_at: Option<usize>,
+        expect: Expect,
+    },
 }
 
 impl Op {
@@ -66,6 +75,8 @@ pub enum TxnError {
     EmptyKey,
     #[error("key appears twice in one transaction")]
     DuplicateKey,
+    #[error("revision offset is beyond the end of the value")]
+    RevisionOffset,
     #[error("time to live on a durable key")]
     TtlOnDurable,
     #[error("volatile keys are at their size limit")]
@@ -77,6 +88,17 @@ pub enum TxnError {
     /// The backend failed; nothing of the transaction is visible.
     #[error("backend: {0}")]
     Backend(Arc<BackendError>),
+}
+
+/// `bytes` with the decimal `revision` inserted at `at`, which is within bounds.
+fn splice(bytes: &Bytes, at: Option<usize>, revision: Revision) -> Bytes {
+    let Some(at) = at else { return bytes.clone() };
+    let digits = revision.to_string();
+    let mut spliced = Vec::with_capacity(bytes.len() + digits.len());
+    spliced.extend_from_slice(&bytes[..at]);
+    spliced.extend_from_slice(digits.as_bytes());
+    spliced.extend_from_slice(&bytes[at..]);
+    spliced.into()
 }
 
 pub(crate) type Reply<T> = oneshot::Sender<Result<T, TxnError>>;
@@ -200,6 +222,8 @@ impl Writer {
             .iter()
             .take_while(|(deadline, _)| *deadline <= now)
             .map(|(_, key)| Op::Delete {
+                revision_at: None,
+                last: None,
                 key: key.clone(),
                 expect: Expect::Any,
             })
@@ -296,6 +320,17 @@ impl Writer {
             if !keys.insert(op.key()) {
                 return Err(TxnError::DuplicateKey);
             }
+            let (spliced, revision_at) = match op {
+                Op::Put {
+                    value, revision_at, ..
+                } => (Some(value), revision_at),
+                Op::Delete {
+                    last, revision_at, ..
+                } => (last.as_ref(), revision_at),
+            };
+            if revision_at.is_some_and(|at| spliced.is_none_or(|bytes| at > bytes.len())) {
+                return Err(TxnError::RevisionOffset);
+            }
             if matches!(op, Op::Put { key, ttl: Some(_), .. } if !self.shared.is_volatile(key)) {
                 return Err(TxnError::TtlOnDurable);
             }
@@ -325,14 +360,25 @@ impl Writer {
                     revision: pending.revision,
                 });
             }
-            let current = match op {
-                Op::Put { value, .. } => Some(Value {
-                    bytes: value.clone(),
-                    create_revision: previous.as_ref().map_or(revision, |v| v.create_revision),
-                    mod_revision: revision,
-                }),
+            let (current, last) = match op {
+                Op::Put {
+                    value, revision_at, ..
+                } => {
+                    let value = Value {
+                        bytes: splice(value, *revision_at, revision),
+                        create_revision: previous.as_ref().map_or(revision, |v| v.create_revision),
+                        mod_revision: revision,
+                    };
+                    (Some(value), None)
+                }
                 Op::Delete { .. } if previous.is_none() => continue,
-                Op::Delete { .. } => None,
+                Op::Delete {
+                    last, revision_at, ..
+                } => (
+                    None,
+                    last.as_ref()
+                        .map(|last| splice(last, *revision_at, revision)),
+                ),
             };
             if self.shared.is_volatile(key) {
                 let size = |v: &Option<Value>| v.as_ref().map_or(0, |v| key.len() + v.bytes.len());
@@ -348,6 +394,7 @@ impl Writer {
                 key: key.clone(),
                 current,
                 previous,
+                last,
             }));
         }
 

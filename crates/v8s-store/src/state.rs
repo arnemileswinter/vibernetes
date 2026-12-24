@@ -205,7 +205,8 @@ impl State {
 
 fn cost(event: &Event) -> usize {
     let len = |v: &Option<Value>| v.as_ref().map_or(0, |v| v.bytes.len());
-    size_of::<Event>() + event.key.len() + len(&event.current) + len(&event.previous)
+    let last = event.last.as_ref().map_or(0, Bytes::len);
+    size_of::<Event>() + event.key.len() + len(&event.current) + len(&event.previous) + last
 }
 
 type Bounds<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>);

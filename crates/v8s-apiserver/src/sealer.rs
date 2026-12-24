@@ -59,6 +59,7 @@ mod tests {
         let store = Store::open(Box::new(disk.clone()), config(("k1", 1), None)).unwrap();
         for name in ["a", "b"] {
             let op = Op::Put {
+                revision_at: None,
                 key: Bytes::from(format!("secrets/{name}")),
                 value: Bytes::from("hunter2"),
                 expect: Expect::Absent,

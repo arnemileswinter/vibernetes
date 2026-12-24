@@ -1,0 +1,43 @@
+# Contributing
+
+Engineering rules live in [CLAUDE.md](CLAUDE.md). They apply to humans and
+agents alike; read them before writing code.
+
+## Setup
+
+```sh
+nix develop
+```
+
+The shell provides the Rust toolchain, cargo-deny, cargo-nextest, kubectl and
+QEMU, and sets `CARGO_TARGET_DIR` to a shared directory outside the checkout.
+
+## Before opening a pull request
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo nextest run --workspace
+cargo deny check
+nix flake check
+```
+
+## Commits
+
+Use [Conventional Commits](https://www.conventionalcommits.org/). release-please
+derives version numbers and the changelog from them, so the type matters:
+
+- `feat(scope): ...` for a user-visible capability, `fix(scope): ...` for a bug fix.
+- `docs`, `test`, `refactor`, `perf`, `build`, `ci`, `chore` for everything else.
+- The scope is the crate's short name: `store`, `api`, `apiserver`,
+  `controllers`, `scheduler`, `node`, `proxy`, `bin`; or `nix`.
+- Mark a breaking change with `!` after the scope and a `BREAKING CHANGE:` footer.
+
+Keep commits small and atomic. History is linear: rebase on `main`, no merge
+commits. Do not edit `CHANGELOG.md` or version numbers by hand.
+
+No DCO sign-off or CLA is required. Contributions are licensed under Apache-2.0.
+
+## Conduct and security
+
+See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and [SECURITY.md](SECURITY.md).

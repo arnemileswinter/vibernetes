@@ -1,0 +1,10 @@
+[package]
+name = "krusty-store"
+description = "Embedded MVCC key-value store with revisions and watches"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

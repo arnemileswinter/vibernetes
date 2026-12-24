@@ -24,6 +24,7 @@
       mkPackage =
         pkgs:
         pkgs.rustPlatform.buildRustPackage {
+          nativeBuildInputs = [ pkgs.protobuf ];
           pname = "vibernetes";
           inherit version;
           src = rustSrc;

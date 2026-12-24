@@ -1,0 +1,354 @@
+use std::time::Duration;
+
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Code, Request, Status};
+
+use super::v1::image_service_client::ImageServiceClient;
+use super::v1::runtime_service_client::RuntimeServiceClient;
+use super::{ContainerEvents, ErrorKind, Result, Runtime, RuntimeError, v1};
+
+/// Deadline of an ordinary call.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Sandbox creation includes network setup and gets twice the ordinary deadline.
+const SANDBOX_TIMEOUT: Duration = Duration::from_secs(240);
+/// Responses up to this size are accepted; container lists of busy nodes exceed the
+/// gRPC default.
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+
+impl From<Status> for RuntimeError {
+    fn from(status: Status) -> Self {
+        let kind = match status.code() {
+            Code::NotFound => ErrorKind::NotFound,
+            Code::DeadlineExceeded => ErrorKind::DeadlineExceeded,
+            Code::Unavailable => ErrorKind::Unavailable,
+            Code::Unimplemented => ErrorKind::Unimplemented,
+            _ => ErrorKind::Other,
+        };
+        Self::new(kind, status.message())
+    }
+}
+
+/// CRI over gRPC on a unix socket.
+#[derive(Debug, Clone)]
+pub struct GrpcRuntime {
+    runtime: RuntimeServiceClient<Channel>,
+    images: ImageServiceClient<Channel>,
+}
+
+impl GrpcRuntime {
+    /// Prepares the connection to `endpoint` (`unix:///run/containerd/containerd.sock`). The
+    /// socket is dialled on first use and again whenever the connection is lost.
+    ///
+    /// # Errors
+    /// When `endpoint` is not a unix socket address.
+    pub fn connect(endpoint: &str) -> Result<Self> {
+        if !endpoint.starts_with("unix://") {
+            return Err(RuntimeError::new(
+                ErrorKind::Other,
+                format!("runtime endpoint {endpoint:?} is not a unix:// address"),
+            ));
+        }
+        let channel = Endpoint::from_shared(endpoint.to_owned())
+            .map_err(|e| RuntimeError::new(ErrorKind::Other, e.to_string()))?
+            .connect_timeout(Duration::from_secs(5))
+            .connect_lazy();
+        Ok(Self {
+            runtime: RuntimeServiceClient::new(channel.clone())
+                .max_decoding_message_size(MAX_MESSAGE_BYTES),
+            images: ImageServiceClient::new(channel).max_decoding_message_size(MAX_MESSAGE_BYTES),
+        })
+    }
+}
+
+/// Runs one unary call under `deadline`, enforced locally as well as announced to the
+/// runtime.
+async fn call<M, R, F>(message: M, deadline: Duration, rpc: F) -> Result<R>
+where
+    F: AsyncFnOnce(Request<M>) -> Result<tonic::Response<R>, Status>,
+{
+    let mut request = Request::new(message);
+    request.set_timeout(deadline);
+    match tokio::time::timeout(deadline, rpc(request)).await {
+        Ok(response) => Ok(response?.into_inner()),
+        Err(_) => Err(RuntimeError::new(
+            ErrorKind::DeadlineExceeded,
+            format!("runtime call exceeded its deadline of {deadline:?}"),
+        )),
+    }
+}
+
+fn whole_seconds(duration: Duration) -> i64 {
+    i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+}
+
+impl Runtime for GrpcRuntime {
+    async fn version(&self) -> Result<v1::VersionResponse> {
+        let mut client = self.runtime.clone();
+        let request = v1::VersionRequest {
+            version: "0.1.0".to_owned(),
+        };
+        call(request, REQUEST_TIMEOUT, async |r| client.version(r).await).await
+    }
+
+    async fn status(&self) -> Result<v1::RuntimeStatus> {
+        let mut client = self.runtime.clone();
+        let request = v1::StatusRequest { verbose: false };
+        let response = call(request, REQUEST_TIMEOUT, async |r| client.status(r).await).await?;
+        response
+            .status
+            .ok_or_else(|| RuntimeError::new(ErrorKind::Other, "runtime status is not set"))
+    }
+
+    async fn runtime_config(&self) -> Result<v1::RuntimeConfigResponse> {
+        let mut client = self.runtime.clone();
+        call(v1::RuntimeConfigRequest {}, REQUEST_TIMEOUT, async |r| {
+            client.runtime_config(r).await
+        })
+        .await
+    }
+
+    async fn run_pod_sandbox(
+        &self,
+        config: v1::PodSandboxConfig,
+        runtime_handler: String,
+    ) -> Result<String> {
+        let mut client = self.runtime.clone();
+        let request = v1::RunPodSandboxRequest {
+            config: Some(config),
+            runtime_handler,
+        };
+        let response = call(request, SANDBOX_TIMEOUT, async |r| {
+            client.run_pod_sandbox(r).await
+        })
+        .await?;
+        if response.pod_sandbox_id.is_empty() {
+            return Err(RuntimeError::new(
+                ErrorKind::Other,
+                "runtime returned an empty sandbox id",
+            ));
+        }
+        Ok(response.pod_sandbox_id)
+    }
+
+    async fn stop_pod_sandbox(&self, sandbox_id: &str) -> Result<()> {
+        let mut client = self.runtime.clone();
+        let request = v1::StopPodSandboxRequest {
+            pod_sandbox_id: sandbox_id.to_owned(),
+        };
+        call(request, REQUEST_TIMEOUT, async |r| {
+            client.stop_pod_sandbox(r).await
+        })
+        .await
+        .map(drop)
+    }
+
+    async fn remove_pod_sandbox(&self, sandbox_id: &str) -> Result<()> {
+        let mut client = self.runtime.clone();
+        let request = v1::RemovePodSandboxRequest {
+            pod_sandbox_id: sandbox_id.to_owned(),
+        };
+        call(request, REQUEST_TIMEOUT, async |r| {
+            client.remove_pod_sandbox(r).await
+        })
+        .await
+        .map(drop)
+    }
+
+    async fn pod_sandbox_status(&self, sandbox_id: &str) -> Result<v1::PodSandboxStatus> {
+        let mut client = self.runtime.clone();
+        let request = v1::PodSandboxStatusRequest {
+            pod_sandbox_id: sandbox_id.to_owned(),
+            verbose: false,
+        };
+        let response = call(request, REQUEST_TIMEOUT, async |r| {
+            client.pod_sandbox_status(r).await
+        })
+        .await?;
+        response
+            .status
+            .ok_or_else(|| RuntimeError::new(ErrorKind::Other, "sandbox status is not set"))
+    }
+
+    async fn list_pod_sandbox(
+        &self,
+        filter: Option<v1::PodSandboxFilter>,
+    ) -> Result<Vec<v1::PodSandbox>> {
+        let mut client = self.runtime.clone();
+        let request = v1::ListPodSandboxRequest { filter };
+        let response = call(request, REQUEST_TIMEOUT, async |r| {
+            client.list_pod_sandbox(r).await
+        })
+        .await?;
+        Ok(response.items)
+    }
+
+    async fn create_container(
+        &self,
+        sandbox_id: &str,
+        config: v1::ContainerConfig,
+        sandbox_config: v1::PodSandboxConfig,
+    ) -> Result<String> {
+        let mut client = self.runtime.clone();
+        let request = v1::CreateContainerRequest {
+            pod_sandbox_id: sandbox_id.to_owned(),
+            config: Some(config),
+            sandbox_config: Some(sandbox_config),
+        };
+        let response = call(request, REQUEST_TIMEOUT, async |r| {
+            client.create_container(r).await
+        })
+        .await?;
+        if response.container_id.is_empty() {
+            return Err(RuntimeError::new(
+                ErrorKind::Other,
+                "runtime returned an empty container id",
+            ));
+        }
+        Ok(response.container_id)
+    }
+
+    async fn start_container(&self, container_id: &str) -> Result<()> {
+        let mut client = self.runtime.clone();
+        let request = v1::StartContainerRequest {
+            container_id: container_id.to_owned(),
+        };
+        call(request, REQUEST_TIMEOUT, async |r| {
+            client.start_container(r).await
+        })
+        .await
+        .map(drop)
+    }
+
+    async fn stop_container(&self, container_id: &str, grace: Duration) -> Result<()> {
+        let mut client = self.runtime.clone();
+        let request = v1::StopContainerRequest {
+            container_id: container_id.to_owned(),
+            timeout: whole_seconds(grace),
+        };
+        call(request, REQUEST_TIMEOUT + grace, async |r| {
+            client.stop_container(r).await
+        })
+        .await
+        .map(drop)
+    }
+
+    async fn remove_container(&self, container_id: &str) -> Result<()> {
+        let mut client = self.runtime.clone();
+        let request = v1::RemoveContainerRequest {
+            container_id: container_id.to_owned(),
+        };
+        call(request, REQUEST_TIMEOUT, async |r| {
+            client.remove_container(r).await
+        })
+        .await
+        .map(drop)
+    }
+
+    async fn list_containers(
+        &self,
+        filter: Option<v1::ContainerFilter>,
+    ) -> Result<Vec<v1::Container>> {
+        let mut client = self.runtime.clone();
+        let request = v1::ListContainersRequest { filter };
+        let response = call(request, REQUEST_TIMEOUT, async |r| {
+            client.list_containers(r).await
+        })
+        .await?;
+        Ok(response.containers)
+    }
+
+    async fn container_status(&self, container_id: &str) -> Result<v1::ContainerStatus> {
+        let mut client = self.runtime.clone();
+        let request = v1::ContainerStatusRequest {
+            container_id: container_id.to_owned(),
+            verbose: false,
+        };
+        let response = call(request, REQUEST_TIMEOUT, async |r| {
+            client.container_status(r).await
+        })
+        .await?;
+        response
+            .status
+            .ok_or_else(|| RuntimeError::new(ErrorKind::Other, "container status is not set"))
+    }
+
+    async fn exec_sync(
+        &self,
+        container_id: &str,
+        command: Vec<String>,
+        timeout: Duration,
+    ) -> Result<v1::ExecSyncResponse> {
+        let mut client = self.runtime.clone();
+        let message = v1::ExecSyncRequest {
+            container_id: container_id.to_owned(),
+            cmd: command,
+            timeout: whole_seconds(timeout),
+        };
+        if timeout.is_zero() {
+            return Ok(client.exec_sync(Request::new(message)).await?.into_inner());
+        }
+        call(message, REQUEST_TIMEOUT + timeout, async |r| {
+            client.exec_sync(r).await
+        })
+        .await
+    }
+
+    async fn container_events(&self) -> Result<ContainerEvents> {
+        let mut client = self.runtime.clone();
+        let stream = client
+            .get_container_events(Request::new(v1::GetEventsRequest {}))
+            .await?
+            .into_inner();
+        Ok(Box::pin(Events(stream)))
+    }
+
+    async fn image_status(&self, image: v1::ImageSpec) -> Result<Option<v1::Image>> {
+        let mut client = self.images.clone();
+        let request = v1::ImageStatusRequest {
+            image: Some(image),
+            verbose: false,
+        };
+        let response = call(request, REQUEST_TIMEOUT, async |r| {
+            client.image_status(r).await
+        })
+        .await?;
+        Ok(response.image.filter(|image| !image.id.is_empty()))
+    }
+
+    async fn pull_image(
+        &self,
+        image: v1::ImageSpec,
+        auth: Option<v1::AuthConfig>,
+        sandbox_config: Option<v1::PodSandboxConfig>,
+    ) -> Result<String> {
+        let mut client = self.images.clone();
+        let request = v1::PullImageRequest {
+            image: Some(image),
+            auth,
+            sandbox_config,
+        };
+        let response = client.pull_image(Request::new(request)).await?.into_inner();
+        if response.image_ref.is_empty() {
+            return Err(RuntimeError::new(
+                ErrorKind::Other,
+                "runtime returned an empty image reference",
+            ));
+        }
+        Ok(response.image_ref)
+    }
+}
+
+struct Events(tonic::Streaming<v1::ContainerEventResponse>);
+
+impl futures_core::Stream for Events {
+    type Item = Result<v1::ContainerEventResponse>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::pin::Pin::new(&mut self.0)
+            .poll_next(cx)
+            .map(|item| item.map(|event| event.map_err(RuntimeError::from)))
+    }
+}

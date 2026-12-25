@@ -63,7 +63,7 @@ in
 
     openFirewall = lib.mkOption {
       type = lib.types.bool;
-      default = true;
+      default = false;
       description = ''
         Open what a node needs in the NixOS firewall: the WireGuard port, the
         kubelet API, on a server the Kubernetes API, and traffic from and to

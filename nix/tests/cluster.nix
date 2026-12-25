@@ -32,6 +32,7 @@ let
       services.vibernetes = {
         enable = true;
         package = lib.mkIf dev devPackage;
+        openFirewall = true;
       };
       services.openssh = lib.mkIf dev {
         enable = true;

@@ -74,6 +74,17 @@ What the rig expects of the binary:
 directory, runs a pod through CRI on each machine and checks that crun started
 it and that the pod reaches the internet.
 
+## Pod network
+
+`nix/tests/pod-network <test binary of v8s-node>` proves the agent's pod
+network on the kernels of the running VM pair, without `vibernetes` itself: it
+runs the ignored test `network::vm::node` as root on both machines and sends
+traffic between pods that containerd creates through `crictl`. It covers the
+CNI configuration, the WireGuard mesh (nothing but WireGuard on the underlay),
+masquerading and host ports. The binary is the one
+`cargo test -p v8s-node --no-run` builds. It removes what it built when it
+ends.
+
 ## Memory
 
 `nix/tests/vm mem` prints, per machine, RSS and PSS from

@@ -8,6 +8,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{Method, Request, Uri};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use v8s_api::status::Status;
 use v8s_crypto::cert::TrustBundle;
@@ -25,6 +27,70 @@ const MAX_RESPONSE: usize = 64 << 20;
 const JSON: &str = "application/json";
 const REVIEW_API_VERSION: &str = "apiextensions.k8s.io/v1";
 const REVIEW_KIND: &str = "ConversionReview";
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Review<'a> {
+    api_version: Option<String>,
+    kind: Option<String>,
+    #[serde(borrow)]
+    response: Option<Response<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct Response<'a> {
+    uid: Option<String>,
+    result: Option<Outcome>,
+    /// Read one by one: each may nest as deep as an object may, whatever is around it.
+    #[serde(borrow)]
+    converted_objects: Option<Vec<&'a RawValue>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Outcome {
+    status: Option<String>,
+    message: Option<String>,
+}
+
+/// The `count` objects of the answer to the review with this `uid`.
+fn converted(answer: &[u8], uid: &str, count: usize) -> Result<Vec<Value>, String> {
+    let review: Review<'_> = serde_json::from_slice(answer)
+        .map_err(|e| format!("the response is not a ConversionReview, v1 is required: {e}"))?;
+    let api_version = review.api_version.unwrap_or_default();
+    let kind = review.kind.unwrap_or_default();
+    if api_version != REVIEW_API_VERSION || kind != REVIEW_KIND {
+        return Err(format!(
+            "v1 is required: expected webhook response of {REVIEW_API_VERSION}, \
+             Kind={REVIEW_KIND}, got {api_version}, Kind={kind}"
+        ));
+    }
+    let Some(response) = review.response else {
+        return Err("the ConversionReview has no response".to_owned());
+    };
+    let answered = response.uid.unwrap_or_default();
+    if answered != uid {
+        return Err(format!("expected response.uid={uid:?}, got {answered:?}"));
+    }
+    let outcome = response.result.unwrap_or_default();
+    if outcome.status.as_deref() != Some("Success") {
+        let message = outcome.message.unwrap_or_default();
+        return Err(format!("the webhook reported a failure: {message}"));
+    }
+    let objects = response.converted_objects.unwrap_or_default();
+    if objects.len() != count {
+        return Err(format!(
+            "expected {count} converted objects, got {}",
+            objects.len()
+        ));
+    }
+    let objects = objects.iter().enumerate().map(|(index, object)| {
+        serde_json::from_str(object.get())
+            .map_err(|e| format!("invalid converted object at index {index}: {e}"))
+    });
+    objects.collect()
+}
 
 /// Makes the converters of definitions, resolving Services through `resolver`.
 pub struct WebhookConverters {
@@ -190,38 +256,7 @@ impl Webhook {
         if !status.is_success() {
             return Err(format!("the server answered {status}"));
         }
-        let review: Value = serde_json::from_slice(&body)
-            .map_err(|e| format!("the response is not a ConversionReview, v1 is required: {e}"))?;
-        let named = |field: &str| review[field].as_str().unwrap_or_default();
-        let (api_version, kind) = (named("apiVersion"), named("kind"));
-        if api_version != REVIEW_API_VERSION || kind != REVIEW_KIND {
-            return Err(format!(
-                "v1 is required: expected webhook response of {REVIEW_API_VERSION}, \
-                 Kind={REVIEW_KIND}, got {api_version}, Kind={kind}"
-            ));
-        }
-        let Some(response) = review.get("response").filter(|r| r.is_object()) else {
-            return Err("the ConversionReview has no response".to_owned());
-        };
-        let answered = response["uid"].as_str().unwrap_or_default();
-        if answered != uid {
-            return Err(format!("expected response.uid={uid:?}, got {answered:?}"));
-        }
-        if response["result"]["status"] != "Success" {
-            let message = response["result"]["message"].as_str().unwrap_or_default();
-            return Err(format!("the webhook reported a failure: {message}"));
-        }
-        let converted = match response.get("convertedObjects") {
-            Some(Value::Array(converted)) => converted.clone(),
-            _ => Vec::new(),
-        };
-        if converted.len() != count {
-            return Err(format!(
-                "expected {count} converted objects, got {}",
-                converted.len()
-            ));
-        }
-        Ok(converted)
+        converted(&body, &uid, count)
     }
 }
 
@@ -259,6 +294,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
     use v8s_api::client::BoxFuture;
+    use v8s_api::value::{MAX_DEPTH, height};
     use v8s_crypto::alg::KeyType;
     use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
     use v8s_crypto::key::PrivateKey;
@@ -517,6 +553,23 @@ mod tests {
             assert_eq!(refused.code, 500);
             assert!(refused.message.contains(problem), "{}", refused.message);
         }
+    }
+
+    #[test]
+    fn a_converted_object_may_nest_as_deep_as_any_object() {
+        let answer = |levels: &[usize]| {
+            let nested = |levels: usize| format!("{}{}", "[".repeat(levels), "]".repeat(levels));
+            let objects: Vec<String> = levels.iter().map(|levels| nested(*levels)).collect();
+            format!(
+                r#"{{"apiVersion": "{REVIEW_API_VERSION}", "kind": "{REVIEW_KIND}", "response": {{
+                    "uid": "u", "result": {{"status": "Success"}}, "convertedObjects": [{}]}}}}"#,
+                objects.join(",")
+            )
+        };
+        let objects = converted(answer(&[1, MAX_DEPTH]).as_bytes(), "u", 2).unwrap();
+        assert_eq!(height(&objects[1], MAX_DEPTH), Some(MAX_DEPTH));
+        let refused = converted(answer(&[1, MAX_DEPTH + 1]).as_bytes(), "u", 2).unwrap_err();
+        assert!(refused.starts_with("invalid converted object at index 1: "));
     }
 
     #[tokio::test]

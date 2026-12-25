@@ -151,7 +151,8 @@ exception for objects already stored.
   these limits: a match condition counts as true, for an authorization webhook
   as well, and a policy refuses the request.
 - An object nests at most 127 levels deep, its `managedFields` included, and the
-  schemas of a CustomResourceDefinition at most 64.
+  schemas of a CustomResourceDefinition at most 64. Custom resources that a webhook
+  converts nest at most 111 levels, which leaves room for what it adds.
 - Feature gates: none can be set. What upstream keeps behind a gate that is off
   by default is absent, among it the CPU manager options `align-by-socket` and
   `distribute-cpus-across-cores`, the topology manager options

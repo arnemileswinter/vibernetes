@@ -12,7 +12,7 @@ use v8s_api::schema::{
 use v8s_api::status::Status;
 use v8s_api::status::field::{Error, ErrorList, ErrorType, Path};
 use v8s_api::time::Time;
-use v8s_api::value::{go_json, go_print};
+use v8s_api::value::{MAX_DEPTH, go_json, go_print, height};
 
 use super::cel_schema::Place;
 use super::jsonpath::JsonPath;
@@ -212,6 +212,20 @@ impl ScalePaths {
     }
 }
 
+/// Levels that a conversion webhook may add to an object.
+const CONVERSION_ROOM: usize = 16;
+
+fn no_room_for_conversion() -> Error {
+    Error::invalid(
+        &Path::default(),
+        &Value::Null,
+        format!(
+            "must nest at most {} levels deep, as a webhook converts it",
+            MAX_DEPTH - CONVERSION_ROOM
+        ),
+    )
+}
+
 struct Cell {
     kind: String,
     path: JsonPath,
@@ -405,6 +419,17 @@ impl CustomResource {
             Target::Served => &self.schema,
             Target::Storage => &self.versions.storage_schema,
         }
+    }
+
+    /// Whether the object can be converted into every version: a webhook may put fields
+    /// into others, and a result that nests too deep breaks each list it would be in.
+    fn leaves_room_for_conversion(&self, object: &Value) -> bool {
+        self.versions.converter.is_none()
+            || object.as_object().is_none_or(|fields| {
+                let limit = MAX_DEPTH - CONVERSION_ROOM - 1;
+                let mut fields = fields.iter().filter(|(name, _)| *name != "metadata");
+                fields.all(|(_, field)| height(field, limit).is_some())
+            })
     }
 
     /// Evaluates the schema's rules, unless the object is too broken to bound their cost.
@@ -646,6 +671,9 @@ impl Strategy for CustomResource {
     fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {
         let mut errors = validate(object, self.schema.root(), &Path::default(), true);
         errors.append(self.validate_scale(object, false));
+        if !self.leaves_room_for_conversion(object) {
+            errors.push(no_room_for_conversion());
+        }
         self.check_rules(&mut errors, object, None);
         errors
     }
@@ -681,6 +709,9 @@ impl Strategy for CustomResource {
         let repeated = validate_lists(object, schema, &top);
         if !repeated.is_empty() && validate_lists(old, schema, &top).is_empty() {
             errors.append(repeated);
+        }
+        if !self.leaves_room_for_conversion(object) && self.leaves_room_for_conversion(old) {
+            errors.push(no_room_for_conversion());
         }
         self.check_rules(&mut errors, object, Some(&changes));
         errors

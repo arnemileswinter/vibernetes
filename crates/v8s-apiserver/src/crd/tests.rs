@@ -1853,6 +1853,40 @@ impl Converters for Fixed {
 }
 
 #[tokio::test]
+async fn objects_leave_room_for_what_a_conversion_adds() {
+    let mut f = fixture().await;
+    let renaming = Arc::new(Renaming {
+        calls: Mutex::default(),
+    });
+    f.extensions =
+        CustomResources::new(f.registry.clone()).with_converters(Arc::new(Fixed(renaming)));
+    let mut definition = two_versions(&json!({"strategy": "Webhook", "webhook": {
+        "clientConfig": {"url": "https://example.com/convert"},
+        "conversionReviewVersions": ["v1"],
+    }}));
+    for version in definition["spec"]["versions"].as_array_mut().unwrap() {
+        version["schema"]["openAPIV3Schema"]["x-kubernetes-preserve-unknown-fields"] = true.into();
+    }
+    f.define(&definition).await;
+    // The object is a level of its own.
+    let deep = |name: &str, levels: usize| {
+        let inner = nested(levels - 1, json!(1), |inner| json!({"a": inner}));
+        json!({"apiVersion": "example.com/v1", "kind": "Gear",
+            "metadata": {"name": name}, "deep": inner})
+    };
+    let refused = f.create(&gears("v1"), &deep("a", 112)).await.unwrap_err();
+    assert_eq!(refused.code, 422);
+    assert!(refused.message.contains("at most 111 levels"));
+    f.create(&gears("v1"), &deep("b", 111)).await.unwrap();
+    let list = f
+        .registry
+        .list_served(&gears("v2"), &ListOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(list.items.len(), 1);
+}
+
+#[tokio::test]
 async fn a_converter_translates_between_versions() {
     let mut f = fixture().await;
     let renaming = Arc::new(Renaming {

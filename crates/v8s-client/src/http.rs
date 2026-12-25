@@ -28,8 +28,8 @@ use v8s_api::status::{Reason, Status};
 use v8s_crypto::cert::TrustBundle;
 
 use crate::config::{
-    Config, Credentials, Error, Server, WarningHook, certificates_from_pem, private_key_from_pem,
-    read, read_token,
+    Config, Credentials, Error, Server, Servers, WarningHook, certificates_from_pem,
+    private_key_from_pem, read, read_token,
 };
 use crate::connection::{Sender, backoff, dial, jitter};
 use crate::request::{self, Target};
@@ -116,6 +116,7 @@ struct Live {
     id: u64,
     sender: Sender,
     bearer: Option<HeaderValue>,
+    authority: Arc<str>,
     credentials: Arc<Credentials>,
     stamp: Option<Stamp>,
     refreshed: Instant,
@@ -124,6 +125,9 @@ struct Live {
 #[derive(Default)]
 struct State {
     live: Option<Live>,
+    /// The server of the last connection, and whether that connection failed.
+    server: Option<Server>,
+    failed: bool,
     next_id: u64,
     failures: u32,
     not_before: Option<Instant>,
@@ -133,10 +137,13 @@ struct Connection {
     id: u64,
     sender: Sender,
     bearer: Option<HeaderValue>,
+    /// `host[:port]` of the server at the other end.
+    authority: Arc<str>,
 }
 
 struct Inner {
     server: Server,
+    servers: Servers,
     trust: TrustBundle,
     request_timeout: Duration,
     user_agent: HeaderValue,
@@ -405,6 +412,25 @@ impl Inner {
         }
     }
 
+    /// The servers to try, in order: the one of the last connection first, or the one
+    /// after it when that connection failed, so that a server that went away is not what
+    /// every new connection waits for.
+    fn candidates(&self, state: &State) -> Vec<Server> {
+        let mut servers = self.servers.list();
+        if servers.is_empty() {
+            servers.push(self.server.clone());
+        }
+        let last = state
+            .server
+            .as_ref()
+            .and_then(|last| servers.iter().position(|server| server == last));
+        if let Some(last) = last {
+            let first = (last + usize::from(state.failed)) % servers.len();
+            servers.rotate_left(first);
+        }
+        servers
+    }
+
     async fn connection(&self) -> Result<Connection> {
         let credentials = self.credentials();
         let mut state = self.state.lock().await;
@@ -414,22 +440,43 @@ impl Inner {
                     id: live.id,
                     sender: live.sender.clone(),
                     bearer: live.bearer.clone(),
+                    authority: live.authority.clone(),
                 });
             }
+            let closed = live.sender.is_closed();
+            state.failed |= closed;
             state.live = None;
         }
         // Held across the wait and the dial: callers queue here and share the outcome.
         if let Some(not_before) = state.not_before.take() {
             tokio::time::sleep_until(not_before.into()).await;
         }
+        let candidates = self.candidates(&state);
         let opened = async {
             let (tls, stamp) = self.tls(&credentials).map_err(unavailable)?;
             let bearer = Self::bearer(&credentials).map_err(unavailable)?;
-            let sender = dial(&self.server, tls).await.map_err(unavailable)?;
-            Ok((sender, bearer, stamp))
+            // A server that completes the handshake is taken for healthy; one that does
+            // not is passed over until the others have been tried.
+            let mut refused = unavailable("no API server is known");
+            for server in candidates {
+                match dial(&server, tls.clone()).await {
+                    Ok(sender) => return Ok((sender, bearer, stamp, server)),
+                    Err(error) => {
+                        tracing::debug!(%error, "API server not reached; trying the next");
+                        refused = unavailable(error);
+                    }
+                }
+            }
+            Err(refused)
         };
         match opened.await {
-            Ok((sender, bearer, stamp)) => {
+            Ok((sender, bearer, stamp, server)) => {
+                if state.server.as_ref().is_some_and(|last| *last != server) {
+                    tracing::info!(server = %server, "now using another API server");
+                }
+                let authority: Arc<str> = server.authority.as_str().into();
+                state.server = Some(server);
+                state.failed = false;
                 state.failures = 0;
                 state.next_id += 1;
                 let id = state.next_id;
@@ -437,11 +484,17 @@ impl Inner {
                     id,
                     sender: sender.clone(),
                     bearer: bearer.clone(),
+                    authority: authority.clone(),
                     credentials,
                     stamp,
                     refreshed: Instant::now(),
                 });
-                Ok(Connection { id, sender, bearer })
+                Ok(Connection {
+                    id,
+                    sender,
+                    bearer,
+                    authority,
+                })
             }
             Err(status) => {
                 state.failures = state.failures.saturating_add(1);
@@ -455,11 +508,17 @@ impl Inner {
         let mut state = self.state.lock().await;
         if state.live.as_ref().is_some_and(|live| live.id == id) {
             state.live = None;
+            state.failed = true;
         }
     }
 
-    fn request(&self, call: &Call, bearer: Option<HeaderValue>) -> Result<Request<Full<Bytes>>> {
-        let uri = format!("https://{}{}", self.server.authority, call.target);
+    fn request(
+        &self,
+        call: &Call,
+        bearer: Option<HeaderValue>,
+        authority: &str,
+    ) -> Result<Request<Full<Bytes>>> {
+        let uri = format!("https://{authority}{}", call.target);
         let mut builder = Request::builder()
             .method(call.method.clone())
             .uri(uri)
@@ -498,8 +557,9 @@ impl Inner {
             id,
             mut sender,
             bearer,
+            authority,
         } = connection;
-        let request = self.request(call, bearer).map_err(Ok)?;
+        let request = self.request(call, bearer, &authority).map_err(Ok)?;
         sender.ready().await.map_err(|e| Err((e, id)))?;
         let response = sender
             .send_request(request)
@@ -525,6 +585,7 @@ impl Inner {
         let mut retries_after = 0;
         loop {
             let connection = self.connection().await?;
+            let authority = connection.authority.clone();
             let attempt =
                 tokio::time::timeout(self.request_timeout, self.attempt(call, connection));
             let (reply, headers) = match attempt.await {
@@ -539,15 +600,15 @@ impl Inner {
                         continue;
                     }
                     return Err(unavailable(format_args!(
-                        "{} {}: {error}",
-                        call.method, self.server.authority
+                        "{} {authority}: {error}",
+                        call.method
                     )));
                 }
                 Err(_) => {
                     return Err(Status::timeout(
                         &format!(
-                            "no response from {} within {:?}",
-                            self.server.authority, self.request_timeout
+                            "no response from {authority} within {:?}",
+                            self.request_timeout
                         ),
                         0,
                     ));
@@ -686,6 +747,7 @@ impl HttpClient {
             .unwrap_or_else(|| Arc::new(|text| tracing::warn!(warning = text, "API server")));
         Ok(Self {
             inner: Arc::new(Inner {
+                servers: config.servers.unwrap_or_default(),
                 server: config.server,
                 trust: config.trust,
                 request_timeout: config.request_timeout,

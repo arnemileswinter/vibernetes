@@ -130,7 +130,7 @@ impl Cluster {
 
     fn join(&self, token: Option<&str>, pin: Option<CaPin>) -> Join {
         Join {
-            server: Server::parse(&self.server.url(), None).unwrap(),
+            servers: vec![Server::parse(&self.server.url(), None).unwrap()],
             node_name: "n1".to_owned(),
             node_ips: vec!["192.0.2.1".parse().unwrap()],
             dir: self.state(),
@@ -365,6 +365,109 @@ async fn a_refused_or_wrong_certificate_is_not_used() {
         .await
         .unwrap();
     assert_eq!(all.items.len(), 4);
+}
+
+fn slice_of(index: usize, server: &TestServer) -> Bytes {
+    json!({
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": format!("kubernetes-{index}"),
+            "namespace": "default",
+            "labels": {"kubernetes.io/service-name": "kubernetes"},
+        },
+        "addressType": "IPv4",
+        "endpoints": [{"addresses": ["127.0.0.1"], "conditions": {"ready": true}}],
+        "ports": [{"name": "https", "port": server.addr.port()}],
+    })
+    .to_string()
+    .into()
+}
+
+async fn renew_lease(client: &dyn Client, round: u32) {
+    let leases = ResourceScope::namespaced(
+        GroupVersionResource::from_static("coordination.k8s.io", "v1", "leases"),
+        "kube-node-lease",
+    );
+    let lease = json!({
+        "apiVersion": "coordination.k8s.io/v1",
+        "kind": "Lease",
+        "metadata": {"name": "n1", "namespace": "kube-node-lease"},
+        "spec": {"holderIdentity": "n1", "leaseTransitions": round},
+    });
+    let body = Bytes::from(lease.to_string());
+    let options = WriteOptions::default();
+    let written = if round == 0 {
+        client.create(&leases, body, &options).await
+    } else {
+        client.update(&leases.object("n1"), body, &options).await
+    };
+    written.unwrap();
+}
+
+#[tokio::test]
+async fn a_node_goes_on_with_the_other_servers_when_the_one_it_joined_goes_away() {
+    let mut cluster = Cluster::start(Decision::Sign).await;
+    let mut second = cluster.server.replica().await;
+    let mut third = cluster.server.replica().await;
+    let slices = ResourceScope::namespaced(
+        GroupVersionResource::from_static("discovery.k8s.io", "v1", "endpointslices"),
+        "default",
+    );
+    for (index, server) in [&cluster.server, &second, &third].into_iter().enumerate() {
+        let fake = &cluster.server.api.fake;
+        fake.create(&slices, slice_of(index, server), &WriteOptions::default())
+            .await
+            .unwrap();
+    }
+
+    // Joined through the first server alone, the node learns of all three and keeps them.
+    let joined = cluster
+        .join(Some(TOKEN), Some(cluster.pin()))
+        .run()
+        .await
+        .unwrap();
+    let (client, network_client) = (joined.client.clone(), joined.network_client.clone());
+    let rotation = tokio::spawn(joined.rotation.run());
+    let stored = cluster.state().join("servers");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while std::fs::read_to_string(&stored).unwrap_or_default().lines().count() < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(mode(&stored), 0o600);
+    renew_lease(&client, 0).await;
+
+    // What keeps a Node ready is its lease: it is renewed through whichever server is
+    // left, by both identities' connections, and a read never fails for the loss.
+    let read = |client: v8s_client::HttpClient| async move {
+        client
+            .list(&requests(), &ListOptions::default())
+            .await
+            .unwrap();
+    };
+    cluster.server.stop().await;
+    read(client.clone()).await;
+    read(network_client.clone()).await;
+    renew_lease(&client, 1).await;
+    second.stop().await;
+    read(client.clone()).await;
+    read(network_client.clone()).await;
+    renew_lease(&client, 2).await;
+    rotation.abort();
+
+    // A restart names the server that is gone, and comes back through the stored ones.
+    let again = cluster.join(None, None).run().await.unwrap();
+    read(again.client.clone()).await;
+    read(again.network_client.clone()).await;
+    renew_lease(&again.client, 3).await;
+
+    // A server that returns is found again when the last one goes.
+    third.stop().await;
+    second.listen().await;
+    read(again.client.clone()).await;
 }
 
 #[tokio::test]

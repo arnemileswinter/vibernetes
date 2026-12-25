@@ -604,6 +604,21 @@ impl TestServer {
         server
     }
 
+    /// Another server of the same cluster: its state and authority, a port of its own.
+    pub async fn replica(&self) -> Self {
+        let mut server = Self {
+            addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            api: self.api.clone(),
+            pki: pki(&self.dir),
+            tls: self.tls.clone(),
+            dir: TempDir::new(),
+            stop: None,
+            task: None,
+        };
+        server.listen().await;
+        server
+    }
+
     /// Starts serving, on the previous address after a [`TestServer::stop`].
     pub async fn listen(&mut self) {
         let listener = TcpListener::bind(self.addr).await.unwrap();

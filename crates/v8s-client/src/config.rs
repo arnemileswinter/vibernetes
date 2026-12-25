@@ -1,8 +1,9 @@
 //! What a client needs to know: where the server is, whom to trust, and who it is.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rustls_pki_types::pem::PemObject;
@@ -140,6 +141,43 @@ impl Server {
     }
 }
 
+impl Server {
+    /// A server known by address only, as the cluster publishes its servers.
+    ///
+    /// # Errors
+    /// Never for an address; the signature is that of [`Server::parse`].
+    pub fn at(address: SocketAddr) -> Result<Self, Error> {
+        Self::parse(&format!("https://{address}"), None)
+    }
+}
+
+/// The API servers of one cluster, in the order to try them. Clones share the list, so
+/// the clients of a node learn of a change together.
+#[derive(Debug, Clone, Default)]
+pub struct Servers(Arc<Mutex<Vec<Server>>>);
+
+impl Servers {
+    #[must_use]
+    pub fn new(servers: Vec<Server>) -> Self {
+        Self(Arc::new(Mutex::new(servers)))
+    }
+
+    #[must_use]
+    pub fn list(&self) -> Vec<Server> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Replaces the list, unless `servers` is empty. Returns whether it changed.
+    pub fn set(&self, servers: Vec<Server>) -> bool {
+        let mut list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if servers.is_empty() || *list == servers {
+            return false;
+        }
+        *list = servers;
+        true
+    }
+}
+
 impl fmt::Display for Server {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "https://{}{}", self.authority, self.base_path)
@@ -147,7 +185,10 @@ impl fmt::Display for Server {
 }
 
 pub struct Config {
+    /// The server to begin with; its path prefix is that of every server.
     pub server: Server,
+    /// Every server of the cluster the client may turn to. Without it, `server` alone.
+    pub servers: Option<Servers>,
     pub trust: TrustBundle,
     pub credentials: Credentials,
     /// Time allowed for one request and its response; for a watch, until the response starts.
@@ -162,6 +203,7 @@ impl Config {
     pub fn new(server: Server, trust: TrustBundle, credentials: Credentials) -> Self {
         Self {
             server,
+            servers: None,
             trust,
             credentials,
             request_timeout: Duration::from_secs(32),

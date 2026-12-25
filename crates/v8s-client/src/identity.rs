@@ -28,7 +28,10 @@ use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{LeafSpec, TrustBundle, Usage, certifies, inspect};
 use v8s_crypto::key::PrivateKey;
 
-use crate::config::{Credentials, Error, Token, certificates_from_pem, private_key_from_pem, read};
+use crate::config::{
+    Credentials, Error, Server, Servers, Token, certificates_from_pem, private_key_from_pem, read,
+};
+use crate::servers;
 use crate::connection::jitter;
 use crate::http::HttpClient;
 use crate::join::JoinError;
@@ -486,6 +489,9 @@ pub struct Rotation {
     /// The client of the node's network identity and its certificate.
     pub(crate) network: HttpClient,
     pub(crate) network_current: Issued,
+    /// The servers both clients turn to, and those of them named at start.
+    pub(crate) servers: Servers,
+    pub(crate) named: Vec<Server>,
 }
 
 async fn sleep_until(deadline: i64) {
@@ -580,12 +586,15 @@ impl Rotation {
         }
     }
 
-    /// Renews the certificates for as long as it is polled.
+    /// Renews the certificates and follows the cluster's servers for as long as it is
+    /// polled.
     pub async fn run(self) {
         tokio::join!(
             self.client_certificate(),
             self.serving_certificate(),
             self.network_certificate(),
+            // Read as the network identity, which may list the slices of a Service.
+            servers::follow(&self.network, &self.servers, &self.named, &self.dir),
         );
     }
 }

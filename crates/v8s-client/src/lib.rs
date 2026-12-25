@@ -7,10 +7,11 @@ mod identity;
 mod join;
 mod kubeconfig;
 mod request;
+mod servers;
 mod watch;
 
 pub use self::config::{
-    Config, Credentials, Error, Server, Token, WarningHook, certificates_from_pem,
+    Config, Credentials, Error, Server, Servers, Token, WarningHook, certificates_from_pem,
     private_key_from_pem,
 };
 pub use self::http::HttpClient;

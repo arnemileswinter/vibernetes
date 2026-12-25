@@ -19,9 +19,12 @@ use v8s_api::status::Status;
 use v8s_crypto::cert::{CaPin, TrustBundle};
 use v8s_crypto::tls::pinned_client_config;
 
-use crate::config::{Config, Credentials, Error, Server, Token, certificates_from_pem, read};
+use crate::config::{
+    Config, Credentials, Error, Server, Servers, Token, certificates_from_pem, read,
+};
 use crate::http::HttpClient;
 use crate::identity::{self, Kind, Node, Rotation};
+use crate::servers;
 
 const AUTHORITY_FILE: &str = "ca.crt";
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -38,6 +41,8 @@ pub enum JoinError {
          (--ca-file)"
     )]
     NoTrust,
+    #[error("no API server is named")]
+    NoServer,
     #[error("no valid certificate in {} and no bootstrap token to obtain one", .0.display())]
     NoCredentials(PathBuf),
     #[error("{}: must be accessible by its owner only", .0.display())]
@@ -119,7 +124,9 @@ impl JoinToken {
 /// Everything a node needs to join, or to come back as the member it already is.
 #[derive(Debug)]
 pub struct Join {
-    pub server: Server,
+    /// The servers to join through, in the order to try them. What an earlier run learned
+    /// of the cluster's servers is tried after them.
+    pub servers: Vec<Server>,
     pub node_name: String,
     /// Addresses the node's serving certificate is asked for.
     pub node_ips: Vec<IpAddr>,
@@ -206,7 +213,16 @@ impl Join {
             None if !stored.is_empty() => Ok(stored),
             None => Err(JoinError::NoTrust),
             Some(pin) if stored.iter().any(|certificate| pin.matches(certificate)) => Ok(stored),
-            Some(pin) => Ok(vec![discover(&self.server, pin).await?]),
+            Some(pin) => {
+                let mut failed = JoinError::NoServer;
+                for server in servers::known(&self.dir, &self.servers) {
+                    match discover(&server, pin).await {
+                        Ok(certificate) => return Ok(vec![certificate]),
+                        Err(error) => failed = error,
+                    }
+                }
+                Err(failed)
+            }
         }
     }
 
@@ -244,11 +260,12 @@ impl Join {
             (None, Some(token)) => Credentials::Token(token.clone()),
             (None, None) => return Err(JoinError::NoCredentials(self.dir)),
         };
-        let client = HttpClient::new(Config::new(
-            self.server.clone(),
-            trust.clone(),
-            credentials,
-        ))?;
+        let named = self.servers;
+        let first = named.first().cloned().ok_or(JoinError::NoServer)?;
+        let known = Servers::new(servers::known(&self.dir, &named));
+        let mut config = Config::new(first.clone(), trust.clone(), credentials);
+        config.servers = Some(known.clone());
+        let client = HttpClient::new(config)?;
         let current = match stored {
             Some(stored) => stored,
             None => {
@@ -270,14 +287,14 @@ impl Join {
                     .await?
             }
         };
-        let network = HttpClient::new(Config::new(
-            self.server,
-            trust,
-            network_current.credentials(),
-        ))?;
+        let mut config = Config::new(first, trust, network_current.credentials());
+        config.servers = Some(known.clone());
+        let network = HttpClient::new(config)?;
         Ok(Joined {
             network_client: network.clone(),
             rotation: Rotation {
+                servers: known,
+                named,
                 network,
                 network_current,
                 client: client.clone(),

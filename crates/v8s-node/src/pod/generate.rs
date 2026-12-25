@@ -170,6 +170,8 @@ pub(crate) struct ContainerInputs<'a> {
     pub node_memory_bytes: i64,
     /// The swap the node shares among its pods.
     pub shared_swap_bytes: u64,
+    /// The huge page sizes of the node in bytes.
+    pub huge_page_sizes: &'a [u64],
     /// Containers that name no seccomp profile get the runtime's default one.
     pub seccomp_default: bool,
     /// The container whose process namespace an ephemeral container joins.
@@ -317,6 +319,7 @@ pub(crate) fn container_config(
                 container,
                 inputs.node_memory_bytes,
                 inputs.shared_swap_bytes,
+                inputs.huge_page_sizes,
             )),
             security_context: Some(security_context),
         }),

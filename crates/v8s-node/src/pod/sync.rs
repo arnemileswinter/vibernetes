@@ -158,6 +158,8 @@ pub(crate) struct Syncer<R> {
     node_memory_bytes: i64,
     /// The swap the node shares among its pods; none unless the agent sets it.
     pub(crate) shared_swap_bytes: u64,
+    /// The huge page sizes of the node in bytes; none unless the agent sets them.
+    pub(crate) huge_page_sizes: Vec<u64>,
     tls: Option<Arc<dyn TlsConnector>>,
     user_namespaces: UserNamespaces,
 }
@@ -253,6 +255,7 @@ impl<R: Runtime> Syncer<R> {
             dns,
             node_memory_bytes: i64::try_from(node_memory_bytes).unwrap_or(i64::MAX),
             shared_swap_bytes: 0,
+            huge_page_sizes: Vec::new(),
             tls,
         }
     }
@@ -1140,6 +1143,7 @@ impl<R: Runtime> Syncer<R> {
             termination_log: Some(&termination_log),
             node_memory_bytes: self.node_memory_bytes,
             shared_swap_bytes: self.shared_swap_bytes,
+            huge_page_sizes: &self.huge_page_sizes,
             seccomp_default: self.config.seccomp_default,
             target_id,
         })

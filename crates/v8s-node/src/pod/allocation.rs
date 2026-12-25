@@ -481,6 +481,7 @@ mod tests {
             cpu_max: Some((10_000, 100_000)),
             memory_max: None,
             pids_max: None,
+            huge_pages: BTreeMap::from([(2 << 20, 4 << 20)]),
         };
         {
             let allocations = Allocations::load(&dir);

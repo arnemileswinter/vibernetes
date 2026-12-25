@@ -248,6 +248,8 @@ impl<R: Runtime> Agent<R> {
         syncer.pod_network.clone_from(&self.pod_network);
         syncer.static_pod_check = self.static_pod_check;
         syncer.shared_swap_bytes = swap::shared_bytes(&self.config, self.machine.swap_bytes);
+        let huge_pages = self.machine.hugepages.iter();
+        syncer.huge_page_sizes = huge_pages.map(|(size, _)| *size).collect();
         let syncer = Arc::new(syncer);
         health.await_cgroup_check();
         let cgroups_checked = {

@@ -64,13 +64,14 @@ pub(crate) fn qos_class(pod: &Pod) -> QosClass {
 /// With memory protection not configured, `unified` carries `memory.oom.group`,
 /// `memory.swap.max`, `memory.min` and `memory.low`. `shared_swap_bytes` is the swap the
 /// node shares among its pods, of which the container may use its part.
-/// `hugepage_limits` lists only the sizes the pod or container limits; the sizes the
-/// node supports beyond those have to be limited to zero by the caller.
+/// `huge_page_sizes` are those of the node in bytes: each gets a limit, zero unless the
+/// container or its pod sets one.
 pub(crate) fn container_resources(
     pod: &Pod,
     container: &Container,
     node_memory_capacity_bytes: i64,
     shared_swap_bytes: u64,
+    huge_page_sizes: &[u64],
 ) -> v1::LinuxContainerResources {
     let spec_container = container;
     let container = &*extra_resources::applied(pod, container);
@@ -90,7 +91,7 @@ pub(crate) fn container_resources(
 
     let mut resources = linux_resources(Some(cpu_request), cpu_limit, memory_limit);
     resources.oom_score_adj = oom_score_adjust(pod, container, node_memory_capacity_bytes);
-    resources.hugepage_limits = hugepage_limits(limits(pod_level), limits(own));
+    resources.hugepage_limits = hugepage_limits(huge_page_sizes, limits(pod_level), limits(own));
     let swap = swap_max(
         pod,
         spec_container,
@@ -210,9 +211,20 @@ pub(crate) struct PodCgroup {
     pub cpu_max: Option<(i64, u64)>,
     pub memory_max: Option<i64>,
     pub pids_max: Option<i64>,
+    /// The bytes of huge pages the pod asks for by their size in bytes. It may use none
+    /// of the sizes of the node that are not here.
+    #[serde(default)]
+    pub huge_pages: BTreeMap<u64, u64>,
 }
 
 impl PodCgroup {
+    /// Whether `other` gives the same CPU and memory, all that a resize can change.
+    pub(crate) fn has_the_size_of(&self, other: &Self) -> bool {
+        self.cpu_weight == other.cpu_weight
+            && self.cpu_max == other.cpu_max
+            && self.memory_max == other.memory_max
+    }
+
     /// Writes the limits into the pod's cgroup directory.
     pub(crate) fn apply(&self, cgroup: &Path) -> io::Result<()> {
         self.write_cpu_weight(cgroup)?;
@@ -314,6 +326,7 @@ pub(crate) fn pod_cgroup(pod: &Pod, pod_pids_limit: Option<i64>) -> PodCgroup {
         }),
         memory_max: (bounded && memory_limit != 0).then_some(memory_limit),
         pids_max: pod_pids_limit.filter(|limit| *limit > 0),
+        huge_pages: huge_page_amounts(effective_pod_resources(pod).requests.as_ref()).collect(),
     }
 }
 
@@ -706,7 +719,7 @@ fn linux_resources(
 }
 
 /// `2MB`, `1GB`: the size as the runtime names its hugetlb controllers.
-fn hugepage_size_name(mut size: i64) -> Option<String> {
+fn hugepage_size_name(mut size: u64) -> Option<String> {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut unit = 0;
     while size % 1024 == 0 && unit < UNITS.len() - 1 {
@@ -719,28 +732,32 @@ fn hugepage_size_name(mut size: i64) -> Option<String> {
     Some(format!("{size}{}", UNITS[unit]))
 }
 
+/// The huge pages of a list: size and amount, both in bytes.
+fn huge_page_amounts(list: Option<&ResourceList>) -> impl Iterator<Item = (u64, u64)> {
+    list.into_iter().flatten().filter_map(|(name, amount)| {
+        let size = name.strip_prefix(HUGEPAGES_PREFIX)?;
+        let size = size.parse::<Quantity>().ok()?.value();
+        let amount = u64::try_from(quantity(amount).value()).unwrap_or(0);
+        Some((u64::try_from(size).ok()?, amount))
+    })
+}
+
 fn hugepage_limits(
+    sizes: &[u64],
     pod_level: Option<&ResourceList>,
     own: Option<&ResourceList>,
 ) -> Vec<v1::HugepageLimit> {
-    let mut required = BTreeMap::new();
-    for (name, limit) in pod_level.into_iter().chain(own).flatten() {
-        let Some(size) = name.strip_prefix(HUGEPAGES_PREFIX) else {
-            continue;
-        };
-        let Some(page_size) = size
-            .parse::<Quantity>()
-            .ok()
-            .and_then(|size| hugepage_size_name(size.value()))
-        else {
-            continue;
-        };
-        let limit = limit.0.parse::<Quantity>().unwrap_or_default().value();
-        required.insert(page_size, u64::try_from(limit).unwrap_or(0));
-    }
-    required
-        .into_iter()
-        .map(|(page_size, limit)| v1::HugepageLimit { page_size, limit })
+    let declared: BTreeMap<u64, u64> = huge_page_amounts(pod_level)
+        .chain(huge_page_amounts(own))
+        .collect();
+    sizes
+        .iter()
+        .filter_map(|size| {
+            Some(v1::HugepageLimit {
+                page_size: hugepage_size_name(*size)?,
+                limit: declared.get(size).copied().unwrap_or(0),
+            })
+        })
         .collect()
 }
 
@@ -1227,7 +1244,7 @@ mod tests {
         for (desc, limits, requests, (shares, quota, memory, oom)) in cases {
             let pod = pod_of(vec![container("c1", requirements(requests, limits))]);
             assert_eq!(
-                container_resources(&pod, &spec(&pod).containers[0], CAPACITY, 0),
+                container_resources(&pod, &spec(&pod).containers[0], CAPACITY, 0, &[]),
                 v1::LinuxContainerResources {
                     cpu_shares: shares,
                     cpu_quota: quota,
@@ -1250,7 +1267,7 @@ mod tests {
                 resources: pod_level,
                 ..Default::default()
             });
-            let r = container_resources(&pod, &spec(&pod).containers[0], 16 * 1024 * MI, 0);
+            let r = container_resources(&pod, &spec(&pod).containers[0], 16 * 1024 * MI, 0, &[]);
             (
                 r.cpu_shares,
                 r.cpu_quota,
@@ -1290,42 +1307,84 @@ mod tests {
     }
 
     #[test]
-    fn hugepage_limits_follow_declared_limits() {
-        let limit = |page_size: &str, limit| v1::HugepageLimit {
-            page_size: page_size.to_owned(),
-            limit,
+    fn every_huge_page_size_of_the_node_is_limited() {
+        const KIB: u64 = 1024;
+        let sizes = [64 * KIB, 2 * KIB * KIB, KIB * KIB * KIB];
+        let limits = |pod_level: &[(&str, &str)], own: &[(&str, &str)]| -> Vec<(String, u64)> {
+            hugepage_limits(&sizes, Some(&list(pod_level)), Some(&list(own)))
+                .into_iter()
+                .map(|limit| (limit.page_size, limit.limit))
+                .collect()
         };
-        assert!(hugepage_limits(None, Some(&cpu_mem("1", "1Gi"))).is_empty());
+        let expected = |small: u64, medium: u64, large: u64| {
+            [("64KB", small), ("2MB", medium), ("1GB", large)]
+                .map(|(size, limit)| (size.to_owned(), limit))
+        };
+        assert_eq!(limits(&[], &[(CPU, "1")]), expected(0, 0, 0));
         assert_eq!(
-            hugepage_limits(
-                None,
-                Some(&list(&[
-                    ("hugepages-2Mi", "2Mi"),
-                    ("hugepages-1Gi", "2Gi"),
-                    (CPU, "1")
-                ]))
+            limits(&[], &[("hugepages-2Mi", "2Mi"), ("hugepages-1Gi", "2Gi")]),
+            expected(0, 2 * KIB * KIB, 2 * KIB * KIB * KIB)
+        );
+        // The container's own limit goes before the pod's.
+        assert_eq!(
+            limits(
+                &[("hugepages-2Mi", "6Mi"), ("hugepages-64Ki", "128Ki")],
+                &[("hugepages-2Mi", "4Mi")]
             ),
-            [
-                limit("1GB", 2 * 1024 * 1024 * 1024),
-                limit("2MB", 2 * 1024 * 1024)
-            ]
+            expected(128 * KIB, 4 * KIB * KIB, 0)
+        );
+        // The same size in other words, one the node does not have, and none at all.
+        assert_eq!(
+            limits(
+                &[],
+                &[
+                    ("hugepages-2048Ki", "2Mi"),
+                    ("hugepages-32Mi", "32Mi"),
+                    ("hugepages-bogus", "2Mi"),
+                ]
+            ),
+            expected(0, 2 * KIB * KIB, 0)
         );
         assert_eq!(
-            hugepage_limits(
-                Some(&list(&[
-                    ("hugepages-2Mi", "6Mi"),
-                    ("hugepages-64Ki", "128Ki")
-                ])),
-                Some(&list(&[("hugepages-2Mi", "4Mi")]))
-            ),
-            [limit("2MB", 4 * 1024 * 1024), limit("64KB", 128 * 1024)]
-        );
-        assert!(hugepage_limits(None, Some(&list(&[("hugepages-bogus", "2Mi")]))).is_empty());
-        assert_eq!(
-            hugepage_size_name(1024 * 1024 * 1024 * 1024),
+            hugepage_size_name(KIB * KIB * KIB * KIB),
             Some("1024GB".to_owned())
         );
         assert_eq!(hugepage_size_name(3000), None);
+    }
+
+    #[test]
+    fn the_pods_cgroup_has_the_huge_pages_of_the_whole_pod() {
+        let pages = |amount: &str| {
+            let amounts = list(&[("hugepages-2Mi", amount)]);
+            requirements(amounts.clone(), amounts)
+        };
+        let huge_pages = |spec: PodSpec| pod_cgroup(&pod(spec), None).huge_pages;
+        let two = vec![container("a", pages("4Mi")), container("b", pages("2Mi"))];
+        let mib = MI.unsigned_abs();
+        assert_eq!(
+            huge_pages(PodSpec {
+                containers: two.clone(),
+                init_containers: Some(vec![container("i", pages("8Mi"))]),
+                ..Default::default()
+            }),
+            BTreeMap::from([(2 * mib, 8 * mib)])
+        );
+        assert_eq!(
+            huge_pages(PodSpec {
+                containers: two,
+                resources: Some(pages("10Mi")),
+                ..Default::default()
+            }),
+            BTreeMap::from([(2 * mib, 10 * mib)])
+        );
+        let none = requirements(cpu_mem("1", ""), ResourceList::new());
+        assert!(
+            huge_pages(PodSpec {
+                containers: vec![container("a", none)],
+                ..Default::default()
+            })
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1400,6 +1459,7 @@ mod tests {
             cpu_max: quota.map(|q| (q, 100_000)),
             memory_max: memory,
             pids_max: None,
+            huge_pages: BTreeMap::new(),
         }
     }
 

@@ -178,7 +178,37 @@ fn the_pod_cgroup_follows_the_grant_while_containers_run() {
     assert_eq!(desired.cpu_max, Some((20_000, 100_000)));
     assert_eq!(resize.cpu.len(), 1);
     assert!(plan(&large, &RuntimePod::default(), &allocations, None).is_empty());
+    // What was recorded before huge pages were, or with another limit of processes, is
+    // no other size.
+    let mut a = container("a", ("100m", "100m"), ("64Mi", "64Mi"));
+    a["resources"]["requests"]["hugepages-2Mi"] = json!("4Mi");
+    a["resources"]["limits"]["hugepages-2Mi"] = json!("4Mi");
+    let with_pages = pod(json!([a]), None);
+    assert!(plan(&with_pages, &status, &allocations, Some(100)).is_empty());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_resized_container_keeps_its_huge_pages() {
+    let mut a = container("a", ("100m", "100m"), ("64Mi", "64Mi"));
+    a["resources"]["limits"]["hugepages-2Mi"] = json!("4Mi");
+    let p = pod(json!([a]), None);
+    let amounts = Amounts {
+        cpu_limit: 200,
+        cpu_request: 200,
+        memory_limit: 128 * MI,
+        memory_request: 128 * MI,
+    };
+    let resized = with_amounts(&p.spec.as_ref().unwrap().containers[0], amounts);
+    let resources = container_resources(&p, &resized, 1 << 34, 0, &[2 << 20, 1 << 30]);
+    assert_eq!(resources.cpu_quota, 20_000);
+    assert_eq!(resources.memory_limit_in_bytes, 128 * MI);
+    let huge_pages: Vec<_> = resources
+        .hugepage_limits
+        .iter()
+        .map(|limit| (limit.page_size.as_str(), limit.limit))
+        .collect();
+    assert_eq!(huge_pages, [("2MB", 4 << 20), ("1GB", 0)]);
 }
 
 #[test]

@@ -263,7 +263,7 @@ pub(crate) fn plan(
     let desired = pod_cgroup(pod, pod_pids_limit);
     if running
         && let Some(current) = allocations.cgroup(pod_uid)
-        && current != desired
+        && !current.has_the_size_of(&desired)
     {
         plan.cgroup = Some((current, desired));
     }
@@ -276,6 +276,18 @@ fn quantities(cpu_milli: i64, memory: i64) -> std::collections::BTreeMap<String,
         (MEMORY.to_owned(), QuantityText(memory.to_string())),
     ]
     .into()
+}
+
+/// The container with these amounts of CPU and memory. What else it asks for stays: an
+/// update carries all limits, and without its huge pages the container would lose them.
+fn with_amounts(container: &Container, amounts: Amounts) -> Container {
+    let mut container = container.clone();
+    let resources = container.resources.get_or_insert_default();
+    let limits = quantities(amounts.cpu_limit, amounts.memory_limit);
+    resources.limits.get_or_insert_default().extend(limits);
+    let requests = quantities(amounts.cpu_request, amounts.memory_request);
+    resources.requests.get_or_insert_default().extend(requests);
+    container
 }
 
 fn read_usage(cgroup: &Path) -> Option<i64> {
@@ -431,15 +443,12 @@ impl<R: Runtime> Actuation<'_, R> {
                     ..update.current
                 }
             };
-            let mut container = update.container.clone();
-            let resources = container.resources.get_or_insert_with(Default::default);
-            resources.limits = Some(quantities(next.cpu_limit, next.memory_limit));
-            resources.requests = Some(quantities(next.cpu_request, next.memory_request));
             let resources = container_resources(
                 self.pod,
-                &container,
+                &with_amounts(&update.container, next),
                 self.syncer.node_memory_bytes(),
                 self.syncer.shared_swap_bytes,
+                &self.syncer.huge_page_sizes,
             );
             self.syncer
                 .runtime

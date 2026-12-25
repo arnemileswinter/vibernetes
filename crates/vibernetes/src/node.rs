@@ -51,6 +51,16 @@ pub struct KubeletServing {
     pub issued: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
 
+/// The name a node has when none is given.
+///
+/// # Errors
+/// When the kernel does not tell the host name.
+pub fn host_name() -> Result<String, Error> {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map_err(|e| format!("host name: {e}; give --node-name"))?;
+    Ok(name.trim().to_lowercase())
+}
+
 /// Serves the node's API once its certificate is there.
 async fn serve_kubelet_api<H, R>(
     api: Arc<KubeletApi<H, R>>,

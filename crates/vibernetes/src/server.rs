@@ -38,7 +38,7 @@ use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_store::{Backend, Config, Memory, Redb, Store};
 
 use crate::flags::{self, FlagError};
-use crate::{admission, controllers, token};
+use crate::{admission, controllers, node, token};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -49,6 +49,10 @@ usage: vibernetes server [flags]
   --bind-address=<ip>               address to listen on (default 0.0.0.0)
   --secure-port=<port>              port to listen on (default 6443)
   --node-ip=<ip>                    address of this machine in the cluster
+  --node-name=<name>                name of the node this machine is (default: the host
+                                    name)
+  --cri-socket=<path>               socket of the container runtime
+  --disable-agent                   run the control plane only; this machine is no node
   --advertise-address=<ip>          address clients are told to use (default: --node-ip)
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
   --token-file=<file>               file holding a token nodes can join with for a day
@@ -70,6 +74,9 @@ struct Options {
     advertise_address: Option<IpAddr>,
     tls_sans: Vec<String>,
     token_file: Option<PathBuf>,
+    node_name: Option<String>,
+    cri_socket: PathBuf,
+    disable_agent: bool,
     service_cidr: Option<Cidr>,
     cluster_cidr: Option<Cidr>,
     cluster_domain: String,
@@ -87,6 +94,9 @@ impl Options {
             advertise_address: None,
             tls_sans: Vec::new(),
             token_file: None,
+            node_name: None,
+            cri_socket: node::DEFAULT_CRI_SOCKET.into(),
+            disable_agent: false,
             service_cidr: None,
             cluster_cidr: None,
             cluster_domain: "cluster.local".to_owned(),
@@ -102,6 +112,9 @@ impl Options {
                 "advertise-address" => options.advertise_address = Some(flag.parse()?),
                 "tls-san" => options.tls_sans.push(flag.value()?),
                 "token-file" => options.token_file = Some(flag.value()?.into()),
+                "node-name" => options.node_name = Some(flag.value()?),
+                "cri-socket" => options.cri_socket = flag.value()?.into(),
+                "disable-agent" => options.disable_agent = flag.switch()?,
                 "service-cluster-ip-range" => options.service_cidr = Some(flag.parse()?),
                 "cluster-cidr" => options.cluster_cidr = Some(flag.parse()?),
                 "cluster-domain" => options.cluster_domain = flag.value()?,
@@ -145,6 +158,54 @@ fn sealing_key(path: &Path) -> Result<SealingKey, Error> {
         Err(error) => return Err(format!("{}: {error}", path.display()).into()),
     };
     Ok(SealingKey::new("1", Aead::XChaCha20Poly1305, &secret)?)
+}
+
+/// The node this machine is, on the server's own registry: no join, no connection. Without
+/// one it never ends.
+async fn own_node(
+    options: &Options,
+    pki: &Pki,
+    registry: Registry,
+    cluster_cidr: Cidr,
+    now: SystemTime,
+) -> Result<(), Error> {
+    if options.disable_agent {
+        return std::future::pending().await;
+    }
+    let node_name = match &options.node_name {
+        Some(name) => name.clone(),
+        None => node::host_name()?,
+    };
+    let node_ips = vec![options.node_ip.unwrap_or(options.advertised())];
+    let state_dir = options.data_dir.join("agent");
+    std::fs::create_dir_all(&state_dir)?;
+    let serving = pki.issue_node_serving(&node_name, &node_ips, now)?;
+    let file = state_dir.join("kubelet-serving.pem");
+    let pem = format!("{}{}", serving.certificate_pem(), serving.private_key_pem());
+    write_private(&file, pem.as_bytes())?;
+    let client = Arc::new(InProcess::node(registry, &node_name));
+    info!(node = node_name, "this server is a node");
+    let run = node::run(
+        client,
+        node::Options {
+            node_name,
+            node_ips,
+            state_dir,
+            cri_socket: options.cri_socket.clone(),
+            cluster_cidrs: vec![cluster_cidr.to_string().parse()?],
+            wireguard_port: None,
+            mtu: None,
+            kubelet_serving: Some(node::KubeletServing {
+                certificate: file.clone(),
+                key: file,
+                client_trust: pki.cluster_ca().trust().clone(),
+                issued: Box::pin(std::future::ready(())),
+            }),
+        },
+    );
+    run.await.map_err(|error| {
+        format!("this machine cannot be a node: {error}; --disable-agent runs without one").into()
+    })
 }
 
 async fn terminated() {
@@ -331,6 +392,8 @@ async fn run(options: Options) -> Result<(), Error> {
         "serving the Kubernetes API"
     );
 
+    let this_node = own_node(&options, &pki, registry.clone(), cluster_cidr, now);
+
     // This server always leads; with replicated control planes the signal follows the
     // store, and the loops below run on one server at a time.
     let (leadership, leading) = watch::channel(true);
@@ -347,6 +410,7 @@ async fn run(options: Options) -> Result<(), Error> {
     let mut loops = tokio::spawn(controllers::run(settings, leading));
     tokio::select! {
         served = serve(listener, tls, Limits::default(), api, terminated()) => served?,
+        ended = this_node => ended?,
         // Every server routes to extension API servers, so every server follows them.
         () = aggregator.run() => {}
         ended = &mut loops => {

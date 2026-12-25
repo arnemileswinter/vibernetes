@@ -15,6 +15,8 @@ use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::patch::{APPLY_PATCH_YAML, JSON_PATCH, MERGE_PATCH, STRATEGIC_MERGE_PATCH};
 use v8s_api::status::Status;
 
+use crate::authn::AUTHENTICATED_GROUP;
+use crate::authz::node::{NODE_USER_PREFIX, NODES_GROUP};
 use crate::registry::{self, FieldValidation, Registry, UserInfo, system_user};
 
 /// Events a consumer may leave unread before the forwarding task waits for it.
@@ -32,6 +34,20 @@ impl InProcess {
         Self {
             registry,
             user: system_user(name),
+        }
+    }
+
+    /// A client acting as the agent of the node `node_name`, for a server that is a node
+    /// itself.
+    #[must_use]
+    pub fn node(registry: Registry, node_name: &str) -> Self {
+        Self {
+            registry,
+            user: UserInfo {
+                name: format!("{NODE_USER_PREFIX}{node_name}"),
+                groups: vec![NODES_GROUP.to_owned(), AUTHENTICATED_GROUP.to_owned()],
+                ..UserInfo::default()
+            },
         }
     }
 }

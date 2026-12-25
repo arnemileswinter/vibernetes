@@ -381,6 +381,21 @@ impl Pki {
             .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
     }
 
+    /// The serving certificate of the node this server is itself. Other nodes ask for
+    /// theirs through the API.
+    pub fn issue_node_serving(
+        &self,
+        node_name: &str,
+        ip_addresses: &[IpAddr],
+        now: SystemTime,
+    ) -> Result<Identity, PkiError> {
+        let user = format!("system:node:{node_name}");
+        let dns_names = [node_name.to_owned()];
+        let spec = node_serving(&user, &dns_names, ip_addresses);
+        self.cluster_ca
+            .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
+    }
+
     pub fn issue_front_proxy_client(&self, now: SystemTime) -> Result<Identity, PkiError> {
         let spec = client(FRONT_PROXY_CLIENT, None);
         self.front_proxy_ca

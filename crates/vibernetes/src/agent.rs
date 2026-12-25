@@ -82,12 +82,6 @@ impl Options {
     }
 }
 
-fn host_name() -> Result<String, Error> {
-    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
-        .map_err(|e| format!("host name: {e}; give --node-name"))?;
-    Ok(name.trim().to_lowercase())
-}
-
 /// Whether trying again can help: the cluster may not be up yet, or may not have decided.
 fn is_transient(error: &JoinError) -> bool {
     matches!(
@@ -148,7 +142,7 @@ async fn terminated() {
 async fn run(options: Options) -> Result<(), Error> {
     let node_name = match &options.node_name {
         Some(name) => name.clone(),
-        None => host_name()?,
+        None => node::host_name()?,
     };
     let root_dir = match &options.root_dir {
         Some(dir) => dir.clone(),

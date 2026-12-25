@@ -273,6 +273,13 @@ async fn a_connection_is_proven_by_the_first_request_that_is_authenticated() {
     )
     .await;
     let mut admin = server.admin().await;
+    // Its key is not the node's, or no longer.
+    let removed = server.identity("system:node:n1", "system:nodes");
+    let mut removed = server.connected(Some(&removed)).await;
+    let refused = removed.get(CONFIGMAPS).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(removed.0.ready().await.is_err());
     let mut stranger = server.client(None).await;
     assert_eq!(admin.get(CONFIGMAPS).await.status, StatusCode::OK);
     let refused = stranger.get(CONFIGMAPS).await;

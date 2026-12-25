@@ -8,7 +8,7 @@ use std::net::{IpAddr, Shutdown, SocketAddr};
 use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
@@ -20,15 +20,16 @@ use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls::server::Acceptor;
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
-use tokio_rustls::TlsAcceptor;
-use v8s_api::connections::{Bounds, Crowded, Gate, Place};
+use tokio_rustls::LazyConfigAcceptor;
+use v8s_api::connections::{Bounds, Crowded, Gate, Place, party};
 
 use crate::authn::{UNAUTHENTICATED_GROUP, UserInfo};
-use crate::tls::{PeerCertificate, Tls};
+use crate::tls::{ClientAuthority, PeerCertificate, Tls};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type Body = BoxBody<Bytes, BoxError>;
@@ -128,22 +129,34 @@ pub struct ConnectionInfo {
     pub peer_certificate: Option<PeerCertificate>,
     phases: watch::Receiver<Phase>,
     place: Place,
-    /// Requests answered 401 while the peer had not proved who it is.
+    /// Whether a request was authenticated, or none needs to be: the peer is local.
+    known: AtomicBool,
+    /// Requests answered 401 while that was not so.
     refused: AtomicU32,
 }
 
 /// Groups of the identities of a node: of its agent, and of its service proxy and pod
 /// network.
 const NODE_GROUPS: [&str; 2] = ["system:nodes", "system:node-networks"];
-const SERVICE_ACCOUNT_PREFIX: &str = "system:serviceaccount:";
 
-/// Whom the connections of a user count for: a service account for its namespace, as who
-/// may make one there may make any number.
-fn party(user: &str) -> &str {
-    user.strip_prefix(SERVICE_ACCOUNT_PREFIX)
-        .and_then(|rest| rest.find(':'))
-        .and_then(|end| user.get(..SERVICE_ACCOUNT_PREFIX.len() + end))
-        .unwrap_or(user)
+/// Has a connection count for a user of these groups.
+fn count(place: &Place, user: &str, groups: &[String]) -> Result<(), Crowded> {
+    let is_node = groups.iter().any(|group| NODE_GROUPS.contains(&&**group));
+    place.prove(party(user), is_node)
+}
+
+/// Has a connection count for whom the certificate of its peer names. Whether that is
+/// still so, its first request shows.
+fn certify(place: &Place, certificate: &PeerCertificate) {
+    if certificate.authority != ClientAuthority::Cluster {
+        return;
+    }
+    if let Some(name) = certificate.common_name.as_deref()
+        && !name.is_empty()
+        && let Err(error) = count(place, name, &certificate.organizations)
+    {
+        tracing::debug!(name, %error, "no place for a client with a certificate yet");
+    }
 }
 
 impl ConnectionInfo {
@@ -153,20 +166,27 @@ impl ConnectionInfo {
     /// # Errors
     /// There is no place for one more connection of this user.
     pub fn prove(&self, user: &UserInfo) -> Result<(), Crowded> {
-        let is_in = |group: &str| user.groups.iter().any(|g| g == group);
-        if is_in(UNAUTHENTICATED_GROUP) {
+        let is_anonymous = user
+            .groups
+            .iter()
+            .any(|group| group == UNAUTHENTICATED_GROUP);
+        if is_anonymous || self.known.swap(true, Ordering::Relaxed) {
             return Ok(());
         }
-        let is_node = NODE_GROUPS.into_iter().any(is_in);
-        self.place.prove(party(&user.name), is_node)
+        let counted = count(&self.place, &user.name, &user.groups);
+        if counted.is_err() {
+            self.known.store(false, Ordering::Relaxed);
+        }
+        counted
     }
 
     /// Whether the client has had its chance: one that has yet to fetch its token learns
-    /// that from a 401 and may come back with it on the same connection.
+    /// that from a 401 and may come back with it on the same connection. One whose
+    /// certificate is refused has nothing better.
     fn is_refused(&self, status: http::StatusCode) -> bool {
         status == http::StatusCode::UNAUTHORIZED
-            && !self.place.is_proven()
-            && self.refused.fetch_add(1, Ordering::Relaxed) > 0
+            && !self.known.load(Ordering::Relaxed)
+            && (self.place.is_proven() || self.refused.fetch_add(1, Ordering::Relaxed) > 0)
     }
 
     /// Resolves when the server stops serving. A response without an end of its own, a
@@ -229,7 +249,7 @@ pub struct Limits {
     pub connections: Bounds,
     /// A connection without a request in flight for this long is closed.
     pub idle_timeout: Duration,
-    /// The same for one whose peer has not proved who it is.
+    /// The same for one on which no request was authenticated yet.
     pub unproven_idle_timeout: Duration,
     pub handshake_timeout: Duration,
     /// Time allowed for the header block of an HTTP/1.1 request.
@@ -265,7 +285,7 @@ impl Default for Limits {
                 // whose connections come at once when the server starts.
                 unproven_per_source: 256,
                 proven: 512,
-                nodes: 256,
+                reserved: 256,
                 local: 64,
                 is_local: is_loopback,
             },
@@ -297,7 +317,6 @@ pub async fn serve<H: Handler>(
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
     let gate = Gate::new(limits.connections.clone());
-    let acceptor = TlsAcceptor::from(tls.config());
     let (phase, phases) = watch::channel(Phase::Serving);
     let limits = Arc::new(limits);
     let mut shutdown = pin!(shutdown);
@@ -321,7 +340,6 @@ pub async fn serve<H: Handler>(
             continue;
         };
         let connection = Connection {
-            acceptor: acceptor.clone(),
             tls: tls.clone(),
             limits: limits.clone(),
             handler: handler.clone(),
@@ -437,7 +455,6 @@ enum Phase {
 }
 
 struct Connection<H> {
-    acceptor: TlsAcceptor,
     tls: Arc<Tls>,
     limits: Arc<Limits>,
     handler: Arc<H>,
@@ -544,9 +561,12 @@ fn failure(code: http::StatusCode, status: &'static str) -> Response<Body> {
 impl<H: Handler> Connection<H> {
     async fn run(self, stream: TcpStream, remote_addr: SocketAddr, place: Place) {
         let _ = stream.set_nodelay(true);
-        let Ok(Ok(stream)) =
-            timeout(self.limits.handshake_timeout, self.acceptor.accept(stream)).await
-        else {
+        let handshake = async {
+            let hello = LazyConfigAcceptor::new(Acceptor::default(), stream).await?;
+            place.greeted();
+            hello.into_stream(self.tls.config()).await
+        };
+        let Ok(Ok(stream)) = timeout(self.limits.handshake_timeout, handshake).await else {
             return;
         };
         let (_, session) = stream.get_ref();
@@ -559,11 +579,16 @@ impl<H: Handler> Connection<H> {
                 return;
             }
         };
+        let is_local = place.is_proven();
+        if let Some(certificate) = &peer_certificate {
+            certify(&place, certificate);
+        }
         let info = Arc::new(ConnectionInfo {
             remote_addr,
             peer_certificate,
             phases: self.phases.clone(),
             place,
+            known: AtomicBool::new(is_local),
             refused: AtomicU32::new(0),
         });
         let (activity, open) = watch::channel(0);
@@ -573,7 +598,7 @@ impl<H: Handler> Connection<H> {
             let (info, limits, refused) = (info.clone(), self.limits.clone(), refused.clone());
             async move {
                 let limit = || {
-                    if info.place.is_proven() {
+                    if info.known.load(Ordering::Relaxed) {
                         limits.idle_timeout
                     } else {
                         limits.unproven_idle_timeout
@@ -651,21 +676,6 @@ impl<H: Handler> Connection<H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_service_account_counts_for_its_namespace_and_others_for_themselves() {
-        for (user, expected) in [
-            (
-                "system:serviceaccount:shop:web",
-                "system:serviceaccount:shop",
-            ),
-            ("system:serviceaccount:shop", "system:serviceaccount:shop"),
-            ("system:node:n1", "system:node:n1"),
-            ("jane", "jane"),
-        ] {
-            assert_eq!(party(user), expected);
-        }
-    }
 
     #[tokio::test(start_paused = true)]
     async fn idle_is_measured_from_the_last_request() {

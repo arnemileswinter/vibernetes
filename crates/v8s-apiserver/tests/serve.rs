@@ -973,3 +973,60 @@ async fn who_makes_room_loses_an_upgraded_connection_too() {
     assert!(is_closed(&mut upgraded).await);
     assert_eq!(asked(&mut first, "/whoami", Some("jane")).await, Some(200));
 }
+
+#[tokio::test]
+async fn who_began_a_handshake_or_has_a_certificate_outlasts_a_flood_that_did_not() {
+    let limits = Limits {
+        connections: bounds(),
+        unproven_idle_timeout: Duration::from_secs(60),
+        ..Limits::default()
+    };
+    let server = start(limits).await;
+    let from = |n| IpAddr::from([127, 0, 0, n]);
+    let identity = client_identity(&server.pki, "jane", None);
+    let certified = client_config(&server.pki, Some(&identity), &["http/1.1"]);
+    let anonymous = client_config(&server.pki, None, &["http/1.1"]);
+    let mut jane = tls_from(from(2), server.addr, certified).await.unwrap();
+    let mut slow = tls_from(from(2), server.addr, anonymous.clone())
+        .await
+        .unwrap();
+    // The end of the handshake is the client's to send, so the server may be behind.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut silent = Vec::new();
+    for source in [2, 3, 4] {
+        for _ in 0..100 {
+            silent.push(tcp_from(from(source), server.addr).await.unwrap());
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(asked(&mut slow, "/whoami", None).await, Some(200));
+
+    // Among those without a certificate it is the oldest.
+    let mut greeted = Vec::new();
+    for _ in 0..40 {
+        greeted.extend(tls_from(from(2), server.addr, anonymous.clone()).await);
+    }
+    assert!(is_closed(&mut slow).await);
+    assert_eq!(asked(&mut jane, "/whoami", None).await, Some(200));
+}
+
+#[tokio::test]
+async fn who_has_a_certificate_that_is_refused_is_closed_at_once() {
+    let limits = Limits {
+        connections: bounds(),
+        ..Limits::default()
+    };
+    let server = start(limits).await;
+    let identity = client_identity(&server.pki, "system:node:n1", Some("system:nodes"));
+    let config = client_config(&server.pki, Some(&identity), &["http/1.1"]);
+    let mut removed = connect(server.addr, config.clone()).await.unwrap();
+    assert_eq!(asked(&mut removed, "/private", None).await, Some(401));
+    assert!(is_closed(&mut removed).await);
+
+    // One that has a token besides counts for whom that names.
+    let mut other = connect(server.addr, config).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(asked(&mut other, "/whoami", Some("jane")).await, Some(200));
+        assert_eq!(asked(&mut other, "/private", None).await, Some(401));
+    }
+}

@@ -50,7 +50,7 @@ const BOUNDS: Bounds = Bounds {
     // The API server opens one for each log, exec and scrape, all from one address.
     unproven_per_source: 128,
     proven: 128,
-    nodes: 0,
+    reserved: 0,
     local: 0,
     is_local: |_| false,
 };

@@ -3,8 +3,9 @@
 //! Until its peer has proved who it is, a connection counts for the address it comes from
 //! and has a place among others like it. One more is always let in: where there is no room
 //! the oldest makes it, of the same address when that has its share, else of the address
-//! with the most. So a flood of peers with nothing to show displaces itself, and one that
-//! proves itself at once gets through beside it, from the same address too.
+//! with the most. Peers that have not even begun a handshake go first while they have more
+//! than a quarter of the places. So a flood of peers with nothing to show displaces itself,
+//! and one that proves itself gets through beside it, from the same address too.
 //!
 //! A peer that has proved itself counts for who it is, wherever it comes from, and nobody
 //! unknown can take or end its place. When these places are all taken, whoever has the
@@ -28,8 +29,8 @@ pub struct Bounds {
     /// Of those, from one [`source`].
     pub unproven_per_source: usize,
     pub proven: usize,
-    /// Places only nodes get, beside those of `proven`.
-    pub nodes: usize,
+    /// Places beside those of `proven`, for the parties the listener keeps them for.
+    pub reserved: usize,
     /// Places only local peers get. A local peer needs to prove nothing, never makes room
     /// for one that did not, and may take what is free of `proven` as well.
     pub local: usize,
@@ -44,6 +45,17 @@ pub fn source(address: IpAddr) -> IpAddr {
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64)),
         v4 @ IpAddr::V4(_) => v4,
     }
+}
+
+/// Whom the connections of a user count for: a service account for its namespace, as who
+/// may make one there may make any number.
+#[must_use]
+pub fn party(user: &str) -> &str {
+    const SERVICE_ACCOUNT: &str = "system:serviceaccount:";
+    user.strip_prefix(SERVICE_ACCOUNT)
+        .and_then(|rest| rest.find(':'))
+        .and_then(|end| user.get(..SERVICE_ACCOUNT.len() + end))
+        .unwrap_or(user)
 }
 
 /// Ends a connection from outside of the task that serves it.
@@ -109,22 +121,11 @@ impl<K: Eq + Hash + Clone> Pool<K> {
             .map(|(_, _, party)| party.clone())
     }
 
-    /// Takes in one more connection in any case. Returns the one that makes room for it.
-    fn enter_always(&mut self, party: K, each: usize, number: u64, close: Close) -> Option<Close> {
-        let gives_way = if self.count(&party) >= each {
-            Some(party.clone())
-        } else if self.has_room() {
-            None
-        } else {
-            self.largest()
-        };
-        let displaced = gives_way.and_then(|party| {
-            let (oldest, _) = self.parties.get(&party)?.first_key_value()?;
-            let oldest = *oldest;
-            self.remove(&party, oldest)
-        });
-        self.insert(party, number, close);
-        displaced
+    /// Removes the oldest connection of a party.
+    fn remove_oldest(&mut self, party: &K) -> Option<Close> {
+        let (oldest, _) = self.parties.get(party)?.first_key_value()?;
+        let oldest = *oldest;
+        self.remove(party, oldest)
     }
 
     /// Takes in one more connection where there is room, or where another party has more
@@ -155,10 +156,92 @@ impl<K: Eq + Hash + Clone> Pool<K> {
 
 struct Pools {
     last: u64,
-    unproven: Pool<IpAddr>,
-    nodes: Pool<Box<str>>,
+    /// Of peers that sent nothing yet, and of those that began a handshake.
+    silent: Pool<IpAddr>,
+    greeted: Pool<IpAddr>,
+    reserved: Pool<Box<str>>,
     proven: Pool<Box<str>>,
     local: Pool<()>,
+}
+
+impl Pools {
+    /// Those of whom one makes room, out of so many `silent` and `greeted` ones. The
+    /// silent ones keep a quarter, or who holds greeted ones would leave no time to greet.
+    fn giving_way(&mut self, silent: usize, greeted: usize) -> &mut Pool<IpAddr> {
+        if silent * 4 > silent + greeted {
+            &mut self.silent
+        } else {
+            &mut self.greeted
+        }
+    }
+
+    /// Takes in a connection of somebody unknown in any case. Returns the one that makes
+    /// room for it.
+    fn enter_unproven(
+        &mut self,
+        bounds: &Bounds,
+        source: IpAddr,
+        number: u64,
+        close: Close,
+    ) -> Option<Close> {
+        let (silent, greeted) = (self.silent.count(&source), self.greeted.count(&source));
+        let displaced = if silent + greeted >= bounds.unproven_per_source {
+            self.giving_way(silent, greeted).remove_oldest(&source)
+        } else if self.silent.open + self.greeted.open >= bounds.unproven {
+            let (silent, greeted) = (self.silent.open, self.greeted.open);
+            let pool = self.giving_way(silent, greeted);
+            pool.largest()
+                .and_then(|source| pool.remove_oldest(&source))
+        } else {
+            None
+        };
+        self.silent.insert(source, number, close);
+        displaced
+    }
+
+    /// Takes in a connection of `party`, among the reserved ones first if it `may_reserve`.
+    /// Returns what it is now, and the connection that makes room for it.
+    ///
+    /// # Errors
+    /// The connection that has no place.
+    fn enter_proven(
+        &mut self,
+        party: &str,
+        may_reserve: bool,
+        number: u64,
+        mut close: Close,
+    ) -> Result<(Class, Option<Close>), Close> {
+        // Nobody makes room while there are free places.
+        if may_reserve && (self.reserved.has_room() || !self.proven.has_room()) {
+            match self.reserved.enter_fairly(party.into(), number, close) {
+                Ok(displaced) => return Ok((Class::Reserved(party.into()), displaced)),
+                Err(refused) => close = refused,
+            }
+        }
+        let displaced = self.proven.enter_fairly(party.into(), number, close)?;
+        Ok((Class::Proven(party.into()), displaced))
+    }
+
+    fn insert(&mut self, class: &Class, number: u64, close: Close) {
+        match class {
+            Class::Silent(source) => self.silent.insert(*source, number, close),
+            Class::Greeted(source) => self.greeted.insert(*source, number, close),
+            Class::Reserved(party) => self.reserved.insert(party.clone(), number, close),
+            Class::Proven(party) => self.proven.insert(party.clone(), number, close),
+            Class::Local => self.local.insert((), number, close),
+        }
+    }
+
+    /// `None` for a connection that had to make room.
+    fn remove(&mut self, class: &Class, number: u64) -> Option<Close> {
+        match class {
+            Class::Silent(source) => self.silent.remove(source, number),
+            Class::Greeted(source) => self.greeted.remove(source, number),
+            Class::Reserved(party) => self.reserved.remove(party, number),
+            Class::Proven(party) => self.proven.remove(party, number),
+            Class::Local => self.local.remove(&(), number),
+        }
+    }
 }
 
 struct Shared {
@@ -180,8 +263,9 @@ pub struct Gate(Arc<Shared>);
 
 /// Whom a connection counts for.
 enum Class {
-    Unproven(IpAddr),
-    Node(Box<str>),
+    Silent(IpAddr),
+    Greeted(IpAddr),
+    Reserved(Box<str>),
     Proven(Box<str>),
     Local,
 }
@@ -190,6 +274,7 @@ enum Class {
 pub struct Place {
     gate: Gate,
     number: u64,
+    is_local: bool,
     class: Mutex<Class>,
 }
 
@@ -203,8 +288,9 @@ impl Gate {
     pub fn new(bounds: Bounds) -> Self {
         let pools = Pools {
             last: 0,
-            unproven: Pool::new(bounds.unproven),
-            nodes: Pool::new(bounds.nodes),
+            silent: Pool::new(bounds.unproven),
+            greeted: Pool::new(bounds.unproven),
+            reserved: Pool::new(bounds.reserved),
             proven: Pool::new(bounds.proven),
             local: Pool::new(bounds.local),
         };
@@ -225,19 +311,20 @@ impl Gate {
         let number = pools.last;
         let mut displaced = None;
         let is_local = (self.0.bounds.is_local)(peer);
-        let class = if is_local && pools.local.has_room() {
-            pools.local.insert((), number, close);
-            Class::Local
-        } else if is_local && pools.proven.has_room() {
-            pools.proven.insert(Box::default(), number, close);
-            Class::Proven(Box::default())
-        } else if is_local {
-            return None;
-        } else {
+        let class = if !is_local {
             let source = source(peer);
-            let each = self.0.bounds.unproven_per_source;
-            displaced = pools.unproven.enter_always(source, each, number, close);
-            Class::Unproven(source)
+            displaced = pools.enter_unproven(&self.0.bounds, source, number, close);
+            Class::Silent(source)
+        } else {
+            let class = if pools.local.has_room() {
+                Class::Local
+            } else if pools.proven.has_room() {
+                Class::Proven(Box::default())
+            } else {
+                return None;
+            };
+            pools.insert(&class, number, close);
+            class
         };
         self.0.held.send_modify(|held| *held += 1);
         drop(pools);
@@ -247,6 +334,7 @@ impl Gate {
         Some(Place {
             gate: self.clone(),
             number,
+            is_local,
             class: Mutex::new(class),
         })
     }
@@ -259,8 +347,9 @@ impl Gate {
     /// Ends every connection.
     pub fn close(&self) {
         let mut pools = self.0.pools();
-        let mut open = pools.unproven.empty();
-        open.extend(pools.nodes.empty());
+        let mut open = pools.silent.empty();
+        open.extend(pools.greeted.empty());
+        open.extend(pools.reserved.empty());
         open.extend(pools.proven.empty());
         open.extend(pools.local.empty());
         drop(pools);
@@ -271,49 +360,45 @@ impl Gate {
 }
 
 impl Place {
-    /// Whether nothing remains to be proved.
+    /// Whether the connection counts for who its peer is. A local peer has nothing to prove.
     #[must_use]
     pub fn is_proven(&self) -> bool {
-        !matches!(*self.class(), Class::Unproven(_))
+        self.is_local || !matches!(*self.class(), Class::Silent(_) | Class::Greeted(_))
     }
 
-    /// Has the connection count for `party`, who its peer proved to be, instead of the
-    /// address it comes from. What a peer proves after that changes nothing.
+    /// Tells that the peer has begun a handshake.
+    pub fn greeted(&self) {
+        let mut class = self.class();
+        let Class::Silent(source) = *class else {
+            return;
+        };
+        let mut pools = self.gate.0.pools();
+        if let Some(close) = pools.silent.remove(&source, self.number) {
+            pools.greeted.insert(source, self.number, close);
+            *class = Class::Greeted(source);
+        }
+    }
+
+    /// Has the connection count for `party`, who its peer proved to be, instead of whom it
+    /// counted for until now; `may_reserve` is for a party that reserved places are for.
     ///
     /// # Errors
     /// There is no place for the party, or the connection already had to make room; it
-    /// stays unproven.
-    pub fn prove(&self, party: &str, is_node: bool) -> Result<(), Crowded> {
+    /// stays what it was.
+    pub fn prove(&self, party: &str, may_reserve: bool) -> Result<(), Crowded> {
         let mut class = self.class();
-        let Class::Unproven(source) = *class else {
-            return Ok(());
+        let is_known = match &*class {
+            Class::Reserved(known) | Class::Proven(known) => **known == *party,
+            Class::Silent(_) | Class::Greeted(_) | Class::Local => false,
         };
-        let number = self.number;
-        let mut pools = self.gate.0.pools();
-        let Pools {
-            unproven,
-            nodes,
-            proven,
-            ..
-        } = &mut *pools;
-        let mut close = unproven.remove(&source, number).ok_or(Crowded)?;
-        // Nobody makes room while there are free places.
-        if is_node && (nodes.has_room() || !proven.has_room()) {
-            match nodes.enter_fairly(party.into(), number, close) {
-                Ok(displaced) => {
-                    *class = Class::Node(party.into());
-                    drop(pools);
-                    if let Some(close) = displaced {
-                        close();
-                    }
-                    return Ok(());
-                }
-                Err(refused) => close = refused,
-            }
+        if self.is_local || is_known {
+            return Ok(());
         }
-        match proven.enter_fairly(party.into(), number, close) {
-            Ok(displaced) => {
-                *class = Class::Proven(party.into());
+        let mut pools = self.gate.0.pools();
+        let close = pools.remove(&class, self.number).ok_or(Crowded)?;
+        match pools.enter_proven(party, may_reserve, self.number, close) {
+            Ok((proven, displaced)) => {
+                *class = proven;
                 drop(pools);
                 if let Some(close) = displaced {
                     close();
@@ -321,7 +406,7 @@ impl Place {
                 Ok(())
             }
             Err(close) => {
-                unproven.insert(source, number, close);
+                pools.insert(&class, self.number, close);
                 Err(Crowded)
             }
         }
@@ -345,14 +430,7 @@ impl Drop for Place {
     fn drop(&mut self) {
         {
             let class = self.class();
-            let mut pools = self.gate.0.pools();
-            // A connection that had to make room is not there any more.
-            let _closed = match &*class {
-                Class::Unproven(source) => pools.unproven.remove(source, self.number),
-                Class::Node(party) => pools.nodes.remove(party, self.number),
-                Class::Proven(party) => pools.proven.remove(party, self.number),
-                Class::Local => pools.local.remove(&(), self.number),
-            };
+            drop(self.gate.0.pools().remove(&class, self.number));
         }
         self.gate.0.held.send_modify(|held| *held -= 1);
     }
@@ -368,7 +446,7 @@ mod tests {
         unproven: 8,
         unproven_per_source: 4,
         proven: 6,
-        nodes: 2,
+        reserved: 2,
         local: 2,
         is_local: |peer| peer.is_loopback(),
     };
@@ -393,9 +471,15 @@ mod tests {
         Some(Open { place, ended })
     }
 
-    fn proven(gate: &Gate, party: &str, is_node: bool) -> Result<Open, Crowded> {
+    fn greeted(gate: &Gate, peer: &str) -> Open {
+        let open = open(gate, peer).unwrap();
+        open.place.greeted();
+        open
+    }
+
+    fn proven(gate: &Gate, party: &str, may_reserve: bool) -> Result<Open, Crowded> {
         let open = open(gate, "192.0.2.1").unwrap();
-        open.place.prove(party, is_node).map(|()| open)
+        open.place.prove(party, may_reserve).map(|()| open)
     }
 
     fn ended(connections: &[Open]) -> Vec<bool> {
@@ -408,6 +492,65 @@ mod tests {
         assert_eq!(source("192.0.2.1"), "192.0.2.1");
         assert_eq!(source("::ffff:192.0.2.1"), "192.0.2.1");
         assert_eq!(source("2001:db8:0:1:2:3:4:5"), "2001:db8:0:1::");
+    }
+
+    #[test]
+    fn a_service_account_counts_for_its_namespace_and_others_for_themselves() {
+        for (user, expected) in [
+            (
+                "system:serviceaccount:shop:web",
+                "system:serviceaccount:shop",
+            ),
+            ("system:serviceaccount:shop", "system:serviceaccount:shop"),
+            ("system:node:n1", "system:node:n1"),
+            ("jane", "jane"),
+        ] {
+            assert_eq!(party(user), expected);
+        }
+    }
+
+    #[test]
+    fn who_said_nothing_makes_room_for_who_began_a_handshake() {
+        let gate = Gate::new(BOUNDS);
+        let slow = greeted(&gate, "192.0.2.1");
+        let beside: Vec<Open> = (0..20).map(|_| open(&gate, "192.0.2.1").unwrap()).collect();
+        let elsewhere: Vec<Open> = (0..20)
+            .map(|n| open(&gate, &format!("198.51.100.{n}")).unwrap())
+            .collect();
+        assert!(!slow.ended());
+        let silent = beside.iter().chain(&elsewhere);
+        assert_eq!(silent.filter(|open| !open.ended()).count(), 7);
+        assert_eq!(slow.place.prove("known", false), Ok(()));
+    }
+
+    #[test]
+    fn who_began_handshakes_leaves_others_the_time_to_do_so() {
+        let gate = Gate::new(BOUNDS);
+        let begun: Vec<Open> = (0..4).map(|_| greeted(&gate, "192.0.2.1")).collect();
+        let newcomer = open(&gate, "192.0.2.1").unwrap();
+        let next = open(&gate, "192.0.2.1").unwrap();
+        assert!(!newcomer.ended() && !next.ended());
+        assert_eq!(ended(&begun), [true, true, false, false]);
+    }
+
+    #[test]
+    fn who_proves_to_be_another_counts_for_that_one_alone() {
+        let gate = Gate::new(BOUNDS);
+        let changed = proven(&gate, "node-1", true).unwrap();
+        changed.place.prove("user", false).unwrap();
+        let nodes: Vec<Open> = (2..4)
+            .map(|n| proven(&gate, &format!("node-{n}"), true).unwrap())
+            .collect();
+        let users: Vec<Open> = (0..5)
+            .map(|n| proven(&gate, &format!("user-{n}"), false).unwrap())
+            .collect();
+        assert_eq!(proven(&gate, "user-5", false).err(), Some(Crowded));
+        // Without a place as the other it keeps the one it has.
+        assert_eq!(nodes[0].place.prove("user-6", false), Err(Crowded));
+        assert!(nodes[0].place.is_proven());
+        assert_eq!(ended(&nodes), [false; 2]);
+        assert_eq!(ended(&users), [false; 5]);
+        assert!(!changed.ended());
     }
 
     #[test]
@@ -468,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn nodes_have_places_nobody_else_gets() {
+    fn reserved_places_go_to_nobody_else() {
         let gate = Gate::new(BOUNDS);
         let users: Vec<Open> = (0..6)
             .map(|n| proven(&gate, &format!("user-{n}"), false).unwrap())
@@ -515,7 +658,7 @@ mod tests {
         drop(held);
         emptied.await;
         let pools = gate.0.pools();
-        assert!(pools.unproven.parties.is_empty() && pools.nodes.parties.is_empty());
-        assert_eq!((pools.unproven.open, pools.nodes.open), (0, 0));
+        assert!(pools.silent.parties.is_empty() && pools.reserved.parties.is_empty());
+        assert_eq!((pools.silent.open, pools.reserved.open), (0, 0));
     }
 }

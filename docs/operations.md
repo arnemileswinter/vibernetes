@@ -610,12 +610,17 @@ kubectl top nodes
   held to a share. When they are all taken, whoever has the most loses the
   newest one to a client that has fewer; the service accounts of a namespace
   count as one client. Who has the most itself is answered 429.
-- A connection on which no request was authenticated yet is closed after 10 s
-  without a request and with its second 401. The server holds 512 of them, 256
-  per IPv4 address or IPv6 /64; one more closes the oldest of its address, or of
-  the address with the most. So a flood without credentials does not keep
-  clients out, and clients behind one load balancer or node address do not
-  hold each other up.
+  Every node has two clients, its agent and its network, so these numbers, which
+  are fixed, fit clusters of up to about 300 nodes.
+- A client certificate counts from the handshake on, a token from the first
+  request that is authenticated with it. Until then the server holds 512
+  connections, 256 per IPv4 address or IPv6 /64; one more closes the oldest of
+  its address, or of the address with the most, and of these first one that has
+  not begun a handshake, while such ones hold more than a quarter of the places.
+  A connection on which no request was authenticated yet is closed after 10 s
+  without a request, and with its second 401, or the first after a client
+  certificate. So a flood without credentials does not keep clients out, and
+  clients behind one load balancer or node address do not hold each other up.
 - The kubelet port holds 128 connections of authenticated callers, shared in
   the same way, and 256 of others, 128 per address or /64. One that proves
   nothing is closed after 10 s.

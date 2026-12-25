@@ -180,7 +180,7 @@ fn placements_satisfy_every_rule_and_rejections_are_justified() {
                     .collect(),
             );
             let incoming = workload.build();
-            match place(&incoming, &cluster, &[], &mut rng) {
+            match place(&incoming, &cluster, &mut rng) {
                 Decision::Node(chosen) => {
                     let target = machines
                         .iter()

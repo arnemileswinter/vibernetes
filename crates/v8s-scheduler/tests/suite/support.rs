@@ -6,6 +6,7 @@ use v8s_api::client::Object;
 use v8s_scheduler::framework::Cycle;
 use v8s_scheduler::model::{NodeInfo, Pod, Snapshot};
 use v8s_scheduler::plugins::Rejection;
+use v8s_scheduler::volumes::{Resource, Volumes};
 
 pub fn object(value: &Value) -> Object {
     Object::from_bytes(Bytes::from(value.to_string())).unwrap()
@@ -77,9 +78,18 @@ pub fn snapshot(mut nodes: Vec<NodeInfo>) -> Snapshot {
     }
 }
 
+/// Storage made of these objects.
+pub fn storage(objects: &[(Resource, Value)]) -> Volumes {
+    let mut volumes = Volumes::default();
+    for (resource, value) in objects {
+        volumes.set(*resource, &object(value)).unwrap();
+    }
+    volumes
+}
+
 /// Filters `pod` against the node called `node` of the snapshot.
 pub fn filter(pod: &Pod, snapshot: &Snapshot, node: &str) -> Result<(), Rejection> {
-    let cycle = Cycle::new(pod, snapshot, &[]).unwrap();
+    let cycle = Cycle::new(pod, snapshot).unwrap();
     cycle.filter_with_nominated(snapshot.node(node).unwrap())
 }
 

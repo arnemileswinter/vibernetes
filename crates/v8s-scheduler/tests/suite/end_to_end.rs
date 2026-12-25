@@ -19,6 +19,10 @@ const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "
 const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
 const CLAIMS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "persistentvolumeclaims");
+const VOLUMES: GroupVersionResource =
+    GroupVersionResource::from_static("", "v1", "persistentvolumes");
+const CLASSES: GroupVersionResource =
+    GroupVersionResource::from_static("storage.k8s.io", "v1", "storageclasses");
 const EVENTS: GroupVersionResource =
     GroupVersionResource::from_static("events.k8s.io", "v1", "events");
 const NS: &str = "default";
@@ -439,27 +443,246 @@ async fn anti_affinity_keeps_replicas_apart() {
 async fn a_pod_waits_for_its_claim() {
     let cluster = Cluster::start();
     cluster.node("n1", "4").await;
-    let spec = with(
-        cpu("1"),
-        json!({"volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]}),
-    );
-    cluster.pod("p", spec).await;
+    cluster.pod("p", mounting("data")).await;
     assert_eq!(
         cluster.unschedulable("p").await,
         "Unschedulable: 0/1 nodes are available: persistentvolumeclaim \"data\" not found. \
          preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling."
     );
     cluster
+        .create(VOLUMES, None, volume("pv-1", "", json!({})))
+        .await;
+    cluster
         .create(
             CLAIMS,
             Some(NS),
             json!({
                 "apiVersion": "v1", "kind": "PersistentVolumeClaim",
-                "metadata": {"name": "data"}, "spec": {"volumeName": "pv-1"},
+                "metadata": {
+                    "name": "data",
+                    "annotations": {"pv.kubernetes.io/bind-completed": "yes"},
+                },
+                "spec": {"volumeName": "pv-1"},
             }),
         )
         .await;
     assert_eq!(cluster.bound("p").await, "n1");
+}
+
+fn mounting(claim: &str) -> Value {
+    with(
+        cpu("1"),
+        json!({"volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": claim}}]}),
+    )
+}
+
+fn volume(name: &str, class: &str, spec: Value) -> Value {
+    json!({
+        "apiVersion": "v1", "kind": "PersistentVolume",
+        "metadata": {"name": name},
+        "spec": with(
+            json!({"capacity": {"storage": "10Gi"}, "storageClassName": class}),
+            spec,
+        ),
+        "status": {"phase": "Available"},
+    })
+}
+
+impl Cluster {
+    /// A class that waits for the first consumer and an unbound claim `data` of it.
+    async fn waiting_claim(&self, provisioner: &str) {
+        self.create(
+            CLASSES,
+            None,
+            json!({
+                "apiVersion": "storage.k8s.io/v1", "kind": "StorageClass",
+                "metadata": {"name": "local"},
+                "provisioner": provisioner,
+                "volumeBindingMode": "WaitForFirstConsumer",
+            }),
+        )
+        .await;
+        self.create(
+            CLAIMS,
+            Some(NS),
+            json!({
+                "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                "metadata": {"name": "data"},
+                "spec": {
+                    "storageClassName": "local",
+                    "resources": {"requests": {"storage": "1Gi"}},
+                },
+            }),
+        )
+        .await;
+    }
+
+    async fn object(&self, target: &ResourceRef) -> Value {
+        serde_json::from_slice(&self.client.get(target).await.unwrap().bytes).unwrap()
+    }
+
+    async fn merge(&self, target: &ResourceRef, patch: Value) {
+        self.client
+            .patch(
+                target,
+                Patch::merge(patch.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// What the volume controller does once claim and volume are meant for each other.
+    async fn complete_binding(&self, volume: &str) {
+        let patch = json!({
+            "metadata": {"annotations": {"pv.kubernetes.io/bind-completed": "yes"}},
+            "spec": {"volumeName": volume},
+        });
+        self.merge(&ResourceRef::namespaced(CLAIMS, NS, "data"), patch)
+            .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_waits_is_bound_to_a_volume_the_node_reaches() {
+    let cluster = Cluster::start();
+    cluster.node("n1", "4").await;
+    cluster.node("n2", "4").await;
+    cluster.waiting_claim("kubernetes.io/no-provisioner").await;
+    let reachable_from_n2 = json!({"nodeAffinity": {"required": {"nodeSelectorTerms": [{
+        "matchExpressions": [
+            {"key": "kubernetes.io/hostname", "operator": "In", "values": ["n2"]},
+        ],
+    }]}}});
+    cluster
+        .create(VOLUMES, None, volume("pv-n2", "local", reachable_from_n2))
+        .await;
+    cluster.pod("p", mounting("data")).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+
+    // The volume is reserved for the claim; the pod waits for the binding to complete.
+    let volume = cluster
+        .object(&ResourceRef::cluster(VOLUMES, "pv-n2"))
+        .await;
+    let claim = cluster
+        .object(&ResourceRef::namespaced(CLAIMS, NS, "data"))
+        .await;
+    assert_eq!(volume["spec"]["claimRef"]["name"], "data");
+    assert_eq!(volume["spec"]["claimRef"]["namespace"], NS);
+    assert_eq!(volume["spec"]["claimRef"]["uid"], claim["metadata"]["uid"]);
+    assert_eq!(
+        volume["metadata"]["annotations"]["pv.kubernetes.io/bound-by-controller"],
+        "yes"
+    );
+    assert_eq!(cluster.node_of("p").await, "");
+    assert!(cluster.condition("p", "PodScheduled").await.is_none());
+
+    cluster.complete_binding("pv-n2").await;
+    assert_eq!(cluster.bound("p").await, "n2");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_waits_is_provisioned_for_the_chosen_node() {
+    let cluster = Cluster::start();
+    cluster.node("n1", "4").await;
+    cluster.waiting_claim("example.com/csi").await;
+    cluster.pod("p", mounting("data")).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+
+    let target = ResourceRef::namespaced(CLAIMS, NS, "data");
+    let claim = cluster.object(&target).await;
+    assert_eq!(
+        claim["metadata"]["annotations"]["volume.kubernetes.io/selected-node"],
+        "n1"
+    );
+    assert_eq!(cluster.node_of("p").await, "");
+
+    // The node counts as taken while the pod waits.
+    cluster.pod("big", cpu("4")).await;
+    assert!(
+        cluster
+            .unschedulable("big")
+            .await
+            .contains("1 Insufficient cpu")
+    );
+
+    cluster
+        .create(VOLUMES, None, volume("pvc-1", "local", json!({})))
+        .await;
+    cluster.complete_binding("pvc-1").await;
+    assert_eq!(cluster.bound("p").await, "n1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_provisioning_sends_the_pod_back() {
+    let cluster = Cluster::start();
+    cluster.node("n1", "4").await;
+    cluster.waiting_claim("example.com/csi").await;
+    cluster.pod("p", mounting("data")).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+
+    // The provisioner gives up on the node.
+    let target = ResourceRef::namespaced(CLAIMS, NS, "data");
+    let patch = json!({"metadata": {"annotations": {"volume.kubernetes.io/selected-node": null}}});
+    cluster.merge(&target, patch).await;
+    assert_eq!(
+        cluster.unschedulable("p").await,
+        "SchedulerError: running PreBind plugin \"VolumeBinding\": binding volumes: \
+         selectedNode annotation reset for PVC \"data\""
+    );
+
+    // The next attempt selects the node again.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let claim = cluster.object(&target).await;
+    assert_eq!(
+        claim["metadata"]["annotations"]["volume.kubernetes.io/selected-node"],
+        "n1"
+    );
+    cluster
+        .create(VOLUMES, None, volume("pvc-1", "local", json!({})))
+        .await;
+    cluster.complete_binding("pvc-1").await;
+    assert_eq!(cluster.bound("p").await, "n1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn volumes_that_do_not_bind_in_time_fail_the_attempt() {
+    let cluster = Cluster::start();
+    cluster.node("n1", "4").await;
+    cluster.waiting_claim("example.com/csi").await;
+    cluster.pod("p", mounting("data")).await;
+    tokio::time::sleep(Duration::from_secs(590)).await;
+    assert!(cluster.condition("p", "PodScheduled").await.is_none());
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    assert_eq!(
+        cluster.unschedulable("p").await,
+        "SchedulerError: running PreBind plugin \"VolumeBinding\": binding volumes: timed out \
+         waiting for the condition"
+    );
+    assert_eq!(cluster.node_of("p").await, "");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_deleted_while_it_waits_frees_its_volume() {
+    let cluster = Cluster::start();
+    cluster.node("n1", "4").await;
+    cluster.waiting_claim("kubernetes.io/no-provisioner").await;
+    cluster
+        .create(VOLUMES, None, volume("pv-1", "local", json!({})))
+        .await;
+    cluster.pod("p", mounting("data")).await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    cluster
+        .client
+        .delete(
+            &ResourceRef::namespaced(PODS, NS, "p"),
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    // The node is free again and a second pod is not held up by the first one's wait.
+    cluster.pod("q", cpu("4")).await;
+    assert_eq!(cluster.bound("q").await, "n1");
 }
 
 #[tokio::test(start_paused = true)]

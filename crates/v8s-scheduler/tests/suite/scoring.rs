@@ -9,7 +9,7 @@ use v8s_scheduler::plugins::image_locality;
 use crate::support::{node, object, plain_node, pod, requests, snapshot, with_pods};
 
 fn placed(pod: &Pod, cluster: &v8s_scheduler::model::Snapshot, seed: u64) -> String {
-    match place(pod, cluster, &[], &mut Rng::new(seed)) {
+    match place(pod, cluster, &mut Rng::new(seed)) {
         Decision::Node(node) => node.name().to_owned(),
         Decision::Unschedulable(no_fit) => panic!("{}", no_fit.error),
     }
@@ -211,7 +211,7 @@ fn room_nominated_to_a_more_important_pod_is_taken() {
         .insert("a".into(), vec![Arc::clone(&waiting.info)]);
 
     let lesser = pod("lesser", json!({}), requests(json!({"cpu": "2"})));
-    let cycle = Cycle::new(&lesser, &cluster, &[]).unwrap();
+    let cycle = Cycle::new(&lesser, &cluster).unwrap();
     let error = feasible_nodes(&cycle).unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -226,11 +226,11 @@ fn room_nominated_to_a_more_important_pod_is_taken() {
             "containers": [{"name": "c", "resources": {"requests": {"cpu": "2"}}}],
         }),
     );
-    let cycle = Cycle::new(&greater, &cluster, &[]).unwrap();
+    let cycle = Cycle::new(&greater, &cluster).unwrap();
     assert_eq!(feasible_nodes(&cycle).unwrap().len(), 1);
 
     // The nominated pod itself is not in its own way.
-    let cycle = Cycle::new(&waiting, &cluster, &[]).unwrap();
+    let cycle = Cycle::new(&waiting, &cluster).unwrap();
     assert_eq!(feasible_nodes(&cycle).unwrap().len(), 1);
 }
 
@@ -245,5 +245,6 @@ fn scores_are_summed_per_feasible_node() {
     let feasible: Vec<&NodeInfo> = cluster.nodes.iter().map(|n| &**n).collect();
     // Taints 100 × 3, least allocated 50, balanced allocation 75 (as even as before), no
     // images.
-    assert_eq!(scores(&wanted, &cluster, &feasible), [425, 425]);
+    let cycle = Cycle::new(&wanted, &cluster).unwrap();
+    assert_eq!(scores(&cycle, &feasible), [425, 425]);
 }

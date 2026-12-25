@@ -55,7 +55,7 @@ fn budget(app: &str, allowed: i32) -> DisruptionBudget {
 }
 
 fn run(pod: &Pod, cluster: &Snapshot, budgets: &[DisruptionBudget]) -> Outcome {
-    let cycle = Cycle::new(pod, cluster, &[]).unwrap();
+    let cycle = Cycle::new(pod, cluster).unwrap();
     let error = feasible_nodes(&cycle).unwrap_err();
     preempt(pod, cluster, Some(&cycle), &error, budgets)
 }
@@ -380,7 +380,7 @@ fn victims_are_chosen_with_anti_affinity_in_mind() {
             {"labelSelector": {"matchLabels": {"app": "db"}}, "topologyKey": "host"},
         ]}}}),
     );
-    let cycle = Cycle::new(&exclusive, &cluster, &[]).unwrap();
+    let cycle = Cycle::new(&exclusive, &cluster).unwrap();
     let (victims, violations) = select_victims(&cycle, &cluster.nodes[0], &[]).unwrap();
     assert_eq!(victims.len(), 1);
     assert_eq!(&*victims[0].meta.name, "rival");

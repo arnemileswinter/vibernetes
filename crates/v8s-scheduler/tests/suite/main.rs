@@ -2,7 +2,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::needless_pass_by_value,
-    reason = "test helpers fail by panicking and take JSON literals by value"
+    clippy::type_complexity,
+    reason = "test helpers fail by panicking and take JSON literals by value; tables are tuples"
 )]
 
 mod end_to_end;
@@ -11,6 +12,7 @@ mod inter_pod_affinity;
 mod node_affinity;
 mod node_ports;
 mod node_resources;
+mod node_volume_limits;
 mod placement_property;
 mod preemption;
 mod queue;
@@ -18,3 +20,6 @@ mod scoring;
 mod support;
 mod taint_toleration;
 mod topology_spread;
+mod volume_binding;
+mod volume_restrictions;
+mod volume_zone;

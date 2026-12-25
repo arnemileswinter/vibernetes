@@ -15,5 +15,6 @@ pub mod queue;
 pub mod resources;
 mod scheduler;
 mod view;
+pub mod volumes;
 
 pub use scheduler::{Config, run};

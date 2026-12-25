@@ -7,10 +7,11 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::model::{NodeInfo, Pod, PodInfo, Snapshot};
-use crate::plugins::volume_binding::Claim;
+use crate::plugins::volume_binding::{PodClaims, PodVolumes};
 use crate::plugins::{
     Plugin, Rejection, image_locality, inter_pod_affinity, node_affinity, node_name, node_ports,
-    node_resources, node_unschedulable, taint_toleration, topology_spread, volume_binding,
+    node_resources, node_unschedulable, node_volume_limits, taint_toleration, topology_spread,
+    volume_binding, volume_restrictions, volume_zone,
 };
 
 pub const NO_NODES_AVAILABLE: &str = "no nodes available to schedule pods";
@@ -22,22 +23,22 @@ pub struct Cycle<'a> {
     pub snapshot: &'a Snapshot,
     /// The only nodes worth filtering, when the pod names its nodes.
     candidates: Option<BTreeSet<Box<str>>>,
+    restrictions: volume_restrictions::State,
+    /// `None` for a pod without claims.
+    claims: Option<PodClaims>,
+    zones: Vec<volume_zone::Topology>,
     affinity: inter_pod_affinity::State,
     spread: topology_spread::State,
 }
 
 impl<'a> Cycle<'a> {
     /// # Errors
-    /// When the pod can go nowhere, whatever the nodes look like. `claims` is the state of
-    /// each claim in [`Pod::volume_claims`].
-    pub fn new(pod: &'a Pod, snapshot: &'a Snapshot, claims: &[Claim]) -> Result<Self, Rejection> {
+    /// When the pod can go nowhere, whatever the nodes look like.
+    pub fn new(pod: &'a Pod, snapshot: &'a Snapshot) -> Result<Self, Rejection> {
         let candidates = node_affinity::candidate_nodes(pod)?;
-        volume_binding::pre_filter(
-            pod.volume_claims
-                .iter()
-                .map(|name| &**name)
-                .zip(claims.iter().copied()),
-        )?;
+        let restrictions = volume_restrictions::State::new(&pod.info, snapshot)?;
+        let claims = volume_binding::pre_filter(&pod.info, &snapshot.volumes)?;
+        let zones = volume_zone::pre_filter(&pod.info, &snapshot.volumes)?;
         if pod.has_resource_claims {
             return Err(Rejection::unresolvable(
                 Plugin::DynamicResources,
@@ -48,6 +49,9 @@ impl<'a> Cycle<'a> {
             pod,
             snapshot,
             candidates,
+            restrictions,
+            claims,
+            zones,
             affinity: inter_pod_affinity::State::new(&pod.info, snapshot),
             spread: topology_spread::State::new(pod, snapshot),
         })
@@ -72,12 +76,27 @@ impl<'a> Cycle<'a> {
         node_affinity::filter(pod, node)?;
         node_ports::filter(pod, node)?;
         node_resources::filter(pod, node)?;
+        self.restrictions.filter(&pod.info, node)?;
+        node_volume_limits::filter(&pod.info, node, &self.snapshot.volumes)?;
+        if let Some(claims) = &self.claims {
+            volume_binding::filter(claims, node, &self.snapshot.volumes)?;
+        }
+        volume_zone::filter(&self.zones, node)?;
         self.spread.filter(pod, node)?;
         self.affinity.filter(&pod.info, node, self.snapshot)
     }
 
+    /// What placing the pod on `node` binds and provisions; `None` for a pod without
+    /// claims and for a node that cannot serve them.
+    #[must_use]
+    pub fn pod_volumes(&self, node: &NodeInfo) -> Option<PodVolumes> {
+        let claims = self.claims.as_ref()?;
+        volume_binding::filter(claims, node, &self.snapshot.volumes).ok()
+    }
+
     /// Tells the cross-node rules that `existing` is now on `node`.
     pub fn add_pod(&mut self, existing: &PodInfo, node: &NodeInfo) {
+        self.restrictions.update(&self.pod.info, existing, 1);
         self.affinity
             .update(&self.pod.info, existing, node, self.snapshot, 1);
         self.spread.update(self.pod, existing, node, 1);
@@ -85,6 +104,7 @@ impl<'a> Cycle<'a> {
 
     /// Tells the cross-node rules that `existing` has left `node`.
     pub fn remove_pod(&mut self, existing: &PodInfo, node: &NodeInfo) {
+        self.restrictions.update(&self.pod.info, existing, -1);
         self.affinity
             .update(&self.pod.info, existing, node, self.snapshot, -1);
         self.spread.update(self.pod, existing, node, -1);
@@ -259,7 +279,8 @@ const WEIGHT_IMAGE_LOCALITY: i64 = 1;
 
 /// The weighted sum of every score for each of the `feasible` nodes.
 #[must_use]
-pub fn scores(pod: &Pod, snapshot: &Snapshot, feasible: &[&NodeInfo]) -> Vec<i64> {
+pub fn scores(cycle: &Cycle<'_>, feasible: &[&NodeInfo]) -> Vec<i64> {
+    let (pod, snapshot) = (cycle.pod, cycle.snapshot);
     let mut total = vec![0; feasible.len()];
     let mut add = |scores: &[i64], weight: i64| {
         for (total, score) in total.iter_mut().zip(scores) {
@@ -307,6 +328,18 @@ pub fn scores(pod: &Pod, snapshot: &Snapshot, feasible: &[&NodeInfo]) -> Vec<i64
         &per_node(&|node| image_locality::score(pod, node, snapshot)),
         WEIGHT_IMAGE_LOCALITY,
     );
+
+    let scoring = &snapshot.volumes.scoring;
+    if cycle.claims.is_some() && scoring.shape.is_some() {
+        add(
+            &per_node(&|node| {
+                cycle
+                    .pod_volumes(node)
+                    .map_or(0, |volumes| volume_binding::score(&volumes, scoring))
+            }),
+            scoring.weight,
+        );
+    }
     total
 }
 
@@ -324,13 +357,8 @@ pub struct NoFit<'a> {
     pub cycle: Option<Cycle<'a>>,
 }
 
-/// One whole attempt: `claims` is the state of each claim in [`Pod::volume_claims`].
-pub fn place<'a>(
-    pod: &'a Pod,
-    snapshot: &'a Snapshot,
-    claims: &[Claim],
-    rng: &mut Rng,
-) -> Decision<'a> {
+/// One whole attempt.
+pub fn place<'a>(pod: &'a Pod, snapshot: &'a Snapshot, rng: &mut Rng) -> Decision<'a> {
     let nodes = snapshot.nodes.len();
     if nodes == 0 {
         return Decision::Unschedulable(Box::new(NoFit {
@@ -338,7 +366,7 @@ pub fn place<'a>(
             cycle: None,
         }));
     }
-    let cycle = match Cycle::new(pod, snapshot, claims) {
+    let cycle = match Cycle::new(pod, snapshot) {
         Ok(cycle) => cycle,
         Err(rejection) => {
             return Decision::Unschedulable(Box::new(NoFit {
@@ -369,7 +397,7 @@ pub fn schedule<'a>(cycle: &Cycle<'a>, rng: &mut Rng) -> Result<&'a NodeInfo, Fi
     if let [only] = feasible[..] {
         return Ok(only);
     }
-    let scores = scores(cycle.pod, cycle.snapshot, &feasible);
+    let scores = scores(cycle, &feasible);
     let best = scores.iter().copied().max().unwrap_or(0);
     let top: Vec<&NodeInfo> = feasible
         .iter()

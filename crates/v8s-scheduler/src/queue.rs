@@ -27,7 +27,17 @@ pub enum ClusterEvent {
     AssignedPodRemoved,
     /// A pod arrived on a node or changed its labels, or a node went away.
     AssignedPodChanged,
+    /// A claim appeared or changed.
     ClaimChanged,
+    /// A volume appeared or changed.
+    VolumeChanged,
+    StorageClassChanged,
+    /// A node's CSI drivers changed, or a driver's own description.
+    CsiDriverChanged,
+    /// Published storage capacity appeared or changed.
+    CapacityChanged,
+    /// A volume was detached from a node.
+    AttachmentRemoved,
 }
 
 impl ClusterEvent {
@@ -39,7 +49,17 @@ impl ClusterEvent {
         let relevant: &[Plugin] = match self {
             Self::NodeChanged | Self::AssignedPodRemoved => return true,
             Self::AssignedPodChanged => &[Plugin::InterPodAffinity, Plugin::PodTopologySpread],
-            Self::ClaimChanged => &[Plugin::VolumeBinding],
+            Self::ClaimChanged => &[
+                Plugin::VolumeBinding,
+                Plugin::VolumeRestrictions,
+                Plugin::VolumeZone,
+                Plugin::NodeVolumeLimits,
+            ],
+            Self::VolumeChanged => &[Plugin::VolumeBinding, Plugin::VolumeZone],
+            Self::StorageClassChanged => &[Plugin::VolumeBinding, Plugin::VolumeZone],
+            Self::CsiDriverChanged => &[Plugin::VolumeBinding, Plugin::NodeVolumeLimits],
+            Self::CapacityChanged => &[Plugin::VolumeBinding],
+            Self::AttachmentRemoved => &[Plugin::NodeVolumeLimits],
         };
         relevant.iter().any(|plugin| rejected_by.contains(plugin))
     }

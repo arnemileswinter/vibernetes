@@ -151,6 +151,7 @@ impl Cache {
             nodes: self.nodes.values().cloned().collect(),
             namespace_labels: BTreeMap::new(),
             nominated: self.nominated.clone(),
+            volumes: crate::volumes::Volumes::default(),
         }
     }
 }

@@ -229,6 +229,48 @@ pub struct Volume {
     pub persistent_volume_claim: Option<ClaimSource>,
     pub ephemeral: Option<IgnoredAny>,
     pub image: Option<ImageSource>,
+    pub gce_persistent_disk: Option<GceDisk>,
+    pub aws_elastic_block_store: Option<AwsDisk>,
+    pub iscsi: Option<IscsiDisk>,
+    pub rbd: Option<RbdDisk>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GceDisk {
+    #[serde(deserialize_with = "nullable")]
+    pub pd_name: String,
+    #[serde(deserialize_with = "nullable")]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct AwsDisk {
+    #[serde(rename = "volumeID", deserialize_with = "nullable")]
+    pub volume_id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct IscsiDisk {
+    #[serde(deserialize_with = "nullable")]
+    pub iqn: String,
+    #[serde(deserialize_with = "nullable")]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RbdDisk {
+    #[serde(deserialize_with = "nullable")]
+    pub monitors: Vec<String>,
+    #[serde(deserialize_with = "nullable")]
+    pub pool: String,
+    #[serde(deserialize_with = "nullable")]
+    pub image: String,
+    #[serde(deserialize_with = "nullable")]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -358,10 +400,19 @@ pub struct PdbStatus {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default)]
 pub struct PersistentVolumeClaim {
     #[serde(deserialize_with = "nullable")]
     pub spec: ClaimSpec,
+    #[serde(deserialize_with = "nullable")]
+    pub status: Phase,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Phase {
+    #[serde(deserialize_with = "nullable")]
+    pub phase: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -369,4 +420,169 @@ pub struct PersistentVolumeClaim {
 pub struct ClaimSpec {
     #[serde(deserialize_with = "nullable")]
     pub volume_name: String,
+    pub storage_class_name: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    pub access_modes: Vec<String>,
+    pub volume_mode: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    pub resources: ResourceRequirements,
+    pub selector: Option<LabelSelector>,
+    #[serde(deserialize_with = "nullable")]
+    pub volume_attributes_class_name: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct PersistentVolume {
+    #[serde(deserialize_with = "nullable")]
+    pub spec: VolumeSpec,
+    #[serde(deserialize_with = "nullable")]
+    pub status: Phase,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VolumeSpec {
+    #[serde(deserialize_with = "nullable")]
+    pub capacity: ResourceList,
+    #[serde(deserialize_with = "nullable")]
+    pub access_modes: Vec<String>,
+    pub volume_mode: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    pub storage_class_name: String,
+    pub claim_ref: Option<ClaimRef>,
+    pub node_affinity: Option<VolumeNodeAffinity>,
+    pub csi: Option<CsiSource>,
+    #[serde(deserialize_with = "nullable")]
+    pub volume_attributes_class_name: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ClaimRef {
+    #[serde(deserialize_with = "nullable")]
+    pub namespace: String,
+    #[serde(deserialize_with = "nullable")]
+    pub name: String,
+    #[serde(deserialize_with = "nullable")]
+    pub uid: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct VolumeNodeAffinity {
+    pub required: Option<NodeSelector>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CsiSource {
+    #[serde(deserialize_with = "nullable")]
+    pub driver: String,
+    #[serde(deserialize_with = "nullable")]
+    pub volume_handle: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StorageClass {
+    #[serde(deserialize_with = "nullable")]
+    pub provisioner: String,
+    pub volume_binding_mode: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    pub allowed_topologies: Vec<TopologySelectorTerm>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TopologySelectorTerm {
+    #[serde(deserialize_with = "nullable")]
+    pub match_label_expressions: Vec<TopologyRequirement>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct TopologyRequirement {
+    #[serde(deserialize_with = "nullable")]
+    pub key: String,
+    #[serde(deserialize_with = "nullable")]
+    pub values: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CsiNode {
+    #[serde(deserialize_with = "nullable")]
+    pub spec: CsiNodeSpec,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CsiNodeSpec {
+    #[serde(deserialize_with = "nullable")]
+    pub drivers: Vec<CsiNodeDriver>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CsiNodeDriver {
+    #[serde(deserialize_with = "nullable")]
+    pub name: String,
+    pub allocatable: Option<VolumeNodeResources>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct VolumeNodeResources {
+    pub count: Option<i32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct CsiDriver {
+    #[serde(deserialize_with = "nullable")]
+    pub spec: CsiDriverSpec,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CsiDriverSpec {
+    #[serde(deserialize_with = "nullable")]
+    pub storage_capacity: bool,
+    #[serde(deserialize_with = "nullable")]
+    pub prevent_pod_scheduling_if_missing: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CsiStorageCapacity {
+    #[serde(deserialize_with = "nullable")]
+    pub storage_class_name: String,
+    pub node_topology: Option<LabelSelector>,
+    pub capacity: Option<Quantity>,
+    pub maximum_volume_size: Option<Quantity>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct VolumeAttachment {
+    #[serde(deserialize_with = "nullable")]
+    pub spec: AttachmentSpec,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AttachmentSpec {
+    #[serde(deserialize_with = "nullable")]
+    pub attacher: String,
+    #[serde(deserialize_with = "nullable")]
+    pub node_name: String,
+    #[serde(deserialize_with = "nullable")]
+    pub source: AttachmentSource,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AttachmentSource {
+    pub persistent_volume_name: Option<String>,
 }

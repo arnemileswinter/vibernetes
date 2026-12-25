@@ -11,9 +11,12 @@ pub mod node_name;
 pub mod node_ports;
 pub mod node_resources;
 pub mod node_unschedulable;
+pub mod node_volume_limits;
 pub mod taint_toleration;
 pub mod topology_spread;
 pub mod volume_binding;
+pub mod volume_restrictions;
+pub mod volume_zone;
 
 pub const MAX_NODE_SCORE: i64 = 100;
 
@@ -26,10 +29,13 @@ pub enum Plugin {
     NodePorts,
     NodeResourcesFit,
     NodeUnschedulable,
+    NodeVolumeLimits,
     PodTopologySpread,
     SchedulingGates,
     TaintToleration,
     VolumeBinding,
+    VolumeRestrictions,
+    VolumeZone,
 }
 
 impl fmt::Display for Plugin {

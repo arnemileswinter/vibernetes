@@ -11,6 +11,7 @@ use v8s_api::time::Time;
 
 use crate::resources::{PODS, PodRequests, Resources, pod_requests};
 use crate::view;
+use crate::volumes::Volumes;
 
 pub const DEFAULT_SCHEDULER_NAME: &str = "default-scheduler";
 pub const LABEL_HOSTNAME: &str = "kubernetes.io/hostname";
@@ -21,6 +22,8 @@ pub enum ModelError {
     Decode(#[from] serde_json::Error),
     #[error("parsing pod: {0}")]
     Selector(#[from] SelectorError),
+    #[error("reading metadata: {0}")]
+    Meta(#[from] v8s_api::meta::MetaError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,8 +160,109 @@ pub struct PodInfo {
     pub requests: PodRequests,
     pub host_ports: Box<[HostPort]>,
     pub affinity: Option<Box<PodAffinity>>,
+    /// The claims the pod mounts, in its own namespace and in the order of its volumes.
+    pub claims: Box<[PodClaim]>,
+    /// The volumes of the pod that name a disk outside the cluster.
+    pub disks: Box<[Disk]>,
     /// Being deleted because this scheduler evicted it for a more important pod.
     pub preempted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodClaim {
+    pub name: Box<str>,
+    /// Created for the pod from a generic ephemeral volume, and owned by it.
+    pub ephemeral: bool,
+}
+
+/// A disk that only one pod of a node may write to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Disk {
+    Gce {
+        name: Box<str>,
+        read_only: bool,
+    },
+    Aws {
+        id: Box<str>,
+    },
+    Iscsi {
+        iqn: Box<str>,
+        read_only: bool,
+    },
+    Rbd {
+        monitors: Box<[Box<str>]>,
+        pool: Box<str>,
+        image: Box<str>,
+        read_only: bool,
+    },
+}
+
+impl Disk {
+    fn new(volume: &view::Volume) -> Option<Self> {
+        if let Some(disk) = &volume.gce_persistent_disk {
+            Some(Self::Gce {
+                name: disk.pd_name.as_str().into(),
+                read_only: disk.read_only,
+            })
+        } else if let Some(disk) = &volume.aws_elastic_block_store {
+            Some(Self::Aws {
+                id: disk.volume_id.as_str().into(),
+            })
+        } else if let Some(disk) = &volume.iscsi {
+            Some(Self::Iscsi {
+                iqn: disk.iqn.as_str().into(),
+                read_only: disk.read_only,
+            })
+        } else {
+            volume.rbd.as_ref().map(|disk| Self::Rbd {
+                monitors: disk.monitors.iter().map(|m| m.as_str().into()).collect(),
+                pool: disk.pool.as_str().into(),
+                image: disk.image.as_str().into(),
+                read_only: disk.read_only,
+            })
+        }
+    }
+
+    #[must_use]
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Gce { name, read_only },
+                Self::Gce {
+                    name: other,
+                    read_only: other_read_only,
+                },
+            ) => name == other && !(*read_only && *other_read_only),
+            (Self::Aws { id }, Self::Aws { id: other }) => id == other,
+            (
+                Self::Iscsi { iqn, read_only },
+                Self::Iscsi {
+                    iqn: other,
+                    read_only: other_read_only,
+                },
+            ) => iqn == other && !(*read_only && *other_read_only),
+            (
+                Self::Rbd {
+                    monitors,
+                    pool,
+                    image,
+                    read_only,
+                },
+                Self::Rbd {
+                    monitors: other_monitors,
+                    pool: other_pool,
+                    image: other_image,
+                    read_only: other_read_only,
+                },
+            ) => {
+                monitors.iter().any(|m| other_monitors.contains(m))
+                    && pool == other_pool
+                    && image == other_image
+                    && !(*read_only && *other_read_only)
+            }
+            _ => false,
+        }
+    }
 }
 
 impl PodInfo {
@@ -241,7 +345,7 @@ pub struct NodeSelectorTerm {
 }
 
 impl NodeSelectorTerm {
-    fn new(term: &view::NodeSelectorTerm) -> Self {
+    pub(crate) fn new(term: &view::NodeSelectorTerm) -> Self {
         let expressions: Option<Vec<_>> = term
             .match_expressions
             .iter()
@@ -391,8 +495,6 @@ pub struct Pod {
     /// per use.
     pub images: Vec<Box<str>>,
     pub scheduling_gates: Vec<Box<str>>,
-    /// Names of the claims the pod mounts, in its own namespace.
-    pub volume_claims: Vec<Box<str>>,
     pub has_resource_claims: bool,
     pub scheduled_condition: Option<(Box<str>, Box<str>, Box<str>)>,
 }
@@ -449,15 +551,22 @@ impl Pod {
             )
             .map(normalized_image_name)
             .collect();
-        let volume_claims = spec
+        let claims = spec
             .volumes
             .iter()
             .filter_map(|v| match (&v.persistent_volume_claim, &v.ephemeral) {
-                (Some(claim), _) => Some(claim.claim_name.as_str().into()),
-                (None, Some(_)) => Some(format!("{}-{}", meta.name, v.name).into()),
+                (Some(claim), _) => Some(PodClaim {
+                    name: claim.claim_name.as_str().into(),
+                    ephemeral: false,
+                }),
+                (None, Some(_)) => Some(PodClaim {
+                    name: format!("{}-{}", meta.name, v.name).into(),
+                    ephemeral: true,
+                }),
                 (None, None) => None,
             })
             .collect();
+        let disks = spec.volumes.iter().filter_map(Disk::new).collect();
         let scheduled_condition = pod
             .status
             .conditions
@@ -477,6 +586,8 @@ impl Pod {
                 requests: pod_requests(pod),
                 host_ports,
                 affinity,
+                claims,
+                disks,
                 preempted: meta.deletion_timestamp.is_some()
                     && pod
                         .status
@@ -501,7 +612,6 @@ impl Pod {
                 .iter()
                 .map(|g| g.name.as_str().into())
                 .collect(),
-            volume_claims,
             has_resource_claims: !spec.resource_claims.is_empty(),
             scheduled_condition,
         })
@@ -632,6 +742,7 @@ pub struct Snapshot {
     pub namespace_labels: BTreeMap<Box<str>, StringMap>,
     /// By node name, the pending pods that preemption has made room for there.
     pub nominated: BTreeMap<Box<str>, Vec<Arc<PodInfo>>>,
+    pub volumes: Volumes,
 }
 
 impl Snapshot {

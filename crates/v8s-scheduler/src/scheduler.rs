@@ -2,7 +2,10 @@
 //! pending pod, and writing the outcome back as a binding, a condition and an event.
 
 use std::collections::BTreeMap;
+use std::future::poll_fn;
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
 
 use bytes::Bytes;
 use serde::Deserialize;
@@ -22,17 +25,47 @@ use v8s_api::status::Status;
 
 use crate::cache::Cache;
 use crate::events::{EventType, Recorder, wall_clock};
-use crate::framework::{Decision, FitError, NoFit, Rng, place};
+use crate::framework::{Cycle, Decision, FitError, NoFit, Rng, place};
 use crate::model::{DEFAULT_SCHEDULER_NAME, NodeInfo, Pod, selector_or_nothing};
-use crate::plugins::volume_binding::Claim;
+use crate::plugins::volume_binding::{self, PodVolumes, Progress, Scoring};
 use crate::preemption::{Candidate, DisruptionBudget, Outcome, preempt};
 use crate::queue::{ClusterEvent, Queue};
 use crate::view;
+use crate::volumes::{ANN_BOUND_BY_CONTROLLER, ANN_SELECTED_NODE, Resource, Volumes};
 
 const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
 const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
-const CLAIMS: GroupVersionResource =
-    GroupVersionResource::from_static("", "v1", "persistentvolumeclaims");
+/// The storage resources placement depends on.
+const STORAGE: [(Resource, GroupVersionResource); 7] = [
+    (
+        Resource::Claim,
+        GroupVersionResource::from_static("", "v1", "persistentvolumeclaims"),
+    ),
+    (
+        Resource::Volume,
+        GroupVersionResource::from_static("", "v1", "persistentvolumes"),
+    ),
+    (
+        Resource::StorageClass,
+        GroupVersionResource::from_static("storage.k8s.io", "v1", "storageclasses"),
+    ),
+    (
+        Resource::CsiNode,
+        GroupVersionResource::from_static("storage.k8s.io", "v1", "csinodes"),
+    ),
+    (
+        Resource::CsiDriver,
+        GroupVersionResource::from_static("storage.k8s.io", "v1", "csidrivers"),
+    ),
+    (
+        Resource::Capacity,
+        GroupVersionResource::from_static("storage.k8s.io", "v1", "csistoragecapacities"),
+    ),
+    (
+        Resource::Attachment,
+        GroupVersionResource::from_static("storage.k8s.io", "v1", "volumeattachments"),
+    ),
+];
 const NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
 const SERVICES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "services");
 const REPLICATION_CONTROLLERS: GroupVersionResource =
@@ -56,6 +89,9 @@ pub struct Config {
     pub seed: u64,
     /// Identifies this scheduler in the events it reports.
     pub instance: String,
+    /// How long a placed pod may wait for its volumes to be bound before it is placed anew.
+    pub bind_timeout: Duration,
+    pub volume_scoring: Scoring,
 }
 
 impl Default for Config {
@@ -63,6 +99,8 @@ impl Default for Config {
         Self {
             seed: 0,
             instance: DEFAULT_SCHEDULER_NAME.to_owned(),
+            bind_timeout: Duration::from_secs(600),
+            volume_scoring: Scoring::default(),
         }
     }
 }
@@ -72,10 +110,9 @@ impl Default for Config {
 pub async fn run(client: Arc<dyn Client>, config: Config) {
     let pods = Store::default();
     let nodes = Store::default();
-    let claims = Store::default();
+    let storage: [Store<ObjectKey>; 7] = std::array::from_fn(|_| Store::default());
     let (pod_tx, pod_rx) = mpsc::channel(CHANGE_BUFFER);
     let (node_tx, node_rx) = mpsc::channel(CHANGE_BUFFER);
-    let (claim_tx, claim_rx) = mpsc::channel(CHANGE_BUFFER);
     let source = |resource: GroupVersionResource| {
         ListWatch::new(
             Arc::clone(&client),
@@ -83,12 +120,43 @@ pub async fn run(client: Arc<dyn Client>, config: Config) {
             ListWatchOptions::default(),
         )
     };
+    let mut storage_rx = Vec::with_capacity(STORAGE.len());
+    let mut storage_tx = Vec::with_capacity(STORAGE.len());
+    for (resource, _) in &STORAGE {
+        let (tx, rx) = mpsc::channel(CHANGE_BUFFER);
+        storage_tx.push(tx);
+        storage_rx.push((*resource, rx));
+    }
+    let [s0, s1, s2, s3, s4, s5, s6] = &storage;
+    let mut senders = storage_tx.into_iter();
+    let mut reflector = |store| {
+        let (index, sender) = (STORAGE.len() - senders.len(), senders.next());
+        async move {
+            if let Some(sender) = sender {
+                reflect(source(STORAGE[index].1.clone()), store, sender).await;
+            }
+        }
+    };
+    let reflect_storage = async {
+        tokio::join!(
+            reflector(s0),
+            reflector(s1),
+            reflector(s2),
+            reflector(s3),
+            reflector(s4),
+            reflector(s5),
+            reflector(s6),
+        );
+    };
     let mut scheduler = Scheduler {
         client: Arc::clone(&client),
         pods: &pods,
         nodes: &nodes,
-        claims: &claims,
+        storage: &storage,
         cache: Cache::default(),
+        volumes: Volumes::new(config.volume_scoring),
+        waiting: BTreeMap::new(),
+        bind_timeout: config.bind_timeout,
         queue: Queue::default(),
         rng: Rng::new(config.seed),
         events: Recorder::new(Arc::clone(&client), config.instance),
@@ -96,9 +164,40 @@ pub async fn run(client: Arc<dyn Client>, config: Config) {
     tokio::select! {
         () = reflect(source(PODS), &pods, pod_tx) => {}
         () = reflect(source(NODES), &nodes, node_tx) => {}
-        () = reflect(source(CLAIMS), &claims, claim_tx) => {}
-        () = scheduler.run(pod_rx, node_rx, claim_rx) => {}
+        () = reflect_storage => {}
+        () = scheduler.run(pod_rx, node_rx, storage_rx) => {}
     }
+}
+
+type StorageChanges = Vec<(Resource, mpsc::Receiver<Change<ObjectKey>>)>;
+
+async fn next_storage_change(
+    changes: &mut StorageChanges,
+) -> Option<(Resource, Change<ObjectKey>)> {
+    poll_fn(|cx| {
+        let mut open = false;
+        for (resource, receiver) in changes.iter_mut() {
+            match receiver.poll_recv(cx) {
+                Poll::Ready(Some(change)) => return Poll::Ready(Some((*resource, change))),
+                Poll::Ready(None) => {}
+                Poll::Pending => open = true,
+            }
+        }
+        if open {
+            Poll::Pending
+        } else {
+            Poll::Ready(None)
+        }
+    })
+    .await
+}
+
+/// A pod placed on a node that waits there for its volumes to be bound.
+struct Waiting {
+    pod: Pod,
+    node: Box<str>,
+    volumes: PodVolumes,
+    deadline: Instant,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -212,8 +311,12 @@ struct Scheduler<'a> {
     client: Arc<dyn Client>,
     pods: &'a Store<ObjectKey>,
     nodes: &'a Store<ObjectKey>,
-    claims: &'a Store<ObjectKey>,
+    storage: &'a [Store<ObjectKey>],
     cache: Cache,
+    volumes: Volumes,
+    /// By pod UID. Each holds a place in the cache, so there are no more than pending pods.
+    waiting: BTreeMap<Box<str>, Waiting>,
+    bind_timeout: Duration,
     queue: Queue,
     rng: Rng,
     events: Recorder,
@@ -224,7 +327,7 @@ impl Scheduler<'_> {
         &mut self,
         mut pods: mpsc::Receiver<Change<ObjectKey>>,
         mut nodes: mpsc::Receiver<Change<ObjectKey>>,
-        mut claims: mpsc::Receiver<Change<ObjectKey>>,
+        mut storage: StorageChanges,
     ) {
         loop {
             // Decide on the freshest state there is: nodes before the pods on them.
@@ -234,12 +337,17 @@ impl Scheduler<'_> {
             while let Ok(change) = pods.try_recv() {
                 self.on_pod(change);
             }
-            while claims.try_recv().is_ok() {
-                self.queue
-                    .cluster_changed(ClusterEvent::ClaimChanged, Instant::now());
+            for (resource, changes) in &mut storage {
+                while let Ok(change) = changes.try_recv() {
+                    self.on_storage(*resource, &change);
+                }
             }
-            let synced =
-                self.pods.has_synced() && self.nodes.has_synced() && self.claims.has_synced();
+            let synced = self.pods.has_synced()
+                && self.nodes.has_synced()
+                && self.storage.iter().all(Store::has_synced);
+            if synced {
+                self.check_waiting().await;
+            }
             if synced && let Some((uid, key)) = self.queue.pop(Instant::now()) {
                 if let Err(error) = self.attempt(&uid, &key).await {
                     tracing::warn!(pod = %key, %error, "scheduling attempt failed");
@@ -248,23 +356,64 @@ impl Scheduler<'_> {
                 continue;
             }
             let wake = async {
-                match self.queue.next_wake().filter(|_| synced) {
+                let timeout = self.waiting.values().map(|w| w.deadline).min();
+                let next = match (self.queue.next_wake(), timeout) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                match next.filter(|_| synced) {
                     Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let unsynced = async {
+                let waits = self
+                    .storage
+                    .iter()
+                    .filter(|store| !store.has_synced())
+                    .map(Store::wait_synced);
+                match waits.into_iter().next() {
+                    Some(wait) => wait.await,
                     None => std::future::pending().await,
                 }
             };
             tokio::select! {
                 Some(change) = nodes.recv() => self.on_node(change),
                 Some(change) = pods.recv() => self.on_pod(change),
-                Some(_) = claims.recv() => {
-                    self.queue.cluster_changed(ClusterEvent::ClaimChanged, Instant::now());
+                Some((resource, change)) = next_storage_change(&mut storage) => {
+                    self.on_storage(resource, &change);
                 }
                 () = self.pods.wait_synced(), if !self.pods.has_synced() => {}
                 () = self.nodes.wait_synced(), if !self.nodes.has_synced() => {}
-                () = self.claims.wait_synced(), if !self.claims.has_synced() => {}
+                () = unsynced => {}
                 () = wake => {}
                 else => return,
             }
+        }
+    }
+
+    fn on_storage(&mut self, resource: Resource, change: &Change<ObjectKey>) {
+        let event = match change {
+            Change::Added { new, .. } | Change::Updated { new, .. } => {
+                if let Err(error) = self.volumes.set(resource, new) {
+                    tracing::warn!(object = %ObjectKey::of(new), %error, "ignoring object");
+                }
+                match resource {
+                    Resource::Claim => Some(ClusterEvent::ClaimChanged),
+                    Resource::Volume => Some(ClusterEvent::VolumeChanged),
+                    Resource::StorageClass => Some(ClusterEvent::StorageClassChanged),
+                    Resource::CsiNode | Resource::CsiDriver => Some(ClusterEvent::CsiDriverChanged),
+                    Resource::Capacity => Some(ClusterEvent::CapacityChanged),
+                    Resource::Attachment => None,
+                }
+            }
+            Change::Deleted { old, .. } => {
+                self.volumes.remove(resource, &old.meta);
+                (resource == Resource::Attachment).then_some(ClusterEvent::AttachmentRemoved)
+            }
+        };
+        if let Some(event) = event {
+            self.queue.cluster_changed(event, Instant::now());
         }
     }
 
@@ -318,6 +467,9 @@ impl Scheduler<'_> {
         let now = Instant::now();
         let uid = &*meta.uid;
         self.queue.remove(uid);
+        if let Some(waiting) = self.waiting.remove(uid) {
+            self.revert(&waiting.volumes);
+        }
         let held_room = self.cache.remove_pod(uid).is_some() | self.cache.clear_nomination(uid);
         if held_room {
             self.queue
@@ -377,23 +529,6 @@ impl Scheduler<'_> {
                 );
             }
         }
-    }
-
-    fn claim_states(&self, pod: &Pod) -> Vec<Claim> {
-        pod.volume_claims
-            .iter()
-            .map(|name| {
-                let key = ObjectKey::new(&pod.meta().namespace, name);
-                match self.claims.get(&key) {
-                    None => Claim::Missing,
-                    Some(claim) if claim.meta.is_deleting() => Claim::Deleting,
-                    Some(claim) => match claim.decode::<view::PersistentVolumeClaim>() {
-                        Ok(claim) if !claim.spec.volume_name.is_empty() => Claim::Bound,
-                        _ => Claim::Unbound,
-                    },
-                }
-            })
-            .collect()
     }
 
     async fn namespace_labels(&self) -> Result<BTreeMap<Box<str>, StringMap>, Status> {
@@ -508,8 +643,8 @@ impl Scheduler<'_> {
         if pod.spread.is_empty() {
             pod.default_spread_selector = self.default_spread_selector(&pod).await;
         }
-        let claims = self.claim_states(&pod);
         let mut snapshot = self.cache.snapshot();
+        snapshot.volumes = self.volumes.clone();
         let selects_namespaces = pod
             .info
             .affinity
@@ -518,10 +653,21 @@ impl Scheduler<'_> {
         if selects_namespaces || self.cache.needs_namespace_labels() {
             snapshot.namespace_labels = self.namespace_labels().await?;
         }
-        match place(&pod, &snapshot, &claims, &mut self.rng) {
+        match place(&pod, &snapshot, &mut self.rng) {
             Decision::Node(node) => {
+                let volumes = if volume_binding::all_bound(&pod.info, &snapshot.volumes) {
+                    None
+                } else {
+                    Cycle::new(&pod, &snapshot)
+                        .ok()
+                        .and_then(|cycle| cycle.pod_volumes(node))
+                };
                 let node = node.name().to_owned();
-                self.bind(&pod, &node).await
+                match volumes {
+                    Some(volumes) => self.bind_volumes(pod, &node, volumes).await,
+                    None => self.bind(&pod, &node).await,
+                }
+                Ok(())
             }
             Decision::Unschedulable(no_fit) => {
                 let NoFit { mut error, cycle } = *no_fit;
@@ -555,7 +701,165 @@ impl Scheduler<'_> {
         }
     }
 
-    async fn bind(&mut self, pod: &Pod, node: &str) -> Result<(), AttemptError> {
+    fn revert(&mut self, volumes: &PodVolumes) {
+        for binding in &volumes.bindings {
+            self.volumes.restore_volume(binding.volume.name());
+        }
+        for provision in &volumes.provisions {
+            self.volumes.restore_claim(&provision.claim.key());
+        }
+    }
+
+    /// Writes what the placement binds and provisions.
+    async fn write_volumes(&mut self, volumes: &PodVolumes, node: &str) -> Result<(), Status> {
+        let options = WriteOptions::default();
+        for binding in &volumes.bindings {
+            let (volume, claim) = (&binding.volume, &binding.claim);
+            let Some(bound) = self.volumes.assume_binding(volume, claim) else {
+                continue;
+            };
+            let mut metadata = json!({"resourceVersion": &*volume.meta.resource_version});
+            if bound.bound_by_controller && !volume.bound_by_controller {
+                metadata["annotations"] = json!({ANN_BOUND_BY_CONTROLLER: "yes"});
+            }
+            let patch = json!({
+                "metadata": metadata,
+                "spec": {"claimRef": {
+                    "apiVersion": "v1",
+                    "kind": "PersistentVolumeClaim",
+                    "namespace": &*claim.meta.namespace,
+                    "name": &*claim.meta.name,
+                    "uid": &*claim.meta.uid,
+                    "resourceVersion": &*claim.meta.resource_version,
+                }},
+            });
+            let target = ResourceRef::cluster(STORAGE[1].1.clone(), volume.name());
+            let written = self
+                .client
+                .patch(&target, Patch::merge(patch.to_string()), &options)
+                .await?;
+            self.volumes.written(Resource::Volume, &written.meta);
+        }
+        for provision in &volumes.provisions {
+            let meta = &provision.claim.meta;
+            self.volumes.assume_selected_node(&provision.claim, node);
+            let patch = json!({"metadata": {
+                "resourceVersion": &*meta.resource_version,
+                "annotations": {ANN_SELECTED_NODE: node},
+            }});
+            let target =
+                ResourceRef::namespaced(STORAGE[0].1.clone(), &*meta.namespace, &*meta.name);
+            let written = self
+                .client
+                .patch(&target, Patch::merge(patch.to_string()), &options)
+                .await?;
+            self.volumes.written(Resource::Claim, &written.meta);
+        }
+        Ok(())
+    }
+
+    /// Reserves the node for the pod and asks for its volumes; the pod is bound to the
+    /// node once they are.
+    async fn bind_volumes(&mut self, pod: Pod, node: &str, volumes: PodVolumes) {
+        self.cache.assume(node, Arc::clone(&pod.info));
+        if let Err(status) = self.write_volumes(&volumes, node).await {
+            self.revert(&volumes);
+            self.volumes_failed(&pod, &status.to_string()).await;
+            return;
+        }
+        self.waiting.insert(
+            pod.meta().uid.clone(),
+            Waiting {
+                pod,
+                node: node.into(),
+                volumes,
+                deadline: Instant::now() + self.bind_timeout,
+            },
+        );
+    }
+
+    async fn volumes_failed(&mut self, pod: &Pod, reason: &str) {
+        let uid = &*pod.meta().uid;
+        self.cache.remove_pod(uid);
+        self.queue
+            .cluster_changed(ClusterEvent::AssignedPodRemoved, Instant::now());
+        let message = format!("running PreBind plugin \"VolumeBinding\": {reason}");
+        self.failed(pod.meta(), &message).await;
+    }
+
+    /// Binds the waiting pods whose volumes are bound and gives up on those whose
+    /// volumes will not be.
+    async fn check_waiting(&mut self) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let settled: Vec<(Box<str>, Progress)> = self
+            .waiting
+            .iter()
+            .filter_map(|(uid, waiting)| {
+                let node = self.cache.node(&waiting.node).map(|node| &**node);
+                let progress = match volume_binding::check_bindings(
+                    &waiting.volumes,
+                    &waiting.node,
+                    node,
+                    &self.volumes,
+                ) {
+                    Progress::Waiting if waiting.deadline <= now => {
+                        Progress::Failed("timed out waiting for the condition".to_owned())
+                    }
+                    Progress::Waiting => return None,
+                    progress => progress,
+                };
+                Some((uid.clone(), progress))
+            })
+            .collect();
+        for (uid, progress) in settled {
+            let Some(waiting) = self.waiting.remove(&uid) else {
+                continue;
+            };
+            match progress {
+                Progress::Failed(reason) => {
+                    self.revert(&waiting.volumes);
+                    self.volumes_failed(&waiting.pod, &format!("binding volumes: {reason}"))
+                        .await;
+                }
+                _ => self.bind(&waiting.pod, &waiting.node).await,
+            }
+        }
+    }
+
+    /// Reports an attempt that failed for a reason that is not the pod's and queues the
+    /// pod for another.
+    async fn failed(&mut self, meta: &ObjectMeta, message: &str) {
+        let uid = &*meta.uid;
+        self.events
+            .record(
+                meta,
+                None,
+                EventType::Warning,
+                "FailedScheduling",
+                "Scheduling",
+                message,
+            )
+            .await;
+        let condition = Condition {
+            kind: "PodScheduled",
+            status: "False",
+            reason: "SchedulerError",
+            message,
+        };
+        self.cache.clear_nomination(uid);
+        if let Err(status) = self
+            .update_status(meta, Some(&condition), &Nomination::Clear)
+            .await
+        {
+            tracing::warn!(pod = %meta.name, %status, "updating pod status");
+        }
+        self.queue.done_error(uid, Instant::now());
+    }
+
+    async fn bind(&mut self, pod: &Pod, node: &str) {
         let meta = pod.meta();
         let uid = &*meta.uid;
         let now = Instant::now();
@@ -596,37 +900,13 @@ impl Scheduler<'_> {
                     .cluster_changed(ClusterEvent::AssignedPodRemoved, now);
                 if status.is_not_found() {
                     self.queue.remove(uid);
-                    return Ok(());
+                    return;
                 }
                 let message =
                     format!("binding rejected: running Bind plugin \"DefaultBinder\": {status}");
-                self.events
-                    .record(
-                        meta,
-                        None,
-                        EventType::Warning,
-                        "FailedScheduling",
-                        "Scheduling",
-                        &message,
-                    )
-                    .await;
-                let condition = Condition {
-                    kind: "PodScheduled",
-                    status: "False",
-                    reason: "SchedulerError",
-                    message: &message,
-                };
-                self.cache.clear_nomination(uid);
-                if let Err(status) = self
-                    .update_status(meta, Some(&condition), &Nomination::Clear)
-                    .await
-                {
-                    tracing::warn!(pod = %meta.name, %status, "updating pod status");
-                }
-                self.queue.done_error(uid, Instant::now());
+                self.failed(meta, &message).await;
             }
         }
-        Ok(())
     }
 
     async fn unschedulable(&mut self, pod: &Pod, error: &FitError, nomination: &Nomination<'_>) {

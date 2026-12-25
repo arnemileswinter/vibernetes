@@ -169,7 +169,7 @@ The registry is generic over tables and strategies. Adding a resource means addi
 
 ## Security model
 
-- TLS 1.3 only (rustls; no OpenSSL). ChaCha20-Poly1305 is preferred because target CPUs have no AES acceleration. Key exchange prefers the hybrid X25519MLKEM768, then X25519, then secp384r1. The only plaintext listeners are the health-check node ports of Services.
+- TLS 1.3 only (rustls; no OpenSSL). ChaCha20-Poly1305 is preferred because target CPUs have no AES acceleration. Key exchange prefers the hybrid X25519MLKEM768, then X25519, then secp384r1. The only plaintext listeners are the health-check node ports of Services and, on request, `/healthz` of the node agent on 127.0.0.1 (`--kubelet-healthz-port`).
 - The server creates its own CA hierarchy on first start: a server CA for what is served (the API server's and the nodes' serving certificates), a client CA for every client certificate, a front-proxy CA, and the service-account signing key. Neither of the first two is trusted in the other's role, and a certificate counts only for a usage it names. Keys are files readable by the service user only. The server's leaf certificates live 90 days; the server issues them at every start and renews them after four fifths of their lifetime while it runs ([operations.md § Certificates](operations.md#certificates)).
 - Authentication: client certificates, bound service-account tokens (with issuer discovery and JWKS), bootstrap tokens, front-proxy headers for aggregation. A request without credentials is refused; `--anonymous-health-checks` opens `/healthz`, `/livez`, `/readyz` and `/version` to it and nothing else.
 - Authorization: Node authorizer, then RBAC, deny by default. RBAC escalation and bind checks are enforced.

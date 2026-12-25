@@ -131,7 +131,8 @@ its sandbox fails with the port named.
 
 Health-check node ports are taken from the node port range, one per Service
 that has one. Metrics and health of the API server are paths on 6443, of a node
-on 10250; there is no separate plaintext port.
+on 10250. A plaintext port exists only with `--kubelet-healthz-port`: `/healthz`
+of the node agent on 127.0.0.1, which says that the process answers.
 
 `--bind-address=0.0.0.0` narrows the API and consensus listeners to IPv4, a
 specific address to that address. On a host without IPv6 the default is all
@@ -198,6 +199,7 @@ kubeconfig for another address or another user.
 | `--cluster-cidr` | `10.42.0.0/16` | Pod addresses, likewise |
 | `--allow-pods-to-kubelet` | off | pods of this node reach port 10250 of every node; see [security](security.md#what-pods-reach-on-nodes) |
 | `--kubelet-token-auth` | off | port 10250 of this node also takes bearer tokens; see [security](security.md#what-pods-reach-on-nodes) |
+| `--kubelet-healthz-port` | 0, off | port of 127.0.0.1 that answers `/healthz` without TLS or credentials; upstream's is 10248 |
 | `--cluster-domain` | `cluster.local` | DNS domain |
 | `--token-file` | none | see [Adding an agent](#adding-an-agent) |
 | `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |

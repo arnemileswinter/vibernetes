@@ -57,6 +57,9 @@ usage: vibernetes agent [flags]
                              /logs/, to callers allowed nodes/log or nodes/proxy
   --kubelet-token-auth       take bearer tokens on the kubelet API besides client
                              certificates; the API server says whose they are
+  --kubelet-healthz-port=<port>
+                             answer /healthz without TLS or credentials on this
+                             port of 127.0.0.1, 10248 elsewhere (default: 0, off)
   --cluster-cidr=<cidr>      addresses of Pods in the cluster (default 10.42.0.0/16);
                              repeatable, one per address family
   --wireguard-port=<port>    UDP port of the node-to-node mesh (default 51820)
@@ -113,6 +116,7 @@ struct Options {
     image_credential_provider_bin_dir: Option<PathBuf>,
     enable_system_log_handler: bool,
     kubelet_token_auth: bool,
+    kubelet_healthz_port: Option<u16>,
     serialize_image_pulls: Option<bool>,
     max_parallel_image_pulls: Option<u32>,
     cluster_cidrs: Vec<Cidr>,
@@ -163,6 +167,9 @@ impl Options {
                     options.enable_system_log_handler = flag.switch()?;
                 }
                 "kubelet-token-auth" => options.kubelet_token_auth = flag.switch()?,
+                "kubelet-healthz-port" => {
+                    options.kubelet_healthz_port = Some(flag.parse()?).filter(|port| *port != 0);
+                }
                 "image-credential-provider-bin-dir" => {
                     options.image_credential_provider_bin_dir = Some(flag.value()?.into());
                 }
@@ -478,6 +485,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             image_credential_provider_bin_dir: options.image_credential_provider_bin_dir,
             enable_system_log_handler: options.enable_system_log_handler,
             kubelet_token_auth: options.kubelet_token_auth,
+            kubelet_healthz_port: options.kubelet_healthz_port,
             serialize_image_pulls: options.serialize_image_pulls,
             max_parallel_image_pulls: options.max_parallel_image_pulls,
             resource_managers: options.resource_managers,

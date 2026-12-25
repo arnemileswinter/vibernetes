@@ -521,6 +521,16 @@ in
       '';
     };
 
+    kubeletHealthzPort = lib.mkOption {
+      type = lib.types.nullOr lib.types.port;
+      default = null;
+      example = 10248;
+      description = ''
+        Port of 127.0.0.1 that answers /healthz without TLS or credentials, for
+        health checks on the node itself. Everything on the machine reaches it.
+      '';
+    };
+
     snapshots = {
       enable = lib.mkOption {
         type = lib.types.bool;
@@ -798,6 +808,7 @@ in
           ++ flag "image-credential-provider-bin-dir" cfg.imageCredentialProviderBinDir
           ++ lib.optional cfg.enableSystemLogHandler "--enable-system-log-handler"
           ++ lib.optional cfg.kubeletTokenAuth "--kubelet-token-auth"
+          ++ flag "kubelet-healthz-port" cfg.kubeletHealthzPort
           ++ lib.optional (
             cfg.serializeImagePulls != null
           ) "--serialize-image-pulls=${lib.boolToString cfg.serializeImagePulls}"

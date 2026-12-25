@@ -125,6 +125,9 @@ usage: vibernetes server [flags]
   --kubelet-token-auth
                                     take bearer tokens on the kubelet API besides client
                                     certificates; the API server says whose they are
+  --kubelet-healthz-port=<port>
+                                    answer /healthz without TLS or credentials on this
+                                    port of 127.0.0.1, 10248 elsewhere (default: 0, off)
   --disable-agent                   run the control plane only; this machine is no node
   --advertise-address=<ip>          address clients are told to use (default: --node-ip)
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
@@ -189,6 +192,7 @@ struct Options {
     image_credential_provider_bin_dir: Option<PathBuf>,
     enable_system_log_handler: bool,
     kubelet_token_auth: bool,
+    kubelet_healthz_port: Option<u16>,
     serialize_image_pulls: Option<bool>,
     max_parallel_image_pulls: Option<u32>,
     resolv_conf: Option<PathBuf>,
@@ -241,6 +245,7 @@ impl Options {
             image_credential_provider_bin_dir: None,
             enable_system_log_handler: false,
             kubelet_token_auth: false,
+            kubelet_healthz_port: None,
             serialize_image_pulls: None,
             max_parallel_image_pulls: None,
             resolv_conf: None,
@@ -303,6 +308,9 @@ impl Options {
                     options.enable_system_log_handler = flag.switch()?;
                 }
                 "kubelet-token-auth" => options.kubelet_token_auth = flag.switch()?,
+                "kubelet-healthz-port" => {
+                    options.kubelet_healthz_port = Some(flag.parse()?).filter(|port| *port != 0);
+                }
                 "image-credential-provider-bin-dir" => {
                     options.image_credential_provider_bin_dir = Some(flag.value()?.into());
                 }
@@ -589,6 +597,7 @@ async fn own_node(
             image_credential_provider_bin_dir: options.image_credential_provider_bin_dir.clone(),
             enable_system_log_handler: options.enable_system_log_handler,
             kubelet_token_auth: options.kubelet_token_auth,
+            kubelet_healthz_port: options.kubelet_healthz_port,
             serialize_image_pulls: options.serialize_image_pulls,
             max_parallel_image_pulls: options.max_parallel_image_pulls,
             resource_managers: options.resource_managers.clone(),

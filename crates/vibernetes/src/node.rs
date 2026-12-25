@@ -15,7 +15,7 @@ use tracing::{info, warn};
 use v8s_api::client::Client;
 use v8s_crypto::cert::TrustBundle;
 use v8s_node::cri::GrpcRuntime;
-use v8s_node::kubelet_api::{KubeletApi, Settings, Tls};
+use v8s_node::kubelet_api::{KubeletApi, Settings, Tls, serve_healthz};
 use v8s_node::metrics::Endpoints;
 use v8s_node::network::{ApiSecret, Cidr, NetworkConfig, PodNetwork};
 use v8s_node::node::Machine;
@@ -75,6 +75,8 @@ pub struct Options {
     pub enable_system_log_handler: bool,
     /// Whether the kubelet API takes bearer tokens besides client certificates.
     pub kubelet_token_auth: bool,
+    /// The loopback port that answers `/healthz` to anyone on the machine.
+    pub kubelet_healthz_port: Option<u16>,
     /// The resolver configuration pods inherit; without it the node looks for one
     /// that names resolvers pods can reach.
     pub resolv_conf: Option<PathBuf>,
@@ -487,6 +489,13 @@ pub async fn run(
     }
     agent.check_swap()?;
     agent.check_cgroups().await?;
+    let healthz_port = options.kubelet_healthz_port;
+    let healthz = async move {
+        match healthz_port {
+            Some(port) => serve_healthz(port).await,
+            None => std::future::pending().await,
+        }
+    };
     let running = async {
         tokio::select! {
             stopped = agent.run() => Err(Error::from(stopped)),
@@ -505,6 +514,7 @@ pub async fn run(
                 Err(Error::from("the kubelet API listener ended"))
             }
             changed = dns_changed => Err(changed),
+            never = healthz => match never {},
         }
     };
     let mut running = std::pin::pin!(running);

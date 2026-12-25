@@ -1,8 +1,9 @@
 //! The kubelet API: the node's HTTPS endpoint the API server calls for container logs,
 //! exec, attach, port forwarding and the node's pod list.
 //!
-//! Public surface: [`KubeletApi`] with [`KubeletApi::serve`], its [`Tls`] setup, and the
-//! two seams it reads the node through, [`PodHost`] and [`StreamingRuntime`].
+//! Public surface: [`KubeletApi`] with [`KubeletApi::serve`], its [`Tls`] setup, the two
+//! seams it reads the node through, [`PodHost`] and [`StreamingRuntime`], and
+//! [`serve_healthz`], a listener of its own.
 //!
 //! Every caller presents a client certificate of the cluster CA or, where the node is told
 //! to take them, a bearer token the API server vouches for, and is authorized by the API
@@ -13,6 +14,7 @@
 
 mod auth;
 mod exec;
+mod healthz;
 mod logs;
 mod server;
 mod splice;
@@ -32,6 +34,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
+pub use healthz::serve_healthz;
 pub use server::{KubeletApi, Settings};
 pub use tls::{Tls, TlsError};
 

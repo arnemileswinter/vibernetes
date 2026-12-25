@@ -38,6 +38,7 @@ use crate::pod::runtime_pod::uid;
 use crate::resource_managers::{Hint, Hints, Mask, topology_bit};
 use crate::supervision;
 use crate::volume::csi::PluginHandler;
+use crate::volume::selinux::SeLinux;
 
 /// The generated bindings.
 #[allow(
@@ -316,6 +317,7 @@ impl DeviceManager {
     /// directory are removed first: a plugin that watches for its socket registers
     /// again with the agent that is running now.
     pub(crate) async fn run(self: &Arc<Self>) {
+        SeLinux::host().open_plugin_dirs(std::slice::from_ref(&self.dir));
         let socket = self.dir.join(SOCKET);
         let listener = loop {
             if !self.swept.swap(true, Ordering::Relaxed) {

@@ -227,18 +227,20 @@ impl VolumeManager {
         };
         crate::metrics::claim_bound(pod, claim_name, spec);
         let block = spec.volume_mode.as_deref() == Some("Block");
-        let mounted = |path: PathBuf| MountedVolume {
+        let mounted = |path: PathBuf, relabel: bool| MountedVolume {
             path,
             read_only,
             block,
+            relabel,
         };
+        let selinux_label = self.selinux.mount_label(pod, volume_name)?;
         if !self.csi.is_published(uid, &name) {
             self.check_node_affinity(&volume).await?;
         }
         if let Some(source) = &spec.csi {
             let published = self
                 .csi
-                .set_up_persistent(pod, &volume, &claim, read_only)
+                .set_up_persistent(pod, &volume, &claim, read_only, selinux_label)
                 .await?;
             if let Some(growth) = published.growth {
                 let node = &self.node_name;
@@ -275,11 +277,11 @@ impl VolumeManager {
                 path: published.path.clone(),
             };
             volumes.meter(volume_name, Some(claim_name), meter);
-            return Ok(mounted(published.path));
+            return Ok(mounted(published.path, published.relabel));
         }
         if let Some(source) = &spec.host_path {
             check_host_path(&source.path, source.type_.as_deref().unwrap_or_default())?;
-            return Ok(mounted(PathBuf::from(&source.path)));
+            return Ok(mounted(PathBuf::from(&source.path), false));
         }
         if let Some(source) = &spec.local {
             let fs_group = pod
@@ -300,7 +302,7 @@ impl VolumeManager {
                 Meter::Filesystem(path.clone())
             };
             volumes.meter(volume_name, Some(claim_name), meter);
-            return Ok(mounted(path));
+            return Ok(mounted(path, !block && !read_only));
         }
         if let Some(source) = &spec.nfs {
             let target = pod_dir(&self.root_dir, uid)
@@ -314,7 +316,7 @@ impl VolumeManager {
             nfs::mount(&source.server, &source.path, options, &target).await?;
             let meter = Meter::Filesystem(target.clone());
             volumes.meter(volume_name, Some(claim_name), meter);
-            return Ok(mounted(target));
+            return Ok(mounted(target, false));
         }
         Err(VolumeError::UnsupportedSource(
             super::unsupported_persistent_source(spec),

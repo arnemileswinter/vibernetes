@@ -481,6 +481,35 @@ async fn mounts_carry_the_volume_into_the_container() {
 }
 
 #[tokio::test]
+async fn the_runtime_relabels_what_belongs_to_the_pod() {
+    let mut node = Node::new();
+    let dir = node.root.join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    node.config_map("settings", json!({"color": "blue"})).await;
+    let pod = node
+        .pod(json!([
+            {"name": "scratch", "emptyDir": {}},
+            {"name": "settings", "configMap": {"name": "settings"}},
+            {"name": "host", "hostPath": {"path": dir}},
+        ]))
+        .await;
+    let volumes = node.volumes.set_up(&pod).await.unwrap();
+    let container = &pod.spec.as_ref().unwrap().containers[0];
+    for (selinux, want) in [
+        (SeLinux::default(), [false, false, false]),
+        (selinux::tests::enforcing(), [true, true, false]),
+    ] {
+        node.volumes.selinux = Box::leak(Box::new(selinux));
+        let mounts = node
+            .volumes
+            .container_mounts(&pod, container, &[], &volumes, &BTreeMap::new())
+            .unwrap();
+        let relabelled: Vec<bool> = mounts.iter().map(|m| m.selinux_relabel).collect();
+        assert_eq!(relabelled, want);
+    }
+}
+
+#[tokio::test]
 async fn sub_path_mounts_need_privileges() {
     let node = Node::new();
     let pod = node.pod(json!([{"name": "scratch", "emptyDir": {}}])).await;
@@ -610,13 +639,14 @@ async fn claims_lead_to_the_volumes_they_are_bound_to() {
         ]))
         .await;
     let volumes = node.volumes.set_up(&pod).await.unwrap();
-    let mounted = |read_only| MountedVolume {
+    let mounted = |read_only, relabel| MountedVolume {
         path: dir.clone(),
         read_only,
         block: false,
+        relabel,
     };
-    assert_eq!(volumes.by_name["host"], mounted(true));
-    assert_eq!(volumes.by_name["local"], mounted(false));
+    assert_eq!(volumes.by_name["host"], mounted(true, false));
+    assert_eq!(volumes.by_name["local"], mounted(false, true));
     let target = ResourceScope::namespaced(PODS, "default").object("p");
     let gone = v8s_api::client::DeleteOptions {
         grace_period_seconds: Some(0),
@@ -775,6 +805,7 @@ async fn devices_are_block_volumes_and_mounts_are_not() {
         path: PathBuf::from("/dev/null"),
         read_only: false,
         block,
+        relabel: false,
     };
     let volumes = PodVolumes {
         by_name: BTreeMap::from([

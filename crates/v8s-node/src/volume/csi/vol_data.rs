@@ -14,6 +14,8 @@ pub(super) const DRIVER: &str = "driverName";
 pub(super) const NODE_NAME: &str = "nodeName";
 pub(super) const ATTACHMENT_ID: &str = "attachmentID";
 pub(super) const LIFECYCLE: &str = "volumeLifecycleMode";
+/// The label the volume is mounted with, if with one.
+pub(super) const SELINUX_LABEL: &str = "seLinuxMountContext";
 
 pub(super) const PERSISTENT: &str = "Persistent";
 pub(super) const EPHEMERAL: &str = "Ephemeral";

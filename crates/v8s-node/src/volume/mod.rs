@@ -15,6 +15,7 @@ mod nfs;
 mod pem;
 mod persistent;
 mod pod_certificate;
+pub(crate) mod selinux;
 mod trust_bundle;
 mod usage;
 
@@ -40,6 +41,7 @@ use self::atomic_writer::{AtomicWriter, FileProjection};
 use self::csi::Csi;
 use self::in_use::VolumesInUse;
 use self::pod_certificate::PodCertificates;
+use self::selinux::SeLinux;
 use self::trust_bundle::TrustBundles;
 #[cfg(test)]
 pub(crate) use self::usage::{Figures, Measured};
@@ -98,6 +100,8 @@ pub(crate) enum VolumeError {
     Claim(String),
     #[error("{0}")]
     Medium(String),
+    #[error("{0}")]
+    SeLinux(#[from] selinux::MultipleLabels),
     #[error("mounting needs privileges this agent does not have")]
     MountUnprivileged,
     #[error("error SubPath `{0}` must not be an absolute path")]
@@ -138,6 +142,8 @@ pub(crate) struct MountedVolume {
     pub read_only: bool,
     /// The path is a block device for containers to use raw.
     pub block: bool,
+    /// The runtime is to give the files the SELinux label of each container.
+    pub relabel: bool,
 }
 
 /// Something about a volume that the pod's events are to tell, and those of the claim
@@ -194,6 +200,7 @@ pub(crate) struct VolumeManager {
     host_ips: Vec<IpAddr>,
     allocatable: Allocatable,
     csi: Arc<Csi>,
+    selinux: &'static SeLinux,
     in_use: Arc<VolumesInUse>,
     /// By pod uid, service account, audience and requested lifetime.
     tokens: Mutex<HashMap<(String, String, String, i64), Token>>,
@@ -394,6 +401,7 @@ impl VolumeManager {
                 sha256,
                 in_use.clone(),
             )),
+            selinux: SeLinux::host(),
             in_use,
             trust_bundles: TrustBundles::new(client.clone()),
             pod_certificates: PodCertificates::new(client.clone(), clock),
@@ -873,6 +881,7 @@ impl VolumeManager {
                 path: PathBuf::new(),
                 read_only: true,
                 block: false,
+                relabel: false,
             });
         }
         if let Some(source) = &volume.host_path {
@@ -881,6 +890,7 @@ impl VolumeManager {
                 path: PathBuf::from(&source.path),
                 read_only: false,
                 block: false,
+                relabel: false,
             });
         }
         if let Some(source) = &volume.persistent_volume_claim {
@@ -921,6 +931,7 @@ impl VolumeManager {
                 path: published.path,
                 read_only: false,
                 block: false,
+                relabel: published.relabel,
             });
         }
         if let Some(source) = &volume.nfs {
@@ -936,6 +947,7 @@ impl VolumeManager {
                 path,
                 read_only: false,
                 block: false,
+                relabel: false,
             });
         }
         if let Some(source) = &volume.empty_dir {
@@ -978,6 +990,7 @@ impl VolumeManager {
                 path,
                 read_only: false,
                 block: false,
+                relabel: true,
             });
         }
         if let Some(source) = unsupported_source(volume) {
@@ -1014,6 +1027,7 @@ impl VolumeManager {
             path,
             read_only: true,
             block: false,
+            relabel: true,
         })
     }
 
@@ -1096,6 +1110,7 @@ impl VolumeManager {
                 propagation: propagation.into(),
                 recursive_read_only: read_only
                     && mount.recursive_read_only.as_deref() == Some("Enabled"),
+                selinux_relabel: volume.relabel && self.selinux.is_enabled(),
                 ..v1::Mount::default()
             });
         }

@@ -17,6 +17,7 @@ use super::security::{
     SecurityError, container_security_context, sandbox_security_context, sandbox_sysctls,
 };
 use crate::cri::v1;
+use crate::volume::selinux::SeLinux;
 
 pub(crate) const DEFAULT_TERMINATION_MESSAGE_PATH: &str = "/dev/termination-log";
 const HOSTS_PATH: &str = "/etc/hosts";
@@ -169,6 +170,7 @@ pub(crate) struct ContainerInputs<'a> {
 fn mounts(inputs: &ContainerInputs<'_>) -> Vec<v1::Mount> {
     let container = inputs.container;
     let mut mounts = inputs.volume_mounts.clone();
+    let selinux_relabel = SeLinux::host().is_enabled();
     let mounts_hosts = mounts.iter().any(|m| m.container_path == HOSTS_PATH);
     if let Some(hosts) = inputs.hosts_file
         && !mounts_hosts
@@ -176,6 +178,7 @@ fn mounts(inputs: &ContainerInputs<'_>) -> Vec<v1::Mount> {
         mounts.push(v1::Mount {
             container_path: HOSTS_PATH.to_owned(),
             host_path: hosts.to_string_lossy().into_owned(),
+            selinux_relabel,
             ..v1::Mount::default()
         });
     }
@@ -183,6 +186,7 @@ fn mounts(inputs: &ContainerInputs<'_>) -> Vec<v1::Mount> {
         mounts.push(v1::Mount {
             container_path: termination_message_path(container).to_owned(),
             host_path: log.to_string_lossy().into_owned(),
+            selinux_relabel,
             ..v1::Mount::default()
         });
     }

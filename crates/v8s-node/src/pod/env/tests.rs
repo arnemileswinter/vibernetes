@@ -241,6 +241,7 @@ async fn file_key_references_read_the_volume() {
             path: dir.join("vol"),
             read_only: false,
             block: false,
+            relabel: false,
         },
     );
     let client = FakeClient::new();

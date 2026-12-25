@@ -108,7 +108,7 @@ pub(crate) fn is_directory(descriptor: &OwnedFd) -> io::Result<bool> {
     Ok(std::fs::metadata(descriptor_path(descriptor))?.is_dir())
 }
 
-fn unescape_mount_path(field: &str) -> PathBuf {
+pub(crate) fn unescape_mount_path(field: &str) -> PathBuf {
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

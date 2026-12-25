@@ -42,6 +42,7 @@ pub(crate) use self::registration::PluginHandler;
 use self::registration::{Drivers, Registrar};
 use self::vol_data::{EPHEMERAL, PERSISTENT, VolData};
 use super::in_use::VolumesInUse;
+use super::selinux::{self, SeLinux};
 use super::usage::Figures;
 use crate::api::{CSI_DRIVERS, NODES, SECRETS, SERVICE_ACCOUNTS, VOLUME_ATTACHMENTS};
 use crate::{Clock, sys};
@@ -128,6 +129,12 @@ pub(crate) enum CsiError {
     AttachLimit(String),
     #[error("volume uses the ReadWriteOncePod access mode and is already in use by another pod")]
     InUseByOtherPod,
+    #[error("conflicting SELinux labels of volume {volume}: {mounted:?} and {wanted:?}")]
+    SeLinuxConflict {
+        volume: String,
+        mounted: String,
+        wanted: String,
+    },
     #[error("expanding the volume: {0}")]
     Expand(#[source] Box<CsiError>),
     #[error("{0}")]
@@ -313,6 +320,8 @@ pub(crate) struct Mounted {
     pub refresh_in: Option<Duration>,
     /// What became of a wish for more size, if there was one.
     pub growth: Option<Growth>,
+    /// Whether the runtime is to give the files the label of the container.
+    pub relabel: bool,
 }
 
 #[derive(Clone)]
@@ -324,6 +333,7 @@ struct Published {
     republish: bool,
     at: Instant,
     size: Size,
+    relabel: bool,
 }
 
 impl Published {
@@ -334,6 +344,7 @@ impl Published {
             volume_handle: self.volume_handle.clone(),
             refresh_in: self.republish.then_some(REPUBLISH_PERIOD),
             growth: None,
+            relabel: self.relabel,
         }
     }
 }
@@ -356,6 +367,8 @@ struct Setup<'a> {
     publish_secret: Option<(String, String)>,
     /// The access modes of the persistent volume; `None` for an inline volume.
     pv_access_modes: Option<Vec<String>>,
+    /// The SELinux label of all containers that use the volume, where they share one.
+    selinux_label: Option<String>,
 }
 
 struct Paths {
@@ -432,6 +445,7 @@ impl Csi {
     /// Plugins of other types than CSI go to the handler of their type.
     pub(crate) async fn run(&self, handlers: &[&dyn PluginHandler]) {
         let registry = self.root.join("plugins_registry");
+        SeLinux::host().open_plugin_dirs(&[registry.clone(), self.root.join("plugins")]);
         Registrar {
             client: &*self.client,
             node_name: &self.node_name,
@@ -762,6 +776,7 @@ impl Csi {
         volume: &PersistentVolume,
         claim: &PersistentVolumeClaim,
         read_only: bool,
+        selinux_label: Option<String>,
     ) -> Result<Mounted, CsiError> {
         let spec = volume.spec.as_ref();
         let (Some(spec), Some(source), Some(name)) = (
@@ -800,6 +815,7 @@ impl Csi {
             stage_secret: secret(source.node_stage_secret_ref.as_ref()),
             publish_secret: secret(source.node_publish_secret_ref.as_ref()),
             pv_access_modes: Some(access_modes.unwrap_or_default()),
+            selinux_label,
         };
         let published = self.set_up(&setup).await?;
         // A pod does not start on a volume that is still to grow.
@@ -842,6 +858,7 @@ impl Csi {
                 .as_ref()
                 .map(|r| (namespace, r.name.clone())),
             pv_access_modes: None,
+            selinux_label: None,
         };
         Ok(self.set_up(&setup).await?.mounted())
     }
@@ -904,6 +921,13 @@ impl Csi {
         if first && exclusive && self.staged_for_other_pod(setup, pod_uid) {
             return Err(CsiError::InUseByOtherPod);
         }
+        let mounts_with_label = driver_spec
+            .as_ref()
+            .is_some_and(|spec| spec.se_linux_mount == Some(true));
+        let selinux_label = setup.selinux_label.as_deref().filter(|_| mounts_with_label);
+        if first && persistent && mounts_with_label {
+            self.check_selinux_label(setup, pod_uid, selinux_label.unwrap_or_default())?;
+        }
         let publish_context = if attach {
             let limit_is_followed = driver_spec
                 .as_ref()
@@ -916,12 +940,14 @@ impl Csi {
         let client = self.drivers.client(setup.driver)?;
         let capabilities = client.capabilities().await?;
         let fs_group = pod_fs_group(pod);
+        let mut mount_options = setup.mount_options.clone();
+        mount_options.extend(selinux_label.map(selinux::mount_option));
         let access = if setup.block {
             Access::Block
         } else {
             Access::Mount {
                 fs_type: setup.fs_type.clone(),
-                mount_options: setup.mount_options.clone(),
+                mount_options,
                 mount_group: fs_group.filter(|_| capabilities.volume_mount_group),
             }
         };
@@ -933,7 +959,10 @@ impl Csi {
         } else {
             String::new()
         };
-        let record = self.record(setup, &attachment);
+        let mut record = self.record(setup, &attachment);
+        if let Some(label) = selinux_label {
+            record.insert(vol_data::SELINUX_LABEL.to_owned(), label.to_owned());
+        }
         let attributes: HashMap<String, String> = setup
             .attributes
             .iter()
@@ -1041,6 +1070,12 @@ impl Csi {
             }
         }
 
+        let relabel = !setup.block
+            && !setup.read_only
+            && selinux_label.is_none()
+            && SeLinux::host()
+                .can_relabel(&paths.target)
+                .map_err(io_error("checking for SELinux support"))?;
         let published = Published {
             volume_handle: setup.volume_handle.clone(),
             target: paths.target,
@@ -1050,6 +1085,7 @@ impl Csi {
                 && driver_spec.is_some_and(|spec| spec.requires_republish == Some(true)),
             at: Instant::now(),
             size: earlier.map(|earlier| earlier.size).unwrap_or_default(),
+            relabel,
         };
         self.published
             .lock()
@@ -1093,18 +1129,51 @@ impl Csi {
         Ok(())
     }
 
-    /// Whether another pod of this node has the volume published.
-    fn used_by_other_pod(&self, driver: &str, volume_handle: &str, pod_uid: &str) -> bool {
+    /// The records of the volume for the other pods of this node that have it published.
+    fn records_of_other_pods(
+        &self,
+        driver: &str,
+        volume_handle: &str,
+        pod_uid: &str,
+    ) -> impl Iterator<Item = VolData> {
         sub_dirs(&self.root.join("pods"))
-            .iter()
-            .map(|pod_dir| file_name(pod_dir))
-            .filter(|other| other != pod_uid)
-            .flat_map(|other| sub_dirs(&self.pod_volumes_dir(&other)))
+            .into_iter()
+            .map(|pod_dir| file_name(&pod_dir))
+            .filter(move |other| other != pod_uid)
+            .flat_map(move |other| sub_dirs(&self.pod_volumes_dir(&other)))
             .filter_map(|volume| vol_data::load(&volume).ok().flatten())
-            .any(|data| {
+            .filter(move |data| {
                 data.get(vol_data::DRIVER).map(String::as_str) == Some(driver)
                     && data.get(vol_data::VOLUME_HANDLE).map(String::as_str) == Some(volume_handle)
             })
+    }
+
+    /// Whether another pod of this node has the volume published.
+    fn used_by_other_pod(&self, driver: &str, volume_handle: &str, pod_uid: &str) -> bool {
+        self.records_of_other_pods(driver, volume_handle, pod_uid)
+            .next()
+            .is_some()
+    }
+
+    /// The node has a volume mounted once, with one label: a pod that wants another waits
+    /// until those with the first are gone.
+    fn check_selinux_label(
+        &self,
+        setup: &Setup<'_>,
+        pod_uid: &str,
+        wanted: &str,
+    ) -> Result<(), CsiError> {
+        let other = self
+            .records_of_other_pods(setup.driver, &setup.volume_handle, pod_uid)
+            .map(|mut data| data.remove(vol_data::SELINUX_LABEL).unwrap_or_default())
+            .find(|mounted| mounted != wanted);
+        other.map_or(Ok(()), |mounted| {
+            Err(CsiError::SeLinuxConflict {
+                volume: setup.spec_name.to_owned(),
+                mounted,
+                wanted: wanted.to_owned(),
+            })
+        })
     }
 
     fn staged_for_other_pod(&self, setup: &Setup<'_>, pod_uid: &str) -> bool {

@@ -634,7 +634,7 @@ async fn drivers_register_through_their_sockets_and_leave_with_them() {
     node.csi_driver(spec(NO_ATTACH)).await;
     let error = node
         .csi
-        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false)
+        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false, None)
         .await
         .unwrap_err();
     assert!(matches!(error, CsiError::NotRegistered(_)), "{error}");
@@ -664,7 +664,7 @@ async fn an_attached_volume_is_staged_once_and_published_per_pod() {
 
     let mounted = node
         .csi
-        .set_up_persistent(&pod, &pv, &bound(), true)
+        .set_up_persistent(&pod, &pv, &bound(), true, None)
         .await
         .unwrap();
 
@@ -683,6 +683,7 @@ async fn an_attached_volume_is_staged_once_and_published_per_pod() {
     assert_eq!(
         mounted,
         Mounted {
+            relabel: false,
             path: target.clone(),
             block: false,
             volume_handle: "vol-1".to_owned(),
@@ -744,7 +745,7 @@ async fn an_attached_volume_is_staged_once_and_published_per_pod() {
 
     // A later sync of the pod finds the volume as it is.
     node.csi
-        .set_up_persistent(&pod, &pv, &bound(), true)
+        .set_up_persistent(&pod, &pv, &bound(), true, None)
         .await
         .unwrap();
     assert_eq!(driver.take_names(), [] as [&str; 0]);
@@ -766,7 +767,7 @@ async fn a_volume_is_in_use_before_it_is_attached_and_not_touched_until_then() {
 
     let error = node
         .csi
-        .set_up_persistent(&pod, &pv, &bound(), false)
+        .set_up_persistent(&pod, &pv, &bound(), false, None)
         .await
         .unwrap_err();
     assert!(matches!(error, CsiError::NotAttached(_)), "{error}");
@@ -786,7 +787,7 @@ async fn a_volume_is_in_use_before_it_is_attached_and_not_touched_until_then() {
         .unwrap();
     let error = node
         .csi
-        .set_up_persistent(&pod, &pv, &bound(), false)
+        .set_up_persistent(&pod, &pv, &bound(), false, None)
         .await
         .unwrap_err();
     assert!(matches!(error, CsiError::NotAttached(_)), "{error}");
@@ -799,7 +800,7 @@ async fn a_volume_is_in_use_before_it_is_attached_and_not_touched_until_then() {
     .await;
     let error = node
         .csi
-        .set_up_persistent(&pod, &other, &bound(), false)
+        .set_up_persistent(&pod, &other, &bound(), false, None)
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "the cloud said no");
@@ -816,7 +817,7 @@ async fn a_driver_that_does_not_attach_or_stage_is_only_published() {
     let pod = node.pod("p", json!({})).await;
 
     node.csi
-        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false)
+        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false, None)
         .await
         .unwrap();
 
@@ -857,7 +858,7 @@ async fn a_driver_that_can_tells_how_full_its_volumes_are() {
     let pod = node.pod("p", json!({})).await;
     let mounted = node
         .csi
-        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false)
+        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false, None)
         .await
         .unwrap();
 
@@ -896,7 +897,7 @@ async fn a_block_volume_is_published_as_a_device_of_the_pod() {
 
     let mounted = node
         .csi
-        .set_up_persistent(&pod, &pv, &bound(), false)
+        .set_up_persistent(&pod, &pv, &bound(), false, None)
         .await
         .unwrap();
 
@@ -1044,7 +1045,7 @@ async fn the_pods_group_owns_the_volume_or_the_driver_is_asked_to_see_to_it() {
     );
     let mounted = node
         .csi
-        .set_up_persistent(&pod, &shared, &bound(), false)
+        .set_up_persistent(&pod, &shared, &bound(), false, None)
         .await
         .unwrap();
     assert!(group_owned(&mounted.path));
@@ -1056,7 +1057,7 @@ async fn the_pods_group_owns_the_volume_or_the_driver_is_asked_to_see_to_it() {
     let pod = node.pod("p", security.clone()).await;
     let mounted = node
         .csi
-        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false)
+        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false, None)
         .await
         .unwrap();
     assert!(!group_owned(&mounted.path));
@@ -1067,7 +1068,7 @@ async fn the_pods_group_owns_the_volume_or_the_driver_is_asked_to_see_to_it() {
     let pod = node.pod("p", security).await;
     let mounted = node
         .csi
-        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false)
+        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false, None)
         .await
         .unwrap();
     assert!(!group_owned(&mounted.path));
@@ -1094,7 +1095,7 @@ async fn a_driver_is_told_about_the_pod_and_given_its_tokens_again_and_again() {
 
     let mounted = node
         .csi
-        .set_up_persistent(&pod, &pv, &bound(), false)
+        .set_up_persistent(&pod, &pv, &bound(), false, None)
         .await
         .unwrap();
     assert_eq!(mounted.refresh_in, Some(REPUBLISH_PERIOD));
@@ -1122,7 +1123,7 @@ async fn a_driver_is_told_about_the_pod_and_given_its_tokens_again_and_again() {
     assert_eq!(requests[1].1["spec"]["expirationSeconds"], 3600);
 
     node.csi
-        .set_up_persistent(&pod, &pv, &bound(), false)
+        .set_up_persistent(&pod, &pv, &bound(), false, None)
         .await
         .unwrap();
     assert!(driver.take_calls().is_empty());
@@ -1131,7 +1132,7 @@ async fn a_driver_is_told_about_the_pod_and_given_its_tokens_again_and_again() {
     tokio::time::advance(REPUBLISH_PERIOD).await;
     tokio::time::resume();
     node.csi
-        .set_up_persistent(&pod, &pv, &bound(), false)
+        .set_up_persistent(&pod, &pv, &bound(), false, None)
         .await
         .unwrap();
     let calls = driver.take_calls();
@@ -1155,7 +1156,7 @@ async fn tokens_travel_as_secrets_when_the_driver_object_says_so() {
     .await;
     let pod = node.pod("p", json!({})).await;
     node.csi
-        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false)
+        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false, None)
         .await
         .unwrap();
     let calls = driver.take_calls();
@@ -1250,7 +1251,7 @@ async fn a_volume_stays_staged_until_its_last_pod_is_gone() {
 
     for pod in [&first, &second] {
         node.csi
-            .set_up_persistent(pod, &pv, &bound(), false)
+            .set_up_persistent(pod, &pv, &bound(), false, None)
             .await
             .unwrap();
     }
@@ -1305,11 +1306,11 @@ async fn a_restarted_agent_finds_its_volumes_on_disk() {
         serde_json::from_value(json!({"name": "scratch", "csi": {"driver": DRIVER}})).unwrap();
     let pod = node.pod("p", json!({})).await;
     node.csi
-        .set_up_persistent(&pod, &pv, &bound(), false)
+        .set_up_persistent(&pod, &pv, &bound(), false, None)
         .await
         .unwrap();
     node.csi
-        .set_up_persistent(&pod, &block, &bound(), false)
+        .set_up_persistent(&pod, &block, &bound(), false, None)
         .await
         .unwrap();
     node.csi.set_up_inline(&pod, &inline).await.unwrap();
@@ -1332,7 +1333,7 @@ async fn a_restarted_agent_finds_its_volumes_on_disk() {
 
     // The pod is still there: setting it up again changes nothing for the driver's mounts.
     node.csi
-        .set_up_persistent(&pod, &pv, &bound(), false)
+        .set_up_persistent(&pod, &pv, &bound(), false, None)
         .await
         .unwrap();
     assert_eq!(driver.take_names(), ["stage", "publish"]);
@@ -1380,7 +1381,7 @@ async fn the_node_grows_a_volume_its_claim_waits_for() {
     driver.fail(Some(("expand", Code::OutOfRange)));
     let error = node
         .csi
-        .set_up_persistent(&pod, &pv, &claim(waiting.clone()), false)
+        .set_up_persistent(&pod, &pv, &claim(waiting.clone()), false, None)
         .await
         .unwrap_err();
     assert!(matches!(error, CsiError::Expand(_)), "{error}");
@@ -1407,7 +1408,7 @@ async fn the_node_grows_a_volume_its_claim_waits_for() {
 
     let mounted = node
         .csi
-        .set_up_persistent(&pod, &pv, &claim(waiting), false)
+        .set_up_persistent(&pod, &pv, &claim(waiting), false, None)
         .await
         .unwrap();
     assert_eq!(mounted.growth, Some(Growth::Done));
@@ -1433,7 +1434,7 @@ async fn the_node_grows_a_volume_its_claim_waits_for() {
 
     // A claim that waits for nothing costs the driver no call.
     node.csi
-        .set_up_persistent(&pod, &pv, &bound(), false)
+        .set_up_persistent(&pod, &pv, &bound(), false, None)
         .await
         .unwrap();
     assert!(driver.take_calls().is_empty());
@@ -1493,7 +1494,13 @@ async fn whether_the_node_grows_a_volume_is_for_the_claim_to_say() {
             .await;
         let mounted = node
             .csi
-            .set_up_persistent(&pod, &pv, &serde_json::from_value(body).unwrap(), read_only)
+            .set_up_persistent(
+                &pod,
+                &pv,
+                &serde_json::from_value(body).unwrap(),
+                read_only,
+                None,
+            )
             .await
             .unwrap();
         let expected: &[&str] = if reported.is_some() {
@@ -1525,7 +1532,13 @@ async fn every_node_of_a_shared_volume_grows_it() {
     let shared = json!({"accessModes": ["ReadWriteMany"]});
     let small = json!({"phase": "Bound", "capacity": {"storage": "1Gi"}});
     node.csi
-        .set_up_persistent(&pod, &volume("pv", shared.clone()), &claim(small), false)
+        .set_up_persistent(
+            &pod,
+            &volume("pv", shared.clone()),
+            &claim(small),
+            false,
+            None,
+        )
         .await
         .unwrap();
     driver.take_calls();
@@ -1537,10 +1550,68 @@ async fn every_node_of_a_shared_volume_grows_it() {
         "allocatedResources": {"storage": "2Gi"}});
     for expected in [&["expand"][..], &[]] {
         node.csi
-            .set_up_persistent(&pod, &pv, &claim(grown.clone()), false)
+            .set_up_persistent(&pod, &pv, &claim(grown.clone()), false, None)
             .await
             .unwrap();
         assert_eq!(driver.take_names(), expected);
+    }
+}
+
+#[tokio::test]
+async fn drivers_that_can_mount_a_volume_with_its_label() {
+    let (node, driver) = Node::with_driver(&[]).await;
+    node.csi_driver(spec(r#"{"attachRequired": false, "seLinuxMount": true}"#))
+        .await;
+    let first = node.pod("first", json!({})).await;
+    let second = node.pod("second", json!({})).await;
+    let pv = volume("pv", json!({"mountOptions": ["noatime"]}));
+    let set_up = async |pod: &Pod, label: &str| {
+        let label = Some(label.to_owned()).filter(|label| !label.is_empty());
+        node.csi
+            .set_up_persistent(pod, &pv, &bound(), false, label)
+            .await
+    };
+    let (own, other) = ("u:r:t:s0:c1,c2", "u:r:t:s0:c3,c4");
+    set_up(&first, own).await.unwrap();
+    let calls = driver.take_calls();
+    let [Call::Publish(publish)] = calls.as_slice() else {
+        panic!("{calls:?}");
+    };
+    let access = publish.volume_capability.clone().unwrap().access_type;
+    let Some(AccessType::Mount(mount)) = access else {
+        panic!("{access:?}");
+    };
+    let option = "context=\"u:r:t:s0:c1,c2\"";
+    assert_eq!(mount.mount_flags, ["noatime", option]);
+
+    for label in [other, ""] {
+        let error = set_up(&second, label).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("conflicting SELinux labels of volume pv: {own:?} and {label:?}")
+        );
+    }
+    assert_eq!(driver.take_names(), [] as [&str; 0]);
+    set_up(&second, own).await.unwrap();
+    node.csi.tear_down_pod(uid(&first)).await.unwrap();
+    node.csi.tear_down_pod(uid(&second)).await.unwrap();
+    set_up(&second, other).await.unwrap();
+}
+
+#[tokio::test]
+async fn drivers_that_cannot_mount_with_a_label_are_not_asked_to() {
+    let (node, driver) = Node::with_driver(&[]).await;
+    node.csi_driver(spec(NO_ATTACH)).await;
+    let pv = volume("pv", json!({}));
+    for (name, label) in [("first", "u:r:t:s0:c1,c2"), ("second", "u:r:t:s0:c3,c4")] {
+        let pod = node.pod(name, json!({})).await;
+        node.csi
+            .set_up_persistent(&pod, &pv, &bound(), false, Some(label.to_owned()))
+            .await
+            .unwrap();
+    }
+    for call in driver.take_calls() {
+        assert!(!format!("{call:?}").contains("context="), "{call:?}");
     }
 }
 
@@ -1551,7 +1622,11 @@ async fn a_volume_for_one_pod_is_refused_to_the_next() {
     let first = node.pod("first", json!({})).await;
     let second = node.pod("second", json!({})).await;
     let pv = volume("pv", json!({"accessModes": ["ReadWriteOncePod"]}));
-    let set_up = async |pod: &Pod| node.csi.set_up_persistent(pod, &pv, &bound(), false).await;
+    let set_up = async |pod: &Pod| {
+        node.csi
+            .set_up_persistent(pod, &pv, &bound(), false, None)
+            .await
+    };
     set_up(&first).await.unwrap();
     assert!(matches!(
         set_up(&second).await,
@@ -1591,7 +1666,7 @@ async fn a_full_node_asks_the_driver_for_its_limit_again() {
 
     let error = node
         .csi
-        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false)
+        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false, None)
         .await
         .unwrap_err();
 

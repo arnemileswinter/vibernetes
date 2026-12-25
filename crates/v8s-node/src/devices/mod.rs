@@ -25,7 +25,7 @@ use tokio::time::Instant;
 use tonic::{Request, Response, Status};
 use v8s_api::client::BoxFuture;
 use v8s_api::quantity::Quantity;
-use v8s_metrics::{CounterVec, Encoder, GaugeVec, HistogramVec};
+use v8s_metrics::{CounterVec, Encoder, HistogramVec, Kind};
 
 use self::checkpoint::{Allocation, Checkpointer, Content, DeviceNode, Grant, Mount};
 use self::plugin::Plugin;
@@ -75,20 +75,29 @@ static ALLOCATION_DURATION: HistogramVec<1> = HistogramVec::new(
         0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
     ],
 );
-static DEVICES: GaugeVec<2> = GaugeVec::new(
-    "kubelet_device_plugin_devices",
-    "Number of devices currently known to the device manager. Broken down by resource name and health state.",
-    ["resource_name", "health_state"],
-    2 * COUNTED_RESOURCES,
-    (),
-);
+/// Healthy and unhealthy devices of each resource the node has, as of the last time
+/// its capacity was read. A resource whose plugin is gone for good is no longer here.
+static DEVICES: Mutex<BTreeMap<String, (usize, usize)>> = Mutex::new(BTreeMap::new());
 
-/// Writes the device manager's families, as of the last time the node's capacity
-/// was read.
+/// Writes the device manager's families.
 pub(crate) fn collect_metrics(out: &mut Encoder) {
     out.collect(&REGISTRATIONS);
     out.collect(&ALLOCATION_DURATION);
-    out.collect(&DEVICES);
+    let devices = DEVICES.lock().unwrap_or_else(PoisonError::into_inner);
+    if devices.is_empty() {
+        return;
+    }
+    out.family(
+        "kubelet_device_plugin_devices",
+        "Number of devices currently known to the device manager. Broken down by resource name and health state.",
+        Kind::Gauge,
+    );
+    for (resource, (healthy, unhealthy)) in devices.iter() {
+        for (state, count) in [("healthy", healthy), ("unhealthy", unhealthy)] {
+            let labels = [("resource_name", resource.as_str()), ("health_state", state)];
+            out.sample(&labels, *count as f64);
+        }
+    }
 }
 
 /// The directory of the agent's socket and the plugins' sockets, below the agent's root.
@@ -480,6 +489,7 @@ impl DeviceManager {
     pub(crate) fn capacity(&self) -> Vec<Capacity> {
         let mut state = self.state();
         let now = Instant::now();
+        let mut counted = DEVICES.lock().unwrap_or_else(PoisonError::into_inner);
         state
             .resources
             .iter_mut()
@@ -492,8 +502,11 @@ impl DeviceManager {
                 }
                 let healthy = known.devices.values().filter(|d| d.healthy).count();
                 let unhealthy = known.devices.len() - healthy;
-                DEVICES.with(&[name, "healthy"]).set(healthy as f64);
-                DEVICES.with(&[name, "unhealthy"]).set(unhealthy as f64);
+                if gone {
+                    counted.remove(name);
+                } else {
+                    counted.insert(name.clone(), (healthy, unhealthy));
+                }
                 let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
                 Capacity {
                     resource: name.clone(),

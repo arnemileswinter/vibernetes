@@ -142,6 +142,7 @@ mod tests {
             allocatable: &ALLOCATABLE,
             allowed_unsafe_sysctls: &[],
             kernel_release: "6.12.1-generic",
+            strict_groups: true,
             apparmor: true,
         };
         victims(pod, others, &[], &facts).map(|stopped| {
@@ -196,6 +197,7 @@ mod tests {
             allocatable: &ALLOCATABLE,
             allowed_unsafe_sysctls: &[],
             kernel_release: "6.12.1-generic",
+            strict_groups: true,
             apparmor: true,
         };
         let critical = pod("critical", 2_000_000_000, cpu("1"));

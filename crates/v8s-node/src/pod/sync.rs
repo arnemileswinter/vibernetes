@@ -17,6 +17,7 @@ use v8s_api::ident::ResourceRef;
 
 use super::action::{self, TlsConnector};
 use super::actions::{self, Kill, KillReason, PodActions, ProbeView, is_restartable_init};
+use super::admission::STRICT_GROUPS_UNSUPPORTED;
 use super::allocation::Allocations;
 use super::backoff::Backoff;
 use super::dns::DnsConfigurer;
@@ -27,6 +28,7 @@ use super::image::{ImageManager, PresentImage};
 use super::resize;
 use super::resources::{pod_cgroup, pod_cgroup_path};
 use super::runtime_pod::{ContainerRecord, RuntimePod, State, describe, ephemeral_containers, uid};
+use super::security::wants_strict_groups;
 use super::status::StartFailure;
 use super::userns::{self, UserNamespaces};
 use crate::api::RUNTIME_CLASSES;
@@ -643,6 +645,12 @@ impl<R: Runtime> Syncer<R> {
         Ok(recursive_read_only::supported(&handlers, &handler))
     }
 
+    /// Whether the runtime can keep the groups of the image from a pod.
+    pub(crate) async fn strict_groups(&self) -> Result<bool, SyncError> {
+        let features = self.runtime.runtime_features().await?;
+        Ok(features.is_some_and(|features| features.supplemental_groups_policy))
+    }
+
     async fn runtime_handler(&self, pod: &Pod) -> Result<String, SyncError> {
         let Some(class) = pod
             .spec
@@ -747,6 +755,9 @@ impl<R: Runtime> Syncer<R> {
         };
         let mut config = self.sandbox_config(pod, attempt).map_err(|e| failed(e.0))?;
         let handler = self.runtime_handler(pod).await.map_err(|e| failed(e.0))?;
+        if wants_strict_groups(pod) && !self.strict_groups().await.map_err(|e| failed(e.0))? {
+            return Err(failed(STRICT_GROUPS_UNSUPPORTED.to_owned()));
+        }
         let user_namespace = self
             .user_namespace(pod, &handler)
             .await

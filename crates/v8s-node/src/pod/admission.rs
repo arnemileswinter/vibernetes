@@ -11,7 +11,7 @@ use v8s_api::quantity::Quantity;
 
 use super::actions::is_restartable_init;
 use super::apparmor;
-use super::security::admit_sysctls;
+use super::security::{admit_sysctls, wants_strict_groups};
 use crate::node::Allocatable;
 
 /// What it takes for the node to accept the pod after all. The later one outweighs the
@@ -411,11 +411,16 @@ fn parse_kernel_version(release: &str) -> (u32, u32) {
     (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
 }
 
+pub(crate) const STRICT_GROUPS_UNSUPPORTED: &str =
+    "SupplementalGroupsPolicy=Strict is not supported in this node";
+
 pub(crate) struct NodeFacts<'a> {
     pub node: &'a Node,
     pub allocatable: &'a Allocatable,
     pub allowed_unsafe_sysctls: &'a [String],
     pub kernel_release: &'a str,
+    /// Whether the runtime can keep the groups of the image from a pod.
+    pub strict_groups: bool,
     /// Whether the kernel enforces AppArmor profiles.
     pub apparmor: bool,
 }
@@ -430,6 +435,12 @@ pub(crate) fn admit(pod: &Pod, others: &[&Pod], facts: &NodeFacts<'_>) -> Result
             reason: "PodOSNotSupported".to_owned(),
             message: "Failed to admit pod as the OS field doesn't match node OS".to_owned(),
             obstacle: Obstacle::Infeasible,
+        });
+    }
+    if wants_strict_groups(pod) && !facts.strict_groups {
+        return Err(Rejection {
+            reason: "SupplementalGroupsPolicyNotSupported".to_owned(),
+            message: STRICT_GROUPS_UNSUPPORTED.to_owned(),
         });
     }
     apparmor::admit(pod, facts.apparmor).map_err(|message| Rejection {
@@ -516,6 +527,7 @@ mod tests {
                 allocatable: &ALLOCATABLE,
                 allowed_unsafe_sysctls: &[],
                 kernel_release: "6.12.1-generic",
+                strict_groups: false,
                 apparmor: true,
             },
         )
@@ -525,6 +537,36 @@ mod tests {
         pod(
             json!({"containers": [{"name": "a", "resources": {"requests": {"cpu": cpu, "memory": memory}}}]}),
         )
+    }
+
+    #[test]
+    fn strict_groups_need_a_runtime_that_keeps_them() {
+        let policy = |policy: Option<&str>| {
+            pod(json!({"containers": [{"name": "a"}],
+                "securityContext": {"supplementalGroupsPolicy": policy}}))
+        };
+        let node = node(json!({}), json!([]));
+        let checked = |pod: &Pod, strict_groups| {
+            let facts = NodeFacts {
+                node: &node,
+                allocatable: &ALLOCATABLE,
+                allowed_unsafe_sysctls: &[],
+                kernel_release: "6.12.1-generic",
+                strict_groups,
+                apparmor: true,
+            };
+            admit(pod, &[], &facts).map_err(|rejection| rejection.reason)
+        };
+        let strict = policy(Some("Strict"));
+        assert_eq!(
+            checked(&strict, false),
+            Err("SupplementalGroupsPolicyNotSupported".to_owned())
+        );
+        assert_eq!(checked(&strict, true), Ok(()));
+        for other in [policy(None), policy(Some("Merge"))] {
+            assert_eq!(checked(&other, false), Ok(()));
+            assert_eq!(checked(&other, true), Ok(()));
+        }
     }
 
     #[test]

@@ -2065,6 +2065,26 @@ async fn containers_are_stopped_with_the_signal_they_ask_for() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pod_with_strict_groups_needs_a_runtime_that_supports_them() {
+    let cluster = Cluster::start();
+    let spec = json!({"securityContext": {"supplementalGroupsPolicy": "Strict"},
+        "containers": [{"name": "a"}]});
+    cluster.create_pod("early", spec.clone()).await;
+    let pod = cluster.wait_for_phase("early", "Failed").await;
+    let status = pod.status.unwrap();
+    let reason = "SupplementalGroupsPolicyNotSupported";
+    assert_eq!(status.reason.as_deref(), Some(reason));
+    assert!(cluster.calls_of("RunPodSandbox").is_empty());
+
+    cluster.runtime.set_runtime_features(v1::RuntimeFeatures {
+        supplemental_groups_policy: true,
+        ..Default::default()
+    });
+    cluster.create_pod("late", spec).await;
+    cluster.wait_for("late", "ready", is_ready).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pod_with_an_apparmor_profile_needs_a_host_that_enforces_it() {
     let mut cluster = Cluster::start();
     cluster.stop_agent().await;

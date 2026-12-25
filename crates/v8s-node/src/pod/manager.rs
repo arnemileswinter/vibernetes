@@ -28,6 +28,7 @@ use super::publish;
 use super::resize::{self, feasibility};
 use super::resources::{QosClass, qos_class};
 use super::runtime_pod::{self, POD_UID_LABEL, describe, name, namespace, uid};
+use super::security::wants_strict_groups;
 use super::static_pods::{self, Manifests, StaticPod};
 use super::sync::{ORPHAN_GRACE_SECONDS, Syncer};
 use super::worker::{PodUpdate, Shared, Worker};
@@ -601,11 +602,18 @@ impl<R: Runtime> PodManager<R> {
             .filter(|waiting| uid(waiting) != uid(pod) && !preemption::outranks(pod, waiting))
             .collect();
         let others: Vec<&Pod> = running.iter().chain(&reserved).copied().collect();
+        // A runtime that does not answer is asked again before the pod's sandbox is made.
+        let strict_groups = !wants_strict_groups(pod)
+            || syncer.strict_groups().await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "runtime features not told");
+                true
+            });
         let facts = NodeFacts {
             node: &node,
             allocatable: &syncer.allocatable,
             allowed_unsafe_sysctls: &syncer.config.allowed_unsafe_sysctls,
             kernel_release: &self.kernel_release,
+            strict_groups,
             apparmor: self.apparmor,
         };
         let admitted = admit(pod, &others, &facts);

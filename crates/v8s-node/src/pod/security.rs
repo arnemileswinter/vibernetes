@@ -279,6 +279,14 @@ fn has_privileged_container(pod: &Pod) -> bool {
             .any(|c| privileged(c.security_context.as_ref()))
 }
 
+/// Whether the pod's processes are to have no groups but those the pod names.
+pub(crate) fn wants_strict_groups(pod: &Pod) -> bool {
+    pod_security_context(pod).is_some_and(|sc| {
+        let policy = sc.supplemental_groups_policy.as_deref();
+        policy == Some("Strict")
+    })
+}
+
 fn supplemental_groups_policy(
     sc: &PodSecurityContext,
 ) -> Result<v1::SupplementalGroupsPolicy, SecurityError> {

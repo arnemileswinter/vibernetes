@@ -1,6 +1,8 @@
 //! Command-line flags: `--name=value`, `--name value`, or a bare `--name` for a switch.
 
+use std::collections::BTreeMap;
 use std::str::FromStr;
+use std::sync::{Mutex, PoisonError};
 
 use thiserror::Error;
 
@@ -26,6 +28,21 @@ pub enum FlagError {
     },
 }
 
+static GIVEN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+fn record(name: &str, value: &str) {
+    GIVEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(name.to_owned(), value.to_owned());
+}
+
+/// The flags this process was given, with their values. No flag takes a secret: those
+/// are read from the files flags name.
+pub fn given() -> BTreeMap<String, String> {
+    GIVEN.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
 /// One flag as it is being read; the handler says whether it takes a value.
 pub struct Flag<'a, I> {
     name: String,
@@ -40,7 +57,10 @@ impl<I: Iterator<Item = String>> Flag<'_, I> {
 
     pub fn value(self) -> Result<String, FlagError> {
         match self.inline.or_else(|| self.rest.next()) {
-            Some(value) => Ok(value),
+            Some(value) => {
+                record(&self.name, &value);
+                Ok(value)
+            }
             None => Err(FlagError::MissingValue(self.name)),
         }
     }
@@ -56,11 +76,13 @@ impl<I: Iterator<Item = String>> Flag<'_, I> {
     }
 
     pub fn switch(self) -> Result<bool, FlagError> {
-        match self.inline.as_deref() {
-            None | Some("true") => Ok(true),
-            Some("false") => Ok(false),
-            Some(_) => Err(FlagError::UnexpectedValue(self.name)),
-        }
+        let on = match self.inline.as_deref() {
+            None | Some("true") => true,
+            Some("false") => false,
+            Some(_) => return Err(FlagError::UnexpectedValue(self.name)),
+        };
+        record(&self.name, if on { "true" } else { "false" });
+        Ok(on)
     }
 
     pub fn unknown(self) -> FlagError {

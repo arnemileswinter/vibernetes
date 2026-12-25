@@ -97,6 +97,8 @@ pub struct Config {
     /// files, and the directory their programs are in; none when unset.
     pub image_credential_provider_config: Option<PathBuf>,
     pub image_credential_provider_bin_dir: Option<PathBuf>,
+    /// Whether the kubelet API serves the files of `/var/log` under `/logs/`.
+    pub enable_system_log_handler: bool,
 }
 
 impl Config {
@@ -140,6 +142,7 @@ impl Config {
             max_parallel_image_pulls: None,
             image_credential_provider_config: None,
             image_credential_provider_bin_dir: None,
+            enable_system_log_handler: false,
         }
     }
 }

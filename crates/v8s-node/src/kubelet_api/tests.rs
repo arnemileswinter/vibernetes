@@ -1247,6 +1247,12 @@ impl PodHost for Host {
         ]
     }
 
+    fn running_pods(&self) -> Vec<Bytes> {
+        vec![Bytes::from_static(
+            br#"{"metadata":{"name":"web","namespace":"default","uid":"uid-1"}}"#,
+        )]
+    }
+
     fn pod_uid(&self, namespace: &str, pod: &str) -> Option<String> {
         (namespace == "default" && pod == "web").then(|| "uid-1".to_owned())
     }
@@ -1319,6 +1325,32 @@ impl StreamingRuntime for Runtime {
         Ok(format!("{}/portforward/token", self.base))
     }
 
+    async fn run(
+        &self,
+        container_id: &str,
+        command: Vec<String>,
+        _limit: Duration,
+    ) -> cri::Result<v1::ExecSyncResponse> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("run {container_id} {command:?}"));
+        let failing = command.first().is_some_and(|program| program == "false");
+        Ok(v1::ExecSyncResponse {
+            stdout: b"out".to_vec().into(),
+            stderr: b"err".to_vec().into(),
+            exit_code: i32::from(failing),
+        })
+    }
+
+    async fn checkpoint(&self, request: v1::CheckpointContainerRequest) -> cri::Result<()> {
+        self.calls.lock().unwrap().push(format!(
+            "checkpoint {} timeout={} {}",
+            request.container_id, request.timeout, request.location
+        ));
+        Ok(())
+    }
+
     async fn container_running(&self, _container_id: &str) -> bool {
         false
     }
@@ -1371,6 +1403,9 @@ async fn rig(caller: &'static str) -> Rig {
     });
     let mut settings = Settings::new(&crate::Config::new("node-a", Vec::new()));
     settings.pod_logs_dir = logs.0.clone();
+    settings.checkpoints_dir = logs.0.join("checkpoints");
+    settings.system_logs = Some(logs.0.clone());
+    settings.flags = [("node-name".to_owned(), "node-a".to_owned())].into();
     let host = Arc::new(Host {
         logs: logs.0.clone(),
     });
@@ -1828,4 +1863,130 @@ async fn metrics_are_served_to_whoever_may_read_node_metrics() {
             "{target}"
         );
     }
+}
+
+#[tokio::test]
+async fn lists_the_running_pods_and_tells_what_it_is() {
+    let rig = rig("apiserver").await;
+    let (status, body) = fetch(&rig, "GET", "/runningpods/").await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(list["kind"], "PodList");
+    assert_eq!(list["items"][0]["metadata"]["uid"], "uid-1");
+
+    let (status, body) = fetch(&rig, "GET", "/statusz").await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(body.starts_with("\nkubelet statusz\nWarning: "), "{body}");
+    assert!(body.contains("\nBinary version: 1.38.0\n"), "{body}");
+    assert!(body.contains(" /runningpods /stats /statusz\n"), "{body}");
+
+    let (status, body) = fetch(&rig, "GET", "/flagz").await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(body.starts_with("\nkubelet flagz\n"), "{body}");
+    assert!(body.ends_with("configuration.\nnode-name=node-a\n"), "{body}");
+    assert_eq!(
+        fetch(&rig, "POST", "/flagz").await.0,
+        "HTTP/1.1 405 Method Not Allowed"
+    );
+}
+
+#[tokio::test]
+async fn runs_a_command_in_a_container() {
+    let rig = rig("apiserver").await;
+    let (status, body) = fetch(&rig, "POST", "/run/default/web/app?cmd=echo+a%20b").await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(body, "outerr");
+    assert_eq!(
+        rig.runtime.calls.lock().unwrap().last().unwrap(),
+        r#"run app-1 ["echo", "a", "b"]"#
+    );
+    let (status, body) = fetch(&rig, "POST", "/run/default/web/uid-1/app?cmd=false").await;
+    assert_eq!(status, "HTTP/1.1 500 Internal Server Error");
+    assert_eq!(body, "command 'false' exited with 1: err");
+    assert_eq!(
+        fetch(&rig, "POST", "/run/default/web/other-uid/app?cmd=true").await.0,
+        "HTTP/1.1 404 Not Found"
+    );
+    assert_eq!(
+        fetch(&rig, "GET", "/run/default/web/app?cmd=true").await.0,
+        "HTTP/1.1 405 Method Not Allowed"
+    );
+}
+
+#[tokio::test]
+async fn checkpoints_a_container_into_its_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rig = rig("apiserver").await;
+    let (status, body) = fetch(&rig, "POST", "/checkpoint/default/web/app?timeout=7").await;
+    assert_eq!(status, "HTTP/1.1 200 OK", "{body}");
+    let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let location = answer["items"][0].as_str().unwrap();
+    let directory = rig._logs.0.join("checkpoints");
+    let name = Path::new(location).strip_prefix(&directory).unwrap();
+    let name = name.to_str().unwrap();
+    assert!(
+        name.starts_with("checkpoint-web_default-app-") && name.ends_with("Z.tar"),
+        "{name}"
+    );
+    assert_eq!(
+        rig.runtime.calls.lock().unwrap().last().unwrap(),
+        &format!("checkpoint app-1 timeout=7 {location}")
+    );
+    let mode = std::fs::metadata(&directory).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+
+    assert_eq!(
+        fetch(&rig, "POST", "/checkpoint/default/web/nothing").await,
+        (
+            "HTTP/1.1 404 Not Found".to_owned(),
+            "container nothing does not exist".to_owned()
+        )
+    );
+    assert_eq!(
+        fetch(&rig, "POST", "/checkpoint/default/gone/app").await.0,
+        "HTTP/1.1 404 Not Found"
+    );
+    let (status, body) = fetch(&rig, "POST", "/checkpoint/default/web/waiting").await;
+    assert_eq!(status, "HTTP/1.1 500 Internal Server Error");
+    assert_eq!(
+        body,
+        "checkpointing of default/web/waiting failed (container waiting not found)"
+    );
+}
+
+#[tokio::test]
+async fn serves_the_log_directory_and_nothing_outside_it() {
+    let rig = rig("apiserver").await;
+    let (status, body) = fetch(&rig, "GET", "/logs/default_web_uid-1/app/1.log").await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(body, "2024-01-01T00:00:00Z stdout F current\n");
+    let (status, body) = fetch(&rig, "GET", "/logs/default_web_uid-1/app/").await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(
+        body.contains("<pre>\n<a href=\"0.log\">0.log</a>\n<a href=\"1.log\">1.log</a>\n</pre>"),
+        "{body}"
+    );
+    assert_eq!(
+        fetch(&rig, "GET", "/logs/default_web_uid-1/app").await.0,
+        "HTTP/1.1 301 Moved Permanently"
+    );
+    for outside in [
+        "/logs/default_web_uid-1/escape/0.log",
+        "/logs/nothing",
+        "/logs/default_web_uid-1/%2e%2e/%2e%2e/etc/passwd",
+    ] {
+        let (status, body) = fetch(&rig, "GET", outside).await;
+        assert!(
+            status == "HTTP/1.1 404 Not Found" || status == "HTTP/1.1 400 Bad Request",
+            "{outside}: {status}"
+        );
+        assert!(!body.contains("secret"), "{outside}: {body}");
+    }
+}
+
+#[test]
+fn the_log_directory_is_not_served_unless_asked_for() {
+    let settings = Settings::new(&crate::Config::new("node-a", Vec::new()));
+    assert_eq!(settings.system_logs, None);
 }

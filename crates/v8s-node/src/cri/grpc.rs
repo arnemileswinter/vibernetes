@@ -477,6 +477,28 @@ impl crate::kubelet_api::StreamingRuntime for GrpcRuntime {
         Ok(response.url)
     }
 
+    async fn run(
+        &self,
+        container_id: &str,
+        command: Vec<String>,
+        limit: Duration,
+    ) -> Result<v1::ExecSyncResponse> {
+        super::Runtime::exec_sync(self, container_id, command, limit).await
+    }
+
+    async fn checkpoint(&self, mut request: v1::CheckpointContainerRequest) -> Result<()> {
+        // The runtime gets the ordinary deadline at least.
+        let ordinary = i64::try_from(REQUEST_TIMEOUT.as_secs()).unwrap_or(i64::MAX);
+        request.timeout = request.timeout.max(ordinary);
+        let deadline = Duration::from_secs(request.timeout.unsigned_abs());
+        let mut client = self.runtime.clone();
+        let _: v1::CheckpointContainerResponse = call(request, deadline, async |r| {
+            client.checkpoint_container(r).await
+        })
+        .await?;
+        Ok(())
+    }
+
     async fn container_running(&self, container_id: &str) -> bool {
         match self.container_status(container_id).await {
             Ok(status) => status.state == v1::ContainerState::ContainerRunning as i32,

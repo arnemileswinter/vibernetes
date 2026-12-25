@@ -15,15 +15,18 @@ mod exec;
 mod logs;
 mod server;
 mod splice;
+mod system_logs;
 #[cfg(test)]
 mod tests;
 mod tls;
 mod tunnel;
 mod upstream;
 mod websocket;
+mod zpages;
 
 use std::future::Future;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -53,6 +56,10 @@ pub trait PodHost: Send + Sync + 'static {
     /// The pods bound to this node, each as the JSON of its API object.
     fn pods(&self) -> Vec<Bytes>;
 
+    /// The pods the runtime runs, each as the JSON of a pod of nothing but its names
+    /// and its running containers.
+    fn running_pods(&self) -> Vec<Bytes>;
+
     /// The UID of the pod with this name.
     fn pod_uid(&self, namespace: &str, pod: &str) -> Option<String>;
 
@@ -70,8 +77,9 @@ pub trait PodHost: Send + Sync + 'static {
     fn health(&self) -> Result<(), String>;
 }
 
-/// The CRI calls behind the streaming endpoints. Each of the first three returns the
-/// one-shot URL on the runtime's streaming server that serves the session.
+/// The CRI calls behind the endpoints that reach into containers. Each of the first
+/// three returns the one-shot URL on the runtime's streaming server that serves the
+/// session.
 pub trait StreamingRuntime: Send + Sync + 'static {
     fn exec(&self, request: v1::ExecRequest) -> impl Future<Output = cri::Result<String>> + Send;
 
@@ -84,6 +92,20 @@ pub trait StreamingRuntime: Send + Sync + 'static {
         &self,
         request: v1::PortForwardRequest,
     ) -> impl Future<Output = cri::Result<String>> + Send;
+
+    /// Runs `command` in the container and waits for its end, at most `limit`.
+    fn run(
+        &self,
+        container_id: &str,
+        command: Vec<String>,
+        limit: Duration,
+    ) -> impl Future<Output = cri::Result<v1::ExecSyncResponse>> + Send;
+
+    /// Writes a checkpoint of the container to the request's location.
+    fn checkpoint(
+        &self,
+        request: v1::CheckpointContainerRequest,
+    ) -> impl Future<Output = cri::Result<()>> + Send;
 
     /// Whether the container still runs; a runtime that cannot be asked counts as yes.
     fn container_running(&self, container_id: &str) -> impl Future<Output = bool> + Send;

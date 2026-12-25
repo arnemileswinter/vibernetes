@@ -36,6 +36,9 @@ usage: vibernetes agent [flags]
                              or a directory of files
   --image-credential-provider-bin-dir=<dir>
                              directory of the image credential providers' programs
+  --enable-system-log-handler
+                             serve the files of /var/log on the kubelet API under
+                             /logs/, to callers allowed nodes/log or nodes/proxy
   --cluster-cidr=<cidr>      addresses of Pods in the cluster (default 10.42.0.0/16);
                              repeatable, one per address family
   --wireguard-port=<port>    UDP port of the node-to-node mesh (default 51820)
@@ -68,6 +71,7 @@ struct Options {
     pod_manifest_path: Option<PathBuf>,
     image_credential_provider_config: Option<PathBuf>,
     image_credential_provider_bin_dir: Option<PathBuf>,
+    enable_system_log_handler: bool,
     cluster_cidrs: Vec<Cidr>,
     wireguard_port: Option<u16>,
     mtu: Option<u32>,
@@ -96,6 +100,9 @@ impl Options {
                 "pod-manifest-path" => options.pod_manifest_path = Some(flag.value()?.into()),
                 "image-credential-provider-config" => {
                     options.image_credential_provider_config = Some(flag.value()?.into());
+                }
+                "enable-system-log-handler" => {
+                    options.enable_system_log_handler = flag.switch()?;
                 }
                 "image-credential-provider-bin-dir" => {
                     options.image_credential_provider_bin_dir = Some(flag.value()?.into());
@@ -251,6 +258,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             pod_manifest_path: options.pod_manifest_path,
             image_credential_provider_config: options.image_credential_provider_config,
             image_credential_provider_bin_dir: options.image_credential_provider_bin_dir,
+            enable_system_log_handler: options.enable_system_log_handler,
         },
     );
     let rotate = async {

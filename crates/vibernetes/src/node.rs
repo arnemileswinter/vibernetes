@@ -55,6 +55,8 @@ pub struct Options {
     /// programs; both or neither.
     pub image_credential_provider_config: Option<PathBuf>,
     pub image_credential_provider_bin_dir: Option<PathBuf>,
+    /// Whether the kubelet API serves the files of `/var/log`.
+    pub enable_system_log_handler: bool,
 }
 
 /// The identity of the node's own API.
@@ -158,9 +160,11 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     config.image_credential_provider_config = options.image_credential_provider_config;
     config.image_credential_provider_bin_dir = options.image_credential_provider_bin_dir;
     config.check_image_credential_providers()?;
+    config.enable_system_log_handler = options.enable_system_log_handler;
     std::fs::create_dir_all(&config.root_dir)?;
     let machine = Machine::read(std::path::Path::new("/"), &config.root_dir)?;
-    let settings = Settings::new(&config);
+    let mut settings = Settings::new(&config);
+    settings.flags = crate::flags::given();
     let unspecified = match node_ip {
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),

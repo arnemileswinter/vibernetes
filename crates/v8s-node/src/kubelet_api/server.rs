@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::IpAddr;
@@ -33,7 +33,10 @@ use super::splice::splice;
 use super::tls::{Tls, peer};
 use super::upstream::{self, Answer};
 use super::websocket::has_token;
-use super::{ContainerInstances, LookupError, PodHost, StreamingRuntime, logs, tunnel, websocket};
+use super::{
+    ContainerInstances, LookupError, PodHost, StreamingRuntime, logs, system_logs, tunnel,
+    websocket, zpages,
+};
 use crate::cri::v1;
 use crate::metrics::Endpoints;
 use crate::supervision;
@@ -85,7 +88,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// to the log.
 const CONNECTION_TASK: &str = "kubelet API connection";
 const REQUEST_TASK: &str = "kubelet API request";
-const STREAM_TASK: &str = "kubelet API stream";
+pub(super) const STREAM_TASK: &str = "kubelet API stream";
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// How often the serving certificate's files are looked at.
@@ -105,6 +108,13 @@ pub struct Settings {
     pub cluster_domain: String,
     pub cluster_dns: Vec<IpAddr>,
     pub max_pods: u32,
+    /// Checkpoints of containers are written into this directory.
+    pub checkpoints_dir: PathBuf,
+    /// The directory `/logs/` serves; `None` refuses the endpoint.
+    pub system_logs: Option<PathBuf>,
+    /// The flags the process was started with, for `/flagz`.
+    pub flags: BTreeMap<String, String>,
+    pub started: SystemTime,
 }
 
 impl Settings {
@@ -118,6 +128,12 @@ impl Settings {
             cluster_domain: config.cluster_domain.clone(),
             cluster_dns: config.cluster_dns.clone(),
             max_pods: config.max_pods,
+            checkpoints_dir: config.root_dir.join("checkpoints"),
+            system_logs: config
+                .enable_system_log_handler
+                .then(|| PathBuf::from("/var/log")),
+            flags: BTreeMap::new(),
+            started: SystemTime::now(),
         }
     }
 }
@@ -156,7 +172,7 @@ impl hyper::body::Body for Body {
     }
 }
 
-fn respond(
+pub(super) fn respond(
     status: StatusCode,
     content_type: &'static str,
     body: impl Into<Bytes>,
@@ -170,7 +186,7 @@ fn respond(
     response
 }
 
-fn text(status: StatusCode, message: impl Into<String>) -> Response<Body> {
+pub(super) fn text(status: StatusCode, message: impl Into<String>) -> Response<Body> {
     respond(status, "text/plain; charset=utf-8", message.into())
 }
 
@@ -381,8 +397,14 @@ pub(crate) fn port_query(query: Option<&str>) -> Result<Vec<i32>, String> {
 enum Route<'a> {
     Health,
     Pods,
+    RunningPods,
     Configz,
+    Statusz,
+    Flagz,
     Metrics,
+    SystemLogs(&'a str),
+    Run([&'a str; 3], Option<&'a str>),
+    Checkpoint([&'a str; 3]),
     Logs([&'a str; 3]),
     Exec([&'a str; 3], Option<&'a str>),
     Attach([&'a str; 3], Option<&'a str>),
@@ -396,13 +418,31 @@ fn route(path: &str) -> Option<(Route<'_>, &'static [Method])> {
     if Endpoints::serves(path) {
         return Some((Route::Metrics, GET));
     }
+    const POST: &[Method] = &[Method::POST];
+    if let Some(rest) = path.strip_prefix("/logs")
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        return Some((Route::SystemLogs(rest), GET));
+    }
     let path = path.strip_prefix('/')?;
     let segments: Vec<&str> = path.strip_suffix('/').unwrap_or(path).split('/').collect();
     let names = |names: &[&str]| names.iter().all(|name| valid_name(name));
     Some(match segments[..] {
         ["healthz"] => (Route::Health, GET),
         ["pods"] => (Route::Pods, GET),
+        ["runningpods"] => (Route::RunningPods, GET),
         ["configz"] => (Route::Configz, GET),
+        ["statusz"] => (Route::Statusz, GET),
+        ["flagz"] => (Route::Flagz, GET),
+        ["run", ns, pod, container] if names(&[ns, pod, container]) => {
+            (Route::Run([ns, pod, container], None), POST)
+        }
+        ["run", ns, pod, uid, container] if names(&[ns, pod, uid, container]) => {
+            (Route::Run([ns, pod, container], Some(uid)), POST)
+        }
+        ["checkpoint", ns, pod, container] if names(&[ns, pod, container]) => {
+            (Route::Checkpoint([ns, pod, container]), POST)
+        }
         ["containerLogs", ns, pod, container] if names(&[ns, pod, container]) => {
             (Route::Logs([ns, pod, container]), GET)
         }
@@ -426,6 +466,25 @@ fn route(path: &str) -> Option<(Route<'_>, &'static [Method])> {
         }
         _ => return None,
     })
+}
+
+fn accept(headers: &HeaderMap) -> Option<&str> {
+    headers.get(ACCEPT).and_then(|accept| accept.to_str().ok())
+}
+
+/// A `PodList` of pods that are each the JSON of one.
+fn pod_list(pods: &[Bytes]) -> Response<Body> {
+    let size = pods.iter().map(|pod| pod.len() + 1).sum::<usize>() + 64;
+    let mut list = Vec::with_capacity(size);
+    list.extend_from_slice(br#"{"kind":"PodList","apiVersion":"v1","metadata":{},"items":["#);
+    for (index, pod) in pods.iter().enumerate() {
+        if index > 0 {
+            list.push(b',');
+        }
+        list.extend_from_slice(pod);
+    }
+    list.extend_from_slice(b"]}");
+    respond(StatusCode::OK, "application/json", list)
 }
 
 /// The kubelet API of one node.
@@ -610,8 +669,20 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
                 Ok(()) => text(StatusCode::OK, "ok"),
                 Err(reason) => text(StatusCode::INTERNAL_SERVER_ERROR, reason),
             },
-            Route::Pods => self.pods(),
+            Route::Pods => pod_list(&self.host.pods()),
+            Route::RunningPods => pod_list(&self.host.running_pods()),
             Route::Configz => self.configz(),
+            Route::Statusz => zpages::statusz(self.settings.started, accept(request.headers())),
+            Route::Flagz => zpages::flagz(&self.settings.flags, accept(request.headers())),
+            Route::SystemLogs(target) => match &self.settings.system_logs {
+                Some(root) => system_logs::serve(root, target).await,
+                None => text(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "logs endpoint is disabled.\n",
+                ),
+            },
+            Route::Run(names, uid) => self.run(names, uid, request.uri().query()).await,
+            Route::Checkpoint(names) => self.checkpoint(names, request.uri().query()).await,
             Route::Metrics => self.metrics(&path, request.headers()).await,
             Route::Logs(names) => self.logs(names, request.uri().query()).await,
             Route::Exec(names, uid) => self.exec(names, uid, request).await,
@@ -620,19 +691,117 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         }
     }
 
-    fn pods(&self) -> Response<Body> {
-        let pods = self.host.pods();
-        let size = pods.iter().map(|pod| pod.len() + 1).sum::<usize>() + 64;
-        let mut list = Vec::with_capacity(size);
-        list.extend_from_slice(br#"{"kind":"PodList","apiVersion":"v1","metadata":{},"items":["#);
-        for (index, pod) in pods.iter().enumerate() {
-            if index > 0 {
-                list.push(b',');
+    /// Runs a command in a container and answers with what it wrote.
+    async fn run(
+        &self,
+        names: [&str; 3],
+        uid: Option<&str>,
+        query: Option<&str>,
+    ) -> Response<Body> {
+        let container_id = match self.running_container(names, uid) {
+            Ok(id) => id,
+            Err(response) => return response,
+        };
+        let command = query_pairs(query)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(name, _)| name == "cmd")
+            .map(|(_, command)| command)
+            .unwrap_or_default();
+        let command: Vec<String> = command.split(' ').map(str::to_owned).collect();
+        let limit = self.settings.stream_idle_timeout;
+        match self.runtime.run(&container_id, command.clone(), limit).await {
+            Ok(done) if done.exit_code == 0 => {
+                let mut output = done.stdout.to_vec();
+                output.extend_from_slice(&done.stderr);
+                respond(StatusCode::OK, "application/json", output)
             }
-            list.extend_from_slice(pod);
+            Ok(done) => text(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "command '{}' exited with {}: {}",
+                    command.join(" "),
+                    done.exit_code,
+                    String::from_utf8_lossy(&done.stderr)
+                ),
+            ),
+            Err(error) => text(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
         }
-        list.extend_from_slice(b"]}");
-        respond(StatusCode::OK, "application/json", list)
+    }
+
+    /// Has the runtime write a checkpoint of a container and answers with its place.
+    async fn checkpoint(
+        &self,
+        [namespace, pod, container]: [&str; 3],
+        query: Option<&str>,
+    ) -> Response<Body> {
+        let instances = match self.host.container(namespace, pod, container) {
+            Ok(instances) => instances,
+            Err(LookupError::NoSuchPod) => {
+                return text(StatusCode::NOT_FOUND, "pod does not exist");
+            }
+            Err(LookupError::NoSuchContainer) => {
+                return text(
+                    StatusCode::NOT_FOUND,
+                    format!("container {container} does not exist"),
+                );
+            }
+        };
+        let timeout = query_pairs(query)
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .find(|(name, _)| name == "timeout")
+            .map(|(_, timeout)| timeout.parse::<i64>());
+        let timeout = match timeout {
+            None => 0,
+            Some(Ok(timeout)) => timeout,
+            Some(Err(_)) => {
+                return text(
+                    StatusCode::NOT_FOUND,
+                    "cannot parse value of timeout parameter",
+                );
+            }
+        };
+        let failed = |reason: String| {
+            text(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("checkpointing of {namespace}/{pod}/{container} failed ({reason})"),
+            )
+        };
+        if timeout < 0 {
+            return failed("CheckpointContainer requires non-negative timeout".to_owned());
+        }
+        let Some(container_id) = instances.id else {
+            return failed(format!("container {container} not found"));
+        };
+        let dir = &self.settings.checkpoints_dir;
+        let made = tokio::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .await;
+        if let Err(error) = made {
+            return failed(error.to_string());
+        }
+        let file = format!(
+            "checkpoint-{pod}_{namespace}-{container}-{}.tar",
+            now().strftime("%Y-%m-%dT%H:%M:%SZ")
+        );
+        let location = dir.join(file).to_string_lossy().into_owned();
+        let call = v1::CheckpointContainerRequest {
+            container_id,
+            location: location.clone(),
+            timeout,
+        };
+        match self.runtime.checkpoint(call).await {
+            Ok(()) => respond(
+                StatusCode::OK,
+                "application/json",
+                json!({"items": [location]}).to_string(),
+            ),
+            Err(error) => failed(error.to_string()),
+        }
     }
 
     async fn metrics(&self, path: &str, headers: &HeaderMap) -> Response<Body> {
@@ -701,7 +870,9 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
             Err(LogQueryError::Stream(stream)) => {
                 return text(
                     StatusCode::BAD_REQUEST,
-                    format!("unable to return the given log stream: {stream:?}"),
+                    format!(
+                        "unable to return the given log stream: {stream:?}. Please enable PodLogsQuerySplitStreams feature gate in kubelet"
+                    ),
                 );
             }
         };

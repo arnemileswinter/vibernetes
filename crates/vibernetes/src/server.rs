@@ -99,6 +99,9 @@ usage: vibernetes server [flags]
                                     file or a directory of files
   --image-credential-provider-bin-dir=<dir>
                                     directory of the image credential providers' programs
+  --enable-system-log-handler
+                                    serve the files of /var/log on the kubelet API under
+                                    /logs/, to callers allowed nodes/log or nodes/proxy
   --disable-agent                   run the control plane only; this machine is no node
   --advertise-address=<ip>          address clients are told to use (default: --node-ip)
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
@@ -146,6 +149,7 @@ struct Options {
     pod_manifest_path: Option<PathBuf>,
     image_credential_provider_config: Option<PathBuf>,
     image_credential_provider_bin_dir: Option<PathBuf>,
+    enable_system_log_handler: bool,
     disable_agent: bool,
     service_cidr: Option<Cidr>,
     cluster_cidr: Option<Cidr>,
@@ -183,6 +187,7 @@ impl Options {
             pod_manifest_path: None,
             image_credential_provider_config: None,
             image_credential_provider_bin_dir: None,
+            enable_system_log_handler: false,
             disable_agent: false,
             service_cidr: None,
             cluster_cidr: None,
@@ -218,6 +223,9 @@ impl Options {
                 "pod-manifest-path" => options.pod_manifest_path = Some(flag.value()?.into()),
                 "image-credential-provider-config" => {
                     options.image_credential_provider_config = Some(flag.value()?.into());
+                }
+                "enable-system-log-handler" => {
+                    options.enable_system_log_handler = flag.switch()?;
                 }
                 "image-credential-provider-bin-dir" => {
                     options.image_credential_provider_bin_dir = Some(flag.value()?.into());
@@ -421,6 +429,7 @@ async fn own_node(
             pod_manifest_path: options.pod_manifest_path.clone(),
             image_credential_provider_config: options.image_credential_provider_config.clone(),
             image_credential_provider_bin_dir: options.image_credential_provider_bin_dir.clone(),
+            enable_system_log_handler: options.enable_system_log_handler,
         },
     );
     let ended = tokio::select! {

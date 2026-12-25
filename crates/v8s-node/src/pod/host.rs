@@ -7,9 +7,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use k8s_openapi::api::core::v1::Pod;
+use serde_json::json;
 
 use super::generate::pod_log_dir;
-use super::runtime_pod::{RuntimePod, ephemeral_containers, name, namespace, uid};
+use super::runtime_pod::{RuntimePod, State, ephemeral_containers, name, namespace, uid};
 use crate::cri::v1::PodSandboxState;
 use crate::kubelet_api::{ContainerInstances, LookupError, PodHost};
 
@@ -82,6 +83,35 @@ impl PodHost for PodView {
             .collect()
     }
 
+    fn running_pods(&self) -> Vec<Bytes> {
+        let ready = i32::from(PodSandboxState::SandboxReady);
+        self.lock()
+            .values()
+            .filter_map(|entry| {
+                let containers: Vec<_> = entry
+                    .runtime
+                    .containers
+                    .iter()
+                    .filter(|record| record.state == State::Running)
+                    .map(|record| json!({"name": record.name, "image": record.image}))
+                    .collect();
+                let sandbox = entry.runtime.sandboxes.iter().any(|s| s.state == ready);
+                (sandbox || !containers.is_empty()).then(|| {
+                    json!({
+                        "metadata": {
+                            "name": name(&entry.pod),
+                            "namespace": namespace(&entry.pod),
+                            "uid": uid(&entry.pod),
+                        },
+                        "spec": {"containers": containers},
+                        "status": {},
+                    })
+                })
+            })
+            .map(|pod| Bytes::from(pod.to_string()))
+            .collect()
+    }
+
     fn pod_uid(&self, namespace: &str, pod: &str) -> Option<String> {
         self.find(namespace, pod, |entry| uid(&entry.pod).to_owned())
     }
@@ -133,11 +163,9 @@ impl PodHost for PodView {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
     use crate::cri::v1;
-    use crate::pod::runtime_pod::{ContainerRecord, State};
+    use crate::pod::runtime_pod::ContainerRecord;
 
     fn record(id: &str, name: &str, restart_count: i32) -> ContainerRecord {
         ContainerRecord {
@@ -182,6 +210,19 @@ mod tests {
         view.observe(&Arc::new(pod), &runtime);
 
         assert_eq!(view.pod_uid("ns", "web").as_deref(), Some("u1"));
+        let running: Vec<serde_json::Value> = view
+            .running_pods()
+            .iter()
+            .map(|pod| serde_json::from_slice(pod).unwrap())
+            .collect();
+        assert_eq!(
+            running,
+            [json!({
+                "metadata": {"name": "web", "namespace": "ns", "uid": "u1"},
+                "spec": {"containers": [{"name": "app", "image": ""}, {"name": "app", "image": ""}]},
+                "status": {},
+            })]
+        );
         assert_eq!(view.pod_uid("other", "web"), None);
         assert_eq!(view.sandbox("ns", "web").as_deref(), Some("s1"));
         let logs = PathBuf::from("/var/log/pods/ns_web_u1/app");

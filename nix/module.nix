@@ -290,6 +290,15 @@ in
       description = "Directory of the image credential providers' programs, each named as in the configuration.";
     };
 
+    enableSystemLogHandler = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Serve the files of /var/log on the kubelet API under /logs/, to callers the
+        API server allows nodes/log or nodes/proxy.
+      '';
+    };
+
     extraFlags = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -483,6 +492,7 @@ in
           ++ flag "pod-manifest-path" cfg.podManifestPath
           ++ flag "image-credential-provider-config" cfg.imageCredentialProviderConfig
           ++ flag "image-credential-provider-bin-dir" cfg.imageCredentialProviderBinDir
+          ++ lib.optional cfg.enableSystemLogHandler "--enable-system-log-handler"
           ++ lib.optionals (cfg.role == "server") (
             [
               "--cluster-port=${toString cfg.clusterPort}"

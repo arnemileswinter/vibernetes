@@ -355,6 +355,7 @@ impl Registry {
             user: &system_user("manifests"),
             verb: "create",
             subresource: None,
+            alias: None,
             now: now(),
         };
         strategy.prepare_for_create(&ctx, &mut object);

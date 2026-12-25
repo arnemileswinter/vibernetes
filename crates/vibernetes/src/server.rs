@@ -162,7 +162,8 @@ usage: vibernetes server [flags]
   --service-node-port-range=<a-b>   ports of NodePort Services (default 30000-32767)
   --cluster-domain=<domain>         DNS domain of the cluster (default cluster.local)
   --cluster-dns=<ip>                address of cluster DNS (default: the tenth address of
-                                    the Service range)
+                                    the Service range), or none: pods resolve as their
+                                    node does. Needs --disable-coredns then
   --coredns-image=<image>           image of the CoreDNS addon
   --disable-coredns                 deploy no cluster DNS; bring your own at --cluster-dns
   --manifests-dir=<dir>             directory of manifests the server applies while it leads,
@@ -240,7 +241,7 @@ struct Options {
     cluster_domain: String,
     node_ports: NodePorts,
     log_level: Option<String>,
-    cluster_dns: Option<IpAddr>,
+    cluster_dns: Option<cluster_dns::Address>,
     coredns_image: String,
     disable_coredns: bool,
     manifests_dirs: Vec<PathBuf>,
@@ -469,6 +470,24 @@ impl Options {
     /// The machine's first address: the one of the cluster's primary IP family.
     fn node_ip(&self) -> Option<IpAddr> {
         self.node_ips.first().copied()
+    }
+
+    /// What every node is told of cluster DNS, with `service_cidr` as the primary range.
+    fn dns(&self, service_cidr: &Cidr) -> Result<cluster_dns::Settings, Error> {
+        let address = match self.cluster_dns {
+            Some(cluster_dns::Address(None)) if !self.disable_coredns => {
+                return Err("--cluster-dns=none needs --disable-coredns".into());
+            }
+            Some(cluster_dns::Address(address)) => address,
+            None => Some(
+                cluster_dns::address(service_cidr)
+                    .ok_or("--service-cluster-ip-range holds no address for cluster DNS")?,
+            ),
+        };
+        Ok(cluster_dns::Settings {
+            address,
+            domain: self.cluster_domain.clone(),
+        })
     }
 
     /// The Service ranges, the primary IP family first.
@@ -736,6 +755,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let service_ip = service_cidr
         .nth(1)
         .ok_or("--service-cluster-ip-range holds no address for a Service")?;
+    let dns = options.dns(&service_cidr).map_err(exit::unusable)?;
 
     let mut dns_names = Vec::new();
     let mut ip_addresses = vec![options.advertised()];
@@ -868,13 +888,6 @@ async fn run(mut options: Options) -> Result<(), Error> {
             );
         }
     }
-    let dns = cluster_dns::Settings {
-        address: options
-            .cluster_dns
-            .or_else(|| cluster_dns::address(&service_cidr))
-            .ok_or("--service-cluster-ip-range holds no address for cluster DNS")?,
-        domain: options.cluster_domain.clone(),
-    };
     let image = (!options.disable_coredns).then_some(options.coredns_image.as_str());
     registry.bootstrap_cluster_dns(image.is_some()).await?;
     registry
@@ -1313,6 +1326,22 @@ mod tests {
         let set = parse(&["--wireguard-port=51821", "--mtu", "1370"]).unwrap();
         assert_eq!((set.wireguard_port, set.mtu), (Some(51821), Some(1370)));
         assert!(parse(&["--wireguard-port=65536"]).is_err());
+    }
+
+    #[test]
+    fn nodes_are_always_told_whether_there_is_a_cluster_dns() {
+        let range = "10.43.0.0/16".parse().unwrap();
+        let told = |args: &[&str]| parse(args).unwrap().dns(&range);
+        let address = |args: &[&str]| told(args).unwrap().address.map(|ip| ip.to_string());
+        assert_eq!(address(&[]).as_deref(), Some("10.43.0.10"));
+        // Whoever brings their own cluster DNS puts it at the same address.
+        let own = address(&["--disable-coredns"]);
+        assert_eq!(own.as_deref(), Some("10.43.0.10"));
+        let own = address(&["--disable-coredns", "--cluster-dns=192.0.2.53"]);
+        assert_eq!(own.as_deref(), Some("192.0.2.53"));
+        let none = told(&["--disable-coredns", "--cluster-dns=none"]).unwrap();
+        assert_eq!((none.address, &*none.domain), (None, "cluster.local"));
+        assert!(told(&["--cluster-dns=none"]).is_err());
     }
 
     #[test]

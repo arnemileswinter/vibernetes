@@ -365,7 +365,8 @@ in
       default = null;
       description = ''
         Address of cluster DNS. Defaults to the tenth address of the Service
-        range. The same on every node.
+        range. The same on every node. `none` on a cluster without DNS, whose
+        pods resolve as their node does; needs disableCoredns on servers.
       '';
     };
 
@@ -769,6 +770,10 @@ in
       {
         assertion = cfg.join == null || cfg.joinTokenFile != null;
         message = "services.vibernetes.join needs joinTokenFile.";
+      }
+      {
+        assertion = cfg.role == "agent" || cfg.clusterDns != "none" || cfg.disableCoredns;
+        message = "services.vibernetes.clusterDns = \"none\" needs disableCoredns.";
       }
       {
         assertion =

@@ -477,6 +477,12 @@ usually no containerd at `--cri-socket`. Fix it, or pass `--disable-agent`.
 - Kernel modules of [install.md § Requirements](install.md#requirements) are
   missing.
 
+**`the node is not fit for pods yet: …`.** The line names what is waited for,
+every 30 seconds. `the cluster has not published its DNS settings yet`: no
+server of the cluster has finished a start, or the cluster is not one of
+Vibernetes; `--cluster-dns=<ip>` or `--cluster-dns=none` on the agent ends the
+wait.
+
 **Agent logs `not joined yet` again and again.** It retries every 5 to 30 s
 while the server is unreachable or answers with an error other than 401 or
 403. The error in the line says which. `--server` must be reachable on 6443
@@ -526,9 +532,9 @@ not reachable.
 
 - `kubectl -n kube-system get deploy coredns` and its pods: the image must be
   pullable from the node; `--disable-coredns` deploys none.
-- The agent logged `no DNS settings of the cluster; pods resolve as the node
-  does`: it could not read `kube-system/kubelet-config` at start. It asks again
-  by itself; pods made before it had an answer are to be deleted once.
+- The agent logged `the cluster has no DNS: pods resolve as the node does`:
+  the servers run with `--cluster-dns=none`. Pods made before a change of that
+  are to be deleted once.
 - Pods on another node than CoreDNS need the mesh: UDP 51820 open between the
   nodes, the `wireguard` module loaded.
 - An agent started with a `--cluster-cidr` that differs from the server's: its

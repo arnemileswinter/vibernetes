@@ -632,20 +632,28 @@ such a node it waits until the dead one is back or its Node object is deleted.
 
 | Flag (`server`) | Default | Meaning |
 | --- | --- | --- |
-| `--cluster-dns=<ip>` | tenth address of the Service range (`10.43.0.10`) | address pods resolve at |
+| `--cluster-dns=<ip>` | tenth address of the Service range (`10.43.0.10`) | address pods resolve at; `none` for a cluster without DNS, whose pods resolve as their node does (needs `--disable-coredns`) |
 | `--cluster-domain=<domain>` | `cluster.local` | DNS domain |
 | `--coredns-image=<image>` | `registry.k8s.io/coredns/coredns:v1.15.0` | image of the addon |
-| `--disable-coredns` | off | deploy no DNS; run your own at `--cluster-dns` |
+| `--disable-coredns` | off | deploy no DNS; run your own at `--cluster-dns`, which nodes are told also when nothing answers there |
 
 To run your own DNS, start every server with `--disable-coredns` and give your
 DNS Service the address of `--cluster-dns` as its `clusterIP`. The server
 removes CoreDNS's RBAC then; a Deployment and Service an earlier start applied
 are yours to delete.
 
-The server publishes address and domain in the ConfigMap
-`kube-system/kubelet-config`; agents read it at start. `agent --cluster-dns`
+The server publishes address and domain, or that there is no DNS, in the
+ConfigMap `kube-system/kubelet-config` at every start. `agent --cluster-dns`
 and `agent --cluster-domain` override it on one node. The node must be able to
 pull the image.
+
+- An agent that joins for the first time runs no pods, static ones included,
+  until it has read these settings, because a pod keeps those it was made
+  with. Until then it logs the reason every 30 seconds.
+- An agent that was told once keeps the settings in
+  `<data-dir>/agent/cluster-dns.json`. When it starts while no server answers,
+  it starts with those: existing pods are taken up and static pods run.
+- A change reaches running agents within a minute and holds for new pods.
 
 ## Node registration and limits
 

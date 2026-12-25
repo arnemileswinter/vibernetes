@@ -4,14 +4,17 @@
 use std::convert::Infallible;
 use std::net::IpAddr;
 use std::path::Path;
+use std::str::FromStr;
 use std::time::Duration;
 
 use bytes::Bytes;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tracing::{info, warn};
 use v8s_api::client::{Client, Patch, PatchType, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceRef};
 use v8s_api::status::Reason;
+use v8s_apiserver::pki::write_private;
 use v8s_controllers::cidr::Cidr;
 use v8s_node::{ClusterDns, SharedClusterDns};
 
@@ -23,7 +26,8 @@ const MANAGER: &str = "vibernetes-addons";
 const NAMESPACE: &str = "kube-system";
 const NODE_SETTINGS: &str = "kubelet-config";
 const NODE_SETTINGS_KEY: &str = "kubelet";
-const READ_ATTEMPTS: u32 = 5;
+/// How soon a node that waits for the settings asks again.
+const ASK_AGAIN: Duration = Duration::from_secs(2);
 /// How often a running node asks for the settings, and how soon again when the cluster
 /// did not answer.
 const FOLLOW: Duration = Duration::from_secs(60);
@@ -32,8 +36,27 @@ const FOLLOW_RETRY: Duration = Duration::from_secs(10);
 /// What pods are told about name resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    pub address: IpAddr,
+    /// `None` when the cluster has no DNS: its pods resolve as their node does.
+    pub address: Option<IpAddr>,
     pub domain: String,
+}
+
+/// What `--cluster-dns` takes: an address, or `none` for a cluster without DNS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Address(pub Option<IpAddr>);
+
+impl FromStr for Address {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == "none" {
+            return Ok(Self(None));
+        }
+        let address = text
+            .parse::<IpAddr>()
+            .map_err(|_| "neither an IP address nor none")?;
+        Ok(Self(Some(address)))
+    }
 }
 
 /// Where cluster DNS answers: the tenth address of the Service range.
@@ -100,21 +123,25 @@ fn priority_classes() -> Vec<(ResourceRef, Value)> {
     .collect()
 }
 
-/// The settings as nodes read them. The default policy lets every node do so.
-fn node_settings(settings: &Settings) -> Vec<(ResourceRef, Value)> {
-    let configuration = json!({
+/// The settings in the terms of a kubelet configuration, where an empty list is none.
+fn configuration(settings: &Settings) -> Value {
+    json!({
         "apiVersion": "kubelet.config.k8s.io/v1beta1",
         "kind": "KubeletConfiguration",
-        "clusterDNS": [settings.address.to_string()],
+        "clusterDNS": settings.address.iter().map(ToString::to_string).collect::<Vec<_>>(),
         "clusterDomain": settings.domain,
-    });
+    })
+}
+
+/// The settings as nodes read them. The default policy lets every node do so.
+fn node_settings(settings: &Settings) -> Vec<(ResourceRef, Value)> {
     vec![(
         in_namespace(core("configmaps"), NODE_SETTINGS),
         json!({
             "apiVersion": "v1",
             "kind": "ConfigMap",
             "metadata": {"name": NODE_SETTINGS, "namespace": NAMESPACE},
-            "data": {NODE_SETTINGS_KEY: configuration.to_string()},
+            "data": {NODE_SETTINGS_KEY: configuration(settings).to_string()},
         }),
     )]
 }
@@ -218,7 +245,7 @@ fn coredns(settings: &Settings, image: &str) -> Vec<(ResourceRef, Value)> {
             "annotations": {"prometheus.io/port": "9153", "prometheus.io/scrape": "true"},
         },
         "spec": {
-            "clusterIP": settings.address.to_string(),
+            "clusterIP": settings.address.map(|address| address.to_string()),
             "selector": labels,
             "ports": [
                 {"name": "dns", "port": 53, "protocol": "UDP", "targetPort": 53},
@@ -294,9 +321,15 @@ pub async fn deploy(
     Ok(())
 }
 
+/// What a kubelet configuration says; `None` when it leaves open whether there is a
+/// cluster DNS.
 fn settings_of(configuration: &Value) -> Option<Settings> {
+    let address: Option<IpAddr> = match configuration["clusterDNS"].as_array()?.first() {
+        Some(address) => Some(address.as_str()?.parse().ok()?),
+        None => None,
+    };
     Some(Settings {
-        address: configuration["clusterDNS"][0].as_str()?.parse().ok()?,
+        address,
         domain: configuration["clusterDomain"].as_str()?.to_owned(),
     })
 }
@@ -306,66 +339,94 @@ fn parse(config_map: &Value) -> Option<Settings> {
     settings_of(&serde_json::from_str(text).ok()?)
 }
 
-/// The cluster cannot be asked now.
-#[derive(Debug, PartialEq, Eq)]
-struct Unanswered;
-
-/// The settings the cluster publishes for its nodes, asked once; `Ok(None)` when it
-/// publishes none.
-async fn asked(client: &dyn Client) -> Result<Option<Settings>, Unanswered> {
+/// The settings the cluster publishes for its nodes, asked once.
+///
+/// # Errors
+/// Why they are not known: the cluster does not answer, or has not published any yet.
+async fn asked(client: &dyn Client) -> Result<Settings, String> {
     let target = in_namespace(core("configmaps"), NODE_SETTINGS);
     match client.get(&target).await {
-        Ok(object) => Ok(object.decode::<Value>().ok().and_then(|map| parse(&map))),
-        Err(status) if status.reason == Reason::NotFound => Ok(None),
-        Err(status) => {
-            warn!(%status, "the cluster's DNS settings are not readable yet");
-            Err(Unanswered)
-        }
+        Ok(object) => object
+            .decode::<Value>()
+            .ok()
+            .and_then(|map| parse(&map))
+            .ok_or_else(|| {
+                format!(
+                    "the ConfigMap {NAMESPACE}/{NODE_SETTINGS} of the cluster does not say \
+                     whether there is a cluster DNS; give --cluster-dns"
+                )
+            }),
+        Err(status) if status.reason == Reason::NotFound => Err(format!(
+            "the cluster has not published its DNS settings yet (ConfigMap \
+             {NAMESPACE}/{NODE_SETTINGS})"
+        )),
+        Err(status) => Err(format!(
+            "the cluster's DNS settings cannot be read: {status}"
+        )),
     }
 }
 
-/// What a node starts with that the cluster has never told: what it tells now, kept in
-/// `file`. After some seconds without an answer the node starts without settings.
+/// What a node starts with that the cluster has never told: what it tells once it does,
+/// kept in `file`. `waiting` gets the reason for as long as it does not.
 ///
 /// # Errors
 /// When the file cannot be written.
-pub async fn first_told(client: &dyn Client, file: &Path) -> std::io::Result<Option<Settings>> {
-    for attempt in 1..=READ_ATTEMPTS {
-        if let Ok(told) = asked(client).await {
-            remember(file, told.as_ref())?;
-            return Ok(told);
+pub async fn first_told(
+    client: &dyn Client,
+    file: &Path,
+    waiting: &watch::Sender<String>,
+) -> Result<Settings, Error> {
+    loop {
+        match asked(client).await {
+            Ok(told) => {
+                remember(file, &told)?;
+                return Ok(told);
+            }
+            Err(reason) => {
+                if *waiting.borrow() != reason {
+                    warn!("no pods are run yet: {reason}");
+                    waiting.send_replace(reason);
+                }
+            }
         }
-        if attempt < READ_ATTEMPTS {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
+        tokio::time::sleep(ASK_AGAIN).await;
     }
-    Ok(None)
 }
 
-/// What pods are made with when the cluster told `settings`.
+/// What pods are made with under `settings`.
 #[must_use]
-pub fn for_pods(settings: Option<&Settings>) -> ClusterDns {
-    settings.map_or_else(ClusterDns::default, |settings| ClusterDns {
-        servers: vec![settings.address],
+pub fn for_pods(settings: &Settings) -> ClusterDns {
+    ClusterDns {
+        servers: settings.address.into_iter().collect(),
         domain: settings.domain.clone(),
-    })
+    }
 }
 
 /// Keeps what new pods are made with, `used`, at what the cluster tells, and in `file`
-/// for the next start. Pods that are there keep theirs.
+/// for the next start. Pods that are there keep theirs, and new ones get what was told
+/// last while the cluster tells nothing.
 pub async fn follow(client: &dyn Client, file: &Path, used: &SharedClusterDns) -> Infallible {
+    let mut untold = None;
     loop {
-        let Ok(told) = asked(client).await else {
-            tokio::time::sleep(FOLLOW_RETRY).await;
-            continue;
+        let told = match asked(client).await {
+            Ok(told) => told,
+            Err(reason) => {
+                if untold.as_ref() != Some(&reason) {
+                    warn!("new pods get the DNS settings told last: {reason}");
+                    untold = Some(reason);
+                }
+                tokio::time::sleep(FOLLOW_RETRY).await;
+                continue;
+            }
         };
-        let current = for_pods(told.as_ref());
+        untold = None;
+        let current = for_pods(&told);
         if used.get() != current {
             info!(settings = ?told, "the cluster's DNS settings changed; new pods get them");
             used.set(current);
         }
         if remembered(file).as_ref() != Some(&told)
-            && let Err(error) = remember(file, told.as_ref())
+            && let Err(error) = remember(file, &told)
         {
             warn!(%error, "the cluster's DNS settings are not kept for the next start");
         }
@@ -374,32 +435,25 @@ pub async fn follow(client: &dyn Client, file: &Path, used: &SharedClusterDns) -
 }
 
 /// What the cluster last told this node, kept in `file` for a start without the
-/// cluster: its settings, or that it has none. `None` when it never told.
+/// cluster. `None` when it never told.
 #[must_use]
-pub fn remembered(file: &Path) -> Option<Option<Settings>> {
+pub fn remembered(file: &Path) -> Option<Settings> {
     let text = std::fs::read_to_string(file).ok()?;
-    let configuration: Value = serde_json::from_str(&text).ok()?;
-    Some(settings_of(&configuration))
+    settings_of(&serde_json::from_str(&text).ok()?)
 }
 
-/// Keeps what the cluster told for [`remembered`].
+/// Keeps what the cluster told for [`remembered`], also through a loss of power.
 ///
 /// # Errors
 /// When the file cannot be written.
-pub fn remember(file: &Path, told: Option<&Settings>) -> std::io::Result<()> {
-    let configuration = match told {
-        Some(settings) => json!({
-            "clusterDNS": [settings.address.to_string()],
-            "clusterDomain": settings.domain,
-        }),
-        None => json!({}),
-    };
+pub fn remember(file: &Path, told: &Settings) -> Result<(), Error> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let staged = file.with_extension("tmp");
-    std::fs::write(&staged, configuration.to_string())?;
-    std::fs::rename(staged, file)
+    Ok(write_private(
+        file,
+        configuration(told).to_string().as_bytes(),
+    )?)
 }
 
 #[cfg(test)]
@@ -415,8 +469,57 @@ mod tests {
 
     fn settings() -> Settings {
         Settings {
-            address: "10.43.0.10".parse().unwrap(),
+            address: Some("10.43.0.10".parse().unwrap()),
             domain: "cluster.local".to_owned(),
+        }
+    }
+
+    fn no_dns() -> Settings {
+        Settings {
+            address: None,
+            ..settings()
+        }
+    }
+
+    async fn publish(client: &FakeClient, told: &Settings) {
+        let config_maps = ResourceScope::namespaced(core("configmaps"), NAMESPACE);
+        let (target, object) = node_settings(told).remove(0);
+        let _ = client.delete(&target, &DeleteOptions::default()).await;
+        let body = Bytes::from(object.to_string());
+        client
+            .create(&config_maps, body, &WriteOptions::default())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_was_never_told_waits_and_says_for_what() {
+        let dir = std::env::temp_dir().join(format!("v8s-first-dns-{}", std::process::id()));
+        for told in [settings(), no_dns()] {
+            let file = dir.join("agent/cluster-dns.json");
+            let client = FakeClient::new();
+            let (waiting, reason) = watch::channel(String::new());
+            let first = first_told(&client, &file, &waiting);
+            let published = async {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                assert!(reason.borrow().contains("not published"), "{reason:?}");
+                assert_eq!(remembered(&file), None);
+                publish(&client, &told).await;
+            };
+            let (first, ()) = tokio::join!(first, published);
+            assert_eq!(first.unwrap(), told);
+            assert_eq!(remembered(&file), Some(told));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_flag_takes_an_address_or_none() {
+        assert_eq!("none".parse::<Address>(), Ok(Address(None)));
+        let address = "fd00::a".parse().unwrap();
+        assert_eq!("fd00::a".parse::<Address>(), Ok(Address(Some(address))));
+        for bad in ["", "None", "10.43.0", "dns.example"] {
+            assert!(bad.parse::<Address>().is_err(), "{bad:?}");
         }
     }
 
@@ -425,10 +528,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("v8s-cluster-dns-{}", std::process::id()));
         let file = dir.join("agent/cluster-dns.json");
         assert_eq!(remembered(&file), None);
-        remember(&file, Some(&settings())).unwrap();
-        assert_eq!(remembered(&file), Some(Some(settings())));
-        remember(&file, None).unwrap();
-        assert_eq!(remembered(&file), Some(None));
+        remember(&file, &settings()).unwrap();
+        assert_eq!(remembered(&file), Some(settings()));
+        // That there is no cluster DNS is known, not missing.
+        remember(&file, &no_dns()).unwrap();
+        assert_eq!(remembered(&file), Some(no_dns()));
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(remembered(&file), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -437,27 +543,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("v8s-follow-dns-{}", std::process::id()));
         let file = dir.join("agent/cluster-dns.json");
         let client = FakeClient::new();
-        assert_eq!(first_told(&client, &file).await.unwrap(), None);
-        let used = SharedClusterDns::from(for_pods(None));
-        let config_maps = ResourceScope::namespaced(core("configmaps"), NAMESPACE);
+        let used = SharedClusterDns::from(for_pods(&settings()));
         let steps = async {
-            for address in ["10.43.0.10", "10.43.0.11"] {
-                let mut told = settings();
-                told.address = address.parse().unwrap();
-                let (target, object) = node_settings(&told).remove(0);
-                let _ = client.delete(&target, &DeleteOptions::default()).await;
-                client
-                    .create(
-                        &config_maps,
-                        Bytes::from(object.to_string()),
-                        &WriteOptions::default(),
-                    )
-                    .await
-                    .unwrap();
+            // What was told last holds while the cluster tells nothing.
+            tokio::time::sleep(FOLLOW * 2).await;
+            assert_eq!(used.get(), for_pods(&settings()));
+            let mut moved = settings();
+            moved.address = Some("10.43.0.11".parse().unwrap());
+            for told in [settings(), moved, no_dns()] {
+                publish(&client, &told).await;
                 tokio::time::sleep(FOLLOW * 2).await;
-                assert_eq!(used.get(), for_pods(Some(&told)));
-                assert_eq!(remembered(&file), Some(Some(told)));
+                assert_eq!(used.get(), for_pods(&told));
+                assert_eq!(remembered(&file), Some(told));
             }
+            assert!(used.get().servers.is_empty());
         };
         tokio::select! {
             never = follow(&client, &file, &used) => match never {},
@@ -485,7 +584,11 @@ mod tests {
         assert_eq!(target.name.as_str(), "kubelet-config");
         assert_eq!(parse(config_map), Some(settings()));
         assert_eq!(objects.len(), 1);
+        assert_eq!(parse(&node_settings(&no_dns())[0].1), Some(no_dns()));
         assert_eq!(parse(&json!({"data": {"kubelet": "{}"}})), None);
+        let unreadable = json!({"clusterDNS": ["x"], "clusterDomain": "cluster.local"});
+        let unreadable = json!({"data": {"kubelet": unreadable.to_string()}});
+        assert_eq!(parse(&unreadable), None);
     }
 
     #[test]

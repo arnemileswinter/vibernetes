@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 use tracing::{info, warn};
 use v8s_api::client::Client;
 use v8s_crypto::cert::TrustBundle;
@@ -94,6 +95,17 @@ pub struct Options {
 
 /// How often a node that is not fit for pods yet says so.
 const NOT_READY_REMINDER: Duration = Duration::from_secs(30);
+
+const NOT_JOINED: &str = "it has not joined the cluster yet, and starts its first pods once it \
+                          knows the cluster's DNS settings";
+
+/// What the node waits for of the cluster, `joining`, which is empty when that is nothing,
+/// and what keeps it from running pods itself.
+fn not_ready_because(joining: &watch::Receiver<String>, node: Option<String>) -> Option<String> {
+    let joining = Some(joining.borrow().clone()).filter(|reason| !reason.is_empty());
+    let reasons: Vec<String> = joining.into_iter().chain(node).collect();
+    (!reasons.is_empty()).then(|| reasons.join("; "))
+}
 
 /// Calls `announce` once `ready` resolves. A unit that waits for that call has no limit
 /// on its start, so the journal says what it is waiting for, as `not_ready` tells it.
@@ -253,7 +265,7 @@ pub struct KubeletServing {
     pub certificate: PathBuf,
     pub key: PathBuf,
     /// Whose clients may call: the cluster's client authorities, as they change.
-    pub client_trust: tokio::sync::watch::Receiver<TrustBundle>,
+    pub client_trust: watch::Receiver<TrustBundle>,
     /// Resolves once the files hold a certificate.
     pub issued: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
@@ -453,11 +465,14 @@ pub async fn run(
     metrics.add_shared(proxy.status.clone());
     metrics.add(v8s_client::collect_metrics);
     kubelet_api.serve_metrics(Arc::new(metrics));
-    let (_running, shutdown) = tokio::sync::watch::channel(false);
+    let (_running, shutdown) = watch::channel(false);
     let node_shutdown = agent.shutdown();
+    let (waiting, waits) = watch::channel(String::new());
     // Before the checks: the one of the runtime waits for a runtime that is down.
     if let Some(announce) = options.on_ready {
-        let announced = announce_when(agent.ready(), agent.not_ready(), announce);
+        let node = agent.not_ready();
+        let not_ready = move || not_ready_because(&waits, node());
+        let announced = announce_when(agent.ready(), not_ready, announce);
         tokio::spawn(critical("node-announcement", announced));
     }
     agent.check_swap()?;
@@ -470,25 +485,27 @@ pub async fn run(
         }
     };
     // A node that is not told how its pods resolve names uses what the cluster told it
-    // last, so that it starts without the cluster. One that was never told has no pods of
-    // the cluster yet, and joins and asks before it runs any: a pod keeps the settings it
-    // was made with.
+    // last, so that it starts without the cluster and takes up its pods. One that was never
+    // told has no pods of the cluster yet, and joins and asks before it runs any: a pod
+    // keeps the settings it was made with.
     let told = options.state_dir.join("agent/cluster-dns.json");
     let asks = options.cluster_dns.is_none();
     let dns = match options.cluster_dns {
-        Some(dns) => Some(dns),
+        Some(dns) => dns,
         None => match cluster_dns::remembered(&told) {
             Some(dns) => dns,
             None => {
+                waiting.send_replace(NOT_JOINED.to_owned());
                 options.joined.await;
-                cluster_dns::first_told(&*client, &told).await?
+                cluster_dns::first_told(&*client, &told, &waiting).await?
             }
         },
     };
-    if dns.is_none() {
-        warn!("no DNS settings of the cluster; pods resolve as the node does");
+    waiting.send_replace(String::new());
+    if dns.address.is_none() {
+        info!("the cluster has no DNS: pods resolve as the node does");
     }
-    pod_dns.set(cluster_dns::for_pods(dns.as_ref()));
+    pod_dns.set(cluster_dns::for_pods(&dns));
     let following_dns = async {
         if asks {
             cluster_dns::follow(&*client, &told, &pod_dns).await

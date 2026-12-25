@@ -77,8 +77,8 @@ usage: vibernetes agent [flags]
                              start, and warn)
   --swap-behavior=<name>     what pods get of the machine's swap: NoSwap (default) or
                              LimitedSwap
-  --cluster-dns=<ip>         address pods resolve names at (default: what the cluster
-                             publishes)
+  --cluster-dns=<ip>         address pods resolve names at, or none: they resolve as
+                             the node does (default: what the cluster publishes)
   --cluster-domain=<domain>  DNS domain of the cluster, with --cluster-dns (default
                              cluster.local)
   --kubeconfig=<file>        use this identity for the node and do not join; needs
@@ -131,7 +131,7 @@ struct Options {
     fail_swap_on: Option<bool>,
     swap_behavior: Option<v8s_node::SwapBehavior>,
     log_level: Option<String>,
-    cluster_dns: Option<IpAddr>,
+    cluster_dns: Option<cluster_dns::Address>,
     cluster_domain: Option<String>,
     kubeconfig: Option<PathBuf>,
     network_kubeconfig: Option<PathBuf>,
@@ -499,8 +499,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
             joined: Box::pin(async move {
                 let _ = joined.await;
             }),
-            cluster_dns: options.cluster_dns.map(|address| cluster_dns::Settings {
-                address,
+            cluster_dns: options.cluster_dns.map(|dns| cluster_dns::Settings {
+                address: dns.0,
                 domain: options
                     .cluster_domain
                     .unwrap_or_else(|| "cluster.local".to_owned()),

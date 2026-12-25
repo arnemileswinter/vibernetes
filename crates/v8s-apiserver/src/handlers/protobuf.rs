@@ -25,7 +25,9 @@ pub(super) enum Form {
     Frame(&'static str),
 }
 
-/// An object in one state: no two differ in content and agree in these.
+/// An object in one state, as one form shows it. The object of a `DELETED` event is the
+/// exception to "one revision, one content": a watcher that loses sight of an object is
+/// shown its previous state under the revision that changed it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
     uid: Box<str>,
@@ -131,7 +133,12 @@ impl Encodings {
     /// watcher is sent the same buffer.
     pub(super) fn frame(&self, event_type: &'static str, json: &[u8]) -> Result<Bytes, Status> {
         self.kept(json, Form::Frame(event_type), || {
-            Ok(proto::watch_frame(event_type, &self.body(json)?))
+            let body = if event_type == "DELETED" {
+                encode_json(json)?
+            } else {
+                self.body(json)?
+            };
+            Ok(proto::watch_frame(event_type, &body))
         })
     }
 }
@@ -203,6 +210,18 @@ mod tests {
         let (event, rest) = proto::read_frame(&frame).unwrap();
         assert!(rest.is_empty());
         assert!(event.windows(body.len()).any(|window| window == &body[..]));
+    }
+
+    #[test]
+    fn a_deleted_event_does_not_pass_its_object_off_as_the_stored_one() {
+        let encodings = Encodings::default();
+        let mut before: Value = serde_json::from_slice(&configmap("7")).unwrap();
+        before["data"]["k"] = "before".into();
+        let last_seen = serde_json::to_vec(&before).unwrap();
+        encodings.frame("DELETED", &last_seen).unwrap();
+        let body = encodings.body(&configmap("7")).unwrap();
+        let read: Value = serde_json::from_slice(&to_json(&body, ("", "")).unwrap()).unwrap();
+        assert_eq!(read["data"]["k"], "v");
     }
 
     #[test]

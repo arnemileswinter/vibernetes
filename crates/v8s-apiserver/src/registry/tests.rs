@@ -680,7 +680,12 @@ async fn list_selects_by_labels_and_fields() {
         .registry
         .list(&ResourceScope::all(CONFIGMAPS.clone()), &with(None, None))
         .unwrap();
-    assert_eq!(everywhere.items.len(), 3);
+    // Beside those of the test, the ones every cluster starts with.
+    let ours = everywhere
+        .items
+        .iter()
+        .filter(|item| parse(item)["metadata"]["namespace"] != "kube-system");
+    assert_eq!(ours.count(), 3);
 }
 
 #[tokio::test]

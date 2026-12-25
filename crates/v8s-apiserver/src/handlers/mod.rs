@@ -742,14 +742,22 @@ impl Handler for Api {
                         .await?;
                     self.local(&parts, body, &info, &user, &connection).await
                 };
-                tokio::time::timeout(self.limits.request_timeout(), work)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(Status::timeout(
-                            "request did not complete within the allotted timeout",
-                            0,
-                        ))
-                    })
+                if is_read(&parts) {
+                    tokio::time::timeout(self.limits.request_timeout(), work)
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(Status::timeout(
+                                "request did not complete within the allotted timeout",
+                                0,
+                            ))
+                        })
+                } else {
+                    // A write is several steps (admission with side effects, allocations,
+                    // the commit, what follows it): dropping it between two of them would
+                    // leave them half done. It runs to its end; reading the body, waiting
+                    // for admission webhooks and committing each have their own deadline.
+                    work.await
+                }
             };
             (parts, result)
         };

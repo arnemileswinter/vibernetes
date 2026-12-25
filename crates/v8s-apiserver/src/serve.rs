@@ -464,12 +464,19 @@ async fn drive<C: Future<Output = hyper::Result<()>>>(
     }
 }
 
-/// Ends the task with the future that waits for it, as an inline call would.
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+/// Ends the task of a read with the future that waits for it, as an inline call would.
+/// A write goes on when its client has gone: stopping it between two of its steps
+/// would leave them half done.
+struct AbortOnDrop<T> {
+    task: tokio::task::JoinHandle<T>,
+    read: bool,
+}
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
-        self.0.abort();
+        if self.read {
+            self.task.abort();
+        }
     }
 }
 
@@ -482,10 +489,12 @@ async fn contained<H: Handler>(
 ) -> Response<Body> {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    let mut task = AbortOnDrop(tokio::spawn(
-        async move { handler.handle(request, info).await },
-    ));
-    match (&mut task.0).await {
+    let read = method == http::Method::GET || method == http::Method::HEAD;
+    let mut task = AbortOnDrop {
+        task: tokio::spawn(async move { handler.handle(request, info).await }),
+        read,
+    };
+    match (&mut task.task).await {
         Ok(response) => response,
         Err(error) => {
             if error.is_panic() {

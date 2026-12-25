@@ -30,6 +30,8 @@ const NO_EXECUTE: &str = "NoExecute";
 /// Attempts to delete one pod before giving up on it.
 const DELETE_RETRIES: u32 = 5;
 const DELETE_RETRY_PAUSE: Duration = Duration::from_millis(10);
+/// When an eviction that failed is tried again, unless the pod may stay by then.
+const EVICTION_RETRY: Duration = Duration::from_secs(10);
 
 /// Whether the toleration accepts the taint. The numeric comparison operators belong to a
 /// feature that is off, so a toleration using them matches nothing.
@@ -481,6 +483,19 @@ impl TaintEvictionController {
         }
         if let Some(error) = failure {
             tracing::warn!(%pod, %error, "taint eviction failed");
+            let Some(spec) = self.pods.get_key(pod).map(|pod| pod_spec(&pod)) else {
+                return;
+            };
+            let mut state = self.state();
+            let node = spec.node_name.unwrap_or_default();
+            let has_to_go = state.tainted.get(node.as_str()).is_some_and(|taints| {
+                let tolerations = spec.tolerations.unwrap_or_default();
+                !matches!(stay(taints, &tolerations), Stay::Forever)
+            });
+            if has_to_go && !state.scheduled.contains_key(pod) {
+                let now = Instant::now();
+                state.schedule(pod.clone(), now, now + EVICTION_RETRY);
+            }
         }
     }
 

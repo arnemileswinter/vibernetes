@@ -3,7 +3,7 @@ use v8s_api::client::Patch;
 use v8s_api::client::fake::FakeClient;
 
 use super::*;
-use crate::framework::testing::FakeClock;
+use crate::framework::testing::{FakeClock, Harness};
 use v8s_api::ident::ResourceScope;
 
 fn taint(index: u32) -> Value {
@@ -386,6 +386,31 @@ async fn removing_the_taint_cancels_the_eviction() {
     assert!(cluster.exists("pod1").await);
     cluster.after(Duration::from_secs(2)).await;
     assert!(!cluster.exists("pod1").await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_eviction_that_fails_is_tried_again_while_the_taint_is_there() {
+    let mut h = Harness::new();
+    let controller = TaintEvictionController::new(&h.ctx);
+    h.spawn(move |stop| controller.run(stop));
+    h.fail_deletes(true);
+    for name in ["node1", "node2"] {
+        h.create(&NODES, "", &node(name, &[taint(1)])).await;
+    }
+    h.create(&PODS, "default", &pod("pod1", "node1", &[])).await;
+    h.create(&PODS, "default", &pod("pod2", "node2", &[])).await;
+    h.settle().await;
+    let untainted = json!({"spec": {"taints": []}});
+    h.patch(&NODES, "", "node2", &untainted).await;
+    h.advance(EVICTION_RETRY * 3).await;
+    assert_eq!(h.pods("default").await.len(), 2);
+
+    h.fail_deletes(false);
+    h.advance(EVICTION_RETRY).await;
+    let left = h.pods("default").await;
+    assert_eq!(left.len(), 1, "the pod of the tainted node went");
+    assert_eq!(&*left[0].meta.name, "pod2");
+    h.stop().await;
 }
 
 #[tokio::test(start_paused = true)]

@@ -1,6 +1,7 @@
 //! A cluster in a test: the fake API, a clock that follows tokio's paused time, running
 //! controllers, and a stand-in for scheduler and kubelet that moves pods through their life.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,10 +49,11 @@ impl Clock for FakeClock {
     }
 }
 
-/// The fake API with a switch that makes creates of one resource fail, and with `scale`
-/// subresources a test puts there.
+/// The fake API with switches that make creates of one resource or all deletes fail, and
+/// with `scale` subresources a test puts there.
 struct Faulty {
     inner: Arc<FakeClient>,
+    failing_deletes: Arc<AtomicBool>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
     scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
     access: Arc<Mutex<AccessRule>>,
@@ -147,6 +149,10 @@ impl Client for Faulty {
         target: &'a ResourceRef,
         options: &'a DeleteOptions,
     ) -> BoxFuture<'a, Result<Option<Object>>> {
+        if self.failing_deletes.load(Ordering::Relaxed) {
+            let failure = Status::internal_error("the store is full");
+            return Box::pin(std::future::ready(Err(failure)));
+        }
         self.inner.delete(target, options)
     }
 
@@ -163,6 +169,7 @@ impl Client for Faulty {
 pub(crate) struct Harness {
     /// The API without the fault switch.
     pub(crate) client: Arc<FakeClient>,
+    failing_deletes: Arc<AtomicBool>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
     scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
     access: Arc<Mutex<AccessRule>>,
@@ -183,11 +190,13 @@ impl Harness {
     /// Call inside a `#[tokio::test(start_paused = true)]`.
     pub(crate) fn new() -> Self {
         let client = Arc::new(FakeClient::new());
+        let failing_deletes = Arc::new(AtomicBool::new(false));
         let failing_creates = Arc::new(Mutex::new(None));
         let scales = Arc::new(Mutex::new(Vec::new()));
         let access: Arc<Mutex<AccessRule>> = Arc::new(Mutex::new(Box::new(|_| false)));
         let faulty = Arc::new(Faulty {
             inner: client.clone(),
+            failing_deletes: failing_deletes.clone(),
             failing_creates: failing_creates.clone(),
             scales: scales.clone(),
             access: access.clone(),
@@ -199,6 +208,7 @@ impl Harness {
         tasks.spawn(async move { background.run(stop).await });
         let harness = Self {
             client,
+            failing_deletes,
             failing_creates,
             scales,
             access,
@@ -230,6 +240,11 @@ impl Harness {
     /// Makes the controllers' creates of `gvr` fail with `status`, or work again.
     pub(crate) fn fail_creates(&self, failure: Option<(&GroupVersionResource, Status)>) {
         *self.failing_creates.lock().unwrap() = failure.map(|(gvr, status)| (gvr.clone(), status));
+    }
+
+    /// Makes the controllers' deletes fail, or work again.
+    pub(crate) fn fail_deletes(&self, fail: bool) {
+        self.failing_deletes.store(fail, Ordering::Relaxed);
     }
 
     /// Serves a `scale` subresource for `owner`, as a resource outside the fake API would.

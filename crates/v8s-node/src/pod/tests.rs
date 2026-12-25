@@ -1,22 +1,19 @@
 //! The pod lifecycle end to end, against the in-memory runtime and API.
 
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_core::Stream;
 use k8s_openapi::api::core::v1::{ContainerStatus, Pod, PodCondition};
 use k8s_openapi::jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 use v8s_api::client::fake::FakeClient;
 use v8s_api::client::{
-    BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, Result, WatchEvent,
-    WatchOptions, WatchStream, WriteOptions,
+    BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, Result, WatchOptions,
+    WatchStream, WriteOptions,
 };
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
@@ -32,11 +29,8 @@ use crate::events::EventRecorder;
 use crate::node::{Allocatable, RuntimeHealth};
 use crate::{Clock, Config};
 
-const GRACEFUL: &str = "test/graceful";
-const GRACE: &str = "test/grace-period-seconds";
-
-/// The in-memory API plus the one thing it lacks for pods: a deletion with a grace
-/// period marks the pod, with that period, and leaves the removal to the node.
+/// The in-memory API plus what it lacks for pods: token requests, and the grace period
+/// a deletion takes from the pod when it names none.
 pub(crate) struct Api {
     inner: FakeClient,
     clock: Clock,
@@ -61,61 +55,6 @@ impl Api {
 
     pub(crate) fn fail_token_requests(&self, fail: bool) {
         self.fail_token_requests.store(fail, Ordering::Relaxed);
-    }
-
-    async fn change_finalizers(
-        &self,
-        target: &ResourceRef,
-        mut patch: Value,
-        change: impl Fn(&mut Vec<Value>),
-    ) -> Result<()> {
-        let object = self.inner.get(target).await?;
-        let value: Value = serde_json::from_slice(&object.bytes).unwrap();
-        let mut finalizers = value["metadata"]["finalizers"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        change(&mut finalizers);
-        patch["metadata"]["finalizers"] = json!(finalizers);
-        let patch = Patch::merge(patch.to_string());
-        self.inner
-            .patch(target, patch, &WriteOptions::default())
-            .await?;
-        Ok(())
-    }
-}
-
-/// Shows a pod under graceful deletion with the grace period its deletion asked for.
-fn with_grace(object: Object) -> Object {
-    if object.meta.deletion_timestamp.is_none() {
-        return object;
-    }
-    let mut value: Value = serde_json::from_slice(&object.bytes).unwrap();
-    let Some(grace) = value["metadata"]["annotations"][GRACE]
-        .as_str()
-        .and_then(|g| g.parse::<i64>().ok())
-    else {
-        return object;
-    };
-    value["metadata"]["deletionGracePeriodSeconds"] = json!(grace);
-    Object::from_bytes(Bytes::from(value.to_string())).unwrap()
-}
-
-struct Graceful(WatchStream);
-
-impl Stream for Graceful {
-    type Item = Result<WatchEvent>;
-
-    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.as_mut().poll_next(context).map(|item| {
-            item.map(|event| {
-                event.map(|event| match event {
-                    WatchEvent::Added(object) => WatchEvent::Added(with_grace(object)),
-                    WatchEvent::Modified(object) => WatchEvent::Modified(with_grace(object)),
-                    other => other,
-                })
-            })
-        })
     }
 }
 
@@ -192,28 +131,18 @@ impl Client for Api {
         options: &'a DeleteOptions,
     ) -> BoxFuture<'a, Result<Option<Object>>> {
         Box::pin(async move {
-            let marked = match options.grace_period_seconds {
-                Some(0) => {
-                    self.change_finalizers(target, json!({}), |f| f.retain(|f| f != GRACEFUL))
-                        .await
-                }
-                grace => {
-                    let grace = grace.unwrap_or(30).to_string();
-                    let patch = json!({"metadata": {"annotations": {GRACE: grace}}});
-                    self.change_finalizers(target, patch, |f| f.push(json!(GRACEFUL)))
-                        .await
-                }
+            if options.grace_period_seconds.is_some() || target.gvr != PODS {
+                return self.inner.delete(target, options).await;
+            }
+            // The grace period of a pod's deletion defaults to the one in its spec.
+            let pod = self.inner.get(target).await?;
+            let pod: Value = serde_json::from_slice(&pod.bytes).unwrap();
+            let grace = pod["spec"]["terminationGracePeriodSeconds"].as_i64();
+            let options = DeleteOptions {
+                grace_period_seconds: Some(grace.unwrap_or(30)),
+                ..options.clone()
             };
-            match marked {
-                Err(error) if !error.is_not_found() => return Err(error),
-                _ => {}
-            }
-            match self.inner.delete(target, options).await {
-                Err(error) if error.is_not_found() && options.grace_period_seconds == Some(0) => {
-                    Ok(None)
-                }
-                other => other,
-            }
+            self.inner.delete(target, &options).await
         })
     }
     fn delete_collection<'a>(

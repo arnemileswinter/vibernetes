@@ -153,7 +153,8 @@ async fn pod_runs_in_a_real_runtime() {
                   echo groups=$(id -G); echo mode=$MODE ip=$POD_IP; hostname; \
                   cat /etc/hosts; cat /etc/resolv.conf; cat /sys/fs/cgroup/memory.max; \
                   cat /sys/fs/cgroup/cpu.max; echo data > /work/sub/file; ls -ld /work/sub; \
-                  cat /init/made; echo bye > /dev/termination-log; touch /work/ready; \
+                  cat /init/made; grep Seccomp: /proc/self/status; echo image=$(ls /image/bin/sh); \
+                  echo bye > /dev/termination-log; touch /work/ready; \
                   trap 'exit 0' TERM; while true; do sleep 1; done";
     let uid = create(
         &client,
@@ -164,7 +165,8 @@ async fn pod_runs_in_a_real_runtime() {
                 "securityContext": {"runAsUser": 1000, "runAsGroup": 3000, "fsGroup": 2000},
                 "volumes": [{"name": "settings", "configMap": {"name": "settings"}},
                             {"name": "work", "emptyDir": {}},
-                            {"name": "mem", "emptyDir": {"medium": "Memory"}}],
+                            {"name": "mem", "emptyDir": {"medium": "Memory"}},
+                            {"name": "image", "image": {"reference": image}}],
                 "initContainers": [{"name": "init", "image": image,
                     "command": ["sh", "-c", "echo made > /init/made"],
                     "volumeMounts": [{"name": "mem", "mountPath": "/init"}]}],
@@ -178,7 +180,8 @@ async fn pod_runs_in_a_real_runtime() {
                     "volumeMounts": [{"name": "settings", "mountPath": "/etc/settings"},
                                      {"name": "work", "mountPath": "/work"},
                                      {"name": "work", "mountPath": "/work/sub", "subPath": "nested/dir"},
-                                     {"name": "mem", "mountPath": "/init", "readOnly": true}]}]}}),
+                                     {"name": "mem", "mountPath": "/init", "readOnly": true},
+                                     {"name": "image", "mountPath": "/image"}]}]}}),
     )
     .await;
 
@@ -199,6 +202,8 @@ async fn pod_runs_in_a_real_runtime() {
         "67108864".to_owned(),
         "20000 100000".to_owned(),
         "made".to_owned(),
+        "Seccomp:\t2".to_owned(),
+        "image=/image/bin/sh".to_owned(),
     ] {
         assert!(log.contains(&want), "log lacks {want:?}");
     }
@@ -241,7 +246,34 @@ async fn pod_runs_in_a_real_runtime() {
         .unwrap();
     assert_eq!(last.message.as_deref(), Some("bye\n"));
 
+    // More CPU and memory reach the running container without a restart.
     let target = ResourceScope::namespaced(PODS, "default").object("trial");
+    let mut more: Value =
+        serde_json::from_slice(&client.get(&target).await.unwrap().bytes).unwrap();
+    more["spec"]["containers"][0]["resources"] =
+        json!({"limits": {"cpu": "300m", "memory": "96Mi"}});
+    client
+        .update(
+            &target,
+            Bytes::from(more.to_string()),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let resized = wait_for(&client, "trial", "resized", |p| {
+        let statuses = p
+            .status
+            .as_ref()
+            .and_then(|s| s.container_statuses.as_ref());
+        statuses.is_some_and(|s| {
+            let limits = s[0].resources.as_ref().and_then(|r| r.limits.as_ref());
+            limits.is_some_and(|l| l["cpu"].0 == "300m" && l["memory"].0 == "96Mi")
+        })
+    })
+    .await;
+    let statuses = resized.status.unwrap().container_statuses.unwrap();
+    assert_eq!(statuses[0].restart_count, before + 1);
+
     client
         .delete(&target, &DeleteOptions::default())
         .await

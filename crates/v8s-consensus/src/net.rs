@@ -11,7 +11,7 @@
 //! connection then carries protocol messages one way, from the server that
 //! dialled; a request connection carries one question and its answer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -58,6 +58,10 @@ pub trait Channel: Send + Sync + 'static {
     fn dial(&self, address: &str) -> impl Future<Output = io::Result<(Self::Stream, Peer)>> + Send;
 
     fn accept(&self) -> impl Future<Output = io::Result<(Self::Stream, Peer)>> + Send;
+
+    /// Tells the channel where the members of the control plane are, so
+    /// that it can keep room for them when strangers crowd the listener.
+    fn members(&self, _addresses: &[String]) {}
 }
 
 #[derive(Clone, Debug)]
@@ -129,14 +133,44 @@ enum Kind {
     Request,
     Bundle,
     Call,
+    /// Asks a member whether a server is one too.
+    Vouch,
 }
 
-struct Shared<C> {
+/// How long a server let in with a token has to become a member.
+const ADMISSION: Duration = Duration::from_secs(3600);
+const MAX_ADMITTED: usize = 64;
+/// Connections kept per server for calls, and how long one may sit unused
+/// before it is no longer trusted to be open.
+const IDLE_CALLS: usize = 4;
+const IDLE_CALL: Duration = Duration::from_secs(5);
+
+/// What a peer with a control-plane certificate may do here. The
+/// certificate says who it is; whether it belongs is decided by the
+/// configuration the cluster agreed on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// A voter or learner of the configuration this server knows.
+    Member,
+    /// Let in with a token at this server, not a member yet.
+    Admitted,
+    /// This server has no configuration yet: it is joining and listens to
+    /// whoever the cluster's authority certified.
+    Unconfigured,
+    Stranger,
+}
+
+struct Shared<C: Channel> {
     channel: C,
     identity: Identity,
     /// Where other servers reach this one.
     address: String,
     limits: Limits,
+    members: Mutex<BTreeSet<NodeId>>,
+    /// Where the members are, to ask them about a server unknown here.
+    addresses: Mutex<Vec<String>>,
+    admitted: Mutex<BTreeMap<NodeId, tokio::time::Instant>>,
+    idle: Mutex<BTreeMap<String, Vec<(tokio::time::Instant, C::Stream)>>>,
 }
 
 type Links = Arc<Mutex<BTreeMap<NodeId, Link>>>;
@@ -202,6 +236,7 @@ fn hello(kind: Kind, identity: Identity, address: &str) -> Vec<u8> {
         Kind::Request => 1,
         Kind::Bundle => 2,
         Kind::Call => 3,
+        Kind::Vouch => 4,
     });
     w.u64(identity.cluster);
     w.u64(identity.node);
@@ -222,6 +257,7 @@ fn read_hello(frame: Bytes) -> Result<(Kind, Identity, String), WireError> {
         1 => Kind::Request,
         2 => Kind::Bundle,
         3 => Kind::Call,
+        4 => Kind::Vouch,
         _ => return Err(WireError::Invalid("connection kind")),
     };
     let identity = Identity {
@@ -346,6 +382,71 @@ fn decode_reply(frame: Bytes) -> Result<Reply, WireError> {
 }
 
 impl<C: Channel> Shared<C> {
+    fn standing(&self, node: NodeId) -> Standing {
+        let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+        if members.contains(&node) {
+            return Standing::Member;
+        }
+        let admitted = self
+            .admitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&node)
+            .is_some_and(|since| since.elapsed() < ADMISSION);
+        if admitted {
+            Standing::Admitted
+        } else if members.is_empty() {
+            Standing::Unconfigured
+        } else {
+            Standing::Stranger
+        }
+    }
+
+    /// Whether a member this server knows says that `node` is a member
+    /// too. A server that was away while the configuration changed learns
+    /// of the new one only from a leader it may never have heard of.
+    async fn vouched(&self, node: NodeId) -> bool {
+        let addresses = self
+            .addresses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for address in addresses.iter().filter(|a| **a != self.address) {
+            let question = Some(node.to_le_bytes().to_vec());
+            let answer = self.exchange(address, Kind::Vouch, question, 1).await;
+            if answer.is_ok_and(|answer| answer.first() == Some(&1)) {
+                self.members
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(node);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// An open connection for calls to the server at `address`, if one was
+    /// used a moment ago.
+    fn idle_call(&self, address: &str) -> Option<C::Stream> {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        let streams = idle.get_mut(address)?;
+        while let Some((since, stream)) = streams.pop() {
+            if since.elapsed() < IDLE_CALL {
+                return Some(stream);
+            }
+        }
+        None
+    }
+
+    fn keep_call(&self, address: &str, stream: C::Stream) {
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        let streams = idle.entry(address.to_owned()).or_default();
+        streams.retain(|(since, _)| since.elapsed() < IDLE_CALL);
+        if streams.len() < IDLE_CALLS {
+            streams.push((tokio::time::Instant::now(), stream));
+        }
+    }
+
     fn link(self: &Arc<Self>, id: NodeId, address: String) -> Link {
         let (queue, messages) = mpsc::channel(self.limits.queue);
         let task = tokio::spawn(self.clone().outbound(id, address.clone(), messages));
@@ -476,6 +577,10 @@ impl<C: Channel> Net<C> {
                 identity,
                 address,
                 limits,
+                members: Mutex::default(),
+                addresses: Mutex::default(),
+                admitted: Mutex::default(),
+                idle: Mutex::default(),
             }),
             links: Links::default(),
             inbound: Arc::default(),
@@ -499,7 +604,25 @@ impl<C: Channel> Net<C> {
         self.services().calls = Some(calls);
     }
 
+    /// Lets the server `node`, which proved here that it holds a join
+    /// token, ask to become a member for the next hour. Without this, a
+    /// certificate of the cluster's authority alone opens nothing to a
+    /// server that is not in the configuration.
+    pub fn admit(&self, node: NodeId) {
+        let mut admitted = self
+            .shared
+            .admitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        admitted.retain(|_, since| since.elapsed() < ADMISSION);
+        if admitted.len() < MAX_ADMITTED {
+            admitted.insert(node, tokio::time::Instant::now());
+        }
+    }
+
     /// Asks the server `node` at `address` a question its [`Calls`] answer.
+    /// Connections are kept and used again; when one that was kept fails,
+    /// the question may or may not have arrived.
     pub async fn call(
         &self,
         address: &str,
@@ -508,15 +631,21 @@ impl<C: Channel> Net<C> {
     ) -> Result<Bytes, CallError> {
         let shared = &self.shared;
         let asked = async {
-            let mut stream = shared
-                .connect(address, Kind::Call, Some(node))
-                .await
-                .map_err(CallError::NotSent)?;
+            let mut stream = match shared.idle_call(address) {
+                Some(stream) => stream,
+                None => shared
+                    .connect(address, Kind::Call, Some(node))
+                    .await
+                    .map_err(CallError::NotSent)?,
+            };
             let lost = |e| CallError::Lost(unreachable(address, e));
             write_frame(&mut stream, &question).await.map_err(lost)?;
             stream.flush().await.map_err(lost)?;
             match read_frame(&mut stream, shared.limits.max_call).await {
-                Ok(frame) => Ok(frame),
+                Ok(frame) => {
+                    shared.keep_call(address, stream);
+                    Ok(frame)
+                }
                 Err(FrameError::Wire(e)) => Err(CallError::Lost(e.into())),
                 Err(FrameError::Io(e)) => Err(lost(e)),
             }
@@ -607,8 +736,17 @@ async fn serve<C: Channel>(
     let (kind, address) = tokio::time::timeout(limits.handshake, greeting)
         .await
         .map_err(timed_out)??;
+    let standing = shared.standing(peer.node);
+    let stranger = || FrameError::from(WireError::Invalid("not a member"));
     match kind {
         Kind::Stream => {
+            let heard = match standing {
+                Standing::Member | Standing::Unconfigured => true,
+                Standing::Admitted | Standing::Stranger => shared.vouched(peer.node).await,
+            };
+            if !heard {
+                return Err(stranger());
+            }
             // A server that is not a member yet knows no members: the leader
             // that speaks to it is answered where it says it listens. The
             // dial checks that the certificate there is this peer's again.
@@ -635,7 +773,36 @@ async fn serve<C: Channel>(
         Kind::Request => {
             let answer = async {
                 let change = decode_change(read_frame(&mut stream, limits.max_frame).await?)?;
-                let reply = node.serve(change).await;
+                let member = standing == Standing::Member;
+                // A server that was let in may ask for itself and nothing else.
+                let own = matches!(
+                    &change,
+                    Change::AddLearner { id, .. } | Change::Promote { id } if *id == peer.node
+                );
+                let allowed = member || (standing == Standing::Admitted && own);
+                if !allowed {
+                    return Err(stranger());
+                }
+                let question = encode_change(&change);
+                let mut reply = node.serve(change).await;
+                if let (false, Reply::NotLeader { leader }) = (member, &reply) {
+                    // Only this server knows that it let the asker in: it
+                    // asks the leader in its place.
+                    let asked = match leader {
+                        Some((_, at)) => {
+                            let max = HELLO_BYTES + 512;
+                            shared
+                                .exchange(at, Kind::Request, Some(question), max)
+                                .await
+                                .ok()
+                        }
+                        None => None,
+                    };
+                    reply = asked
+                        .and_then(|frame| decode_reply(frame).ok())
+                        .filter(|reply| !matches!(reply, Reply::NotLeader { .. }))
+                        .unwrap_or(Reply::NotLeader { leader: None });
+                }
                 write_frame(&mut stream, &encode_reply(&reply)).await?;
                 Ok::<_, FrameError>(stream.flush().await?)
             };
@@ -643,7 +810,27 @@ async fn serve<C: Channel>(
                 .await
                 .map_err(timed_out)?
         }
+        Kind::Vouch => {
+            if standing != Standing::Member {
+                return Err(stranger());
+            }
+            let answer = async {
+                let frame = read_frame(&mut stream, 8).await?;
+                let asked: [u8; 8] = frame[..]
+                    .try_into()
+                    .map_err(|_| WireError::Invalid("node id"))?;
+                let known = shared.standing(NodeId::from_le_bytes(asked)) == Standing::Member;
+                write_frame(&mut stream, &[u8::from(known)]).await?;
+                Ok::<_, FrameError>(stream.flush().await?)
+            };
+            tokio::time::timeout(limits.handshake, answer)
+                .await
+                .map_err(timed_out)?
+        }
         Kind::Bundle => {
+            if !matches!(standing, Standing::Member | Standing::Admitted) {
+                return Err(stranger());
+            }
             let secret = services
                 .bundle
                 .and_then(|bundle| bundle())
@@ -662,14 +849,28 @@ async fn serve<C: Channel>(
             let calls = services
                 .calls
                 .ok_or(WireError::Invalid("connection kind"))?;
-            let answer = async {
-                let question = read_frame(&mut stream, limits.max_call).await?;
-                write_frame(&mut stream, &calls(question).await).await?;
-                Ok::<_, FrameError>(stream.flush().await?)
-            };
-            tokio::time::timeout(limits.request, answer)
-                .await
-                .map_err(timed_out)?
+            if standing != Standing::Member {
+                return Err(stranger());
+            }
+            // The caller keeps the connection for its next questions.
+            loop {
+                let waiting = read_frame(&mut stream, limits.max_call);
+                let Ok(question) = tokio::time::timeout(limits.request, waiting).await else {
+                    return Ok(());
+                };
+                let question = question?;
+                // Asked again each time: a server that was removed meanwhile is not answered.
+                if shared.standing(peer.node) != Standing::Member {
+                    return Err(stranger());
+                }
+                let answer = async {
+                    write_frame(&mut stream, &calls(question).await).await?;
+                    Ok::<_, FrameError>(stream.flush().await?)
+                };
+                tokio::time::timeout(limits.request, answer)
+                    .await
+                    .map_err(timed_out)??;
+            }
         }
     }
 }
@@ -684,6 +885,35 @@ impl<C: Channel> Transport for Net<C> {
     }
 
     fn set_members(&self, membership: &Membership) {
+        let ids: BTreeSet<NodeId> = membership.members.keys().copied().collect();
+        let addresses: Vec<String> = membership
+            .members
+            .values()
+            .map(|member| member.address.clone())
+            .collect();
+        self.shared.channel.members(&addresses);
+        self.shared
+            .addresses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone_from(&addresses);
+        if !ids.is_empty() {
+            // What a removed server still sends is no longer read.
+            self.inbound
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|id, _| ids.contains(id));
+        }
+        self.shared
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|address, _| addresses.contains(address));
+        *self
+            .shared
+            .members
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ids;
         let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
         links.retain(|id, link| {
             let stays = membership

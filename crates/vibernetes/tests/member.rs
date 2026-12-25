@@ -121,6 +121,19 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
         b"the cluster's authority"
     );
     holds(&follower.store, "/a", "1").await;
+    // The token is spent: whoever comes with it again is not let in.
+    assert!(!one.0.join(JOIN_TOKEN).exists());
+    let again = three.0.join("again");
+    std::fs::write(&again, &token).unwrap();
+    let late = settings(
+        &three.0,
+        Mode::Join {
+            seed: first.advertise.to_string(),
+            token: again,
+        },
+    );
+    assert!(member::prepare(&late, SystemTime::now()).await.is_err());
+    assert!(!three.0.join("sealing.key").exists());
 
     // The follower takes a write, the leader commits it, and the follower
     // answers once it holds it itself.

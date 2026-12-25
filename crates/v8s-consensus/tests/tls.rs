@@ -237,13 +237,14 @@ async fn server(
 #[tokio::test]
 async fn a_cluster_forms_over_tls() {
     let peers = Authority::new("control-plane peers");
-    let (first, _, first_applied, first_address) = server(&peers, 1, true).await;
+    let (first, first_net, first_applied, first_address) = server(&peers, 1, true).await;
     first.leadership().wait_for(|l| l.is_leader).await.unwrap();
     first.propose(Bytes::from_static(b"one")).await.unwrap();
     let mut others = Vec::new();
     for id in 2..=3 {
         let (node, net, applied, address) = server(&peers, id, false).await;
         let seeds = [first_address.clone()];
+        first_net.admit(id);
         cluster::join(&*net, id, &address, &seeds, Duration::from_secs(30))
             .await
             .unwrap();

@@ -269,6 +269,7 @@ async fn form(wire: &Arc<Wire>) -> Vec<Server> {
         let joiner = server(wire, id, false).await;
         let address = format!("s{id}:6444");
         let seeds = ["s1:6444".to_owned()];
+        servers[0].net.admit(id);
         cluster::join(&*joiner.net, id, &address, &seeds, Duration::from_secs(120))
             .await
             .unwrap();

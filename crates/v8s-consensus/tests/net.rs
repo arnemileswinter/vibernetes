@@ -187,6 +187,11 @@ async fn a_cluster_forms_and_grows_over_the_protocol() {
     let mut servers = vec![first];
     for id in 2..=3 {
         let joiner = server(&wire, id, false).await;
+        // A certificate alone opens nothing: without a token's word for it,
+        // the new server gets no secrets and may not ask to be added.
+        assert!(joiner.net.fetch_bundle("s1:6444").await.is_err());
+        servers[0].net.admit(id);
+        servers[id as usize - 2].net.admit(id);
         let bundle = joiner.net.fetch_bundle("s1:6444").await.unwrap();
         assert_eq!(bundle.as_deref(), Some(&b"sealing keys"[..]));
         // Any member will do as a seed: the last one joined is not the leader.
@@ -275,8 +280,16 @@ async fn only_the_certified_member_of_this_cluster_is_heard() {
         "s5:6444".into(),
         Limits::default(),
     );
+    // Its certificate is good, but nobody let it in.
+    assert!(net.request("s1:6444", ask.clone()).await.is_err());
+    assert!(net.call("s1:6444", 1, Bytes::new()).await.is_err());
+    first.net.admit(5);
     let answer = net.request("s1:6444", ask).await.unwrap();
     assert!(matches!(answer, Reply::Refused(_)), "{answer:?}");
+    // Let in, it asks for itself and for nothing else.
+    let other = Change::Remove { id: 1 };
+    assert!(net.request("s1:6444", other).await.is_err());
+    assert!(net.call("s1:6444", 1, Bytes::new()).await.is_err());
 
     // An address that leads to another server's certificate carries no protocol
     // traffic: member 2 is said to live where 5 answers.

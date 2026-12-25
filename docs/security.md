@@ -30,6 +30,25 @@ Every key, certificate and sealed value names its algorithm and key, and verific
 - **Algorithm:** add its identifier and implementation in `v8s-crypto`, then rotate as for a key. No other crate changes.
 - **Provider or library:** swap it inside `v8s-crypto` and adjust the wrappers in `deny.toml`.
 
+## Removing a control-plane server
+
+`vibernetes member remove <id>` ends the server's part in the control plane: the other servers close its connections and
+refuse its certificate, because its id is no longer in the configuration. Ids are random and never reused.
+
+Removal rotates nothing. The removed server's disk still holds what every control-plane server holds: the key of the peer
+authority, the keys of the cluster authorities, the service-account signing key and the sealing key. With the peer
+authority's key it can certify itself under the id of a server that is still a member. Wipe the disk when the server is
+taken out in trusted hands. When it is not (theft, compromise), those keys are compromised and are replaced together:
+
+1. `vibernetes snapshot save` on a remaining server.
+2. Stop all servers. On one of them remove `peer/`, `pki/` and `join-token` from the data directory, and replace
+   `sealing.key` after unsealing and resealing the Secrets with the new key.
+3. `vibernetes snapshot restore` there: it founds a new control plane with a new peer authority and a new join token.
+4. Join the other servers anew from empty data directories, each with its own token; nodes and clients receive the new
+   cluster authority as at first installation.
+
+There is no rotation of these keys in a running control plane.
+
 ## Repository settings
 
 The workflows depend on these and cannot set them:

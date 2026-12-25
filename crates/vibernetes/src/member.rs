@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls_pki_types::CertificateDer;
@@ -51,6 +51,8 @@ const CERTIFICATE_DAYS: i64 = 365;
 const CONTROL: &str = "control/members.sock";
 const CONTROL_REQUEST: u64 = 64;
 const JOIN_PATIENCE: Duration = Duration::from_secs(3600);
+/// How long a join token lets a server in; it does so once.
+const TOKEN_LIFE: Duration = Duration::from_secs(3600);
 
 pub enum Mode {
     /// Start a new cluster with this server as its only member.
@@ -151,18 +153,11 @@ impl Peers {
     /// The authority of a new cluster and the token to join it with; what
     /// the directory holds of them already is kept.
     fn found(dir: &Path, now: SystemTime) -> Result<Self, Error> {
-        let peers = if dir.join(PEER_CA).exists() {
-            Self::load(dir)?
-        } else {
-            Self::create(dir, now)?
-        };
-        if !dir.join(JOIN_TOKEN).exists() {
-            let token = Token {
-                secret: v8s_crypto::random::bytes::<32>()?.to_vec(),
-                authority: peers.authority.certificate().to_vec(),
-            };
-            write_private(&dir.join(JOIN_TOKEN), token.text().as_bytes())?;
+        if dir.join(PEER_CA).exists() {
+            return Self::load(dir);
         }
+        let peers = Self::create(dir, now)?;
+        Token::issue(dir)?;
         Ok(peers)
     }
 
@@ -213,6 +208,29 @@ impl Token {
             hex(&self.secret),
             hex(&self.authority)
         )
+    }
+
+    /// Writes a new token to the data directory, in place of any before
+    /// it, and returns its text. It lets one server in, within the hour.
+    fn issue(dir: &Path) -> Result<String, Error> {
+        let token = Self {
+            secret: v8s_crypto::random::bytes::<32>()?.to_vec(),
+            authority: read(&dir.join(PEER_CA))?,
+        };
+        write_private(&dir.join(JOIN_TOKEN), token.text().as_bytes())?;
+        Ok(token.text())
+    }
+
+    /// The token of the data directory, unless it is older than it may be.
+    fn current(dir: &Path) -> Option<Self> {
+        let path = dir.join(JOIN_TOKEN);
+        let written = std::fs::metadata(&path)
+            .and_then(|file| file.modified())
+            .ok()?;
+        if !written.elapsed().is_ok_and(|age| age < TOKEN_LIFE) {
+            return None;
+        }
+        Self::load(&path).ok()
     }
 
     fn load(path: &Path) -> Result<Self, Error> {
@@ -345,7 +363,11 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
         Mode::Join { seed, token } => {
             let token = Token::load(token)?;
             let trust = TrustBundle::new([CertificateDer::from(token.authority.clone())])?;
-            let welcome = tls::enroll(seed, &trust, &token.secret)
+            // The server that checks the token vouches for this id to the others.
+            let node = random_id()?;
+            let mut request = token.secret.clone();
+            request.extend_from_slice(&node.to_le_bytes());
+            let welcome = tls::enroll(seed, &trust, &request)
                 .await
                 .map_err(|e| format!("{seed} did not let this server in: {e}"))?;
             let (cluster, files) =
@@ -355,12 +377,8 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
             for (name, contents) in &files {
                 write_private(&dir.join(name), contents)?;
             }
-            write_private(&dir.join(JOIN_TOKEN), token.text().as_bytes())?;
             let peers = Peers::load(dir)?;
-            let identity = Identity {
-                cluster,
-                node: random_id()?,
-            };
+            let identity = Identity { cluster, node };
             write_private(&dir.join(JOINING), seed.as_bytes())?;
             cluster::prepare_join(&mut log, identity)?;
             info!(cluster, node = identity.node, %seed, "let into the cluster");
@@ -415,16 +433,34 @@ pub async fn restore(
     Ok(())
 }
 
-/// Answers servers that ask to be let in with the secret of the join token.
-fn enroller(dir: PathBuf, cluster: u64) -> Enroller {
+/// Where the enroller, which exists before the transport does, finds it.
+type Admitting = Arc<OnceLock<Weak<Net<Tls>>>>;
+
+/// Answers a server that asks to be let in with the secret of the join
+/// token and the id it will have. The token is spent by that: the next
+/// server needs a new one. The others hear of the id from this server only.
+fn enroller(dir: PathBuf, cluster: u64, admitting: Admitting) -> Enroller {
     Arc::new(move |request: &[u8]| {
-        let token = Token::load(&dir.join(JOIN_TOKEN)).ok()?;
-        if !v8s_crypto::ct::eq(request, &token.secret) {
+        let (secret, node) = request.split_at_checked(32)?;
+        let node = NodeId::from_le_bytes(node.try_into().ok()?);
+        let net = admitting.get().and_then(Weak::upgrade)?;
+        let Some(token) = Token::current(&dir) else {
+            warn!("a server asked to join, and there is no join token that is still good");
+            return None;
+        };
+        if !v8s_crypto::ct::eq(secret, &token.secret) {
             warn!("a server asked to join with a wrong token");
             return None;
         }
         match shared_files(&dir) {
-            Ok(files) => Some(encode_welcome(cluster, &files)),
+            Ok(files) => {
+                if std::fs::remove_file(dir.join(JOIN_TOKEN)).is_err() {
+                    warn!("cannot spend the join token; nobody is let in");
+                    return None;
+                }
+                net.admit(node);
+                Some(encode_welcome(cluster, &files))
+            }
             Err(error) => {
                 warn!(%error, "cannot read what a joining server needs");
                 None
@@ -433,7 +469,12 @@ fn enroller(dir: PathBuf, cluster: u64) -> Enroller {
     })
 }
 
-async fn answer(node: &Node, request: &str) -> Result<String, String> {
+async fn answer(node: &Node, dir: &Path, request: &str) -> Result<String, String> {
+    if request == "token" {
+        return Token::issue(dir)
+            .map(|token| token + "\n")
+            .map_err(|error| error.to_string());
+    }
     if request == "list" {
         let status = node.status().await.ok_or("consensus is shut down")?;
         let mut out = String::new();
@@ -473,6 +514,7 @@ fn control(dir: &Path, node: Node) -> Result<JoinHandle<()>, Error> {
     }
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let dir = dir.to_owned();
     Ok(tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -485,7 +527,7 @@ fn control(dir: &Path, node: Node) -> Result<JoinHandle<()>, Error> {
                     .take(CONTROL_REQUEST)
                     .read_to_string(&mut request)
                     .await?;
-                let answer = match answer(&node, request.trim()).await {
+                let answer = match answer(&node, &dir, request.trim()).await {
                     Ok(answer) => answer,
                     Err(error) => format!("error: {error}\n"),
                 };
@@ -550,12 +592,17 @@ impl Member {
                 settings.listen
             )
         })?;
+        let admitting = Admitting::default();
         let channel = Tls::new(
             listener,
             (serving.0, &serving.1),
             (dialling.0, &dialling.1),
             &peers.trust,
-            Some(enroller(settings.dir.clone(), identity.cluster)),
+            Some(enroller(
+                settings.dir.clone(),
+                identity.cluster,
+                admitting.clone(),
+            )),
         )?;
         let certificates = channel.certificates();
         let advertise = settings.advertise.to_string();
@@ -565,6 +612,7 @@ impl Member {
             advertise.clone(),
             Limits::default(),
         ));
+        let _ = admitting.set(Arc::downgrade(&net));
 
         let (sink, proposals) = replica::sink();
         let store = Store::open(

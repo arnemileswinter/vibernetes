@@ -119,9 +119,16 @@ events and returns effects, a driver (`node`) that performs the effects, and a t
 - Membership changes one server at a time: a new server receives the state as a learner and becomes a voter once it has caught
   up. Leadership can be handed over. Messages, snapshot chunks, queues and the in-memory log tail are bounded in bytes.
 - Servers speak to each other on a port of their own (6444) over TLS 1.3 with certificates of an authority that signs nothing but
-  control-plane servers. A certificate the API accepts does not open this port. A new server presents a join token: the secret it
-  proves and the authority it trusts, so it trusts nothing on first contact. It then receives the cluster's authorities and
-  sealing key over that connection; they never enter the log.
+  control-plane servers. A certificate the API accepts does not open this port, and neither does a certificate of that
+  authority alone: a server is heard only while the agreed configuration lists its id as voter or learner. A removed server's
+  connections are closed and its questions refused from the moment the removal is known. A new server presents a join token:
+  the secret it proves and the authority it trusts, so it trusts nothing on first contact. A token lets one server in, through
+  the server that issued it (`vibernetes member token`), within an hour; that server alone accepts the newcomer's request to
+  be added, and passes it to the leader. The newcomer receives the cluster's authorities and sealing key over that connection;
+  they never enter the log.
+- The listener keeps half of its handshake places for the addresses of members; all other addresses share the rest, four at
+  most each, and a connection has three seconds to prove who it is. Writes a follower passes to the leader travel on
+  connections that are kept open.
 - Node and cluster identifiers are random and never reused. Log and state file carry them; a server refuses a peer of another
   cluster and a file of another server.
 

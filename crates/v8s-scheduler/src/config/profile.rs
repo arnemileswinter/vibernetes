@@ -18,6 +18,7 @@ const MIN_PERCENTAGE: usize = 5;
 /// Where in the placement of a pod a plugin may act.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(clippy::enum_variant_names, reason = "upstream's names")]
 pub(super) enum Point {
     PreEnqueue,
     QueueSort,

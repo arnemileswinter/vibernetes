@@ -367,6 +367,7 @@ impl<R: Runtime> Agent<R> {
             &self.config,
             &self.machine,
         );
+        let bounded = pods_cgroup.attempted();
         let eviction = EvictionManager::new(
             self.config.eviction.clone(),
             &self.config.node_name,
@@ -428,7 +429,12 @@ impl<R: Runtime> Agent<R> {
         };
         let ended = tokio::select! {
             () = node.run() => "node status and lease",
-            () = async { if cgroups_checked.await { pods.run().await } } => "pod sync loop",
+            () = async {
+                if cgroups_checked.await {
+                    bounded.await;
+                    pods.run().await;
+                }
+            } => "pod sync loop",
             () = write_events => "event writer",
             () = eviction.run() => "eviction manager",
             () = log_rotator.run() => "log rotation",

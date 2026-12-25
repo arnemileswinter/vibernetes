@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::ObjectReference;
+use tokio::sync::watch;
 
 use crate::Config;
 use crate::cri::{ErrorKind, Runtime, v1};
@@ -142,6 +143,8 @@ pub(crate) struct PodsCgroup {
     told: [Option<Limits>; 3],
     /// The pods have been bounded once.
     announced: bool,
+    /// Bounding them has been tried once.
+    attempted: watch::Sender<bool>,
 }
 
 /// The process IDs the kernel gives out.
@@ -188,6 +191,16 @@ impl PodsCgroup {
             pids_max: pid_capacity().map(|pids| pids.saturating_sub(reserved_pids)),
             told: [const { None }; 3],
             announced: false,
+            attempted: watch::Sender::new(false),
+        }
+    }
+
+    /// Returns once bounding the pods has been tried, whether or not it worked: no pod is
+    /// to start before.
+    pub(crate) fn attempted(&self) -> impl Future<Output = ()> + Send + use<> {
+        let mut attempted = self.attempted.subscribe();
+        async move {
+            let _ = attempted.wait_for(|attempted| *attempted).await;
         }
     }
 
@@ -261,6 +274,7 @@ impl PodsCgroup {
                 }
             }
         }
+        self.attempted.send_replace(true);
         enforced
     }
 
@@ -380,6 +394,29 @@ mod tests {
         let (events, _) = EventRecorder::new(Arc::new(FakeClient::new()), clock, "n1");
         let cgroup = PodsCgroup::new(slices, pods.clone(), events, &config, &machine());
         (root, systemd, pods, cgroup)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pods_wait_for_the_first_attempt_to_bound_them_and_no_longer() {
+        let refuse: fn(&FakeSystemd) = |systemd| systemd.refuse(true);
+        let silence: fn(&FakeSystemd) = |systemd| systemd.silence(true);
+        for (name, hinder) in [
+            ("free", None),
+            ("no", Some(refuse)),
+            ("mute", Some(silence)),
+        ] {
+            let (root, systemd, _, mut cgroup) = unreserved(name);
+            if let Some(hinder) = hinder {
+                hinder(&systemd);
+            }
+            let attempted = cgroup.attempted();
+            tokio::pin!(attempted);
+            let waited = tokio::time::timeout(PERIOD, &mut attempted).await;
+            assert!(waited.is_err(), "{name}: nothing was tried");
+            assert_eq!(cgroup.enforce().await, hinder.is_none(), "{name}");
+            tokio::time::timeout(SETTLE, attempted).await.unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[tokio::test(start_paused = true)]

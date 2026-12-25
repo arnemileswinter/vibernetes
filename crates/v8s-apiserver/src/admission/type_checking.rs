@@ -109,6 +109,7 @@ pub fn check_types(catalog: &Catalog, policy: &Value) -> Vec<ExpressionWarning> 
                 continue;
             };
             let mut env = environment(&variables, true, false)
+                .escaped_names(true)
                 .variable("object", Type::Schema(schema))
                 .variable("oldObject", Type::Schema(schema));
             if let Some(schema) = params.as_ref().and_then(|params| params.schema()) {
@@ -224,6 +225,34 @@ mod tests {
         assert!(!warnings[0].warning.contains("Kind=Deployment"));
         assert!(warnings[1].warning.contains("Kind=Deployment"));
         assert!(warnings[1].warning.contains("Kind=StatefulSet"));
+    }
+
+    #[tokio::test]
+    async fn a_field_is_known_by_its_escaped_name() {
+        let f = Fixture::new(Vec::new()).await;
+        let schema = "object.spec.versions[0].schema.openAPIV3Schema";
+        let policy = policy(json!({
+            "matchConstraints": {"resourceRules": [{
+                "operations": ["CREATE"],
+                "apiGroups": ["apiextensions.k8s.io"],
+                "apiVersions": ["v1"],
+                "resources": ["customresourcedefinitions"],
+            }]},
+            "validations": [
+                {
+                    "expression": format!("!has({schema}.x__dash__kubernetes__dash__validations)"),
+                    "messageExpression": format!("{schema}.x__dash__kubernetes__dash__list__dash__type"),
+                },
+                {"expression": "object.metadata.__namespace__ == '' || object.metadata.namespace == ''"},
+                {
+                    "expression": "has(object.spec.group)",
+                    "messageExpression": format!("{schema}.x__dash__kubernetes__dash__nonsense"),
+                },
+            ],
+        }));
+        let warnings = check_types(f.registry.catalog(), &policy);
+        let refs: Vec<&str> = warnings.iter().map(|w| w.field_ref.as_str()).collect();
+        assert_eq!(refs, ["spec.validations[2].messageExpression"]);
     }
 
     #[tokio::test]

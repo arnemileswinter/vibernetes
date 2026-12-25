@@ -59,12 +59,23 @@ usage: vibernetes agent [flags]
                              publishes)
   --cluster-domain=<domain>  DNS domain of the cluster, with --cluster-dns (default
                              cluster.local)
-  --kubeconfig=<file>        use this identity and do not join
+  --kubeconfig=<file>        use this identity for the node and do not join; needs
+                             --network-kubeconfig
+  --network-kubeconfig=<file>
+                             with --kubeconfig: the identity proxy and pod network read
+                             the cluster with, a user in the group system:node-networks
   --log-level=<level>        error, warn, info, debug or trace (default: $V8S_LOG, else
                              info)
 
 The server is always authenticated: joining needs --ca-cert-hash, --ca-file or a token
-file that carries the hash. A node that has joined needs none of them again.";
+file that carries the hash. A node that has joined needs none of them again.
+
+A node that joins gets two identities from the cluster: its own, and one for its proxy
+and pod network, which may read Services, EndpointSlices, NetworkPolicies and the Pods of
+all nodes, which a node itself may not. With --kubeconfig the agent asks the cluster for
+neither, so both are named: without --network-kubeconfig it does not start. Naming the
+same file twice runs proxy and pod network as the node, which works only for an identity
+the cluster lets read all of that.";
 
 #[derive(Debug, Default)]
 struct Options {
@@ -92,6 +103,7 @@ struct Options {
     cluster_dns: Option<IpAddr>,
     cluster_domain: Option<String>,
     kubeconfig: Option<PathBuf>,
+    network_kubeconfig: Option<PathBuf>,
     help: bool,
 }
 
@@ -134,6 +146,9 @@ impl Options {
                 "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
                 "cluster-domain" => options.cluster_domain = Some(flag.value()?),
                 "kubeconfig" => options.kubeconfig = Some(flag.value()?.into()),
+                "network-kubeconfig" => {
+                    options.network_kubeconfig = Some(flag.value()?.into());
+                }
                 "help" => options.help = flag.switch()?,
                 _ => return Err(flag.unknown()),
             }
@@ -142,6 +157,11 @@ impl Options {
         Ok(options)
     }
 }
+
+const NO_NETWORK_IDENTITY: &str = "--kubeconfig needs --network-kubeconfig: proxy and pod \
+    network do not run under the node's identity, which may not read what they need; name \
+    the kubeconfig of a user in the group system:node-networks, or join with --token-file \
+    and the cluster issues one";
 
 /// Whether trying again can help: the cluster may not be up yet, or may not have decided.
 fn is_transient(error: &JoinError) -> bool {
@@ -223,11 +243,17 @@ async fn run(mut options: Options) -> Result<(), Error> {
     };
     let root_dir = std::path::absolute(&root_dir)?;
 
-    // A kubeconfig is one identity: it then reads the cluster for proxy and pod network too.
     let (client, network_client, rotation) = match &options.kubeconfig {
         Some(path) => {
+            let network = options.network_kubeconfig.as_deref().ok_or(NO_NETWORK_IDENTITY)?;
             let client = HttpClient::new(load_kubeconfig(path, None)?)?;
-            (client.clone(), client, None)
+            let network_client = HttpClient::new(load_kubeconfig(network, None)?)?;
+            (client, network_client, None)
+        }
+        None if options.network_kubeconfig.is_some() => {
+            return Err("--network-kubeconfig is for --kubeconfig: a node that joins gets \
+                        its network identity from the cluster"
+                .into());
         }
         None => {
             let joined = join(&options, &node_name, root_dir.join("agent")).await?;
@@ -337,6 +363,18 @@ mod tests {
         assert_eq!(options.node_ips.len(), 2);
         assert_eq!(options.token_file, Some(PathBuf::from("/t")));
         assert!(options.pin.is_none() && options.ca_file.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_kubeconfig_alone_does_not_start_the_node() {
+        let flags = ["--node-ip=192.0.2.1", "--node-name=n1", "--data-dir=/nonexistent"];
+        let with = |extra: &[&str]| parse(&[&flags[..], extra].concat()).unwrap();
+        let error = run(with(&["--kubeconfig=/nonexistent/node"])).await.unwrap_err();
+        assert!(error.to_string().starts_with("--kubeconfig needs --network-kubeconfig"));
+        let error = run(with(&["--network-kubeconfig=/nonexistent/network"]))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().starts_with("--network-kubeconfig is for --kubeconfig"));
     }
 
     #[test]

@@ -262,7 +262,13 @@ Notes:
   `--cluster-cidr` (repeatable, one per address family); nothing checks that
   they agree. Cluster DNS settings are read from the cluster.
 - `agent --kubeconfig=<file>` runs with that identity and does not join. Such
-  a node has no node API: no logs, exec or port-forward.
+  a node has no node API: no logs, exec or port-forward. It also needs
+  `--network-kubeconfig=<file>`, the identity its proxy and pod network read the
+  cluster with: a user in the group `system:node-networks`. Without it the agent
+  exits at start with `--kubeconfig needs --network-kubeconfig`, before it
+  contacts the cluster; nothing of the node runs. A node's own identity may not
+  read Services, EndpointSlices, NetworkPolicies or the Pods of other nodes, so
+  naming the same file for both works only for an identity that may.
 
 ## Three control-plane servers
 

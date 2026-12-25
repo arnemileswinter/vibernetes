@@ -157,6 +157,25 @@ pub fn unauthenticated_client_config() -> Result<ClientConfig, TlsError> {
         .with_no_client_auth())
 }
 
+/// A client configuration that does not authenticate the server but may present a
+/// certificate of its own. It exists only for API fields that ask for exactly this
+/// (`insecureSkipTLSVerify`); nothing may default to it.
+pub fn client_config_without_server_verification(
+    identity: Option<(Vec<CertificateDer<'static>>, &PrivateKey)>,
+) -> Result<ClientConfig, TlsError> {
+    let provider = provider();
+    let builder = ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyServer(provider)));
+    Ok(match identity {
+        Some((chain, key)) => {
+            builder.with_client_auth_cert(chain, PrivateKeyDer::Pkcs8(key.pkcs8().clone_key()))?
+        }
+        None => builder.with_no_client_auth(),
+    })
+}
+
 /// Pairs a certificate chain with its key for a server certificate resolver.
 pub fn certified_key(
     chain: Vec<CertificateDer<'static>>,
@@ -199,5 +218,83 @@ mod tests {
             ]
         );
         assert_eq!(key_exchange_groups().len(), groups.len());
+    }
+
+    #[derive(Debug)]
+    struct Serving(Arc<CertifiedKey>);
+
+    impl ResolvesServerCert for Serving {
+        fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn new_authority(name: &str) -> (crate::cert::CertificateAuthority, TrustBundle) {
+        let validity = crate::cert::Validity {
+            not_before: 0,
+            not_after: i64::from(u32::MAX),
+        };
+        let (authority, _) = crate::cert::CertificateAuthority::generate(
+            crate::alg::KeyType::DEFAULT,
+            name,
+            validity,
+        )
+        .unwrap();
+        let trust = TrustBundle::new([authority.certificate().clone()]).unwrap();
+        (authority, trust)
+    }
+
+    fn handshake(client: ClientConfig, server: ServerConfig) -> Result<(), rustls::Error> {
+        let name = ServerName::try_from("extension.example").unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::new(client), name)?;
+        let mut server = rustls::ServerConnection::new(Arc::new(server))?;
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut wire = Vec::new();
+            client.write_tls(&mut wire).unwrap();
+            let mut unread = wire.as_slice();
+            while !unread.is_empty() {
+                server.read_tls(&mut unread).unwrap();
+                server.process_new_packets()?;
+            }
+            let mut wire = Vec::new();
+            server.write_tls(&mut wire).unwrap();
+            let mut unread = wire.as_slice();
+            while !unread.is_empty() {
+                client.read_tls(&mut unread).unwrap();
+                client.process_new_packets()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_unverified_client_accepts_a_server_of_an_unknown_authority() {
+        let (authority, trust) = new_authority("serving");
+        let (_, other) = new_authority("other");
+        let key = PrivateKey::generate(crate::alg::KeyType::DEFAULT).unwrap();
+        let spec = crate::cert::LeafSpec {
+            common_name: "extension",
+            organization: None,
+            usage: crate::cert::Usage::Server,
+            dns_names: &["extension.example".to_owned()],
+            ip_addresses: &[],
+        };
+        let validity = crate::cert::Validity {
+            not_before: 0,
+            not_after: i64::from(u32::MAX),
+        };
+        let certificate = authority.issue(&spec, key.public_key(), validity).unwrap();
+        let server = || {
+            let key = certified_key(vec![certificate.clone()], &key).unwrap();
+            server_config(&trust, Arc::new(Serving(Arc::new(key)))).unwrap()
+        };
+
+        handshake(client_config(&trust, None).unwrap(), server()).unwrap();
+        handshake(client_config(&other, None).unwrap(), server()).unwrap_err();
+        handshake(
+            client_config_without_server_verification(None).unwrap(),
+            server(),
+        )
+        .unwrap();
     }
 }

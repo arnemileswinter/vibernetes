@@ -181,10 +181,11 @@ async fn a_node_joins_with_a_token_and_the_pin_of_the_authority() {
     // The token went out with the request for the certificate and with nothing after it.
     let seen = cluster.seen();
     assert_eq!(seen[0], (None, true, Method::POST, CSRS.to_owned()));
-    assert!(
-        seen.iter()
-            .all(|(peer, token, ..)| peer.is_none() && *token)
-    );
+    // Whatever followed was the node asking, with its certificate, for its network identity.
+    assert!(seen.iter().all(|(peer, token, ..)| match peer.as_deref() {
+        None => *token,
+        Some(peer) => peer == "system:node:n1" && !token,
+    }));
     joined
         .client
         .list(&requests(), &ListOptions::default())
@@ -192,16 +193,43 @@ async fn a_node_joins_with_a_token_and_the_pin_of_the_authority() {
         .unwrap();
     let last = cluster.seen().pop().unwrap();
     assert_eq!((last.0.as_deref(), last.1), (Some("system:node:n1"), false));
+    joined
+        .network_client
+        .list(&requests(), &ListOptions::default())
+        .await
+        .unwrap();
+    let last = cluster.seen().pop().unwrap();
+    assert_eq!(
+        (last.0.as_deref(), last.1),
+        (Some("system:node-network:n1"), false)
+    );
+    assert_eq!(mode(&state.join("network.pem")), 0o600);
 
-    let csr = &cluster
+    let all = cluster
         .server
         .api
         .fake
         .list(&requests(), &ListOptions::default())
         .await
-        .unwrap()
-        .items[0];
-    let csr: Value = csr.decode().unwrap();
+        .unwrap();
+    let of_signer = |signer: &str| {
+        all.items
+            .iter()
+            .map(|item| item.decode::<Value>().unwrap())
+            .find(|csr| csr["spec"]["signerName"] == signer)
+            .unwrap()
+    };
+    let network = of_signer("vibernetes.io/node-network-client");
+    let request = STANDARD
+        .decode(network["spec"]["request"].as_str().unwrap())
+        .unwrap();
+    let request = v8s_apiserver::pki::inspect_request(&request).unwrap();
+    assert_eq!(
+        request.common_name.as_deref(),
+        Some("system:node-network:n1")
+    );
+    assert_eq!(request.organizations, ["system:node-networks"]);
+    let csr = of_signer("kubernetes.io/kube-apiserver-client-kubelet");
     assert_eq!(
         csr["spec"]["signerName"],
         "kubernetes.io/kube-apiserver-client-kubelet"
@@ -302,7 +330,8 @@ async fn a_join_interrupted_while_waiting_resumes_with_the_same_request() {
         .list(&requests(), &ListOptions::default())
         .await
         .unwrap();
-    assert_eq!(all.items.len(), 1);
+    // The one for the node, resumed, and the one for its network identity.
+    assert_eq!(all.items.len(), 2);
     assert!(!state.join("client.key.pending").exists());
 }
 
@@ -324,7 +353,8 @@ async fn a_refused_or_wrong_certificate_is_not_used() {
     assert!(matches!(wrong, JoinError::Issued(_)), "{wrong}");
     assert!(!state.join("client.pem").exists());
 
-    // Each attempt was a request of its own, with a key of its own.
+    // Each attempt was a request of its own, with a key of its own; the last one was
+    // followed by the request for the network identity.
     *cluster.decision.lock().unwrap() = Decision::Sign;
     join().await.unwrap();
     let all = cluster
@@ -334,7 +364,7 @@ async fn a_refused_or_wrong_certificate_is_not_used() {
         .list(&requests(), &ListOptions::default())
         .await
         .unwrap();
-    assert_eq!(all.items.len(), 3);
+    assert_eq!(all.items.len(), 4);
 }
 
 #[tokio::test]
@@ -372,7 +402,8 @@ async fn certificates_are_renewed_before_they_expire() {
         .iter()
         .filter(|seen| seen.2 == Method::POST)
         .collect();
-    assert_eq!(posts.len(), 2);
+    // The network identity may have come due as well.
+    assert!((2..=3).contains(&posts.len()), "{}", posts.len());
     assert!(
         renewals
             .iter()

@@ -135,6 +135,10 @@ pub struct Join {
 /// A member of the cluster: a client with the node's identity and what keeps it.
 pub struct Joined {
     pub client: HttpClient,
+    /// The client of the node's second identity, `system:node-network:<node>`: for the
+    /// service proxy and the pod network, which read cluster-wide what the node itself
+    /// may not, and write nothing but events.
+    pub network_client: HttpClient,
     pub rotation: Rotation,
     /// The cluster's authority, as PEM, for whatever else must verify the API server.
     pub authority_file: PathBuf,
@@ -240,7 +244,11 @@ impl Join {
             (None, Some(token)) => Credentials::Token(token.clone()),
             (None, None) => return Err(JoinError::NoCredentials(self.dir)),
         };
-        let client = HttpClient::new(Config::new(self.server, trust, credentials))?;
+        let client = HttpClient::new(Config::new(
+            self.server.clone(),
+            trust.clone(),
+            credentials,
+        ))?;
         let current = match stored {
             Some(stored) => stored,
             None => {
@@ -252,8 +260,26 @@ impl Join {
                 issued
             }
         };
+        // Asked for as the node: only a node is given the network identity of its name.
+        let stored = identity::load(&self.dir, Kind::Network, &node, &trust)?
+            .filter(|stored| stored.is_valid_at(identity::now()));
+        let network_current = match stored {
+            Some(stored) => stored,
+            None => {
+                identity::request(&client, &self.dir, Kind::Network, &node, client.trust())
+                    .await?
+            }
+        };
+        let network = HttpClient::new(Config::new(
+            self.server,
+            trust,
+            network_current.credentials(),
+        ))?;
         Ok(Joined {
+            network_client: network.clone(),
             rotation: Rotation {
+                network,
+                network_current,
                 client: client.clone(),
                 dir: self.dir,
                 node,

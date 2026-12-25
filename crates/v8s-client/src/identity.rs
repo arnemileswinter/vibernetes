@@ -33,13 +33,16 @@ use crate::connection::jitter;
 use crate::http::HttpClient;
 use crate::join::JoinError;
 
-/// One of the two certificates of a node.
+/// One of the certificates of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     /// Identifies the node to the API server.
     Client,
     /// Identifies the node's own endpoint to the API server and to scrapers.
     Serving,
+    /// Identifies the node's service proxy and pod network to the API server: a second
+    /// identity that reads what those need of the whole cluster and writes nothing.
+    Network,
 }
 
 impl Kind {
@@ -47,19 +50,20 @@ impl Kind {
         match self {
             Self::Client => "kubernetes.io/kube-apiserver-client-kubelet",
             Self::Serving => "kubernetes.io/kubelet-serving",
+            Self::Network => "vibernetes.io/node-network-client",
         }
     }
 
     fn usages(self) -> [&'static str; 2] {
         match self {
-            Self::Client => ["digital signature", "client auth"],
+            Self::Client | Self::Network => ["digital signature", "client auth"],
             Self::Serving => ["digital signature", "server auth"],
         }
     }
 
     fn usage(self) -> Usage {
         match self {
-            Self::Client => Usage::Client,
+            Self::Client | Self::Network => Usage::Client,
             Self::Serving => Usage::Server,
         }
     }
@@ -68,6 +72,7 @@ impl Kind {
         match self {
             Self::Client => "client.pem",
             Self::Serving => "serving.pem",
+            Self::Network => "network.pem",
         }
     }
 
@@ -76,6 +81,7 @@ impl Kind {
         match self {
             Self::Client => "client.key.pending",
             Self::Serving => "serving.key.pending",
+            Self::Network => "network.key.pending",
         }
     }
 }
@@ -88,8 +94,15 @@ pub(crate) struct Node {
 }
 
 impl Node {
-    fn user(&self) -> String {
-        format!("system:node:{}", self.name)
+    /// The user and its one group in a certificate of `kind`.
+    fn subject(&self, kind: Kind) -> (String, &'static str) {
+        match kind {
+            Kind::Client | Kind::Serving => (format!("system:node:{}", self.name), "system:nodes"),
+            Kind::Network => (
+                format!("system:node-network:{}", self.name),
+                "system:node-networks",
+            ),
+        }
     }
 }
 
@@ -200,7 +213,7 @@ fn accept(
         return Err("it is for another key".to_owned());
     }
     let info = inspect(leaf).map_err(|e| e.to_string())?;
-    if info.common_name.as_deref() != Some(&node.user()) {
+    if info.common_name.as_deref() != Some(&node.subject(kind).0) {
         return Err("it is for another subject".to_owned());
     }
     // Checked where it starts to be valid: its use begins now, and whether it has ended
@@ -389,18 +402,18 @@ pub(crate) async fn request(
     trust: &TrustBundle,
 ) -> Result<Issued, JoinError> {
     let key = pending_key(dir, kind)?;
-    let user = node.user();
+    let (user, group) = node.subject(kind);
     let dns_names = match kind {
-        Kind::Client => Vec::new(),
+        Kind::Client | Kind::Network => Vec::new(),
         Kind::Serving => vec![node.name.clone()],
     };
     let ip_addresses: &[IpAddr] = match kind {
-        Kind::Client => &[],
+        Kind::Client | Kind::Network => &[],
         Kind::Serving => &node.ip_addresses,
     };
     let spec = LeafSpec {
         common_name: &user,
-        organization: Some("system:nodes"),
+        organization: Some(group),
         usage: kind.usage(),
         dns_names: &dns_names,
         ip_addresses,
@@ -470,6 +483,9 @@ pub struct Rotation {
     /// What to fall back on should the client certificate expire unrenewed.
     pub(crate) token: Option<Token>,
     pub(crate) serving: tokio::sync::watch::Sender<Option<ServingCertificate>>,
+    /// The client of the node's network identity and its certificate.
+    pub(crate) network: HttpClient,
+    pub(crate) network_current: Issued,
 }
 
 async fn sleep_until(deadline: i64) {
@@ -554,8 +570,22 @@ impl Rotation {
         }
     }
 
-    /// Renews both certificates for as long as it is polled.
+    async fn network_certificate(&self) {
+        let mut current = self.network_current.clone();
+        loop {
+            sleep_until(current.renewal()).await;
+            current = self.renew(Kind::Network, None).await;
+            self.network.set_credentials(current.credentials());
+            tracing::info!("network client certificate renewed");
+        }
+    }
+
+    /// Renews the certificates for as long as it is polled.
     pub async fn run(self) {
-        tokio::join!(self.client_certificate(), self.serving_certificate());
+        tokio::join!(
+            self.client_certificate(),
+            self.serving_certificate(),
+            self.network_certificate(),
+        );
     }
 }

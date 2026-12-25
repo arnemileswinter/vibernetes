@@ -7,8 +7,8 @@ use super::access::{at, child_mut, default_to, field, list, map, remove, set, st
 use super::apimachinery::{NOT_POSITIVE, dns1123_label, dns1123_subdomain, immutable};
 use super::features::MUTABLE_PV_NODE_AFFINITY;
 use super::persistentvolumeclaim::{
-    NOT_A_QUANTITY, access_modes_cell, class_cell, optional_cell, phase_cell, round_resource_list,
-    validate_access_modes, validate_class_name, validate_volume_mode,
+    NOT_A_QUANTITY, access_modes_cell, class_cell, no_class_annotation, optional_cell, phase_cell,
+    round_resource_list, validate_access_modes, validate_class_name, validate_volume_mode,
 };
 use super::podspec::{self, volumes};
 use super::resources::{STORAGE, quantity};
@@ -205,6 +205,10 @@ fn validate_volume(volume: &Value, old: Option<&Value>) -> ErrorList {
         allow_invalid_label_values,
         &Path::new("spec"),
     );
+    errors.append(no_class_annotation(
+        field(volume, "metadata"),
+        &Path::new("metadata"),
+    ));
     let annotated = volume
         .pointer("/metadata/annotations")
         .is_some_and(|annotations| annotations.get(MOUNT_OPTION_ANNOTATION).is_some());

@@ -6,11 +6,7 @@ use super::{Operation, Outcome, Plugin, Request};
 
 static STORAGE_CLASSES: GroupVersionResource =
     GroupVersionResource::from_static("storage.k8s.io", "v1", "storageclasses");
-const IS_DEFAULT: [&str; 2] = [
-    "storageclass.kubernetes.io/is-default-class",
-    "storageclass.beta.kubernetes.io/is-default-class",
-];
-const CLASS_ANNOTATION: &str = "volume.beta.kubernetes.io/storage-class";
+const IS_DEFAULT: &str = "storageclass.kubernetes.io/is-default-class";
 
 /// Gives a new claim without a storage class the cluster's default one.
 pub struct DefaultStorageClass;
@@ -34,14 +30,11 @@ impl Plugin for DefaultStorageClass {
         }
         let has_class = claim
             .pointer("/spec/storageClassName")
-            .is_some_and(|class| !class.is_null())
-            || claim
-                .pointer("/metadata/annotations")
-                .is_some_and(|a| a.get(CLASS_ANNOTATION).is_some());
+            .is_some_and(|class| !class.is_null());
         if has_class {
             return Ok(());
         }
-        let Some(class) = request.default_class(&STORAGE_CLASSES, &IS_DEFAULT)? else {
+        let Some(class) = request.default_class(&STORAGE_CLASSES, IS_DEFAULT)? else {
             return Ok(());
         };
         if let Some(top) = claim.as_object_mut() {

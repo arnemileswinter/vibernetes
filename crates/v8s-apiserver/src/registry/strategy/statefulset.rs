@@ -212,9 +212,14 @@ fn validate_spec(spec: &Value, old_spec: Option<&Value>, options: SetOptions) ->
     if !options.skip_claim_templates {
         let claims_path = path.child("volumeClaimTemplates");
         for (i, claim) in list(spec, "volumeClaimTemplates").iter().enumerate() {
+            let claim_path = claims_path.index(i);
+            errors.append(persistentvolumeclaim::no_class_annotation(
+                claim.get("metadata"),
+                &claim_path.child("metadata"),
+            ));
             errors.append(persistentvolumeclaim::validate_claim_spec(
                 claim.get("spec").unwrap_or(&Value::Null),
-                &claims_path.index(i).child("spec"),
+                &claim_path.child("spec"),
                 persistentvolumeclaim::SpecOptions::default(),
             ));
         }

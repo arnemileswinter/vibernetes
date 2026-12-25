@@ -278,15 +278,15 @@ impl Request<'_> {
             .ok_or_else(|| Status::not_found(&NAMESPACES.group_resource(), self.namespace))
     }
 
-    /// The name of the class marked as default by one of the annotations; of several,
-    /// the newest, then the first by name.
+    /// The name of the class the annotation marks as default; of several, the newest, then
+    /// the first by name.
     ///
     /// # Errors
     /// 500 when the lookup itself fails.
     pub fn default_class(
         &self,
         gvr: &GroupVersionResource,
-        annotations: &[&str],
+        annotation: &str,
     ) -> Result<Option<String>, Status> {
         let meta = |class: &Value, key: &str| {
             class
@@ -299,13 +299,11 @@ impl Request<'_> {
             .list(gvr, None)?
             .iter()
             .filter(|class| {
-                annotations.iter().any(|annotation| {
-                    class
-                        .pointer("/metadata/annotations")
-                        .and_then(|a| a.get(annotation))
-                        .and_then(Value::as_str)
-                        == Some("true")
-                })
+                class
+                    .pointer("/metadata/annotations")
+                    .and_then(|a| a.get(annotation))
+                    .and_then(Value::as_str)
+                    == Some("true")
             })
             .map(|class| (meta(class, "creationTimestamp"), meta(class, "name")))
             .collect();

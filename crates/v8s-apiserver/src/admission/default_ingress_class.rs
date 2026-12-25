@@ -6,7 +6,7 @@ use super::{Operation, Outcome, Plugin, Request};
 
 static INGRESS_CLASSES: GroupVersionResource =
     GroupVersionResource::from_static("networking.k8s.io", "v1", "ingressclasses");
-const IS_DEFAULT: [&str; 1] = ["ingressclass.kubernetes.io/is-default-class"];
+const IS_DEFAULT: &str = "ingressclass.kubernetes.io/is-default-class";
 const CLASS_ANNOTATION: &str = "kubernetes.io/ingress.class";
 
 /// Gives a new ingress without a class the cluster's default one.
@@ -38,7 +38,7 @@ impl Plugin for DefaultIngressClass {
         if has_class {
             return Ok(());
         }
-        let Some(class) = request.default_class(&INGRESS_CLASSES, &IS_DEFAULT)? else {
+        let Some(class) = request.default_class(&INGRESS_CLASSES, IS_DEFAULT)? else {
             return Ok(());
         };
         if let Some(top) = ingress.as_object_mut() {

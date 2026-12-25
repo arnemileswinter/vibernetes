@@ -13,6 +13,8 @@ const MAX_PARAMETERS_SIZE: usize = 256 * 1024;
 const RECLAIM_POLICIES: [&str; 2] = ["Delete", "Retain"];
 const BINDING_MODES: [&str; 2] = ["Immediate", "WaitForFirstConsumer"];
 
+const BETA_IS_DEFAULT: &str = "storageclass.beta.kubernetes.io/is-default-class";
+
 pub struct StorageClass;
 
 /// Checks the parameters a provisioner or driver is handed.
@@ -86,6 +88,17 @@ fn validate(object: &Value) -> ErrorList {
     errors
 }
 
+fn warnings(object: &Value) -> Vec<String> {
+    let annotations = object.pointer("/metadata/annotations");
+    if annotations.is_none_or(|all| all.get(BETA_IS_DEFAULT).is_none()) {
+        return Vec::new();
+    }
+    vec![format!(
+        "metadata.annotations[{BETA_IS_DEFAULT}]: has no effect; use \
+         storageclass.kubernetes.io/is-default-class"
+    )]
+}
+
 impl Strategy for StorageClass {
     fn generation(&self) -> Generation {
         Generation::Untracked
@@ -116,6 +129,10 @@ impl Strategy for StorageClass {
         }
         errors
     }
+
+    fn warnings(&self, _ctx: &Context<'_>, object: &Value, _old: Option<&Value>) -> Vec<String> {
+        warnings(object)
+    }
 }
 
 #[cfg(test)]
@@ -131,6 +148,14 @@ mod tests {
             "reclaimPolicy": "Delete",
             "volumeBindingMode": "Immediate",
         })
+    }
+
+    #[test]
+    fn the_beta_annotation_of_the_default_class_has_no_effect() {
+        let mut class = class();
+        assert!(warnings(&class).is_empty());
+        class["metadata"]["annotations"] = json!({BETA_IS_DEFAULT: "true"});
+        assert_eq!(warnings(&class).len(), 1);
     }
 
     fn texts(object: &Value) -> Vec<String> {

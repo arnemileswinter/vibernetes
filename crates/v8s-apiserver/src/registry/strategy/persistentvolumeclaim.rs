@@ -13,14 +13,14 @@ use super::access::{
     at, child_mut, default_to, existing_mut, field, list, map, opt_string, remove, set, string,
     string_map, strings,
 };
-use super::apimachinery::{self, IMMUTABLE, NOT_POSITIVE, immutable, label_selector, regex_error};
+use super::apimachinery::{self, NOT_POSITIVE, immutable, label_selector, regex_error};
 use super::features::{CROSS_NAMESPACE_VOLUME_DATA_SOURCE, CSI_VOLUME_HEALTH};
 use super::resources::{STORAGE, is_native, quantity, validate_quantity_value};
 use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy};
 
 pub struct PersistentVolumeClaim;
 
-pub(super) const BETA_STORAGE_CLASS_ANNOTATION: &str = "volume.beta.kubernetes.io/storage-class";
+const STORAGE_CLASS_ANNOTATION: &str = "volume.beta.kubernetes.io/storage-class";
 pub(super) const ACCESS_MODES: [&str; 4] = [
     "ReadOnlyMany",
     "ReadWriteMany",
@@ -36,6 +36,17 @@ const RESIZE_STATUSES: [&str; 5] = [
     "NodeResizeInfeasible",
     "NodeResizePending",
 ];
+
+/// Refuses the class annotation of a claim, a claim template or a volume: without effect it
+/// would leave the object to the default class. `path` is that of the metadata.
+pub(super) fn no_class_annotation(meta: Option<&Value>, path: &Path) -> ErrorList {
+    let annotations = meta.and_then(|meta| field(meta, "annotations"));
+    if annotations.is_none_or(|all| all.get(STORAGE_CLASS_ANNOTATION).is_none()) {
+        return ErrorList::new();
+    }
+    let path = path.child("annotations").key(STORAGE_CLASS_ANNOTATION);
+    Error::forbidden(&path, "use spec.storageClassName").into()
+}
 
 /// What validation of a claim spec tolerates because the stored object already has it.
 #[derive(Debug, Clone, Copy, Default)]
@@ -282,6 +293,10 @@ pub(super) fn validate_claim_template(
         field(template, "metadata").unwrap_or(&empty),
         &path.child("metadata"),
     );
+    errors.append(no_class_annotation(
+        field(template, "metadata"),
+        &path.child("metadata"),
+    ));
     errors.append(validate_claim_spec(
         field(template, "spec").unwrap_or(&empty),
         &path.child("spec"),
@@ -374,13 +389,6 @@ fn storage_class(claim: &Value) -> Option<&str> {
     at(claim, "spec/storageClassName").and_then(Value::as_str)
 }
 
-fn class_annotation(claim: &Value) -> Option<&str> {
-    claim
-        .pointer("/metadata/annotations")
-        .and_then(|annotations| annotations.get(BETA_STORAGE_CLASS_ANNOTATION))
-        .and_then(Value::as_str)
-}
-
 fn storage_request(claim: &Value) -> Quantity {
     at(claim, "spec/resources/requests/storage")
         .and_then(quantity)
@@ -423,30 +431,8 @@ fn validate_spec_update(claim: &Value, old: &Value) -> ErrorList {
         }
     }
     let (old_class, new_class) = (storage_class(old), storage_class(claim));
-    let (old_annotation, new_annotation) = (class_annotation(old), class_annotation(claim));
-    let upgrade_from_annotation = old_annotation.is_some()
-        && old_class.is_none()
-        && new_class.is_some()
-        && new_class == old_annotation
-        && (new_annotation.is_none() || new_annotation == old_annotation);
-    if upgrade_from_annotation {
+    if new_class.is_some() && old_class.is_none() {
         remove(&mut new_spec, "storageClassName");
-    } else {
-        if new_annotation.unwrap_or_default() != old_annotation.unwrap_or_default() {
-            errors.push(Error::invalid(
-                &Path::new("metadata")
-                    .child("annotations")
-                    .child(BETA_STORAGE_CLASS_ANNOTATION),
-                new_annotation.unwrap_or_default(),
-                IMMUTABLE,
-            ));
-        }
-        if new_class.is_some()
-            && old_class.is_none()
-            && (old_annotation.is_none() || new_class == old_annotation)
-        {
-            remove(&mut new_spec, "storageClassName");
-        }
     }
     if at(claim, "status/phase").and_then(Value::as_str) == Some("Bound") {
         if let Some(requests) =
@@ -656,12 +642,8 @@ pub(super) fn optional_cell(object: &Value, key: &str) -> Value {
         .unwrap_or_else(|| "<unset>".into())
 }
 
-/// The class cell: the legacy annotation wins over the spec field.
 pub(super) fn class_cell(object: &Value) -> Value {
-    class_annotation(object)
-        .or_else(|| storage_class(object))
-        .unwrap_or_default()
-        .into()
+    storage_class(object).unwrap_or_default().into()
 }
 
 impl Strategy for PersistentVolumeClaim {
@@ -770,24 +752,25 @@ impl Strategy for PersistentVolumeClaim {
     }
 
     fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {
-        let empty = Value::Null;
-        validate_claim_spec(
-            field(object, "spec").unwrap_or(&empty),
+        let mut errors = no_class_annotation(field(object, "metadata"), &Path::new("metadata"));
+        errors.append(validate_claim_spec(
+            field(object, "spec").unwrap_or(&Value::Null),
             &Path::new("spec"),
             SpecOptions::default(),
-        )
+        ));
+        errors
     }
 
     fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
         if ctx.subresource == Some("status") {
             return validate_status_update(object);
         }
-        let empty = Value::Null;
-        let mut errors = validate_claim_spec(
-            field(object, "spec").unwrap_or(&empty),
+        let mut errors = no_class_annotation(field(object, "metadata"), &Path::new("metadata"));
+        errors.append(validate_claim_spec(
+            field(object, "spec").unwrap_or(&Value::Null),
             &Path::new("spec"),
             claim_options(Some(old)),
-        );
+        ));
         errors.append(validate_spec_update(object, old));
         errors
     }
@@ -1043,6 +1026,13 @@ mod tests {
             );
         }
         assert_eq!(
+            errors(json!({"annotations": {STORAGE_CLASS_ANNOTATION: "fast"}})),
+            [
+                "t.metadata.annotations[volume.beta.kubernetes.io/storage-class]: Forbidden: use \
+                 spec.storageClassName"
+            ]
+        );
+        assert_eq!(
             errors(json!({"labels": {"hello-world": "hyphen not allowed"}})).len(),
             1
         );
@@ -1180,48 +1170,12 @@ mod tests {
             ]
         );
 
-        // Storage class: from the annotation to the field, and from nothing to a class.
+        // Storage class: from nothing to a class only.
         let no_class = || {
             claim(tweaked(|s| {
                 s.as_object_mut().unwrap().remove("storageClassName");
             }))
         };
-        let annotated = |class: &str| {
-            let mut claim = no_class();
-            claim["metadata"]["annotations"] = json!({BETA_STORAGE_CLASS_ANNOTATION: class});
-            claim
-        };
-        assert_eq!(
-            update_errors(
-                &set(annotated("fast"), "storageClassName", "fast".into()),
-                &annotated("fast")
-            ),
-            [""; 0]
-        );
-        assert_eq!(
-            update_errors(
-                &set(no_class(), "storageClassName", "fast".into()),
-                &annotated("fast")
-            ),
-            [""; 0]
-        );
-        assert_eq!(
-            update_errors(
-                &set(annotated("fast"), "storageClassName", "slow".into()),
-                &annotated("fast")
-            ),
-            [SPEC_IMMUTABLE]
-        );
-        assert_eq!(
-            update_errors(
-                &set(annotated("slow"), "storageClassName", "fast".into()),
-                &annotated("fast")
-            ),
-            [
-                "metadata.annotations.volume.beta.kubernetes.io/storage-class: Invalid value: \
-                 \"slow\": field is immutable",
-            ]
-        );
         assert_eq!(
             update_errors(
                 &set(no_class(), "storageClassName", "fast".into()),
@@ -1403,7 +1357,6 @@ mod tests {
         claim["spec"]["volumeName"] = "pv".into();
         claim["spec"]["volumeMode"] = "Block".into();
         claim["spec"]["volumeAttributesClassName"] = "gold".into();
-        claim["metadata"]["annotations"] = json!({BETA_STORAGE_CLASS_ANNOTATION: "legacy"});
         claim["status"] = json!({"phase": "Bound", "capacity": {"storage": "10Gi"},
             "accessModes": ["ReadWriteOncePod", "ReadWriteMany", "ReadOnlyMany", "ReadWriteOnce", "ReadWriteOnce"]});
         assert_eq!(
@@ -1413,7 +1366,7 @@ mod tests {
                 "pv",
                 "10Gi",
                 "RWO,ROX,RWX,RWOP",
-                "legacy",
+                "valid",
                 "gold",
                 "Block"
             ]

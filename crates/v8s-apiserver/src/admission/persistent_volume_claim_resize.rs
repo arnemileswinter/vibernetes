@@ -7,7 +7,6 @@ use super::{Operation, Outcome, Plugin, Request};
 
 static STORAGE_CLASSES: GroupVersionResource =
     GroupVersionResource::from_static("storage.k8s.io", "v1", "storageclasses");
-const CLASS_ANNOTATION: &str = "volume.beta.kubernetes.io/storage-class";
 
 /// A claim may only grow when it is bound and its storage class allows expansion.
 pub struct PersistentVolumeClaimResize;
@@ -22,9 +21,7 @@ fn size(claim: &Value) -> Quantity {
 
 fn class(claim: &Value) -> &str {
     claim
-        .pointer("/metadata/annotations")
-        .and_then(|a| a.get(CLASS_ANNOTATION))
-        .or_else(|| claim.pointer("/spec/storageClassName"))
+        .pointer("/spec/storageClassName")
         .and_then(Value::as_str)
         .unwrap_or_default()
 }

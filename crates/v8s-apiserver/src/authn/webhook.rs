@@ -21,6 +21,8 @@ use crate::remote::Remote;
 use crate::settle::Asker;
 
 const MAX_CACHED_ANSWERS: usize = 4096;
+/// Bytes of a user; an answer with a longer one is not kept.
+const MAX_CACHED_BYTES: usize = 16 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How the webhook is reached and used.
@@ -123,6 +125,16 @@ fn answer(body: &[u8], api_version: &str, wanted: &[String], own: &[String]) -> 
     Ok(Some((user, audiences)))
 }
 
+fn size((user, audiences): &Reviewed) -> usize {
+    let extra = user.extra.iter();
+    let texts = [&user.name, &user.uid]
+        .into_iter()
+        .chain(&user.groups)
+        .chain(audiences)
+        .chain(extra.flat_map(|(key, values)| std::iter::once(key).chain(values)));
+    texts.map(String::len).sum()
+}
+
 impl Shared {
     async fn review(&self, key: Key, body: String, wanted: &[String]) -> Answer {
         let response = self
@@ -134,7 +146,10 @@ impl Shared {
                 "the token authentication webhook failed".to_owned()
             })?;
         let answer = answer(&response, self.api_version, wanted, &self.own_audiences)?;
-        self.answers.put(key, answer.clone(), self.cache_ttl);
+        let known = answer.as_ref();
+        if known.is_none_or(|reviewed| size(reviewed) <= MAX_CACHED_BYTES) {
+            self.answers.put(key, answer.clone(), self.cache_ttl);
+        }
         Ok(answer)
     }
 
@@ -372,6 +387,22 @@ mod tests {
             3,
             "audiences are part of the question"
         );
+    }
+
+    #[tokio::test]
+    async fn a_user_with_long_fields_is_not_kept() {
+        let server = Server::start(|_| {
+            let group = "x".repeat(MAX_CACHED_BYTES);
+            let user = json!({"username": "jane", "groups": [group]});
+            (200, review(&json!({"authenticated": true, "user": user})))
+        })
+        .await;
+        let webhook = authenticator(&server, Duration::from_secs(120));
+        for _ in 0..2 {
+            let result = settled(|| webhook.authenticate_token("good", SystemTime::now()));
+            assert!(result.await.unwrap().is_ok());
+        }
+        assert_eq!(server.received().len(), 2);
     }
 
     #[tokio::test]

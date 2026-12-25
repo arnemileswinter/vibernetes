@@ -15,8 +15,9 @@ use crate::remote::{CallError, Remote};
 use crate::settle::Asker;
 
 const MAX_CACHED_ANSWERS: usize = 8192;
-/// Answers about longer attributes than this are not kept: a client chooses their length.
-const MAX_CACHED_ATTRIBUTES: usize = 10_000;
+/// Bytes of a question with its answer; longer ones are not kept. A client chooses most
+/// of the question: its names, groups and extra fields as well as what it asks for.
+const MAX_CACHED_BYTES: usize = 10_000;
 
 const REQUEST: &str = "request";
 
@@ -261,20 +262,6 @@ fn wire_spec(spec: Value, version: ReviewVersion) -> Value {
     Value::Object(wire)
 }
 
-fn cacheable(attributes: &Attributes<'_>) -> bool {
-    let chosen = [
-        attributes.namespace,
-        attributes.verb,
-        attributes.api_group,
-        attributes.api_version,
-        attributes.resource,
-        attributes.subresource,
-        attributes.name,
-        attributes.path,
-    ];
-    chosen.iter().map(|text| text.len()).sum::<usize>() < MAX_CACHED_ATTRIBUTES
-}
-
 /// What a webhook answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Answer {
@@ -353,7 +340,7 @@ struct Shared {
 }
 
 impl Shared {
-    async fn ask(&self, key: String, cacheable: bool) -> Result<Answer, Unanswered> {
+    async fn ask(&self, key: String) -> Result<Answer, Unanswered> {
         let version = self.settings.version;
         let body = format!(
             r#"{{"apiVersion":"{}","kind":"SubjectAccessReview","metadata":{{}},"spec":{key},"status":{{"allowed":false}}}}"#,
@@ -368,7 +355,7 @@ impl Shared {
                 error => Unanswered::Failed(error.to_string()),
             })?;
         let answer = answer(&body, version).map_err(Unanswered::Failed)?;
-        if cacheable {
+        if key.len() + answer.reason.len() <= MAX_CACHED_BYTES {
             let ttl = match answer.decision {
                 Decision::Allow => self.settings.authorized_ttl,
                 Decision::Deny | Decision::NoOpinion => self.settings.unauthorized_ttl,
@@ -421,8 +408,7 @@ impl Authorizer for WebhookAuthorizer {
         let answer = self.shared.answers.get(&key).map(Ok).or_else(|| {
             self.asker.ask(&key, || {
                 let (shared, key) = (Arc::clone(&self.shared), key.clone());
-                let cacheable = cacheable(attributes);
-                async move { shared.ask(key, cacheable).await }
+                async move { shared.ask(key).await }
             })
         });
         match answer {

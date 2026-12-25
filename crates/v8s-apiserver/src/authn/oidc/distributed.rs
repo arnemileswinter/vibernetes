@@ -19,6 +19,8 @@ use crate::remote::{Bearer, bearer};
 
 const MAX_ISSUERS: usize = 32;
 const MAX_CACHED_CLAIMS: usize = 1024;
+/// Bytes of a claim; a longer one is not kept.
+const MAX_CACHED_BYTES: usize = 16 * 1024;
 /// How long a claim holds before its source is asked again.
 const CACHE_TTL: Duration = Duration::from_secs(10);
 
@@ -143,7 +145,9 @@ impl Resolver {
         let value = claims
             .remove(claim)
             .ok_or_else(|| failed("the token of the source does not hold the claim".to_owned()))?;
-        self.resolved.put(key, value.clone(), CACHE_TTL);
+        if value.to_string().len() <= MAX_CACHED_BYTES {
+            self.resolved.put(key, value.clone(), CACHE_TTL);
+        }
         Ok(value)
     }
 }

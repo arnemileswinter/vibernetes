@@ -495,6 +495,21 @@ async fn groups_from_their_source() {
     issuer.put(GROUPS, Value::String(foreign));
     assert!(decide(source("foreign-key")).await.is_err());
 
+    issuer.put(GROUPS, groups(json!({"groups": ["a".repeat(20_000)]})));
+    let asked = || {
+        issuer
+            .server
+            .received()
+            .iter()
+            .filter(|r| r.path == GROUPS)
+            .count()
+    };
+    let before = asked();
+    for _ in 0..2 {
+        assert!(decide(source("long")).await.is_ok());
+    }
+    assert_eq!(asked() - before, 2, "a long claim is not cached");
+
     let mut own = source("not-asked");
     own["groups"] = json!(["own"]);
     assert_eq!(decide(own).await, Ok(Some(user("jane", &["own"]))));

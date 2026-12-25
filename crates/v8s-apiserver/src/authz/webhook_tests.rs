@@ -211,7 +211,7 @@ async fn the_webhook_decides_and_its_answers_are_kept() {
     assert_eq!(received[0].body["kind"], "SubjectAccessReview");
 
     let jane = user("jane", &[]);
-    let long = "x".repeat(MAX_CACHED_ATTRIBUTES);
+    let long = "x".repeat(MAX_CACHED_BYTES);
     let attributes = Attributes {
         name: &long,
         ..resource(&jane, "get", "", "pods")
@@ -220,6 +220,13 @@ async fn the_webhook_decides_and_its_answers_are_kept() {
         assert!(decide(&webhook, &attributes).await.is_allowed());
     }
     assert_eq!(server.received().len(), 5, "long attributes are not kept");
+
+    let jane = user("jane", &[&long]);
+    for _ in 0..2 {
+        let authorization = decide(&webhook, &resource(&jane, "get", "", "pods")).await;
+        assert!(authorization.is_allowed());
+    }
+    assert_eq!(server.received().len(), 7, "nor are long groups");
 }
 
 #[tokio::test]

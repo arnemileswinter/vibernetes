@@ -13,7 +13,6 @@ use v8s_api::value::{Map, Value};
 use super::access::{default_to, existing_mut, field, list, list_mut, string, strings};
 use super::apimachinery::{label_selector, qualified_name};
 
-#[cfg(test)]
 pub(super) const GROUP: &str = "admissionregistration.k8s.io";
 pub(super) const FAILURE_POLICIES: [&str; 2] = ["Fail", "Ignore"];
 pub(super) const MATCH_POLICIES: [&str; 2] = ["Equivalent", "Exact"];

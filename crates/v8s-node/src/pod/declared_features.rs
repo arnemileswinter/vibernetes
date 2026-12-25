@@ -48,9 +48,7 @@ fn needed_for_update(old: &Pod, new: &Pod) -> Vec<&'static str> {
         .iter()
         .flatten()
         .zip(new.init_containers.iter().flatten())
-        .any(|(before, after)| {
-            !is_restartable_init(before) && before.resources != after.resources
-        });
+        .any(|(before, after)| !is_restartable_init(before) && before.resources != after.resources);
     if resized_init {
         needed.push(INIT_CONTAINER_RESIZE);
     }

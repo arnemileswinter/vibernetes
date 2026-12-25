@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 
 use bytes::Bytes;
 use v8s_api::client::{
-    BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, Result,
-    WatchOptions, WatchStream, WriteOptions,
+    BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, Result, WatchOptions,
+    WatchStream, WriteOptions,
 };
 use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::status::Status;
@@ -176,7 +176,10 @@ mod tests {
     async fn calls_fail_until_the_client_is_handed_over_and_reach_it_after() {
         let nodes = ResourceScope::all(GroupVersionResource::from_static("", "v1", "nodes"));
         let late = Late::default();
-        let before = late.list(&nodes, &ListOptions::default()).await.unwrap_err();
+        let before = late
+            .list(&nodes, &ListOptions::default())
+            .await
+            .unwrap_err();
         assert_eq!(before.reason, Reason::ServiceUnavailable);
         let before = late
             .create(&nodes, Bytes::from_static(b"{}"), &WriteOptions::default())

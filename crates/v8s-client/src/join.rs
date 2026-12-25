@@ -283,8 +283,7 @@ impl Join {
         let network_current = match stored {
             Some(stored) => stored,
             None => {
-                identity::request(&client, &self.dir, Kind::Network, &node, client.trust())
-                    .await?
+                identity::request(&client, &self.dir, Kind::Network, &node, client.trust()).await?
             }
         };
         let mut config = Config::new(first, trust, network_current.credentials());

@@ -287,7 +287,11 @@ fn mapped(
     claim: &str,
 ) -> Result<Option<Quantity>, String> {
     let device = &result.device;
-    let Some(key) = mapping.capacity_key.as_deref().filter(|key| !key.is_empty()) else {
+    let Some(key) = mapping
+        .capacity_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+    else {
         return Ok(mapping.device_multiplier.clone());
     };
     let Some(consumed) = &result.consumed_capacity else {
@@ -336,7 +340,9 @@ fn users<'a>(
 ) -> Vec<&'a str> {
     let mut names: Vec<&str> = match used.users {
         Users::Mapped(mappings) => {
-            let serving = mappings.iter().filter(|(request, _)| *request == result.request);
+            let serving = mappings
+                .iter()
+                .filter(|(request, _)| *request == result.request);
             let named = |name: &str| pod.containers.iter().find(|c| &*c.name == name);
             serving
                 .filter_map(|(_, container)| named(container))
@@ -379,7 +385,9 @@ pub fn entries<'d>(
             let Some(takes) = device(result) else {
                 continue;
             };
-            let group = groups.entry((used.uid, users(pod, used, result))).or_default();
+            let group = groups
+                .entry((used.uid, users(pod, used, result)))
+                .or_default();
             for (resource, taken) in takes {
                 if let Some(mapping) = &taken.mapping
                     && let Some(quantity) = mapped(resource, mapping, result, used.claim)?
@@ -592,7 +600,10 @@ mod tests {
 
     #[test]
     fn a_device_nobody_names_is_the_pods_alone() {
-        let pod = shape(json!({"containers": [container("a", "1Gi", &[])]}), json!({}));
+        let pod = shape(
+            json!({"containers": [container("a", "1Gi", &[])]}),
+            json!({}),
+        );
         assert_eq!(
             computed(&pod, &[result("dev", json!({}))], &cpu_and_memory()).unwrap(),
             json!([{
@@ -674,14 +685,20 @@ mod tests {
 
     #[test]
     fn a_mapping_takes_the_share_that_the_allocation_consumes() {
-        let pod = shape(json!({"containers": [container("a", "1Gi", &[])]}), json!({}));
+        let pod = shape(
+            json!({"containers": [container("a", "1Gi", &[])]}),
+            json!({}),
+        );
         let cpu = |mapping: Value, consumed: Value| {
             let takes = takes(json!({"cpu": {"mapping": mapping}}));
             let result = result("dev", json!({"consumedCapacity": consumed}));
             computed(&pod, &[result], &takes).map(|written| written[0]["requests"]["cpu"].clone())
         };
         let cores = json!({"capacityKey": "cores", "capacityMultiplier": "250m"});
-        assert_eq!(cpu(cores.clone(), json!({"cores": "8"})).unwrap(), json!("2"));
+        assert_eq!(
+            cpu(cores.clone(), json!({"cores": "8"})).unwrap(),
+            json!("2")
+        );
         // The key may be spelled with the driver in front, on either side.
         let qualified = json!({format!("{DRIVER}/cores"): "8"});
         assert_eq!(cpu(cores.clone(), qualified).unwrap(), json!("2"));
@@ -689,10 +706,16 @@ mod tests {
         assert_eq!(cpu(asking, json!({"cores": "3"})).unwrap(), json!("3"));
         let foreign = json!({"capacityKey": "other.example.com/cores"});
         assert_eq!(cpu(foreign, json!({"cores": "3"})).unwrap(), Value::Null);
-        assert_eq!(cpu(cores.clone(), json!({"memory": "1Gi"})).unwrap(), Value::Null);
+        assert_eq!(
+            cpu(cores.clone(), json!({"memory": "1Gi"})).unwrap(),
+            Value::Null
+        );
 
         let negative = cpu(cores.clone(), json!({"cores": "-1"})).unwrap_err();
-        assert!(negative.contains("must not be negative, got -1"), "{negative}");
+        assert!(
+            negative.contains("must not be negative, got -1"),
+            "{negative}"
+        );
         let takes = takes(json!({"cpu": {"mapping": cores}}));
         let unknown = computed(&pod, &[result("dev", json!({}))], &takes).unwrap_err();
         assert_eq!(
@@ -704,9 +727,15 @@ mod tests {
 
     #[test]
     fn devices_for_administrative_access_take_nothing() {
-        let pod = shape(json!({"containers": [container("a", "1Gi", &["dev"])]}), json!({}));
+        let pod = shape(
+            json!({"containers": [container("a", "1Gi", &["dev"])]}),
+            json!({}),
+        );
         let admin = result("dev", json!({"adminAccess": true}));
-        assert_eq!(computed(&pod, &[admin], &cpu_and_memory()).unwrap(), json!([]));
+        assert_eq!(
+            computed(&pod, &[admin], &cpu_and_memory()).unwrap(),
+            json!([])
+        );
     }
 
     #[test]
@@ -715,7 +744,10 @@ mod tests {
             {"containerName": "", "requests": {"cpu": "2", "memory": "1Gi"}},
             {"containerName": "a", "requests": {"memory": "1Gi"}},
         ]});
-        let pod = shape(json!({"containers": [container("a", "1Gi", &[])]}), recorded);
+        let pod = shape(
+            json!({"containers": [container("a", "1Gi", &[])]}),
+            recorded,
+        );
         assert!(pod.has_recorded());
         // As the pod's requests are worked out: the spec and the pod's entry.
         let asked = Resources {

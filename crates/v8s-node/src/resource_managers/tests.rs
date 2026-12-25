@@ -38,7 +38,10 @@ impl Machine {
         for cpu in 0..8 {
             let topology = format!("cpu/cpu{cpu}/topology");
             write(format!("{topology}/core_id"), ((cpu % 4) / 2).to_string());
-            write(format!("{topology}/physical_package_id"), (cpu / 4).to_string());
+            write(
+                format!("{topology}/physical_package_id"),
+                (cpu / 4).to_string(),
+            );
         }
         for node in 0..2 {
             let first = node * 4;
@@ -243,10 +246,16 @@ fn the_kubelets_flags_set_the_policies() {
         ("cpu-manager-policy-options", "full-pcpus-only=true"),
         ("memory-manager-policy", "Static"),
         ("topology-manager-policy", "single-numa-node"),
-        ("topology-manager-policy-options", "max-allowable-numa-nodes=16"),
+        (
+            "topology-manager-policy-options",
+            "max-allowable-numa-nodes=16",
+        ),
         ("topology-manager-scope", "pod"),
         ("reserved-cpus", "0-1"),
-        ("reserved-memory", "0:memory=1Gi,hugepages-2Mi=64Mi;1:memory=512Mi"),
+        (
+            "reserved-memory",
+            "0:memory=1Gi,hugepages-2Mi=64Mi;1:memory=512Mi",
+        ),
         ("reserved-memory", "2:memory=1Gi"),
     ] {
         assert!(Policies::FLAGS.contains(&name));
@@ -274,7 +283,11 @@ fn the_kubelets_flags_set_the_policies() {
         },
     };
     assert_eq!(policies, expected);
-    assert!(policies.set("cpu-manager-policy-options", "align-by-socket=true").is_err());
+    assert!(
+        policies
+            .set("cpu-manager-policy-options", "align-by-socket=true")
+            .is_err()
+    );
     assert!(policies.set("reserved-memory", "0:cpu=1").is_err());
     assert!(policies.set("reserved-memory", "0=1Gi").is_err());
     assert!(policies.set("reserved-memory", "x:memory=1Gi").is_err());

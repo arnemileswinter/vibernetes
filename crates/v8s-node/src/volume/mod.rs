@@ -28,10 +28,10 @@ use k8s_openapi::api::core::v1::{
     ConfigMap, Container, DownwardAPIVolumeFile, KeyToPath, PersistentVolumeSpec, Pod,
     ProjectedVolumeSource, Secret, ServiceAccountTokenProjection, Volume,
 };
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity as ApiQuantity;
 use serde_json::{Value, json};
 use v8s_api::client::{Client, WriteOptions};
 use v8s_api::ident::ResourceScope;
-use k8s_openapi::apimachinery::pkg::api::resource::Quantity as ApiQuantity;
 use v8s_api::quantity::Quantity;
 
 use self::atomic_writer::{AtomicWriter, FileProjection};

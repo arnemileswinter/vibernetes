@@ -298,7 +298,10 @@ async fn a_plugin_registers_on_the_socket_and_its_devices_are_the_nodes_capacity
     register(&node, request("gpu.sock", GPU)).await.unwrap();
     lists
         .send(v1beta1::ListAndWatchResponse {
-            devices: vec![device("gpu-0", true, Some(0)), device("gpu-1", true, Some(1))],
+            devices: vec![
+                device("gpu-0", true, Some(0)),
+                device("gpu-1", true, Some(1)),
+            ],
         })
         .await
         .unwrap();
@@ -311,7 +314,10 @@ async fn a_plugin_registers_on_the_socket_and_its_devices_are_the_nodes_capacity
 
     lists
         .send(v1beta1::ListAndWatchResponse {
-            devices: vec![device("gpu-0", true, Some(0)), device("gpu-1", false, Some(1))],
+            devices: vec![
+                device("gpu-0", true, Some(0)),
+                device("gpu-1", false, Some(1)),
+            ],
         })
         .await
         .unwrap();
@@ -375,8 +381,14 @@ async fn registrations_that_cannot_be_served_are_refused() {
     for (bad, why) in [
         (old, "version"),
         (request("gpu.sock", "cpu"), "a native resource"),
-        (request("gpu.sock", "kubernetes.io/gpu"), "a reserved domain"),
-        (request("../gpu.sock", GPU), "a socket outside the directory"),
+        (
+            request("gpu.sock", "kubernetes.io/gpu"),
+            "a reserved domain",
+        ),
+        (
+            request("../gpu.sock", GPU),
+            "a socket outside the directory",
+        ),
         (request("kubelet.sock", GPU), "the agent's own socket"),
     ] {
         let refused = register(&node, bad).await.unwrap_err();
@@ -404,7 +416,10 @@ async fn containers_get_their_own_devices_and_what_the_plugin_says_they_need() {
         .with_gpus(&["gpu-0", "gpu-1", "gpu-2"], FakePlugin::default())
         .await;
     let first = pod("a", &json!([]), &json!([wants("main", 2)]));
-    node.manager.admit(&first, &[], &BTreeMap::new()).await.unwrap();
+    node.manager
+        .admit(&first, &[], &BTreeMap::new())
+        .await
+        .unwrap();
     assert_eq!(ids(&node, "a", "main"), ["gpu-0", "gpu-1"]);
     assert_eq!(*plugin.allocated.lock().unwrap(), [["gpu-0", "gpu-1"]]);
 
@@ -425,17 +440,27 @@ async fn containers_get_their_own_devices_and_what_the_plugin_says_they_need() {
     assert_eq!(got.cdi_devices, ["example.com/gpu=gpu-0"]);
 
     // Admitting again changes nothing and asks the plugin nothing.
-    node.manager.admit(&first, &[], &BTreeMap::new()).await.unwrap();
+    node.manager
+        .admit(&first, &[], &BTreeMap::new())
+        .await
+        .unwrap();
     assert_eq!(plugin.allocated.lock().unwrap().len(), 1);
 
     let second = pod("b", &json!([]), &json!([wants("main", 2)]));
-    let refused = node.manager.admit(&second, &["a"], &BTreeMap::new()).await.unwrap_err();
+    let refused = node
+        .manager
+        .admit(&second, &["a"], &BTreeMap::new())
+        .await
+        .unwrap_err();
     assert_eq!(
         refused,
         "requested number of devices unavailable for example.com/gpu. Requested: 2, Available: 1"
     );
     // Once the first pod is gone its devices are free.
-    node.manager.admit(&second, &[], &BTreeMap::new()).await.unwrap();
+    node.manager
+        .admit(&second, &[], &BTreeMap::new())
+        .await
+        .unwrap();
     assert_eq!(ids(&node, "b", "main"), ["gpu-0", "gpu-1"]);
     assert!(ids(&node, "a", "main").is_empty());
 }
@@ -444,12 +469,19 @@ async fn containers_get_their_own_devices_and_what_the_plugin_says_they_need() {
 async fn a_container_without_its_devices_does_not_start() {
     let mut node = Node::new();
     let _plugged = node.with_gpus(&["gpu-0"], FakePlugin::default()).await;
-    let unadmitted = pod("a", &json!([]), &json!([wants("main", 1), {"name": "plain"}]));
+    let unadmitted = pod(
+        "a",
+        &json!([]),
+        &json!([wants("main", 1), {"name": "plain"}]),
+    );
     let refused = node
         .manager
         .container_devices(&unadmitted, container(&unadmitted, "main"))
         .unwrap_err();
-    assert_eq!(refused, "container main holds no devices of example.com/gpu");
+    assert_eq!(
+        refused,
+        "container main holds no devices of example.com/gpu"
+    );
     let plain = node
         .manager
         .container_devices(&unadmitted, container(&unadmitted, "plain"))
@@ -470,7 +502,10 @@ async fn devices_of_init_containers_go_on_to_the_containers_that_follow() {
         &json!([wants("setup", 2), sidecar]),
         &json!([wants("main", 2)]),
     );
-    node.manager.admit(&the_pod, &[], &BTreeMap::new()).await.unwrap();
+    node.manager
+        .admit(&the_pod, &[], &BTreeMap::new())
+        .await
+        .unwrap();
     assert_eq!(ids(&node, "a", "setup"), ["gpu-0", "gpu-1"]);
     // The sidecar keeps running: its device is its own from then on.
     assert_eq!(ids(&node, "a", "sidecar"), ["gpu-0"]);
@@ -490,7 +525,10 @@ async fn the_plugins_choice_and_its_wish_to_hear_of_starts_are_honoured() {
     };
     let (plugin, _lists) = node.with_gpus(&["gpu-0", "gpu-1", "gpu-2"], choosy).await;
     let the_pod = pod("a", &json!([]), &json!([wants("main", 1)]));
-    node.manager.admit(&the_pod, &[], &BTreeMap::new()).await.unwrap();
+    node.manager
+        .admit(&the_pod, &[], &BTreeMap::new())
+        .await
+        .unwrap();
     assert_eq!(ids(&node, "a", "main"), ["gpu-2"]);
     node.manager
         .pre_start(&the_pod, container(&the_pod, "main"))
@@ -508,7 +546,11 @@ async fn a_plugin_that_refuses_keeps_the_pod_out() {
     };
     let _plugged = node.with_gpus(&["gpu-0"], broken).await;
     let the_pod = pod("a", &json!([]), &json!([wants("main", 1)]));
-    let refused = node.manager.admit(&the_pod, &[], &BTreeMap::new()).await.unwrap_err();
+    let refused = node
+        .manager
+        .admit(&the_pod, &[], &BTreeMap::new())
+        .await
+        .unwrap_err();
     assert!(refused.contains("refused to allocate"), "{refused}");
     assert!(node.manager.held().is_empty());
 }
@@ -516,9 +558,14 @@ async fn a_plugin_that_refuses_keeps_the_pod_out() {
 #[tokio::test]
 async fn allocations_outlive_the_agent() {
     let mut node = Node::new();
-    let _plugged = node.with_gpus(&["gpu-0", "gpu-1"], FakePlugin::default()).await;
+    let _plugged = node
+        .with_gpus(&["gpu-0", "gpu-1"], FakePlugin::default())
+        .await;
     let the_pod = pod("a", &json!([]), &json!([wants("main", 1)]));
-    node.manager.admit(&the_pod, &[], &BTreeMap::new()).await.unwrap();
+    node.manager
+        .admit(&the_pod, &[], &BTreeMap::new())
+        .await
+        .unwrap();
     assert!(node.dir().join(checkpoint::FILE).exists());
 
     let node = node.restarted();
@@ -531,9 +578,16 @@ async fn allocations_outlive_the_agent() {
         .unwrap();
     assert_eq!(got.cdi_devices, ["example.com/gpu=gpu-0"]);
     // The pod that runs keeps its device; another finds none.
-    node.manager.admit(&the_pod, &[], &BTreeMap::new()).await.unwrap();
+    node.manager
+        .admit(&the_pod, &[], &BTreeMap::new())
+        .await
+        .unwrap();
     let other = pod("b", &json!([]), &json!([wants("main", 1)]));
-    let refused = node.manager.admit(&other, &["a"], &BTreeMap::new()).await.unwrap_err();
+    let refused = node
+        .manager
+        .admit(&other, &["a"], &BTreeMap::new())
+        .await
+        .unwrap_err();
     assert!(refused.ends_with("Requested: 1, Available: 0"), "{refused}");
 }
 
@@ -593,7 +647,13 @@ async fn devices_come_from_the_numa_nodes_asked_for_where_they_are() {
         .hints("a", container(&two, "main"), &[0b01, 0b10, 0b11]);
     let hints: Vec<Vec<(Option<Mask>, bool)>> = hints
         .into_iter()
-        .map(|hints| hints.unwrap().iter().map(|h| (h.nodes, h.preferred)).collect())
+        .map(|hints| {
+            hints
+                .unwrap()
+                .iter()
+                .map(|h| (h.nodes, h.preferred))
+                .collect()
+        })
         .collect();
     assert_eq!(hints, [[(Some(0b10), true), (Some(0b11), false)]]);
 

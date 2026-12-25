@@ -245,6 +245,7 @@ fn state<'a>(status: &'a str, reason: &'a str, message: &'a str) -> Condition<'a
         status,
         reason,
         message,
+        observed_generation: None,
     }
 }
 

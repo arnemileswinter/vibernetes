@@ -41,11 +41,10 @@ impl Reserved {
             if !matches!(name, "cpu" | "memory" | "ephemeral-storage" | "pid") {
                 return Err(format!("cannot reserve {name:?} resource"));
             }
-            let quantity: Quantity = value.parse().map_err(|_| {
-                format!("failed to parse quantity {value:?} for {name:?} resource")
-            })?;
-            let negative =
-                || format!("resource quantity for {name:?} cannot be negative: {value}");
+            let quantity: Quantity = value
+                .parse()
+                .map_err(|_| format!("failed to parse quantity {value:?} for {name:?} resource"))?;
+            let negative = || format!("resource quantity for {name:?} cannot be negative: {value}");
             let whole = u64::try_from(quantity.value()).map_err(|_| negative())?;
             match name {
                 "cpu" => {
@@ -164,7 +163,11 @@ impl Config {
         let memory = machine.memory_bytes;
         let storage = machine.ephemeral_storage_bytes;
         let mut checked = vec![
-            ("cpu", kept(|r| r.cpu_millis), u64::from(machine.cpus) * 1000),
+            (
+                "cpu",
+                kept(|r| r.cpu_millis),
+                u64::from(machine.cpus) * 1000,
+            ),
             (
                 "memory",
                 kept(|r| r.memory_bytes).saturating_add(evicted(Signal::MemoryAvailable, memory)),
@@ -256,7 +259,9 @@ mod tests {
     fn reservations_are_read_as_the_kubelet_reads_them() {
         let mut reserved = Reserved::default();
         reserved.set("cpu=200m,memory=500Mi").unwrap();
-        reserved.set("ephemeral-storage=1Gi,pid=1000,cpu=1").unwrap();
+        reserved
+            .set("ephemeral-storage=1Gi,pid=1000,cpu=1")
+            .unwrap();
         let expected = Reserved {
             cpu_millis: 1000,
             memory_bytes: 500 << 20,
@@ -281,6 +286,8 @@ mod tests {
             cpus: 2,
             memory_bytes: 1 << 30,
             ephemeral_storage_bytes: 10 << 30,
+            hugepages: Vec::new(),
+            swap_bytes: 0,
             machine_id: String::new(),
             system_uuid: String::new(),
             boot_id: String::new(),

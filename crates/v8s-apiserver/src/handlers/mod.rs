@@ -54,8 +54,7 @@ use crate::registry::{
 use crate::request_info::RequestInfo;
 use crate::resource_metrics::ResourceMetrics;
 use crate::serve::{
-    Answered, Body, BodyError, BoxError, ConnectionInfo, Handler, MAX_REQUEST_BODY, full,
-    read_body,
+    Answered, Body, BodyError, BoxError, ConnectionInfo, Handler, MAX_REQUEST_BODY, full, read_body,
 };
 use crate::streaming::Streaming;
 use crate::version;
@@ -193,11 +192,7 @@ impl Rendering<'_> {
     /// states the length of the list ahead of its items, so every item is encoded to be
     /// measured; what the request then holds of them is bounded, and the rest is
     /// encoded again when its turn to be sent comes.
-    fn protobuf_list(
-        &self,
-        items: Vec<Bytes>,
-        meta: &ListMeta,
-    ) -> Result<Response<Body>, Status> {
+    fn protobuf_list(&self, items: Vec<Bytes>, meta: &ListMeta) -> Result<Response<Body>, Status> {
         let gvk = &self.resource.gvk;
         let kind = format!("{}List", gvk.kind);
         let unacceptable = || Status::not_acceptable(&[JSON]);
@@ -259,7 +254,11 @@ impl Rendering<'_> {
         }
         let gvk = &self.resource.gvk;
         let (group, list_version, kind) = match metadata {
-            Some(version) => ("meta.k8s.io", version, "PartialObjectMetadataList".to_owned()),
+            Some(version) => (
+                "meta.k8s.io",
+                version,
+                "PartialObjectMetadataList".to_owned(),
+            ),
             None => (&*gvk.group, &*gvk.version, format!("{}List", gvk.kind)),
         };
         let list_api_version = v8s_api::ident::api_version(group, list_version);
@@ -321,7 +320,12 @@ impl Rendering<'_> {
                     "metadata": meta,
                 });
                 let head = opening(&head, "items", self.pretty)?;
-                (Shape::Metadata { version }, head, closing(self.pretty), JSON)
+                (
+                    Shape::Metadata { version },
+                    head,
+                    closing(self.pretty),
+                    JSON,
+                )
             }
             (None, Transform::Table) => {
                 let head = table::head(self.resource, &meta, version);
@@ -853,7 +857,14 @@ impl Handler for Api {
                 tracing::info!(%reason, peer = %connection.remote_addr, "authentication failed");
                 let nobody = UserInfo::default();
                 let code = StatusCode::UNAUTHORIZED;
-                self.record(&parts, &info, Actor::only(&nobody), &connection, received, code);
+                self.record(
+                    &parts,
+                    &info,
+                    Actor::only(&nobody),
+                    &connection,
+                    received,
+                    code,
+                );
                 return error(&Status::unauthorized("Unauthorized"));
             }
         };
@@ -1071,14 +1082,14 @@ impl Shape {
             Self::Stored if !pretty => return Ok(item.clone()),
             Self::Stored => serde_json::from_slice(item)?,
             Self::Metadata { version } => {
-                table::metadata(item, *version).map_err(|status| status.message)?
+                table::metadata(item, version).map_err(|status| status.message)?
             }
             Self::Rows {
                 resource,
                 include,
                 version,
                 now,
-            } => table::row(resource, item, *include, *version, *now)
+            } => table::row(resource, item, *include, version, *now)
                 .map_err(|status| status.message)?,
             Self::Protobuf {
                 encodings,
@@ -1202,10 +1213,7 @@ async fn feed(
     put(sender, out.freeze()).await
 }
 
-async fn put(
-    sender: &mpsc::Sender<Result<Bytes, BoxError>>,
-    part: Bytes,
-) -> Result<(), BoxError> {
+async fn put(sender: &mpsc::Sender<Result<Bytes, BoxError>>, part: Bytes) -> Result<(), BoxError> {
     let gone = |_| BoxError::from("the client of a list has gone");
     sender.send(Ok(part)).await.map_err(gone)
 }

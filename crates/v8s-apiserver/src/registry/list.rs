@@ -217,9 +217,7 @@ fn unreadable(error: &RangeError, pinned: Option<u64>, continued: bool) -> Statu
             "too old resource version: {} ({current})",
             pinned.unwrap_or_default()
         )),
-        RangeError::FutureRevision { current } => {
-            too_large(pinned.unwrap_or_default(), *current)
-        }
+        RangeError::FutureRevision { current } => too_large(pinned.unwrap_or_default(), *current),
     }
 }
 

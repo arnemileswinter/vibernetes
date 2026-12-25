@@ -255,7 +255,9 @@ pub fn normalize_scores(scores: &[Option<i64>]) -> Vec<i64> {
         .map(|score| match score {
             None => 0,
             Some(_) if max == 0 => MAX_NODE_SCORE,
-            Some(score) => MAX_NODE_SCORE.saturating_mul(max.saturating_add(min).saturating_sub(*score)) / max,
+            Some(score) => {
+                MAX_NODE_SCORE.saturating_mul(max.saturating_add(min).saturating_sub(*score)) / max
+            }
         })
         .collect()
 }

@@ -164,8 +164,8 @@ fn hugepage_request(pod: &Pod, name: &str) -> i64 {
             peak = peak.max(sidecars.saturating_add(own(container)));
         }
     }
-    let extra = super::extra_resources::of_pod(pod)
-        .map_or(0, |extra| amount(Some(&extra.requests), name));
+    let extra =
+        super::extra_resources::of_pod(pod).map_or(0, |extra| amount(Some(&extra.requests), name));
     spec.containers
         .iter()
         .map(own)

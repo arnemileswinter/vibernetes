@@ -115,7 +115,8 @@ impl Cluster {
     /// Has `n1` say that it applies what a pod's status says the pod's devices take.
     async fn declare_extra_resources(&self) {
         let target = ResourceRef::cluster(NODES, "n1").subresource("status");
-        let features = json!({"status": {"declaredFeatures": ["DRAExtraNodeAllocatableResources"]}});
+        let features =
+            json!({"status": {"declaredFeatures": ["DRAExtraNodeAllocatableResources"]}});
         let options = WriteOptions::default();
         let patch = Patch::merge(features.to_string());
         self.client.patch(&target, patch, &options).await.unwrap();
@@ -345,7 +346,8 @@ async fn extended_resources_are_served_by_devices() {
 
 #[tokio::test(start_paused = true)]
 async fn what_devices_take_of_the_node_is_written_and_counted() {
-    let device = json!({"nodeAllocatableResources": {"cpu": {"mapping": {"deviceMultiplier": "2"}}}});
+    let device =
+        json!({"nodeAllocatableResources": {"cpu": {"mapping": {"deviceMultiplier": "2"}}}});
     let cluster = Cluster::start(3, device).await;
     cluster.pod_with_claim("p", "c").await;
     let why = cluster.not_scheduled("p", "Unschedulable").await;

@@ -52,7 +52,8 @@ pub struct Schedule {
 }
 
 fn field(text: &str, name: &str, lowest: u32, highest: u32) -> Result<u64, String> {
-    let wrong = || format!("{name} {text:?}: *, a number from {lowest} to {highest}, a-b, a list, /step");
+    let wrong =
+        || format!("{name} {text:?}: *, a number from {lowest} to {highest}, a-b, a list, /step");
     let number = |digits: &str| {
         let number = digits.parse::<u32>().ok();
         number
@@ -229,7 +230,9 @@ fn prune(dir: &Path, keep: usize, now: SystemTime) -> std::io::Result<usize> {
 }
 
 fn seconds(time: SystemTime) -> u64 {
-    time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Saves one snapshot of the server on `settings.data_dir` and returns its file, its
@@ -296,7 +299,10 @@ mod tests {
         assert_eq!(date(19_782), (2024, 2, 29));
         assert_eq!(date(19_783), (2024, 3, 1));
         assert_eq!(date(20_088), (2024, 12, 31));
-        assert_eq!(name(MARCH_2024 + 13 * 3600 + 5 * 60 + 9), "20240301T130509Z.snap");
+        assert_eq!(
+            name(MARCH_2024 + 13 * 3600 + 5 * 60 + 9),
+            "20240301T130509Z.snap"
+        );
     }
 
     #[test]
@@ -304,9 +310,15 @@ mod tests {
         let twice = schedule(DEFAULT_SCHEDULE);
         assert_eq!(twice, Schedule::default());
         assert_eq!(twice.next(MARCH_2024), Some(MARCH_2024 + 12 * 3600));
-        assert_eq!(twice.next(MARCH_2024 + 12 * 3600 - 1), Some(MARCH_2024 + 12 * 3600));
+        assert_eq!(
+            twice.next(MARCH_2024 + 12 * 3600 - 1),
+            Some(MARCH_2024 + 12 * 3600)
+        );
         assert_eq!(twice.next(MARCH_2024 + 12 * 3600), Some(MARCH_2024 + DAY));
-        assert_eq!(twice.next(MARCH_2024 + 12 * 3600 + 59), Some(MARCH_2024 + DAY));
+        assert_eq!(
+            twice.next(MARCH_2024 + 12 * 3600 + 59),
+            Some(MARCH_2024 + DAY)
+        );
     }
 
     #[test]
@@ -314,8 +326,14 @@ mod tests {
         let at = |text: &str, after: u64| schedule(text).next(after).unwrap() - MARCH_2024;
         assert_eq!(at("*/15 * * * *", MARCH_2024 + 60), 15 * 60);
         assert_eq!(at("5,35 9-17 * * *", MARCH_2024), 9 * 3600 + 5 * 60);
-        assert_eq!(at("5,35 9-17 * * *", MARCH_2024 + 17 * 3600 + 35 * 60), DAY + 9 * 3600 + 300);
-        assert_eq!(at("30 20/2 * * *", MARCH_2024 + 21 * 3600), 22 * 3600 + 30 * 60);
+        assert_eq!(
+            at("5,35 9-17 * * *", MARCH_2024 + 17 * 3600 + 35 * 60),
+            DAY + 9 * 3600 + 300
+        );
+        assert_eq!(
+            at("30 20/2 * * *", MARCH_2024 + 21 * 3600),
+            22 * 3600 + 30 * 60
+        );
         // Days of the month, months, and days of the week; Sunday is 0 and 7.
         assert_eq!(at("0 0 15 * *", MARCH_2024), 14 * DAY);
         assert_eq!(at("0 0 1 1 *", MARCH_2024), 306 * DAY);
@@ -325,7 +343,10 @@ mod tests {
         // With both kinds of day named, either counts.
         assert_eq!(at("0 0 15 * 0", MARCH_2024), 2 * DAY);
         // A day that only leap years have.
-        assert_eq!(date(schedule("0 0 29 2 *").next(MARCH_2024).unwrap() / DAY), (2028, 2, 29));
+        assert_eq!(
+            date(schedule("0 0 29 2 *").next(MARCH_2024).unwrap() / DAY),
+            (2028, 2, 29)
+        );
     }
 
     #[test]

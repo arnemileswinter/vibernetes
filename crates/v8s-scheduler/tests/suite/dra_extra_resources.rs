@@ -21,7 +21,10 @@ fn node(features: &[&str], allocatable: Value) -> NodeInfo {
 }
 
 fn roomy() -> NodeInfo {
-    node(&[FEATURE], json!({"cpu": "8", "memory": "16Gi", "pods": "110"}))
+    node(
+        &[FEATURE],
+        json!({"cpu": "8", "memory": "16Gi", "pods": "110"}),
+    )
 }
 
 /// The class `dev`, the claim `c` with this status, and on `n1` the device `dev-0`
@@ -34,7 +37,10 @@ fn cluster(node: NodeInfo, takes: Value, claim_status: Value) -> Snapshot {
         device["capacity"] = json!({"cores": {"value": "8"}});
     }
     let objects = [
-        (Resource::Class, json!({"metadata": {"name": "dev"}, "spec": {}})),
+        (
+            Resource::Class,
+            json!({"metadata": {"name": "dev"}, "spec": {}}),
+        ),
         (
             Resource::Slice,
             json!({
@@ -86,7 +92,11 @@ fn allocated(consumed: Value, reserved_for: &[&str]) -> Value {
 }
 
 fn container(name: &str, requests: Value, uses_claim: bool) -> Value {
-    let claims = if uses_claim { json!([{"name": "dev"}]) } else { json!([]) };
+    let claims = if uses_claim {
+        json!([{"name": "dev"}])
+    } else {
+        json!([])
+    };
     json!({"name": name, "image": "img", "resources": {"requests": requests, "claims": claims}})
 }
 
@@ -110,7 +120,11 @@ fn entries(pod: &Pod, cluster: &Snapshot) -> Value {
     let cycle = Cycle::new(pod, cluster).unwrap();
     let devices = cycle.devices().unwrap();
     let placement = devices.reserve(cluster.node("n1").unwrap()).unwrap();
-    placement.extra_resources.iter().map(|e| e.json()).collect()
+    placement
+        .extra_resources
+        .iter()
+        .map(v8s_scheduler::dra::extra_resources::Entry::json)
+        .collect()
 }
 
 fn takes_cpu_and_memory() -> Value {
@@ -126,7 +140,10 @@ fn devices_without_a_cost_leave_the_status_alone() {
     assert_eq!(entries(&pod(), &cluster), json!([]));
     // Such devices need nothing of the node either.
     let plain = node(&[], json!({"cpu": "8", "memory": "16Gi", "pods": "110"}));
-    assert_eq!(filter(&pod(), &cluster_of(plain, json!({}))), (false, vec![]));
+    assert_eq!(
+        filter(&pod(), &cluster_of(plain, json!({}))),
+        (false, vec![])
+    );
 }
 
 fn cluster_of(node: NodeInfo, takes: Value) -> Snapshot {
@@ -175,7 +192,10 @@ fn a_node_has_to_say_that_it_applies_them() {
 #[test]
 fn what_devices_take_counts_against_what_the_node_has_left() {
     // One CPU of the spec and two of the device.
-    let small = node(&[FEATURE], json!({"cpu": "2", "memory": "16Gi", "pods": "110"}));
+    let small = node(
+        &[FEATURE],
+        json!({"cpu": "2", "memory": "16Gi", "pods": "110"}),
+    );
     assert_eq!(
         filter(&pod(), &cluster_of(small, takes_cpu_and_memory())),
         (true, vec!["Insufficient cpu".to_owned()])
@@ -187,7 +207,12 @@ fn what_devices_take_counts_against_what_the_node_has_left() {
         json!({"containers": [container("c", json!({"cpu": "2"}), false)]}),
         json!({}),
     );
-    let four = || node(&[FEATURE], json!({"cpu": "4", "memory": "16Gi", "pods": "110"}));
+    let four = || {
+        node(
+            &[FEATURE],
+            json!({"cpu": "4", "memory": "16Gi", "pods": "110"}),
+        )
+    };
     let busy = with_pods(four(), &[&other]);
     // Without the other pod there would be room: evicting it helps.
     assert_eq!(
@@ -198,7 +223,10 @@ fn what_devices_take_counts_against_what_the_node_has_left() {
         filter(&pod(), &cluster_of(four(), takes_cpu_and_memory())),
         (false, vec![])
     );
-    let tight = node(&[FEATURE], json!({"cpu": "8", "memory": "1Gi", "pods": "110"}));
+    let tight = node(
+        &[FEATURE],
+        json!({"cpu": "8", "memory": "1Gi", "pods": "110"}),
+    );
     assert_eq!(
         filter(&pod(), &cluster_of(tight, takes_cpu_and_memory())),
         (true, vec!["Insufficient memory".to_owned()])
@@ -207,7 +235,8 @@ fn what_devices_take_counts_against_what_the_node_has_left() {
 
 #[test]
 fn a_share_of_a_device_takes_its_share_of_the_node() {
-    let per_core = json!({"cpu": {"mapping": {"capacityKey": "cores", "capacityMultiplier": "500m"}}});
+    let per_core =
+        json!({"cpu": {"mapping": {"capacityKey": "cores", "capacityMultiplier": "500m"}}});
     let mine = allocated(json!({"cores": "4"}), &["default/pod"]);
     let cluster_with = |status: Value| cluster(roomy(), per_core.clone(), status);
     let written = entries(&pod(), &cluster_with(mine));
@@ -241,7 +270,10 @@ fn a_device_that_stands_for_a_node_resource_is_one_pods() {
         ],
     );
     let theirs = allocated(json!({"cores": "1"}), &["default/other"]);
-    assert_eq!(filter(&pod(), &cluster(roomy(), per_core.clone(), theirs)), taken);
+    assert_eq!(
+        filter(&pod(), &cluster(roomy(), per_core.clone(), theirs)),
+        taken
+    );
     // Reserved for this pod as well, the claim is taken when another pod of the node
     // uses it.
     let shared = allocated(json!({"cores": "1"}), &["default/pod", "default/other"]);
@@ -252,19 +284,31 @@ fn a_device_that_stands_for_a_node_resource_is_one_pods() {
     };
     let (other, elsewhere) = (using("default"), using("elsewhere"));
     let crowded = with_pods(roomy(), &[&other]);
-    assert_eq!(filter(&pod(), &cluster(crowded, per_core.clone(), shared.clone())), taken);
+    assert_eq!(
+        filter(&pod(), &cluster(crowded, per_core.clone(), shared.clone())),
+        taken
+    );
     let unrelated = with_pods(roomy(), &[&elsewhere]);
     assert_eq!(
-        filter(&pod(), &cluster(unrelated, per_core.clone(), shared.clone())),
+        filter(
+            &pod(),
+            &cluster(unrelated, per_core.clone(), shared.clone())
+        ),
         (false, vec![])
     );
     let mine = allocated(json!({"cores": "1"}), &["default/pod"]);
-    assert_eq!(filter(&pod(), &cluster(roomy(), per_core, mine)), (false, vec![]));
+    assert_eq!(
+        filter(&pod(), &cluster(roomy(), per_core, mine)),
+        (false, vec![])
+    );
     // Overhead is taken by every pod that uses the device.
     let overhead = json!({"memory": {"overhead": {"perPod": "1Gi"}}});
     let cluster = cluster(roomy(), overhead, shared);
     assert_eq!(filter(&pod(), &cluster), (false, vec![]));
-    assert_eq!(entries(&pod(), &cluster)[0]["requests"], json!({"memory": "1Gi"}));
+    assert_eq!(
+        entries(&pod(), &cluster)[0]["requests"],
+        json!({"memory": "1Gi"})
+    );
 }
 
 #[test]
@@ -283,7 +327,12 @@ fn an_init_container_adds_what_the_containers_after_it_do_not_cover() {
             {"containerName": "init", "requests": {"memory": "2Gi"}, "limits": {"memory": "2Gi"}},
         ])
     );
-    let three = |memory: &str| node(&[FEATURE], json!({"cpu": "8", "memory": memory, "pods": "110"}));
+    let three = |memory: &str| {
+        node(
+            &[FEATURE],
+            json!({"cpu": "8", "memory": memory, "pods": "110"}),
+        )
+    };
     assert_eq!(
         filter(&the_pod, &cluster_of(three("3Gi"), overhead.clone())),
         (false, vec![])
@@ -304,7 +353,12 @@ fn what_a_pod_sets_for_all_its_containers_has_to_cover_its_devices() {
         pod_of(spec, json!({}))
     };
     let takes = json!({"cpu": {"mapping": {"deviceMultiplier": "2"}}});
-    let four = || node(&[FEATURE], json!({"cpu": "4", "memory": "16Gi", "pods": "110"}));
+    let four = || {
+        node(
+            &[FEATURE],
+            json!({"cpu": "4", "memory": "16Gi", "pods": "110"}),
+        )
+    };
     assert_eq!(
         filter(&with("2"), &cluster_of(four(), takes.clone())),
         (
@@ -317,7 +371,10 @@ fn what_a_pod_sets_for_all_its_containers_has_to_cover_its_devices() {
         )
     );
     // What the pod sets is what it asks: the device's two are part of the four.
-    assert_eq!(filter(&with("4"), &cluster_of(four(), takes)), (false, vec![]));
+    assert_eq!(
+        filter(&with("4"), &cluster_of(four(), takes)),
+        (false, vec![])
+    );
 }
 
 #[test]
@@ -332,7 +389,10 @@ fn what_the_status_says_counts_as_asked() {
     assert_eq!(pod().info.requests.requests.milli_cpu, 1000);
 
     // Placed anew, the pod's devices count once: in place of what the status says.
-    let three = node(&[FEATURE], json!({"cpu": "3", "memory": "16Gi", "pods": "110"}));
+    let three = node(
+        &[FEATURE],
+        json!({"cpu": "3", "memory": "16Gi", "pods": "110"}),
+    );
     let takes = json!({"cpu": {"mapping": {"deviceMultiplier": "2"}}});
     let cluster = cluster_of(three, takes);
     assert_eq!(filter(&placed, &cluster), (false, vec![]));

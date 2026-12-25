@@ -498,10 +498,7 @@ both:
         assert_eq!(to_value(&[0xff]), Err(YamlError::NotUtf8));
         assert!(matches!(to_value(b"a: [1, 2"), Err(YamlError::Syntax(_))));
         let tagged = to_value(b"password: !!int hunter2").unwrap_err();
-        assert_eq!(
-            tagged.to_string(),
-            "yaml: cannot decode a !!str as a !!int"
-        );
+        assert_eq!(tagged.to_string(), "yaml: cannot decode a !!str as a !!int");
         let deep = "[".repeat(200) + &"]".repeat(200);
         assert_eq!(to_value(deep.as_bytes()), Err(YamlError::TooDeep));
         let fits = "[".repeat(127) + &"]".repeat(127);

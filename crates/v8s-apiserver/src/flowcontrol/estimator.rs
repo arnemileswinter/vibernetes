@@ -111,7 +111,11 @@ impl Listing {
             Some("false" | "0" | "f" | "F" | "FALSE" | "False" | "") | None => false,
             Some(_) => return None,
         };
-        let text = |key| first(key).map(std::borrow::Cow::into_owned).unwrap_or_default();
+        let text = |key| {
+            first(key)
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_default()
+        };
         Some(Self {
             limit,
             resource_version: text("resourceVersion"),
@@ -163,7 +167,9 @@ fn list(info: &RequestInfo, query: &str, load: &dyn Load) -> Work {
     } else {
         limit.saturating_mul(2)
     };
-    let seats = objects.div_ceil(OBJECTS_PER_SEAT).clamp(1, MAX_SEATS as u64);
+    let seats = objects
+        .div_ceil(OBJECTS_PER_SEAT)
+        .clamp(1, MAX_SEATS as u64);
     of_seats(usize::try_from(seats).unwrap_or(MAX_SEATS))
 }
 
@@ -243,22 +249,37 @@ mod tests {
         // Whatever state is at hand is gone through whole, whatever the page size.
         assert_eq!(list("limit=50", 799), 8);
         assert_eq!(list("resourceVersion=0&limit=50", 799), 8);
-        assert_eq!(list("resourceVersion=7&resourceVersionMatch=NotOlderThan", 799), 8);
+        assert_eq!(
+            list("resourceVersion=7&resourceVersionMatch=NotOlderThan", 799),
+            8
+        );
         // An exact state is read a page at a time: twice the page,
         assert_eq!(list("resourceVersion=7&limit=50", 799), 1);
         assert_eq!(list("resourceVersion=7&limit=150", 799), 3);
         assert_eq!(list("continue=abc&limit=150", 799), 3);
         assert_eq!(list("resourceVersion=7&resourceVersionMatch=Exact", 399), 8);
         // or everything and a page where a selector has to look at each object.
-        assert_eq!(list("resourceVersion=7&limit=150&labelSelector=a%3Db", 799), 10);
-        assert_eq!(list("resourceVersion=7&limit=50&fieldSelector=spec.nodeName%3Dn", 399), 5);
+        assert_eq!(
+            list("resourceVersion=7&limit=150&labelSelector=a%3Db", 799),
+            10
+        );
+        assert_eq!(
+            list(
+                "resourceVersion=7&limit=50&fieldSelector=spec.nodeName%3Dn",
+                399
+            ),
+            5
+        );
     }
 
     #[test]
     fn what_reads_one_object_or_none_costs_one_seat() {
         let named = "fieldSelector=metadata.name%3Dweb";
         assert_eq!(seats(&Method::GET, PODS, named, Some(5000)), 1);
-        assert_eq!(seats(&Method::GET, &format!("{PODS}/web"), "", Some(5000)), 1);
+        assert_eq!(
+            seats(&Method::GET, &format!("{PODS}/web"), "", Some(5000)),
+            1
+        );
         // A resource this server does not store is somebody else's work.
         assert_eq!(seats(&Method::GET, PODS, "", None), 1);
         assert_eq!(seats(&Method::GET, "/healthz", "", Some(5000)), 1);
@@ -271,7 +292,10 @@ mod tests {
         assert_eq!(watch("watch=true"), 8);
         assert_eq!(watch("watch=true&resourceVersion=0"), 8);
         assert_eq!(watch("watch=true&resourceVersion=7"), 1);
-        assert_eq!(watch("watch=true&resourceVersion=7&sendInitialEvents=true"), 8);
+        assert_eq!(
+            watch("watch=true&resourceVersion=7&sendInitialEvents=true"),
+            8
+        );
     }
 
     #[test]
@@ -293,7 +317,10 @@ mod tests {
         };
         assert_eq!(write(&Method::POST, PODS, 9), Work::ONE);
         let some = write(&Method::POST, PODS, 10);
-        assert_eq!((some.initial, some.after, some.linger), (1, 1, EVENT_DURATION));
+        assert_eq!(
+            (some.initial, some.after, some.linger),
+            (1, 1, EVENT_DURATION)
+        );
         let more = write(&Method::PUT, &format!("{PODS}/web"), 45);
         assert_eq!((more.after, more.linger), (5, EVENT_DURATION));
         // Beyond the most seats the same work takes longer.

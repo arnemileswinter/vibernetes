@@ -1355,10 +1355,7 @@ async fn bootstrap_makes_its_own_policy_objects_exact_and_removes_the_retired() 
                 object["metadata"]["annotations"]["rbac.authorization.kubernetes.io/autoupdate"] =
                     "false".into();
             }
-            object["metadata"]
-                .as_object_mut()
-                .unwrap()
-                .remove("labels");
+            object["metadata"].as_object_mut().unwrap().remove("labels");
             let body = serde_json::to_vec(&object).unwrap();
             f.registry
                 .update(&f.user, &target, &body, options)

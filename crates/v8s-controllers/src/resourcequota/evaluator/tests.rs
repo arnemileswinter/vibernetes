@@ -1177,6 +1177,10 @@ fn resource_list_arithmetic() {
     );
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the JSON built here borrows it"
+)]
 fn device_claim(requests: Value) -> Value {
     json!({
         "apiVersion": "resource.k8s.io/v1",

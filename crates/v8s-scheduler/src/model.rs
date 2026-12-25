@@ -696,8 +696,9 @@ impl Pod {
                 resource_claims: resource_claims
                     .iter()
                     .filter_map(|claim| match &claim.source {
-                        ResourceClaimSource::Claim(name)
-                        | ResourceClaimSource::Generated(name) => Some(name.clone()),
+                        ResourceClaimSource::Claim(name) | ResourceClaimSource::Generated(name) => {
+                            Some(name.clone())
+                        }
                         ResourceClaimSource::Missing | ResourceClaimSource::Unsupported => None,
                     })
                     .collect(),
@@ -835,8 +836,12 @@ impl NodeInfo {
 
     pub fn add_pod(&mut self, pod: Arc<PodInfo>) {
         self.requested.add(&pod.requests.requests);
-        self.non_zero_milli_cpu = self.non_zero_milli_cpu.saturating_add(pod.requests.non_zero_milli_cpu);
-        self.non_zero_memory = self.non_zero_memory.saturating_add(pod.requests.non_zero_memory);
+        self.non_zero_milli_cpu = self
+            .non_zero_milli_cpu
+            .saturating_add(pod.requests.non_zero_milli_cpu);
+        self.non_zero_memory = self
+            .non_zero_memory
+            .saturating_add(pod.requests.non_zero_memory);
         self.pods.push(pod);
     }
 
@@ -845,8 +850,12 @@ impl NodeInfo {
         let index = self.pods.iter().position(|p| &*p.meta.uid == uid)?;
         let pod = self.pods.swap_remove(index);
         self.requested.sub(&pod.requests.requests);
-        self.non_zero_milli_cpu = self.non_zero_milli_cpu.saturating_sub(pod.requests.non_zero_milli_cpu);
-        self.non_zero_memory = self.non_zero_memory.saturating_sub(pod.requests.non_zero_memory);
+        self.non_zero_milli_cpu = self
+            .non_zero_milli_cpu
+            .saturating_sub(pod.requests.non_zero_milli_cpu);
+        self.non_zero_memory = self
+            .non_zero_memory
+            .saturating_sub(pod.requests.non_zero_memory);
         Some(pod)
     }
 

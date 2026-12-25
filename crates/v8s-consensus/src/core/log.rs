@@ -41,7 +41,8 @@ impl Log {
 
     fn push_meta(&mut self, term: Term, size: u64) {
         if term != self.last_term() {
-            self.runs.push_back((self.last_index().saturating_add(1), term));
+            self.runs
+                .push_back((self.last_index().saturating_add(1), term));
         }
         self.ends.push_back(self.total() + size);
     }

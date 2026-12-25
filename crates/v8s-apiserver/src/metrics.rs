@@ -16,7 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
 use serde_json::Value;
-use v8s_metrics::{Collect, CounterVec, Encoder, Format, Group, HistogramVec, Kind, Process};
+use v8s_metrics::{
+    Collect, CounterVec, Encoder, Format, GaugeVec, Group, HistogramVec, Kind, Process,
+};
 
 pub use self::request::Observed;
 use crate::authz::{Attributes, Authorization, Authorizer, Decision};

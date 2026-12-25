@@ -265,7 +265,8 @@ impl<R: Runtime> ImageGc<R> {
                 .record(&node, WARNING, "InvalidDiskCapacity", error.to_string());
             return Err(error);
         }
-        let used_percent = 100 - u64::try_from(u128::from(available) * 100 / u128::from(capacity)).unwrap_or(100);
+        let used_percent =
+            100 - u64::try_from(u128::from(available) * 100 / u128::from(capacity)).unwrap_or(100);
         if used_percent < self.high_percent {
             return Ok(());
         }

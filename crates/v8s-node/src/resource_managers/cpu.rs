@@ -407,7 +407,7 @@ impl CpuManager {
             return Ok(());
         }
         let group = self.group();
-        if count % group != 0 {
+        if !count.is_multiple_of(group) {
             return Err(Refusal::smt_alignment(format!(
                 "SMT Alignment Error: requested {count} cpus not multiple cpus per core = {group}"
             )));
@@ -574,7 +574,15 @@ mod tests {
 
     fn manager(options: &str, reserved: &str, root: &Path) -> CpuManager {
         let options = CpuOptions::parse(options).unwrap();
-        CpuManager::new(CpuPolicy::Static, options, &machine(), Some(reserved), 0, root).unwrap()
+        CpuManager::new(
+            CpuPolicy::Static,
+            options,
+            &machine(),
+            Some(reserved),
+            0,
+            root,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -600,14 +608,23 @@ mod tests {
         let mut manager = manager("", "0", &root);
         assert_eq!(manager.allocatable(), set("1-7"));
         // A whole core rather than the thread next to the reserved one.
-        assert_eq!(manager.allocate("a", "c", 2, None, &none).unwrap(), set("2-3"));
+        assert_eq!(
+            manager.allocate("a", "c", 2, None, &none).unwrap(),
+            set("2-3")
+        );
         // A whole socket.
-        assert_eq!(manager.allocate("b", "c", 4, None, &none).unwrap(), set("4-7"));
+        assert_eq!(
+            manager.allocate("b", "c", 4, None, &none).unwrap(),
+            set("4-7")
+        );
         assert_eq!(manager.shared_pool(), set("0-1"));
         assert_eq!(manager.cpuset("a", "c").unwrap(), "2-3");
         assert_eq!(manager.cpuset("x", "c").unwrap(), "0-1");
         // Asked again, a container has what it had.
-        assert_eq!(manager.allocate("a", "c", 2, None, &none).unwrap(), set("2-3"));
+        assert_eq!(
+            manager.allocate("a", "c", 2, None, &none).unwrap(),
+            set("2-3")
+        );
         let refused = manager.allocate("c", "c", 2, None, &none).unwrap_err();
         assert_eq!(refused.reason, "OutOfcpu");
         assert_eq!(
@@ -636,7 +653,10 @@ mod tests {
                 .map(|hint| (hint.nodes.unwrap(), hint.preferred))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(hints(&manager, 2), [(0b01, true), (0b10, true), (0b11, false)]);
+        assert_eq!(
+            hints(&manager, 2),
+            [(0b01, true), (0b10, true), (0b11, false)]
+        );
         // Node 0 has three CPUs free: four fit node 1 or both.
         assert_eq!(hints(&manager, 4), [(0b10, true), (0b11, false)]);
         // Six fit no single node; both together are as narrow as it gets.
@@ -652,10 +672,21 @@ mod tests {
         let held = manager.hints(&topology, "a", "c", 4, &none).unwrap();
         assert_eq!(held[0].nodes, Some(0b10));
         // One that asks for another number than it has cannot be placed.
-        assert!(manager.hints(&topology, "a", "c", 2, &none).unwrap().is_empty());
-        let unpinned =
-            CpuManager::new(CpuPolicy::None, CpuOptions::default(), &topology, None, 0, &root)
-                .unwrap();
+        assert!(
+            manager
+                .hints(&topology, "a", "c", 2, &none)
+                .unwrap()
+                .is_empty()
+        );
+        let unpinned = CpuManager::new(
+            CpuPolicy::None,
+            CpuOptions::default(),
+            &topology,
+            None,
+            0,
+            &root,
+        )
+        .unwrap();
         assert!(unpinned.hints(&topology, "p", "c", 2, &none).is_none());
         assert!(unpinned.cpuset("p", "c").is_none());
         std::fs::remove_dir_all(&root).unwrap();
@@ -680,7 +711,9 @@ mod tests {
     fn cpus_of_ended_init_containers_are_used_again() {
         let root = root("reuse");
         let mut manager = manager("", "0-3", &root);
-        let init = manager.allocate("a", "init", 4, None, &BTreeSet::new()).unwrap();
+        let init = manager
+            .allocate("a", "init", 4, None, &BTreeSet::new())
+            .unwrap();
         assert_eq!(init, set("4-7"));
         let main = manager.allocate("a", "main", 2, None, &init).unwrap();
         assert_eq!(main, set("4-5"));
@@ -717,7 +750,10 @@ mod tests {
             "SMT Alignment Error: requested 1 cpus not multiple cpus per core = 2"
         );
         // The thread next to the reserved one is nobody's.
-        assert_eq!(manager.allocate("b", "c", 6, None, &none).unwrap(), set("2-7"));
+        assert_eq!(
+            manager.allocate("b", "c", 6, None, &none).unwrap(),
+            set("2-7")
+        );
         let none_left = manager.allocate("c", "c", 2, None, &none).unwrap_err();
         assert_eq!(none_left.reason, "SMTAlignmentError");
         assert_eq!(
@@ -742,10 +778,16 @@ mod tests {
         let root = root("distributed");
         let none = BTreeSet::new();
         let mut packed = manager("", "0", &root);
-        assert_eq!(packed.allocate("a", "c", 6, None, &none).unwrap(), set("2-7"));
+        assert_eq!(
+            packed.allocate("a", "c", 6, None, &none).unwrap(),
+            set("2-7")
+        );
         std::fs::remove_dir_all(&root).unwrap();
         let mut spread = manager("distribute-cpus-across-numa=true", "0", &root);
-        assert_eq!(spread.allocate("a", "c", 6, None, &none).unwrap(), set("1-6"));
+        assert_eq!(
+            spread.allocate("a", "c", 6, None, &none).unwrap(),
+            set("1-6")
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

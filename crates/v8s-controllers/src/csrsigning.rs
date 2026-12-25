@@ -55,9 +55,7 @@ fn validate(signer_name: &str, request: &Request, usages: &[String]) -> Option<R
         }
         KUBELET_SERVING => Some(certificates::validate_kubelet_serving(request, usages)),
         LEGACY_UNKNOWN => Some(Ok(())),
-        NODE_NETWORK_CLIENT => Some(certificates::validate_node_network_client(
-            request, usages,
-        )),
+        NODE_NETWORK_CLIENT => Some(certificates::validate_node_network_client(request, usages)),
         _ => None,
     }
 }

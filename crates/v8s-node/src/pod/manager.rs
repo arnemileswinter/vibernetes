@@ -748,8 +748,7 @@ impl<R: Runtime> PodManager<R> {
                 .is_some_and(|waiting| waiting.until <= Instant::now());
             // A pod met again after a restart is admitted with what it was granted.
             let granted = allocations.allocated_pod(&pod);
-            let unsupported =
-                declared_features::admit(extra_resources::used_by(&pod_uid));
+            let unsupported = declared_features::admit(extra_resources::used_by(&pod_uid));
             let admission = match unsupported {
                 Some(rejection) => Admission::Rejected(rejection),
                 None => self.admit_making_room(&granted, !waited_out).await,

@@ -726,10 +726,16 @@ pub(crate) mod tests {
         let second = Duration::from_secs(1);
 
         let (_, new) = pki.observe_authorities(now);
-        assert!(new <= 10 * 365 * day && new + second >= 10 * 365 * day, "{new:?}");
+        assert!(
+            new <= 10 * 365 * day && new + second >= 10 * 365 * day,
+            "{new:?}"
+        );
         let (_, later) = pki.observe_authorities(now + 100 * day);
         let passed = new - later;
-        assert!(passed <= 100 * day && passed + second >= 100 * day, "{passed:?}");
+        assert!(
+            passed <= 100 * day && passed + second >= 100 * day,
+            "{passed:?}"
+        );
         // An authority that has ended has nothing left, and the count does not wrap.
         let (_, ended) = pki.observe_authorities(now + 11 * 365 * day);
         assert_eq!(ended, Duration::ZERO);

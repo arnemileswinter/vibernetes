@@ -105,8 +105,12 @@ pub(super) fn start() {
     ALIGNMENT_FAILURES
         .with(&[SCOPE_CONTAINER, BOUNDARY_PHYSICAL_CPU])
         .add(0);
-    ALIGNED.with(&[SCOPE_CONTAINER, BOUNDARY_PHYSICAL_CPU]).add(0);
-    ALIGNED.with(&[SCOPE_CONTAINER, BOUNDARY_UNCORE_CACHE]).add(0);
+    ALIGNED
+        .with(&[SCOPE_CONTAINER, BOUNDARY_PHYSICAL_CPU])
+        .add(0);
+    ALIGNED
+        .with(&[SCOPE_CONTAINER, BOUNDARY_UNCORE_CACHE])
+        .add(0);
 }
 
 /// Writes the managers' families.

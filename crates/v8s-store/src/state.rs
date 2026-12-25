@@ -165,7 +165,9 @@ impl State {
 
     /// What the keys changed after `revision` held at it, from the ring.
     fn undone(&self, revision: Revision) -> Overlay {
-        let from = self.ring.partition_point(|event| event.revision <= revision);
+        let from = self
+            .ring
+            .partition_point(|event| event.revision <= revision);
         let mut overlay = Overlay::new();
         for event in self.ring.range(from..) {
             overlay

@@ -30,13 +30,13 @@ use v8s_apiserver::authn::{
 use v8s_apiserver::discovery::Discovery;
 use v8s_apiserver::handlers::{Api, Encodings};
 use v8s_apiserver::health::HealthChecks;
+use v8s_apiserver::limits::{self, RequestLimits};
 use v8s_apiserver::openapi::OpenApi;
 use v8s_apiserver::pki::{LeafSpec, Pki, Usage};
 use v8s_apiserver::registry::{Registry, Tokens};
 use v8s_apiserver::serve::{Limits, serve};
 use v8s_apiserver::tls::Tls;
 use v8s_crypto::alg::KeyType;
-use v8s_apiserver::limits::{self, RequestLimits};
 use v8s_store::{Backend, BackendError, Batch, Config, Memory, Record, Store};
 
 const TABLE: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
@@ -958,7 +958,8 @@ async fn a_long_list_is_whole_in_every_form() {
     assert!(decoded["metadata"]["resourceVersion"].is_string());
     assert_eq!(long(&decoded["items"]), 600);
 
-    let partial = "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1";
+    let partial =
+        "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1";
     let listed = client
         .call(Method::GET, CONFIGMAPS, &[("accept", partial)], "")
         .await;
@@ -1018,11 +1019,24 @@ async fn request_bodies_nested_beyond_the_limit_are_refused() {
         "]".repeat(deep)
     );
     let refused = client.call(Method::POST, CONFIGMAPS, &[], json).await;
-    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{:?}", refused.body);
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.body
+    );
 
-    let unclosed = format!(r#"{{"metadata":{{"name":"deep"}},"data":{}"#, "[".repeat(deep));
+    let unclosed = format!(
+        r#"{{"metadata":{{"name":"deep"}},"data":{}"#,
+        "[".repeat(deep)
+    );
     let refused = client.call(Method::POST, CONFIGMAPS, &[], unclosed).await;
-    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{:?}", refused.body);
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.body
+    );
 
     let yaml = [("content-type", "application/yaml")];
     let manifest = format!(
@@ -1031,7 +1045,12 @@ async fn request_bodies_nested_beyond_the_limit_are_refused() {
         "]".repeat(deep)
     );
     let refused = client.call(Method::POST, CONFIGMAPS, &yaml, manifest).await;
-    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{:?}", refused.body);
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.body
+    );
 
     let merge = [("content-type", "application/merge-patch+json")];
     let body = json!({"metadata": {"name": "flat"}});
@@ -1046,7 +1065,12 @@ async fn request_bodies_nested_beyond_the_limit_are_refused() {
     );
     let path = format!("{CONFIGMAPS}/flat");
     let refused = client.call(Method::PATCH, &path, &merge, patch).await;
-    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{:?}", refused.body);
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.body
+    );
     assert_eq!(client.get(&path).await.status, StatusCode::OK);
 }
 
@@ -1138,7 +1162,12 @@ async fn a_secret_value_that_is_not_base64_is_not_repeated() {
     let secrets = "/api/v1/namespaces/default/secrets";
     let body = json!({"metadata": {"name": "plain"}, "data": {"password": "hunter2!"}});
     let refused = client.post(secrets, &body).await;
-    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{:?}", refused.body);
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        refused.body
+    );
     let text = String::from_utf8_lossy(&refused.body).into_owned();
     assert!(!text.contains("hunter2"), "{text}");
     assert!(text.contains("data.password"), "{text}");
@@ -1845,9 +1874,7 @@ async fn service_account_tokens_are_issued_and_accepted() {
         );
     }
     let named = json!({"metadata": {"name": "robot", "namespace": "default"}, "spec": {}});
-    let issued_named = admin
-        .post(&format!("{accounts}/robot/token"), &named)
-        .await;
+    let issued_named = admin.post(&format!("{accounts}/robot/token"), &named).await;
     assert_eq!(issued_named.status, StatusCode::CREATED);
 
     let mut robot = server.client(None).await;
@@ -1918,7 +1945,10 @@ async fn service_account_tokens_are_issued_and_accepted() {
             .post("/apis/authentication.k8s.io/v1/tokenreviews", &review)
             .await
             .json();
-        assert!(reviewed["status"].get("authenticated").is_none(), "{reviewed}");
+        assert!(
+            reviewed["status"].get("authenticated").is_none(),
+            "{reviewed}"
+        );
         assert!(reviewed["status"]["error"].is_string(), "{reviewed}");
     }
     let stranger = robot

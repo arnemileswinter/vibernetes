@@ -994,7 +994,10 @@ mod tests {
             .unwrap();
         let kept: Value = serde_json::from_slice(&kept.object).unwrap();
         for field in ["labels", "annotations", "finalizers", "ownerReferences"] {
-            assert_eq!(kept["metadata"][field], written["metadata"][field], "{field}");
+            assert_eq!(
+                kept["metadata"][field], written["metadata"][field],
+                "{field}"
+            );
         }
         object["metadata"]["resourceVersion"] = kept["metadata"]["resourceVersion"].clone();
 

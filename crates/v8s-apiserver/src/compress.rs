@@ -45,7 +45,12 @@ impl Gzipper {
         }
     }
 
-    fn feed(&mut self, mut input: &[u8], flush: MZFlush, out: &mut Vec<u8>) -> Result<(), BoxError> {
+    fn feed(
+        &mut self,
+        mut input: &[u8],
+        flush: MZFlush,
+        out: &mut Vec<u8>,
+    ) -> Result<(), BoxError> {
         if !self.begun {
             out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
             self.begun = true;
@@ -233,7 +238,13 @@ mod tests {
     }
 
     async fn body_of(response: Response<Body>) -> Vec<u8> {
-        response.into_body().collect().await.unwrap().to_bytes().to_vec()
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec()
     }
 
     #[tokio::test]

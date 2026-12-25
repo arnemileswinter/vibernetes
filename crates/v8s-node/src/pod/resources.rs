@@ -917,13 +917,15 @@ mod tests {
             let container = &pod.spec.as_ref().unwrap().containers[index];
             swap_max(pod, container, 4 * GI, shared)
         };
-        let burstable = pod(serde_json::json!({"requests": {"memory": "2Gi"}, "limits": {"memory": "3Gi"}}));
+        let burstable =
+            pod(serde_json::json!({"requests": {"memory": "2Gi"}, "limits": {"memory": "3Gi"}}));
         assert_eq!(swap(&burstable, 0, 4 << 30), "max");
         assert_eq!(swap(&burstable, 1, 4 << 30), GI.to_string());
         // A node that shares no swap gives none.
         assert_eq!(swap(&burstable, 0, 0), "0");
         // A pod whose request is its limit does not swap, nor do its containers.
-        let fixed = pod(serde_json::json!({"requests": {"memory": "2Gi"}, "limits": {"memory": "2Gi"}}));
+        let fixed =
+            pod(serde_json::json!({"requests": {"memory": "2Gi"}, "limits": {"memory": "2Gi"}}));
         assert_eq!(swap(&fixed, 0, 4 << 30), "0");
         assert_eq!(swap(&fixed, 1, 4 << 30), "0");
         // Without a request of the pod, a container that requests nothing gets nothing.

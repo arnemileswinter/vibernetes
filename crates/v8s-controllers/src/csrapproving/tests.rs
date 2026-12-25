@@ -513,7 +513,14 @@ async fn a_node_gets_the_network_identity_of_its_own_name_only() {
     let asked = grant(&h, &[]);
     let own = network_request("n1");
     let cases = [
-        ("own", "system:node:n1", NODES, own.clone(), CLIENT_USAGES, true),
+        (
+            "own",
+            "system:node:n1",
+            NODES,
+            own.clone(),
+            CLIENT_USAGES,
+            true,
+        ),
         (
             "of-another-node",
             "system:node:n2",
@@ -570,10 +577,7 @@ async fn a_node_gets_the_network_identity_of_its_own_name_only() {
             "system:node:n1",
             NODES,
             Request {
-                organizations: vec![
-                    "system:node-networks".to_owned(),
-                    "system:nodes".to_owned(),
-                ],
+                organizations: vec!["system:node-networks".to_owned(), "system:nodes".to_owned()],
                 ..own.clone()
             },
             CLIENT_USAGES,

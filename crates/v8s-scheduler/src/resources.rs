@@ -240,7 +240,10 @@ fn aggregate(
     });
     let init = pod.spec.init_containers.iter().map(|container| {
         let statuses = &pod.status.init_container_statuses;
-        (Lifetime::of(container, true), requests_of(container, statuses))
+        (
+            Lifetime::of(container, true),
+            requests_of(container, statuses),
+        )
     });
     peak(regular.chain(init))
 }

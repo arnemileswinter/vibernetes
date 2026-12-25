@@ -63,8 +63,7 @@ impl Demand {
             let variance = self.sum_of_squares / self.duration - self.average * self.average;
             self.deviation = variance.max(0.0).sqrt();
             let envelope = self.average + self.deviation;
-            self.smoothed =
-                envelope.max(SMOOTHING * self.smoothed + (1.0 - SMOOTHING) * envelope);
+            self.smoothed = envelope.max(SMOOTHING * self.smoothed + (1.0 - SMOOTHING) * envelope);
         }
         self.duration = 0.0;
         self.sum = 0.0;
@@ -114,7 +113,10 @@ pub(super) fn allocate(required: usize, classes: &[Class]) -> Option<(Vec<f64>, 
         return Some((vec![0.0; classes.len()], 0.0));
     }
     if low_sum - required > -EPSILON {
-        return Some((classes.iter().map(|class| class.lower).collect(), least_lower));
+        return Some((
+            classes.iter().map(|class| class.lower).collect(),
+            least_lower,
+        ));
     }
     if required - high_sum > -EPSILON {
         let upper = classes.iter().map(|class| class.upper).collect();
@@ -214,7 +216,10 @@ mod tests {
         assert_eq!(rounded(&allocate(30, &classes).unwrap().0), [10, 20]);
         assert!(allocate(11, &classes).is_none());
         assert!(allocate(31, &classes).is_none());
-        assert_eq!(rounded(&allocate(0, &[class(0.0, 0.0, 0.0)]).unwrap().0), [0]);
+        assert_eq!(
+            rounded(&allocate(0, &[class(0.0, 0.0, 0.0)]).unwrap().0),
+            [0]
+        );
     }
 
     #[tokio::test(start_paused = true)]

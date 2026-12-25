@@ -45,7 +45,9 @@ async fn remove_pods<R: Runtime>(runtime: &R, report: &mut TeardownReport) {
         Ok(containers) => {
             for container in containers {
                 let removed = async {
-                    runtime.stop_container(&container.id, Duration::ZERO).await?;
+                    runtime
+                        .stop_container(&container.id, Duration::ZERO)
+                        .await?;
                     runtime.remove_container(&container.id).await
                 };
                 match removed.await {
@@ -142,7 +144,10 @@ mod tests {
             .unwrap();
         let mut report = TeardownReport::default();
         remove_pods(&*runtime, &mut report).await;
-        assert_eq!((report.sandboxes_removed, &report.failures), (1, &Vec::new()));
+        assert_eq!(
+            (report.sandboxes_removed, &report.failures),
+            (1, &Vec::new())
+        );
         assert!(runtime.list_pod_sandbox(None).await.unwrap().is_empty());
 
         let mut again = TeardownReport::default();

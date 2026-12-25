@@ -84,7 +84,9 @@ async fn a_request_is_named_by_schema_and_level_and_holds_a_seat_while_it_runs()
     let flow = FlowControl::new(2, TIMEOUT);
     let configuration = tenants(&queue(2, 1));
     let jane = user("jane", &["tenants", "system:authenticated"]);
-    let (classification, seat) = flow.admit(&configuration, &pods(), &jane, || Work::ONE).await;
+    let (classification, seat) = flow
+        .admit(&configuration, &pods(), &jane, || Work::ONE)
+        .await;
     let seat = seat.unwrap();
     let mut headers = HeaderMap::new();
     classification.stamp(&mut headers);
@@ -96,7 +98,9 @@ async fn a_request_is_named_by_schema_and_level_and_holds_a_seat_while_it_runs()
 
     // The mandatory objects that are not stored have no uid to name.
     let joe = user("joe", &["system:authenticated"]);
-    let (classification, seat) = flow.admit(&configuration, &pods(), &joe, || Work::ONE).await;
+    let (classification, seat) = flow
+        .admit(&configuration, &pods(), &joe, || Work::ONE)
+        .await;
     assert!(seat.is_ok());
     let mut headers = HeaderMap::new();
     classification.stamp(&mut headers);
@@ -114,21 +118,38 @@ async fn the_seats_of_the_server_are_divided_by_shares() {
     let jane = user("jane", &["tenants"]);
     let mut seats = Vec::new();
     for _ in 0..15 {
-        seats.push(flow.admit(&configuration, &pods(), &jane, || Work::ONE).await.1.unwrap());
+        seats.push(
+            flow.admit(&configuration, &pods(), &jane, || Work::ONE)
+                .await
+                .1
+                .unwrap(),
+        );
     }
     assert_eq!(limit_of(&flow, "large"), 15);
     assert_eq!(limit_of(&flow, "catch-all"), 5);
-    let (_, refused) = flow.admit(&configuration, &pods(), &jane, || Work::ONE).await;
+    let (_, refused) = flow
+        .admit(&configuration, &pods(), &jane, || Work::ONE)
+        .await;
     let refused = refused.unwrap_err();
     assert_eq!(refused.code, 429);
     assert_eq!(refused.retry_after_seconds(), Some(1));
 
     // The full level does not hold up the others, and the exempt has no limit at all.
     let joe = user("joe", &["system:authenticated"]);
-    assert!(flow.admit(&configuration, &pods(), &joe, || Work::ONE).await.1.is_ok());
+    assert!(
+        flow.admit(&configuration, &pods(), &joe, || Work::ONE)
+            .await
+            .1
+            .is_ok()
+    );
     let admin = user("admin", &["system:masters"]);
     for _ in 0..30 {
-        seats.push(flow.admit(&configuration, &pods(), &admin, || Work::ONE).await.1.unwrap());
+        seats.push(
+            flow.admit(&configuration, &pods(), &admin, || Work::ONE)
+                .await
+                .1
+                .unwrap(),
+        );
     }
 }
 
@@ -138,13 +159,19 @@ async fn a_request_without_a_seat_waits_in_its_queue_until_one_is_free() {
     let configuration = tenants(&queue(2, 1));
     let jane = user("jane", &["tenants"]);
     let request = pods();
-    let first = flow.admit(&configuration, &request, &jane, || Work::ONE).await.1.unwrap();
+    let first = flow
+        .admit(&configuration, &request, &jane, || Work::ONE)
+        .await
+        .1
+        .unwrap();
     let mut second = Box::pin(flow.admit(&configuration, &request, &jane, || Work::ONE));
     assert!(timeout(MOMENT, &mut second).await.is_err(), "it waits");
     assert_eq!(flow.shared.lock().levels["small"].queues.waiting(), 1);
 
     // The queue of the flow holds one; the next is refused at once.
-    let (_, third) = flow.admit(&configuration, &request, &jane, || Work::ONE).await;
+    let (_, third) = flow
+        .admit(&configuration, &request, &jane, || Work::ONE)
+        .await;
     assert_eq!(third.unwrap_err().code, 429);
 
     drop(first);
@@ -158,14 +185,25 @@ async fn waiting_ends_after_a_quarter_of_the_request_timeout() {
     let configuration = tenants(&queue(2, 1));
     let jane = user("jane", &["tenants"]);
     let request = pods();
-    let first = flow.admit(&configuration, &request, &jane, || Work::ONE).await.1.unwrap();
+    let first = flow
+        .admit(&configuration, &request, &jane, || Work::ONE)
+        .await
+        .1
+        .unwrap();
     let asked = Instant::now();
-    let (_, second) = flow.admit(&configuration, &request, &jane, || Work::ONE).await;
+    let (_, second) = flow
+        .admit(&configuration, &request, &jane, || Work::ONE)
+        .await;
     assert_eq!(second.unwrap_err().code, 429);
     assert_eq!(asked.elapsed(), TIMEOUT / 4);
     assert_eq!(flow.shared.lock().levels["small"].queues.waiting(), 0);
     drop(first);
-    assert!(flow.admit(&configuration, &request, &jane, || Work::ONE).await.1.is_ok());
+    assert!(
+        flow.admit(&configuration, &request, &jane, || Work::ONE)
+            .await
+            .1
+            .is_ok()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -174,7 +212,11 @@ async fn a_request_that_goes_away_gives_up_its_place_and_its_seat() {
     let configuration = tenants(&queue(2, 2));
     let jane = user("jane", &["tenants"]);
     let request = pods();
-    let first = flow.admit(&configuration, &request, &jane, || Work::ONE).await.1.unwrap();
+    let first = flow
+        .admit(&configuration, &request, &jane, || Work::ONE)
+        .await
+        .1
+        .unwrap();
 
     let mut leaving = Box::pin(flow.admit(&configuration, &request, &jane, || Work::ONE));
     assert!(timeout(MOMENT, &mut leaving).await.is_err());
@@ -200,9 +242,19 @@ async fn what_stays_open_takes_no_seat_but_a_watch_does_while_it_starts() {
     let jane = user("jane", &["system:authenticated"]);
     let mut seats = Vec::new();
     for _ in 0..2 {
-        seats.push(flow.admit(&configuration, &pods(), &jane, || Work::ONE).await.1.unwrap());
+        seats.push(
+            flow.admit(&configuration, &pods(), &jane, || Work::ONE)
+                .await
+                .1
+                .unwrap(),
+        );
     }
-    assert!(flow.admit(&configuration, &pods(), &jane, || Work::ONE).await.1.is_err());
+    assert!(
+        flow.admit(&configuration, &pods(), &jane, || Work::ONE)
+            .await
+            .1
+            .is_err()
+    );
     let exec = info(
         &Method::POST,
         "/api/v1/namespaces/default/pods/web/exec",
@@ -218,7 +270,12 @@ async fn what_stays_open_takes_no_seat_but_a_watch_does_while_it_starts() {
         "/api/v1/namespaces/default/pods",
         Some("watch=true"),
     );
-    assert!(flow.admit(&configuration, &watch, &jane, || Work::ONE).await.1.is_err());
+    assert!(
+        flow.admit(&configuration, &watch, &jane, || Work::ONE)
+            .await
+            .1
+            .is_err()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -228,7 +285,12 @@ async fn without_a_server_limit_nothing_is_held_back() {
     let jane = user("jane", &["system:authenticated"]);
     let mut seats = Vec::new();
     for _ in 0..50 {
-        seats.push(flow.admit(&configuration, &pods(), &jane, || Work::ONE).await.1.unwrap());
+        seats.push(
+            flow.admit(&configuration, &pods(), &jane, || Work::ONE)
+                .await
+                .1
+                .unwrap(),
+        );
     }
 }
 
@@ -246,13 +308,19 @@ async fn an_idle_level_lends_its_seats_and_gets_them_back_when_it_asks() {
     let lender = user("l", &["lenders"]);
     let borrower = user("b", &["borrowers"]);
     let request = pods();
-    let held = flow.admit(&configuration, &request, &borrower, || Work::ONE).await.1;
+    let held = flow
+        .admit(&configuration, &request, &borrower, || Work::ONE)
+        .await
+        .1;
     assert!(held.is_ok());
     assert_eq!(limit_of(&flow, "lender"), 0);
     assert_eq!(limit_of(&flow, "borrower"), 12);
 
     // The level that lent everything still runs one request; three more wait.
-    let running = flow.admit(&configuration, &request, &lender, || Work::ONE).await.1;
+    let running = flow
+        .admit(&configuration, &request, &lender, || Work::ONE)
+        .await
+        .1;
     assert!(running.is_ok());
     let mut waiting = Vec::new();
     for _ in 0..3 {
@@ -277,7 +345,11 @@ async fn the_levels_follow_the_newest_configuration() {
     let queuing = tenants(&queue(2, 1));
     let jane = user("jane", &["tenants"]);
     let request = pods();
-    let first = flow.admit(&queuing, &request, &jane, || Work::ONE).await.1.unwrap();
+    let first = flow
+        .admit(&queuing, &request, &jane, || Work::ONE)
+        .await
+        .1
+        .unwrap();
     let mut second = Box::pin(flow.admit(&queuing, &request, &jane, || Work::ONE));
     assert!(timeout(MOMENT, &mut second).await.is_err());
 
@@ -314,7 +386,12 @@ async fn a_request_takes_the_seats_of_its_work() {
     assert_eq!(third.unwrap_err().code, 429);
     drop(first);
     assert_eq!(executing(), 4);
-    assert!(flow.admit(&configuration, &pods(), &jane, || wide(4)).await.1.is_ok());
+    assert!(
+        flow.admit(&configuration, &pods(), &jane, || wide(4))
+            .await
+            .1
+            .is_ok()
+    );
 }
 
 #[tokio::test(start_paused = true)]

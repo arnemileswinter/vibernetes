@@ -107,7 +107,10 @@ async fn a_pods_containers_are_listed_with_what_is_their_own() {
     let listed = node.api.list(Request::new(v1::ListPodResourcesRequest {}));
     let listed = listed.await.unwrap().into_inner().pod_resources;
     assert_eq!(listed.len(), 1);
-    assert_eq!((listed[0].name.as_str(), listed[0].namespace.as_str()), ("a", "ns"));
+    assert_eq!(
+        (listed[0].name.as_str(), listed[0].namespace.as_str()),
+        ("a", "ns")
+    );
     let containers = &listed[0].containers;
     let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
     // The init container that ends is not among them.

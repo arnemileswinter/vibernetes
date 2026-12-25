@@ -62,7 +62,10 @@ async fn the_wait_for_a_renewal_ends_when_the_clock_says_so() {
     sleep_until_by(START + 72 * DAY, || clock.now()).await;
     let waited = begun.elapsed();
     assert!(waited >= Duration::from_secs(72 * 86_400), "{waited:?}");
-    assert!(waited < Duration::from_secs(72 * 86_400 + 600), "{waited:?}");
+    assert!(
+        waited < Duration::from_secs(72 * 86_400 + 600),
+        "{waited:?}"
+    );
 
     // A time that has passed is not waited for.
     let begun = Instant::now();

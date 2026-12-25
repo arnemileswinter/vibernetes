@@ -35,8 +35,8 @@ use self::estimator::MAX_SEATS;
 pub use self::estimator::{Load, Work, estimate};
 pub use self::metrics::METRICS;
 use self::metrics::{
-    CURRENT_LIMIT, DEMAND_HIGH_WATERMARK, DEMAND_SMOOTHED, DISPATCHED, EXECUTING,
-    EXECUTING_SEATS, EXECUTION_DURATION, FAIR_FRACTION, IN_QUEUE, LOWER_LIMIT, NOMINAL_LIMIT,
+    CURRENT_LIMIT, DEMAND_HIGH_WATERMARK, DEMAND_SMOOTHED, DISPATCHED, EXECUTING, EXECUTING_SEATS,
+    EXECUTION_DURATION, FAIR_FRACTION, IN_QUEUE, LOWER_LIMIT, NOMINAL_LIMIT,
     QUEUE_LENGTH_AFTER_ENQUEUE, REJECTED, UPPER_LIMIT, WAIT_DURATION, WORK_ESTIMATED_SEATS,
 };
 use self::queueset::{Grant, QueueSet, Start};
@@ -583,12 +583,14 @@ impl FlowControl {
         let waited = |executed: &str| {
             WAIT_DURATION
                 .with(&[&*flow.level, &*flow.schema, executed])
-                .observe(Instant::now().saturating_duration_since(arrived).as_secs_f64());
+                .observe(
+                    Instant::now()
+                        .saturating_duration_since(arrived)
+                        .as_secs_f64(),
+                );
         };
         let refused = |reason: &str| -> Result<Seat, Status> {
-            REJECTED
-                .with(&[&*flow.level, &*flow.schema, reason])
-                .inc();
+            REJECTED.with(&[&*flow.level, &*flow.schema, reason]).inc();
             waited("false");
             Err(too_busy())
         };

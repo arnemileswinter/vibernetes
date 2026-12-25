@@ -666,7 +666,9 @@ impl Raft {
         };
         self.saves_done = generation;
         self.persisted = self.persisted.max(ticket.last);
-        self.slow_ms = now.saturating_sub(ticket.started).max(self.slow_ms - self.slow_ms / 8);
+        self.slow_ms = now
+            .saturating_sub(ticket.started)
+            .max(self.slow_ms - self.slow_ms / 8);
         while self
             .held
             .front()
@@ -715,7 +717,9 @@ impl Raft {
         match token {
             Load::Apply => {
                 self.loading_apply = false;
-                let fits = entries.first().is_some_and(|e| e.index == self.applied.saturating_add(1))
+                let fits = entries
+                    .first()
+                    .is_some_and(|e| e.index == self.applied.saturating_add(1))
                     && entries
                         .last()
                         .is_some_and(|e| e.index <= self.commit.min(self.persisted));
@@ -1027,7 +1031,11 @@ impl Raft {
             self.own_vote_at = Some(self.saves_issued + 1);
         }
         let request = Message::Vote {
-            term: if pre { self.term.saturating_add(1) } else { self.term },
+            term: if pre {
+                self.term.saturating_add(1)
+            } else {
+                self.term
+            },
             last_index: self.log.last_index(),
             last_term: self.log.last_term(),
             pre,
@@ -1467,7 +1475,9 @@ impl Raft {
             let next = index.min(hint.saturating_add(1));
             match progress.flow {
                 Flow::Replicate if index > progress.matched => progress.probe(next, false),
-                Flow::Probe { .. } if progress.next == index.saturating_add(1) => progress.probe(next, false),
+                Flow::Probe { .. } if progress.next == index.saturating_add(1) => {
+                    progress.probe(next, false);
+                }
                 _ => return,
             }
         }

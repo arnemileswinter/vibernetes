@@ -94,7 +94,10 @@ pub(crate) fn collect_metrics(out: &mut Encoder) {
     );
     for (resource, (healthy, unhealthy)) in devices.iter() {
         for (state, count) in [("healthy", healthy), ("unhealthy", unhealthy)] {
-            let labels = [("resource_name", resource.as_str()), ("health_state", state)];
+            let labels = [
+                ("resource_name", resource.as_str()),
+                ("health_state", state),
+            ];
             out.sample(&labels, *count as f64);
         }
     }
@@ -160,9 +163,9 @@ impl State {
     }
 
     fn allocation(&self, pod_uid: &str, container: &str, resource: &str) -> Option<&Allocation> {
-        self.allocations.iter().find(|a| {
-            a.pod_uid == pod_uid && a.container == container && a.resource == resource
-        })
+        self.allocations
+            .iter()
+            .find(|a| a.pod_uid == pod_uid && a.container == container && a.resource == resource)
     }
 
     // Healthy devices of the resource that no container holds, those on `nodes` first.
@@ -387,7 +390,9 @@ impl DeviceManager {
         let mut times = 0;
         loop {
             let began = Instant::now();
-            let stream = self.clone().watch(resource.clone(), plugin.clone(), generation);
+            let stream = self
+                .clone()
+                .watch(resource.clone(), plugin.clone(), generation);
             match supervision::isolated(stream).await {
                 Ok(()) => supervision::ended(STREAM_TASK, &resource),
                 Err(error) => supervision::crashed(STREAM_TASK, &resource, &error),
@@ -418,7 +423,9 @@ impl DeviceManager {
                     }
                 }
             },
-            Err(status) => tracing::warn!(resource, %status, "device plugin does not list its devices"),
+            Err(status) => {
+                tracing::warn!(resource, %status, "device plugin does not list its devices");
+            }
         }
     }
 
@@ -625,12 +632,17 @@ impl DeviceManager {
                 Ok(ids) => {
                     let valid = ids.len() == wanted
                         && reused.iter().all(|id| ids.contains(id))
-                        && ids.iter().all(|id| reused.contains(id) || free.contains(id))
+                        && ids
+                            .iter()
+                            .all(|id| reused.contains(id) || free.contains(id))
                         && ids.iter().collect::<BTreeSet<_>>().len() == wanted;
                     if valid {
                         picked = ids;
                     } else {
-                        tracing::warn!(resource, "ignoring the plugin's preferred devices: not a valid choice");
+                        tracing::warn!(
+                            resource,
+                            "ignoring the plugin's preferred devices: not a valid choice"
+                        );
                     }
                 }
                 Err(error) => tracing::warn!(resource, %error, "no preferred devices"),
@@ -705,7 +717,10 @@ impl DeviceManager {
             };
             let wanted = usize::try_from(amount).unwrap_or(usize::MAX);
             if let Some(held) = state.allocation(pod_uid, &container.name, resource) {
-                let nodes = held.numa_nodes.iter().fold(0, |mask, node| mask | bit(*node));
+                let nodes = held
+                    .numa_nodes
+                    .iter()
+                    .fold(0, |mask, node| mask | bit(*node));
                 all.push((nodes != 0).then(|| {
                     vec![Hint {
                         nodes: Some(nodes),
@@ -714,7 +729,11 @@ impl DeviceManager {
                 }));
                 continue;
             }
-            if known.devices.values().all(|device| device.numa_nodes.is_empty()) {
+            if known
+                .devices
+                .values()
+                .all(|device| device.numa_nodes.is_empty())
+            {
                 all.push(None);
                 continue;
             }
@@ -776,12 +795,13 @@ impl DeviceManager {
             };
             all.envs.extend(pairs(&grant.envs));
             all.annotations.extend(pairs(&grant.annotations));
-            all.mounts.extend(grant.mounts.iter().map(|mount| cri::Mount {
-                container_path: mount.container_path.clone(),
-                host_path: mount.host_path.clone(),
-                readonly: mount.read_only,
-                ..cri::Mount::default()
-            }));
+            all.mounts
+                .extend(grant.mounts.iter().map(|mount| cri::Mount {
+                    container_path: mount.container_path.clone(),
+                    host_path: mount.host_path.clone(),
+                    readonly: mount.read_only,
+                    ..cri::Mount::default()
+                }));
             all.devices
                 .extend(grant.devices.iter().map(|device| cri::Device {
                     container_path: device.container_path.clone(),
@@ -831,7 +851,9 @@ impl DeviceManager {
             .resources
             .get(resource)
             .and_then(|known| known.devices.get(id));
-        device.map(|device| device.numa_nodes.clone()).unwrap_or_default()
+        device
+            .map(|device| device.numa_nodes.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn held(&self) -> Vec<Held> {
@@ -920,7 +942,11 @@ impl PluginHandler for Arc<DeviceManager> {
         let Some(known) = state.resources.get_mut(name) else {
             return;
         };
-        if known.plugin.as_ref().is_some_and(|p| p.endpoint == endpoint) {
+        if known
+            .plugin
+            .as_ref()
+            .is_some_and(|p| p.endpoint == endpoint)
+        {
             if let Some(stream) = known.stream.take() {
                 stream.abort();
             }

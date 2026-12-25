@@ -230,7 +230,7 @@ impl StorageVersionMigrationController {
     /// an older one that has not finished.
     fn has_to_wait(&self, object: &Object, migration: &Value) -> bool {
         let rank = |other: &Object| {
-            let created = other.meta.creation_timestamp.map(|created| created.unix());
+            let created = other.meta.creation_timestamp.map(v8s_api::time::Time::unix);
             (created, other.meta.name.clone())
         };
         self.migrations.list().iter().any(|other| {

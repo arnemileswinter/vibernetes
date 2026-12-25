@@ -222,7 +222,9 @@ pub(crate) fn bit(node: u32) -> Mask {
 
 /// The NUMA nodes of a mask, ascending.
 pub(crate) fn nodes_of(mask: Mask) -> Vec<u32> {
-    (0..u64::BITS).filter(|node| mask & bit(*node) != 0).collect()
+    (0..u64::BITS)
+        .filter(|node| mask & bit(*node) != 0)
+        .collect()
 }
 
 /// Where a resource can come from: `nodes` is `None` when it does not matter.
@@ -344,10 +346,7 @@ impl TopologyOptions {
                         ));
                     }
                     if nodes > Mask::BITS as usize {
-                        return Err(format!(
-                            "{name:?} cannot be more than {}",
-                            Mask::BITS
-                        ));
+                        return Err(format!("{name:?} cannot be more than {}", Mask::BITS));
                     }
                     options.max_allowable_numa_nodes = nodes;
                 }
@@ -488,7 +487,12 @@ impl Merger<'_> {
         })
     }
 
-    fn each_choice(&self, lists: &[Vec<Hint>], choice: &mut Vec<Hint>, visit: &mut dyn FnMut(&[Hint])) {
+    fn each_choice(
+        &self,
+        lists: &[Vec<Hint>],
+        choice: &mut Vec<Hint>,
+        visit: &mut dyn FnMut(&[Hint]),
+    ) {
         let Some((list, rest)) = lists.split_first() else {
             visit(choice);
             return;
@@ -588,9 +592,10 @@ pub(crate) fn merge(
     let best_non_preferred = lists
         .iter()
         .filter_map(|list| {
-            let narrowest = list.iter().filter_map(|hint| hint.nodes).reduce(|a, b| {
-                if narrower(b, a) { b } else { a }
-            });
+            let narrowest = list
+                .iter()
+                .filter_map(|hint| hint.nodes)
+                .reduce(|a, b| if narrower(b, a) { b } else { a });
             narrowest.map(Mask::count_ones)
         })
         .max()
@@ -692,7 +697,10 @@ mod tests {
             nodes: (0..count)
                 .map(|id| NumaNode {
                     id,
-                    distances: distances.get(id as usize).map(|d| d.to_vec()).unwrap_or_default(),
+                    distances: distances
+                        .get(id as usize)
+                        .map(|d| d.to_vec())
+                        .unwrap_or_default(),
                     ..NumaNode::default()
                 })
                 .collect(),
@@ -732,9 +740,9 @@ mod tests {
 
         // A request that needs both nodes is preferred as wide as it is: restricted
         // takes it, a single node cannot hold it.
-        let (got, admit) = merge(Restricted, &[wide.clone()]);
+        let (got, admit) = merge(Restricted, std::slice::from_ref(&wide));
         assert_eq!((got, admit), (hint(0b11, true), true));
-        assert!(!merge(SingleNumaNode, &[wide.clone()]).1);
+        assert!(!merge(SingleNumaNode, std::slice::from_ref(&wide)).1);
 
         // Hints that are each preferred but name different nodes are not preferred
         // together.
@@ -767,19 +775,27 @@ mod tests {
             ..lowest
         };
         let policy = TopologyPolicy::BestEffort;
-        assert_eq!(merge(policy, lowest, &three, &[pairs.clone()]).0, hint(0b011, true));
-        assert_eq!(merge(policy, closest, &three, &[pairs]).0, hint(0b110, true));
+        assert_eq!(
+            merge(policy, lowest, &three, std::slice::from_ref(&pairs)).0,
+            hint(0b011, true)
+        );
+        assert_eq!(
+            merge(policy, closest, &three, &[pairs]).0,
+            hint(0b110, true)
+        );
     }
 
     #[test]
     fn policy_options_are_upstreams_stable_ones() {
-        let options = TopologyOptions::parse(
-            "prefer-closest-numa-nodes=true, max-allowable-numa-nodes=16",
-        )
-        .unwrap();
+        let options =
+            TopologyOptions::parse("prefer-closest-numa-nodes=true, max-allowable-numa-nodes=16")
+                .unwrap();
         assert!(options.prefer_closest_numa_nodes);
         assert_eq!(options.max_allowable_numa_nodes, 16);
-        assert_eq!(TopologyOptions::parse("").unwrap(), TopologyOptions::default());
+        assert_eq!(
+            TopologyOptions::parse("").unwrap(),
+            TopologyOptions::default()
+        );
         for refused in [
             "max-allowable-numa-nodes=4",
             "max-allowable-numa-nodes=many",

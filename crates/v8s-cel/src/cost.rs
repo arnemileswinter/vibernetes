@@ -249,9 +249,8 @@ pub(crate) fn call(function: &str, args: &[Value]) -> u64 {
             traversal(arg(0).saturating_add(1)).saturating_mul(regex(arg(1)))
         }
         "validate" => match args {
-            [Value::Format(format), text] => {
-                traversal(size(text).saturating_add(1)).saturating_mul(regex(format.max_regex_size()))
-            }
+            [Value::Format(format), text] => traversal(size(text).saturating_add(1))
+                .saturating_mul(regex(format.max_regex_size())),
             _ => 1,
         },
         "contains" if matches!(args, [Value::String(_), Value::String(_)]) => {

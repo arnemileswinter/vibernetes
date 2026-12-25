@@ -963,7 +963,11 @@ mod tests {
         assert_eq!(sync.check(), Ok(()), "a follower runs no loops");
 
         leadership.send_replace(true);
-        assert!(sync.check().unwrap_err().contains("not read the cluster state"));
+        assert!(
+            sync.check()
+                .unwrap_err()
+                .contains("not read the cluster state")
+        );
         let (controllers_synced, controllers) = tokio::sync::oneshot::channel::<()>();
         let (scheduler_synced, scheduler) = watch::channel(false);
         let following = tokio::spawn(sync.clone().follow(
@@ -974,7 +978,10 @@ mod tests {
         ));
         scheduler_synced.send_replace(true);
         tokio::task::yield_now().await;
-        assert!(sync.check().is_err(), "the controllers have not read it yet");
+        assert!(
+            sync.check().is_err(),
+            "the controllers have not read it yet"
+        );
         controllers_synced.send(()).unwrap();
         following.await.unwrap();
         assert_eq!(sync.check(), Ok(()));

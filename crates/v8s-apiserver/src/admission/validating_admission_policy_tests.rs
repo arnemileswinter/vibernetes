@@ -513,7 +513,10 @@ fn a_denial_is_answered_by_its_reason() {
         denial_answer("Unauthorized"),
         (Reason::Unauthorized, 401)
     ));
-    assert!(matches!(denial_answer("Forbidden"), (Reason::Forbidden, 403)));
+    assert!(matches!(
+        denial_answer("Forbidden"),
+        (Reason::Forbidden, 403)
+    ));
     assert!(matches!(
         denial_answer("RequestEntityTooLarge"),
         (Reason::RequestEntityTooLarge, 413)

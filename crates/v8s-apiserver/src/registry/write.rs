@@ -253,11 +253,17 @@ const STATUS_KEPT_META: [&str; 4] = ["labels", "annotations", "finalizers", "own
 /// The built-in kinds whose status is written by another party than their spec, as
 /// group and resource. ServiceCIDR is one more; its strategy sees to it.
 const STATUS_KEEPS_META: [(&str, &str); 10] = [
-    ("admissionregistration.k8s.io", "validatingadmissionpolicies"),
+    (
+        "admissionregistration.k8s.io",
+        "validatingadmissionpolicies",
+    ),
     ("apiregistration.k8s.io", "apiservices"),
     ("certificates.k8s.io", "podcertificaterequests"),
     ("flowcontrol.apiserver.k8s.io", "flowschemas"),
-    ("flowcontrol.apiserver.k8s.io", "prioritylevelconfigurations"),
+    (
+        "flowcontrol.apiserver.k8s.io",
+        "prioritylevelconfigurations",
+    ),
     ("resource.k8s.io", "devicetaintrules"),
     ("resource.k8s.io", "resourceclaims"),
     ("storage.k8s.io", "csinodes"),

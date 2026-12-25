@@ -197,7 +197,8 @@ impl EventWriter {
         };
         let timestamp = Time(now);
         if let Some(stored) = self.stored.entries.get_mut(&event) {
-            let patch = json!({"count": stored.count.saturating_add(1), "lastTimestamp": timestamp});
+            let patch =
+                json!({"count": stored.count.saturating_add(1), "lastTimestamp": timestamp});
             let target = ResourceRef::namespaced(EVENTS.clone(), namespace, stored.name.as_str());
             match client
                 .patch(

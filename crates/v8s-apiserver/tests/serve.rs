@@ -20,8 +20,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use v8s_apiserver::pki::{Identity, LeafSpec, Pki, Usage};
 use v8s_apiserver::serve::{
-    Answered, Body, BodyError, ConnectionInfo, Handler, Limits, full, on_upgrade, read_body,
-    serve,
+    Answered, Body, BodyError, ConnectionInfo, Handler, Limits, full, on_upgrade, read_body, serve,
 };
 use v8s_apiserver::tls::Tls;
 use v8s_crypto::alg::KeyType;

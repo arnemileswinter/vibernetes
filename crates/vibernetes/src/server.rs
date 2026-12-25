@@ -388,11 +388,9 @@ fn on_first_ready() {
 /// under upstream's name for filled caches.
 fn with_informer_sync(mut health: HealthChecks, sync: &controllers::InformerSync) -> HealthChecks {
     let sync = sync.clone();
-    health.add(
-        "informer-sync",
-        &[health::Endpoint::Readyz],
-        move || sync.check(),
-    );
+    health.add("informer-sync", &[health::Endpoint::Readyz], move || {
+        sync.check()
+    });
     health
 }
 

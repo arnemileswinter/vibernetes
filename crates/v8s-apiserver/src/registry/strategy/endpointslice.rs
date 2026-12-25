@@ -485,7 +485,11 @@ mod tests {
 
     #[test]
     fn mapped_addresses_are_judged_as_the_addresses_they_reach() {
-        for address in ["::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:0.0.0.0"] {
+        for address in [
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0.0.0.0",
+        ] {
             let object = slice("IPv6", json!([]), addresses(&[address]));
             let errors = validate(&object, None);
             assert!(!errors.is_empty(), "{address}");

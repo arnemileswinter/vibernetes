@@ -5,8 +5,8 @@ mod api;
 mod clock;
 mod config;
 mod container_gc;
-mod devices;
 pub mod cri;
+mod devices;
 mod dra;
 mod events;
 mod eviction;
@@ -41,6 +41,6 @@ pub use resource_managers::{
     CpuOptions, CpuPolicy, MemoryPolicy, Policies, TopologyOptions, TopologyPolicy, TopologyScope,
 };
 pub use shutdown::NodeShutdown;
-pub use teardown::{TeardownReport, teardown};
 pub use swap::{SwapBehavior, SwapError, UnknownSwapBehavior};
+pub use teardown::{TeardownReport, teardown};
 pub use volume::csi::Sha256;

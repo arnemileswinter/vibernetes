@@ -14,8 +14,8 @@ use super::resources::{
 };
 use super::runtime_pod::{RuntimePod, State, describe, uid};
 use super::sync::Syncer;
-use crate::volume::MemoryVolumeResize;
 use crate::cri::{ErrorKind, Runtime};
+use crate::volume::MemoryVolumeResize;
 
 const CPU: &str = "cpu";
 const MEMORY: &str = "memory";

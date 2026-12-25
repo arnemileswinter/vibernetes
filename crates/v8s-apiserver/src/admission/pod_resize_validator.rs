@@ -66,7 +66,7 @@ pub(super) fn pod_request(pod: &Value, resource: &str) -> Quantity {
                 .get("containerName")
                 .and_then(Value::as_str)
                 .unwrap_or("")
-                == ""
+                .is_empty()
         });
     total.add(&quantity(
         extra.and_then(|extra| extra.get("requests")),

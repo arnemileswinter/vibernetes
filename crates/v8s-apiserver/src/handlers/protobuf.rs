@@ -279,7 +279,7 @@ mod tests {
                 .body(&serde_json::to_vec(&object).unwrap())
                 .unwrap();
         }
-        let kept = encodings.0.lock().unwrap();
+        let kept = encodings.kept.lock().unwrap();
         assert!(kept.bytes <= CACHE_BYTES);
         assert_eq!(kept.entries.len(), kept.oldest_first.len());
         assert!(kept.entries.len() < 400);

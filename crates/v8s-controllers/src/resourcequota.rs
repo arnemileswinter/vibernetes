@@ -154,13 +154,13 @@ struct CachedClaims {
     claims: Arc<Informer>,
 }
 
-fn bytes_of(objects: Vec<Object>) -> Vec<Vec<u8>> {
+fn bytes_of(objects: &[Object]) -> Vec<Vec<u8>> {
     objects.iter().map(|object| object.bytes.to_vec()).collect()
 }
 
 impl ClaimLookup for CachedClaims {
     fn device_classes(&self) -> Vec<Vec<u8>> {
-        bytes_of(self.classes.list())
+        bytes_of(&self.classes.list())
     }
 
     fn pod(&self, namespace: &str, name: &str) -> Option<Vec<u8>> {
@@ -168,7 +168,7 @@ impl ClaimLookup for CachedClaims {
     }
 
     fn claims(&self, namespace: &str) -> Vec<Vec<u8>> {
-        bytes_of(self.claims.in_namespace(namespace))
+        bytes_of(&self.claims.in_namespace(namespace))
     }
 }
 

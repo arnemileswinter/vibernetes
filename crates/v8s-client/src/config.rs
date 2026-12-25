@@ -164,7 +164,10 @@ impl Servers {
 
     #[must_use]
     pub fn list(&self) -> Vec<Server> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Replaces the list, unless `servers` is empty. Returns whether it changed.

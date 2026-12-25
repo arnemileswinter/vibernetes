@@ -49,7 +49,7 @@ impl MemoryPolicy {
 pub(crate) fn hugepage_resource(page_bytes: u64) -> String {
     const UNITS: [(u64, &str); 3] = [(1 << 30, "Gi"), (1 << 20, "Mi"), (1 << 10, "Ki")];
     for (unit, suffix) in UNITS {
-        if page_bytes >= unit && page_bytes % unit == 0 {
+        if page_bytes >= unit && page_bytes.is_multiple_of(unit) {
             return format!("{HUGEPAGES_PREFIX}{}{suffix}", page_bytes / unit);
         }
     }
@@ -95,7 +95,12 @@ struct NodeState {
 type Machine = BTreeMap<u32, NodeState>;
 
 // Takes `size` of the resource from the nodes of a block, in their order.
-fn reserve(machine: &mut Machine, nodes: &[u32], resource: &str, mut size: u64) -> Result<(), String> {
+fn reserve(
+    machine: &mut Machine,
+    nodes: &[u32],
+    resource: &str,
+    mut size: u64,
+) -> Result<(), String> {
     for id in nodes {
         let node = machine
             .get_mut(id)
@@ -208,7 +213,11 @@ impl MemoryManager {
             *totals.entry(resource.as_str()).or_default() += bytes;
         }
         for (resource, total) in &totals {
-            let expected = if *resource == MEMORY { node_reserved } else { 0 };
+            let expected = if *resource == MEMORY {
+                node_reserved
+            } else {
+                0
+            };
             if *total != expected {
                 return Err(format!(
                     "the total amount \"{total}\" of type \"{resource}\" is not equal to the \
@@ -544,9 +553,9 @@ impl MemoryManager {
             let mut left = block.size;
             for init in order.ended {
                 let earlier = containers.get_mut(*init).into_iter().flatten();
-                for held in earlier.filter(|held| {
-                    held.resource == block.resource && mask_of(&held.nodes) == nodes
-                }) {
+                for held in earlier
+                    .filter(|held| held.resource == block.resource && mask_of(&held.nodes) == nodes)
+                {
                     let part = left.min(held.size);
                     held.size -= part;
                     left -= part;
@@ -687,9 +696,15 @@ mod tests {
         let unequal = new(&reserved(GI), 2 * GI).unwrap_err();
         assert!(unequal.contains("is not equal to the value"), "{unequal}");
         let nothing = new(&[], 0).unwrap_err();
-        assert_eq!(nothing, "[memorymanager] you should specify the system reserved memory");
+        assert_eq!(
+            nothing,
+            "[memorymanager] you should specify the system reserved memory"
+        );
         let elsewhere = new(&[(2, MEMORY.to_owned(), GI)], GI).unwrap_err();
-        assert!(elsewhere.contains("NUMA node 2 that does not exist"), "{elsewhere}");
+        assert!(
+            elsewhere.contains("NUMA node 2 that does not exist"),
+            "{elsewhere}"
+        );
         // Huge pages are no part of what the node keeps from pods.
         let mut with_pages = reserved(GI);
         with_pages.push((1, "hugepages-2Mi".to_owned(), GI));
@@ -737,7 +752,11 @@ mod tests {
         assert!(hints(&manager, &memory(4 * GI)).is_empty());
         let refused = place(&mut manager, "c", 4 * GI).unwrap_err();
         assert_eq!(refused.reason, "OutOfmemory");
-        assert!(refused.message.contains("no NUMA nodes with enough memory"), "{}", refused.message);
+        assert!(
+            refused.message.contains("no NUMA nodes with enough memory"),
+            "{}",
+            refused.message
+        );
         // A container that has its memory is hinted to where it is.
         let held = manager.hints(&topology, "a", "c", &memory(4 * GI)).unwrap();
         assert_eq!(held[0].nodes, Some(0b01));

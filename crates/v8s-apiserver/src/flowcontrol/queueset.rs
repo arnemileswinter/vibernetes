@@ -177,6 +177,7 @@ impl<T> QueueSet<T> {
         self.executing
     }
 
+    #[cfg(test)]
     pub(super) fn waiting(&self) -> usize {
         self.waiting
     }
@@ -311,7 +312,9 @@ impl<T> QueueSet<T> {
                     chosen = Some((index, finish, oldest.work.seats()));
                 }
             }
-            let Some((index, _, asked)) = chosen else { break };
+            let Some((index, _, asked)) = chosen else {
+                break;
+            };
             if !self.has_room(asked) {
                 break;
             }
@@ -521,7 +524,10 @@ mod tests {
         let running = start(&mut set, 7, "a").unwrap().1.unwrap();
         assert_eq!(start(&mut set, 7, "b").unwrap().1, None);
         assert_eq!(start(&mut set, 7, "c").unwrap().1, None);
-        assert!(start(&mut set, 7, "d").is_none(), "the flow's queue is full");
+        assert!(
+            start(&mut set, 7, "d").is_none(),
+            "the flow's queue is full"
+        );
         assert_eq!((set.executing(), set.waiting()), (1, 2));
 
         let next = finish(&mut set, running);
@@ -581,9 +587,15 @@ mod tests {
         assert_eq!(names(&set.set_limit(Instant::now(), 2)), ["b"]);
         assert_eq!(set.limit(), 2);
         // A level that stops queuing still serves who waits, and queues nothing new.
-        assert_eq!(names(&set.reconfigure(Instant::now(), Response::Reject)), [""; 0]);
+        assert_eq!(
+            names(&set.reconfigure(Instant::now(), Response::Reject)),
+            [""; 0]
+        );
         assert!(start(&mut set, 7, "d").is_none());
-        assert_eq!(names(&set.reconfigure(Instant::now(), Response::Exempt)), ["c"]);
+        assert_eq!(
+            names(&set.reconfigure(Instant::now(), Response::Exempt)),
+            ["c"]
+        );
         assert_eq!((set.executing(), set.waiting()), (3, 0));
     }
 

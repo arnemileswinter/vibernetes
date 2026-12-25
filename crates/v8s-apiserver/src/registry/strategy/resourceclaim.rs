@@ -344,7 +344,7 @@ mod tests {
         assert!(validate_status(&allocated, &old).is_empty());
     }
 
-    use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
+    use v8s_api::ident::{GroupVersionResource, ResourceScope};
     use v8s_api::status::Status;
 
     use crate::registry::{Registry, UserInfo, WriteOptions, system_user};

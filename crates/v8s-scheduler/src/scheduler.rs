@@ -25,12 +25,12 @@ use v8s_api::status::Status;
 
 use crate::cache::Cache;
 use crate::dra;
+use crate::dra::extra_resources::Entry;
 use crate::events::{EventType, Recorder, wall_clock};
 use crate::framework::{Cycle, Decision, FitError, NoFit, Rng, place};
 use crate::metrics;
 use crate::model::{DEFAULT_SCHEDULER_NAME, NodeInfo, Pod, PodInfo, selector_or_nothing};
 use crate::plugins::Plugin;
-use crate::dra::extra_resources::Entry;
 use crate::plugins::dynamic_resources::{ExtendedClaim, Placement, Reservation};
 use crate::plugins::volume_binding::{self, PodVolumes, Progress, Scoring};
 use crate::preemption::{Candidate, DisruptionBudget, Outcome, preempt};
@@ -911,7 +911,10 @@ impl Scheduler<'_> {
                 drop(cycle);
                 // What an attempt that failed left in the pod's status counts against
                 // quota for as long as it stays.
-                if pod.extra_resources.as_ref().is_some_and(|s| s.has_recorded())
+                if pod
+                    .extra_resources
+                    .as_ref()
+                    .is_some_and(|s| s.has_recorded())
                     && let Err(reason) = self.write_extra_resources(pod.meta(), &[]).await
                 {
                     tracing::warn!(pod = %pod.meta().name, %reason, "clearing stale extra resources");
@@ -1191,7 +1194,11 @@ impl Scheduler<'_> {
     /// Has the pod's status say what its devices take of the node; nothing, when
     /// `entries` is empty. The patch names the pod's UID, so that it cannot land on
     /// another pod of the same name.
-    async fn write_extra_resources(&self, pod: &ObjectMeta, entries: &[Entry]) -> Result<(), String> {
+    async fn write_extra_resources(
+        &self,
+        pod: &ObjectMeta,
+        entries: &[Entry],
+    ) -> Result<(), String> {
         let entries: Vec<Value> = entries.iter().map(Entry::json).collect();
         let patch = json!({
             "metadata": {"uid": &*pod.uid},

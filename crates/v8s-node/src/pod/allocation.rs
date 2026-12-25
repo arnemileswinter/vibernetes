@@ -419,7 +419,10 @@ mod tests {
         {
             let allocations = Allocations::load(&dir);
             allocations.grant(&first).unwrap();
-            assert_eq!(limit_of(&allocations.allocated_pod(&wanted)).as_deref(), Some("64Mi"));
+            assert_eq!(
+                limit_of(&allocations.allocated_pod(&wanted)).as_deref(),
+                Some("64Mi")
+            );
         }
         // The grant is read back, and holds until the change is granted.
         let allocations = Allocations::load(&dir);
@@ -427,7 +430,10 @@ mod tests {
         assert_eq!(limit_of(&allocated).as_deref(), Some("64Mi"));
         assert_eq!(allocated.spec, first.spec);
         // Dropping the limit is a change like any other.
-        assert_eq!(limit_of(&allocations.allocated_pod(&with(3, None))).as_deref(), Some("64Mi"));
+        assert_eq!(
+            limit_of(&allocations.allocated_pod(&with(3, None))).as_deref(),
+            Some("64Mi")
+        );
         allocations.grant(&wanted).unwrap();
         assert!(Arc::ptr_eq(&allocations.allocated_pod(&wanted), &wanted));
         allocations.grant(&with(3, None)).unwrap();

@@ -103,8 +103,8 @@ fn storage_violation(pod: &Pod, stats: &PodStats, dedicated_image_fs: bool) -> O
         for container_limit in containers.iter().filter_map(limited) {
             total.get_or_insert_with(|| bytes(0)).add(&container_limit);
         }
-        let extra = crate::pod::extra_resources::of_pod(pod)
-            .and_then(|extra| limit(Some(&extra.limits)));
+        let extra =
+            crate::pod::extra_resources::of_pod(pod).and_then(|extra| limit(Some(&extra.limits)));
         if let (Some(total), Some(extra)) = (total.as_mut(), extra) {
             total.add(&extra);
         }

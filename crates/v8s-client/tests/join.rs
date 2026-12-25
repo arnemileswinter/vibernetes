@@ -431,7 +431,12 @@ async fn a_node_goes_on_with_the_other_servers_when_the_one_it_joined_goes_away(
     let rotation = tokio::spawn(joined.rotation.run());
     let stored = cluster.state().join("servers");
     tokio::time::timeout(Duration::from_secs(20), async {
-        while std::fs::read_to_string(&stored).unwrap_or_default().lines().count() < 3 {
+        while std::fs::read_to_string(&stored)
+            .unwrap_or_default()
+            .lines()
+            .count()
+            < 3
+        {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })

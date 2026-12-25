@@ -142,6 +142,10 @@ mod tests {
 
     use super::*;
 
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "the JSON built here borrows it"
+    )]
     fn slice(addresses: &[(&str, Option<bool>)], ports: serde_json::Value) -> Object {
         let endpoints: Vec<_> = addresses
             .iter()
@@ -156,17 +160,28 @@ mod tests {
         let https = json!([{"name": "metrics", "port": 9}, {"name": "https", "port": 6443}]);
         let found = published(&[
             slice(
-                &[("10.0.0.1", Some(true)), ("10.0.0.2", Some(false)), ("10.0.0.3", None)],
+                &[
+                    ("10.0.0.1", Some(true)),
+                    ("10.0.0.2", Some(false)),
+                    ("10.0.0.3", None),
+                ],
                 https,
             ),
-            slice(&[("fd00::1", Some(true)), ("10.0.0.1", Some(true))], json!([{"port": 6443}])),
+            slice(
+                &[("fd00::1", Some(true)), ("10.0.0.1", Some(true))],
+                json!([{"port": 6443}]),
+            ),
             slice(&[("10.0.0.9", Some(true))], json!([])),
             slice(&[("not an address", Some(true))], json!([{"port": 6443}])),
         ]);
         let urls: Vec<String> = found.iter().map(ToString::to_string).collect();
         assert_eq!(
             urls,
-            ["https://10.0.0.1:6443", "https://10.0.0.3:6443", "https://[fd00::1]:6443"]
+            [
+                "https://10.0.0.1:6443",
+                "https://10.0.0.3:6443",
+                "https://[fd00::1]:6443"
+            ]
         );
     }
 
@@ -179,8 +194,14 @@ mod tests {
 
         let text = "https://10.0.0.1:6443\nhttps://api.example.test:6443\nhttp://bad\n\n";
         std::fs::write(dir.join(FILE), text).unwrap();
-        let urls: Vec<String> = known(&dir, &named).iter().map(ToString::to_string).collect();
-        assert_eq!(urls, ["https://api.example.test:6443", "https://10.0.0.1:6443"]);
+        let urls: Vec<String> = known(&dir, &named)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            urls,
+            ["https://api.example.test:6443", "https://10.0.0.1:6443"]
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

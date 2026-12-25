@@ -865,7 +865,9 @@ mod tests {
         let configurer = configurer(&["203.0.113.1"], "kubernetes.io", Path::new(""))
             .without_host_resolver(Some("Name one with --resolv-conf.".to_owned()));
         let error = configurer
-            .pod_dns(&pod(serde_json::json!({"dnsPolicy": "Default", "containers": []})))
+            .pod_dns(&pod(
+                serde_json::json!({"dnsPolicy": "Default", "containers": []}),
+            ))
             .err()
             .unwrap();
         assert!(error.to_string().ends_with("Name one with --resolv-conf."));

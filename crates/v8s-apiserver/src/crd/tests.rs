@@ -1111,7 +1111,10 @@ async fn a_status_write_leaves_labels_finalizers_and_owners_alone() {
     let updated = f.update(&target, &desired).await.unwrap();
     assert_eq!(updated["status"], json!({"ready": true}));
     for field in ["labels", "annotations", "finalizers", "ownerReferences"] {
-        assert_eq!(updated["metadata"][field], created["metadata"][field], "{field}");
+        assert_eq!(
+            updated["metadata"][field], created["metadata"][field],
+            "{field}"
+        );
     }
 
     let mut desired = updated.clone();
@@ -1123,7 +1126,10 @@ async fn a_status_write_leaves_labels_finalizers_and_owners_alone() {
     let updated = f.update(&target, &desired).await.unwrap();
     assert_eq!(updated["status"], json!({"ready": false}));
     for field in ["finalizers", "ownerReferences"] {
-        assert_eq!(updated["metadata"][field], created["metadata"][field], "{field}");
+        assert_eq!(
+            updated["metadata"][field], created["metadata"][field],
+            "{field}"
+        );
     }
 }
 

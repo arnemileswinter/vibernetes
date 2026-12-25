@@ -421,7 +421,9 @@ pub(super) fn node_selector_matches(selector: &Value, node: &Value) -> bool {
             _ => false,
         }
     };
-    let key = |requirement: &Value| requirement.get("key").and_then(Value::as_str).unwrap_or("");
+    fn key(requirement: &Value) -> &str {
+        requirement.get("key").and_then(Value::as_str).unwrap_or("")
+    }
     list(selector, "/nodeSelectorTerms").any(|term| {
         let expressions: Vec<&Value> = list(term, "/matchExpressions").collect();
         let fields: Vec<&Value> = list(term, "/matchFields").collect();

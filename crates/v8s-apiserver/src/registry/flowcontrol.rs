@@ -150,10 +150,12 @@ impl Registry {
         let (mut schemas, mut levels) = (Vec::new(), Vec::new());
         for kv in &page.items {
             let read = match resource_and_name(&kv.key) {
-                Some((SCHEMAS, _)) => FlowSchema::from_stored(&kv.value.bytes)
-                    .map(|schema| schemas.push(schema)),
-                Some((LEVELS, _)) => PriorityLevel::from_stored(&kv.value.bytes)
-                    .map(|level| levels.push(level)),
+                Some((SCHEMAS, _)) => {
+                    FlowSchema::from_stored(&kv.value.bytes).map(|schema| schemas.push(schema))
+                }
+                Some((LEVELS, _)) => {
+                    PriorityLevel::from_stored(&kv.value.bytes).map(|level| levels.push(level))
+                }
                 _ => Ok(()),
             };
             if let Err(error) = read {
@@ -175,7 +177,7 @@ impl Registry {
         let mut pass: u32 = 0;
         loop {
             ticks.tick().await;
-            if pass % BOOTSTRAP_EVERY == 0
+            if pass.is_multiple_of(BOOTSTRAP_EVERY)
                 && let Err(status) = self.keep_flow_bootstrap(&user).await
             {
                 tracing::warn!(%status, "unable to keep the flow-control bootstrap objects");
@@ -207,7 +209,8 @@ impl Registry {
             let stored = match self.get(&target) {
                 Ok(stored) => stored,
                 Err(status) if status.code == 404 => {
-                    let body = serde_json::to_vec(&wanted.object).map_err(Status::internal_error)?;
+                    let body =
+                        serde_json::to_vec(&wanted.object).map_err(Status::internal_error)?;
                     match self.create(user, &scope, &body, &options).await {
                         Ok(_) => {}
                         // Another server of the cluster was first.
@@ -222,7 +225,8 @@ impl Registry {
             if name == EXEMPT || name == CATCH_ALL {
                 continue;
             }
-            let mut live: Value = serde_json::from_slice(&stored).map_err(Status::internal_error)?;
+            let mut live: Value =
+                serde_json::from_slice(&stored).map_err(Status::internal_error)?;
             let marked = live.pointer(AUTOUPDATE).and_then(Value::as_str) == Some("true");
             if !marked || !strategy::flow_spec_differs(&live, &wanted.object) {
                 continue;
@@ -251,7 +255,8 @@ impl Registry {
             if shipped.contains(&(resource.to_owned(), name.to_owned())) {
                 continue;
             }
-            let live: Value = serde_json::from_slice(&kv.value.bytes).map_err(Status::internal_error)?;
+            let live: Value =
+                serde_json::from_slice(&kv.value.bytes).map_err(Status::internal_error)?;
             if live.pointer(AUTOUPDATE).and_then(Value::as_str) != Some("true") {
                 continue;
             }
@@ -288,7 +293,8 @@ impl Registry {
                 Err(status) if status.code == 404 => continue,
                 Err(status) => return Err(status),
             };
-            let mut live: Value = serde_json::from_slice(&stored).map_err(Status::internal_error)?;
+            let mut live: Value =
+                serde_json::from_slice(&stored).map_err(Status::internal_error)?;
             set_condition(&mut live, condition(schema.dangling, &schema.level));
             let body = serde_json::to_vec(&live).map_err(Status::internal_error)?;
             let status = target.subresource("status");

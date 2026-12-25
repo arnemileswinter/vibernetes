@@ -220,13 +220,31 @@ mod tests {
         let jane = user(&["system:authenticated"]);
         let get = info(&Method::GET, "/api/v1/namespaces/a/pods/p");
         let post = info(&Method::POST, "/api/v1/namespaces/a/pods");
-        let held = limits.admit(&configuration, &get, &jane, || Work::ONE).await.1.unwrap();
-        let _write = limits.admit(&configuration, &post, &jane, || Work::ONE).await.1.unwrap();
-        let refused = limits.admit(&configuration, &get, &jane, || Work::ONE).await.1.unwrap_err();
+        let held = limits
+            .admit(&configuration, &get, &jane, || Work::ONE)
+            .await
+            .1
+            .unwrap();
+        let _write = limits
+            .admit(&configuration, &post, &jane, || Work::ONE)
+            .await
+            .1
+            .unwrap();
+        let refused = limits
+            .admit(&configuration, &get, &jane, || Work::ONE)
+            .await
+            .1
+            .unwrap_err();
         assert_eq!(refused.code, 429);
         assert_eq!(refused.retry_after_seconds(), Some(1));
         drop(held);
-        assert!(limits.admit(&configuration, &post, &jane, || Work::ONE).await.1.is_ok());
+        assert!(
+            limits
+                .admit(&configuration, &post, &jane, || Work::ONE)
+                .await
+                .1
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -235,17 +253,35 @@ mod tests {
         let configuration = Configuration::default();
         let jane = user(&["system:authenticated"]);
         let get = info(&Method::GET, "/api/v1/namespaces/a/pods/p");
-        let _held = limits.admit(&configuration, &get, &jane, || Work::ONE).await.1.unwrap();
-        assert!(limits.admit(&configuration, &get, &jane, || Work::ONE).await.1.is_err());
+        let _held = limits
+            .admit(&configuration, &get, &jane, || Work::ONE)
+            .await
+            .1
+            .unwrap();
+        assert!(
+            limits
+                .admit(&configuration, &get, &jane, || Work::ONE)
+                .await
+                .1
+                .is_err()
+        );
         let masters = user(&["system:masters"]);
-        assert!(limits.admit(&configuration, &get, &masters, || Work::ONE).await.1.is_ok());
+        assert!(
+            limits
+                .admit(&configuration, &get, &masters, || Work::ONE)
+                .await
+                .1
+                .is_ok()
+        );
         for path in [
             "/api/v1/namespaces/a/pods/p/exec",
             "/api/v1/namespaces/a/pods/p/log",
             "/api/v1/namespaces/a/pods/p/portforward",
         ] {
             let info = info(&Method::GET, path);
-            let (_, seat) = limits.admit(&configuration, &info, &jane, || Work::ONE).await;
+            let (_, seat) = limits
+                .admit(&configuration, &info, &jane, || Work::ONE)
+                .await;
             assert!(seat.is_ok(), "{path}");
         }
         let watch = RequestInfo::resolve(&Method::GET, "/api/v1/pods", Some("watch=true"));
@@ -257,13 +293,18 @@ mod tests {
             (Method::POST, "/api/v1/namespaces/a/configmaps/c/proxy"),
             (Method::POST, "/api/v1/namespaces/a/secrets/s/exec"),
             (Method::POST, "/apis/apps/v1/namespaces/a/deployments/d/log"),
-            (Method::POST, "/apis/example.com/v1/namespaces/a/pods/p/attach"),
+            (
+                Method::POST,
+                "/apis/example.com/v1/namespaces/a/pods/p/attach",
+            ),
             (Method::POST, "/api/v1/namespaces/a/services/s/portforward"),
             (Method::GET, "/api/v1/proxy/namespaces/a/pods/p"),
         ] {
             let info = info(&method, path);
             assert!(!is_long_running(&info), "{path}");
-            let (_, seat) = limits.admit(&configuration, &info, &jane, || Work::ONE).await;
+            let (_, seat) = limits
+                .admit(&configuration, &info, &jane, || Work::ONE)
+                .await;
             assert!(seat.is_err(), "{path}");
         }
     }
@@ -276,7 +317,13 @@ mod tests {
         let get = info(&Method::GET, "/api/v1/namespaces/a/pods/p");
         let mut held = Vec::new();
         for _ in 0..1000 {
-            held.push(limits.admit(&configuration, &get, &jane, || Work::ONE).await.1.unwrap());
+            held.push(
+                limits
+                    .admit(&configuration, &get, &jane, || Work::ONE)
+                    .await
+                    .1
+                    .unwrap(),
+            );
         }
     }
 

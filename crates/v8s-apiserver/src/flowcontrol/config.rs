@@ -380,9 +380,7 @@ impl PriorityLevel {
         Ok(Self {
             name,
             uid,
-            shares: limited
-                .nominal_concurrency_shares
-                .unwrap_or(DEFAULT_SHARES),
+            shares: limited.nominal_concurrency_shares.unwrap_or(DEFAULT_SHARES),
             lendable_percent: limited.lendable_percent.unwrap_or(0),
             borrowing_limit_percent: limited.borrowing_limit_percent,
             response,
@@ -470,9 +468,10 @@ impl Subject {
                 .user
                 .as_ref()
                 .is_some_and(|subject| subject.name == ALL || subject.name == user.name),
-            "Group" => self.group.as_ref().is_some_and(|subject| {
-                subject.name == ALL || user.groups.iter().any(|group| *group == subject.name)
-            }),
+            "Group" => self
+                .group
+                .as_ref()
+                .is_some_and(|subject| subject.name == ALL || user.groups.contains(&subject.name)),
             "ServiceAccount" => self.service_account.as_ref().is_some_and(|subject| {
                 let Some(account) = user.name.strip_prefix(SERVICE_ACCOUNT_PREFIX) else {
                     return false;
@@ -713,7 +712,12 @@ mod tests {
             1,
             vec![
                 schema("one-user", 100, "workload", &everything(jane)),
-                schema("one-account", 200, "workload", &everything(account("builder"))),
+                schema(
+                    "one-account",
+                    200,
+                    "workload",
+                    &everything(account("builder")),
+                ),
                 schema("a-namespace", 300, "workload", &everything(account("*"))),
             ],
             vec![level("workload", &queuing(40))],
@@ -762,8 +766,11 @@ mod tests {
             "subjects": [{"kind": "Group", "group": {"name": "*"}}],
             "nonResourceRules": [{"verbs": ["*"], "nonResourceURLs": ["*"]}],
         }]);
-        let configuration =
-            Configuration::digest(1, vec![schema("lost", 10, "nowhere", &everyone)], Vec::new());
+        let configuration = Configuration::digest(
+            1,
+            vec![schema("lost", 10, "nowhere", &everyone)],
+            Vec::new(),
+        );
         let lost = configuration
             .schemas
             .iter()

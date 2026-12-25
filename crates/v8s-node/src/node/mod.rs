@@ -23,15 +23,15 @@ use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 
 pub use self::machine::{Machine, architecture};
-use crate::pod::declared_features;
 use crate::Clock;
 use crate::api::{self, LEASES, NODES};
 use crate::config::{Config, KUBERNETES_VERSION};
-use crate::devices::DeviceManager;
 use crate::cri::{self, Runtime, v1};
+use crate::devices::DeviceManager;
 use crate::events::{self, EventRecorder};
 use crate::eviction::{Pressure, Signal};
 use crate::network::PodNetwork;
+use crate::pod::declared_features;
 use crate::volume::in_use::VolumesInUse;
 
 /// How often the node status is computed and the lease renewed.
@@ -209,7 +209,10 @@ impl Allocatable {
             .system_reserved
             .ephemeral_storage_bytes
             .saturating_add(config.kube_reserved.ephemeral_storage_bytes)
-            .saturating_add(eviction(Signal::NodeFsAvailable, machine.ephemeral_storage_bytes));
+            .saturating_add(eviction(
+                Signal::NodeFsAvailable,
+                machine.ephemeral_storage_bytes,
+            ));
         Self {
             cpu_millis: (u64::from(machine.cpus) * 1000).saturating_sub(cpu),
             memory_bytes: machine.memory_bytes.saturating_sub(memory),

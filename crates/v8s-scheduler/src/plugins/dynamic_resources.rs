@@ -559,7 +559,10 @@ impl State {
             if !takes(&allocation.devices.results) {
                 continue;
             }
-            match held.iter_mut().find(|(known, ..)| known.meta.uid == claim.meta.uid) {
+            match held
+                .iter_mut()
+                .find(|(known, ..)| known.meta.uid == claim.meta.uid)
+            {
                 Some((_, _, names, _)) => names.push(&**name),
                 None => {
                     let label = format!("{}/{}", claim.meta.namespace, claim.meta.name);
@@ -594,7 +597,10 @@ impl State {
             return Ok(Vec::new());
         }
         let declared = &node.declared_features;
-        if !declared.iter().any(|f| &**f == extra_resources::NODE_FEATURE) {
+        if !declared
+            .iter()
+            .any(|f| &**f == extra_resources::NODE_FEATURE)
+        {
             return Err(unresolvable(extra_resources::undeclared()));
         }
         let entries = extra_resources::entries(pod, &uses, |result| self.takes(result))
@@ -607,7 +613,10 @@ impl State {
         Err(Rejection {
             plugin: Plugin::DynamicResources,
             unresolvable: lacking.iter().any(|(_, unresolvable)| *unresolvable),
-            reasons: lacking.into_iter().map(|(reason, _)| reason.into()).collect(),
+            reasons: lacking
+                .into_iter()
+                .map(|(reason, _)| reason.into())
+                .collect(),
         })
     }
 

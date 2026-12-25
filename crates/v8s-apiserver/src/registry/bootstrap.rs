@@ -281,13 +281,19 @@ impl Registry {
         user: &UserInfo,
         policy: &[(&'static str, String, String)],
     ) -> Result<(), Status> {
-        for resource in ["clusterroles", "clusterrolebindings", "roles", "rolebindings"] {
+        for resource in [
+            "clusterroles",
+            "clusterrolebindings",
+            "roles",
+            "rolebindings",
+        ] {
             let scope = ResourceScope {
                 gvr: GroupVersionResource::from_static(GROUP, "v1", resource),
                 namespace: None,
             };
             for item in self.list(&scope, &ListOptions::default())?.items {
-                let object: Value = serde_json::from_slice(&item).map_err(Status::internal_error)?;
+                let object: Value =
+                    serde_json::from_slice(&item).map_err(Status::internal_error)?;
                 let text = |pointer: &str| object.pointer(pointer).and_then(Value::as_str);
                 let name = text("/metadata/name").unwrap_or_default();
                 let namespace = text("/metadata/namespace").unwrap_or_default();

@@ -186,7 +186,7 @@ impl<'a> Accumulator<'a> {
             .filter(|cpu| cores.contains(&cpu.core))
             .map(|cpu| cpu.id)
             .collect();
-        if self.needed % 2 != 0 && per_core > 1 && cpus.len() > self.needed {
+        if !self.needed.is_multiple_of(2) && per_core > 1 && cpus.len() > self.needed {
             cpus.pop_last();
         }
         if cpus.len() == self.needed {
@@ -231,7 +231,9 @@ impl<'a> Accumulator<'a> {
 }
 
 fn too_few(wanted: usize, available: usize) -> String {
-    format!("not enough cpus available to satisfy request: requested={wanted}, available={available}")
+    format!(
+        "not enough cpus available to satisfy request: requested={wanted}, available={available}"
+    )
 }
 
 /// `wanted` of the `available` CPUs, packed. With `by_uncore_cache`, CPUs that share
@@ -323,7 +325,7 @@ pub(super) fn take_distributed(
     least_nodes: usize,
 ) -> Result<BTreeSet<u32>, String> {
     let group = group.max(1);
-    if wanted % group != 0 {
+    if !wanted.is_multiple_of(group) {
         return take_packed(machine, available, wanted, false);
     }
     let mut acc = Accumulator::new(machine, available, wanted);
@@ -337,7 +339,10 @@ pub(super) fn take_distributed(
     let free_on = |acc: &Accumulator<'_>, node: u32| acc.free_in(Level::Numa, node).len();
 
     // Between how many nodes the request can be spread at all.
-    let groups_per_node = machine.len().div_ceil(group).div_ceil(count(machine, Level::Numa).max(1));
+    let groups_per_node = machine
+        .len()
+        .div_ceil(group)
+        .div_ceil(count(machine, Level::Numa).max(1));
     let groups_wanted = wanted.div_ceil(group);
     let mut fewest = groups_wanted.div_ceil(groups_per_node.max(1));
     let most = groups_wanted.min(nodes.len());
@@ -357,8 +362,10 @@ pub(super) fn take_distributed(
             if combo.iter().any(|node| free_on(&acc, *node) < each) {
                 continue;
             }
-            let mut left: BTreeMap<u32, usize> =
-                nodes.iter().map(|node| (*node, free_on(&acc, *node))).collect();
+            let mut left: BTreeMap<u32, usize> = nodes
+                .iter()
+                .map(|node| (*node, free_on(&acc, *node)))
+                .collect();
             for node in &combo {
                 if let Some(free) = left.get_mut(node) {
                     *free -= each;
@@ -370,7 +377,8 @@ pub(super) fn take_distributed(
                 .copied()
                 .filter(|node| left.get(node).is_some_and(|free| *free >= group))
                 .collect();
-            let mut local: Option<(f64, Vec<u32>)> = (rest == 0).then(|| (deviation(&left), Vec::new()));
+            let mut local: Option<(f64, Vec<u32>)> =
+                (rest == 0).then(|| (deviation(&left), Vec::new()));
             for takers in (1..=can_take_more.len()).rev() {
                 if rest == 0 {
                     break;
@@ -516,12 +524,18 @@ mod tests {
         // The one core that is whole.
         assert_eq!(packed(&single, "0-3,6", 2).unwrap(), set("2,6"));
 
-        assert_eq!(packed(&dual_socket(), "0-11", 6).unwrap(), set("0,2,4,6,8,10"));
+        assert_eq!(
+            packed(&dual_socket(), "0-11", 6).unwrap(),
+            set("0,2,4,6,8,10")
+        );
 
         let wide = two_nodes_per_socket();
         assert_eq!(packed(&wide, "0-79", 40).unwrap(), set("0-19,40-59"));
         assert_eq!(packed(&wide, "0-79", 20).unwrap(), set("0-9,40-49"));
-        assert_eq!(packed(&wide, "10-39,50-79", 20).unwrap(), set("10-19,50-59"));
+        assert_eq!(
+            packed(&wide, "10-39,50-79", 20).unwrap(),
+            set("10-19,50-59")
+        );
         assert_eq!(packed(&wide, "0-79", 60).unwrap(), set("0-29,40-69"));
     }
 
@@ -564,7 +578,13 @@ mod tests {
             })
             .collect();
         // CPU 0 is in use: two CPUs come from the cache that is whole.
-        assert_eq!(take_packed(&machine, &set("1-3"), 2, true).unwrap(), set("2-3"));
-        assert_eq!(take_packed(&machine, &set("1-3"), 2, false).unwrap(), set("1-2"));
+        assert_eq!(
+            take_packed(&machine, &set("1-3"), 2, true).unwrap(),
+            set("2-3")
+        );
+        assert_eq!(
+            take_packed(&machine, &set("1-3"), 2, false).unwrap(),
+            set("1-2")
+        );
     }
 }

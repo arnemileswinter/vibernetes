@@ -14,8 +14,8 @@ use v8s_api::client::{Client, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_client::{HttpClient, Join, JoinError, JoinToken, Joined, Server, load_kubeconfig};
 use v8s_crypto::cert::{CaPin, TrustBundle};
-use v8s_node::{Policies, Reserved};
 use v8s_node::network::Cidr;
+use v8s_node::{Policies, Reserved};
 
 use crate::flags::{self, FlagError};
 use crate::late_client::Late;
@@ -331,7 +331,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let mut told_apart = None;
     let (joining, kubelet_serving): (Joining, _) = match &options.kubeconfig {
         Some(path) => {
-            let network = options.network_kubeconfig.as_deref().ok_or(NO_NETWORK_IDENTITY)?;
+            let network = options
+                .network_kubeconfig
+                .as_deref()
+                .ok_or(NO_NETWORK_IDENTITY)?;
             if same_file(path, network) {
                 return Err(ONE_IDENTITY.into());
             }
@@ -346,9 +349,11 @@ async fn run(mut options: Options) -> Result<(), Error> {
             (Box::pin(std::future::pending()), None)
         }
         None if options.network_kubeconfig.is_some() => {
-            return Err("--network-kubeconfig is for --kubeconfig: a node that joins gets \
+            return Err(
+                "--network-kubeconfig is for --kubeconfig: a node that joins gets \
                         its network identity from the cluster"
-                .into());
+                    .into(),
+            );
         }
         None => {
             info!(node = node_name, "node agent starting");
@@ -497,14 +502,28 @@ mod tests {
 
     #[tokio::test]
     async fn a_kubeconfig_alone_does_not_start_the_node() {
-        let flags = ["--node-ip=192.0.2.1", "--node-name=n1", "--data-dir=/nonexistent"];
+        let flags = [
+            "--node-ip=192.0.2.1",
+            "--node-name=n1",
+            "--data-dir=/nonexistent",
+        ];
         let with = |extra: &[&str]| parse(&[&flags[..], extra].concat()).unwrap();
-        let error = run(with(&["--kubeconfig=/nonexistent/node"])).await.unwrap_err();
-        assert!(error.to_string().starts_with("--kubeconfig needs --network-kubeconfig"));
+        let error = run(with(&["--kubeconfig=/nonexistent/node"]))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("--kubeconfig needs --network-kubeconfig")
+        );
         let error = run(with(&["--network-kubeconfig=/nonexistent/network"]))
             .await
             .unwrap_err();
-        assert!(error.to_string().starts_with("--network-kubeconfig is for --kubeconfig"));
+        assert!(
+            error
+                .to_string()
+                .starts_with("--network-kubeconfig is for --kubeconfig")
+        );
         let error = run(with(&[
             "--kubeconfig=/nonexistent/one",
             "--network-kubeconfig=/nonexistent/one",

@@ -433,7 +433,10 @@ async fn the_recent_past_is_read_without_a_pin() {
     };
     assert_eq!(store.range(first).unwrap().items, whole.items[..1]);
     store.commit(vec![put("p/0", "new")]).await.unwrap();
-    assert_eq!(store.range(under(Some(whole.revision))).unwrap().items, whole.items);
+    assert_eq!(
+        store.range(under(Some(whole.revision))).unwrap().items,
+        whole.items
+    );
 }
 
 #[tokio::test]

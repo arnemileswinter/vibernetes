@@ -183,7 +183,9 @@ pub(crate) fn shared_memory(pod: &Pod, container_name: &str) -> i64 {
             .iter()
             .find(|extra| !name.is_empty() && extra.container_name == name)
             .map_or(0, |extra| {
-                memory(&extra.limits).saturating_sub(memory(&extra.requests)).max(0)
+                memory(&extra.limits)
+                    .saturating_sub(memory(&extra.requests))
+                    .max(0)
             })
     };
     let reachable = reach(container_name);
@@ -202,7 +204,9 @@ pub(crate) fn shared_memory(pod: &Pod, container_name: &str) -> i64 {
     let (mut reach_of_all, mut requested_by_all) = (0_i64, 0_i64);
     for container in lasting {
         reach_of_all = reach_of_all.saturating_add(reach(&container.name));
-        let own = extras.iter().find(|extra| extra.container_name == container.name);
+        let own = extras
+            .iter()
+            .find(|extra| extra.container_name == container.name);
         requested_by_all =
             requested_by_all.saturating_add(own.map_or(0, |extra| memory(&extra.requests)));
     }
@@ -225,7 +229,6 @@ mod tests {
 
     use super::*;
 
-    #[expect(clippy::needless_pass_by_value, reason = "literals at every call")]
     fn noted(pod: Value) -> Pod {
         let extras = serde_json::from_value::<WithExtra>(pod.clone())
             .unwrap()
@@ -263,7 +266,10 @@ mod tests {
         assert_eq!(a["requests"], json!({"cpu": "3", "memory": "2Gi"}));
         // No CPU limit in the spec, none afterwards.
         assert_eq!(a["limits"], json!({"memory": "4Gi"}));
-        assert!(matches!(applied(&pod, &spec.containers[1]), Cow::Borrowed(_)));
+        assert!(matches!(
+            applied(&pod, &spec.containers[1]),
+            Cow::Borrowed(_)
+        ));
         assert_eq!(parsed(&of_pod(&pod).unwrap().requests["cpu"]).value(), 3);
     }
 

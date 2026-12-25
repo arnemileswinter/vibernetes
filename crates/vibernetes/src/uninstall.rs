@@ -80,7 +80,11 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
         report.sandboxes_removed, report.containers_removed
     );
     if !report.failures.is_empty() {
-        return Err(format!("not everything is gone:\n  {}", report.failures.join("\n  ")).into());
+        return Err(format!(
+            "not everything is gone:\n  {}",
+            report.failures.join("\n  ")
+        )
+        .into());
     }
     if options.remove_data {
         match std::fs::remove_dir_all(&options.data_dir) {

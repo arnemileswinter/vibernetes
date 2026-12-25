@@ -370,7 +370,15 @@ mod tests {
         let refused: &[Call] = &[
             ("delete", "", "nodes", "", "", "n2", ""),
             ("list", "", "secrets", "", "", "", ""),
-            ("get", "", "secrets", "", "kube-system", "vibernetes-mesh", ""),
+            (
+                "get",
+                "",
+                "secrets",
+                "",
+                "kube-system",
+                "vibernetes-mesh",
+                "",
+            ),
             // The whole cluster is read under the node's network identity, not as the node.
             ("list", "", "nodes", "", "", "", ""),
             ("watch", "", "pods", "", "", "", ""),
@@ -421,8 +429,7 @@ mod tests {
         );
         // The node authorizer has no opinion on it: it is not a node.
         let allowed = |attributes: &Attributes<'_>| {
-            node_rules.authorize(attributes).is_allowed()
-                || rbac.authorize(attributes).is_allowed()
+            node_rules.authorize(attributes).is_allowed() || rbac.authorize(attributes).is_allowed()
         };
         let read = [
             ("", "pods"),
@@ -447,8 +454,11 @@ mod tests {
                 );
             }
         }
-        for (subresource, verb) in [("status", "patch"), ("exec", "create"), ("binding", "create")]
-        {
+        for (subresource, verb) in [
+            ("status", "patch"),
+            ("exec", "create"),
+            ("binding", "create"),
+        ] {
             let pod = Attributes {
                 subresource,
                 namespace: "ns",
@@ -480,12 +490,22 @@ mod tests {
             secret("update", "kube-system", "vibernetes-mesh"),
             secret("delete", "kube-system", "vibernetes-mesh"),
         ] {
-            assert!(!allowed(&other), "{} {}/{}", other.verb, other.namespace, other.name);
+            assert!(
+                !allowed(&other),
+                "{} {}/{}",
+                other.verb,
+                other.namespace,
+                other.name
+            );
         }
         for (verb, group, kind) in [
             ("list", "", "configmaps"),
             ("get", "", "serviceaccounts"),
-            ("create", "certificates.k8s.io", "certificatesigningrequests"),
+            (
+                "create",
+                "certificates.k8s.io",
+                "certificatesigningrequests",
+            ),
             ("create", "authorization.k8s.io", "subjectaccessreviews"),
             ("patch", "", "nodes"),
             ("update", "coordination.k8s.io", "leases"),

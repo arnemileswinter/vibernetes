@@ -585,7 +585,11 @@ impl ResourceManagers {
 
     /// The `cpuset.cpus` and `cpuset.mems` the container runs with; `None` where
     /// nothing is pinned.
-    pub(crate) fn cpuset(&self, pod: &Pod, container: &Container) -> (Option<String>, Option<String>) {
+    pub(crate) fn cpuset(
+        &self,
+        pod: &Pod,
+        container: &Container,
+    ) -> (Option<String>, Option<String>) {
         let managers = self.managers();
         (
             managers.cpu.cpuset(uid(pod), &container.name),

@@ -591,12 +591,7 @@ pub(super) fn set_new_replica_set_annotations(
             }
         }
     }
-    if !exists
-        && set_replicas_annotations(
-            set,
-            deployment.spec.replicas,
-            deployment.max_replicas(),
-        )
+    if !exists && set_replicas_annotations(set, deployment.spec.replicas, deployment.max_replicas())
     {
         changed = true;
     }
@@ -731,7 +726,10 @@ pub(super) fn proportional_sizes(
     let mut sizes: Vec<(String, i32)> = Vec::with_capacity(sets.len());
     for set in &sets {
         let proportion = replica_set_proportion(set, deployment, to_add, added);
-        sizes.push((set.name.clone(), set.spec.replicas.saturating_add(proportion)));
+        sizes.push((
+            set.name.clone(),
+            set.spec.replicas.saturating_add(proportion),
+        ));
         added = added.saturating_add(proportion);
     }
     if to_add != 0
@@ -768,9 +766,11 @@ pub(super) fn cleanup_unhealthy_replicas(
         if set.spec.replicas == 0 || set.spec.replicas == set.status.available_replicas {
             continue;
         }
-        let down = max_cleanup
-            .saturating_sub(total)
-            .min(set.spec.replicas.saturating_sub(set.status.available_replicas));
+        let down = max_cleanup.saturating_sub(total).min(
+            set.spec
+                .replicas
+                .saturating_sub(set.status.available_replicas),
+        );
         if down < 0 {
             continue;
         }

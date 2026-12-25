@@ -848,7 +848,10 @@ async fn the_node_of_a_proxy_request() {
     };
     let objects = cluster(10250, 80)
         .with("nodes", addressed("here", "InternalIP", "127.0.0.1"))
-        .with("nodes", addressed("mapped", "InternalIP", "::ffff:127.0.0.1"))
+        .with(
+            "nodes",
+            addressed("mapped", "InternalIP", "::ffff:127.0.0.1"),
+        )
         .with("nodes", addressed("named", "Hostname", "localhost"))
         .with("nodes", addressed("six", "InternalIP", "::ffff:192.0.2.10"));
     let found = |backend: location::Backend| (backend.security, backend.authority());

@@ -31,10 +31,10 @@ use v8s_crypto::key::PrivateKey;
 use crate::config::{
     Credentials, Error, Server, Servers, Token, certificates_from_pem, private_key_from_pem, read,
 };
-use crate::servers;
 use crate::connection::jitter;
 use crate::http::HttpClient;
 use crate::join::JoinError;
+use crate::servers;
 
 #[cfg(test)]
 mod tests;

@@ -9,8 +9,7 @@ use bytes::Bytes;
 use common::{Fault, TestServer};
 use serde_json::json;
 use v8s_api::client::{
-    Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, WriteOptions,
-    answered_within,
+    Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, WriteOptions, answered_within,
 };
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_client::{Credentials, HttpClient, Server, Servers};
@@ -179,7 +178,8 @@ async fn a_server_that_stops_answering_without_closing_costs_one_deadline() {
     let begun = Instant::now();
     let body = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c"}});
     let options = WriteOptions::default();
-    let write = client.create(&config_maps(), Bytes::from(body.to_string()), &options);
+    let scope = config_maps();
+    let write = client.create(&scope, Bytes::from(body.to_string()), &options);
     assert!(answered_within(LIMIT, write).await.is_err());
     let before = second.api.seen().len();
     answered_within(LIMIT, create(&client, "c")).await;

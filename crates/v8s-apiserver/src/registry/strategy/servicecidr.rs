@@ -156,7 +156,10 @@ mod tests {
         }]);
         let updated = f.update(Some("status"), &changed).await.unwrap();
         for field in ["labels", "annotations", "finalizers", "ownerReferences"] {
-            assert_eq!(updated["metadata"][field], created["metadata"][field], "{field}");
+            assert_eq!(
+                updated["metadata"][field], created["metadata"][field],
+                "{field}"
+            );
         }
     }
 

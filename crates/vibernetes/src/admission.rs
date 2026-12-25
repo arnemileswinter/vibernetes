@@ -188,22 +188,40 @@ mod tests {
         }
     }
 
+    /// A cluster without device classes, pods or claims.
+    struct NoClaims;
+
+    impl ClaimLookup for NoClaims {
+        fn device_classes(&self) -> Vec<Vec<u8>> {
+            Vec::new()
+        }
+
+        fn pod(&self, _: &str, _: &str) -> Option<Vec<u8>> {
+            None
+        }
+
+        fn claims(&self, _: &str) -> Vec<Vec<u8>> {
+            Vec::new()
+        }
+    }
+
     #[test]
     fn a_pod_update_that_changes_its_scope_is_charged() {
         let pods = GroupResource::new("", "pods");
+        let quotas = Quotas(Arc::new(NoClaims));
         let lasting = json!({"metadata": {"name": "p"}, "spec": {}});
         let bounded = json!({"metadata": {"name": "p"}, "spec": {"activeDeadlineSeconds": 30}});
-        assert!(Quotas.handles(&update(&pods, &bounded, &lasting)));
-        assert!(Quotas.handles(&update(&pods, &lasting, &bounded)));
-        assert!(!Quotas.handles(&update(&pods, &lasting, &lasting)));
-        assert!(!Quotas.handles(&update(&pods, &bounded, &bounded)));
+        assert!(quotas.handles(&update(&pods, &bounded, &lasting)));
+        assert!(quotas.handles(&update(&pods, &lasting, &bounded)));
+        assert!(!quotas.handles(&update(&pods, &lasting, &lasting)));
+        assert!(!quotas.handles(&update(&pods, &bounded, &bounded)));
 
         let terminating = json!({
             "metadata": {"name": "q"},
             "spec": {"hard": {"pods": "0"}, "scopes": ["Terminating"]},
             "status": {"hard": {"pods": "0"}},
         });
-        assert!(!Quotas.matches(&pods, &terminating, &lasting).unwrap());
-        assert!(Quotas.matches(&pods, &terminating, &bounded).unwrap());
+        assert!(!quotas.matches(&pods, &terminating, &lasting).unwrap());
+        assert!(quotas.matches(&pods, &terminating, &bounded).unwrap());
     }
 }

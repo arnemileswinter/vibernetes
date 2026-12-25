@@ -15,7 +15,6 @@ use crate::network::PodNetwork;
 use crate::node::{Alerts, Allocatable, Machine, NodeLifecycle, RuntimeHealth};
 use crate::pod::action::TlsConnector;
 use crate::pod::directory::PodDirectory;
-use crate::pod_resources::PodResources;
 use crate::pod::host::PodView;
 use crate::pod::manager::PodManager;
 use crate::pod::probe::ProbeManager;
@@ -24,6 +23,7 @@ use crate::pod::security::validate_sysctl_patterns;
 use crate::pod::static_pods::StaticPodCheck;
 use crate::pod::sync::Syncer;
 use crate::pod::worker::Shared;
+use crate::pod_resources::PodResources;
 use crate::pods_cgroup::{self, CgroupSetupError, PodsCgroup};
 use crate::shutdown::NodeShutdown;
 use crate::stats::StatsProvider;
@@ -266,12 +266,16 @@ impl<R: Runtime> Agent<R> {
         let directory = self.pods;
         let resources = syncer.resources.clone();
         let (placed_runtime, placed_pods) = (self.runtime.clone(), directory.clone());
-        let pod_resources = PodResources::new(
-            directory.clone(),
-            syncer.devices.clone(),
-            resources.clone(),
-            syncer.dra.clone(),
-        );
+        let (served_pods, served_managers) = (directory.clone(), resources.clone());
+        let (served_devices, served_dra) = (syncer.devices.clone(), syncer.dra.clone());
+        let pod_resources = || {
+            PodResources::new(
+                served_pods.clone(),
+                served_devices.clone(),
+                served_managers.clone(),
+                served_dra.clone(),
+            )
+        };
         let root_dir = self.config.root_dir.clone();
         let alerts = self.alerts;
         let stats = Arc::new(StatsProvider::new(
@@ -338,7 +342,7 @@ impl<R: Runtime> Agent<R> {
                 supervision::restarting("resource managers", || {
                     resources.run(&*placed_runtime, &placed_pods)
                 }),
-                supervision::restarting("pod resources API", || pod_resources.run(&root_dir)),
+                supervision::restarting("pod resources API", || pod_resources().run(&root_dir)),
                 supervision::restarting("image garbage collection", || image_gc.clone().run()),
                 supervision::restarting("container garbage collection", || {
                     container_gc.clone().run()

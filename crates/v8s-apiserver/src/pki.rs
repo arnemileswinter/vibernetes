@@ -466,19 +466,19 @@ impl Pki {
             .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
     }
 
-    /// The serving certificate of the node this server is itself. Other nodes ask for
-    /// theirs through the API.
+    /// The serving certificate over `key` of the node this server is itself. Other nodes
+    /// ask for theirs through the API.
     pub fn issue_node_serving(
         &self,
         node_name: &str,
         ip_addresses: &[IpAddr],
+        key: &PublicKey,
         now: SystemTime,
-    ) -> Result<Identity, PkiError> {
+    ) -> Result<CertificateDer<'static>, PkiError> {
         let user = format!("system:node:{node_name}");
         let dns_names = [node_name.to_owned()];
         let spec = node_serving(&user, &dns_names, ip_addresses);
-        self.kubelet_ca
-            .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
+        self.kubelet_ca.issue(&spec, key, LEAF_LIFETIME, now)
     }
 
     /// Records how long each authority is still valid and returns the shortest time with
@@ -574,7 +574,7 @@ pub fn pem_encode(label: &str, der: &[u8]) -> String {
     pem
 }
 
-fn private_key_pem(key: &PrivateKey) -> String {
+pub fn private_key_pem(key: &PrivateKey) -> String {
     pem_encode("PRIVATE KEY", key.pkcs8().secret_pkcs8_der())
 }
 
@@ -971,7 +971,10 @@ pub(crate) mod tests {
         let pki = test_pki(&dir);
         let now = SystemTime::now();
         let ips = ["192.0.2.7".parse().unwrap()];
-        let own = [pki.issue_node_serving("n1", &ips, now).unwrap().certificate];
+        let key = PrivateKey::generate(KeyType::DEFAULT).unwrap();
+        let own = [pki
+            .issue_node_serving("n1", &ips, key.public_key(), now)
+            .unwrap()];
         pki.kubelet_ca()
             .trust()
             .verify(&own, Usage::Server, unix(now))

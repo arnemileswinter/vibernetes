@@ -181,7 +181,8 @@ from then on:
 
 - The API server takes a certificate of `system:node:<name>` or
   `system:node-network:<name>` only for a recorded key, and sends nothing to a
-  kubelet that serves with another one. A certificate alone, whoever signed
+  kubelet that serves with another one. That of a server's own node is the key
+  the server made at its last start and recorded with its name. A certificate alone, whoever signed
   it, is not enough.
 - Only the node itself, with a certificate that is taken, adds a key: that is
   its renewal. The same key may ask again through a join token, as a node does

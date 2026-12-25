@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use v8s_api::time::Time;
 use v8s_apiserver::registry::Registry;
-use v8s_apiserver::registry::node_identity::{Claim, State};
+use v8s_apiserver::registry::node_identity::{Claim, ServerNode, State};
 
 use crate::member::ControlSocket;
 use crate::supervise;
@@ -102,23 +102,23 @@ async fn answer(registry: &Registry, request: &str) -> Result<String, String> {
     }
 }
 
-/// Makes `name` the node name of this server, which is reached under `names`: no other
-/// machine joins under it, and no node serves under any of them. Returns after the first
+/// Makes `name` the node name of this `server`: no other machine joins under it, and no
+/// node serves under any name the server is reached under. Returns after the first
 /// attempt; what it returns turns true once the server may be the node.
 ///
 /// A name another machine holds stays with that machine until an operator allows it, and
 /// the server asks again until then. When the records cannot be read or written, the
 /// server is the node all the same, since it needs no certificate to be one, and asks
 /// again.
-pub async fn claim(registry: Registry, name: String, names: Vec<String>) -> watch::Receiver<bool> {
+pub async fn claim(registry: Registry, name: String, server: ServerNode) -> watch::Receiver<bool> {
     let (ours, told) = watch::channel(false);
     let mut attempts = 0;
-    if !attempt(&registry, &name, &names, &ours, attempts).await {
+    if !attempt(&registry, &name, &server, &ours, attempts).await {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(RETRY).await;
                 attempts += 1;
-                if attempt(&registry, &name, &names, &ours, attempts).await {
+                if attempt(&registry, &name, &server, &ours, attempts).await {
                     info!(node = name, "the node name of this server is its own now");
                     return;
                 }
@@ -132,11 +132,11 @@ pub async fn claim(registry: Registry, name: String, names: Vec<String>) -> watc
 async fn attempt(
     registry: &Registry,
     name: &str,
-    names: &[String],
+    server: &ServerNode,
     ours: &watch::Sender<bool>,
     attempts: u32,
 ) -> bool {
-    let claim = registry.node_identities().claim(name, names).await;
+    let claim = registry.node_identities().claim(name, server).await;
     let warns = attempts.is_multiple_of(WARN_EVERY);
     match claim {
         Ok(Claim::Held) => {
@@ -177,6 +177,13 @@ mod tests {
         Registry::new(Store::open(Box::new(Memory::new()), config).unwrap())
     }
 
+    fn server(names: &[&str]) -> ServerNode {
+        ServerNode {
+            names: names.iter().map(|&name| name.to_owned()).collect(),
+            serving: [7; 48],
+        }
+    }
+
     async fn joins(registry: &Registry, node: &str, key: u8) -> bool {
         let request = KeyRequest {
             node,
@@ -213,7 +220,7 @@ mod tests {
     async fn a_server_waits_for_a_name_another_machine_took() {
         let registry = registry();
         assert!(joins(&registry, "s1", 1).await);
-        let mut ours = claim(registry.clone(), "s1".into(), vec!["10.0.0.1".into()]).await;
+        let mut ours = claim(registry.clone(), "s1".into(), server(&["10.0.0.1"])).await;
         assert!(!*ours.borrow());
         assert_eq!(
             answer(&registry, "allow s1").await.unwrap(),
@@ -227,7 +234,7 @@ mod tests {
     #[tokio::test]
     async fn a_server_has_a_free_name_at_once() {
         let registry = registry();
-        let ours = claim(registry.clone(), "s1".into(), Vec::new()).await;
+        let ours = claim(registry.clone(), "s1".into(), server(&[])).await;
         assert!(*ours.borrow());
         assert!(!joins(&registry, "s1", 1).await);
     }

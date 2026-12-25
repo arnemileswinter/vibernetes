@@ -242,10 +242,12 @@ mod tests {
                 };
                 (authority.certificate().clone(), authority.trust().clone())
             };
+            let key = PrivateKey::generate(KeyType::DEFAULT).unwrap();
             let leaf = |pki: &super::super::Pki| match role {
                 Role::Server => (pki.issue_serving(now).unwrap().certificate, Usage::Server),
                 Role::Kubelet => (
-                    pki.issue_node_serving("n1", &[], now).unwrap().certificate,
+                    pki.issue_node_serving("n1", &[], key.public_key(), now)
+                        .unwrap(),
                     Usage::Server,
                 ),
                 Role::Client => (

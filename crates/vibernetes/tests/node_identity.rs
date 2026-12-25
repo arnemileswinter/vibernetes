@@ -9,7 +9,9 @@ use std::time::{Duration, SystemTime};
 use tokio::time::timeout;
 use v8s_apiserver::pki::write_private;
 use v8s_apiserver::registry::Registry;
-use v8s_apiserver::registry::node_identity::{Claim, KeyRequest, KeyRole, State, Verdict};
+use v8s_apiserver::registry::node_identity::{
+    Claim, KeyRequest, KeyRole, ServerNode, State, Verdict,
+};
 use v8s_store::{Config, Memory, Redb, Store};
 use vibernetes::member::{self, Member, Mode, Settings};
 use vibernetes::{backup, identity};
@@ -68,6 +70,14 @@ fn holds(registry: &Registry, node: &str, key: u8) -> bool {
     nodes.holds(node, KeyRole::Client, &[key; 48]).unwrap()
 }
 
+/// A server that is reached under `address`.
+fn server(address: &str) -> ServerNode {
+    ServerNode {
+        names: vec![address.to_owned()],
+        serving: [7; 48],
+    }
+}
+
 /// One name in each state: `n1` bound to the key 1, `n2` revoked, `n3` open again, `s1`
 /// the server's, and `s2` bound to the key 4 while a server waits for it.
 async fn fill(registry: &Registry) {
@@ -78,9 +88,9 @@ async fn fill(registry: &Registry) {
     nodes.revoke("n2").await.unwrap();
     nodes.revoke("n3").await.unwrap();
     assert_eq!(nodes.allow("n3").await.unwrap(), State::Open);
-    let one = ["10.0.0.1".to_owned()];
+    let one = server("10.0.0.1");
     assert_eq!(nodes.claim("s1", &one).await.unwrap(), Claim::Held);
-    let two = ["10.0.0.2".to_owned()];
+    let two = server("10.0.0.2");
     assert_eq!(nodes.claim("s2", &two).await.unwrap(), Claim::Taken);
 }
 
@@ -272,8 +282,8 @@ async fn a_server_gets_its_taken_name_when_it_is_allowed_on_another() {
     let on_second = Registry::new(second.store.clone());
     assert_eq!(refused(&on_first, "s2", 4).await, None);
 
-    let names = vec!["10.0.0.2".to_owned()];
-    let mut ours = identity::claim(on_second.clone(), "s2".to_owned(), names).await;
+    let own = server("10.0.0.2");
+    let mut ours = identity::claim(on_second.clone(), "s2".to_owned(), own).await;
     assert!(!*ours.borrow(), "the server took a name that is another's");
     assert!(holds(&on_second, "s2", 4));
 

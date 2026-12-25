@@ -1749,7 +1749,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_node_name_is_joined_renewed_revoked_and_given_away() {
         use v8s_apiserver::authn::{AgentToken, AgentTokens, TokenAuthenticator};
-        use v8s_apiserver::registry::node_identity::KeyRole;
+        use v8s_apiserver::registry::node_identity::{KeyRole, ServerNode};
         use v8s_crypto::alg::KeyType;
         use v8s_crypto::key::PrivateKey;
 
@@ -1761,7 +1761,10 @@ mod tests {
         let store = v8s_store::Store::open(Box::new(v8s_store::Memory::new()), config).unwrap();
         let registry = Registry::new(store);
         registry.bootstrap().await.unwrap();
-        let server = ["192.0.2.1".to_owned()];
+        let server = ServerNode {
+            names: vec!["192.0.2.1".to_owned()],
+            serving: [0; 48],
+        };
         let claimed = registry.node_identities().claim("s1", &server).await;
         claimed.unwrap();
         let settings = bootstrapped(&registry, &scratch);

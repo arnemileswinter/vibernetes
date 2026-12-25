@@ -86,7 +86,7 @@ struct Key {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Record {
     state: State,
-    /// Those of the holder in the state [`State::Bound`], of the last one in any other.
+    /// Those of the holder, in the state [`State::Bound`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     keys: Vec<Key>,
     /// What a server is reached under, in the state [`State::Server`].
@@ -95,6 +95,10 @@ struct Record {
     /// The same of a server that asked for a name another machine holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     claim: Option<Vec<String>>,
+    /// The pin of the key the server that has the name, or asked for it, made to serve
+    /// its node with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serving: Option<String>,
     /// When an operator last took the name from its holder. What was asked for or issued
     /// up to then is the former holder's.
     #[serde(default)]
@@ -129,6 +133,15 @@ pub enum Verdict {
     /// The key is one of the node's, or may become one.
     Fits,
     Refused(Refusal),
+}
+
+/// A server of the control plane, as it claims the node name of its machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerNode {
+    /// Every name and address it is reached under.
+    pub names: Vec<String>,
+    /// SHA-384 of the public key its node serves with.
+    pub serving: [u8; 48],
 }
 
 /// What became of a server's claim on its node name.
@@ -339,15 +352,15 @@ impl NodeIdentities<'_> {
     }
 
     /// Whether a certificate over `pin`, issued by the kubelet authority for `node`, is
-    /// shown by the node itself: it is one of its keys, or the node is a server's, which
-    /// signs for itself, and the key was not of a machine that had the name before.
+    /// shown by the node itself: it is one of its keys, or the one that the server whose
+    /// node it is made for it.
     ///
     /// # Errors
     /// When the record cannot be read.
     pub fn serves(&self, node: &str, pin: &[u8]) -> Result<bool, LookupError> {
         let record = self.record(node)?;
         Ok(record.is_some_and(|record| match record.state {
-            State::Server => !record.holds(KeyRole::Serving, &hex(pin)),
+            State::Server => record.serving.as_deref() == Some(&*hex(pin)),
             State::Bound => record.holds(KeyRole::Serving, &hex(pin)),
             State::Open | State::Revoked => false,
         }))
@@ -508,24 +521,25 @@ impl NodeIdentities<'_> {
         .await
     }
 
-    /// Makes `name` the node name of a server that is reached under `names`. It stays
-    /// the server's while the server is down.
+    /// Makes `name` the node name of a server. It stays the server's while the server is
+    /// down.
     ///
     /// # Errors
     /// When the record cannot be read or written.
-    pub async fn claim(&self, name: &str, names: &[String]) -> Result<Claim, Status> {
+    pub async fn claim(&self, name: &str, server: &ServerNode) -> Result<Claim, Status> {
         self.change(name, Unreadable::Refuse, |record| {
             let before = record.clone();
             let mut record = record.unwrap_or_default();
+            record.serving = Some(hex(&server.serving));
             let claim = match record.state {
                 State::Open | State::Server => {
                     record.state = State::Server;
                     record.claim = None;
-                    record.names = names.to_vec();
+                    record.names.clone_from(&server.names);
                     Claim::Held
                 }
                 State::Bound | State::Revoked => {
-                    record.claim = Some(names.to_vec());
+                    record.claim = Some(server.names.clone());
                     Claim::Taken
                 }
             };
@@ -550,6 +564,7 @@ impl NodeIdentities<'_> {
                 return (None, Err(ChangeError::Server(name.to_owned())));
             }
             record.state = State::Revoked;
+            record.keys.clear();
             record.since = now().unix();
             (Some(record), Ok(()))
         })
@@ -568,18 +583,17 @@ impl NodeIdentities<'_> {
         }
         self.change(name, Unreadable::Replace, |record| {
             let record = record.unwrap_or_default();
-            let state = match record.claim {
-                Some(_) => State::Server,
-                None => State::Open,
-            };
-            let record = Record {
-                state,
-                keys: record.keys,
-                names: record.claim.unwrap_or_default(),
-                claim: None,
+            let mut allowed = Record {
                 since: now().unix(),
+                ..Record::default()
             };
-            (Some(record), state)
+            if let Some(names) = record.claim {
+                allowed.state = State::Server;
+                allowed.names = names;
+                allowed.serving = record.serving;
+            }
+            let state = allowed.state;
+            (Some(allowed), state)
         })
         .await
         .map_err(ChangeError::Store)
@@ -658,6 +672,13 @@ mod tests {
     const ONE: &Pin = &[1; 48];
     const TWO: &Pin = &[2; 48];
     const THREE: &Pin = &[3; 48];
+
+    fn server(names: &[&str], serving: &Pin) -> ServerNode {
+        ServerNode {
+            names: names.iter().map(|&name| name.to_owned()).collect(),
+            serving: *serving,
+        }
+    }
 
     fn registry() -> Registry {
         let config = Registry::store_config(Config::default());
@@ -783,25 +804,52 @@ mod tests {
     async fn a_servers_name_is_nobody_elses() {
         let registry = registry();
         let nodes = registry.node_identities();
-        let names = ["10.0.0.1".to_owned(), "api.example".to_owned()];
-        assert_eq!(nodes.claim("s1", &names).await.unwrap(), Claim::Held);
+        let first = server(&["10.0.0.1", "api.example"], ONE);
+        assert_eq!(nodes.claim("s1", &first).await.unwrap(), Claim::Held);
         assert_eq!(
             refused(&registry, &joining("s1", ONE)).await,
             Some("NodeIsServer")
         );
         let revoked = nodes.revoke("s1").await;
         assert!(matches!(revoked, Err(ChangeError::Server(_))));
+        // Whoever signed a certificate for the server's node: only its own key is it.
         assert!(nodes.serves("s1", ONE).unwrap());
+        assert!(!nodes.serves("s1", TWO).unwrap());
         assert_eq!(
             nodes.server_names().unwrap(),
             ["10.0.0.1", "api.example", "s1"]
         );
-        // Started again under another address.
-        assert_eq!(nodes.claim("s1", &names[1..]).await.unwrap(), Claim::Held);
+        // Started again, under another address and with another key.
+        let again = server(&["api.example"], TWO);
+        assert_eq!(nodes.claim("s1", &again).await.unwrap(), Claim::Held);
         assert_eq!(nodes.server_names().unwrap(), ["api.example", "s1"]);
+        assert!(nodes.serves("s1", TWO).unwrap());
+        assert!(!nodes.serves("s1", ONE).unwrap());
 
         assert_eq!(nodes.allow("s1").await.unwrap(), State::Open);
         assert!(nodes.server_names().unwrap().is_empty());
+        assert!(!nodes.serves("s1", TWO).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_servers_node_without_a_recorded_key_is_not_believed() {
+        let registry = registry();
+        let put = Op::Put {
+            key: key_of("s1").into(),
+            value: br#"{"state":"server","names":["10.0.0.1"],"since":0}"#
+                .to_vec()
+                .into(),
+            revision_at: None,
+            expect: Expect::Any,
+            ttl: None,
+        };
+        registry.commit(vec![put]).await.unwrap();
+        let nodes = registry.node_identities();
+        assert_eq!(nodes.server_names().unwrap(), ["10.0.0.1", "s1"]);
+        assert!(!nodes.serves("s1", ONE).unwrap());
+        let own = server(&["10.0.0.1"], ONE);
+        assert_eq!(nodes.claim("s1", &own).await.unwrap(), Claim::Held);
+        assert!(nodes.serves("s1", ONE).unwrap());
     }
 
     #[tokio::test]
@@ -814,13 +862,16 @@ mod tests {
             ..renewing("s2", TWO)
         };
         assert_eq!(refused(&registry, &serving).await, None);
-        let names = ["10.0.0.2".to_owned()];
-        assert_eq!(nodes.claim("s2", &names).await.unwrap(), Claim::Taken);
+        let own = server(&["10.0.0.2"], THREE);
+        assert_eq!(nodes.claim("s2", &own).await.unwrap(), Claim::Taken);
         assert!(nodes.holds("s2", KeyRole::Client, ONE).unwrap());
-        assert_eq!(nodes.server_names().unwrap(), names);
+        assert!(nodes.serves("s2", TWO).unwrap());
+        assert!(!nodes.serves("s2", THREE).unwrap());
+        assert_eq!(nodes.server_names().unwrap(), ["10.0.0.2"]);
         assert_eq!(nodes.allow("s2").await.unwrap(), State::Server);
         assert!(!nodes.holds("s2", KeyRole::Client, ONE).unwrap());
-        assert_eq!(nodes.claim("s2", &names).await.unwrap(), Claim::Held);
+        assert!(nodes.serves("s2", THREE).unwrap());
+        assert_eq!(nodes.claim("s2", &own).await.unwrap(), Claim::Held);
         // The machine that had the name does not pass for the server's node.
         assert!(!nodes.serves("s2", TWO).unwrap());
         assert!(nodes.serves("s2", THREE).unwrap());
@@ -862,7 +913,8 @@ mod tests {
     async fn an_unreadable_record_holds_up_nobody_else() {
         let registry = registry();
         let nodes = registry.node_identities();
-        nodes.claim("s1", &["10.0.0.1".to_owned()]).await.unwrap();
+        let own = server(&["10.0.0.1"], ONE);
+        nodes.claim("s1", &own).await.unwrap();
         for name in ["n1", "n2"] {
             damage(&registry, name).await;
         }
@@ -945,7 +997,8 @@ mod tests {
         let nodes = registry.node_identities();
         assert_eq!(refused(&registry, &joining("n1", ONE)).await, None);
         nodes.revoke("n2").await.unwrap();
-        nodes.claim("s1", &["10.0.0.1".to_owned()]).await.unwrap();
+        let own = server(&["10.0.0.1"], ONE);
+        nodes.claim("s1", &own).await.unwrap();
         nodes.start_over().await.unwrap();
         assert_eq!(
             states(&registry),

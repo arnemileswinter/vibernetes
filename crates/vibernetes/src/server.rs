@@ -31,8 +31,10 @@ use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
 use v8s_apiserver::openapi::OpenApi;
 use v8s_apiserver::pki::retired::{Retired, of_authority};
 use v8s_apiserver::pki::{
-    FRONT_PROXY_CLIENT, Pki, PkiConfig, published, replace, supplied, write_private,
+    FRONT_PROXY_CLIENT, Pki, PkiConfig, pem_encode, private_key_pem, published, replace, supplied,
+    write_private,
 };
+use v8s_apiserver::registry::node_identity::ServerNode;
 use v8s_apiserver::registry::strategy::admissionregistration::set_expression_check;
 use v8s_apiserver::registry::{Registry, ServiceNetwork, Tokens};
 use v8s_apiserver::resource_metrics::{Kubelets, ResourceMetrics};
@@ -47,6 +49,7 @@ use v8s_controllers::kubernetes_service::{
 };
 use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::cert::Validity;
+use v8s_crypto::key::PrivateKey;
 use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_node::{NodeFlags, Policies, Reserved};
 use v8s_store::{Backend, Config, Memory, Redb, Sealer, Store};
@@ -762,6 +765,7 @@ fn health_checks(
 async fn own_node(
     options: &Options,
     mut named: watch::Receiver<bool>,
+    serving_key: &PrivateKey,
     pki: &Pki,
     registry: Registry,
     cluster_cidrs: &[Cidr],
@@ -786,10 +790,12 @@ async fn own_node(
     let file = identity_dir.join("kubelet-serving.pem");
     let (name, ips) = (node_name.clone(), node_ips.clone());
     let issue = |now: SystemTime| -> Result<Validity, Error> {
-        let serving = pki.issue_node_serving(&name, &ips, now)?;
-        let pem = format!("{}{}", serving.certificate_pem(), serving.private_key_pem());
+        // Always over the key that is recorded with the server's claim.
+        let serving = pki.issue_node_serving(&name, &ips, serving_key.public_key(), now)?;
+        let certificate = pem_encode("CERTIFICATE", &serving);
+        let pem = certificate + &private_key_pem(serving_key);
         write_private(&file, pem.as_bytes())?;
-        renewal::validity([&serving.certificate])
+        renewal::validity([&serving])
     };
     let first = issue(now)?;
     // The node's API reads the file again when it changes.
@@ -1098,12 +1104,12 @@ async fn run(mut options: Options) -> Result<(), Error> {
     registry.bootstrap().await?;
     // Before the API is served and the control loops start, so that no other machine gets
     // the name of this one.
-    let named = identity::claim(
-        registry.clone(),
-        options.own_name()?,
-        api_server_names.clone(),
-    )
-    .await;
+    let node_key = PrivateKey::generate(KeyType::DEFAULT)?;
+    let own = ServerNode {
+        names: api_server_names.clone(),
+        serving: node_key.public_key().pin(),
+    };
+    let named = identity::claim(registry.clone(), options.own_name()?, own).await;
     let node_socket = identity::serve(dir, registry.clone())?;
     if let Some(token) = &join_token {
         let system = InProcess::user(registry.clone(), "vibernetes:join-token");
@@ -1350,6 +1356,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let this_node = own_node(
         &options,
         named.clone(),
+        &node_key,
         &pki,
         registry.clone(),
         &cluster_cidrs,

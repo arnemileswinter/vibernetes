@@ -7,6 +7,7 @@
 //! at all, unless it asks for health or version and those are opened.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use http::HeaderMap;
@@ -22,6 +23,7 @@ mod jwt;
 mod legacy_token;
 mod request_header;
 mod service_account;
+mod webhook;
 mod x509;
 
 pub use agent_token::AgentTokens;
@@ -36,6 +38,7 @@ pub use service_account::{
     OpenIdMetadataError, ServiceAccountLookup, TokenError, TokenIssuer, TokenSpec, TokenVerifier,
     Verified,
 };
+pub use webhook::{InvalidWebhook, WebhookTokenAuthenticator, WebhookTokenConfig};
 pub use x509::X509;
 
 pub const ANONYMOUS_USER: &str = "system:anonymous";
@@ -84,6 +87,12 @@ pub enum AuthnError {
     EmptyCertificateUid,
     #[error("x509: subject with cn={0} is not in the allowed list")]
     ProxyNotAllowed(String),
+    /// What another server, or the configuration for its tokens, has against a token.
+    #[error("{0}")]
+    Refused(String),
+    /// Never the end of a decision; see `settle`.
+    #[error("the authentication is not decided yet")]
+    Undecided,
     #[error(transparent)]
     Token(#[from] TokenError),
     #[error(transparent)]
@@ -196,6 +205,25 @@ pub(crate) fn mark_authenticated(mut user: UserInfo) -> UserInfo {
         user.groups.push(AUTHENTICATED_GROUP.to_owned());
     }
     user
+}
+
+impl<T: TokenAuthenticator + ?Sized> TokenAuthenticator for Arc<T> {
+    fn authenticate_token(
+        &self,
+        token: &str,
+        now: SystemTime,
+    ) -> Result<Option<UserInfo>, AuthnError> {
+        (**self).authenticate_token(token, now)
+    }
+
+    fn authenticate_for(
+        &self,
+        token: &str,
+        audiences: &[String],
+        now: SystemTime,
+    ) -> Option<Result<Option<Reviewed>, AuthnError>> {
+        (**self).authenticate_for(token, audiences, now)
+    }
 }
 
 /// The `Authorization: Bearer` header, checked against token authenticators in order.

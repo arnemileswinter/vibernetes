@@ -48,12 +48,19 @@ impl Strategy for TokenReview {
             let asked = (!wanted.is_empty())
                 .then(|| authenticator.authenticate_for(token, &wanted, now))
                 .flatten();
-            outcome = asked.unwrap_or_else(|| {
+            let answer = asked.unwrap_or_else(|| {
                 let user = authenticator.authenticate_token(token, now)?;
                 Ok(user.map(|user| (user, own.clone())))
             });
-            if !matches!(outcome, Ok(None)) {
-                break;
+            match answer {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    outcome = answer;
+                    break;
+                }
+                // Another may still know the token; the first refusal is the one told.
+                Err(_) if outcome.is_ok() => outcome = answer,
+                Err(_) => {}
             }
         }
         object["status"] = match outcome {

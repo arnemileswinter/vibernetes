@@ -55,7 +55,7 @@ use vibernetes::panics::critical;
 use vibernetes::renewal;
 use vibernetes::supervise;
 
-use crate::access::Access;
+use crate::access::{self, Access};
 use crate::address::PerFamily;
 use crate::agent_token::{self, AgentTokenFile, GUESSABLE};
 use crate::flags::{self, FlagError};
@@ -94,6 +94,7 @@ impl std::str::FromStr for NodePorts {
 }
 
 const PLACEMENT: &str = node::RESOURCE_MANAGER_USAGE;
+const ACCESS: &str = access::USAGE;
 const AUDITING: &str = audit_log::USAGE;
 
 const USAGE: &str = "\
@@ -145,8 +146,6 @@ usage: vibernetes server [flags]
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
   --anonymous-health-checks         answer /healthz, /livez, /readyz and /version without
                                     credentials, for a load balancer
-  --authorization-config=<file>     an AuthorizationConfiguration: the authorizers and
-                                    their order, webhooks among them (default: Node, RBAC)
   --token-file=<file>               file holding a token nodes can join with for a day
                                     after the first start that sees it: <id>.<secret>,
                                     as `vibernetes token generate` prints it; only such a
@@ -1066,9 +1065,12 @@ async fn run(mut options: Options) -> Result<(), Error> {
         .as_ref()
         .map(AgentTokenFile::accepted)
         .unwrap_or_default();
+    let others = options
+        .access
+        .token_authenticators(std::slice::from_ref(&issuer))?;
     let token_authenticators = || -> Vec<Box<dyn TokenAuthenticator>> {
         let audiences = vec![issuer.clone()];
-        vec![
+        let mut authenticators: Vec<Box<dyn TokenAuthenticator>> = vec![
             Box::new(TokenVerifier::new(
                 issuer.clone(),
                 keys.clone(),
@@ -1077,7 +1079,11 @@ async fn run(mut options: Options) -> Result<(), Error> {
             )),
             Box::new(BootstrapTokenAuthenticator::new(registry.clone())),
             Box::new(standing_tokens.clone()),
-        ]
+        ];
+        for other in &others {
+            authenticators.push(Box::new(Arc::clone(other)));
+        }
+        authenticators
     };
     registry.set_tokens(Tokens {
         authenticators: token_authenticators(),
@@ -1438,7 +1444,7 @@ const MAX_WORKERS: usize = 4;
 const MAX_BLOCKING_THREADS: usize = 64;
 
 pub fn usage() -> String {
-    format!("{USAGE}\n{PLACEMENT}{AUDITING}")
+    format!("{USAGE}\n{ACCESS}\n{PLACEMENT}{AUDITING}")
 }
 
 pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {

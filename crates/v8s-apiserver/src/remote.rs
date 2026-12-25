@@ -10,12 +10,15 @@ use http::{HeaderValue, Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Limited};
 use rustls::ClientConfig;
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 use crate::egress::{Client, EgressError, ResolveError, lookup_host};
 use crate::serve::{empty, full};
 
 const MAX_RESPONSE_BYTES: usize = 3 * 1024 * 1024;
 const DEFAULT_PORT: u16 = 443;
+/// Calls of one URL in flight; further ones wait.
+const MAX_CONCURRENT_CALLS: usize = 128;
 
 /// Calls of a webhook before its failure counts, and the pauses between them.
 const ATTEMPTS: u32 = 5;
@@ -88,6 +91,7 @@ pub(crate) struct Remote {
     port: u16,
     path: String,
     bearer: Option<Bearer>,
+    calls: Semaphore,
 }
 
 impl Remote {
@@ -119,6 +123,7 @@ impl Remote {
                 .map_or("/", http::uri::PathAndQuery::as_str)
                 .to_owned(),
             bearer: None,
+            calls: Semaphore::new(MAX_CONCURRENT_CALLS),
         })
     }
 
@@ -144,6 +149,7 @@ impl Remote {
     }
 
     async fn exchange(&self, body: Option<Bytes>) -> Result<Bytes, CallError> {
+        let _permit = self.calls.acquire().await.map_err(|_| CallError::Request)?;
         let method = if body.is_some() {
             Method::POST
         } else {

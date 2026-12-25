@@ -2265,3 +2265,15 @@ impl Scheduler<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::contained;
+
+    #[test]
+    fn a_panic_ends_the_evaluation_of_one_pod() {
+        assert_eq!(contained(|| 1), Ok(1));
+        let broken = contained(|| -> u8 { panic!("a bug") });
+        assert_eq!(broken, Err("evaluating the pod panicked".to_owned()));
+    }
+}

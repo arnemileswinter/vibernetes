@@ -119,6 +119,26 @@ impl Cluster {
         self.create(PODS, Some(NS), object).await;
     }
 
+    async fn claim(&self, claim: &str, requests: Value) {
+        let object = json!({
+            "apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaim",
+            "metadata": {"name": claim}, "spec": {"devices": {"requests": requests}},
+        });
+        self.create(CLAIMS, Some(NS), object).await;
+    }
+
+    async fn pod_naming(&self, pod: &str, claims: impl Iterator<Item = String>) {
+        let claims: Value = claims
+            .enumerate()
+            .map(|(index, claim)| json!({"name": format!("c{index}"), "resourceClaimName": claim}))
+            .collect();
+        let object = json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": pod},
+            "spec": {"containers": [{"name": "c", "image": "img"}], "resourceClaims": claims},
+        });
+        self.create(PODS, Some(NS), object).await;
+    }
+
     /// A pod with a claim of its own for one device of the class.
     async fn pods_with_claims(&self, pods: &[(&str, &str)]) {
         for (pod, claim) in pods {
@@ -216,6 +236,40 @@ async fn a_claim_is_allocated_and_reserved_before_the_pod_is_bound() {
     assert_eq!(cluster.bound("q").await, "n1");
     let claim = cluster.get(CLAIMS, "c").await;
     assert_eq!(claim["status"]["reservedFor"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_can_name_very_many_claims() {
+    let cluster = Cluster::start(1, json!({})).await;
+    cluster.claim("empty", json!([])).await;
+    let same = std::iter::repeat_n("empty".to_owned(), 25_000);
+    cluster.pod_naming("one", same).await;
+    cluster.bound("one").await;
+    let claim = cluster.get(CLAIMS, "empty").await;
+    assert_eq!(claim["status"]["reservedFor"].as_array().unwrap().len(), 1);
+
+    let names = || (0..1500).map(|index| format!("e{index}"));
+    for name in names() {
+        cluster.claim(&name, json!([])).await;
+    }
+    cluster.pod_naming("each", names()).await;
+    cluster.bound("each").await;
+
+    let requests: Value = (0..32)
+        .map(|index| json!({"name": format!("r{index}"), "exactly": {"deviceClassName": "gpu"}}))
+        .collect();
+    let names = || (0..64).map(|index| format!("r{index}"));
+    for name in names() {
+        cluster.claim(&name, requests.clone()).await;
+    }
+    cluster.pod_naming("much", names()).await;
+    let why = cluster.not_scheduled("much", "Unschedulable").await;
+    assert!(
+        why.contains("are 4160 together, more than the limit of 4096"),
+        "{why}"
+    );
+    cluster.pod_with_claim("p", "c").await;
+    assert_eq!(cluster.bound("p").await, "n1");
 }
 
 #[tokio::test(start_paused = true)]

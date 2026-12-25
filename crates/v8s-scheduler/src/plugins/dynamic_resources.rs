@@ -3,14 +3,14 @@
 //! allocated for the node under consideration. Devices that take CPU, memory or other
 //! resources of their node count against what the node has left.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::dra::allocator::{
-    AllocateError, Allocator, FILTER_TIMEOUT, Node, OPTIONAL_NODE_OPERATIONS,
+    AllocateError, Allocator, FILTER_TIMEOUT, MAX_DEVICES_PER_CLAIM, Node, OPTIONAL_NODE_OPERATIONS,
 };
 use crate::dra::extra_resources::{self, Entry, NodeAllocatable, PodShape, Use, Users};
 use crate::dra::slice::{Slice, selector_matches};
@@ -25,6 +25,9 @@ use crate::resources::Resources as Requests;
 const MAX_RESERVED_FOR: usize = 256;
 /// Alternatives a request can name.
 const MAX_ALTERNATIVES: i64 = 8;
+/// Claims of one pod with the requests and devices of those to allocate, all together:
+/// every attempt goes through them for every node, and every other pod waits for it.
+const MAX_ASKED: usize = 4096;
 
 fn unresolvable(reason: impl Into<std::borrow::Cow<'static, str>>) -> Rejection {
     Rejection::unresolvable(Plugin::DynamicResources, reason)
@@ -62,7 +65,7 @@ impl Args {
 /// The claims of one pod and what allocating the open ones needs.
 #[derive(Debug, Clone)]
 pub struct State {
-    /// In the order the pod names them.
+    /// Each once, in the order the pod names them.
     claims: Vec<Arc<Claim>>,
     /// Indices into `claims` of those without an allocation.
     open: Vec<usize>,
@@ -84,8 +87,8 @@ pub struct State {
     taking: Vec<Arc<Slice>>,
     pod: Option<Arc<PodShape>>,
     pod_uid: Box<str>,
-    /// The pod's name for each of `claims`.
-    names: Vec<Box<str>>,
+    /// The pod's names for each of `claims`, sorted.
+    names: Vec<Vec<Box<str>>>,
     /// What the pod asks of its node as it is.
     requests: Requests,
 }
@@ -233,10 +236,14 @@ pub struct Reservation {
     pub allocation: Option<api::AllocationResult>,
 }
 
-fn pod_claims(pod: &Pod, resources: &Resources) -> Result<Vec<Arc<Claim>>, Rejection> {
+type NamedClaims = (Vec<Arc<Claim>>, Vec<Vec<Box<str>>>);
+
+/// The claims of the pod, each once, and the pod's names for them.
+fn pod_claims(pod: &Pod, resources: &Resources) -> Result<NamedClaims, Rejection> {
     let meta = pod.meta();
     let (namespace, pod_name) = (&*meta.namespace, &*meta.name);
-    let mut claims = Vec::with_capacity(pod.resource_claims.len());
+    let (mut claims, mut names): NamedClaims = (Vec::new(), Vec::new());
+    let mut known: HashMap<&str, usize> = HashMap::new();
     for pod_claim in &pod.resource_claims {
         let (name, generated): (&str, bool) = match &pod_claim.source {
             ResourceClaimSource::Claim(name) => (name, false),
@@ -274,9 +281,59 @@ fn pod_claims(pod: &Pod, resources: &Resources) -> Result<Vec<Arc<Claim>>, Rejec
                  {namespace}/{pod_name} (Pod is not owner)"
             )));
         }
-        claims.push(Arc::clone(claim));
+        let place = *known.entry(&claim.meta.uid).or_insert(claims.len());
+        if place == claims.len() {
+            claims.push(Arc::clone(claim));
+            names.push(Vec::new());
+        }
+        names[place].push(pod_claim.name.clone());
     }
-    Ok(claims)
+    for names in &mut names {
+        names.sort_unstable();
+    }
+    Ok((claims, names))
+}
+
+/// The requests of a claim and the devices it can get for them.
+fn size(claim: &ClaimSpec) -> usize {
+    let devices = |spec: &api::ExactDeviceRequest| match spec.allocation_mode.as_str() {
+        "All" => MAX_DEVICES_PER_CLAIM,
+        _ => usize::try_from(spec.count).map_or(1, |count| count.clamp(1, MAX_DEVICES_PER_CLAIM)),
+    };
+    let requests = claim.spec.requests.iter().map(|request| {
+        let alternatives = request.first_available.iter().map(|sub| &sub.request);
+        let specs = request.exactly.iter().chain(alternatives);
+        1 + request.first_available.len() + specs.map(devices).max().unwrap_or(1)
+    });
+    requests.sum()
+}
+
+/// Whether the requests are of a kind and for classes that exist.
+fn known_requests(claim: &Claim, resources: &Resources) -> Result<(), Rejection> {
+    for request in &claim.spec.spec.requests {
+        let class = |class: &str, request: &str| {
+            if resources.classes().contains_key(class) {
+                Ok(())
+            } else {
+                Err(unresolvable(format!(
+                    "request {request}: device class {class} does not exist"
+                )))
+            }
+        };
+        if let Some(exactly) = &request.exactly {
+            class(&exactly.device_class_name, &request.name)?;
+        } else if request.first_available.is_empty() {
+            return Err(unresolvable(format!(
+                "resource claim {}, request {}: unknown request type",
+                claim.spec.name, request.name
+            )));
+        }
+        for sub in &request.first_available {
+            let qualified = format!("{}/{}", request.name, sub.name);
+            class(&sub.request.device_class_name, &qualified)?;
+        }
+    }
+    Ok(())
 }
 
 /// # Errors
@@ -304,9 +361,10 @@ pub fn pre_filter(
             "resource claims and devices are not known yet",
         ));
     }
-    let claims = pod_claims(pod, resources)?;
+    let (claims, names) = pod_claims(pod, resources)?;
     let uid = &*pod.meta().uid;
     let mut open = Vec::new();
+    let mut asked_for = claims.len();
     for (index, claim) in claims.iter().enumerate() {
         let name = format!("{}/{}", claim.meta.namespace, claim.meta.name);
         if claim.status.allocation.is_some() {
@@ -315,35 +373,20 @@ pub fn pre_filter(
             }
             continue;
         }
+        asked_for = asked_for.saturating_add(size(&claim.spec));
         if resources.is_pending(&claim.meta.uid) {
             return Err(unresolvable(format!(
                 "resource claim {name} is in the process of being allocated"
             )));
         }
-        for request in &claim.spec.spec.requests {
-            let class = |class: &str, request: &str| {
-                if resources.classes().contains_key(class) {
-                    Ok(())
-                } else {
-                    Err(unresolvable(format!(
-                        "request {request}: device class {class} does not exist"
-                    )))
-                }
-            };
-            if let Some(exactly) = &request.exactly {
-                class(&exactly.device_class_name, &request.name)?;
-            } else if request.first_available.is_empty() {
-                return Err(unresolvable(format!(
-                    "resource claim {name}, request {}: unknown request type",
-                    request.name
-                )));
-            }
-            for sub in &request.first_available {
-                let qualified = format!("{}/{}", request.name, sub.name);
-                class(&sub.request.device_class_name, &qualified)?;
-            }
-        }
+        known_requests(claim, resources)?;
         open.push(index);
+    }
+    if asked_for > MAX_ASKED {
+        return Err(unresolvable(format!(
+            "the pod's resource claims, their requests and the devices these ask for are \
+             {asked_for} together, more than the limit of {MAX_ASKED}"
+        )));
     }
     let meta = pod.meta();
     let extended = (!delegated.is_empty()).then(|| Extended {
@@ -357,7 +400,7 @@ pub fn pre_filter(
         taking: resources.slices_taking_node_resources(),
         pod: pod.extra_resources.clone(),
         pod_uid: meta.uid.clone(),
-        names: pod.resource_claims.iter().map(|c| c.name.clone()).collect(),
+        names,
         requests: pod.info.requests.requests.clone(),
         claims,
         open,
@@ -381,6 +424,15 @@ pub fn pre_filter(
         extended,
         delegated,
     }))
+}
+
+/// The time left for allocating, in the form the allocator takes it: zero is no limit.
+fn time_left(limit: Duration, spent: Duration) -> Result<Duration, AllocateError> {
+    let left = limit.saturating_sub(spent);
+    if left.is_zero() && !limit.is_zero() {
+        return Err(AllocateError::TimedOut);
+    }
+    Ok(left)
 }
 
 fn optional_node_operations(node: &NodeInfo) -> bool {
@@ -494,19 +546,6 @@ impl State {
         Ok(Some((spec, requests, mappings)))
     }
 
-    /// The time left for allocating, in the form the allocator takes it.
-    fn time_left(&self) -> Result<Duration, AllocateError> {
-        if self.filter_timeout.is_zero() {
-            return Ok(self.filter_timeout);
-        }
-        let spent = Duration::from_nanos(self.spent.load(Ordering::Relaxed));
-        let left = self.filter_timeout.saturating_sub(spent);
-        if left.is_zero() {
-            return Err(AllocateError::TimedOut);
-        }
-        Ok(left)
-    }
-
     fn allocate(
         &self,
         node: &NodeInfo,
@@ -525,7 +564,8 @@ impl State {
             info: node,
             optional_node_operations: optional_node_operations(node),
         };
-        let allocated = self.time_left().and_then(|left| {
+        let spent = Duration::from_nanos(self.spent.load(Ordering::Relaxed));
+        let allocated = time_left(self.filter_timeout, spent).and_then(|left| {
             let started = Instant::now();
             // The expressions and numbers in claims and slices come from users: one that
             // breaks the allocator is the problem of the pod that asks for it.
@@ -591,9 +631,11 @@ impl State {
                 });
                 others.any(|other| other.resource_claims.contains(&claim.meta.name))
             };
-            let taken = !claim.status.reserved_for.is_empty()
-                && (!claim.is_reserved_for(&self.pod_uid) || used_on_node());
-            if mapped && taken {
+            let taken = || {
+                !claim.status.reserved_for.is_empty()
+                    && (!claim.is_reserved_for(&self.pod_uid) || used_on_node())
+            };
+            if mapped && taken() {
                 return Err(unresolvable(format!(
                     "node allocatable resource claim {} has a mapped device and cannot be \
                      shared across pods",
@@ -619,9 +661,8 @@ impl State {
             let mut counted = results.iter().filter(|r| r.admin_access != Some(true));
             counted.any(|result| self.takes(result).is_some())
         };
-        // A claim the pod names twice is one claim.
-        let mut held: Vec<(&Claim, &api::AllocationResult, Vec<&str>, String)> = Vec::new();
-        for (reservation, name) in claims.iter().zip(&self.names) {
+        let mut held: Vec<(&Claim, &api::AllocationResult, &[Box<str>], String)> = Vec::new();
+        for (reservation, names) in claims.iter().zip(&self.names) {
             let claim = &*reservation.claim;
             let allocation = reservation.allocation.as_ref();
             let Some(allocation) = allocation.or(claim.status.allocation.as_ref()) else {
@@ -630,16 +671,8 @@ impl State {
             if !takes(&allocation.devices.results) {
                 continue;
             }
-            match held
-                .iter_mut()
-                .find(|(known, ..)| known.meta.uid == claim.meta.uid)
-            {
-                Some((_, _, names, _)) => names.push(&**name),
-                None => {
-                    let label = format!("{}/{}", claim.meta.namespace, claim.meta.name);
-                    held.push((claim, allocation, vec![&**name], label));
-                }
-            }
+            let label = format!("{}/{}", claim.meta.namespace, claim.meta.name);
+            held.push((claim, allocation, names.as_slice(), label));
         }
         let mut uses: Vec<Use<'_>> = held
             .iter()
@@ -802,5 +835,21 @@ impl State {
             extended,
             extra_resources,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_nodes_share_the_time_of_an_attempt() {
+        let seconds = Duration::from_secs;
+        assert_eq!(time_left(seconds(10), seconds(3)), Ok(seconds(7)));
+        for spent in [10, 11] {
+            let left = time_left(seconds(10), seconds(spent));
+            assert_eq!(left, Err(AllocateError::TimedOut));
+        }
+        assert_eq!(time_left(Duration::ZERO, seconds(3)), Ok(Duration::ZERO));
     }
 }

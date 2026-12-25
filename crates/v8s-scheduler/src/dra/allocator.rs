@@ -25,7 +25,7 @@ use super::{AllocatedState, ClaimSpec, Class, DeviceId};
 use crate::framework::Rng;
 use crate::model::NodeInfo;
 
-/// Devices one claim may be allocated.
+/// Devices one claim may be allocated, and requests it may have.
 pub const MAX_DEVICES_PER_CLAIM: usize = 32;
 /// Steps of the search one node may take for one pod. The search is exponential in the
 /// worst case; a pod that needs more is treated as one whose allocation timed out.
@@ -320,6 +320,55 @@ enum Step {
     TooManyDevices,
 }
 
+/// Where the search is.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    at: Position,
+    /// `at.sub` is what the search is at, not all subrequests.
+    in_sub: bool,
+    /// The first device to look at.
+    start: Location,
+}
+
+impl From<Position> for Place {
+    fn from(at: Position) -> Self {
+        Self {
+            at,
+            ..Self::default()
+        }
+    }
+}
+
+enum Turn {
+    /// One step further.
+    Enter(Place),
+    /// The same step again, with the devices from another one on.
+    Resume(Place),
+    /// Back to the last choice, with what has come out.
+    Back(Step),
+}
+
+impl Turn {
+    fn to(at: Position) -> Self {
+        Self::Enter(Place::from(at))
+    }
+}
+
+/// What the search has chosen and may have to take back.
+enum Choice<'a> {
+    /// To go on to the next claim.
+    Claim,
+    /// One of the subrequests; the first that works is enough.
+    Alternative { at: Position, all_too_many: bool },
+    Device {
+        /// With where to look for `others`, if they would do as well.
+        place: Place,
+        candidate: Candidate<'a>,
+        undo: Undo,
+        others: bool,
+    },
+}
+
 struct Attempt<'a, 'b> {
     allocator: &'b Allocator<'a>,
     deadline: Instant,
@@ -418,7 +467,7 @@ impl<'a> Allocator<'a> {
             results: claims.iter().map(|_| Vec::new()).collect(),
         };
         attempt.prepare()?;
-        match attempt.allocate_one(Position::default(), false, Location::default(), budget)? {
+        match attempt.search(budget)? {
             Step::Done => attempt.finish().map(Some),
             Step::NoSolution | Step::TooManyDevices => {
                 if attempt.pools.iter().any(|pool| pool.invalid.is_some()) {
@@ -762,81 +811,76 @@ impl<'a> Attempt<'a, '_> {
         )
     }
 
-    #[expect(clippy::too_many_lines, reason = "one search step, read top to bottom")]
-    fn allocate_one(
-        &mut self,
-        at: Position,
-        in_sub: bool,
-        start: Location,
-        budget: u64,
-    ) -> Result<Step> {
-        let steps = self.allocator.steps.get() + 1;
-        self.allocator.steps.set(steps);
-        if steps > budget || Instant::now() >= self.deadline {
-            return Err(AllocateError::TimedOut);
+    /// Looks for devices for everything the claims ask. What is chosen but not settled
+    /// stands on `open`: how much there is of that is up to the user.
+    fn search(&mut self, budget: u64) -> Result<Step> {
+        let mut open: Vec<Choice<'a>> = Vec::new();
+        let mut turn = Turn::Enter(Place::default());
+        loop {
+            turn = match turn {
+                Turn::Enter(place) => {
+                    let steps = self.allocator.steps.get() + 1;
+                    self.allocator.steps.set(steps);
+                    if steps > budget || Instant::now() >= self.deadline {
+                        return Err(AllocateError::TimedOut);
+                    }
+                    self.enter(place, &mut open)?
+                }
+                Turn::Resume(place) => self.pick(place, &mut open)?,
+                Turn::Back(step) => match open.pop() {
+                    None => return Ok(step),
+                    Some(choice) => self.settle(choice, step, &mut open),
+                },
+            }
         }
-        let Some(claim) = self.claims.get(at.claim).copied() else {
-            return Ok(Step::Done);
+    }
+
+    fn enter(&mut self, place: Place, open: &mut Vec<Choice<'a>>) -> Result<Turn> {
+        let at = place.at;
+        let Some(claim) = self.claims.get(at.claim) else {
+            return Ok(Turn::Back(Step::Done));
         };
         if at.request >= claim.spec.requests.len() {
-            let next = Position {
+            open.push(Choice::Claim);
+            return Ok(Turn::to(Position {
                 claim: at.claim + 1,
                 ..Position::default()
-            };
-            // Too many devices for a later claim is no reason to give up on this one:
-            // another choice here may let a later subrequest with fewer devices in.
-            return Ok(
-                match self.allocate_one(next, false, Location::default(), budget)? {
-                    Step::TooManyDevices => Step::NoSolution,
-                    step => step,
-                },
-            );
+            }));
         }
-        let subrequests = self.requests[at.claim][at.request].len();
-        if !in_sub
-            && self.requests[at.claim][at.request][0]
-                .request
-                .parent
-                .is_some()
-        {
-            // One of the subrequests is enough, the first that works.
-            let mut all_too_many = true;
-            for sub in 0..subrequests {
-                let step =
-                    self.allocate_one(Position { sub, ..at }, true, Location::default(), budget)?;
-                match step {
-                    Step::TooManyDevices => {}
-                    Step::Done => {
-                        self.selected_sub[at.claim][at.request] = sub;
-                        return Ok(Step::Done);
-                    }
-                    Step::NoSolution => all_too_many = false,
-                }
-            }
-            return Ok(if all_too_many {
-                Step::TooManyDevices
-            } else {
-                Step::NoSolution
+        let first = &self.requests[at.claim][at.request][0];
+        if !place.in_sub && first.request.parent.is_some() {
+            open.push(Choice::Alternative {
+                at,
+                all_too_many: true,
             });
+            return Ok(Turn::Enter(Place {
+                in_sub: true,
+                ..Place::from(at)
+            }));
         }
+        self.pick(place, open)
+    }
 
+    /// Takes the next device for the request, from `place.start` on.
+    fn pick(&mut self, place: Place, open: &mut Vec<Choice<'a>>) -> Result<Turn> {
+        let Place { at, start, .. } = place;
+        let claim = self.claims[at.claim];
         let data = &self.requests[at.claim][at.request][at.sub];
         let request = data.request;
         let all = request.mode() == ALL;
         if all && data.all.is_empty() {
-            return Ok(Step::NoSolution);
+            return Ok(Turn::Back(Step::NoSolution));
         }
         if at.device >= data.count {
-            let next = Position {
+            return Ok(Turn::to(Position {
                 claim: at.claim,
                 request: at.request + 1,
                 ..Position::default()
-            };
-            return self.allocate_one(next, false, Location::default(), budget);
+            }));
         }
         let remaining = data.count - at.device;
         if remaining > MAX_DEVICES_PER_CLAIM.saturating_sub(self.results[at.claim].len()) {
-            return Ok(Step::TooManyDevices);
+            return Ok(Turn::Back(Step::TooManyDevices));
         }
         let next_device = Position {
             device: at.device + 1,
@@ -847,15 +891,19 @@ impl<'a> Attempt<'a, '_> {
             // Which devices is known; all that is open is whether they can be had.
             let candidate = data.all[at.device];
             let Some(undo) = self.allocate_device(at, candidate, true)? else {
-                return Ok(Step::NoSolution);
+                return Ok(Turn::Back(Step::NoSolution));
             };
-            return match self.allocate_one(next_device, in_sub, Location::default(), budget) {
-                Ok(Step::Done) => Ok(Step::Done),
-                other => {
-                    self.rollback(at, &candidate, undo);
-                    other
-                }
-            };
+            open.push(Choice::Device {
+                place,
+                candidate,
+                undo,
+                others: false,
+            });
+            return Ok(Turn::Enter(Place {
+                at: next_device,
+                start: Location::default(),
+                ..place
+            }));
         }
 
         for pool_index in start.pool..self.pools.len() {
@@ -909,18 +957,80 @@ impl<'a> Attempt<'a, '_> {
                         slice: slice_index,
                         device: device_index + 1,
                     };
-                    match self.allocate_one(next_device, in_sub, after, budget) {
-                        Ok(Step::Done) => return Ok(Step::Done),
-                        Ok(Step::NoSolution) => self.rollback(at, &candidate, undo),
-                        other => {
-                            self.rollback(at, &candidate, undo);
-                            return other;
-                        }
-                    }
+                    let place = Place {
+                        start: after,
+                        ..place
+                    };
+                    open.push(Choice::Device {
+                        place,
+                        candidate,
+                        undo,
+                        others: true,
+                    });
+                    return Ok(Turn::Enter(Place {
+                        at: next_device,
+                        ..place
+                    }));
                 }
             }
         }
-        Ok(Step::NoSolution)
+        Ok(Turn::Back(Step::NoSolution))
+    }
+
+    /// Goes on from a choice once the rest of the search has come out as `step`.
+    fn settle(&mut self, choice: Choice<'a>, step: Step, open: &mut Vec<Choice<'a>>) -> Turn {
+        match choice {
+            // Too many devices for a later claim is no reason to give up on this one:
+            // another choice here may let a later subrequest with fewer devices in.
+            Choice::Claim => Turn::Back(match step {
+                Step::TooManyDevices => Step::NoSolution,
+                step => step,
+            }),
+            Choice::Alternative { at, all_too_many } => {
+                let all_too_many = match step {
+                    Step::Done => {
+                        self.selected_sub[at.claim][at.request] = at.sub;
+                        return Turn::Back(Step::Done);
+                    }
+                    Step::TooManyDevices => all_too_many,
+                    Step::NoSolution => false,
+                };
+                let next = Position {
+                    sub: at.sub + 1,
+                    ..at
+                };
+                if next.sub < self.requests[at.claim][at.request].len() {
+                    open.push(Choice::Alternative {
+                        at: next,
+                        all_too_many,
+                    });
+                    return Turn::Enter(Place {
+                        in_sub: true,
+                        ..Place::from(next)
+                    });
+                }
+                Turn::Back(if all_too_many {
+                    Step::TooManyDevices
+                } else {
+                    Step::NoSolution
+                })
+            }
+            Choice::Device {
+                place,
+                candidate,
+                undo,
+                others,
+            } => {
+                if matches!(step, Step::Done) {
+                    return Turn::Back(Step::Done);
+                }
+                self.rollback(place.at, &candidate, undo);
+                match step {
+                    Step::NoSolution if others => Turn::Resume(place),
+                    step => Turn::Back(step),
+                }
+            }
+        }
     }
 
     /// Takes the candidate for the request if it is free and the constraints allow it.

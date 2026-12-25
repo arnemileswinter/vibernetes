@@ -1,7 +1,7 @@
 //! What the scheduler knows about pods and nodes: compact, decoded once per object version,
 //! and free of I/O so that every decision is a function of these values.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use v8s_api::client::Object;
@@ -445,18 +445,17 @@ pub enum ResourceClaimSource {
 }
 
 impl ResourceClaimRef {
-    fn new(claim: &view::PodResourceClaim, statuses: &[view::PodResourceClaimStatus]) -> Self {
+    /// `made` is the pod's status: the claims made from templates, by the pod's names.
+    fn new(claim: &view::PodResourceClaim, made: &HashMap<&str, &str>) -> Self {
         let source = match (
             &claim.resource_claim_name,
             &claim.resource_claim_template_name,
         ) {
             (Some(name), _) => ResourceClaimSource::Claim(name.as_str().into()),
-            (None, Some(_)) => statuses
-                .iter()
-                .find(|status| status.name == claim.name)
-                .and_then(|status| status.resource_claim_name.as_deref())
+            (None, Some(_)) => made
+                .get(claim.name.as_str())
                 .map_or(ResourceClaimSource::Missing, |name| {
-                    ResourceClaimSource::Generated(name.into())
+                    ResourceClaimSource::Generated((*name).into())
                 }),
             (None, None) => ResourceClaimSource::Unsupported,
         };
@@ -645,10 +644,14 @@ impl Pod {
             && !terminal
             && !spec.node_name.is_empty()
             && !meta.is_deleting();
+        let made = pod.status.resource_claim_statuses.iter();
+        let made: HashMap<&str, &str> = made
+            .filter_map(|status| Some((&*status.name, status.resource_claim_name.as_deref()?)))
+            .collect();
         let resource_claims: Vec<ResourceClaimRef> = spec
             .resource_claims
             .iter()
-            .map(|claim| ResourceClaimRef::new(claim, &pod.status.resource_claim_statuses))
+            .map(|claim| ResourceClaimRef::new(claim, &made))
             .collect();
         Ok(Self {
             info: Arc::new(PodInfo {

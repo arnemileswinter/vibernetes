@@ -238,8 +238,8 @@ impl PodShape {
 /// Which containers use the devices of a claim.
 #[derive(Debug, Clone, Copy)]
 pub enum Users<'a> {
-    /// Those that name the claim, by one of the names the pod has for it.
-    Naming(&'a [&'a str]),
+    /// Those that name the claim, by one of the names the pod has for it; sorted.
+    Naming(&'a [Box<str>]),
     /// For the claim made for the pod's extended resources: request and container.
     Mapped(&'a [(&'a str, &'a str)]),
 }
@@ -353,7 +353,7 @@ fn users<'a>(
             // Containers name main requests: a device of "gpu/large" belongs to "gpu".
             let request = result.request.split('/').next().unwrap_or_default();
             let uses = |(name, wanted): &(Box<str>, Box<str>)| {
-                pod_names.contains(&&**name) && (wanted.is_empty() || &**wanted == request)
+                pod_names.binary_search(name).is_ok() && (wanted.is_empty() || &**wanted == request)
             };
             let using = pod.containers.iter().filter(|c| c.claims.iter().any(uses));
             using.map(|container| &*container.name).collect()
@@ -556,11 +556,12 @@ mod tests {
         results: &[api::DeviceRequestAllocationResult],
         takes: &NodeAllocatable,
     ) -> Result<Value, String> {
+        let names: [Box<str>; 1] = ["dev".into()];
         let used = Use {
             uid: "uid-c",
             claim: "default/c",
             results,
-            users: Users::Naming(&["dev"]),
+            users: Users::Naming(&names),
         };
         let entries = entries(pod, &[used], |_| Some(takes))?;
         Ok(entries.iter().map(Entry::json).collect())
@@ -780,11 +781,12 @@ mod tests {
         let entries = |pod: &PodShape| {
             let takes = takes(json!({"cpu": {"mapping": {"deviceMultiplier": "2"}}}));
             let results = [result("dev", json!({}))];
+            let names: [Box<str>; 1] = ["dev".into()];
             let used = Use {
                 uid: "uid-c",
                 claim: "default/c",
                 results: &results,
-                users: Users::Naming(&["dev"]),
+                users: Users::Naming(&names),
             };
             entries(pod, &[used], |_| Some(takes.as_slice())).unwrap()
         };

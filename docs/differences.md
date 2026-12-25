@@ -151,6 +151,8 @@ exception for objects already stored.
   that looks at every node of the cluster for each pod and for each search for
   pods to evict. Pods are placed one at a time, so `filterTimeout` of
   `DynamicResources` is the time a pod has for all nodes together, not for each.
+  A pod whose resource claims, with the requests and devices of those to
+  allocate, come to more than 4096 is not scheduled.
 - `--scheduler-config` takes the plugins and extension points that upstream's
   default feature gates give; the plugin configuration of one that does not exist
   is refused, not ignored.

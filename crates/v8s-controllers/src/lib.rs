@@ -2,6 +2,7 @@
 
 pub mod cidr;
 pub mod clusterroleaggregation;
+pub mod cronjob;
 pub mod daemonset;
 pub mod deployment;
 pub mod discovery;

@@ -21,7 +21,7 @@ use aws_lc_rs::{agreement, digest, hkdf, hmac, rsa};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{cipher_suite, default_provider, kx_group};
 
-use crate::alg::{KeyExchange, KeyType, RequestKeyType};
+use crate::alg::{KeyExchange, KeyType, RequestKeyType, TokenAlgorithm};
 
 /// The operation failed, or the library cannot handle the key type.
 pub(crate) struct Failed;
@@ -310,6 +310,101 @@ pub(crate) fn verify_request(
     UnparsedPublicKey::new(algorithm, spki)
         .verify(message, signature)
         .is_ok()
+}
+
+/// Whether `signature` is a token's signature of `message` by the RSA key `n`, `e`.
+pub(crate) fn verify_token_rsa(
+    algorithm: TokenAlgorithm,
+    n: &[u8],
+    e: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    use aws_lc_rs::signature::{
+        RSA_PSS_2048_8192_SHA256, RSA_PSS_2048_8192_SHA384, RSA_PSS_2048_8192_SHA512,
+        RsaPublicKeyComponents,
+    };
+    let parameters = match algorithm {
+        TokenAlgorithm::Rs256 => &RSA_PKCS1_2048_8192_SHA256,
+        TokenAlgorithm::Rs384 => &RSA_PKCS1_2048_8192_SHA384,
+        TokenAlgorithm::Rs512 => &RSA_PKCS1_2048_8192_SHA512,
+        TokenAlgorithm::Ps256 => &RSA_PSS_2048_8192_SHA256,
+        TokenAlgorithm::Ps384 => &RSA_PSS_2048_8192_SHA384,
+        TokenAlgorithm::Ps512 => &RSA_PSS_2048_8192_SHA512,
+        _ => return false,
+    };
+    RsaPublicKeyComponents { n, e }
+        .verify(parameters, message, signature)
+        .is_ok()
+}
+
+/// Whether `signature` is a token's signature of `message` by a key that is not RSA: an
+/// uncompressed point or a bare ML-DSA key.
+pub(crate) fn verify_token(
+    algorithm: TokenAlgorithm,
+    key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    use aws_lc_rs::signature::{ECDSA_P521_SHA512_FIXED, ML_DSA_44, ML_DSA_65, ML_DSA_87};
+    let algorithm: &dyn VerificationAlgorithm = match algorithm {
+        TokenAlgorithm::Es256 => &ECDSA_P256_SHA256_FIXED,
+        TokenAlgorithm::Es384 => &ECDSA_P384_SHA384_FIXED,
+        TokenAlgorithm::Es512 => &ECDSA_P521_SHA512_FIXED,
+        TokenAlgorithm::MlDsa44 => &ML_DSA_44,
+        TokenAlgorithm::MlDsa65 => &ML_DSA_65,
+        TokenAlgorithm::MlDsa87 => &ML_DSA_87,
+        _ => return false,
+    };
+    UnparsedPublicKey::new(algorithm, key)
+        .verify(message, signature)
+        .is_ok()
+}
+
+/// Signatures of `message` with new keys, for the algorithms the tree does not sign with
+/// itself: the public key (modulus and exponent for RSA) and the signature.
+#[cfg(test)]
+pub(crate) fn token_signatures(message: &[u8]) -> Vec<(TokenAlgorithm, Vec<Vec<u8>>, Vec<u8>)> {
+    use aws_lc_rs::signature::{
+        ECDSA_P521_SHA512_FIXED_SIGNING, ML_DSA_44_SIGNING, RSA_PKCS1_SHA384, RSA_PKCS1_SHA512,
+        RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512, RsaEncoding,
+    };
+    let rng = SystemRandom::new();
+    let mut signatures = Vec::new();
+    let pair = RsaKeyPair::generate(rsa::KeySize::Rsa2048).unwrap();
+    let (n, e) = crate::key::rsa_parameters(pair.public_key().as_ref()).unwrap();
+    let encodings: [(TokenAlgorithm, &'static dyn RsaEncoding); 5] = [
+        (TokenAlgorithm::Rs384, &RSA_PKCS1_SHA384),
+        (TokenAlgorithm::Rs512, &RSA_PKCS1_SHA512),
+        (TokenAlgorithm::Ps256, &RSA_PSS_SHA256),
+        (TokenAlgorithm::Ps384, &RSA_PSS_SHA384),
+        (TokenAlgorithm::Ps512, &RSA_PSS_SHA512),
+    ];
+    for (algorithm, encoding) in encodings {
+        let mut signature = vec![0; pair.public_modulus_len()];
+        pair.sign(encoding, &rng, message, &mut signature).unwrap();
+        signatures.push((algorithm, vec![n.to_vec(), e.to_vec()], signature));
+    }
+    let pair = EcdsaKeyPair::generate(&ECDSA_P521_SHA512_FIXED_SIGNING).unwrap();
+    let signature = pair.sign(&rng, message).unwrap();
+    signatures.push((
+        TokenAlgorithm::Es512,
+        vec![pair.public_key().as_ref().to_vec()],
+        signature.as_ref().to_vec(),
+    ));
+    let parameters: [(TokenAlgorithm, &'static PqdsaSigningAlgorithm); 3] = [
+        (TokenAlgorithm::MlDsa44, &ML_DSA_44_SIGNING),
+        (TokenAlgorithm::MlDsa65, &ML_DSA_65_SIGNING),
+        (TokenAlgorithm::MlDsa87, &ML_DSA_87_SIGNING),
+    ];
+    for (algorithm, signing) in parameters {
+        let pair = PqdsaKeyPair::generate(signing).unwrap();
+        let mut signature = vec![0; signing.signature_len()];
+        pair.sign(message, &mut signature).unwrap();
+        let public = pair.public_key().as_ref().to_vec();
+        signatures.push((algorithm, vec![public], signature));
+    }
+    signatures
 }
 
 /// Whether `signature` is the bare signature of `message` by the key in `spki`: Ed25519

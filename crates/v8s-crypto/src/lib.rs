@@ -11,6 +11,7 @@ pub mod csr;
 pub mod ct;
 mod der;
 pub mod digest;
+pub mod issuer_key;
 pub mod key;
 pub mod mac;
 mod provider;

@@ -74,6 +74,38 @@ algorithms!(
 );
 
 algorithms!(
+    /// Signature algorithms of tokens other issuers sign, identified by their JOSE `alg`
+    /// name. The tree only verifies with them. Symmetric algorithms and `none` are not
+    /// among them.
+    TokenAlgorithm, "token signature", {
+        /// RSASSA-PKCS1-v1_5 with SHA-256.
+        Rs256 => "RS256",
+        /// RSASSA-PKCS1-v1_5 with SHA-384.
+        Rs384 => "RS384",
+        /// RSASSA-PKCS1-v1_5 with SHA-512.
+        Rs512 => "RS512",
+        /// ECDSA over P-256 with SHA-256.
+        Es256 => "ES256",
+        /// ECDSA over P-384 with SHA-384.
+        Es384 => "ES384",
+        /// ECDSA over P-521 with SHA-512.
+        Es512 => "ES512",
+        /// RSASSA-PSS with SHA-256.
+        Ps256 => "PS256",
+        /// RSASSA-PSS with SHA-384.
+        Ps384 => "PS384",
+        /// RSASSA-PSS with SHA-512.
+        Ps512 => "PS512",
+        /// ML-DSA-44 (FIPS 204).
+        MlDsa44 => "ML-DSA-44",
+        /// ML-DSA-65 (FIPS 204).
+        MlDsa65 => "ML-DSA-65",
+        /// ML-DSA-87 (FIPS 204).
+        MlDsa87 => "ML-DSA-87",
+    }
+);
+
+algorithms!(
     /// Asymmetric key types.
     KeyType, "key", {
         /// ECDSA over P-384.

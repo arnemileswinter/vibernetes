@@ -9,8 +9,8 @@
 
 use serde_json::{Value, json};
 use v8s_api::schema::{
-    Kind, ListType, OwnedSchema, StrictError, apply_defaults, prune, prune_metadata, prune_nulls,
-    strict_errors, validate,
+    Correlated, Kind, ListType, OwnedSchema, StrictError, apply_defaults, prune, prune_metadata,
+    prune_nulls, strict_errors, validate, validate_update,
 };
 use v8s_api::status::field::Path;
 
@@ -744,4 +744,87 @@ fn unsupported_schemas_are_rejected() {
     let error = OwnedSchema::from_openapi(&json!({ "properties": { "a": { "type": "tuple" } } }))
         .unwrap_err();
     assert_eq!(error.to_string(), "a: unsupported type \"tuple\"");
+}
+
+/// The tables of upstream's `ratcheting_test.go` (v1.38): whether an update is valid.
+#[test]
+fn an_update_may_keep_what_was_already_invalid() {
+    let update = |schema: &Value, new: Value, old: Value| {
+        let table = table(schema.clone());
+        let changes = Correlated::new(&new, &old, table.root());
+        validate_update(&new, table.root(), &Path::default(), Some(&changes)).is_empty()
+    };
+    let medium = json!({"type": "number", "minimum": 50, "maximum": 10000});
+    assert!(update(&medium, json!(1), json!(1)));
+    assert!(!update(&medium, json!(1), json!(2)));
+
+    let object = json!({"type": "object", "properties": {
+        "zero": {"type": "number", "minimum": 0, "maximum": 0},
+        "small": {"type": "number", "maximum": 50},
+        "medium": medium,
+        "large": {"type": "number", "minimum": 10000},
+    }});
+    let nested = json!({"type": "object", "properties": {"nested": object}});
+    for (new, old, valid) in [
+        (json!({"small": 500}), json!({"small": 500}), true),
+        (
+            json!({"small": 501}),
+            json!({"small": 501, "medium": 500}),
+            true,
+        ),
+        (json!({"small": 500}), json!({"small": 501}), false),
+    ] {
+        assert_eq!(update(&object, new.clone(), old.clone()), valid, "{new}");
+        assert_eq!(
+            update(&nested, json!({"nested": new}), json!({"nested": old})),
+            valid,
+            "{new}"
+        );
+    }
+}
+
+#[test]
+fn only_what_the_schema_describes_counts_as_unchanged() {
+    let unchanged = |schema: Value, new: Value, old: Value| {
+        let table = table(schema);
+        Correlated::new(&new, &old, table.root()).unchanged()
+    };
+    let same = |schema: Value, value: Value| unchanged(schema, value.clone(), value);
+    let string = json!({"type": "string"});
+    let any = |more: Value| {
+        let mut schema = json!({"type": "object", "x-kubernetes-preserve-unknown-fields": true});
+        for (key, value) in more.as_object().unwrap() {
+            schema[key] = value.clone();
+        }
+        schema
+    };
+    assert!(same(
+        any(json!({"properties": {"a": string}})),
+        json!({"a": "x"})
+    ));
+    assert!(!same(
+        any(json!({"properties": {"a": string}})),
+        json!({"b": "x"})
+    ));
+    assert!(same(
+        json!({"type": "object", "additionalProperties": string}),
+        json!({"b": "x"})
+    ));
+    assert!(!same(
+        json!({"type": "object", "additionalProperties": true}),
+        json!({"b": "x"})
+    ));
+    // The elements of a list map may move, those of other lists may not.
+    let list =
+        json!({"type": "array", "items": {"type": "object", "properties": {"name": string}}});
+    let mut map = list.clone();
+    map["x-kubernetes-list-type"] = "map".into();
+    map["x-kubernetes-list-map-keys"] = json!(["name"]);
+    let (ab, ba) = (
+        json!([{"name": "a"}, {"name": "b"}]),
+        json!([{"name": "b"}, {"name": "a"}]),
+    );
+    assert!(same(list.clone(), ab.clone()));
+    assert!(!unchanged(list, ab.clone(), ba.clone()));
+    assert!(unchanged(map, ab, ba));
 }

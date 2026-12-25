@@ -1038,7 +1038,20 @@ async fn custom_resources_are_pruned_defaulted_and_validated() {
         )
         .await
         .unwrap_err();
-    assert_eq!(wrong_type.code, 400, "{}", wrong_type.message);
+    assert_eq!(wrong_type.code, 422);
+    assert_eq!(
+        wrong_type.message,
+        "Widget.example.com \"x\" is invalid: spec.size: Invalid value: \"string\": spec.size \
+         in body must be of type integer: \"string\""
+    );
+    let wrong_metadata = f
+        .create(
+            &widgets(),
+            &json!({"metadata": {"name": "x", "labels": {"a": 1}}, "spec": {"size": 1}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_metadata.code, 400, "{}", wrong_metadata.message);
 }
 
 #[tokio::test]
@@ -1832,8 +1845,7 @@ async fn validation_rules_are_checked_and_evaluated() {
         .unwrap_err();
     assert_eq!(
         refused.message,
-        "Widget.example.com \"w\" is invalid: spec: Invalid value: \"object\": colored widgets \
-         are small"
+        "Widget.example.com \"w\" is invalid: spec: Invalid value: colored widgets are small"
     );
 
     let parts = json!([{"name": "a", "count": 1}, {"name": "b", "count": 2}]);
@@ -1864,8 +1876,8 @@ async fn validation_rules_are_checked_and_evaluated() {
     let refused = f.update(&target, &changed).await.unwrap_err();
     assert_eq!(
         refused.message,
-        "Widget.example.com \"w\" is invalid: spec.parts[2]: Invalid value: \"object\": failed \
-         rule: self.count == oldSelf.count"
+        "Widget.example.com \"w\" is invalid: spec.parts[2]: Invalid value: failed rule: \
+         self.count == oldSelf.count"
     );
 }
 
@@ -2230,4 +2242,157 @@ async fn the_rule_schemas_of_the_end_to_end_tests_are_judged_as_upstream_does() 
         messages.push(status.message);
     }
     assert!(messages[2].contains("exceeds budget"), "{}", messages[2]);
+}
+
+fn merge(target: &mut Value, patch: &Value) {
+    let Some(patch) = patch.as_object() else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = json!({});
+    }
+    let target = target.as_object_mut().unwrap();
+    for (key, value) in patch {
+        if value.is_null() {
+            target.remove(key);
+        } else {
+            merge(target.entry(key.clone()).or_insert(Value::Null), value);
+        }
+    }
+}
+
+/// `TestRatchetingFunctionality` of upstream's
+/// `apiextensions-apiserver/test/integration/ratcheting_test.go` (v1.38): the schema of
+/// stored objects gets stricter, and what an update leaves alone is not held against it.
+async fn run_ratcheting(status: bool) {
+    let cases: Value = serde_json::from_str(include_str!("testdata/ratcheting.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        if status && case["skipStatus"] == true {
+            continue;
+        }
+        let f = fixture().await;
+        let mut crd = widgets_crd();
+        if !status {
+            crd["spec"]["versions"][0]["subresources"] = json!({});
+        }
+        let target = widgets().object("w");
+        let target_status = target.clone().subresource("status");
+        let mut schema = Value::Null;
+        let mut defined = false;
+        let mut created = false;
+        for (index, step) in case["steps"].as_array().unwrap().iter().enumerate() {
+            let at = format!("{} step {index}, status {status}", case["name"]);
+            let changed = if let Some(new) = step.get("schema") {
+                schema = new.clone();
+                true
+            } else if let Some(patch) = step.get("merge") {
+                merge(&mut schema, patch);
+                true
+            } else {
+                false
+            };
+            if changed {
+                let whole = if status {
+                    json!({"type": "object", "properties": {"status": schema}})
+                } else {
+                    schema.clone()
+                };
+                let name = Fixture::definition("widgets.example.com");
+                if defined {
+                    crd = f.get(&name);
+                }
+                crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"] = whole;
+                if defined {
+                    if let Err(refused) = f.update(&name, &crd).await {
+                        panic!("{at}: {}", refused.message);
+                    }
+                    f.extensions.sync().await.unwrap();
+                } else {
+                    f.define(&crd).await;
+                    defined = true;
+                }
+                continue;
+            }
+            let (content, accepted) = match step.get("accepted") {
+                Some(content) => (content, true),
+                None => (&step["refused"], false),
+            };
+            let mut object = if status {
+                json!({"status": content})
+            } else {
+                content.clone()
+            };
+            object["metadata"] = json!({"name": "w"});
+            let result = if status {
+                if !created {
+                    f.create(&widgets(), &json!({"metadata": {"name": "w"}}))
+                        .await
+                        .unwrap();
+                }
+                f.update(&target_status, &object).await
+            } else if created {
+                f.update(&target, &object).await
+            } else {
+                f.create(&widgets(), &object).await
+            };
+            created = true;
+            match result {
+                Ok(_) => assert!(accepted, "{at} is accepted"),
+                Err(refused) => {
+                    assert_eq!(refused.code, 422, "{at}: {}", refused.message);
+                    assert!(!accepted, "{at}: {}", refused.message);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unchanged_values_outlive_a_stricter_schema() {
+    run_ratcheting(false).await;
+}
+
+#[tokio::test]
+async fn unchanged_values_of_a_status_outlive_a_stricter_schema() {
+    run_ratcheting(true).await;
+}
+
+#[tokio::test]
+async fn a_list_that_repeats_an_element_may_go_on_doing_so() {
+    let f = fixture().await;
+    let mut crd = widgets_crd();
+    let list = json!({"type": "array", "items": {"type": "integer"}});
+    crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["list"] =
+        list;
+    f.define(&crd).await;
+    let object = |name: &str, list: Value, size: i64| json!({"metadata": {"name": name}, "spec": {"list": list, "size": size}});
+    for (name, list) in [("repeats", json!([1, 1])), ("unique", json!([1, 2]))] {
+        f.create(&widgets(), &object(name, list, 1)).await.unwrap();
+    }
+    let name = Fixture::definition("widgets.example.com");
+    let mut crd = f.get(&name);
+    crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["list"]
+        ["x-kubernetes-list-type"] = "set".into();
+    f.update(&name, &crd).await.unwrap();
+    f.extensions.sync().await.unwrap();
+
+    f.update(
+        &widgets().object("repeats"),
+        &object("repeats", json!([1, 1]), 2),
+    )
+    .await
+    .unwrap();
+    let refused = f
+        .update(
+            &widgets().object("unique"),
+            &object("unique", json!([1, 1]), 2),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message.contains("spec.list[1]: Duplicate value: 1"),
+        "{}",
+        refused.message
+    );
 }

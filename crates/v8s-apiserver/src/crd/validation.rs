@@ -52,8 +52,15 @@ const ROOT_FIELDS_WITH_STATUS: &str = "[Description Type Format Title Maximum Ex
 /// Checks rules written in the Common Expression Language. Without one, schemas that
 /// carry rules are refused, so a rule is never accepted and then not enforced.
 pub trait RuleChecker: Send + Sync {
-    /// The problem with a rule of the schema node `schema`, if it does not compile.
-    fn check(&self, schema: &Value, rule: &str, is_message: bool) -> Result<RuleInfo, String>;
+    /// The problem with a rule of the schema node `schema`, if it does not compile. With
+    /// `optional_old_self` its `oldSelf` is an optional.
+    fn check(
+        &self,
+        schema: &Value,
+        rule: &str,
+        is_message: bool,
+        optional_old_self: bool,
+    ) -> Result<RuleInfo, String>;
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1909,7 +1916,8 @@ impl Walk<'_> {
                         .unwrap_or(Value::Null),
                 )
             };
-            let checked = checker.check(raw, &rule.rule, false);
+            let optional = rule.optional_old_self == Some(true);
+            let checked = checker.check(raw, &rule.rule, false, optional);
             if let Ok(info) = &checked {
                 let occurrences = state.cardinality.unwrap_or(info.max_cardinality);
                 let cost = info.max_cost.saturating_mul(occurrences);
@@ -1940,10 +1948,10 @@ impl Walk<'_> {
                     }
                 }
                 Ok(_) => {
-                    if let Some(optional) = rule.optional_old_self {
+                    if let Some(set) = rule.optional_old_self {
                         found.rules.push(Error::invalid(
                             &path.child("optionalOldSelf"),
-                            optional,
+                            set,
                             "may not be set if oldSelf is not used in rule",
                         ));
                     }
@@ -1953,7 +1961,7 @@ impl Walk<'_> {
                 continue;
             }
             let path = path.child("messageExpression");
-            match checker.check(raw, &rule.message_expression, true) {
+            match checker.check(raw, &rule.message_expression, true, optional) {
                 Err(problem) => found.rules.push(Error::invalid(&path, shown(), problem)),
                 Ok(info) => {
                     if self.limit_each_rule && info.max_cost > RULE_COST_LIMIT {

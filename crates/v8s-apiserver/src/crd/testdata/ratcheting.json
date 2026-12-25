@@ -1,0 +1,138 @@
+[
+  {"name": "Minimum Maximum", "steps": [
+    {"schema": {"type": "object", "properties": {"hasMinimum": {"type": "integer"}, "hasMaximum": {"type": "integer"}, "hasMinimumAndMaximum": {"type": "integer"}}}},
+    {"accepted": {"hasMinimum": 0, "hasMaximum": 1000, "hasMinimumAndMaximum": 50}},
+    {"merge": {"properties": {"hasMinimum": {"minimum": 10}, "hasMaximum": {"maximum": 20}, "hasMinimumAndMaximum": {"minimum": 10, "maximum": 20}, "noRestrictions": {"type": "integer"}}}},
+    {"accepted": {"hasMinimum": 0, "hasMaximum": 1000, "hasMinimumAndMaximum": 50, "noRestrictions": 50}},
+    {"refused": {"hasMinimum": 5}},
+    {"refused": {"hasMinimum": 5, "hasMaximum": 21}},
+    {"accepted": {"hasMinimum": 11}},
+    {"accepted": {"hasMaximum": 19, "hasMinimumAndMaximum": 15}}
+  ]},
+  {"name": "Enum", "steps": [
+    {"schema": {"type": "object", "properties": {"enumField": {"type": "string"}}}},
+    {"accepted": {"enumField": "okValueNowBadValueLater"}},
+    {"merge": {"properties": {"enumField": {"enum": ["A", "B", "C"]}, "otherField": {"type": "string"}}}},
+    {"accepted": {"enumField": "okValueNowBadValueLater"}},
+    {"accepted": {"enumField": "okValueNowBadValueLater", "otherField": "anythingGoes"}},
+    {"refused": {"enumField": "D"}},
+    {"accepted": {"enumField": "A"}},
+    {"refused": {"enumField": "okValueNowBadValueLater"}}
+  ]},
+  {"name": "AdditionalProperties", "steps": [
+    {"schema": {"type": "object", "properties": {"nums": {"type": "object", "additionalProperties": {"type": "integer"}}, "content": {"type": "object", "additionalProperties": {"type": "string"}}}}},
+    {"accepted": {"nums": {"num1": 1, "num2": 1000000}, "content": {"k1": "some content", "k2": "other content"}}},
+    {"merge": {"properties": {"nums": {"additionalProperties": {"minimum": 1000}}}}},
+    {"accepted": {"nums": {"num1": 1, "num2": 2000}}},
+    {"refused": {"nums": {"num1": 2, "num2": 2000}}}
+  ]},
+  {"name": "MinProperties MaxProperties", "steps": [
+    {"schema": {"type": "object", "properties": {"restricted": {"type": "object", "additionalProperties": {"type": "string"}}, "unrestricted": {"type": "object", "additionalProperties": {"type": "string"}}}}},
+    {"accepted": {"restricted": {"key1": "hi", "key2": "there"}}},
+    {"merge": {"properties": {"restricted": {"minProperties": 1, "maxProperties": 1}}}},
+    {"accepted": {"restricted": {"key1": "hi", "key2": "there"}, "unrestricted": {"key1": "yo"}}},
+    {"refused": {"restricted": {"key1": "changed", "key2": "there"}, "unrestricted": {"key1": "yo"}}},
+    {"merge": {"properties": {"restricted": {"minProperties": 2, "maxProperties": null}}}},
+    {"accepted": {"restricted": {"key1": "hi", "key2": "there", "key3": "buddy"}}},
+    {"refused": {"restricted": {"key1": "hi", "key2": null, "key3": null}}},
+    {"merge": {"properties": {"restricted": {"minProperties": null, "maxProperties": 1}}}},
+    {"accepted": {"restricted": {"key1": "hi", "key2": "there", "key3": "buddy"}, "unrestricted": {"key1": "value", "key2": "value"}}},
+    {"refused": {"restricted": {"key1": "hi", "key2": "theres", "key3": "buddy"}}}
+  ]},
+  {"name": "MinItems", "steps": [
+    {"schema": {"type": "object", "properties": {"field": {"type": "string"}, "array": {"type": "array", "items": {"type": "string"}}}}},
+    {"accepted": {"array": ["value1", "value2", "value3"]}},
+    {"merge": {"properties": {"array": {"minItems": 10}}}},
+    {"accepted": {"array": ["value1", "value2", "value3"], "field": "value"}},
+    {"refused": {"array": ["value2", "value2", "value3"]}},
+    {"refused": {"array": ["value1", "value2", "value3", "value4"]}},
+    {"accepted": {"array": ["value1", "value2", "value3", "4", "5", "6", "7", "8", "9", "10"]}},
+    {"refused": {"array": ["value1", "value2", "value3"]}}
+  ]},
+  {"name": "MaxItems", "steps": [
+    {"schema": {"type": "object", "properties": {"field": {"type": "string"}, "array": {"type": "array", "items": {"type": "string"}}}}},
+    {"accepted": {"array": ["value1", "value2", "value3"]}},
+    {"merge": {"properties": {"array": {"maxItems": 1}}}},
+    {"accepted": {"array": ["value1", "value2", "value3"], "field": "value"}},
+    {"refused": {"array": ["value2", "value2", "value3"]}},
+    {"refused": {"array": ["value1", "value2"]}},
+    {"accepted": {"array": ["value1"]}},
+    {"refused": {"array": ["value1", "value2", "value3"]}}
+  ]},
+  {"name": "MinLength MaxLength", "steps": [
+    {"schema": {"type": "object", "properties": {"minField": {"type": "string"}, "maxField": {"type": "string"}, "otherField": {"type": "string"}}}},
+    {"accepted": {"minField": "value", "maxField": "valueThatsVeryLongSee"}},
+    {"merge": {"properties": {"minField": {"minLength": 10}, "maxField": {"maxLength": 15}}}},
+    {"accepted": {"minField": "value", "maxField": "valueThatsVeryLongSee", "otherField": "otherValue"}},
+    {"accepted": {"minField": "valuelength13", "maxField": "valueThatsVeryLongSee", "otherField": "otherValue"}},
+    {"accepted": {"maxField": "l2"}},
+    {"refused": {"maxField": "valuewithlength17"}},
+    {"refused": {"minField": "value"}},
+    {"refused": {"maxField": "valueThatsVeryLongSee"}}
+  ]},
+  {"name": "Pattern", "steps": [
+    {"schema": {"type": "object", "properties": {"field": {"type": "string"}}}},
+    {"accepted": {"field": "doesnt abide pattern"}},
+    {"merge": {"properties": {"field": {"pattern": "^[1-9]+$"}, "otherField": {"type": "string"}}}},
+    {"accepted": {"field": "doesnt abide pattern", "otherField": "added"}},
+    {"refused": {"field": "w123", "otherField": "added"}},
+    {"accepted": {"field": "123", "otherField": "added"}}
+  ]},
+  {"name": "Format Addition and Change", "steps": [
+    {"schema": {"type": "object", "properties": {"field": {"type": "string"}}}},
+    {"accepted": {"field": "doesnt abide any format"}},
+    {"merge": {"properties": {"field": {"format": "byte"}, "otherField": {"type": "string"}}}},
+    {"accepted": {"field": "doesnt abide any format", "otherField": "value"}},
+    {"refused": {"field": "asd"}},
+    {"accepted": {"field": "dGhpcyBpcyBwYXNzd29yZA=="}},
+    {"merge": {"properties": {"field": {"format": "date-time"}}}},
+    {"accepted": {"field": "dGhpcyBpcyBwYXNzd29yZA==", "otherField": "value2"}},
+    {"accepted": {"field": "2018-11-13T20:20:39+00:00", "otherField": "value2"}},
+    {"refused": {"field": "dGhpcyBpcyBwYXNzd29yZA==", "otherField": "value2"}},
+    {"refused": {"field": "doesnt abide any format"}}
+  ]},
+  {"name": "Map Type List Reordering Grandfathers Invalid Key", "steps": [
+    {"schema": {"type": "object", "properties": {"field": {"type": "array", "items": {"type": "object", "required": ["name", "port"], "properties": {"name": {"type": "string"}, "port": {"type": "integer"}, "field": {"type": "string"}}}, "x-kubernetes-list-type": "map", "x-kubernetes-list-map-keys": ["name", "port"]}}}},
+    {"accepted": {"field": [{"name": "nginx", "port": 443, "field": "value"}, {"name": "etcd", "port": 2379, "field": "value"}, {"name": "kube-apiserver", "port": 6443, "field": "value"}]}},
+    {"merge": {"properties": {"field": {"maxItems": 2}}}},
+    {"accepted": {"field": [{"name": "kube-apiserver", "port": 6443, "field": "value"}, {"name": "nginx", "port": 443, "field": "value"}, {"name": "etcd", "port": 2379, "field": "value"}]}},
+    {"refused": {"field": [{"name": "kube-apiserver", "port": 6443, "field": "value"}, {"name": "nginx", "port": 443, "field": "value"}, {"name": "etcd", "port": 2379, "field": "value"}, {"name": "dev", "port": 8080, "field": "value"}]}},
+    {"merge": {"properties": {"field": {"maxItems": null, "items": {"properties": {"port": {"multipleOf": 2}}}}}}},
+    {"accepted": {"field": [{"name": "nginx", "port": 443, "field": "value"}, {"name": "etcd", "port": 2379, "field": "value"}, {"name": "kube-apiserver", "port": 6443, "field": "value"}]}},
+    {"accepted": {"field": [{"name": "nginx", "port": 443, "field": "value"}, {"name": "etcd", "port": 2379, "field": "value"}, {"name": "kube-apiserver", "port": 6443, "field": "this is a changed value for an an invalid but grandfathered key"}, {"name": "dev", "port": 8080, "field": "value"}]}}
+  ]},
+  {"name": "ArrayItems do not correlate by index", "steps": [
+    {"schema": {"type": "object", "properties": {"values": {"type": "array", "items": {"type": "object", "additionalProperties": {"type": "string"}}}, "otherField": {"type": "string"}}}},
+    {"accepted": {"values": [{"name": "1", "key": "value"}, {"name": "2", "key": "value"}]}},
+    {"merge": {"properties": {"values": {"items": {"additionalProperties": {"minLength": 6}}}}}},
+    {"refused": {"values": [{"name": "1", "key": "value"}, {"name": "2", "key": "bad"}]}},
+    {"accepted": {"values": [{"name": "1", "key": "value"}, {"name": "2", "key": "value"}], "otherField": "hello world"}},
+    {"refused": {"values": [{"name": "1", "key": "value"}, {"name": "2", "key": "value", "key2": "valid value"}]}},
+    {"refused": {"values": [{"name": "2", "key": "value", "key2": "valid value"}, {"name": "1", "key": "value"}]}}
+  ]},
+  {"name": "CEL Optional OldSelf", "skipStatus": true, "steps": [
+    {"schema": {"type": "object", "properties": {"field": {"type": "string", "x-kubernetes-validations": [{"rule": "!oldSelf.hasValue()", "message": "oldSelf must be null", "optionalOldSelf": true}]}}}},
+    {"accepted": {"field": "value"}},
+    {"refused": {"field": "value2"}},
+    {"refused": {"field": "value"}}
+  ]},
+  {"name": "CEL transition rules should not ratchet", "steps": [
+    {"schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}},
+    {"accepted": {"myStringField": "myStringValue", "myOtherField": "myOtherField"}},
+    {"schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": true, "properties": {"myStringField": {"type": "string", "x-kubernetes-validations": [{"rule": "oldSelf != 'myStringValue' || self == 'validstring'"}]}}}},
+    {"refused": {"myOtherField": "myNewOtherField", "myStringField": "myStringValue"}},
+    {"accepted": {"myStringField": "validstring", "myOtherField": "myNewOtherField"}}
+  ]},
+  {"name": "CEL Add Change Rule", "steps": [
+    {"schema": {"type": "object", "properties": {"field": {"type": "object", "additionalProperties": {"type": "object", "properties": {"stringField": {"type": "string"}, "intField": {"type": "integer"}, "otherIntField": {"type": "integer"}}}}}}},
+    {"accepted": {"field": {"object1": {"stringField": "a string", "intField": 5}, "object2": {"stringField": "another string", "intField": 15}, "object3": {"stringField": "a third string", "intField": 7}}}},
+    {"merge": {"properties": {"field": {"additionalProperties": {"properties": {"stringField": {"x-kubernetes-validations": [{"rule": "self.startsWith('k8s')", "message": "strings must have k8s prefix"}]}}}}}}},
+    {"accepted": {"field": {"object1": {"stringField": "a string", "intField": 5}, "object2": {"stringField": "another string", "intField": 15}, "object3": {"stringField": "a third string", "intField": 7}, "object4": {"stringField": "k8s third string", "intField": 7}}}},
+    {"accepted": {"field": {"object1": {"stringField": "a string", "intField": 15}, "object2": {"stringField": "another string", "intField": 10, "otherIntField": 20}, "object4": {"stringField": "k8s third string", "intField": 7}}}},
+    {"refused": {"field": {"object2": {"stringField": "a changed string"}, "object3": {"stringField": "a changed third string"}}}},
+    {"merge": {"properties": {"field": {"additionalProperties": {"properties": {"stringField": {"x-kubernetes-validations": [{"rule": "self.startsWith('k8s')", "message": "strings must have k8s prefix"}, {"rule": "size(self) % 2 == 1", "message": "strings must have odd length"}]}}}}}}},
+    {"accepted": {"field": {"object1": {"stringField": "a string", "intField": 1000}, "object4": {"stringField": "k8s third string", "intField": 7000}}}},
+    {"refused": {"field": {"object1": {"stringField": "k8s third string", "intField": 1000}, "object4": {"stringField": "a string", "intField": 7000}}}},
+    {"accepted": {"field": {"object1": {"stringField": "k8s a stringy", "intField": 1000}, "object4": {"stringField": "k8s third stringy", "intField": 7000}}}}
+  ]}
+]

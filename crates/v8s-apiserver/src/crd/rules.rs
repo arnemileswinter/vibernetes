@@ -1,20 +1,45 @@
 //! `x-kubernetes-validations`: CEL rules of a schema, checked when a definition is
 //! written and evaluated on every write of a custom resource.
 
+use std::sync::Arc;
+
 use serde_json::Value;
-use v8s_api::schema::{OwnedSchema, Schema};
-use v8s_api::status::field::{Error, ErrorList, Path};
+use v8s_api::schema::{Correlated, Kind, OwnedSchema, Schema};
+use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_cel::{Activation, Budget, Env, EvalError, Program, RUNTIME_BUDGET, Type};
 
 use super::validation::{RuleChecker, RuleInfo};
 use crate::limits;
 
-fn env(kind: Type<'_>, old_self: bool) -> Env<'_> {
-    let env = Env::new().variable("self", kind);
-    if old_self {
-        env.variable("oldSelf", kind)
-    } else {
-        env
+/// The longest message a `messageExpression` may make.
+const MAX_MESSAGE_BYTES: usize = 5 * 1024;
+
+/// What `oldSelf` is in an expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OldSelf {
+    Undeclared,
+    /// The old value; without one the rule does not apply.
+    Value,
+    /// An optional, empty without an old value: `optionalOldSelf`.
+    Optional,
+}
+
+impl OldSelf {
+    fn declared(optional: bool) -> Self {
+        if optional {
+            Self::Optional
+        } else {
+            Self::Value
+        }
+    }
+}
+
+fn env(schema: Schema<'_>, old_self: OldSelf) -> Env<'_> {
+    let env = Env::new().variable("self", Type::Schema(schema));
+    match old_self {
+        OldSelf::Undeclared => env,
+        OldSelf::Value => env.variable("oldSelf", Type::Schema(schema)),
+        OldSelf::Optional => env.variable("oldSelf", Type::Dyn),
     }
 }
 
@@ -22,18 +47,23 @@ fn env(kind: Type<'_>, old_self: bool) -> Env<'_> {
 pub struct CelRules;
 
 impl RuleChecker for CelRules {
-    fn check(&self, schema: &Value, rule: &str, is_message: bool) -> Result<RuleInfo, String> {
+    fn check(
+        &self,
+        schema: &Value,
+        rule: &str,
+        is_message: bool,
+        optional_old_self: bool,
+    ) -> Result<RuleInfo, String> {
         let owned = OwnedSchema::from_openapi(schema).map_err(|e| e.to_string())?;
-        let kind = Type::Schema(owned.root());
         let info = |program: &Program, uses_old_self: bool| RuleInfo {
             uses_old_self,
             max_cost: program.max_cost(),
             max_cardinality: v8s_cel::max_cardinality(owned.root()),
         };
-        if !is_message && let Ok(program) = env(kind, false).compile(rule) {
+        if !is_message && let Ok(program) = env(owned.root(), OldSelf::Undeclared).compile(rule) {
             return Ok(info(&program, false));
         }
-        match env(kind, true).compile(rule) {
+        match env(owned.root(), OldSelf::declared(optional_old_self)).compile(rule) {
             Ok(program) => Ok(info(&program, !is_message)),
             Err(error) => Err(format!("compilation failed: {}", error.message)),
         }
@@ -44,7 +74,8 @@ struct Rule {
     program: Program,
     text: String,
     message: String,
-    message_expression: Option<Program>,
+    /// The program and its source.
+    message_expression: Option<(Program, String)>,
     reason: String,
     field_path: String,
     uses_old_self: bool,
@@ -82,14 +113,15 @@ fn text(rule: &Value, key: &str) -> String {
 
 fn compile_rule(rule: &Value, schema: Schema<'_>) -> Option<Rule> {
     let source = text(rule, "rule");
-    let kind = Type::Schema(schema);
-    let (program, uses_old_self) = match env(kind, false).compile(&source) {
+    let optional_old_self = rule.get("optionalOldSelf").and_then(Value::as_bool) == Some(true);
+    let old_self = OldSelf::declared(optional_old_self);
+    let (program, uses_old_self) = match env(schema, OldSelf::Undeclared).compile(&source) {
         Ok(program) => (program, false),
-        Err(_) => (env(kind, true).compile(&source).ok()?, true),
+        Err(_) => (env(schema, old_self).compile(&source).ok()?, true),
     };
     let message_expression = Some(text(rule, "messageExpression"))
         .filter(|source| !source.is_empty())
-        .and_then(|source| env(kind, true).compile(&source).ok());
+        .and_then(|source| Some((env(schema, old_self).compile(&source).ok()?, source)));
     Some(Rule {
         program,
         text: source,
@@ -98,7 +130,7 @@ fn compile_rule(rule: &Value, schema: Schema<'_>) -> Option<Rule> {
         reason: text(rule, "reason"),
         field_path: text(rule, "fieldPath"),
         uses_old_self,
-        optional_old_self: rule.get("optionalOldSelf").and_then(Value::as_bool) == Some(true),
+        optional_old_self,
     })
 }
 
@@ -134,15 +166,33 @@ fn compile(raw: &Value, schema: Schema<'_>) -> Node {
     node
 }
 
-/// The element of `old` that is the same list-map entry as `item`.
-fn correlated<'a>(schema: Schema<'_>, item: &Value, old: Option<&'a Value>) -> Option<&'a Value> {
-    let keys: Vec<&str> = schema.list_map_keys().collect();
-    if keys.is_empty() {
-        return None;
+/// Where a value stands in the comparison with the object it updates. A value that is not
+/// changed may keep breaking a rule.
+#[derive(Clone, Copy, Default)]
+struct Ratchet<'n, 'v> {
+    /// The value's own old counterpart.
+    current: Option<&'n Correlated<'v>>,
+    /// Without one, that of the closest value above it that has one.
+    above: Option<&'n Correlated<'v>>,
+}
+
+impl<'n, 'v> Ratchet<'n, 'v> {
+    fn unchanged(self) -> bool {
+        self.current
+            .or(self.above)
+            .is_some_and(Correlated::unchanged)
     }
-    old?.as_array()?
-        .iter()
-        .find(|candidate| keys.iter().all(|key| candidate.get(key) == item.get(key)))
+
+    /// The position of something held by this value; `child` is its counterpart.
+    fn below(self, child: Option<&'n Correlated<'v>>) -> Self {
+        match self.current {
+            Some(_) => Self {
+                current: child,
+                above: self.current,
+            },
+            None => self,
+        }
+    }
 }
 
 struct Evaluation<'a> {
@@ -152,15 +202,16 @@ struct Evaluation<'a> {
     stopped: bool,
 }
 
-fn type_name(value: &Value) -> &'static str {
-    match value {
-        Value::Object(_) => "object",
-        Value::Array(_) => "array",
-        Value::String(_) => "string",
-        Value::Bool(_) => "boolean",
-        Value::Number(n) if n.is_f64() => "number",
-        Value::Number(_) => "integer",
-        Value::Null => "null",
+/// The `type` a schema declares; empty for one that declares none.
+fn type_name(schema: Schema<'_>) -> &'static str {
+    match schema.kind() {
+        Kind::Struct | Kind::Map => "object",
+        Kind::List => "array",
+        Kind::String | Kind::Bytes => "string",
+        Kind::Bool => "boolean",
+        Kind::Double => "number",
+        Kind::Int32 | Kind::Int64 => "integer",
+        _ => "",
     }
 }
 
@@ -199,32 +250,48 @@ impl Rule {
         }
     }
 
-    fn failure(&self, path: &Path, kind: &'static str, detail: String) -> Error {
+    fn failure(&self, path: &Path, value: BadValue, detail: String) -> Error {
         match self.reason.as_str() {
             "FieldValueForbidden" => Error::forbidden(path, detail),
             "FieldValueRequired" => Error::required(path, detail),
-            "FieldValueDuplicate" => Error::duplicate(path, kind),
-            _ => Error::invalid(path, kind, detail),
+            "FieldValueDuplicate" => Error::duplicate(path, value),
+            _ => Error::invalid(path, value, detail),
         }
     }
 
+    /// Evaluates the rule on `value`. A rule that finds the value wrong is not held
+    /// against it if `ratchet` says that it is unchanged; one that cannot be evaluated is.
     fn run(
         &self,
         schema: Schema<'_>,
         value: &Value,
         old: Option<&Value>,
+        ratchet: Ratchet<'_, '_>,
         path: &Path,
         state: &mut Evaluation<'_>,
     ) {
         if self.uses_old_self && old.is_none() && !self.optional_old_self {
             return;
         }
-        let kind = type_name(value);
+        let kind = type_name(schema);
         let typed = |value: &Value| v8s_cel::Value::from_json_typed(value, schema);
-        let activation = Activation::new()
-            .bind("self", typed(value))
-            .bind("oldSelf", old.map_or(v8s_cel::Value::Null, typed));
-        let result = match self.program.eval(&activation, &mut state.budget) {
+        let own = typed(value);
+        let old = old.map(typed);
+        let activation = |optional: bool| {
+            let activation = Activation::new().bind("self", own.clone());
+            match (&old, optional) {
+                (Some(old), false) => activation.bind("oldSelf", old.clone()),
+                (None, false) => activation,
+                (old, true) => activation.bind(
+                    "oldSelf",
+                    v8s_cel::Value::Optional(old.clone().map(Arc::new)),
+                ),
+            }
+        };
+        let result = match self
+            .program
+            .eval(&activation(self.optional_old_self), &mut state.budget)
+        {
             Ok(result) => result,
             Err(EvalError::BudgetExhausted) => {
                 state.stopped = true;
@@ -242,7 +309,7 @@ impl Rule {
                     path,
                     kind,
                     format!(
-                        "{error}: no further validation rules will be run due to call cost \
+                        "'{error}': no further validation rules will be run due to call cost \
                          exceeds limit for rule: {}",
                         self.shown()
                     ),
@@ -252,7 +319,7 @@ impl Rule {
             Err(error) => {
                 let detail = if error.to_string().starts_with("no such overload") {
                     format!(
-                        "{error}: call arguments did not match a supported operator, function \
+                        "'{error}': call arguments did not match a supported operator, function \
                          or macro signature for rule: {}",
                         self.shown()
                     )
@@ -263,38 +330,78 @@ impl Rule {
                 return;
             }
         };
-        if result.as_bool() == Some(true) {
+        if result.as_bool() == Some(true) || (!self.uses_old_self && ratchet.unchanged()) {
             return;
         }
         let path = field_path(path, &self.field_path);
-        let detail = self
+        // The message sees a plain `oldSelf` even where the rule sees an optional one.
+        let message = self
             .message_expression
             .as_ref()
-            .and_then(|program| program.eval(&activation, &mut state.budget).ok())
-            .and_then(|message| message.as_str().map(|m| m.trim().to_owned()))
-            .filter(|message| !message.is_empty() && !message.contains('\n'))
-            .unwrap_or_else(|| self.default_message());
-        state.errors.push(self.failure(&path, kind, detail));
+            .map(|(program, source)| (program.eval(&activation(false), &mut state.budget), source));
+        let detail = match message {
+            Some((Err(EvalError::BudgetExhausted), _)) => {
+                state.stopped = true;
+                state.errors.push(Error::invalid(
+                    &path,
+                    kind,
+                    "messageExpression evaluation failed due to running out of cost budget, no \
+                     further validation rules will be run",
+                ));
+                return;
+            }
+            Some((Err(EvalError::CostLimitExceeded), source)) => {
+                state.stopped = true;
+                state.errors.push(Error::invalid(
+                    &path,
+                    kind,
+                    format!(
+                        "no further validation rules will be run due to call cost exceeds limit \
+                         for messageExpression: {}",
+                        BadValue::String(source.clone())
+                    ),
+                ));
+                return;
+            }
+            Some((Ok(message), _)) => message
+                .as_str()
+                .map(str::trim)
+                .filter(|message| {
+                    !message.is_empty()
+                        && message.len() <= MAX_MESSAGE_BYTES
+                        && !message.contains('\n')
+                })
+                .map(str::to_owned),
+            Some((Err(_), _)) | None => None,
+        };
+        let shown = match kind {
+            "object" | "array" => BadValue::Omitted,
+            _ => value.into(),
+        };
+        let detail = detail.unwrap_or_else(|| self.default_message());
+        state.errors.push(self.failure(&path, shown, detail));
     }
 }
 
 impl Node {
-    fn check(
+    fn check<'v>(
         &self,
-        schema: Schema<'_>,
-        value: &Value,
-        old: Option<&Value>,
+        schema: Schema<'v>,
+        value: &'v Value,
+        old: Option<&'v Value>,
+        ratchet: Ratchet<'_, 'v>,
         path: &Path,
         state: &mut Evaluation<'_>,
     ) {
         if value.is_null() {
             return;
         }
+        let old = old.filter(|old| !old.is_null());
         for rule in &self.rules {
             if state.stopped {
                 return;
             }
-            rule.run(schema, value, old, path, state);
+            rule.run(schema, value, old, ratchet, path, state);
         }
         match value {
             Value::Object(map) => {
@@ -303,20 +410,35 @@ impl Node {
                         continue;
                     };
                     let old = old.and_then(|old| old.get(name));
-                    node.check(field.schema(), value, old, &path.child(name), state);
+                    let child = ratchet.current.and_then(|current| current.key(name));
+                    // Both objects are converted to the version of the request, so a
+                    // change of these does not show.
+                    let hidden =
+                        ratchet.above.is_none() && matches!(name.as_str(), "apiVersion" | "kind");
+                    let below = if hidden {
+                        Ratchet::default()
+                    } else {
+                        ratchet.below(child.as_ref())
+                    };
+                    let path = path.child(name);
+                    node.check(field.schema(), value, old, below, &path, state);
                 }
                 if let (Some(node), Some(schema)) = (&self.additional, schema.additional()) {
                     for (name, value) in map {
                         let old = old.and_then(|old| old.get(name));
-                        node.check(schema, value, old, &path.key(name), state);
+                        let child = ratchet.current.and_then(|current| current.key(name));
+                        let below = ratchet.below(child.as_ref());
+                        node.check(schema, value, old, below, &path.key(name), state);
                     }
                 }
             }
             Value::Array(list) => {
-                if let (Some(node), Some(item_schema)) = (&self.items, schema.items()) {
+                if let (Some(node), Some(item)) = (&self.items, schema.items()) {
                     for (index, value) in list.iter().enumerate() {
-                        let old = correlated(schema, value, old);
-                        node.check(item_schema, value, old, &path.index(index), state);
+                        let child = ratchet.current.and_then(|current| current.index(index));
+                        let old = child.as_ref().map(Correlated::old);
+                        let below = ratchet.below(child.as_ref());
+                        node.check(item, value, old, below, &path.index(index), state);
                     }
                 }
             }
@@ -334,17 +456,28 @@ impl Rules {
         (!root.is_empty()).then_some(Self { root })
     }
 
-    /// The failures of the rules on `object`; `old` is what it replaces.
+    /// The failures of the rules on `object`; `old` correlates it with what it replaces.
     #[must_use]
-    pub fn check(&self, schema: Schema<'_>, object: &Value, old: Option<&Value>) -> ErrorList {
+    pub fn check<'v>(
+        &self,
+        schema: Schema<'v>,
+        object: &'v Value,
+        old: Option<&Correlated<'v>>,
+    ) -> ErrorList {
         let mut errors = ErrorList::new();
         let mut state = Evaluation {
             budget: Budget::new(RUNTIME_BUDGET).with_deadline(limits::deadline()),
             errors: &mut errors,
             stopped: false,
         };
+        let ratchet = Ratchet {
+            current: old,
+            above: None,
+        };
+        let replaced = old.map(Correlated::old);
+        let path = Path::new("");
         self.root
-            .check(schema, object, old, &Path::new(""), &mut state);
+            .check(schema, object, replaced, ratchet, &path, &mut state);
         errors
     }
 }

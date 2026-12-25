@@ -10,6 +10,7 @@
 
 mod builder;
 mod builtin;
+mod correlate;
 mod default;
 mod prune;
 mod strict;
@@ -20,11 +21,14 @@ use serde_json::Value;
 
 pub use builder::SchemaError;
 pub use builtin::{Group, GroupVersion, Resource};
+pub use correlate::Correlated;
 pub use default::{apply_defaults, prune_nulls};
 pub use prune::{prune, prune_metadata};
 pub use strict::{StrictError, strict_errors};
 pub use table::{Kind, ListType, ProtoType, Tables};
-pub use validate::{compiled_pattern, validate};
+pub use validate::{
+    compiled_pattern, validate, validate_lists, validate_resources, validate_update,
+};
 
 use table::{Extra, NONE, Span, Str, field_flags, node_flags};
 

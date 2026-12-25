@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use regex_lite::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 
-use super::{Kind, ListType, Schema, Tables};
+use super::{Correlated, Kind, ListType, Schema, Tables};
 use crate::gofmt::{self, FloatStyle};
 use crate::meta::validation::{is_dns1035_label, is_dns1123_label, is_dns1123_subdomain};
 use crate::quantity::Quantity;
@@ -32,16 +32,77 @@ pub fn validate(
     path: &Path,
     is_resource_root: bool,
 ) -> ErrorList {
-    let mut validator = Validator {
-        base: path,
-        errors: Vec::new(),
-    };
-    validator.check(value, schema, "", is_resource_root);
+    let mut validator = Validator::new(path, Parts::ALL);
+    validator.check(value, schema, "", is_resource_root, None);
     ErrorList(validator.errors)
+}
+
+/// Validates the types, required fields and value constraints of an updated value.
+/// What `old` correlates and the update leaves unchanged is not refused; `None` when
+/// the value has no old one. List uniqueness and embedded resources are not part of it:
+/// [`validate_lists`] and [`validate_resources`] check those.
+#[must_use]
+pub fn validate_update(
+    value: &Value,
+    schema: Schema<'_>,
+    path: &Path,
+    old: Option<&Correlated<'_>>,
+) -> ErrorList {
+    let mut validator = Validator::new(path, Parts::VALUES);
+    validator.check(value, schema, "", false, old);
+    ErrorList(validator.errors)
+}
+
+/// The repeated elements of the lists that declare themselves a set or a map.
+#[must_use]
+pub fn validate_lists(value: &Value, schema: Schema<'_>, path: &Path) -> ErrorList {
+    let mut validator = Validator::new(path, Parts::LISTS);
+    validator.walk(value, schema, "", false);
+    ErrorList(validator.errors)
+}
+
+/// The shape of the embedded resources, and with `is_resource_root` of `value` itself.
+#[must_use]
+pub fn validate_resources(
+    value: &Value,
+    schema: Schema<'_>,
+    path: &Path,
+    is_resource_root: bool,
+) -> ErrorList {
+    let mut validator = Validator::new(path, Parts::RESOURCES);
+    validator.walk(value, schema, "", is_resource_root);
+    ErrorList(validator.errors)
+}
+
+/// What is checked besides the values themselves.
+#[derive(Clone, Copy)]
+struct Parts {
+    lists: bool,
+    resources: bool,
+}
+
+impl Parts {
+    const ALL: Self = Self {
+        lists: true,
+        resources: true,
+    };
+    const VALUES: Self = Self {
+        lists: false,
+        resources: false,
+    };
+    const LISTS: Self = Self {
+        lists: true,
+        resources: false,
+    };
+    const RESOURCES: Self = Self {
+        lists: false,
+        resources: true,
+    };
 }
 
 struct Validator<'p> {
     base: &'p Path,
+    parts: Parts,
     errors: Vec<Error>,
 }
 
@@ -113,7 +174,15 @@ fn size(limit: i64) -> usize {
     usize::try_from(limit).unwrap_or(0)
 }
 
-impl Validator<'_> {
+impl<'p> Validator<'p> {
+    fn new(base: &'p Path, parts: Parts) -> Self {
+        Self {
+            base,
+            parts,
+            errors: Vec::new(),
+        }
+    }
+
     fn at(&self, name: &str) -> Path {
         if name.is_empty() {
             self.base.clone()
@@ -145,15 +214,63 @@ impl Validator<'_> {
     }
 
     fn passes(&self, value: &Value, schema: Schema<'_>, name: &str) -> Vec<Error> {
-        let mut nested = Validator {
-            base: self.base,
-            errors: Vec::new(),
-        };
-        nested.check(value, schema, name, false);
+        let mut nested = Validator::new(self.base, self.parts);
+        nested.check(value, schema, name, false, None);
         nested.errors
     }
 
-    fn check(&mut self, value: &Value, schema: Schema<'_>, name: &str, resource: bool) {
+    /// Checks a value and what it holds. All of it is accepted if `old` says that it is
+    /// unchanged.
+    fn check(
+        &mut self,
+        value: &Value,
+        schema: Schema<'_>,
+        name: &str,
+        resource: bool,
+        old: Option<&Correlated<'_>>,
+    ) {
+        let before = self.errors.len();
+        self.check_changed(value, schema, name, resource, old);
+        if self.errors.len() > before && old.is_some_and(Correlated::unchanged) {
+            self.errors.truncate(before);
+        }
+    }
+
+    /// Visits everything a value holds for the parts that are not about single values.
+    fn walk(&mut self, value: &Value, schema: Schema<'_>, name: &str, resource: bool) {
+        match value {
+            Value::Array(items) => {
+                if self.parts.lists && schema.list_type_declared() {
+                    self.list_uniqueness(items, schema, name);
+                }
+                if let Some(item) = schema.items() {
+                    for (i, element) in items.iter().enumerate() {
+                        self.walk(element, item, &format!("{name}[{i}]"), false);
+                    }
+                }
+            }
+            Value::Object(object) => {
+                if self.parts.resources && (resource || schema.embedded_resource()) {
+                    self.embedded_resource(object, name);
+                }
+                for (key, child) in object {
+                    if let Some(child_schema) = schema.child(key) {
+                        self.walk(child, child_schema, &join(name, key), false);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_changed(
+        &mut self,
+        value: &Value,
+        schema: Schema<'_>,
+        name: &str,
+        resource: bool,
+        old: Option<&Correlated<'_>>,
+    ) {
         let kind = schema.kind();
         // The zero time is written as null.
         let null_allowed =
@@ -187,12 +304,13 @@ impl Validator<'_> {
                 }
             }
             Value::Array(items) => {
-                if schema.list_type_declared() {
+                if self.parts.lists && schema.list_type_declared() {
                     self.list_uniqueness(items, schema, name);
                 }
                 if let Some(item) = schema.items() {
                     for (i, element) in items.iter().enumerate() {
-                        self.check(element, item, &format!("{name}[{i}]"), false);
+                        let old = old.and_then(|old| old.index(i));
+                        self.check(element, item, &format!("{name}[{i}]"), false, old.as_ref());
                     }
                 }
             }
@@ -203,12 +321,17 @@ impl Validator<'_> {
                             .push(Error::required(&self.at(&join(name, required)), ""));
                     }
                 }
-                if resource || schema.embedded_resource() {
+                if self.parts.resources && (resource || schema.embedded_resource()) {
                     self.embedded_resource(object, name);
                 }
                 for (key, child) in object {
                     if let Some(child_schema) = schema.child(key) {
-                        self.check(child, child_schema, &join(name, key), false);
+                        // Both objects are converted to the version of the request, so
+                        // a change of these does not show.
+                        let shown =
+                            !name.is_empty() || !matches!(key.as_str(), "apiVersion" | "kind");
+                        let old = old.filter(|_| shown).and_then(|old| old.key(key));
+                        self.check(child, child_schema, &join(name, key), false, old.as_ref());
                     }
                 }
             }
@@ -470,7 +593,9 @@ impl Validator<'_> {
         };
         let name = join(name, "metadata");
         if let Some(schema) = object_meta() {
-            self.check(metadata, schema, &name, false);
+            let mut nested = Validator::new(self.base, Parts::ALL);
+            nested.check(metadata, schema, &name, false, None);
+            self.errors.append(&mut nested.errors);
         }
         let mut segment = |field: &str, problems: fn(&str) -> Vec<String>| {
             if let Some(text) = metadata.get(field).and_then(Value::as_str) {

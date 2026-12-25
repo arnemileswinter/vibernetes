@@ -6,7 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use v8s_api::ident::GroupResource;
-use v8s_api::schema::{OwnedSchema, apply_defaults, prune, validate};
+use v8s_api::schema::{
+    Correlated, OwnedSchema, apply_defaults, prune, validate, validate_lists, validate_resources,
+    validate_update,
+};
 use v8s_api::status::Status;
 use v8s_api::status::field::{Error, ErrorList, ErrorType, Path};
 use v8s_api::time::Time;
@@ -453,14 +456,23 @@ impl CustomResource {
     }
 
     /// Evaluates the schema's rules, unless the object is too broken to bound their cost.
-    fn check_rules(&self, errors: &mut ErrorList, object: &Value, old: Option<&Value>) {
+    fn check_rules<'v>(
+        &'v self,
+        errors: &mut ErrorList,
+        object: &'v Value,
+        old: Option<&Correlated<'v>>,
+    ) {
         let Some(rules) = &self.rules else {
             return;
         };
         let blocked = errors.iter().any(|error| {
             matches!(
                 error.error_type,
-                ErrorType::TooLong | ErrorType::TooMany | ErrorType::TypeInvalid
+                ErrorType::NotSupported
+                    | ErrorType::Required
+                    | ErrorType::TooLong
+                    | ErrorType::TooMany
+                    | ErrorType::TypeInvalid
             )
         });
         if blocked {
@@ -672,24 +684,31 @@ impl Strategy for CustomResource {
     }
 
     fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
+        let schema = self.schema.root();
+        let top = Path::new("");
+        let changes = Correlated::new(object, old, schema);
         let mut errors = ErrorList::new();
         if ctx.subresource == Some("status") {
-            if let (Some(status), Some(field)) =
-                (object.get("status"), self.schema.root().field("status"))
-            {
-                errors.append(validate(
-                    status,
-                    field.schema(),
-                    &Path::new("status"),
-                    false,
-                ));
+            if let (Some(status), Some(field)) = (object.get("status"), schema.field("status")) {
+                let (schema, path) = (field.schema(), Path::new("status"));
+                let changes = changes.key("status");
+                errors.append(validate_update(status, schema, &path, changes.as_ref()));
+                errors.append(self.validate_scale(object, true));
+                errors.append(validate_resources(status, schema, &path, false));
+            } else {
+                errors.append(self.validate_scale(object, true));
             }
-            errors.append(self.validate_scale(object, true));
         } else {
-            errors.append(validate(object, self.schema.root(), &Path::new(""), true));
+            errors.append(validate_update(object, schema, &top, Some(&changes)));
             errors.append(self.validate_scale(object, false));
+            errors.append(validate_resources(object, schema, &top, true));
         }
-        self.check_rules(&mut errors, object, Some(old));
+        // An object that already repeats an element may go on doing so.
+        let repeated = validate_lists(object, schema, &top);
+        if !repeated.is_empty() && validate_lists(old, schema, &top).is_empty() {
+            errors.append(repeated);
+        }
+        self.check_rules(&mut errors, object, Some(&changes));
         errors
     }
 

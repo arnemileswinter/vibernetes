@@ -1,6 +1,8 @@
 //! From request bytes to the dynamic value the write path works on.
 
-use v8s_api::schema::{StrictError, prune, prune_metadata, prune_nulls, strict_errors, validate};
+use v8s_api::schema::{
+    StrictError, prune, prune_metadata, prune_nulls, strict_errors, validate, validate_resources,
+};
 use v8s_api::status::Status;
 use v8s_api::status::field::{ErrorType, Path};
 use v8s_api::value::Value;
@@ -15,7 +17,8 @@ pub(crate) struct Decoded {
 
 /// Decodes a request body as an object of the resource: type and version are checked or
 /// filled in, unknown fields are reported as the request asked and dropped, and values of
-/// the wrong JSON type are refused.
+/// the wrong JSON type are refused: all of a built-in resource, the metadata of a custom
+/// one.
 pub(crate) fn decode(
     info: &ResourceInfo,
     body: &[u8],
@@ -97,7 +100,15 @@ pub(crate) fn decode(
     }
 
     if let Some(schema) = info.schema() {
-        let wrong: Vec<String> = validate(&object, schema, &Path::new(""), custom)
+        // What a custom resource declares is validated with the object: an update may keep
+        // a value of the wrong type that is already stored.
+        let top = Path::new("");
+        let errors = if custom {
+            validate_resources(&object, schema, &top, true)
+        } else {
+            validate(&object, schema, &top, false)
+        };
+        let wrong: Vec<String> = errors
             .iter()
             .filter(|e| e.error_type == ErrorType::TypeInvalid)
             .map(ToString::to_string)

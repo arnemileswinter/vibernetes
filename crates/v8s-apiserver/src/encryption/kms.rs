@@ -106,7 +106,11 @@ pub(super) struct Wrapped {
 
 impl Wrapped {
     pub(super) fn of(envelope: &[u8]) -> Result<Self, SealError> {
-        Self::decode(wrapped_key(envelope)?).map_err(|_| SealError::Malformed)
+        Self::carried(wrapped_key(envelope)?)
+    }
+
+    pub(super) fn carried(key: &[u8]) -> Result<Self, SealError> {
+        Self::decode(key).map_err(|_| SealError::Malformed)
     }
 }
 
@@ -195,6 +199,13 @@ impl Plugin {
         state.current.as_ref().map(|current| current.key_id.clone())
     }
 
+    /// The wrapped form of the data key in use.
+    pub(super) fn data_key(&self) -> Option<Vec<u8>> {
+        let state = lock(&self.state);
+        let current = state.current.as_ref();
+        current.map(|current| current.key.wrapped().to_vec())
+    }
+
     pub(super) fn health(&self) -> Result<(), KmsError> {
         lock(&self.state)
             .health
@@ -271,16 +282,50 @@ impl Plugin {
             Some(key) => key,
             None => {
                 let secret = self.unwrap(wrapped)?;
-                let key = Arc::new(DataKey::new(&secret, carried.to_vec())?);
-                let mut opened = lock(&self.opened);
-                if opened.len() >= MAX_OPENED {
-                    opened.clear();
-                }
-                opened.insert(carried.to_vec(), Arc::clone(&key));
-                key
+                self.keep(carried, &secret)?
             }
         };
         Ok(key.open(path, envelope)?)
+    }
+
+    fn keep(&self, carried: &[u8], secret: &[u8]) -> Result<Arc<DataKey>, SealError> {
+        let key = Arc::new(DataKey::new(secret, carried.to_vec())?);
+        let mut opened = lock(&self.opened);
+        if opened.len() >= MAX_OPENED {
+            opened.clear();
+        }
+        opened.insert(carried.to_vec(), Arc::clone(&key));
+        Ok(key)
+    }
+
+    /// Unwraps the data key of another server before there is a value to open with it.
+    pub(super) fn learn(&self, carried: &[u8], wrapped: &Wrapped) -> Result<(), KmsError> {
+        let known =
+            self.data_key().as_deref() == Some(carried) || lock(&self.opened).contains_key(carried);
+        if !known {
+            self.health()?;
+            let secret = self.ask(wrapped).map_err(|reason| self.away(reason))?;
+            self.keep(carried, &secret)?;
+        }
+        Ok(())
+    }
+
+    fn away(&self, reason: String) -> KmsError {
+        KmsError::Away {
+            provider: self.settings.name.clone(),
+            reason,
+        }
+    }
+
+    fn ask(&self, wrapped: &Wrapped) -> Result<Vec<u8>, String> {
+        let (reply, answer) = sync_channel(1);
+        let call = Call::Unwrap(Box::new(wrapped.clone()), reply);
+        self.calls
+            .try_send(call)
+            .map_err(|_| "too many calls are waiting".to_owned())?;
+        answer
+            .recv_timeout(self.answer_time())
+            .unwrap_or_else(|_| Err("no answer in time".to_owned()))
     }
 
     /// Asks the plugin for the data key, again and again for a while. No failure of it says
@@ -288,21 +333,10 @@ impl Plugin {
     fn unwrap(&self, wrapped: &Wrapped) -> Result<Vec<u8>, KmsError> {
         let started = Instant::now();
         loop {
-            let (reply, answer) = sync_channel(1);
-            let call = Call::Unwrap(Box::new(wrapped.clone()), reply);
-            let outcome = match self.calls.try_send(call) {
-                Ok(()) => answer
-                    .recv_timeout(self.answer_time())
-                    .unwrap_or_else(|_| Err("no answer in time".to_owned())),
-                Err(_) => Err("too many calls are waiting".to_owned()),
-            };
-            match outcome {
+            match self.ask(wrapped) {
                 Ok(secret) => return Ok(secret),
                 Err(_) if started.elapsed() < PATIENCE => std::thread::sleep(RETRY),
-                Err(reason) => {
-                    let provider = self.settings.name.clone();
-                    return Err(KmsError::Away { provider, reason });
-                }
+                Err(reason) => return Err(self.away(reason)),
             }
         }
     }
@@ -382,7 +416,7 @@ impl Connection {
         let key = DataKey::new(&secret, wrapped.encode_to_vec()).map_err(|e| e.to_string())?;
         info!(
             provider = self.settings.name,
-            key_id_hash = fingerprint(&status.key_id),
+            key_id_hash = fingerprint(status.key_id.as_bytes()),
             "values are sealed with a new data key"
         );
         lock(&self.state).current = Some(Current {
@@ -431,8 +465,8 @@ impl Connection {
 }
 
 /// A key id is the service's business: logs tell one from another, no more.
-fn fingerprint(key_id: &str) -> String {
-    let digest = digest::sha256(key_id.as_bytes());
+pub(super) fn fingerprint(of: &[u8]) -> String {
+    let digest = digest::sha256(of);
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     format!("sha256:{hex}")
 }

@@ -176,6 +176,12 @@ impl DataKey {
         })
     }
 
+    /// What the key is recovered from.
+    #[must_use]
+    pub fn wrapped(&self) -> &[u8] {
+        &self.wrapped
+    }
+
     pub fn seal(&self, path: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
         let algorithm = self.cipher.algorithm().id().as_bytes();
         let len = 6 + algorithm.len() + self.wrapped.len() + 40 + plaintext.len();

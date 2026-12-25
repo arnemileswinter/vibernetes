@@ -218,15 +218,17 @@ resources:
   `kmsv2 Provider <name> is not healthy`. While it runs, a plugin that is gone
   shows as `kms-providers` on `/healthz` and `/readyz`; objects are still
   read, and after three minutes writes of the resources it seals fail.
-- Each server of a replicated control plane seals with a data key of its own,
-  and asks the KMS service once for each key of another server. While the
-  service cannot be reached, a server waits with the first change it cannot
-  open: it still votes and keeps the log, confirms no read as current and is
-  not ready (`/readyz/replica` names the object and the reason). It asks again
-  every 1 to 10 s and catches up by itself. A leader in that state hands the
-  lead to another server. After 16 MiB of changes that wait it takes no more
-  until the service is back, and with a majority of such servers no write is
-  accepted from then on.
+- Each server of a replicated control plane seals with a data key of its own
+  once it leads. It tells the others the wrapped key when it starts and when
+  the service exchanged its key, and they have the service unwrap it, once,
+  within 20 s. After that a change of leader takes no answer of the service.
+- A server that misses a key while the service cannot be reached waits with
+  the first change it cannot open: it still votes and keeps the log, confirms
+  no read as current and is not ready (`/readyz/replica` names the object and
+  the reason). It asks again every 1 to 10 s and catches up by itself. A
+  leader in that state hands the lead to another server. After 16 MiB of
+  changes that wait it takes no more until the service is back, and with a
+  majority of such servers no write is accepted from then on.
 - A server that is started during such an outage is not up before the service
   answers: opening the store takes the service.
 - A server waits like that on every failure of the plugin, without a limit,

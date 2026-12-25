@@ -53,6 +53,7 @@ use crate::authn::{AUTHENTICATED_GROUP, TokenAuthenticator, TokenIssuer};
 use crate::authz::PRIVILEGED_GROUP;
 use crate::authz::configuration::{Link, default_chain};
 use crate::authz::rbac::PolicyRule;
+use crate::encryption::DATA_KEYS;
 
 /// The identity of one of the server's own components.
 #[must_use]
@@ -125,6 +126,7 @@ impl Registry {
     pub fn store_config(mut config: Config) -> Config {
         let catalog = Catalog::builtin();
         config.volatile_prefixes = catalog.prefixes(StorageClass::Volatile);
+        config.volatile_prefixes.push(DATA_KEYS.into());
         config.sealed_prefixes = vec![Bytes::from_static(b"/")];
         config
     }

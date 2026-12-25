@@ -15,11 +15,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use v8s_crypto::seal::{self, Keyring, Sealed, SealingKey};
 use v8s_crypto::secret::{self, SecretFileError};
 use v8s_crypto::{ct, digest};
-use v8s_store::{Range, SealError, Sealer, Store, TxnError};
+use v8s_store::{Expect, Op, Range, SealError, Sealer, Store, TxnError};
 
 use self::config::{Entry, LocalKey, Provider, Scope};
 use self::kms::{KmsError, Plugin, Wrapped};
@@ -35,6 +35,12 @@ const ASSESS_INTERVAL: Duration = Duration::from_secs(10);
 /// How long plugins have to become healthy, at the start and at a reload.
 const PLUGIN_PATIENCE: Duration = Duration::from_secs(30);
 const PLUGIN_POLL: Duration = Duration::from_millis(100);
+/// Where every server tells the others the wrapped data keys it seals with once it leads.
+/// They unwrap them at once: an outage of the service after a change of leader then keeps
+/// nobody from going on.
+pub(crate) const DATA_KEYS: &str = "vibernetes/kms/";
+const DATA_KEY_TTL: Duration = Duration::from_secs(3 * 60 * 60);
+const DATA_KEYS_TOLD_AGAIN: Duration = Duration::from_secs(60 * 60);
 /// Reservations of node ports: no resource, so no migration would ever seal them anew.
 const NODE_PORTS: &[u8] = b"/core/servicenodeports/";
 /// Under it, by plural and group, what defines the resources that are not built in.
@@ -273,6 +279,24 @@ impl Rules {
         self.plugins.iter().map(|plugin| plugin.key_id()).collect()
     }
 
+    fn data_keys(&self) -> Vec<Vec<u8>> {
+        self.plugins
+            .iter()
+            .filter_map(|plugin| plugin.data_key())
+            .collect()
+    }
+
+    /// Unwraps a data key another server told of. One of a provider that is not configured
+    /// here is not for this server.
+    fn learn(&self, key: &[u8]) -> Result<(), KmsError> {
+        let wrapped = Wrapped::carried(key)?;
+        let mut plugins = self.plugins.iter();
+        match plugins.find(|plugin| plugin.name() == wrapped.provider) {
+            Some(plugin) => plugin.learn(key, &wrapped),
+            None => Ok(()),
+        }
+    }
+
     fn open_named(&self, rule: Option<&Rule>, path: &[u8], stored: &[u8]) -> Opened {
         let ring = rule.and_then(|rule| rule.ring.as_deref());
         let builtin = rule.is_some_and(|rule| rule.builtin);
@@ -427,6 +451,66 @@ fn prefix(scope: &Scope) -> Bytes {
     .into()
 }
 
+/// What a server told the others of its data keys, and learned of theirs.
+#[derive(Default)]
+struct Exchange {
+    told: Option<(Vec<Vec<u8>>, Instant)>,
+    trouble: Option<String>,
+}
+
+impl Exchange {
+    async fn run(&mut self, store: &Store, rules: &Arc<Rules>) {
+        let own = rules.data_keys();
+        if own.is_empty() {
+            return;
+        }
+        let trouble = learn(store, rules).await.err();
+        if let Some(error) = &trouble
+            && self.trouble != trouble
+        {
+            warn!(error, "a data key of another server is not unwrapped yet");
+        }
+        self.trouble = trouble;
+
+        let recent = |(keys, at): &(Vec<Vec<u8>>, Instant)| {
+            *keys == own && at.elapsed() < DATA_KEYS_TOLD_AGAIN
+        };
+        if self.told.as_ref().is_some_and(recent) {
+            return;
+        }
+        let ops = own.iter().map(|key| Op::Put {
+            key: format!("{DATA_KEYS}{}", kms::fingerprint(key)).into(),
+            value: Bytes::copy_from_slice(key),
+            revision_at: None,
+            expect: Expect::Any,
+            ttl: Some(DATA_KEY_TTL),
+        });
+        let committed = tokio::time::timeout(ASSESS_INTERVAL, store.commit(ops.collect()));
+        match committed.await {
+            Ok(Ok(_)) => self.told = Some((own, Instant::now())),
+            Ok(Err(error)) => debug!(%error, "the data keys in use are not told yet"),
+            Err(_) => debug!("the data keys in use are not told yet"),
+        }
+    }
+}
+
+async fn learn(store: &Store, rules: &Arc<Rules>) -> Result<(), String> {
+    let told = store.range(Range {
+        prefix: DATA_KEYS.as_bytes(),
+        ..Range::default()
+    });
+    let told = told.map_err(|error| error.to_string())?.items;
+    let rules = Arc::clone(rules);
+    // One that cannot be unwrapped keeps none of the others back.
+    let learned = tokio::task::spawn_blocking(move || {
+        told.iter()
+            .map(|item| rules.learn(&item.value.bytes))
+            .fold(Ok(()), Result::and)
+    });
+    let learned = learned.await.map_err(|error| error.to_string())?;
+    learned.map_err(|error| error.to_string())
+}
+
 /// An encryption configuration in use.
 pub struct Encryption {
     path: PathBuf,
@@ -488,10 +572,11 @@ impl Encryption {
     }
 
     /// Tells the store when a service exchanged its key, which leaves everything sealed
-    /// before to be sealed anew, and with `reload` takes up changes of the file. Never
-    /// returns.
+    /// before to be sealed anew, exchanges data keys with the other servers, and with
+    /// `reload` takes up changes of the file. Never returns.
     pub async fn run(&self, store: &Store, reload: bool) {
         let mut assessed = None;
+        let mut exchange = Exchange::default();
         let mut looked = Instant::now();
         self.report_unknown(store);
         let mut due = tokio::time::interval(ASSESS_INTERVAL);
@@ -519,6 +604,7 @@ impl Encryption {
                 }
             }
             let rules = self.rules();
+            exchange.run(store, &rules).await;
             let ids = rules.key_ids().filter(|ids| !ids.is_empty());
             if ids.is_none() || ids == assessed {
                 continue;

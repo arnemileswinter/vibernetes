@@ -425,3 +425,32 @@ async fn an_exchanged_service_key_makes_what_it_sealed_stale() {
     assert!(!store.is_stale(SECRET.as_bytes()));
     store.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_server_has_the_data_key_of_another_before_it_seals_with_it() {
+    let fake = Fake::start(&socket("told"));
+    let kms = format!(
+        "kms: {{apiVersion: v2, name: vault, endpoint: 'unix://{}'}}",
+        fake.socket.display()
+    );
+    let (one, two) = (
+        configured(&[("secrets", &[&kms])]),
+        configured(&[("secrets", &[&kms])]),
+    );
+    one.healthy().await.unwrap();
+    two.healthy().await.unwrap();
+    let config = store_config(Arc::clone(&one) as Arc<dyn Sealer>);
+    let store = Store::open(Box::new(Memory::new()), config).unwrap();
+    let mut exchange = Exchange::default();
+    exchange.run(&store, &one).await;
+    let revision = store.revision();
+    exchange.run(&store, &one).await;
+    assert_eq!(store.revision(), revision);
+    Exchange::default().run(&store, &two).await;
+    assert_eq!(fake.count("Decrypt"), 1);
+
+    drop(fake);
+    assert!(opens(&two, SECRET, &seal(&one, SECRET)));
+    assert!(!opens(&one, SECRET, &seal(&two, SECRET)));
+    store.shutdown().await;
+}

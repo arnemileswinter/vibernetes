@@ -635,6 +635,10 @@ fn the_event_names_what_failed() {
 impl Node {
     /// A claim named `name` bound to a volume of the same name with this source.
     async fn bound_claim(&self, name: &str, volume_spec: Value) {
+        self.annotated_claim(name, volume_spec, &json!({})).await;
+    }
+
+    async fn annotated_claim(&self, name: &str, volume_spec: Value, annotations: &Value) {
         let claim = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
             "metadata": {"name": name, "namespace": "default"},
             "spec": {"volumeName": name}, "status": {"phase": "Bound"}});
@@ -649,7 +653,7 @@ impl Node {
             .await
             .unwrap();
         let mut volume = json!({"apiVersion": "v1", "kind": "PersistentVolume",
-            "metadata": {"name": name}, "spec": volume_spec});
+            "metadata": {"name": name, "annotations": annotations}, "spec": volume_spec});
         volume["spec"]["claimRef"] =
             json!({"namespace": "default", "name": name, "uid": created.meta.uid.to_string()});
         self.api

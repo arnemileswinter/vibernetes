@@ -438,6 +438,7 @@ pub(crate) fn admit(pod: &Pod, others: &[&Pod], facts: &NodeFacts<'_>) -> Result
             message: format!(
                 "Failed to admit pod as the `{OS_LABEL}` label doesn't match node label"
             ),
+            obstacle: Obstacle::Blocked,
         });
     }
     if spec.os.as_ref().is_some_and(|os| os.name != "linux") {
@@ -451,11 +452,13 @@ pub(crate) fn admit(pod: &Pod, others: &[&Pod], facts: &NodeFacts<'_>) -> Result
         return Err(Rejection {
             reason: "SupplementalGroupsPolicyNotSupported".to_owned(),
             message: STRICT_GROUPS_UNSUPPORTED.to_owned(),
+            obstacle: Obstacle::Infeasible,
         });
     }
     apparmor::admit(pod, facts.apparmor).map_err(|message| Rejection {
         reason: "AppArmor".to_owned(),
         message,
+        obstacle: Obstacle::Infeasible,
     })?;
     if let Err(message) = admit_sysctls(
         pod,

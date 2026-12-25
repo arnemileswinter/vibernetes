@@ -57,13 +57,19 @@ meets that is not as in a kubeadm cluster:
   `lifecycle.k8s.io`) are absent.
 - `metrics.k8s.io/v1beta1` is served by the API server itself; `kubectl top`
   works without metrics-server.
-- CustomResourceDefinitions work as upstream.
+- CustomResourceDefinitions, and Services behind webhooks and APIServices, are
+  held to stricter rules than upstream in these points:
+  - embedded resources are validated on status writes too;
+  - rules under the metadata of an embedded resource, other than on `name` and
+    `generateName`, are enforced;
+  - validation rules on a schema node without a type are refused;
+  - an array is not accepted for a string that has a format;
+  - numeric bounds are compared exactly;
+  - an `ExternalName` that resolves to a loopback, link-local or group address
+    is refused.
 - Aggregated APIServices are served and proxied. As upstream, namespace
   deletion, garbage collection, quota and PodDisruptionBudgets include the
   objects that an extension API server holds.
-- An `ExternalName` Service can stand behind a webhook or an APIService. The
-  name is refused when any address it resolves to is a loopback, link-local or
-  group address; upstream connects to it.
 
 ## Not implemented
 

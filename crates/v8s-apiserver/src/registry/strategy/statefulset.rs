@@ -53,7 +53,8 @@ fn spec(object: &Value) -> &Value {
     object.get("spec").unwrap_or(&Value::Null)
 }
 
-fn set_defaults(object: &mut Value) {
+/// Fills in the defaults of a `StatefulSet`.
+pub fn set_defaults(object: &mut Value) {
     let Some(spec) = child_mut(object, "spec") else {
         return;
     };

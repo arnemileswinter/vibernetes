@@ -739,7 +739,9 @@ fn start(
     let (shared, stopped) = (ctx.clone(), stop.clone());
     spawn(&mut tasks, "workloads", async move {
         let targets = Arc::new(BuiltinScaleTargets);
-        workloads::run(&shared, targets, workloads::DEFAULT_WORKERS, stopped).await;
+        let defaults = v8s_apiserver::registry::strategy::default_stateful_set;
+        let workers = workloads::DEFAULT_WORKERS;
+        workloads::run(&shared, targets, defaults, workers, stopped).await;
     });
     let (shared, stopped) = (ctx.clone(), stop.clone());
     spawn(&mut tasks, "storage", async move {

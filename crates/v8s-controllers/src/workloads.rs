@@ -11,24 +11,26 @@ use crate::disruption::{DisruptionController, ScaleTargets, StaleDisruptionClean
 use crate::framework::{Context, Reconciler, Shutdown, run_workers};
 use crate::job::JobController;
 use crate::replicaset::{Kind, ReplicaSetController};
-use crate::statefulset::StatefulSetController;
+use crate::statefulset::{SetDefaults, StatefulSetController};
 
 /// Workers per controller unless told otherwise.
 pub const DEFAULT_WORKERS: usize = 2;
 
 /// Every workload controller, reading from the informers of `ctx`. `scale_targets` tells the
-/// disruption controller where the owners of pods live that it does not cache.
+/// disruption controller where the owners of pods live that it does not cache,
+/// `set_defaults` the StatefulSet controller what the API server defaults.
 #[must_use]
 pub fn controllers(
     ctx: &Context,
     scale_targets: Arc<dyn ScaleTargets>,
+    set_defaults: SetDefaults,
 ) -> Vec<Arc<dyn Reconciler>> {
     let jobs = JobController::new(ctx);
     vec![
         ReplicaSetController::new(ctx, Kind::ReplicaSet),
         ReplicaSetController::new(ctx, Kind::ReplicationController),
         DeploymentController::new(ctx),
-        StatefulSetController::new(ctx),
+        StatefulSetController::new(ctx, set_defaults),
         DaemonSetController::new(ctx),
         jobs.orphan_pods(),
         jobs,
@@ -43,11 +45,12 @@ pub fn controllers(
 pub async fn run(
     ctx: &Context,
     scale_targets: Arc<dyn ScaleTargets>,
+    set_defaults: SetDefaults,
     workers: usize,
     shutdown: Shutdown,
 ) {
     let mut tasks = JoinSet::new();
-    for controller in controllers(ctx, scale_targets) {
+    for controller in controllers(ctx, scale_targets, set_defaults) {
         tasks.spawn(run_workers(
             ctx.informers.clone(),
             controller,
@@ -70,7 +73,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_controllers_work_side_by_side_on_one_set_of_caches() {
         let mut h = Harness::new();
-        let all = controllers(&h.ctx, Arc::new(BuiltinScaleTargets));
+        let all = controllers(&h.ctx, Arc::new(BuiltinScaleTargets), |_| {});
         let mut names: Vec<&str> = all.iter().map(|controller| controller.name()).collect();
         names.sort_unstable();
         names.dedup();

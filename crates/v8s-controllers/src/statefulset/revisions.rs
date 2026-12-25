@@ -65,6 +65,23 @@ pub(super) fn template_of(revision: &ControllerRevision) -> Value {
     template
 }
 
+/// Fills in what the API server defaults in a StatefulSet that is written now.
+pub type SetDefaults = fn(&mut Value);
+
+/// Whether `revision` stands for the template the set has now although its data differs:
+/// the set put back to the revision and written now would get the same template. A default
+/// that did not exist when the revision was made then rolls nothing out.
+pub(super) fn restores_template(
+    revision: &ControllerRevision,
+    mut set: Value,
+    defaults: SetDefaults,
+) -> bool {
+    let current = set["spec"]["template"].take();
+    set["spec"]["template"] = template_of(revision);
+    defaults(&mut set);
+    set["spec"]["template"] == current
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Choice {
     /// The newest revision already holds the proposed template.

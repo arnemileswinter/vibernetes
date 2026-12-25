@@ -99,6 +99,7 @@ use v8s_store::Op;
 
 pub use self::pod::default_and_validate as default_and_validate_pod;
 pub use self::service::{InvalidServiceNetwork, ServiceNetwork};
+pub use self::statefulset::set_defaults as default_stateful_set;
 use super::convert::Conversion;
 use super::resource::{ResourceInfo, StorageClass};
 use super::{Registry, UserInfo, WriteOptions};

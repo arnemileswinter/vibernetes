@@ -28,6 +28,14 @@ fn object(value: &Value) -> Object {
     Object::from_bytes(Bytes::from(value.to_string())).unwrap()
 }
 
+/// What the API defaults in these tests beyond what [`set_body`] holds.
+fn set_defaults(set: &mut Value) {
+    let spec = &mut set["spec"]["template"]["spec"];
+    if spec["dnsPolicy"].is_null() {
+        spec["dnsPolicy"] = "ClusterFirst".into();
+    }
+}
+
 /// A set as the API stores it, defaults filled in.
 fn set_body(name: &str, replicas: i32) -> Value {
     json!({
@@ -1438,7 +1446,7 @@ fn a_replica_is_not_created_while_its_claim_belongs_to_its_predecessor() {
 
 fn start() -> Harness {
     let mut h = Harness::new();
-    h.start(StatefulSetController::new(&h.ctx));
+    h.start(StatefulSetController::new(&h.ctx, set_defaults));
     h
 }
 
@@ -1646,6 +1654,51 @@ async fn a_template_change_rolls_out_and_rolls_back() {
         [(second.as_str(), Some(2)), (first.as_str(), Some(3))]
     );
     assert_eq!(stored_status(&h, "web").await.collision_count, Some(0));
+    h.stop().await;
+}
+
+#[test]
+fn a_revision_stands_for_the_template_its_defaults_lead_to() {
+    let old = set_body("web", 1);
+    let revision = revision_of(&decode(&old), 1);
+    let mut defaulted = old.clone();
+    set_defaults(&mut defaulted);
+    assert_ne!(defaulted, old);
+    assert!(restores_template(
+        &revision,
+        defaulted.clone(),
+        set_defaults
+    ));
+    let pointer = "/spec/template/spec/dnsPolicy";
+    let chosen = with(defaulted, pointer, "Default".into());
+    assert!(!restores_template(&revision, chosen, set_defaults));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_default_that_is_new_rolls_nothing_out() {
+    let h = start();
+    h.create(&STATEFUL_SETS, NS, &set_body("web", 2)).await;
+    rolled_out(&h, "web", 2).await;
+    let before = stored_status(&h, "web").await;
+    let pods = |pods: Vec<Object>| -> Vec<String> {
+        pods.iter().map(|pod| pod.meta.uid.to_string()).collect()
+    };
+    let running = pods(h.pods(NS).await);
+
+    // What a write by an API server that defaults one field more makes of the set.
+    let template = json!({"spec": {"dnsPolicy": "ClusterFirst"}});
+    let defaulted = json!({"spec": {"template": template}});
+    h.patch(&STATEFUL_SETS, NS, "web", &defaulted).await;
+    h.settle().await;
+    assert_eq!(revisions(&h).await.len(), 1);
+    let after = stored_status(&h, "web").await;
+    assert_eq!(after.update_revision, before.update_revision);
+    assert_eq!(pods(h.pods(NS).await), running);
+
+    let chosen = json!({"spec": {"template": {"spec": {"dnsPolicy": "Default"}}}});
+    h.patch(&STATEFUL_SETS, NS, "web", &chosen).await;
+    h.settle().await;
+    assert_eq!(revisions(&h).await.len(), 2);
     h.stop().await;
 }
 

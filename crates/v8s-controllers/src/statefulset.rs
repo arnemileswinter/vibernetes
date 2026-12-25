@@ -30,7 +30,10 @@ use self::control::{
     Action, Observed, Plan, RECREATE_IN_PROGRESS, Revision, complete_update, inconsistent_status,
     plan, set_progressing,
 };
-use self::revisions::{Choice, choose, expired, propose, revision_name, template_of};
+pub use self::revisions::SetDefaults;
+use self::revisions::{
+    Choice, choose, expired, propose, restores_template, revision_name, template_of,
+};
 use self::set::{Set, Status, min_ready_seconds, ordinal, pod_name, pod_revision};
 use crate::framework::resource::{
     CONTROLLER_REVISIONS, PERSISTENT_VOLUME_CLAIMS, PODS, STATEFUL_SETS,
@@ -54,6 +57,7 @@ pub struct StatefulSetController {
     history: History,
     queue: WorkQueue<ObjectKey>,
     events: EventRecorder,
+    defaults: SetDefaults,
 }
 
 fn owner(meta: &ObjectMeta) -> Owner<'_> {
@@ -82,7 +86,7 @@ fn aggregate(mut errors: Vec<String>) -> Result<(), Error> {
 
 impl StatefulSetController {
     #[must_use]
-    pub fn new(ctx: &Context) -> Arc<Self> {
+    pub fn new(ctx: &Context, defaults: SetDefaults) -> Arc<Self> {
         let controller = Arc::new(Self {
             client: ctx.client_for("statefulset-controller"),
             clock: ctx.clock.clone(),
@@ -95,6 +99,7 @@ impl StatefulSetController {
             ),
             queue: WorkQueue::default(),
             events: ctx.recorder(COMPONENT),
+            defaults,
         });
         let weak: Weak<Self> = Arc::downgrade(&controller);
         controller.sets.on_change(move |change| {
@@ -224,7 +229,8 @@ impl StatefulSetController {
     }
 
     /// The set's current and update revisions and its collision count. The update revision
-    /// is the stored one that holds the set's template, made the newest, or a new one.
+    /// is the stored one that holds the set's template, made the newest, or a new one. The
+    /// newest one also holds it when only defaults tell the two apart.
     async fn set_revisions(
         &self,
         object: &Object,
@@ -249,6 +255,9 @@ impl StatefulSetController {
                 self.history
                     .update_revision(&revisions[index], number)
                     .await?
+            }
+            (_, Some(newest)) if restores_template(newest, object.decode()?, self.defaults) => {
+                newest.clone()
             }
             _ => {
                 self.history

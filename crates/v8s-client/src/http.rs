@@ -132,6 +132,8 @@ struct State {
     /// The server of the last connection, and whether that connection failed.
     server: Option<Server>,
     failed: bool,
+    /// Why, for whoever reads the log.
+    left_for: &'static str,
     /// A server that kept answering that it is unavailable, tried last until then.
     avoid: Option<(Server, Instant)>,
     next_id: u64,
@@ -467,7 +469,10 @@ impl Inner {
                 });
             }
             let closed = live.sender.is_closed();
-            state.failed |= closed;
+            if closed && !state.failed {
+                state.failed = true;
+                state.left_for = "its connection ended";
+            }
             state.live = None;
         }
         // Held across the wait and the dial: callers queue here and share the outcome.
@@ -487,8 +492,9 @@ impl Inner {
         };
         match opened.await {
             Ok((sender, bearer, stamp, server)) => {
-                if state.server.as_ref().is_some_and(|last| *last != server) {
-                    tracing::info!(server = %server, "now using another API server");
+                if let Some(last) = state.server.as_ref().filter(|last| **last != server) {
+                    let reason = if state.failed { state.left_for } else { "" };
+                    tracing::info!(from = %last, to = %server, reason, "now using another API server");
                 }
                 let authority: Arc<str> = server.authority.as_str().into();
                 state.server = Some(server);
@@ -537,17 +543,19 @@ impl Inner {
         if state.live.as_ref().is_some_and(|live| live.id == id) {
             state.live = None;
             state.failed = true;
+            state.left_for = "it answered only that it is unavailable";
             let until = Instant::now() + UNAVAILABLE_PAUSE;
             state.avoid = state.server.clone().map(|server| (server, until));
             self.unavailable.store(0, Ordering::Relaxed);
         }
     }
 
-    async fn discard(&self, id: u64) {
+    async fn discard(&self, id: u64, reason: &'static str) {
         let mut state = self.state.lock().await;
         if state.live.as_ref().is_some_and(|live| live.id == id) {
             state.live = None;
             state.failed = true;
+            state.left_for = reason;
         }
     }
 
@@ -640,7 +648,11 @@ impl Inner {
                 Ok(Ok(answer)) => answer,
                 Ok(Err(Ok(status))) => return Err(status),
                 Ok(Err(Err((broken, id)))) => {
-                    self.discard(id).await;
+                    let reason = match &broken {
+                        Broken::Transport(_) => "its connection broke",
+                        Broken::Silent(_) => "it did not answer in time",
+                    };
+                    self.discard(id, reason).await;
                     // A cancelled request never left; anything else may have been acted on.
                     let repeatable = call.method == Method::GET
                         || matches!(&broken, Broken::Transport(error) if error.is_canceled());

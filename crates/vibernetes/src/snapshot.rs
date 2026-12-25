@@ -107,11 +107,11 @@ async fn restore(file: &Path, options: &Options) -> Result<(), Error> {
             advertise: address,
             mode: member::Mode::Init,
         };
-        let mut input = backup::open(file)?;
+        let mut input = backup::open(dir, file)?;
         member::restore(&settings, &mut input, backend, config, SystemTime::now()).await
     } else {
         let store = Store::open(backend, config)?;
-        let restored = backup::restore(file, &store).await;
+        let restored = backup::restore(dir, file, &store).await;
         store.shutdown().await;
         restored
     }

@@ -3,9 +3,10 @@
 //!
 //! A running server hands its state to whoever may enter the `control`
 //! directory under its data directory, which is its owner. The file is the
-//! consensus snapshot format, closed by a digest over all of it; values the
-//! store keeps sealed are sealed in the file, so the sealing key and the
-//! authorities are backed up apart from it.
+//! consensus snapshot format, closed by a digest over all of it that is
+//! sealed with the cluster's sealing key: a file changed by someone without
+//! that key is refused. Values the store keeps sealed are sealed in the
+//! file, so the sealing key and the authorities are backed up apart from it.
 
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -20,6 +21,8 @@ use tracing::{info, warn};
 use v8s_consensus::{
     MachineError, Node, SnapshotMeta, SnapshotSink, SnapshotSource, StateMachine, snapshot,
 };
+use v8s_crypto::alg::Aead;
+use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_store::Store;
 
 use crate::member::private_dir;
@@ -28,7 +31,19 @@ use crate::replica;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 const SOCKET: &str = "control/snapshot.sock";
-const TRAILER: &[u8; 8] = b"v8s-sum1";
+const TRAILER: &[u8; 8] = b"v8s-sum2";
+const SEALING_KEY: &str = "sealing.key";
+/// What the digest is sealed as, so that nothing else sealed with the key passes for it.
+const SEALED_AS: &[u8] = b"vibernetes/snapshot-digest";
+const MAX_SEAL: u64 = 4096;
+
+/// The key of the cluster whose data directory `dir` is.
+fn keyring(dir: &Path) -> Result<Keyring, Error> {
+    let path = dir.join(SEALING_KEY);
+    let secret = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let key = SealingKey::new("1", Aead::XChaCha20Poly1305, &secret)?;
+    Ok(Keyring::new(key))
+}
 const BLOCK: usize = 64 << 10;
 
 async fn image(
@@ -128,21 +143,32 @@ impl SnapshotSink for Discard {
     }
 }
 
-/// Opens a file [`save`] wrote, after checking all of it against its digest.
-fn verified(file: &Path) -> Result<impl Read, Error> {
+/// Opens a file [`save`] wrote, after checking all of it against the
+/// digest that the cluster of `keys` sealed.
+fn verified(file: &Path, keys: &Keyring) -> Result<impl Read, Error> {
     let named = |e: std::io::Error| format!("{}: {e}", file.display());
+    let foreign = || format!("{}: not a snapshot file", file.display());
     let mut input = File::open(file).map_err(named)?;
     let length = input.metadata().map_err(named)?.len();
-    let body = length
-        .checked_sub((TRAILER.len() + 32) as u64)
-        .ok_or_else(|| format!("{}: not a snapshot file", file.display()))?;
-    let found = digest(&mut BufReader::new(&mut input).take(body), |_| Ok(())).map_err(named)?;
-    let mut trailer = [0; 40];
+    // The file ends with the sealed digest, its length and the mark.
+    let end = length.checked_sub(12).ok_or_else(foreign)?;
+    let mut tail = [0; 12];
+    input.seek(SeekFrom::Start(end)).map_err(named)?;
+    input.read_exact(&mut tail).map_err(named)?;
+    let sealed = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+    if tail[4..] != TRAILER[..] || sealed > MAX_SEAL {
+        return Err(foreign().into());
+    }
+    let body = end.checked_sub(sealed).ok_or_else(foreign)?;
+    let mut envelope = vec![0; sealed as usize];
     input.seek(SeekFrom::Start(body)).map_err(named)?;
-    input.read_exact(&mut trailer).map_err(named)?;
-    if trailer[..8] != TRAILER[..] || trailer[8..] != found {
+    input.read_exact(&mut envelope).map_err(named)?;
+    input.rewind().map_err(named)?;
+    let found = digest(&mut BufReader::new(&mut input).take(body), |_| Ok(())).map_err(named)?;
+    let vouched = keys.open(SEALED_AS, &envelope).ok();
+    if !vouched.is_some_and(|digest| v8s_crypto::ct::eq(&digest, &found)) {
         return Err(format!(
-            "{}: damaged: its contents do not match its digest",
+            "{}: damaged, or not written by a server of this cluster: its contents do not match the digest sealed with {SEALING_KEY}",
             file.display()
         )
         .into());
@@ -155,6 +181,7 @@ fn verified(file: &Path) -> Result<impl Read, Error> {
 /// `file` and returns the file's length. The file appears under its name
 /// only once it is complete and checked.
 pub fn save(dir: &Path, file: &Path) -> Result<u64, Error> {
+    let keys = keyring(dir)?;
     let socket = dir.join(SOCKET);
     let mut stream = UnixStream::connect(&socket)
         .map_err(|e| format!("no server to ask at {}: {e}", socket.display()))?;
@@ -178,14 +205,17 @@ pub fn save(dir: &Path, file: &Path) -> Result<u64, Error> {
         .open(&partial)
         .map_err(named)?;
     let chain = digest(&mut stream, |block| out.write_all(block)).map_err(named)?;
+    let sealed = keys.seal(SEALED_AS, &chain)?;
+    let sealed_len = u32::try_from(sealed.len())?;
+    out.write_all(&sealed).map_err(named)?;
+    out.write_all(&sealed_len.to_le_bytes()).map_err(named)?;
     out.write_all(TRAILER).map_err(named)?;
-    out.write_all(&chain).map_err(named)?;
     out.sync_all().map_err(named)?;
     let length = out.metadata().map_err(named)?.len();
     drop(out);
     // The server may have stopped half way: only a whole image is kept.
-    let whole =
-        verified(&partial).and_then(|mut input| Ok(snapshot::read(&mut input, &mut Discard)?));
+    let whole = verified(&partial, &keys)
+        .and_then(|mut input| Ok(snapshot::read(&mut input, &mut Discard)?));
     if let Err(error) = whole {
         let _ = std::fs::remove_file(&partial);
         return Err(format!("the server did not send a whole snapshot: {error}").into());
@@ -195,9 +225,10 @@ pub fn save(dir: &Path, file: &Path) -> Result<u64, Error> {
 }
 
 /// Replaces the state of `store`, which must be new, with the image in
-/// `file`: every key with the revisions it had.
-pub async fn restore(file: &Path, store: &Store) -> Result<(), Error> {
-    let mut input = verified(file)?;
+/// `file`: every key with the revisions it had. `dir` holds the sealing
+/// key of the cluster the file is from.
+pub async fn restore(dir: &Path, file: &Path, store: &Store) -> Result<(), Error> {
+    let mut input = verified(file, &keyring(dir)?)?;
     let (mut machine, _) = replica::replica(store.clone());
     let mut image = machine.sink()?;
     let meta = snapshot::read(&mut input, &mut image)?;
@@ -206,6 +237,6 @@ pub async fn restore(file: &Path, store: &Store) -> Result<(), Error> {
 }
 
 /// [`restore`] for a replicated control plane: see [`crate::member::restore`].
-pub fn open(file: &Path) -> Result<impl Read, Error> {
-    verified(file)
+pub fn open(dir: &Path, file: &Path) -> Result<impl Read, Error> {
+    verified(file, &keyring(dir)?)
 }

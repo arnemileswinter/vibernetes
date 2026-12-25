@@ -17,6 +17,7 @@ impl Dir {
         let dir = std::env::temp_dir().join(format!("v8s-backup-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sealing.key"), [7; 32]).unwrap();
         Self(dir)
     }
 }
@@ -95,7 +96,11 @@ async fn a_restored_store_holds_every_key_at_its_revisions() {
     assert_eq!(length, std::fs::metadata(&file).unwrap().len());
     assert!(!bait.exists());
     let left: Vec<_> = std::fs::read_dir(&files.0).unwrap().flatten().collect();
-    assert_eq!(left.len(), 2, "only the snapshot and the link remain");
+    assert_eq!(
+        left.len(),
+        3,
+        "only the key, the snapshot and the link remain"
+    );
     let mode =
         std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions());
     assert_eq!(mode & 0o777, 0o600);
@@ -111,7 +116,7 @@ async fn a_restored_store_holds_every_key_at_its_revisions() {
     // The original is gone; the file is all there is.
     drop(from);
     let restored = open(&to.0);
-    backup::restore(&file, &restored).await.unwrap();
+    backup::restore(&to.0, &file, &restored).await.unwrap();
     restored.shutdown().await;
     let reopened = open(&to.0);
     same(&reopened.dump().await.unwrap(), &original);
@@ -136,7 +141,10 @@ async fn a_restored_store_holds_every_key_at_its_revisions() {
         std::fs::write(&bad, &damaged).unwrap();
         let empty = Dir::new("empty");
         let target = open(&empty.0);
-        assert!(backup::restore(&bad, &target).await.is_err(), "{damage}");
+        assert!(
+            backup::restore(&empty.0, &bad, &target).await.is_err(),
+            "{damage}"
+        );
         assert!(target.dump().await.unwrap().entries.is_empty());
         target.shutdown().await;
     }
@@ -144,7 +152,12 @@ async fn a_restored_store_holds_every_key_at_its_revisions() {
     std::fs::write(&cut, &bytes[..bytes.len() - 100]).unwrap();
     let empty = Dir::new("empty");
     let target = open(&empty.0);
-    assert!(backup::restore(&cut, &target).await.is_err());
+    assert!(backup::restore(&empty.0, &cut, &target).await.is_err());
+    // Whoever does not hold the cluster's sealing key cannot make a file that
+    // is taken, and a file of another cluster is not taken either.
+    std::fs::write(empty.0.join("sealing.key"), [8; 32]).unwrap();
+    assert!(backup::restore(&empty.0, &file, &target).await.is_err());
+    assert!(target.dump().await.unwrap().entries.is_empty());
     target.shutdown().await;
 }
 
@@ -201,7 +214,7 @@ async fn a_member_restored_from_a_backup_leads_a_new_cluster_with_the_old_state(
 
     let again = settings(&to.0, Mode::Init);
     let backend = Box::new(Redb::open(&to.0.join("store.redb")).unwrap());
-    let mut input = backup::open(&file).unwrap();
+    let mut input = backup::open(&to.0, &file).unwrap();
     member::restore(
         &again,
         &mut input,
@@ -214,7 +227,7 @@ async fn a_member_restored_from_a_backup_leads_a_new_cluster_with_the_old_state(
     assert!(to.0.join(member::JOIN_TOKEN).exists());
     // A directory that is a member already is not overwritten.
     let backend = Box::new(v8s_store::Memory::new());
-    let mut input = backup::open(&file).unwrap();
+    let mut input = backup::open(&to.0, &file).unwrap();
     let twice = member::restore(
         &again,
         &mut input,

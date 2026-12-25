@@ -10,7 +10,7 @@ use v8s_api::value::Value;
 
 use super::super::access::{boolean, field, int, is_true, list, map, string};
 use super::super::apimachinery::inclusive_range_error;
-use super::{MIRROR_POD_ANNOTATION, Options, WINDOWS, all_containers, containers};
+use super::{MIRROR_POD_ANNOTATION, Options, all_containers, containers};
 
 const MAX_ID: i64 = i32::MAX as i64;
 const SYSCTL_MAX_LENGTH: usize = 253;

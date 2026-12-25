@@ -1,8 +1,10 @@
 //! Keeps container logs bounded: a log that outgrew its size is moved aside, the runtime
 //! opens a new one, and the older ones are compressed and counted.
 
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +15,7 @@ use miniz_oxide::deflate::stream::deflate;
 use miniz_oxide::{MZFlush, MZStatus};
 
 use crate::cri::{Runtime, v1};
-use crate::{Clock, Config};
+use crate::{Clock, Config, sys};
 
 pub(crate) const PERIOD: Duration = Duration::from_secs(10);
 const COMPRESSED_SUFFIX: &str = ".gz";
@@ -46,10 +48,15 @@ fn crc32(state: u32, data: &[u8]) -> u32 {
     })
 }
 
-/// Writes `source` to `target` as a gzip file, a chunk at a time.
+/// Writes `source` to the new file `target` as a gzip file, a chunk at a time. Neither may
+/// be a symbolic link, which whoever can write to the log directory could put there.
 fn gzip(source: &Path, target: &Path) -> io::Result<()> {
-    let mut input = File::open(source)?;
-    let mut output = File::create(target)?;
+    let mut input = sys::open_regular(&sys::pin(source)?)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(input.metadata()?.permissions().mode())
+        .open(target)?;
     // Magic, deflate, no flags, no time, no extra flags, unknown system.
     output.write_all(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255])?;
     let mut compressor = CompressorOxide::new(create_comp_flags_from_zip_params(6, -15, 0));
@@ -152,6 +159,7 @@ fn prepare(log: &Path, max_files: u32) -> io::Result<()> {
 pub(crate) struct LogRotator<R> {
     runtime: Arc<R>,
     clock: Clock,
+    logs_dir: PathBuf,
     max_size: u64,
     max_files: u32,
 }
@@ -161,16 +169,22 @@ impl<R: Runtime> LogRotator<R> {
         Self {
             runtime,
             clock,
+            logs_dir: config.pod_logs_dir.clone(),
             max_size: config.container_log_max_size_bytes,
             max_files: config.container_log_max_files,
         }
     }
 
-    async fn rotate(&self, id: &str, log: &Path) -> io::Result<()> {
-        let (path, max_files) = (log.to_owned(), self.max_files);
-        tokio::task::spawn_blocking(move || prepare(&path, max_files))
-            .await
-            .map_err(io::Error::other)??;
+    /// `log` is a path through `dir`.
+    async fn rotate(&self, id: &str, dir: &Arc<OwnedFd>, log: &Path) -> io::Result<()> {
+        let (held, path, max_files) = (dir.clone(), log.to_owned(), self.max_files);
+        tokio::task::spawn_blocking(move || {
+            let prepared = prepare(&path, max_files);
+            drop(held);
+            prepared
+        })
+        .await
+        .map_err(io::Error::other)??;
         let stamp = Timestamp::from_second(self.clock.unix_seconds())
             .unwrap_or(Timestamp::UNIX_EPOCH)
             .strftime("%Y%m%d-%H%M%S");
@@ -193,22 +207,27 @@ impl<R: Runtime> LogRotator<R> {
         if status.log_path.is_empty() {
             return Ok(());
         }
-        let log = Path::new(&status.log_path);
-        let size = match std::fs::metadata(log) {
-            Ok(metadata) => metadata.len(),
+        let place = sys::Place::of(&self.logs_dir, Path::new(&status.log_path))?;
+        // Held open: whoever can write to the log directory could put a link on the way.
+        let look = || -> io::Result<(OwnedFd, PathBuf, u64)> {
+            let (dir, log) = place.through_parent()?;
+            let size = std::fs::symlink_metadata(&log)?.len();
+            Ok((dir, log, size))
+        };
+        let (dir, log, size) = match look() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.runtime
                     .reopen_container_log(&container.id)
                     .await
                     .map_err(|e| io::Error::other(e.message))?;
-                std::fs::metadata(log)?.len()
+                look()?
             }
-            Err(error) => return Err(error),
+            found => found?,
         };
         if size < self.max_size {
             return Ok(());
         }
-        self.rotate(&container.id, log).await
+        self.rotate(&container.id, &Arc::new(dir), &log).await
     }
 
     /// One pass over the logs of the running containers.

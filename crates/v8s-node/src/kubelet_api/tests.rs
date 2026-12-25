@@ -676,15 +676,28 @@ const LOG: &str = "\
 2016-10-06T02:17:12+02:00 stdout F:tag line 4
 ";
 
+fn log_path(dir: &TempDir, path: &Path) -> logs::LogPath {
+    logs::LogPath {
+        logs_dir: dir.0.clone(),
+        path: path.to_owned(),
+    }
+}
+
 async fn read_log(content: &str, options: logs::Options) -> String {
     let dir = TempDir::new();
     let path = dir.0.join("0.log");
     std::fs::write(&path, content).unwrap();
     let (chunks, mut body) = mpsc::channel(64);
     let file = tokio::fs::File::open(&path).await.unwrap();
-    logs::read(file, &path, &options, || async { false }, &chunks)
-        .await
-        .unwrap();
+    logs::read(
+        file,
+        &log_path(&dir, &path),
+        &options,
+        || async { false },
+        &chunks,
+    )
+    .await
+    .unwrap();
     drop(chunks);
     let mut out = Vec::new();
     while let Some(chunk) = body.recv().await {
@@ -821,15 +834,15 @@ async fn following_a_log_survives_rotation_and_ends_with_the_container() {
     let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (chunks, mut body) = mpsc::channel(4);
     let reader = {
-        let (path, running) = (path.clone(), running.clone());
+        let (log, running) = (log_path(&dir, &path), running.clone());
         tokio::spawn(async move {
             let options = logs::Options {
                 follow: true,
                 ..logs::Options::default()
             };
-            let file = tokio::fs::File::open(&path).await.unwrap();
+            let file = log.open().await.unwrap();
             let running = || async { running.load(Ordering::Relaxed) };
-            logs::read(file, &path, &options, running, &chunks).await
+            logs::read(file, &log, &options, running, &chunks).await
         })
     };
     assert_eq!(&body.recv().await.unwrap()[..], b"one\n");
@@ -867,7 +880,8 @@ async fn following_ends_when_the_client_leaves() {
         ..logs::Options::default()
     };
     let file = tokio::fs::File::open(&path).await.unwrap();
-    let reader = logs::read(file, &path, &options, || async { true }, &chunks);
+    let log = log_path(&dir, &path);
+    let reader = logs::read(file, &log, &options, || async { true }, &chunks);
     drop(body);
     tokio::time::timeout(Duration::from_secs(5), reader)
         .await

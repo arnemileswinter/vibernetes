@@ -11,6 +11,7 @@ use crate::cri::{Runtime, RuntimeError, v1};
 use crate::events::{EventRecorder, WARNING, node_reference};
 use crate::pod::directory::PodDirectory;
 use crate::pod::runtime_pod::{POD_NAME_LABEL, POD_NAMESPACE_LABEL, POD_UID_LABEL};
+use crate::sys::Place;
 
 pub(crate) const PERIOD: Duration = Duration::from_secs(60);
 
@@ -21,7 +22,12 @@ struct Dead {
 }
 
 /// Removes a container's log and what was rotated out of it.
-fn remove_log(log: &Path) {
+fn remove_log(logs_dir: &Path, log: &Path) {
+    let place = Place::of(logs_dir, log);
+    // The directory stays open to the end, and with it the path through it.
+    let Ok((_dir, log)) = place.and_then(|place| place.through_parent()) else {
+        return;
+    };
     let (Some(dir), Some(name)) = (log.parent(), log.file_name()) else {
         return;
     };
@@ -82,7 +88,7 @@ impl<R: Runtime> ContainerGc<R> {
                 }
                 _ => {
                     if let Some(log) = &container.log {
-                        remove_log(log);
+                        remove_log(&self.pod_logs_dir, log);
                     }
                 }
             }

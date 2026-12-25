@@ -2,7 +2,8 @@
 //! links. Nothing outside the directory is served, wherever a symbolic link points.
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::os::fd::OwnedFd;
+use std::path::Path;
 
 use bytes::BytesMut;
 use http::header::{CONTENT_TYPE, LOCATION};
@@ -11,7 +12,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
 use super::server::{Body, STREAM_TASK, respond, text};
-use crate::supervision;
+use crate::{supervision, sys};
 
 const CHUNK_BYTES: usize = 64 * 1024;
 /// Chunks of a file read ahead of the client.
@@ -27,23 +28,18 @@ pub(super) async fn serve(root: &Path, target: &str) -> Response<Body> {
     if decoded.contains('\0') || decoded.split('/').any(|segment| segment == "..") {
         return text(StatusCode::BAD_REQUEST, "invalid URL path\n");
     }
-    let Some(resolved) = resolve(root, decoded.trim_start_matches('/')).await else {
+    let path = root.join(decoded.trim_start_matches('/'));
+    let Some((found, is_directory)) = find(root, &path).await else {
         return not_found();
     };
-    let Ok(metadata) = tokio::fs::metadata(&resolved).await else {
-        return not_found();
-    };
-    if metadata.is_dir() {
+    if is_directory {
         if !decoded.ends_with('/') {
             let name = decoded.rsplit('/').next().filter(|name| !name.is_empty());
             return redirect(&format!("{}/", escape_path(name.unwrap_or("logs"))));
         }
-        return list(resolved).await;
+        return list(found).await;
     }
-    if !metadata.is_file() {
-        return not_found();
-    }
-    file(resolved).await
+    file(found, &path).await
 }
 
 fn not_found() -> Response<Body> {
@@ -58,18 +54,22 @@ fn redirect(location: &str) -> Response<Body> {
     response
 }
 
-/// The path of `relative` below `root` with every symbolic link followed, or `None`
-/// when there is no such file or it lies outside `root`.
-async fn resolve(root: &Path, relative: &str) -> Option<PathBuf> {
-    let root = tokio::fs::canonicalize(root).await.ok()?;
-    let resolved = tokio::fs::canonicalize(root.join(relative)).await.ok()?;
-    resolved.starts_with(&root).then_some(resolved)
+/// Opens what `path` leads to with every symbolic link followed and tells whether it is a
+/// directory; `None` when there is nothing or it lies outside `root`.
+async fn find(root: &Path, path: &Path) -> Option<(OwnedFd, bool)> {
+    let (root, path) = (root.to_owned(), path.to_owned());
+    let found = tokio::task::spawn_blocking(move || {
+        let found = sys::pin_inside(&root, &path)?;
+        let is_directory = sys::is_directory(&found)?;
+        Ok::<_, std::io::Error>((found, is_directory))
+    });
+    found.await.ok()?.ok()
 }
 
-async fn list(dir: PathBuf) -> Response<Body> {
+async fn list(dir: OwnedFd) -> Response<Body> {
     let read = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<String>> {
         let mut names = Vec::new();
-        for entry in std::fs::read_dir(&dir)?.take(MAX_ENTRIES) {
+        for entry in std::fs::read_dir(sys::descriptor_path(&dir))?.take(MAX_ENTRIES) {
             let entry = entry?;
             let mut name = entry.file_name().to_string_lossy().into_owned();
             if entry.file_type()?.is_dir() {
@@ -101,10 +101,11 @@ async fn list(dir: PathBuf) -> Response<Body> {
     respond(StatusCode::OK, "text/html; charset=utf-8", page)
 }
 
-async fn file(path: PathBuf) -> Response<Body> {
-    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+async fn file(found: OwnedFd, path: &Path) -> Response<Body> {
+    let Ok(Ok(file)) = tokio::task::spawn_blocking(move || sys::open_regular(&found)).await else {
         return not_found();
     };
+    let mut file = tokio::fs::File::from_std(file);
     let packed = path
         .extension()
         .and_then(|extension| extension.to_str())

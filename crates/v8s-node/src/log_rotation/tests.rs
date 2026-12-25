@@ -53,6 +53,7 @@ async fn fixture(name: &str, max_files: u32) -> Fixture {
     runtime.add_local_image("busybox:1");
     let ip: IpAddr = "192.168.1.7".parse().unwrap();
     let mut config = Config::new("n1", vec![ip]);
+    config.pod_logs_dir.clone_from(&dir);
     config.container_log_max_size_bytes = 1000;
     config.container_log_max_files = max_files;
     let sandbox = v1::PodSandboxConfig {
@@ -193,4 +194,37 @@ async fn a_log_the_runtime_cannot_reopen_keeps_its_name() {
     f.runtime.clear_calls();
     f.rotator.rotate_all().await;
     assert!(!f.reopened());
+}
+
+#[tokio::test(start_paused = true)]
+async fn links_in_the_log_directory_are_not_followed() {
+    let f = fixture("links", 3).await;
+    let outside = f.dir.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    for name in [
+        "0.log",
+        "0.log.20231114-221310",
+        "0.log.20231114-221320.tmp",
+    ] {
+        std::fs::write(outside.join(name), vec![b's'; 1000]).unwrap();
+    }
+    let untouched = || {
+        let entries = std::fs::read_dir(&outside).unwrap();
+        let sizes = entries.map(|entry| entry.unwrap().metadata().unwrap().len());
+        assert_eq!(sizes.collect::<Vec<_>>(), [1000; 3]);
+    };
+
+    // A rotated log that leads to what only root may read.
+    let planted = f.dir.join("c/0.log.20231114-221310");
+    std::os::unix::fs::symlink(outside.join("0.log"), &planted).unwrap();
+    std::fs::write(f.log(), vec![b'a'; 1000]).unwrap();
+    f.rotator.rotate_all().await;
+    assert_eq!(f.files(), ["0.log", "0.log.20231114-221310"]);
+    untouched();
+
+    // The directory of the container itself.
+    std::fs::remove_dir_all(f.dir.join("c")).unwrap();
+    std::os::unix::fs::symlink(&outside, f.dir.join("c")).unwrap();
+    f.rotator.rotate_all().await;
+    untouched();
 }

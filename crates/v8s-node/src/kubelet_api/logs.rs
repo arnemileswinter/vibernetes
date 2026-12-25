@@ -5,7 +5,7 @@
 use std::future::Future;
 use std::io::{self, SeekFrom};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -14,6 +14,8 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
+
+use crate::sys;
 
 /// Bytes read from the file at a time, and the size at which output is handed on.
 const BLOCK: usize = 16 * 1024;
@@ -154,6 +156,24 @@ async fn tail_start(file: &mut File, lines: Option<u64>) -> io::Result<u64> {
     Ok(left + position as u64)
 }
 
+/// Where the log of a container is.
+pub(crate) struct LogPath {
+    pub logs_dir: PathBuf,
+    pub path: PathBuf,
+}
+
+impl LogPath {
+    /// Opens the log after making sure that it lies below the log directory once every
+    /// symbolic link is resolved.
+    pub(crate) async fn open(&self) -> io::Result<File> {
+        let (logs_dir, path) = (self.logs_dir.clone(), self.path.clone());
+        tokio::task::spawn_blocking(move || sys::open_regular(&sys::pin_inside(&logs_dir, &path)?))
+            .await
+            .map_err(io::Error::other)?
+            .map(File::from_std)
+    }
+}
+
 async fn replaced(path: &Path, file: &File) -> bool {
     let (Ok(current), Ok(open)) = (tokio::fs::metadata(path).await, file.metadata().await) else {
         return false;
@@ -161,12 +181,12 @@ async fn replaced(path: &Path, file: &File) -> bool {
     (current.dev(), current.ino()) != (open.dev(), open.ino())
 }
 
-/// Sends the log in `file`, opened from `path`, to `out` as `options` select it. With
+/// Sends the log in `file`, opened from `log`, to `out` as `options` select it. With
 /// `follow` it goes on, across rotation of the file, until `running` reports that the
 /// container stopped or the receiver of `out` is dropped.
 pub(crate) async fn read<F, Fut>(
     mut file: File,
-    path: &Path,
+    log: &LogPath,
     options: &Options,
     running: F,
     out: &mpsc::Sender<Bytes>,
@@ -243,8 +263,8 @@ where
                 continue;
             }
         }
-        if replaced(path, &file).await
-            && let Ok(next) = File::open(path).await
+        if replaced(&log.path, &file).await
+            && let Ok(next) = log.open().await
         {
             file = next;
             buffer.clear();

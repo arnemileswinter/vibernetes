@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
@@ -970,17 +970,24 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
             };
             return text(StatusCode::BAD_REQUEST, message);
         };
-        let file = match open_log(&self.settings.pod_logs_dir, &path).await {
+        let detail = format!("log of {}", path.display());
+        let log = logs::LogPath {
+            logs_dir: self.settings.pod_logs_dir.clone(),
+            path,
+        };
+        let file = match log.open().await {
             Ok(file) => file,
-            Err(message) => return text(StatusCode::INTERNAL_SERVER_ERROR, message),
+            Err(error) => {
+                let message = format!("failed to open log file {}: {error}", log.path.display());
+                return text(StatusCode::INTERNAL_SERVER_ERROR, message);
+            }
         };
         let (chunks, body) = mpsc::channel(LOG_CHUNKS);
         let runtime = self.runtime.clone();
-        let detail = format!("log of {}", path.display());
         supervision::spawn_watched(STREAM_TASK, detail, async move {
             let running = || runtime.container_running(&id);
-            if let Err(error) = logs::read(file, &path, &query.options, running, &chunks).await {
-                tracing::warn!(%error, path = %path.display(), "reading container log");
+            if let Err(error) = logs::read(file, &log, &query.options, running, &chunks).await {
+                tracing::warn!(%error, path = %log.path.display(), "reading container log");
             }
         });
         let mut response = Response::new(Body::Chunks(body));
@@ -1211,30 +1218,6 @@ fn now() -> Timestamp {
         .unwrap_or_default();
     let seconds = i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX);
     Timestamp::from_second(seconds).unwrap_or(Timestamp::MAX)
-}
-
-/// Opens a container log after making sure that it lies below `logs_dir` once every
-/// symbolic link is resolved.
-async fn open_log(logs_dir: &Path, path: &Path) -> Result<tokio::fs::File, String> {
-    let resolved = tokio::fs::canonicalize(path)
-        .await
-        .map_err(|e| format!("failed to resolve log path {}: {e}", path.display()))?;
-    let root = tokio::fs::canonicalize(logs_dir).await.map_err(|e| {
-        format!(
-            "failed to resolve log directory {}: {e}",
-            logs_dir.display()
-        )
-    })?;
-    if !resolved.starts_with(&root) {
-        return Err(format!(
-            "log path {} is outside {}",
-            path.display(),
-            root.display()
-        ));
-    }
-    tokio::fs::File::open(&resolved)
-        .await
-        .map_err(|e| format!("failed to open log file {}: {e}", path.display()))
 }
 
 #[cfg(test)]

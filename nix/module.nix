@@ -328,6 +328,49 @@ in
       '';
     };
 
+    snapshots = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = cfg.role == "server";
+        defaultText = lib.literalExpression ''config.services.vibernetes.role == "server"'';
+        description = ''
+          Whether the server saves a snapshot of the API state on a schedule. A
+          single server whose store is damaged refuses to start; restoring a
+          snapshot is then the only way back. A snapshot needs `sealing.key`
+          and `pki/` of the data directory to be restored: copy those off the
+          machine once.
+        '';
+      };
+
+      schedule = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "0 * * * *";
+        description = ''
+          When to save, in UTC, as five cron fields: minute, hour, day of
+          month, month, day of week; numbers only. `null` keeps the server's
+          schedule, every twelve hours.
+        '';
+      };
+
+      directory = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        example = "/mnt/backup/vibernetes";
+        description = ''
+          Where the snapshots go. `null` keeps `<dataDir>/snapshots`, which is
+          lost with the disk of the data directory: name a directory on
+          another disk or copy the files off the machine.
+        '';
+      };
+
+      keep = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.positive;
+        default = null;
+        description = "How many snapshots stay. `null` keeps the server's five.";
+      };
+    };
+
     extraFlags = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -339,6 +382,10 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
+        assertion = !(cfg.snapshots.enable && cfg.role == "agent");
+        message = "services.vibernetes.snapshots: an agent has no state to save; snapshots are for role server.";
+      }
+      {
         assertion = !(cfg.clusterInit && cfg.join != null);
         message = "services.vibernetes: clusterInit and join exclude each other.";
       }
@@ -348,8 +395,7 @@ in
       }
       {
         assertion =
-          cfg.role != "agent"
-          || (cfg.serverUrl != null && cfg.serverUrl != [ ] && cfg.tokenFile != null);
+          cfg.role != "agent" || (cfg.serverUrl != null && cfg.serverUrl != [ ] && cfg.tokenFile != null);
         message = "services.vibernetes: role agent needs serverUrl and tokenFile.";
       }
       {
@@ -539,6 +585,14 @@ in
             ++ flag "join" cfg.join
             ++ flag "join-token-file" cfg.joinTokenFile
             ++ lib.optional cfg.disableCoredns "--disable-coredns"
+            ++ (
+              if cfg.snapshots.enable then
+                flag "snapshot-schedule" cfg.snapshots.schedule
+                ++ flag "snapshot-dir" cfg.snapshots.directory
+                ++ flag "snapshot-retention" cfg.snapshots.keep
+              else
+                [ "--disable-snapshots" ]
+            )
             ++ flag "coredns-image" cfg.corednsImage
           )
           ++ lib.optionals (cfg.role == "agent") (

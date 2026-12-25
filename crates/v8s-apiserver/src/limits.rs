@@ -12,6 +12,7 @@ use v8s_api::status::Status;
 
 use crate::request_info::RequestInfo;
 use crate::serve::MAX_REQUEST_BODY;
+use crate::streaming::Streaming;
 
 const RETRY_AFTER_SECONDS: i32 = 1;
 
@@ -71,18 +72,12 @@ fn bound(max: usize) -> Option<Arc<Semaphore>> {
     (max > 0).then(|| Arc::new(Semaphore::new(max.min(Semaphore::MAX_PERMITS))))
 }
 
-/// Whether a request stays open by design: watches, proxying and the streams
-/// into containers, as upstream's long-running check.
+/// Whether a request stays open by design: a watch, and the streams and proxied
+/// requests that are served, for the kinds that have them. A subresource that only
+/// bears such a name is a request like any other.
 #[must_use]
 pub fn is_long_running(info: &RequestInfo) -> bool {
-    if !info.is_resource_request {
-        return false;
-    }
-    matches!(info.verb.as_str(), "watch" | "proxy")
-        || matches!(
-            info.subresource.as_str(),
-            "attach" | "exec" | "proxy" | "log" | "portforward"
-        )
+    info.is_resource_request && (info.verb == "watch" || Streaming::serves(info))
 }
 
 fn is_mutating(verb: &str) -> bool {
@@ -232,6 +227,20 @@ mod tests {
         assert!(is_long_running(&watch));
         assert!(!is_long_running(&get));
         assert!(!is_long_running(&info(&Method::GET, "/healthz")));
+        let post = info(&Method::POST, "/api/v1/namespaces/a/pods");
+        let _write = limits.admit(&post, &[]).unwrap();
+        for (method, path) in [
+            (Method::POST, "/api/v1/namespaces/a/configmaps/c/proxy"),
+            (Method::POST, "/api/v1/namespaces/a/secrets/s/exec"),
+            (Method::POST, "/apis/apps/v1/namespaces/a/deployments/d/log"),
+            (Method::POST, "/apis/example.com/v1/namespaces/a/pods/p/attach"),
+            (Method::POST, "/api/v1/namespaces/a/services/s/portforward"),
+            (Method::GET, "/api/v1/proxy/namespaces/a/pods/p"),
+        ] {
+            let info = info(&method, path);
+            assert!(!is_long_running(&info), "{path}");
+            assert!(limits.admit(&info, &[]).is_err(), "{path}");
+        }
     }
 
     #[test]

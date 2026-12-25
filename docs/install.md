@@ -22,7 +22,7 @@ Every machine, server or agent, runs a node unless the server has
 | Kernel modules | `overlay`, `nf_tables`, `nf_conntrack`, `nf_nat`, `wireguard`, `veth` |
 | sysctl | `net.ipv4.ip_forward=1`, `vm.overcommit_memory=1` |
 | Container runtime | containerd serving CRI `runtime.v1` on `/run/containerd/containerd.sock` (`--cri-socket` names another path), with crun as the OCI runtime |
-| CNI plugins | `ptp` and `host-local`, CNI spec 1.0.0, in the directory containerd's `bin_dirs` names |
+| CNI plugins | `ptp` and `host-local` (the configuration the agent writes, CNI spec 1.0.0) and `loopback` (containerd), in the directory containerd's `bin_dirs` names |
 | On `PATH` of the unit | `nft` (nftables), `mount` (util-linux), `systemctl` |
 | User | root |
 
@@ -52,33 +52,54 @@ bin_dirs = ["/opt/cni/bin"]
 conf_dir = "/var/lib/vibernetes/cni/net.d"
 ```
 
-The systemd unit for other distributions is in the [README](../README.md#any-linux).
-Do not add options that give the unit a private mount namespace
-(`ProtectSystem`, `ProtectHome`, `PrivateTmp`, `ReadWritePaths`) or
-`RestrictSUIDSGID`: the agent mounts pod volumes that containerd must see and
-sets the setgid bit on volume directories.
+The systemd unit for other distributions is `dist/vibernetes.service`; it
+reads `V8S_ROLE` and `V8S_FLAGS` from `/etc/vibernetes/env`
+([README](../README.md#any-linux)). Do not add options that give the unit a
+private mount namespace (`ProtectSystem`, `ProtectHome`, `PrivateTmp`,
+`ReadWritePaths`) or `RestrictSUIDSGID`: the agent mounts pod volumes that
+containerd must see and sets the setgid bit on volume directories.
 
 ### NixOS module
 
-`services.vibernetes` has the options `enable`, `package`, `role` (`server` or
-`agent`, default `server`), `dataDir` (default `/var/lib/vibernetes`),
-`wireguardPort`, `openFirewall`, `nodePortRange` and `extraArgs`. It enables
-containerd with the configuration above, loads the kernel modules, sets the
-sysctls and runs the unit with `dataDir` as working directory.
+The module enables containerd with the configuration above, loads the kernel
+modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
+`--data-dir=<dataDir>`. Options of `services.vibernetes`:
 
-- Every flag other than `agent --wireguard-port` goes through `extraArgs`:
-  `--node-ip`, `--server`, `--token-file`, `--cluster-init`, `--join` and the
-  rest. `role = "agent"` without `--server` in `extraArgs` evaluates and then
-  fails at every start with `--server is required`.
-- The module does not put `vibernetes` or `kubectl` on `PATH`. Add
-  `config.services.vibernetes.package` to `environment.systemPackages`.
-- `openFirewall` opens UDP `wireguardPort`, TCP 10250, TCP 6443 on a server,
-  the node port range, and traffic from and to pods. It does not open the
-  server-to-server port 6444; open it yourself on replicated servers.
-- `nodePortRange` changes the firewall only. The range the API server hands
-  out is fixed at 30000-32767.
-- `wireguardPort` other than 51820 is refused for `role = "server"`: the server
-  has no flag for it.
+| Option | Role | Flag or effect |
+| --- | --- | --- |
+| `enable`, `package` | both | |
+| `role` | both | `server` (default) or `agent` |
+| `dataDir` | both | `--data-dir`, default `/var/lib/vibernetes` |
+| `nodeIp` | both | `--node-ip`; a loopback address is refused |
+| `tokenFile` | both | `--token-file`; required for an agent; keep it out of the Nix store |
+| `clusterDns` | both | `--cluster-dns` |
+| `serverUrl`, `caCertHash` | agent | `--server` (required), `--ca-cert-hash` |
+| `wireguardPort` | agent | `--wireguard-port`; on a server only 51820 is accepted |
+| `advertiseAddress`, `tlsSans` | server | `--advertise-address`, `--tls-san` |
+| `clusterInit`, `join`, `joinTokenFile` | server | `--cluster-init`, `--join`, `--join-token-file`; `join` needs `joinTokenFile` and excludes `clusterInit` |
+| `clusterPort` | server | `--cluster-port`, default 6444 |
+| `disableCoredns`, `corednsImage` | server | `--disable-coredns`, `--coredns-image` |
+| `openFirewall`, `controlPlanePeers`, `podHostPorts`, `nodePortRange` | both | firewall, below |
+| `extraFlags` | both | further flags, appended; `extraArgs` is its former name and still accepted |
+
+`openFirewall` opens:
+
+- UDP `wireguardPort`;
+- TCP 10250, not from pods;
+- TCP and UDP 30000-32767, the node ports and their health checks;
+- on a server TCP 6443;
+- on a server TCP `clusterPort`, not from pods, and from the addresses in
+  `controlPlanePeers` only when that list is set.
+
+Pods are forwarded freely. On the host itself they reach the API, the node
+ports and the TCP ports in `podHostPorts`, nothing else.
+
+- `nodePortRange` is read-only at 30000-32767. A server given another
+  `--service-node-port-range` through `extraFlags` needs its firewall ports
+  opened by hand.
+- The description of `tokenFile` says a server's token is valid for a day
+  after each start; the binary counts from the first start that sees the token.
+- `kubectl` is not installed by the module.
 - `dataDir` does not hold everything, see [Data directories](#data-directories).
 - Whether the NixOS reverse-path filter passes pod and mesh traffic with the
   firewall on is not tested; the test cluster runs with the firewall off.
@@ -91,16 +112,16 @@ sysctls and runs the unit with `dataDir` as working directory.
 | 6444 | TCP, TLS 1.3 | servers started with `--cluster-init` or `--join`, `--bind-address` | the other servers | `--cluster-port` |
 | 10250 | TCP, TLS 1.3, client certificate | every node, all addresses of the node IP's family | servers (logs, exec, port-forward, metrics every 15 s), metric scrapers | none |
 | 51820 | UDP, WireGuard | every node | every other node | `agent --wireguard-port`; none on a server |
-| 30000-32767 | TCP, UDP | every node | clients of NodePort and LoadBalancer Services | none |
+| 30000-32767 | TCP, UDP | every node | clients of NodePort and LoadBalancer Services | `server --service-node-port-range` |
 | health-check node ports | TCP, plain HTTP | every node, all addresses | external load balancers | none |
 
 Health-check node ports are taken from the node port range, one per Service
 that has one. Metrics and health of the API server are paths on 6443, of a node
 on 10250; there is no separate plaintext port.
 
-A listener that cannot bind 6443 or 6444 ends the server with the bare
-operating-system error (`Address already in use (os error 98)`), without port
-or flag.
+A server that cannot bind a port ends with a message that names the address
+and the flag: `cannot listen on <address> (--bind-address, --secure-port)`,
+`cannot listen for the other servers on <address> (--cluster-port)`.
 
 ## Single server
 
@@ -108,8 +129,10 @@ or flag.
 vibernetes server --data-dir=/var/lib/vibernetes --node-ip=192.0.2.10
 ```
 
-`--data-dir` defaults to the working directory. The NixOS module passes no
-`--data-dir`; it sets the working directory.
+`--data-dir` defaults to `/var/lib/vibernetes` on every command. The server
+creates the directory with mode 0700 and closes one that is open to others. It
+does not start when `sealing.key`, `join-token` or a `pki/*.key` is accessible
+to group or others, and names the file.
 
 ### Node address
 
@@ -157,6 +180,8 @@ kubeconfig for another address or another user.
 | `--cluster-cidr` | `10.42.0.0/16` | Pod addresses |
 | `--cluster-domain` | `cluster.local` | DNS domain |
 | `--token-file` | none | see [Adding an agent](#adding-an-agent) |
+| `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |
+| `--log-level` | `$V8S_LOG`, else `info` | `error`, `warn`, `info`, `debug` or `trace` |
 | `--ephemeral-store` | off | all state in memory, lost on exit; excludes `--cluster-init` and `--join` |
 
 The cheapest cluster for a look at the API, without root or containerd:
@@ -180,7 +205,7 @@ bootstrap token and the hash of the cluster's certificate authority.
    `--out` writes the token file with mode 0600 and refuses to overwrite.
    Without `--out` the line is printed. `--ttl=<n>s|m|h|d` sets how long nodes
    can join with it (default `24h`; `0` for no end). `--kubeconfig` defaults to
-   `$KUBECONFIG`, then `admin.kubeconfig` in the working directory.
+   `$KUBECONFIG`, then `/var/lib/vibernetes/admin.kubeconfig`.
 
 2. The token file is one line:
 
@@ -196,15 +221,14 @@ bootstrap token and the hash of the cluster's certificate authority.
 3. On the agent:
 
    ```sh
-   vibernetes agent --root-dir=/var/lib/vibernetes \
+   vibernetes agent --data-dir=/var/lib/vibernetes \
      --server=https://192.0.2.10:6443 \
      --node-ip=192.0.2.11 \
      --token-file=/var/lib/vibernetes/node.token
    ```
 
    `--server` takes `https` only and must name the server by something its
-   serving certificate holds. `--root-dir` is the agent's name for the state
-   directory and defaults to the working directory. `--node-ip` is repeatable,
+   serving certificate holds. `--node-ip` is repeatable,
    one per address family, the primary first.
 
 The pin can also come from `--ca-cert-hash=sha384:<hex>`, or the authority's
@@ -213,7 +237,7 @@ the agent does not join.
 
 The agent files a CertificateSigningRequest for a client and a serving
 certificate, which the server approves and signs, and keeps them under
-`<root-dir>/agent`. Once joined it needs `--server` and `--node-ip` but no
+`<data-dir>/agent`. Once joined it needs `--server` and `--node-ip` but no
 token.
 
 Notes:
@@ -222,8 +246,13 @@ Notes:
   `--server=<url>`: without it the command carries the server of the
   kubeconfig, `https://127.0.0.1:6443`. The command lacks `--node-ip`; add it.
 - `server --token-file=<file>` provisions the token in that file
-  (`<id>.<secret>`, without a pin) at every start, valid for 24 hours from that
-  start. After that it does not admit nodes until the server restarts.
+  (`<id>.<secret>`, without a pin) once: it is valid for 24 hours from the
+  first start of any server that sees it. Later starts neither extend it nor
+  bring it back; put a new token in the file, or use `token create`.
+- A bootstrap token does not obtain the certificate of a Node that is
+  registered: the request is denied with reason `NodeExists`. To let another
+  machine, or a machine whose state directory was lost, join under that name,
+  delete the Node first.
 - An agent on a cluster with another `--cluster-cidr` needs the same
   `--cluster-cidr` (repeatable, one per address family); nothing checks that
   they agree. Cluster DNS settings are read from the cluster.
@@ -251,7 +280,8 @@ vibernetes server --data-dir=/var/lib/vibernetes --node-ip=192.0.2.20 \
 ```
 
 - `--join` names the cluster port (default 6444, `--cluster-port`) of any
-  member. TCP 6444 must be open between the servers.
+  member. TCP 6444 must be open between the servers; the NixOS module's
+  `openFirewall` opens it.
 - The join token holds a secret and the certificate of the authority that
   signs control-plane servers. A joining server receives `sealing.key`, `pki/`
   and `peer/` over that connection. The token does not expire and no command
@@ -346,7 +376,7 @@ Server, under `--data-dir`:
 | `consensus.redb`, `peer/`, `join-token` | replicated control plane only: log, server-to-server authority, join token |
 | `agent/`, `cni/net.d/`, `network/wireguard.key` | the server's own node, as on an agent |
 
-Agent, under `--root-dir`:
+Agent, under `--data-dir`:
 
 | Path | Content |
 | --- | --- |

@@ -29,10 +29,10 @@ Server:
   services.vibernetes = {
     enable = true;
     role = "server";
+    nodeIp = "192.0.2.10"; # unset: the address on the default route
     openFirewall = true;
-    extraArgs = [ "--node-ip=192.0.2.10" ]; # needed when the host has several addresses
   };
-  environment.systemPackages = [ config.services.vibernetes.package pkgs.kubectl ];
+  environment.systemPackages = [ pkgs.kubectl ];
 }
 ```
 
@@ -50,12 +50,10 @@ Agent, with the token file at `/var/lib/vibernetes/node.token`:
   services.vibernetes = {
     enable = true;
     role = "agent";
+    serverUrl = "https://192.0.2.10:6443";
+    nodeIp = "192.0.2.11";
+    tokenFile = "/var/lib/vibernetes/node.token";
     openFirewall = true;
-    extraArgs = [
-      "--server=https://192.0.2.10:6443"
-      "--node-ip=192.0.2.11"
-      "--token-file=/var/lib/vibernetes/node.token"
-    ];
   };
 }
 ```
@@ -63,31 +61,17 @@ Agent, with the token file at `/var/lib/vibernetes/node.token`:
 ### Any Linux
 
 Needs containerd with crun, the CNI plugins, `nft` and the kernel features
-listed in [docs/install.md § Requirements](docs/install.md#requirements).
+listed in [docs/install.md § Requirements](docs/install.md#requirements). This
+path is not tested.
 
-`/etc/systemd/system/vibernetes.service` on the server:
+Install the binary at `/usr/local/bin/vibernetes` and
+[dist/vibernetes.service](dist/vibernetes.service) at
+`/etc/systemd/system/vibernetes.service`. The unit reads role and flags from
+`/etc/vibernetes/env`. On the server:
 
-```ini
-[Unit]
-Description=Vibernetes server
-Wants=network-online.target
-Requires=containerd.service
-After=network-online.target containerd.service
-
-[Service]
-ExecStart=/usr/local/bin/vibernetes server --data-dir=/var/lib/vibernetes --node-ip=192.0.2.10
-Restart=on-failure
-RestartSec=2
-UMask=0077
-Delegate=true
-KillMode=process
-TimeoutStopSec=60
-TasksMax=infinity
-LimitNOFILE=1048576
-OOMScoreAdjust=-999
-
-[Install]
-WantedBy=multi-user.target
+```sh
+V8S_ROLE=server
+V8S_FLAGS=--data-dir=/var/lib/vibernetes --node-ip=192.0.2.10
 ```
 
 ```sh
@@ -97,10 +81,11 @@ kubectl get nodes
 vibernetes token create --out=/root/node.token
 ```
 
-On the agent the same unit with this command, after copying the token file:
+On the agent, after copying the token file:
 
-```ini
-ExecStart=/usr/local/bin/vibernetes agent --root-dir=/var/lib/vibernetes --server=https://192.0.2.10:6443 --node-ip=192.0.2.11 --token-file=/var/lib/vibernetes/node.token
+```sh
+V8S_ROLE=agent
+V8S_FLAGS=--data-dir=/var/lib/vibernetes --server=https://192.0.2.10:6443 --node-ip=192.0.2.11 --token-file=/var/lib/vibernetes/node.token
 ```
 
 ## Documentation
@@ -145,6 +130,7 @@ commands and rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
 | `crates/v8s-proxy` | service proxy (nftables) |
 | `crates/vibernetes` | the binary |
 | `nix/module.nix` | NixOS module |
+| `dist/vibernetes.service` | systemd unit for other distributions |
 
 ## Licence
 

@@ -15,7 +15,7 @@ meets that is not as in a kubeadm cluster:
   of the node agent. No CNI plugin is installed into the cluster and none can
   be chosen.
 - `/version` reports `gitVersion` `v1.38.0`, compiler `rustc`, an empty
-  `goVersion` and an empty `gitCommit`.
+  `goVersion` and, in `gitCommit`, the commit of this distribution.
 
 ## Store
 
@@ -90,7 +90,7 @@ ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, ResourceQuota.
 | Keys and signatures | ECDSA P-384: authorities, certificates, service-account tokens (`ES384`) |
 | Service range | `10.43.0.0/16`; cluster DNS at `10.43.0.10` |
 | Pod range | `10.42.0.0/16` |
-| Node ports | 30000-32767, fixed |
+| Node ports | 30000-32767 (`--service-node-port-range`) |
 | Service proxy | nftables only, table `v8s-proxy`; no iptables or IPVS mode |
 | Pod traffic between nodes | always encrypted (WireGuard, with a preshared key) |
 | NetworkPolicy | enforced without an addon |
@@ -99,8 +99,8 @@ ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, ResourceQuota.
 | Audit | always on, level Metadata, `<data-dir>/audit.log` |
 | Node join | bootstrap token plus CA pin; the pin is `sha384:` of the authority's public key, not kubeadm's `sha256:` |
 | Server certificates | 90 days, renewed by the server itself; `admin.kubeconfig` is rewritten with them ([operations.md](operations.md#certificates)) |
-| Health checks | `/readyz` and `/livez` have the check `ping` only; no `etcd` check |
-| Logs | plain text at INFO |
+| Health checks | `ping`, `log`, `etcd` (the store), and on `/readyz` `leader` and `shutdown`; none per controller or start hook |
+| Logs | plain text, level by `--log-level` or `V8S_LOG` |
 
 ## Flags that do not exist
 
@@ -112,12 +112,11 @@ is no equivalent of:
 - `--enable-admission-plugins`, `--disable-admission-plugins`,
   `--admission-control-config-file`
 - `--audit-policy-file`, `--audit-log-path`, `--audit-log-maxsize`
-- `--service-node-port-range`
 - `--etcd-servers` and every other etcd flag
 - `--encryption-provider-config`
 - `--authorization-mode`, `--anonymous-auth`, OIDC and webhook authentication
   flags
-- `-v`, `--v`, `--log-level`, `--logging-format`
+- `-v`, `--v`, `--logging-format` (the level is `--log-level`)
 - kubelet flags and KubeletConfiguration files: `--max-pods`,
   `--eviction-hard`, `--system-reserved`, `--node-labels`,
   `--register-with-taints` (the node agent runs with upstream's defaults)

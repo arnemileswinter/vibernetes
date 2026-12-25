@@ -1,7 +1,7 @@
 # Operations
 
 Paths assume the state directory `/var/lib/vibernetes` and the unit
-`vibernetes`. Commands that take `--data-dir` default to the working directory.
+`vibernetes`; every command's `--data-dir` defaults to that directory.
 
 ## Upgrade
 
@@ -66,11 +66,12 @@ vibernetes snapshot restore /backup/v8s.snap --data-dir=/var/lib/vibernetes.new
 
 Then make that directory the server's state directory and start the server.
 
-- `restore` refuses a directory that holds state, a directory without
-  `sealing.key`, and a file that does not match its digest.
-- `restore` does not check for `pki/`. Without it the next start creates new
-  authorities: every agent, kubeconfig and service-account token of the old
-  cluster is refused.
+- `restore` refuses a directory that holds state, a file that does not match
+  its digest, and a directory that lacks one of `sealing.key`, `pki/ca.crt`,
+  `pki/ca.key`, `pki/front-proxy-ca.crt`, `pki/front-proxy-ca.key`,
+  `pki/sa.key`; it names the missing file.
+- The key files must be mode 0600: the server does not start on keys that
+  group or others can read.
 - A replicated control plane is restored on one server:
 
   ```sh
@@ -99,7 +100,7 @@ Algorithms: ECDSA P-384, TLS 1.3 only.
 | API server's client certificate towards nodes | 90 days | the same |
 | Front-proxy client certificate (aggregation) | 90 days | the same |
 | `admin.kubeconfig` | 90 days | rewritten at the same times |
-| Server-to-server certificates | 365 days | at server start only |
+| Server-to-server certificates | 365 days | at start, and every 292 days while the server runs |
 | Serving certificate of a server's own node | 90 days | by itself, after 72 days of uptime, and at start |
 | Agent client and serving certificates | at most 90 days | by itself, after 70 to 90 % of the lifetime |
 
@@ -109,9 +110,9 @@ logs `renewed`; open connections stay. A failed renewal is logged
 
 - A copy of `admin.kubeconfig` ends with the certificate in it, 90 days after
   the server wrote the file. Take a new copy from the server before that.
-- Server-to-server certificates are not renewed while a server runs: restart
-  each replicated server at least once a year. A restart issues every
-  certificate of the server anew.
+- Server-to-server certificates are renewed the same way, after four fifths of
+  their 365 days (`certificates for the other control-plane servers renewed`).
+- A restart issues every certificate of the server anew.
 - An authority with less than 180 days left is logged at start and at every
   renewal: `a certificate authority of the cluster expires soon; replace it`.
 
@@ -132,15 +133,15 @@ vibernetes token delete <id>
 ```
 
 All three take `--kubeconfig=<file>` (default `$KUBECONFIG`, then
-`admin.kubeconfig` in the working directory). `list` prints id, expiry and
+`/var/lib/vibernetes/admin.kubeconfig`). `list` prints id, expiry and
 description, never the secret. `delete` takes the six characters before the
 dot. A token is a Secret `bootstrap-token-<id>` of type
 `bootstrap.kubernetes.io/token` in `kube-system`. Joined nodes hold
 certificates and are not affected by deleting a token.
 
 To rotate: create a new token, delete the old one. A token given to the server
-with `--token-file` comes back at every server start for 24 hours; remove the
-flag to retire it.
+with `--token-file` is made valid once, for 24 hours from the first start that
+sees it; deleting it retires it for good.
 
 The join token of control-plane servers (`<data-dir>/join-token`) has no
 rotation.
@@ -149,17 +150,18 @@ rotation.
 
 - Plain text on stderr, one line per event, without colour; under systemd
   `journalctl -u vibernetes`.
-- The level is INFO and fixed: no verbosity flag, no environment variable, no
-  JSON format.
+- `--log-level=<level>` on `server` and `agent` sets the level: `error`,
+  `warn`, `info`, `debug` or `trace`. Without the flag the environment variable
+  `V8S_LOG` does; without both it is `info`. There is no JSON format.
 - Audit log: `<data-dir>/audit.log`, one `audit.k8s.io/v1` Event per line at
   level Metadata, always on. It rotates at 64 MiB and keeps 3 older files, so
   up to 256 MiB. No flag changes path, size or policy.
 - Container logs are under `/var/log/pods`, rotated at 10 MiB, 5 files per
   container.
 
-Exit code is 0 on a clean stop and 1 for every error, usage errors included.
-The unit restarts the process every 2 s on failure, also for errors that
-cannot go away.
+Exit code is 0 on a clean stop, 1 for every error, usage errors included, and
+101 when a task the process cannot work without panicked. The unit restarts
+the process every 2 s on failure, also for errors that cannot go away.
 
 ## Health and metrics
 
@@ -172,8 +174,11 @@ kubectl get --raw=/metrics
 kubectl top nodes
 ```
 
-- API server: `/healthz`, `/livez`, `/readyz`. The only check registered is
-  `ping`: they say that the process answers, not that the store is healthy.
+- API server: `/healthz`, `/livez`, `/readyz`. All three check `ping`, `log`
+  and `etcd`; `etcd` is the name upstream tools know and reads from the store.
+  `/readyz` also checks `leader` on a replicated server (a leader is known)
+  and `shutdown` (the server was not asked to stop). A server asked to stop
+  leaves the `kubernetes` Service before it stops accepting connections.
 - API server metrics: `/metrics` and `/metrics/slis`.
 - Node (port 10250, client certificate, authorized as `nodes/metrics`,
   `nodes/stats`, `nodes/healthz`): `/healthz`, `/metrics`, `/metrics/resource`,
@@ -184,11 +189,12 @@ kubectl top nodes
 
 ## Version
 
-`vibernetes version` prints the package version. `/version` reports
-`gitVersion` `v1.38.0`, the Kubernetes release implemented, with an empty
-`gitCommit`. Neither the binary nor a running server tells the commit it was
-built from, and nothing logs it at start. On NixOS the store path of the
-package identifies the build.
+`vibernetes version` prints `vibernetes <version> (commit <commit>),
+Kubernetes v1.38.0`. `/version` reports `gitVersion` `v1.38.0`, the Kubernetes
+release implemented, and the same commit in `gitCommit`; `kubectl version`
+shows it for a running server. The commit is what the build was given in
+`V8S_COMMIT`: the flake's packages carry the flake's revision, a plain
+`cargo build` says `unknown`.
 
 ## Disk and clock
 
@@ -212,9 +218,12 @@ address must be one the other servers reach: pass `--node-ip`.
 **The node has the wrong InternalIP.** The host has several addresses and the
 one on the default route is not the cluster's: pass `--node-ip`.
 
-**`Address already in use (os error 98)` at server start.** Port 6443
-(`--secure-port`) or 6444 (`--cluster-port`) is taken; the message names
-neither. `node API on <address>: …` is port 10250.
+**`cannot listen on …` at server start.** The port is taken; the message
+names address and flag. `node API on <address>: …` is port 10250.
+
+**Server ends with `… is accessible to others (mode …)`.** A key file in the
+data directory is readable by group or others. `chmod 600` it if nobody else
+can have read it; otherwise the key is to be replaced.
 
 **Server ends with `this machine cannot be a node: …`.** The node part failed:
 usually no containerd at `--cri-socket`. Fix it, or pass `--disable-agent`.
@@ -224,27 +233,33 @@ usually no containerd at `--cri-socket`. Fix it, or pass `--disable-agent`.
 - containerd does not read the CNI directory the agent writes:
   `conf_dir` in containerd's configuration must be `<state directory>/cni/net.d`,
   and `bin_dirs` must hold `ptp` and `host-local`.
-- The agent runs with another state directory than intended: `--root-dir`
-  (`--data-dir` on a server) defaults to the working directory.
+- The agent runs with another state directory than containerd reads the CNI
+  configuration from: `--data-dir` defaults to `/var/lib/vibernetes`.
 - containerd is not at `/run/containerd/containerd.sock`: pass `--cri-socket`.
 - `nft` or `mount` is not on the unit's `PATH`.
 - Kernel modules of [install.md § Requirements](install.md#requirements) are
   missing.
 
-**Agent logs `not joined yet` again and again.** It retries every 5 to 30 s,
-for ever, also for errors that cannot go away. The error in the line says
-which:
+**Agent logs `not joined yet` again and again.** It retries every 5 to 30 s
+while the server is unreachable, answers with an error other than 401 or 403,
+or does not match the pin. The error in the line says which:
 
 - `… did not prove to belong to the pinned certificate authority`: the hash in
   the token file or `--ca-cert-hash` is not this cluster's. Compare with
   `vibernetes token ca-hash --ca-file=<data-dir>/pki/ca.crt` on the server.
-- An API error with status 401: the token is unknown or expired
-  (`vibernetes token list`). Tokens last 24 hours by default; a
-  `server --token-file` token lasts 24 hours from the server's start.
-- `certificate signing request … was …`: the request was denied or failed; the node name or addresses are
-  not what the approver accepts for this node.
 - A connection or certificate-name error: `--server` must be reachable on 6443
   and name the server as its certificate does (`--tls-san`).
+
+**Agent ends with `the server refused the join token`.** The server answered
+401 or 403: the token is unknown, expired or withdrawn (`vibernetes token
+list`). Tokens last 24 hours by default; a `server --token-file` token lasts
+24 hours from the first start that saw it. Make a new one with
+`vibernetes token create`.
+
+**Agent ends with `certificate signing request … was …` and `the cluster
+refused this node's certificate request`.** See the CertificateSigningRequest
+on the server. Reason `NodeExists`: a Node of that name is registered and this
+machine does not hold its certificate; delete the Node to join under the name.
 
 **Agent ends with `the server cannot be authenticated`.** No pin and no
 `--ca-file`: the token file lacks the `sha384:` word.

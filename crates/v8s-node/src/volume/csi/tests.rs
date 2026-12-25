@@ -688,6 +688,7 @@ async fn an_attached_volume_is_staged_once_and_published_per_pod() {
             block: false,
             volume_handle: "vol-1".to_owned(),
             refresh_in: None,
+            growth: None,
         }
     );
     let capability = v1::VolumeCapability {

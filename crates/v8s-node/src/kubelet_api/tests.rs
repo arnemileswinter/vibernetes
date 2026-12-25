@@ -1692,8 +1692,9 @@ async fn a_token_is_reviewed_again_after_a_while_and_fails_closed() {
 #[tokio::test]
 async fn a_certificate_is_required_unless_tokens_are_taken() {
     use base64::Engine;
+    use v8s_crypto::alg::KeyType;
     use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
-    use v8s_crypto::key::{KeyType, PrivateKey};
+    use v8s_crypto::key::PrivateKey;
 
     let now = Timestamp::now().as_second();
     let validity = Validity {

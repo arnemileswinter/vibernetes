@@ -281,11 +281,11 @@ async fn a_pod_is_not_let_through_on_the_strength_of_a_table_that_is_gone() {
     let running = fixture.start();
     fixture.settle().await;
     let web = typed(&pod_object("shop", "web", "web", "n1", None));
-    let ip: IpAddr = "10.42.0.7".parse().unwrap();
+    let ips: [IpAddr; 1] = ["10.42.0.7".parse().unwrap()];
     let announce = || {
         fixture
             .policies
-            .announce(&*fixture.nft, "sandbox-1", &web, &[ip])
+            .announce(&*fixture.nft, "sandbox-1", &web, &ips)
     };
     announce().await.unwrap();
     fixture.nft.take();

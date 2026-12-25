@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -23,10 +23,13 @@ use super::policy::{Conditions, Inputs};
 use super::webhook_client::{Client, Endpoint, WebhookUsers};
 use super::{Operation, Options, Request};
 use crate::authz::Authorizer;
+use crate::metrics::{self, Step, WebhookRejection};
 use crate::registry::{Registry, new_uid};
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 10;
 const MAX_TIMEOUT_SECONDS: u64 = 30;
+/// What a call without a verdict is counted as.
+const NO_VERDICT: u16 = 503;
 const REVIEW_API_VERSION: &str = "admission.k8s.io/v1";
 const REVIEW_KIND: &str = "AdmissionReview";
 
@@ -524,6 +527,42 @@ impl Hook {
             verdict.refusal = Some(denial(&self.name, review.pointer("/response/status")));
         }
         Ok(verdict)
+    }
+}
+
+impl Hook {
+    /// Counts a call that began at `started`, by the status it refused with or what kept
+    /// it from a verdict, and says in the log that a failure was passed over.
+    pub(super) fn count(
+        &self,
+        step: Step,
+        operation: Operation,
+        started: Instant,
+        verdict: Result<Option<&Status>, &Failure>,
+    ) {
+        let (rejection, code) = match verdict {
+            Ok(None) => (None, 200),
+            Ok(Some(status)) | Err(Failure::Rejected(status)) => {
+                (Some(WebhookRejection::NoError), status.code)
+            }
+            Err(Failure::Calling(reason)) if self.fail_open => {
+                tracing::warn!(
+                    webhook = self.name,
+                    configuration = self.configuration,
+                    reason,
+                    "a webhook failed and its failurePolicy lets the request pass"
+                );
+                metrics::admission_webhook_fail_open(&self.name, step);
+                (None, NO_VERDICT)
+            }
+            Err(Failure::Calling(_)) => (Some(WebhookRejection::CallingWebhookError), NO_VERDICT),
+        };
+        let operation = operation.as_str();
+        if let Some(why) = rejection {
+            metrics::admission_webhook_rejection(&self.name, step, operation, why, code);
+        }
+        let (rejected, took) = (rejection.is_some(), started.elapsed());
+        metrics::admission_webhook(&self.name, step, operation, rejected, code, took);
     }
 }
 

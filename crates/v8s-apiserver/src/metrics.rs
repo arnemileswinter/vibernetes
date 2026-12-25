@@ -295,6 +295,13 @@ impl Step {
             Self::Validate => "validate",
         }
     }
+
+    fn label_of_webhook(self) -> &'static str {
+        match self {
+            Self::Admit => "admit",
+            Self::Validate => "validating",
+        }
+    }
 }
 
 fn flag(value: bool) -> &'static str {
@@ -321,7 +328,8 @@ pub fn admission_step(step: Step, operation: &str, rejected: bool, took: Duratio
         .observe(took.as_secs_f64());
 }
 
-/// One admission webhook was called; `code` is its HTTP status, or 0 when it gave none.
+/// One admission webhook was called; `code` is the HTTP status of its verdict, or 503 when
+/// it gave none.
 pub fn admission_webhook(
     name: &str,
     step: Step,
@@ -330,11 +338,17 @@ pub fn admission_webhook(
     code: u16,
     took: Duration,
 ) {
-    let labels = [name, step.label(), operation, flag(rejected)];
+    let labels = [name, step.label_of_webhook(), operation, flag(rejected)];
     WEBHOOK_DURATION.with(&labels).observe(took.as_secs_f64());
     let code = code.min(600).to_string();
     WEBHOOK_REQUESTS
-        .with(&[name, step.label(), operation, &code, flag(rejected)])
+        .with(&[
+            name,
+            step.label_of_webhook(),
+            operation,
+            &code,
+            flag(rejected),
+        ])
         .inc();
 }
 
@@ -362,13 +376,15 @@ pub fn admission_webhook_rejection(
     };
     let code = code.min(600).to_string();
     WEBHOOK_REJECTIONS
-        .with(&[name, step.label(), operation, why, &code])
+        .with(&[name, step.label_of_webhook(), operation, why, &code])
         .inc();
 }
 
 /// A webhook failed and its failure policy let the request through.
 pub fn admission_webhook_fail_open(name: &str, step: Step) {
-    WEBHOOK_FAIL_OPEN.with(&[name, step.label()]).inc();
+    WEBHOOK_FAIL_OPEN
+        .with(&[name, step.label_of_webhook()])
+        .inc();
 }
 
 /// Measures a store commit.

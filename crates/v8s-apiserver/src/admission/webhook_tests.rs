@@ -1446,6 +1446,15 @@ fn silent(server: &Server) -> Value {
 /// Calls of one target at a time, as the client has it for tests.
 const CALLS: usize = 4;
 
+async fn metrics_of(f: &Fixture) -> String {
+    let endpoint = crate::metrics::Endpoint::new(f.registry.clone(), None);
+    let checks = crate::health::HealthChecks::default();
+    let headers = http::HeaderMap::new();
+    let response = endpoint.respond("/metrics", &headers, &checks).unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
 fn names(server: &Server) -> Vec<String> {
     let requests = server.requests();
     let names = requests
@@ -1466,9 +1475,10 @@ async fn a_webhook_that_never_answers_delays_and_keeps_nothing_from_another() {
         "apiVersions": ["*"],
         "resources": ["*"],
     }]);
-    for (kind, failed_open) in [
-        (&VALIDATING, "failed-open.validating"),
-        (&MUTATING, "failed-open.mutation"),
+    // A mutating webhook is not asked about what the one before it refused.
+    for (kind, failed_open, step, failures) in [
+        (&VALIDATING, "failed-open.validating", "validating", 10.0),
+        (&MUTATING, "failed-open.mutation", "admit", 9.0),
     ] {
         let judge: Handler = Arc::new(|_, request| json!({"allowed": request["name"] != "bad"}));
         let server = Server::start(Duration::ZERO, judge).await;
@@ -1522,6 +1532,23 @@ async fn a_webhook_that_never_answers_delays_and_keeps_nothing_from_another() {
         expected.extend(["bad".to_owned(), "n1".to_owned()]);
         expected.sort();
         assert_eq!(names(&server), expected);
+        let metrics = metrics_of(&f).await;
+        for (family, labels) in [
+            ("fail_open_total", &[("type", step)][..]),
+            (
+                "request_total",
+                &[("type", step), ("code", "503"), ("rejected", "false")],
+            ),
+        ] {
+            let counted = v8s_metrics::parse(&metrics)
+                .map(Result::unwrap)
+                .find(|sample| {
+                    sample.name == format!("apiserver_admission_webhook_{family}")
+                        && sample.label("name") == Some("silent.example.com")
+                        && labels.iter().all(|(k, v)| sample.label(k) == Some(*v))
+                });
+            assert_eq!(counted.unwrap().value, failures, "{family} {step}");
+        }
 
         let scope = v8s_api::ident::ResourceScope::namespaced(CONFIGMAPS.clone(), "default");
         let written = f

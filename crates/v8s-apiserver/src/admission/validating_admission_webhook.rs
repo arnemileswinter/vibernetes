@@ -2,6 +2,7 @@ use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Instant;
 
 use v8s_api::ident::GroupVersionResource;
 use v8s_api::status::Status;
@@ -12,6 +13,7 @@ use super::matching::Matched;
 use super::webhook::{Configurations, Failure, Hook, SharedClient, Verdict};
 use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::authz::Authorizer;
+use crate::metrics::Step;
 use crate::settle::settled;
 
 pub(super) const CONFIGURATIONS: GroupVersionResource = GroupVersionResource::from_static(
@@ -85,13 +87,17 @@ impl ValidatingAdmissionWebhook {
         let calls = relevant
             .iter()
             .map(|(hook, view)| async move {
-                match view {
+                let started = Instant::now();
+                let answer = match view {
                     None => hook.call(client, request, object, false).await,
                     Some(view) => {
                         let asked = view.request(request);
                         hook.call(client, &asked, &view.object, false).await
                     }
-                }
+                };
+                let verdict = answer.as_ref().map(|verdict| verdict.refusal.as_ref());
+                hook.count(Step::Validate, request.operation, started, verdict);
+                answer
             })
             .collect();
         let answers: Vec<Result<Verdict, Failure>> = join_all(calls).await;

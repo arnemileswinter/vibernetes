@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::json;
 use v8s_api::ident::GroupVersionResource;
@@ -14,6 +15,7 @@ use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::audit::PATCH_PREFIX;
 use crate::authz::Authorizer;
 use crate::limits;
+use crate::metrics::Step;
 use crate::settle::settled;
 
 pub(super) const CONFIGURATIONS: GroupVersionResource = GroupVersionResource::from_static(
@@ -95,9 +97,12 @@ impl MutatingAdmissionWebhook {
                 continue;
             }
             let place = format!("round_{round}_index_{index}");
+            let started = Instant::now();
             let called = self
                 .call(hook, request, &matched, object, outcome, &place)
                 .await;
+            let verdict = called.as_ref().map(|_| None);
+            hook.count(Step::Admit, request.operation, started, verdict);
             let changed = matches!(called, Ok(true));
             outcome.audit_annotations.push((
                 format!("{MUTATION_PREFIX}{place}"),

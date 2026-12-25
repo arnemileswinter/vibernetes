@@ -99,6 +99,9 @@ struct Record {
     /// its node with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     serving: Option<String>,
+    /// The [`ServerNode::member`] of the same server.
+    #[serde(default)]
+    member: u64,
     /// When an operator last took the name from its holder. What was asked for or issued
     /// up to then is the former holder's.
     #[serde(default)]
@@ -142,6 +145,9 @@ pub struct ServerNode {
     pub names: Vec<String>,
     /// SHA-384 of the public key its node serves with.
     pub serving: [u8; 48],
+    /// Its id among the servers of a replicated control plane; zero for one that runs
+    /// alone.
+    pub member: u64,
 }
 
 /// What became of a server's claim on its node name.
@@ -531,6 +537,7 @@ impl NodeIdentities<'_> {
             let before = record.clone();
             let mut record = record.unwrap_or_default();
             record.serving = Some(hex(&server.serving));
+            record.member = server.member;
             let claim = match record.state {
                 State::Open | State::Server => {
                     record.state = State::Server;
@@ -573,16 +580,21 @@ impl NodeIdentities<'_> {
     }
 
     /// Gives a name free: the next machine that may join gets it, or the server that
-    /// waits for it. Returns the state the name is in afterwards.
+    /// waits for it. Returns the state the name is in afterwards. `servers` are the
+    /// [`ServerNode::member`]s of the control plane now; none of them loses its name.
     ///
     /// # Errors
-    /// When the name is no node name or the record cannot be written.
-    pub async fn allow(&self, name: &str) -> Result<State, ChangeError> {
+    /// When the name is no node name or the server's of a member, or the record cannot be
+    /// written.
+    pub async fn allow(&self, name: &str, servers: &BTreeSet<u64>) -> Result<State, ChangeError> {
         if !valid_name(name) {
             return Err(ChangeError::InvalidName(name.to_owned()));
         }
         self.change(name, Unreadable::Replace, |record| {
             let record = record.unwrap_or_default();
+            if record.state == State::Server && servers.contains(&record.member) {
+                return (None, Err(ChangeError::Server(name.to_owned())));
+            }
             let mut allowed = Record {
                 since: now().unix(),
                 ..Record::default()
@@ -591,12 +603,13 @@ impl NodeIdentities<'_> {
                 allowed.state = State::Server;
                 allowed.names = names;
                 allowed.serving = record.serving;
+                allowed.member = record.member;
             }
             let state = allowed.state;
-            (Some(allowed), state)
+            (Some(allowed), Ok(state))
         })
         .await
-        .map_err(ChangeError::Store)
+        .map_err(ChangeError::Store)?
     }
 
     /// Opens every bound name, for a control plane that starts with new authorities:
@@ -669,6 +682,8 @@ mod tests {
 
     type Pin = [u8; 48];
 
+    const NOBODY: BTreeSet<u64> = BTreeSet::new();
+
     const ONE: &Pin = &[1; 48];
     const TWO: &Pin = &[2; 48];
     const THREE: &Pin = &[3; 48];
@@ -677,6 +692,7 @@ mod tests {
         ServerNode {
             names: names.iter().map(|&name| name.to_owned()).collect(),
             serving: *serving,
+            member: 7,
         }
     }
 
@@ -770,7 +786,7 @@ mod tests {
             assert_eq!(refused(&registry, &request).await, Some("NodeRevoked"));
         }
 
-        assert_eq!(nodes.allow("n1").await.unwrap(), State::Open);
+        assert_eq!(nodes.allow("n1", &NOBODY).await.unwrap(), State::Open);
         assert!(nodes.is_withdrawn("n1", now().unix() - 1).unwrap());
         assert!(!nodes.is_withdrawn("n1", later()).unwrap());
         // What the former machine left behind does not get the name back.
@@ -826,7 +842,12 @@ mod tests {
         assert!(nodes.serves("s1", TWO).unwrap());
         assert!(!nodes.serves("s1", ONE).unwrap());
 
-        assert_eq!(nodes.allow("s1").await.unwrap(), State::Open);
+        // It keeps the name for as long as it is a member.
+        let kept = nodes.allow("s1", &BTreeSet::from([3, 7])).await;
+        assert!(matches!(kept, Err(ChangeError::Server(_))));
+        assert!(nodes.serves("s1", TWO).unwrap());
+        let others = BTreeSet::from([3]);
+        assert_eq!(nodes.allow("s1", &others).await.unwrap(), State::Open);
         assert!(nodes.server_names().unwrap().is_empty());
         assert!(!nodes.serves("s1", TWO).unwrap());
     }
@@ -868,7 +889,10 @@ mod tests {
         assert!(nodes.serves("s2", TWO).unwrap());
         assert!(!nodes.serves("s2", THREE).unwrap());
         assert_eq!(nodes.server_names().unwrap(), ["10.0.0.2"]);
-        assert_eq!(nodes.allow("s2").await.unwrap(), State::Server);
+        assert_eq!(
+            nodes.allow("s2", &BTreeSet::from([7])).await.unwrap(),
+            State::Server
+        );
         assert!(!nodes.holds("s2", KeyRole::Client, ONE).unwrap());
         assert!(nodes.serves("s2", THREE).unwrap());
         assert_eq!(nodes.claim("s2", &own).await.unwrap(), Claim::Held);
@@ -937,7 +961,7 @@ mod tests {
             refused(&registry, &joining("n1", ONE)).await,
             Some("NodeRevoked")
         );
-        assert_eq!(nodes.allow("n2").await.unwrap(), State::Open);
+        assert_eq!(nodes.allow("n2", &NOBODY).await.unwrap(), State::Open);
         assert_eq!(refused(&registry, &joining("n2", ONE)).await, None);
     }
 
@@ -987,7 +1011,7 @@ mod tests {
                 "{name:?}"
             );
             assert!(nodes.revoke(name).await.is_err());
-            assert!(nodes.allow(name).await.is_err());
+            assert!(nodes.allow(name, &NOBODY).await.is_err());
         }
     }
 

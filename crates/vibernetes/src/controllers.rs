@@ -1764,6 +1764,7 @@ mod tests {
         let server = ServerNode {
             names: vec!["192.0.2.1".to_owned()],
             serving: [0; 48],
+            member: 0,
         };
         let claimed = registry.node_identities().claim("s1", &server).await;
         claimed.unwrap();
@@ -1854,7 +1855,7 @@ mod tests {
             assert_eq!(refused, denied("NodeRevoked"), "{request}");
         }
 
-        nodes.allow("n1").await.unwrap();
+        nodes.allow("n1", &BTreeSet::new()).await.unwrap();
         assert!(!taken(&renewed));
         let next = ask(bootstrapper(), "successor", NODE_CLIENT, "n1", &successor).await;
         assert!(next.is_ok(), "{next:?}");

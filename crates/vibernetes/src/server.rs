@@ -1108,9 +1108,17 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let own = ServerNode {
         names: api_server_names.clone(),
         serving: node_key.public_key().pin(),
+        member: match &member {
+            Some(member) => {
+                let status = member.node.status().await;
+                status.ok_or("consensus is shut down")?.id
+            }
+            None => 0,
+        },
     };
-    let named = identity::claim(registry.clone(), options.own_name()?, own).await;
-    let node_socket = identity::serve(dir, registry.clone())?;
+    let (named, claiming) = identity::claim(registry.clone(), options.own_name()?, own).await;
+    let consensus = member.as_ref().map(|member| member.node.clone());
+    let node_socket = identity::serve(dir, registry.clone(), consensus)?;
     if let Some(token) = &join_token {
         let system = InProcess::user(registry.clone(), "vibernetes:join-token");
         let description = "The token of the server's --token-file.";
@@ -1532,6 +1540,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     scraping.abort();
     labelling.abort();
     backups.abort();
+    claiming.abort();
     node_socket.abort();
     becoming_ready.abort();
     if let Some(scheduled) = &scheduled_snapshots {

@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, reason = "test helpers")]
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -75,6 +76,7 @@ fn server(address: &str) -> ServerNode {
     ServerNode {
         names: vec![address.to_owned()],
         serving: [7; 48],
+        member: 0,
     }
 }
 
@@ -87,7 +89,10 @@ async fn fill(registry: &Registry) {
     }
     nodes.revoke("n2").await.unwrap();
     nodes.revoke("n3").await.unwrap();
-    assert_eq!(nodes.allow("n3").await.unwrap(), State::Open);
+    assert_eq!(
+        nodes.allow("n3", &BTreeSet::new()).await.unwrap(),
+        State::Open
+    );
     let one = server("10.0.0.1");
     assert_eq!(nodes.claim("s1", &one).await.unwrap(), Claim::Held);
     let two = server("10.0.0.2");
@@ -282,24 +287,37 @@ async fn a_server_gets_its_taken_name_when_it_is_allowed_on_another() {
     let on_second = Registry::new(second.store.clone());
     assert_eq!(refused(&on_first, "s2", 4).await, None);
 
-    let own = server("10.0.0.2");
-    let mut ours = identity::claim(on_second.clone(), "s2".to_owned(), own).await;
+    let own = ServerNode {
+        member: second.node.status().await.unwrap().id,
+        ..server("10.0.0.2")
+    };
+    let (mut ours, claiming) = identity::claim(on_second.clone(), "s2".to_owned(), own).await;
     assert!(!*ours.borrow(), "the server took a name that is another's");
     assert!(holds(&on_second, "s2", 4));
 
-    let socket = identity::serve(&one.0, on_first.clone()).unwrap();
-    let asked = one.0.clone();
-    let answer = tokio::task::spawn_blocking(move || identity::ask(&asked, "allow s2").unwrap())
-        .await
-        .unwrap();
-    assert_eq!(answer, "s2 belongs to the server that waited for it.\n");
+    let socket = identity::serve(&one.0, on_first.clone(), Some(first.node.clone())).unwrap();
+    let ask = async |request: &'static str| {
+        let asked = one.0.clone();
+        let answer = tokio::task::spawn_blocking(move || {
+            identity::ask(&asked, request).map_err(|error| error.to_string())
+        });
+        answer.await.unwrap()
+    };
+    assert_eq!(
+        ask("allow s2").await.unwrap(),
+        "s2 belongs to the server that waited for it.\n"
+    );
     timeout(Duration::from_secs(30), ours.wait_for(|ours| *ours))
         .await
         .unwrap()
         .unwrap();
     assert!(!holds(&on_second, "s2", 4));
+    // A member's name is given to nobody, on whichever server that is asked for.
+    let kept = ask("allow s2").await.unwrap_err();
+    assert!(kept.contains("vibernetes member remove"), "{kept}");
     assert_eq!(refused(&on_first, "s2", 4).await, Some("NodeIsServer"));
 
+    claiming.abort();
     socket.abort();
     second.shutdown().await;
     first.shutdown().await;

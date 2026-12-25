@@ -2,6 +2,7 @@
 //!
 //! The record itself is the registry's ([`v8s_apiserver::registry::node_identity`]).
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,6 +13,7 @@ use tracing::{info, warn};
 use v8s_api::time::Time;
 use v8s_apiserver::registry::Registry;
 use v8s_apiserver::registry::node_identity::{Claim, ServerNode, State};
+use v8s_consensus::Node;
 
 use crate::member::ControlSocket;
 use crate::supervise;
@@ -23,24 +25,37 @@ const SOCKET: &str = "control/nodes.sock";
 const REQUEST: u64 = 512;
 /// Between two attempts of a server at its node name.
 const RETRY: Duration = Duration::from_secs(5);
+/// Between two looks of a server that has its name at whether that is so.
+const CONFIRM: Duration = Duration::from_secs(60);
 /// Attempts between two warnings that the name is taken.
 const WARN_EVERY: u32 = 60;
 
 /// Answers [`ask`] on a socket under the data directory `dir` that only its owner
-/// reaches.
-pub fn serve(dir: &Path, registry: Registry) -> Result<JoinHandle<()>, Error> {
+/// reaches. `node` is what the server is in a replicated control plane.
+pub fn serve(dir: &Path, registry: Registry, node: Option<Node>) -> Result<JoinHandle<()>, Error> {
     let socket = Arc::new(ControlSocket::bind(&dir.join(SOCKET))?);
     Ok(supervise::restartable("node-socket", move || {
-        let (socket, registry) = (socket.clone(), registry.clone());
+        let (socket, registry, node) = (socket.clone(), registry.clone(), node.clone());
         async move {
             loop {
-                let registry = &registry;
-                let answered =
-                    |request: String| async move { answer(registry, request.trim()).await };
+                let (registry, node) = (&registry, node.as_ref());
+                let answered = |request: String| async move {
+                    let servers = members(node).await?;
+                    answer(registry, &servers, request.trim()).await
+                };
                 socket.answer(REQUEST, answered).await;
             }
         }
     }))
+}
+
+/// Every [`ServerNode::member`] of the control plane now.
+async fn members(node: Option<&Node>) -> Result<BTreeSet<u64>, String> {
+    let Some(node) = node else {
+        return Ok(BTreeSet::from([0]));
+    };
+    let status = node.status().await.ok_or("consensus is shut down")?;
+    Ok(status.membership.members.keys().copied().collect())
 }
 
 /// Asks the server that runs on the data directory `dir` to `list` the node names, or to
@@ -49,7 +64,11 @@ pub fn ask(dir: &Path, request: &str) -> Result<String, Error> {
     ControlSocket::ask(&dir.join(SOCKET), request)
 }
 
-async fn answer(registry: &Registry, request: &str) -> Result<String, String> {
+async fn answer(
+    registry: &Registry,
+    servers: &BTreeSet<u64>,
+    request: &str,
+) -> Result<String, String> {
     let nodes = registry.node_identities();
     if request == "list" {
         let current = registry.linearize().await;
@@ -87,7 +106,8 @@ async fn answer(registry: &Registry, request: &str) -> Result<String, String> {
             ))
         }
         Some(("allow", name)) => {
-            let state = nodes.allow(name).await.map_err(|e| e.to_string())?;
+            let state = nodes.allow(name, servers).await;
+            let state = state.map_err(|e| e.to_string())?;
             warn!(
                 node = name,
                 state = state.as_str(),
@@ -104,28 +124,44 @@ async fn answer(registry: &Registry, request: &str) -> Result<String, String> {
 
 /// Makes `name` the node name of this `server`: no other machine joins under it, and no
 /// node serves under any name the server is reached under. Returns after the first
-/// attempt; what it returns turns true once the server may be the node.
+/// attempt; what it returns turns true once the server may be the node, and the task
+/// looks every minute whether the record still says so.
 ///
 /// A name another machine holds stays with that machine until an operator allows it, and
 /// the server asks again until then. When the records cannot be read or written, the
 /// server is the node all the same, since it needs no certificate to be one, and asks
 /// again.
-pub async fn claim(registry: Registry, name: String, server: ServerNode) -> watch::Receiver<bool> {
+pub async fn claim(
+    registry: Registry,
+    name: String,
+    server: ServerNode,
+) -> (watch::Receiver<bool>, JoinHandle<()>) {
     let (ours, told) = watch::channel(false);
-    let mut attempts = 0;
-    if !attempt(&registry, &name, &server, &ours, attempts).await {
-        tokio::spawn(async move {
+    let mut failures = 0;
+    if !attempt(&registry, &name, &server, &ours, failures).await {
+        failures = 1;
+    }
+    let ours = Arc::new(ours);
+    let claiming = supervise::restartable("node-name", move || {
+        let (registry, name, server) = (registry.clone(), name.clone(), server.clone());
+        let ours = ours.clone();
+        async move {
+            let mut failures = failures;
             loop {
-                tokio::time::sleep(RETRY).await;
-                attempts += 1;
-                if attempt(&registry, &name, &server, &ours, attempts).await {
-                    info!(node = name, "the node name of this server is its own now");
-                    return;
+                let pause = if failures == 0 { CONFIRM } else { RETRY };
+                tokio::time::sleep(pause).await;
+                if attempt(&registry, &name, &server, &ours, failures).await {
+                    if failures > 0 {
+                        info!(node = name, "the node name of this server is its own now");
+                    }
+                    failures = 0;
+                } else {
+                    failures += 1;
                 }
             }
-        });
-    }
-    told
+        }
+    });
+    (told, claiming)
 }
 
 /// Whether the claim is settled.
@@ -134,10 +170,10 @@ async fn attempt(
     name: &str,
     server: &ServerNode,
     ours: &watch::Sender<bool>,
-    attempts: u32,
+    failures: u32,
 ) -> bool {
     let claim = registry.node_identities().claim(name, server).await;
-    let warns = attempts.is_multiple_of(WARN_EVERY);
+    let warns = failures.is_multiple_of(WARN_EVERY);
     match claim {
         Ok(Claim::Held) => {
             ours.send_replace(true);
@@ -181,7 +217,13 @@ mod tests {
         ServerNode {
             names: names.iter().map(|&name| name.to_owned()).collect(),
             serving: [7; 48],
+            member: 0,
         }
+    }
+
+    /// What the server that runs alone answers.
+    async fn answer(registry: &Registry, request: &str) -> Result<String, String> {
+        super::answer(registry, &BTreeSet::from([0]), request).await
     }
 
     async fn joins(registry: &Registry, node: &str, key: u8) -> bool {
@@ -220,7 +262,7 @@ mod tests {
     async fn a_server_waits_for_a_name_another_machine_took() {
         let registry = registry();
         assert!(joins(&registry, "s1", 1).await);
-        let mut ours = claim(registry.clone(), "s1".into(), server(&["10.0.0.1"])).await;
+        let (mut ours, _) = claim(registry.clone(), "s1".into(), server(&["10.0.0.1"])).await;
         assert!(!*ours.borrow());
         assert_eq!(
             answer(&registry, "allow s1").await.unwrap(),
@@ -228,13 +270,37 @@ mod tests {
         );
         ours.wait_for(|ours| *ours).await.unwrap();
         assert!(!joins(&registry, "s1", 1).await);
-        assert!(answer(&registry, "revoke s1").await.is_err());
+        for taken in ["revoke s1", "allow s1"] {
+            assert!(answer(&registry, taken).await.is_err(), "{taken}");
+        }
+        assert!(!joins(&registry, "s1", 1).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_runs_gets_a_lost_name_back() {
+        let registry = registry();
+        let (ours, _) = claim(registry.clone(), "s1".into(), server(&["10.0.0.1"])).await;
+        assert!(*ours.borrow());
+        // Given free where nobody knew of the server.
+        let nobody = BTreeSet::new();
+        super::answer(&registry, &nobody, "allow s1").await.unwrap();
+        let serves = || registry.node_identities().serves("s1", &[7; 48]).unwrap();
+        for _ in 0..1000 {
+            if serves() {
+                break;
+            }
+            // The store's thread does not go by the paused clock.
+            std::thread::sleep(Duration::from_millis(1));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(serves());
+        assert!(!joins(&registry, "s1", 1).await);
     }
 
     #[tokio::test]
     async fn a_server_has_a_free_name_at_once() {
         let registry = registry();
-        let ours = claim(registry.clone(), "s1".into(), server(&[])).await;
+        let (ours, _) = claim(registry.clone(), "s1".into(), server(&[])).await;
         assert!(*ours.borrow());
         assert!(!joins(&registry, "s1", 1).await);
     }

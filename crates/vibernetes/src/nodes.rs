@@ -30,7 +30,8 @@ allow gives a name free: the next machine that joins under it gets it. That is f
 a machine that was set up anew and has lost its keys, for one that replaces another
 under its name, and for a revoked one that is trusted again. The machine that
 had the name is not that node any more. Deleting the Node object does not do
-this: a node whose object is deleted registers again.
+this: a node whose object is deleted registers again. The name of a server of the
+control plane is its own until `vibernetes member remove`.
 
   --data-dir=<dir>  state directory (default /var/lib/vibernetes)";
 

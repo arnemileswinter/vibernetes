@@ -2101,6 +2101,23 @@ async fn wait_for_slice(dir: &Path, there: bool) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_busy_node_still_clears_away_what_no_pod_claims() {
+    let cluster = Cluster::start();
+    let busy = json!({"containers": [{"name": "a"}]});
+    cluster.create_pod("busy", busy).await;
+    cluster.wait_for("busy", "ready", is_ready).await;
+    let pods = cluster.config.cgroup_root.join("kubepods.slice");
+    let orphan = pods.join("kubepods-podgone_1.slice");
+    std::fs::create_dir_all(&orphan).unwrap();
+    for turn in 0..60 {
+        let labels = json!({"metadata": {"labels": {"turn": turn.to_string()}}});
+        cluster.patch_pod("busy", labels).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(!orphan.exists());
+}
+
+#[tokio::test(start_paused = true)]
 async fn slices_go_with_their_pods() {
     let mut cluster = Cluster::start();
     let one = || json!({"containers": [{"name": "a"}]});

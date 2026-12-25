@@ -255,6 +255,8 @@ impl<R: Runtime> PodManager<R> {
         };
         let mut pending_retry = tokio::time::interval(PENDING_RETRY);
         let mut mirror_retry = tokio::time::interval(MIRROR_RETRY);
+        // A deadline and not a wait: other events do not put the comparison off.
+        let mut compared = Instant::now();
         loop {
             let relist = if connected.load(Ordering::Relaxed) {
                 RELIST_WITH_EVENTS
@@ -343,8 +345,9 @@ impl<R: Runtime> PodManager<R> {
                         return;
                     }
                 },
-                () = tokio::time::sleep(relist) => {
+                () = tokio::time::sleep_until(compared + relist) => {
                     crate::metrics::relist(self.compare_with_runtime()).await;
+                    compared = Instant::now();
                 }
             }
         }

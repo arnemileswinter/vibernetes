@@ -8,6 +8,11 @@ let
   cfg = config.services.vibernetes;
   cniConfDir = "${cfg.dataDir}/cni/net.d";
   flag = name: value: lib.optional (value != null) "--${name}=${toString value}";
+  optionsFlag =
+    name: options:
+    lib.optional (options != { }) "--${name}=${
+      lib.concatStringsSep "," (lib.mapAttrsToList (option: value: "${option}=${value}") options)
+    }";
 
   # CNI names the host end of a pod's link veth<random>; the two firewall
   # backends spell the wildcard differently.
@@ -159,6 +164,95 @@ in
       description = ''
         Address of cluster DNS. Defaults to the tenth address of the Service
         range. The same on every node.
+      '';
+    };
+
+    cpuManagerPolicy = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "none"
+          "static"
+        ]
+      );
+      default = null;
+      description = ''
+        With `static`, containers of Guaranteed pods that ask for whole CPUs
+        get them for themselves. Needs reservedCpus.
+      '';
+    };
+
+    cpuManagerPolicyOptions = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      example = {
+        full-pcpus-only = "true";
+      };
+      description = "Options of the static CPU manager policy, named as the kubelet names them.";
+    };
+
+    memoryManagerPolicy = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "None"
+          "Static"
+        ]
+      );
+      default = null;
+      description = ''
+        With `Static`, memory and huge pages of Guaranteed pods are set aside
+        on NUMA nodes. Needs reservedMemory.
+      '';
+    };
+
+    topologyManagerPolicy = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "none"
+          "best-effort"
+          "restricted"
+          "single-numa-node"
+        ]
+      );
+      default = null;
+      description = "How far CPUs, memory and devices of a container must share NUMA nodes.";
+    };
+
+    topologyManagerPolicyOptions = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      example = {
+        prefer-closest-numa-nodes = "true";
+      };
+      description = "Options of the topology manager policy, named as the kubelet names them.";
+    };
+
+    topologyManagerScope = lib.mkOption {
+      type = lib.types.nullOr (
+        lib.types.enum [
+          "container"
+          "pod"
+        ]
+      );
+      default = null;
+      description = "Whether NUMA nodes are chosen for each container or for the pod as a whole.";
+    };
+
+    reservedCpus = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "0-1";
+      description = "CPUs of the system that no container gets for itself.";
+    };
+
+    reservedMemory = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "0:memory=100Mi" ];
+      description = ''
+        Memory and huge pages of a NUMA node that are the system's, each as
+        `<node>:<type>=<quantity>[,<type>=<quantity>...]`. With the Static
+        memory manager policy the memory must add up to what the node keeps
+        from pods.
       '';
     };
 
@@ -574,6 +668,14 @@ in
             cfg.serializeImagePulls != null
           ) "--serialize-image-pulls=${lib.boolToString cfg.serializeImagePulls}"
           ++ flag "max-parallel-image-pulls" cfg.maxParallelImagePulls
+          ++ flag "cpu-manager-policy" cfg.cpuManagerPolicy
+          ++ optionsFlag "cpu-manager-policy-options" cfg.cpuManagerPolicyOptions
+          ++ flag "memory-manager-policy" cfg.memoryManagerPolicy
+          ++ flag "topology-manager-policy" cfg.topologyManagerPolicy
+          ++ optionsFlag "topology-manager-policy-options" cfg.topologyManagerPolicyOptions
+          ++ flag "topology-manager-scope" cfg.topologyManagerScope
+          ++ flag "reserved-cpus" cfg.reservedCpus
+          ++ map (reserved: "--reserved-memory=${reserved}") cfg.reservedMemory
           ++ lib.optionals (cfg.role == "server") (
             [
               "--cluster-port=${toString cfg.clusterPort}"

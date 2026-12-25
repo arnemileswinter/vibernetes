@@ -18,7 +18,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference}
 use serde_json::Value;
 use tokio::sync::Notify;
 use tokio::time::Instant;
-use v8s_api::client::{Client, Result};
+use v8s_api::client::{Client, Result, answered_within};
 use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 
@@ -34,6 +34,9 @@ use crate::volume::in_use::VolumesInUse;
 
 /// How often the node status is computed and the lease renewed.
 const UPDATE_PERIOD: Duration = Duration::from_secs(10);
+/// How long a server has to begin its answer to a status update or a lease renewal: a
+/// server that is gone must cost one period, not the lease.
+const HEARTBEAT_ANSWER: Duration = UPDATE_PERIOD;
 /// An unchanged status is still posted this often.
 const REPORT_PERIOD: Duration = Duration::from_secs(300);
 /// How often the runtime is asked for its status.
@@ -837,10 +840,12 @@ impl<R: Runtime> NodeLifecycle<R> {
                     }
                 }
                 _ = update.tick() => {
-                    if let Err(error) = self.sync_status().await {
+                    if let Err(error) = answered_within(HEARTBEAT_ANSWER, self.sync_status()).await
+                    {
                         tracing::warn!(%error, "node status update failed");
                     }
-                    if let Err(error) = self.renew_lease().await {
+                    if let Err(error) = answered_within(HEARTBEAT_ANSWER, self.renew_lease()).await
+                    {
                         tracing::warn!(%error, "node lease renewal failed");
                     }
                 }

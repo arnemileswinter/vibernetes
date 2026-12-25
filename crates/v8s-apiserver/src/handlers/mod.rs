@@ -11,7 +11,7 @@ mod table;
 mod watch;
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use http::header::{CONTENT_TYPE, HeaderName, RETRY_AFTER, USER_AGENT, X_CONTENT_TYPE_OPTIONS};
@@ -36,8 +36,8 @@ use crate::aggregator::Aggregator;
 use crate::aggregator::proxy::{Backend, Requester, Route};
 use crate::audit::{self, AuditLog, Stage};
 use crate::authn::{
-    Chain, Credentials, JWKS_CONTENT_TYPE, JWKS_PATH, OPENID_CONFIGURATION_PATH, OpenIdMetadata,
-    UserInfo,
+    Chain, Credentials, JWKS_CONTENT_TYPE, JWKS_PATH, JoinAttempts, OPENID_CONFIGURATION_PATH,
+    OpenIdMetadata, UserInfo, is_join,
 };
 use crate::authz::{Attributes, Authorizer, forbidden_message};
 use crate::compress::compressed;
@@ -73,6 +73,8 @@ static WARNING: HeaderName = HeaderName::from_static("warning");
 pub struct Api {
     pub registry: Registry,
     pub authenticator: Chain,
+    /// Bounds how often one address may be wrong about a join token.
+    pub join_attempts: JoinAttempts,
     pub authorizer: Box<dyn Authorizer>,
     pub audit: Option<AuditLog>,
     pub discovery: Discovery,
@@ -860,6 +862,16 @@ impl Api {
             Ok(info) => info,
             Err(error_) => return error(&Status::bad_request(error_.to_string())),
         };
+        let joining = is_join(&parts.headers).then(|| connection.remote_addr.ip());
+        if let Some(address) = joining
+            && let Err(status) = self.join_attempts.begin(address, Instant::now())
+        {
+            let nobody = UserInfo::default();
+            let response = error(&status);
+            let (actor, code) = (Actor::only(&nobody), response.status());
+            self.record(&parts, &info, actor, &connection, received, code);
+            return response;
+        }
         let credentials = Credentials {
             peer_certificate: connection.peer_certificate.as_ref(),
             headers: &parts.headers,
@@ -885,6 +897,9 @@ impl Api {
                 return error(&Status::unauthorized("Unauthorized"));
             }
         };
+        if let Some(address) = joining {
+            self.join_attempts.succeeded(address);
+        }
         let authenticated = user.clone();
         let user = match impersonate::resolve(&*self.authorizer, user, &parts.headers) {
             Ok(user) => user,

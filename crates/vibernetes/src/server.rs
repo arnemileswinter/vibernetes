@@ -16,8 +16,8 @@ use v8s_apiserver::aggregator::Aggregator;
 use v8s_apiserver::aggregator::authentication::{self, AuthenticationInfo};
 use v8s_apiserver::audit::{AuditConfig, AuditLog};
 use v8s_apiserver::authn::{
-    BearerToken, BootstrapTokenAuthenticator, Chain, JWKS_PATH, OpenIdMetadata, RequestHeader,
-    RequestHeaderConfig, TokenAuthenticator, TokenIssuer, TokenVerifier, X509,
+    BearerToken, BootstrapTokenAuthenticator, Chain, JWKS_PATH, JoinAttempts, OpenIdMetadata,
+    RequestHeader, RequestHeaderConfig, TokenAuthenticator, TokenIssuer, TokenVerifier, X509,
 };
 use v8s_apiserver::crd::CustomResources;
 use v8s_apiserver::crd::webhook::WebhookConverters;
@@ -1014,6 +1014,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         ])
         .with_anonymous_health_checks(anonymous_health_checks),
         authorizer: Box::new(Authorized(registry.authorizer())),
+        join_attempts: JoinAttempts::default(),
         audit: Some(AuditLog::open(&AuditConfig::new(dir.join("audit.log")))?),
         discovery: Discovery::builtin(&address.to_string()).with_custom(Arc::clone(&custom)),
         openapi: OpenApi::new().with_custom(custom),

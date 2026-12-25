@@ -25,7 +25,8 @@ use tokio::time::timeout;
 use v8s_apiserver::admission;
 use v8s_apiserver::audit::{AuditConfig, AuditLog};
 use v8s_apiserver::authn::{
-    BearerToken, Chain, OpenIdMetadata, TokenAuthenticator, TokenIssuer, TokenVerifier, X509,
+    BearerToken, Chain, JoinAttempts, OpenIdMetadata, TokenAuthenticator, TokenIssuer,
+    TokenVerifier, X509,
 };
 use v8s_apiserver::discovery::Discovery;
 use v8s_apiserver::handlers::{Api, Encodings};
@@ -122,6 +123,7 @@ async fn server_on(backend: Box<dyn Backend>, config: Config, limits: RequestLim
         aggregator: None,
         encodings: Encodings::default(),
         limits,
+        join_attempts: JoinAttempts::default(),
         openid: OpenIdMetadata::new(
             &issuer,
             &format!("https://{address}/openid/v1/jwks"),
@@ -782,6 +784,25 @@ async fn a_request_that_fails_authentication_is_audited() {
     // Nobody was authenticated, and the token that failed is not written down.
     assert!(event["user"].get("username").is_none(), "{event}");
     assert!(!event.to_string().contains("forged"), "{event}");
+}
+
+#[tokio::test]
+async fn an_address_that_guesses_join_tokens_is_no_longer_answered() {
+    let server = server().await;
+    let mut stranger = server.client(None).await;
+    let mut codes = Vec::new();
+    for guess in 0..21 {
+        let token = format!("Bearer a1b2c3.{guess:016}");
+        let headers = [("authorization", token.as_str())];
+        let answer = stranger.call(Method::GET, "/api", &headers, "").await;
+        codes.push(answer.status.as_u16());
+    }
+    assert_eq!(codes[..20], [401; 20]);
+    assert_eq!(codes[20], 429);
+    // Whoever has another credential is heard from the same address.
+    let mut admin = server.admin().await;
+    let answer = admin.call(Method::GET, "/api", &[], "").await;
+    assert_eq!(answer.status, StatusCode::OK);
 }
 
 #[tokio::test]

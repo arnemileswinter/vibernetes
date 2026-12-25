@@ -16,6 +16,7 @@ use thiserror::Error;
 use crate::tls::PeerCertificate;
 
 mod agent_token;
+mod attempts;
 mod bootstrap_token;
 mod jwt;
 mod legacy_token;
@@ -24,6 +25,7 @@ mod service_account;
 mod x509;
 
 pub use agent_token::AgentTokens;
+pub use attempts::{JoinAttempts, is_join};
 pub use bootstrap_token::{BootstrapToken, BootstrapTokenAuthenticator, BootstrapTokens};
 pub(crate) use legacy_token::METRICS as LEGACY_TOKEN_METRICS;
 pub use legacy_token::TokenSecret;

@@ -53,7 +53,7 @@ use self::usage::{Meter, Metered};
 pub(crate) use self::usage::{VolumeUsage, collect_metrics};
 use crate::api::{CONFIGMAPS, SECRETS, SERVICE_ACCOUNTS};
 use crate::cri::v1;
-use crate::events::WARNING;
+use crate::events::{NORMAL, WARNING};
 use crate::node::Allocatable;
 use crate::pod::downward::{FieldContext, container_named, field_value, resource_value};
 use crate::pod::expansion::expand;
@@ -912,7 +912,21 @@ impl VolumeManager {
             let set_up = self.set_up_volume(pod, volume, &mut volumes).await;
             mount.end(set_up.is_ok());
             let mounted = match set_up {
-                Ok(mounted) => mounted,
+                Ok(mounted) => {
+                    if mounted.block && !earlier.contains_key(name) {
+                        volumes.notices.push(Notice {
+                            claim: None,
+                            type_: NORMAL,
+                            reason: "SuccessfulMountVolume",
+                            message: format!(
+                                "MapVolume.MapPodDevice succeeded for volume {name:?} \
+                                 volumeMapPath {:?}",
+                                mounted.path
+                            ),
+                        });
+                    }
+                    mounted
+                }
                 Err(error) => {
                     let error = if volumes.devices.contains(name) {
                         VolumeError::Device(Box::new(error))

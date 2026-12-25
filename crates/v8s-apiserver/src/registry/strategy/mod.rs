@@ -20,6 +20,8 @@ mod event;
 mod features;
 #[cfg(test)]
 mod fixture;
+mod flowcontrol;
+mod flowschema;
 mod horizontalpodautoscaler;
 mod ingress;
 mod ingressclass;
@@ -37,6 +39,7 @@ mod poddisruptionbudget;
 mod podspec;
 mod podtemplate;
 mod priorityclass;
+mod prioritylevelconfiguration;
 mod replicaset;
 mod replicationcontroller;
 mod resourcequota;
@@ -394,6 +397,7 @@ pub struct BootstrapObject {
 pub(super) fn bootstrap_objects(registry: &Registry) -> Vec<BootstrapObject> {
     let mut objects = priorityclass::bootstrap_objects();
     objects.extend(service::bootstrap_objects(registry.service_network()));
+    objects.extend(flowcontrol::bootstrap_objects());
     objects
 }
 
@@ -438,6 +442,10 @@ fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy {
             &horizontalpodautoscaler::HorizontalPodAutoscaler
         }
         ("", "configmaps") => &configmap::ConfigMap,
+        ("flowcontrol.apiserver.k8s.io", "flowschemas") => &flowschema::FlowSchema,
+        ("flowcontrol.apiserver.k8s.io", "prioritylevelconfigurations") => {
+            &prioritylevelconfiguration::PriorityLevelConfiguration
+        }
         ("", "endpoints") => &endpoints::Endpoints,
         ("", "events") => &event::Event,
         ("events.k8s.io", "events") => &event::GroupEvent,

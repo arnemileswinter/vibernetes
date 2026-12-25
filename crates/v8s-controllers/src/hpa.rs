@@ -821,6 +821,9 @@ impl HorizontalPodAutoscalerController {
                 return Err(format!("HPA {} was deleted during reconciliation", run.key));
             };
             *own = selector.clone();
+            // An autoscaler that is gone claims nothing, whether or not its deletion has
+            // been seen here yet.
+            selectors.retain(|key, _| key == run.key || self.autoscalers.get_key(key).is_some());
             selectors
                 .iter()
                 .filter(|(key, selector)| {

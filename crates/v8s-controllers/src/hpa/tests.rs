@@ -568,7 +568,8 @@ async fn a_configured_tolerance_replaces_the_default() {
             json!({"maxReplicas": 10, "metrics": cpu(50), "behavior": behavior}),
         )
         .await;
-    assert_eq!(cluster.replicas("web"), 4);
+    let status = cluster.status("tight").await;
+    assert_eq!(cluster.replicas("web"), 4, "{status:?}");
     cluster.harness.stop().await;
 }
 

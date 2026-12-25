@@ -1,6 +1,6 @@
 //! Manifests from files: every YAML and JSON file in the directories of the leading server
-//! is applied to the cluster, again when it changes, and the objects it created are deleted
-//! when the file, or the object in it, is gone.
+//! is applied to the cluster, again when it changes or an object in it was deleted, and the
+//! objects it created are deleted when the file, or the object in it, is gone.
 //!
 //! Whoever writes such a file is a cluster administrator. A directory or file that anyone
 //! but root (or the user the server runs as) owns or can write is therefore refused.
@@ -442,10 +442,10 @@ impl Manifests {
         }
         for found in listing.found.iter().filter(|found| !found.skipped) {
             let due = match self.files.get(&found.path) {
-                Some(state) if state.signature == found.signature => {
-                    let failure = state.failure.as_ref();
-                    failure.is_some_and(|failure| failure.retry_at <= Instant::now())
-                }
+                Some(state) if state.signature == found.signature => match &state.failure {
+                    Some(failure) => failure.retry_at <= Instant::now(),
+                    None => self.lacks_an_object(state).await,
+                },
                 _ => true,
             };
             if due {
@@ -453,6 +453,27 @@ impl Manifests {
             }
         }
         self.prune(&listing).await;
+    }
+
+    /// Whether something else deleted an object of the file.
+    async fn lacks_an_object(&self, state: &State) -> bool {
+        let catalog = self.registry.catalog();
+        for key in state.wanted.iter().flatten() {
+            let Some(served) = catalog.served(&key.group, &key.resource) else {
+                return true;
+            };
+            let target = ResourceRef {
+                gvr: served.gvr.clone(),
+                namespace: key.namespace.as_deref().map(Into::into),
+                name: key.name.as_str().into(),
+                subresource: None,
+            };
+            let live = self.client.get(&target).await;
+            if live.is_err_and(|status| status.is_not_found()) {
+                return true;
+            }
+        }
+        false
     }
 
     async fn apply_file(&mut self, found: &Found) {
@@ -1137,6 +1158,27 @@ spec:
         first.manifests.pass().await;
         assert!(config_map(&registry, "a").await.is_some());
         assert!(first.manifests.record.files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_object_that_something_else_deleted_is_back() {
+        let registry = cluster().await;
+        let mut server = Server::new("back", &registry);
+        server.write("a.yaml", &document("a", "one"));
+        server.manifests.pass().await;
+        let root = InProcess::new(registry.clone(), "system:test");
+        let target = ResourceRef::namespaced(CONFIG_MAPS, "default", "a");
+        root.delete(&target, &DeleteOptions::default())
+            .await
+            .unwrap();
+        server.manifests.pass().await;
+        assert_eq!(
+            config_map(&registry, "a").await.unwrap()["data"]["k"],
+            "one"
+        );
+        server.remove("a.yaml");
+        server.manifests.pass().await;
+        assert!(config_map(&registry, "a").await.is_none());
     }
 
     #[tokio::test]

@@ -1040,8 +1040,9 @@ the field manager `vibernetes-manifests`. It looks at the directory every 15 s.
   twice as long each time, up to 60 s. An object may therefore stand before its
   CustomResourceDefinition or its namespace. A file with a syntax error is not
   applied at all.
-- **Change.** A changed file is applied again; so is every file when the server
-  starts or takes over leadership. The fields a file sets are its own: values
+- **Change.** A changed file is applied again; so is one of whose objects
+  something else deleted one, and every file when the server starts or takes over
+  leadership. The fields a file sets are its own: values
   set by hand are overwritten then, fields the file does not name stay.
 - **Removal.** When a file is removed, or an object is taken out of it, the
   server deletes the objects this file **created**; with a Namespace or a

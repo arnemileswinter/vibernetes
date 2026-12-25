@@ -1,0 +1,174 @@
+use super::{Faults, Options, Stats, World};
+
+/// Seeds per scenario; `V8S_SIM_SEEDS` overrides for long runs.
+fn seeds(default: u64) -> u64 {
+    std::env::var("V8S_SIM_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn first_seed() -> u64 {
+    std::env::var("V8S_SIM_FIRST")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+}
+
+fn sweep(count: u64, options: impl Fn(u64) -> Options) -> Stats {
+    let mut total = Stats::default();
+    for seed in first_seed()..first_seed() + count {
+        match World::new(options(seed)).run() {
+            Ok(stats) => {
+                total.terms += stats.terms;
+                total.writes += stats.writes;
+                total.reads += stats.reads;
+                total.unknown += stats.unknown;
+                total.committed += stats.committed;
+                total.crashes += stats.crashes;
+                total.installs += stats.installs;
+                total.changes += stats.changes;
+                total.transfers += stats.transfers;
+                total.loads += stats.loads;
+            }
+            Err(violation) => {
+                panic!("{violation}\nrerun with V8S_SIM_FIRST={seed} V8S_SIM_SEEDS=1")
+            }
+        }
+    }
+    println!("{count} seeds: {total:?}");
+    total
+}
+
+const ALL: Faults = Faults {
+    partitions: true,
+    crashes: true,
+    loss_permille: 30,
+    duplicate_permille: 30,
+    slow_disks: true,
+    skew: true,
+    membership: false,
+    compaction: true,
+    transfers: true,
+    lying_disk: false,
+};
+
+fn base(seed: u64) -> Options {
+    Options {
+        seed,
+        voters: 3,
+        spares: 0,
+        clients: 4,
+        chaos_ms: 20_000,
+        faults: Faults::default(),
+    }
+}
+
+#[test]
+fn a_quiet_cluster_serves_every_request() {
+    let stats = sweep(seeds(20), |seed| Options {
+        voters: 1 + 2 * (seed as usize % 3),
+        ..base(seed)
+    });
+    assert_eq!(stats.unknown, 0);
+    assert!(stats.writes > 0 && stats.reads > 0, "{stats:?}");
+}
+
+#[test]
+fn partitions_loss_and_duplication() {
+    let faults = Faults {
+        partitions: true,
+        loss_permille: 50,
+        duplicate_permille: 50,
+        ..Faults::default()
+    };
+    let stats = sweep(seeds(100), |seed| Options {
+        faults,
+        ..base(seed)
+    });
+    assert!(stats.writes > 0 && stats.reads > 0, "{stats:?}");
+}
+
+#[test]
+fn crashes_with_lost_unsynced_writes() {
+    let faults = Faults {
+        crashes: true,
+        compaction: true,
+        ..Faults::default()
+    };
+    let stats = sweep(seeds(100), |seed| Options {
+        faults,
+        ..base(seed)
+    });
+    assert!(stats.crashes > 0 && stats.loads > 0, "{stats:?}");
+}
+
+#[test]
+fn slow_disks_and_skewed_clocks() {
+    let faults = Faults {
+        slow_disks: true,
+        skew: true,
+        partitions: true,
+        ..Faults::default()
+    };
+    let stats = sweep(seeds(80), |seed| Options {
+        faults,
+        ..base(seed)
+    });
+    assert!(stats.writes > 0, "{stats:?}");
+}
+
+#[test]
+fn everything_at_once_on_three_servers() {
+    let stats = sweep(seeds(150), |seed| Options {
+        faults: ALL,
+        ..base(seed)
+    });
+    assert!(stats.installs > 0 && stats.transfers > 0, "{stats:?}");
+}
+
+#[test]
+fn everything_at_once_on_five_servers() {
+    sweep(seeds(80), |seed| Options {
+        voters: 5,
+        faults: ALL,
+        ..base(seed)
+    });
+}
+
+#[test]
+fn membership_changes_under_faults() {
+    let faults = Faults {
+        membership: true,
+        ..ALL
+    };
+    let stats = sweep(seeds(150), |seed| Options {
+        voters: 1 + 2 * (seed as usize % 2),
+        spares: 2,
+        faults,
+        chaos_ms: 30_000,
+        ..base(seed)
+    });
+    assert!(stats.changes > 0 && stats.installs > 0, "{stats:?}");
+}
+
+/// The harness must be able to fail: a disk that forgets acknowledged
+/// writes breaks Raft, and some seed has to notice.
+#[test]
+fn a_disk_that_lies_is_caught() {
+    let faults = Faults {
+        lying_disk: true,
+        ..ALL
+    };
+    let caught = (1..=100)
+        .filter(|seed| {
+            World::new(Options {
+                faults,
+                ..base(*seed)
+            })
+            .run()
+            .is_err()
+        })
+        .count();
+    assert!(caught > 0, "no seed noticed the lost writes");
+}

@@ -1,0 +1,686 @@
+//! The server-to-server protocol over authenticated streams.
+//!
+//! Servers listen for each other on a port of their own (6444 by default)
+//! rather than behind an ALPN on the API port: a firewall can close it to
+//! everything but servers, the parser below is never offered to a client,
+//! and the API's connection limits and this traffic cannot starve each
+//! other. A [`Channel`] has no plaintext form: it hands out a stream only
+//! together with the identity it verified.
+//!
+//! Every connection opens with a `Hello` in each direction. A stream
+//! connection then carries protocol messages one way, from the server that
+//! dialled; a request connection carries one question and its answer.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::io;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use bytes::Bytes;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::core::{Change, Rejected};
+use crate::entry::{Membership, NodeId};
+use crate::message::Message;
+use crate::node::Node;
+use crate::storage::Identity;
+use crate::transport::{Reply, Transport, TransportError};
+use crate::wire::{Reader, WireError, Writer, crc32c};
+
+pub const DEFAULT_PORT: u16 = 6444;
+
+const MAGIC: u32 = 0x7238_7376;
+const VERSION: u8 = 1;
+const HELLO_BYTES: usize = 512;
+const MAX_ADDRESS: usize = 255;
+
+/// Who the other end proved to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Peer {
+    pub node: NodeId,
+}
+
+/// Mutually authenticated connections between control-plane servers.
+///
+/// An implementation must hand out a stream only after the other end proved
+/// possession of a certificate that (a) chains to the authority reserved for
+/// control-plane servers, which is not the one node agents and API clients
+/// are issued from, and (b) names the node id returned as [`Peer`]. Holding
+/// a certificate that the API server accepts must not be enough: an agent
+/// that could speak this protocol could vote.
+pub trait Channel: Send + Sync + 'static {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    fn dial(&self, address: &str) -> impl Future<Output = io::Result<(Self::Stream, Peer)>> + Send;
+
+    fn accept(&self) -> impl Future<Output = io::Result<(Self::Stream, Peer)>> + Send;
+}
+
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Largest frame accepted; must exceed the core's message limit.
+    pub max_frame: usize,
+    /// Messages waiting for one peer; more are dropped, and the protocol repeats them.
+    pub queue: usize,
+    pub handshake: Duration,
+    /// A peer that takes no bytes for this long is disconnected.
+    pub stall: Duration,
+    pub backoff_min: Duration,
+    pub backoff_max: Duration,
+    /// Connections served at once; more are refused.
+    pub max_inbound: usize,
+    /// How long one request may take, answer included.
+    pub request: Duration,
+    /// Largest secret bundle handed to a joining server.
+    pub max_bundle: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_frame: (1 << 20) + (64 << 10),
+            queue: 256,
+            handshake: Duration::from_secs(5),
+            stall: Duration::from_secs(10),
+            backoff_min: Duration::from_millis(100),
+            backoff_max: Duration::from_secs(5),
+            max_inbound: 64,
+            request: Duration::from_secs(30),
+            max_bundle: 1 << 20,
+        }
+    }
+}
+
+/// Supplies what a new server needs besides the replicated state and may
+/// never appear in the log, such as the keys values are sealed with. Opaque
+/// here; `None` while this server has nothing to give.
+pub type Bundle = Arc<dyn Fn() -> Option<Bytes> + Send + Sync>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Stream,
+    Request,
+    Bundle,
+}
+
+struct Shared<C> {
+    channel: C,
+    identity: Identity,
+    /// Where other servers reach this one.
+    address: String,
+    limits: Limits,
+}
+
+type Links = Arc<Mutex<BTreeMap<NodeId, Link>>>;
+
+struct Link {
+    address: String,
+    queue: mpsc::Sender<Message>,
+    task: JoinHandle<()>,
+}
+
+pub struct Net<C: Channel> {
+    shared: Arc<Shared<C>>,
+    links: Links,
+    /// The stream each peer sends on; a new one replaces the old.
+    inbound: Arc<Mutex<BTreeMap<NodeId, oneshot::Sender<()>>>>,
+    bundle: Mutex<Option<Bundle>>,
+}
+
+fn unreachable(address: &str, source: io::Error) -> TransportError {
+    TransportError::Unreachable {
+        address: address.to_owned(),
+        source,
+    }
+}
+
+async fn write_frame<S: AsyncWrite + Unpin>(stream: &mut S, body: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(body.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    stream.write_all(&len.to_le_bytes()).await?;
+    stream.write_all(&crc32c(0, body).to_le_bytes()).await?;
+    stream.write_all(body).await
+}
+
+#[derive(Debug, thiserror::Error)]
+enum FrameError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Wire(#[from] WireError),
+}
+
+async fn read_frame<S: AsyncRead + Unpin>(stream: &mut S, max: usize) -> Result<Bytes, FrameError> {
+    let mut header = [0; 8];
+    stream.read_exact(&mut header).await?;
+    let (len, sum) = header.split_at(4);
+    let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+    if len > max {
+        return Err(WireError::Invalid("frame length").into());
+    }
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body).await?;
+    if sum != crc32c(0, &body).to_le_bytes() {
+        return Err(WireError::Checksum.into());
+    }
+    Ok(body.into())
+}
+
+fn hello(kind: Kind, identity: Identity, address: &str) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u32(MAGIC);
+    w.u8(VERSION);
+    w.u8(match kind {
+        Kind::Stream => 0,
+        Kind::Request => 1,
+        Kind::Bundle => 2,
+    });
+    w.u64(identity.cluster);
+    w.u64(identity.node);
+    w.bytes(address.as_bytes());
+    w.0
+}
+
+fn read_hello(frame: Bytes) -> Result<(Kind, Identity, String), WireError> {
+    let mut r = Reader(frame);
+    if r.u32()? != MAGIC {
+        return Err(WireError::Invalid("magic"));
+    }
+    if r.u8()? != VERSION {
+        return Err(WireError::Invalid("protocol version"));
+    }
+    let kind = match r.u8()? {
+        0 => Kind::Stream,
+        1 => Kind::Request,
+        2 => Kind::Bundle,
+        _ => return Err(WireError::Invalid("connection kind")),
+    };
+    let identity = Identity {
+        cluster: r.u64()?,
+        node: r.u64()?,
+    };
+    let address = text(&mut r)?;
+    r.end()?;
+    if address.len() > MAX_ADDRESS {
+        return Err(WireError::Invalid("address"));
+    }
+    Ok((kind, identity, address))
+}
+
+fn encode_change(change: &Change) -> Vec<u8> {
+    let mut w = Writer::default();
+    match change {
+        Change::AddLearner { id, address } => {
+            w.u8(0);
+            w.u64(*id);
+            w.bytes(address.as_bytes());
+        }
+        Change::Promote { id } => {
+            w.u8(1);
+            w.u64(*id);
+        }
+        Change::Remove { id } => {
+            w.u8(2);
+            w.u64(*id);
+        }
+    }
+    w.0
+}
+
+fn text(r: &mut Reader) -> Result<String, WireError> {
+    String::from_utf8(r.bytes()?.to_vec()).map_err(|_| WireError::Invalid("address"))
+}
+
+fn decode_change(frame: Bytes) -> Result<Change, WireError> {
+    let mut r = Reader(frame);
+    let change = match r.u8()? {
+        0 => Change::AddLearner {
+            id: r.u64()?,
+            address: text(&mut r)?,
+        },
+        1 => Change::Promote { id: r.u64()? },
+        2 => Change::Remove { id: r.u64()? },
+        _ => return Err(WireError::Invalid("change")),
+    };
+    r.end()?;
+    Ok(change)
+}
+
+const REJECTED: [Rejected; 11] = [
+    Rejected::Busy,
+    Rejected::TooLarge,
+    Rejected::Transferring,
+    Rejected::Failed,
+    Rejected::NotReady,
+    Rejected::ChangeInProgress,
+    Rejected::UnknownMember,
+    Rejected::AlreadyMember,
+    Rejected::NotCaughtUp,
+    Rejected::IsLeader,
+    Rejected::NotVoter,
+];
+
+fn encode_reply(reply: &Reply) -> Vec<u8> {
+    let mut w = Writer::default();
+    match reply {
+        Reply::Done => w.u8(0),
+        Reply::NotLeader { leader } => {
+            w.u8(1);
+            let (id, address) = leader
+                .as_ref()
+                .map_or((0, ""), |(id, address)| (*id, address));
+            w.u64(id);
+            w.bytes(address.as_bytes());
+        }
+        Reply::Refused(Rejected::NotLeader { leader }) => {
+            w.u8(1);
+            w.u64(leader.unwrap_or(0));
+            w.bytes(b"");
+        }
+        Reply::Refused(rejected) => {
+            w.u8(2);
+            let code = REJECTED
+                .iter()
+                .position(|r| r == rejected)
+                .unwrap_or(REJECTED.len());
+            w.u8(u8::try_from(code).unwrap_or(u8::MAX));
+        }
+        Reply::Unknown => w.u8(3),
+    }
+    w.0
+}
+
+fn decode_reply(frame: Bytes) -> Result<Reply, WireError> {
+    let mut r = Reader(frame);
+    let reply = match r.u8()? {
+        0 => Reply::Done,
+        1 => {
+            let (id, address) = (r.u64()?, text(&mut r)?);
+            Reply::NotLeader {
+                leader: (id != 0 && !address.is_empty()).then_some((id, address)),
+            }
+        }
+        2 => {
+            let code = usize::from(r.u8()?);
+            Reply::Refused(
+                REJECTED
+                    .get(code)
+                    .cloned()
+                    .ok_or(WireError::Invalid("refusal"))?,
+            )
+        }
+        3 => Reply::Unknown,
+        _ => return Err(WireError::Invalid("reply")),
+    };
+    r.end()?;
+    Ok(reply)
+}
+
+impl<C: Channel> Shared<C> {
+    fn link(self: &Arc<Self>, id: NodeId, address: String) -> Link {
+        let (queue, messages) = mpsc::channel(self.limits.queue);
+        let task = tokio::spawn(self.clone().outbound(id, address.clone(), messages));
+        Link {
+            address,
+            queue,
+            task,
+        }
+    }
+
+    /// Dials and exchanges hellos. With `expect`, the certificate must be
+    /// that member's: an address must never lead to another server's vote.
+    async fn connect(
+        &self,
+        address: &str,
+        kind: Kind,
+        expect: Option<NodeId>,
+    ) -> Result<C::Stream, TransportError> {
+        let handshake = async {
+            let (mut stream, peer) = self
+                .channel
+                .dial(address)
+                .await
+                .map_err(|e| unreachable(address, e))?;
+            if expect.is_some_and(|id| id != peer.node) {
+                return Err(TransportError::Unauthorized(address.to_owned()));
+            }
+            let sent = async {
+                write_frame(&mut stream, &hello(kind, self.identity, &self.address)).await?;
+                stream.flush().await
+            };
+            sent.await.map_err(|e| unreachable(address, e))?;
+            let (_, theirs, _) = match read_frame(&mut stream, HELLO_BYTES).await {
+                Ok(frame) => read_hello(frame)?,
+                Err(FrameError::Wire(e)) => return Err(e.into()),
+                Err(FrameError::Io(e)) => return Err(unreachable(address, e)),
+            };
+            if theirs.cluster != self.identity.cluster || theirs.node != peer.node {
+                return Err(TransportError::Unauthorized(address.to_owned()));
+            }
+            Ok(stream)
+        };
+        tokio::time::timeout(self.limits.handshake, handshake)
+            .await
+            .map_err(|_| TransportError::Timeout)?
+    }
+
+    async fn pump(&self, stream: C::Stream, queue: &mut mpsc::Receiver<Message>) -> io::Result<()> {
+        let mut stream = BufWriter::with_capacity(64 << 10, stream);
+        while let Some(message) = queue.recv().await {
+            let mut next = Some(message);
+            let batch = async {
+                while let Some(message) = next.take() {
+                    write_frame(&mut stream, &message.encode()).await?;
+                    next = queue.try_recv().ok();
+                }
+                stream.flush().await
+            };
+            tokio::time::timeout(self.limits.stall, batch)
+                .await
+                .map_err(|_| io::ErrorKind::TimedOut)??;
+        }
+        Ok(())
+    }
+
+    async fn outbound(
+        self: Arc<Self>,
+        id: NodeId,
+        address: String,
+        mut queue: mpsc::Receiver<Message>,
+    ) {
+        let mut backoff = self.limits.backoff_min;
+        loop {
+            match self.connect(&address, Kind::Stream, Some(id)).await {
+                Ok(stream) => {
+                    backoff = self.limits.backoff_min;
+                    match self.pump(stream, &mut queue).await {
+                        Ok(()) => return,
+                        Err(error) => {
+                            tracing::debug!(peer = id, %address, %error, "connection lost");
+                        }
+                    }
+                }
+                Err(error) => tracing::debug!(peer = id, %address, %error, "cannot connect"),
+            }
+            // What waited for the lost connection is stale by the time a new one stands.
+            while queue.try_recv().is_ok() {}
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(self.limits.backoff_max);
+        }
+    }
+
+    async fn exchange(
+        &self,
+        address: &str,
+        kind: Kind,
+        question: Option<Vec<u8>>,
+        max: usize,
+    ) -> Result<Bytes, TransportError> {
+        let exchange = async {
+            let mut stream = self.connect(address, kind, None).await?;
+            if let Some(question) = question {
+                let sent = async {
+                    write_frame(&mut stream, &question).await?;
+                    stream.flush().await
+                };
+                sent.await.map_err(|e| unreachable(address, e))?;
+            }
+            match read_frame(&mut stream, max).await {
+                Ok(frame) => Ok(frame),
+                Err(FrameError::Wire(e)) => Err(e.into()),
+                Err(FrameError::Io(e)) => Err(unreachable(address, e)),
+            }
+        };
+        tokio::time::timeout(self.limits.request, exchange)
+            .await
+            .map_err(|_| TransportError::Timeout)?
+    }
+}
+
+impl<C: Channel> Net<C> {
+    /// `identity` is the one stored with this server's log; `address` is
+    /// where the other servers reach this one.
+    pub fn new(channel: C, identity: Identity, address: String, limits: Limits) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                channel,
+                identity,
+                address,
+                limits,
+            }),
+            links: Links::default(),
+            inbound: Arc::default(),
+            bundle: Mutex::default(),
+        }
+    }
+
+    /// Sets what [`Net::fetch_bundle`] on another server receives from this one.
+    pub fn provide_bundle(&self, bundle: Bundle) {
+        *self.bundle.lock().unwrap_or_else(PoisonError::into_inner) = Some(bundle);
+    }
+
+    /// Asks the server at `address` for its bundle; `None` if it has none.
+    /// The answer is secret: it crosses only this authenticated channel, and
+    /// nothing here logs or keeps it.
+    pub async fn fetch_bundle(&self, address: &str) -> Result<Option<Bytes>, TransportError> {
+        let max = self.shared.limits.max_bundle + 1;
+        let mut frame = self
+            .shared
+            .exchange(address, Kind::Bundle, None, max)
+            .await?;
+        match frame.split_to(frame.len().min(1)).first() {
+            Some(1) => Ok(Some(frame)),
+            Some(0) if frame.is_empty() => Ok(None),
+            _ => Err(WireError::Invalid("bundle").into()),
+        }
+    }
+
+    /// Serves connections from other servers until the returned task is
+    /// aborted. Run it once `node` is started.
+    pub fn listen(&self, node: Node) -> JoinHandle<()> {
+        let shared = self.shared.clone();
+        let inbound = self.inbound.clone();
+        let links = self.links.clone();
+        let bundle = self
+            .bundle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let slots = Arc::new(Semaphore::new(shared.limits.max_inbound));
+        tokio::spawn(async move {
+            loop {
+                let (stream, peer) = match shared.channel.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        tracing::debug!(%error, "connection not accepted");
+                        tokio::time::sleep(shared.limits.backoff_min).await;
+                        continue;
+                    }
+                };
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    tracing::warn!(peer = peer.node, "too many connections; refused one");
+                    continue;
+                };
+                let (shared, inbound, node, bundle) = (
+                    shared.clone(),
+                    inbound.clone(),
+                    node.clone(),
+                    bundle.clone(),
+                );
+                let links = links.clone();
+                tokio::spawn(async move {
+                    let served = serve(&shared, &inbound, &links, &node, bundle, stream, peer);
+                    if let Err(error) = served.await {
+                        tracing::debug!(peer = peer.node, %error, "connection ended");
+                    }
+                    drop(slot);
+                });
+            }
+        })
+    }
+}
+
+async fn serve<C: Channel>(
+    shared: &Arc<Shared<C>>,
+    inbound: &Mutex<BTreeMap<NodeId, oneshot::Sender<()>>>,
+    links: &Mutex<BTreeMap<NodeId, Link>>,
+    node: &Node,
+    bundle: Option<Bundle>,
+    mut stream: C::Stream,
+    peer: Peer,
+) -> Result<(), FrameError> {
+    let limits = &shared.limits;
+    let greeting = async {
+        let (kind, theirs, address) = read_hello(read_frame(&mut stream, HELLO_BYTES).await?)?;
+        // The certificate decides who speaks; a hello that says otherwise is refused.
+        if theirs.cluster != shared.identity.cluster || theirs.node != peer.node {
+            return Err(WireError::Invalid("identity").into());
+        }
+        write_frame(&mut stream, &hello(kind, shared.identity, &shared.address)).await?;
+        stream.flush().await?;
+        Ok::<_, FrameError>((kind, address))
+    };
+    let timed_out = |_| FrameError::Io(io::ErrorKind::TimedOut.into());
+    let (kind, address) = tokio::time::timeout(limits.handshake, greeting)
+        .await
+        .map_err(timed_out)??;
+    match kind {
+        Kind::Stream => {
+            // A server that is not a member yet knows no members: the leader
+            // that speaks to it is answered where it says it listens. The
+            // dial checks that the certificate there is this peer's again.
+            {
+                let mut links = links.lock().unwrap_or_else(PoisonError::into_inner);
+                if !links.contains_key(&peer.node) && links.len() < limits.max_inbound {
+                    links.insert(peer.node, shared.link(peer.node, address));
+                }
+            }
+            let (replace, mut replaced) = oneshot::channel();
+            inbound
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(peer.node, replace);
+            loop {
+                let frame = tokio::select! {
+                    _ = &mut replaced => return Ok(()),
+                    frame = read_frame(&mut stream, limits.max_frame) => frame?,
+                };
+                // Waits while the node is busy: the sender's window fills, not our memory.
+                node.receive(peer.node, Message::decode(frame)?).await;
+            }
+        }
+        Kind::Request => {
+            let answer = async {
+                let change = decode_change(read_frame(&mut stream, limits.max_frame).await?)?;
+                let reply = node.serve(change).await;
+                write_frame(&mut stream, &encode_reply(&reply)).await?;
+                Ok::<_, FrameError>(stream.flush().await?)
+            };
+            tokio::time::timeout(limits.request, answer)
+                .await
+                .map_err(timed_out)?
+        }
+        Kind::Bundle => {
+            let secret = bundle
+                .and_then(|bundle| bundle())
+                .filter(|b| b.len() <= limits.max_bundle);
+            let mut frame = vec![u8::from(secret.is_some())];
+            frame.extend_from_slice(secret.as_deref().unwrap_or_default());
+            let answer = async {
+                write_frame(&mut stream, &frame).await?;
+                Ok::<_, FrameError>(stream.flush().await?)
+            };
+            tokio::time::timeout(limits.stall, answer)
+                .await
+                .map_err(timed_out)?
+        }
+    }
+}
+
+impl<C: Channel> Transport for Net<C> {
+    fn send(&self, to: NodeId, message: Message) {
+        let links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(link) = links.get(&to) {
+            // Full or closed: dropped, and the protocol repeats what matters.
+            let _ = link.queue.try_send(message);
+        }
+    }
+
+    fn set_members(&self, membership: &Membership) {
+        let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
+        links.retain(|id, link| {
+            let stays = membership
+                .members
+                .get(id)
+                .is_some_and(|m| m.address == link.address);
+            if !stays {
+                link.task.abort();
+            }
+            stays
+        });
+        for (id, member) in &membership.members {
+            if *id == self.shared.identity.node || links.contains_key(id) {
+                continue;
+            }
+            links.insert(*id, self.shared.link(*id, member.address.clone()));
+        }
+    }
+
+    async fn request(&self, address: &str, change: Change) -> Result<Reply, TransportError> {
+        let question = Some(encode_change(&change));
+        let frame = self
+            .shared
+            .exchange(address, Kind::Request, question, HELLO_BYTES + 512)
+            .await?;
+        Ok(decode_reply(frame)?)
+    }
+}
+
+impl<C: Channel> Drop for Net<C> {
+    fn drop(&mut self) {
+        for link in self
+            .links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
+            link.task.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_and_replies_survive_the_wire() {
+        let changes = [
+            Change::AddLearner {
+                id: 7,
+                address: "s7:6444".into(),
+            },
+            Change::Promote { id: 7 },
+            Change::Remove { id: u64::MAX },
+        ];
+        for change in changes {
+            assert_eq!(decode_change(encode_change(&change).into()), Ok(change));
+        }
+        let mut replies = vec![
+            Reply::Done,
+            Reply::Unknown,
+            Reply::NotLeader { leader: None },
+            Reply::NotLeader {
+                leader: Some((3, "s3:6444".into())),
+            },
+        ];
+        replies.extend(REJECTED.iter().cloned().map(Reply::Refused));
+        for reply in replies {
+            assert_eq!(decode_reply(encode_reply(&reply).into()), Ok(reply));
+        }
+        assert!(decode_change(Bytes::from_static(&[9])).is_err());
+        assert!(decode_reply(Bytes::from_static(&[2, 200])).is_err());
+    }
+}

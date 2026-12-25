@@ -1,0 +1,377 @@
+use bytes::Bytes;
+
+use crate::entry::{Entry, Index, SnapshotMeta, Term};
+use crate::wire::{Reader, WireError, Writer};
+
+/// What servers say to each other. The sender is known from the connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// `pre` asks whether the sender would win at `term` without anyone
+    /// changing term. `transfer` marks an election the leader asked for.
+    Vote {
+        term: Term,
+        last_index: Index,
+        last_term: Term,
+        pre: bool,
+        transfer: bool,
+    },
+    VoteReply {
+        term: Term,
+        granted: bool,
+        pre: bool,
+    },
+    Append {
+        term: Term,
+        prev_index: Index,
+        prev_term: Term,
+        entries: Vec<Entry>,
+        commit: Index,
+    },
+    /// On success `index` is the last index known to match and durable; on
+    /// failure it echoes `prev_index` and `hint` is where a match is plausible.
+    AppendReply {
+        term: Term,
+        success: bool,
+        index: Index,
+        hint: Index,
+    },
+    Heartbeat {
+        term: Term,
+        commit: Index,
+        seq: u64,
+    },
+    HeartbeatReply {
+        term: Term,
+        seq: u64,
+    },
+    Snapshot {
+        term: Term,
+        meta: SnapshotMeta,
+        offset: u64,
+        data: Bytes,
+        done: bool,
+    },
+    /// `offset` is the next byte the receiver expects; `done` that the
+    /// receiver holds the state at `index`.
+    SnapshotReply {
+        term: Term,
+        index: Index,
+        offset: u64,
+        done: bool,
+    },
+    TimeoutNow {
+        term: Term,
+    },
+    ReadIndex {
+        id: u64,
+    },
+    /// `index` is absent when the receiver could not confirm leadership.
+    ReadIndexReply {
+        id: u64,
+        index: Option<Index>,
+    },
+}
+
+impl Message {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        match self {
+            Self::Vote {
+                term,
+                last_index,
+                last_term,
+                pre,
+                transfer,
+            } => {
+                w.u8(1);
+                w.u64(*term);
+                w.u64(*last_index);
+                w.u64(*last_term);
+                w.u8(u8::from(*pre));
+                w.u8(u8::from(*transfer));
+            }
+            Self::VoteReply { term, granted, pre } => {
+                w.u8(2);
+                w.u64(*term);
+                w.u8(u8::from(*granted));
+                w.u8(u8::from(*pre));
+            }
+            Self::Append {
+                term,
+                prev_index,
+                prev_term,
+                entries,
+                commit,
+            } => {
+                w.u8(3);
+                w.u64(*term);
+                w.u64(*prev_index);
+                w.u64(*prev_term);
+                w.u64(*commit);
+                w.u32(u32::try_from(entries.len()).unwrap_or(u32::MAX));
+                for entry in entries {
+                    entry.encode(&mut w);
+                }
+            }
+            Self::AppendReply {
+                term,
+                success,
+                index,
+                hint,
+            } => {
+                w.u8(4);
+                w.u64(*term);
+                w.u8(u8::from(*success));
+                w.u64(*index);
+                w.u64(*hint);
+            }
+            Self::Heartbeat { term, commit, seq } => {
+                w.u8(5);
+                w.u64(*term);
+                w.u64(*commit);
+                w.u64(*seq);
+            }
+            Self::HeartbeatReply { term, seq } => {
+                w.u8(6);
+                w.u64(*term);
+                w.u64(*seq);
+            }
+            Self::Snapshot {
+                term,
+                meta,
+                offset,
+                data,
+                done,
+            } => {
+                w.u8(7);
+                w.u64(*term);
+                meta.encode(&mut w);
+                w.u64(*offset);
+                w.u8(u8::from(*done));
+                w.bytes(data);
+            }
+            Self::SnapshotReply {
+                term,
+                index,
+                offset,
+                done,
+            } => {
+                w.u8(8);
+                w.u64(*term);
+                w.u64(*index);
+                w.u64(*offset);
+                w.u8(u8::from(*done));
+            }
+            Self::TimeoutNow { term } => {
+                w.u8(9);
+                w.u64(*term);
+            }
+            Self::ReadIndex { id } => {
+                w.u8(10);
+                w.u64(*id);
+            }
+            Self::ReadIndexReply { id, index } => {
+                w.u8(11);
+                w.u64(*id);
+                w.u8(u8::from(index.is_some()));
+                w.u64(index.unwrap_or(0));
+            }
+        }
+        w.0
+    }
+
+    pub fn decode(frame: Bytes) -> Result<Self, WireError> {
+        let mut r = Reader(frame);
+        let message = match r.u8()? {
+            1 => Self::Vote {
+                term: r.u64()?,
+                last_index: r.u64()?,
+                last_term: r.u64()?,
+                pre: r.bool()?,
+                transfer: r.bool()?,
+            },
+            2 => Self::VoteReply {
+                term: r.u64()?,
+                granted: r.bool()?,
+                pre: r.bool()?,
+            },
+            3 => {
+                let term = r.u64()?;
+                let prev_index = r.u64()?;
+                let prev_term = r.u64()?;
+                let commit = r.u64()?;
+                let count = r.u32()?;
+                let mut entries = Vec::new();
+                for _ in 0..count {
+                    entries.push(Entry::decode(&mut r)?);
+                }
+                Self::Append {
+                    term,
+                    prev_index,
+                    prev_term,
+                    entries,
+                    commit,
+                }
+            }
+            4 => Self::AppendReply {
+                term: r.u64()?,
+                success: r.bool()?,
+                index: r.u64()?,
+                hint: r.u64()?,
+            },
+            5 => Self::Heartbeat {
+                term: r.u64()?,
+                commit: r.u64()?,
+                seq: r.u64()?,
+            },
+            6 => Self::HeartbeatReply {
+                term: r.u64()?,
+                seq: r.u64()?,
+            },
+            7 => {
+                let term = r.u64()?;
+                let meta = SnapshotMeta::decode(&mut r)?;
+                let offset = r.u64()?;
+                let done = r.bool()?;
+                Self::Snapshot {
+                    term,
+                    meta,
+                    offset,
+                    data: r.bytes()?,
+                    done,
+                }
+            }
+            8 => Self::SnapshotReply {
+                term: r.u64()?,
+                index: r.u64()?,
+                offset: r.u64()?,
+                done: r.bool()?,
+            },
+            9 => Self::TimeoutNow { term: r.u64()? },
+            10 => Self::ReadIndex { id: r.u64()? },
+            11 => {
+                let id = r.u64()?;
+                let present = r.bool()?;
+                let index = r.u64()?;
+                Self::ReadIndexReply {
+                    id,
+                    index: present.then_some(index),
+                }
+            }
+            _ => return Err(WireError::Invalid("message kind")),
+        };
+        r.end()?;
+        Ok(message)
+    }
+
+    /// Payload bytes, for bounding queues.
+    pub fn size(&self) -> usize {
+        match self {
+            Self::Append { entries, .. } => entries.iter().map(Entry::size).sum(),
+            Self::Snapshot { data, .. } => data.len(),
+            _ => 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entry::{Membership, Payload};
+
+    #[test]
+    fn every_message_round_trips() {
+        let meta = SnapshotMeta {
+            index: 9,
+            term: 3,
+            membership: Membership::single(7, "a:1".into()),
+        };
+        let messages = [
+            Message::Vote {
+                term: 4,
+                last_index: 10,
+                last_term: 3,
+                pre: true,
+                transfer: false,
+            },
+            Message::VoteReply {
+                term: 4,
+                granted: true,
+                pre: false,
+            },
+            Message::Append {
+                term: 4,
+                prev_index: 10,
+                prev_term: 3,
+                entries: vec![
+                    Entry {
+                        index: 11,
+                        term: 4,
+                        payload: Payload::Noop,
+                    },
+                    Entry {
+                        index: 12,
+                        term: 4,
+                        payload: Payload::Command(Bytes::from_static(b"x")),
+                    },
+                    Entry {
+                        index: 13,
+                        term: 4,
+                        payload: Payload::Membership(meta.membership.clone()),
+                    },
+                ],
+                commit: 10,
+            },
+            Message::AppendReply {
+                term: 4,
+                success: false,
+                index: 10,
+                hint: 2,
+            },
+            Message::Heartbeat {
+                term: 4,
+                commit: 10,
+                seq: 77,
+            },
+            Message::HeartbeatReply { term: 4, seq: 77 },
+            Message::Snapshot {
+                term: 4,
+                meta,
+                offset: 512,
+                data: Bytes::from_static(b"chunk"),
+                done: true,
+            },
+            Message::SnapshotReply {
+                term: 4,
+                index: 9,
+                offset: 517,
+                done: true,
+            },
+            Message::TimeoutNow { term: 4 },
+            Message::ReadIndex { id: 5 },
+            Message::ReadIndexReply {
+                id: 5,
+                index: Some(10),
+            },
+            Message::ReadIndexReply { id: 6, index: None },
+        ];
+        for message in messages {
+            assert_eq!(
+                Message::decode(Bytes::from(message.encode())).unwrap(),
+                message
+            );
+        }
+    }
+
+    #[test]
+    fn garbage_is_an_error_not_a_panic() {
+        for len in 0..64 {
+            let frame: Vec<u8> = (0..len).map(|i| (i * 37 + len) as u8).collect();
+            let _ = Message::decode(Bytes::from(frame));
+        }
+        let mut huge = vec![3u8];
+        huge.extend_from_slice(&[0; 32]);
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Message::decode(Bytes::from(huge)).is_err());
+    }
+}

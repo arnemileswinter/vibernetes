@@ -1,0 +1,1240 @@
+//! Deterministic simulation: several cores, a network that delays, drops,
+//! duplicates and partitions, disks that are slow and lose unsynced work on a
+//! crash, clocks that run at different rates, all driven by one seeded
+//! scheduler in virtual time. Every run checks the Raft safety properties as
+//! it goes and the linearizability of what clients saw at the end.
+
+mod history;
+mod scenarios;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use bytes::Bytes;
+
+use self::history::{Call, Op, linearizable};
+use crate::core::{Change, Config, Effect, Load, Raft, Role, Save};
+use crate::entry::{Entry, Index, Membership, NodeId, Payload, SnapshotMeta, Term};
+use crate::message::Message;
+use crate::storage::{LogStore, Memory};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Faults {
+    pub partitions: bool,
+    pub crashes: bool,
+    pub loss_permille: u64,
+    pub duplicate_permille: u64,
+    pub slow_disks: bool,
+    pub skew: bool,
+    pub membership: bool,
+    pub compaction: bool,
+    pub transfers: bool,
+    /// Sabotage: a crash loses the last write the disk acknowledged.
+    pub lying_disk: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub seed: u64,
+    pub voters: usize,
+    pub spares: usize,
+    pub clients: usize,
+    pub chaos_ms: u64,
+    pub faults: Faults,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub terms: u64,
+    pub writes: u64,
+    pub reads: u64,
+    pub unknown: u64,
+    pub committed: u64,
+    pub crashes: u64,
+    pub installs: u64,
+    pub changes: u64,
+    pub transfers: u64,
+    pub loads: u64,
+}
+
+const KEYS: u64 = 3;
+const TICK_MS: u64 = 10;
+const OP_TIMEOUT_MS: u64 = 4000;
+const SETTLE_MS: u64 = 20_000;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+
+    fn between(&mut self, low: u64, high: u64) -> u64 {
+        low + self.below(high - low + 1)
+    }
+
+    fn chance(&mut self, permille: u64) -> bool {
+        self.below(1000) < permille
+    }
+}
+
+fn mix(a: u64, b: u64) -> u64 {
+    let mut z = a ^ b.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 32)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    z ^ (z >> 32)
+}
+
+fn entry_hash(entry: &Entry) -> u64 {
+    let mut hash = mix(entry.term, 1);
+    match &entry.payload {
+        Payload::Noop => {}
+        Payload::Command(data) => {
+            for byte in data {
+                hash = mix(hash, u64::from(*byte));
+            }
+        }
+        Payload::Membership(m) => {
+            for (id, member) in &m.members {
+                hash = mix(mix(hash, *id), u64::from(member.voter) + 2);
+            }
+        }
+    }
+    hash
+}
+
+/// The replicated state: a few registers.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Machine {
+    kv: BTreeMap<u64, u64>,
+    applied: Index,
+}
+
+impl Machine {
+    fn digest(&self) -> u64 {
+        self.kv
+            .iter()
+            .fold(7, |hash, (k, v)| mix(mix(hash, *k), *v))
+    }
+
+    fn encode(&self) -> Bytes {
+        let mut out = self.applied.to_le_bytes().to_vec();
+        for (k, v) in &self.kv {
+            out.extend_from_slice(&k.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.into()
+    }
+
+    fn decode(raw: &[u8]) -> Option<Self> {
+        let word = |at: usize| Some(u64::from_le_bytes(raw.get(at..at + 8)?.try_into().ok()?));
+        if raw.len() % 16 != 8 {
+            return None;
+        }
+        let mut machine = Self {
+            kv: BTreeMap::new(),
+            applied: word(0)?,
+        };
+        for at in (8..raw.len()).step_by(16) {
+            machine.kv.insert(word(at)?, word(at + 8)?);
+        }
+        Some(machine)
+    }
+}
+
+fn command(key: u64, value: u64, padding: usize) -> Bytes {
+    let mut out = key.to_le_bytes().to_vec();
+    out.extend_from_slice(&value.to_le_bytes());
+    out.resize(16 + padding, 0xAA);
+    out.into()
+}
+
+fn parse(data: &[u8]) -> (u64, u64) {
+    let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+    (word(0), word(8))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Outcome {
+    Pending,
+    Done,
+    /// Certainly without effect.
+    Failed,
+    Unknown,
+}
+
+struct Record {
+    client: usize,
+    key: u64,
+    write: Option<u64>,
+    read: Option<u64>,
+    invoke: u64,
+    complete: u64,
+    outcome: Outcome,
+}
+
+struct Node {
+    id: NodeId,
+    raft: Option<Raft>,
+    disk: Memory,
+    /// The disk as it was before the last completed save.
+    disk_before: Memory,
+    saving: Option<Save>,
+    machine: Machine,
+    durable: Machine,
+    incarnation: u64,
+    rate_permille: u64,
+    slow_disk: bool,
+    machine_busy_until: u64,
+    sources: BTreeMap<NodeId, Bytes>,
+    sink: Vec<u8>,
+    proposals: BTreeMap<Index, (Term, usize)>,
+    read_ids: BTreeMap<u64, usize>,
+    read_waits: Vec<(Index, usize)>,
+    was_leader: bool,
+}
+
+enum Ev {
+    Tick(usize),
+    Deliver {
+        to: usize,
+        from: NodeId,
+        message: Message,
+    },
+    Saved {
+        node: usize,
+        incarnation: u64,
+        generation: u64,
+    },
+    Loaded {
+        node: usize,
+        incarnation: u64,
+        token: Load,
+        from: Index,
+        to: Index,
+        max_bytes: usize,
+    },
+    Applied {
+        node: usize,
+        incarnation: u64,
+        entries: Vec<Entry>,
+    },
+    SnapOpened {
+        node: usize,
+        incarnation: u64,
+        to: NodeId,
+    },
+    SnapRead {
+        node: usize,
+        incarnation: u64,
+        to: NodeId,
+        offset: u64,
+        max_bytes: usize,
+    },
+    SnapWritten {
+        node: usize,
+        incarnation: u64,
+        offset: u64,
+        data: Bytes,
+    },
+    SnapInstalled {
+        node: usize,
+        incarnation: u64,
+        meta: SnapshotMeta,
+    },
+    Client(usize),
+    Timeout(usize),
+    Fault,
+    Admin,
+}
+
+pub struct World {
+    opt: Options,
+    rng: Rng,
+    time: u64,
+    seq: u64,
+    queue: BTreeMap<(u64, u64), Ev>,
+    nodes: Vec<Node>,
+    blocked: BTreeSet<(usize, usize)>,
+    chaos: bool,
+    /// Term, entry hash and resulting state digest of every committed index.
+    committed: Vec<(Term, u64, u64)>,
+    committed_values: HashSet<u64>,
+    dropped_values: HashSet<u64>,
+    written: HashMap<(Index, Term), u64>,
+    leaders: BTreeMap<Term, NodeId>,
+    records: Vec<Record>,
+    next_value: u64,
+    next_read: u64,
+    violation: Option<String>,
+    stats: Stats,
+}
+
+impl World {
+    pub fn new(opt: Options) -> Self {
+        let mut rng = Rng(opt.seed);
+        let membership = Membership {
+            members: (1..=opt.voters as u64)
+                .map(|id| {
+                    (
+                        id,
+                        crate::entry::Member {
+                            address: String::new(),
+                            voter: true,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let nodes = (0..opt.voters + opt.spares)
+            .map(|n| {
+                let floor = if n < opt.voters {
+                    SnapshotMeta {
+                        index: 0,
+                        term: 0,
+                        membership: membership.clone(),
+                    }
+                } else {
+                    SnapshotMeta::default()
+                };
+                let disk = Memory::new(floor);
+                Node {
+                    id: n as u64 + 1,
+                    raft: None,
+                    disk_before: disk.fork(),
+                    disk,
+                    saving: None,
+                    machine: Machine::default(),
+                    durable: Machine::default(),
+                    incarnation: 0,
+                    rate_permille: if opt.faults.skew {
+                        rng.between(700, 1400)
+                    } else {
+                        1000
+                    },
+                    slow_disk: false,
+                    machine_busy_until: 0,
+                    sources: BTreeMap::new(),
+                    sink: Vec::new(),
+                    proposals: BTreeMap::new(),
+                    read_ids: BTreeMap::new(),
+                    read_waits: Vec::new(),
+                    was_leader: false,
+                }
+            })
+            .collect();
+        let mut world = Self {
+            opt,
+            rng,
+            time: 0,
+            seq: 0,
+            queue: BTreeMap::new(),
+            nodes,
+            blocked: BTreeSet::new(),
+            chaos: true,
+            committed: Vec::new(),
+            committed_values: HashSet::new(),
+            dropped_values: HashSet::new(),
+            written: HashMap::new(),
+            leaders: BTreeMap::new(),
+            records: Vec::new(),
+            next_value: 1,
+            next_read: 1,
+            violation: None,
+            stats: Stats::default(),
+        };
+        for n in 0..world.nodes.len() {
+            world.restart(n);
+            let at = world.rng.below(TICK_MS);
+            world.schedule(at, Ev::Tick(n));
+        }
+        for client in 0..world.opt.clients {
+            let at = world.rng.between(600, 900);
+            world.schedule(at, Ev::Client(client));
+        }
+        world.schedule(1000, Ev::Fault);
+        world.schedule(500, Ev::Admin);
+        world
+    }
+
+    fn config(&self, id: NodeId) -> Config {
+        Config {
+            heartbeat_ms: 50,
+            election_min_ms: 300,
+            election_max_ms: 600,
+            max_message_bytes: 600,
+            window_bytes: 2400,
+            cache_bytes: 1500,
+            max_pending_bytes: 20_000,
+            max_entry_bytes: 4096,
+            snapshot_chunk_bytes: 24,
+            install_timeout_ms: 5000,
+            max_reads: 64,
+            promote_lag_bytes: 2000,
+            ..Config::new(id, self.opt.seed ^ id.wrapping_mul(0x5851_F42D_4C95_7F2D))
+        }
+    }
+
+    fn schedule(&mut self, delay: u64, event: Ev) {
+        self.seq += 1;
+        self.queue.insert((self.time + delay, self.seq), event);
+    }
+
+    fn fail(&mut self, what: impl std::fmt::Display) {
+        if self.violation.is_none() {
+            self.violation = Some(format!(
+                "seed {} at {} ms: {what}",
+                self.opt.seed, self.time
+            ));
+        }
+    }
+
+    fn clock(&self, n: usize) -> u64 {
+        self.time * self.nodes[n].rate_permille / 1000
+    }
+
+    fn alive(&self, n: usize, incarnation: u64) -> bool {
+        self.nodes[n].raft.is_some() && self.nodes[n].incarnation == incarnation
+    }
+
+    fn with_raft(&mut self, n: usize, call: impl FnOnce(&mut Raft, u64, &mut Vec<Effect>)) {
+        let now = self.clock(n);
+        let Some(mut raft) = self.nodes[n].raft.take() else {
+            return;
+        };
+        let mut out = Vec::new();
+        call(&mut raft, now, &mut out);
+        self.observe(n, &raft);
+        self.nodes[n].raft = Some(raft);
+        for effect in out {
+            self.effect(n, effect);
+        }
+    }
+
+    fn observe(&mut self, n: usize, raft: &Raft) {
+        let status = raft.status();
+        let leads = status.role == Role::Leader;
+        if leads && !self.nodes[n].was_leader {
+            self.stats.terms += 1;
+            if let Some(other) = self.leaders.insert(status.term, status.id) {
+                self.fail(format!(
+                    "election safety: {other} and {} lead term {}",
+                    status.id, status.term
+                ));
+            }
+            if status.last_index < self.committed.len() as u64 {
+                self.fail(format!(
+                    "leader completeness: leader {} ends at {}",
+                    status.id, status.last_index
+                ));
+            }
+            for index in status.first_index.max(1)..=self.committed.len() as u64 {
+                if raft.term_at(index) != Some(self.committed[index as usize - 1].0) {
+                    self.fail(format!(
+                        "leader completeness: leader {} differs at {index}",
+                        status.id
+                    ));
+                    break;
+                }
+            }
+        }
+        self.nodes[n].was_leader = leads;
+    }
+
+    fn effect(&mut self, n: usize, effect: Effect) {
+        let incarnation = self.nodes[n].incarnation;
+        match effect {
+            Effect::Send { to, message } => self.transmit(n, to, &message),
+            Effect::Save(save) => {
+                for entry in &save.entries {
+                    let hash = entry_hash(entry);
+                    if *self
+                        .written
+                        .entry((entry.index, entry.term))
+                        .or_insert(hash)
+                        != hash
+                    {
+                        self.fail(format!(
+                            "log matching: two entries at {} term {}",
+                            entry.index, entry.term
+                        ));
+                    }
+                }
+                let generation = save.generation;
+                self.nodes[n].saving = Some(save);
+                let delay = if self.nodes[n].slow_disk {
+                    self.rng.between(200, 2000)
+                } else {
+                    self.rng.between(1, 12)
+                };
+                self.schedule(
+                    delay,
+                    Ev::Saved {
+                        node: n,
+                        incarnation,
+                        generation,
+                    },
+                );
+            }
+            Effect::Load {
+                token,
+                from,
+                to,
+                max_bytes,
+            } => {
+                let delay = self.rng.between(1, 10);
+                self.schedule(
+                    delay,
+                    Ev::Loaded {
+                        node: n,
+                        incarnation,
+                        token,
+                        from,
+                        to,
+                        max_bytes,
+                    },
+                );
+            }
+            Effect::Apply(entries) => {
+                let delay = self.machine_slot(n);
+                self.schedule(
+                    delay,
+                    Ev::Applied {
+                        node: n,
+                        incarnation,
+                        entries,
+                    },
+                );
+            }
+            Effect::SnapshotOpen { to } => {
+                let delay = self.rng.between(1, 10);
+                self.schedule(
+                    delay,
+                    Ev::SnapOpened {
+                        node: n,
+                        incarnation,
+                        to,
+                    },
+                );
+            }
+            Effect::SnapshotRead {
+                to,
+                offset,
+                max_bytes,
+            } => {
+                self.schedule(
+                    1,
+                    Ev::SnapRead {
+                        node: n,
+                        incarnation,
+                        to,
+                        offset,
+                        max_bytes,
+                    },
+                );
+            }
+            Effect::SnapshotClose { to } => {
+                self.nodes[n].sources.remove(&to);
+            }
+            Effect::SnapshotWrite { offset, data, .. } => {
+                let delay = self.rng.between(1, 5);
+                self.schedule(
+                    delay,
+                    Ev::SnapWritten {
+                        node: n,
+                        incarnation,
+                        offset,
+                        data,
+                    },
+                );
+            }
+            Effect::SnapshotInstall(meta) => {
+                let delay = self.machine_slot(n) + self.rng.between(1, 50);
+                self.nodes[n].machine_busy_until = self.time + delay;
+                self.schedule(
+                    delay,
+                    Ev::SnapInstalled {
+                        node: n,
+                        incarnation,
+                        meta,
+                    },
+                );
+            }
+            Effect::ReadReady { id, index } => {
+                if let Some(record) = self.nodes[n].read_ids.remove(&id) {
+                    self.nodes[n].read_waits.push((index, record));
+                    self.finish_reads(n);
+                }
+            }
+            Effect::ReadFailed { id } => {
+                if let Some(record) = self.nodes[n].read_ids.remove(&id) {
+                    self.finish(record, Outcome::Failed, None);
+                }
+            }
+            Effect::Leadership(_) => {}
+        }
+    }
+
+    /// Delay after which the state machine is free; its work is strictly in order.
+    fn machine_slot(&mut self, n: usize) -> u64 {
+        let at = self.nodes[n].machine_busy_until.max(self.time) + self.rng.between(1, 5);
+        self.nodes[n].machine_busy_until = at;
+        at - self.time
+    }
+
+    fn transmit(&mut self, from: usize, to: NodeId, message: &Message) {
+        let Some(target) = (to as usize)
+            .checked_sub(1)
+            .filter(|t| *t < self.nodes.len())
+        else {
+            return;
+        };
+        let copies = if self.chaos && self.rng.chance(self.opt.faults.loss_permille) {
+            0
+        } else if self.chaos && self.rng.chance(self.opt.faults.duplicate_permille) {
+            2
+        } else {
+            1
+        };
+        for _ in 0..copies {
+            let delay = self.rng.between(1, 25);
+            let message = message.clone();
+            self.schedule(
+                delay,
+                Ev::Deliver {
+                    to: target,
+                    from: self.nodes[from].id,
+                    message,
+                },
+            );
+        }
+    }
+
+    fn finish(&mut self, record: usize, outcome: Outcome, read: Option<u64>) {
+        let time = self.time;
+        let entry = &mut self.records[record];
+        if entry.outcome != Outcome::Pending {
+            return;
+        }
+        entry.outcome = outcome;
+        entry.complete = time;
+        entry.read = read;
+        let (client, value) = (entry.client, entry.write);
+        match (outcome, value) {
+            (Outcome::Done, Some(_)) => self.stats.writes += 1,
+            (Outcome::Done, None) => self.stats.reads += 1,
+            (Outcome::Unknown, _) => self.stats.unknown += 1,
+            (Outcome::Failed, Some(value)) => {
+                if self.committed_values.contains(&value) {
+                    self.fail(format!("write {value} was reported lost but is committed"));
+                }
+                self.dropped_values.insert(value);
+            }
+            _ => {}
+        }
+        if client != usize::MAX {
+            let think = self.rng.between(1, 60);
+            self.schedule(think, Ev::Client(client));
+        }
+    }
+
+    fn finish_reads(&mut self, n: usize) {
+        let applied = self.nodes[n].machine.applied;
+        let waits = std::mem::take(&mut self.nodes[n].read_waits);
+        for (index, record) in waits {
+            if applied >= index {
+                let value = self.nodes[n]
+                    .machine
+                    .kv
+                    .get(&self.records[record].key)
+                    .copied();
+                self.finish(record, Outcome::Done, value);
+            } else {
+                self.nodes[n].read_waits.push((index, record));
+            }
+        }
+    }
+
+    fn step(&mut self) -> bool {
+        let Some(((time, _), event)) = self.queue.pop_first() else {
+            return false;
+        };
+        self.time = time;
+        match event {
+            Ev::Tick(n) => {
+                self.with_raft(n, Raft::tick);
+                self.schedule(TICK_MS, Ev::Tick(n));
+            }
+            Ev::Deliver { to, from, message } => {
+                let source = from as usize - 1;
+                if !self.blocked.contains(&(source, to)) {
+                    self.with_raft(to, |raft, now, out| raft.step(now, from, message, out));
+                }
+            }
+            Ev::Saved {
+                node,
+                incarnation,
+                generation,
+            } => {
+                if self.alive(node, incarnation)
+                    && let Some(save) = self.nodes[node].saving.take()
+                {
+                    self.nodes[node].disk_before = self.nodes[node].disk.fork();
+                    self.nodes[node].disk.save(&save).unwrap();
+                    self.with_raft(node, |raft, now, out| raft.saved(now, generation, out));
+                }
+            }
+            Ev::Loaded {
+                node,
+                incarnation,
+                token,
+                from,
+                to,
+                max_bytes,
+            } => {
+                if self.alive(node, incarnation) {
+                    self.stats.loads += 1;
+                    let entries = self.nodes[node].disk.read(from, to, max_bytes).unwrap();
+                    self.with_raft(node, |raft, now, out| raft.loaded(now, token, entries, out));
+                }
+            }
+            Ev::Applied {
+                node,
+                incarnation,
+                entries,
+            } => {
+                if self.alive(node, incarnation) {
+                    self.apply(node, entries);
+                }
+            }
+            Ev::SnapOpened {
+                node,
+                incarnation,
+                to,
+            } => {
+                if self.alive(node, incarnation) {
+                    let source = self.nodes[node].machine.encode();
+                    let index = self.nodes[node].machine.applied;
+                    self.nodes[node].sources.insert(to, source);
+                    self.with_raft(node, |raft, now, out| {
+                        raft.snapshot_opened(now, to, Some(index), out);
+                    });
+                }
+            }
+            Ev::SnapRead {
+                node,
+                incarnation,
+                to,
+                offset,
+                max_bytes,
+            } => {
+                if self.alive(node, incarnation) {
+                    let chunk = self.nodes[node].sources.get(&to).map(|source| {
+                        let start = (offset as usize).min(source.len());
+                        let end = (start + max_bytes).min(source.len());
+                        (source.slice(start..end), end == source.len())
+                    });
+                    self.with_raft(node, |raft, now, out| {
+                        raft.snapshot_chunk(now, to, offset, chunk, out);
+                    });
+                }
+            }
+            Ev::SnapWritten {
+                node,
+                incarnation,
+                offset,
+                data,
+            } => {
+                if self.alive(node, incarnation) {
+                    let sink = &mut self.nodes[node].sink;
+                    if offset == 0 {
+                        sink.clear();
+                    }
+                    let ok = sink.len() as u64 == offset;
+                    sink.extend_from_slice(&data);
+                    if !ok {
+                        self.fail(format!(
+                            "node {} got a snapshot chunk out of order",
+                            node + 1
+                        ));
+                    }
+                    self.with_raft(node, |raft, now, out| raft.snapshot_written(now, true, out));
+                }
+            }
+            Ev::SnapInstalled {
+                node,
+                incarnation,
+                meta,
+            } => {
+                if self.alive(node, incarnation) {
+                    self.install(node, &meta);
+                }
+            }
+            Ev::Client(client) => self.client(client),
+            Ev::Timeout(record) => {
+                let outcome = if self.records[record].write.is_some() {
+                    Outcome::Unknown
+                } else {
+                    Outcome::Failed
+                };
+                self.finish(record, outcome, None);
+            }
+            Ev::Fault => {
+                if self.chaos {
+                    self.fault();
+                    let next = self.rng.between(100, 1500);
+                    self.schedule(next, Ev::Fault);
+                }
+            }
+            Ev::Admin => {
+                self.admin();
+                let next = self.rng.between(50, 400);
+                self.schedule(next, Ev::Admin);
+            }
+        }
+        self.violation.is_none()
+    }
+
+    fn apply(&mut self, n: usize, entries: Vec<Entry>) {
+        let Some(last) = entries.last().map(|e| e.index) else {
+            return;
+        };
+        for entry in entries {
+            let machine = &mut self.nodes[n].machine;
+            if entry.index != machine.applied + 1 {
+                let applied = machine.applied;
+                return self.fail(format!(
+                    "node {} applies {} after {applied}",
+                    n + 1,
+                    entry.index
+                ));
+            }
+            machine.applied = entry.index;
+            let mut value = None;
+            if let Payload::Command(data) = &entry.payload {
+                let (key, written) = parse(data);
+                machine.kv.insert(key, written);
+                value = Some(written);
+            }
+            let seen = (entry.term, entry_hash(&entry), machine.digest());
+            match self.committed.get(entry.index as usize - 1) {
+                Some(first) if *first == seen => {}
+                Some(_) => {
+                    return self.fail(format!(
+                        "state machine safety: node {} at {}",
+                        n + 1,
+                        entry.index
+                    ));
+                }
+                None if entry.index as usize == self.committed.len() + 1 => {
+                    self.committed.push(seen);
+                    self.stats.committed += 1;
+                    if let Some(value) = value {
+                        self.committed_values.insert(value);
+                        if self.dropped_values.contains(&value) {
+                            return self
+                                .fail(format!("write {value} was reported lost but is committed"));
+                        }
+                    }
+                }
+                None => {
+                    return self.fail(format!(
+                        "node {} applies {} out of nowhere",
+                        n + 1,
+                        entry.index
+                    ));
+                }
+            }
+            if let Some((term, record)) = self.nodes[n].proposals.remove(&entry.index) {
+                let outcome = if term == entry.term {
+                    Outcome::Done
+                } else {
+                    Outcome::Failed
+                };
+                self.finish(record, outcome, None);
+            }
+        }
+        self.with_raft(n, |raft, now, out| raft.applied(now, last, out));
+        self.finish_reads(n);
+    }
+
+    fn install(&mut self, n: usize, meta: &SnapshotMeta) {
+        let Some(machine) = Machine::decode(&self.nodes[n].sink) else {
+            return self.fail(format!("node {} received a damaged snapshot", n + 1));
+        };
+        let expected = self
+            .committed
+            .get((meta.index as usize).wrapping_sub(1))
+            .map(|c| c.2);
+        if machine.applied != meta.index || expected != Some(machine.digest()) {
+            return self.fail(format!(
+                "snapshot install: node {} at {}",
+                n + 1,
+                meta.index
+            ));
+        }
+        if machine.applied < self.nodes[n].machine.applied {
+            return self.fail(format!("snapshot install moves node {} backwards", n + 1));
+        }
+        self.stats.installs += 1;
+        self.nodes[n].durable = machine.clone();
+        self.nodes[n].machine = machine;
+        // What became of proposals the snapshot covers is not visible here.
+        let covered: Vec<Index> = self.nodes[n]
+            .proposals
+            .range(..=meta.index)
+            .map(|(i, _)| *i)
+            .collect();
+        for index in covered {
+            if let Some((_, record)) = self.nodes[n].proposals.remove(&index) {
+                self.finish(record, Outcome::Unknown, None);
+            }
+        }
+        self.with_raft(n, |raft, now, out| raft.snapshot_installed(now, true, out));
+        self.finish_reads(n);
+    }
+
+    fn client(&mut self, client: usize) {
+        if !self.chaos {
+            return;
+        }
+        let n = self.rng.below(self.nodes.len() as u64) as usize;
+        let key = self.rng.below(KEYS);
+        let write = self.rng.chance(500);
+        let mut record = Record {
+            client,
+            key,
+            write: None,
+            read: None,
+            invoke: self.time,
+            complete: 0,
+            outcome: Outcome::Pending,
+        };
+        let id = self.records.len();
+        if write {
+            let value = self.next_value;
+            self.next_value += 1;
+            let padding = if self.rng.chance(50) {
+                1500
+            } else {
+                self.rng.below(120) as usize
+            };
+            let mut position = None;
+            self.with_raft(n, |raft, now, out| {
+                position = raft.propose(now, command(key, value, padding), out).ok();
+            });
+            let Some((index, term)) = position else {
+                let retry = self.rng.between(5, 80);
+                return self.schedule(retry, Ev::Client(client));
+            };
+            record.write = Some(value);
+            self.records.push(record);
+            self.nodes[n].proposals.insert(index, (term, id));
+        } else {
+            if self.nodes[n].raft.is_none() {
+                let retry = self.rng.between(5, 80);
+                return self.schedule(retry, Ev::Client(client));
+            }
+            let read = self.next_read;
+            self.next_read += 1;
+            self.records.push(record);
+            self.nodes[n].read_ids.insert(read, id);
+            self.with_raft(n, |raft, now, out| raft.read_index(now, read, out));
+        }
+        self.schedule(OP_TIMEOUT_MS, Ev::Timeout(id));
+    }
+
+    fn crash(&mut self, n: usize) {
+        let node = &mut self.nodes[n];
+        if node.raft.take().is_none() {
+            return;
+        }
+        self.stats.crashes += 1;
+        node.incarnation += 1;
+        node.was_leader = false;
+        // A write in flight either made it to the platter or it did not.
+        let landed = self.rng.chance(500);
+        if let Some(save) = node.saving.take() {
+            if landed {
+                node.disk.save(&save).unwrap();
+            }
+        } else if self.opt.faults.lying_disk {
+            node.disk = node.disk_before.fork();
+        }
+        node.machine = node.durable.clone();
+        node.sources.clear();
+        node.sink.clear();
+        node.read_waits.clear();
+        node.read_ids.clear();
+        node.machine_busy_until = 0;
+        // Whoever waited on a proposal here never hears of it.
+        let orphans: Vec<usize> = std::mem::take(&mut node.proposals)
+            .into_values()
+            .map(|p| p.1)
+            .collect();
+        for record in orphans {
+            self.finish(record, Outcome::Unknown, None);
+        }
+    }
+
+    fn restart(&mut self, n: usize) {
+        if self.nodes[n].raft.is_some() {
+            return;
+        }
+        let recovered = self.nodes[n].disk.load().unwrap();
+        let applied = self.nodes[n].machine.applied;
+        match Raft::new(
+            self.config(self.nodes[n].id),
+            recovered,
+            applied,
+            self.clock(n),
+        ) {
+            Ok(raft) => self.nodes[n].raft = Some(raft),
+            Err(e) => self.fail(format!("node {} cannot recover: {e}", n + 1)),
+        }
+    }
+
+    fn fault(&mut self) {
+        let faults = self.opt.faults;
+        let count = self.nodes.len();
+        let n = self.rng.below(count as u64) as usize;
+        match self.rng.below(10) {
+            0 | 1 if faults.partitions => {
+                // Cut one node off, in one direction or both.
+                let (inbound, outbound) = (self.rng.chance(700), self.rng.chance(700));
+                for other in (0..count).filter(|other| *other != n) {
+                    if inbound {
+                        self.blocked.insert((other, n));
+                    }
+                    if outbound {
+                        self.blocked.insert((n, other));
+                    }
+                }
+            }
+            2 if faults.partitions => {
+                // Split the cluster in two.
+                let side: Vec<bool> = (0..count).map(|_| self.rng.chance(500)).collect();
+                for a in 0..count {
+                    for b in 0..count {
+                        if side[a] != side[b] {
+                            self.blocked.insert((a, b));
+                        }
+                    }
+                }
+            }
+            3 | 4 => self.blocked.clear(),
+            5 | 6 if faults.crashes => self.crash(n),
+            7 | 8 => {
+                if let Some(dead) = (0..count).find(|n| self.nodes[*n].raft.is_none()) {
+                    self.restart(dead);
+                }
+            }
+            9 if faults.slow_disks => self.nodes[n].slow_disk = !self.nodes[n].slow_disk,
+            _ => {}
+        }
+    }
+
+    fn admin(&mut self) {
+        let faults = self.opt.faults;
+        let n = self.rng.below(self.nodes.len() as u64) as usize;
+        // The state machine makes its work durable now and then, not per entry.
+        if self.nodes[n].raft.is_some() && self.rng.chance(400) {
+            self.nodes[n].durable = self.nodes[n].machine.clone();
+            if faults.compaction && self.rng.chance(600) {
+                let keep = self.rng.below(4000);
+                let durable = self.nodes[n].durable.applied;
+                self.with_raft(n, |raft, now, out| {
+                    if let Some(target) = raft.compaction_target(keep, durable) {
+                        raft.compact(now, target, out);
+                    }
+                });
+            }
+        }
+        if !self.chaos {
+            return;
+        }
+        let Some(leader) = (0..self.nodes.len()).find(|n| self.nodes[*n].was_leader) else {
+            return;
+        };
+        let Some(status) = self.nodes[leader].raft.as_ref().map(Raft::status) else {
+            return;
+        };
+        let target = self.rng.between(1, self.nodes.len() as u64);
+        if faults.membership && self.rng.chance(150) {
+            let change = match status.membership.members.get(&target) {
+                None => Change::AddLearner {
+                    id: target,
+                    address: String::new(),
+                },
+                Some(member) if !member.voter => Change::Promote { id: target },
+                Some(_) if status.membership.voters().count() > 2 && self.rng.chance(400) => {
+                    Change::Remove { id: target }
+                }
+                Some(_) => return,
+            };
+            let mut accepted = false;
+            self.with_raft(leader, |raft, now, out| {
+                accepted = raft.change_membership(now, change, out).is_ok();
+            });
+            self.stats.changes += u64::from(accepted);
+        } else if faults.transfers && self.rng.chance(60) {
+            let mut accepted = false;
+            self.with_raft(leader, |raft, now, out| {
+                accepted = raft.transfer(now, target, out).is_ok();
+            });
+            self.stats.transfers += u64::from(accepted);
+        }
+    }
+
+    fn run_for(&mut self, duration: u64) -> bool {
+        let until = self.time + duration;
+        while self
+            .queue
+            .first_key_value()
+            .is_some_and(|((at, _), _)| *at <= until)
+        {
+            if !self.step() {
+                return false;
+            }
+        }
+        self.time = until;
+        true
+    }
+
+    /// Runs the chaos, then lets the cluster settle, power-cycles it, and
+    /// checks that it converged on a state that explains what clients saw.
+    pub fn run(mut self) -> Result<Stats, String> {
+        self.run_for(self.opt.chaos_ms);
+        self.chaos = false;
+        self.blocked.clear();
+        for n in 0..self.nodes.len() {
+            self.nodes[n].slow_disk = false;
+            self.restart(n);
+        }
+        self.run_for(SETTLE_MS);
+        for n in 0..self.nodes.len() {
+            self.crash(n);
+        }
+        for n in 0..self.nodes.len() {
+            self.restart(n);
+        }
+        self.run_for(SETTLE_MS);
+        self.verify_settled();
+        self.verify_history();
+        match self.violation {
+            Some(violation) => Err(violation),
+            None => Ok(self.stats),
+        }
+    }
+
+    fn verify_settled(&mut self) {
+        if self.violation.is_some() {
+            return;
+        }
+        let leaders: Vec<usize> = (0..self.nodes.len())
+            .filter(|n| {
+                self.nodes[*n]
+                    .raft
+                    .as_ref()
+                    .is_some_and(|r| r.leadership().is_leader)
+            })
+            .collect();
+        let [leader] = leaders[..] else {
+            return self.fail(format!("liveness: leaders after settling: {leaders:?}"));
+        };
+        // One last write must go through and reach every member.
+        let value = self.next_value;
+        let id = self.records.len();
+        let mut position = None;
+        self.with_raft(leader, |raft, now, out| {
+            position = raft.propose(now, command(0, value, 0), out).ok();
+        });
+        let Some((index, term)) = position else {
+            return self.fail("liveness: the settled leader refuses a write");
+        };
+        self.records.push(Record {
+            client: usize::MAX,
+            key: 0,
+            write: Some(value),
+            read: None,
+            invoke: self.time,
+            complete: 0,
+            outcome: Outcome::Pending,
+        });
+        self.nodes[leader].proposals.insert(index, (term, id));
+        if !self.run_for(SETTLE_MS) {
+            return;
+        }
+        if self.records[id].outcome != Outcome::Done {
+            return self.fail("liveness: the last write did not commit");
+        }
+        let Some(status) = self.nodes[leader].raft.as_ref().map(Raft::status) else {
+            return;
+        };
+        let total = self.committed.len() as u64;
+        let digest = self.nodes[leader].machine.digest();
+        for id in status.membership.members.keys() {
+            let node = &self.nodes[*id as usize - 1];
+            if node.machine.applied != total || node.machine.digest() != digest {
+                let applied = node.machine.applied;
+                return self.fail(format!(
+                    "convergence: member {id} is at {applied} of {total}"
+                ));
+            }
+        }
+        // Every acknowledged write is in the state every member converged on.
+        let mut model = BTreeMap::new();
+        for record in &self.records {
+            if let (Some(value), Outcome::Done) = (record.write, record.outcome)
+                && !self.committed_values.contains(&value)
+            {
+                return self.fail(format!("acknowledged write {value} is lost"));
+            }
+            if let Some(value) = record.write {
+                model.insert(value, record.key);
+            }
+        }
+        for (key, value) in &self.nodes[leader].machine.kv {
+            if model.get(value) != Some(key) {
+                return self.fail(format!(
+                    "register {key} holds {value}, which nobody wrote there"
+                ));
+            }
+        }
+    }
+
+    fn verify_history(&mut self) {
+        if self.violation.is_some() {
+            return;
+        }
+        for key in 0..KEYS {
+            let calls: Vec<Call> = self
+                .records
+                .iter()
+                .filter(|record| record.key == key && record.outcome != Outcome::Failed)
+                .map(|record| Call {
+                    invoke: record.invoke,
+                    complete: (record.outcome == Outcome::Done).then_some(record.complete),
+                    op: match record.write {
+                        Some(value) => Op::Write(value),
+                        None => Op::Read(record.read),
+                    },
+                })
+                .collect();
+            if !linearizable(&calls) {
+                if std::env::var_os("V8S_SIM_TRACE").is_some() {
+                    for call in &calls {
+                        println!("{call:?}");
+                    }
+                }
+                return self.fail(format!("history of register {key} is not linearizable"));
+            }
+        }
+    }
+}

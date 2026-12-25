@@ -1,0 +1,1867 @@
+//! The Raft protocol as a pure state machine: time, messages and the
+//! completion of disk and state-machine work come in, [`Effect`]s come out.
+//! Nothing here blocks, reads a clock or touches a file.
+//!
+//! Membership changes one server at a time; a leader accepts a change only
+//! after an entry of its own term is committed and no other change is
+//! pending, so the quorums of consecutive memberships always overlap.
+
+mod log;
+mod progress;
+
+use std::collections::{BTreeSet, VecDeque};
+
+use bytes::Bytes;
+
+use self::log::Log;
+use self::progress::{Flow, Leader, Progress, Read, Snap};
+use crate::entry::{Entry, Index, Member, Membership, NodeId, Payload, SnapshotMeta, Term};
+use crate::message::Message;
+
+/// Protocol constants. Times are milliseconds on the caller's monotonic clock.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub id: NodeId,
+    /// A leader announces itself this often. Heartbeats never wait for disk.
+    pub heartbeat_ms: u64,
+    /// A follower that heard no leader for a random time in
+    /// `election_min_ms..election_max_ms` asks for votes. The node adds three
+    /// times its slowest recent log write to both, so a disk that takes
+    /// seconds to sync stretches elections instead of failing them.
+    pub election_min_ms: u64,
+    pub election_max_ms: u64,
+    /// Entry bytes in one append message; one entry always fits.
+    pub max_message_bytes: usize,
+    /// Entry bytes sent to one follower and not yet acknowledged.
+    pub window_bytes: usize,
+    /// Payload bytes kept in memory for entries that are durable and applied.
+    pub cache_bytes: usize,
+    /// Entry bytes that may wait for the local disk or state machine. Beyond
+    /// it a leader refuses proposals and a follower ignores appends.
+    pub max_pending_bytes: usize,
+    pub max_entry_bytes: usize,
+    pub snapshot_chunk_bytes: usize,
+    /// A follower may take this long to install a fully received snapshot.
+    pub install_timeout_ms: u64,
+    /// Read barriers waiting for a heartbeat round.
+    pub max_reads: usize,
+    /// A learner is promoted only when it trails by at most this many bytes.
+    pub promote_lag_bytes: u64,
+    pub seed: u64,
+}
+
+impl Config {
+    pub fn new(id: NodeId, seed: u64) -> Self {
+        Self {
+            id,
+            heartbeat_ms: 250,
+            election_min_ms: 2500,
+            election_max_ms: 5000,
+            max_message_bytes: 1 << 20,
+            window_bytes: 4 << 20,
+            cache_bytes: 16 << 20,
+            max_pending_bytes: 16 << 20,
+            max_entry_bytes: 8 << 20,
+            snapshot_chunk_bytes: 512 << 10,
+            install_timeout_ms: 600_000,
+            max_reads: 1024,
+            promote_lag_bytes: 1 << 20,
+            seed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HardState {
+    pub term: Term,
+    pub vote: Option<NodeId>,
+}
+
+/// One atomic, durable write to the log store. Steps in field order:
+/// entries above `truncate_after` go, `entries` are written, entries up to
+/// `floor.index` go.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Save {
+    pub generation: u64,
+    pub hard: Option<HardState>,
+    pub truncate_after: Option<Index>,
+    pub entries: Vec<Entry>,
+    pub floor: Option<SnapshotMeta>,
+    /// Sets or clears the record that a snapshot is about to replace the state.
+    pub intent: Option<Option<SnapshotMeta>>,
+}
+
+/// What a log store holds after a restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recovered {
+    pub hard: HardState,
+    pub floor: SnapshotMeta,
+    /// Term and size of every entry above the floor, in order.
+    pub entries: Vec<(Term, u32)>,
+    /// Membership entries above the floor.
+    pub memberships: Vec<(Index, Membership)>,
+    pub intent: Option<SnapshotMeta>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Load {
+    Apply,
+    Peer(NodeId),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Leadership {
+    pub term: Term,
+    pub leader: Option<NodeId>,
+    /// This server leads and has applied everything earlier leaders committed.
+    pub is_leader: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Send {
+        to: NodeId,
+        message: Message,
+    },
+    /// Answer with [`Raft::saved`]; one is outstanding at a time.
+    Save(Save),
+    /// Read entries `from..=to` from the log store, as many as fit
+    /// `max_bytes` but at least one, and answer with [`Raft::loaded`].
+    Load {
+        token: Load,
+        from: Index,
+        to: Index,
+        max_bytes: usize,
+    },
+    /// Committed entries in order; answer with [`Raft::applied`].
+    Apply(Vec<Entry>),
+    /// Open a snapshot of the state machine for `to`; answer with
+    /// [`Raft::snapshot_opened`].
+    SnapshotOpen {
+        to: NodeId,
+    },
+    /// Answer with [`Raft::snapshot_chunk`].
+    SnapshotRead {
+        to: NodeId,
+        offset: u64,
+        max_bytes: usize,
+    },
+    SnapshotClose {
+        to: NodeId,
+    },
+    /// A chunk to stage; `offset` 0 starts over. Answer with
+    /// [`Raft::snapshot_written`].
+    SnapshotWrite {
+        meta: SnapshotMeta,
+        offset: u64,
+        data: Bytes,
+        done: bool,
+    },
+    /// Replace the state machine with the staged snapshot, after applies
+    /// already handed out. Answer with [`Raft::snapshot_installed`].
+    SnapshotInstall(SnapshotMeta),
+    ReadReady {
+        id: u64,
+        index: Index,
+    },
+    ReadFailed {
+        id: u64,
+    },
+    Leadership(Leadership),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Rejected {
+    #[error("not the leader")]
+    NotLeader { leader: Option<NodeId> },
+    #[error("too much work waiting for disk or state machine")]
+    Busy,
+    #[error("entry larger than the limit")]
+    TooLarge,
+    #[error("leadership is being transferred")]
+    Transferring,
+    #[error("log storage failed")]
+    Failed,
+    #[error("no entry of the current term is committed yet")]
+    NotReady,
+    #[error("another membership change is not committed yet")]
+    ChangeInProgress,
+    #[error("unknown member")]
+    UnknownMember,
+    #[error("already a member")]
+    AlreadyMember,
+    #[error("the learner has not caught up")]
+    NotCaughtUp,
+    #[error("the leader cannot remove itself; transfer leadership first")]
+    IsLeader,
+    #[error("not a voter")]
+    NotVoter,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    AddLearner { id: NodeId, address: String },
+    Promote { id: NodeId },
+    Remove { id: NodeId },
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RecoverError {
+    #[error("state machine is at {applied}, beyond the log's last index {last}")]
+    StateAhead { applied: Index, last: Index },
+    #[error("state machine is at {applied}, below the log's first index {floor}")]
+    StateBehind { applied: Index, floor: Index },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Follower,
+    PreCandidate,
+    Candidate,
+    Leader,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub id: NodeId,
+    pub term: Term,
+    pub role: Role,
+    pub leader: Option<NodeId>,
+    pub commit: Index,
+    pub applied: Index,
+    pub first_index: Index,
+    pub last_index: Index,
+    pub log_bytes: u64,
+    pub buffered_bytes: usize,
+    pub membership: Membership,
+    /// On the leader: what each other member is known to hold.
+    pub matched: Vec<(NodeId, Index)>,
+    pub failed: bool,
+}
+
+struct Ticket {
+    generation: u64,
+    last: Index,
+    started: u64,
+}
+
+struct Incoming {
+    meta: SnapshotMeta,
+    next: u64,
+    writing: Option<(u64, bool)>,
+}
+
+pub struct Raft {
+    cfg: Config,
+    rng: u64,
+    now: u64,
+    term: Term,
+    vote: Option<NodeId>,
+    role: Role,
+    leader: Option<NodeId>,
+    lead: Option<Leader>,
+    votes: BTreeSet<NodeId>,
+    /// The save that makes this candidate's vote for itself durable. Until
+    /// then the vote does not count: a leader that could forget its term
+    /// would reuse it after a restart.
+    own_vote_at: Option<u64>,
+    log: Log,
+    commit: Index,
+    applied: Index,
+    applying: Option<Index>,
+    loading_apply: bool,
+    persisted: Index,
+    membership: Membership,
+    /// Membership entries above the floor, ascending.
+    memberships: VecDeque<(Index, Membership)>,
+    floor_membership: Membership,
+
+    hard_dirty: bool,
+    /// First index not yet handed to a save.
+    unstable: Index,
+    truncate: Option<Index>,
+    floor_dirty: bool,
+    intent_dirty: Option<Option<SnapshotMeta>>,
+    ticket: Option<Ticket>,
+    saves_issued: u64,
+    saves_done: u64,
+    /// Messages that promise something a save must make true first.
+    held: VecDeque<(u64, NodeId, Message)>,
+    slow_ms: u64,
+
+    election_deadline: u64,
+    last_contact: u64,
+    incoming: Option<Incoming>,
+    /// A received snapshot waiting for its intent record, then for the install.
+    installing: Option<(SnapshotMeta, Option<u64>)>,
+    failed: bool,
+    announced: Leadership,
+}
+
+impl Raft {
+    /// `applied` is the last entry the state machine holds durably.
+    pub fn new(
+        cfg: Config,
+        recovered: Recovered,
+        applied: Index,
+        now: u64,
+    ) -> Result<Self, RecoverError> {
+        let Recovered {
+            hard,
+            mut floor,
+            mut entries,
+            mut memberships,
+            intent,
+        } = recovered;
+        let mut reset = false;
+        let mut intent_dirty = None;
+        if let Some(meta) = intent {
+            intent_dirty = Some(None);
+            if applied == meta.index {
+                floor = meta;
+                entries.clear();
+                memberships.clear();
+                reset = true;
+            }
+        }
+        let log = Log::new(floor.index, floor.term, entries.into_iter());
+        if applied > log.last_index() {
+            return Err(RecoverError::StateAhead {
+                applied,
+                last: log.last_index(),
+            });
+        }
+        if applied < floor.index {
+            return Err(RecoverError::StateBehind {
+                applied,
+                floor: floor.index,
+            });
+        }
+        let membership = memberships
+            .last()
+            .map_or_else(|| floor.membership.clone(), |(_, m)| m.clone());
+        let mut raft = Self {
+            rng: cfg.seed | 1,
+            cfg,
+            now,
+            term: hard.term,
+            vote: hard.vote,
+            role: Role::Follower,
+            leader: None,
+            lead: None,
+            votes: BTreeSet::new(),
+            own_vote_at: None,
+            commit: applied,
+            applied,
+            applying: None,
+            loading_apply: false,
+            persisted: log.last_index(),
+            unstable: log.last_index() + 1,
+            membership,
+            memberships: memberships.into(),
+            floor_membership: floor.membership,
+            hard_dirty: false,
+            truncate: reset.then_some(floor.index),
+            floor_dirty: reset,
+            intent_dirty,
+            ticket: None,
+            saves_issued: 0,
+            saves_done: 0,
+            held: VecDeque::new(),
+            slow_ms: 0,
+            election_deadline: 0,
+            last_contact: 0,
+            incoming: None,
+            installing: None,
+            failed: false,
+            announced: Leadership::default(),
+            log,
+        };
+        raft.announced = raft.leadership();
+        raft.reset_election();
+        Ok(raft)
+    }
+
+    pub fn status(&self) -> Status {
+        Status {
+            id: self.cfg.id,
+            term: self.term,
+            role: self.role,
+            leader: self.leader,
+            commit: self.commit,
+            applied: self.applied,
+            first_index: self.log.floor_index() + 1,
+            last_index: self.log.last_index(),
+            log_bytes: self.log_bytes(),
+            buffered_bytes: self.log.buffer_bytes(),
+            membership: self.membership.clone(),
+            matched: self
+                .lead
+                .iter()
+                .flat_map(|lead| lead.peers.iter().map(|(id, p)| (*id, p.matched)))
+                .collect(),
+            failed: self.failed,
+        }
+    }
+
+    pub fn leadership(&self) -> Leadership {
+        Leadership {
+            term: self.term,
+            leader: self.leader,
+            is_leader: self
+                .lead
+                .as_ref()
+                .is_some_and(|lead| self.applied >= lead.first_index),
+        }
+    }
+
+    pub fn term_at(&self, index: Index) -> Option<Term> {
+        self.log.term(index)
+    }
+
+    pub fn membership(&self) -> &Membership {
+        &self.membership
+    }
+
+    /// Bytes of the entries the log still holds.
+    pub fn log_bytes(&self) -> u64 {
+        self.log.bytes_after(self.log.floor_index())
+    }
+
+    /// What a snapshot of the state at `index` replaces.
+    pub fn snapshot_meta(&self, index: Index) -> Option<SnapshotMeta> {
+        Some(SnapshotMeta {
+            index,
+            term: self.log.term(index)?,
+            membership: self.membership_at(index).clone(),
+        })
+    }
+
+    /// Where the log may be cut so that `keep_bytes` of it stay for followers
+    /// that lag, given the state machine holds `durable` durably.
+    pub fn compaction_target(&self, keep_bytes: u64, durable: Index) -> Option<Index> {
+        let target = self
+            .log
+            .index_keeping(keep_bytes)
+            .min(durable)
+            .min(self.applied);
+        (target > self.log.floor_index()).then_some(target)
+    }
+
+    fn membership_at(&self, index: Index) -> &Membership {
+        self.memberships
+            .iter()
+            .rev()
+            .find(|(at, _)| *at <= index)
+            .map_or(&self.floor_membership, |(_, m)| m)
+    }
+
+    fn random(&mut self, low: u64, high: u64) -> u64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        low + self.rng % (high - low).max(1)
+    }
+
+    fn reset_election(&mut self) {
+        let wait = self.random(self.cfg.election_min_ms, self.cfg.election_max_ms);
+        self.election_deadline = self.now + wait + 3 * self.slow_ms;
+    }
+
+    /// How long an unanswered append or snapshot chunk is given.
+    fn patience(&self) -> u64 {
+        self.cfg.election_max_ms + 3 * self.slow_ms
+    }
+
+    fn send(out: &mut Vec<Effect>, to: NodeId, message: Message) {
+        out.push(Effect::Send { to, message });
+    }
+
+    fn dirty(&self) -> bool {
+        self.hard_dirty || self.unstable <= self.log.last_index() || self.truncate.is_some()
+    }
+
+    /// Sends once everything decided so far is on disk.
+    fn send_durable(&mut self, out: &mut Vec<Effect>, to: NodeId, message: Message) {
+        let need = if self.dirty() {
+            self.saves_issued + 1
+        } else if self.ticket.is_some() {
+            self.saves_issued
+        } else {
+            0
+        };
+        if need > self.saves_done {
+            self.held.push_back((need, to, message));
+        } else {
+            Self::send(out, to, message);
+        }
+    }
+
+    // ---- driver entry points -------------------------------------------
+
+    pub fn tick(&mut self, now: u64, out: &mut Vec<Effect>) {
+        self.now = now;
+        if self.lead.is_some() {
+            self.tick_leader(out);
+        } else if now >= self.election_deadline {
+            if self.can_campaign() {
+                self.campaign(true, false, out);
+            } else {
+                self.reset_election();
+            }
+        }
+        self.flush(out);
+    }
+
+    pub fn step(&mut self, now: u64, from: NodeId, message: Message, out: &mut Vec<Effect>) {
+        self.now = now;
+        self.on_message(from, message, out);
+        self.flush(out);
+    }
+
+    /// Appends a command to the leader's log. The entry is committed once it
+    /// comes back in an [`Effect::Apply`] with the returned term; an entry of
+    /// another term at that index means it was lost.
+    pub fn propose(
+        &mut self,
+        now: u64,
+        data: Bytes,
+        out: &mut Vec<Effect>,
+    ) -> Result<(Index, Term), Rejected> {
+        self.now = now;
+        self.check_proposal(data.len())?;
+        let position = self.append_new(Payload::Command(data));
+        self.replicate_all(out);
+        self.flush(out);
+        Ok(position)
+    }
+
+    pub fn change_membership(
+        &mut self,
+        now: u64,
+        change: Change,
+        out: &mut Vec<Effect>,
+    ) -> Result<(Index, Term), Rejected> {
+        self.now = now;
+        self.check_proposal(0)?;
+        let Some(lead) = &self.lead else {
+            return Err(Rejected::NotLeader {
+                leader: self.leader,
+            });
+        };
+        if self.commit < lead.first_index {
+            return Err(Rejected::NotReady);
+        }
+        if self
+            .memberships
+            .back()
+            .is_some_and(|(index, _)| *index > self.commit)
+        {
+            return Err(Rejected::ChangeInProgress);
+        }
+        let mut next = self.membership.clone();
+        match change {
+            Change::AddLearner { id, address } => {
+                if next.members.contains_key(&id) {
+                    return Err(Rejected::AlreadyMember);
+                }
+                next.members.insert(
+                    id,
+                    Member {
+                        address,
+                        voter: false,
+                    },
+                );
+            }
+            Change::Promote { id } => {
+                let Some(member) = next.members.get_mut(&id) else {
+                    return Err(Rejected::UnknownMember);
+                };
+                if member.voter {
+                    return Err(Rejected::AlreadyMember);
+                }
+                let progress = lead.peers.get(&id).ok_or(Rejected::UnknownMember)?;
+                // A learner that never answered has matched nothing and was heard
+                // from never, which must not pass for "close and recent".
+                let confirmed = matches!(progress.flow, Flow::Replicate);
+                let recent = self.now.saturating_sub(progress.last_ack) < self.cfg.election_min_ms;
+                let lag = self.log.bytes_after(progress.matched);
+                if !confirmed || !recent || lag > self.cfg.promote_lag_bytes {
+                    return Err(Rejected::NotCaughtUp);
+                }
+                member.voter = true;
+            }
+            Change::Remove { id } => {
+                if id == self.cfg.id {
+                    return Err(Rejected::IsLeader);
+                }
+                if next.members.remove(&id).is_none() {
+                    return Err(Rejected::UnknownMember);
+                }
+            }
+        }
+        let position = self.append_new(Payload::Membership(next));
+        self.replicate_all(out);
+        self.flush(out);
+        Ok(position)
+    }
+
+    /// Asks for an index that, once applied locally, makes local reads
+    /// linearizable. Answered by [`Effect::ReadReady`] or [`Effect::ReadFailed`].
+    pub fn read_index(&mut self, now: u64, id: u64, out: &mut Vec<Effect>) {
+        self.now = now;
+        if self.lead.is_some() {
+            self.register_read(id, None, out);
+        } else if let (Some(leader), false) = (self.leader, self.failed) {
+            Self::send(out, leader, Message::ReadIndex { id });
+        } else {
+            out.push(Effect::ReadFailed { id });
+        }
+        self.flush(out);
+    }
+
+    /// Hands leadership to `to` once it holds the whole log. Proposals are
+    /// refused until the transfer succeeded or an election timeout passed.
+    pub fn transfer(
+        &mut self,
+        now: u64,
+        to: NodeId,
+        out: &mut Vec<Effect>,
+    ) -> Result<(), Rejected> {
+        self.now = now;
+        let deadline = now + self.patience();
+        let last = self.log.last_index();
+        let term = self.term;
+        let Some(lead) = &mut self.lead else {
+            return Err(Rejected::NotLeader {
+                leader: self.leader,
+            });
+        };
+        if !self.membership.is_voter(to) || to == self.cfg.id {
+            return Err(Rejected::NotVoter);
+        }
+        let caught_up = lead.peers.get(&to).is_some_and(|p| p.matched == last);
+        lead.transfer = Some((to, deadline, caught_up));
+        if caught_up {
+            Self::send(out, to, Message::TimeoutNow { term });
+        } else {
+            self.send_append(to, false, out);
+        }
+        self.flush(out);
+        Ok(())
+    }
+
+    pub fn saved(&mut self, now: u64, generation: u64, out: &mut Vec<Effect>) {
+        self.now = now;
+        let Some(ticket) = self.ticket.take_if(|t| t.generation == generation) else {
+            return;
+        };
+        self.saves_done = generation;
+        self.persisted = self.persisted.max(ticket.last);
+        self.slow_ms = (now - ticket.started).max(self.slow_ms - self.slow_ms / 8);
+        while self
+            .held
+            .front()
+            .is_some_and(|(need, ..)| *need <= generation)
+        {
+            if let Some((_, to, message)) = self.held.pop_front() {
+                Self::send(out, to, message);
+            }
+        }
+        if self.role == Role::Candidate
+            && self
+                .own_vote_at
+                .take_if(|need| *need <= generation)
+                .is_some()
+        {
+            self.votes.insert(self.cfg.id);
+            if self.has_quorum() {
+                self.become_leader(out);
+            }
+        }
+        if let Some((meta, need)) = &mut self.installing
+            && need.is_some_and(|need| need <= generation)
+        {
+            *need = None;
+            out.push(Effect::SnapshotInstall(meta.clone()));
+        }
+        self.advance_commit(out);
+        self.flush(out);
+    }
+
+    /// The log store failed. The node stops voting, leading and
+    /// acknowledging until it is restarted on working storage.
+    pub fn storage_failed(&mut self, now: u64, out: &mut Vec<Effect>) {
+        self.now = now;
+        self.failed = true;
+        self.ticket = None;
+        self.held.clear();
+        if self.role != Role::Follower {
+            self.become_follower(self.term, None, out);
+        }
+        self.flush(out);
+    }
+
+    pub fn loaded(&mut self, now: u64, token: Load, entries: Vec<Entry>, out: &mut Vec<Effect>) {
+        self.now = now;
+        match token {
+            Load::Apply => {
+                self.loading_apply = false;
+                let fits = entries.first().is_some_and(|e| e.index == self.applied + 1)
+                    && entries
+                        .last()
+                        .is_some_and(|e| e.index <= self.commit.min(self.persisted));
+                if fits && self.applying.is_none() && self.installing.is_none() {
+                    self.applying = entries.last().map(|e| e.index);
+                    out.push(Effect::Apply(entries));
+                }
+            }
+            Load::Peer(to) => self.loaded_for_peer(to, entries, out),
+        }
+        self.flush(out);
+    }
+
+    pub fn applied(&mut self, now: u64, index: Index, out: &mut Vec<Effect>) {
+        self.now = now;
+        if self.applying == Some(index) {
+            self.applying = None;
+            self.applied = index;
+        }
+        self.flush(out);
+    }
+
+    /// Drops the log up to `index`, which the state machine holds durably.
+    pub fn compact(&mut self, now: u64, index: Index, out: &mut Vec<Effect>) {
+        self.now = now;
+        let index = index.min(self.applied).min(self.persisted);
+        if index > self.log.floor_index() && self.installing.is_none() {
+            self.floor_membership = self.membership_at(index).clone();
+            while self.memberships.front().is_some_and(|(at, _)| *at <= index) {
+                self.memberships.pop_front();
+            }
+            self.log.compact_to(index);
+            self.floor_dirty = true;
+        }
+        self.flush(out);
+    }
+
+    /// `index` is what the opened snapshot holds; `None` if opening failed.
+    pub fn snapshot_opened(
+        &mut self,
+        now: u64,
+        to: NodeId,
+        index: Option<Index>,
+        out: &mut Vec<Effect>,
+    ) {
+        self.now = now;
+        let meta = index.and_then(|index| self.snapshot_meta(index));
+        let max_bytes = self.cfg.snapshot_chunk_bytes;
+        match self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&to)) {
+            Some(progress) if matches!(progress.flow, Flow::Snapshot(Snap::Opening)) => {
+                match meta {
+                    Some(meta) => {
+                        progress.flow = Flow::Snapshot(Snap::Reading { meta, offset: 0 });
+                        out.push(Effect::SnapshotRead {
+                            to,
+                            offset: 0,
+                            max_bytes,
+                        });
+                    }
+                    None => {
+                        progress.flow = Flow::Probe { paused: true };
+                        out.push(Effect::SnapshotClose { to });
+                    }
+                }
+            }
+            _ => out.push(Effect::SnapshotClose { to }),
+        }
+        self.flush(out);
+    }
+
+    /// The chunk at `offset`; `done` with the last one. `None` if reading failed.
+    pub fn snapshot_chunk(
+        &mut self,
+        now: u64,
+        to: NodeId,
+        offset: u64,
+        chunk: Option<(Bytes, bool)>,
+        out: &mut Vec<Effect>,
+    ) {
+        self.now = now;
+        let term = self.term;
+        if let Some(progress) = self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&to))
+            && let Flow::Snapshot(Snap::Reading {
+                meta,
+                offset: expected,
+            }) = &progress.flow
+            && *expected == offset
+        {
+            match chunk {
+                Some((data, done)) => {
+                    let meta = meta.clone();
+                    progress.flow = Flow::Snapshot(Snap::Sent {
+                        meta: meta.clone(),
+                        offset: offset + data.len() as u64,
+                        done,
+                        at: now,
+                    });
+                    Self::send(
+                        out,
+                        to,
+                        Message::Snapshot {
+                            term,
+                            meta,
+                            offset,
+                            data,
+                            done,
+                        },
+                    );
+                }
+                None => {
+                    progress.flow = Flow::Probe { paused: true };
+                    out.push(Effect::SnapshotClose { to });
+                }
+            }
+        }
+        self.flush(out);
+    }
+
+    pub fn snapshot_written(&mut self, now: u64, ok: bool, out: &mut Vec<Effect>) {
+        self.now = now;
+        let written = self.incoming.as_mut().and_then(|incoming| {
+            let (len, done) = incoming.writing.take()?;
+            incoming.next += len;
+            Some((incoming.meta.index, incoming.next, done))
+        });
+        match written {
+            Some(_) if !ok => self.incoming = None,
+            Some((index, offset, done)) => {
+                if let Some(leader) = self.leader {
+                    let term = self.term;
+                    Self::send(
+                        out,
+                        leader,
+                        Message::SnapshotReply {
+                            term,
+                            index,
+                            offset,
+                            done: false,
+                        },
+                    );
+                }
+                if done && let Some(Incoming { meta, .. }) = self.incoming.take() {
+                    if self.holds(&meta) {
+                        self.confirm_snapshot(meta.index, out);
+                    } else {
+                        self.intent_dirty = Some(Some(meta.clone()));
+                        self.installing = Some((meta, Some(self.saves_issued + 1)));
+                    }
+                }
+            }
+            None => {}
+        }
+        self.flush(out);
+    }
+
+    pub fn snapshot_installed(&mut self, now: u64, ok: bool, out: &mut Vec<Effect>) {
+        self.now = now;
+        let Some((meta, None)) = self.installing.take_if(|(_, need)| need.is_none()) else {
+            return;
+        };
+        self.intent_dirty = Some(None);
+        if ok {
+            self.log.reset(meta.index, meta.term);
+            self.memberships.clear();
+            self.membership = meta.membership.clone();
+            self.floor_membership = meta.membership;
+            self.commit = meta.index;
+            self.applied = meta.index;
+            self.applying = None;
+            self.persisted = meta.index;
+            self.unstable = meta.index + 1;
+            self.truncate = Some(meta.index);
+            self.floor_dirty = true;
+            if let Some(ticket) = &mut self.ticket {
+                ticket.last = ticket.last.min(meta.index);
+            }
+            self.confirm_snapshot(meta.index, out);
+        }
+        self.flush(out);
+    }
+
+    // ---- internals -------------------------------------------------------
+
+    /// Whether the log already contains everything a snapshot at `meta` does.
+    fn holds(&self, meta: &SnapshotMeta) -> bool {
+        meta.index <= self.commit || self.log.term(meta.index) == Some(meta.term)
+    }
+
+    fn confirm_snapshot(&mut self, index: Index, out: &mut Vec<Effect>) {
+        if let Some(leader) = self.leader {
+            let reply = Message::SnapshotReply {
+                term: self.term,
+                index,
+                offset: 0,
+                done: true,
+            };
+            self.send_durable(out, leader, reply);
+        }
+    }
+
+    fn flush(&mut self, out: &mut Vec<Effect>) {
+        self.maybe_apply(out);
+        self.maybe_save(out);
+        self.log
+            .evict(self.applied.min(self.persisted), self.cfg.cache_bytes);
+        let leadership = self.leadership();
+        if leadership != self.announced {
+            self.announced = leadership;
+            out.push(Effect::Leadership(leadership));
+        }
+    }
+
+    fn maybe_apply(&mut self, out: &mut Vec<Effect>) {
+        if self.applying.is_some() || self.installing.is_some() {
+            return;
+        }
+        let target = self.commit.min(self.persisted);
+        if self.applied >= target {
+            return;
+        }
+        let from = self.applied + 1;
+        match self.log.slice(from, target, self.cfg.max_message_bytes) {
+            Some(entries) => {
+                self.applying = entries.last().map(|e| e.index);
+                out.push(Effect::Apply(entries));
+            }
+            None if !self.loading_apply => {
+                self.loading_apply = true;
+                out.push(Effect::Load {
+                    token: Load::Apply,
+                    from,
+                    to: target.min(self.log.buffer_first() - 1),
+                    max_bytes: self.cfg.max_message_bytes,
+                });
+            }
+            None => {}
+        }
+    }
+
+    fn maybe_save(&mut self, out: &mut Vec<Effect>) {
+        if self.ticket.is_some() || self.failed {
+            return;
+        }
+        if !(self.dirty() || self.floor_dirty || self.intent_dirty.is_some()) {
+            return;
+        }
+        let last = self.log.last_index();
+        let entries = self
+            .log
+            .slice(self.unstable, last, usize::MAX)
+            .unwrap_or_default();
+        self.saves_issued += 1;
+        let save = Save {
+            generation: self.saves_issued,
+            hard: self.hard_dirty.then_some(HardState {
+                term: self.term,
+                vote: self.vote,
+            }),
+            truncate_after: self.truncate.take(),
+            entries,
+            floor: self.floor_dirty.then(|| SnapshotMeta {
+                index: self.log.floor_index(),
+                term: self.log.term(self.log.floor_index()).unwrap_or_default(),
+                membership: self.floor_membership.clone(),
+            }),
+            intent: self.intent_dirty.take(),
+        };
+        self.hard_dirty = false;
+        self.floor_dirty = false;
+        self.unstable = last + 1;
+        self.ticket = Some(Ticket {
+            generation: self.saves_issued,
+            last,
+            started: self.now,
+        });
+        out.push(Effect::Save(save));
+    }
+
+    fn can_campaign(&self) -> bool {
+        self.membership.is_voter(self.cfg.id) && !self.failed && self.installing.is_none()
+    }
+
+    fn has_quorum(&self) -> bool {
+        self.votes
+            .iter()
+            .filter(|id| self.membership.is_voter(**id))
+            .count()
+            >= self.membership.quorum()
+    }
+
+    fn campaign(&mut self, pre: bool, transfer: bool, out: &mut Vec<Effect>) {
+        self.leader = None;
+        self.reset_election();
+        if pre {
+            self.role = Role::PreCandidate;
+            self.votes = BTreeSet::from([self.cfg.id]);
+            if self.has_quorum() {
+                return self.campaign(false, transfer, out);
+            }
+        } else {
+            self.term += 1;
+            self.vote = Some(self.cfg.id);
+            self.hard_dirty = true;
+            self.role = Role::Candidate;
+            self.votes.clear();
+            self.own_vote_at = Some(self.saves_issued + 1);
+        }
+        let request = Message::Vote {
+            term: if pre { self.term + 1 } else { self.term },
+            last_index: self.log.last_index(),
+            last_term: self.log.last_term(),
+            pre,
+            transfer,
+        };
+        let voters: Vec<NodeId> = self
+            .membership
+            .voters()
+            .filter(|id| *id != self.cfg.id)
+            .collect();
+        for to in voters {
+            if pre {
+                Self::send(out, to, request.clone());
+            } else {
+                self.send_durable(out, to, request.clone());
+            }
+        }
+    }
+
+    fn become_follower(&mut self, term: Term, leader: Option<NodeId>, out: &mut Vec<Effect>) {
+        if term > self.term {
+            self.term = term;
+            self.vote = None;
+            self.hard_dirty = true;
+        }
+        if let Some(lead) = self.lead.take() {
+            for read in lead.reads {
+                Self::fail_read(&read, out);
+            }
+            for (to, progress) in lead.peers {
+                if progress.in_snapshot() {
+                    out.push(Effect::SnapshotClose { to });
+                }
+            }
+        }
+        self.role = Role::Follower;
+        self.leader = leader;
+        self.votes.clear();
+        self.own_vote_at = None;
+        self.reset_election();
+    }
+
+    fn become_leader(&mut self, out: &mut Vec<Effect>) {
+        let next = self.log.last_index() + 1;
+        self.role = Role::Leader;
+        self.leader = Some(self.cfg.id);
+        self.lead = Some(Leader {
+            peers: self
+                .membership
+                .members
+                .keys()
+                .filter(|id| **id != self.cfg.id)
+                .map(|id| (*id, Progress::new(next, self.now)))
+                .collect(),
+            first_index: next,
+            seq: 0,
+            heartbeat_due: 0,
+            quorum_due: self.now + self.cfg.election_min_ms,
+            reads: VecDeque::new(),
+            transfer: None,
+        });
+        self.append_new(Payload::Noop);
+        self.broadcast_heartbeat(out);
+        self.replicate_all(out);
+    }
+
+    fn check_proposal(&self, len: usize) -> Result<(), Rejected> {
+        if self.failed {
+            return Err(Rejected::Failed);
+        }
+        let Some(lead) = &self.lead else {
+            return Err(Rejected::NotLeader {
+                leader: self.leader,
+            });
+        };
+        if lead.transfer.is_some() {
+            return Err(Rejected::Transferring);
+        }
+        if len > self.cfg.max_entry_bytes {
+            return Err(Rejected::TooLarge);
+        }
+        let pending = self.log.bytes_after(self.applied.min(self.persisted)) + len as u64;
+        if pending > self.cfg.max_pending_bytes as u64 {
+            return Err(Rejected::Busy);
+        }
+        Ok(())
+    }
+
+    fn append_new(&mut self, payload: Payload) -> (Index, Term) {
+        let entry = Entry {
+            index: self.log.last_index() + 1,
+            term: self.term,
+            payload,
+        };
+        let position = (entry.index, entry.term);
+        self.append_entry(entry);
+        if let Some(lead) = &mut self.lead {
+            let next = position.0 + 1;
+            lead.peers
+                .retain(|id, _| self.membership.members.contains_key(id));
+            for id in self
+                .membership
+                .members
+                .keys()
+                .filter(|id| **id != self.cfg.id)
+            {
+                lead.peers
+                    .entry(*id)
+                    .or_insert_with(|| Progress::new(next, self.now));
+            }
+        }
+        position
+    }
+
+    fn append_entry(&mut self, entry: Entry) {
+        if let Payload::Membership(membership) = &entry.payload {
+            self.memberships
+                .push_back((entry.index, membership.clone()));
+            self.membership = membership.clone();
+        }
+        self.log.append(entry);
+    }
+
+    fn truncate_from(&mut self, index: Index) {
+        self.log.truncate_from(index);
+        while self.memberships.back().is_some_and(|(at, _)| *at >= index) {
+            self.memberships.pop_back();
+        }
+        self.membership = self
+            .memberships
+            .back()
+            .map_or_else(|| self.floor_membership.clone(), |(_, m)| m.clone());
+        if index < self.unstable {
+            self.truncate = Some(self.truncate.map_or(index - 1, |t| t.min(index - 1)));
+            self.unstable = index;
+        }
+        self.persisted = self.persisted.min(index - 1);
+        if let Some(ticket) = &mut self.ticket {
+            ticket.last = ticket.last.min(index - 1);
+        }
+    }
+
+    fn on_message(&mut self, from: NodeId, message: Message, out: &mut Vec<Effect>) {
+        match message {
+            Message::Vote {
+                term,
+                last_index,
+                last_term,
+                pre,
+                transfer,
+            } => {
+                self.on_vote(from, term, (last_term, last_index), pre, transfer, out);
+            }
+            Message::VoteReply { term, granted, pre } => {
+                self.on_vote_reply(from, term, granted, pre, out);
+            }
+            Message::Append {
+                term,
+                prev_index,
+                prev_term,
+                entries,
+                commit,
+            } => {
+                if self.accept_leader(from, term, out) {
+                    self.on_append(from, prev_index, prev_term, entries, commit, out);
+                }
+            }
+            Message::AppendReply {
+                term,
+                success,
+                index,
+                hint,
+            } => {
+                if term > self.term {
+                    self.become_follower(term, None, out);
+                } else if term == self.term {
+                    self.on_append_reply(from, success, index, hint, out);
+                }
+            }
+            Message::Heartbeat { term, commit, seq } => {
+                if self.accept_leader(from, term, out) {
+                    self.commit = self.commit.max(commit.min(self.log.last_index()));
+                    Self::send(out, from, Message::HeartbeatReply { term, seq });
+                }
+            }
+            Message::HeartbeatReply { term, seq } => {
+                if term > self.term {
+                    self.become_follower(term, None, out);
+                } else if term == self.term {
+                    self.on_heartbeat_reply(from, seq, out);
+                }
+            }
+            Message::Snapshot {
+                term,
+                meta,
+                offset,
+                data,
+                done,
+            } => {
+                if self.accept_leader(from, term, out) {
+                    self.on_snapshot(from, meta, offset, data, done, out);
+                }
+            }
+            Message::SnapshotReply {
+                term,
+                index,
+                offset,
+                done,
+            } => {
+                if term > self.term {
+                    self.become_follower(term, None, out);
+                } else if term == self.term {
+                    self.on_snapshot_reply(from, index, offset, done, out);
+                }
+            }
+            Message::TimeoutNow { term } => {
+                if term == self.term && self.leader == Some(from) && self.can_campaign() {
+                    self.campaign(false, true, out);
+                }
+            }
+            Message::ReadIndex { id } => {
+                if self.lead.is_some() {
+                    self.register_read(id, Some(from), out);
+                } else {
+                    Self::send(out, from, Message::ReadIndexReply { id, index: None });
+                }
+            }
+            Message::ReadIndexReply { id, index } => out.push(match index {
+                Some(index) => Effect::ReadReady { id, index },
+                None => Effect::ReadFailed { id },
+            }),
+        }
+    }
+
+    fn on_vote(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        last: (Term, Index),
+        pre: bool,
+        transfer: bool,
+        out: &mut Vec<Effect>,
+    ) {
+        // A server that hears its leader does not help depose it, so a
+        // server that was cut off or removed cannot disturb the others.
+        let heard = self.now.saturating_sub(self.last_contact) < self.cfg.election_min_ms;
+        let loyal = self.lead.is_some() || (self.leader.is_some() && heard);
+        if (loyal && !transfer) || self.failed {
+            return;
+        }
+        let current = (self.log.last_term(), self.log.last_index()) <= last;
+        if pre {
+            let granted = term > self.term && current;
+            let term = if granted { term } else { self.term };
+            Self::send(out, from, Message::VoteReply { term, granted, pre });
+            return;
+        }
+        if term > self.term {
+            self.become_follower(term, None, out);
+        }
+        let granted = term == self.term && current && self.vote.is_none_or(|vote| vote == from);
+        if granted {
+            self.vote = Some(from);
+            self.hard_dirty = true;
+            self.reset_election();
+        }
+        let reply = Message::VoteReply {
+            term: self.term,
+            granted,
+            pre,
+        };
+        self.send_durable(out, from, reply);
+    }
+
+    fn on_vote_reply(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        granted: bool,
+        pre: bool,
+        out: &mut Vec<Effect>,
+    ) {
+        if pre {
+            if self.role != Role::PreCandidate {
+                return;
+            }
+            if granted && term == self.term + 1 {
+                self.votes.insert(from);
+                if self.has_quorum() {
+                    self.campaign(false, false, out);
+                }
+            } else if !granted && term > self.term {
+                self.become_follower(term, None, out);
+            }
+        } else if term > self.term {
+            self.become_follower(term, None, out);
+        } else if term == self.term && self.role == Role::Candidate && granted {
+            self.votes.insert(from);
+            if self.has_quorum() {
+                self.become_leader(out);
+            }
+        }
+    }
+
+    /// Whether `from` leads at `term` as far as this server can tell.
+    fn accept_leader(&mut self, from: NodeId, term: Term, out: &mut Vec<Effect>) -> bool {
+        if term < self.term {
+            let reply = Message::AppendReply {
+                term: self.term,
+                success: false,
+                index: 0,
+                hint: 0,
+            };
+            Self::send(out, from, reply);
+            return false;
+        }
+        if self.lead.is_some() && term == self.term {
+            return false;
+        }
+        if term > self.term || self.role != Role::Follower {
+            self.become_follower(term, Some(from), out);
+        }
+        self.leader = Some(from);
+        self.last_contact = self.now;
+        self.reset_election();
+        true
+    }
+
+    fn on_append(
+        &mut self,
+        from: NodeId,
+        prev_index: Index,
+        prev_term: Term,
+        entries: Vec<Entry>,
+        commit: Index,
+        out: &mut Vec<Effect>,
+    ) {
+        if self.failed || self.installing.is_some() {
+            return;
+        }
+        let term = self.term;
+        if prev_index > self.commit && self.log.term(prev_index) != Some(prev_term) {
+            let hint = if prev_index > self.log.last_index() {
+                self.log.last_index()
+            } else {
+                self.log
+                    .run_start(prev_index)
+                    .saturating_sub(1)
+                    .max(self.commit)
+            };
+            let reply = Message::AppendReply {
+                term,
+                success: false,
+                index: prev_index,
+                hint,
+            };
+            Self::send(out, from, reply);
+            return;
+        }
+        let pending = self.log.bytes_after(self.applied.min(self.persisted));
+        if !entries.is_empty() && pending > self.cfg.max_pending_bytes as u64 {
+            return;
+        }
+        let matched = prev_index + entries.len() as u64;
+        for entry in entries {
+            if entry.index <= self.commit {
+                continue;
+            }
+            match self.log.term(entry.index) {
+                Some(term) if term == entry.term => continue,
+                Some(_) => self.truncate_from(entry.index),
+                None => {}
+            }
+            if entry.index != self.log.last_index() + 1 {
+                return;
+            }
+            self.append_entry(entry);
+        }
+        self.commit = self.commit.max(commit.min(matched));
+        let reply = Message::AppendReply {
+            term,
+            success: true,
+            index: matched,
+            hint: 0,
+        };
+        self.send_durable(out, from, reply);
+    }
+
+    fn on_append_reply(
+        &mut self,
+        from: NodeId,
+        success: bool,
+        index: Index,
+        hint: Index,
+        out: &mut Vec<Effect>,
+    ) {
+        let now = self.now;
+        let last = self.log.last_index();
+        let term = self.term;
+        let Some(lead) = &mut self.lead else { return };
+        let Some(progress) = lead.peers.get_mut(&from) else {
+            return;
+        };
+        progress.last_ack = now;
+        if success {
+            if index > last {
+                return;
+            }
+            progress.acknowledge(index);
+            if matches!(progress.flow, Flow::Probe { .. }) {
+                progress.next = progress.matched + 1;
+                progress.flow = Flow::Replicate;
+            }
+            if let Some((to, _, sent)) = &mut lead.transfer
+                && *to == from
+                && !*sent
+                && progress.matched == last
+            {
+                *sent = true;
+                Self::send(out, from, Message::TimeoutNow { term });
+            }
+            self.advance_commit(out);
+        } else {
+            let next = index.min(hint + 1);
+            match progress.flow {
+                Flow::Replicate if index > progress.matched => progress.probe(next, false),
+                Flow::Probe { .. } if progress.next == index + 1 => progress.probe(next, false),
+                _ => return,
+            }
+        }
+        self.send_append(from, false, out);
+    }
+
+    fn on_heartbeat_reply(&mut self, from: NodeId, seq: u64, out: &mut Vec<Effect>) {
+        let now = self.now;
+        let Some(lead) = &mut self.lead else { return };
+        let Some(progress) = lead.peers.get_mut(&from) else {
+            return;
+        };
+        progress.last_ack = now;
+        progress.acked_seq = progress.acked_seq.max(seq);
+        if let Flow::Probe { paused } = &mut progress.flow {
+            *paused = false;
+        }
+        self.check_reads(out);
+        self.send_append(from, false, out);
+    }
+
+    fn on_snapshot(
+        &mut self,
+        from: NodeId,
+        meta: SnapshotMeta,
+        offset: u64,
+        data: Bytes,
+        done: bool,
+        out: &mut Vec<Effect>,
+    ) {
+        if self.failed || self.installing.is_some() {
+            return;
+        }
+        if self.holds(&meta) {
+            self.incoming = None;
+            return self.confirm_snapshot(meta.index, out);
+        }
+        match &mut self.incoming {
+            Some(incoming) if incoming.writing.is_some() => return,
+            Some(incoming) if incoming.meta == meta && incoming.next == offset => {}
+            _ if offset == 0 => {
+                self.incoming = Some(Incoming {
+                    meta: meta.clone(),
+                    next: 0,
+                    writing: None,
+                });
+            }
+            other => {
+                let offset = other.as_ref().map_or(0, |incoming| incoming.next);
+                let reply = Message::SnapshotReply {
+                    term: self.term,
+                    index: meta.index,
+                    offset,
+                    done: false,
+                };
+                return Self::send(out, from, reply);
+            }
+        }
+        if let Some(incoming) = &mut self.incoming {
+            incoming.writing = Some((data.len() as u64, done));
+        }
+        out.push(Effect::SnapshotWrite {
+            meta,
+            offset,
+            data,
+            done,
+        });
+    }
+
+    fn on_snapshot_reply(
+        &mut self,
+        from: NodeId,
+        index: Index,
+        offset: u64,
+        done: bool,
+        out: &mut Vec<Effect>,
+    ) {
+        let now = self.now;
+        let max_bytes = self.cfg.snapshot_chunk_bytes;
+        let Some(progress) = self
+            .lead
+            .as_mut()
+            .and_then(|lead| lead.peers.get_mut(&from))
+        else {
+            return;
+        };
+        progress.last_ack = now;
+        let abort = match &progress.flow {
+            Flow::Snapshot(Snap::Sent {
+                meta,
+                offset: sent,
+                done: last,
+                ..
+            }) if meta.index == index => {
+                if done {
+                    false
+                } else if offset == *sent && *last {
+                    progress.flow = Flow::Snapshot(Snap::Installing {
+                        index,
+                        total: offset,
+                        since: now,
+                    });
+                    return;
+                } else if offset == *sent {
+                    progress.flow = Flow::Snapshot(Snap::Reading {
+                        meta: meta.clone(),
+                        offset,
+                    });
+                    out.push(Effect::SnapshotRead {
+                        to: from,
+                        offset,
+                        max_bytes,
+                    });
+                    return;
+                } else {
+                    true
+                }
+            }
+            Flow::Snapshot(Snap::Installing {
+                index: at, total, ..
+            }) if *at == index => {
+                if !done && offset == *total {
+                    return;
+                }
+                !done
+            }
+            _ => return,
+        };
+        out.push(Effect::SnapshotClose { to: from });
+        if abort {
+            progress.probe(progress.next, true);
+        } else {
+            progress.acknowledge(index);
+            progress.probe(index + 1, false);
+            self.advance_commit(out);
+            self.send_append(from, false, out);
+        }
+    }
+
+    fn tick_leader(&mut self, out: &mut Vec<Effect>) {
+        let now = self.now;
+        let patience = self.patience();
+        let window = self.cfg.election_min_ms;
+        let install_timeout = self.cfg.install_timeout_ms;
+        let Some(lead) = &mut self.lead else { return };
+        if now >= lead.quorum_due {
+            lead.quorum_due = now + window;
+            let active = 1 + self
+                .membership
+                .voters()
+                .filter(|id| {
+                    lead.peers
+                        .get(id)
+                        .is_some_and(|p| now.saturating_sub(p.last_ack) < window)
+                })
+                .count();
+            if active < self.membership.quorum() || !self.membership.is_voter(self.cfg.id) {
+                return self.become_follower(self.term, None, out);
+            }
+        }
+        if lead
+            .transfer
+            .is_some_and(|(_, deadline, _)| now >= deadline)
+        {
+            lead.transfer = None;
+        }
+        for (to, progress) in &mut lead.peers {
+            let silent = now.saturating_sub(progress.last_ack) > patience;
+            let stuck = match &progress.flow {
+                Flow::Replicate => progress
+                    .inflight
+                    .front()
+                    .is_some_and(|sent| now - sent.2 > patience),
+                Flow::Snapshot(Snap::Sent { at, .. }) => now - at > patience,
+                Flow::Snapshot(Snap::Installing { since, .. }) => {
+                    silent || now - since > install_timeout
+                }
+                _ => false,
+            };
+            if stuck {
+                if progress.in_snapshot() {
+                    out.push(Effect::SnapshotClose { to: *to });
+                }
+                progress.probe(progress.matched + 1, true);
+            }
+        }
+        if now >= lead.heartbeat_due {
+            self.broadcast_heartbeat(out);
+        }
+    }
+
+    fn broadcast_heartbeat(&mut self, out: &mut Vec<Effect>) {
+        let Some(lead) = &mut self.lead else { return };
+        lead.seq += 1;
+        lead.heartbeat_due = self.now + self.cfg.heartbeat_ms;
+        for (to, progress) in &lead.peers {
+            let commit = self.commit.min(progress.matched);
+            Self::send(
+                out,
+                *to,
+                Message::Heartbeat {
+                    term: self.term,
+                    commit,
+                    seq: lead.seq,
+                },
+            );
+        }
+    }
+
+    fn replicate_all(&mut self, out: &mut Vec<Effect>) {
+        let peers: Vec<NodeId> = self
+            .lead
+            .iter()
+            .flat_map(|lead| lead.peers.keys().copied())
+            .collect();
+        for to in peers {
+            self.send_append(to, false, out);
+        }
+    }
+
+    /// Sends `to` what it lacks, as far as its flow allows. `force` sends an
+    /// empty append to a follower that lacks nothing, to move its commit index.
+    fn send_append(&mut self, to: NodeId, force: bool, out: &mut Vec<Effect>) {
+        let last = self.log.last_index();
+        let Some(progress) = self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&to)) else {
+            return;
+        };
+        loop {
+            let (probing, budget) = match progress.flow {
+                Flow::Probe { paused: false } => (true, self.cfg.max_message_bytes),
+                Flow::Replicate if progress.inflight_bytes < self.cfg.window_bytes => {
+                    let free = self.cfg.window_bytes - progress.inflight_bytes;
+                    (false, free.min(self.cfg.max_message_bytes))
+                }
+                _ => return,
+            };
+            if progress.next <= self.log.floor_index() {
+                progress.probe(progress.next, true);
+                progress.flow = Flow::Snapshot(Snap::Opening);
+                out.push(Effect::SnapshotOpen { to });
+                return;
+            }
+            if progress.next > last && !force && !probing {
+                return;
+            }
+            let prev_index = progress.next - 1;
+            let Some(prev_term) = self.log.term(prev_index) else {
+                return;
+            };
+            let Some(entries) = self.log.slice(progress.next, last, budget) else {
+                progress.flow = Flow::Loading { probe: probing };
+                out.push(Effect::Load {
+                    token: Load::Peer(to),
+                    from: progress.next,
+                    to: last.min(self.log.buffer_first() - 1),
+                    max_bytes: budget,
+                });
+                return;
+            };
+            let sent = entries.last().map(|e| e.index);
+            if probing {
+                progress.flow = Flow::Probe { paused: true };
+            } else if let Some(sent) = sent {
+                let bytes = entries.iter().map(Entry::size).sum();
+                progress.next = sent + 1;
+                progress.inflight.push_back((sent, bytes, self.now));
+                progress.inflight_bytes += bytes;
+            }
+            let commit = self.commit;
+            let term = self.term;
+            Self::send(
+                out,
+                to,
+                Message::Append {
+                    term,
+                    prev_index,
+                    prev_term,
+                    entries,
+                    commit,
+                },
+            );
+            if probing || sent.is_none() {
+                return;
+            }
+        }
+    }
+
+    fn loaded_for_peer(&mut self, to: NodeId, entries: Vec<Entry>, out: &mut Vec<Effect>) {
+        let Some(progress) = self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&to)) else {
+            return;
+        };
+        let Flow::Loading { probe } = progress.flow else {
+            return;
+        };
+        let prev_index = progress.next - 1;
+        let usable = entries.first().is_some_and(|e| e.index == progress.next);
+        match self.log.term(prev_index).filter(|_| usable) {
+            Some(prev_term) => {
+                if probe {
+                    progress.flow = Flow::Probe { paused: true };
+                } else if let Some(sent) = entries.last() {
+                    let bytes = entries.iter().map(Entry::size).sum();
+                    progress.flow = Flow::Replicate;
+                    progress.next = sent.index + 1;
+                    progress.inflight.push_back((sent.index, bytes, self.now));
+                    progress.inflight_bytes += bytes;
+                }
+                let (term, commit) = (self.term, self.commit);
+                Self::send(
+                    out,
+                    to,
+                    Message::Append {
+                        term,
+                        prev_index,
+                        prev_term,
+                        entries,
+                        commit,
+                    },
+                );
+            }
+            None => progress.probe(progress.next, false),
+        }
+        self.send_append(to, false, out);
+    }
+
+    fn advance_commit(&mut self, out: &mut Vec<Effect>) {
+        let Some(lead) = &self.lead else { return };
+        let mut matched: Vec<Index> = self
+            .membership
+            .voters()
+            .map(|id| match lead.peers.get(&id) {
+                Some(progress) => progress.matched,
+                None if id == self.cfg.id => self.persisted,
+                None => 0,
+            })
+            .collect();
+        matched.sort_unstable_by(|a, b| b.cmp(a));
+        let Some(index) = matched.get(self.membership.quorum() - 1).copied() else {
+            return;
+        };
+        if index <= self.commit || self.log.term(index) != Some(self.term) {
+            return;
+        }
+        let last = self.log.last_index();
+        let idle: Vec<NodeId> = lead
+            .peers
+            .iter()
+            .filter(|(_, p)| {
+                matches!(p.flow, Flow::Replicate) && p.next > last && p.inflight.is_empty()
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        self.commit = index;
+        self.check_reads(out);
+        for to in idle {
+            self.send_append(to, true, out);
+        }
+    }
+
+    fn register_read(&mut self, id: u64, from: Option<NodeId>, out: &mut Vec<Effect>) {
+        let Some(lead) = &mut self.lead else { return };
+        let read = Read {
+            id,
+            from,
+            index: self.commit.max(lead.first_index),
+            seq: lead.seq + 1,
+        };
+        if lead.reads.len() >= self.cfg.max_reads {
+            return Self::fail_read(&read, out);
+        }
+        lead.reads.push_back(read);
+        self.broadcast_heartbeat(out);
+        self.check_reads(out);
+    }
+
+    fn check_reads(&mut self, out: &mut Vec<Effect>) {
+        let Some(lead) = &mut self.lead else { return };
+        let quorum = self.membership.quorum();
+        while let Some(read) = lead.reads.front() {
+            let acks = 1 + self
+                .membership
+                .voters()
+                .filter(|id| lead.peers.get(id).is_some_and(|p| p.acked_seq >= read.seq))
+                .count();
+            if acks < quorum || self.commit < read.index {
+                break;
+            }
+            match read.from {
+                Some(to) => {
+                    Self::send(
+                        out,
+                        to,
+                        Message::ReadIndexReply {
+                            id: read.id,
+                            index: Some(read.index),
+                        },
+                    );
+                }
+                None => out.push(Effect::ReadReady {
+                    id: read.id,
+                    index: read.index,
+                }),
+            }
+            lead.reads.pop_front();
+        }
+    }
+
+    fn fail_read(read: &Read, out: &mut Vec<Effect>) {
+        match read.from {
+            Some(to) => Self::send(
+                out,
+                to,
+                Message::ReadIndexReply {
+                    id: read.id,
+                    index: None,
+                },
+            ),
+            None => out.push(Effect::ReadFailed { id: read.id }),
+        }
+    }
+}

@@ -1,0 +1,26 @@
+//! Consensus for the store's write log.
+//!
+//! [`core`] is the Raft protocol as a pure state machine. [`Node`] runs it
+//! against a [`LogStore`], a [`StateMachine`] and a [`Transport`].
+
+pub mod cluster;
+pub mod core;
+mod entry;
+mod machine;
+mod message;
+pub mod net;
+mod node;
+#[cfg(test)]
+mod sim;
+pub mod snapshot;
+mod storage;
+mod transport;
+mod wire;
+
+pub use entry::{Entry, Index, Member, Membership, NodeId, Payload, SnapshotMeta, Term};
+pub use machine::{MachineError, SnapshotSink, SnapshotSource, StateMachine};
+pub use message::Message;
+pub use node::{ChangeError, Export, Node, Options, ProposeError, ReadError, StartError};
+pub use storage::{Identity, LogStore, Memory, Redb, StorageError};
+pub use transport::{Reply, Transport, TransportError};
+pub use wire::WireError;

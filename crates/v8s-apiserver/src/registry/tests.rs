@@ -3,7 +3,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use v8s_api::client::{DeleteOptions, Preconditions, PropagationPolicy};
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
-use v8s_api::patch::{APPLY_PATCH_YAML, MERGE_PATCH, STRATEGIC_MERGE_PATCH};
+use v8s_api::patch::{APPLY_PATCH_YAML, JSON_PATCH, MERGE_PATCH, STRATEGIC_MERGE_PATCH};
 use v8s_api::status::{Reason, Status};
 use v8s_store::{Config, Expect, Memory, Op, Store};
 
@@ -674,6 +674,52 @@ async fn a_deleted_account_is_not_given_the_annotation() {
     account["metadata"]["annotations"] = json!({"kubernetes.io/enforce-mountable-secrets": "true"});
     let refused = f.update(&at, &account).await.unwrap_err();
     assert_eq!(refused.reason, Reason::Invalid);
+}
+
+#[tokio::test]
+async fn only_an_apply_of_what_is_missing_asks_for_the_right_to_create() {
+    let f = fixture().await;
+    let user = UserInfo {
+        name: "jane".to_owned(),
+        ..UserInfo::default()
+    };
+    let options = WriteOptions {
+        field_manager: Some("test".to_owned()),
+        ..WriteOptions::default()
+    };
+    let events = GroupVersionResource::from_static("events.k8s.io", "v1", "events");
+    for (gvr, api_version, kind) in [
+        (&CONFIGMAPS, "v1", "ConfigMap"),
+        (&events, "events.k8s.io/v1", "Event"),
+    ] {
+        let at = target(gvr, "missing");
+        let body = json!({
+            "apiVersion": api_version,
+            "kind": kind,
+            "metadata": {"name": "missing"},
+        })
+        .to_string();
+        let answer = async |content_type: &str, body: &str| {
+            let body = body.as_bytes();
+            let patch = f
+                .registry
+                .patch(&user, &at, content_type, body, None, &options);
+            patch.await.unwrap_err()
+        };
+        for content_type in [MERGE_PATCH, STRATEGIC_MERGE_PATCH] {
+            assert_eq!(answer(content_type, &body).await.code, 404, "{kind}");
+        }
+        assert_eq!(answer(JSON_PATCH, "[]").await.code, 404, "{kind}");
+        let refused = answer(APPLY_PATCH_YAML, &body).await;
+        assert_eq!(refused.code, 403, "{kind}");
+        let group = &gvr.group;
+        let expected = format!(
+            "cannot create resource \"{}\" in API group \"{group}\"",
+            gvr.resource
+        );
+        assert!(refused.message.contains(&expected), "{}", refused.message);
+        assert_eq!(f.get(&at).unwrap_err().code, 404);
+    }
 }
 
 #[tokio::test]

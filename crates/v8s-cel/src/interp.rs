@@ -211,6 +211,7 @@ impl<'p, 't> Interp<'p, 't> {
                     key,
                     value,
                     optional,
+                    ..
                 } in entries
                 {
                     let key = self.eval(key)?;
@@ -241,6 +242,7 @@ impl<'p, 't> Interp<'p, 't> {
                     key,
                     value,
                     optional,
+                    ..
                 } in fields
                 {
                     if let Some(value) = self.entry_value(value, *optional)? {

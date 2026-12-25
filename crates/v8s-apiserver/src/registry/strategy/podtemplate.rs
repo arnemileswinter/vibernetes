@@ -51,13 +51,13 @@ impl Strategy for PodTemplate {
 
     fn prepare_for_create(&self, _ctx: &Context<'_>, object: &mut Value) {
         if let Some(template) = existing_mut(object, "template") {
-            podspec::set_template_defaults(template);
+            podspec::set_template_defaults(template, None);
         }
     }
 
-    fn prepare_for_update(&self, _ctx: &Context<'_>, object: &mut Value, _old: &Value) {
+    fn prepare_for_update(&self, _ctx: &Context<'_>, object: &mut Value, old: &Value) {
         if let Some(template) = existing_mut(object, "template") {
-            podspec::set_template_defaults(template);
+            podspec::set_template_defaults(template, old.get("template"));
         }
     }
 

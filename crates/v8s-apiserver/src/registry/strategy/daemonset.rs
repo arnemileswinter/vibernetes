@@ -90,7 +90,7 @@ fn spec(object: &Value) -> &Value {
     object.get("spec").unwrap_or(&Value::Null)
 }
 
-fn set_defaults(object: &mut Value) {
+fn set_defaults(object: &mut Value, old: Option<&Value>) {
     let Some(spec) = child_mut(object, "spec") else {
         return;
     };
@@ -105,7 +105,7 @@ fn set_defaults(object: &mut Value) {
     }
     default_to(spec, "revisionHistoryLimit", 10);
     if let Some(template) = existing_mut(spec, "template") {
-        podspec::set_template_defaults(template);
+        podspec::set_template_defaults(template, old.and_then(|old| at(old, "spec/template")));
     }
 }
 
@@ -260,12 +260,12 @@ impl Strategy for DaemonSet {
 
     fn prepare_for_create(&self, _ctx: &Context<'_>, object: &mut Value) {
         remove(object, "status");
-        set_defaults(object);
+        set_defaults(object, None);
     }
 
-    fn prepare_for_update(&self, ctx: &Context<'_>, object: &mut Value, _old: &Value) {
+    fn prepare_for_update(&self, ctx: &Context<'_>, object: &mut Value, old: &Value) {
         if ctx.subresource != Some("status") {
-            set_defaults(object);
+            set_defaults(object, Some(old));
         }
     }
 

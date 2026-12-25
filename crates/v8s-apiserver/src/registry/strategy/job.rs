@@ -118,9 +118,9 @@ fn quoted_list(values: &[&str]) -> String {
 
 /// The defaults of a `JobSpec` wherever it appears: those of its pod template and of its
 /// pod failure policy.
-pub(super) fn set_spec_defaults(spec: &mut Value) {
+pub(super) fn set_spec_defaults(spec: &mut Value, old: Option<&Value>) {
     if let Some(template) = existing_mut(spec, "template") {
-        podspec::set_template_defaults(template);
+        podspec::set_template_defaults(template, old.and_then(|old| field(old, "template")));
     }
     if let Some(policy) = existing_mut(spec, "podFailurePolicy") {
         for rule in list_mut(policy, "rules") {
@@ -133,7 +133,7 @@ pub(super) fn set_spec_defaults(spec: &mut Value) {
     }
 }
 
-fn set_defaults(job: &mut Value) {
+fn set_defaults(job: &mut Value, old: Option<&Value>) {
     let labels = at(job, "spec/template/metadata/labels").cloned();
     if let Some(spec) = child_mut(job, "spec") {
         if int(spec, "completions").is_none() && int(spec, "parallelism").is_none() {
@@ -155,7 +155,7 @@ fn set_defaults(job: &mut Value) {
         };
         default_to(spec, "podReplacementPolicy", replacement);
         default_to(spec, "manualSelector", false);
-        set_spec_defaults(spec);
+        set_spec_defaults(spec, old.and_then(|old| field(old, "spec")));
     }
     if let Some(labels) = labels
         && let Some(metadata) = child_mut(job, "metadata")
@@ -1174,7 +1174,7 @@ impl Strategy for Job {
 
     fn prepare_for_create(&self, _ctx: &Context<'_>, object: &mut Value) {
         remove(object, "status");
-        set_defaults(object);
+        set_defaults(object, None);
         if let Some(spec) = existing_mut(object, "spec") {
             drop_disabled_fields(spec, None);
         }
@@ -1187,7 +1187,7 @@ impl Strategy for Job {
         if ctx.subresource == Some("status") {
             return;
         }
-        set_defaults(object);
+        set_defaults(object, Some(old));
         if let Some(spec) = existing_mut(object, "spec") {
             drop_disabled_fields(spec, old.get("spec"));
         }

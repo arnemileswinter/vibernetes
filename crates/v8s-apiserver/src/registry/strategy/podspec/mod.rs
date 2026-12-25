@@ -7,6 +7,7 @@
 
 pub(super) mod containers;
 mod defaults;
+mod disabled;
 mod options;
 mod scheduling;
 mod security;
@@ -27,7 +28,10 @@ use super::apimachinery::{
 };
 use super::resources::{self, RequirementOptions, resource_list};
 
-pub(crate) use self::defaults::{drop_disabled_fields, set_pod_defaults, set_template_defaults};
+pub(crate) use self::defaults::{set_defaults, set_pod_defaults, set_template_defaults};
+pub(crate) use self::disabled::{
+    drop_disabled_fields, drop_disabled_status_fields, drop_init_container_annotations,
+};
 pub(crate) use self::options::node_selector_has_invalid_label_value;
 pub(crate) use self::scheduling::{
     validate_affinity, validate_node_selector, validate_only_added_tolerations,
@@ -39,6 +43,7 @@ pub(crate) use self::security::{
     validate_seccomp_annotations_and_fields,
 };
 
+const CONTAINER_LISTS: [&str; 3] = ["containers", "initContainers", "ephemeralContainers"];
 const MAX_DNS_NAMESERVERS: usize = 3;
 const MAX_DNS_SEARCH_PATHS: usize = 32;
 const MAX_DNS_SEARCH_LIST_CHARS: usize = 2048;

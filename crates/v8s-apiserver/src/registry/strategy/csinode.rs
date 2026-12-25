@@ -4,8 +4,11 @@ use v8s_api::meta::validation::is_dns1123_subdomain;
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::access::{child_mut, field, int, list, opt_string, remove, string, strings};
+use super::access::{
+    child_mut, existing_mut, field, int, list, opt_string, remove, string, strings,
+};
 use super::apimachinery::{immutable, nonnegative, qualified_name};
+use super::features::CSI_VOLUME_HEALTH;
 use super::{Context, Generation, Strategy};
 
 const NODE_ID_MAX_LENGTH: usize = 256;
@@ -181,6 +184,12 @@ impl Strategy for CsiNode {
     }
 
     fn prepare_for_update(&self, _ctx: &Context<'_>, object: &mut Value, old: &Value) {
+        if !CSI_VOLUME_HEALTH
+            && field(old, "status").is_none_or(|s| list(s, "storageHealth").is_empty())
+            && let Some(status) = existing_mut(object, "status")
+        {
+            remove(status, "storageHealth");
+        }
         if list(spec(old), "driverRegistrations").is_empty()
             && let Some(spec) = child_mut(object, "spec")
         {
@@ -213,6 +222,7 @@ impl Strategy for CsiNode {
 mod tests {
     use serde_json::json;
 
+    use super::super::fixture::Fixture;
     use super::*;
 
     fn node(drivers: Value) -> Value {
@@ -289,5 +299,25 @@ mod tests {
             status(json!([{"status": "Healthy"}])),
             ["status.storageHealth[0].healthConditions[0].reason: Required value"]
         );
+    }
+
+    #[tokio::test]
+    async fn storage_health_is_not_stored() {
+        let f = Fixture::new("storage.k8s.io", "csinodes").await;
+        let mut stored = f
+            .create(json!({
+                "apiVersion": "storage.k8s.io/v1",
+                "kind": "CSINode",
+                "metadata": {"name": "n"},
+                "spec": {"drivers": []},
+            }))
+            .await
+            .unwrap();
+        stored["status"] = json!({"storageHealth": [{
+            "name": "driver.example",
+            "healthConditions": [{"status": "Healthy", "reason": "AllGood"}],
+        }]});
+        let updated = f.update(Some("status"), &stored).await.unwrap();
+        assert_eq!(updated.pointer("/status/storageHealth"), None);
     }
 }

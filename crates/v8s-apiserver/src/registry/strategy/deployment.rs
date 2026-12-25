@@ -113,7 +113,7 @@ fn validate_strategy(strategy: &Value, path: &Path) -> ErrorList {
     errors
 }
 
-fn set_defaults(object: &mut Value) {
+fn set_defaults(object: &mut Value, old: Option<&Value>) {
     let Some(spec) = child_mut(object, "spec") else {
         return;
     };
@@ -130,7 +130,7 @@ fn set_defaults(object: &mut Value) {
     default_to(spec, "revisionHistoryLimit", 10);
     default_to(spec, "progressDeadlineSeconds", 600);
     if let Some(template) = existing_mut(spec, "template") {
-        podspec::set_template_defaults(template);
+        podspec::set_template_defaults(template, old.and_then(|old| at(old, "spec/template")));
     }
 }
 
@@ -244,7 +244,7 @@ impl Strategy for Deployment {
         if let Some(spec) = existing_mut(object, "spec") {
             remove(spec, "scheduling");
         }
-        set_defaults(object);
+        set_defaults(object, None);
     }
 
     fn prepare_for_update(&self, ctx: &Context<'_>, object: &mut Value, old: &Value) {
@@ -261,7 +261,7 @@ impl Strategy for Deployment {
         if let Some(spec) = existing_mut(object, "spec") {
             remove(spec, "scheduling");
         }
-        set_defaults(object);
+        set_defaults(object, Some(old));
         let annotations = |o: &Value| at(o, "metadata/annotations").cloned();
         if !semantic_eq(object.get("spec"), old.get("spec"))
             || !semantic_eq(annotations(object).as_ref(), annotations(old).as_ref())

@@ -16,13 +16,6 @@ use super::super::podspec::{self, Options};
 use super::{SCHEDULED, metadata, spec, update_condition};
 use crate::registry::WriteOptions;
 
-const INIT_CONTAINER_ANNOTATIONS: [&str; 4] = [
-    "pod.beta.kubernetes.io/init-containers",
-    "pod.alpha.kubernetes.io/init-containers",
-    "pod.beta.kubernetes.io/init-container-statuses",
-    "pod.alpha.kubernetes.io/init-container-statuses",
-];
-
 fn validate(binding: &Value) -> ErrorList {
     let mut errors = ErrorList::new();
     let target = binding.get("target").unwrap_or(&Value::Null);
@@ -131,10 +124,8 @@ pub(super) async fn bind(
         }
         let added = map(metadata(&binding), "annotations");
         merge(&mut pod, "annotations", added);
-        if let Some(Value::Object(all)) =
-            existing_mut(&mut pod, "metadata").and_then(|m| existing_mut(m, "annotations"))
-        {
-            all.retain(|key, _| !INIT_CONTAINER_ANNOTATIONS.contains(&key.as_str()));
+        if let Some(metadata) = existing_mut(&mut pod, "metadata") {
+            podspec::drop_init_container_annotations(metadata);
         }
         merge(&mut pod, "labels", map(metadata(&binding), "labels"));
         update_condition(&mut pod, json!({"type": SCHEDULED, "status": "True"}), now);

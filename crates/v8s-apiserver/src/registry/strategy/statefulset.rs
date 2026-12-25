@@ -53,6 +53,12 @@ fn spec(object: &Value) -> &Value {
     object.get("spec").unwrap_or(&Value::Null)
 }
 
+fn drop_disabled_fields(object: &mut Value, old: Option<&Value>) {
+    if let Some(template) = object.pointer_mut("/spec/template") {
+        podspec::drop_disabled_fields(template, old.and_then(|old| at(old, "spec/template")));
+    }
+}
+
 /// Fills in the defaults of a `StatefulSet`.
 pub fn set_defaults(object: &mut Value) {
     let Some(spec) = child_mut(object, "spec") else {
@@ -77,8 +83,8 @@ pub fn set_defaults(object: &mut Value) {
     }
     default_to(spec, "replicas", 1);
     default_to(spec, "revisionHistoryLimit", 10);
-    if let Some(template) = existing_mut(spec, "template") {
-        podspec::set_template_defaults(template);
+    if let Some(pod) = spec.pointer_mut("/template/spec") {
+        podspec::set_defaults(pod);
     }
     for claim in list_mut(spec, "volumeClaimTemplates") {
         if let Some(claim_spec) = child_mut(claim, "spec") {
@@ -373,11 +379,13 @@ impl Strategy for StatefulSet {
 
     fn prepare_for_create(&self, _ctx: &Context<'_>, object: &mut Value) {
         remove(object, "status");
+        drop_disabled_fields(object, None);
         set_defaults(object);
     }
 
-    fn prepare_for_update(&self, ctx: &Context<'_>, object: &mut Value, _old: &Value) {
+    fn prepare_for_update(&self, ctx: &Context<'_>, object: &mut Value, old: &Value) {
         if ctx.subresource != Some("status") {
+            drop_disabled_fields(object, Some(old));
             set_defaults(object);
         }
     }

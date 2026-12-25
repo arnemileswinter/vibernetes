@@ -11,6 +11,8 @@ use v8s_api::status::Status;
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
+use super::access::{existing_mut, remove};
+use super::features::CONDITIONAL_AUTHORIZATION;
 use super::{Context, Strategy};
 use crate::authn::UserInfo;
 use crate::authz::{Attributes, Authorizer, Decision};
@@ -99,8 +101,13 @@ fn selector(
     terms.join(",")
 }
 
-/// Checks that the spec asks about exactly one of a resource and a path.
-pub(super) fn spec_errors(kind: &str, object: &Value) -> Result<(), Status> {
+/// Checks that the spec asks about exactly one of a resource and a path. The options that
+/// only conditional authorization reads are dropped first, so that the answer does not
+/// repeat them as if they had been taken into account.
+pub(super) fn spec_errors(kind: &str, object: &mut Value) -> Result<(), Status> {
+    if !CONDITIONAL_AUTHORIZATION && let Some(spec) = existing_mut(object, "spec") {
+        remove(spec, "authorizationOptions");
+    }
     let spec = object.get("spec").cloned().unwrap_or_default();
     let resource = spec.get("resourceAttributes").is_some_and(Value::is_object);
     let path = spec
@@ -309,5 +316,39 @@ mod tests {
         assert_eq!(selector(&attributes, "fieldSelector", field_term), "a=b");
         let attributes = json!({"fieldSelector": {"rawSelector": "a!=b"}});
         assert_eq!(selector(&attributes, "fieldSelector", field_term), "a!=b");
+    }
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::super::fixture::Fixture;
+    use super::*;
+
+    #[tokio::test]
+    async fn authorization_options_are_not_echoed() {
+        let attributes = json!({"verb": "get", "resource": "pods", "namespace": "default"});
+        let options = json!({"handledDecisionTypes": ["Allow", "Deny", "NoOpinion"]});
+        for (resource, kind) in [
+            ("subjectaccessreviews", "SubjectAccessReview"),
+            ("localsubjectaccessreviews", "LocalSubjectAccessReview"),
+            ("selfsubjectaccessreviews", "SelfSubjectAccessReview"),
+        ] {
+            let f = Fixture::new(GROUP, resource).await;
+            let mut review = json!({
+                "apiVersion": "authorization.k8s.io/v1",
+                "kind": kind,
+                "metadata": {},
+                "spec": {"resourceAttributes": attributes, "authorizationOptions": options},
+            });
+            if kind != "SelfSubjectAccessReview" {
+                review["spec"]["user"] = "jane".into();
+            }
+            if kind == "LocalSubjectAccessReview" {
+                review["metadata"]["namespace"] = "default".into();
+            }
+            let answer = f.create(review).await.unwrap();
+            assert_eq!(answer["spec"].get("authorizationOptions"), None, "{kind}");
+            assert_eq!(answer["spec"]["resourceAttributes"], attributes, "{kind}");
+        }
     }
 }

@@ -81,7 +81,7 @@ fn spec(object: &Value) -> &Value {
     object.get("spec").unwrap_or(&Value::Null)
 }
 
-fn set_defaults(object: &mut Value) {
+fn set_defaults(object: &mut Value, old: Option<&Value>) {
     let Some(spec) = child_mut(object, "spec") else {
         return;
     };
@@ -94,7 +94,10 @@ fn set_defaults(object: &mut Value) {
     if let Some(job_spec) =
         existing_mut(spec, "jobTemplate").and_then(|template| existing_mut(template, "spec"))
     {
-        job::set_spec_defaults(job_spec);
+        job::set_spec_defaults(
+            job_spec,
+            old.and_then(|old| at(old, "spec/jobTemplate/spec")),
+        );
     }
 }
 
@@ -291,7 +294,7 @@ impl Strategy for CronJob {
 
     fn prepare_for_create(&self, _ctx: &Context<'_>, object: &mut Value) {
         remove(object, "status");
-        set_defaults(object);
+        set_defaults(object, None);
         drop_disabled_fields(object, None);
     }
 
@@ -299,7 +302,7 @@ impl Strategy for CronJob {
         if ctx.subresource == Some("status") {
             return;
         }
-        set_defaults(object);
+        set_defaults(object, Some(old));
         drop_disabled_fields(object, Some(old));
     }
 

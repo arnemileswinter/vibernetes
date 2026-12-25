@@ -218,6 +218,9 @@ name.
 The name of a node that has not joined yet is free. Whoever has a token that is
 good for it can take it first, and the real machine is then denied. A token
 limited to the node's own name leaves only the holder of that one token able to.
+With tokens for any name at most 256 machines join under new names in a day
+(`TooManyNewNodes`): `node allow <name>` lets a further one in. A name nothing is
+left of, no Node and no valid certificate, is dropped and free again.
 
 Deleting a Node object takes nothing from a node: it registers again, as
 upstream.

@@ -93,6 +93,8 @@ pub struct KeyRequest<'a> {
     pub by_node: bool,
     /// When it was asked for, in seconds since the epoch.
     pub asked: i64,
+    /// Whether the token it was asked for with is for certain nodes, this one among them.
+    pub named: bool,
     /// The host names and addresses the certificate is to name.
     pub dns_names: &'a [String],
     pub ip_addresses: &'a [IpAddr],
@@ -276,12 +278,18 @@ pub(crate) fn key_request<'a>(
     };
     let requester = csr.spec.username.as_deref().unwrap_or_default();
     let created = csr.metadata.creation_timestamp.as_ref();
+    let names = csr
+        .spec
+        .extra
+        .as_ref()
+        .and_then(|extra| extra.get(NODE_NAMES_EXTRA));
     Some(KeyRequest {
         node,
         role,
         key_pin: &request.key_pin,
         by_node: requester.strip_prefix(NODE_USER_PREFIX) == Some(node),
         asked: created.map_or(0, |created| created.0.as_second()),
+        named: names.is_some_and(|names| names.iter().any(|name| name == node)),
         dns_names: &request.dns_names,
         ip_addresses: &request.ip_addresses,
     })

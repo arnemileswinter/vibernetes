@@ -30,9 +30,15 @@ const PREFIX: &[u8] = b"vibernetes/node/";
 /// Keys a node holds at once in one role. A renewal adds one, and the one before it goes
 /// when its certificate has expired, or when there are more than this.
 const KEYS_PER_ROLE: usize = 8;
-/// Names that machines may hold at once under which no Node is registered. Whoever has a
-/// token for any name could otherwise take names without end.
-const MAX_UNREGISTERED: usize = 256;
+/// Names of which nothing was recorded that machines may take within [`NEW_FOR`] with
+/// tokens for any name. Whoever has such a token could otherwise take names without end.
+const MAX_NEW: usize = 256;
+const NEW_FOR: i64 = 24 * 3600;
+/// How long a record is kept at least after an operator changed it, in seconds: as long as
+/// the longest token lives that it says has ended.
+const CHANGE_KEPT: i64 = 366 * 24 * 3600;
+/// Records dropped at most when a name is taken: more than one, so that they grow fewer.
+const DROPPED_AT_ONCE: usize = 16;
 /// Attempts at a change that others make at the same time.
 const ATTEMPTS: u32 = 20;
 const RETRY: Duration = Duration::from_millis(50);
@@ -113,6 +119,10 @@ struct Record {
     /// up to then is the former holder's.
     #[serde(default)]
     since: i64,
+    /// When a machine took the name, of which nothing was recorded, with a token for any;
+    /// zero when it came by it otherwise.
+    #[serde(default)]
+    taken: i64,
 }
 
 /// A request for a certificate over a key, as far as the name's record decides it.
@@ -126,6 +136,8 @@ pub struct KeyRequest<'a> {
     pub by_node: bool,
     /// When it was asked for, in seconds since the epoch.
     pub asked: i64,
+    /// Whether the token it was asked for with is for certain nodes, this one among them.
+    pub named: bool,
     /// The host names and addresses the certificate is to name.
     pub dns_names: &'a [String],
     pub ip_addresses: &'a [IpAddr],
@@ -386,13 +398,14 @@ fn given_up(record: Record, member: u64) -> Option<Record> {
     })
 }
 
-fn too_many() -> Verdict {
+fn too_many(node: &str) -> Verdict {
     Verdict::Refused(Refusal {
-        reason: "TooManyUnregisteredNodes",
+        reason: "TooManyNewNodes",
         message: format!(
-            "{MAX_UNREGISTERED} machines have joined and are no Node of the cluster. `vibernetes \
-             node list` on a server names them; `vibernetes node forget <name>` ends what is \
-             not yours. If you know nothing of them, a join token was misused: delete it"
+            "{MAX_NEW} machines have joined under new names within a day, with tokens for any \
+             name. `vibernetes node allow {node}` on a server lets this one in all the same, \
+             and a token made with `--node-name` is not limited so. If `vibernetes node list` \
+             has names that are not yours, a join token was misused: delete it"
         ),
     })
 }
@@ -415,18 +428,37 @@ impl NodeIdentities<'_> {
         self.0.stored("", "nodes", "", name).is_some()
     }
 
-    /// Whether no other machine may take a name of which nothing is recorded. A name
-    /// whose certificates have all ended counts no more.
+    /// Whether no other machine may take a name of which nothing is recorded with a token
+    /// for any. Whether the names that were taken are those of Nodes does not matter: a
+    /// machine that joined makes its own.
     fn is_full(&self) -> Result<bool, LookupError> {
-        let now = now().unix();
-        let is_client = |key: &Key| key.role == KeyRole::Client && key.until >= now;
-        let unregistered = all(self.0.store())?.into_iter().filter(|(name, record)| {
-            let bound = record.as_ref().is_ok_and(|record| {
-                record.state == State::Bound && record.keys.iter().any(is_client)
-            });
-            bound && !self.is_registered(name)
+        let since = now().unix() - NEW_FOR;
+        let mut records = all(self.0.store())?;
+        records.retain(|(_, record)| {
+            let record = record.as_ref();
+            record.is_ok_and(|record| record.state == State::Bound && record.taken > since)
         });
-        Ok(unregistered.take(MAX_UNREGISTERED).count() == MAX_UNREGISTERED)
+        Ok(records.len() >= MAX_NEW)
+    }
+
+    /// Drops records that say nothing any more: every certificate has ended, and there is
+    /// no Node. Where nodes come and go under ever new names they would only grow.
+    async fn drop_ended(&self) -> Result<(), Status> {
+        let now = now().unix();
+        let ended = |record: &Record| {
+            record.state == State::Bound
+                && record.keys.iter().all(|key| key.until < now)
+                && record.since < now - CHANGE_KEPT
+        };
+        let records = all(self.0.store()).map_err(Status::internal_error)?;
+        let names = records
+            .into_iter()
+            .filter(|(name, record)| record.as_ref().is_ok_and(ended) && !self.is_registered(name))
+            .map(|(name, _)| name);
+        for name in names.take(DROPPED_AT_ONCE) {
+            self.drop_if(&name, ended).await?;
+        }
+        Ok(())
     }
 
     /// Whether `pin` is a key of the node in that role now. A name without a record has
@@ -490,7 +522,7 @@ impl NodeIdentities<'_> {
     pub fn check(&self, request: &KeyRequest<'_>) -> Result<Verdict, LookupError> {
         Ok(match self.record(request.node)? {
             Some(record) => record.verdict(request),
-            None if self.is_full()? => too_many(),
+            None if !request.named && self.is_full()? => too_many(request.node),
             None => Verdict::Unknown,
         })
     }
@@ -636,13 +668,17 @@ impl NodeIdentities<'_> {
             }));
         }
         let known = self.record(request.node).map_err(Status::internal_error)?;
-        let full = known.is_none() && self.is_full().map_err(Status::internal_error)?;
+        let is_new = known.is_none();
+        let full = is_new && !request.named && self.is_full().map_err(Status::internal_error)?;
+        if is_new && let Err(error) = self.drop_ended().await {
+            tracing::warn!(%error, "cannot drop the records of nodes that are gone");
+        }
         self.change(request.node, Unreadable::Refuse, |record| {
             if record.is_none() && request.role != KeyRole::Client {
                 return (None, not_joined(request.node));
             }
             if record.is_none() && full {
-                return (None, too_many());
+                return (None, too_many(request.node));
             }
             // The first key binds a name of which nothing is recorded, whoever asks.
             let verdict = record
@@ -651,8 +687,12 @@ impl NodeIdentities<'_> {
             if verdict != Verdict::Fits {
                 return (None, verdict);
             }
-            let mut record = record.unwrap_or_default();
-            record.bind(request, until, now().unix());
+            let now = now().unix();
+            let mut record = record.unwrap_or_else(|| Record {
+                taken: if request.named { 0 } else { now },
+                ..Record::default()
+            });
+            record.bind(request, until, now);
             (Some(record), Verdict::Fits)
         })
         .await
@@ -917,6 +957,7 @@ mod tests {
             pin,
             by_node: false,
             asked: now().unix() + 1,
+            named: false,
             dns_names: &[],
             ip_addresses: &[],
         }
@@ -1294,37 +1335,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn names_without_a_node_are_not_taken_without_end() {
+    async fn new_names_are_not_taken_without_end() {
         let registry = registry();
         let nodes = registry.node_identities();
-        for n in 0..MAX_UNREGISTERED {
+        for n in 0..MAX_NEW {
             let name = format!("p{n}");
             assert_eq!(refused(&registry, &joining(&name, ONE)).await, None);
         }
-        let full = Some("TooManyUnregisteredNodes");
+        let full = Some("TooManyNewNodes");
         assert_eq!(refused(&registry, &joining("n1", ONE)).await, full);
         let checked = nodes.check(&joining("n1", ONE)).unwrap();
         assert!(matches!(checked, Verdict::Refused(_)));
-        // Who has a name keeps and renews it, and what an operator allowed is let in.
-        assert_eq!(refused(&registry, &renewing("p0", TWO)).await, None);
-        nodes.allow("n2", &NOBODY).await.unwrap();
-        assert_eq!(refused(&registry, &joining("n2", ONE)).await, None);
-
-        // Each that becomes a Node, or is forgotten, makes room for one.
+        // To call itself a Node makes no room for another one.
         for name in ["p0", "p1"] {
             register(&registry, name, true).await;
         }
-        assert_eq!(refused(&registry, &joining("n1", ONE)).await, None);
-        assert_eq!(refused(&registry, &joining("n3", ONE)).await, full);
-        nodes.forget("p2", &NOBODY).await.unwrap();
-        assert_eq!(refused(&registry, &joining("n3", ONE)).await, None);
+        assert_eq!(refused(&registry, &joining("n1", ONE)).await, full);
 
-        // So does one whose certificates have ended.
-        let mut ended = nodes.record("p3").unwrap().unwrap();
-        ended.keys[0].until = 0;
-        write(&registry, "p3", &ended).await;
+        // Who has a name keeps and renews it. What an operator allowed, or made a token
+        // for by name, is let in.
+        assert_eq!(refused(&registry, &renewing("p0", TWO)).await, None);
+        nodes.allow("n2", &NOBODY).await.unwrap();
+        assert_eq!(refused(&registry, &joining("n2", ONE)).await, None);
+        let named = KeyRequest {
+            named: true,
+            ..joining("n3", ONE)
+        };
+        assert_eq!(nodes.check(&named).unwrap(), Verdict::Unknown);
+        assert_eq!(refused(&registry, &named).await, None);
+        assert_eq!(refused(&registry, &joining("n1", ONE)).await, full);
+
+        // One that is forgotten makes room for one, and so does one of yesterday.
+        nodes.forget("p2", &NOBODY).await.unwrap();
+        assert_eq!(refused(&registry, &joining("n1", ONE)).await, None);
+        assert_eq!(refused(&registry, &joining("n4", ONE)).await, full);
+        let mut earlier = nodes.record("p3").unwrap().unwrap();
+        earlier.taken -= NEW_FOR;
+        write(&registry, "p3", &earlier).await;
         assert_eq!(refused(&registry, &joining("n4", ONE)).await, None);
         assert_eq!(refused(&registry, &joining("n5", ONE)).await, full);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_is_gone_for_good_leaves_no_record() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        register(&registry, "off", true).await;
+        for name in ["gone", "off", "young", "changed"] {
+            assert_eq!(refused(&registry, &joining(name, ONE)).await, None);
+            let mut record = nodes.record(name).unwrap().unwrap();
+            if name != "young" {
+                record.keys[0].until = now().unix() - 1;
+            }
+            if name == "changed" {
+                record.since = now().unix() - 60;
+            }
+            write(&registry, name, &record).await;
+        }
+        nodes.revoke("revoked").await.unwrap();
+        assert_eq!(refused(&registry, &joining("next", ONE)).await, None);
+        let names: Vec<_> = states(&registry)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["changed", "next", "off", "revoked", "young"]);
     }
 
     #[tokio::test]

@@ -35,8 +35,9 @@ this: a node whose object is deleted registers again. The name of a server of th
 control plane is its own until `vibernetes member remove`.
 
 forget drops the record of a machine that is no Node any more, or never became
-one. At most 256 of these may hold a name at a time; more machines join only
-after some are forgotten, or their certificates have ended.
+one. The record of a machine whose Node was deleted goes by itself after its
+certificates have ended. With tokens for any name at most 256 machines join
+under new names in a day; allow lets one more in, by name.
 
   --data-dir=<dir>  state directory (default /var/lib/vibernetes)";
 

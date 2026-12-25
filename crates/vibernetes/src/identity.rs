@@ -282,6 +282,7 @@ mod tests {
             pin: &[key; 48],
             by_node: false,
             asked: i64::MAX,
+            named: false,
             dns_names: &[],
             ip_addresses: &[],
         };

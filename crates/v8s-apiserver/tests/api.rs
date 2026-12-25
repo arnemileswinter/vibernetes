@@ -245,6 +245,7 @@ impl Server {
             pin,
             by_node: true,
             asked: i64::MAX,
+            named: false,
             dns_names: &[],
             ip_addresses: &[],
         };

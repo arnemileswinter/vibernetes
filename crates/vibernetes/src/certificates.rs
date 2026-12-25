@@ -68,6 +68,7 @@ fn recorded<'a>(request: &KeyRequest<'a>) -> record::KeyRequest<'a> {
         pin: request.key_pin,
         by_node: request.by_node,
         asked: request.asked,
+        named: request.named,
         dns_names: request.dns_names,
         ip_addresses: request.ip_addresses,
     }

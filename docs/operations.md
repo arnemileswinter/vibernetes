@@ -670,9 +670,10 @@ on the server; the message says what helps. The reasons:
   again, which the unit does after 5 s; delete an old request that waits for
   `kubectl certificate approve` instead of approving it. If every new request is
   denied so, the clocks of the servers differ.
-- `TooManyUnregisteredNodes`: 256 machines hold names under which no Node is
-  registered. `vibernetes node list` marks them `no Node object`; `vibernetes node
-  forget <name>` drops one. If they are not yours, delete the join token first.
+- `TooManyNewNodes`: 256 machines have joined under new names within a day with
+  tokens for any name. If they are yours, `vibernetes node allow <name>` lets this
+  one in, and tokens made with `--node-name` are not limited so. If not, delete
+  the join token, then `node revoke` the names.
 - `NodeIsServer`: the name is that of a server's machine. Give the agent another
   `--node-name`.
 - `NodeNameNotAllowed`: the token is for other nodes.

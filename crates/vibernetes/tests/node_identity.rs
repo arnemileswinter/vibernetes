@@ -58,6 +58,7 @@ async fn refused(registry: &Registry, node: &str, key: u8) -> Option<&'static st
         pin: &[key; 48],
         by_node: false,
         asked: i64::MAX,
+        named: false,
         dns_names: &[],
         ip_addresses: &[],
     };

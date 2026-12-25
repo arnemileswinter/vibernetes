@@ -2,7 +2,6 @@
 //! applied through the same strategy hooks built-in resources use.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use v8s_api::ident::GroupResource;
@@ -13,13 +12,14 @@ use v8s_api::schema::{
 use v8s_api::status::Status;
 use v8s_api::status::field::{Error, ErrorList, ErrorType, Path};
 use v8s_api::time::Time;
+use v8s_api::value::{go_json, go_print};
 
 use super::cel_schema::Place;
-use super::jsonpath::{JsonPath, print};
+use super::jsonpath::JsonPath;
 use super::rules::Rules;
 use super::types::{Column, Definition, Scale, Version};
 use super::warnings;
-use crate::registry::strategy::{Context, CustomColumn, Strategy};
+use crate::registry::strategy::{Context, CustomColumn, Strategy, human_duration};
 use crate::registry::{Conversion, ConvertFuture, Target};
 
 const NAME_DESCRIPTION: &str = "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names";
@@ -214,75 +214,18 @@ impl ScalePaths {
 
 struct Cell {
     kind: String,
-    path: Option<JsonPath>,
-}
-
-/// How long ago `seconds` was, the way `kubectl get` shows an age.
-fn human_duration(seconds: i64) -> String {
-    let minutes = seconds / 60;
-    let hours = minutes / 60;
-    let days = hours / 24;
-    if seconds < -1 {
-        "<invalid>".to_owned()
-    } else if seconds < 0 {
-        "0s".to_owned()
-    } else if seconds < 120 {
-        format!("{seconds}s")
-    } else if minutes < 10 {
-        match seconds % 60 {
-            0 => format!("{minutes}m"),
-            s => format!("{minutes}m{s}s"),
-        }
-    } else if minutes < 180 {
-        format!("{minutes}m")
-    } else if hours < 8 {
-        match minutes % 60 {
-            0 => format!("{hours}h"),
-            m => format!("{hours}h{m}m"),
-        }
-    } else if hours < 48 {
-        format!("{hours}h")
-    } else if hours < 24 * 8 {
-        match hours % 24 {
-            0 => format!("{days}d"),
-            h => format!("{days}d{h}h"),
-        }
-    } else if hours < 24 * 365 * 2 {
-        format!("{days}d")
-    } else if hours < 24 * 365 * 8 {
-        match days % 365 {
-            0 => format!("{}y", days / 365),
-            d => format!("{}y{d}d", days / 365),
-        }
-    } else {
-        format!("{}y", days / 365)
-    }
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or_default()
+    path: JsonPath,
 }
 
 impl Cell {
-    fn of(&self, object: &Value, now: i64) -> Value {
-        let Some(path) = &self.path else {
+    fn of(&self, object: &Value, now: Time) -> Value {
+        let Some(value) = self.path.first(object) else {
             return Value::Null;
         };
-        let found = path.find(object);
-        let Some(first) = found.first() else {
-            return Value::Null;
-        };
-        match (self.kind.as_str(), first) {
-            ("string", _) => found
-                .iter()
-                .map(|value| print(value))
-                .collect::<Vec<_>>()
-                .join(" ")
-                .into(),
+        match (self.kind.as_str(), value) {
+            ("string", Value::Null) => "<no value>".into(),
+            ("string", Value::Array(_) | Value::Object(_)) => go_json(value).into(),
+            ("string", _) => go_print(value).into(),
             ("integer", Value::Number(n)) => n
                 .as_i64()
                 .or_else(|| {
@@ -293,11 +236,16 @@ impl Cell {
                     n.as_f64().map(|f| f as i64)
                 })
                 .map_or(Value::Null, Value::from),
-            ("number", Value::Number(n)) => n.as_f64().map_or(Value::Null, Value::from),
-            ("boolean", Value::Bool(_)) => (*first).clone(),
-            ("date", Value::String(text)) => match text.parse::<Time>() {
-                Ok(time) => human_duration(now - time.unix()).into(),
-                Err(_) => "<invalid>".into(),
+            ("number", Value::Number(_)) | ("boolean", Value::Bool(_)) => value.clone(),
+            ("date", Value::String(text)) => match text.as_str() {
+                "" | "null" | "0001-01-01T00:00:00Z" => "<unknown>".into(),
+                text => text
+                    .parse::<Time>()
+                    .map_or_else(
+                        |_| "<invalid>".to_owned(),
+                        |time| human_duration(now.unix() - time.unix()),
+                    )
+                    .into(),
             },
             _ => Value::Null,
         }
@@ -353,6 +301,7 @@ fn has_default(schema: &Value) -> bool {
             .any(|key| schema.get(*key).is_some_and(has_default))
 }
 
+/// The columns up to the first whose path is malformed.
 fn columns_of<S>(version: &Version<S>) -> (Vec<CustomColumn>, Vec<Cell>) {
     let default = [Column {
         name: "Age".to_owned(),
@@ -375,16 +324,27 @@ fn columns_of<S>(version: &Version<S>) -> (Vec<CustomColumn>, Vec<Cell>) {
     }];
     let mut cells = Vec::new();
     for column in declared {
+        let Ok(path) = JsonPath::parse(&column.json_path) else {
+            break;
+        };
+        let description = if column.description.is_empty() {
+            format!(
+                "Custom resource definition column (in JSONPath format): {}",
+                column.json_path
+            )
+        } else {
+            column.description.clone()
+        };
         columns.push(CustomColumn {
             name: column.name.clone(),
             kind: column.kind.clone(),
             format: column.format.clone(),
-            description: column.description.clone(),
+            description,
             priority: column.priority,
         });
         cells.push(Cell {
             kind: column.kind.clone(),
-            path: JsonPath::parse(&column.json_path).ok(),
+            path,
         });
     }
     (columns, cells)
@@ -662,7 +622,7 @@ impl Strategy for CustomResource {
     }
 
     fn cells(&self, object: &Value) -> Vec<Value> {
-        let now = unix_now();
+        let now = crate::registry::now();
         self.cells.iter().map(|cell| cell.of(object, now)).collect()
     }
 
@@ -771,30 +731,123 @@ impl Strategy for CustomResource {
 
 #[cfg(test)]
 mod tests {
-    use super::human_duration;
+    use super::*;
+
+    fn cell(kind: &str, path: &str, object: &Value) -> Value {
+        let now = "2001-01-02T12:30:00Z".parse().unwrap();
+        let path = JsonPath::parse(path).unwrap();
+        let kind = kind.to_owned();
+        Cell { kind, path }.of(object, now)
+    }
+
+    /// The table of upstream's `Test_cellForJSONValue` (v1.38), and what a string column
+    /// shows of other values.
+    #[test]
+    fn cells_show_values_of_their_type() {
+        let cases = [
+            ("integer", json!(42), json!(42)),
+            ("integer", json!(3.25), json!(3)),
+            ("integer", json!(true), Value::Null),
+            ("integer", json!("foo"), Value::Null),
+            ("number", json!(42), json!(42)),
+            ("number", json!(3.25), json!(3.25)),
+            ("number", json!(true), Value::Null),
+            ("number", json!("foo"), Value::Null),
+            ("boolean", json!(42), Value::Null),
+            ("boolean", json!(3.25), Value::Null),
+            ("boolean", json!(true), json!(true)),
+            ("boolean", json!("foo"), Value::Null),
+            ("string", json!("foo"), json!("foo")),
+            ("string", json!(42), json!("42")),
+            ("string", json!(2.0), json!("2")),
+            ("string", json!(1e21), json!("1e+21")),
+            ("string", json!(true), json!("true")),
+            (
+                "string",
+                json!({"a": ["<b>"]}),
+                json!(r#"{"a":["\u003cb\u003e"]}"#),
+            ),
+            ("string", Value::Null, json!("<no value>")),
+            ("date", json!(42), Value::Null),
+            ("date", json!(3.25), Value::Null),
+            ("date", json!(true), Value::Null),
+            ("date", json!("2001-01-02T00:00:00Z"), json!("12h")),
+            ("date", json!("2001-01-03T00:00:00Z"), json!("<invalid>")),
+            ("date", json!("soon"), json!("<invalid>")),
+            ("date", json!(""), json!("<unknown>")),
+            ("unknown", json!("foo"), Value::Null),
+        ];
+        for (kind, value, expected) in cases {
+            let object = json!({"v": value});
+            assert_eq!(cell(kind, ".v", &object), expected, "{kind} {object}");
+        }
+    }
+
+    /// The tables of upstream's `Test_convertor_ConvertToTable` (v1.38).
+    #[test]
+    fn cells_show_the_first_value_found() {
+        let object = json!({"spec": {
+            "servers": [{"hosts": ["foo"]}, {"hosts": ["bar", "baz"]}],
+            "foo": [{"bar": [1]}, {"bar": [2, 3]}],
+        }});
+        let null = Value::Null;
+        let cases = [
+            ("string", ".spec.servers[0].hosts[0]", json!("foo")),
+            ("string", ".spec.servers[0].hosts", json!(r#"["foo"]"#)),
+            (
+                "string",
+                ".spec.servers[1].hosts",
+                json!(r#"["bar","baz"]"#),
+            ),
+            ("string", ".spec.servers[*].hosts", json!(r#"["foo"]"#)),
+            ("string", ".spec.foo[0].bar[0]", json!("1")),
+            ("string", ".spec.foo[0].bar", json!("[1]")),
+            ("string", ".spec.foo[1].bar", json!("[2,3]")),
+            ("string", ".spec.foo[*].bar", json!("[1]")),
+            ("integer", ".spec.foo[0].bar[0]", json!(1)),
+            ("integer", ".spec.foo[0].bar", null.clone()),
+            ("integer", ".spec.foo[1].bar", null.clone()),
+            ("integer", ".spec.foo[*].bar", null.clone()),
+            ("string", ".spec.missing", null.clone()),
+            ("string", ".spec.foo[5].bar", null),
+        ];
+        for (kind, path, expected) in cases {
+            assert_eq!(cell(kind, path, &object), expected, "{kind} {path}");
+        }
+    }
 
     #[test]
-    fn ages_read_like_kubectl_prints_them() {
-        let cases = [
-            (-5, "<invalid>"),
-            (-1, "0s"),
-            (0, "0s"),
-            (119, "119s"),
-            (120, "2m"),
-            (125, "2m5s"),
-            (600, "10m"),
-            (3 * 3600, "3h"),
-            (3 * 3600 + 120, "3h2m"),
-            (8 * 3600 + 120, "8h"),
-            (48 * 3600, "2d"),
-            (49 * 3600, "2d1h"),
-            (8 * 24 * 3600, "8d"),
-            (2 * 365 * 24 * 3600, "2y"),
-            (2 * 365 * 24 * 3600 + 24 * 3600, "2y1d"),
-            (8 * 365 * 24 * 3600 + 24 * 3600, "8y"),
-        ];
-        for (seconds, expected) in cases {
-            assert_eq!(human_duration(seconds), expected, "{seconds}");
-        }
+    fn a_malformed_path_ends_the_columns() {
+        let column = |name: &str, path: &str, description: &str| Column {
+            name: name.to_owned(),
+            kind: "string".to_owned(),
+            json_path: path.to_owned(),
+            description: description.to_owned(),
+            ..Column::default()
+        };
+        let version = Version::<Value> {
+            additional_printer_columns: vec![
+                column("A", ".a", ""),
+                column("B", ".b", "What b says."),
+                column("C", ".c[", ""),
+                column("D", ".d", ""),
+            ],
+            ..Version::default()
+        };
+        let (columns, cells) = columns_of(&version);
+        let columns: Vec<_> = columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.description.as_str()))
+            .collect();
+        let of_a = "Custom resource definition column (in JSONPath format): .a";
+        assert_eq!(
+            columns,
+            [
+                ("Name", NAME_DESCRIPTION),
+                ("A", of_a),
+                ("B", "What b says.")
+            ]
+        );
+        assert_eq!(cells.len(), 2);
     }
 }

@@ -69,6 +69,19 @@ pub fn to_canonical_bytes(value: &Value) -> Bytes {
     out.into()
 }
 
+/// A value as Go's `fmt` prints it with `%v`: texts bare, `map[a:1 b:[x y]]`.
+#[must_use]
+pub fn go_print(value: &Value) -> String {
+    gofmt::print_value(value)
+}
+
+/// A value as Go's `encoding/json` writes it: like the canonical JSON, with `<`, `>`, `&`,
+/// U+2028 and U+2029 escaped.
+#[must_use]
+pub fn go_json(value: &Value) -> String {
+    gofmt::json(value)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

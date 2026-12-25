@@ -145,7 +145,7 @@ fn container_request(
     container: &ContainerDeviceRequests,
     resource: &str,
     class: &Class,
-    reusable: &[Option<ExtendedRequest>],
+    reusable: &[(usize, ExtendedRequest)],
 ) -> (Option<ExtendedRequest>, Vec<RequestMapping>) {
     let mut mappings = Vec::new();
     let wanted = container
@@ -161,7 +161,7 @@ fn container_request(
         request: request.to_owned(),
     };
     let mut sum = 0i64;
-    for request in reusable.iter().flatten() {
+    for (_, request) in reusable {
         sum = sum.saturating_add(request.count);
         mappings.push(mapping(&request.name));
         if sum >= *wanted {
@@ -180,52 +180,59 @@ fn container_request(
 
 /// The requests of the claim for these resources and which container uses which. Init
 /// containers that run one after the other share the largest of their requests and
-/// what the containers that outlive them hold.
+/// what the containers that outlive them hold. `None` for more requests than a claim can
+/// have devices: each asks for one at least.
 fn extended_requests(
     containers: &[ContainerDeviceRequests],
     resources: &[(&str, &Class)],
-) -> (Vec<ExtendedRequest>, Vec<RequestMapping>) {
+) -> Option<(Vec<ExtendedRequest>, Vec<RequestMapping>)> {
     let mut requests = Vec::new();
     let mut mappings = Vec::new();
     for (resource, class) in resources {
-        let mut long_lived: Vec<Option<ExtendedRequest>> = vec![None; containers.len()];
+        let mut long_lived: Vec<(usize, ExtendedRequest)> = Vec::new();
         for (index, container) in containers.iter().enumerate() {
             if !container.short_lived {
                 let (request, mapped) = container_request(index, container, resource, class, &[]);
-                long_lived[index] = request;
+                long_lived.extend(request.map(|request| (index, request)));
                 mappings.extend(mapped);
+                if requests.len() + long_lived.len() > MAX_DEVICES_PER_CLAIM {
+                    return None;
+                }
             }
         }
         let mut largest: Option<ExtendedRequest> = None;
-        let mut names = Vec::new();
+        let mut own = Vec::new();
         let mut short_lived = Vec::new();
         for (index, container) in containers.iter().enumerate() {
             if container.short_lived {
-                let reusable = &long_lived[index..];
+                let later = long_lived.partition_point(|(at, _)| *at < index);
+                let reusable = &long_lived[later..];
                 let (request, mapped) =
                     container_request(index, container, resource, class, reusable);
+                short_lived.extend(mapped);
                 if let Some(request) = request {
-                    names.push(request.name.clone());
+                    // Its mapping comes after those of what it reuses.
+                    own.push(short_lived.len() - 1);
                     if largest.as_ref().is_none_or(|l| l.count < request.count) {
                         largest = Some(request);
                     }
                 }
-                short_lived.extend(mapped);
             }
         }
         if let Some(largest) = &largest {
-            for mapping in &mut short_lived {
-                if names.contains(&mapping.request) {
-                    mapping.request.clone_from(&largest.name);
-                }
+            for index in own {
+                short_lived[index].request.clone_from(&largest.name);
             }
         }
         requests.extend(largest);
-        requests.extend(long_lived.into_iter().flatten());
+        requests.extend(long_lived.into_iter().map(|(_, request)| request));
         mappings.extend(short_lived);
+        if requests.len() > MAX_DEVICES_PER_CLAIM {
+            return None;
+        }
     }
     requests.sort_by(|a, b| a.name.cmp(&b.name));
-    (requests, mappings)
+    Some((requests, mappings))
 }
 
 /// What placing the pod on a node does to one of its claims.
@@ -525,7 +532,16 @@ impl State {
         if by_devices.is_empty() {
             return Ok(None);
         }
-        let (requests, mappings) = extended_requests(&extended.containers, &by_devices);
+        let Some((requests, mappings)) = extended_requests(&extended.containers, &by_devices)
+        else {
+            return Err(Rejection::failed(
+                Plugin::DynamicResources,
+                format!(
+                    "the pod's extended resources take more than the claim limit of \
+                     {MAX_DEVICES_PER_CLAIM} devices"
+                ),
+            ));
+        };
         let mut spec = ClaimSpec {
             name: extended.claim_name.clone(),
             ..ClaimSpec::default()
@@ -851,5 +867,67 @@ mod tests {
             assert_eq!(left, Err(AllocateError::TimedOut));
         }
         assert_eq!(time_left(Duration::ZERO, seconds(3)), Ok(Duration::ZERO));
+    }
+
+    fn container(name: &str, short_lived: bool, count: i64) -> ContainerDeviceRequests {
+        ContainerDeviceRequests {
+            name: name.into(),
+            short_lived,
+            requests: vec![("example.com/gpu".into(), count, 0)],
+        }
+    }
+
+    #[test]
+    fn init_containers_share_the_largest_request_and_what_outlives_them() {
+        let class = Class {
+            name: "gpu".into(),
+            ..Class::default()
+        };
+        let containers = [
+            container("sidecar", false, 1),
+            container("small", true, 3),
+            container("large", true, 5),
+            container("fits", true, 2),
+            container("main", false, 2),
+        ];
+        let resources = [("example.com/gpu", &class)];
+        let (requests, mappings) = extended_requests(&containers, &resources).unwrap();
+        let requests: Vec<_> = requests
+            .iter()
+            .map(|r| (r.name.as_str(), r.count))
+            .collect();
+        let (sidecar, large, main) = (
+            "container-0-request-0",
+            "container-2-request-0",
+            "container-4-request-0",
+        );
+        assert_eq!(requests, [(sidecar, 1), (large, 3), (main, 2)]);
+        let mappings: Vec<_> = mappings
+            .iter()
+            .map(|m| (&*m.container, m.request.as_str()))
+            .collect();
+        let expected = [
+            ("sidecar", sidecar),
+            ("main", main),
+            ("small", main),
+            ("small", large),
+            ("large", main),
+            ("large", large),
+            ("fits", main),
+        ];
+        assert_eq!(mappings, expected);
+    }
+
+    #[test]
+    fn a_pod_asks_for_no_more_devices_than_a_claim_can_have() {
+        let class = Class::default();
+        let resources = [("example.com/gpu", &class)];
+        let mut containers = vec![container("init", true, 1); 10_000];
+        containers.extend(vec![container("c", false, 1); MAX_DEVICES_PER_CLAIM]);
+        let (requests, mappings) = extended_requests(&containers, &resources).unwrap();
+        assert_eq!(requests.len(), MAX_DEVICES_PER_CLAIM);
+        assert_eq!(mappings.len(), containers.len());
+        containers.push(container("c", false, 1));
+        assert!(extended_requests(&containers, &resources).is_none());
     }
 }

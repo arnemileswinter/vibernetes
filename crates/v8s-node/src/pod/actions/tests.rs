@@ -101,6 +101,7 @@ fn record(name: &str, state: State, exit_code: i32) -> ContainerRecord {
         restart_count: 0,
         resources: None,
         user: None,
+        stop_signal: None,
     }
 }
 

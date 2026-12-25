@@ -16,6 +16,7 @@ use super::runtime_pod::{
 use super::security::{
     SecurityError, container_security_context, sandbox_security_context, sandbox_sysctls,
 };
+use super::stop_signal;
 use crate::cri::v1;
 use crate::volume::selinux::SeLinux;
 
@@ -201,7 +202,7 @@ pub(crate) fn termination_message_path(container: &Container) -> &str {
         .unwrap_or(DEFAULT_TERMINATION_MESSAGE_PATH)
 }
 
-fn stop_signal(container: &Container) -> Result<i32, GenerateError> {
+fn container_stop_signal(container: &Container) -> Result<i32, GenerateError> {
     let Some(name) = container
         .lifecycle
         .as_ref()
@@ -209,7 +210,7 @@ fn stop_signal(container: &Container) -> Result<i32, GenerateError> {
     else {
         return Ok(v1::Signal::RuntimeDefault.into());
     };
-    v1::Signal::from_str_name(name)
+    stop_signal::to_runtime(name)
         .map(Into::into)
         .ok_or_else(|| GenerateError::StopSignal(name.to_owned()))
 }
@@ -308,7 +309,7 @@ pub(crate) fn container_config(
             )),
             security_context: Some(security_context),
         }),
-        stop_signal: stop_signal(container)?,
+        stop_signal: container_stop_signal(container)?,
         envs: inputs
             .env
             .into_iter()

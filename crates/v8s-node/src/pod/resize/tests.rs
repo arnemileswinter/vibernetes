@@ -47,6 +47,7 @@ fn running(names: &[&str]) -> RuntimePod {
                 restart_count: 0,
                 resources: None,
                 user: None,
+                stop_signal: None,
             })
             .collect(),
         ..RuntimePod::default()

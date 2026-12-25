@@ -202,6 +202,7 @@ impl State {
                         supplemental_groups: context.supplemental_groups.clone(),
                     }),
                 }),
+            stop_signal: container.config.stop_signal,
             log_path: self
                 .sandboxes
                 .get(&container.sandbox_id)

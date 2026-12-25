@@ -61,6 +61,8 @@ pub(crate) struct ContainerRecord {
     pub resources: Option<Reported>,
     /// Who its first process started as; older runtimes do not tell.
     pub user: Option<v1::ContainerUser>,
+    /// The API's name of the signal it is stopped with; older runtimes do not tell.
+    pub stop_signal: Option<String>,
 }
 
 impl ContainerRecord {
@@ -246,6 +248,7 @@ fn record(status: v1::ContainerStatus, sandbox_id: String) -> ContainerRecord {
     ContainerRecord {
         resources,
         user: status.user,
+        stop_signal: stop_signal::from_runtime(status.stop_signal),
         name: status
             .labels
             .get(CONTAINER_NAME_LABEL)

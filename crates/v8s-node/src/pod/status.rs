@@ -423,6 +423,7 @@ fn container_statuses(
                 .and_then(|r| r.requests.clone());
         }
         status.user = record.api_user();
+        status.stop_signal.clone_from(&record.stop_signal);
         if *count == 0 {
             *slot = status;
         } else {

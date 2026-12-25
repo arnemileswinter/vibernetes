@@ -2039,6 +2039,26 @@ async fn resize_policy_restarts_the_container() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn containers_are_stopped_with_the_signal_they_ask_for() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod(
+            "signalled",
+            json!({"os": {"name": "linux"}, "containers": [
+                {"name": "a", "lifecycle": {"stopSignal": "SIGRTMIN+3"}},
+                {"name": "b"}]}),
+        )
+        .await;
+    let pod = cluster.wait_for("signalled", "ready", is_ready).await;
+    let told = |name| container(&pod, name).unwrap().stop_signal.clone();
+    assert_eq!(told("a").as_deref(), Some("SIGRTMIN+3"));
+    assert_eq!(told("b"), None);
+    let asked = |name| cluster.runtime.container_config(name).unwrap().stop_signal;
+    assert_eq!(asked("a"), i32::from(v1::Signal::Sigrtminplus3));
+    assert_eq!(asked("b"), i32::from(v1::Signal::RuntimeDefault));
+}
+
+#[tokio::test(start_paused = true)]
 async fn image_volumes_are_pulled_and_mounted_by_the_runtime() {
     let cluster = Cluster::start();
     cluster.runtime.add_registry_image("data:1", None, "");

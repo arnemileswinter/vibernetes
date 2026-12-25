@@ -1200,6 +1200,7 @@ impl<R: Runtime> Syncer<R> {
                     restart_count: 0,
                     resources: None,
                     user: None,
+                    stop_signal: None,
                 };
                 let killed = self
                     .kill_container(

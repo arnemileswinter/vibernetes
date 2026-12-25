@@ -195,6 +195,7 @@ mod tests {
             restart_count,
             resources: None,
             user: None,
+            stop_signal: None,
         }
     }
 

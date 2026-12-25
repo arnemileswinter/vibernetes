@@ -42,7 +42,7 @@ use v8s_controllers::cidr::{Cidr, CidrError};
 use v8s_controllers::kubernetes_service::{KubernetesService, KubernetesServiceConfig};
 use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::seal::{Keyring, SealingKey};
-use v8s_node::Policies;
+use v8s_node::{Policies, Reserved};
 use v8s_store::{Backend, Config, Memory, Redb, Store};
 
 use vibernetes::backup;
@@ -197,6 +197,8 @@ struct Options {
     snapshot_dir: Option<PathBuf>,
     disable_snapshots: bool,
     resource_managers: Policies,
+    system_reserved: Reserved,
+    kube_reserved: Reserved,
     help: bool,
 }
 
@@ -243,6 +245,8 @@ impl Options {
             snapshot_dir: None,
             disable_snapshots: false,
             resource_managers: Policies::default(),
+            system_reserved: Reserved::default(),
+            kube_reserved: Reserved::default(),
             help: false,
         };
         flags::parse(args, |flag| {
@@ -301,6 +305,8 @@ impl Options {
                 "snapshot-dir" => options.snapshot_dir = Some(flag.value()?.into()),
                 "disable-snapshots" => options.disable_snapshots = flag.switch()?,
                 "help" => options.help = flag.switch()?,
+                "system-reserved" => node::reserved_flag(&mut options.system_reserved, flag)?,
+                "kube-reserved" => node::reserved_flag(&mut options.kube_reserved, flag)?,
                 name if Policies::FLAGS.contains(&name) => {
                     node::resource_manager_flag(&mut options.resource_managers, flag)?;
                 }
@@ -510,6 +516,8 @@ async fn own_node(
             serialize_image_pulls: options.serialize_image_pulls,
             max_parallel_image_pulls: options.max_parallel_image_pulls,
             resource_managers: options.resource_managers.clone(),
+            system_reserved: options.system_reserved,
+            kube_reserved: options.kube_reserved,
         },
     );
     let ended = tokio::select! {

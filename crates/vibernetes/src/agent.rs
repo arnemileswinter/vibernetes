@@ -14,7 +14,7 @@ use v8s_api::client::{Client, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_client::{HttpClient, Join, JoinError, JoinToken, Joined, Server, load_kubeconfig};
 use v8s_crypto::cert::{CaPin, TrustBundle};
-use v8s_node::Policies;
+use v8s_node::{Policies, Reserved};
 use v8s_node::network::Cidr;
 
 use crate::flags::{self, FlagError};
@@ -121,6 +121,8 @@ struct Options {
     kubeconfig: Option<PathBuf>,
     network_kubeconfig: Option<PathBuf>,
     resource_managers: Policies,
+    system_reserved: Reserved,
+    kube_reserved: Reserved,
     help: bool,
 }
 
@@ -167,6 +169,8 @@ impl Options {
                     options.network_kubeconfig = Some(flag.value()?.into());
                 }
                 "help" => options.help = flag.switch()?,
+                "system-reserved" => node::reserved_flag(&mut options.system_reserved, flag)?,
+                "kube-reserved" => node::reserved_flag(&mut options.kube_reserved, flag)?,
                 name if Policies::FLAGS.contains(&name) => {
                     node::resource_manager_flag(&mut options.resource_managers, flag)?;
                 }
@@ -440,6 +444,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
             serialize_image_pulls: options.serialize_image_pulls,
             max_parallel_image_pulls: options.max_parallel_image_pulls,
             resource_managers: options.resource_managers,
+            system_reserved: options.system_reserved,
+            kube_reserved: options.kube_reserved,
         },
     );
     tokio::select! {

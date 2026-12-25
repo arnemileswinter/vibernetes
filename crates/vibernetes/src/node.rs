@@ -20,7 +20,7 @@ use v8s_node::kubelet_api::{KubeletApi, Settings, Tls};
 use v8s_node::metrics::Endpoints;
 use v8s_node::network::{ApiSecret, Cidr, NetworkConfig, PodNetwork};
 use v8s_node::node::Machine;
-use v8s_node::{Agent, Clock, Config, Policies, SwapBehavior};
+use v8s_node::{Agent, Clock, Config, Policies, Reserved, SwapBehavior};
 use v8s_proxy::ProxyConfig;
 
 use crate::flags::{Flag, FlagError};
@@ -70,10 +70,19 @@ pub struct Options {
     /// that names resolvers pods can reach.
     pub resolv_conf: Option<PathBuf>,
     pub resource_managers: Policies,
+    pub system_reserved: Reserved,
+    pub kube_reserved: Reserved,
 }
 
-/// Help for the flags [`resource_manager_flag`] takes.
+/// Help for the flags [`resource_manager_flag`] and [`reserved_flag`] take.
 pub const RESOURCE_MANAGER_USAGE: &str = "\
+What of this node is kept from pods:
+  --system-reserved=<resource>=<quantity>[,...]
+  --kube-reserved=<resource>=<quantity>[,...]
+                             cpu, memory, ephemeral-storage and pid kept for the system
+                             and for the node's own services, such as
+                             cpu=200m,memory=500Mi,pid=1000; repeatable
+
 Where containers of this node get CPUs, memory and devices from:
   --cpu-manager-policy=<policy>
                              none or static: with static, containers of Guaranteed pods
@@ -113,6 +122,20 @@ pub fn resource_manager_flag<I: Iterator<Item = String>>(
             value,
             reason,
         })
+}
+
+/// Takes `--system-reserved` or `--kube-reserved` into the reservation it names.
+pub fn reserved_flag<I: Iterator<Item = String>>(
+    reserved: &mut Reserved,
+    flag: Flag<'_, I>,
+) -> Result<(), FlagError> {
+    let name = flag.name().to_owned();
+    let value = flag.value()?;
+    reserved.set(&value).map_err(|reason| FlagError::Invalid {
+        name,
+        value,
+        reason,
+    })
 }
 
 /// The identity of the node's own API.
@@ -210,6 +233,8 @@ pub async fn run(
 
     let mut config = Config::new(&options.node_name, options.node_ips.clone());
     config.resource_managers = options.resource_managers;
+    config.system_reserved = options.system_reserved;
+    config.kube_reserved = options.kube_reserved;
     // A node that is not told how its pods resolve names uses what the cluster told it
     // last, so that it starts without the cluster; one that was never told asks, but
     // not for long.
@@ -296,6 +321,7 @@ pub async fn run(
     let mode = std::fs::Permissions::from_mode(KUBELET_ROOT_MODE);
     std::fs::set_permissions(&config.root_dir, mode)?;
     let machine = Machine::read(std::path::Path::new("/"), &config.root_dir)?;
+    config.check_reserved(&machine)?;
     let mut settings = Settings::new(&config);
     settings.flags = crate::flags::given();
     let unspecified = match node_ip {

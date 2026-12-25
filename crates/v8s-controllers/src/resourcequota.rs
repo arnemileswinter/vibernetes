@@ -7,16 +7,17 @@
 pub mod evaluator;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
-use v8s_api::client::cache::{Change, ObjectKey, Store, reflect};
+use v8s_api::client::cache::{Change, ObjectKey};
 use v8s_api::client::queue::WorkQueue;
 use v8s_api::client::{
-    Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object, WriteOptions,
+    BoxFuture, Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object,
+    WriteOptions,
 };
 use v8s_api::ident::{GroupResource, GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
@@ -27,10 +28,10 @@ use self::evaluator::{
     Evaluator, EvaluatorError, Quota, QuotaStatus, ResourceList, ScopeRequirement, add, difference,
     equals, intersection, limited_resources, mask, resource_names,
 };
-use crate::Now;
 use crate::discovery::{ApiResource, Discovery, Verbs};
+use crate::framework::{Clock, Context, Error, Informer, Informers, Reconciler, Shutdown};
 
-const RESOURCE_QUOTAS: GroupVersionResource =
+static RESOURCE_QUOTAS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "resourcequotas");
 
 /// How often every quota is recalculated whatever happened. Usage that ends with the passing
@@ -131,10 +132,6 @@ fn quotable(resource: &ApiResource) -> bool {
     resource.namespaced && resource.verbs.contains(verbs)
 }
 
-fn namespace_range(namespace: &str) -> std::ops::Range<ObjectKey> {
-    ObjectKey::new(namespace, "")..ObjectKey::new(&format!("{namespace}\0"), "")
-}
-
 fn hard_changed(old: &Object, new: &Object) -> bool {
     match (Quota::from_json(&old.bytes), Quota::from_json(&new.bytes)) {
         (Ok(old), Ok(new)) => !equals(
@@ -148,41 +145,67 @@ fn hard_changed(old: &Object, new: &Object) -> bool {
 pub struct ResourceQuotaController {
     client: Arc<dyn Client>,
     discovery: Arc<dyn Discovery>,
-    now: Now,
+    clock: Arc<dyn Clock>,
+    informers: Arc<Informers>,
     queue: WorkQueue<ObjectKey>,
-    quotas: Store<ObjectKey>,
+    quotas: Arc<Informer>,
+    /// The resources charged by content whose shared cache reports to this controller: at
+    /// most the handful of such resources there are.
+    followed: Mutex<BTreeSet<GroupVersionResource>>,
     /// Signalled when the set of limited resources may have changed.
     limits_changed: Notify,
 }
 
-impl ResourceQuotaController {
-    #[must_use]
-    pub fn new(client: Arc<dyn Client>, discovery: Arc<dyn Discovery>, now: Now) -> Self {
-        Self {
-            client,
-            discovery,
-            now,
-            queue: WorkQueue::default(),
-            quotas: Store::default(),
-            limits_changed: Notify::new(),
-        }
+impl Reconciler for ResourceQuotaController {
+    fn name(&self) -> &'static str {
+        "resourcequota-controller"
     }
 
-    /// Runs until dropped.
-    pub async fn run(self: Arc<Self>) {
-        // The reflector waits when the channel is full, so the size only bounds memory.
-        let (changes, mut changed) = mpsc::channel(64);
-        let source = ListWatch::new(
-            self.client.clone(),
-            ResourceScope::all(RESOURCE_QUOTAS),
-            ListWatchOptions::default(),
-        );
-        let reflecting = reflect(source, &self.quotas, changes);
-        let enqueueing = async {
-            while let Some(change) = changed.recv().await {
-                self.quota_changed(&change);
+    fn queue(&self) -> &WorkQueue<ObjectKey> {
+        &self.queue
+    }
+
+    fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            self.sync_quota(key).await.map_err(|error| match error {
+                SyncError::Api(status) => Error::Api(status),
+                SyncError::Decode(error) => Error::Decode(error),
+                other => Error::Invalid(other.to_string()),
+            })
+        })
+    }
+}
+
+impl ResourceQuotaController {
+    /// To be run with [`crate::framework::run_workers`], next to [`Self::run`].
+    #[must_use]
+    pub fn new(ctx: &Context, discovery: Arc<dyn Discovery>) -> Arc<Self> {
+        let controller = Arc::new(Self {
+            client: ctx.client.clone(),
+            discovery,
+            clock: ctx.clock.clone(),
+            informers: ctx.informers.clone(),
+            queue: WorkQueue::default(),
+            quotas: ctx.informers.informer(&RESOURCE_QUOTAS),
+            followed: Mutex::default(),
+            limits_changed: Notify::new(),
+        });
+        let weak: Weak<Self> = Arc::downgrade(&controller);
+        controller.quotas.on_change(move |change| {
+            if let Some(controller) = weak.upgrade() {
+                controller.quota_changed(change);
             }
-        };
+        });
+        controller
+    }
+
+    fn now(&self) -> Time {
+        Time::from_unix(self.clock.now().as_second())
+    }
+
+    /// Recalculates every quota periodically and follows the limited resources, until
+    /// shutdown.
+    pub async fn run(self: Arc<Self>, mut shutdown: Shutdown) {
         let resyncing = async {
             loop {
                 tokio::time::sleep(FULL_RESYNC).await;
@@ -191,26 +214,10 @@ impl ResourceQuotaController {
                 }
             }
         };
-        let working = async {
-            self.quotas.wait_synced().await;
-            while let Some(key) = self.queue.get().await {
-                match self.sync(&key).await {
-                    Ok(()) => self.queue.forget(&key),
-                    Err(error) => {
-                        tracing::warn!(quota = %key, %error, "syncing resource quota failed");
-                        self.queue.add_rate_limited(key.clone());
-                    }
-                }
-                self.queue.done(&key);
-            }
-        };
-        tokio::join!(
-            reflecting,
-            enqueueing,
-            resyncing,
-            working,
-            self.clone().run_monitors()
-        );
+        tokio::select! {
+            ((), ()) = async { tokio::join!(resyncing, self.clone().run_monitors()) } => {}
+            _ = shutdown.wait_for(|stop| *stop) => {}
+        }
     }
 
     fn quota_changed(&self, change: &Change<ObjectKey>) {
@@ -233,7 +240,7 @@ impl ResourceQuotaController {
 
     /// Queues the quotas of a namespace that limit what `evaluator` charges.
     fn replenish(&self, evaluator: &Evaluator, namespace: &str) {
-        for object in self.quotas.range(namespace_range(namespace)) {
+        for object in self.quotas.in_namespace(namespace) {
             let Ok(quota) = Quota::from_json(&object.bytes) else {
                 continue;
             };
@@ -269,8 +276,42 @@ impl ResourceQuotaController {
             .collect()
     }
 
-    /// Keeps one watch per limited resource, so that deletions and usage-freeing updates
-    /// replenish quotas at once. Quotas themselves are watched by [`Self::run`].
+    /// Has the shared cache of a resource charged by content report deletions and
+    /// usage-freeing updates, from now on.
+    fn follow(self: &Arc<Self>, resource: &ApiResource) {
+        let new = self
+            .followed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(resource.gvr.clone());
+        if !new {
+            return;
+        }
+        let evaluator = Evaluator::for_resource(&resource.gvr.group_resource());
+        let weak = Arc::downgrade(self);
+        self.informers
+            .informer(&resource.gvr)
+            .on_change(move |change| {
+                let Some(controller) = weak.upgrade() else {
+                    return;
+                };
+                match change {
+                    Change::Added { .. } => {}
+                    Change::Updated { old, new, .. } => {
+                        if evaluator.requires_replenish(&old.bytes, &new.bytes, controller.now()) {
+                            controller.replenish(&evaluator, &new.meta.namespace);
+                        }
+                    }
+                    Change::Deleted { old, .. } => {
+                        controller.replenish(&evaluator, &old.meta.namespace);
+                    }
+                }
+            });
+    }
+
+    /// Follows every limited resource, so that deletions and usage-freeing updates replenish
+    /// quotas at once: resources charged by content through their shared cache, the others
+    /// with a watch that keeps nothing.
     async fn run_monitors(self: Arc<Self>) {
         self.quotas.wait_synced().await;
         let mut tasks = JoinSet::new();
@@ -286,6 +327,14 @@ impl ResourceQuotaController {
                 .limited(&quotas)
                 .into_iter()
                 .filter(|resource| resource.gvr != RESOURCE_QUOTAS)
+                .filter(|resource| {
+                    let by_content = Evaluator::for_resource(&resource.gvr.group_resource())
+                        .charges_by_content();
+                    if by_content {
+                        self.follow(resource);
+                    }
+                    !by_content
+                })
                 .map(|resource| (resource.gvr.clone(), resource))
                 .collect();
             running.retain(|gvr, task| {
@@ -310,10 +359,6 @@ impl ResourceQuotaController {
 
     async fn monitor(self: Arc<Self>, resource: ApiResource) {
         let evaluator = Evaluator::for_resource(&resource.gvr.group_resource());
-        // Only resources charged by content need the previous state of an object.
-        let store = evaluator
-            .charges_by_content()
-            .then(Store::<ObjectKey>::default);
         let mut source = ListWatch::new(
             self.client.clone(),
             ResourceScope::all(resource.gvr.clone()),
@@ -323,10 +368,7 @@ impl ResourceQuotaController {
         let mut retry = RETRY_MIN;
         loop {
             match source.next().await {
-                Ok(ListWatchEvent::Replace(objects)) => {
-                    if let Some(store) = &store {
-                        store.replace(objects);
-                    }
+                Ok(ListWatchEvent::Replace(_)) => {
                     // Deletions between two lists went unseen.
                     if listed {
                         for quota in self.quotas.list() {
@@ -335,18 +377,8 @@ impl ResourceQuotaController {
                     }
                     listed = true;
                 }
-                Ok(ListWatchEvent::Apply(object)) => {
-                    let Some(store) = &store else { continue };
-                    if let Change::Updated { old, new, .. } = store.apply(object)
-                        && evaluator.requires_replenish(&old.bytes, &new.bytes, (self.now)())
-                    {
-                        self.replenish(&evaluator, &new.meta.namespace);
-                    }
-                }
+                Ok(ListWatchEvent::Apply(_)) => {}
                 Ok(ListWatchEvent::Delete(object)) => {
-                    if let Some(store) = &store {
-                        store.delete(&object);
-                    }
                     self.replenish(&evaluator, &object.meta.namespace);
                 }
                 Err(error) => {
@@ -373,8 +405,8 @@ impl ResourceQuotaController {
         }
     }
 
-    async fn sync(&self, key: &ObjectKey) -> Result<(), SyncError> {
-        let Some(object) = self.quotas.get(key) else {
+    async fn sync_quota(&self, key: &ObjectKey) -> Result<(), SyncError> {
+        let Some(object) = self.quotas.get_key(key) else {
             return Ok(());
         };
         let quota = Quota::from_json(&object.bytes)?;
@@ -388,12 +420,13 @@ impl ResourceQuotaController {
             });
         }
         let (usage, errors) =
-            calculate_usage(&hard, &quota.scope_requirements(), &listed, (self.now)());
+            calculate_usage(&hard, &quota.scope_requirements(), &listed, self.now());
         if let Some(status) = next_status(&quota, usage) {
             let mut updated: Value = serde_json::from_slice(&object.bytes)?;
             updated["status"] = serde_json::to_value(&status)?;
-            let target = ResourceRef::namespaced(RESOURCE_QUOTAS, &*key.namespace, &*key.name)
-                .subresource("status");
+            let target =
+                ResourceRef::namespaced(RESOURCE_QUOTAS.clone(), &*key.namespace, &*key.name)
+                    .subresource("status");
             self.client
                 .update(
                     &target,

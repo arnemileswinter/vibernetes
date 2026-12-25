@@ -7,6 +7,7 @@ use v8s_api::client::{DeleteOptions, Patch};
 
 use super::*;
 use crate::discovery::Discovered;
+use crate::framework::run_workers;
 
 const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
 const SECRETS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "secrets");
@@ -307,7 +308,17 @@ struct Fixture {
     client: Arc<FakeClient>,
     resources: Arc<Resources>,
     clock: Arc<AtomicI64>,
+    ctx: Arc<Context>,
     controller: Arc<ResourceQuotaController>,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+struct TestClock(Arc<AtomicI64>);
+
+impl Clock for TestClock {
+    fn now(&self) -> k8s_openapi::jiff::Timestamp {
+        k8s_openapi::jiff::Timestamp::from_second(self.0.load(Ordering::SeqCst)).unwrap()
+    }
 }
 
 fn fixture() -> Fixture {
@@ -318,7 +329,7 @@ fn fixture() -> Fixture {
         resource(SECRETS),
         resource(SERVICES),
         resource(REPLICA_SETS),
-        resource(RESOURCE_QUOTAS),
+        resource(RESOURCE_QUOTAS.clone()),
         ApiResource {
             verbs: Verbs::GET.union(Verbs::LIST),
             ..resource(GroupVersionResource::from_static(
@@ -329,17 +340,18 @@ fn fixture() -> Fixture {
         },
     ])));
     let clock = Arc::new(AtomicI64::new(NOW.unix()));
-    let now = clock.clone();
-    let controller = Arc::new(ResourceQuotaController::new(
+    let ctx = Arc::new(Context::new(
         client.clone(),
-        resources.clone(),
-        Arc::new(move || Time::from_unix(now.load(Ordering::SeqCst))),
+        Arc::new(TestClock(clock.clone())),
     ));
+    let controller = ResourceQuotaController::new(&ctx, resources.clone());
     Fixture {
         client,
         resources,
         clock,
+        ctx,
         controller,
+        stop: tokio::sync::watch::Sender::new(false),
     }
 }
 
@@ -361,7 +373,7 @@ impl Fixture {
             "metadata": {"name": name},
             "spec": spec,
         });
-        self.create(RESOURCE_QUOTAS, namespace, &body).await;
+        self.create(RESOURCE_QUOTAS.clone(), namespace, &body).await;
     }
 
     async fn delete(&self, gvr: GroupVersionResource, namespace: &str, name: &str) {
@@ -388,7 +400,11 @@ impl Fixture {
     async fn status(&self, namespace: &str, name: &str) -> QuotaStatus {
         let object = self
             .client
-            .get(&ResourceRef::namespaced(RESOURCE_QUOTAS, namespace, name))
+            .get(&ResourceRef::namespaced(
+                RESOURCE_QUOTAS.clone(),
+                namespace,
+                name,
+            ))
             .await
             .unwrap();
         Quota::from_json(&object.bytes).unwrap().status
@@ -404,7 +420,20 @@ impl Fixture {
     }
 
     fn start(&self) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(self.controller.clone().run())
+        let (ctx, controller) = (self.ctx.clone(), self.controller.clone());
+        let stopped = self.stop.subscribe();
+        tokio::spawn(async move {
+            tokio::join!(
+                ctx.run(stopped.clone()),
+                run_workers(
+                    ctx.informers.clone(),
+                    controller.clone(),
+                    1,
+                    stopped.clone()
+                ),
+                controller.run(stopped),
+            );
+        })
     }
 }
 
@@ -594,7 +623,7 @@ async fn scoped_quotas_and_a_changed_spec() {
     f.assert_used("ns", "lasting", &[("pods", "1")]).await;
 
     f.patch(
-        RESOURCE_QUOTAS,
+        RESOURCE_QUOTAS.clone(),
         "ns",
         "lasting",
         json!({"spec": {"hard": {"pods": "7", "requests.memory": "8Gi"}}}),
@@ -646,7 +675,7 @@ async fn deleting_a_quota_replenishes_those_counting_quotas() {
     tokio::time::sleep(FULL_RESYNC).await;
     f.assert_used("ns", "counter", &[("resourcequotas", "2")])
         .await;
-    f.delete(RESOURCE_QUOTAS, "ns", "other").await;
+    f.delete(RESOURCE_QUOTAS.clone(), "ns", "other").await;
     settle().await;
     f.assert_used("ns", "counter", &[("resourcequotas", "1")])
         .await;

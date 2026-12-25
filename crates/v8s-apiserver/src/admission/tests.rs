@@ -1478,6 +1478,8 @@ fn the_standard_chain_runs_in_upstream_order() {
             "DefaultIngressClass",
             "DenyServiceExternalIPs",
             "PodTopologyLabels",
+            "NodeDeclaredFeatureValidator",
+            "PodResizeValidator",
             "MutatingAdmissionPolicy",
             "MutatingAdmissionWebhook",
             "ValidatingAdmissionPolicy",

@@ -93,8 +93,9 @@ OwnerReferencesPermissionEnforcement, PersistentVolumeClaimResize,
 RuntimeClass, CertificateApproval, CertificateSigning,
 ClusterTrustBundleAttest, CertificateSubjectRestriction, DefaultIngressClass,
 DenyServiceExternalIPs (unless `--allow-service-external-ips`),
-PodTopologyLabels, MutatingAdmissionPolicy, MutatingAdmissionWebhook,
-ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, ResourceQuota.
+PodTopologyLabels, NodeDeclaredFeatureValidator, PodResizeValidator,
+MutatingAdmissionPolicy, MutatingAdmissionWebhook, ValidatingAdmissionPolicy,
+ValidatingAdmissionWebhook, ResourceQuota.
 
 ## Not included
 

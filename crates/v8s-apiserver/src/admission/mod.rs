@@ -23,9 +23,11 @@ mod mutating_admission_policy;
 mod mutating_admission_policy_tests;
 mod mutating_admission_webhook;
 mod namespace_lifecycle;
+mod node_declared_feature_validator;
 mod node_restriction;
 mod owner_references_permission_enforcement;
 mod persistent_volume_claim_resize;
+mod pod_resize_validator;
 mod pod_security;
 mod pod_topology_labels;
 mod policy;
@@ -72,9 +74,11 @@ pub use self::limit_ranger::LimitRanger;
 pub use self::mutating_admission_policy::MutatingAdmissionPolicy;
 pub use self::mutating_admission_webhook::MutatingAdmissionWebhook;
 pub use self::namespace_lifecycle::NamespaceLifecycle;
+pub use self::node_declared_feature_validator::NodeDeclaredFeatureValidator;
 pub use self::node_restriction::NodeRestriction;
 pub use self::owner_references_permission_enforcement::OwnerReferencesPermissionEnforcement;
 pub use self::persistent_volume_claim_resize::PersistentVolumeClaimResize;
+pub use self::pod_resize_validator::PodResizeValidator;
 pub use self::pod_security::{
     Level, LevelVersion, PodSecurity, PodSecurityConfiguration, Policy, Version,
 };
@@ -478,6 +482,8 @@ impl Chain {
             Step::sync(DefaultIngressClass),
             Step::sync(DenyServiceExternalIPs),
             Step::sync(PodTopologyLabels),
+            Step::sync(NodeDeclaredFeatureValidator),
+            Step::sync(PodResizeValidator),
             Step::asynchronous(MutatingAdmissionPolicy::new(Arc::clone(&authorizer))),
             Step::asynchronous(MutatingAdmissionWebhook::new(
                 Arc::clone(&webhooks),

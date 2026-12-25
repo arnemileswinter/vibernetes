@@ -71,6 +71,7 @@ pub struct Agent<R> {
     pod_view: Arc<PodView>,
     pods: Arc<PodDirectory>,
     alerts: Arc<Alerts>,
+    health: Arc<RuntimeHealth>,
 }
 
 /// Why [`Agent::run`] returned: the named part of the agent ended, and the node would
@@ -100,6 +101,7 @@ impl<R: Runtime> Agent<R> {
             pod_network: None,
             pods: Arc::new(PodDirectory::default()),
             alerts: Arc::new(Alerts::default()),
+            health: Arc::new(RuntimeHealth::default()),
         }
     }
 
@@ -127,6 +129,13 @@ impl<R: Runtime> Agent<R> {
         async move { alerts.first_ready().await }
     }
 
+    /// Tells what keeps the node from being fit for pods at the time of the call, also
+    /// while the agent runs; `None` when nothing does.
+    pub fn not_ready(&self) -> impl Fn() -> Option<String> + Send + 'static {
+        let health = self.health.clone();
+        move || health.not_ready()
+    }
+
     /// The pods of this node, for the kubelet API.
     #[must_use]
     pub fn pod_view(&self) -> Arc<PodView> {
@@ -137,6 +146,7 @@ impl<R: Runtime> Agent<R> {
     /// networked, and host ports follow the sandboxes.
     #[must_use]
     pub fn with_pod_network(mut self, pod_network: Arc<PodNetwork>) -> Self {
+        self.health = Arc::new(RuntimeHealth::with_pod_network(Some(pod_network.clone())));
         self.pod_network = Some(pod_network);
         self
     }
@@ -193,7 +203,7 @@ impl<R: Runtime> Agent<R> {
         if let Err(error) = validate_sysctl_patterns(&self.config.allowed_unsafe_sysctls) {
             tracing::error!(%error, "invalid entry in the allowed unsafe sysctls");
         }
-        let health = Arc::new(RuntimeHealth::with_pod_network(self.pod_network.clone()));
+        let health = self.health;
         let (events, write_events) =
             EventRecorder::new(self.client.clone(), self.clock, &self.config.node_name);
         let tls: Option<Arc<dyn TlsConnector>> = match ProbeTls::new() {

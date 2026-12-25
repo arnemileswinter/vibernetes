@@ -62,6 +62,8 @@ pub(crate) struct RuntimeHealth {
 #[derive(Debug, Default)]
 struct Health {
     last_answer: Option<Instant>,
+    /// Why the last check got no answer, if it got none.
+    unanswered: Option<String>,
     runtime_error: Option<String>,
     network_error: Option<String>,
 }
@@ -101,8 +103,15 @@ impl RuntimeHealth {
     }
 
     pub(crate) fn observe(&self, status: &cri::Result<v1::RuntimeStatus>) {
-        let Ok(status) = status else { return };
         let mut health = self.lock();
+        let status = match status {
+            Ok(status) => status,
+            Err(error) => {
+                health.unanswered = Some(error.to_string());
+                return;
+            }
+        };
+        health.unanswered = None;
         health.last_answer = Some(Instant::now());
         health.runtime_error = condition_error(status, "RuntimeReady", "container runtime");
         health.network_error = condition_error(status, "NetworkReady", "container runtime network");
@@ -128,6 +137,17 @@ impl RuntimeHealth {
     pub(crate) fn network_error(&self) -> Option<String> {
         let runtime = self.lock().network_error.clone();
         runtime.or_else(|| self.pod_network.as_ref()?.not_ready())
+    }
+
+    /// Everything that keeps the node from running pods, for the one who operates it;
+    /// `None` when nothing does.
+    pub(crate) fn not_ready(&self) -> Option<String> {
+        let runtime = self.runtime_error().map(|error| {
+            let unanswered = self.lock().unanswered.clone();
+            unanswered.map_or(error.clone(), |why| format!("{error}: {why}"))
+        });
+        let reasons: Vec<String> = runtime.into_iter().chain(self.network_error()).collect();
+        (!reasons.is_empty()).then(|| reasons.join("; "))
     }
 }
 

@@ -89,18 +89,23 @@ pub struct Options {
 const NOT_READY_REMINDER: Duration = Duration::from_secs(30);
 
 /// Calls `announce` once `ready` resolves. A unit that waits for that call has no limit
-/// on its start, so the journal says what it is waiting for.
-async fn announce_when(ready: impl Future<Output = ()>, announce: impl FnOnce()) {
+/// on its start, so the journal says what it is waiting for, as `not_ready` tells it.
+async fn announce_when(
+    ready: impl Future<Output = ()>,
+    not_ready: impl Fn() -> Option<String>,
+    announce: impl FnOnce(),
+) {
     let mut ready = std::pin::pin!(ready);
     let start = tokio::time::Instant::now() + NOT_READY_REMINDER;
     let mut reminder = tokio::time::interval_at(start, NOT_READY_REMINDER);
     loop {
         tokio::select! {
             () = &mut ready => break,
-            _ = reminder.tick() => warn!(
-                "the node is not fit for pods yet: the container runtime does not answer, \
-                 its cgroup driver is not the node's, or the pod network is not configured"
-            ),
+            _ = reminder.tick() => {
+                if let Some(reason) = not_ready() {
+                    warn!("the node is not fit for pods yet: {reason}");
+                }
+            }
         }
     }
     announce();
@@ -474,7 +479,7 @@ pub async fn run(
     let node_shutdown = agent.shutdown();
     // Before the checks: the one of the runtime waits for a runtime that is down.
     if let Some(announce) = options.on_ready {
-        tokio::spawn(announce_when(agent.ready(), announce));
+        tokio::spawn(announce_when(agent.ready(), agent.not_ready(), announce));
     }
     agent.check_swap()?;
     agent.check_cgroups().await?;
@@ -581,7 +586,7 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_node_is_announced_when_it_is_ready_and_not_before() {
         let (became_ready, ready) = tokio::sync::oneshot::channel::<()>();
         let announced = Arc::new(AtomicBool::new(false));
@@ -592,8 +597,19 @@ mod tests {
         let ready = async move {
             let _ = ready.await;
         };
-        let waiting = tokio::spawn(announce_when(ready, announce));
+        let asked = Arc::new(AtomicBool::new(false));
+        let not_ready = {
+            let asked = asked.clone();
+            move || {
+                asked.store(true, Ordering::Relaxed);
+                Some("the container runtime is down".to_owned())
+            }
+        };
+        let waiting = tokio::spawn(announce_when(ready, not_ready, announce));
         tokio::task::yield_now().await;
+        assert!(!asked.load(Ordering::Relaxed));
+        tokio::time::sleep(NOT_READY_REMINDER * 2).await;
+        assert!(asked.load(Ordering::Relaxed));
         assert!(!announced.load(Ordering::Relaxed));
         became_ready.send(()).unwrap();
         waiting.await.unwrap();

@@ -512,3 +512,43 @@ fn only_the_largest_images_are_reported_with_few_names() {
     assert_eq!(reported[49].size_bytes, Some(10));
     assert_eq!(reported[0].names.as_ref().unwrap().len(), 5);
 }
+
+#[test]
+fn what_keeps_the_node_from_being_fit_for_pods_is_named() {
+    let health = RuntimeHealth::default();
+    health.observe(&Err(cri::RuntimeError::new(
+        cri::ErrorKind::Unavailable,
+        "no such file or directory",
+    )));
+    let reason = health.not_ready().unwrap();
+    assert!(
+        reason.starts_with("container runtime status check may not have completed yet: ")
+            && reason.contains("no such file or directory"),
+        "{reason}"
+    );
+    let condition = |name: &str, status: bool, reason: &str| v1::RuntimeCondition {
+        r#type: name.to_owned(),
+        status,
+        reason: reason.to_owned(),
+        message: "told".to_owned(),
+    };
+    let answer = |runtime: bool, network: bool| {
+        Ok(v1::RuntimeStatus {
+            conditions: vec![
+                condition("RuntimeReady", runtime, "Starting"),
+                condition("NetworkReady", network, "NoConfig"),
+            ],
+        })
+    };
+    health.observe(&answer(false, false));
+    assert_eq!(
+        health.not_ready().unwrap(),
+        "container runtime not ready: RuntimeReady=false reason:Starting message:told; \
+         container runtime network not ready: NetworkReady=false reason:NoConfig message:told"
+    );
+    health.observe(&answer(true, true));
+    health.await_cgroup_check();
+    assert!(health.not_ready().unwrap().contains("cgroup driver"));
+    health.cgroups_checked();
+    assert_eq!(health.not_ready(), None);
+}

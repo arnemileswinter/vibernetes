@@ -8,6 +8,7 @@ pub mod authz;
 mod compress;
 mod config_file;
 pub mod crd;
+mod deprecation;
 pub mod discovery;
 mod document;
 pub mod egress;

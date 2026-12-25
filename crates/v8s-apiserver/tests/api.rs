@@ -2333,6 +2333,48 @@ async fn component_statuses_are_not_served() {
 }
 
 #[tokio::test]
+async fn requests_to_endpoints_warn_of_their_deprecation() {
+    const PATH: &str = "/api/v1/namespaces/default/endpoints";
+    let server = server().await;
+    let mut client = server.admin().await;
+    let named = format!("{PATH}/mine");
+    let object = json!({"metadata": {"name": "mine"}});
+    let replies = [
+        client.post(PATH, &object).await,
+        client.get(PATH).await,
+        client.get("/api/v1/endpoints").await,
+        client.get(&named).await,
+        client.put(&named, &object).await,
+        client.delete(&named).await,
+        client.get(&named).await,
+    ];
+    let codes = replies.each_ref().map(|reply| reply.status.as_u16());
+    assert_eq!(codes, [201, 200, 200, 200, 200, 200, 404]);
+    for reply in &replies {
+        let warnings: Vec<_> = reply.headers.get_all("warning").iter().collect();
+        assert_eq!(
+            warnings,
+            [
+                r#"299 - "v1 Endpoints is deprecated in v1.33+; use discovery.k8s.io/v1 EndpointSlice""#
+            ]
+        );
+    }
+    let event = server.audited(&named).await;
+    assert_eq!(event["annotations"]["k8s.io/deprecated"], "true");
+
+    let slices = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices";
+    let current = client.get(slices).await;
+    assert_eq!(current.status, StatusCode::OK);
+    assert!(!current.headers.contains_key("warning"));
+    let event = server.audited(slices).await;
+    assert!(event["annotations"].get("k8s.io/deprecated").is_none());
+
+    let watch = format!("{PATH}?watch=true");
+    let watched = client.send(Method::GET, &watch, &[], "").await;
+    assert!(watched.headers().contains_key("warning"));
+}
+
+#[tokio::test]
 async fn discovery_and_documents() {
     let server = server().await;
     let mut client = server.admin().await;

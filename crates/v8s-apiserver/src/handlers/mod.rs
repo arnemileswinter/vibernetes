@@ -45,6 +45,7 @@ use crate::authn::{
 };
 use crate::authz::{Attributes, Authorizer, forbidden_message};
 use crate::compress::{compressed, compressed_stream};
+use crate::deprecation;
 use crate::discovery::Discovery;
 use crate::flowcontrol;
 use crate::health::HealthChecks;
@@ -684,6 +685,9 @@ impl Api {
         };
         let addressed = resource.namespaced == namespace.is_some();
         let verb = info.verb.as_str();
+        if info.subresource.is_empty() && resource.has_verb(verb) {
+            deprecation::remark(&resource);
+        }
         let method_not_supported = || Status::method_not_supported(&gvr.group_resource(), verb);
         let api_version = resource.gvk.api_version();
         let kind = (api_version.as_str(), &*resource.gvk.kind);

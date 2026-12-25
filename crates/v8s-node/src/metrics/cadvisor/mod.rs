@@ -360,19 +360,19 @@ const STATE: [Family<OfCgroup>; 8] = [
         "container_processes",
         "Number of processes running inside the container.",
         Kind::Gauge,
-        |r| Some(float(r.processes)),
+        |r| r.processes.map(float),
     ),
     (
         "container_file_descriptors",
         "Number of open file descriptors for the container.",
         Kind::Gauge,
-        |r| Some(float(r.descriptors)),
+        |r| r.descriptors.map(float),
     ),
     (
         "container_sockets",
         "Number of open sockets for the container.",
         Kind::Gauge,
-        |r| Some(float(r.sockets)),
+        |r| r.sockets.map(float),
     ),
     (
         "container_threads_max",
@@ -384,7 +384,7 @@ const STATE: [Family<OfCgroup>; 8] = [
         "container_threads",
         "Number of threads running inside the container",
         Kind::Gauge,
-        |r| Some(float(r.threads)),
+        |r| r.threads.map(float),
     ),
     (
         "container_oom_events_total",

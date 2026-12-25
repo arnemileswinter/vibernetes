@@ -55,6 +55,7 @@ impl Tree {
             "cgroup/system.slice/agent.service/cpu.stat",
             "usage_usec 7\n",
         );
+        tree.write("cgroup/system.slice/agent.service/cgroup.procs", "3\n");
         tree.write(
             "cgroup/system.slice/other.service/cpu.stat",
             "usage_usec 7\n",
@@ -131,9 +132,15 @@ impl Tree {
             "proc/71/limits",
             "Limit Soft Hard\nMax open files unlimited 1 files\n",
         );
-        tree.write("proc/71/fd/0", "");
-        std::os::unix::fs::symlink("socket:[1]", tree.root.join("proc/71/fd/1")).unwrap();
+        tree.link("proc/71/fd/0", "/dev/null");
+        tree.link("proc/71/fd/1", "socket:[1]");
         tree
+    }
+
+    fn link(&self, path: &str, target: &str) {
+        let path = self.root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, path).unwrap();
     }
 
     fn write(&self, path: &str, content: &str) {
@@ -333,6 +340,46 @@ fn a_pod_is_named_by_its_cgroup_and_its_sandbox_has_the_network() {
     );
 }
 
+/// The processes, file descriptors and sockets reported of the container.
+fn counted(tree: &Tree) -> [Option<f64>; 3] {
+    let text = document(tree.files().read(Some(&owners()), TIME_MS));
+    let samples = samples(&text);
+    [
+        "container_processes",
+        "container_file_descriptors",
+        "container_sockets",
+    ]
+    .map(|name| {
+        let mut of_app = samples
+            .iter()
+            .filter(|s| s.name == name && s.label("container") == Some("app"));
+        of_app.next().map(|s| s.value)
+    })
+}
+
+#[test]
+fn what_cannot_be_read_of_one_process_is_not_reported_too_low() {
+    // The second process of the container has ended since it was listed.
+    let tree = Tree::new();
+    assert_eq!(counted(&tree), [Some(2.0), Some(2.0), Some(1.0)]);
+
+    tree.link("proc/72/fd/0", "socket:[2]");
+    assert_eq!(counted(&tree), [Some(2.0), Some(3.0), Some(2.0)]);
+
+    // Reading what is no link fails, as reading the link of a process that may not be
+    // traced does.
+    tree.write("proc/72/fd/1", "");
+    assert_eq!(counted(&tree), [Some(2.0), Some(4.0), None]);
+
+    std::fs::remove_dir_all(tree.root.join("proc/72/fd")).unwrap();
+    tree.write("proc/72/fd", "not to be listed");
+    assert_eq!(counted(&tree), [Some(2.0), None, None]);
+
+    let procs = format!("{}/cri-containerd-abc.scope/cgroup.procs", tree.pod());
+    std::fs::remove_file(tree.root.join(procs)).unwrap();
+    assert_eq!(counted(&tree), [None, None, None]);
+}
+
 #[test]
 fn the_machine_is_the_root_cgroup() {
     let tree = Tree::new();
@@ -438,6 +485,7 @@ async fn the_runtime_names_containers_and_the_image_of_sandboxes() {
         &format!("cgroup/{RUNTIME_CGROUP}/cpu.stat"),
         "usage_usec 5\n",
     );
+    tree.write(&format!("cgroup/{RUNTIME_CGROUP}/cgroup.procs"), "4\n");
     let text = document(scanner.scan(&*runtime).await);
     let samples = samples(&text);
     let labels = [

@@ -358,6 +358,8 @@ kubectl top nodes
   `--kubelet-token-auth`, authorized as `nodes/metrics`,
   `nodes/stats`, `nodes/healthz`): `/healthz`, `/metrics`, `/metrics/resource`,
   `/metrics/cadvisor`, `/metrics/probes`, `/stats/summary`.
+  `container_sockets` needs `CAP_SYS_PTRACE`, which the units do not give: it is
+  left out for a container that has a process the agent may not trace.
 - A Prometheus in a pod reads both without the kubelet port open to pods: nodes
   through the API server at `/api/v1/nodes/<node>/proxy/metrics` and its
   siblings, with `get` on `nodes/proxy`. Treat that permission as root on every

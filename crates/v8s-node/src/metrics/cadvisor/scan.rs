@@ -2,6 +2,7 @@
 //! runtime and everything below `kubepods`. They are read anew for every scrape.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -64,10 +65,11 @@ pub(super) struct Row {
     pub memory_pressure: Option<Pressure>,
     pub io_pressure: Option<Pressure>,
     pub oom_kills: u64,
-    pub processes: u64,
-    pub descriptors: u64,
-    pub sockets: u64,
-    pub threads: u64,
+    /// This and the next two are `None` when a process could not be looked at.
+    pub processes: Option<u64>,
+    pub descriptors: Option<u64>,
+    pub sockets: Option<u64>,
+    pub threads: Option<u64>,
     /// 0 without a limit.
     pub threads_max: u64,
     /// Of its first process; -1 without a limit.
@@ -127,16 +129,50 @@ fn cpu_spec(dir: &Path) -> CpuSpec {
     }
 }
 
-/// Open file descriptors of a process and how many of them are sockets.
-fn descriptors(proc: &Path, pid: u32) -> (u64, u64) {
-    let Ok(entries) = std::fs::read_dir(proc.join(format!("{pid}/fd"))) else {
-        return (0, 0);
-    };
-    entries.flatten().fold((0, 0), |(all, sockets), entry| {
-        let socket = std::fs::read_link(entry.path())
-            .is_ok_and(|target| target.as_os_str().as_encoded_bytes().starts_with(b"socket"));
-        (all + 1, sockets + u64::from(socket))
-    })
+/// `None` when the process or the descriptor has gone since it was listed: the kernel says
+/// `ESRCH` of a process that ends while its files are read.
+fn unless_gone<T>(read: io::Result<T>) -> io::Result<Option<T>> {
+    match read {
+        Ok(found) => Ok(Some(found)),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The links that stand for the open file descriptors of the processes.
+fn descriptors(proc: &Path, processes: &[u32]) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for pid in processes {
+        let Some(entries) = unless_gone(std::fs::read_dir(proc.join(format!("{pid}/fd"))))? else {
+            continue;
+        };
+        for entry in entries {
+            let Some(entry) = unless_gone(entry)? else {
+                break;
+            };
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
+}
+
+/// How many of the descriptors are sockets. Where a descriptor leads the kernel tells
+/// only who may trace the process, which takes more than to list them; a sum without
+/// those it hides would be too low, so there is none then.
+fn sockets(descriptors: &[PathBuf]) -> io::Result<u64> {
+    let mut sum = 0;
+    for descriptor in descriptors {
+        let target = unless_gone(std::fs::read_link(descriptor))?;
+        let socket =
+            target.is_some_and(|it| it.as_os_str().as_encoded_bytes().starts_with(b"socket"));
+        sum += u64::from(socket);
+    }
+    Ok(sum)
 }
 
 fn open_files_limit(proc: &Path, pid: u32) -> Option<i64> {
@@ -240,20 +276,21 @@ impl Files {
 
     fn row(&self, dir: &Path, owner: Owner, time_ms: i64) -> Row {
         let whole_machine = dir == self.cgroup_root;
-        let processes: Vec<u32> = read(&dir.join("cgroup.procs"))
-            .lines()
-            .filter_map(|pid| pid.parse().ok())
-            .collect();
+        let processes: Option<Vec<u32>> = std::fs::read_to_string(dir.join("cgroup.procs"))
+            .ok()
+            .map(|pids| pids.lines().filter_map(|pid| pid.parse().ok()).collect());
+        let count = processes.as_ref().map(|pids| pids.len() as u64);
+        let descriptors = processes
+            .as_ref()
+            .and_then(|pids| descriptors(&self.proc, pids).ok());
         // The first process of a container is the one the runtime started.
         let first = if whole_machine {
             Some(1)
         } else {
-            processes.first().copied().filter(|_| !owner.id.is_empty())
+            processes
+                .and_then(|pids| pids.first().copied())
+                .filter(|_| !owner.id.is_empty())
         };
-        let (descriptors, sockets) = processes
-            .iter()
-            .map(|pid| descriptors(&self.proc, *pid))
-            .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
         let started = cgroup::made(dir).max(self.machine.booted);
         let mut memory = cgroup::memory(dir);
         if whole_machine && let Some(memory) = &mut memory {
@@ -278,10 +315,10 @@ impl Files {
             memory_pressure: cgroup::pressure(dir, "memory"),
             io_pressure: cgroup::pressure(dir, "io"),
             oom_kills: cgroup::oom_kills(dir),
-            processes: processes.len() as u64,
-            descriptors,
-            sockets,
-            threads: cgroup::number(&dir.join("pids.current")).unwrap_or(processes.len() as u64),
+            processes: count,
+            sockets: descriptors.as_ref().and_then(|them| sockets(them).ok()),
+            descriptors: descriptors.map(|them| them.len() as u64),
+            threads: cgroup::number(&dir.join("pids.current")).or(count),
             threads_max: cgroup::number(&dir.join("pids.max")).unwrap_or(0),
             open_files_limit: first.and_then(|pid| open_files_limit(&self.proc, pid)),
             interfaces: first

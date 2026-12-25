@@ -665,6 +665,11 @@ on the server; the message says what helps. The reasons:
   `vibernetes node allow <name>` on a server. If not, somebody else has the name:
   [security.md § When a node, a token or a server is stolen](security.md#when-a-node-a-token-or-a-server-is-stolen).
 - `NodeRevoked`: `vibernetes node allow <name>` if it is trusted again.
+- `RequestOutdated`: the request was filed before the name was last revoked,
+  given free or restored with new keys. The agent files a new one when it starts
+  again, which the unit does after 5 s; delete an old request that waits for
+  `kubectl certificate approve` instead of approving it. If every new request is
+  denied so, the clocks of the servers differ.
 - `TooManyUnregisteredNodes`: 256 machines hold names under which no Node is
   registered. `vibernetes node list` marks them `no Node object`; `vibernetes node
   forget <name>` drops one. If they are not yours, delete the join token first.

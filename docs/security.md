@@ -254,12 +254,26 @@ another node, pass for the API server or read Secrets of other nodes' pods.
 4. Replace what its pods had: the contents of their Secrets, and long-lived
    token Secrets of their service accounts. Look at the audit log for what
    `system:node:<name>` did.
-5. Every node holds the mesh's preshared key, and a revoked node is out of the
+5. If the cluster has extension API servers, look at what they let a node do, or
+   take the node's rights there away. They verify client certificates themselves
+   with the client authority from `kube-system/extension-apiserver-authentication`,
+   know nothing of the records of node names, and take a revoked node's certificate
+   on a direct connection until it expires. Only
+   [replacing the client authority](operations.md#replacing-an-authority) ends it
+   sooner. Requests that come through the API server are refused there.
+6. Every node holds the mesh's preshared key, and a revoked node is out of the
    mesh once its Node object is deleted.
 
 A machine that comes back under the name joins after `vibernetes node allow
 <name>`. The keys the old one had stay worthless unless it asks first with a
 join token: remove its token before.
+
+A revocation is a write and reaches a server with the state. A server that is cut
+off from the others at that moment does not hear of it: it answers no read of
+current state and no write, but takes the node's certificates for watches, cached
+reads, logs and exec until it is connected again. Its `/readyz` fails. When a
+node is revoked because it was stolen, check `/readyz` of every server, and stop
+one that is cut off.
 
 **A join token.** Whoever has it can join under the names it is for that nobody
 has joined under. It takes no name from a node or a server and reads nothing. Withdraw
@@ -367,6 +381,20 @@ What is not replaced: the contents of the state. The removed server held a copy 
 credential stored there (registry and application passwords, keys in Secrets) is known to it and is
 changed by its owner. Objects that embed the old authority (kubeconfigs in Secrets, `caBundle` fields) keep it until
 rewritten. There is no replacement of these keys in a running control plane.
+
+Nor is anything taken out that was put into the state. Whoever had a server could write every object and every record, and a
+restore with new keys brings them back. Restore a snapshot from before the compromise if there is one. Otherwise look,
+before the nodes and the other servers join, for what is not yours:
+
+- ClusterRoleBindings and RoleBindings, above all to `cluster-admin`, and ClusterRoles with `*`, `escalate`, `bind` or
+  `impersonate`;
+- ValidatingWebhookConfigurations and MutatingWebhookConfigurations, conversion webhooks of CustomResourceDefinitions,
+  APIServices and admission policies: they see or change what others write;
+- workloads, above all DaemonSets, CronJobs and pods with `hostPath`, `hostNetwork` or `privileged`: they
+  run as soon as nodes join;
+- ServiceAccounts nobody uses and Secrets of the type `kubernetes.io/service-account-token`;
+- ClusterTrustBundles, which tell nodes and pods whom to trust;
+- `vibernetes node list`: names of servers and nodes that do not exist, and those marked `unreadable`.
 
 ## Join tokens
 

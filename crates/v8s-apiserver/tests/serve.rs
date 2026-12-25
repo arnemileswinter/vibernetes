@@ -36,7 +36,11 @@ struct Echo {
 
 impl Handler for Echo {
     fn deadline(&self, request: &Request<Incoming>) -> Option<Duration> {
-        (request.uri().path() == "/write").then_some(Duration::from_millis(100))
+        match request.uri().path() {
+            "/write" => Some(Duration::from_millis(100)),
+            "/write/patient" => Some(Duration::from_secs(60)),
+            _ => None,
+        }
     }
 
     async fn handle(
@@ -70,7 +74,7 @@ impl Handler for Echo {
                 Response::new(full("done"))
             }
             // A write whose store does not answer until it is released.
-            "/write" => {
+            "/write" | "/write/patient" => {
                 let answered = request.extensions().get::<Answered>().cloned().unwrap();
                 tokio::select! {
                     () = self.release.notified() => {}
@@ -365,10 +369,15 @@ async fn a_write_that_outlasts_its_deadline_is_answered_and_goes_on() {
     server.handler.release.notify_one();
     assert!(reaches(&server.handler.finished, 1).await);
 
-    // A client that goes away leaves its write running too.
+    // A client that goes away long before the deadline leaves its write running too.
+    // It goes once the write has begun: closing earlier can reset the connection with
+    // the request still unread.
+    let begun = server.handler.requests.load(Ordering::SeqCst);
+    let request = "POST /write/patient HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
     let mut stream = connect(server.addr, config).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
     stream.flush().await.unwrap();
+    assert!(reaches(&server.handler.requests, begun + 1).await);
     drop(stream);
     assert!(reaches(&server.handler.outlived, 2).await);
     server.handler.release.notify_one();

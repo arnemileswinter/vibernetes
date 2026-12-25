@@ -158,7 +158,8 @@ usage: vibernetes server [flags]
                                     as `vibernetes token generate` prints it; only such a
                                     random token is safe
   --agent-token-file=<file>         file holding standing tokens nodes can join with for
-                                    as long as they are in it, each <id>.<secret>, as
+                                    as long as they are in it, each <id>.<secret> and the
+                                    nodes it is for, node=<name>[,<name>...] or node=*, as
                                     `vibernetes token generate` prints it; only such a
                                     random token is safe. Read again when it changes. The
                                     same on every server. A token of this file lets nobody

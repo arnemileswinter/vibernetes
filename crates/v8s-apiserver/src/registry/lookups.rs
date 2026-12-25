@@ -12,8 +12,8 @@ use v8s_api::status::Status;
 
 use super::{Catalog, Registry, stored_meta};
 use crate::authn::{
-    Binding, BootstrapToken, BootstrapTokens, BoundKind, LiveObject, LookupError, ObjectRef,
-    ServiceAccountLookup, TokenSecret, TokenSpec,
+    Binding, BootstrapToken, BootstrapTokens, BoundKind, LiveObject, LookupError, NODE_NAMES_KEY,
+    ObjectRef, ServiceAccountLookup, TokenSecret, TokenSpec,
 };
 
 const BOOTSTRAP_NAMESPACE: &str = "kube-system";
@@ -183,6 +183,11 @@ impl BootstrapTokens for Registry {
             expiration: field("expiration"),
             usage_authentication: field("usage-bootstrap-authentication"),
             extra_groups: field("auth-extra-groups"),
+            // What is there and cannot be read is no licence for every node.
+            node_names: secret
+                .get("data")
+                .and_then(|data| data.get(NODE_NAMES_KEY))
+                .map(|_| field(NODE_NAMES_KEY).unwrap_or_default()),
         }))
     }
 }

@@ -87,8 +87,14 @@ All of these roles are objects of the default policy: visible with `kubectl get 
 ## Node join tokens
 
 A node joins with a bearer token that may do one thing: ask for the first
-client certificate of a node that is not registered yet. It lets nobody join
-as a server, read an object or take over the name of a registered node.
+client certificate of a node. It lets nobody join as a server, read an object
+or take over the name of a node that has joined.
+
+A token can be for certain nodes only: `token create --node-name=<name>`, or
+`node=<name>[,<name>...]` after the token in a token file. A machine that asks
+with it for another name is denied (`NodeNameNotAllowed`). A standing token has
+to say which nodes it is for; one for any name is written `node=*`. A token
+without a limit gives whoever has it every name nobody has joined under yet.
 
 | | Short-lived (the default) | Standing (`--agent-token-file`) |
 |---|---|---|
@@ -97,9 +103,11 @@ as a server, read an object or take over the name of a registered node.
 | Kept | as a Secret in `kube-system`, as upstream | as a SHA-384 digest, in the state for good and in the memory of a server |
 | Withdrawn by | `vibernetes token delete`, or its end | removing it from the file on every server |
 
-Whoever obtains a standing token can add machines under new names at any later
-time, and a machine that is a node runs pods and is given the Secrets of those
-pods. It lies on every host that has it, for as long as it is good. Use
+Whoever obtains a standing token can join under a name it is for, if no machine
+has, at any later time, and a machine that is a node runs pods and is given the
+Secrets of those pods. It lies on every host that has it, for as long as it is
+good. Give every host a token for its own name: once that host has joined, the
+token is worth nothing to anybody else. Use
 short-lived tokens unless hosts are declared before the cluster exists;
 otherwise set an end, exchange the token regularly and when a host is lost, and
 look at `kubectl get nodes` for names that are not yours.

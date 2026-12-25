@@ -1,8 +1,10 @@
 //! Bootstrap tokens: `<id>.<secret>` bearer tokens a node joins with,
 //! checked against the token's Secret.
 
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use v8s_api::meta::validation::is_dns1123_subdomain;
 use v8s_api::time::Time;
 
 use super::{AuthnError, LookupError, TokenAuthenticator, UserInfo};
@@ -10,6 +12,11 @@ use super::{AuthnError, LookupError, TokenAuthenticator, UserInfo};
 pub(super) const USER_PREFIX: &str = "system:bootstrap:";
 pub(super) const DEFAULT_GROUP: &str = "system:bootstrappers";
 const EXTRA_GROUP_PREFIX: &str = "system:bootstrappers:";
+/// The extra of a user whose token is for certain nodes only: their names. The approver
+/// of node certificates reads it from the request.
+pub const NODE_NAMES_EXTRA: &str = "vibernetes.io/node-names";
+/// The key of a token's Secret with those names, separated by commas.
+pub const NODE_NAMES_KEY: &str = "vibernetes-node-names";
 
 /// The data of a `bootstrap.kubernetes.io/token` Secret, by its keys.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -24,6 +31,8 @@ pub struct BootstrapToken {
     pub usage_authentication: Option<String>,
     /// `auth-extra-groups`
     pub extra_groups: Option<String>,
+    /// [`NODE_NAMES_KEY`]
+    pub node_names: Option<String>,
 }
 
 impl std::fmt::Debug for BootstrapToken {
@@ -69,12 +78,15 @@ impl<T: BootstrapTokens> TokenAuthenticator for BootstrapTokenAuthenticator<T> {
             && stored.token_id == id
             && !expired(stored.expiration.as_deref(), now)
             && stored.usage_authentication.as_deref() == Some("true");
-        let Some(groups) = groups(stored.extra_groups.as_deref()).filter(|_| usable) else {
+        let groups = groups(stored.extra_groups.as_deref()).filter(|_| usable);
+        let nodes = node_names(stored.node_names.as_deref());
+        let (Some(groups), Some(nodes)) = (groups, nodes) else {
             return Ok(None);
         };
         Ok(Some(UserInfo {
             name: format!("{USER_PREFIX}{id}"),
             groups,
+            extra: limited_to(nodes.as_deref()),
             ..UserInfo::default()
         }))
     }
@@ -105,6 +117,25 @@ fn expired(expiration: Option<&str>, now: SystemTime) -> bool {
         Ok(expiration) => i64::try_from(now).unwrap_or(i64::MAX) >= expiration.unix(),
         Err(_) => true,
     }
+}
+
+/// The nodes a token is limited to, if it is; `None` when what limits it cannot be read,
+/// and the token is for nobody then.
+fn node_names(names: Option<&str>) -> Option<Option<Vec<String>>> {
+    let Some(names) = names else {
+        return Some(None);
+    };
+    let names: Vec<String> = names.split(',').map(str::to_owned).collect();
+    let valid = names
+        .iter()
+        .all(|name| is_dns1123_subdomain(name).is_empty());
+    valid.then_some(Some(names))
+}
+
+/// What a user is told apart by whose token is for `nodes` only.
+pub(super) fn limited_to(nodes: Option<&[String]>) -> BTreeMap<String, Vec<String>> {
+    let limit = nodes.map(|nodes| (NODE_NAMES_EXTRA.to_owned(), nodes.to_vec()));
+    limit.into_iter().collect()
 }
 
 /// The default group and the valid extra groups, sorted; `None` if any extra group is invalid.
@@ -162,6 +193,7 @@ mod tests {
             expiration: None,
             usage_authentication: Some("true".to_owned()),
             extra_groups: None,
+            node_names: None,
         }
     }
 
@@ -212,6 +244,20 @@ mod tests {
                 authenticate(Some(token), &format!("{ID}.{SECRET}")).is_none(),
                 "{invalid}"
             );
+        }
+    }
+
+    #[test]
+    fn a_token_for_certain_nodes_says_so_and_an_unreadable_limit_lets_nobody_in() {
+        let limited = |names: &str| BootstrapToken {
+            node_names: Some(names.to_owned()),
+            ..stored()
+        };
+        let good = format!("{ID}.{SECRET}");
+        let user = authenticate(Some(limited("n1,n2.example")), &good).unwrap();
+        assert_eq!(user.extra[NODE_NAMES_EXTRA], ["n1", "n2.example"]);
+        for bad in ["", "n1,", "*", "N1", "n1 n2"] {
+            assert!(authenticate(Some(limited(bad)), &good).is_none(), "{bad:?}");
         }
     }
 

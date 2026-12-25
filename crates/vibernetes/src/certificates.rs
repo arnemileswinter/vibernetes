@@ -115,3 +115,14 @@ pub fn config(pki: Arc<Pki>, registry: Registry, api_server_names: Vec<String>) 
         api_server_names,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_approver_reads_what_the_authenticator_says_of_a_token() {
+        assert_eq!(
+            v8s_apiserver::authn::NODE_NAMES_EXTRA,
+            v8s_controllers::certificates::NODE_NAMES_EXTRA
+        );
+    }
+}

@@ -640,7 +640,7 @@ exist before the first server starts:
 
 ```sh
 vibernetes certificate create-ca --out=server-ca.pem            # prints the hash
-vibernetes token generate --ca-file=server-ca.pem --out=agent-token
+vibernetes token generate --node-name=node-a --ca-file=server-ca.pem --out=node-a.token
 ```
 
 Neither command talks to a cluster. Keep both files with the secrets of the
@@ -651,10 +651,20 @@ evidently made up, as `abcdef.0123456789abcdef`, but cannot recognise every one.
 - `server --server-ca-file=server-ca.pem`, on every server, gives a new cluster that certificate
   authority, so its hash is known. A cluster that has an authority keeps it;
   the server warns when it is another one.
-- `server --agent-token-file=agent-token`, the same on every server, lets
-  agents join with the token for as long as the file holds it, or until
-  `--agent-token-expires=<time>`.
-- `agent --token-file=agent-token` on every agent. The file carries the hash;
+- `server --agent-token-file=agent-tokens`, the same on every server, lets
+  agents join with the tokens for as long as the file holds them, or until
+  `--agent-token-expires=<time>`. It holds the lines of all token files, one
+  for each node:
+
+  ```
+  <id>.<secret> node=node-a sha384:<hash>
+  <id>.<secret> node=node-b sha384:<hash>
+  ```
+
+  A server refuses a token that does not say which node it is for. With
+  `node=*` (`token generate --any-node`) one token serves every machine, and
+  whoever obtains it joins under any name that is free.
+- `agent --token-file=node-a.token` on the agent. The file carries the hash;
   nothing else names the authority.
 
 A file that is named and missing, empty or malformed ends the start with a

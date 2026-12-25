@@ -15,6 +15,7 @@ use std::time::Duration;
 use rustls_pki_types::CertificateDer;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use v8s_api::meta::validation::is_dns1123_subdomain;
 use v8s_api::status::Status;
 use v8s_crypto::cert::{CaPin, TrustBundle, Usage};
 use v8s_crypto::secret::{self, SecretFileError};
@@ -68,16 +69,68 @@ pub enum JoinError {
     Authorities(String),
 }
 
-/// A bootstrap token and, optionally, the pin of the authority of the cluster it is for.
+/// The nodes a machine may join as with a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenNodes {
+    Any,
+    Only(Vec<String>),
+}
+
+const NODES_PREFIX: &str = "node=";
+
+impl TokenNodes {
+    /// Parses node names separated by commas, or `*` for any.
+    fn parse(names: &str) -> Result<Self, &'static str> {
+        if names == "*" {
+            return Ok(Self::Any);
+        }
+        let names: Vec<String> = names.split(',').map(str::to_owned).collect();
+        if names
+            .iter()
+            .all(|name| is_dns1123_subdomain(name).is_empty())
+        {
+            Ok(Self::Only(names))
+        } else {
+            Err("what follows node= is neither a list of node names nor *")
+        }
+    }
+
+    /// The names it is limited to.
+    #[must_use]
+    pub fn names(&self) -> Option<&[String]> {
+        match self {
+            Self::Any => None,
+            Self::Only(names) => Some(names),
+        }
+    }
+}
+
+/// As a token file says it.
+impl std::fmt::Display for TokenNodes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names = self.names().map(|names| names.join(","));
+        write!(f, "{NODES_PREFIX}{}", names.as_deref().unwrap_or("*"))
+    }
+}
+
+/// A bootstrap token and, optionally, the pin of the authority of the cluster it is for
+/// and the nodes it is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinToken {
     pub token: Token,
     pub pin: Option<CaPin>,
+    pub nodes: Option<TokenNodes>,
 }
 
 impl JoinToken {
+    /// Whether a word of a token file belongs to the token before it.
+    #[must_use]
+    pub fn is_continuation(word: &str) -> bool {
+        word.starts_with(NODES_PREFIX) || word.parse::<CaPin>().is_ok()
+    }
+
     /// Parses `<id>.<secret>`, optionally followed, after blanks or on the next line, by
-    /// `sha384:<hex>`.
+    /// `sha384:<hex>` and by `node=<name>[,<name>...]` or `node=*`.
     ///
     /// # Errors
     /// The reason; never the text.
@@ -94,18 +147,24 @@ impl JoinToken {
         if !well_formed {
             return Err("a bootstrap token is [a-z0-9]{6}.[a-z0-9]{16}");
         }
-        let pin = words
-            .next()
-            .map(|pin| {
-                pin.parse()
-                    .map_err(|_| "what follows the token is not a certificate authority hash")
-            })
-            .transpose()?;
-        if words.next().is_some() {
-            return Err("unexpected text after the certificate authority hash");
+        let (mut pin, mut nodes) = (None, None);
+        for word in words {
+            let repeated = match word.strip_prefix(NODES_PREFIX) {
+                Some(names) => nodes.replace(TokenNodes::parse(names)?).is_some(),
+                None => {
+                    let parsed = word.parse::<CaPin>().map_err(|_| {
+                        "what follows the token is neither a certificate authority hash nor \
+                         node=<name>"
+                    })?;
+                    pin.replace(parsed).is_some()
+                }
+            };
+            if repeated {
+                return Err("the token is followed by two hashes, or by node= twice");
+            }
         }
         let token = Token::new(token).map_err(|_| "not a bearer token")?;
-        Ok(Self { token, pin })
+        Ok(Self { token, pin, nodes })
     }
 
     /// The token's public identifier and its secret, for whoever provisions it.
@@ -436,9 +495,36 @@ mod tests {
             "abcdef.0123456789abcdef sha384:00",
             "abcdef.0123456789abcdef nonsense",
             &format!("abcdef.0123456789abcdef {PIN} more"),
+            &format!("abcdef.0123456789abcdef {PIN} {PIN}"),
+            "abcdef.0123456789abcdef node=n1 node=n2",
+            "abcdef.0123456789abcdef node=",
+            "abcdef.0123456789abcdef node=n1,",
+            "abcdef.0123456789abcdef node=n*",
+            "abcdef.0123456789abcdef node=N1",
         ] {
             let error = JoinToken::parse(text).unwrap_err();
             assert!(!error.contains("0123456789abcdef"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_token_file_may_name_the_nodes_it_is_for() {
+        let nodes = |text: &str| {
+            let token = JoinToken::parse(&format!("abcdef.0123456789abcdef {text}")).unwrap();
+            token.nodes
+        };
+        assert_eq!(nodes(""), None);
+        assert_eq!(nodes("node=*"), Some(TokenNodes::Any));
+        let two = TokenNodes::Only(vec!["n1".to_owned(), "n2.example".to_owned()]);
+        for text in [
+            "node=n1,n2.example".to_owned(),
+            format!("{PIN} node=n1,n2.example"),
+            format!("node=n1,n2.example\n{PIN}"),
+        ] {
+            assert_eq!(nodes(&text), Some(two.clone()), "{text}");
+        }
+        for nodes_of in [TokenNodes::Any, two] {
+            assert_eq!(nodes(&nodes_of.to_string()), Some(nodes_of));
         }
     }
 

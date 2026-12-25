@@ -14,10 +14,12 @@ use serde_json::json;
 use v8s_api::client::{Client, DeleteOptions, ListOptions, Patch, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::status::Reason;
-use v8s_client::{HttpClient, JoinToken, certificates_from_pem, load_kubeconfig};
+use v8s_apiserver::authn::NODE_NAMES_KEY;
+use v8s_client::{HttpClient, JoinToken, TokenNodes, certificates_from_pem, load_kubeconfig};
 use v8s_crypto::cert::CaPin;
 
 use crate::Error;
+use crate::exit;
 use crate::flags::{self, FlagError};
 
 pub const USAGE: &str = "\
@@ -27,6 +29,9 @@ usage: vibernetes token <command> [flags]
              of the cluster's certificate authority
     --ttl=<duration>         how long nodes can join with it, as 30m, 24h or 7d
                              (default 24h; 0 for no end)
+    --node-name=<name>       the node it is for; may be given more than once. No machine
+                             joins under another name with it. Without this it is good
+                             for every name that is free
     --description=<text>     what it is for
     --out=<file>             write the token file there instead of printing it
     --print-join-command     also print the command that joins a node
@@ -34,6 +39,8 @@ usage: vibernetes token <command> [flags]
   generate   print a random token without asking or telling a cluster: for the
              --agent-token-file of the servers and the --token-file of the nodes.
              One that somebody made up can be guessed, and is refused where that shows
+    --node-name=<name>       the node it is for; may be given more than once
+    --any-node               instead: whoever has it joins under every name that is free
     --ca-file=<file>         append the hash of this certificate authority
     --out=<file>             write it there instead of printing it
   list       show the tokens, without their secrets
@@ -74,6 +81,9 @@ fn secret_of(
         let seconds = expires.duration_since(UNIX_EPOCH)?.as_secs();
         let expires = Timestamp::from_second(i64::try_from(seconds)?).map_err(|e| e.to_string())?;
         data["expiration"] = json!(encode(&expires.to_string()));
+    }
+    if let Some(names) = token.nodes.as_ref().and_then(TokenNodes::names) {
+        data[NODE_NAMES_KEY] = json!(encode(&names.join(",")));
     }
     if !description.is_empty() {
         data["description"] = json!(encode(description));
@@ -247,13 +257,30 @@ pub fn write_new_secret(path: &Path, contents: &str) -> Result<(), Error> {
     Ok(file.write_all(contents.as_bytes())?)
 }
 
+/// A new token file: a token, the nodes it is for and the authority of its cluster.
+fn token_file(nodes: Option<&TokenNodes>, pin: Option<&CaPin>) -> Result<String, Error> {
+    let mut contents = generate()?;
+    if let Some(nodes) = nodes {
+        contents.push_str(&format!(" {nodes}"));
+    }
+    if let Some(pin) = pin {
+        contents.push_str(&format!(" {pin}"));
+    }
+    contents.push('\n');
+    // Reads the names as whoever is given the file does.
+    JoinToken::parse(&contents).map_err(|e| exit::unusable(format!("--node-name: {e}")))?;
+    Ok(contents)
+}
+
 async fn create(args: impl Iterator<Item = String>) -> Result<(), Error> {
+    let mut names = Vec::new();
     let (mut kubeconfig, mut ttl, mut description) = (None, Ttl(Some(DEFAULT_TTL)), String::new());
     let (mut out, mut join_command, mut server) = (None::<PathBuf>, false, None);
     flags::parse(args, |flag| {
         match flag.name() {
             "kubeconfig" => kubeconfig = Some(flag.value()?.into()),
             "ttl" => ttl = flag.parse()?,
+            "node-name" => names.push(flag.value()?),
             "description" => description = flag.value()?,
             "out" => out = Some(flag.value()?.into()),
             "print-join-command" => join_command = flag.switch()?,
@@ -269,11 +296,11 @@ async fn create(args: impl Iterator<Item = String>) -> Result<(), Error> {
         .first()
         .ok_or("the kubeconfig names no certificate authority")?;
     let pin = CaPin::of(authority)?;
-    let text = generate()?;
-    let token = JoinToken::parse(&text).map_err(|e| format!("generated token: {e}"))?;
+    let nodes = (!names.is_empty()).then_some(TokenNodes::Only(names));
+    let contents = token_file(nodes.as_ref(), Some(&pin))?;
+    let token = JoinToken::parse(&contents).map_err(|e| format!("generated token: {e}"))?;
     provision(&client, &token, ttl.0, &description).await?;
 
-    let contents = format!("{text} {pin}\n");
     let file = match &out {
         Some(path) => {
             write_new_secret(path, &contents)?;
@@ -294,19 +321,30 @@ async fn create(args: impl Iterator<Item = String>) -> Result<(), Error> {
 /// Makes a token file from nothing but, when named, the cluster's authority.
 fn generate_file(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let (mut ca_file, mut out) = (None::<PathBuf>, None::<PathBuf>);
+    let (mut names, mut any) = (Vec::new(), false);
     flags::parse(args, |flag| {
         match flag.name() {
+            "node-name" => names.push(flag.value()?),
+            "any-node" => any = flag.switch()?,
             "ca-file" => ca_file = Some(flag.value()?.into()),
             "out" => out = Some(flag.value()?.into()),
             _ => return Err(flag.unknown()),
         }
         Ok(())
     })?;
-    let mut contents = generate()?;
-    if let Some(file) = &ca_file {
-        contents.push_str(&format!(" {}", pin_of(file)?));
+    if any != names.is_empty() {
+        return Err(FlagError::Incomplete(
+            "say which node the token is for: either --node-name=<name> or --any-node",
+        )
+        .into());
     }
-    contents.push('\n');
+    let nodes = if any {
+        TokenNodes::Any
+    } else {
+        TokenNodes::Only(names)
+    };
+    let pin = ca_file.as_deref().map(pin_of).transpose()?;
+    let contents = token_file(Some(&nodes), pin.as_ref())?;
     hand_out(out.as_deref(), &contents)
 }
 
@@ -333,17 +371,22 @@ async fn list(args: impl Iterator<Item = String>) -> Result<(), Error> {
         ..ListOptions::default()
     };
     let tokens = client.list(&secrets(), &options).await?;
-    println!("{:<8} {:<22} DESCRIPTION", "ID", "EXPIRES");
+    println!("{:<8} {:<22} {:<16} DESCRIPTION", "ID", "EXPIRES", "NODES");
     for token in &tokens.items {
         let stored: Stored = token.decode()?;
         let expires = match stored.text("expiration") {
             expires if expires.is_empty() => "never".to_owned(),
             expires => expires,
         };
+        let nodes = match stored.text(NODE_NAMES_KEY) {
+            nodes if stored.data.contains_key(NODE_NAMES_KEY) => nodes,
+            _ => "any".to_owned(),
+        };
         println!(
-            "{:<8} {:<22} {}",
+            "{:<8} {:<22} {:<16} {}",
             stored.text("token-id"),
             expires,
+            nodes,
             stored.text("description")
         );
     }
@@ -429,6 +472,32 @@ mod tests {
         let first = generate().unwrap();
         assert!(!JoinToken::parse(&first).unwrap().is_guessable());
         assert_ne!(first, generate().unwrap());
+    }
+
+    #[test]
+    fn a_token_file_says_which_nodes_it_is_for() {
+        let only = TokenNodes::Only(vec!["n1".to_owned(), "n2".to_owned()]);
+        for nodes in [None, Some(TokenNodes::Any), Some(only)] {
+            let contents = token_file(nodes.as_ref(), None).unwrap();
+            assert_eq!(JoinToken::parse(&contents).unwrap().nodes, nodes);
+        }
+        for bad in ["", "n1,", "N1", "n 1"] {
+            let nodes = TokenNodes::Only(vec![bad.to_owned()]);
+            assert!(token_file(Some(&nodes), None).is_err(), "{bad:?}");
+        }
+        let generated = |args: &[&str]| generate_file(args.iter().map(ToString::to_string));
+        assert!(generated(&[]).is_err());
+        assert!(generated(&["--any-node", "--node-name=n1"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_secret_of_a_token_for_a_node_names_it() {
+        let client = FakeClient::new();
+        let token = JoinToken::parse("abcdef.0123456789abcdef node=n1,n2").unwrap();
+        provision(&client, &token, None, "").await.unwrap();
+        let target = secrets().object("bootstrap-token-abcdef");
+        let stored: Stored = client.get(&target).await.unwrap().decode().unwrap();
+        assert_eq!(stored.text(NODE_NAMES_KEY), "n1,n2");
     }
 
     #[test]

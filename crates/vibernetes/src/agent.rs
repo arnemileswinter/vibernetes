@@ -12,7 +12,9 @@ use bytes::Bytes;
 use tracing::{info, warn};
 use v8s_api::client::{Client, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
-use v8s_client::{HttpClient, Join, JoinError, JoinToken, Joined, Server, load_kubeconfig};
+use v8s_client::{
+    HttpClient, Join, JoinError, JoinToken, Joined, Server, TokenNodes, load_kubeconfig,
+};
 use v8s_crypto::cert::CaPin;
 use v8s_node::network::Cidr;
 use v8s_node::{NodeFlags, Policies, Reserved};
@@ -35,6 +37,7 @@ usage: vibernetes agent [flags]
                              the order given
   --token-file=<file>        file holding the token to join with: <id>.<secret>, optionally
                              followed by the hash of the cluster's certificate authority
+                             and by node=<name>, the node it is for
   --ca-cert-hash=<hash>      hash of the cluster's certificate authority, sha384:<hex>,
                              as `vibernetes token create` prints it
   --ca-file=<file>           certificate of the cluster's certificate authority, instead
@@ -267,7 +270,8 @@ fn advice(error: &JoinError) -> &'static str {
     match error {
         JoinError::Api(_) => {
             "the server refused the join token: it has expired or was withdrawn; make a new \
-             one with `vibernetes token create` on a server and put it in --token-file"
+             one with `vibernetes token create` on a server and put it in --token-file. A node \
+             that has joined before needs one too when its certificate is no longer accepted"
         }
         JoinError::Refused { .. } => {
             "the cluster refused this node's certificate request; see the \
@@ -319,17 +323,27 @@ async fn join(settings: &JoinSettings, node_name: &str, dir: PathBuf) -> Result<
         .map_err(|error| exit::unusable(format!("--server: {error}")))?;
     let mut attempt = 0u32;
     loop {
+        let token = settings
+            .token_file
+            .as_deref()
+            .map(JoinToken::read)
+            .transpose()
+            .map_err(|error| exit::unusable(format!("--token-file: {error}")))?;
+        let nodes = token.as_ref().and_then(|token| token.nodes.as_ref());
+        if let Some(names) = nodes.and_then(TokenNodes::names)
+            && !names.iter().any(|name| name == node_name)
+        {
+            return Err(exit::unusable(format!(
+                "--token-file: the token is for node {}, and this machine is node {node_name}",
+                names.join(", ")
+            )));
+        }
         let join = Join {
             servers: servers.clone(),
             node_name: node_name.to_owned(),
             node_ips: settings.node_ips.clone(),
             dir: dir.clone(),
-            token: settings
-                .token_file
-                .as_deref()
-                .map(JoinToken::read)
-                .transpose()
-                .map_err(|error| exit::unusable(format!("--token-file: {error}")))?,
+            token,
             token_file: settings.token_file.clone(),
             pin: settings.pin.clone(),
             ca_file: settings.ca_file.clone(),

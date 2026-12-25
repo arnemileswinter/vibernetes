@@ -27,9 +27,11 @@ mod service_account;
 mod webhook;
 mod x509;
 
-pub use agent_token::AgentTokens;
+pub use agent_token::{AgentToken, AgentTokens};
 pub use attempts::{JoinAttempts, is_join};
-pub use bootstrap_token::{BootstrapToken, BootstrapTokenAuthenticator, BootstrapTokens};
+pub use bootstrap_token::{
+    BootstrapToken, BootstrapTokenAuthenticator, BootstrapTokens, NODE_NAMES_EXTRA, NODE_NAMES_KEY,
+};
 pub(crate) use legacy_token::METRICS as LEGACY_TOKEN_METRICS;
 pub use legacy_token::TokenSecret;
 pub use oidc::{AuthenticationConfig, JwtAuthenticators, OidcFlags};

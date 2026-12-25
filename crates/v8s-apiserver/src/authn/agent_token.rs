@@ -9,12 +9,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use v8s_api::time::Time;
 use v8s_crypto::digest::sha384;
 
-use super::bootstrap_token::{DEFAULT_GROUP, USER_PREFIX, split};
+use super::bootstrap_token::{DEFAULT_GROUP, USER_PREFIX, limited_to, split};
 use super::{AuthnError, TokenAuthenticator, UserInfo};
+
+/// A token as its file declares it.
+#[derive(Clone, Copy)]
+pub struct AgentToken<'a> {
+    pub id: &'a str,
+    pub secret: &'a str,
+    /// The only nodes a machine may join as with it.
+    pub nodes: Option<&'a [String]>,
+}
 
 struct Standing {
     id: String,
     secret: [u8; 48],
+    nodes: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -28,14 +38,14 @@ struct Accepted {
 pub struct AgentTokens(Arc<RwLock<Accepted>>);
 
 impl AgentTokens {
-    /// Accepts exactly `tokens`, each an id and its secret, from now on and, when given,
-    /// until that time.
-    pub fn accept(&self, tokens: &[(&str, &str)], until: Option<Time>) {
+    /// Accepts exactly `tokens` from now on and, when given, until that time.
+    pub fn accept(&self, tokens: &[AgentToken<'_>], until: Option<Time>) {
         let tokens = tokens
             .iter()
-            .map(|(id, secret)| Standing {
-                id: (*id).to_owned(),
-                secret: sha384(secret.as_bytes()),
+            .map(|token| Standing {
+                id: token.id.to_owned(),
+                secret: sha384(token.secret.as_bytes()),
+                nodes: token.nodes.map(<[String]>::to_vec),
             })
             .collect();
         *self.0.write().unwrap_or_else(PoisonError::into_inner) = Accepted { tokens, until };
@@ -59,13 +69,15 @@ impl TokenAuthenticator for AgentTokens {
             .tokens
             .iter()
             .filter(|standing| standing.id == id)
-            .any(|standing| v8s_crypto::ct::eq(&standing.secret, &secret));
-        if !known || accepted.until.is_some_and(|until| now >= until.unix()) {
+            .find(|standing| v8s_crypto::ct::eq(&standing.secret, &secret));
+        let Some(known) = known.filter(|_| accepted.until.is_none_or(|end| now < end.unix()))
+        else {
             return Ok(None);
-        }
+        };
         Ok(Some(UserInfo {
             name: format!("{USER_PREFIX}{id}"),
             groups: vec![DEFAULT_GROUP.to_owned()],
+            extra: limited_to(known.nodes.as_deref()),
             ..UserInfo::default()
         }))
     }
@@ -77,10 +89,19 @@ mod tests {
 
     use super::*;
 
-    const OLD: (&str, &str) = ("node01", "0123456789abcdef");
-    const NEW: (&str, &str) = ("node02", "fedcba9876543210");
+    const OLD: AgentToken<'_> = token("node01", "0123456789abcdef");
+    const NEW: AgentToken<'_> = token("node02", "fedcba9876543210");
 
-    fn user(tokens: &AgentTokens, (id, secret): (&str, &str), at: u64) -> Option<UserInfo> {
+    const fn token(id: &'static str, secret: &'static str) -> AgentToken<'static> {
+        AgentToken {
+            id,
+            secret,
+            nodes: None,
+        }
+    }
+
+    fn user(tokens: &AgentTokens, token: AgentToken<'_>, at: u64) -> Option<UserInfo> {
+        let AgentToken { id, secret, .. } = token;
         tokens
             .authenticate_token(
                 &format!("{id}.{secret}"),
@@ -97,8 +118,9 @@ mod tests {
         let found = user(&tokens, OLD, 4_000_000_000).unwrap();
         assert_eq!(found.name, "system:bootstrap:node01");
         assert_eq!(found.groups, ["system:bootstrappers"]);
-        assert!(user(&tokens, (OLD.0, NEW.1), 0).is_none());
-        assert!(user(&tokens, (NEW.0, OLD.1), 0).is_none());
+        assert!(found.extra.is_empty());
+        assert!(user(&tokens, token(OLD.id, NEW.secret), 0).is_none());
+        assert!(user(&tokens, token(NEW.id, OLD.secret), 0).is_none());
         for malformed in ["", "node01", "node01.short", "node01.0123456789abcdef.x"] {
             let found = tokens.authenticate_token(malformed, UNIX_EPOCH).unwrap();
             assert!(found.is_none(), "{malformed}");
@@ -115,6 +137,20 @@ mod tests {
         assert!(user(&served, OLD, 0).is_none() && user(&served, NEW, 0).is_some());
         tokens.accept(&[], None);
         assert!(user(&served, NEW, 0).is_none());
+    }
+
+    #[test]
+    fn a_token_for_certain_nodes_says_so() {
+        let tokens = AgentTokens::default();
+        let nodes = ["n1".to_owned(), "n2".to_owned()];
+        let limited = AgentToken {
+            nodes: Some(&nodes),
+            ..OLD
+        };
+        tokens.accept(&[limited, NEW], None);
+        let found = user(&tokens, limited, 0).unwrap();
+        assert_eq!(found.extra["vibernetes.io/node-names"], nodes);
+        assert!(user(&tokens, NEW, 0).unwrap().extra.is_empty());
     }
 
     #[test]

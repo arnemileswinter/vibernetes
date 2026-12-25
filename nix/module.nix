@@ -244,7 +244,8 @@ in
       description = ''
         File on a server holding standing tokens, as `vibernetes token generate`
         prints them, that agents can join with for as long as the file holds
-        them. The same on every server; nobody but its owner may read it. For
+        them. Each says which node it is for, `node=<name>`, or `node=*` for
+        any. The same on every server; nobody but its owner may read it. For
         machines declared before the cluster exists: agents get the token as
         their tokenFile. A token that ends within hours is the safer choice
         where somebody is there to make one.

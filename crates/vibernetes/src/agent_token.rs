@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use tracing::{info, warn};
 use v8s_api::time::Time;
-use v8s_apiserver::authn::AgentTokens;
+use v8s_apiserver::authn::{AgentToken, AgentTokens};
 use v8s_apiserver::pki::read_private;
 use v8s_apiserver::pki::retired::{Retired, of_secret};
-use v8s_client::JoinToken;
+use v8s_client::{JoinToken, TokenNodes};
 use v8s_crypto::cert::{CaPin, TrustBundle};
 
 use crate::Error;
@@ -29,13 +29,13 @@ pub struct AgentTokenFile {
     accepted: AgentTokens,
 }
 
-/// The tokens of a file: any number, each optionally followed by the hash of the
-/// cluster's certificate authority, as in the token file of a node.
-fn parse(text: &str) -> Result<Vec<JoinToken>, &'static str> {
+/// The tokens of a file: any number, each followed by the nodes it is for and optionally
+/// by the hash of the cluster's certificate authority, as in the token file of a node.
+fn parse(text: &str) -> Result<Vec<JoinToken>, String> {
     let mut entries: Vec<String> = Vec::new();
     for word in text.split_ascii_whitespace() {
         match entries.last_mut() {
-            Some(entry) if word.parse::<CaPin>().is_ok() => {
+            Some(entry) if JoinToken::is_continuation(word) => {
                 entry.push(' ');
                 entry.push_str(word);
             }
@@ -43,14 +43,21 @@ fn parse(text: &str) -> Result<Vec<JoinToken>, &'static str> {
         }
     }
     if entries.is_empty() {
-        return Err("it is empty");
+        return Err("it is empty".to_owned());
     }
     let tokens: Vec<_> = entries
         .iter()
         .map(|entry| JoinToken::parse(entry))
         .collect::<Result<_, _>>()?;
     if tokens.iter().any(JoinToken::is_guessable) {
-        return Err(GUESSABLE);
+        return Err(GUESSABLE.to_owned());
+    }
+    if let Some(token) = tokens.iter().find(|token| token.nodes.is_none()) {
+        return Err(format!(
+            "it does not say which node the token {} is for: write node=<name> after it, or \
+             node=* to let any machine join under any free name with it",
+            token.parts().0
+        ));
     }
     Ok(tokens)
 }
@@ -59,7 +66,7 @@ fn read(path: &Path) -> Result<Vec<JoinToken>, Error> {
     let named = |reason: &str| format!("{}: {reason}", path.display());
     let bytes = read_private(path)?.ok_or_else(|| named("no such file"))?;
     let text = std::str::from_utf8(&bytes).map_err(|_| named("not text"))?;
-    Ok(parse(text).map_err(named)?)
+    Ok(parse(text).map_err(|reason| named(&reason))?)
 }
 
 /// What the cluster remembers of a token that was in use.
@@ -115,7 +122,12 @@ impl AgentTokenFile {
     }
 
     fn accept(&self) {
-        let tokens: Vec<_> = self.tokens.iter().map(JoinToken::parts).collect();
+        let declared = |token| {
+            let (id, secret) = JoinToken::parts(token);
+            let nodes = token.nodes.as_ref().and_then(TokenNodes::names);
+            AgentToken { id, secret, nodes }
+        };
+        let tokens: Vec<_> = self.tokens.iter().map(declared).collect();
         self.accepted.accept(&tokens, self.until);
     }
 
@@ -172,8 +184,8 @@ mod tests {
 
     use super::*;
 
-    const ONE: &str = "abcdef.q7x2m9k4w8r5t1zp";
-    const TWO: &str = "ghijkl.zk0v3t8a5wq1y6ne";
+    const ONE: &str = "abcdef.q7x2m9k4w8r5t1zp node=n1";
+    const TWO: &str = "ghijkl.zk0v3t8a5wq1y6ne node=*";
 
     #[test]
     fn a_file_holds_one_token_or_several_and_nothing_else() {
@@ -189,7 +201,10 @@ mod tests {
             &format!("{ONE} x"),
             &format!("{ONE} {pin} {pin}"),
             "abcdef.0123456789abcdef",
-            &format!("{ONE}\nabcdef.aaaaaaaaaaaaaaaa"),
+            &format!("{ONE}\nabcdef.aaaaaaaaaaaaaaaa node=n1"),
+            // Nobody gets a token for every name by leaving the name out.
+            "abcdef.q7x2m9k4w8r5t1zp",
+            &format!("abcdef.q7x2m9k4w8r5t1zp {pin}\n{TWO}"),
         ] {
             let error = parse(bad).unwrap_err();
             assert!(!error.contains("q7x2m9k4w8r5t1zp"), "{error}");
@@ -220,6 +235,7 @@ mod tests {
         let file = AgentTokenFile::open(path.clone(), None).unwrap();
         let accepted = file.accepted();
         let accepts = |token: &str| {
+            let token = token.split(' ').next().unwrap();
             let user = accepted.authenticate_token(token, SystemTime::now());
             user.unwrap().is_some()
         };

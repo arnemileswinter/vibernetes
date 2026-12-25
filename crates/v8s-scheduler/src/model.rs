@@ -739,6 +739,8 @@ pub struct NodeInfo {
     pub declared_features: Arc<[Box<str>]>,
     /// No pod of the node is to be evicted for another one's resize.
     pub forbids_resize_preemption: bool,
+    /// Something on the node cannot be read, so nobody knows what it has left.
+    pub holds_unread: bool,
     pub pods: Vec<Arc<PodInfo>>,
     pub requested: Resources,
     pub non_zero_milli_cpu: i64,
@@ -784,6 +786,7 @@ impl NodeInfo {
                 .pod_preemption_policy
                 .as_ref()
                 .is_some_and(|policy| !policy.disable_resize_preemption.is_empty()),
+            holds_unread: false,
             pods: Vec::new(),
             requested: Resources::default(),
             non_zero_milli_cpu: 0,

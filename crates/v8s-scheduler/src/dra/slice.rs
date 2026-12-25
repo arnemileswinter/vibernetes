@@ -327,6 +327,8 @@ pub struct Slice {
     /// Counters with consumption policies or computed values, or compatibility groups:
     /// what this allocator does not account for, so that it must leave the pool alone.
     pub unsupported_consumption: bool,
+    /// An object that cannot be read may hold devices of the pool.
+    pub withheld: bool,
 }
 
 fn boxed(items: &[String]) -> Box<[Box<str>]> {
@@ -438,6 +440,7 @@ impl Slice {
                 .collect(),
             skip_node_operations: boxed(&spec.skip_node_operations),
             unsupported_consumption: unsupported,
+            withheld: false,
             driver,
         }
     }

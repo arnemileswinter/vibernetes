@@ -97,6 +97,12 @@ impl<'a> Cycle<'a> {
     /// # Errors
     /// The first rule the node breaks.
     pub fn filter(&self, node: &NodeInfo) -> Result<(), Rejection> {
+        if node.holds_unread {
+            return Err(Rejection::unresolvable(
+                Plugin::NodeResourcesFit,
+                "node(s) held an object that the scheduler cannot read",
+            ));
+        }
         for plugin in &self.snapshot.profile.filters {
             match &self.pod.resize {
                 Some(desired) => self.judge_resize(*plugin, desired, node)?,

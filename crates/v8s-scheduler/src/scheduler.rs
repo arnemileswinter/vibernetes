@@ -6,6 +6,7 @@ use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 
 use bytes::Bytes;
 use serde::Deserialize;
@@ -117,6 +118,10 @@ const CHANGE_BUFFER: usize = 1024;
 const MAX_BINDS: usize = 256;
 /// Attempts at a status write that loses against concurrent writers.
 const STATUS_ATTEMPTS: usize = 3;
+/// How long the scheduler waits before it builds its model anew: twice as long each time,
+/// from the first of these up to the last. A model that lasted for longer than the last
+/// starts over.
+const REBUILD_PAUSE: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(10)];
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -144,8 +149,17 @@ impl Default for Config {
 /// derived from the API, so dropping it at any point loses nothing.
 pub async fn run(client: Arc<dyn Client>, config: Config) {
     let mut left_out = BTreeSet::new();
+    let [first, longest] = REBUILD_PAUSE;
+    let mut pause = first;
+    let mut started = Instant::now();
     while let Err(HalfDone) = schedule(Arc::clone(&client), config.clone(), &mut left_out).await {
         config.synced.send_replace(false);
+        if started.elapsed() > longest {
+            pause = first;
+        }
+        tokio::time::sleep(pause).await;
+        pause = longest.min(pause * 2);
+        started = Instant::now();
     }
 }
 
@@ -272,12 +286,19 @@ async fn next_storage_change<R: Copy>(changes: &mut Changes<R>) -> Option<(R, Ch
     .await
 }
 
-/// A change somewhere in the cluster.
-enum Seen {
-    Node(Change<ObjectKey>),
-    Pod(Change<ObjectKey>),
-    Storage(Resource, Change<ObjectKey>),
-    Device(dra::Resource, Change<ObjectKey>),
+/// What an object is to the scheduler.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Node,
+    Pod,
+    Storage(Resource),
+    Device(dra::Resource),
+}
+
+/// A field of an object that may not be readable as what it is.
+fn text_at(object: &Value, pointer: &str) -> Option<String> {
+    let text = object.pointer(pointer)?.as_str()?;
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 /// A change broke off while the model took it in: that has to be built anew.
@@ -557,19 +578,19 @@ impl Scheduler<'_> {
         loop {
             // Decide on the freshest state there is: nodes before the pods on them.
             while let Ok(change) = nodes.try_recv() {
-                self.take_in(Seen::Node(change))?;
+                self.take_in(Kind::Node, change).await?;
             }
             while let Ok(change) = pods.try_recv() {
-                self.take_in(Seen::Pod(change))?;
+                self.take_in(Kind::Pod, change).await?;
             }
             for (resource, changes) in &mut storage {
                 while let Ok(change) = changes.try_recv() {
-                    self.take_in(Seen::Storage(*resource, change))?;
+                    self.take_in(Kind::Storage(*resource), change).await?;
                 }
             }
             for (resource, changes) in &mut devices {
                 while let Ok(change) = changes.try_recv() {
-                    self.take_in(Seen::Device(*resource, change))?;
+                    self.take_in(Kind::Device(*resource), change).await?;
                 }
             }
             // Clusters without the device API go on without it; only pods with claims wait.
@@ -634,13 +655,13 @@ impl Scheduler<'_> {
                 }
             };
             tokio::select! {
-                Some(change) = nodes.recv() => self.take_in(Seen::Node(change))?,
-                Some(change) = pods.recv() => self.take_in(Seen::Pod(change))?,
+                Some(change) = nodes.recv() => self.take_in(Kind::Node, change).await?,
+                Some(change) = pods.recv() => self.take_in(Kind::Pod, change).await?,
                 Some((resource, change)) = next_storage_change(&mut storage) => {
-                    self.take_in(Seen::Storage(resource, change))?;
+                    self.take_in(Kind::Storage(resource), change).await?;
                 }
                 Some((resource, change)) = next_storage_change(&mut devices) => {
-                    self.take_in(Seen::Device(resource, change))?;
+                    self.take_in(Kind::Device(resource), change).await?;
                 }
                 Some(bound) = self.binds.join_next() => self.finish_bind(bound).await,
                 () = self.pods.wait_synced(), if !self.pods.has_synced() => {}
@@ -652,50 +673,156 @@ impl Scheduler<'_> {
         }
     }
 
-    /// Brings the model up to date with a change. An object that breaks this off stays out
-    /// until it is deleted, whatever becomes of it.
-    fn take_in(&mut self, seen: Seen) -> Result<(), HalfDone> {
-        let (Seen::Node(change)
-        | Seen::Pod(change)
-        | Seen::Storage(_, change)
-        | Seen::Device(_, change)) = &seen;
-        let object = match change {
-            Change::Added { new, .. } | Change::Updated { new, .. } => new.clone(),
-            Change::Deleted { old, .. } => {
-                if self.left_out.remove(&old.meta.uid) {
-                    return Ok(());
-                }
-                old.clone()
+    /// Brings the model up to date with a change. What an object that cannot be read may
+    /// hold is given to nobody else. One that breaks this off is not read again until it
+    /// is deleted, whatever becomes of it.
+    async fn take_in(&mut self, kind: Kind, change: Change<ObjectKey>) -> Result<(), HalfDone> {
+        let (gone, object) = match &change {
+            Change::Added { new, .. } => (None, new),
+            Change::Updated { old, new, .. } => {
+                ((old.meta.uid != new.meta.uid).then_some(old), new)
             }
+            Change::Deleted { old, .. } => (Some(old), old),
         };
+        let was_left_out = gone.is_some_and(|gone| {
+            self.release(&gone.meta.uid);
+            self.left_out.remove(&gone.meta.uid)
+        });
+        if was_left_out && matches!(change, Change::Deleted { .. }) {
+            return Ok(());
+        }
+        let object = object.clone();
         if self.left_out.contains(&object.meta.uid) {
+            self.withhold(kind, &object);
             return Ok(());
         }
         let taken = contained(|| {
-            match seen {
-                Seen::Node(change) => self.on_node(change),
-                Seen::Pod(change) => self.on_pod(change),
-                Seen::Storage(resource, change) => self.on_storage(resource, &change),
-                Seen::Device(resource, change) => self.on_device(resource, &change),
-            }
+            let taken = match kind {
+                Kind::Node => self.on_node(change),
+                Kind::Pod => self.on_pod(change),
+                Kind::Storage(resource) => self.on_storage(resource, &change),
+                Kind::Device(resource) => self.on_device(resource, &change),
+            };
             #[cfg(test)]
             tests::trip(&object, "taken in");
+            taken
         });
-        taken.map_err(|error| {
-            let key = ObjectKey::of(&object);
-            tracing::error!(object = %key, %error, "leaving the object out and starting anew");
-            self.left_out.insert(object.meta.uid.clone());
-            HalfDone
-        })
+        let key = ObjectKey::of(&object);
+        match taken {
+            Ok(Ok(())) => {
+                self.release(&object.meta.uid);
+                Ok(())
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(?kind, object = %key, %error, "leaving the object out");
+                self.withhold(kind, &object);
+                self.report_unread(kind, &object, &error).await;
+                Ok(())
+            }
+            Err(error) => {
+                tracing::error!(
+                    ?kind, object = %key, %error, "leaving the object out and starting anew"
+                );
+                self.left_out.insert(object.meta.uid.clone());
+                self.report_unread(kind, &object, &error).await;
+                Err(HalfDone)
+            }
+        }
     }
 
-    fn on_storage(&mut self, resource: Resource, change: &Change<ObjectKey>) {
+    /// Takes the object out of the model, except for what others must not be given.
+    fn withhold(&mut self, kind: Kind, object: &Object) {
+        let meta = &object.meta;
+        let json = object.decode::<Value>().unwrap_or_default();
+        let node = match kind {
+            Kind::Node => {
+                self.cache.remove_node(&meta.name);
+                return;
+            }
+            Kind::Device(resource) => {
+                self.devices.withhold(resource, object);
+                return;
+            }
+            Kind::Storage(resource) => {
+                self.volumes.remove(resource, meta);
+                match resource {
+                    Resource::CsiNode => Some(meta.name.to_string()),
+                    Resource::Attachment => text_at(&json, "/spec/nodeName"),
+                    _ => None,
+                }
+            }
+            Kind::Pod => {
+                let phase = text_at(&json, "/status/phase");
+                let node = if matches!(phase.as_deref(), Some("Succeeded" | "Failed")) {
+                    None
+                } else {
+                    let known = || self.cache.node_of(&meta.uid).map(str::to_owned);
+                    text_at(&json, "/spec/nodeName").or_else(known)
+                };
+                if node.is_some() {
+                    self.queue.remove(&meta.uid);
+                    self.cache.clear_nomination(&meta.uid);
+                } else {
+                    self.pod_gone(meta);
+                }
+                node
+            }
+        };
+        if let Some(node) = node {
+            self.cache.withhold(&meta.uid, &node);
+        } else {
+            self.release(&meta.uid);
+        }
+    }
+
+    /// Gives free what was withheld for the object.
+    fn release(&mut self, uid: &str) {
+        let now = Instant::now();
+        if self.cache.release(uid) {
+            self.queue.cluster_changed(ClusterEvent::NodeChanged, now);
+        }
+        if self.devices.release(uid) {
+            self.queue
+                .cluster_changed(ClusterEvent::DevicesChanged, now);
+        }
+    }
+
+    /// Tells whoever made the pod that it cannot be read.
+    async fn report_unread(&mut self, kind: Kind, object: &Object, error: &str) {
+        if !matches!(kind, Kind::Pod) {
+            return;
+        }
+        let json = object.decode::<Value>().unwrap_or_default();
+        let scheduler = text_at(&json, "/spec/schedulerName");
+        let scheduler = scheduler.as_deref().unwrap_or(DEFAULT_SCHEDULER_NAME);
+        let node = text_at(&json, "/spec/nodeName");
+        if node.is_none() && self.configuration.profile(scheduler).is_none() {
+            return;
+        }
+        let note = match node {
+            Some(node) => format!(
+                "the scheduler cannot read the pod, so node {node} takes no further pods: {error}"
+            ),
+            None => format!("the scheduler cannot read the pod: {error}"),
+        };
+        self.events
+            .record(Event {
+                reporter: scheduler,
+                regarding: &object.meta,
+                related: None,
+                kind: EventType::Warning,
+                reason: "FailedScheduling",
+                action: "Scheduling",
+                note: &note,
+            })
+            .await;
+    }
+
+    fn on_storage(&mut self, resource: Resource, change: &Change<ObjectKey>) -> Result<(), String> {
+        let mut taken = Ok(());
         let event = match change {
             Change::Added { new, .. } | Change::Updated { new, .. } => {
-                if let Err(error) = read(new, |new| self.volumes.set(resource, new)) {
-                    tracing::warn!(object = %ObjectKey::of(new), %error, "ignoring object");
-                    self.volumes.remove(resource, &new.meta);
-                }
+                taken = read(new, |new| self.volumes.set(resource, new));
                 match resource {
                     Resource::Claim => Some(ClusterEvent::ClaimChanged),
                     Resource::Volume => Some(ClusterEvent::VolumeChanged),
@@ -713,15 +840,18 @@ impl Scheduler<'_> {
         if let Some(event) = event {
             self.queue.cluster_changed(event, Instant::now());
         }
+        taken
     }
 
-    fn on_device(&mut self, resource: dra::Resource, change: &Change<ObjectKey>) {
+    fn on_device(
+        &mut self,
+        resource: dra::Resource,
+        change: &Change<ObjectKey>,
+    ) -> Result<(), String> {
+        let mut taken = Ok(());
         match change {
             Change::Added { new, .. } | Change::Updated { new, .. } => {
-                if let Err(error) = read(new, |new| self.devices.set(resource, new)) {
-                    tracing::warn!(object = %ObjectKey::of(new), %error, "ignoring object");
-                    self.devices.remove(resource, &new.meta);
-                }
+                taken = read(new, |new| self.devices.set(resource, new));
             }
             Change::Deleted { old, .. } => self.devices.remove(resource, &old.meta),
         }
@@ -730,20 +860,14 @@ impl Scheduler<'_> {
             _ => ClusterEvent::DevicesChanged,
         };
         self.queue.cluster_changed(event, Instant::now());
+        taken
     }
 
-    fn on_node(&mut self, change: Change<ObjectKey>) {
+    fn on_node(&mut self, change: Change<ObjectKey>) -> Result<(), String> {
         let now = Instant::now();
         match change {
             Change::Added { new, .. } | Change::Updated { new, .. } => {
-                let node = match read(&new, NodeInfo::decode) {
-                    Ok(node) => node,
-                    Err(error) => {
-                        tracing::warn!(node = %new.meta.name, %error, "ignoring node");
-                        self.cache.remove_node(&new.meta.name);
-                        return;
-                    }
-                };
+                let node = read(&new, NodeInfo::decode)?;
                 let changed = self.cache.node(node.name()).is_none_or(|known| {
                     known.labels() != node.labels()
                         || known.taints != node.taints
@@ -764,20 +888,24 @@ impl Scheduler<'_> {
                     .cluster_changed(ClusterEvent::AssignedPodChanged, now);
             }
         }
+        Ok(())
     }
 
-    fn on_pod(&mut self, change: Change<ObjectKey>) {
+    fn on_pod(&mut self, change: Change<ObjectKey>) -> Result<(), String> {
         match change {
             Change::Added { new, .. } => self.pod_set(None, &new),
             Change::Updated { old, new, .. } => {
                 if old.meta.uid != new.meta.uid {
                     self.pod_gone(&old.meta);
-                    self.pod_set(None, &new);
+                    self.pod_set(None, &new)
                 } else {
-                    self.pod_set(Some(&old), &new);
+                    self.pod_set(Some(&old), &new)
                 }
             }
-            Change::Deleted { old, .. } => self.pod_gone(&old.meta),
+            Change::Deleted { old, .. } => {
+                self.pod_gone(&old.meta);
+                Ok(())
+            }
         }
     }
 
@@ -801,16 +929,9 @@ impl Scheduler<'_> {
         }
     }
 
-    fn pod_set(&mut self, old: Option<&Object>, new: &Object) {
+    fn pod_set(&mut self, old: Option<&Object>, new: &Object) -> Result<(), String> {
         let now = Instant::now();
-        let pod = match read(new, Pod::decode) {
-            Ok(pod) => pod,
-            Err(error) => {
-                tracing::warn!(pod = %ObjectKey::of(new), %error, "ignoring pod");
-                self.pod_gone(&new.meta);
-                return;
-            }
-        };
+        let pod = read(new, Pod::decode)?;
         let uid = &*new.meta.uid;
         if pod.terminal {
             self.pod_gone(&new.meta);
@@ -870,6 +991,7 @@ impl Scheduler<'_> {
                     .upsert(uid, ObjectKey::of(new), priority, gated, now);
             }
         }
+        Ok(())
     }
 
     fn is_ours(&self, pod: &Pod) -> bool {
@@ -1225,7 +1347,7 @@ impl Scheduler<'_> {
         let node = self.cache.node(&pod.node_name);
         if !node.is_some_and(|node| node.pods.iter().any(is_this)) {
             // The node must count the pod as it is judged.
-            self.pod_set(Some(object), object);
+            self.pod_set(Some(object), object)?;
         }
         let profile = self.profile(pod);
         let mut snapshot = self.cache.snapshot(Arc::clone(&profile));
@@ -2132,8 +2254,8 @@ impl Scheduler<'_> {
                     .filter(|object| object.meta.uid == meta.uid);
                 let bound = current
                     .as_ref()
-                    .and_then(|object| Pod::decode(object).ok())
-                    .is_some_and(|now| !now.node_name.is_empty());
+                    .and_then(|object| object.decode::<Value>().ok())
+                    .is_some_and(|now| text_at(&now, "/spec/nodeName").is_some());
                 if bound {
                     // Who bound the pod failed to say so. It keeps what it was given.
                     self.settle(uid);
@@ -2385,7 +2507,7 @@ mod tests {
                 "spec": {"nodeName": node, "containers":
                     [{"name": "c", "resources": {"requests": {"cpu": "1"}}}]}})
         };
-        create(&NODES, node("fine", "")).await;
+        create(&NODES, node("shared", "")).await;
         let synced = watch::Sender::new(false);
         let config = Config {
             synced: synced.clone(),
@@ -2398,22 +2520,49 @@ mod tests {
         create(&NODES, node("unreadable", "read")).await;
         create(&NODES, node("half", "taken in")).await;
         create(&PODS, pod("unreadable", "read", None)).await;
-        // It would fill the one good node.
-        create(&PODS, pod("half", "taken in", Some("fine"))).await;
         create(&PODS, pod("wanted", "", None)).await;
-        let target = ResourceRef::namespaced(PODS, "default", "wanted");
-        let mut placed = Value::Null;
-        for _ in 0..1000 {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            let pod = client.get(&target).await.expect("the pod exists");
-            let pod: Value = serde_json::from_slice(&pod.bytes).expect("JSON");
-            placed = pod["spec"]["nodeName"].clone();
-            if !placed.is_null() {
-                break;
+        let placed = async |name: &str, seconds: u32| {
+            let target = ResourceRef::namespaced(PODS, "default", name);
+            for _ in 0..seconds * 10 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let pod = client.get(&target).await.expect("the pod exists");
+                let pod: Value = pod.decode().expect("JSON");
+                if let Some(node) = pod["spec"]["nodeName"].as_str() {
+                    return Some(node.to_owned());
+                }
             }
+            None
+        };
+        assert_eq!(placed("wanted", 100).await.as_deref(), Some("shared"));
+
+        // Nobody knows what these two take of their nodes.
+        for (step, name) in [("read", "a"), ("taken in", "b")] {
+            create(&NODES, node(name, "")).await;
+            create(&PODS, pod(&format!("on-{name}"), step, Some(name))).await;
         }
+        create(&PODS, pod("late", "", None)).await;
+        assert_eq!(placed("late", 100).await, None);
+        let scope = ResourceScope::all(GroupVersionResource::from_static(
+            "events.k8s.io",
+            "v1",
+            "events",
+        ));
+        let events = client.list(&scope, &ListOptions::default()).await;
+        let events = events.expect("the events are listed").items;
+        let told = |name: &str| {
+            events.iter().any(|event| {
+                let event: Value = event.decode().expect("JSON");
+                let note = event["note"].as_str().unwrap_or_default();
+                event["regarding"]["name"] == name && note.contains("cannot read the pod")
+            })
+        };
+        assert!(told("unreadable") && told("on-a") && told("on-b"));
+
+        let target = ResourceRef::namespaced(PODS, "default", "on-b");
+        let deleted = client.delete(&target, &DeleteOptions::default()).await;
+        deleted.expect("the pod is deleted");
+        assert_eq!(placed("late", 600).await.as_deref(), Some("b"));
         scheduler.abort();
-        assert_eq!(placed, "fine");
     }
 
     #[test]

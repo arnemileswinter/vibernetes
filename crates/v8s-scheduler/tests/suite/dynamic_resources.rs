@@ -243,6 +243,47 @@ fn allocated_and_pending_devices_are_taken() {
     );
 }
 
+#[test]
+fn nothing_is_allocated_from_a_pool_that_an_unreadable_object_is_about() {
+    let objects = [
+        class("gpu"),
+        claim("c", json!({}), json!({})),
+        slice("n1", gpus(&["gpu-0", "gpu-1"])),
+        slice("n2", gpus(&["gpu-0", "gpu-1"])),
+    ];
+    let (_, held) = claim("held", json!({}), allocated_on("n1", "gpu-0"));
+    let rule = |selector: Value| {
+        json!({
+            "metadata": {"name": "rule", "uid": "uid-rule"},
+            "spec": {"deviceSelector": selector},
+        })
+    };
+    let (closed, open) = (
+        rejected("invalid resource pools were encountered"),
+        (false, vec![]),
+    );
+    for (resource, value, n1, n2) in [
+        (Resource::Claim, held, &closed, &open),
+        (
+            Resource::TaintRule,
+            rule(json!({"pool": "n2"})),
+            &open,
+            &closed,
+        ),
+        (Resource::TaintRule, rule(json!({})), &closed, &closed),
+        (Resource::TaintRule, rule(Value::Null), &open, &open),
+    ] {
+        let mut cluster = cluster(&["n1", "n2"], &objects);
+        let unreadable = object(&value);
+        cluster.devices.withhold(resource, &unreadable);
+        assert_eq!(&filter(&pod("c"), &cluster, "n1"), n1, "{value}");
+        assert_eq!(&filter(&pod("c"), &cluster, "n2"), n2, "{value}");
+        cluster.devices.release(&unreadable.meta.uid);
+        assert_eq!(filter(&pod("c"), &cluster, "n1"), open);
+        assert_eq!(filter(&pod("c"), &cluster, "n2"), open);
+    }
+}
+
 fn allocated_on_result(node: &str, device: &str) -> v8s_scheduler::dra::api::AllocationResult {
     serde_json::from_value(allocated_on(node, device)["allocation"].clone()).unwrap()
 }

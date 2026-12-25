@@ -176,7 +176,10 @@ pub fn gather<'a>(slices: &'a [Arc<Slice>], node: &NodeInfo) -> Vec<Pool<'a>> {
     for (id, targeting) in pools {
         let first = targeting[0];
         let complete = |count: usize| i64::try_from(count).is_ok_and(|n| n == first.slice_count);
-        let pool = if complete(targeting.len()) {
+        let pool = if targeting.iter().any(|slice| slice.withheld) {
+            let reason = "an object that cannot be read may hold its devices";
+            Pool::unusable(id, false, Some(reason.to_owned()))
+        } else if complete(targeting.len()) {
             build(id, targeting, None)
         } else {
             // Slices that looked irrelevant for the node still count for completeness.

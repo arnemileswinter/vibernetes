@@ -8,6 +8,7 @@ use std::sync::Arc;
 use v8s_api::client::Object;
 use v8s_api::meta::ObjectMeta;
 use v8s_api::time::Time;
+use v8s_api::value::Value;
 
 use super::slice::Slice;
 use super::{AllocatedState, ClaimSpec, Class, Selectors, api};
@@ -164,6 +165,48 @@ pub fn has_binding_conditions(allocation: &api::AllocationResult) -> bool {
     results.iter().any(|r| !r.binding_conditions.is_empty())
 }
 
+/// The pools that an object which cannot be read is about; `None` stands for all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Withheld {
+    driver: Option<Box<str>>,
+    pool: Option<Box<str>>,
+}
+
+impl Withheld {
+    fn new(named: &Value) -> Self {
+        let text = |field: &str| named.get(field).and_then(Value::as_str).map(Box::from);
+        Self {
+            driver: text("driver"),
+            pool: text("pool"),
+        }
+    }
+
+    /// What the claim or rule holds by its JSON alone.
+    fn by(resource: Resource, object: &Object) -> Vec<Self> {
+        let Ok(object) = object.decode::<Value>() else {
+            return vec![Self::new(&Value::Null)];
+        };
+        match resource {
+            Resource::Claim => object
+                .pointer("/status/allocation/devices/results")
+                .and_then(Value::as_array)
+                .map(|results| results.iter().map(Self::new).collect())
+                .unwrap_or_default(),
+            Resource::TaintRule => object
+                .pointer("/spec/deviceSelector")
+                .filter(|selector| !selector.is_null())
+                .map(|selector| vec![Self::new(selector)])
+                .unwrap_or_default(),
+            Resource::Slice | Resource::Class => Vec::new(),
+        }
+    }
+
+    fn covers(&self, slice: &Slice) -> bool {
+        self.driver.as_deref().is_none_or(|d| d == &*slice.driver)
+            && self.pool.as_deref().is_none_or(|p| p == &*slice.pool)
+    }
+}
+
 type Named<T> = Arc<BTreeMap<Box<str>, Arc<T>>>;
 type ClaimsByKey = BTreeMap<(Box<str>, Box<str>), Arc<Claim>>;
 
@@ -183,6 +226,8 @@ pub struct Resources {
     /// By claim UID: allocations decided here that the claim does not show yet. One per
     /// claim of a pod between its placement and its binding.
     pending: Named<api::AllocationResult>,
+    /// By the UID of an object that cannot be read: the pools nothing is allocated from.
+    withheld: Arc<BTreeMap<Box<str>, Vec<Withheld>>>,
     selectors: Arc<Selectors>,
 }
 
@@ -259,11 +304,33 @@ impl Resources {
     }
 
     pub fn remove(&mut self, resource: Resource, meta: &ObjectMeta) {
+        self.drop_known(resource, meta);
+        if resource == Resource::Claim {
+            self.forget(&meta.uid);
+        }
+    }
+
+    /// Leaves out an object that cannot be read. Nothing is allocated from the pools it
+    /// is about until [`Resources::release`].
+    pub fn withhold(&mut self, resource: Resource, object: &Object) {
+        self.drop_known(resource, &object.meta);
+        self.release(&object.meta.uid);
+        let withheld = Withheld::by(resource, object);
+        if !withheld.is_empty() {
+            Arc::make_mut(&mut self.withheld).insert(object.meta.uid.clone(), withheld);
+        }
+    }
+
+    /// Returns whether the object kept pools from being used.
+    pub fn release(&mut self, uid: &str) -> bool {
+        self.withheld.contains_key(uid) && Arc::make_mut(&mut self.withheld).remove(uid).is_some()
+    }
+
+    fn drop_known(&mut self, resource: Resource, meta: &ObjectMeta) {
         match resource {
             Resource::Claim => {
                 Arc::make_mut(&mut self.claims)
                     .remove(&(meta.namespace.clone(), meta.name.clone()));
-                self.forget(&meta.uid);
             }
             Resource::Slice => {
                 Arc::make_mut(&mut self.slices).remove(&meta.name);
@@ -365,7 +432,8 @@ impl Resources {
         self.slices.values().filter(takes).cloned().collect()
     }
 
-    /// The slices, with the taints that DeviceTaintRules put on their devices.
+    /// The slices, with the taints that DeviceTaintRules put on their devices, and marked
+    /// where their pool is withheld.
     #[must_use]
     pub fn slices(&self) -> Vec<Arc<Slice>> {
         self.slices
@@ -381,11 +449,14 @@ impl Resources {
                     })
                 };
                 let rules: Vec<_> = self.taint_rules.values().filter(applies).collect();
-                if rules.is_empty() {
+                let mut withheld = self.withheld.values().flatten();
+                let withheld = withheld.any(|withheld| withheld.covers(slice));
+                if rules.is_empty() && !withheld {
                     return Arc::clone(slice);
                 }
                 let mut tainted = Slice::clone(slice);
-                let mut changed = false;
+                tainted.withheld = withheld;
+                let mut changed = withheld;
                 for device in &mut tainted.devices {
                     let name = &*device.name;
                     let taints: Vec<_> = rules

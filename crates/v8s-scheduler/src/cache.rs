@@ -21,6 +21,8 @@ pub struct Cache {
     homeless: BTreeMap<Box<str>, Vec<Arc<PodInfo>>>,
     assigned: HashMap<Box<str>, Assigned>,
     nominated: BTreeMap<Box<str>, Vec<Arc<PodInfo>>>,
+    /// By the UID of an object that cannot be read, the node that it takes something of.
+    withheld: BTreeMap<Box<str>, Box<str>>,
     /// Assigned pods whose affinity terms select namespaces by label.
     namespace_selecting_pods: usize,
 }
@@ -34,6 +36,7 @@ fn selects_namespaces(pod: &PodInfo) -> bool {
 impl Cache {
     pub fn set_node(&mut self, mut node: NodeInfo) {
         let name: Box<str> = node.name().into();
+        node.holds_unread = self.is_withheld(&name);
         if let Some(previous) = self.nodes.get(&name) {
             node.adopt_pods(previous);
         } else {
@@ -55,6 +58,42 @@ impl Cache {
     #[must_use]
     pub fn node(&self, name: &str) -> Option<&Arc<NodeInfo>> {
         self.nodes.get(name)
+    }
+
+    fn is_withheld(&self, node: &str) -> bool {
+        self.withheld.values().any(|withheld| **withheld == *node)
+    }
+
+    fn mark(&mut self, node: &str) {
+        let holds_unread = self.is_withheld(node);
+        if let Some(info) = self.nodes.get_mut(node)
+            && info.holds_unread != holds_unread
+        {
+            Arc::make_mut(info).holds_unread = holds_unread;
+        }
+    }
+
+    /// The node takes no pods for as long as it holds the object with this UID, which
+    /// cannot be read.
+    pub fn withhold(&mut self, uid: &str, node: &str) {
+        self.release(uid);
+        self.withheld.insert(uid.into(), node.into());
+        self.mark(node);
+    }
+
+    /// Returns whether the object kept a node from taking pods.
+    pub fn release(&mut self, uid: &str) -> bool {
+        let Some(node) = self.withheld.remove(uid) else {
+            return false;
+        };
+        self.mark(&node);
+        true
+    }
+
+    /// The node that the pod is counted on.
+    #[must_use]
+    pub fn node_of(&self, uid: &str) -> Option<&str> {
+        self.assigned.get(uid).map(|assigned| &*assigned.node)
     }
 
     #[must_use]

@@ -297,8 +297,10 @@ kubectl top nodes
   refused.
 - The server's own controllers, scheduler and node agent call the registry
   in-process and take no seats. Each controller runs a fixed number of
-  workers, each on one object at a time, and retries with growing delay; every
-  write of the server passes the store's one writer.
+  workers, each on one object at a time, and retries with growing delay. The
+  scheduler places one pod at a time. The node agent runs one worker per pod
+  of its node, of which a node holds 110 at most. Every write of the server
+  passes the store's one writer.
 - A request that is not long-running ends after 60 s.
 - The server holds 512 connections, 128 per client address.
 - `v8s_panics_total` on `/metrics` counts panics; one in a request ends that

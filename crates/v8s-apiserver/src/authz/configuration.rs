@@ -372,6 +372,8 @@ pub struct AuthorizationConfig {
     file: Watched,
     /// The built-in authorizers the server started with; no later content may drop one.
     required: BTreeSet<String>,
+    /// Whether the content is valid and only waits for a file it names.
+    waiting: bool,
 }
 
 impl AuthorizationConfig {
@@ -380,14 +382,28 @@ impl AuthorizationConfig {
     pub fn open(path: &Path) -> Result<(Self, Vec<Link>), ConfigError> {
         let file = Watched::open(path)?;
         let (links, required) = chain(file.content())?;
-        Ok((Self { file, required }, links))
+        let config = Self {
+            file,
+            required,
+            waiting: false,
+        };
+        Ok((config, links))
     }
 
     /// Waits for new content of the file and returns its authorizers. Content that is
-    /// not valid is logged and changes nothing.
+    /// not valid is logged and changes nothing. Content that names a kubeconfig which
+    /// cannot be used is tried again until it can be or the file changes.
     pub async fn changed(&mut self) -> Vec<Link> {
         loop {
-            match reload(self.file.changed().await, &self.required) {
+            if !self.file.poll().await && !self.waiting {
+                continue;
+            }
+            let reloaded = reload(self.file.content(), &self.required);
+            self.waiting = matches!(
+                reloaded,
+                Err(ConfigError::Read { .. } | ConfigError::Setup { .. })
+            );
+            match reloaded {
                 Ok(links) => {
                     tracing::info!("the authorization configuration was reloaded");
                     return links;

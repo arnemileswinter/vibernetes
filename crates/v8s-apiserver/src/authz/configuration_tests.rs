@@ -252,3 +252,21 @@ fn a_reload_may_not_drop_a_built_in_authorizer() {
     let links = reload(swapped.as_bytes(), &config.required).unwrap_or_default();
     assert_eq!(kinds(&links), ["RBAC", "Node"]);
 }
+
+#[tokio::test]
+async fn a_reload_waits_for_the_kubeconfig_it_names() {
+    let server = Server::start(|_| (200, Value::Null)).await;
+    let kubeconfig = server.kubeconfig("/authorize");
+    let content = std::fs::read(&kubeconfig).unwrap();
+    let rbac = json!({"type": "RBAC", "name": "rbac"});
+    let path = temporary(&document(&json!([rbac])));
+    let (mut config, _) = AuthorizationConfig::open(&path).unwrap();
+    std::fs::remove_file(&kubeconfig).unwrap();
+    let hook = json!({"type": "Webhook", "name": "hook", "webhook": webhook(&kubeconfig)});
+    std::fs::write(&path, document(&json!([hook, rbac]))).unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(500), config.changed()).await;
+    assert!(early.is_err());
+    std::fs::write(&kubeconfig, content).unwrap();
+    let links = tokio::time::timeout(Duration::from_secs(30), config.changed()).await;
+    assert_eq!(kinds(&links.unwrap()), ["Webhook", "RBAC"]);
+}

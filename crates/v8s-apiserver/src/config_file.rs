@@ -16,7 +16,7 @@ const GROUP: &str = "apiserver.config.k8s.io";
 const VERSIONS: [&str; 3] = ["v1", "v1beta1", "v1alpha1"];
 
 /// How often a file is read to see whether it changed.
-const POLL_INTERVAL: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 10_000 });
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -102,19 +102,26 @@ impl Watched {
         &self.content
     }
 
-    /// Waits for content that differs from the last. Each content is returned once.
-    pub async fn changed(&mut self) -> &[u8] {
-        loop {
-            tokio::time::sleep(POLL_INTERVAL).await;
-            match read(&self.path) {
-                Ok(content) if content != self.content => {
-                    self.content = content;
-                    return &self.content;
-                }
-                Ok(_) => {}
-                Err(error) => tracing::error!(%error, "a configuration file cannot be read"),
+    /// Reads the file again after a while. Whether its content differs from the last.
+    pub async fn poll(&mut self) -> bool {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        match read(&self.path) {
+            Ok(content) if content != self.content => {
+                self.content = content;
+                true
+            }
+            Ok(_) => false,
+            Err(error) => {
+                tracing::error!(%error, "a configuration file cannot be read");
+                false
             }
         }
+    }
+
+    /// Waits for content that differs from the last. Each content is returned once.
+    pub async fn changed(&mut self) -> &[u8] {
+        while !self.poll().await {}
+        &self.content
     }
 }
 

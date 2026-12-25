@@ -351,8 +351,11 @@ jwt:
 ```
 
 - Both configuration files are read again when their content changes. Content
-  that is not valid is logged and changes nothing; new issuers take over once
-  all of them have been discovered, within a minute.
+  that is not valid is logged and changes nothing. An issuer that is no longer
+  in the file is gone at once. A new or changed one counts from the moment it
+  is discovered, which is tried until it succeeds; until then a changed one
+  works as before. An authorization file that names a kubeconfig which cannot
+  be used is likewise tried again until it can be.
 - `anonymous.enabled: true` and `egressSelectorType` are refused in the
   authentication file; for the former there is `--anonymous-health-checks`.
 - The kubeconfig of a webhook names an `https` server and a token, token file

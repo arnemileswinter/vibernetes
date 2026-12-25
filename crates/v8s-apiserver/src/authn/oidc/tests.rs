@@ -125,6 +125,16 @@ impl TestIssuer {
     }
 }
 
+/// Waits until every issuer is discovered, for as long as `patience` lasts.
+async fn discovered(set: &Set, patience: Duration) -> bool {
+    let all = async {
+        while !set.iter().all(|followed| followed.is_discovered()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(patience, all).await.is_ok()
+}
+
 fn sign(key: &PrivateKey, claims: &Value) -> String {
     jwt::sign(key, claims.to_string().as_bytes()).unwrap()
 }
@@ -495,6 +505,61 @@ async fn an_issuer_that_cannot_be_discovered() {
         Err("oidc: authenticator not initialized".to_owned())
     );
     assert_eq!(issuer.fetches(), 0);
+}
+
+/// The names of the issuers in use.
+fn issuers(authenticators: &JwtAuthenticators) -> Vec<String> {
+    let set = authenticators.set();
+    set.iter()
+        .map(|known| known.authenticator.issuer.clone())
+        .collect()
+}
+
+async fn eventually(what: &str, mut holds: impl AsyncFnMut() -> bool) {
+    for _ in 0..1000 {
+        if holds().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{what}");
+}
+
+#[tokio::test]
+async fn a_reload_goes_on_until_its_issuers_are_discovered() {
+    let (old, new) = (TestIssuer::start().await, TestIssuer::start().await);
+    let well_known = "/.well-known/openid-configuration";
+    let discovery = new.documents.lock().unwrap().remove(well_known).unwrap();
+    let path = temporary(&old.configuration(json!({})));
+    let (config, authenticators) = AuthenticationConfig::open(&path, "https://own").unwrap();
+    let task = tokio::spawn(config.follow());
+    let known = async |issuer: &TestIssuer| {
+        let token = issuer.token(json!({}));
+        matches!(authenticate(&authenticators, &token).await, Ok(Some(_)))
+    };
+    eventually("the first issuer is known", async || known(&old).await).await;
+
+    std::fs::write(&path, new.configuration(json!({}))).unwrap();
+    let only_new = [new.server.url.clone()];
+    eventually("an issuer that is not named any more is gone", async || {
+        issuers(&authenticators) == only_new
+    })
+    .await;
+    assert!(!known(&old).await && !known(&new).await);
+
+    // Content that is not valid does not end the attempts.
+    std::fs::write(&path, "jwt: 1").unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    new.put(well_known, discovery);
+    eventually("the new issuer is known", async || known(&new).await).await;
+
+    // What is there for an issuer stays while its new configuration waits.
+    new.documents.lock().unwrap().remove(well_known);
+    let prefixed = json!({"claimMappings": {"username": {"claim": "username", "prefix": "a:"}}});
+    std::fs::write(&path, new.configuration(prefixed)).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(known(&new).await);
+    task.abort();
 }
 
 #[tokio::test]

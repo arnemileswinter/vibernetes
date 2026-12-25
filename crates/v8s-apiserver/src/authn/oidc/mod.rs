@@ -28,12 +28,12 @@ use crate::settle::Asker;
 pub use self::configuration::OidcFlags;
 
 /// Between attempts to discover an issuer.
-const RETRY_INTERVAL: Duration = Duration::from_secs(10);
+const RETRY_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 10_000 });
 /// How often keys are fetched without a token asking for it, so that one an issuer
 /// withdrew stops being good.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
-/// How long the issuers of a new configuration have to be discovered before it is given up.
-const TAKEOVER: Duration = Duration::from_secs(60);
+/// How often it is looked whether the issuers of a new configuration are discovered.
+const ADOPT_INTERVAL: Duration = Duration::from_millis(200);
 
 fn refused(reason: &str) -> AuthnError {
     AuthnError::Refused(format!("oidc: {reason}"))
@@ -163,7 +163,13 @@ impl Drop for Followed {
     }
 }
 
-type Set = Arc<[Followed]>;
+impl Followed {
+    fn is_discovered(&self) -> bool {
+        self.authenticator.provider.keys().is_some()
+    }
+}
+
+type Set = Arc<[Arc<Followed>]>;
 
 fn follow(issuers: Vec<Issuer>) -> Result<Set, ConfigError> {
     let authenticators = issuers
@@ -172,11 +178,27 @@ fn follow(issuers: Vec<Issuer>) -> Result<Set, ConfigError> {
         .collect::<Result<Vec<_>, _>>()?;
     Ok(authenticators
         .into_iter()
-        .map(|authenticator| Followed {
-            task: tokio::spawn(Arc::clone(&authenticator).follow()),
-            authenticator,
+        .map(|authenticator| {
+            Arc::new(Followed {
+                task: tokio::spawn(Arc::clone(&authenticator).follow()),
+                authenticator,
+            })
         })
         .collect())
+}
+
+/// `next`, with what `current` has for an issuer that is still to be discovered.
+fn merged(next: &Set, current: &Set) -> Set {
+    next.iter()
+        .map(|new| {
+            let issuer = &new.authenticator.issuer;
+            current
+                .iter()
+                .find(|old| !new.is_discovered() && old.authenticator.issuer == *issuer)
+                .unwrap_or(new)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Authenticates the tokens of every configured issuer.
@@ -201,6 +223,21 @@ impl JwtAuthenticators {
 
     fn set(&self) -> Set {
         Arc::clone(&self.0.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Puts `next` in place, each issuer as soon as it is discovered; until then what was
+    /// there for it stays. Issuers that are not in `next` are gone at once. Does not end.
+    async fn adopt(&self, next: &Set) {
+        loop {
+            let merged = merged(next, &self.set());
+            *self.0.write().unwrap_or_else(PoisonError::into_inner) = merged;
+            if next.iter().all(|new| new.is_discovered()) {
+                break;
+            }
+            tokio::time::sleep(ADOPT_INTERVAL).await;
+        }
+        tracing::info!("the authentication configuration is in use");
+        std::future::pending().await
     }
 }
 
@@ -255,47 +292,23 @@ impl AuthenticationConfig {
         Ok((config, current))
     }
 
-    /// Takes over new content of the file whenever there is some. Until all its issuers
-    /// are discovered the authenticators so far stay, and for good if that takes too long
-    /// or the content is not valid.
+    /// Takes over new content of the file whenever there is some. Content that is not
+    /// valid is logged and changes nothing.
     pub async fn follow(mut self) {
+        let mut next = self.current.set();
         loop {
-            let content = self.file.changed().await;
-            let next = match configuration::parse(content, &self.disallowed).and_then(follow) {
-                Ok(next) => next,
+            let content = tokio::select! {
+                content = self.file.changed() => content,
+                () = self.current.adopt(&next) => return,
+            };
+            match configuration::parse(content, &self.disallowed).and_then(follow) {
+                Ok(parsed) => next = parsed,
                 Err(error) => {
                     tracing::error!(%error, "the authentication configuration is not reloaded");
-                    continue;
                 }
-            };
-            if !discovered(&next, TAKEOVER).await {
-                tracing::error!(
-                    "the authentication configuration is not reloaded: not every issuer in it \
-                     could be discovered"
-                );
-                continue;
             }
-            *self
-                .current
-                .0
-                .write()
-                .unwrap_or_else(PoisonError::into_inner) = next;
-            tracing::info!("the authentication configuration was reloaded");
         }
     }
-}
-
-/// Waits until every issuer is discovered, for as long as `patience` lasts.
-async fn discovered(set: &Set, patience: Duration) -> bool {
-    let all = async {
-        while set
-            .iter()
-            .any(|followed| followed.authenticator.provider.keys().is_none())
-        {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    };
-    tokio::time::timeout(patience, all).await.is_ok()
 }
 
 #[cfg(test)]

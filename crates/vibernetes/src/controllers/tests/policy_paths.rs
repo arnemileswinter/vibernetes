@@ -787,22 +787,14 @@ fn may(registry: &Registry, account: &str, verb: &str, target: &ResourceRef) -> 
     registry.authorizer().authorize(&attributes).is_allowed()
 }
 
-/// What the loops do only after a minute or a year, asked of the policy instead.
+/// What the loops do only after a minute or more, asked of the policy instead.
 pub(super) fn assert_the_slow_paths_are_allowed(registry: &Registry) {
     let system = ACCOUNT_NAMESPACE;
-    let secret = v1("", "secrets", NAMESPACE, "token");
     let pod = v1("", "pods", NAMESPACE, "pod");
     let job = v1("batch", "jobs", NAMESPACE, "job");
     let node = v1("", "nodes", "", NODE);
     let lease = v1("coordination.k8s.io", "leases", "kube-node-lease", NODE);
-    let tracking = v1(
-        "",
-        "configmaps",
-        system,
-        v8s_api::legacy_token::TRACKING_CONFIG_MAP,
-    );
     let signing = |resource| v1("certificates.k8s.io", resource, "", "request");
-    let legacy = "legacy-service-account-token-cleaner";
     for (account, verb, target) in [
         ("node-controller", "get", lease),
         ("node-controller", "update", node.subresource("status")),
@@ -826,9 +818,6 @@ pub(super) fn assert_the_slow_paths_are_allowed(registry: &Registry) {
             "delete",
             signing("podcertificaterequests"),
         ),
-        (legacy, "get", tracking),
-        (legacy, "patch", secret.clone()),
-        (legacy, "delete", secret.clone()),
     ] {
         assert!(
             may(registry, account, verb, &target),
@@ -837,8 +826,4 @@ pub(super) fn assert_the_slow_paths_are_allowed(registry: &Registry) {
             target.subresource
         );
     }
-    assert!(!may(registry, legacy, "get", &secret));
-    assert!(!may(registry, legacy, "list", &secret));
-    let other = v1("", "configmaps", system, "other");
-    assert!(!may(registry, legacy, "get", &other));
 }

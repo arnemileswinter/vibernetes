@@ -23,7 +23,6 @@ pub mod garbagecollector;
 pub mod hpa;
 pub mod job;
 pub mod kubernetes_service;
-pub mod legacy_serviceaccount_token_cleaner;
 pub mod namespace;
 pub mod nodeipam;
 pub mod nodelifecycle;

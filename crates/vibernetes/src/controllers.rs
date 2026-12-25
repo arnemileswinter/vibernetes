@@ -44,7 +44,6 @@ use v8s_controllers::garbagecollector::GarbageCollector;
 use v8s_controllers::hpa::{
     self, AggregatedApi, ContainerMetrics, HorizontalPodAutoscalerController, HpaConfig,
 };
-use v8s_controllers::legacy_serviceaccount_token_cleaner::LegacyServiceAccountTokenCleaner;
 use v8s_controllers::namespace::NamespaceController;
 use v8s_controllers::nodeipam::{IpamError, NodeIpamConfig, NodeIpamController};
 use v8s_controllers::nodelifecycle::{NodeLifecycleConfig, NodeLifecycleController};
@@ -124,7 +123,7 @@ pub struct Settings {
 
 /// The controllers under the names kube-controller-manager's health checks have, with the
 /// control loops that are each of them here.
-pub const CONTROLLERS: [(&str, &[&str]); 43] = [
+pub const CONTROLLERS: [(&str, &[&str]); 42] = [
     (
         "serviceaccount-token-controller",
         &["serviceaccount-token-controller"],
@@ -219,10 +218,6 @@ pub const CONTROLLERS: [(&str, &[&str]); 43] = [
     (
         "resourceclaim-controller",
         &["resourceclaim", "resourceclaim-claims"],
-    ),
-    (
-        "legacy-serviceaccount-token-cleaner-controller",
-        &["legacy-serviceaccount-token-cleaner-controller"],
     ),
     (
         "validatingadmissionpolicy-status-controller",
@@ -1026,8 +1021,6 @@ fn start(
         "service-account-tokens",
         tokens.run(stop.clone()),
     );
-    let cleaner = LegacyServiceAccountTokenCleaner::new(&ctx).run(stop.clone());
-    spawn(&mut tasks, "legacy-service-account-token-cleaner", cleaner);
 
     let scheduler: Arc<dyn Client> = Arc::new(Routed {
         identity: SCHEDULER.to_owned(),

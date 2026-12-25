@@ -124,7 +124,12 @@ fn node_taints(node: &Object) -> Vec<Taint> {
 }
 
 /// Sets the pod's `DisruptionTarget` condition in `pod`. Returns whether that changed it.
-fn set_disruption_target(pod: &mut Value, reason: &str, message: &str, now: Time) -> bool {
+pub(crate) fn set_disruption_target(
+    pod: &mut Value,
+    reason: &str,
+    message: &str,
+    now: Time,
+) -> bool {
     let generation = pod["metadata"]["generation"].as_i64().unwrap_or(0);
     let mut condition = json!({
         "type": "DisruptionTarget",

@@ -41,3 +41,7 @@ pub static RESOURCE_CLAIMS: GroupVersionResource =
     GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceclaims");
 pub static RESOURCE_CLAIM_TEMPLATES: GroupVersionResource =
     GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceclaimtemplates");
+pub static RESOURCE_SLICES: GroupVersionResource =
+    GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceslices");
+pub static DEVICE_TAINT_RULES: GroupVersionResource =
+    GroupVersionResource::from_static("resource.k8s.io", "v1", "devicetaintrules");

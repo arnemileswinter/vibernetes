@@ -11,6 +11,7 @@ pub mod csrcleaner;
 pub mod csrsigning;
 pub mod daemonset;
 pub mod deployment;
+pub mod devicetainteviction;
 pub mod discovery;
 pub mod disruption;
 pub mod endpoints;

@@ -189,6 +189,10 @@ mod tests {
             &self.0
         }
 
+        fn objects(&self) -> Vec<&Arc<Informer>> {
+            Vec::new()
+        }
+
         fn sync<'a>(&'a self, _: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
             Box::pin(async { Ok(()) })
         }

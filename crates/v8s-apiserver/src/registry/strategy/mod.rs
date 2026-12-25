@@ -19,6 +19,9 @@ mod csinode;
 mod csistoragecapacity;
 mod daemonset;
 mod deployment;
+mod deviceclaim;
+mod deviceclass;
+mod devicetaintrule;
 mod endpoints;
 mod endpointslice;
 mod event;
@@ -51,8 +54,11 @@ mod priorityclass;
 mod prioritylevelconfiguration;
 mod replicaset;
 mod replicationcontroller;
+mod resourceclaim;
+mod resourceclaimtemplate;
 mod resourcequota;
 mod resources;
+mod resourceslice;
 mod role;
 mod rolebinding;
 mod runtimeclass;
@@ -558,6 +564,13 @@ fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy {
             &rolebinding::RoleBinding { cluster: false }
         }
         ("rbac.authorization.k8s.io", "roles") => &role::Role { cluster: false },
+        ("resource.k8s.io", "deviceclasses") => &deviceclass::DeviceClass,
+        ("resource.k8s.io", "devicetaintrules") => &devicetaintrule::DeviceTaintRule,
+        ("resource.k8s.io", "resourceclaims") => &resourceclaim::ResourceClaim,
+        ("resource.k8s.io", "resourceclaimtemplates") => {
+            &resourceclaimtemplate::ResourceClaimTemplate
+        }
+        ("resource.k8s.io", "resourceslices") => &resourceslice::ResourceSlice,
         ("scheduling.k8s.io", "priorityclasses") => &priorityclass::PriorityClass,
         _ => &Plain,
     }

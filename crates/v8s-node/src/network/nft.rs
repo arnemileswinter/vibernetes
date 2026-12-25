@@ -8,6 +8,7 @@ use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 
@@ -218,6 +219,9 @@ pub(crate) trait Nft: Send + Sync {
     fn apply<'a>(&'a self, script: &'a str) -> Applying<'a>;
 }
 
+/// Time `nft` has for one transaction; it is killed after that.
+const NFT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The `nft` program on the agent's search path.
 pub(crate) struct NftCommand;
 
@@ -231,10 +235,21 @@ impl Nft for NftCommand {
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(script.as_bytes()).await?;
-            }
-            let output = child.wait_with_output().await?;
+            let finished = async {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(script.as_bytes()).await?;
+                }
+                child.wait_with_output().await
+            };
+            // Dropping the child at the deadline kills it.
+            let output = tokio::time::timeout(NFT_TIMEOUT, finished)
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("nft did not finish within {NFT_TIMEOUT:?}"),
+                    )
+                })??;
             if output.status.success() {
                 Ok(())
             } else {

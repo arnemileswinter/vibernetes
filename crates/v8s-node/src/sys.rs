@@ -4,10 +4,13 @@
 pub(crate) mod netlink;
 
 use std::ffi::CString;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::mount::{MountFlags, UnmountFlags};
@@ -138,6 +141,12 @@ pub(crate) fn is_mount_point(path: &Path) -> io::Result<bool> {
         .any(|point| point == path))
 }
 
+/// Time the `mount` program has; it and its helper are killed after that. A server that
+/// does not answer would otherwise hold the mount, and the pod's volumes, for good.
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(120);
+const MOUNT_POLL: Duration = Duration::from_millis(50);
+const MOUNT_STDERR_MAX: u64 = 4096;
+
 /// Mounts `source` at `target` through the host's `mount` program, which finds the helper
 /// of filesystems the kernel cannot mount from a bare system call, such as NFS.
 pub(crate) fn mount_with_helper(
@@ -152,14 +161,42 @@ pub(crate) fn mount_with_helper(
         command.arg("-o").arg(options.join(","));
     }
     // Past `--` a source that starts with a dash is a source and no option.
-    let output = command.arg("--").arg(source).arg(target).output()?;
-    if output.status.success() {
+    command.arg("--").arg(source).arg(target);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        // Its own group, so that the helper `mount` starts can be killed with it.
+        .process_group(0);
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + MOUNT_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let group = rustix::process::Pid::from_child(&child);
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("mount did not finish within {MOUNT_TIMEOUT:?}"),
+            ));
+        }
+        std::thread::sleep(MOUNT_POLL);
+    };
+    if status.success() {
         return Ok(());
     }
+    // What `mount` complains about fits the pipe it has already been written to.
+    let mut complaint = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let _ = stderr.take(MOUNT_STDERR_MAX).read_to_end(&mut complaint);
+    }
     Err(io::Error::other(format!(
-        "mount failed: {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
+        "mount failed: {status}: {}",
+        String::from_utf8_lossy(&complaint).trim()
     )))
 }
 

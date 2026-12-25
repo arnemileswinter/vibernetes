@@ -698,7 +698,18 @@ impl Handler for Api {
             let requester = Requester::from(&user);
             let proxy = aggregator.proxy();
             let response = proxy.proxy(request, requester, &backend, connection.clone());
-            (kept, Ok(response.await))
+            // A backend gets as long to answer as the server gives itself; what stays
+            // open by design, a watch or an upgraded connection, has no deadline.
+            let result = if limits::is_long_running(&info) {
+                Ok(response.await)
+            } else {
+                tokio::time::timeout(self.limits.request_timeout(), response)
+                    .await
+                    .map_err(|_| {
+                        Status::timeout("request did not complete within the allotted timeout", 0)
+                    })
+            };
+            (kept, result)
         } else {
             // What stays open by design reads no body into memory and has no deadline.
             let result = if limits::is_long_running(&info) {

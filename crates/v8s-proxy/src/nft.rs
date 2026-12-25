@@ -9,6 +9,7 @@
 
 use std::io;
 use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -16,6 +17,8 @@ use v8s_api::client::BoxFuture;
 
 use crate::ruleset::{self, Family, Name, Op};
 
+/// Time `nft` has for one call; it is killed after that.
+const NFT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of nft's complaint is kept.
 const STDERR_MAX: usize = 2048;
 
@@ -25,6 +28,8 @@ pub enum NftError {
     Io(#[from] io::Error),
     #[error("nft rejected the transaction: {0}")]
     Rejected(String),
+    #[error("nft did not finish in time")]
+    TimedOut,
 }
 
 /// What a table of an earlier proxy holds, by name: its chains, its sets with the timeout
@@ -81,13 +86,15 @@ pub struct NftCommand;
 impl Nft for NftCommand {
     fn existing(&mut self, family: Family) -> BoxFuture<'_, Option<Existing>> {
         Box::pin(async move {
-            let output = Command::new("nft")
+            let listing = Command::new("nft")
                 .args(["-j", "list", "table", family.nft(), ruleset::TABLE])
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .kill_on_drop(true)
-                .output()
+                .output();
+            let output = tokio::time::timeout(NFT_TIMEOUT, listing)
                 .await
+                .ok()?
                 .ok()?;
             output
                 .status
@@ -111,11 +118,17 @@ impl Nft for NftCommand {
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                // nft may stop reading at the first error; its exit status tells.
-                let _ = stdin.write_all(script.as_bytes()).await;
-            }
-            let output = child.wait_with_output().await?;
+            let finished = async {
+                if let Some(mut stdin) = child.stdin.take() {
+                    // nft may stop reading at the first error; its exit status tells.
+                    let _ = stdin.write_all(script.as_bytes()).await;
+                }
+                child.wait_with_output().await
+            };
+            // Dropping the child at the deadline kills it.
+            let output = tokio::time::timeout(NFT_TIMEOUT, finished)
+                .await
+                .map_err(|_| NftError::TimedOut)??;
             if output.status.success() {
                 return Ok(());
             }

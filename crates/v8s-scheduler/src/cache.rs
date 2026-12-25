@@ -74,11 +74,15 @@ impl Cache {
     }
 
     /// The node takes no pods for as long as it holds the object with this UID, which
-    /// cannot be read.
-    pub fn withhold(&mut self, uid: &str, node: &str) {
-        self.release(uid);
-        self.withheld.insert(uid.into(), node.into());
+    /// cannot be read. Returns whether another node was kept from it for the object before.
+    pub fn withhold(&mut self, uid: &str, node: &str) -> bool {
+        let before = self.withheld.insert(uid.into(), node.into());
         self.mark(node);
+        let Some(before) = before.filter(|before| **before != *node) else {
+            return false;
+        };
+        self.mark(&before);
+        true
     }
 
     /// Returns whether the object kept a node from taking pods.

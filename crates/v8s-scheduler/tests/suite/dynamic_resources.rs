@@ -284,6 +284,27 @@ fn nothing_is_allocated_from_a_pool_that_an_unreadable_object_is_about() {
     }
 }
 
+#[test]
+fn a_pool_that_an_unreadable_claim_no_longer_holds_is_free_again() {
+    let objects = [
+        class("gpu"),
+        claim("c", json!({}), json!({})),
+        slice("n1", gpus(&["gpu-0"])),
+        slice("n2", gpus(&["gpu-0"])),
+    ];
+    let mut cluster = cluster(&["n1", "n2"], &objects);
+    let mut lifts = |status: Value| {
+        let (_, held) = claim("held", json!({}), status);
+        let lifts = cluster.devices.withhold(Resource::Claim, &object(&held));
+        let closed = ["n1", "n2"].map(|node| !filter(&pod("c"), &cluster, node).1.is_empty());
+        (lifts, closed)
+    };
+    assert_eq!(lifts(allocated_on("n1", "gpu-0")), (false, [true, false]));
+    assert_eq!(lifts(allocated_on("n1", "gpu-0")), (false, [true, false]));
+    assert_eq!(lifts(allocated_on("n2", "gpu-0")), (true, [false, true]));
+    assert_eq!(lifts(json!({})), (true, [false, false]));
+}
+
 fn allocated_on_result(node: &str, device: &str) -> v8s_scheduler::dra::api::AllocationResult {
     serde_json::from_value(allocated_on(node, device)["allocation"].clone()).unwrap()
 }

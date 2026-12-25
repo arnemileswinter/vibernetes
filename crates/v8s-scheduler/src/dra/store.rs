@@ -311,14 +311,20 @@ impl Resources {
     }
 
     /// Leaves out an object that cannot be read. Nothing is allocated from the pools it
-    /// is about until [`Resources::release`].
-    pub fn withhold(&mut self, resource: Resource, object: &Object) {
+    /// is about until [`Resources::release`]. Returns whether it kept others from being
+    /// used before.
+    pub fn withhold(&mut self, resource: Resource, object: &Object) -> bool {
         self.drop_known(resource, &object.meta);
-        self.release(&object.meta.uid);
+        let uid = &object.meta.uid;
         let withheld = Withheld::by(resource, object);
-        if !withheld.is_empty() {
-            Arc::make_mut(&mut self.withheld).insert(object.meta.uid.clone(), withheld);
+        if self.withheld.get(uid) == Some(&withheld) {
+            return false;
         }
+        let had_others = self.release(uid);
+        if !withheld.is_empty() {
+            Arc::make_mut(&mut self.withheld).insert(uid.clone(), withheld);
+        }
+        had_others
     }
 
     /// Returns whether the object kept pools from being used.

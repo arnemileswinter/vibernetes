@@ -125,6 +125,26 @@ What emulation does not show is speed, and hardware: the memory order of real
 cores is weaker than that of an x86-64 host the emulator runs on, and the
 drivers and the firmware of a board are not there.
 
+### Node names
+
+`nix/tests/identity-check` runs against the cluster of `vm up`, a server and an
+agent, with kubectl as above, and prints one row per step. The steps build on
+each other: it ends with the first that fails, or after `--until <step>`.
+
+| Step | What it does | Fails when |
+| --- | --- | --- |
+| `joined` | joins the agent from nothing with a token for its name | the agent joins under another name with that token, or does not become Ready |
+| `other-machine` | starts the agent's machine without its keys, with a good token | it is not turned away with exit code 3, no request is denied with `NodeKeyMismatch`, or the records change |
+| `revoked` | `node revoke` while `kubectl logs -f` and a watch of the node are open | either is open 15 s later, or the node's certificate, the token of its pod or an exec there is still taken |
+| `rebooted` | restarts the revoked machine, with a token good for every name | it is not turned away, or its lease is renewed |
+| `allowed` | `node allow`; then revokes and allows once more while a pod runs | the node is not Ready within 3 min, the pod has no good token 60 s later, an old token is good again, or its container was started again |
+| `reinstalled` | empties the agent's data directory | it joins before `node allow`, or not after |
+| `server-name-taken` | gives the agent the name `taken` and starts the server with `--node-name=taken` | the control plane does not serve, the agent loses the name before `node allow`, the server does not get it then, or keeps its former one |
+
+At the end both machines go by their own names again. It has not been run yet.
+
+### Ports and state
+
 | Host | Guest |
 |---|---|
 | `127.0.0.1:16443` | `server:6443`, the API |

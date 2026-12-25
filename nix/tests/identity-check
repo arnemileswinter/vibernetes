@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""Who a node name belongs to, in the VMs of `vm up`: a server and an agent.
+
+Joins the agent under a name, asks for that name as another machine, revokes it
+while a log stream and a watch are open, restarts the machine, gives the name
+free, sets the machine up anew, and takes the server's own name away from it.
+Prints one row per step and exits non-zero if one failed. Leaves both nodes
+joined under their own names. See docs/testing.md.
+"""
+
+import argparse
+import base64
+import json
+import os
+import pathlib
+import shutil
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+VM = str(REPO / "nix/tests/vm")
+STATE = pathlib.Path(
+    os.environ.get("V8S_STATE")
+    or pathlib.Path(os.environ.get("XDG_STATE_HOME", pathlib.Path.home() / ".local/state")) / "vibernetes-vm"
+)
+NAMESPACE = "identity-check"
+DATA = "/var/lib/vibernetes"
+IDENTITY = f"{DATA}/agent"
+ASIDE = f"{DATA}/agent.aside"
+JOIN_TOKEN = "/run/vibernetes-join/token"
+DROP_IN = "/run/systemd/system/vibernetes.service.d/identity-check.conf"
+API = "https://127.0.0.1:16443"
+POD_TOKEN = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+# The exit code of an agent the cluster turns away.
+REFUSED = 3
+
+# What a revocation ends, it ends within seconds.
+REVOKED_WITHIN = 15.0
+# After `node allow` the agent asks again and hands every pod a new token.
+RECOVERED_WITHIN = 60.0
+
+
+class Failed(Exception):
+    pass
+
+
+def tool(name):
+    directory = os.environ.get("V8S_CONFORMANCE_BIN", os.path.expanduser("~/.cache/vibernetes-conformance/bin"))
+    path = os.path.join(directory, name)
+    return path if os.access(path, os.X_OK) else shutil.which(name) or name
+
+
+def vm(node, command, check=True, timeout=120):
+    """Runs a shell command in a VM as root; returns its output."""
+    result = subprocess.run(
+        [VM, "ssh", node, command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout
+    )
+    if check and result.returncode != 0:
+        raise Failed(f"{node}: exit {result.returncode}: {result.stdout.strip()[-400:]}")
+    return result.stdout
+
+
+def kubectl_argv(*args):
+    return [tool("kubectl"), f"--kubeconfig={STATE / 'kubeconfig'}", *args]
+
+
+def kubectl(*args, stdin=None, check=True, timeout=30):
+    argv = kubectl_argv(f"--request-timeout={timeout}s", *args)
+    try:
+        done = subprocess.run(
+            argv, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout + 10
+        )
+    except subprocess.TimeoutExpired:
+        done = subprocess.CompletedProcess(argv, 124, "", "timed out")
+    if done.returncode == 0:
+        return done.stdout
+    if check:
+        raise Failed(f"kubectl {' '.join(args)}: {done.stderr.strip()[-400:]}")
+    return None
+
+
+def wait(what, condition, patience=120.0, pause=1.0):
+    """Waits until `condition()` is truthy; returns its value and the seconds it took."""
+    start = time.monotonic()
+    error = None
+    while time.monotonic() - start < patience:
+        try:
+            value = condition()
+            if value:
+                return value, time.monotonic() - start
+        except Failed as failed:
+            error = failed
+        time.sleep(pause)
+    raise Failed(f"no {what} within {patience:.0f} s" + (f" ({error})" if error else ""))
+
+
+def node_admin(*args, check=True):
+    return vm("server", f"vibernetes node {' '.join(args)} --data-dir={DATA}", check=check)
+
+
+def state_of(name):
+    """What `node list` says of a name; None when nothing is recorded."""
+    for line in node_admin("list").splitlines():
+        words = line.split()
+        if words[:1] == [name]:
+            return words[1]
+    return None
+
+
+def expect_state(name, *states):
+    found = state_of(name)
+    if found not in states:
+        raise Failed(f"`node list` has {name} as {found}, not as {' or '.join(map(str, states))}")
+
+
+def lease(name):
+    return kubectl("-n", "kube-node-lease", "get", "lease", name, "-o", "jsonpath={.spec.renewTime}", check=False) or ""
+
+
+def is_ready(name):
+    status = kubectl("get", "node", name, "-o", 'jsonpath={.status.conditions[?(@.type=="Ready")].status}', check=False)
+    return status == "True"
+
+
+def wait_joined(name, before, patience=180.0):
+    """Waits until the node renews its lease again and is Ready; returns the seconds."""
+    return wait(f"Ready node {name}", lambda: lease(name) > before and is_ready(name), patience)[1]
+
+
+def address_of(name):
+    return kubectl("get", "node", name, "-o", 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')
+
+
+def unit(node, verb):
+    vm(node, f"systemctl {verb} vibernetes.service")
+
+
+def write_token(text):
+    encoded = base64.b64encode((text.strip() + "\n").encode()).decode()
+    directory = os.path.dirname(JOIN_TOKEN)
+    vm("agent", f"install -d -m 0700 {directory} && (umask 077; echo {encoded} | base64 -d > {JOIN_TOKEN})")
+
+
+def new_token(*flags):
+    """A join token that names the cluster's authority, limited as `flags` say."""
+    made = vm("server", f"vibernetes token create --ttl=1h --ca-file={DATA}/pki/server-ca.crt {' '.join(flags)}")
+    return made.strip().splitlines()[-1]
+
+
+def named(node, name):
+    """Starts the machine under another node name from now on; None for its own."""
+    if name is None:
+        vm(node, f"rm -f {DROP_IN}; systemctl daemon-reload")
+        return
+    vm(
+        node,
+        f"rm -f {DROP_IN}; systemctl daemon-reload; mkdir -p {os.path.dirname(DROP_IN)}"
+        " && start=$(systemctl cat vibernetes.service | grep '^ExecStart=')"
+        f" && printf '[Service]\\nExecStart=\\n%s --node-name={name}\\n' \"$start\" > {DROP_IN}"
+        " && systemctl daemon-reload",
+    )
+
+
+def start_refused(reason, patience=90.0):
+    """Starts the agent and waits until it has ended with the exit code and words of a refusal."""
+    since = vm("agent", "date +%s").strip()
+    unit("agent", "restart --no-block")
+
+    def ended():
+        status = vm("agent", "systemctl show -P ExecMainStatus vibernetes.service").strip()
+        said = vm("agent", f"journalctl -u vibernetes.service --since=@{since} --no-pager")
+        return status == str(REFUSED) and reason in said
+
+    _, seconds = wait(f"end of the agent with exit code {REFUSED} and {reason!r}", ended, patience)
+    return seconds
+
+
+def workload(image):
+    return f"""
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {NAMESPACE}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: talker
+  namespace: {NAMESPACE}
+spec:
+  nodeSelector: {{kubernetes.io/hostname: agent}}
+  terminationGracePeriodSeconds: 1
+  tolerations:
+    - operator: Exists
+  containers:
+    - name: talker
+      image: {image}
+      command: [sh, -c, "while true; do echo tick; sleep 1; done"]
+"""
+
+
+def talks():
+    """A pod runs on the agent's node, and the API server reaches it there."""
+    kubectl("apply", "-f", "-", stdin=workload(ARGS.image))
+    phase = ["-n", NAMESPACE, "get", "pod", "talker", "-o", "jsonpath={.status.phase}"]
+    wait("running pod", lambda: kubectl(*phase, check=False) == "Running", 300)
+    wait("line in the pod's log", lambda: "tick" in (kubectl("-n", NAMESPACE, "logs", "talker", "--tail=5", check=False) or ""), 60)
+
+
+def pod_token():
+    return kubectl("-n", NAMESPACE, "exec", "talker", "--", "cat", POD_TOKEN, check=False, timeout=15)
+
+
+def answered(token):
+    """The status the API server gives a pod's token: 401 when it does not know who asks."""
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    request = urllib.request.Request(
+        f"{API}/api/v1/namespaces/{NAMESPACE}/configmaps", headers={"Authorization": f"Bearer {token.strip()}"}
+    )
+    try:
+        with urllib.request.urlopen(request, context=context, timeout=10) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except OSError as error:
+        raise Failed(f"the API server does not answer: {error}")
+
+
+def recovered():
+    """Waits until the running pod has a token the cluster takes; returns the seconds."""
+
+    def works():
+        token = pod_token()
+        return token and answered(token) != 401
+
+    return wait("token of the pod that is accepted", works, RECOVERED_WITHIN)[1]
+
+
+def containers():
+    pod = json.loads(kubectl("-n", NAMESPACE, "get", "pod", "talker", "-o", "json"))
+    return [(status["containerID"], status["restartCount"]) for status in pod["status"]["containerStatuses"]]
+
+
+def as_node(path, seconds):
+    """What the agent's machine runs to ask the API server with the node's own certificate."""
+    return (
+        f"curl -sS --max-time {seconds} --cacert {IDENTITY}/ca.crt --cert {IDENTITY}/client.pem"
+        f" -w '\\n%{{http_code}}' 'https://server:6443{path}' 2>/dev/null"
+    )
+
+
+def remove_node(name):
+    kubectl("delete", "node", name, "--ignore-not-found", "--wait=true", timeout=60)
+
+
+# The steps. Each returns a note for its row, and expects what the one before left.
+
+
+def joined(args):
+    """The agent joins from nothing with a token for its own name only."""
+    wait("ready server", lambda: kubectl("get", "--raw", "/readyz", check=False) is not None, 120)
+    unit("agent", "stop")
+    remove_node("agent")
+    if state_of("agent") is not None:
+        node_admin("allow", "agent")
+    vm("agent", f"rm -rf {IDENTITY} {ASIDE}")
+    token = new_token("--node-name=agent")
+    write_token(token)
+    named("agent", "other")
+    try:
+        refused = vm("agent", "systemctl start --no-block vibernetes.service; sleep 5; systemctl stop vibernetes.service;"
+                     " journalctl -u vibernetes.service -n 50 --no-pager")
+        if "the token is for node agent" not in refused:
+            raise Failed("under another name the agent does not say that the token is not for it")
+    finally:
+        named("agent", None)
+    if state_of("other") is not None:
+        raise Failed("a token for one node made a record of another")
+    before = lease("agent")
+    unit("agent", "start --no-block")
+    seconds = wait_joined("agent", before)
+    expect_state("agent", "bound")
+    expect_state("server", "server")
+    talks()
+    return f"Ready {seconds:.0f} s after its start, under its own name only"
+
+
+def other_machine(args):
+    """A machine with other keys and a good token asks for the name of a node that is there."""
+    listed = node_admin("list")
+    unit("agent", "stop")
+    vm("agent", f"mv {IDENTITY} {ASIDE}")
+    try:
+        write_token(new_token("--any-node"))
+        seconds = start_refused("belongs to another key")
+    finally:
+        vm("agent", f"systemctl stop vibernetes.service; rm -rf {IDENTITY}; mv {ASIDE} {IDENTITY}")
+    denied = json.loads(kubectl("get", "csr", "-o", "json"))["items"]
+    reasons = [c.get("reason") for csr in denied for c in csr["status"].get("conditions", []) if c["type"] == "Denied"]
+    if "NodeKeyMismatch" not in reasons:
+        raise Failed(f"no CertificateSigningRequest is denied with NodeKeyMismatch, only {sorted(set(map(str, reasons)))}")
+    if node_admin("list") != listed:
+        raise Failed("the refused machine changed the records")
+    before = lease("agent")
+    unit("agent", "start --no-block")
+    wait_joined("agent", before)
+    return f"refused with exit code {REFUSED} after {seconds:.0f} s; the node itself goes on"
+
+
+def revoked(args):
+    """Everything the node has open ends, and nothing new is answered."""
+    talks()
+    token = pod_token()
+    if not token or answered(token) == 401:
+        raise Failed("the pod's token is not accepted before the revocation")
+    log = subprocess.Popen(
+        kubectl_argv("-n", NAMESPACE, "logs", "-f", "--tail=1", "talker"),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    path = "/api/v1/nodes?watch=true&fieldSelector=metadata.name%3Dagent"
+    watch = subprocess.Popen(
+        [VM, "ssh", "agent", as_node(path, 300)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    try:
+        time.sleep(5)
+        if log.poll() is not None or watch.poll() is not None:
+            raise Failed("the log stream or the watch ended before the revocation")
+        node_admin("revoke", "agent")
+        began = time.monotonic()
+        ended = {}
+        while len(ended) < 2 and time.monotonic() - began < 60:
+            for name, process in (("log stream", log), ("watch", watch)):
+                if process.poll() is not None:
+                    ended.setdefault(name, time.monotonic() - began)
+            time.sleep(0.2)
+    finally:
+        for process in (log, watch):
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+    said = watch.stdout.read()
+    if not said.rstrip().endswith("200"):
+        raise Failed(f"the watch was not one the server had accepted: {said.strip()[-200:]}")
+    note = ", ".join(f"{name} ended after {seconds:.1f} s" for name, seconds in ended.items()) or "nothing ended"
+    if len(ended) < 2 or max(ended.values()) > REVOKED_WITHIN:
+        raise Failed(note)
+    code = vm("agent", as_node("/api/v1/nodes/agent", 10)).split()[-1]
+    if code != "401":
+        raise Failed(f"the node's certificate is answered with {code}; {note}")
+    if answered(token) != 401:
+        raise Failed(f"the token of its pod is still accepted; {note}")
+    if kubectl("-n", NAMESPACE, "exec", "talker", "--", "true", check=False, timeout=15) is not None:
+        raise Failed(f"exec still reaches the node; {note}")
+    expect_state("agent", "revoked")
+    return note
+
+
+def rebooted(args):
+    """The revoked machine starts again, with a token that is good for every name."""
+    boot = "cat /proc/sys/kernel/random/boot_id"
+    before, renewed = vm("agent", boot).strip(), lease("agent")
+    vm("agent", "systemctl reboot", check=False)
+
+    def is_back():
+        try:
+            now = vm("agent", boot, check=False, timeout=20).strip()
+        except subprocess.TimeoutExpired:
+            return False
+        return len(now) == 36 and now != before
+
+    _, seconds = wait("restarted machine", is_back, 300, 3)
+    write_token(new_token("--any-node"))
+    start_refused("is revoked")
+    if lease("agent") != renewed:
+        raise Failed("the revoked node renewed its lease")
+    expect_state("agent", "revoked")
+    return f"the machine was back after {seconds:.0f} s and is still turned away"
+
+
+def allowed(args):
+    """The name is free again; pods get going without a hand on the machine."""
+    before = lease("agent")
+    node_admin("allow", "agent")
+    seconds = wait_joined("agent", before)
+    expect_state("agent", "bound")
+    talks()
+    recovered()
+    # And once more while the pod runs: it is not started again.
+    running, before = containers(), lease("agent")
+    old = pod_token()
+    node_admin("revoke", "agent")
+    wait("refusal of the pod's token", lambda: answered(old) == 401, REVOKED_WITHIN)
+    node_admin("allow", "agent")
+    back = wait_joined("agent", before)
+    tokens = recovered()
+    if answered(old) != 401:
+        raise Failed("a token from before the revocation is accepted again")
+    if containers() != running:
+        raise Failed(f"the pod's containers changed: {running} -> {containers()}")
+    return (
+        f"Ready {seconds:.0f} s after `node allow`; the second time {back:.0f} s, and the running pod had a good"
+        f" token {tokens:.0f} s later"
+    )
+
+
+def reinstalled(args):
+    """The machine is set up anew: it is another one until somebody says otherwise."""
+    kubectl("-n", NAMESPACE, "delete", "pod", "talker", "--ignore-not-found", timeout=60)
+    unit("agent", "stop")
+    vm(
+        "agent",
+        "crictl rmp -fa >/dev/null 2>&1;"
+        f" findmnt -rno TARGET | grep '^{DATA}/' | sort -r | xargs -r umount;"
+        f" find {DATA} -xdev -mindepth 1 -delete && systemd-tmpfiles --create",
+    )
+    write_token(new_token("--node-name=agent"))
+    start_refused("belongs to another key")
+    before = lease("agent")
+    node_admin("allow", "agent")
+    seconds = wait_joined("agent", before)
+    talks()
+    recovered()
+    return f"refused, then Ready {seconds:.0f} s after `node allow`"
+
+
+def server_name_taken(args):
+    """The server is started under a name the agent's machine has: the control plane runs, the server is no node."""
+    own = address_of("server")
+    theirs = address_of("agent")
+    kubectl("-n", NAMESPACE, "delete", "pod", "talker", "--ignore-not-found", timeout=60)
+    unit("agent", "stop")
+    try:
+        vm("agent", f"rm -rf {IDENTITY}")
+        write_token(new_token("--node-name=taken"))
+        named("agent", "taken")
+        unit("agent", "start --no-block")
+        wait_joined("taken", "")
+
+        since = vm("server", "date +%s").strip()
+        named("server", "taken")
+        unit("server", "restart --no-block")
+        said = f"journalctl -u vibernetes.service --since=@{since} --no-pager"
+        warning = "another machine has joined under the node name of this server"
+        wait("warning of the server", lambda: warning in vm("server", said), 180)
+        wait("ready server", lambda: kubectl("get", "--raw", "/readyz", check=False) is not None, 120)
+        before = lease("taken")
+        wait_joined("taken", before)
+        if address_of("taken") != theirs:
+            raise Failed(f"the node has the address {address_of('taken')}, not the agent's {theirs}")
+        expect_state("taken", "bound")
+        expect_state("server", "server")
+
+        node_admin("allow", "taken")
+        _, seconds = wait("server as the node", lambda: address_of("taken") == own and is_ready("taken"), 120)
+        expect_state("taken", "server")
+        refusal = node_admin("allow", "taken", check=False)
+        if state_of("taken") != "server":
+            raise Failed(f"`node allow` took the name of a running server: {refusal.strip()[-200:]}")
+        wait("former name of the server to be free", lambda: state_of("server") == "open", 90)
+    finally:
+        # Both machines go by their own names again.
+        unit("agent", "stop")
+        vm("agent", f"rm -rf {IDENTITY}")
+        named("agent", None)
+        named("server", None)
+        before = lease("server")
+        unit("server", "restart --no-block")
+        wait_joined("server", before, 240)
+        remove_node("taken")
+        remove_node("agent")
+        node_admin("allow", "agent")
+        write_token(new_token("--node-name=agent"))
+        unit("agent", "start --no-block")
+        wait_joined("agent", "")
+    expect_state("server", "server")
+    expect_state("taken", "open")
+    return f"the control plane ran without the name; the server was the node {seconds:.0f} s after `node allow`"
+
+
+STEPS = {
+    "joined": joined,
+    "other-machine": other_machine,
+    "revoked": revoked,
+    "rebooted": rebooted,
+    "allowed": allowed,
+    "reinstalled": reinstalled,
+    "server-name-taken": server_name_taken,
+}
+ARGS = argparse.Namespace()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(
+        "--until", metavar="step", choices=STEPS, help=f"stop after this step; they build on each other: {' '.join(STEPS)}"
+    )
+    parser.add_argument(
+        "--image",
+        default="registry.k8s.io/e2e-test-images/agnhost:2.53",
+        help="an agnhost image the VMs can pull",
+    )
+    parser.add_argument("--keep", action="store_true", help="leave the namespace of the workload")
+    parser.parse_args(namespace=ARGS)
+
+    up = subprocess.run([VM, "nodes"], stdout=subprocess.PIPE, text=True).stdout.split()
+    if sorted(up) != ["agent", "server"] or subprocess.run([VM, "status"], stdout=subprocess.DEVNULL).returncode != 0:
+        sys.exit("needs the cluster of `nix/tests/vm up`")
+    subprocess.run([VM, "kubeconfig"], check=True, stdout=subprocess.DEVNULL)
+
+    failed = False
+    for name, step in STEPS.items():
+        began = time.monotonic()
+        try:
+            verdict, note = "ok", step(ARGS)
+        except Failed as failure:
+            verdict, note, failed = "FAILED", str(failure), True
+        except subprocess.TimeoutExpired as hung:
+            verdict, note, failed = "FAILED", f"no answer: {hung}", True
+        print(f"{name:18} {verdict:7} {time.monotonic() - began:5.0f} s  {note}", flush=True)
+        # What follows a failure would only say what it left behind.
+        if failed or name == ARGS.until:
+            break
+    if not ARGS.keep:
+        kubectl("delete", "namespace", NAMESPACE, "--wait=false", check=False)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

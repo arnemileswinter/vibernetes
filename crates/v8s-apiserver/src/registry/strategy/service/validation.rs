@@ -401,11 +401,6 @@ fn source_ranges(service: &Value) -> ErrorList {
     const ONLY_BALANCER: &str = "may only be used when `type` is 'LoadBalancer'";
     let mut errors = ErrorList::new();
     let ranges: Vec<&str> = access::strings(spec(service), "loadBalancerSourceRanges").collect();
-    fn annotation(service: &Value) -> Option<&str> {
-        service
-            .pointer("/metadata/annotations")
-            .and_then(|annotations| access::opt_string(annotations, SOURCE_RANGES))
-    }
     if !ranges.is_empty() {
         let path = Path::new("spec").child("LoadBalancerSourceRanges");
         if kind(service) != LOAD_BALANCER {
@@ -414,18 +409,16 @@ fn source_ranges(service: &Value) -> ErrorList {
         for (i, range) in ranges.iter().enumerate() {
             errors.append(any_cidr(&path.index(i), range.trim()));
         }
-    } else if let Some(value) = annotation(service) {
-        let path = Path::new("metadata")
-            .child("annotations")
-            .key(SOURCE_RANGES);
-        if kind(service) != LOAD_BALANCER {
-            errors.push(Error::forbidden(&path, ONLY_BALANCER));
-        }
-        if !value.trim().is_empty() {
-            for range in value.trim().split(',') {
-                errors.append(any_cidr(&path, range.trim()));
-            }
-        }
+    }
+    // Without effect it would leave open what its writer means to restrict.
+    let annotations = service.pointer("/metadata/annotations");
+    if annotations.is_some_and(|all| all.get(SOURCE_RANGES).is_some()) {
+        errors.push(Error::forbidden(
+            &Path::new("metadata")
+                .child("annotations")
+                .key(SOURCE_RANGES),
+            "not supported; use spec.loadBalancerSourceRanges",
+        ));
     }
     errors
 }

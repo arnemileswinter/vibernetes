@@ -340,42 +340,18 @@ fn create_validation_as_upstream() {
             0,
         ),
         (
-            "valid LoadBalancer source range annotation",
+            "LoadBalancer source range annotation",
             |s| {
                 balancer(s);
                 s["metadata"]["annotations"][SOURCE_RANGES] = "1.2.3.0/24, 5.6.0.0/16".into();
             },
-            0,
-        ),
-        (
-            "valid empty LoadBalancer source range annotation",
-            |s| {
-                balancer(s);
-                s["metadata"]["annotations"][SOURCE_RANGES] = "".into();
-            },
-            0,
-        ),
-        (
-            "valid whitespace-only LoadBalancer source range annotation",
-            |s| {
-                balancer(s);
-                s["metadata"]["annotations"][SOURCE_RANGES] = " ".into();
-            },
-            0,
-        ),
-        (
-            "invalid LoadBalancer source range annotation (hostname)",
-            |s| {
-                balancer(s);
-                s["metadata"]["annotations"][SOURCE_RANGES] = "foo.bar".into();
-            },
             1,
         ),
         (
-            "invalid LoadBalancer source range annotation (invalid CIDR)",
+            "empty LoadBalancer source range annotation",
             |s| {
                 balancer(s);
-                s["metadata"]["annotations"][SOURCE_RANGES] = "1.2.3.4/33".into();
+                s["metadata"]["annotations"][SOURCE_RANGES] = "".into();
             },
             1,
         ),
@@ -385,23 +361,10 @@ fn create_validation_as_upstream() {
             1,
         ),
         (
-            "empty-but-set source range annotation for non LoadBalancer type service",
-            |s| s["metadata"]["annotations"][SOURCE_RANGES] = "".into(),
-            1,
-        ),
-        (
             "invalid legacy LoadBalancer source range",
             |s| {
                 balancer(s);
                 s["spec"]["loadBalancerSourceRanges"] = json!(["001.002.003.000/24"]);
-            },
-            1,
-        ),
-        (
-            "invalid legacy LoadBalancer source range annotation",
-            |s| {
-                balancer(s);
-                s["metadata"]["annotations"][SOURCE_RANGES] = "001.002.003.000/24".into();
             },
             1,
         ),
@@ -451,13 +414,13 @@ fn create_validation_as_upstream() {
             1,
         ),
         (
-            "invalid source range annotation ignored with valid source range field",
+            "source range annotation next to the field",
             |s| {
                 balancer(s);
-                s["metadata"]["annotations"][SOURCE_RANGES] = "foo.bar".into();
-                s["spec"]["loadBalancerSourceRanges"] = json!(["1.2.3.0/24", "5.6.0.0/16"]);
+                s["metadata"]["annotations"][SOURCE_RANGES] = "1.2.3.0/24".into();
+                s["spec"]["loadBalancerSourceRanges"] = json!(["1.2.3.0/24"]);
             },
-            0,
+            1,
         ),
         ("valid ExternalName", external_name, 0),
         (
@@ -926,6 +889,12 @@ fn update_validation_as_upstream() {
             "stored clusterIP with leading zeros is refused",
             |s| ips(s, &["001.002.003.004"]),
             |s| ips(s, &["001.002.003.004"]),
+            1,
+        ),
+        (
+            "stored source range annotation is refused",
+            |s| s["metadata"]["annotations"][SOURCE_RANGES] = "1.2.3.0/24".into(),
+            |s| s["metadata"]["annotations"][SOURCE_RANGES] = "1.2.3.0/24".into(),
             1,
         ),
         (
@@ -2400,4 +2369,17 @@ async fn findings_are_counted_by_type_of_error() {
     let before = unknown();
     f.repaired_ips(0).await;
     assert!(unknown() > before);
+}
+
+#[test]
+fn the_source_range_annotation_is_refused_by_the_name_of_the_field() {
+    let mut service = valid();
+    balancer(&mut service);
+    service["metadata"]["annotations"][SOURCE_RANGES] = "1.2.3.0/24".into();
+    let errors = validate_create(&service);
+    let message = errors.aggregate().unwrap();
+    assert!(
+        message.contains("use spec.loadBalancerSourceRanges"),
+        "{message}"
+    );
 }

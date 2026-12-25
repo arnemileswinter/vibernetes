@@ -85,6 +85,7 @@ exception for objects already stored.
 | Configuration files of the server and of credential providers in a version before `v1`, where there is a `v1`; KMS plugins that answer `v2beta1` | refused |
 | Service `spec.externalIPs`, `trafficDistribution: PreferClose` | refused |
 | Service annotation `service.kubernetes.io/topology-aware-hints` | no effect, with a warning |
+| Service annotation `service.beta.kubernetes.io/load-balancer-source-ranges` | refused |
 | EndpointSlice `deprecatedTopology`, address type `FQDN` | refused |
 | Volumes `awsElasticBlockStore`, `azureDisk`, `azureFile`, `cephfs`, `cinder`, `flexVolume`, `flocker`, `gcePersistentDisk`, `gitRepo`, `glusterfs`, `photonPersistentDisk`, `portworxVolume`, `quobyte`, `rbd`, `scaleIO`, `storageos`, `vsphereVolume` | refused, in static pods too |
 | Reclaim policy `Recycle` | refused |

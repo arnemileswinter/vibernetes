@@ -837,6 +837,7 @@ async fn invalid_answers_are_call_failures() {
             "/patch-type" => {
                 json!({"allowed": true, "patch": STANDARD.encode("[]"), "patchType": "Merge"})
             }
+            "/type-without-patch" => json!({"allowed": true, "patchType": "JSONPatch"}),
             _ => patch(&json!([{"op": "remove", "path": "/data/absent"}])),
         }),
     )
@@ -856,6 +857,11 @@ async fn invalid_answers_are_call_failures() {
             &MUTATING,
             "/patch-type",
             "received invalid webhook response: webhook returned invalid response.patchType of \"Merge\"",
+        ),
+        (
+            &MUTATING,
+            "/type-without-patch",
+            "received invalid webhook response: webhook returned response.patchType but not response.patch",
         ),
         (
             &VALIDATING,

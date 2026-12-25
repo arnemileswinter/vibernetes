@@ -373,6 +373,9 @@ fn verify(uid: &str, mutating: bool, review: &Value) -> Result<Verdict, String> 
     let patch_type = response.get("patchType").and_then(Value::as_str);
     let patch = if mutating {
         if patch.is_empty() {
+            if patch_type.is_some() {
+                return Err("webhook returned response.patchType but not response.patch".into());
+            }
             None
         } else {
             match patch_type {

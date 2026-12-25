@@ -23,6 +23,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// Bytes of a response that are read; a response converts what one request carried.
 const MAX_RESPONSE: usize = 64 << 20;
 const JSON: &str = "application/json";
+const REVIEW_API_VERSION: &str = "apiextensions.k8s.io/v1";
+const REVIEW_KIND: &str = "ConversionReview";
 
 /// Makes the converters of definitions, resolving Services through `resolver`.
 pub struct WebhookConverters {
@@ -166,8 +168,8 @@ impl Webhook {
         let uid = v8s_crypto::random::uuid().map_err(|e| e.to_string())?;
         let count = objects.len();
         let review = json!({
-            "kind": "ConversionReview",
-            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": REVIEW_KIND,
+            "apiVersion": REVIEW_API_VERSION,
             "request": {"uid": uid, "desiredAPIVersion": api_version, "objects": objects},
         });
         let body = serde_json::to_vec(&review).map_err(|e| e.to_string())?;
@@ -193,6 +195,14 @@ impl Webhook {
         }
         let review: Value = serde_json::from_slice(&body)
             .map_err(|e| format!("the response is not a ConversionReview: {e}"))?;
+        let named = |field: &str| review[field].as_str().unwrap_or_default();
+        let (api_version, kind) = (named("apiVersion"), named("kind"));
+        if api_version != REVIEW_API_VERSION || kind != REVIEW_KIND {
+            return Err(format!(
+                "expected webhook response of {REVIEW_API_VERSION}, Kind={REVIEW_KIND}, got \
+                 {api_version}, Kind={kind}"
+            ));
+        }
         let Some(response) = review.get("response").filter(|r| r.is_object()) else {
             return Err("the ConversionReview has no response".to_owned());
         };
@@ -312,11 +322,13 @@ mod tests {
             "/failure" => result = json!({"status": "Failure", "message": "no such version"}),
             _ => {}
         }
-        json!({
-            "kind": "ConversionReview",
-            "apiVersion": "apiextensions.k8s.io/v1",
-            "response": {"uid": uid, "result": result, "convertedObjects": converted},
-        })
+        let response = json!({"uid": uid, "result": result, "convertedObjects": converted});
+        let api_version = match path {
+            "/bare" => return json!({"response": response}),
+            "/other-version" => "apiextensions.k8s.io/v1beta1",
+            _ => REVIEW_API_VERSION,
+        };
+        json!({"kind": REVIEW_KIND, "apiVersion": api_version, "response": response})
     }
 
     type Reviews = Arc<Mutex<Vec<Value>>>;
@@ -488,6 +500,14 @@ mod tests {
         let (addr, _) = serve(&issuer, "hook.gears.svc").await;
         for (path, problem) in [
             ("/wrong-uid", "expected response.uid="),
+            (
+                "/bare",
+                "expected webhook response of apiextensions.k8s.io/v1, Kind=ConversionReview",
+            ),
+            (
+                "/other-version",
+                "got apiextensions.k8s.io/v1beta1, Kind=ConversionReview",
+            ),
             ("/short", "expected 2 converted objects, got 1"),
             (
                 "/failure",

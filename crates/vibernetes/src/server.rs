@@ -59,8 +59,8 @@ use crate::flags::{self, FlagError};
 use crate::snapshot_schedule::{self, Schedule};
 use crate::store_probe::Probe;
 use crate::{
-    address, admission, children, cluster_cidr, cluster_dns, controllers, exit, logging, manifests,
-    node, private, token,
+    address, admission, children, cluster_cidr, cluster_dns, config_file, controllers, exit,
+    logging, manifests, node, private, token,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -95,6 +95,9 @@ const PLACEMENT: &str = node::RESOURCE_MANAGER_USAGE;
 const USAGE: &str = "\
 usage: vibernetes server [flags]
 
+  --config=<file>                   YAML file with names of these flags as keys, lists for
+                                    those given more than once; a flag given here as well
+                                    counts instead
   --data-dir=<dir>                  state directory (default /var/lib/vibernetes)
   --bind-address=<ip>               address to listen on (default ::, all addresses
                                     of both IP families; 0.0.0.0 is IPv4 only)
@@ -267,7 +270,7 @@ struct Options {
 
 impl Options {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, FlagError> {
-        let mut options = Self {
+        let defaults = || Self {
             data_dir: PathBuf::from(flags::DATA_DIR),
             bind_address: Ipv6Addr::UNSPECIFIED.into(),
             secure_port: 6443,
@@ -324,7 +327,7 @@ impl Options {
             kube_reserved: Reserved::default(),
             node_flags: NodeFlags::default(),
         };
-        flags::parse(args, |flag| {
+        config_file::parse(args, defaults, |options, flag| {
             match flag.name() {
                 "data-dir" => options.data_dir = flag.value()?.into(),
                 "bind-address" => options.bind_address = flag.parse()?,
@@ -415,8 +418,7 @@ impl Options {
                 _ => return Err(flag.unknown()),
             }
             Ok(())
-        })?;
-        Ok(options)
+        })
     }
 
     /// The address clients are told to reach the server at.

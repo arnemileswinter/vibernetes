@@ -266,6 +266,27 @@ To use it from another machine, copy it and replace the server URL by a name or
 address the serving certificate holds. There is no command that writes a
 kubeconfig for another address or another user.
 
+### Flags from a file
+
+`vibernetes server` and `vibernetes agent` take `--config=<file>`: YAML with
+the names of flags as keys, without the dashes. A flag that can be repeated
+takes a list, a switch takes `true` or `false`.
+
+```yaml
+node-ip: 192.0.2.10
+cluster-init: true
+tls-san:
+  - api.example.org
+  - 192.0.2.100
+```
+
+A flag on the command line counts instead of the same key in the file, a list
+as a whole. A key that is no flag, a key without a value and a key that occurs
+twice are errors that end the start with exit code 2. Put a text in quotes
+that YAML reads as something else, such as `"no"` or `"1.10"`. The NixOS module
+turns its options into flags, which therefore count instead of a file named in
+`extraFlags`.
+
 ### Other server flags
 
 | Flag | Default | Meaning |

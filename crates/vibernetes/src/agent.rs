@@ -20,13 +20,17 @@ use v8s_node::{NodeFlags, Policies, Reserved};
 use crate::address::PerFamily;
 use crate::flags::{self, FlagError};
 use crate::late_client::Late;
-use crate::{Error, address, children, cluster_cidr, cluster_dns, exit, logging, node};
+use crate::{
+    Error, address, children, cluster_cidr, cluster_dns, config_file, exit, logging, node,
+};
 
 const PLACEMENT: &str = node::RESOURCE_MANAGER_USAGE;
 
 const USAGE: &str = "\
 usage: vibernetes agent [flags]
 
+  --config=<file>            YAML file with names of these flags as keys, lists for those
+                             given more than once; a flag given here as well counts instead
   --server=<url>             an API server, https://<host>:<port>; repeatable, tried in
                              the order given
   --token-file=<file>        file holding the token to join with: <id>.<secret>, optionally
@@ -139,8 +143,7 @@ struct Options {
 
 impl Options {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, FlagError> {
-        let mut options = Self::default();
-        flags::parse(args, |flag| {
+        config_file::parse(args, Self::default, |options, flag| {
             match flag.name() {
                 "server" => options.servers.push(flag.value()?),
                 "token-file" => options.token_file = Some(flag.value()?.into()),
@@ -199,8 +202,7 @@ impl Options {
                 _ => return Err(flag.unknown()),
             }
             Ok(())
-        })?;
-        Ok(options)
+        })
     }
 }
 

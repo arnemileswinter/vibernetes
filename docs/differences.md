@@ -158,8 +158,8 @@ ValidatingAdmissionWebhook, ResourceQuota.
 ## Flags that do not exist
 
 The complete flag lists are `vibernetes server --help` and
-`vibernetes agent --help`. There is no configuration file. In particular there
-is no equivalent of:
+`vibernetes agent --help`; `--config` reads the same flags from a file. In
+particular there is no equivalent of:
 
 - `--feature-gates`, `--runtime-config`
 - `--enable-admission-plugins`, `--disable-admission-plugins`,

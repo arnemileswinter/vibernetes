@@ -9,6 +9,7 @@ mod certificates;
 mod children;
 mod cluster_cidr;
 mod cluster_dns;
+mod config_file;
 mod controllers;
 mod exit;
 mod flags;

@@ -242,6 +242,47 @@ async fn drive<C: Future<Output = hyper::Result<()>>>(
     }
 }
 
+/// Ends the task with the future that waits for it, as an inline call would.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Runs the handler in a task of its own, so that a panic in it costs this request a
+/// 500 and nothing else: the connection, the listener and the process go on.
+async fn contained<H: Handler>(
+    handler: Arc<H>,
+    request: Request<Incoming>,
+    info: Arc<ConnectionInfo>,
+) -> Response<Body> {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let mut task = AbortOnDrop(tokio::spawn(async move {
+        handler.handle(request, info).await
+    }));
+    match (&mut task.0).await {
+        Ok(response) => response,
+        Err(error) => {
+            if error.is_panic() {
+                crate::metrics::panicked("request");
+                tracing::error!(%method, %path, %error, "request handler panicked");
+            }
+            let mut response = Response::new(full(
+                r#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"Internal error occurred: the request handler failed","reason":"InternalError","code":500}"#,
+            ));
+            *response.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
+            response.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            );
+            response
+        }
+    }
+}
+
 impl<H: Handler> Connection<H> {
     async fn run(self, stream: TcpStream, remote_addr: SocketAddr, permit: OwnedSemaphorePermit) {
         let _ = stream.set_nodelay(true);
@@ -267,10 +308,10 @@ impl<H: Handler> Connection<H> {
             _permit: permit,
         });
         let handler = self.handler;
-        let service = service_fn(move |request| {
+        let service = service_fn(move |request: Request<Incoming>| {
             let handler = handler.clone();
             let info = info.clone();
-            async move { Ok::<_, Infallible>(handler.handle(request, info).await) }
+            async move { Ok::<_, Infallible>(contained(handler, request, info).await) }
         });
         let io = TokioIo::new(stream);
         let limits = &self.limits;

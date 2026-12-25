@@ -32,6 +32,7 @@ use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Valid
 use v8s_crypto::key::PrivateKey;
 use v8s_store::{Backend, Config, Forward, Store};
 
+use crate::panics::critical;
 use crate::{forward, replica};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -577,7 +578,10 @@ impl Member {
         let mut tasks = vec![
             control(&settings.dir, node.clone())?,
             net.listen(node.clone()),
-            tokio::spawn(replica::drive(driver, node.clone(), proposals)),
+            tokio::spawn(critical(
+                "replica",
+                replica::drive(driver, node.clone(), proposals),
+            )),
         ];
         info!(address = %settings.listen, node = identity.node, "serving the other control-plane servers");
 

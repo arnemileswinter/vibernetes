@@ -223,6 +223,7 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .init();
+    vibernetes::panics::install();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

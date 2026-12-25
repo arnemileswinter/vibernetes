@@ -26,6 +26,19 @@ use crate::registry::Registry;
 use crate::serve::{Body, full};
 use crate::version;
 
+static PANICS: CounterVec<1> = CounterVec::new(
+    "v8s_panics_total",
+    "Counter of panics caught at a task boundary, by the kind of task that panicked.",
+    ["task"],
+    4,
+    (),
+);
+
+/// Counts a panic that was caught where the task of kind `task` ends.
+pub fn panicked(task: &str) {
+    PANICS.with(&[task]).inc();
+}
+
 static AUTHORIZATION_ATTEMPTS: CounterVec<1> = CounterVec::new(
     "authorization_attempts_total",
     "Counter of authorization attempts broken down by result. It can be either 'allowed', 'denied', 'no-opinion', 'conditional' or 'error'.",
@@ -115,6 +128,7 @@ static FAMILIES: Group = Group(&[
     &request::CLIENT_CERTIFICATE_EXPIRATION,
     &request::AUTHENTICATION_ATTEMPTS,
     &AUTHORIZATION_ATTEMPTS,
+    &PANICS,
     &AUTHORIZATION_DURATION,
     &ADMISSION_STEP_DURATION,
     &ADMISSION_CONTROLLER_DURATION,

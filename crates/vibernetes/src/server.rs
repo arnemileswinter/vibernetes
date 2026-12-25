@@ -43,6 +43,7 @@ use v8s_store::{Backend, Config, Memory, Redb, Store};
 
 use vibernetes::backup;
 use vibernetes::member::{self, Member};
+use vibernetes::panics::critical;
 
 use crate::flags::{self, FlagError};
 use crate::{address, admission, cluster_dns, controllers, node, renewal, token};
@@ -503,7 +504,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     );
     tokio::spawn({
         let custom = Arc::clone(&custom);
-        async move { custom.run().await }
+        critical("custom-resources", async move { custom.run().await })
     });
     let (kubelet, kubelet_identity) =
         renewable_kubelet_client(pki.cluster_ca().trust(), &pki.issue_kubelet_client(now)?)?;
@@ -585,7 +586,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
         pki: pki.clone(),
         api_server_names,
     };
-    let mut loops = tokio::spawn(controllers::run(settings, leading));
+    let mut loops = tokio::spawn(critical(
+        "control-loops",
+        controllers::run(settings, leading),
+    ));
     // Certificates the server issued for itself live ninety days; the authorities are the
     // operator's to replace and are announced long before they end.
     let renewal = {
@@ -664,6 +668,7 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .init();
+    vibernetes::panics::install();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

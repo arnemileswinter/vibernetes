@@ -299,7 +299,20 @@ pub async fn run(settings: Settings, mut leading: watch::Receiver<bool>) -> Resu
         let mut tasks = start(&settings, &root_ca, &stopped)?;
         info!(loops = tasks.len(), "leading: control loops started");
         report_leading(true);
-        let lost = leading.wait_for(|leading| !*leading).await.is_ok();
+        // A loop that panics while this server leads would leave part of the cluster
+        // unmanaged without anyone noticing: the panic goes on to end the process.
+        let lost = loop {
+            tokio::select! {
+                lost = leading.wait_for(|leading| !*leading) => break lost.is_ok(),
+                Some(ended) = tasks.join_next() => {
+                    if let Err(error) = ended
+                        && error.is_panic()
+                    {
+                        std::panic::resume_unwind(error.into_panic());
+                    }
+                }
+            }
+        };
         report_leading(false);
         let _ = stop.send(true);
         while let Some(ended) = tasks.join_next().await {

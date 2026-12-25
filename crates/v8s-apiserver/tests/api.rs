@@ -27,7 +27,7 @@ use v8s_apiserver::admission;
 use v8s_apiserver::audit::{AuditConfig, AuditLog, Policy};
 use v8s_apiserver::authn::{
     BearerToken, Chain, JoinAttempts, OpenIdMetadata, TokenAuthenticator, TokenIssuer,
-    TokenVerifier, X509,
+    TokenVerifier, WebhookTokenAuthenticator, WebhookTokenConfig, X509,
 };
 use v8s_apiserver::discovery::Discovery;
 use v8s_apiserver::handlers::{Api, Encodings};
@@ -83,6 +83,17 @@ async fn server_auditing(
     limits: RequestLimits,
     policy: Policy,
 ) -> Server {
+    server_asking(backend, config, limits, policy, None).await
+}
+
+/// A server that also asks `webhook` about tokens.
+async fn server_asking(
+    backend: Box<dyn Backend>,
+    config: Config,
+    limits: RequestLimits,
+    policy: Policy,
+    webhook: Option<Arc<dyn TokenAuthenticator>>,
+) -> Server {
     let dir = TempDir::new();
     let pki = pki(&dir);
     let now = SystemTime::now();
@@ -108,12 +119,13 @@ async fn server_auditing(
     let authenticators = || -> Vec<Box<dyn TokenAuthenticator>> {
         let keys = pki.service_account_keys();
         let audiences = vec![issuer.clone()];
-        vec![Box::new(TokenVerifier::new(
-            issuer.clone(),
-            keys,
-            audiences,
-            registry.clone(),
-        ))]
+        let mut authenticators: Vec<Box<dyn TokenAuthenticator>> = vec![Box::new(
+            TokenVerifier::new(issuer.clone(), keys, audiences, registry.clone()),
+        )];
+        if let Some(webhook) = &webhook {
+            authenticators.push(Box::new(webhook.clone()));
+        }
+        authenticators
     };
     registry.set_tokens(Tokens {
         authenticators: authenticators(),
@@ -1232,6 +1244,47 @@ async fn an_address_that_guesses_join_tokens_is_no_longer_answered() {
     let mut admin = server.admin().await;
     let answer = admin.call(Method::GET, "/api", &[], "").await;
     assert_eq!(answer.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_request_nobody_can_authenticate_in_time_is_audited() {
+    // Takes connections and never says anything.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = TempDir::new();
+    pki(&dir);
+    let kubeconfig = dir.0.join("webhook.kubeconfig");
+    let file = json!({
+        "current-context": "it",
+        "contexts": [{"name": "it", "context": {"cluster": "it"}}],
+        "clusters": [{"name": "it", "cluster": {
+            "server": format!("https://{}", silent.local_addr().unwrap()),
+            "certificate-authority": dir.0.join("pki/server-ca.crt"),
+        }}],
+    });
+    std::fs::write(&kubeconfig, file.to_string()).unwrap();
+    let webhook = WebhookTokenConfig {
+        kubeconfig: &kubeconfig,
+        version: "v1",
+        cache_ttl: Duration::ZERO,
+    };
+    let webhook = WebhookTokenAuthenticator::new(&webhook, vec!["api".to_owned()]).unwrap();
+    let limits = RequestLimits::new(&limits::Config {
+        request_timeout: Duration::from_millis(300),
+        ..limits::Config::default()
+    });
+    let backend = Box::new(Memory::new());
+    let webhook: Arc<dyn TokenAuthenticator> = Arc::new(webhook);
+    let policy = Policy::default();
+    let server = server_asking(backend, Config::default(), limits, policy, Some(webhook)).await;
+    let mut stranger = server.client(None).await;
+    let uri = "/api/v1/namespaces/default/secrets?marker=undecided";
+    let refused = stranger
+        .call(Method::GET, uri, &[("authorization", "Bearer opaque")], "")
+        .await;
+    assert_eq!(refused.status, StatusCode::GATEWAY_TIMEOUT);
+    let event = server.audited(uri).await;
+    assert_eq!(event["responseStatus"]["code"], 504);
+    assert!(event["user"].get("username").is_none(), "{event}");
 }
 
 #[tokio::test]

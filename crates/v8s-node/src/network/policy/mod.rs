@@ -30,6 +30,7 @@ use v8s_api::ident::{GroupVersionResource, ResourceScope};
 
 use self::cluster::{Cluster, Key, PodInfo};
 use self::ruleset::{Change, Ruleset};
+pub(crate) use self::script::TABLE;
 use self::spec::Policy;
 use super::cidr::Family;
 use super::nft::Nft;

@@ -26,6 +26,7 @@ const NLA_F_NESTED: u16 = 0x8000;
 const NLA_TYPE_MASK: u16 = 0x3fff;
 
 const RTM_NEWLINK: u16 = 16;
+const RTM_DELLINK: u16 = 17;
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
@@ -422,6 +423,11 @@ impl RouteSocket {
         request.nested(IFLA_LINKINFO, |info| {
             info.string(IFLA_INFO_KIND, "wireguard");
         });
+        self.0.request(request).map(drop)
+    }
+
+    pub(crate) fn delete_link(&mut self, index: u32) -> io::Result<()> {
+        let request = Request::new(RTM_DELLINK, NLM_F_ACK, &link_header(index, 0, 0));
         self.0.request(request).map(drop)
     }
 

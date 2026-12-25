@@ -24,6 +24,7 @@ mod stats;
 mod supervision;
 mod swap;
 mod sys;
+mod teardown;
 mod volume;
 
 pub use agent::{Agent, AgentStopped};
@@ -34,5 +35,6 @@ pub use pod::host::PodView;
 pub use pod::static_pods::StaticPodCheck;
 pub use pods_cgroup::CgroupSetupError;
 pub use shutdown::NodeShutdown;
+pub use teardown::{TeardownReport, teardown};
 pub use swap::{SwapBehavior, SwapError, UnknownSwapBehavior};
 pub use volume::csi::Sha256;

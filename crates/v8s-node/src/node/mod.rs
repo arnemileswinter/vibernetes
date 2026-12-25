@@ -236,9 +236,29 @@ pub(crate) struct Alerts {
     pid: AtomicBool,
     shutting_down: AtomicBool,
     shutdown_begun: Notify,
+    been_ready: AtomicBool,
+    became_ready: Notify,
 }
 
 impl Alerts {
+    /// Notes that the node could run pods: its runtime is checked and its pod network
+    /// configured.
+    pub(crate) fn set_ready(&self) {
+        if !self.been_ready.swap(true, Ordering::Relaxed) {
+            self.became_ready.notify_waiters();
+        }
+    }
+
+    /// Resolves once the node has been ready for the first time.
+    pub(crate) async fn first_ready(&self) {
+        let became_ready = self.became_ready.notified();
+        tokio::pin!(became_ready);
+        became_ready.as_mut().enable();
+        if !self.been_ready.load(Ordering::Relaxed) {
+            became_ready.await;
+        }
+    }
+
     pub(crate) fn set_shutting_down(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
         self.shutdown_begun.notify_one();
@@ -841,6 +861,9 @@ impl<R: Runtime> NodeLifecycle<R> {
                     // Readiness is announced at once, not at the next period.
                     let ready = self.health.runtime_error().is_none()
                         && self.health.network_error().is_none();
+                    if ready {
+                        self.alerts.set_ready();
+                    }
                     if ready != was_ready {
                         was_ready = ready;
                         update.reset_immediately();

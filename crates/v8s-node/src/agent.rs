@@ -112,6 +112,14 @@ impl<R: Runtime> Agent<R> {
         })
     }
 
+    /// Resolves once the running agent has found the node fit for pods for the first
+    /// time: the container runtime answers and is checked, and the pod network is
+    /// configured. For telling a service manager that the start is over.
+    pub fn ready(&self) -> impl Future<Output = ()> + Send + 'static {
+        let alerts = self.alerts.clone();
+        async move { alerts.first_ready().await }
+    }
+
     /// The pods of this node, for the kubelet API.
     #[must_use]
     pub fn pod_view(&self) -> Arc<PodView> {

@@ -19,6 +19,7 @@ mod nft;
 mod peers;
 mod policy;
 mod secret;
+mod teardown;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -47,6 +48,7 @@ use self::nft::{Nft, NftCommand, Ruleset};
 use self::peers::{ENDPOINT_ANNOTATION, NodeInfo, Own, PUBLIC_KEY_ANNOTATION};
 use self::policy::Policies;
 pub use self::secret::{ApiSecret, MeshSecret, PresharedSecret};
+pub use self::teardown::teardown;
 use self::wireguard::PeerConfig;
 use crate::api::{NODES, PODS};
 use crate::cri::{self, Runtime, v1};

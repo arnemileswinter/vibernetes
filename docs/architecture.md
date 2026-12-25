@@ -43,7 +43,7 @@ In-process callers use the same `registry` entry point as HTTP requests, each wi
 | `v8s-store` | Revisioned key-value state, compare-and-swap, range at a revision, watch, TTL, durability classes, encryption at rest | Know what a Kubernetes object is |
 | `v8s-metrics` | Metric families of `prometheus-client` with a fixed number of series, a reader of the text format | Depend on another crate of the tree |
 | `v8s-consensus` | Raft over the store's log: core, driver, transport, log store | Depend on a crate of the tree other than `v8s-crypto` |
-| `v8s-api` | The type system: schema tables, object metadata, validation, pruning, defaulting hooks, selectors, quantities, patch, server-side apply, JSON⇄protobuf | Do I/O |
+| `v8s-api` | The type system: schema tables, object metadata, validation, pruning, defaulting hooks, selectors, quantities, patch, server-side apply, JSON⇄protobuf; which connections a listener keeps | Do I/O |
 | `v8s-cel` | CEL: parsing, checking, cost, evaluation | Depend on a crate of the tree other than `v8s-api` |
 | `v8s-apiserver` | TLS, authn, authz, admission, registry, CRDs, aggregation, discovery, OpenAPI, watch serving, PKI | Contain controller logic |
 | `v8s-client` | The `Client` trait over HTTP/2, kubeconfig, node join, certificate renewal | Depend on the apiserver crate outside tests |

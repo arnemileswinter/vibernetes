@@ -12,6 +12,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use http::HeaderMap;
+use v8s_api::connections::source;
 use v8s_api::status::Status;
 
 use super::{bearer_token, bootstrap_token};
@@ -21,7 +22,7 @@ const BURST: u32 = 20;
 /// The time after which one more is.
 const EVERY: Duration = Duration::from_secs(2);
 /// Counts kept apart. The addresses beyond share one for each token, under what no
-/// [`subscriber`] is.
+/// [`source`] is.
 const COUNTS: usize = 4096;
 const BEYOND: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 
@@ -47,7 +48,7 @@ impl JoinAttempts {
     /// When too many went wrong; the secret is not to be looked at.
     pub fn begin(&self, address: IpAddr, id: &str, now: Instant) -> Result<(), Status> {
         let mut attempts = self.lock();
-        let mut key = (subscriber(address), id.to_owned());
+        let mut key = (source(address), id.to_owned());
         if attempts.len() >= COUNTS && !attempts.contains_key(&key) {
             attempts.retain(|_, forgotten| *forgotten > now);
             if attempts.len() >= COUNTS {
@@ -71,7 +72,7 @@ impl JoinAttempts {
     /// Takes back what [`JoinAttempts::begin`] counted: the token was right.
     pub fn succeeded(&self, address: IpAddr, id: &str) {
         let mut attempts = self.lock();
-        let mut key = (subscriber(address), id.to_owned());
+        let mut key = (source(address), id.to_owned());
         if !attempts.contains_key(&key) {
             key.0 = BEYOND;
         }
@@ -82,18 +83,6 @@ impl JoinAttempts {
 
     fn lock(&self) -> MutexGuard<'_, HashMap<Key, Instant>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// What one party has of its own: an IPv4 address, or an IPv6 network of 64 bits, in which
-/// it can take any address.
-fn subscriber(address: IpAddr) -> IpAddr {
-    match address.to_canonical() {
-        IpAddr::V6(address) => {
-            let network = (u128::from(address) >> 64) << 64;
-            IpAddr::V6(Ipv6Addr::from(network))
-        }
-        v4 @ IpAddr::V4(_) => v4,
     }
 }
 

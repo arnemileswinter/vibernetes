@@ -13,7 +13,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -22,6 +22,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::timeout;
+use v8s_api::connections::source;
 
 /// Connections of all listeners together: with [`REQUEST_HEAD_MAX`] this bounds the
 /// memory, however many Services have health checks.
@@ -140,15 +141,6 @@ impl Waiting {
 impl Drop for Place {
     fn drop(&mut self) {
         self.connections.waiting().remove(self.source, self.number);
-    }
-}
-
-/// Whom a connection from `address` counts for: an IPv4 address or an IPv6 network of 64
-/// bits, as one machine has all addresses of such a network.
-fn source(address: IpAddr) -> IpAddr {
-    match address.to_canonical() {
-        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64)),
-        v4 @ IpAddr::V4(_) => v4,
     }
 }
 
@@ -461,14 +453,6 @@ mod tests {
             tokio::time::sleep(REQUEST_TIMEOUT / 10).await;
         }
         assert!(began.elapsed() >= REQUEST_TIMEOUT);
-    }
-
-    #[test]
-    fn a_source_is_an_ipv4_address_or_an_ipv6_network() {
-        let source = |address: &str| source(address.parse().unwrap()).to_string();
-        assert_eq!(source("192.0.2.1"), "192.0.2.1");
-        assert_eq!(source("::ffff:192.0.2.1"), "192.0.2.1");
-        assert_eq!(source("2001:db8:0:1:2:3:4:5"), "2001:db8:0:1::");
     }
 
     #[test]

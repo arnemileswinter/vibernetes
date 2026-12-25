@@ -3,6 +3,7 @@
 pub mod apply;
 pub mod cidr;
 pub mod client;
+pub mod connections;
 pub mod contain;
 mod gofmt;
 pub mod ident;

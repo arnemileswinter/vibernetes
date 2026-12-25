@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
@@ -14,10 +14,13 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tokio_rustls::client::TlsStream;
+use v8s_api::connections::Bounds;
+use v8s_apiserver::authn::UserInfo;
 use v8s_apiserver::pki::{Identity, LeafSpec, Pki, Usage};
 use v8s_apiserver::serve::{
     Answered, Body, BodyError, ConnectionInfo, Handler, Limits, full, on_upgrade, read_body, serve,
@@ -36,6 +39,27 @@ struct Echo {
     finished: AtomicUsize,
 }
 
+/// Takes a bearer token for the name of a user, in the group of nodes when it is one, and
+/// returns how a request is refused that has no place or, on `/private`, no token.
+fn identified(request: &Request<Incoming>, connection: &ConnectionInfo) -> Option<StatusCode> {
+    let Some(token) = request.headers().get(header::AUTHORIZATION) else {
+        let is_private = request.uri().path() == "/private";
+        return is_private.then_some(StatusCode::UNAUTHORIZED);
+    };
+    let name = token.to_str().unwrap().strip_prefix("Bearer ").unwrap();
+    let is_node = name.starts_with("system:node:");
+    let user = UserInfo {
+        name: name.to_owned(),
+        groups: is_node
+            .then(|| "system:nodes".to_owned())
+            .into_iter()
+            .collect(),
+        ..UserInfo::default()
+    };
+    let refused = connection.prove(&user).is_err();
+    refused.then_some(StatusCode::TOO_MANY_REQUESTS)
+}
+
 impl Handler for Echo {
     fn deadline(&self, request: &Request<Incoming>) -> Option<Duration> {
         match request.uri().path() {
@@ -51,6 +75,9 @@ impl Handler for Echo {
         connection: Arc<ConnectionInfo>,
     ) -> Response<Body> {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        if let Some(status) = identified(&request, &connection) {
+            return Response::builder().status(status).body(full("")).unwrap();
+        }
         match request.uri().path() {
             "/whoami" => {
                 let peer = connection.peer_certificate.as_ref();
@@ -524,8 +551,11 @@ async fn http2_header_list_limit() {
 #[tokio::test]
 async fn connections_beyond_the_limit_are_closed_at_once() {
     let limits = Limits {
-        max_connections: 1,
-        reserved_connections: 0,
+        connections: Bounds {
+            proven: 1,
+            local: 0,
+            ..Limits::default().connections
+        },
         ..Limits::default()
     };
     let server = start(limits).await;
@@ -571,8 +601,11 @@ async fn idle_connections_are_closed() {
 #[tokio::test]
 async fn upgrade_hands_over_the_byte_stream_and_keeps_the_connection_counted() {
     let limits = Limits {
-        max_connections: 1,
-        reserved_connections: 0,
+        connections: Bounds {
+            proven: 1,
+            local: 0,
+            ..Limits::default().connections
+        },
         ..Limits::default()
     };
     let server = start(limits).await;
@@ -721,4 +754,222 @@ async fn rotated_serving_certificate_is_presented_to_new_connections() {
     let after = presented(&connect(server.addr, config).await.unwrap());
     assert_ne!(before, after);
     assert_eq!(after, renewed.certificate);
+}
+
+/// Bounds under which the loopback addresses are strangers like any other.
+fn bounds() -> Bounds {
+    Bounds {
+        unproven: 64,
+        unproven_per_source: 32,
+        is_local: |_| false,
+        ..Limits::default().connections
+    }
+}
+
+async fn tcp_from(source: IpAddr, server: SocketAddr) -> std::io::Result<TcpStream> {
+    let socket = TcpSocket::new_v4()?;
+    socket.bind(SocketAddr::new(source, 0))?;
+    socket.connect(server).await
+}
+
+async fn tls_from(
+    source: IpAddr,
+    server: SocketAddr,
+    config: rustls::ClientConfig,
+) -> std::io::Result<TlsStream<TcpStream>> {
+    let tcp = tcp_from(source, server).await?;
+    let name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    connector.connect(name, tcp).await
+}
+
+/// The status of a request as `user`; `None` when the connection is closed.
+async fn asked<S>(stream: &mut S, path: &str, user: Option<&str>) -> Option<u16>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let token = user.map_or_else(String::new, |user| {
+        format!("Authorization: Bearer {user}\r\n")
+    });
+    let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\n{token}\r\n");
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut response = Vec::new();
+    while !response.ends_with(b"\r\n\r\n") {
+        response.push(stream.read_u8().await.ok()?);
+    }
+    let head = String::from_utf8(response).unwrap().to_ascii_lowercase();
+    let length = head.split("content-length: ").nth(1).unwrap();
+    let length = length.split("\r\n").next().unwrap().parse().unwrap();
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).await.ok()?;
+    head.split(' ').nth(1).unwrap().parse().ok()
+}
+
+async fn is_closed<S: AsyncReadExt + Unpin>(stream: &mut S) -> bool {
+    let mut rest = Vec::new();
+    let end = stream.read_to_end(&mut rest);
+    timeout(Duration::from_secs(5), end).await.is_ok()
+}
+
+/// Holds as many silent connections from each address as it can, and opens more all the
+/// time.
+async fn flood(sources: u8, each: usize, server: SocketAddr) -> JoinHandle<()> {
+    let sources = (2..2 + sources).map(|n| IpAddr::from([127, 0, 0, n]));
+    let mut held = std::collections::VecDeque::new();
+    for source in sources.clone() {
+        for _ in 0..each {
+            held.push_back(tcp_from(source, server).await.unwrap());
+        }
+    }
+    tokio::spawn(async move {
+        for source in sources.cycle() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            held.pop_front();
+            held.extend(tcp_from(source, server).await);
+        }
+    })
+}
+
+#[tokio::test]
+async fn an_agent_gets_through_beside_a_flood_from_its_own_and_other_addresses() {
+    for (sources, each) in [(1, 64), (4, 32), (16, 16)] {
+        let limits = Limits {
+            connections: bounds(),
+            ..Limits::default()
+        };
+        let server = start(limits).await;
+        let node = "system:node:n1";
+        let identity = client_identity(&server.pki, node, Some("system:nodes"));
+        let config = client_config(&server.pki, Some(&identity), &["http/1.1"]);
+        let flood = flood(sources, each, server.addr).await;
+        for from in [2, 200] {
+            let from = IpAddr::from([127, 0, 0, from]);
+            // An agent that is cut off tries again.
+            let connecting = async {
+                loop {
+                    if let Ok(mut stream) = tls_from(from, server.addr, config.clone()).await
+                        && let Some(status) = asked(&mut stream, "/whoami", Some(node)).await
+                    {
+                        break (stream, status);
+                    }
+                }
+            };
+            let connected = timeout(Duration::from_secs(1), connecting).await;
+            let (mut stream, status) = connected.unwrap();
+            assert_eq!(status, 200, "{sources} addresses, from {from}");
+            // From here on the flood cannot touch it.
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let status = asked(&mut stream, "/whoami", Some(node)).await;
+            assert_eq!(status, Some(200), "{sources} addresses, from {from}");
+        }
+        assert!(!flood.is_finished());
+        flood.abort();
+    }
+}
+
+#[tokio::test]
+async fn two_hundred_service_accounts_connect_at_once_from_one_address() {
+    let limits = Limits {
+        connections: Bounds {
+            is_local: |_| false,
+            ..Limits::default().connections
+        },
+        unproven_idle_timeout: Duration::from_secs(2),
+        ..Limits::default()
+    };
+    let server = start(limits).await;
+    let config = client_config(&server.pki, None, &["http/1.1"]);
+    let connections: Vec<_> = (0..200)
+        .map(|n| {
+            let (config, address) = (config.clone(), server.addr);
+            tokio::spawn(async move {
+                let user = format!("system:serviceaccount:ns-{}:app-{n}", n % 20);
+                let mut stream = connect(address, config).await.unwrap();
+                let first = asked(&mut stream, "/whoami", Some(&user)).await;
+                (stream, user, first)
+            })
+        })
+        .collect();
+    let mut open = Vec::new();
+    for connection in connections {
+        let (stream, user, first) = connection.await.unwrap();
+        assert_eq!(first, Some(200), "{user}");
+        open.push((stream, user));
+    }
+    // They may be silent for longer than somebody unknown.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for (stream, user) in &mut open {
+        let next = asked(stream, "/whoami", Some(user)).await;
+        assert_eq!(next, Some(200), "{user}");
+    }
+}
+
+#[tokio::test]
+async fn who_proves_nothing_is_closed_after_a_silence_or_a_second_refusal() {
+    let limits = Limits {
+        connections: bounds(),
+        unproven_idle_timeout: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let server = start(limits).await;
+    let config = client_config(&server.pki, None, &["http/1.1"]);
+    let mut silent = connect(server.addr, config.clone()).await.unwrap();
+    assert!(is_closed(&mut silent).await);
+
+    let mut refused = connect(server.addr, config.clone()).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(asked(&mut refused, "/private", None).await, Some(401));
+    }
+    assert!(is_closed(&mut refused).await);
+
+    // Paths that are open to everybody are answered, and prove nothing.
+    let mut anonymous = connect(server.addr, config.clone()).await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(asked(&mut anonymous, "/whoami", None).await, Some(200));
+    }
+    assert!(is_closed(&mut anonymous).await);
+
+    // A client that learns from the refusal that a token is wanted. Once it has shown one,
+    // a refusal ends nothing.
+    let mut late = connect(server.addr, config).await.unwrap();
+    assert_eq!(asked(&mut late, "/private", None).await, Some(401));
+    assert_eq!(asked(&mut late, "/whoami", Some("jane")).await, Some(200));
+    for _ in 0..3 {
+        assert_eq!(asked(&mut late, "/private", None).await, Some(401));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(asked(&mut late, "/whoami", Some("jane")).await, Some(200));
+}
+
+#[tokio::test]
+async fn who_makes_room_loses_an_upgraded_connection_too() {
+    let limits = Limits {
+        connections: Bounds {
+            proven: 2,
+            ..bounds()
+        },
+        ..Limits::default()
+    };
+    let server = start(limits).await;
+    let config = client_config(&server.pki, None, &["http/1.1"]);
+    let mut first = connect(server.addr, config.clone()).await.unwrap();
+    assert_eq!(asked(&mut first, "/whoami", Some("jane")).await, Some(200));
+    let mut upgraded = connect(server.addr, config.clone()).await.unwrap();
+    upgraded
+        .write_all(
+            b"GET /upgrade HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer jane\r\n\
+              Connection: Upgrade\r\nUpgrade: test\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(upgraded.read_u8().await.unwrap());
+    }
+    let mut third = connect(server.addr, config.clone()).await.unwrap();
+    assert_eq!(asked(&mut third, "/whoami", Some("jane")).await, Some(429));
+    let mut other = connect(server.addr, config).await.unwrap();
+    assert_eq!(asked(&mut other, "/whoami", Some("joe")).await, Some(200));
+    assert!(is_closed(&mut upgraded).await);
+    assert_eq!(asked(&mut first, "/whoami", Some("jane")).await, Some(200));
 }

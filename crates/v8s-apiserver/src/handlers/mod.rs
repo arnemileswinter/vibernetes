@@ -881,6 +881,9 @@ impl Api {
     }
 }
 
+/// Seconds a client waits before it tries again to get a place for its connection.
+const RETRY_CONNECTING: i32 = 5;
+
 impl Handler for Api {
     fn deadline(&self, request: &Request<Incoming>) -> Option<Duration> {
         let method = request.method();
@@ -985,6 +988,14 @@ impl Api {
         };
         if let Some(id) = &joining {
             self.join_attempts.succeeded(peer, id);
+        }
+        if let Err(crowded) = connection.prove(&user) {
+            tracing::warn!(user = user.name, %peer, "refusing a connection: {crowded}");
+            let status = Status::too_many_requests(
+                "Too many connections are open, please try again later.",
+                RETRY_CONNECTING,
+            );
+            return audited.respond(error(&status));
         }
         let authenticated = user.clone();
         // What stays open ends with the identity it was opened with.

@@ -117,6 +117,17 @@ async fn server_asking(
     policy: Policy,
     webhook: Option<Arc<dyn TokenAuthenticator>>,
 ) -> Server {
+    server_listening(backend, config, limits, policy, webhook, Limits::default()).await
+}
+
+async fn server_listening(
+    backend: Box<dyn Backend>,
+    config: Config,
+    limits: RequestLimits,
+    policy: Policy,
+    webhook: Option<Arc<dyn TokenAuthenticator>>,
+    listening: Limits,
+) -> Server {
     let dir = TempDir::new();
     let pki = pki(&dir);
     let now = SystemTime::now();
@@ -195,7 +206,7 @@ async fn server_asking(
         let stopped = async {
             let _ = stopped.await;
         };
-        serve(listener, Arc::new(tls), Limits::default(), api, stopped)
+        serve(listener, Arc::new(tls), listening, api, stopped)
             .await
             .unwrap();
     });
@@ -212,6 +223,32 @@ async fn server_asking(
 
 async fn server() -> Server {
     server_with(Config::default()).await
+}
+
+#[tokio::test]
+async fn a_connection_is_proven_by_the_first_request_that_is_authenticated() {
+    let mut listening = Limits {
+        unproven_idle_timeout: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    listening.connections.is_local = |_| false;
+    let server = server_listening(
+        Box::new(Memory::new()),
+        Config::default(),
+        RequestLimits::default(),
+        Policy::default(),
+        None,
+        listening,
+    )
+    .await;
+    let mut admin = server.admin().await;
+    let mut stranger = server.client(None).await;
+    assert_eq!(admin.get(CONFIGMAPS).await.status, StatusCode::OK);
+    let refused = stranger.get(CONFIGMAPS).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(admin.get(CONFIGMAPS).await.status, StatusCode::OK);
+    assert!(stranger.0.ready().await.is_err());
 }
 
 impl Server {

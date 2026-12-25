@@ -40,9 +40,9 @@ const KUBELET_ROOT_MODE: u32 = 0o750;
 const KUBELET_PORT: u16 = 10250;
 
 /// Open files a server or an agent should be allowed: 1024 are places for health checks,
-/// the others for connections of the API server and the kubelet, for the store and for
-/// what is read of pods.
-pub const OPEN_FILES: u64 = 4096;
+/// 3500 for connections of the API server and the kubelet, two for each, and the others
+/// for the store and for what is read of pods.
+pub const OPEN_FILES: u64 = 8192;
 
 /// The ports of a node's own services that no flag moved.
 pub const DEFAULT_PORTS: [u16; 3] = [

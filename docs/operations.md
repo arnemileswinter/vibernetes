@@ -605,7 +605,17 @@ kubectl top nodes
   `failurePolicy: Fail` the request is refused, with `Ignore` it goes on.
   Webhooks of other targets are not held up.
 - A request that is not long-running ends after 60 s.
-- The server holds 512 connections, 128 per client address.
+- The server holds 512 connections of authenticated clients, 256 more of nodes
+  and 64 more of programs on its own machine. While there is room nobody is
+  held to a share. When they are all taken, whoever has the most loses the
+  newest one to a client that has fewer; the service accounts of a namespace
+  count as one client. Who has the most itself is answered 429.
+- A connection on which no request was authenticated yet is closed after 10 s
+  without a request and with its second 401. The server holds 512 of them, 256
+  per IPv4 address or IPv6 /64; one more closes the oldest of its address, or of
+  the address with the most. So a flood without credentials does not keep
+  clients out, and clients behind one load balancer or node address do not
+  hold each other up.
 - `vibernetes_nftables_table_recoveries_total{table}` on a node's `/metrics`
   counts how often another program deleted a table of the node and the node
   wrote it again; each time is also a warning in the log. NetworkPolicies and

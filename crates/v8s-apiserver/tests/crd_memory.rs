@@ -225,7 +225,8 @@ async fn custom_resource_definitions_come_and_go_without_a_trace_in_memory() {
     );
 
     assert!(kept < MIB, "{kept} bytes stay live");
-    // The version 2 document is some megabytes as text and as its compressed form; a
-    // tree of it would be several times that.
-    assert!(peak < 20 * MIB, "a step needed {peak} bytes");
+    // Measured 6.4 MiB: the version 2 document of the built-in resources as text,
+    // 5.2 MiB, while the paths and definitions of custom resources are written into
+    // its compressed form. Built as a tree it was 26.7 MiB.
+    assert!(peak < 10 * MIB, "a step needed {peak} bytes");
 }

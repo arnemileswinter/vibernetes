@@ -3,6 +3,7 @@
 
 use http::header::{ACCEPT, CACHE_CONTROL, EXPIRES};
 use std::collections::{BTreeMap, HashMap};
+use std::io;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bytes::Bytes;
@@ -14,7 +15,7 @@ use v8s_api::status::Status;
 
 use crate::aggregator::Aggregator;
 use crate::crd::{CustomResources, Flavor, Published, document_v3};
-use crate::document::Document;
+use crate::document::{Document, GzipWriter};
 use crate::query;
 use crate::serve::Body;
 
@@ -78,59 +79,65 @@ fn to_document(value: &Value) -> Arc<Document> {
 /// that name; what `base` already has stays. The text of `base` is copied, never built
 /// into a tree: the version 2 document of the built-in resources is megabytes of JSON,
 /// and this runs whenever the set of custom resources or extension API servers changed.
-pub(crate) fn with_members(
+pub(crate) fn with_members<W: io::Write>(
     base: &[u8],
     sections: Vec<(&str, Map<String, Value>)>,
-) -> Result<Vec<u8>, serde_json::Error> {
+    out: &mut W,
+) -> Result<(), serde_json::Error> {
+    fn put<W: io::Write>(out: &mut W, text: &[u8]) -> Result<(), serde_json::Error> {
+        out.write_all(text)
+            .map_err(<serde_json::Error as serde::ser::Error>::custom)
+    }
     let members: BTreeMap<String, &RawValue> = serde_json::from_slice(base)?;
     let mut added = sections;
-    let mut out = Vec::with_capacity(base.len() + base.len() / 8);
-    out.push(b'{');
-    for (index, (key, raw)) in members.iter().enumerate() {
-        if index > 0 {
-            out.push(b',');
+    put(out, b"{")?;
+    let mut any = false;
+    for (key, raw) in &members {
+        if any {
+            put(out, b",")?;
         }
-        serde_json::to_writer(&mut out, key)?;
-        out.push(b':');
+        any = true;
+        serde_json::to_writer(&mut *out, key)?;
+        put(out, b":")?;
         let text = raw.get().trim_end();
         let extra = added
             .iter_mut()
             .find(|(name, _)| *name == key.as_str())
             .map(|(_, extra)| std::mem::take(extra));
         let (Some(extra), Some(open)) = (extra, text.strip_suffix('}')) else {
-            out.extend_from_slice(text.as_bytes());
+            put(out, text.as_bytes())?;
             continue;
         };
         let existing: HashMap<String, IgnoredAny> = serde_json::from_str(text)?;
-        out.extend_from_slice(open.as_bytes());
+        put(out, open.as_bytes())?;
         let mut first = existing.is_empty();
         for (name, value) in extra {
             if existing.contains_key(&name) {
                 continue;
             }
             if !first {
-                out.push(b',');
+                put(out, b",")?;
             }
             first = false;
-            serde_json::to_writer(&mut out, &name)?;
-            out.push(b':');
-            serde_json::to_writer(&mut out, &value)?;
+            serde_json::to_writer(&mut *out, &name)?;
+            put(out, b":")?;
+            serde_json::to_writer(&mut *out, &value)?;
         }
-        out.push(b'}');
+        put(out, b"}")?;
     }
     for (name, extra) in added {
         if extra.is_empty() || members.contains_key(name) {
             continue;
         }
-        if out.len() > 1 {
-            out.push(b',');
+        if any {
+            put(out, b",")?;
         }
-        serde_json::to_writer(&mut out, name)?;
-        out.push(b':');
-        serde_json::to_writer(&mut out, &extra)?;
+        any = true;
+        serde_json::to_writer(&mut *out, name)?;
+        put(out, b":")?;
+        serde_json::to_writer(&mut *out, &extra)?;
     }
-    out.push(b'}');
-    Ok(out)
+    put(out, b"}")
 }
 
 fn built_in(path: &str) -> Option<&'static (&'static str, &'static str, &'static [u8])> {
@@ -310,10 +317,10 @@ impl OpenApi {
         let parts = custom.openapi(None, Flavor::V2)?;
         let built_in = Document::from_gzip(V2.1, V2.0).plain();
         let sections = vec![("paths", parts.paths), ("definitions", parts.schemas)];
-        let merged = with_members(&built_in, sections).map_err(Status::internal_error)?;
+        let mut compressed = GzipWriter::new();
+        with_members(&built_in, sections, &mut compressed).map_err(Status::internal_error)?;
         drop(built_in);
-        let document = Arc::new(Document::compressed(&merged));
-        drop(merged);
+        let document = Arc::new(compressed.finish().map_err(Status::internal_error)?);
         let mut cache = self.cache();
         cache.v2 = Some((published.hash.clone(), Arc::clone(&document)));
         cache.fit("");
@@ -547,7 +554,8 @@ mod tests {
             ("parameters", members(json!({"p": {"in": "query"}}))),
             ("responses", Map::new()),
         ];
-        let merged = with_members(base, sections).unwrap();
+        let mut merged = Vec::new();
+        with_members(base, sections, &mut merged).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&merged).unwrap(),
             json!({
@@ -558,7 +566,7 @@ mod tests {
                 "parameters": {"p": {"in": "query"}},
             })
         );
-        assert!(with_members(b"[1]", Vec::new()).is_err());
+        assert!(with_members(b"[1]", Vec::new(), &mut Vec::new()).is_err());
     }
 
     #[test]
@@ -570,7 +578,8 @@ mod tests {
             ("paths", paths.clone()),
             ("definitions", definitions.clone()),
         ];
-        let merged = with_members(&built_in, sections).unwrap();
+        let mut merged = Vec::new();
+        with_members(&built_in, sections, &mut merged).unwrap();
         // Within a few bytes of what was added: nothing is rewritten.
         assert!(merged.len() < built_in.len() + 200);
 

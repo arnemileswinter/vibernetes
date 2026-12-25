@@ -306,8 +306,11 @@ impl Aggregator {
                 _ => None,
             })
             .collect();
-        let merged =
-            crate::openapi::with_members(&local(), sections).map_err(Status::internal_error)?;
+        let local = local();
+        let mut merged = Vec::with_capacity(local.len() + local.len() / 8);
+        crate::openapi::with_members(&local, sections, &mut merged)
+            .map_err(Status::internal_error)?;
+        drop(local);
         let merged = Bytes::from(merged);
         self.remote().openapi_v2 = Some((inputs, merged.clone()));
         Ok(Some(merged))

@@ -2,7 +2,7 @@
 //! compresses the documents the binary embeds.
 
 /// Deflate effort: close to the best ratio at a fraction of the cost of the top levels.
-const LEVEL: u8 = 6;
+pub(crate) const LEVEL: u8 = 6;
 
 /// The checksum of what was seen so far with `data` after it; starts from `!0` and is
 /// complemented at the end.

@@ -2,6 +2,7 @@
 //! with `304 Not Modified` to a client that already has it.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -12,10 +13,13 @@ use http::header::{
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
 use hyper::body::{Frame, SizeHint};
+use miniz_oxide::deflate::core::{CompressorOxide, create_comp_flags_from_zip_params};
+use miniz_oxide::deflate::stream::deflate;
+use miniz_oxide::inflate::decompress_slice_iter_to_slice;
 use miniz_oxide::inflate::stream::{InflateState, inflate};
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 
-use crate::gzip::gzip;
+use crate::gzip::{LEVEL, crc32_step, gzip};
 use crate::serve::{Body, BoxError, empty, full};
 
 pub struct Document {
@@ -26,8 +30,89 @@ pub struct Document {
 
 /// The content of a gzip member written by [`gzip`].
 fn gunzip(member: &[u8]) -> Option<Vec<u8>> {
-    let deflated = member.get(10..member.len().checked_sub(8)?)?;
-    miniz_oxide::inflate::decompress_to_vec(deflated).ok()
+    let deflated = member.get(GZIP_HEADER..member.len().checked_sub(GZIP_TRAILER)?)?;
+    // The member says how long its content is: one allocation of that size, not a
+    // buffer that doubles and is copied on the way.
+    let length = <[u8; 4]>::try_from(member.get(member.len() - 4..)?).ok()?;
+    let mut content = vec![0; usize::try_from(u32::from_le_bytes(length)).ok()?];
+    let written =
+        decompress_slice_iter_to_slice(&mut content, std::iter::once(deflated), false, false)
+            .ok()?;
+    (written == content.len()).then_some(content)
+}
+
+/// Compresses what is written to it into a gzip member, piece by piece: a document
+/// that is put together from parts never exists uncompressed as a whole.
+pub(crate) struct GzipWriter {
+    compressor: Box<CompressorOxide>,
+    member: Vec<u8>,
+    scratch: Vec<u8>,
+    crc: u32,
+    length: u64,
+    content: DefaultHasher,
+}
+
+impl GzipWriter {
+    pub(crate) fn new() -> Self {
+        let flags = create_comp_flags_from_zip_params(LEVEL.into(), 0, 0);
+        Self {
+            compressor: Box::new(CompressorOxide::new(flags)),
+            member: vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff],
+            scratch: vec![0; INFLATE_CHUNK],
+            crc: !0,
+            length: 0,
+            content: DefaultHasher::new(),
+        }
+    }
+
+    fn feed(&mut self, mut input: &[u8], flush: MZFlush) -> io::Result<()> {
+        loop {
+            let step = deflate(&mut self.compressor, input, &mut self.scratch, flush);
+            input = &input[step.bytes_consumed..];
+            self.member
+                .extend_from_slice(&self.scratch[..step.bytes_written]);
+            let fed = flush == MZFlush::None && input.is_empty();
+            match step.status {
+                Ok(MZStatus::StreamEnd) => return Ok(()),
+                Ok(_) if fed => return Ok(()),
+                Ok(_) if step.bytes_consumed > 0 || step.bytes_written > 0 => {}
+                _ => return Err(io::Error::other("compression made no progress")),
+            }
+        }
+    }
+
+    /// The document of everything written.
+    pub(crate) fn finish(mut self) -> io::Result<Document> {
+        self.feed(&[], MZFlush::Finish)?;
+        self.member.extend_from_slice(&(!self.crc).to_le_bytes());
+        // The length field is modulo 2^32 by definition.
+        self.member
+            .extend_from_slice(&(self.length as u32).to_le_bytes());
+        self.member.shrink_to_fit();
+        let tag = format!("\"{:016X}\"", self.content.finish());
+        Ok(Document {
+            gzip: self.member.into(),
+            etag: HeaderValue::from_str(&tag).unwrap_or(HeaderValue::from_static("\"0\"")),
+            plain: None,
+        })
+    }
+}
+
+impl io::Write for GzipWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        self.crc = crc32_step(self.crc, data);
+        self.length += data.len() as u64;
+        self.content.write(data);
+        self.feed(data, MZFlush::None)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The gzip header [`gzip`] writes, and the checksum and length after the content.
@@ -263,6 +348,32 @@ mod tests {
             .respond(&HeaderMap::new(), "application/json")
             .into_body();
         assert!(body.collect().await.is_err());
+    }
+
+    #[test]
+    fn a_document_written_in_pieces_is_the_member_of_its_whole() {
+        use std::io::Write;
+
+        let text: Vec<u8> = (0..200_000u32)
+            .flat_map(|i| i.to_string().into_bytes())
+            .collect();
+        let mut writer = GzipWriter::new();
+        for piece in text.chunks(7_001) {
+            writer.write_all(piece).unwrap();
+        }
+        let document = writer.finish().unwrap();
+        assert_eq!(document.plain(), text);
+        let whole = gzip(&text);
+        assert_eq!(
+            document.gzip[document.gzip.len() - GZIP_TRAILER..],
+            whole[whole.len() - GZIP_TRAILER..]
+        );
+        assert!(document.size() < text.len() / 2);
+
+        let mut other = GzipWriter::new();
+        other.write_all(b"{}").unwrap();
+        assert_ne!(other.finish().unwrap().etag(), document.etag());
+        assert_eq!(GzipWriter::new().finish().unwrap().plain(), "");
     }
 
     #[test]

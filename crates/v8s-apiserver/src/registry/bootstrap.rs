@@ -6,7 +6,9 @@ use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
-use crate::authz::bootstrap_policy::{self, ADMIN_CLUSTER_ROLE_BINDING};
+use crate::authz::bootstrap_policy::{
+    self, ADMIN_CLUSTER_ROLE_BINDING, KUBELET_CLIENT_CLUSTER_ROLE_BINDING,
+};
 use crate::authz::rbac::API_GROUP as GROUP;
 
 use super::{Registry, UserInfo, WriteOptions, system_user};
@@ -53,12 +55,19 @@ impl Registry {
             ("roles", bootstrap_policy::NAMESPACE_ROLES),
             ("rolebindings", bootstrap_policy::NAMESPACE_ROLE_BINDINGS),
         ];
-        let admin: Value = parse("clusterrolebindings", ADMIN_CLUSTER_ROLE_BINDING)?;
+        let extra_bindings = [
+            parse("clusterrolebindings", ADMIN_CLUSTER_ROLE_BINDING)?,
+            parse("clusterrolebindings", KUBELET_CLIENT_CLUSTER_ROLE_BINDING)?,
+        ];
         for (resource, list) in lists {
             let list: Value = parse(resource, list)?;
             let items = list.get("items").and_then(Value::as_array);
-            let extra = (resource == "clusterrolebindings").then_some(&admin);
-            for object in items.into_iter().flatten().chain(extra) {
+            let extra = (resource == "clusterrolebindings").then_some(&extra_bindings);
+            for object in items
+                .into_iter()
+                .flatten()
+                .chain(extra.into_iter().flatten())
+            {
                 let namespace = object
                     .pointer("/metadata/namespace")
                     .and_then(Value::as_str);

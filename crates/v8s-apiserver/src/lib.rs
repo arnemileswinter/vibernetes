@@ -17,5 +17,6 @@ pub mod registry;
 pub mod request_info;
 pub mod sealer;
 pub mod serve;
+pub mod streaming;
 pub mod tls;
 pub mod version;

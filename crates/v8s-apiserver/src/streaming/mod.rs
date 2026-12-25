@@ -1,0 +1,585 @@
+//! Requests the server answers by connecting into the cluster: pod logs, exec, attach
+//! and port forwarding through the kubelet of the pod's node, and the proxy to pods,
+//! Services and nodes.
+//!
+//! The server translates nothing: a kubelet speaks every streaming protocol a client
+//! may ask for, so an upgraded connection is passed through byte for byte.
+
+mod location;
+mod proxy;
+mod rewrite;
+mod splice;
+#[cfg(test)]
+mod tests;
+
+use std::io;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use http::header::CONTENT_TYPE;
+use http::request::Parts;
+use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Limited};
+use hyper::body::Incoming;
+use rustls::ClientConfig;
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use v8s_api::client::BoxFuture;
+use v8s_api::ident::{GroupKind, GroupResource, GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_api::status::field::{Error as FieldError, ErrorList, Path};
+use v8s_api::status::{Reason, Status};
+use v8s_api::time::Time;
+use v8s_crypto::cert::TrustBundle;
+use v8s_crypto::tls::{TlsError, client_config, unauthenticated_client_config};
+
+use self::location::{Backend, Objects};
+use self::proxy::{Forward, Transport};
+use crate::authn::UserInfo;
+use crate::authz::{Attributes, Authorizer, forbidden_message};
+use crate::pki::Identity;
+use crate::query;
+use crate::registry::{ListOptions, Registry};
+use crate::request_info::RequestInfo;
+use crate::serve::{Body, BoxError, ConnectionInfo, empty};
+
+/// Time a kubelet has to start answering a log request.
+const LOG_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time a kubelet has to answer a request for a session.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time a proxied backend has to start answering.
+const PROXY_TIMEOUT: Duration = Duration::from_secs(300);
+/// How much of a kubelet's refusal is passed on.
+const MAX_REFUSAL: usize = 2048;
+const SERVICE_LABEL: &str = "kubernetes.io/service-name";
+
+/// A byte stream to an address in the cluster, before TLS.
+pub trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Connection for T {}
+
+/// Connects the server to addresses in the cluster: node addresses and pod addresses.
+/// Where the server is not on the pod network, an implementation routes through
+/// something that is. Whatever is confidential is protected above this, so a dialer
+/// is trusted with reachability only.
+pub trait Dialer: Send + Sync {
+    fn dial<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> BoxFuture<'a, io::Result<Box<dyn Connection>>>;
+}
+
+/// Connects from this machine's own network.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Direct;
+
+impl Dialer for Direct {
+    fn dial<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> BoxFuture<'a, io::Result<Box<dyn Connection>>> {
+        Box::pin(async move {
+            let stream = TcpStream::connect((host, port)).await?;
+            stream.set_nodelay(true)?;
+            Ok(Box::new(stream) as Box<dyn Connection>)
+        })
+    }
+}
+
+/// The TLS configuration for connections to kubelets: their serving certificates
+/// must chain to `trust` and name the address that was dialed; `identity` is what the
+/// server shows them.
+///
+/// # Errors
+/// When the identity cannot be used.
+pub fn kubelet_client(trust: &TrustBundle, identity: &Identity) -> Result<ClientConfig, TlsError> {
+    let chain = vec![identity.certificate.clone()];
+    let mut config = client_config(trust, Some((chain, &identity.private_key)))?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+impl Objects for Registry {
+    fn get(
+        &self,
+        resource: &'static str,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<Value, Status> {
+        let bytes = Registry::get(
+            self,
+            &ResourceRef {
+                gvr: GroupVersionResource::from_static("", "v1", resource),
+                namespace: namespace.map(Into::into),
+                name: name.into(),
+                subresource: None,
+            },
+        )?;
+        serde_json::from_slice(&bytes).map_err(Status::internal_error)
+    }
+
+    fn endpoint_slices(&self, namespace: &str, service: &str) -> Result<Vec<Value>, Status> {
+        let scope = ResourceScope {
+            gvr: GroupVersionResource::from_static("discovery.k8s.io", "v1", "endpointslices"),
+            namespace: Some(namespace.into()),
+        };
+        let options = ListOptions {
+            label_selector: Some(format!("{SERVICE_LABEL}={service}")),
+            ..ListOptions::default()
+        };
+        self.list(&scope, &options)?
+            .items
+            .iter()
+            .map(|item| serde_json::from_slice(item).map_err(Status::internal_error))
+            .collect()
+    }
+}
+
+/// Who asks, and for what.
+#[derive(Clone, Copy)]
+struct Caller<'a> {
+    info: &'a RequestInfo,
+    user: &'a UserInfo,
+    authorizer: &'a dyn Authorizer,
+    remote: IpAddr,
+}
+
+pub struct Streaming {
+    objects: Box<dyn Objects>,
+    transport: Transport,
+    /// Spreads Service proxy requests over the endpoints.
+    rotation: AtomicUsize,
+}
+
+/// The options of a log request, as far as the server looks at them.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LogOptions {
+    container: String,
+    /// The query for the kubelet.
+    query: String,
+}
+
+fn flag(query: &str, key: &str) -> bool {
+    query::values(query, key)
+        .next()
+        .is_some_and(|value| !matches!(&*value.to_ascii_lowercase(), "false" | "0"))
+}
+
+fn integer(query: &str, key: &str) -> Result<Option<i64>, Status> {
+    match query::values(query, key).next() {
+        None => Ok(None),
+        Some(value) => value.parse().map(Some).map_err(|_| {
+            Status::bad_request(format!(
+                "strconv.ParseInt: parsing {value:?}: invalid syntax"
+            ))
+        }),
+    }
+}
+
+/// Appends `key=value` to a query, escaped as a form value.
+fn add(query: &mut String, key: &str, value: &str) {
+    if !query.is_empty() {
+        query.push('&');
+    }
+    query.push_str(key);
+    query.push('=');
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                query.push(char::from(byte));
+            }
+            b' ' => query.push('+'),
+            byte => query.push_str(&format!("%{byte:02X}")),
+        }
+    }
+}
+
+fn log_options(query: &str, pod: &str) -> Result<LogOptions, Status> {
+    let tail_lines = integer(query, "tailLines")?;
+    let limit_bytes = integer(query, "limitBytes")?;
+    let since_seconds = integer(query, "sinceSeconds")?;
+    let since_time = match query::values(query, "sinceTime").next() {
+        None => None,
+        Some(text) => Some(
+            text.parse::<Time>()
+                .map_err(|error| Status::bad_request(format!("parsing time {text:?}: {error}")))?,
+        ),
+    };
+
+    let mut errors = ErrorList::default();
+    if let Some(lines) = tail_lines.filter(|lines| *lines < 0) {
+        let detail = "must be greater than or equal to 0";
+        errors.push(FieldError::invalid(&Path::new("tailLines"), lines, detail));
+    }
+    if let Some(bytes) = limit_bytes.filter(|bytes| *bytes < 1) {
+        let detail = "must be greater than 0";
+        errors.push(FieldError::invalid(&Path::new("limitBytes"), bytes, detail));
+    }
+    match (since_seconds, since_time) {
+        (Some(_), Some(_)) => errors.push(FieldError::forbidden(
+            &Path::new(""),
+            "at most one of `sinceTime` or `sinceSeconds` may be specified",
+        )),
+        (Some(seconds), None) if seconds < 1 => {
+            let detail = "must be greater than 0";
+            errors.push(FieldError::invalid(
+                &Path::new("sinceSeconds"),
+                seconds,
+                detail,
+            ));
+        }
+        _ => {}
+    }
+    // Reading one of the two streams alone is not served.
+    if query::values(query, "stream").next().is_some() {
+        errors.push(FieldError::forbidden(
+            &Path::new("stream"),
+            "may not be specified",
+        ));
+    }
+    if !errors.is_empty() {
+        return Err(Status::invalid(
+            &GroupKind::new("", "PodLogOptions"),
+            pod,
+            &errors,
+        ));
+    }
+
+    let mut kubelet = String::new();
+    for key in ["follow", "previous", "timestamps"] {
+        if flag(query, key) {
+            add(&mut kubelet, key, "true");
+        }
+    }
+    if let Some(seconds) = since_seconds {
+        add(&mut kubelet, "sinceSeconds", &seconds.to_string());
+    }
+    if let Some(time) = since_time {
+        add(&mut kubelet, "sinceTime", &time.to_string());
+    }
+    if let Some(lines) = tail_lines {
+        add(&mut kubelet, "tailLines", &lines.to_string());
+    }
+    if let Some(bytes) = limit_bytes {
+        add(&mut kubelet, "limitBytes", &bytes.to_string());
+    }
+    Ok(LogOptions {
+        container: query::values(query, "container")
+            .next()
+            .unwrap_or_default()
+            .into_owned(),
+        query: kubelet,
+    })
+}
+
+/// The kubelet's query for an exec or attach request.
+fn stream_query(query: &str, with_command: bool) -> String {
+    let mut kubelet = String::new();
+    let streams = [
+        ("stdin", "input"),
+        ("stdout", "output"),
+        ("stderr", "error"),
+        ("tty", "tty"),
+    ];
+    for (option, parameter) in streams {
+        if flag(query, option) {
+            add(&mut kubelet, parameter, "1");
+        }
+    }
+    if with_command {
+        for argument in query::values(query, "command") {
+            add(&mut kubelet, "command", &argument);
+        }
+    }
+    kubelet
+}
+
+/// The kubelet's query for a port forward request.
+fn port_query(query: &str) -> Result<String, Status> {
+    let mut ports = Vec::new();
+    for port in query::values(query, "ports") {
+        let port: i32 = port.parse().map_err(|_| {
+            Status::bad_request(format!(
+                "strconv.ParseInt: parsing {port:?}: invalid syntax"
+            ))
+        })?;
+        ports.push(port.to_string());
+    }
+    let mut kubelet = String::new();
+    if !ports.is_empty() {
+        add(&mut kubelet, "port", &ports.join(","));
+    }
+    Ok(kubelet)
+}
+
+/// Splits the path of a proxy request after its first `segments` segments: what
+/// addresses the proxy, and what is the backend's. The backend's part comes back
+/// without `.` and `..` segments, however they are spelled, so that it cannot leave
+/// the root it is appended to.
+fn proxy_path(path: &str, segments: usize) -> (&str, String) {
+    let end = path
+        .match_indices('/')
+        .nth(segments)
+        .map_or(path.len(), |(at, _)| at);
+    let (prefix, rest) = path.split_at(end);
+    let mut kept: Vec<&str> = Vec::new();
+    for segment in rest.split('/') {
+        let plain = segment.to_ascii_lowercase().replace("%2e", ".");
+        match plain.as_str() {
+            "" | "." => {}
+            ".." => {
+                kept.pop();
+            }
+            _ => kept.push(segment),
+        }
+    }
+    let mut backend = String::with_capacity(rest.len());
+    for segment in &kept {
+        backend.push('/');
+        backend.push_str(segment);
+    }
+    if rest.ends_with('/') && (kept.is_empty() || rest.len() > 1) {
+        backend.push('/');
+    }
+    (prefix, backend)
+}
+
+fn method_not_supported(info: &RequestInfo) -> Status {
+    let resource = format!("{}/{}", info.resource, info.subresource);
+    Status::method_not_supported(&GroupResource::new("", resource.as_str()), &info.verb)
+}
+
+impl Streaming {
+    /// `kubelet` is the configuration from [`kubelet_client`].
+    ///
+    /// # Errors
+    /// When the TLS policy cannot be applied.
+    pub fn new(
+        registry: Registry,
+        kubelet: ClientConfig,
+        dialer: Arc<dyn Dialer>,
+    ) -> Result<Self, TlsError> {
+        let mut unauthenticated = unauthenticated_client_config()?;
+        unauthenticated.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(Self {
+            objects: Box::new(registry),
+            transport: Transport {
+                dialer,
+                kubelet: Arc::new(kubelet),
+                unauthenticated: Arc::new(unauthenticated),
+            },
+            rotation: AtomicUsize::new(0),
+        })
+    }
+
+    /// Whether `info` is a request [`Streaming::connect`] answers.
+    #[must_use]
+    pub fn serves(info: &RequestInfo) -> bool {
+        info.is_resource_request
+            && info.api_group.is_empty()
+            && info.api_version == "v1"
+            && !info.name.is_empty()
+            && match info.resource.as_str() {
+                "pods" => matches!(
+                    info.subresource.as_str(),
+                    "log" | "exec" | "attach" | "portforward" | "proxy"
+                ),
+                "services" | "nodes" => info.subresource == "proxy",
+                _ => false,
+            }
+    }
+
+    /// Answers a request that [`Streaming::serves`] claimed and that the caller found
+    /// authorized for the verb of its method.
+    ///
+    /// # Errors
+    /// The `Status` the client gets instead of a connection.
+    pub async fn connect(
+        &self,
+        parts: &Parts,
+        body: Incoming,
+        info: &RequestInfo,
+        user: &UserInfo,
+        authorizer: &dyn Authorizer,
+        connection: Arc<ConnectionInfo>,
+    ) -> Result<Response<Body>, Status> {
+        let caller = Caller {
+            info,
+            user,
+            authorizer,
+            remote: connection.remote_addr.ip(),
+        };
+        // The connection counts against the server's limit for as long as it is held.
+        self.answer(parts, body, &caller, connection).await
+    }
+
+    async fn answer(
+        &self,
+        parts: &Parts,
+        body: Incoming,
+        caller: &Caller<'_>,
+        hold: impl Send + 'static,
+    ) -> Result<Response<Body>, Status> {
+        let Caller {
+            info,
+            user,
+            authorizer,
+            remote,
+        } = *caller;
+        let query = parts.uri.query().unwrap_or_default();
+        let forward = match (info.resource.as_str(), info.subresource.as_str()) {
+            ("pods", "log") => {
+                if parts.method != Method::GET {
+                    return Err(method_not_supported(info));
+                }
+                return self.log(info, query).await;
+            }
+            ("pods", "proxy") => self.proxy(parts, 7, |objects| {
+                location::pod_proxy(objects, &info.namespace, &info.name)
+            })?,
+            ("services", "proxy") => self.proxy(parts, 7, |objects| {
+                let rotation = self.rotation.fetch_add(1, Ordering::Relaxed);
+                location::service_proxy(objects, &info.namespace, &info.name, rotation)
+            })?,
+            ("nodes", "proxy") => {
+                let backend = location::node_proxy(&*self.objects, &info.name).await?;
+                self.proxy(parts, 5, |_| Ok(backend))?
+            }
+            _ => {
+                if !matches!(parts.method, Method::GET | Method::POST) {
+                    return Err(method_not_supported(info));
+                }
+                // Opening a session changes what runs in a pod, whatever the method
+                // that asks for it: a WebSocket client can only send GET.
+                let attributes = Attributes {
+                    verb: "create",
+                    ..Attributes::new(user, info)
+                };
+                let authorization = authorizer.authorize(&attributes);
+                if !authorization.is_allowed() {
+                    return Err(Status::forbidden(
+                        &GroupResource::new("", "pods"),
+                        &info.name,
+                        forbidden_message(&attributes, &authorization.reason),
+                    ));
+                }
+                self.session(info, query)?
+            }
+        };
+        self.transport
+            .forward(forward, parts, body, remote, hold)
+            .await
+    }
+
+    fn proxy<'a>(
+        &self,
+        parts: &'a Parts,
+        segments: usize,
+        backend: impl FnOnce(&dyn Objects) -> Result<Backend, Status>,
+    ) -> Result<Forward<'a>, Status> {
+        let (prefix, path) = proxy_path(parts.uri.path(), segments);
+        Ok(Forward {
+            backend: backend(&*self.objects)?,
+            path,
+            query: parts.uri.query().map(Into::into),
+            rewrite: Some(prefix),
+            upgrade_required: false,
+            response_timeout: PROXY_TIMEOUT,
+        })
+    }
+
+    /// Where an exec, attach or port forward request continues at the kubelet.
+    fn session(&self, info: &RequestInfo, query: &str) -> Result<Forward<'static>, Status> {
+        let pod = self
+            .objects
+            .get("pods", Some(&info.namespace), &info.name)?;
+        let (namespace, name) = (&info.namespace, &info.name);
+        let (path, kubelet_query) = if info.subresource == "portforward" {
+            (
+                format!("/portForward/{namespace}/{name}"),
+                port_query(query)?,
+            )
+        } else {
+            let requested = query::values(query, "container").next().unwrap_or_default();
+            let container = location::container(&pod, &requested)?;
+            let exec = info.subresource == "exec";
+            let action = if exec { "exec" } else { "attach" };
+            (
+                format!("/{action}/{namespace}/{name}/{container}"),
+                stream_query(query, exec),
+            )
+        };
+        let backend = location::kubelet_of(&*self.objects, &pod)?.ok_or_else(|| {
+            Status::bad_request(format!("pod {name} does not have a host assigned"))
+        })?;
+        Ok(Forward {
+            backend,
+            path,
+            query: Some(kubelet_query.into()),
+            rewrite: None,
+            upgrade_required: true,
+            response_timeout: SESSION_TIMEOUT,
+        })
+    }
+
+    async fn log(&self, info: &RequestInfo, query: &str) -> Result<Response<Body>, Status> {
+        let options = log_options(query, &info.name)?;
+        let pod = self
+            .objects
+            .get("pods", Some(&info.namespace), &info.name)?;
+        let container = location::container(&pod, &options.container)?;
+        let mut answer = Response::new(empty());
+        answer
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        // A pod that runs nowhere has written nothing.
+        let Some(backend) = location::kubelet_of(&*self.objects, &pod)? else {
+            return Ok(answer);
+        };
+        let mut target = format!(
+            "/containerLogs/{}/{}/{container}",
+            info.namespace, info.name
+        );
+        if !options.query.is_empty() {
+            target.push('?');
+            target.push_str(&options.query);
+        }
+        let mut request = Request::new(empty());
+        *request.uri_mut() = target
+            .parse()
+            .map_err(|_| Status::bad_request("invalid log request"))?;
+        if let Ok(host) = HeaderValue::from_str(&backend.authority()) {
+            request.headers_mut().insert(http::header::HOST, host);
+        }
+        let response = self
+            .transport
+            .send(&backend, request, LOG_TIMEOUT)
+            .await
+            .map_err(Status::internal_error)?;
+        let status = response.status();
+        if status.is_success() {
+            // Each chunk goes out as it arrives, so that a followed log is live.
+            *answer.body_mut() = response.into_body().map_err(BoxError::from).boxed();
+            return Ok(answer);
+        }
+        let refusal = Limited::new(response.into_body(), MAX_REFUSAL)
+            .collect()
+            .await
+            .map(|body| String::from_utf8_lossy(&body.to_bytes()).trim().to_owned())
+            .unwrap_or_default();
+        Err(match status {
+            StatusCode::BAD_REQUEST => Status::bad_request(refusal),
+            StatusCode::NOT_FOUND => Status {
+                code: 404,
+                reason: Reason::NotFound,
+                message: refusal,
+                details: None,
+            },
+            _ => Status::internal_error(refusal),
+        })
+    }
+}

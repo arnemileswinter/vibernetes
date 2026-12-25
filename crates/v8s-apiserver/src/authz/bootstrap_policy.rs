@@ -21,6 +21,10 @@ pub const NAMESPACE_ROLE_BINDINGS: &str =
 /// through RBAC, where the grant can be seen and revoked.
 pub const ADMIN_CLUSTER_ROLE_BINDING: &str = r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"annotations":{"rbac.authorization.kubernetes.io/autoupdate":"true"},"labels":{"kubernetes.io/bootstrapping":"rbac-defaults"},"name":"vibernetes:cluster-admins"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"cluster-admin"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"vibernetes:cluster-admins"}]}"#;
 
+/// Lets the API server use the kubelet API of every node: logs, exec, attach, port
+/// forwarding and the node proxy all arrive there under the server's own name.
+pub const KUBELET_CLIENT_CLUSTER_ROLE_BINDING: &str = r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"annotations":{"rbac.authorization.kubernetes.io/autoupdate":"true"},"labels":{"kubernetes.io/bootstrapping":"rbac-defaults"},"name":"vibernetes:kube-apiserver-kubelet-api-admin"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"system:kubelet-api-admin"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"system:kube-apiserver"}]}"#;
+
 #[derive(Debug, Error)]
 #[error("embedded RBAC policy: {0}")]
 pub struct PolicyError(#[from] serde_json::Error);
@@ -87,8 +91,12 @@ impl Policy {
             .into_iter()
             .map(Object::binding)
             .collect();
-        cluster_role_bindings
-            .push(serde_json::from_str::<Object>(ADMIN_CLUSTER_ROLE_BINDING)?.binding());
+        for extra in [
+            ADMIN_CLUSTER_ROLE_BINDING,
+            KUBELET_CLIENT_CLUSTER_ROLE_BINDING,
+        ] {
+            cluster_role_bindings.push(serde_json::from_str::<Object>(extra)?.binding());
+        }
         let mut by_namespace: HashMap<String, Vec<Binding>> = HashMap::new();
         for binding in list(NAMESPACE_ROLE_BINDINGS)?
             .into_iter()
@@ -159,7 +167,7 @@ mod tests {
             .count();
         assert_eq!(cluster_roles, 32);
         assert_eq!(policy.roles.len() - cluster_roles, 7);
-        assert_eq!(policy.cluster_role_bindings.len(), 13 + 1);
+        assert_eq!(policy.cluster_role_bindings.len(), 13 + 2);
         assert_eq!(
             policy
                 .role_bindings

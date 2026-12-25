@@ -23,6 +23,7 @@ use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, Pki, PkiConfig, write_private};
 use v8s_apiserver::registry::{Registry, Tokens};
 use v8s_apiserver::sealer::KeyringSealer;
 use v8s_apiserver::serve::{Limits, serve};
+use v8s_apiserver::streaming::{Direct, Streaming, kubelet_client};
 use v8s_apiserver::tls::Tls;
 use v8s_controllers::cidr::{Cidr, CidrError};
 use v8s_crypto::alg::{Aead, KeyType};
@@ -248,6 +249,11 @@ async fn run(options: Options) -> Result<(), Error> {
         health: HealthChecks::default(),
         encodings: Encodings::default(),
         openid,
+        streaming: Some(Streaming::new(
+            registry.clone(),
+            kubelet_client(pki.cluster_ca().trust(), &pki.issue_kubelet_client(now)?)?,
+            Arc::new(Direct),
+        )?),
         registry: registry.clone(),
     });
     info!(

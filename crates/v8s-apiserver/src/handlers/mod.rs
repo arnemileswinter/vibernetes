@@ -44,6 +44,7 @@ use crate::registry::{
 };
 use crate::request_info::RequestInfo;
 use crate::serve::{Body, BodyError, ConnectionInfo, Handler, MAX_REQUEST_BODY, full, read_body};
+use crate::streaming::Streaming;
 use crate::version;
 
 const TEXT: &str = "text/plain; charset=utf-8";
@@ -64,6 +65,9 @@ pub struct Api {
     pub openid: OpenIdMetadata,
     /// The protobuf encodings shared between responses.
     pub encodings: Encodings,
+    /// Connections into the cluster; without it logs, exec, attach, port forwarding
+    /// and the proxy subresources are not served.
+    pub streaming: Option<Streaming>,
 }
 
 fn response(code: StatusCode, content_type: &'static str, body: Body) -> Response<Body> {
@@ -608,7 +612,15 @@ impl Handler for Api {
         let authorization = self.authorizer.authorize(&attributes);
         let result = if authorization.is_allowed() {
             if info.is_resource_request {
-                self.resource(&parts, body, &info, &user).await
+                match &self.streaming {
+                    Some(streaming) if Streaming::serves(&info) => {
+                        let connection = connection.clone();
+                        streaming
+                            .connect(&parts, body, &info, &user, &*self.authorizer, connection)
+                            .await
+                    }
+                    _ => self.resource(&parts, body, &info, &user).await,
+                }
             } else {
                 self.non_resource(&parts)
             }

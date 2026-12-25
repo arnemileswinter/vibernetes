@@ -43,6 +43,8 @@ pub const ADMIN_GROUP: &str = "vibernetes:cluster-admins";
 pub const ADMIN_USER: &str = "vibernetes-admin";
 /// Common name of the certificate the server presents to aggregated API servers.
 pub const FRONT_PROXY_CLIENT: &str = "front-proxy-client";
+/// User name of the API server towards kubelets; bound to `system:kubelet-api-admin`.
+pub const KUBELET_CLIENT: &str = "system:kube-apiserver";
 
 const CA_LIFETIME: Duration = Duration::from_secs(10 * 365 * 86400);
 /// Lifetime of the certificates the server issues to itself.
@@ -363,6 +365,14 @@ impl Pki {
             dns_names: &dns_names,
             ip_addresses: &ip_addresses,
         };
+        self.cluster_ca
+            .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
+    }
+
+    /// The identity the server shows kubelets, which ask the server itself what
+    /// that user may do on their node.
+    pub fn issue_kubelet_client(&self, now: SystemTime) -> Result<Identity, PkiError> {
+        let spec = client(KUBELET_CLIENT, None);
         self.cluster_ca
             .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
     }

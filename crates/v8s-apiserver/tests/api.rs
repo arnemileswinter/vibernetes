@@ -108,6 +108,7 @@ async fn server_with(config: Config) -> Server {
         )
         .unwrap(),
         registry,
+        streaming: None,
     });
     let (stop, stopped) = oneshot::channel::<()>();
     tokio::spawn(async move {

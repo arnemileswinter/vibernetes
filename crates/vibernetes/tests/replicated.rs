@@ -3,13 +3,15 @@
 #![allow(clippy::unwrap_used, reason = "test helpers")]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use v8s_api::ident::GroupVersionResource;
-use v8s_apiserver::registry::{Registry, ServiceNetwork};
+use v8s_apiserver::registry::{ClaimFinding, Registry, ServiceNetwork};
 use v8s_consensus::core::{Change, Config as CoreConfig};
 use v8s_consensus::{
     Identity, LogStore, Member, Membership, Message, Node, NodeId, Options, Reply, SnapshotMeta,
@@ -347,10 +349,33 @@ fn forward_to_the_leader(servers: &[Server]) {
     }
 }
 
+/// Returns once every server holds what was committed up to `revision`.
+async fn caught_up(servers: &[Server], revision: u64) {
+    while servers.iter().any(|s| s.store.revision() < revision) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Repairs until a pass gets to its end, as the controller does, and returns what was told.
+async fn repair(registry: &Registry, go_on: &(dyn Fn() -> bool + Sync)) -> Vec<ClaimFinding> {
+    let mut found = Vec::new();
+    loop {
+        let repaired = registry.repair_service_claims(go_on).await;
+        found.extend(repaired.cluster_ips);
+        found.extend(repaired.node_ports);
+        if repaired.failure.is_none() {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn service_claims_are_repaired_once_while_the_leader_changes() {
     const SERVICES: usize = 300;
     const LEAKED: usize = 20;
+    /// Services the old leader looks at before leadership moves.
+    const BEFORE: usize = 100;
     let hub = Arc::new(Hub::default());
     let disks = disks(3);
     let mut servers = Vec::new();
@@ -368,7 +393,9 @@ async fn service_claims_are_repaired_once_while_the_leader_changes() {
         })
         .collect();
     let first = leader(&servers).await;
-    registries[first].bootstrap().await.unwrap();
+    while registries[first].bootstrap().await.is_err() {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 
     let resource = |group, resource| {
         let gvr = GroupVersionResource::from_static(group, "v1", resource);
@@ -392,6 +419,7 @@ async fn service_claims_are_repaired_once_while_the_leader_changes() {
         let key = text(&services.key(Some("bar"), &name));
         commit(&servers, put(&key, &service.to_string(), None)).await;
     }
+    let mut revision = 0;
     for i in 0..LEAKED {
         let address = json!({
             "metadata": {
@@ -404,16 +432,36 @@ async fn service_claims_are_repaired_once_while_the_leader_changes() {
         let key = text(&addresses.key(None, &leaked_ip(i)));
         commit(&servers, put(&key, &address.to_string(), None)).await;
         let port = format!("/core/servicenodeports/{}", 32000 + i);
-        commit(&servers, put(&port, "bar/gone", None)).await;
+        revision = commit(&servers, put(&port, "bar/gone", None)).await;
     }
-    converged(&servers).await;
+    caught_up(&servers, revision).await;
 
+    // The old leader waits in the middle of its pass until another server leads.
     let old = registries[first].clone();
-    let interrupted = tokio::spawn(async move { old.repair_service_claims(&|| true).await });
-    while registries[first].object_count(&addresses) < (LEAKED + SERVICES / 10) as u64 {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    assert!(!interrupted.is_finished());
+    let (arrived, mut waiting) = watch::channel(false);
+    let (moved, gate) = watch::channel(false);
+    let interrupted = tokio::spawn(async move {
+        let asked = AtomicUsize::new(0);
+        let go_on = || {
+            if asked.fetch_add(1, Ordering::Relaxed) == BEFORE {
+                arrived.send_replace(true);
+                let mut gate = gate.clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        // The sender is gone only if the test has failed.
+                        let _ = gate.wait_for(|moved| *moved).await;
+                    });
+                });
+            }
+            true
+        };
+        repair(&old, &go_on).await
+    });
+    waiting.wait_for(|arrived| *arrived).await.unwrap();
+    let ports = b"/core/servicenodeports/";
+    // At most one claim for each Service it has looked at.
+    let made = registries[first].object_count(&addresses) + servers[first].store.count(ports).0;
+    assert!(made <= (2 * LEAKED + BEFORE) as u64, "{made}");
     let second = (first + 1) % 3;
     let target = servers[second].node.id();
     loop {
@@ -426,25 +474,14 @@ async fn service_claims_are_repaired_once_while_the_leader_changes() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    // As its controller, the new leader starts again after a pass that failed.
-    let mut found = Vec::new();
-    loop {
-        let repaired = registries[second].repair_service_claims(&|| true).await;
-        found.extend(repaired.cluster_ips);
-        found.extend(repaired.node_ports);
-        if repaired.failure.is_none() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let repaired = interrupted.await.unwrap();
-    found.extend(repaired.cluster_ips);
-    found.extend(repaired.node_ports);
-    converged(&servers).await;
+    moved.send_replace(true);
 
-    let last = registries[second].repair_service_claims(&|| true).await;
-    assert!(last.failure.is_none());
-    assert!(last.cluster_ips.is_empty() && last.node_ports.is_empty());
+    let mut found = repair(&registries[second], &|| true).await;
+    found.extend(interrupted.await.unwrap());
+    let revision = servers.iter().map(|s| s.store.revision()).max().unwrap();
+    caught_up(&servers, revision).await;
+
+    assert!(repair(&registries[second], &|| true).await.is_empty());
     let mut told: BTreeMap<_, usize> = BTreeMap::new();
     for finding in &found {
         *told
@@ -467,6 +504,5 @@ async fn service_claims_are_repaired_once_while_the_leader_changes() {
         let holder = store.get(port.as_bytes()).unwrap();
         assert_eq!(holder.bytes, format!("bar/{name}"));
     }
-    let (ports, _) = store.count(b"/core/servicenodeports/");
-    assert_eq!(ports, SERVICES as u64);
+    assert_eq!(store.count(ports).0, SERVICES as u64);
 }

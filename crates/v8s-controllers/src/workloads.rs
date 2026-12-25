@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use tokio::task::JoinSet;
 
+use crate::cronjob::CronJobController;
 use crate::daemonset::DaemonSetController;
 use crate::deployment::DeploymentController;
+use crate::disruption::{DisruptionController, ScaleTargets, StaleDisruptionCleaner};
 use crate::framework::{Context, Reconciler, Shutdown, run_workers};
 use crate::job::JobController;
 use crate::replicaset::{Kind, ReplicaSetController};
@@ -14,9 +16,13 @@ use crate::statefulset::StatefulSetController;
 /// Workers per controller unless told otherwise.
 pub const DEFAULT_WORKERS: usize = 2;
 
-/// Every workload controller, reading from the informers of `ctx`.
+/// Every workload controller, reading from the informers of `ctx`. `scale_targets` tells the
+/// disruption controller where the owners of pods live that it does not cache.
 #[must_use]
-pub fn controllers(ctx: &Context) -> Vec<Arc<dyn Reconciler>> {
+pub fn controllers(
+    ctx: &Context,
+    scale_targets: Arc<dyn ScaleTargets>,
+) -> Vec<Arc<dyn Reconciler>> {
     let jobs = JobController::new(ctx);
     vec![
         ReplicaSetController::new(ctx, Kind::ReplicaSet),
@@ -26,14 +32,22 @@ pub fn controllers(ctx: &Context) -> Vec<Arc<dyn Reconciler>> {
         DaemonSetController::new(ctx),
         jobs.orphan_pods(),
         jobs,
+        CronJobController::new(ctx),
+        DisruptionController::new(ctx, scale_targets),
+        StaleDisruptionCleaner::new(ctx),
     ]
 }
 
 /// Runs the workload controllers until shutdown. Whoever owns `ctx` runs [`Context::run`]
 /// beside this, once for all controllers of the process.
-pub async fn run(ctx: &Context, workers: usize, shutdown: Shutdown) {
+pub async fn run(
+    ctx: &Context,
+    scale_targets: Arc<dyn ScaleTargets>,
+    workers: usize,
+    shutdown: Shutdown,
+) {
     let mut tasks = JoinSet::new();
-    for controller in controllers(ctx) {
+    for controller in controllers(ctx, scale_targets) {
         tasks.spawn(run_workers(
             ctx.informers.clone(),
             controller,
@@ -49,13 +63,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::disruption::BuiltinScaleTargets;
     use crate::framework::resource::{DEPLOYMENTS, JOBS, STATEFUL_SETS};
     use crate::framework::testing::{Harness, pod_template};
 
     #[tokio::test(start_paused = true)]
     async fn the_controllers_work_side_by_side_on_one_set_of_caches() {
         let mut h = Harness::new();
-        let all = controllers(&h.ctx);
+        let all = controllers(&h.ctx, Arc::new(BuiltinScaleTargets));
         let mut names: Vec<&str> = all.iter().map(|controller| controller.name()).collect();
         names.sort_unstable();
         names.dedup();

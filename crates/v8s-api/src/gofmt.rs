@@ -82,6 +82,45 @@ pub(crate) fn float(v: f64, style: FloatStyle) -> String {
     format!("{v}")
 }
 
+/// Formats a decoded JSON value like `fmt` does with `%v`: `map[a:1 b:[x y]]`.
+pub(crate) fn print_value(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match value {
+        Value::Null => "<nil>".to_owned(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => i.to_string(),
+            None => float(n.as_f64().unwrap_or(0.0), FloatStyle::Print),
+        },
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            let items: Vec<String> = items.iter().map(print_value).collect();
+            format!("[{}]", items.join(" "))
+        }
+        Value::Object(members) => {
+            let members: Vec<String> = members
+                .iter()
+                .map(|(key, value)| format!("{key}:{}", print_value(value)))
+                .collect();
+            format!("map[{}]", members.join(" "))
+        }
+    }
+}
+
+/// The name `reflect.TypeOf` gives the Go value a JSON value decodes to.
+pub(crate) fn type_name(value: &serde_json::Value) -> &'static str {
+    use serde_json::Value;
+    match value {
+        Value::Null => "%!s(<nil>)",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if n.is_i64() => "int64",
+        Value::Number(_) => "float64",
+        Value::String(_) => "string",
+        Value::Array(_) => "[]interface {}",
+        Value::Object(_) => "map[string]interface {}",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +133,19 @@ mod tests {
         assert_eq!(quote("\u{1}\u{7f}"), r#""\x01\x7f""#);
         assert_eq!(quote("héllo ☃"), "\"héllo ☃\"");
         assert_eq!(quote("\u{a0}\u{2028}"), r#""\u00a0\u2028""#);
+    }
+
+    #[test]
+    fn values_print_like_go() {
+        let value = serde_json::json!({"b": [1, "x", 1.5, null, true], "a": {"k": "v"}});
+        assert_eq!(
+            print_value(&value),
+            "map[a:map[k:v] b:[1 x 1.5 <nil> true]]"
+        );
+        assert_eq!(type_name(&value), "map[string]interface {}");
+        assert_eq!(type_name(&value["b"]), "[]interface {}");
+        assert_eq!(type_name(&value["b"][0]), "int64");
+        assert_eq!(type_name(&value["b"][2]), "float64");
     }
 
     #[test]

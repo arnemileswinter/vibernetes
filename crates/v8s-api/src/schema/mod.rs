@@ -52,6 +52,22 @@ impl OwnedSchema {
         })
     }
 
+    /// Builds the table for the definition `root` of `definitions`, whose
+    /// schemas may refer to each other.
+    #[cfg(test)]
+    pub(crate) fn from_definitions(
+        definitions: &serde_json::Map<String, Value>,
+        root: &str,
+        special: builder::SpecialKinds,
+    ) -> Result<Self, SchemaError> {
+        let mut builder = builder::Builder::with_definitions(definitions, special);
+        let root = builder.definition(root)?;
+        Ok(Self {
+            tables: builder.finish(),
+            root,
+        })
+    }
+
     /// The schema this was built from.
     #[must_use]
     pub fn root(&self) -> Schema<'_> {

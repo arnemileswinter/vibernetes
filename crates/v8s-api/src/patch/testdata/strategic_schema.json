@@ -1,0 +1,165 @@
+{
+ "MergeItem": {
+  "type": "object",
+  "properties": {
+   "name": {
+    "type": "string"
+   },
+   "value": {
+    "type": "string"
+   },
+   "other": {
+    "type": "string"
+   },
+   "mergingList": {
+    "type": "array",
+    "items": {
+     "$ref": "#/components/schemas/MergeItem"
+    },
+    "x-kubernetes-patch-merge-key": "name",
+    "x-kubernetes-patch-strategy": "merge"
+   },
+   "nonMergingList": {
+    "type": "array",
+    "items": {
+     "$ref": "#/components/schemas/MergeItem"
+    }
+   },
+   "mergingIntList": {
+    "type": "array",
+    "items": {
+     "type": "integer",
+     "format": "int32"
+    },
+    "x-kubernetes-patch-strategy": "merge"
+   },
+   "nonMergingIntList": {
+    "type": "array",
+    "items": {
+     "type": "integer",
+     "format": "int32"
+    }
+   },
+   "mergeItemPtr": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/MergeItem"
+     }
+    ],
+    "x-kubernetes-patch-merge-key": "name",
+    "x-kubernetes-patch-strategy": "merge"
+   },
+   "simpleMap": {
+    "type": "object",
+    "additionalProperties": {
+     "type": "string"
+    }
+   },
+   "replacingItem": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/RawExtension"
+     }
+    ],
+    "x-kubernetes-patch-strategy": "replace",
+    "default": {}
+   },
+   "jsonItem": {
+    "type": "object",
+    "properties": {
+     "Raw": {
+      "type": "string",
+      "format": "byte"
+     }
+    },
+    "default": {}
+   },
+   "retainKeysMap": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/RetainKeysMergeItem"
+     }
+    ],
+    "x-kubernetes-patch-strategy": "retainKeys",
+    "default": {}
+   },
+   "retainKeysMergingList": {
+    "type": "array",
+    "items": {
+     "$ref": "#/components/schemas/MergeItem"
+    },
+    "x-kubernetes-patch-merge-key": "name",
+    "x-kubernetes-patch-strategy": "merge,retainKeys"
+   }
+  }
+ },
+ "RetainKeysMergeItem": {
+  "type": "object",
+  "properties": {
+   "name": {
+    "type": "string"
+   },
+   "value": {
+    "type": "string"
+   },
+   "other": {
+    "type": "string"
+   },
+   "simpleMap": {
+    "type": "object",
+    "additionalProperties": {
+     "type": "string"
+    }
+   },
+   "mergingIntList": {
+    "type": "array",
+    "items": {
+     "type": "integer",
+     "format": "int32"
+    },
+    "x-kubernetes-patch-strategy": "merge"
+   },
+   "mergingList": {
+    "type": "array",
+    "items": {
+     "$ref": "#/components/schemas/MergeItem"
+    },
+    "x-kubernetes-patch-merge-key": "name",
+    "x-kubernetes-patch-strategy": "merge"
+   },
+   "nonMergingList": {
+    "type": "array",
+    "items": {
+     "$ref": "#/components/schemas/MergeItem"
+    }
+   }
+  }
+ },
+ "RawExtension": {
+  "type": "object"
+ },
+ "PrecisionItem": {
+  "type": "object",
+  "properties": {
+   "name": {
+    "type": "string"
+   },
+   "int32": {
+    "type": "integer",
+    "format": "int32"
+   },
+   "int64": {
+    "type": "integer",
+    "format": "int64"
+   },
+   "float32": {
+    "type": "number",
+    "format": "float"
+   },
+   "float64": {
+    "type": "number",
+    "format": "double"
+   }
+  }
+ }
+}

@@ -490,6 +490,7 @@ impl Member {
         net.provide_calls(forward::serve(store.clone()));
         let forward = forward::forward(store.clone(), node.clone(), net.clone());
         store.forward(forward.clone());
+        store.barrier(forward::barrier(node.clone()));
         let mut tasks = vec![
             net.listen(node.clone()),
             tokio::spawn(replica::drive(driver, node.clone(), proposals)),

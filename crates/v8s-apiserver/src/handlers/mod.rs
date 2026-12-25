@@ -481,6 +481,9 @@ impl Api {
 
         match verb {
             "get" if addressed => {
+                if query.first("resourceVersion").is_none_or(|v| v.is_empty()) {
+                    registry.linearize().await?;
+                }
                 let object = registry.get(&target())?;
                 let foreign = resource
                     .strategy
@@ -499,6 +502,10 @@ impl Api {
             }
             "list" => {
                 let options = query.list()?;
+                let current = |v: &Option<String>| v.as_deref().is_none_or(str::is_empty);
+                if current(&options.resource_version) && current(&options.continue_token) {
+                    registry.linearize().await?;
+                }
                 match registry.list(&scope, &options) {
                     Ok(list) => {
                         let meta = list_meta(&list);

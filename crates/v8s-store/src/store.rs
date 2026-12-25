@@ -130,8 +130,14 @@ pub type Forward = Arc<
         + Sync,
 >;
 
+/// Returns once this store holds every write acknowledged anywhere before
+/// the call, or says why it cannot know.
+pub type Barrier =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), TxnError>> + Send>> + Send + Sync>;
+
 pub(crate) struct Shared {
     forward: OnceLock<Forward>,
+    barrier: OnceLock<Barrier>,
     pub state: RwLock<State>,
     pub limits: Limits,
     pub volatile_max_bytes: usize,
@@ -174,6 +180,7 @@ impl Store {
     pub fn open(mut backend: Box<dyn Backend>, config: Config) -> Result<Self, OpenError> {
         let mut shared = Shared {
             forward: OnceLock::new(),
+            barrier: OnceLock::new(),
             state: RwLock::new(State::new(BTreeMap::new(), 0)),
             limits: Limits {
                 ring_max_events: config.ring_max_events,
@@ -293,6 +300,24 @@ impl Store {
     /// call decides.
     pub fn forward(&self, forward: Forward) {
         let _ = self.shared.forward.set(forward);
+    }
+
+    /// Sets how a store that follows a log learns that it is up to date;
+    /// the first call decides.
+    pub fn barrier(&self, barrier: Barrier) {
+        let _ = self.shared.barrier.set(barrier);
+    }
+
+    /// Returns once a read of this store is linearizable: it reflects every
+    /// write acknowledged before the call, on whichever server. A store
+    /// that orders its own log always is; one that follows a log asks
+    /// through [`Store::barrier`], and fails rather than answer from state
+    /// it cannot vouch for.
+    pub async fn linearize(&self) -> Result<(), TxnError> {
+        match self.shared.barrier.get() {
+            Some(barrier) => barrier().await,
+            None => Ok(()),
+        }
     }
 
     /// [`Store::commit`] on this store or not at all: answers

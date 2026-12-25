@@ -205,6 +205,17 @@ impl Registry {
         &self.inner.store
     }
 
+    /// Returns once what this server reads is current: a read without a
+    /// resource version reflects every write acknowledged before it, also
+    /// on a server that follows the store's leader.
+    pub async fn linearize(&self) -> Result<(), Status> {
+        self.inner
+            .store
+            .linearize()
+            .await
+            .map_err(|error| store_error(&error))
+    }
+
     /// The one place a write reaches the store. A server that is not the store leader
     /// forwards from here.
     async fn commit(&self, ops: Vec<Op>) -> Result<u64, TxnError> {

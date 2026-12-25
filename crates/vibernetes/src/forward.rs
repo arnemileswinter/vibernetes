@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::time::Instant;
-use v8s_consensus::Node;
 use v8s_consensus::net::{CallError, Calls, Channel, Net};
-use v8s_store::{Expect, Forward, Op, Revision, Store, TxnError, Value};
+use v8s_consensus::{Node, ReadError};
+use v8s_store::{Barrier, Expect, Forward, Op, Revision, Store, TxnError, Value};
 
 use crate::replica::{Malformed, put_bytes, take_bytes, take_u32, take_u64};
 
@@ -270,6 +270,23 @@ async fn forwarded<C: Channel>(
             other => return other,
         }
     }
+}
+
+/// Asks consensus whether this server is up to date, for as long as a
+/// client may reasonably wait: a server cut off from the majority, leader
+/// or not, gets no answer and serves no read that claims to be current.
+pub fn barrier(node: Node) -> Barrier {
+    Arc::new(move || {
+        let node = node.clone();
+        Box::pin(async move {
+            match tokio::time::timeout(PATIENCE, node.read_barrier()).await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(ReadError::Busy)) => Err(TxnError::Overloaded),
+                Ok(Err(ReadError::Stopped)) => Err(TxnError::Closed),
+                Ok(Err(ReadError::NoLeader)) | Err(_) => Err(TxnError::Following),
+            }
+        })
+    })
 }
 
 /// Takes the transactions this server cannot commit itself to the one that can.

@@ -19,8 +19,8 @@ use super::objectmeta::{self, copy_meta, finalizers, is_deleting, meta_str, meta
 use super::resource::ResourceInfo;
 use super::strategy::{Context, Generation, Strategy};
 use super::{
-    FieldValidation, Registry, UserInfo, convert, not_served, now, parse_resource_version,
-    parse_stored, store_error, system_user,
+    FieldValidation, Registry, UserInfo, convert, node_labels, not_served, now,
+    parse_resource_version, parse_stored, store_error, system_user,
 };
 use crate::admission::{Operation, Options, Outcome, Request};
 use crate::authz::{Attributes, Authorizer, forbidden_message};
@@ -476,6 +476,11 @@ impl Registry {
             return Err(Status::invalid(&info.group_kind(), name, &errors));
         }
         warnings.append(&mut strategy.warnings(&ctx, &object, None));
+        warnings.append(&mut node_labels::warnings(
+            &info.group_resource(),
+            &object,
+            None,
+        ));
         settled(|| strategy.admit(&ctx, &object, None)).await??;
         strategy.canonicalize(&mut object);
         if !managed {
@@ -936,6 +941,11 @@ impl Registry {
             }
             if !amend {
                 warnings.append(&mut strategy.warnings(&ctx, &object, Some(&old)));
+                warnings.append(&mut node_labels::warnings(
+                    &info.group_resource(),
+                    &object,
+                    Some(&old),
+                ));
                 settled(|| strategy.admit(&ctx, &object, Some(&old))).await??;
                 strategy.canonicalize(&mut object);
             }

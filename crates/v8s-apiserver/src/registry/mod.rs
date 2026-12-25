@@ -14,6 +14,7 @@ mod list;
 mod lookups;
 mod node_graph;
 pub mod node_identity;
+mod node_labels;
 mod objectmeta;
 mod patch;
 mod resource;

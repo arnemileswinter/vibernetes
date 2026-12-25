@@ -522,9 +522,10 @@ const IO: [Family<(Option<OfDevice>, OfFilesystem)>; 12] = [
 ];
 
 /// Name and help of a metric, and what reads its value.
-type Read<F> = (&'static str, &'static str, F);
+type IoCostMetric = (&'static str, &'static str, fn(&IoCost) -> u64);
+type ModuleMetric = (&'static str, &'static str, fn((u64, u64)) -> u64);
 
-const IO_COST: [Read<fn(&IoCost) -> u64>; 4] = [
+const IO_COST: [IoCostMetric; 4] = [
     (
         "container_fs_io_cost_usage_seconds_total",
         "Cumulative IOCost usage in seconds",
@@ -862,7 +863,7 @@ impl Cgroups {
             }
         });
         if !machine.modules.is_empty() {
-            let modules: [Read<fn((u64, u64)) -> u64>; 2] = [
+            let modules: [ModuleMetric; 2] = [
                 (
                     "machine_dimm_count",
                     "Number of RAM DIMM (all types memory modules) value labeled by dimm type.",

@@ -78,6 +78,13 @@ mesh() {
     "V8S_VM_PEER_POD_CIDR=$(cidr_of "$peer")"
 }
 
+# mesh_grep <text> <mesh arguments>...: the text, when that pass prints it.
+mesh_grep() {
+  text=$1
+  shift
+  mesh "$@" | grep -oF "$text"
+}
+
 cleanup() {
   for name in server agent; do
     on "$name" sh -s <<SH || true
@@ -624,14 +631,20 @@ services() {
   service sticky '{"clusterIP":"10.96.0.12","sessionAffinity":"ClientIP","ports":[{"protocol":"TCP","port":80}]}'
   slice sticky xb ya
 }
-# start_proxy <machine>: a proxy that knows the services, synced.
+# node_object <machine> [<taint key>]
+node_object() {
+  printf '{"apiVersion":"v1","kind":"Node","metadata":{"name":"%s"},"spec":{"podCIDRs":["%s"]%s}}\n' \
+    "$1" "$(cidr_of "$1" | sed 's/,/","/')" "${2:+,\"taints\":[{\"key\":\"$2\",\"effect\":\"NoSchedule\"\}]}"
+}
+# start_proxy <machine> [<address and port of its health endpoint>]: a proxy that knows
+# the services, synced.
 start_proxy() {
   {
-    printf '{"apiVersion":"v1","kind":"Node","metadata":{"name":"%s"},"spec":{"podCIDRs":["%s"]}}\n' "$1" "$(cidr_of "$1" | sed 's/,/","/')"
+    node_object "$1"
     services
     echo wait
   } | on "$1" "cat >$work/proxy.in"
-  on "$1" "rm -f $work/proxy.out; nohup sh -c 'tail -f -n +1 $work/proxy.in | $proxy proxy $1 $(ip_of "$1")$(if [ "$families" = dual ]; then eval "echo \" \$ip6_$1\""; fi)' >$work/proxy.out 2>$work/proxy.err &
+  on "$1" "rm -f $work/proxy.out; nohup sh -c 'tail -f -n +1 $work/proxy.in | $proxy proxy ${2:+--healthz=$2 }$1 $(ip_of "$1")$(if [ "$families" = dual ]; then eval "echo \" \$ip6_$1\""; fi)' >$work/proxy.out 2>$work/proxy.err &
     i=0; until grep -q synced $work/proxy.out 2>/dev/null; do i=\$((i + 1)); [ \$i -lt 100 ] || { cat $work/proxy.err >&2; exit 1; }; sleep 0.2; done"
 }
 stop_proxy() {
@@ -691,6 +704,45 @@ expect "the host port wins on its node" on server $work/fetch $ip_agent 30080
 expect_probe "the node port on the other node" "ok xb $gateway_server" ask host $ip_server 30080 agent
 mesh agent "V8S_VM_OBJECTS=$work/objects.json" | grep -o 'test result.*'
 expect_probe "the node port once the host port is gone" "ok xb $gateway_agent" ask host $ip_agent 30080 server
+
+step "services: the proxy's health endpoint"
+# health <machine> <pod|host> <address> <path>: the status it answers with, if anything.
+health() {
+  enter=
+  [ "$2" = host ] || enter="nsenter --net=\$(cat $work/$2.netns)"
+  on "$1" "printf 'GET $4 HTTP/1.1\\r\\nHost: check\\r\\n\\r\\n' | $enter timeout 4 $socat -t2 - TCP:$3:10256,connect-timeout=1 2>/dev/null | sed -n '1s/^HTTP[^ ]* \\([0-9]*\\).*/\\1/p'"
+}
+# expect_health <what> <healthz> <livez>: what both nodes tell themselves.
+expect_health() {
+  for name in server agent; do
+    expect_probe "$name, $1: /healthz" "$2" health $name host 127.0.0.1 /healthz
+    expect_probe "$name, $1: /livez" "$3" health $name host 127.0.0.1 /livez
+  done
+}
+expect_health "on loopback" 200 200
+expect_probe "from the other node" "" health server host $ip_agent /healthz
+expect_probe "from a pod on the other node" "" health server xa $ip_agent /healthz
+expect_probe "from a pod on the node" "" health server xa $ip_server /healthz
+expect_probe "from a pod through its gateway" "" health server xa $gateway_server /healthz
+for name in server agent; do node_object $name ToBeDeletedByClusterAutoscaler | on $name "cat >>$work/proxy.in"; done
+sleep 1
+expect_health "about to be removed" 503 200
+for name in server agent; do node_object $name | on $name "cat >>$work/proxy.in"; done
+sleep 1
+expect_health "there to stay" 200 200
+for host_ip in "" 127.0.0.1; do
+  for name in server agent; do
+    eval "web=\$pod_$name,\$pod_ip_$name"
+    # shellcheck disable=SC2154
+    expect_probe "$name: host port 10256${host_ip:+ on $host_ip}" refused-host-port=10256 \
+      mesh_grep refused-host-port=10256 $name "V8S_VM_OBJECTS=$work/objects.json" "V8S_VM_HOST_PORTS='$web,tcp,$host_ip,10256,8080'"
+  done
+  expect_health "beside a pod that asks for the port${host_ip:+ on $host_ip}" 200 200
+done
+stop_proxy agent
+start_proxy agent 0.0.0.0:10256
+expect_probe "from the other node once it listens for it" 200 health server host $ip_agent /healthz
+expect_probe "and on loopback" 200 health agent host 127.0.0.1 /healthz
 for name in server agent; do stop_proxy $name; on $name "nft delete table ip v8s-proxy; nft delete table ip6 v8s-proxy 2>/dev/null || true"; done
 
 step "peer leaves"

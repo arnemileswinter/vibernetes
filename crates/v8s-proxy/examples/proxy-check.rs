@@ -1,19 +1,22 @@
 //! Drives the proxy against the kernel it runs on, without a cluster.
 //! `nix/tests/proxy-check.sh` uses it, as root in network namespaces of its own.
 //!
-//! `proxy-check proxy <node name> <node ip>...` feeds API objects from standard input
-//! through an in-memory API to `v8s_proxy::run`, which writes real nftables rules. Each
-//! input line is one of:
+//! `proxy-check proxy [--healthz=<ip>:<port>] <node name> <node ip>...` feeds API objects
+//! from standard input through an in-memory API to `v8s_proxy::run`, which writes real
+//! nftables rules. Each input line is one of:
 //!
 //! - a JSON object: created, or replaced if it exists;
 //! - `-` and a JSON object: deleted;
 //! - `wait`: blocks until the proxy has synced what was sent, then prints
 //!   `synced <syncs> <seconds they took>`. The first one starts the proxy.
 //!
+//! Its health endpoint is where the node's is by default, unless `--healthz` moves it.
+//!
 //! `proxy-check pod <name>` stands in for a pod: it answers HTTP on port 8080 with
 //! `<name> <client address>` and UDP datagrams on port 5353 with `<name>`.
 
 use std::error::Error;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -116,9 +119,16 @@ async fn pod(name: &str) -> Result<(), Box<dyn Error>> {
 }
 
 async fn proxy(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
-    let node_name = args.next().ok_or("no node name")?;
-    let node_ips = args.map(|ip| ip.parse()).collect::<Result<Vec<_>, _>>()?;
+    let mut node_name = args.next().ok_or("no node name")?;
+    let mut healthz: Option<SocketAddr> = None;
+    if let Some(address) = node_name.strip_prefix("--healthz=") {
+        healthz = Some(address.parse()?);
+        node_name = args.next().ok_or("no node name")?;
+    }
+    let node_ips: Vec<IpAddr> = args.map(|ip| ip.parse()).collect::<Result<_, _>>()?;
+    let primary = *node_ips.first().ok_or("no node address")?;
     let mut config = ProxyConfig::new(node_name, node_ips);
+    config.healthz_address = Some(healthz.unwrap_or(v8s_proxy::local_healthz(primary)));
     config.min_sync_period = Duration::ZERO;
     let status = Arc::clone(&config.status);
     let tables = Arc::clone(&config.tables);
@@ -160,8 +170,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     match (args.next().as_deref(), args.next()) {
         (Some("pod"), Some(name)) => pod(&name).await,
         (Some("proxy"), Some(node)) => proxy(std::iter::once(node).chain(args)).await,
-        _ => {
-            Err("usage: proxy-check proxy <node name> <node ip>... | proxy-check pod <name>".into())
-        }
+        _ => Err(
+            "usage: proxy-check proxy [--healthz=<ip>:<port>] <node name> <node ip>... \
+             | proxy-check pod <name>"
+                .into(),
+        ),
     }
 }

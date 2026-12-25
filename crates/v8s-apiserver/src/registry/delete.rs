@@ -13,6 +13,7 @@ use super::list::ListOptions;
 use super::objectmeta::{
     FINALIZER_FOREGROUND, FINALIZER_ORPHAN, finalizers, is_deleting, meta_str, metadata, set_meta,
 };
+use super::strategy::Context;
 use super::write::encode;
 use super::{Registry, UserInfo, now, parse_resource_version, parse_stored, store_error};
 
@@ -56,7 +57,7 @@ impl Registry {
     /// The `Status` an HTTP client would receive.
     pub async fn delete(
         &self,
-        _user: &UserInfo,
+        user: &UserInfo,
         target: &ResourceRef,
         options: &DeleteOptions,
     ) -> Result<Deleted, Status> {
@@ -78,6 +79,13 @@ impl Registry {
         }
         let key = info.key(target.namespace.as_deref(), name);
         let preconditions = &options.preconditions;
+        let ctx = Context {
+            registry: self,
+            info,
+            user,
+            subresource: None,
+            now: now(),
+        };
 
         for _ in 0..DELETE_ATTEMPTS {
             let Some(current) = self.store().get(&key) else {
@@ -127,6 +135,15 @@ impl Registry {
                     .and_then(Value::as_i64);
                 // A delete may shorten the grace period of an object on its way out but
                 // never extend it.
+                // Controllers act differently on an object that is going away, so marking
+                // it counts as a change of its desired state.
+                let generation = metadata(&object)
+                    .get("generation")
+                    .and_then(Value::as_i64)
+                    .filter(|g| *g > 0 && !is_deleting(&object));
+                if let Some(generation) = generation {
+                    set_meta(&mut object, "generation", Some((generation + 1).into()));
+                }
                 if !is_deleting(&object) || earlier.is_some_and(|e| seconds < e) {
                     let at = Time::from_unix(now().unix().saturating_add(seconds));
                     set_meta(
@@ -155,6 +172,11 @@ impl Registry {
                 return Ok(deleted(current.mod_revision));
             }
             let expect = Expect::ModRevision(current.mod_revision);
+            let mut ops = if pending {
+                Vec::new()
+            } else {
+                strategy.side_effects(&ctx, None, Some(&object))?.ops
+            };
             let op = if pending {
                 Op::Put {
                     key: key.clone(),
@@ -171,8 +193,10 @@ impl Registry {
                     expect,
                 }
             };
-            match self.commit(op).await {
+            ops.insert(0, op);
+            match self.commit(ops).await {
                 Ok(revision) => return Ok(deleted(revision)),
+                Err(TxnError::Conflict { op: 1.., .. }) => {}
                 Err(TxnError::Conflict { .. }) if preconditions.resource_version.is_some() => {
                     return Err(Status::conflict(
                         &resource,

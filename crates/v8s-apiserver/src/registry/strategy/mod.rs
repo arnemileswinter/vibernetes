@@ -5,28 +5,47 @@
 //! resource behaviour, add a file named after it in this directory with a type that
 //! implements [`Strategy`], and one line for it in [`for_resource`].
 
+mod access;
+mod apimachinery;
 mod configmap;
 mod event;
+mod features;
 mod lease;
 mod limitrange;
 mod namespace;
 mod node;
 mod priorityclass;
 mod resourcequota;
+mod resources;
 mod runtimeclass;
 mod secret;
 mod serviceaccount;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
+use v8s_api::ident::ResourceRef;
 use v8s_api::meta::validation::{ValidateNameFn, name_is_dns_subdomain};
 use v8s_api::status::Status;
 use v8s_api::status::field::ErrorList;
 use v8s_api::time::Time;
 use v8s_api::value::Value;
+use v8s_store::Op;
 
 use super::resource::{ResourceInfo, StorageClass};
-use super::{Registry, UserInfo};
+use super::{Registry, UserInfo, WriteOptions};
+
+/// What a write of an object does to the store besides writing the object.
+#[derive(Default)]
+pub struct Effects {
+    /// Committed in one transaction with the object.
+    pub ops: Vec<Op>,
+    /// The object to store instead, when the effects decide part of it.
+    pub object: Option<Value>,
+}
+
+pub type SubresourceFuture<'a> = Pin<Box<dyn Future<Output = Result<Value, Status>> + Send + 'a>>;
 
 /// What a strategy may look at besides the object it is given.
 pub struct Context<'a> {
@@ -190,6 +209,40 @@ pub trait Strategy: Send + Sync + 'static {
         _old: &Value,
     ) -> Option<Value> {
         None
+    }
+
+    /// Subresources that are a kind of their own (`scale`): reads answer with
+    /// [`Strategy::subresource_view`] and [`Strategy::update_subresource`] is given one.
+    fn foreign_subresources(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn subresource_view(&self, _subresource: &str, _object: &Value) -> Option<Value> {
+        None
+    }
+
+    /// A subresource that is created rather than updated (`binding`, `eviction`). The
+    /// result is the response body. `None` if there is no such subresource.
+    fn create_subresource<'a>(
+        &'a self,
+        _ctx: &'a Context<'a>,
+        _target: &'a ResourceRef,
+        _body: Value,
+        _options: &'a WriteOptions,
+    ) -> Option<SubresourceFuture<'a>> {
+        None
+    }
+
+    /// Store operations that must commit with the write: claims for what `object` names,
+    /// releases for what only `old` held. `object` is `None` when the object is removed.
+    /// Called again with the same arguments when one of its operations met a conflict.
+    fn side_effects(
+        &self,
+        _ctx: &Context<'_>,
+        _object: Option<&Value>,
+        _old: Option<&Value>,
+    ) -> Result<Effects, Status> {
+        Ok(Effects::default())
     }
 
     /// The grace period of a delete, if the resource is deleted gracefully: the object

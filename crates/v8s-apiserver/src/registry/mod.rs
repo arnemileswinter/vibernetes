@@ -129,9 +129,18 @@ impl Registry {
             return Err(not_served());
         }
         let key = info.key(target.namespace.as_deref(), &target.name);
-        match self.inner.store.get(&key) {
-            Some(value) => Ok(value.bytes),
-            None => Err(Status::not_found(&info.group_resource(), &target.name)),
+        let Some(value) = self.inner.store.get(&key) else {
+            return Err(Status::not_found(&info.group_resource(), &target.name));
+        };
+        match target.subresource.as_deref() {
+            Some(subresource) if info.strategy.foreign_subresources().contains(&subresource) => {
+                let view = info
+                    .strategy
+                    .subresource_view(subresource, &parse_stored(&value.bytes)?)
+                    .ok_or_else(not_served)?;
+                Ok(v8s_api::value::to_canonical_bytes(&view))
+            }
+            _ => Ok(value.bytes),
         }
     }
 
@@ -141,8 +150,8 @@ impl Registry {
 
     /// The one place a write reaches the store. A server that is not the store leader
     /// forwards from here.
-    async fn commit(&self, op: Op) -> Result<u64, TxnError> {
-        self.inner.store.commit(vec![op]).await
+    async fn commit(&self, ops: Vec<Op>) -> Result<u64, TxnError> {
+        self.inner.store.commit(ops).await
     }
 }
 

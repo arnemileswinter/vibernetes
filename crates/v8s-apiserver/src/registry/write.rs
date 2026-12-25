@@ -10,13 +10,14 @@ use v8s_store::{Expect, Op, TxnError};
 use super::decode::{Decoded, decode};
 use super::objectmeta::{self, copy_meta, finalizers, is_deleting, meta_str, metadata, set_meta};
 use super::resource::ResourceInfo;
-use super::strategy::{Context, Generation};
+use super::strategy::{Context, Generation, Strategy};
 use super::{
     FieldValidation, Registry, UserInfo, not_served, now, parse_resource_version, parse_stored,
     store_error, stored_meta,
 };
 
-/// Attempts to find a free generated name, as upstream.
+/// Attempts to find a free generated name, as upstream, or to win a claim a strategy makes
+/// along with the object.
 const GENERATE_NAME_ATTEMPTS: usize = 8;
 /// Attempts to commit an unconditional update or a patch against concurrent writers.
 const UPDATE_ATTEMPTS: usize = 16;
@@ -52,6 +53,33 @@ enum Source<'a> {
 
 pub(super) fn encode(object: &Value) -> Result<StoreEncoding, Status> {
     StoreEncoding::new(object).map_err(Status::internal_error)
+}
+
+/// A request body for a subresource that is a kind of its own.
+fn parse_foreign(body: &[u8]) -> Result<Value, Status> {
+    serde_json::from_slice(body)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| Status::bad_request("the request body is not a JSON object"))
+}
+
+fn is_foreign(strategy: &dyn Strategy, subresource: Option<&str>) -> bool {
+    subresource.is_some_and(|s| strategy.foreign_subresources().contains(&s))
+}
+
+/// What a write of a subresource that is a kind of its own answers with.
+fn foreign_view(
+    strategy: &dyn Strategy,
+    subresource: Option<&str>,
+    mut written: Written,
+) -> Result<Written, Status> {
+    if let Some(subresource) = subresource.filter(|_| is_foreign(strategy, subresource)) {
+        let view = strategy
+            .subresource_view(subresource, &parse_stored(&written.object)?)
+            .ok_or_else(not_served)?;
+        written.object = to_canonical_bytes(&view);
+    }
+    Ok(written)
 }
 
 /// The bytes of an object that was not committed: no resource version.
@@ -228,6 +256,8 @@ impl Registry {
 
         // Uniqueness of a name, generated or not, rests on the store's check alone.
         for attempt in 1..=GENERATE_NAME_ATTEMPTS {
+            let effects = strategy.side_effects(&ctx, Some(&object), None)?;
+            let stored = effects.object.as_ref().unwrap_or(&object);
             let name = meta_str(&object, "name").to_owned();
             let key = info.key(namespace, &name);
             let exists = || {
@@ -242,12 +272,12 @@ impl Registry {
                     return Err(exists());
                 }
                 return Ok(Written {
-                    object: uncommitted(object),
+                    object: uncommitted(stored.clone()),
                     created: true,
                     warnings,
                 });
             }
-            let encoding = encode(&object)?;
+            let encoding = encode(stored)?;
             let put = Op::Put {
                 key,
                 value: encoding.bytes.clone(),
@@ -255,7 +285,9 @@ impl Registry {
                 expect: Expect::Absent,
                 ttl: strategy.ttl(),
             };
-            match self.commit(put).await {
+            let mut ops = vec![put];
+            ops.extend(effects.ops);
+            match self.commit(ops).await {
                 Ok(revision) => {
                     return Ok(Written {
                         object: encoding.with_revision(revision),
@@ -263,6 +295,7 @@ impl Registry {
                         warnings,
                     });
                 }
+                Err(TxnError::Conflict { op: 1.., .. }) => {}
                 Err(TxnError::Conflict { .. }) if generate && attempt < GENERATE_NAME_ATTEMPTS => {
                     let name = objectmeta::generate_name(&base);
                     set_meta(&mut object, "name", Some(name.into()));
@@ -271,7 +304,9 @@ impl Registry {
                 Err(error) => return Err(store_error(&error)),
             }
         }
-        Err(Status::internal_error("name generation did not terminate"))
+        Err(Status::internal_error(
+            "the object could not be created: too many concurrent writers",
+        ))
     }
 
     /// New content needs an existing namespace that is not being deleted.
@@ -320,12 +355,49 @@ impl Registry {
         options: &WriteOptions,
     ) -> Result<Written, Status> {
         let info = self.resource(&target.gvr)?;
-        let Decoded { object, warnings } = decode(info, body, options.field_validation)?;
+        let subresource = target.subresource.as_deref();
+        let Decoded { object, warnings } = if is_foreign(info.strategy, subresource) {
+            Decoded {
+                object: parse_foreign(body)?,
+                warnings: Vec::new(),
+            }
+        } else {
+            decode(info, body, options.field_validation)?
+        };
         let mut written = self
             .write(info, user, target, Source::Replace(object), options)
             .await?;
         written.warnings.extend(warnings);
-        Ok(written)
+        foreign_view(info.strategy, subresource, written)
+    }
+
+    /// Creates a subresource of an existing object (`binding`, `eviction`) and returns
+    /// the response body.
+    ///
+    /// # Errors
+    /// The `Status` an HTTP client would receive.
+    pub async fn create_subresource(
+        &self,
+        user: &UserInfo,
+        target: &ResourceRef,
+        body: &[u8],
+        options: &WriteOptions,
+    ) -> Result<Bytes, Status> {
+        let info = self.resource(&target.gvr)?;
+        let ctx = Context {
+            registry: self,
+            info,
+            user,
+            subresource: target.subresource.as_deref(),
+            now: now(),
+        };
+        let body = parse_foreign(body)?;
+        let created = info
+            .strategy
+            .create_subresource(&ctx, target, body, options)
+            .ok_or_else(not_served)?
+            .await?;
+        Ok(to_canonical_bytes(&created))
     }
 
     /// Replaces the object with what `transform` makes of its current state, retrying
@@ -341,8 +413,10 @@ impl Registry {
         options: &WriteOptions,
     ) -> Result<Written, Status> {
         let info = self.resource(&target.gvr)?;
-        self.write(info, user, target, Source::Transform(transform), options)
-            .await
+        let written = self
+            .write(info, user, target, Source::Transform(transform), options)
+            .await?;
+        foreign_view(info.strategy, target.subresource.as_deref(), written)
     }
 
     async fn write(
@@ -391,6 +465,12 @@ impl Registry {
                 Source::Replace(object) => {
                     let version = meta_str(object, "resourceVersion");
                     (object.clone(), !version.is_empty() && version != "0")
+                }
+                Source::Transform(transform) if is_foreign(strategy, subresource) => {
+                    let view = subresource
+                        .and_then(|s| strategy.subresource_view(s, &old))
+                        .ok_or_else(not_served)?;
+                    (transform(&view)?, false)
                 }
                 Source::Transform(transform) => {
                     let patched = transform(&old)?;
@@ -479,6 +559,19 @@ impl Registry {
             strategy.admit(&ctx, &object, Some(&old))?;
             strategy.canonicalize(&mut object);
 
+            // Removing the last finalizer of an object that is waiting to go completes
+            // its deletion.
+            let finished = is_deleting(&old)
+                && finalizers(&object).is_empty()
+                && metadata(&old)
+                    .get("deletionGracePeriodSeconds")
+                    .and_then(Value::as_i64)
+                    == Some(0);
+            let effects =
+                strategy.side_effects(&ctx, (!finished).then_some(&object), Some(&old))?;
+            if let Some(replaced) = effects.object {
+                object = replaced;
+            }
             let encoding = encode(&object)?;
             let unchanged = encoding.with_revision(current.mod_revision) == current.bytes;
             if unchanged || options.dry_run {
@@ -488,14 +581,6 @@ impl Registry {
                     warnings,
                 });
             }
-            // Removing the last finalizer of an object that is waiting to go completes
-            // its deletion.
-            let finished = is_deleting(&old)
-                && finalizers(&object).is_empty()
-                && metadata(&old)
-                    .get("deletionGracePeriodSeconds")
-                    .and_then(Value::as_i64)
-                    == Some(0);
             let expect = Expect::ModRevision(current.mod_revision);
             let op = if finished {
                 Op::Delete {
@@ -513,7 +598,9 @@ impl Registry {
                     ttl: strategy.ttl(),
                 }
             };
-            match self.commit(op).await {
+            let mut ops = vec![op];
+            ops.extend(effects.ops);
+            match self.commit(ops).await {
                 Ok(revision) => {
                     return Ok(Written {
                         object: encoding.with_revision(revision),
@@ -521,6 +608,7 @@ impl Registry {
                         warnings,
                     });
                 }
+                Err(TxnError::Conflict { op: 1.., .. }) => {}
                 Err(TxnError::Conflict { .. }) if conditional => {
                     return Err(conflict(&resource, name));
                 }

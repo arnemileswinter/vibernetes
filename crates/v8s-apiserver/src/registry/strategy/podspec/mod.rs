@@ -87,7 +87,7 @@ impl Options {
         )
     }
 
-    pub(crate) fn requirements(&self) -> RequirementOptions {
+    fn requirements(&self) -> RequirementOptions {
         RequirementOptions {
             allow_workload_controlled_swap: self.allow_workload_controlled_swap,
             allow_pod_pid_limit: self.allow_pod_pid_limit,

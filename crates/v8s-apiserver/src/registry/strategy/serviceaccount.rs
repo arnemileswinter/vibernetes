@@ -3,9 +3,10 @@
 use std::time::SystemTime;
 
 use serde_json::json;
-use v8s_api::ident::{GroupKind, GroupResource, ResourceRef};
+use v8s_api::ident::{GroupKind, GroupResource, GroupVersionKind, ResourceRef, parse_api_version};
+use v8s_api::meta::validation::is_dns1123_subdomain;
 use v8s_api::status::Status;
-use v8s_api::status::field::{Error, Path};
+use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::time::Time;
 use v8s_api::value::Value;
 
@@ -18,6 +19,9 @@ const DEFAULT_EXPIRATION_SECONDS: i64 = 3600;
 const MIN_EXPIRATION_SECONDS: i64 = 600;
 const MAX_EXPIRATION_SECONDS: i64 = 1 << 32;
 
+const GROUP: &str = "authentication.k8s.io";
+const ADMISSION_REVIEW_API_GROUPS: &str = "admissionReviewAPIGroups";
+
 fn text<'a>(object: &'a Value, pointer: &str) -> &'a str {
     object
         .pointer(pointer)
@@ -25,14 +29,88 @@ fn text<'a>(object: &'a Value, pointer: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-fn invalid(
-    field: &str,
-    value: impl Into<v8s_api::status::field::BadValue>,
-    detail: &str,
-) -> Status {
-    let error = Error::invalid(&Path::new("spec").child(field), value, detail);
-    let kind = GroupKind::new("authentication.k8s.io", "TokenRequest");
-    Status::invalid(&kind, "", &error.into())
+/// The kind a bound object reference names.
+fn bound_kind(reference: &Value) -> GroupVersionKind {
+    let (group, version) = parse_api_version(text(reference, "/apiVersion")).unwrap_or_default();
+    GroupVersionKind::new(group, version, text(reference, "/kind"))
+}
+
+fn is_webhook_configuration(kind: &GroupVersionKind) -> bool {
+    kind.group == "admissionregistration.k8s.io"
+        && kind.version == "v1"
+        && [
+            "ValidatingWebhookConfiguration",
+            "MutatingWebhookConfiguration",
+        ]
+        .contains(&kind.kind.as_str())
+}
+
+/// What a webhook attests with a token: the one API group it reviews objects of.
+fn validate_attestations(attestations: Option<&Value>, path: &Path) -> ErrorList {
+    let entries = attestations.and_then(Value::as_object);
+    let mut entries = entries.into_iter().flatten();
+    let (Some((key, values)), None) = (entries.next(), entries.next()) else {
+        let given = attestations.unwrap_or(&Value::Null);
+        let detail =
+            "webhook bound requests require exactly one admissionReviewAPIGroups attestation";
+        return Error::invalid(path, given, detail).into();
+    };
+    let path = path.key(key);
+    if key != ADMISSION_REVIEW_API_GROUPS {
+        return Error::not_supported(&path, key.as_str(), &[ADMISSION_REVIEW_API_GROUPS]).into();
+    }
+    let Some([group]) = values.as_array().map(Vec::as_slice) else {
+        return Error::invalid(&path, values, "must specify a single value").into();
+    };
+    let (path, group) = (path.index(0), group.as_str().unwrap_or_default());
+    match group {
+        "" => Error::invalid(&path, group, "may not be an empty string").into(),
+        "*" => ErrorList::new(),
+        _ => is_dns1123_subdomain(group)
+            .into_iter()
+            .map(|reason| {
+                let detail = format!("must specify a valid API Group: {reason}");
+                Error::invalid(&path, group, detail)
+            })
+            .collect(),
+    }
+}
+
+/// Checks a TokenRequest whose defaults are filled in.
+fn validate(spec: &Value) -> ErrorList {
+    let path = Path::new("spec");
+    let mut errors = ErrorList::new();
+    let expiration = spec.get("expirationSeconds").and_then(Value::as_i64);
+    let expiration = expiration.unwrap_or_default();
+    if expiration < MIN_EXPIRATION_SECONDS {
+        let detail = "may not specify a duration less than 10 minutes";
+        let path = path.child("expirationSeconds");
+        errors.push(Error::invalid(&path, expiration, detail));
+    }
+    if expiration > MAX_EXPIRATION_SECONDS {
+        let detail = "may not specify a duration larger than 2^32 seconds";
+        let path = path.child("expirationSeconds");
+        errors.push(Error::invalid(&path, expiration, detail));
+    }
+    let bound = spec.get("boundObjectRef").filter(|bound| bound.is_object());
+    let attestations = spec.get("attestations").filter(|given| !given.is_null());
+    if bound.is_some_and(|bound| is_webhook_configuration(&bound_kind(bound))) {
+        let audiences = spec.get("audiences").unwrap_or(&Value::Null);
+        if audiences.as_array().is_none_or(|all| all.len() != 1) {
+            let detail = "must be length 1 when bound to a webhook config";
+            errors.push(Error::invalid(&path.child("audiences"), audiences, detail));
+        }
+        errors.append(validate_attestations(
+            attestations,
+            &path.child("attestations"),
+        ));
+    } else if let Some(given) = attestations
+        && given.as_object().is_none_or(|given| !given.is_empty())
+    {
+        let detail = "attestations may only be specified with a webhook bound object reference";
+        return Error::invalid(&path.child("attestations"), given, detail).into();
+    }
+    errors
 }
 
 /// The object a requested token is bound to, checked against what is stored.
@@ -48,18 +126,21 @@ fn binding(
     else {
         return Ok(Binding::None);
     };
-    let (kind, name, uid) = (
-        text(reference, "/kind"),
-        text(reference, "/name"),
-        text(reference, "/uid"),
-    );
-    let (bound, resource, namespace) = match kind {
-        "Pod" => (BoundKind::Pod, "pods", namespace),
-        "Secret" => (BoundKind::Secret, "secrets", namespace),
-        "Node" => (BoundKind::Node, "nodes", ""),
-        other => {
-            let detail = "supported kinds are Pod, Secret and Node";
-            return Err(invalid("boundObjectRef", other, detail));
+    let kind = bound_kind(reference);
+    let (name, uid) = (text(reference, "/name"), text(reference, "/uid"));
+    let (bound, resource, namespace) = match (kind.group.as_str(), kind.kind.as_str()) {
+        ("", "Pod") => (BoundKind::Pod, "pods", namespace),
+        ("", "Secret") => (BoundKind::Secret, "secrets", namespace),
+        ("", "Node") => (BoundKind::Node, "nodes", ""),
+        _ => {
+            let why = if is_webhook_configuration(&kind) {
+                " (feature gate APIServerWebhookAuthenticationToken is disabled)"
+            } else {
+                ""
+            };
+            return Err(Status::bad_request(format!(
+                "cannot bind token to object of type {kind}{why}"
+            )));
         }
     };
     let resource = GroupResource::new("", resource);
@@ -170,31 +251,28 @@ fn issue(ctx: &Context<'_>, account: &Value, request: &mut Value) -> Result<(), 
     }
     let (namespace, name) = (meta_str(account, "namespace"), meta_str(account, "name"));
     // A body that names an account names the one the token is asked of.
-    for (field, expected) in [
-        ("name", name),
-        ("namespace", namespace),
-        ("uid", meta_str(account, "uid")),
-    ] {
+    for (field, expected) in [("name", name), ("namespace", namespace)] {
         let given = meta_str(request, field);
         if !given.is_empty() && given != expected {
             let detail = format!("must match the service account {field} if specified");
             let error = Error::invalid(&Path::new("metadata").child(field), given, detail);
-            let kind = GroupKind::new("authentication.k8s.io", "TokenRequest");
+            let kind = GroupKind::new(GROUP, "TokenRequest");
             return Err(Status::invalid(&kind, name, &error.into()));
         }
+    }
+    let (given, uid) = (meta_str(request, "uid"), meta_str(account, "uid"));
+    if !given.is_empty() && given != uid {
+        let resource = GroupResource::new(GROUP, "TokenRequest");
+        let cause = format!(
+            "the UID in the token request ({given}) does not match the UID of the service \
+             account ({uid})"
+        );
+        return Err(Status::conflict(&resource, name, cause));
     }
     let requested = request
         .pointer("/spec/expirationSeconds")
         .and_then(Value::as_i64);
     let expiration = requested.unwrap_or(DEFAULT_EXPIRATION_SECONDS);
-    if expiration < MIN_EXPIRATION_SECONDS {
-        let detail = "may not specify a duration less than 10 minutes";
-        return Err(invalid("expirationSeconds", expiration, detail));
-    }
-    if expiration > MAX_EXPIRATION_SECONDS {
-        let detail = "may not specify a duration larger than 2^32 seconds";
-        return Err(invalid("expirationSeconds", expiration, detail));
-    }
     let mut audiences: Vec<String> = request
         .pointer("/spec/audiences")
         .and_then(Value::as_array)
@@ -205,6 +283,13 @@ fn issue(ctx: &Context<'_>, account: &Value, request: &mut Value) -> Result<(), 
         .collect();
     if audiences.is_empty() {
         audiences.clone_from(&tokens.audiences);
+    }
+    request["spec"]["audiences"] = json!(audiences);
+    request["spec"]["expirationSeconds"] = expiration.into();
+    let errors = validate(&request["spec"]);
+    if !errors.is_empty() {
+        let kind = GroupKind::new(GROUP, "TokenRequest");
+        return Err(Status::invalid(&kind, "", &errors));
     }
     let binding = binding(ctx, namespace, name, request)?;
     let spec = TokenSpec {
@@ -229,11 +314,141 @@ fn issue(ctx: &Context<'_>, account: &Value, request: &mut Value) -> Result<(), 
         "namespace": namespace,
         "creationTimestamp": ctx.now.to_string(),
     });
-    request["spec"]["audiences"] = json!(audiences);
-    request["spec"]["expirationSeconds"] = expiration.into();
     request["status"] = json!({
         "token": issued.token,
         "expirationTimestamp": Time::from_unix(issued.expires_at).to_string(),
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn webhook(kind: &str) -> Value {
+        json!({
+            "kind": kind,
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "name": "my-webhook",
+            "uid": "uid-123",
+        })
+    }
+
+    #[test]
+    fn attestations_as_upstream() {
+        let validating = || webhook("ValidatingWebhookConfiguration");
+        let one = || json!(["https://example.com"]);
+        let pod = json!({"kind": "Pod", "apiVersion": "v1", "name": "my-pod", "uid": "uid-123"});
+        let cases = [
+            (json!({}), ""),
+            (
+                json!({
+                    "audiences": one(),
+                    "boundObjectRef": validating(),
+                    "attestations": {"admissionReviewAPIGroups": ["apps"]},
+                }),
+                "",
+            ),
+            (
+                json!({
+                    "audiences": one(),
+                    "boundObjectRef": validating(),
+                    "attestations": {"admissionReviewAPIGroups": ["*"]},
+                }),
+                "",
+            ),
+            (
+                json!({
+                    "audiences": one(),
+                    "boundObjectRef": validating(),
+                    "attestations": {"admissionReviewAPIGroups": []},
+                }),
+                "spec.attestations[admissionReviewAPIGroups]: Invalid value: []: must specify a \
+                 single value",
+            ),
+            (
+                json!({
+                    "audiences": one(),
+                    "boundObjectRef": validating(),
+                    "attestations": {
+                        "admissionReviewAPIGroups": ["apps"],
+                        "unknownKey": ["value"],
+                    },
+                }),
+                "spec.attestations: Invalid value: {\"admissionReviewAPIGroups\":[\"apps\"],\
+                 \"unknownKey\":[\"value\"]}: webhook bound requests require exactly one \
+                 admissionReviewAPIGroups attestation",
+            ),
+            (
+                json!({
+                    "audiences": one(),
+                    "boundObjectRef": webhook("MutatingWebhookConfiguration"),
+                    "attestations": {"admissionReviewAPIGroups": ["apps", "extensions"]},
+                }),
+                "spec.attestations[admissionReviewAPIGroups]: Invalid value: \
+                 [\"apps\",\"extensions\"]: must specify a single value",
+            ),
+            (
+                json!({
+                    "audiences": one(),
+                    "boundObjectRef": validating(),
+                    "attestations": {"admissionReviewAPIGroups": [""]},
+                }),
+                "spec.attestations[admissionReviewAPIGroups][0]: Invalid value: \"\": may not be \
+                 an empty string",
+            ),
+            (
+                json!({
+                    "boundObjectRef": pod,
+                    "attestations": {"admissionReviewAPIGroups": ["apps"]},
+                }),
+                "spec.attestations: Invalid value: {\"admissionReviewAPIGroups\":[\"apps\"]}: \
+                 attestations may only be specified with a webhook bound object reference",
+            ),
+            (
+                json!({"attestations": {"admissionReviewAPIGroups": ["apps"]}}),
+                "spec.attestations: Invalid value: {\"admissionReviewAPIGroups\":[\"apps\"]}: \
+                 attestations may only be specified with a webhook bound object reference",
+            ),
+            (
+                json!({"audiences": one(), "boundObjectRef": validating()}),
+                "spec.attestations: Invalid value: null: webhook bound requests require exactly \
+                 one admissionReviewAPIGroups attestation",
+            ),
+            (
+                json!({
+                    "audiences": one(),
+                    "boundObjectRef": validating(),
+                    "attestations": {"unknownKey": ["value"]},
+                }),
+                "spec.attestations[unknownKey]: Unsupported value: \"unknownKey\": supported \
+                 values: \"admissionReviewAPIGroups\"",
+            ),
+            (
+                json!({
+                    "audiences": ["https://a.com", "https://b.com"],
+                    "boundObjectRef": validating(),
+                    "attestations": {"admissionReviewAPIGroups": ["apps"]},
+                }),
+                "spec.audiences: Invalid value: [\"https://a.com\",\"https://b.com\"]: must be \
+                 length 1 when bound to a webhook config",
+            ),
+        ];
+        for (mut spec, expected) in cases {
+            spec["expirationSeconds"] = (MIN_EXPIRATION_SECONDS + 1).into();
+            let found = validate(&spec).aggregate().unwrap_or_default();
+            assert_eq!(found, expected, "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_webhook_attests_a_valid_group() {
+        let attested = json!({"admissionReviewAPIGroups": ["Not A Group"]});
+        let errors = validate_attestations(Some(&attested), &Path::new("spec"));
+        let errors: Vec<_> = errors.into_iter().collect();
+        assert!(!errors.is_empty());
+        for error in errors {
+            assert!(error.detail.starts_with("must specify a valid API Group: "));
+        }
+    }
 }

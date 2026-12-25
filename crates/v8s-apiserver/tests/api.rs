@@ -2515,21 +2515,45 @@ async fn service_account_tokens_are_issued_and_accepted() {
         .post(&format!("{accounts}/nobody/token"), &request)
         .await;
     assert_eq!(nobody.status, StatusCode::NOT_FOUND);
-    for metadata in [
-        json!({"name": "another"}),
-        json!({"namespace": "kube-system"}),
-        json!({"uid": "11111111-2222-3333-4444-555555555555"}),
+    for (metadata, code) in [
+        (json!({"name": "another"}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({"namespace": "kube-system"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"uid": "11111111-2222-3333-4444-555555555555"}),
+            StatusCode::CONFLICT,
+        ),
     ] {
         let mismatched = json!({"metadata": metadata, "spec": {"expirationSeconds": 600}});
         let refused = admin
             .post(&format!("{accounts}/robot/token"), &mismatched)
             .await;
-        assert_eq!(
-            refused.status,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{:?}",
-            refused.body
-        );
+        assert_eq!(refused.status, code, "{:?}", refused.body);
+    }
+    let attesting = |reference: Value| {
+        json!({"spec": {
+            "audiences": ["https://example.com"],
+            "boundObjectRef": reference,
+            "attestations": {"admissionReviewAPIGroups": ["apps"]},
+        }})
+    };
+    let webhook = json!({
+        "kind": "ValidatingWebhookConfiguration",
+        "apiVersion": "admissionregistration.k8s.io/v1",
+        "name": "hook",
+    });
+    let unattested = json!({"spec": {"boundObjectRef": {"kind": "ConfigMap", "apiVersion": "v1"}}});
+    for (request, code) in [
+        (attesting(Value::Null), StatusCode::UNPROCESSABLE_ENTITY),
+        (attesting(webhook), StatusCode::BAD_REQUEST),
+        (unattested, StatusCode::BAD_REQUEST),
+    ] {
+        let refused = admin
+            .post(&format!("{accounts}/robot/token"), &request)
+            .await;
+        assert_eq!(refused.status, code, "{:?}", refused.body);
     }
     let named = json!({"metadata": {"name": "robot", "namespace": "default"}, "spec": {}});
     let issued_named = admin.post(&format!("{accounts}/robot/token"), &named).await;

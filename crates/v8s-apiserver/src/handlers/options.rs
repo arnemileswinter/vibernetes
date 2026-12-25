@@ -242,7 +242,15 @@ impl<'a> Query<'a> {
                 );
                 return Err(invalid(KIND, error));
             }
-            (Some("Orphan"), None) | (None, Some(true)) => Some(PropagationPolicy::Orphan),
+            (None, Some(true)) => {
+                let error = Error::invalid(
+                    &Path::new("orphanDependents"),
+                    true,
+                    "is not supported, use propagationPolicy: Orphan",
+                );
+                return Err(invalid(KIND, error));
+            }
+            (Some("Orphan"), None) => Some(PropagationPolicy::Orphan),
             (Some("Background"), None) | (None, Some(false)) => Some(PropagationPolicy::Background),
             (Some("Foreground"), None) => Some(PropagationPolicy::Foreground),
             (Some(other), None) => {
@@ -420,15 +428,33 @@ mod tests {
         );
         assert!(options.dry_run);
 
-        let options = Query("orphanDependents=true&gracePeriodSeconds=3")
+        let options = Query("propagationPolicy=Orphan&gracePeriodSeconds=3")
             .delete(b"")
             .unwrap();
         assert_eq!(options.propagation_policy, Some(PropagationPolicy::Orphan));
         assert_eq!(options.grace_period_seconds, Some(3));
-        assert!(!Query("orphanDependents=true").keeps_no_orphans(b""));
         assert!(Query("orphanDependents=false").keeps_no_orphans(b""));
         assert!(Query("").keeps_no_orphans(br#"{"orphanDependents":false}"#));
         assert!(!Query("").keeps_no_orphans(br#"{"propagationPolicy":"Background"}"#));
+        assert_eq!(
+            Query("orphanDependents=false")
+                .delete(b"")
+                .unwrap()
+                .propagation_policy,
+            Some(PropagationPolicy::Background)
+        );
+        for (query, body) in [
+            ("orphanDependents=true", ""),
+            ("", r#"{"orphanDependents":true}"#),
+        ] {
+            let refused = Query(query).delete(body.as_bytes()).unwrap_err();
+            assert_eq!(refused.code, 422);
+            assert!(
+                refused.message.contains("use propagationPolicy: Orphan"),
+                "{}",
+                refused.message
+            );
+        }
         assert_eq!(
             Query("propagationPolicy=Never")
                 .delete(b"")

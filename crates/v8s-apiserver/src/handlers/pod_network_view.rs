@@ -27,6 +27,9 @@ const STATUS: &[&str] = &["phase", "podIP", "podIPs"];
 /// The group of the credentials that the pod network and the service proxy of a node use.
 const NODE_NETWORKS_GROUP: &str = "system:node-networks";
 
+/// What tells the view of a pod from the pod where both are kept.
+pub(super) const NAME: &str = "pod-network";
+
 /// Whether a list or watch of `resource` by `user` is answered with the view.
 pub(super) fn applies(
     user: &UserInfo,
@@ -185,5 +188,66 @@ mod tests {
             })
         );
         assert_eq!(&of(&Bytes::from_static(b"[")), &Bytes::from_static(b"{}"));
+    }
+
+    #[test]
+    fn the_view_is_a_pod_in_json_and_in_protobuf() {
+        use super::super::protobuf::{Encodings, to_json};
+
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "p", "namespace": "ns", "uid": "u", "resourceVersion": "7",
+                "creationTimestamp": "2020-01-01T00:00:00Z",
+                "labels": {"app": "web"},
+            },
+            "spec": {
+                "nodeName": "n2",
+                "containers": [{
+                    "name": "c", "image": "registry/private:1",
+                    "env": [{"name": "PASSWORD", "value": "hunter2"}],
+                    "ports": [{"name": "http", "containerPort": 80, "protocol": "TCP"}],
+                }],
+                "initContainers": [{"name": "i", "image": "registry/private:2"}],
+            },
+            "status": {"phase": "Running", "podIP": "10.0.0.5", "podIPs": [{"ip": "10.0.0.5"}]},
+        });
+        let stored = Bytes::from(pod.to_string());
+        let view = of(&stored);
+        let shown: Value = serde_json::from_slice(&view).unwrap();
+        // A container without an image is still one: every reader finds name and ports.
+        let read = |pod: &Value| {
+            let container = &pod["spec"]["containers"][0];
+            assert_eq!(pod["metadata"]["name"], "p");
+            assert_eq!(pod["metadata"]["labels"]["app"], "web");
+            assert_eq!(pod["spec"]["nodeName"], "n2");
+            assert_eq!(container["name"], "c");
+            assert_eq!(container["ports"][0]["name"], "http");
+            assert_eq!(container["ports"][0]["containerPort"], 80);
+            assert_eq!(pod["spec"]["initContainers"][0]["name"], "i");
+            assert_eq!(pod["status"]["podIPs"][0]["ip"], "10.0.0.5");
+            assert!(container.get("env").is_none());
+            assert!(!pod.to_string().contains("registry/private"));
+        };
+        read(&shown);
+
+        let encodings = Encodings::default();
+        let viewed = encodings.of_view(NAME);
+        // The stored pod encoded first must not be what the view is answered with.
+        encodings.body(&stored).unwrap();
+        let body = viewed.body(&view).unwrap();
+        let back: Value = serde_json::from_slice(&to_json(&body, ("", "")).unwrap()).unwrap();
+        read(&back);
+        assert_eq!(back["kind"], "Pod");
+        for event in ["ADDED", "MODIFIED", "DELETED"] {
+            encodings.frame(event, &stored).unwrap();
+            let frame = viewed.frame(event, &view).unwrap();
+            assert!(!frame.windows(7).any(|w| w == b"hunter2"), "{event}");
+            assert!(
+                !frame.windows(16).any(|w| w == b"registry/private"),
+                "{event}"
+            );
+        }
     }
 }

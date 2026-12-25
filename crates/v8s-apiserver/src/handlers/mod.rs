@@ -519,12 +519,19 @@ impl Api {
                     registry.linearize().await?;
                 }
                 match registry.list_served(&scope, &options).await {
-                    Ok(mut list) => {
+                    Ok(list) => {
                         let meta = list_meta(&list);
                         if network_view(options.field_selector.as_deref()) {
-                            list.items = list.items.iter().map(pod_network_view::of).collect();
+                            let items = list.items.iter().map(pod_network_view::of).collect();
+                            let encodings = self.encodings.of_view(pod_network_view::NAME);
+                            let rendering = Rendering {
+                                encodings: &encodings,
+                                ..rendering
+                            };
+                            rendering.list(items, &meta)
+                        } else {
+                            rendering.list(list.items, &meta)
                         }
-                        rendering.list(list.items, &meta)
                     }
                     Err(status) => {
                         // An expired continue token is answered with one that still works.
@@ -548,11 +555,13 @@ impl Api {
                 }
                 let timeout = watch_timeout(query.timeout_seconds()?);
                 let mut watch = registry.watch(&scope, &options)?;
+                let mut encodings = self.encodings.clone();
                 if network_view(options.field_selector.as_deref()) {
                     watch.view_through(pod_network_view::of);
+                    encodings = encodings.of_view(pod_network_view::NAME);
                 }
                 let rendering = watch::Rendering {
-                    encodings: self.encodings.clone(),
+                    encodings,
                     registry: registry.clone(),
                     resource: gvr.clone(),
                     output: rendering.output,

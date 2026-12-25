@@ -34,11 +34,13 @@ struct Key {
     resource_version: Box<str>,
     kind: Box<str>,
     form: Form,
+    /// The view the object is served through, which shows another content of the state.
+    view: Option<&'static str>,
 }
 
 impl Key {
     /// `None` for objects that have no identity of their own, as the result of a dry run.
-    fn of(object: &[u8], form: Form) -> Option<Self> {
+    fn of(object: &[u8], form: Form, view: Option<&'static str>) -> Option<Self> {
         let meta = ObjectMeta::from_json(object).ok()?;
         if meta.uid.is_empty() || meta.resource_version.is_empty() {
             return None;
@@ -48,6 +50,7 @@ impl Key {
             resource_version: (*meta.resource_version).into(),
             kind: format!("{}/{}", &*meta.api_version, &*meta.kind).into(),
             form,
+            view,
         })
     }
 }
@@ -61,7 +64,10 @@ struct Kept {
 
 /// Encodings of objects by the state they are in, oldest dropped first.
 #[derive(Clone, Default)]
-pub struct Encodings(Arc<Mutex<Kept>>);
+pub struct Encodings {
+    kept: Arc<Mutex<Kept>>,
+    view: Option<&'static str>,
+}
 
 fn unacceptable() -> Status {
     Status::not_acceptable(&[JSON])
@@ -91,16 +97,25 @@ fn encode_json(object: &[u8]) -> Result<Bytes, Status> {
 }
 
 impl Encodings {
+    /// The encodings of objects served through the view of that name, kept apart from
+    /// those of the objects as stored.
+    pub(super) fn of_view(&self, view: &'static str) -> Self {
+        Self {
+            kept: self.kept.clone(),
+            view: Some(view),
+        }
+    }
+
     fn kept(
         &self,
         object: &[u8],
         form: Form,
         make: impl FnOnce() -> Result<Bytes, Status>,
     ) -> Result<Bytes, Status> {
-        let Some(key) = Key::of(object, form) else {
+        let Some(key) = Key::of(object, form, self.view) else {
             return make();
         };
-        let lock = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let lock = || self.kept.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(found) = lock().entries.get(&key) {
             return Ok(found.clone());
         }
@@ -222,6 +237,31 @@ mod tests {
         let body = encodings.body(&configmap("7")).unwrap();
         let read: Value = serde_json::from_slice(&to_json(&body, ("", "")).unwrap()).unwrap();
         assert_eq!(read["data"]["k"], "v");
+    }
+
+    #[test]
+    fn a_view_of_an_object_is_not_passed_off_as_the_object() {
+        let encodings = Encodings::default();
+        let viewed = encodings.of_view("less");
+        let stored = configmap("7");
+        let mut less: Value = serde_json::from_slice(&stored).unwrap();
+        less.as_object_mut().unwrap().remove("data");
+        let less = serde_json::to_vec(&less).unwrap();
+        let read = |body: &Bytes| -> Value {
+            serde_json::from_slice(&to_json(body, ("", "")).unwrap()).unwrap()
+        };
+
+        let whole = encodings.body(&stored).unwrap();
+        let reduced = viewed.body(&less).unwrap();
+        assert_eq!(read(&whole)["data"]["k"], "v");
+        assert!(read(&reduced).get("data").is_none());
+        assert_eq!(reduced.as_ptr(), viewed.body(&less).unwrap().as_ptr());
+        assert_eq!(read(&encodings.body(&stored).unwrap())["data"]["k"], "v");
+
+        let frame = viewed.frame("MODIFIED", &less).unwrap();
+        assert_ne!(frame, encodings.frame("MODIFIED", &stored).unwrap());
+        let (event, _) = proto::read_frame(&frame).unwrap();
+        assert!(event.windows(reduced.len()).any(|w| w == &reduced[..]));
     }
 
     #[test]

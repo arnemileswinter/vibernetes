@@ -86,7 +86,9 @@ impl Progress {
         self.next = self.next.max(index.saturating_add(1));
         while self.inflight.front().is_some_and(|sent| sent.0 <= index) {
             if let Some(sent) = self.inflight.pop_front() {
-                self.inflight_bytes -= sent.1;
+                // Every message in flight was added when it was sent; an underflow is a
+            // broken window and is to fail loudly.
+            self.inflight_bytes -= sent.1;
             }
         }
     }

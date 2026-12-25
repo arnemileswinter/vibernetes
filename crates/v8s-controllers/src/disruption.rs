@@ -405,7 +405,7 @@ pub fn check_and_decrement(
     if dry_run {
         return Ok(());
     }
-    status.disruptions_allowed = Some(allowed - 1);
+    status.disruptions_allowed = Some(allowed.saturating_sub(1));
     if allowed == 1 {
         update_disruption_allowed_condition(status, now);
     }

@@ -481,6 +481,8 @@ impl Writer {
             };
             if self.shared.is_volatile(key) {
                 let size = |v: &Option<Value>| v.as_ref().map_or(0, |v| key.len() + v.bytes.len());
+                // What leaves was counted when it came: an underflow here is a count
+                // gone wrong and is to stop the writer, not to be smoothed over.
                 volatile_bytes = volatile_bytes - size(&previous) + size(&current);
             }
             let stored = |bytes: &Bytes| match self.shared.sealer_for(key) {

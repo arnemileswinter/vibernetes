@@ -314,6 +314,11 @@ impl Schedule {
     }
 
     /// The first activation after `after`, or [`NEVER`].
+    ///
+    /// Every instant the calendar arithmetic of this module and of the zones works on
+    /// comes in here, as a `Timestamp`: within ten thousand years of the epoch, with
+    /// zone offsets of 32 bits and a search that gives up five years on. None of it
+    /// can leave 64 bits, so it is written unchecked.
     pub(super) fn next(&self, after: Timestamp) -> Timestamp {
         let second = after.as_second() - i64::from(after.subsec_nanosecond() < 0);
         let next = match self {

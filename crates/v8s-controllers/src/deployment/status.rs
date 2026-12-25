@@ -124,10 +124,10 @@ pub(super) fn deployment_timed_out(
 /// Terminating pods over all ReplicaSets; unknown as soon as one that has been observed
 /// does not report them.
 fn terminating_replicas(sets: &[&ReplicaSet]) -> Option<i32> {
-    let mut total = 0;
+    let mut total = 0i32;
     for set in sets {
         match set.status.terminating_replicas {
-            Some(terminating) => total += terminating,
+            Some(terminating) => total = total.saturating_add(terminating),
             None if set.status.observed_generation == 0 => {}
             None => return None,
         }
@@ -150,7 +150,7 @@ pub(super) fn calculate_status(
         updated_replicas: new.map_or(0, |set| set.status.replicas),
         ready_replicas: all.iter().map(|set| set.status.ready_replicas).sum(),
         available_replicas: available,
-        unavailable_replicas: (total - available).max(0),
+        unavailable_replicas: total.saturating_sub(available).max(0),
         terminating_replicas: terminating_replicas(all),
         conditions: deployment.status.conditions.clone(),
         collision_count: deployment.status.collision_count,

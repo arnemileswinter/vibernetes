@@ -371,10 +371,10 @@ impl Zone {
             header = Header::read(&mut cursor)?;
         }
         let width = if wide { 8 } else { 4 };
-        let times = cursor.take(header.times * width)?;
+        let times = cursor.take(header.times.checked_mul(width)?)?;
         let indices = cursor.take(header.times)?;
         let types: Vec<LocalType> = cursor
-            .take(header.types * 6)?
+            .take(header.types.checked_mul(6)?)?
             .as_chunks::<6>()
             .0
             .iter()
@@ -402,12 +402,13 @@ impl Zone {
                 Some((at, *index))
             })
             .collect::<Option<_>>()?;
-        cursor.take(
-            header.characters
-                + header.leaps * (width + 4)
-                + header.standard_indicators
-                + header.utc_indicators,
-        )?;
+        let rest = header
+            .leaps
+            .checked_mul(width + 4)?
+            .checked_add(header.characters)?
+            .checked_add(header.standard_indicators)?
+            .checked_add(header.utc_indicators)?;
+        cursor.take(rest)?;
         let rule = match cursor.0 {
             [b'\n', rule @ .., b'\n'] if !rule.is_empty() => Rule::parse(rule),
             _ => None,

@@ -700,7 +700,7 @@ fn replica_set_proportion(
         return 0;
     }
     let fraction = replica_set_fraction(set, deployment);
-    let allowed = to_add - added;
+    let allowed = to_add.saturating_sub(added);
     if to_add > 0 {
         fraction.min(allowed)
     } else {
@@ -727,17 +727,17 @@ pub(super) fn proportional_sizes(
         Ordering::Less => sets.sort_by(|a, b| by_size_older(a, b)),
         Ordering::Equal => {}
     }
-    let mut added = 0;
+    let mut added = 0i32;
     let mut sizes: Vec<(String, i32)> = Vec::with_capacity(sets.len());
     for set in &sets {
         let proportion = replica_set_proportion(set, deployment, to_add, added);
-        sizes.push((set.name.clone(), set.spec.replicas + proportion));
-        added += proportion;
+        sizes.push((set.name.clone(), set.spec.replicas.saturating_add(proportion)));
+        added = added.saturating_add(proportion);
     }
     if to_add != 0
         && let Some(first) = sizes.first_mut()
     {
-        first.1 = (first.1 + to_add - added).max(0);
+        first.1 = first.1.saturating_add(to_add).saturating_sub(added).max(0);
     }
     sizes
 }
@@ -759,7 +759,7 @@ pub(super) fn cleanup_unhealthy_replicas(
 ) -> Vec<(String, i32)> {
     let mut sets = old.to_vec();
     sets.sort_by(|a, b| by_creation(a, b));
-    let mut total = 0;
+    let mut total = 0i32;
     let mut scaled = Vec::new();
     for set in sets {
         if total >= max_cleanup {
@@ -768,12 +768,14 @@ pub(super) fn cleanup_unhealthy_replicas(
         if set.spec.replicas == 0 || set.spec.replicas == set.status.available_replicas {
             continue;
         }
-        let down = (max_cleanup - total).min(set.spec.replicas - set.status.available_replicas);
+        let down = max_cleanup
+            .saturating_sub(total)
+            .min(set.spec.replicas.saturating_sub(set.status.available_replicas));
         if down < 0 {
             continue;
         }
-        total += down;
-        scaled.push((set.name.clone(), set.spec.replicas - down));
+        total = total.saturating_add(down);
+        scaled.push((set.name.clone(), set.spec.replicas.saturating_sub(down)));
     }
     scaled
 }
@@ -791,7 +793,7 @@ pub(super) fn scale_down_old_replica_sets(
     let mut sets = old.to_vec();
     sets.sort_by(|a, b| by_creation(a, b));
     let budget = available - min_available;
-    let mut total = 0;
+    let mut total = 0i32;
     let mut scaled = Vec::new();
     for set in sets {
         if total >= budget {
@@ -800,9 +802,9 @@ pub(super) fn scale_down_old_replica_sets(
         if set.spec.replicas == 0 {
             continue;
         }
-        let down = set.spec.replicas.min(budget - total);
-        total += down;
-        scaled.push((set.name.clone(), set.spec.replicas - down));
+        let down = set.spec.replicas.min(budget.saturating_sub(total));
+        total = total.saturating_add(down);
+        scaled.push((set.name.clone(), set.spec.replicas.saturating_sub(down)));
     }
     scaled
 }
@@ -816,7 +818,9 @@ pub(super) fn max_scale_down(
 ) -> i32 {
     let min_available = deployment.spec.replicas - deployment.max_unavailable();
     let new_unavailable = new.spec.replicas - new.status.available_replicas;
-    spec_replicas(all.iter().copied()) - min_available - new_unavailable
+    spec_replicas(all.iter().copied())
+        .saturating_sub(min_available)
+        .saturating_sub(new_unavailable)
 }
 
 /// `<deployment>-<hash>`, the Deployment's name cut so that the result is a valid name.

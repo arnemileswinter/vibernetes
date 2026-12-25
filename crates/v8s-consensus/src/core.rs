@@ -16,7 +16,7 @@ use bytes::Bytes;
 use self::log::Log;
 use self::progress::{Flow, Leader, Progress, Read, Snap};
 use crate::entry::{Entry, Index, Member, Membership, NodeId, Payload, SnapshotMeta, Term};
-use crate::message::Message;
+use crate::message::{MAX_TERM, Message};
 
 /// Protocol constants. Times are milliseconds on the caller's monotonic clock.
 #[derive(Clone, Debug)]
@@ -515,6 +515,9 @@ impl Raft {
 
     pub fn step(&mut self, now: u64, from: NodeId, message: Message, out: &mut Vec<Effect>) {
         self.now = now;
+        if message.term().is_some_and(|term| term > MAX_TERM) {
+            return;
+        }
         self.on_message(from, message, out);
         self.flush(out);
     }
@@ -1001,6 +1004,9 @@ impl Raft {
     fn campaign(&mut self, pre: bool, transfer: bool, out: &mut Vec<Effect>) {
         self.leader = None;
         self.reset_election();
+        if self.term >= MAX_TERM {
+            return;
+        }
         if pre {
             self.role = Role::PreCandidate;
             self.votes = BTreeSet::from([self.cfg.id]);

@@ -3,6 +3,12 @@ use bytes::Bytes;
 use crate::entry::{Entry, Index, SnapshotMeta, Term};
 use crate::wire::{Reader, WireError, Writer};
 
+/// No server follows a term beyond this one. Terms grow by one per
+/// election, so none is reached honestly; a message that names a higher
+/// one is dropped, or the term it forced on the cluster could never be
+/// outbid again.
+pub const MAX_TERM: Term = 1 << 62;
+
 /// What servers say to each other. The sender is known from the connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -261,7 +267,26 @@ impl Message {
             _ => return Err(WireError::Invalid("message kind")),
         };
         r.end()?;
+        if message.term().is_some_and(|term| term > MAX_TERM) {
+            return Err(WireError::Invalid("term"));
+        }
         Ok(message)
+    }
+
+    /// The term the sender says it is in, for messages that carry one.
+    pub fn term(&self) -> Option<Term> {
+        match self {
+            Self::Vote { term, .. }
+            | Self::VoteReply { term, .. }
+            | Self::Append { term, .. }
+            | Self::AppendReply { term, .. }
+            | Self::Heartbeat { term, .. }
+            | Self::HeartbeatReply { term, .. }
+            | Self::Snapshot { term, .. }
+            | Self::SnapshotReply { term, .. }
+            | Self::TimeoutNow { term } => Some(*term),
+            _ => None,
+        }
     }
 
     /// Payload bytes, for bounding queues.
@@ -278,6 +303,22 @@ impl Message {
 mod tests {
     use super::*;
     use crate::entry::{Membership, Payload};
+
+    #[test]
+    fn a_term_no_election_reaches_is_refused() {
+        let reply = |term| Message::AppendReply {
+            term,
+            success: false,
+            index: 0,
+            hint: 0,
+        };
+        let within = Bytes::from(reply(MAX_TERM).encode());
+        assert_eq!(Message::decode(within), Ok(reply(MAX_TERM)));
+        for term in [MAX_TERM + 1, u64::MAX] {
+            let beyond = Bytes::from(reply(term).encode());
+            assert_eq!(Message::decode(beyond), Err(WireError::Invalid("term")));
+        }
+    }
 
     #[test]
     fn every_message_round_trips() {

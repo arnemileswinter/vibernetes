@@ -352,6 +352,7 @@ pub(super) fn set_defaults(object: &mut Value, mutating: bool) {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use v8s_cel::ResultType;
 
     use super::super::admissionregistration::{ExpressionError, ExpressionSite, ExpressionUse};
     use super::*;
@@ -810,11 +811,14 @@ mod tests {
         assert_eq!(update(&old, &old).len(), 1);
     }
 
-    fn refuse_all(site: &ExpressionSite<'_>, expression: &str) -> Result<(), ExpressionError> {
+    fn refuse_all(
+        site: &ExpressionSite<'_>,
+        expression: &str,
+    ) -> Result<ResultType, ExpressionError> {
         assert_eq!(site.usage, ExpressionUse::MatchCondition);
         assert!(!site.has_params && site.variables.is_empty());
         match (site.stored, expression) {
-            (true, _) => Ok(()),
+            (true, _) => Ok(ResultType::default()),
             (false, "internal") => Err(ExpressionError::Internal("broken".to_owned())),
             (false, _) => Err(ExpressionError::Invalid("compilation failed".to_owned())),
         }

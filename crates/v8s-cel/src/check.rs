@@ -8,13 +8,40 @@ use crate::ast::{Expr, Node};
 use crate::functions::{self, Known, Libraries};
 use crate::interp::type_ident;
 use crate::reserved;
+use crate::types::{ResultType, Ty};
 
 #[derive(Debug, Clone)]
 pub(crate) enum Declared<'s> {
     Dyn,
     Schema(Schema<'s>),
+    /// Of a type that only matters to the type checker.
+    Typed(Ty<'s>),
     /// Lazily evaluated fields, as `variables.<name>`.
-    Lazy(Vec<String>),
+    Lazy(Vec<(String, ResultType)>),
+}
+
+/// The name of a schema's type where the schema has none.
+const ANONYMOUS: &str = "selfType";
+
+/// The type of values of the schema.
+pub(crate) fn schema_type(schema: Schema<'_>) -> Ty<'_> {
+    let name = Some(schema.name()).filter(|name| !name.is_empty());
+    Ty::of_schema(schema, name.unwrap_or(ANONYMOUS).to_owned())
+}
+
+impl<'s> Declared<'s> {
+    pub fn ty(&self) -> Ty<'s> {
+        match self {
+            Self::Dyn => Ty::Dyn,
+            Self::Schema(schema) => schema_type(*schema),
+            Self::Typed(ty) => ty.clone(),
+            Self::Lazy(fields) => Ty::variables(
+                fields
+                    .iter()
+                    .map(|(name, result)| (name.clone(), result.of_variable())),
+            ),
+        }
+    }
 }
 
 pub(crate) struct Checker<'e, 's> {
@@ -29,7 +56,7 @@ pub(crate) struct Checker<'e, 's> {
 const JSON_PATCH_FIELDS: [&str; 4] = ["op", "from", "path", "value"];
 
 /// Handled by the evaluator, not by a function.
-const BUILT_IN: [&str; 6] = [
+pub(crate) const BUILT_IN: [&str; 6] = [
     "_&&_",
     "_||_",
     "_?_:_",
@@ -38,13 +65,13 @@ const BUILT_IN: [&str; 6] = [
     "_[?_]",
 ];
 
-fn undeclared(name: &str) -> String {
-    format!("undeclared reference to '{name}' (in container '')")
+pub(crate) fn undeclared(name: &str) -> String {
+    format!("undeclared reference to '{name}'")
 }
 
 /// `a.b.c` as a dotted name and its first segment, when the node is nothing but
 /// identifiers.
-fn qualified(node: &Node) -> Option<(String, &str)> {
+pub(crate) fn qualified(node: &Node) -> Option<(String, &str)> {
     match &node.expr {
         Expr::Ident(name) => Some((name.clone(), name)),
         Expr::Select {
@@ -104,13 +131,14 @@ impl<'e, 's> Checker<'e, 's> {
         match &mut node.expr {
             Expr::Literal(_) => None,
             Expr::Ident(name) => {
-                let name = name.strip_prefix('.').unwrap_or(name);
+                // A leading dot passes over the variables of comprehensions.
                 if self.scope.iter().any(|bound| bound == name) {
                     return None;
                 }
+                let name = name.strip_prefix('.').unwrap_or(name);
                 match self.declared(name) {
                     Some(Declared::Schema(schema)) => Some(*schema),
-                    Some(Declared::Dyn) => None,
+                    Some(Declared::Dyn | Declared::Typed(_)) => None,
                     Some(Declared::Lazy(_)) => {
                         self.problem(id, format!("'{name}' can only be used through its fields"));
                         None
@@ -128,7 +156,7 @@ impl<'e, 's> Checker<'e, 's> {
                     && !self.scope.iter().any(|bound| bound == name)
                     && let Some(Declared::Lazy(fields)) = self.declared(name)
                 {
-                    if !fields.iter().any(|known| known == field) {
+                    if !fields.iter().any(|(known, _)| known == field) {
                         self.problem(id, format!("undefined field '{field}'"));
                     }
                     return None;

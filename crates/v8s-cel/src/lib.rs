@@ -5,6 +5,7 @@
 mod ast;
 mod check;
 mod cost;
+mod declarations;
 pub mod device;
 mod engine;
 mod error;
@@ -13,8 +14,14 @@ mod estimate;
 mod functions;
 mod inspect;
 mod interp;
+mod literals;
+mod overloads;
 mod reserved;
+pub mod rule;
 mod time;
+mod typecheck;
+mod types;
+mod unify;
 mod value;
 
 use v8s_api::schema::Schema;
@@ -24,11 +31,14 @@ pub use crate::error::{CompileError, EvalError};
 pub use crate::functions::{AccessCheck, Authorizer, Decision, ResourceTarget, Target};
 pub use crate::interp::{Activation, LazyVariables};
 pub use crate::reserved::RESERVED;
+pub use crate::types::ResultType;
 pub use crate::value::{Key, MapValue, NotJson, ObjectValue, Value};
 
 use crate::ast::Node;
-use crate::check::{Checker, Declared};
+use crate::check::{Checker, Declared, schema_type};
 use crate::functions::Libraries;
+use crate::typecheck::TypeChecker;
+use crate::types::{Sig, Ty};
 
 /// Bytes of source an expression may have.
 pub const MAX_EXPRESSION_LENGTH: usize = 16 * 1024;
@@ -45,6 +55,9 @@ const COMPILE_STACK: usize = 32 * 1024 * 1024;
 /// contained: [`Env::compile`] reports it as a compile error.
 pub const COMPILER_THREAD: &str = "cel-compile";
 
+/// Problems a message lists; it repeats the expression for each.
+const MAX_PROBLEMS: usize = 100;
+
 /// What a declared variable holds.
 #[derive(Debug, Clone, Copy)]
 pub enum Type<'s> {
@@ -53,6 +66,12 @@ pub enum Type<'s> {
     /// A value of that schema; unknown fields are compile errors. Bind it with
     /// [`Value::from_json_typed`].
     Schema(Schema<'s>),
+    /// An optional of a value of that schema.
+    OptionalSchema(Schema<'s>),
+    /// `request` in admission policies and match conditions.
+    AdmissionRequest,
+    /// `namespaceObject` in admission policies.
+    Namespace,
 }
 
 /// What expressions may name: variables, and the libraries that are not always on.
@@ -78,6 +97,9 @@ impl<'s> Env<'s> {
         let declared = match kind {
             Type::Dyn => Declared::Dyn,
             Type::Schema(schema) => Declared::Schema(schema),
+            Type::OptionalSchema(schema) => Declared::Typed(Ty::optional(schema_type(schema))),
+            Type::AdmissionRequest => Declared::Typed(declarations::ADMISSION_REQUEST.ty()),
+            Type::Namespace => Declared::Typed(declarations::NAMESPACE.ty()),
         };
         self.declare(name, declared);
         self
@@ -86,24 +108,39 @@ impl<'s> Env<'s> {
     /// Declares a variable whose fields are expressions evaluated on first use, as
     /// `variables` in admission policies. Bind it with [`Activation::bind_lazy`].
     #[must_use]
-    pub fn lazy_variables<I>(mut self, name: &str, fields: I) -> Self
+    pub fn lazy_variables<I>(self, name: &str, fields: I) -> Self
     where
         I: IntoIterator,
         I::Item: Into<String>,
     {
-        let fields = fields.into_iter().map(Into::into).collect();
-        self.declare(name, Declared::Lazy(fields));
+        let untyped = |field: I::Item| (field.into(), ResultType::default());
+        self.typed_variables(name, fields.into_iter().map(untyped))
+    }
+
+    /// As [`Self::lazy_variables`], with what each expression evaluates to.
+    #[must_use]
+    pub fn typed_variables(
+        mut self,
+        name: &str,
+        fields: impl IntoIterator<Item = (String, ResultType)>,
+    ) -> Self {
+        self.declare(name, Declared::Lazy(fields.into_iter().collect()));
         self
     }
 
-    /// Declares the `authorizer` variable and its functions.
+    /// Declares the `authorizer` variable and its functions, and
+    /// `authorizer.requestResource`.
     #[must_use]
     pub fn authorizer(mut self, enabled: bool) -> Self {
         self.libraries.authz = enabled;
-        self.variables.retain(|(name, _)| name != "authorizer");
-        if enabled {
-            self.variables
-                .push(("authorizer".to_owned(), Declared::Dyn));
+        for (name, sig) in [
+            ("authorizer", overloads::AUTHORIZER),
+            ("authorizer.requestResource", overloads::RESOURCE_CHECK),
+        ] {
+            self.variables.retain(|(existing, _)| existing != name);
+            if enabled {
+                self.declare_as(name, sig);
+            }
         }
         self
     }
@@ -132,17 +169,36 @@ impl<'s> Env<'s> {
         self
     }
 
+    pub(crate) fn declare_as(&mut self, name: &str, sig: Sig) {
+        self.declare(name, Declared::Typed(sig.ty()));
+    }
+
     fn declare(&mut self, name: &str, declared: Declared<'s>) {
         self.variables.retain(|(existing, _)| existing != name);
         self.variables.push((name.to_owned(), declared));
     }
 
-    /// Parses and checks an expression.
+    /// Parses an expression that is in use already. Types are left to its evaluation:
+    /// one that was stored by other rules than [`Self::check`] has now still works.
     ///
     /// # Errors
     /// Syntax errors, names and functions the environment does not declare, and
     /// expressions that are too long or nested too deeply.
     pub fn compile(&self, source: &str) -> Result<Program, CompileError> {
+        self.on_own_stack(source, false)
+    }
+
+    /// Parses an expression that is about to be stored and checks its types, as
+    /// upstream's API server does; [`Program::result_type`] is known then.
+    ///
+    /// # Errors
+    /// Those of [`Self::compile`], values used as what they are not, and literals that
+    /// no evaluation accepts.
+    pub fn check(&self, source: &str) -> Result<Program, CompileError> {
+        self.on_own_stack(source, true)
+    }
+
+    fn on_own_stack(&self, source: &str, typed: bool) -> Result<Program, CompileError> {
         if source.len() > MAX_EXPRESSION_LENGTH {
             return Err(CompileError {
                 message: format!(
@@ -161,39 +217,36 @@ impl<'s> Env<'s> {
             std::thread::Builder::new()
                 .name(COMPILER_THREAD.to_owned())
                 .stack_size(COMPILE_STACK)
-                .spawn_scoped(scope, || self.compile_here(source))
+                .spawn_scoped(scope, || self.compile_here(source, typed))
                 .map_err(|_| failed("the compiler could not start"))?
                 .join()
                 .map_err(|_| failed("the compiler failed"))?
         })
     }
 
-    fn compile_here(&self, source: &str) -> Result<Program, CompileError> {
+    fn compile_here(&self, source: &str, typed: bool) -> Result<Program, CompileError> {
         let mut parsed = engine::Parser::new(self.bindings)
             .parse(source, MAX_DEPTH)
             .map_err(|message| CompileError { message })?;
         if self.escaped_names {
             escape::resolve(&mut parsed.root);
         }
+        let mut result = ResultType::default();
+        if typed {
+            let checker = TypeChecker::new(&self.variables, self.libraries, self.mutation);
+            let (ty, types) = checker
+                .check(&parsed.root)
+                .map_err(|problems| refusal(&parsed, source, &problems))?;
+            let problems = literals::check(&parsed.root, &types);
+            if !problems.is_empty() {
+                return Err(refusal(&parsed, source, &problems));
+            }
+            result = ResultType::of(&ty);
+        }
         let mut checker = Checker::new(&self.variables, self.libraries, self.mutation);
         let schema = checker.node(&mut parsed.root);
         if !checker.problems.is_empty() {
-            let message = checker
-                .problems
-                .iter()
-                .map(|(id, problem)| {
-                    let (line, column) = parsed.position(*id);
-                    let text = source.lines().nth(line - 1).unwrap_or("");
-                    let pointer: String = text
-                        .chars()
-                        .take(column - 1)
-                        .map(|c| if c == '\t' { '\t' } else { '.' })
-                        .collect();
-                    format!("ERROR: <input>:{line}:{column}: {problem}\n | {text}\n | {pointer}^")
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            return Err(CompileError { message });
+            return Err(refusal(&parsed, source, &checker.problems));
         }
         let max_cost = estimate::Estimator::new(&self.variables).max_cost(&parsed.root);
         let typed = self
@@ -207,7 +260,43 @@ impl<'s> Env<'s> {
             root: parsed.root,
             libraries: self.libraries,
             max_cost,
+            result,
         })
+    }
+}
+
+/// The problems of an expression, found by node, as cel-go prints them.
+fn refusal(parsed: &engine::Parsed, source: &str, problems: &[(u64, String)]) -> CompileError {
+    let mut placed: Vec<_> = problems
+        .iter()
+        .map(|(id, problem)| (parsed.position(*id), problem))
+        .collect();
+    placed.sort_by_key(|(position, _)| *position);
+    let mut blocks: Vec<String> = placed
+        .iter()
+        .take(MAX_PROBLEMS)
+        .map(|((line, column), problem)| {
+            let text = source.lines().nth(line - 1).unwrap_or("");
+            let text = text.replace('\t', " ");
+            let mut chars = text.chars();
+            let before = chars.by_ref().take(column - 1);
+            let dots: String = before
+                .map(|c| if c.is_ascii() { '.' } else { '．' })
+                .collect();
+            let pointer = if chars.next().is_none_or(|c| c.is_ascii()) {
+                '^'
+            } else {
+                '＾'
+            };
+            format!("ERROR: <input>:{line}:{column}: {problem}\n | {text}\n | {dots}{pointer}")
+        })
+        .collect();
+    if placed.len() > MAX_PROBLEMS {
+        let more = placed.len() - MAX_PROBLEMS;
+        blocks.push(format!("{more} more errors were truncated"));
+    }
+    CompileError {
+        message: blocks.join("\n"),
     }
 }
 
@@ -220,6 +309,7 @@ pub struct Program {
     root: Node,
     libraries: Libraries,
     max_cost: u64,
+    result: ResultType,
 }
 
 /// How often a value of the schema fits into one request: what the cost of a rule on
@@ -248,6 +338,12 @@ impl Program {
     #[must_use]
     pub fn reads(&self, variable: &str, field: &str) -> bool {
         inspect::reads(&self.root, variable, field)
+    }
+
+    /// What the expression evaluates to: `dyn` unless [`Env::check`] compiled it.
+    #[must_use]
+    pub const fn result_type(&self) -> &ResultType {
+        &self.result
     }
 
     /// Evaluates against the bindings, spending from the budget. Runs on the caller's

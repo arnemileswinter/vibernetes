@@ -1,13 +1,15 @@
 //! `x-kubernetes-validations`: CEL rules of a schema, checked when a definition is
 //! written and evaluated on every write of a custom resource.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::Value;
 use v8s_api::schema::{Correlated, Kind, OwnedSchema, Schema};
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
-use v8s_cel::{Activation, Budget, CompileError, Env, EvalError, Program, RUNTIME_BUDGET, Type};
+use v8s_cel::rule::{self, OldSelf, Part, env};
+use v8s_cel::{Activation, Budget, CompileError, EvalError, Program, RUNTIME_BUDGET};
 
 use super::cel_schema::{self, Place, escape, visible};
 use super::field_path::{self, Brackets};
@@ -20,41 +22,48 @@ const MAX_MESSAGE_BYTES: usize = 5 * 1024;
 
 const NOT_TYPED: &str = "failed to convert to declType for CEL validation rules";
 
-/// What `oldSelf` is in an expression.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OldSelf {
-    Undeclared,
-    /// The old value; without one the rule does not apply.
-    Value,
-    /// An optional, empty without an old value: `optionalOldSelf`.
-    Optional,
-}
-
-impl OldSelf {
-    fn declared(optional: bool) -> Self {
-        if optional {
-            Self::Optional
-        } else {
-            Self::Value
-        }
-    }
-}
-
-fn env(schema: Schema<'_>, old_self: OldSelf) -> Env<'_> {
-    let env = Env::new().variable("self", Type::Schema(schema));
-    match old_self {
-        OldSelf::Undeclared => env,
-        OldSelf::Value => env.variable("oldSelf", Type::Schema(schema)),
-        OldSelf::Optional => env.variable("oldSelf", Type::Dyn),
-    }
-}
-
 fn refusal(error: &CompileError) -> String {
     format!("compilation failed: {}", error.message)
 }
 
+fn declared(optional_old_self: bool) -> OldSelf {
+    if optional_old_self {
+        OldSelf::Optional
+    } else {
+        OldSelf::Value
+    }
+}
+
 /// Checks rules against the schema node they are written on.
-pub struct CelRules;
+#[derive(Default)]
+pub struct CelRules {
+    /// The expressions of the stored definition: their types are not checked again.
+    stored: BTreeSet<String>,
+}
+
+impl CelRules {
+    /// The check for an update of the definition.
+    pub fn replacing(old: &Value) -> Self {
+        let mut rules = Self::default();
+        rules.collect(old);
+        rules
+    }
+
+    fn collect(&mut self, value: &Value) {
+        match value {
+            Value::Object(fields) => {
+                let rules = fields.get("x-kubernetes-validations");
+                for rule in rules.and_then(Value::as_array).into_iter().flatten() {
+                    self.stored.insert(text(rule, "rule"));
+                    self.stored.insert(text(rule, "messageExpression"));
+                }
+                fields.values().for_each(|value| self.collect(value));
+            }
+            Value::Array(items) => items.iter().for_each(|value| self.collect(value)),
+            _ => {}
+        }
+    }
+}
 
 impl RuleChecker for CelRules {
     fn check(
@@ -75,13 +84,23 @@ impl RuleChecker for CelRules {
             max_cost: program.max_cost(),
             max_cardinality: v8s_cel::max_cardinality(owned.root()),
         };
-        if !is_message && let Ok(program) = env(owned.root(), OldSelf::Undeclared).compile(rule) {
+        let part = if is_message {
+            Part::MessageExpression
+        } else {
+            Part::Rule
+        };
+        let compile = |old_self: OldSelf| {
+            if self.stored.contains(rule) {
+                let program = env(owned.root(), old_self).compile(rule);
+                program.map_err(|error| refusal(&error))
+            } else {
+                rule::check(owned.root(), old_self, part, rule)
+            }
+        };
+        if !is_message && let Ok(program) = compile(OldSelf::Undeclared) {
             return Ok(info(&program, false));
         }
-        match env(owned.root(), OldSelf::declared(optional_old_self)).compile(rule) {
-            Ok(program) => Ok(info(&program, !is_message)),
-            Err(error) => Err(refusal(&error)),
-        }
+        compile(declared(optional_old_self)).map(|program| info(&program, !is_message))
     }
 }
 
@@ -137,7 +156,7 @@ fn compile_rule(rule: &Value, holder: &Value, schema: Option<Schema<'_>>) -> Opt
         return None;
     }
     let optional_old_self = rule.get("optionalOldSelf").and_then(Value::as_bool) == Some(true);
-    let old_self = OldSelf::declared(optional_old_self);
+    let old_self = declared(optional_old_self);
     let (program, uses_old_self) = match schema {
         Some(schema) => match env(schema, OldSelf::Undeclared).compile(&source) {
             Ok(program) => (Ok(program), false),

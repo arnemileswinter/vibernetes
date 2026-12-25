@@ -9,6 +9,7 @@ use v8s_api::meta::validation::{
 };
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::{Map, Value};
+use v8s_cel::ResultType;
 
 use super::access::{default_to, existing_mut, field, list, list_mut, string, strings};
 use super::apimachinery::{label_selector, qualified_name};
@@ -55,11 +56,15 @@ pub struct ExpressionSite<'a> {
     pub usage: ExpressionUse,
     /// The policy declares a parameter kind, so `params` is in scope.
     pub has_params: bool,
-    /// The policy's variables declared before this expression, in order.
-    pub variables: &'a [&'a str],
+    /// The policy's variables declared before this expression, in order, and what they
+    /// evaluate to.
+    pub variables: &'a [(&'a str, ResultType)],
     /// The stored object already holds this expression: what it was once accepted with
     /// stays acceptable.
     pub stored: bool,
+    /// The stored object holds it in the same kind of place, but that is no reason for
+    /// upstream to accept it unseen: what it names is checked, its types are not.
+    pub kept: bool,
 }
 
 /// Why an expression was not accepted.
@@ -70,8 +75,8 @@ pub enum ExpressionError {
     Internal(String),
 }
 
-/// Compiles one expression for the place it stands in.
-pub type ExpressionCheck = fn(&ExpressionSite<'_>, &str) -> Result<(), ExpressionError>;
+/// Compiles one expression for the place it stands in and tells what it evaluates to.
+pub type ExpressionCheck = fn(&ExpressionSite<'_>, &str) -> Result<ResultType, ExpressionError>;
 
 static EXPRESSION_CHECK: OnceLock<ExpressionCheck> = OnceLock::new();
 
@@ -118,62 +123,75 @@ fn collect_expressions<'a>(old: &'a Value, keys: &[&str], found: &mut BTreeSet<&
 }
 
 impl Options<'_> {
-    /// Whether the stored object holds `expression` under one of `keys` below `pointer`.
-    fn is_stored(&self, pointer: &str, keys: &[&str], expression: &str) -> bool {
-        let mut found = BTreeSet::new();
-        if let Some(old) = self.old.and_then(|old| old.pointer(pointer)) {
-            collect_expressions(old, keys, &mut found);
+    /// Whether the stored object's expressions of the kind are accepted unseen and hold
+    /// `expression`, and whether it holds `expression` in such a place at all.
+    fn holds(&self, usage: ExpressionUse, expression: &str) -> (bool, bool) {
+        let Some(old) = self.old else {
+            return (false, false);
+        };
+        let mut held = BTreeSet::new();
+        let mut collect = |pointer: &str, key: &str| {
+            if let Some(old) = old.pointer(pointer) {
+                collect_expressions(old, &[key], &mut held);
+            }
+        };
+        match usage {
+            ExpressionUse::MatchCondition => collect_match_conditions(old, &mut held),
+            ExpressionUse::Validation | ExpressionUse::Variable => {
+                collect("/spec/validations", "expression");
+            }
+            ExpressionUse::MessageExpression => collect("/spec/validations", "messageExpression"),
+            ExpressionUse::AuditAnnotation => collect("/spec/auditAnnotations", "valueExpression"),
+            ExpressionUse::ApplyConfiguration | ExpressionUse::JsonPatch => {
+                collect("/spec/mutations", "expression");
+            }
         }
-        found.contains(expression)
+        let stored = usage != ExpressionUse::JsonPatch && held.contains(expression);
+        if usage == ExpressionUse::Variable
+            && let Some(variables) = old.pointer("/spec/variables")
+        {
+            collect_expressions(variables, &["expression"], &mut held);
+        }
+        let kept = held.iter().any(|held| held.trim() == expression.trim());
+        (stored, kept)
     }
 
     /// Compiles `expression`, if a check is installed, and reports at `path`.
     pub(super) fn compile(
         &self,
         usage: ExpressionUse,
-        variables: &[&str],
+        variables: &[(&str, ResultType)],
         expression: &str,
         path: &Path,
     ) -> ErrorList {
+        let result = self.result_type(usage, variables, expression, path);
+        result.err().into_iter().collect()
+    }
+
+    /// As [`Self::compile`]; the type is `dyn` where it is not known.
+    fn result_type(
+        &self,
+        usage: ExpressionUse,
+        variables: &[(&str, ResultType)],
+        expression: &str,
+        path: &Path,
+    ) -> Result<ResultType, Error> {
         let Some(check) = self.check else {
-            return ErrorList::new();
+            return Ok(ResultType::default());
         };
-        let (pointer, keys): (&str, &[&str]) = match usage {
-            ExpressionUse::MatchCondition => ("", &["expression"][..]),
-            ExpressionUse::Validation | ExpressionUse::Variable => {
-                ("/spec/validations", &["expression"][..])
-            }
-            ExpressionUse::MessageExpression => ("/spec/validations", &["messageExpression"][..]),
-            ExpressionUse::AuditAnnotation => ("/spec/auditAnnotations", &["valueExpression"][..]),
-            ExpressionUse::ApplyConfiguration | ExpressionUse::JsonPatch => {
-                ("/spec/mutations", &["expression"][..])
-            }
-        };
-        let stored = match usage {
-            ExpressionUse::MatchCondition => {
-                let mut found = BTreeSet::new();
-                if let Some(old) = self.old {
-                    collect_match_conditions(old, &mut found);
-                }
-                found.contains(expression)
-            }
-            ExpressionUse::JsonPatch => false,
-            _ => self.is_stored(pointer, keys, expression),
-        };
+        let (stored, kept) = self.holds(usage, expression);
         let site = ExpressionSite {
             usage,
             has_params: self.has_params,
             variables,
             stored,
+            kept,
         };
-        match check(&site, expression) {
-            Ok(()) => ErrorList::new(),
-            Err(ExpressionError::Required(detail)) => Error::required(path, detail).into(),
-            Err(ExpressionError::Invalid(detail)) => {
-                Error::invalid(path, expression, detail).into()
-            }
-            Err(ExpressionError::Internal(detail)) => Error::internal(path, detail).into(),
-        }
+        check(&site, expression).map_err(|error| match error {
+            ExpressionError::Required(detail) => Error::required(path, detail),
+            ExpressionError::Invalid(detail) => Error::invalid(path, expression, detail),
+            ExpressionError::Internal(detail) => Error::internal(path, detail),
+        })
     }
 }
 
@@ -504,13 +522,13 @@ fn is_cel_identifier(name: &str) -> bool {
         && !v8s_cel::RESERVED.contains(&name)
 }
 
-/// Validates a policy's variables and returns the names later expressions may use.
+/// Validates a policy's variables and returns those later expressions may use.
 pub(super) fn validate_variables<'a>(
     spec: &'a Value,
     options: &Options<'_>,
     path: &Path,
     errors: &mut ErrorList,
-) -> Vec<&'a str> {
+) -> Vec<(&'a str, ResultType)> {
     let mut declared = Vec::new();
     for (i, variable) in list(spec, "variables").iter().enumerate() {
         let path = path.child("variables").index(i);
@@ -526,15 +544,19 @@ pub(super) fn validate_variables<'a>(
         }
         let expression = string(variable, "expression");
         let expression_path = path.child("expression");
+        let mut result = ResultType::default();
         if expression.trim().is_empty() {
             let detail = "expression is not specified";
             errors.push(Error::required(&expression_path, detail));
         } else {
             let usage = ExpressionUse::Variable;
-            errors.append(options.compile(usage, &declared, expression, &expression_path));
+            match options.result_type(usage, &declared, expression, &expression_path) {
+                Ok(known) => result = known,
+                Err(error) => errors.push(error),
+            }
         }
         if is_cel_identifier(name) {
-            declared.push(name);
+            declared.push((name, result));
         }
     }
     declared

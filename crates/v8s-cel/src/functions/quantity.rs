@@ -90,6 +90,7 @@ fn sub(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
 pub(crate) const FUNCTIONS: &[Function] = &[
     Function::global("quantity", 1..=1, to_quantity),
     Function::global("isQuantity", 1..=1, is_quantity),
+    Function::global("sign", 1..=1, sign),
     Function::member("sign", 1..=1, sign),
     Function::member("isInteger", 1..=1, is_integer),
     Function::member("asInteger", 1..=1, as_integer),

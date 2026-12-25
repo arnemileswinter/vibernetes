@@ -129,14 +129,15 @@ fn convert(node: IdedExpr, depth: usize) -> Option<Node> {
             map.entries
                 .into_iter()
                 .filter_map(|entry| match entry.expr {
-                    EntryExpr::MapEntry(entry) => Some((entry.key, entry.value, entry.optional)),
+                    EntryExpr::MapEntry(map) => Some((entry.id, map)),
                     EntryExpr::StructField(_) => None,
                 })
-                .map(|(key, value, optional)| {
+                .map(|(id, entry)| {
                     Some(Entry {
-                        key: convert(key)?,
-                        value: convert(value)?,
-                        optional,
+                        id,
+                        key: convert(entry.key)?,
+                        value: convert(entry.value)?,
+                        optional: entry.optional,
                     })
                 })
                 .collect::<Option<_>>()?,
@@ -147,11 +148,12 @@ fn convert(node: IdedExpr, depth: usize) -> Option<Node> {
                 .entries
                 .into_iter()
                 .filter_map(|entry| match entry.expr {
-                    EntryExpr::StructField(field) => Some(field),
+                    EntryExpr::StructField(field) => Some((entry.id, field)),
                     EntryExpr::MapEntry(_) => None,
                 })
-                .map(|field| {
+                .map(|(id, field)| {
                     Some(Entry {
+                        id,
                         key: field.field,
                         value: convert(field.value)?,
                         optional: field.optional,

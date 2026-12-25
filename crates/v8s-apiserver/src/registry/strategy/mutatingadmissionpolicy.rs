@@ -1,5 +1,6 @@
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
+use v8s_cel::ResultType;
 
 use super::access::{default_to, existing_mut, field, list, string};
 use super::admission_params::authorize_param_kind;
@@ -17,7 +18,7 @@ pub struct MutatingAdmissionPolicy;
 fn validate_mutation(
     mutation: &Value,
     options: &Options<'_>,
-    variables: &[&str],
+    variables: &[(&str, ResultType)],
     path: &Path,
 ) -> ErrorList {
     const MEMBERS: [(&str, &str, ExpressionUse); 2] = [
@@ -330,10 +331,11 @@ mod tests {
         }
     }
 
-    fn record(site: &ExpressionSite<'_>, _expression: &str) -> Result<(), ExpressionError> {
+    fn record(site: &ExpressionSite<'_>, _expression: &str) -> Result<ResultType, ExpressionError> {
+        let variables: Vec<&str> = site.variables.iter().map(|(name, _)| *name).collect();
         Err(ExpressionError::Invalid(format!(
             "{:?} params={} variables={:?} stored={}",
-            site.usage, site.has_params, site.variables, site.stored
+            site.usage, site.has_params, variables, site.stored
         )))
     }
 

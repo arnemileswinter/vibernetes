@@ -567,10 +567,10 @@ impl<'e, 's> Estimator<'e, 's> {
     }
 
     fn variable(&self, name: &str) -> Shape<'s> {
-        let name = name.strip_prefix('.').unwrap_or(name);
         if let Some((_, shape)) = self.scope.iter().rev().find(|(bound, _)| *bound == name) {
             return shape.clone();
         }
+        let name = name.strip_prefix('.').unwrap_or(name);
         let declared = self.variables.iter().find(|(known, _)| known == name);
         let schema = match declared {
             Some((_, Declared::Schema(schema))) => Some(*schema),

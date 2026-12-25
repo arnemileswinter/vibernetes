@@ -108,12 +108,13 @@ impl Strategy for CustomResourceDefinition {
 
     fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {
         match parse(object) {
-            Ok(crd) => validation::validate_create(&crd, object, Some(&CelRules)),
+            Ok(crd) => validation::validate_create(&crd, object, Some(&CelRules::default())),
             Err(errors) => errors,
         }
     }
 
     fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
+        let rules = CelRules::replacing(old);
         let (crd, old) = match (parse(object), parse(old)) {
             (Ok(crd), Ok(old)) => (crd, old),
             (Err(errors), _) | (_, Err(errors)) => return errors,
@@ -121,7 +122,7 @@ impl Strategy for CustomResourceDefinition {
         if ctx.subresource == Some("status") {
             validation::validate_status_update(&crd)
         } else {
-            validation::validate_update(&crd, object, &old, Some(&CelRules))
+            validation::validate_update(&crd, object, &old, Some(&rules))
         }
     }
 

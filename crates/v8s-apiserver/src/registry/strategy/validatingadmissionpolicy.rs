@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::Value;
+use v8s_cel::ResultType;
 
 use super::access::{default_to, existing_mut, field, list, opt_string, remove, string};
 use super::admission_params::authorize_param_kind;
@@ -25,7 +26,7 @@ fn has_line_breaks(text: &str) -> bool {
 fn validate_validation(
     validation: &Value,
     options: &Options<'_>,
-    variables: &[&str],
+    variables: &[(&str, ResultType)],
     path: &Path,
 ) -> ErrorList {
     let mut errors = ErrorList::new();
@@ -80,7 +81,7 @@ fn validate_audit_annotation(
     policy: &str,
     annotation: &Value,
     options: &Options<'_>,
-    variables: &[&str],
+    variables: &[(&str, ResultType)],
     path: &Path,
 ) -> ErrorList {
     let mut errors = ErrorList::new();
@@ -553,14 +554,15 @@ mod tests {
         );
     }
 
-    fn record(site: &ExpressionSite<'_>, expression: &str) -> Result<(), ExpressionError> {
+    fn record(site: &ExpressionSite<'_>, expression: &str) -> Result<ResultType, ExpressionError> {
+        let variables: Vec<&str> = site.variables.iter().map(|(name, _)| *name).collect();
         let seen = format!(
             "{:?} params={} variables={:?} stored={}",
-            site.usage, site.has_params, site.variables, site.stored
+            site.usage, site.has_params, variables, site.stored
         );
         match expression {
             "required" => Err(ExpressionError::Required(seen)),
-            "ok" => Ok(()),
+            "ok" => Ok(ResultType::default()),
             _ => Err(ExpressionError::Invalid(seen)),
         }
     }

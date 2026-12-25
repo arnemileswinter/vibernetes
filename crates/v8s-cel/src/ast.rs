@@ -38,6 +38,7 @@ pub(crate) enum Expr {
 
 #[derive(Debug)]
 pub(crate) struct Entry<K> {
+    pub id: u64,
     pub key: K,
     pub value: Node,
     pub optional: bool,

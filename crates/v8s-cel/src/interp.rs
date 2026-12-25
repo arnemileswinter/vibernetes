@@ -262,20 +262,18 @@ impl<'p, 't> Interp<'p, 't> {
     }
 
     fn ident(&self, name: &str) -> Result {
-        let name = name.strip_prefix('.').unwrap_or(name);
+        // A leading dot passes over the variables of comprehensions.
         if let Some((_, value)) = self.scope.iter().rev().find(|(bound, _)| *bound == name) {
             return Ok(value.clone());
         }
+        let name = name.strip_prefix('.').unwrap_or(name);
         match self.activation.get(name) {
             Some(Binding::Value(value)) => Ok(value.clone()),
             Some(Binding::Lazy(_)) => Err(EvalError::new(format!(
                 "'{name}' can only be used through its fields"
             ))),
-            None => type_ident(name).ok_or_else(|| {
-                EvalError::new(format!(
-                    "undeclared reference to '{name}' (in container '')"
-                ))
-            }),
+            None => type_ident(name)
+                .ok_or_else(|| EvalError::new(format!("undeclared reference to '{name}'"))),
         }
     }
 

@@ -9,6 +9,7 @@ mod jsonpatch;
 mod lists;
 mod optional;
 mod quantity;
+pub(crate) mod re2;
 mod regex;
 pub(crate) mod semver;
 mod sets;
@@ -133,6 +134,14 @@ static TABLE: LazyLock<Table> = LazyLock::new(|| {
     }
     table
 });
+
+/// The name of every function, whether it is called on a receiver, and its numbers of
+/// arguments with the receiver.
+#[cfg(test)]
+pub(crate) fn signatures() -> impl Iterator<Item = (&'static str, bool, RangeInclusive<usize>)> {
+    let functions = TABLE.values().flatten();
+    functions.map(|function| (function.name, function.member, function.arity.clone()))
+}
 
 /// How a call site relates to the functions that exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -5,8 +5,9 @@
 use std::sync::Arc;
 
 use v8s_api::ident::{GroupVersionKind, GroupVersionResource, parse_api_version};
+use v8s_api::schema::Schema;
 use v8s_api::value::Value;
-use v8s_cel::Type;
+use v8s_cel::{Env, ResultType, Type};
 
 use super::policy::environment;
 use crate::registry::{Catalog, ResourceInfo};
@@ -88,6 +89,31 @@ fn param_kind(catalog: &Catalog, policy: &Value) -> Option<Arc<ResourceInfo>> {
     catalog.iter().find(|info| info.gvk == gvk)
 }
 
+/// The environment of the policy's validations for objects of one kind: with every
+/// variable of the type its expression has for them.
+fn typed<'s>(policy: &Value, object: Schema<'s>, params: Option<Schema<'s>>) -> Env<'s> {
+    let mut env = environment(&[], true, false)
+        .escaped_names(true)
+        .variable("object", Type::Schema(object))
+        .variable("oldObject", Type::Schema(object));
+    if let Some(params) = params {
+        env = env.variable("params", Type::Schema(params));
+    }
+    let variables = policy.pointer("/spec/variables").and_then(Value::as_array);
+    let mut known: Vec<(String, ResultType)> = Vec::new();
+    for variable in variables.into_iter().flatten() {
+        let text = |field| variable.get(field).and_then(Value::as_str);
+        let Some(name) = text("name") else {
+            continue;
+        };
+        let program = env.check(text("expression").unwrap_or_default());
+        let result = program.map(|program| program.result_type().clone());
+        known.push((name.to_owned(), result.unwrap_or_default()));
+        env = env.typed_variables("variables", known.clone());
+    }
+    env
+}
+
 /// The warnings for `status.typeChecking.expressionWarnings` of a policy: one for
 /// every validation expression and message expression that does not compile against
 /// the schema of a kind the policy's rules name.
@@ -95,27 +121,15 @@ fn param_kind(catalog: &Catalog, policy: &Value) -> Option<Arc<ResourceInfo>> {
 pub fn check_types(catalog: &Catalog, policy: &Value) -> Vec<ExpressionWarning> {
     let kinds = kinds(catalog, policy);
     let params = param_kind(catalog, policy);
-    let variables: Vec<String> = policy
-        .pointer("/spec/variables")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|variable| Some(variable.get("name")?.as_str()?.to_owned()))
+    let params = params.as_ref().and_then(|params| params.schema());
+    let environments: Vec<(&ResourceInfo, Env<'_>)> = kinds
+        .iter()
+        .filter_map(|info| Some((&**info, typed(policy, info.schema()?, params))))
         .collect();
     let issues = |expression: &str| {
         let mut issues = Vec::new();
-        for info in &kinds {
-            let Some(schema) = info.schema() else {
-                continue;
-            };
-            let mut env = environment(&variables, true, false)
-                .escaped_names(true)
-                .variable("object", Type::Schema(schema))
-                .variable("oldObject", Type::Schema(schema));
-            if let Some(schema) = params.as_ref().and_then(|params| params.schema()) {
-                env = env.variable("params", Type::Schema(schema));
-            }
-            if let Err(error) = env.compile(expression) {
+        for (info, env) in &environments {
+            if let Err(error) = env.check(expression) {
                 issues.push(format!(
                     "{}/{}, Kind={}: compilation failed: {}\n",
                     info.gvk.group, info.gvk.version, info.gvk.kind, error.message
@@ -253,6 +267,42 @@ mod tests {
         let warnings = check_types(f.registry.catalog(), &policy);
         let refs: Vec<&str> = warnings.iter().map(|w| w.field_ref.as_str()).collect();
         assert_eq!(refs, ["spec.validations[2].messageExpression"]);
+    }
+
+    #[tokio::test]
+    async fn a_value_used_as_what_it_is_not_is_a_warning() {
+        let f = Fixture::new(Vec::new()).await;
+        let mut policy = of(
+            json!(["deployments"]),
+            json!([
+                {"expression": "object.metadata.name > 5"},
+                {"expression": "variables.replicas > 5 && request.dryRun"},
+                {"expression": "variables.replicas == 'five'"},
+                {"expression": "object.spec.template.spec.containers.all(c, c.image != '')"},
+            ]),
+        );
+        policy["spec"]["variables"] = json!([
+            {"name": "spec", "expression": "object.spec"},
+            {"name": "replicas", "expression": "object.spec.replicas"},
+        ]);
+        let warnings = check_types(f.registry.catalog(), &policy);
+        let found: Vec<(&str, bool)> = warnings
+            .iter()
+            .map(|w| {
+                (
+                    w.field_ref.as_str(),
+                    w.warning.contains("found no matching overload"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("spec.validations[0].expression", true),
+                ("spec.validations[2].expression", true)
+            ]
+        );
+        assert!(warnings[1].warning.contains("'(int, string)'"));
     }
 
     #[tokio::test]

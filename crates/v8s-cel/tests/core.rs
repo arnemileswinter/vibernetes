@@ -113,14 +113,11 @@ const ERRORS: &[(&str, &str)] = &[
     ("int('x')", "strconv.ParseInt"),
     (
         "x",
-        "compile: ERROR: <input>:1:1: undeclared reference to 'x' (in container '')",
+        "compile: ERROR: <input>:1:1: undeclared reference to 'x'",
     ),
     ("1 + y.z", "undeclared reference to 'y'"),
-    ("foo(1)", "undeclared reference to 'foo' (in container '')"),
-    (
-        "'a'.bar()",
-        "undeclared reference to 'bar' (in container '')",
-    ),
+    ("foo(1)", "undeclared reference to 'foo'"),
+    ("'a'.bar()", "undeclared reference to 'bar'"),
     ("1 +", "compile: ERROR: <input>:1:4: Syntax error"),
     ("{1: 2, 1: 3}", "Failed with repeated key"),
     ("[1, 2].map(x, y)", "undeclared reference to 'y'"),

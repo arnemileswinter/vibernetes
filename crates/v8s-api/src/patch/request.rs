@@ -262,6 +262,9 @@ pub fn strategic_merge_patch(
             StrategicPatchError::BadPrimitiveList
             | StrategicPatchError::BadRetainKeys
             | StrategicPatchError::BadSetElementOrder => Status::bad_request(e.to_string()),
+            StrategicPatchError::TooManyElements => {
+                Status::request_entity_too_large(&e.to_string())
+            }
             StrategicPatchError::NoListOfLists => unprocessable(e.to_string()),
             StrategicPatchError::Other(reason) => crate::apply::unclassified(reason),
         })

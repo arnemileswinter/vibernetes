@@ -8,10 +8,16 @@
 use serde_json::{Map, Value};
 
 use crate::gofmt::quote;
-use crate::value::{MAX_DEPTH, height, to_canonical_bytes};
+use crate::value::{MAX_DEPTH, height_within, to_canonical_bytes};
 
 /// The most operations one patch may hold.
 pub const MAX_OPERATIONS: usize = 10_000;
+
+/// The most values all operations of one patch may visit or shift in the document. An
+/// operation of a few bytes can move a large value, or all elements of a long array.
+const MAX_STEPS: usize = 1 << 26;
+
+const TOO_MANY_STEPS: &str = "the operations take too much work on this document";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum JsonPatchError {
@@ -61,11 +67,17 @@ pub fn apply(doc: &Value, patch: &[u8], max_copy_bytes: usize) -> Result<Value, 
     }
     let mut doc = doc.clone();
     let mut copied = 0;
+    let mut steps = MAX_STEPS;
     for op in ops {
-        check_depth(&doc, &op)?;
-        apply_op(&mut doc, op, &mut copied, max_copy_bytes)?;
+        check_depth(&doc, &op, &mut steps)?;
+        apply_op(&mut doc, op, &mut copied, max_copy_bytes, &mut steps)?;
     }
     Ok(doc)
+}
+
+fn shift(steps: &mut usize, elements: usize) -> Result<(), String> {
+    *steps = steps.checked_sub(elements).ok_or(TOO_MANY_STEPS)?;
+    Ok(())
 }
 
 fn decode(patch: &[u8]) -> Result<Vec<Map<String, Value>>, JsonPatchError> {
@@ -189,7 +201,7 @@ fn get(container: &Value, key: &str) -> Result<Value, String> {
     }
 }
 
-fn add(container: &mut Value, key: String, value: Value) -> Result<(), String> {
+fn add(container: &mut Value, key: String, value: Value, steps: &mut usize) -> Result<(), String> {
     match container {
         Value::Object(members) => {
             members.insert(key, value);
@@ -207,6 +219,7 @@ fn add(container: &mut Value, key: String, value: Value) -> Result<(), String> {
                 return Err(invalid_index(index));
             }
             let at = usize::try_from(at).map_err(|_| invalid_index(index))?;
+            shift(steps, elements.len() - at)?;
             elements.insert(at, value);
         }
         _ => {}
@@ -214,13 +227,14 @@ fn add(container: &mut Value, key: String, value: Value) -> Result<(), String> {
     Ok(())
 }
 
-fn remove(container: &mut Value, key: &str) -> Result<Value, String> {
+fn remove(container: &mut Value, key: &str, steps: &mut usize) -> Result<Value, String> {
     match container {
         Value::Object(members) => members
             .remove(key)
             .ok_or_else(|| format!("Unable to remove nonexistent key: {key}: missing value")),
         Value::Array(elements) => {
             let at = element(key, elements.len())?;
+            shift(steps, elements.len() - at)?;
             Ok(elements.remove(at))
         }
         _ => Ok(Value::Null),
@@ -244,7 +258,11 @@ fn lookup<'a>(doc: &'a Value, path: &str) -> Option<&'a Value> {
 /// Refuses an operation that would nest the document deeper than [`MAX_DEPTH`], before
 /// the value it places is copied or inserted: `copy` into the copied value's own
 /// subtree would otherwise double the depth with every operation.
-fn check_depth(doc: &Value, op: &Map<String, Value>) -> Result<(), JsonPatchError> {
+fn check_depth(
+    doc: &Value,
+    op: &Map<String, Value>,
+    steps: &mut usize,
+) -> Result<(), JsonPatchError> {
     let text = |member: &str| op.get(member).and_then(Value::as_str);
     let placed = match text("op") {
         Some("add" | "replace") => op.get("value"),
@@ -257,9 +275,11 @@ fn check_depth(doc: &Value, op: &Map<String, Value>) -> Result<(), JsonPatchErro
     let above = path.bytes().filter(|byte| *byte == b'/').count();
     let fits = MAX_DEPTH
         .checked_sub(above)
-        .is_some_and(|room| height(placed, room).is_some());
+        .is_some_and(|room| height_within(placed, room, steps).is_some());
     if fits {
         Ok(())
+    } else if *steps == 0 {
+        apply_error(TOO_MANY_STEPS.to_owned())
     } else {
         apply_error(format!(
             "Unable to complete the operation, the document would nest deeper than {MAX_DEPTH} \
@@ -273,6 +293,7 @@ fn apply_op(
     mut op: Map<String, Value>,
     copied: &mut usize,
     max_copy_bytes: usize,
+    steps: &mut usize,
 ) -> Result<(), JsonPatchError> {
     let kind = match op.get("op") {
         Some(Value::String(kind)) => kind.clone(),
@@ -290,7 +311,7 @@ fn apply_op(
                     "add operation does not apply: doc is missing path: \"{path}\": missing value"
                 ));
             };
-            add(container, key, value)
+            add(container, key, value, steps)
                 .or_else(|e| apply_error(format!("error in add for path: '{path}': {e}")))
         }
         "remove" => {
@@ -303,7 +324,7 @@ fn apply_op(
                      value"
                 ));
             };
-            match remove(container, &key) {
+            match remove(container, &key, steps) {
                 Ok(_) => Ok(()),
                 Err(e) => apply_error(format!("error in remove for path: '{path}': {e}")),
             }
@@ -352,7 +373,7 @@ fn apply_op(
                      value"
                 ));
             };
-            let moved = remove(container, &key)
+            let moved = remove(container, &key, steps)
                 .or_else(|e| apply_error(format!("error in move for path: '{key}': {e}")))?;
             let path = path
                 .or_else(|e| apply_error(format!("move operation failed to decode path: {e}")))?;
@@ -362,7 +383,7 @@ fn apply_op(
                      missing value"
                 ));
             };
-            add(container, key, moved)
+            add(container, key, moved, steps)
                 .or_else(|e| apply_error(format!("error in move for path: '{path}': {e}")))
         }
         "test" => {
@@ -410,7 +431,7 @@ fn apply_op(
                      {copied}, exceeding the limit {max_copy_bytes}"
                 ));
             }
-            add(container, key, copy)
+            add(container, key, copy, steps)
                 .or_else(|e| apply_error(format!("error while adding value during copy: {e}")))
         }
         other => apply_error(format!("Unexpected kind: {other}")),
@@ -550,6 +571,27 @@ mod tests {
         assert!(error.contains("nest deeper than 127 levels"), "{error}");
         let fits = format!("[{}]", adds[..126].join(","));
         assert!(run("{}", &fits, 0).is_ok());
+    }
+
+    #[test]
+    fn cheap_operations_on_large_values_are_bounded() {
+        let long = json!({"a": vec![0; 100_000], "b": {}});
+        let there_and_back = r#"{"op":"move","from":"/a","path":"/b/a"},
+            {"op":"move","from":"/b/a","path":"/a"}"#;
+        let shift = r#"{"op":"add","path":"/a/0","value":0},{"op":"remove","path":"/a/0"}"#;
+        for pair in [there_and_back, shift] {
+            let patch = |pairs: usize| format!("[{}]", vec![pair; pairs].join(","));
+            assert_eq!(apply(&long, patch(10).as_bytes(), 0).unwrap(), long);
+            let error = apply(&long, patch(5000).as_bytes(), 0).unwrap_err();
+            assert!(error.to_string().contains(TOO_MANY_STEPS), "{error}");
+        }
+
+        let mut steps = 1000;
+        let mut list = json!(vec![0; 600]);
+        assert!(remove(&mut list, "0", &mut steps).is_ok());
+        assert_eq!(steps, 400);
+        assert!(remove(&mut list, "0", &mut steps).is_err());
+        assert_eq!(list.as_array().unwrap().len(), 599);
     }
 
     #[test]

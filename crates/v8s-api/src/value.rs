@@ -24,17 +24,24 @@ pub const MAX_REQUEST_BODY: usize = 3 * 1024 * 1024;
 /// has height zero. The walk itself never goes deeper than `limit`.
 #[must_use]
 pub fn height(value: &Value, limit: usize) -> Option<usize> {
+    height_within(value, limit, &mut { usize::MAX })
+}
+
+/// [`height`] that visits at most `steps` values, `None` if there are more, and takes
+/// those it visits from `steps`.
+pub fn height_within(value: &Value, limit: usize, steps: &mut usize) -> Option<usize> {
+    *steps = steps.checked_sub(1)?;
     let below = limit.checked_sub(1);
     let mut deepest = 0;
     match value {
         Value::Array(items) => {
             for item in items {
-                deepest = deepest.max(height(item, below?)?);
+                deepest = deepest.max(height_within(item, below?, steps)?);
             }
         }
         Value::Object(members) => {
             for member in members.values() {
-                deepest = deepest.max(height(member, below?)?);
+                deepest = deepest.max(height_within(member, below?, steps)?);
             }
         }
         _ => return Some(0),

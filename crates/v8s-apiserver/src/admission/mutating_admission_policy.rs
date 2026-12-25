@@ -6,7 +6,7 @@ use v8s_api::ident::GroupVersionResource;
 use v8s_api::patch::json as json_patch;
 use v8s_api::status::Status;
 use v8s_api::time::Time;
-use v8s_api::value::Value;
+use v8s_api::value::{MAX_REQUEST_BODY, Value};
 use v8s_cel::{Budget, RUNTIME_BUDGET};
 
 use super::equivalent::View;
@@ -28,7 +28,7 @@ const BINDINGS: GroupVersionResource = GroupVersionResource::from_static(
     "v1",
     "mutatingadmissionpolicybindings",
 );
-const MAX_COPY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_COPY_BYTES: usize = MAX_REQUEST_BODY;
 /// Never stored, like the time of its entry: the merge is not a claim of ownership.
 const MERGE_MANAGER: &str = "admission-policy";
 

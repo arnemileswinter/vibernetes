@@ -6,6 +6,7 @@
 //! Equality of values is that of decoded JSON: `1` and `1.0` differ.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use serde_json::{Map, Value};
 
@@ -29,6 +30,8 @@ pub enum StrategicPatchError {
     BadRetainKeys,
     #[error("invalid patch format of setElementOrder list")]
     BadSetElementOrder,
+    #[error("the patch merges lists of too many elements")]
+    TooManyElements,
     /// Any other way a patch does not fit the object or the schema.
     #[error("{0}")]
     Other(String),
@@ -37,6 +40,20 @@ pub enum StrategicPatchError {
 use StrategicPatchError::Other;
 
 type Result<T> = std::result::Result<T, StrategicPatchError>;
+
+/// How often merging one patch may compare two elements: enough for a list of some five
+/// thousand.
+const MAX_COMPARISONS: usize = 1 << 25;
+
+/// Takes what merging lists with so many `elements` together costs from `left`. Each
+/// element is looked for among all others, as the order of the result depends on it.
+fn charge(left: &mut usize, elements: usize) -> Result<()> {
+    *left = elements
+        .checked_mul(elements)
+        .and_then(|comparisons| left.checked_sub(comparisons))
+        .ok_or(StrategicPatchError::TooManyElements)?;
+    Ok(())
+}
 
 fn bad_arg_type(expected: &'static str, actual: &Value) -> StrategicPatchError {
     Other(format!(
@@ -189,9 +206,10 @@ fn element_kind_by(lists: &[&[Value]], name: fn(&Value) -> &'static str) -> Resu
 /// # Errors
 ///
 /// The patch uses a directive wrongly, addresses a list element without its
-/// merge key, or changes a value in a way the schema has no rule for.
+/// merge key, changes a value in a way the schema has no rule for, or merges lists of
+/// too many elements.
 pub fn apply(original: &Object, patch: Object, schema: Schema<'_>) -> Result<Object> {
-    merge_map(original.clone(), patch, schema)
+    merge_map(original.clone(), patch, schema, &mut { MAX_COMPARISONS })
 }
 
 /// The strategic merge patch that turns `original` into `modified`, both
@@ -513,7 +531,12 @@ fn diff_lists_of_maps(
     Ok((changed, deletes))
 }
 
-fn merge_map(mut original: Object, mut patch: Object, schema: Schema<'_>) -> Result<Object> {
+fn merge_map(
+    mut original: Object,
+    mut patch: Object,
+    schema: Schema<'_>,
+    left: &mut usize,
+) -> Result<Object> {
     if let Some(directive) = patch.get(DIRECTIVE) {
         return match directive.as_str() {
             Some("replace") => {
@@ -525,7 +548,7 @@ fn merge_map(mut original: Object, mut patch: Object, schema: Schema<'_>) -> Res
         };
     }
     apply_retain_keys(&mut original, &mut patch)?;
-    apply_element_order(&mut original, &mut patch, schema)?;
+    apply_element_order(&mut original, &mut patch, schema, left)?;
 
     for (key, value) in patch {
         let (key, is_delete_list) = match key.strip_prefix(DELETE_FROM_PRIMITIVE_LIST) {
@@ -560,7 +583,7 @@ fn merge_map(mut original: Object, mut patch: Object, schema: Schema<'_>) -> Res
                 Some(Value::Object(if meta.replace {
                     value
                 } else {
-                    merge_map(current, value, subschema)?
+                    merge_map(current, value, subschema, left)?
                 }))
             }
             (Some(Value::Array(mut current)), Value::Array(value)) => {
@@ -572,6 +595,7 @@ fn merge_map(mut original: Object, mut patch: Object, schema: Schema<'_>) -> Res
                         subschema,
                         meta.merge_key,
                         is_delete_list,
+                        left,
                     )?
                 } else {
                     value
@@ -595,7 +619,8 @@ fn apply_retain_keys(original: &mut Object, patch: &mut Object) -> Result<()> {
     let Value::Array(retain) = retain else {
         return Err(StrategicPatchError::BadRetainKeys);
     };
-    let retained = |key: &str| retain.iter().any(|kept| kept.as_str() == Some(key));
+    let retain: HashSet<&str> = retain.iter().filter_map(Value::as_str).collect();
+    let retained = |key: &str| retain.contains(key);
     for (key, value) in patch.iter() {
         let exempt = value.is_null()
             || key.starts_with(DELETE_FROM_PRIMITIVE_LIST)
@@ -614,6 +639,7 @@ fn apply_element_order(
     original: &mut Object,
     patch: &mut Object,
     schema: Schema<'_>,
+    left: &mut usize,
 ) -> Result<()> {
     let directives: Vec<String> = patch
         .keys()
@@ -645,6 +671,8 @@ fn apply_element_order(
             None => None,
         };
         let (subschema, meta) = lookup_slice(schema, &field)?;
+        let len = |list: &Option<Vec<Value>>| list.as_ref().map_or(0, Vec::len);
+        charge(left, len(&original_list) + len(&patch_list) + order.len())?;
         check_patch_order(
             patch_list.as_deref().unwrap_or_default(),
             &order,
@@ -660,7 +688,14 @@ fn apply_element_order(
             },
             (Some(_), Some(list)) => {
                 if meta.merge {
-                    merge_slice(&mut server_order, list, subschema, meta.merge_key, false)?
+                    merge_slice(
+                        &mut server_order,
+                        list,
+                        subschema,
+                        meta.merge_key,
+                        false,
+                        left,
+                    )?
                 } else {
                     list.clone()
                 }
@@ -778,18 +813,20 @@ fn remove_directives(value: Value) -> Option<Value> {
 ///
 /// The reference implementation works on the original list in place where
 /// it has room, and callers order by what that leaves behind. `original` is
-/// left as it leaves the list: with deleted elements closed up, the last
-/// element repeated in the gap, and new elements written over the gap.
+/// left as it leaves the list: with deleted elements closed up, the key of the
+/// last element repeated in the gap, and new elements written over the gap.
 fn merge_slice(
     original: &mut [Value],
     patch: &[Value],
     schema: Schema<'_>,
     merge_key: &str,
     is_delete_list: bool,
+    left: &mut usize,
 ) -> Result<Vec<Value>> {
     if original.is_empty() && patch.is_empty() {
         return Ok(Vec::new());
     }
+    charge(left, original.len() + patch.len())?;
     let kind = element_kind(&[original, patch])?;
     if kind != ElementKind::Map {
         if is_delete_list {
@@ -836,10 +873,14 @@ fn merge_slice(
                     return Err(no_merge_key(members, merge_key));
                 };
                 while let Some(at) = find_by_key(&original[..len], merge_key, key)? {
-                    for to in at..len - 1 {
-                        original[to] = original[to + 1].clone();
-                    }
+                    original[at..len].rotate_left(1);
                     len -= 1;
+                    if at < len {
+                        let last = original[len - 1].get(merge_key).cloned();
+                        original[len] = Value::Object(Object::from_iter(
+                            last.map(|key| (merge_key.to_owned(), key)),
+                        ));
+                    }
                 }
             }
             Some("replace") => replace = true,
@@ -873,7 +914,7 @@ fn merge_slice(
         match find_by_key(current, merge_key, key)? {
             Some(at) => {
                 if let Value::Object(found) = current[at].take() {
-                    current[at] = Value::Object(merge_map(found, members.clone(), schema)?);
+                    current[at] = Value::Object(merge_map(found, members.clone(), schema, left)?);
                 }
             }
             None => match &mut grown {
@@ -914,8 +955,8 @@ fn find_by_key(list: &[Value], merge_key: &str, key: &Value) -> Result<Option<us
     Ok(None)
 }
 
-/// Overwrites each later duplicate with the last element and shortens the
-/// list by one; returns the length that remains in use.
+/// Exchanges each later duplicate for the last element and shortens the list
+/// by one; returns the length that remains in use.
 fn deduplicate(list: &mut [Value]) -> usize {
     let Some(mut last) = list.len().checked_sub(1) else {
         return 0;
@@ -925,7 +966,7 @@ fn deduplicate(list: &mut [Value]) -> usize {
         let mut other = at + 1;
         while other <= last {
             if list[at] == list[other] {
-                list[other] = list[last].clone();
+                list.swap(other, last);
                 last -= 1;
             } else {
                 other += 1;
@@ -1160,7 +1201,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::schema::OwnedSchema;
+    use crate::schema::{OwnedSchema, Tables};
 
     #[derive(Deserialize)]
     struct Case {
@@ -1172,6 +1213,48 @@ mod tests {
         b: Object,
         out: Option<Object>,
         error: Option<String>,
+    }
+
+    fn finalizers(names: impl Iterator<Item = String>) -> Object {
+        let names: Vec<String> = names.collect();
+        let object = json!({"metadata": {"finalizers": names}});
+        object.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn lists_of_too_many_elements_are_not_merged() {
+        let schema = Tables::builtin().kind("", "v1", "ConfigMap").unwrap();
+        let names = |range: std::ops::Range<u32>| finalizers(range.map(|i| format!("a/{i}")));
+        let attack = names(0..350_000);
+        for original in [finalizers(["b/1".to_owned()].into_iter()), attack.clone()] {
+            assert_eq!(
+                apply(&original, attack.clone(), schema),
+                Err(StrategicPatchError::TooManyElements)
+            );
+        }
+
+        let mut left = MAX_COMPARISONS;
+        let merged = merge_map(names(0..200), names(100..400), schema, &mut left).unwrap();
+        let merged = merged["metadata"]["finalizers"].as_array().unwrap().len();
+        assert_eq!(merged, 400);
+        assert_eq!(MAX_COMPARISONS - left, 500 * 500);
+    }
+
+    #[test]
+    fn a_deleted_element_costs_no_copy_of_the_last_one() {
+        let schema = Tables::builtin().kind("", "v1", "Pod").unwrap();
+        let spec = |containers: Value| {
+            let object = json!({"spec": {"containers": containers}});
+            object.as_object().unwrap().clone()
+        };
+        let named = |name: &str| json!({"name": name, "image": name});
+        let original = spec(json!([named("a"), named("b"), named("c"), named("d")]));
+        let delete = |name: &str| json!({"name": name, "$patch": "delete"});
+        let patch = spec(json!([delete("a"), named("e"), delete("c")]));
+        assert_eq!(
+            apply(&original, patch, schema).unwrap(),
+            spec(json!([named("e"), named("b"), named("d")]))
+        );
     }
 
     pub(crate) fn schema(root: &str) -> OwnedSchema {

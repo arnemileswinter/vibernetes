@@ -5,7 +5,7 @@ use serde_json::json;
 use v8s_api::ident::GroupVersionResource;
 use v8s_api::patch::json as json_patch;
 use v8s_api::status::Status;
-use v8s_api::value::Value;
+use v8s_api::value::{MAX_REQUEST_BODY, Value};
 
 use super::equivalent::View;
 use super::matching::Matched;
@@ -20,7 +20,7 @@ pub(super) const CONFIGURATIONS: GroupVersionResource = GroupVersionResource::fr
     "v1",
     "mutatingwebhookconfigurations",
 );
-const MAX_COPY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_COPY_BYTES: usize = MAX_REQUEST_BODY;
 const FAILED_OPEN_PREFIX: &str = "failed-open.mutation.webhook.admission.k8s.io/";
 const MUTATION_PREFIX: &str = "mutation.webhook.admission.k8s.io/";
 

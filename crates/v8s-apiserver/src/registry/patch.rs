@@ -4,13 +4,13 @@
 use v8s_api::ident::ResourceRef;
 use v8s_api::patch::{APPLY_PATCH_YAML, PatchOptions, patcher, yaml};
 use v8s_api::status::Status;
-use v8s_api::value::{Map, Value};
+use v8s_api::value::{MAX_REQUEST_BODY, Map, Value};
 
 use super::write::{Ownership, Transformed};
 use super::{FieldValidation, Registry, UserInfo, WriteOptions, Written, now};
 
 /// Bytes the `copy` operations of one JSON patch may duplicate.
-const MAX_COPY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_COPY_BYTES: usize = MAX_REQUEST_BODY;
 
 impl Registry {
     /// Patches the object, or the part of it the subresource in `target` owns, with a body

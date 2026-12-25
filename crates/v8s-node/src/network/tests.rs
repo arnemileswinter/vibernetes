@@ -635,10 +635,8 @@ async fn nodes_and_servers_without_a_node_are_closed_to_pods_alike() {
     assert!(f.network.note_servers("kubernetes", None));
     assert!(f.sync().await);
     let script = f.last_script();
-    let nodes = script
-        .lines()
-        .find(|line| line.starts_with("add element ip v8s-node nodes "))
-        .unwrap_or_default();
-    assert!(nodes.contains("192.168.1.2"), "{script}");
-    assert!(!nodes.contains("192.168.1.9"), "{script}");
+    assert!(
+        script.contains("add element ip v8s-node nodes { 192.168.1.1, 192.168.1.2 }\n"),
+        "{script}"
+    );
 }

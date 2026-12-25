@@ -18,6 +18,7 @@ mod renewal;
 mod server;
 mod snapshot;
 mod snapshot_schedule;
+mod store_probe;
 mod token;
 mod uninstall;
 

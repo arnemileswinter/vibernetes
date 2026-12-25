@@ -333,13 +333,18 @@ kubectl top nodes
   `--anonymous-health-checks`: `/healthz`, `/livez`, `/readyz` and `/version`
   then answer anyone, and nothing else does.
 - API server: `/healthz`, `/livez`, `/readyz`. All three check `ping`, `log`
-  and `etcd`; `etcd` is the name upstream tools know and reads from the store.
-  `/readyz` also checks `leader` on a replicated server (a leader is known),
-  `informer-sync` (a server that starts as the leader is ready only once its
-  controllers and scheduler have read the cluster; a server that was ready
-  stays so when it takes over later, and `v8s_control_loops_synced` on
-  `/metrics` and the log line `the control loops have read the cluster` tell
-  when its loops are there) and `shutdown` (the server was not asked to stop).
+  and `etcd`; `etcd` is the name upstream tools know: the writer of the store
+  answered within the last 20 s and the backend took the last write. On a
+  replicated server all three also check `consensus` (its storage and tasks
+  have not failed); a server where that fails exits and is to be started
+  again. `/readyz` also checks `etcd-readiness` (the server could tell within
+  the last 5 s that it is up to date, which takes the majority), `leader` on
+  a replicated server (a leader is known), `informer-sync` (a server that
+  starts as the leader is ready only once its controllers and scheduler have
+  read the cluster; a server that was ready stays so when it takes over
+  later, and `v8s_control_loops_synced` on `/metrics` and the log line
+  `the control loops have read the cluster` tell when its loops are there)
+  and `shutdown` (the server was not asked to stop).
   The first time all of `/readyz` passes is logged as `ready`. A server asked to stop
   Every server keeps itself in the endpoints of the `kubernetes` Service while
   it is ready, and leaves them before it stops accepting connections.

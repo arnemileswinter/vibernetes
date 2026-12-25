@@ -10,7 +10,6 @@ use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
 use tracing::{info, warn};
-use v8s_api::ident::{GroupVersionResource, ResourceRef};
 use v8s_apiserver::aggregator::Aggregator;
 use v8s_apiserver::aggregator::authentication::{self, AuthenticationInfo};
 use v8s_apiserver::audit::{AuditConfig, AuditLog};
@@ -56,6 +55,7 @@ use vibernetes::supervise;
 use crate::address::PerFamily;
 use crate::flags::{self, FlagError};
 use crate::snapshot_schedule::{self, Schedule};
+use crate::store_probe::Probe;
 use crate::{address, admission, cluster_dns, controllers, logging, node, private, renewal, token};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -443,10 +443,11 @@ fn with_informer_sync(mut health: HealthChecks, sync: &controllers::InformerSync
 }
 
 /// What `/livez`, `/readyz` and `/healthz` look at, under the names upstream tools know.
-/// Alive is a process that answers; ready is one whose store answers, that knows a leader
-/// when the control plane is replicated, and that was not asked to stop.
+/// Alive is a process whose store can take writes and whose consensus has not failed;
+/// ready is one that also can tell that it is up to date, knows a leader when the control
+/// plane is replicated, and was not asked to stop.
 fn health_checks(
-    registry: &Registry,
+    store: &Arc<Probe>,
     member: Option<&Member>,
     leaving: &Arc<AtomicBool>,
 ) -> HealthChecks {
@@ -454,16 +455,18 @@ fn health_checks(
 
     let mut health = HealthChecks::default();
     health.add("log", &[Healthz, Livez, Readyz], || Ok(()));
-    let stored = registry.clone();
-    health.add("etcd", &[Healthz, Livez, Readyz], move || {
-        let namespaces = GroupVersionResource::from_static("", "v1", "namespaces");
-        let default = ResourceRef::cluster(namespaces, "default");
-        match stored.get(&default) {
-            Ok(_) => Ok(()),
-            Err(status) => Err(format!("the store does not answer: {}", status.message)),
-        }
-    });
+    let writes = store.clone();
+    health.add("etcd", &[Healthz, Livez, Readyz], move || writes.writes());
+    let current = store.clone();
+    health.add("etcd-readiness", &[Readyz], move || current.current());
     if let Some(member) = member {
+        let consensus = member.node.failure();
+        health.add("consensus", &[Healthz, Livez, Readyz], move || {
+            match &*consensus.borrow() {
+                Some(failure) => Err(failure.to_string()),
+                None => Ok(()),
+            }
+        });
         let leadership = member.node.leadership();
         health.add("leader", &[Readyz], move || {
             match leadership.borrow().leader {
@@ -846,7 +849,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
     metrics.add(v8s_apiserver::pki::METRICS);
     // Set when the server is asked to stop: it is not ready from then on.
     let leaving = Arc::new(AtomicBool::new(false));
-    let health = health_checks(&registry, member.as_ref(), &leaving);
+    let store_probe = Probe::new(store.clone());
+    let health = health_checks(&store_probe, member.as_ref(), &leaving);
     let (ready_once, first_ready) = watch::channel(false);
     let informer_sync = controllers::InformerSync::new(leading.clone(), first_ready);
     let health = with_informer_sync(health, &informer_sync);
@@ -886,7 +890,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     // Every server keeps itself in the `kubernetes` Service while it is ready, whoever
     // leads. Asked to stop, it first takes itself out, so that clients are sent elsewhere,
     // and only then stops accepting.
-    let readiness = health_checks(&registry, member.as_ref(), &leaving);
+    let readiness = health_checks(&store_probe, member.as_ref(), &leaving);
     let readiness = Arc::new(with_informer_sync(readiness, &informer_sync));
     let kubernetes = KubernetesService::new(
         Arc::new(InProcess::user(registry.clone(), "system:apiserver")),
@@ -1023,6 +1027,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         () = flow_objects.maintain_flow_control() => {}
         () = renewal => {}
         () = authorities => {}
+        () = store_probe.run() => {}
         ended = &mut loops => {
             ended??;
             return Err("the control loops ended while the server runs".into());

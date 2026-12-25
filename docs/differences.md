@@ -146,7 +146,7 @@ ValidatingAdmissionWebhook, ResourceQuota.
 | Audit | always on, level Metadata, `<data-dir>/audit.log` |
 | Node join | bootstrap token plus CA pin; the pin is `sha384:` of the authority's public key, not kubeadm's `sha256:` |
 | Server certificates | 90 days, renewed by the server itself; `admin.kubeconfig` is rewritten with them ([operations.md](operations.md#certificates)) |
-| Health checks | `ping`, `log`, `etcd` (the store), and on `/readyz` `leader`, `informer-sync` and `shutdown`; none per controller or start hook |
+| Health checks | `ping`, `log`, `etcd` (the store takes writes), `consensus` on a replicated server, and on `/readyz` `etcd-readiness`, `leader`, `informer-sync` and `shutdown`; none per controller or start hook |
 | Request limits | `--max-requests-inflight`, `--max-mutating-requests-inflight`; 60 s request timeout, fixed |
 | Host ports | 6443, 10250, the WireGuard port and the server-to-server port cannot be host ports of pods |
 | API Priority and Fairness | always on; seats are divided anew every 10 s by the demand of the last period; FlowSchema `vibernetes-cluster-admins` exempts the admin group |

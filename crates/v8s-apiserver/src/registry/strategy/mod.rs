@@ -43,6 +43,7 @@ mod node;
 mod persistentvolume;
 mod persistentvolumeclaim;
 mod pod;
+mod podcertificaterequest;
 mod poddisruptionbudget;
 mod podspec;
 mod podtemplate;
@@ -530,6 +531,9 @@ fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy {
             &certificatesigningrequest::CertificateSigningRequest
         }
         ("certificates.k8s.io", "clustertrustbundles") => &clustertrustbundle::ClusterTrustBundle,
+        ("certificates.k8s.io", "podcertificaterequests") => {
+            &podcertificaterequest::PodCertificateRequest
+        }
         ("coordination.k8s.io", "leases") => &lease::Lease,
         ("discovery.k8s.io", "endpointslices") => &endpointslice::EndpointSlice,
         ("networking.k8s.io", "ingressclasses") => &ingressclass::IngressClass,

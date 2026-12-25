@@ -130,7 +130,12 @@ impl Registry {
             };
             objects.push((resource, object));
         }
-        let mut policy = Vec::new();
+        // Whether this one is there is decided in `bootstrap_manifests`.
+        let mut policy = vec![(
+            "clusterrolebindings",
+            String::new(),
+            bootstrap_policy::MANIFESTS_USER.to_owned(),
+        )];
         for (resource, object) in objects {
             let namespace = object
                 .pointer("/metadata/namespace")
@@ -188,27 +193,48 @@ impl Registry {
 
     /// Makes the policy follow whether this server deploys the cluster DNS addon: what
     /// CoreDNS reads is granted while it does, and the grant is removed when it does not.
-    /// A role or binding of the same name that is not of the default policy, or that its
-    /// administrator keeps from updates, stays.
     ///
     /// # Errors
     /// When an object cannot be written or removed.
     pub async fn bootstrap_cluster_dns(&self, deployed: bool) -> Result<(), BootstrapError> {
+        self.bootstrap_optional("cluster DNS", bootstrap_policy::CLUSTER_DNS, deployed)
+            .await
+    }
+
+    /// Makes the policy follow whether this server applies manifests from a directory: the
+    /// identity that does is a cluster administrator while it does, and nobody otherwise.
+    ///
+    /// # Errors
+    /// When an object cannot be written or removed.
+    pub async fn bootstrap_manifests(&self, applied: bool) -> Result<(), BootstrapError> {
+        self.bootstrap_optional("manifests", bootstrap_policy::MANIFESTS, applied)
+            .await
+    }
+
+    /// Grants or removes the part of the policy that belongs to the feature `what`. A role
+    /// or binding of the same name that is not of the default policy, or that its
+    /// administrator keeps from updates, stays.
+    async fn bootstrap_optional(
+        &self,
+        what: &str,
+        list: &str,
+        wanted: bool,
+    ) -> Result<(), BootstrapError> {
         let user = system_user("system:apiserver");
-        for object in items("cluster DNS", bootstrap_policy::CLUSTER_DNS)? {
+        for object in items(what, list)? {
             let resource = match object.get("kind").and_then(Value::as_str) {
                 Some("ClusterRole") => "clusterroles",
                 _ => "clusterrolebindings",
             };
             let scope =
                 ResourceScope::all(GroupVersionResource::from_static(GROUP, "v1", resource));
-            let done = if deployed {
+            let done = if wanted {
                 self.ensure(&user, &scope, &object).await
             } else {
                 self.withdraw(&user, &scope, &object).await
             };
             done.map_err(|status| BootstrapError {
-                what: format!("cluster DNS policy, {resource}"),
+                what: format!("{what} policy, {resource}"),
                 status,
             })?;
         }

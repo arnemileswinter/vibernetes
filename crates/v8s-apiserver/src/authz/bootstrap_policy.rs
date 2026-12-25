@@ -44,6 +44,15 @@ pub const CONTROL_LOOPS: &str = include_str!("bootstrap_policy/control-loops.jso
 /// the server deploys the addon: see [`crate::registry::Registry::bootstrap_cluster_dns`].
 pub const CLUSTER_DNS: &str = include_str!("bootstrap_policy/cluster-dns.json");
 
+/// Who applies the manifests of the server's directory, and the name of the binding that
+/// allows it.
+pub const MANIFESTS_USER: &str = "vibernetes:manifests";
+
+/// Makes [`MANIFESTS_USER`] a cluster administrator: a manifest may hold any object. Part
+/// of the policy only while the server applies manifests: see
+/// [`crate::registry::Registry::bootstrap_manifests`].
+pub const MANIFESTS: &str = include_str!("bootstrap_policy/manifests.json");
+
 /// Makes the holders of the administrator certificate cluster administrators
 /// through RBAC, where the grant can be seen and revoked.
 pub const ADMIN_CLUSTER_ROLE_BINDING: &str = r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"annotations":{"rbac.authorization.kubernetes.io/autoupdate":"true"},"labels":{"kubernetes.io/bootstrapping":"rbac-defaults"},"name":"vibernetes:cluster-admins"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"cluster-admin"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"vibernetes:cluster-admins"}]}"#;

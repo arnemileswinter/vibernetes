@@ -649,6 +649,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manifests_are_applied_by_an_administrator_only_while_they_are_applied() {
+        let registry = registry().await;
+        let root = InProcess::new(registry.clone(), "system:test");
+        let manifests = InProcess::user(registry.clone(), "vibernetes:manifests");
+        let roles =
+            GroupVersionResource::from_static("rbac.authorization.k8s.io", "v1", "clusterroles");
+        let bindings = GroupVersionResource::from_static(
+            "rbac.authorization.k8s.io",
+            "v1",
+            "clusterrolebindings",
+        );
+        let admin = ResourceRef::cluster(roles, "cluster-admin");
+        let binding = ResourceRef::cluster(bindings, "vibernetes:manifests");
+        assert_eq!(code(manifests.get(&admin).await), 403);
+
+        registry.bootstrap_manifests(true).await.unwrap();
+        assert_eq!(code(manifests.get(&admin).await), 200);
+        // The next start leaves the grant in place until it is known whether it stays.
+        let uid = root.get(&binding).await.unwrap().meta.uid.clone();
+        registry.bootstrap().await.unwrap();
+        assert_eq!(root.get(&binding).await.unwrap().meta.uid, uid);
+
+        registry.bootstrap_manifests(false).await.unwrap();
+        assert_eq!(code(root.get(&binding).await), 404);
+        assert_eq!(code(manifests.get(&admin).await), 403);
+    }
+
+    #[tokio::test]
     async fn a_user_without_a_role_is_refused() {
         let nobody = InProcess::user(registry().await, "nobody");
         let scope = ResourceScope::namespaced(CONFIGMAPS.clone(), "default");

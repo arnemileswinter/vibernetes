@@ -1036,14 +1036,15 @@ the field manager `vibernetes-manifests`. It looks at the directory every 15 s.
   server runs as) and must not be writable by group or others; anything else is
   refused. Links are followed, and what they lead to must meet the same rule.
 - **Order.** Files go by path, objects by their place in the file. An object
-  that fails holds up no other; its file is applied again after 2 s, then after
+  that fails holds up no other; it alone is applied again after 2 s, then after
   twice as long each time, up to 60 s. An object may therefore stand before its
   CustomResourceDefinition or its namespace. A file with a syntax error is not
   applied at all.
-- **Change.** A changed file is applied again; so is one of whose objects
-  something else deleted one, and every file when the server starts or takes over
-  leadership. The fields a file sets are its own: values
-  set by hand are overwritten then, fields the file does not name stay.
+- **Change.** A changed file is applied again; so is every file when the server
+  starts or takes over leadership. The fields a file sets are its own: values
+  set by hand are overwritten then, fields the file does not name stay. An
+  object that something deletes comes back with the file's next change or the
+  next server start.
 - **Removal.** When a file is removed, or an object is taken out of it, the
   server deletes the objects this file **created**; with a Namespace or a
   CustomResourceDefinition go all objects in it. An object that existed before

@@ -1,6 +1,6 @@
 //! Manifests from files: every YAML and JSON file in the directories of the leading server
-//! is applied to the cluster, again when it changes or an object in it was deleted, and the
-//! objects it created are deleted when the file, or the object in it, is gone.
+//! is applied to the cluster, again when it changes, and the objects it created are deleted
+//! when the file, or the object in it, is gone.
 //!
 //! Whoever writes such a file is a cluster administrator. A directory or file that anyone
 //! but root (or the user the server runs as) owns or can write is therefore refused.
@@ -354,6 +354,9 @@ struct State {
     signature: Option<Signature>,
     /// The objects the file names; None while it cannot be read.
     wanted: Option<HashSet<Key>>,
+    /// Those of them that went through: another attempt leaves them alone, as a Job may
+    /// have run and be gone by then.
+    applied: HashSet<Key>,
     failure: Option<Failure>,
 }
 
@@ -442,10 +445,10 @@ impl Manifests {
         }
         for found in listing.found.iter().filter(|found| !found.skipped) {
             let due = match self.files.get(&found.path) {
-                Some(state) if state.signature == found.signature => match &state.failure {
-                    Some(failure) => failure.retry_at <= Instant::now(),
-                    None => self.lacks_an_object(state).await,
-                },
+                Some(state) if state.signature == found.signature => {
+                    let failure = state.failure.as_ref();
+                    failure.is_some_and(|failure| failure.retry_at <= Instant::now())
+                }
                 _ => true,
             };
             if due {
@@ -453,27 +456,6 @@ impl Manifests {
             }
         }
         self.prune(&listing).await;
-    }
-
-    /// Whether something else deleted an object of the file.
-    async fn lacks_an_object(&self, state: &State) -> bool {
-        let catalog = self.registry.catalog();
-        for key in state.wanted.iter().flatten() {
-            let Some(served) = catalog.served(&key.group, &key.resource) else {
-                return true;
-            };
-            let target = ResourceRef {
-                gvr: served.gvr.clone(),
-                namespace: key.namespace.as_deref().map(Into::into),
-                name: key.name.as_str().into(),
-                subresource: None,
-            };
-            let live = self.client.get(&target).await;
-            if live.is_err_and(|status| status.is_not_found()) {
-                return true;
-            }
-        }
-        false
     }
 
     async fn apply_file(&mut self, found: &Found) {
@@ -485,12 +467,14 @@ impl Manifests {
         });
         let previous = self.files.remove(&found.path);
         let known = previous.is_some();
-        let failed_before = previous
+        let (mut applied, failed_before) = previous
             .filter(|state| state.signature == found.signature)
-            .and_then(|state| state.failure);
+            .map(|state| (state.applied, state.failure))
+            .unwrap_or_default();
         let (wanted, problem) = match read {
             Ok(manifests) => {
-                let (wanted, problems) = self.apply_all(&found.path, &manifests).await;
+                let (wanted, problems) =
+                    self.apply_all(&found.path, &manifests, &mut applied).await;
                 let more = problems.len().saturating_sub(TOLD);
                 let mut told = problems;
                 told.truncate(TOLD);
@@ -531,21 +515,24 @@ impl Manifests {
             State {
                 signature: found.signature,
                 wanted,
+                applied,
                 failure,
             },
         );
     }
 
-    /// Applies the objects of one file in their order. An object that fails holds up no
-    /// other. Returns which objects the file names, as far as their kinds are served, and
-    /// what went wrong.
+    /// Applies the objects of one file in their order, but not those an earlier attempt has
+    /// `applied`. An object that fails holds up no other. Returns which objects the file
+    /// names, as far as their kinds are served, and what went wrong.
     async fn apply_all(
         &mut self,
         path: &str,
         manifests: &[Manifest],
+        applied: &mut HashSet<Key>,
     ) -> (HashSet<Key>, Vec<String>) {
         let (mut wanted, mut problems) = (HashSet::new(), Vec::new());
         let mut created = Vec::new();
+        let earlier = applied.clone();
         for manifest in manifests {
             let kind = &manifest.kind;
             let served = self.registry.catalog().iter().find(|i| i.gvk == *kind);
@@ -568,13 +555,17 @@ impl Manifests {
                 name: manifest.name.as_str().into(),
                 subresource: None,
             };
+            wanted.insert(key(&target));
+            if earlier.contains(&key(&target)) {
+                continue;
+            }
             match self.apply(path, manifest, &target).await {
-                Ok(applied) => {
-                    wanted.insert(applied.key);
-                    created.extend(applied.created);
+                Ok(object) => {
+                    applied.insert(object.key);
+                    created.extend(object.created);
                 }
                 Err(status) => {
-                    wanted.insert(key(&target));
+                    applied.remove(&key(&target));
                     // What is wrong with a Secret may quote it, and Events are read by many.
                     let problem = if kind.group.is_empty() && kind.kind == "Secret" {
                         status.reason.as_str().to_owned()
@@ -1161,24 +1152,46 @@ spec:
     }
 
     #[tokio::test]
-    async fn an_object_that_something_else_deleted_is_back() {
+    async fn another_attempt_applies_only_what_failed() {
         let registry = cluster().await;
-        let mut server = Server::new("back", &registry);
-        server.write("a.yaml", &document("a", "one"));
-        server.manifests.pass().await;
+        let mut server = Server::new("again", &registry);
         let root = InProcess::new(registry.clone(), "system:test");
-        let target = ResourceRef::namespaced(CONFIG_MAPS, "default", "a");
-        root.delete(&target, &DeleteOptions::default())
+        let object = |name: &str| ResourceRef::namespaced(CONFIG_MAPS, "default", name);
+        // An object that is being deleted cannot be applied until it is gone.
+        create_by_hand(&registry, "b").await;
+        let hold = json!({"metadata": {"finalizers": ["example.com/hold"]}}).to_string();
+        root.patch(&object("b"), Patch::merge(hold), &WriteOptions::default())
             .await
             .unwrap();
+        root.delete(&object("b"), &DeleteOptions::default())
+            .await
+            .unwrap();
+        let text = [document("a", "one"), document("b", "one")].concat();
+        server.write("a.yaml", &text);
         server.manifests.pass().await;
-        assert_eq!(
-            config_map(&registry, "a").await.unwrap()["data"]["k"],
-            "one"
-        );
-        server.remove("a.yaml");
+        assert!(server.problem("a.yaml").is_some());
+
+        root.delete(&object("a"), &DeleteOptions::default())
+            .await
+            .unwrap();
+        let release = json!({"metadata": {"finalizers": null}}).to_string();
+        root.patch(
+            &object("b"),
+            Patch::merge(release),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+        server.retry_now();
         server.manifests.pass().await;
+        assert_eq!(server.problem("a.yaml"), None);
+        let b = config_map(&registry, "b").await.unwrap();
+        assert_eq!(b["data"]["k"], "one");
         assert!(config_map(&registry, "a").await.is_none());
+
+        server.write("a.yaml", &[&*text, "# changed\n"].concat());
+        server.manifests.pass().await;
+        assert!(config_map(&registry, "a").await.is_some());
     }
 
     #[tokio::test]

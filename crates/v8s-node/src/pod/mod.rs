@@ -10,6 +10,7 @@ pub(crate) mod downward;
 pub(crate) mod env;
 pub(crate) mod expansion;
 pub(crate) mod generate;
+pub(crate) mod host;
 pub(crate) mod hosts;
 pub(crate) mod image;
 pub(crate) mod manager;

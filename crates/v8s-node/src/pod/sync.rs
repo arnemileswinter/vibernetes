@@ -31,6 +31,7 @@ use super::status::StartFailure;
 use crate::api::RUNTIME_CLASSES;
 use crate::cri::{Runtime, RuntimeError, v1};
 use crate::events::{EventRecorder, NORMAL, WARNING, pod_reference};
+use crate::network::{HostPort, PodNetwork};
 use crate::node::{Allocatable, RuntimeHealth};
 use crate::volume::csi::Sha256;
 use crate::volume::{PodVolumes, VolumeManager};
@@ -119,6 +120,8 @@ pub(crate) struct Syncer<R> {
     pub allocatable: Allocatable,
     pub volumes: VolumeManager,
     pub allocations: Allocations,
+    /// Told about every sandbox that comes and goes, for the pod's host ports.
+    pub pod_network: Option<Arc<PodNetwork>>,
     health: Arc<RuntimeHealth>,
     images: ImageManager<R>,
     backoff: Backoff,
@@ -186,6 +189,7 @@ impl<R: Runtime> Syncer<R> {
             config,
             clock,
             allocatable,
+            pod_network: None,
             health,
             backoff: Backoff::new(BACKOFF_INITIAL, BACKOFF_MAX),
             dns,
@@ -435,6 +439,7 @@ impl<R: Runtime> Syncer<R> {
         }
 
         for sandbox in &status.sandboxes {
+            self.remove_host_ports(&sandbox.id).await;
             match self.runtime.stop_pod_sandbox(&sandbox.id).await {
                 Err(error) if !error.is_not_found() => {
                     first_error.get_or_insert(error);
@@ -443,6 +448,14 @@ impl<R: Runtime> Syncer<R> {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    async fn remove_host_ports(&self, sandbox_id: &str) {
+        if let Some(network) = &self.pod_network
+            && let Err(error) = network.remove_host_ports(sandbox_id).await
+        {
+            tracing::warn!(%error, sandbox = sandbox_id, "host ports still forwarded");
+        }
     }
 
     async fn remove_container(&self, record: &ContainerRecord, log_dir: Option<&Path>) {
@@ -498,6 +511,7 @@ impl<R: Runtime> Syncer<R> {
             self.remove_container(record, None).await;
         }
         for sandbox in &status.sandboxes {
+            self.remove_host_ports(&sandbox.id).await;
             let _ = self.runtime.stop_pod_sandbox(&sandbox.id).await;
             if let Err(error) = self.runtime.remove_pod_sandbox(&sandbox.id).await
                 && !error.is_not_found()
@@ -627,6 +641,19 @@ impl<R: Runtime> Syncer<R> {
         {
             pod_ips.push(network.ip);
             pod_ips.extend(network.additional_ips.into_iter().map(|ip| ip.ip));
+        }
+        if let (Some(network), Some(spec)) = (&self.pod_network, &pod.spec) {
+            let ips: Vec<IpAddr> = pod_ips.iter().filter_map(|ip| ip.parse().ok()).collect();
+            let ports = HostPort::of_pod(spec);
+            if let Err(error) = network.set_host_ports(&id, &ips, ports).await {
+                let message = format!("Failed to forward host ports: {error}");
+                self.events.record(
+                    &pod_reference(pod, None),
+                    WARNING,
+                    "FailedHostPorts",
+                    &*message,
+                );
+            }
         }
         Ok(Sandbox {
             id,

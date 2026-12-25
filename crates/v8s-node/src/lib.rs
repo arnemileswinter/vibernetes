@@ -17,4 +17,5 @@ mod volume;
 pub use agent::Agent;
 pub use clock::Clock;
 pub use config::{Config, KUBERNETES_VERSION, Reserved, Taint};
+pub use pod::host::PodView;
 pub use volume::csi::Sha256;

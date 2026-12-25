@@ -18,6 +18,7 @@ use v8s_api::client::{
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 
+use super::host::PodView;
 use super::manager::PodManager;
 use super::probe::ProbeManager;
 use super::sync::Syncer;
@@ -236,6 +237,7 @@ impl Cluster {
             syncer,
             probes,
             runtime_name: "fake".to_owned(),
+            view: Arc::new(PodView::new(PathBuf::from("/var/log/pods"))),
         });
         self.agent.spawn(write_events);
         self.agent

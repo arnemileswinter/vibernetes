@@ -25,6 +25,7 @@ use crate::api::{self, LEASES, NODES};
 use crate::config::{Config, KUBERNETES_VERSION};
 use crate::cri::{self, Runtime, v1};
 use crate::events::{self, EventRecorder};
+use crate::network::PodNetwork;
 use crate::volume::in_use::VolumesInUse;
 
 /// How often the node status is computed and the lease renewed.
@@ -41,8 +42,11 @@ const STATUS_UPDATE_RETRIES: usize = 5;
 
 /// What the last runtime status checks found, shared with everything that must not start
 /// work on a runtime that is not ready.
-#[derive(Debug, Default)]
-pub(crate) struct RuntimeHealth(Mutex<Health>);
+#[derive(Default)]
+pub(crate) struct RuntimeHealth {
+    health: Mutex<Health>,
+    pod_network: Option<Arc<PodNetwork>>,
+}
 
 #[derive(Debug, Default)]
 struct Health {
@@ -63,8 +67,16 @@ fn condition_error(status: &v1::RuntimeStatus, name: &str, what: &str) -> Option
 }
 
 impl RuntimeHealth {
+    /// Health that also asks the node's own pod network whether pods can be networked.
+    pub(crate) fn with_pod_network(pod_network: Option<Arc<PodNetwork>>) -> Self {
+        Self {
+            health: Mutex::default(),
+            pod_network,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Health> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.health.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn observe(&self, status: &cri::Result<v1::RuntimeStatus>) {
@@ -87,7 +99,8 @@ impl RuntimeHealth {
     }
 
     pub(crate) fn network_error(&self) -> Option<String> {
-        self.lock().network_error.clone()
+        let runtime = self.lock().network_error.clone();
+        runtime.or_else(|| self.pod_network.as_ref()?.not_ready())
     }
 }
 

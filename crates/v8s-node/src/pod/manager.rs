@@ -176,6 +176,7 @@ impl<R: Runtime> PodManager<R> {
                 }
                 Some(finished) = self.tasks.join_next() => match finished {
                     Ok(Finished::Worker(uid)) => {
+                        self.shared.view.forget(&uid);
                         self.workers.remove(&uid);
                         self.fingerprints.remove(&uid);
                         self.retry_pending().await;

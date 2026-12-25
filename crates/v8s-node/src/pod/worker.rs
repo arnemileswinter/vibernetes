@@ -11,6 +11,7 @@ use tokio::sync::{Notify, watch};
 use super::actions;
 use super::admission::Rejection;
 use super::generate::pod_log_dir;
+use super::host::PodView;
 use super::probe::ProbeManager;
 use super::publish::{self, Published};
 use super::runtime_pod::{self, RuntimePod, State, describe, uid};
@@ -29,6 +30,8 @@ pub(crate) struct Shared<R> {
     pub probes: Arc<ProbeManager<R>>,
     /// The runtime's name, the scheme of container ids in pod statuses.
     pub runtime_name: String,
+    /// What the kubelet API is shown of the pods.
+    pub view: Arc<PodView>,
 }
 
 #[derive(Clone)]
@@ -222,6 +225,7 @@ impl<R: Runtime> Worker<R> {
         let Ok(mut runtime) = runtime_pod::fetch(&*syncer.runtime, pod_uid).await else {
             return Next::Wait(RETRY);
         };
+        shared.view.observe(pod, &runtime);
 
         if matches!(update, PodUpdate::Removed(_)) {
             shared.probes.forget(pod_uid);
@@ -343,6 +347,7 @@ impl<R: Runtime> Worker<R> {
             Ok(fetched) => runtime = fetched,
             Err(_) => return Next::Wait(RETRY),
         }
+        shared.view.observe(pod, &runtime);
         match self.phase {
             Phase::Syncing => shared.probes.reconcile(
                 pod,

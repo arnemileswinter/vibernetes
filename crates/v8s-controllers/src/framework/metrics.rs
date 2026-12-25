@@ -120,9 +120,11 @@ mod tests {
         assert_eq!(get("workqueue_work_duration_seconds_sum"), Some(0.02));
         assert_eq!(get("leader_election_master_status"), Some(1.0));
         leading("kube-controller-manager", false);
-        assert!(
-            render(Format::Text, &[&METRICS])
-                .contains("leader_election_master_status{name=\"kube-controller-manager\"} 0\n")
-        );
+        let text = render(Format::Text, &[&METRICS]);
+        let status = parse(&text)
+            .map(Result::unwrap)
+            .find(|sample| sample.name == "leader_election_master_status")
+            .map(|sample| sample.value);
+        assert_eq!(status, Some(0.0));
     }
 }

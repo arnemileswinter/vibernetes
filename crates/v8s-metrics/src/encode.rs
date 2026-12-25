@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use prometheus_client::collector::Collector;
@@ -170,7 +171,10 @@ impl Encoder {
         let (timed, untimed): (Vec<Recorded>, Vec<Recorded>) =
             self.families.into_iter().partition(Recorded::is_timed);
         let mut registry = Registry::default();
-        registry.register_collector(Box::new(Document(untimed)));
+        registry.register_collector(Box::new(Document {
+            format,
+            families: untimed,
+        }));
         let mut out = String::new();
         let written = match format {
             Format::Text => prometheus_text::encode(&mut out, &registry),
@@ -224,9 +228,14 @@ impl Recorded {
         }
     }
 
-    fn encode(&self, encoder: &mut DescriptorEncoder) -> Result<(), std::fmt::Error> {
+    fn encode(
+        &self,
+        format: Format,
+        encoder: &mut DescriptorEncoder,
+    ) -> Result<(), std::fmt::Error> {
         match self {
             Self::Metric { name, help, metric } => {
+                let help = help_for(format, help);
                 let kind = match metric.metric_type() {
                     MetricType::Counter => Kind::Counter,
                     MetricType::Gauge | MetricType::Info => Kind::Gauge,
@@ -234,7 +243,7 @@ impl Recorded {
                     MetricType::Unknown => Kind::Untyped,
                 };
                 let (name, metric_type) = described(name, kind);
-                metric.encode(encoder.encode_descriptor(name, help, None, metric_type)?)
+                metric.encode(encoder.encode_descriptor(name, &help, None, metric_type)?)
             }
             Self::Samples {
                 name,
@@ -243,7 +252,8 @@ impl Recorded {
                 samples,
             } => {
                 let (name, metric_type) = described(name, *kind);
-                let mut family = encoder.encode_descriptor(name, help, None, metric_type)?;
+                let help = help_for(format, help);
+                let mut family = encoder.encode_descriptor(name, &help, None, metric_type)?;
                 for sample in samples {
                     let mut one = family.encode_family(&sample.labels)?;
                     match &sample.value {
@@ -293,7 +303,7 @@ impl Recorded {
             MetricType::Unknown if open_metrics => "unknown",
             MetricType::Unknown => "untyped",
         };
-        let help = help.replace('\\', "\\\\").replace('\n', "\\n");
+        let help = escaped_help(format, help);
         let _ = writeln!(out, "# HELP {family} {help}\n# TYPE {family} {kind}");
         for sample in samples {
             let Value::Number(value) = sample.value else {
@@ -333,7 +343,36 @@ impl Recorded {
     }
 }
 
-struct Document(Vec<Recorded>);
+/// A help text as the encoder of `format` must be given it: the one for OpenMetrics
+/// writes it as it comes, the one for the text format escapes it.
+fn help_for(format: Format, help: &str) -> Cow<'_, str> {
+    match format {
+        Format::Text => Cow::Borrowed(help),
+        Format::OpenMetrics => escaped_help(format, help),
+    }
+}
+
+fn escaped_help(format: Format, help: &str) -> Cow<'_, str> {
+    let quote = format == Format::OpenMetrics;
+    if !help.contains(|c: char| c == '\\' || c == '\n' || (quote && c == '"')) {
+        return Cow::Borrowed(help);
+    }
+    let mut out = String::with_capacity(help.len() + 2);
+    for c in help.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '"' if quote => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+struct Document {
+    format: Format,
+    families: Vec<Recorded>,
+}
 
 impl std::fmt::Debug for Document {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -343,8 +382,8 @@ impl std::fmt::Debug for Document {
 
 impl Collector for Document {
     fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
-        for family in &self.0 {
-            family.encode(&mut encoder)?;
+        for family in &self.families {
+            family.encode(self.format, &mut encoder)?;
         }
         Ok(())
     }

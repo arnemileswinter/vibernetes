@@ -1791,13 +1791,20 @@ async fn metrics_are_served_to_whoever_may_read_node_metrics() {
     let rig = rig("apiserver").await;
     let (status, body) = fetch(&rig, "GET", "/metrics").await;
     assert_eq!(status, "HTTP/1.1 200 OK");
+    let value = |body: &str, name: &str| {
+        v8s_metrics::parse(body)
+            .filter_map(Result::ok)
+            .find(|sample| sample.name == name)
+            .map(|sample| sample.value)
+    };
     assert!(
-        body.contains("kubelet_node_name{node=\"node-a\"} 1\n"),
+        body.contains("kubelet_node_name{node=\"node-a\"} "),
         "{body}"
     );
+    assert_eq!(value(&body, "kubelet_node_name"), Some(1.0), "{body}");
     let (status, body) = fetch(&rig, "GET", "/metrics/resource").await;
     assert_eq!(status, "HTTP/1.1 200 OK");
-    assert!(body.contains("\nscrape_error 0\n"), "{body}");
+    assert_eq!(value(&body, "scrape_error"), Some(0.0), "{body}");
     for target in ["/metrics/cadvisor", "/metrics/probes"] {
         assert_eq!(
             fetch(&rig, "GET", target).await.0,

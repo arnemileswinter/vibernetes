@@ -1,7 +1,7 @@
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::access::{at, existing_mut, field, list, opt_string, set, string};
+use super::access::{at, existing_mut, field, list, opt_string, remove, set, string};
 use super::apimachinery::{dns1123_label, qualified_name};
 use super::csinode::driver_name;
 use super::deviceclaim::{EFFECTS, label_value, pool_name};
@@ -81,6 +81,7 @@ fn validate_status(object: &Value) -> ErrorList {
 
 impl Strategy for DeviceTaintRule {
     fn prepare_for_create(&self, ctx: &Context<'_>, object: &mut Value) {
+        remove(object, "status");
         if time_added(object).is_none()
             && let Some(taint) = taint_mut(object)
         {

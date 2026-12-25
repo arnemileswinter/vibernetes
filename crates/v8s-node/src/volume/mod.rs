@@ -319,30 +319,47 @@ fn used_volumes(pod: &Pod) -> BTreeSet<&str> {
         .collect()
 }
 
+/// What a volume says about the files that do not say it themselves.
+#[derive(Clone, Copy)]
+struct FileDefaults {
+    mode: Option<i32>,
+    user: Option<i64>,
+}
+
+impl FileDefaults {
+    fn new(mode: Option<i32>, user: Option<i64>) -> Self {
+        Self { mode, user }
+    }
+
+    fn file(self, data: Vec<u8>, mode: Option<i32>, user: Option<i64>) -> FileProjection {
+        FileProjection {
+            data,
+            mode: mode_of(mode, self.mode),
+            fs_user: user.or(self.user).and_then(|user| u32::try_from(user).ok()),
+        }
+    }
+}
+
 /// The files a config map or secret contributes: all of its keys, or the chosen `items`.
 fn select(
     kind: &'static str,
     data: BTreeMap<String, Vec<u8>>,
     items: Option<&Vec<KeyToPath>>,
-    default_mode: Option<i32>,
+    defaults: FileDefaults,
     optional: bool,
     payload: &mut BTreeMap<String, FileProjection>,
 ) -> Result<(), VolumeError> {
-    let file = |data: Vec<u8>, mode: Option<i32>| FileProjection {
-        data,
-        mode: mode_of(mode, default_mode),
-        fs_user: None,
-    };
     let Some(items) = items else {
         for (key, value) in data {
-            payload.insert(key, file(value, None));
+            payload.insert(key, defaults.file(value, None, None));
         }
         return Ok(());
     };
     for item in items {
         match data.get(&item.key) {
             Some(value) => {
-                payload.insert(item.path.clone(), file(value.clone(), item.mode));
+                let file = defaults.file(value.clone(), item.mode, item.user);
+                payload.insert(item.path.clone(), file);
             }
             None if optional => {}
             None => {
@@ -473,7 +490,7 @@ impl VolumeManager {
         &self,
         pod: &Pod,
         items: &[DownwardAPIVolumeFile],
-        default_mode: Option<i32>,
+        defaults: FileDefaults,
         payload: &mut BTreeMap<String, FileProjection>,
     ) -> Result<(), VolumeError> {
         let fields = FieldContext {
@@ -492,11 +509,7 @@ impl VolumeManager {
             };
             payload.insert(
                 item.path.clone(),
-                FileProjection {
-                    data: value.into_bytes(),
-                    mode: mode_of(item.mode, default_mode),
-                    fs_user: None,
-                },
+                defaults.file(value.into_bytes(), item.mode, item.user),
             );
         }
         Ok(())
@@ -615,7 +628,7 @@ impl VolumeManager {
                     "configmap",
                     data,
                     source.items.as_ref(),
-                    source.default_mode,
+                    FileDefaults::new(source.default_mode, source.default_user),
                     optional,
                     &mut payload,
                 )?;
@@ -630,7 +643,7 @@ impl VolumeManager {
                     "secret",
                     data,
                     source.items.as_ref(),
-                    source.default_mode,
+                    FileDefaults::new(source.default_mode, source.default_user),
                     optional,
                     &mut payload,
                 )?;
@@ -639,13 +652,14 @@ impl VolumeManager {
         }
         if let Some(source) = &volume.downward_api {
             let items = source.items.as_deref().unwrap_or_default();
-            self.downward(pod, items, source.default_mode, &mut payload)?;
+            let defaults = FileDefaults::new(source.default_mode, source.default_user);
+            self.downward(pod, items, defaults, &mut payload)?;
             return Ok(Some(("kubernetes.io~downward-api", payload, None)));
         }
         let Some(projected) = &volume.projected else {
             return Ok(None);
         };
-        let default_mode = projected.default_mode;
+        let defaults = FileDefaults::new(projected.default_mode, projected.default_user);
         for (index, source) in projected.sources.iter().flatten().enumerate() {
             if let Some(source) = &source.config_map {
                 let optional = source.optional == Some(true);
@@ -654,7 +668,7 @@ impl VolumeManager {
                         "configmap",
                         data,
                         source.items.as_ref(),
-                        default_mode,
+                        defaults,
                         optional,
                         &mut payload,
                     )?;
@@ -666,18 +680,18 @@ impl VolumeManager {
                         "secret",
                         data,
                         source.items.as_ref(),
-                        default_mode,
+                        defaults,
                         optional,
                         &mut payload,
                     )?;
                 }
             } else if let Some(source) = &source.downward_api {
                 let items = source.items.as_deref().unwrap_or_default();
-                self.downward(pod, items, default_mode, &mut payload)?;
+                self.downward(pod, items, defaults, &mut payload)?;
             } else if let Some(source) = &source.service_account_token {
                 let (token, refresh_in) = self.token(pod, source).await?;
                 refresh = Some(refresh.map_or(refresh_in, |r| r.min(refresh_in)));
-                let (fs_user, mode) = credential_owner_and_mode(pod, projected, None);
+                let (fs_user, mode) = credential_owner_and_mode(pod, projected, source.user);
                 payload.insert(
                     source.path.clone(),
                     FileProjection {

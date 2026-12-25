@@ -881,6 +881,78 @@ async fn projected_trust_bundles_are_written_and_follow_the_api() {
 }
 
 #[test]
+fn files_belong_to_the_user_their_item_or_volume_names() {
+    let data = || BTreeMap::from([("a".to_owned(), vec![1]), ("b".to_owned(), vec![2])]);
+    let owners = |items: Value, default_user: Option<i64>| {
+        let items: Option<Vec<KeyToPath>> = serde_json::from_value(items).unwrap();
+        let mut payload = BTreeMap::new();
+        let defaults = FileDefaults::new(Some(0o400), default_user);
+        select(
+            "secret",
+            data(),
+            items.as_ref(),
+            defaults,
+            false,
+            &mut payload,
+        )
+        .unwrap();
+        payload
+            .into_iter()
+            .map(|(path, file)| (path, file.fs_user, file.mode))
+            .collect::<Vec<_>>()
+    };
+    let file = |path: &str, user, mode| (path.to_owned(), user, mode);
+    assert_eq!(
+        owners(Value::Null, None),
+        [file("a", None, 0o400), file("b", None, 0o400)]
+    );
+    assert_eq!(
+        owners(Value::Null, Some(1000)),
+        [file("a", Some(1000), 0o400), file("b", Some(1000), 0o400)]
+    );
+    assert_eq!(
+        owners(
+            json!([{"key": "a", "path": "x", "user": 0, "mode": 0o440}, {"key": "b", "path": "y"}]),
+            Some(1000)
+        ),
+        [file("x", Some(0), 0o440), file("y", Some(1000), 0o400)]
+    );
+}
+
+#[tokio::test]
+async fn every_api_backed_volume_hands_on_its_users() {
+    let node = Node::new();
+    node.config_map("settings", json!({"color": "blue"})).await;
+    let fields = json!([{"path": "name", "fieldRef": {"fieldPath": "metadata.name"}},
+        {"path": "uid", "fieldRef": {"fieldPath": "metadata.uid"}, "user": 7}]);
+    let pod = node
+        .pod(json!([
+            {"name": "settings", "configMap": {"name": "settings", "defaultUser": 5}},
+            {"name": "info", "downwardAPI": {"defaultUser": 5, "items": fields}},
+            {"name": "all", "projected": {"defaultUser": 5, "sources": [
+                {"configMap": {"name": "settings",
+                    "items": [{"key": "color", "path": "color", "user": 6}]}},
+                {"downwardAPI": {"items": fields}},
+                {"serviceAccountToken": {"path": "token", "user": 8}}]}},
+        ]))
+        .await;
+    let volumes = pod.spec.as_ref().unwrap().volumes.as_ref().unwrap();
+    let want: [&[(&str, u32)]; 3] = [
+        &[("color", 5)],
+        &[("name", 5), ("uid", 7)],
+        &[("color", 6), ("name", 5), ("token", 8), ("uid", 7)],
+    ];
+    for (volume, want) in volumes.iter().zip(want) {
+        let (_, files, _) = node.volumes.payload(&pod, volume).await.unwrap().unwrap();
+        let owners: Vec<_> = files
+            .iter()
+            .map(|(path, file)| (path.as_str(), file.fs_user.unwrap()))
+            .collect();
+        assert_eq!(owners, want, "{}", volume.name);
+    }
+}
+
+#[test]
 fn credential_files_belong_to_the_user_that_reads_them() {
     let pod = |security: Value, containers: Value| -> Pod {
         serde_json::from_value(

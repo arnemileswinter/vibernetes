@@ -91,7 +91,7 @@ async fn told(stopped: Option<&mut watch::Receiver<bool>>) {
     {
         return;
     }
-    std::future::pending().await
+    std::future::pending::<()>().await;
 }
 
 async fn keep_running<F, Fut>(

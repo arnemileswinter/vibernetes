@@ -20,5 +20,6 @@ pub mod resourcequota;
 pub mod root_ca_publisher;
 pub mod serviceaccount;
 pub mod serviceaccount_token;
+pub mod statefulset;
 pub mod tainteviction;
 pub mod ttlafterfinished;

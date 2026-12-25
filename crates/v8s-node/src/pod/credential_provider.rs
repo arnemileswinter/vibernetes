@@ -178,28 +178,65 @@ fn split(image: &str) -> (&str, &str, &str) {
     (host, port, path)
 }
 
-/// Whether `text` matches `pattern`, in which `*` stands for any run of characters and
-/// `?` for one.
+/// Shell pattern matching as for file names: `*`, `?`, classes like `[a-z]` and
+/// `[^0-9]`, and `\` before a character meant literally. A malformed pattern matches
+/// nothing.
 fn glob(pattern: &str, text: &str) -> bool {
-    let (pattern, text): (Vec<char>, Vec<char>) = (pattern.chars().collect(), text.chars().collect());
-    let (mut p, mut t) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while t < text.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == text[t]) {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
-            star = Some((p, t));
-            p += 1;
-        } else if let Some((star_p, star_t)) = star {
-            p = star_p + 1;
-            t = star_t + 1;
-            star = Some((star_p, star_t + 1));
-        } else {
-            return false;
-        }
+    let (pattern, text): (Vec<char>, Vec<char>) =
+        (pattern.chars().collect(), text.chars().collect());
+    glob_from(&pattern, &text)
+}
+
+fn glob_from(pattern: &[char], text: &[char]) -> bool {
+    let Some((&first, rest)) = pattern.split_first() else {
+        return text.is_empty();
+    };
+    match (first, text.split_first()) {
+        ('*', _) => (0..=text.len()).any(|skipped| glob_from(rest, &text[skipped..])),
+        (_, None) => false,
+        ('?', Some((_, tail))) => glob_from(rest, tail),
+        ('[', Some((&c, tail))) => match class(rest, c) {
+            Some((true, rest)) => glob_from(rest, tail),
+            _ => false,
+        },
+        ('\\', Some((c, tail))) => match rest.split_first() {
+            Some((literal, rest)) => literal == c && glob_from(rest, tail),
+            None => false,
+        },
+        (literal, Some((&c, tail))) => literal == c && glob_from(rest, tail),
     }
-    pattern[p..].iter().all(|c| *c == '*')
+}
+
+/// Whether `c` is in the class whose text follows its `[`, and what follows its `]`;
+/// `None` for a class that is not well formed.
+fn class(mut pattern: &[char], c: char) -> Option<(bool, &[char])> {
+    let negated = pattern.first() == Some(&'^');
+    if negated {
+        pattern = &pattern[1..];
+    }
+    let mut matched = false;
+    let mut ranges = 0;
+    loop {
+        if ranges > 0 && pattern.first() == Some(&']') {
+            return Some((matched != negated, &pattern[1..]));
+        }
+        let (low, rest) = class_member(pattern)?;
+        let (high, rest) = match rest.split_first() {
+            Some((&'-', rest)) => class_member(rest)?,
+            _ => (low, rest),
+        };
+        matched |= low <= c && c <= high;
+        ranges += 1;
+        pattern = rest;
+    }
+}
+
+fn class_member(pattern: &[char]) -> Option<(char, &[char])> {
+    match pattern.split_first()? {
+        (&('-' | ']'), _) => None,
+        (&'\\', rest) => rest.split_first().map(|(c, rest)| (*c, rest)),
+        (c, rest) => Some((*c, rest)),
+    }
 }
 
 /// Whether the pattern, a registry host with globs per label, optionally with a port
@@ -768,6 +805,29 @@ providers:
   defaultCacheDuration: "0"
   apiVersion: credentialprovider.kubelet.k8s.io/v1beta1
 "#;
+
+    #[test]
+    fn globs_match_as_file_name_patterns_do() {
+        assert!(glob("*", ""));
+        assert!(glob("a*c", "abbc"));
+        assert!(!glob("a?c", "ac"));
+        assert!(glob("reg-[0-9][a-c]", "reg-7b"));
+        assert!(!glob("reg-[^0-9]", "reg-7"));
+        assert!(glob("reg-[^0-9]", "reg-x"));
+        assert!(glob("a\\*", "a*") && !glob("a\\*", "ab"));
+        assert!(glob("[a\\-z]", "-"));
+        for malformed in ["[", "[a", "[a-", "[-a]", "a\\"] {
+            assert!(!glob(malformed, "a"), "{malformed}");
+        }
+        assert!(matches(
+            "*.registry-[0-9].io:5000/team",
+            "eu.registry-1.io:5000/team/app:1"
+        ));
+        assert!(!matches(
+            "*.registry-[0-9].io:5000/team",
+            "eu.registry-x.io:5000/team/app:1"
+        ));
+    }
 
     #[test]
     fn durations_as_go_writes_them() {

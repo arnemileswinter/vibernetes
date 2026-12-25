@@ -2,10 +2,11 @@
 //! image that is already on the node only if it could have pulled it itself. Images the
 //! node did not pull, those put there ahead of time, are open to every pod.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -208,6 +209,49 @@ impl PulledImages {
             .insert(record.image_ref.clone(), Some(record));
     }
 
+    /// Drops the record of an image that left the node.
+    pub(crate) fn forget(&self, image_ref: &str) {
+        let _ = std::fs::remove_file(self.file("pulled", image_ref));
+        self.records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(image_ref);
+    }
+
+    /// Drops the records of images that are not among `present`, the images of the
+    /// node as listed at `listed`. Records written since then stay: their images may be
+    /// newer than the list.
+    pub(crate) fn prune(&self, present: &HashSet<&str>, listed: SystemTime) {
+        let Ok(files) = std::fs::read_dir(self.dir.join("pulled")) else {
+            return;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            let older = file
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| modified < listed);
+            if !older {
+                continue;
+            }
+            let record = std::fs::read(&path)
+                .ok()
+                .and_then(|content| serde_json::from_slice::<Record>(&content).ok());
+            match record {
+                Some(record) if present.contains(record.image_ref.as_str()) => {}
+                Some(record) => self.forget(&record.image_ref),
+                // Nothing reads a file that is no record.
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        self.records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|image_ref, record| record.is_some() || present.contains(image_ref.as_str()));
+    }
+
     /// Notes that a pull of `image` starts. Until it has ended one way or the other the
     /// image counts as pulled by the node, also across a restart of the agent.
     pub(crate) fn begin(&self, image: &str) {
@@ -383,6 +427,37 @@ mod tests {
             again.verdict("r.io/a:1", "sha256:a", "r.io/a"),
             Verdict::Open
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn records_go_with_their_images() {
+        let dir = scratch("prune");
+        let images = PulledImages::new(dir.clone(), digest);
+        let source = secret("one", "u1", "h1");
+        for (image, image_ref) in [("r.io/a:1", "sha256:a"), ("r.io/b:1", "sha256:b")] {
+            images.begin(image);
+            images.pulled(image, image_ref, image.trim_end_matches(":1"), Some(&source));
+        }
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        let earlier = SystemTime::UNIX_EPOCH;
+
+        // A list older than the records says nothing about them.
+        images.prune(&HashSet::new(), earlier);
+        assert_eq!(
+            images.verdict("r.io/a:1", "sha256:a", "r.io/a"),
+            Verdict::Credentials
+        );
+        images.prune(&HashSet::from(["sha256:b"]), later);
+        assert_eq!(images.verdict("r.io/a:1", "sha256:a", "r.io/a"), Verdict::Open);
+        assert_eq!(
+            images.verdict("r.io/b:1", "sha256:b", "r.io/b"),
+            Verdict::Credentials
+        );
+        images.forget("sha256:b");
+        let again = PulledImages::new(dir.clone(), digest);
+        assert_eq!(again.verdict("r.io/b:1", "sha256:b", "r.io/b"), Verdict::Open);
+        assert_eq!(std::fs::read_dir(dir.join("pulled")).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

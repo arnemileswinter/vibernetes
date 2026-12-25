@@ -290,6 +290,18 @@ in
       description = "Directory of the image credential providers' programs, each named as in the configuration.";
     };
 
+    serializeImagePulls = lib.mkOption {
+      type = lib.types.nullOr lib.types.bool;
+      default = null;
+      description = "Whether images are pulled one at a time; by default they are, unless maxParallelImagePulls is above 1.";
+    };
+
+    maxParallelImagePulls = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      description = "How many images are pulled at a time when they are not pulled one at a time; unlimited when unset.";
+    };
+
     enableSystemLogHandler = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -493,6 +505,10 @@ in
           ++ flag "image-credential-provider-config" cfg.imageCredentialProviderConfig
           ++ flag "image-credential-provider-bin-dir" cfg.imageCredentialProviderBinDir
           ++ lib.optional cfg.enableSystemLogHandler "--enable-system-log-handler"
+          ++ lib.optional (
+            cfg.serializeImagePulls != null
+          ) "--serialize-image-pulls=${lib.boolToString cfg.serializeImagePulls}"
+          ++ flag "max-parallel-image-pulls" cfg.maxParallelImagePulls
           ++ lib.optionals (cfg.role == "server") (
             [
               "--cluster-port=${toString cfg.clusterPort}"

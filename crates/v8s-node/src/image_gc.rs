@@ -4,13 +4,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::time::Instant;
 
 use crate::Config;
 use crate::cri::{Runtime, v1};
 use crate::events::{EventRecorder, WARNING, node_reference};
+use crate::pod::pulled_images::PulledImages;
 use crate::stats::StatsProvider;
 
 pub(crate) const PERIOD: Duration = Duration::from_secs(300);
@@ -58,6 +59,8 @@ pub(crate) struct ImageGc<R> {
     /// By image id; holds exactly the images the runtime listed last.
     records: Mutex<HashMap<String, Record>>,
     looked_before: AtomicBool,
+    /// With whose credentials images were pulled; kept only for images on the node.
+    pull_records: Option<Arc<PulledImages>>,
 }
 
 fn format_size(bytes: u64) -> String {
@@ -100,12 +103,19 @@ impl<R: Runtime> ImageGc<R> {
             started: Instant::now(),
             records: Mutex::new(HashMap::new()),
             looked_before: AtomicBool::new(false),
+            pull_records: None,
         }
+    }
+
+    pub(crate) fn with_pull_records(mut self, records: Arc<PulledImages>) -> Self {
+        self.pull_records = Some(records);
+        self
     }
 
     /// Brings the records in line with the runtime's images and returns the ids of the
     /// images in use: those of containers and those mounted as volumes.
     async fn detect(&self, now: Instant) -> Result<HashSet<String>, ImageGcError> {
+        let listed_at = SystemTime::now();
         let images = self.runtime.list_images().await?;
         let containers = self.runtime.list_containers(None).await?;
         let mut in_use = HashSet::new();
@@ -128,6 +138,9 @@ impl<R: Runtime> ImageGc<R> {
         let mut records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         let listed: HashSet<&str> = images.iter().map(|i| i.id.as_str()).collect();
         records.retain(|id, _| listed.contains(id.as_str()));
+        if let Some(pull_records) = &self.pull_records {
+            pull_records.prune(&listed, listed_at);
+        }
         for image in &images {
             let record = records.entry(image.id.clone()).or_insert(Record {
                 first_detected,
@@ -168,6 +181,9 @@ impl<R: Runtime> ImageGc<R> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
+        if let Some(pull_records) = &self.pull_records {
+            pull_records.forget(id);
+        }
         Ok(())
     }
 

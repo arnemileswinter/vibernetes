@@ -55,6 +55,10 @@ pub struct Options {
     /// programs; both or neither.
     pub image_credential_provider_config: Option<PathBuf>,
     pub image_credential_provider_bin_dir: Option<PathBuf>,
+    /// Whether images are pulled one at a time, and how many at a time otherwise;
+    /// upstream's defaults when unset.
+    pub serialize_image_pulls: Option<bool>,
+    pub max_parallel_image_pulls: Option<u32>,
     /// Whether the kubelet API serves the files of `/var/log`.
     pub enable_system_log_handler: bool,
 }
@@ -160,6 +164,20 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     config.image_credential_provider_config = options.image_credential_provider_config;
     config.image_credential_provider_bin_dir = options.image_credential_provider_bin_dir;
     config.check_image_credential_providers()?;
+    config.max_parallel_image_pulls = options.max_parallel_image_pulls;
+    // More than one pull at a time is asked for by its number alone.
+    config.serialize_image_pulls = options
+        .serialize_image_pulls
+        .unwrap_or(options.max_parallel_image_pulls.is_none_or(|most| most < 2));
+    match (config.serialize_image_pulls, config.max_parallel_image_pulls) {
+        (_, Some(0)) => return Err("--max-parallel-image-pulls must be at least 1".into()),
+        (true, Some(most)) if most > 1 => {
+            return Err(
+                "--max-parallel-image-pulls above 1 needs --serialize-image-pulls=false".into(),
+            );
+        }
+        _ => {}
+    }
     config.enable_system_log_handler = options.enable_system_log_handler;
     std::fs::create_dir_all(&config.root_dir)?;
     let machine = Machine::read(std::path::Path::new("/"), &config.root_dir)?;

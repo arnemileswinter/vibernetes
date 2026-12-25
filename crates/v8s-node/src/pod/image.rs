@@ -282,10 +282,15 @@ pub(crate) struct ImageManager<R> {
     pulls: tokio::sync::Semaphore,
     providers: Option<Providers>,
     /// With whose credentials images were pulled.
-    pulled: PulledImages,
+    pulled: Arc<PulledImages>,
 }
 
 impl<R: Runtime> ImageManager<R> {
+    /// The records of pulls, for who removes images to drop theirs.
+    pub(crate) fn pull_records(&self) -> Arc<PulledImages> {
+        self.pulled.clone()
+    }
+
     /// With the node's configuration: how many pulls run at a time, the credential
     /// providers, and where pulls are remembered.
     pub(crate) fn new(
@@ -329,7 +334,7 @@ impl<R: Runtime> ImageManager<R> {
             backoff: Backoff::new(BACKOFF_INITIAL, BACKOFF_MAX),
             pulls: tokio::sync::Semaphore::new(pulls),
             providers,
-            pulled: Some(PulledImages::new(
+            pulled: Arc::new(PulledImages::new(
                 config.root_dir.join("image_manager"),
                 v8s_crypto::digest::sha256,
             )),

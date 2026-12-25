@@ -250,12 +250,15 @@ impl<R: Runtime> Agent<R> {
             &self.config,
             &self.machine,
         ));
-        let image_gc = Arc::new(ImageGc::new(
-            self.runtime.clone(),
-            stats.clone(),
-            events.clone(),
-            &self.config,
-        ));
+        let image_gc = Arc::new(
+            ImageGc::new(
+                self.runtime.clone(),
+                stats.clone(),
+                events.clone(),
+                &self.config,
+            )
+            .with_pull_records(syncer.pull_records()),
+        );
         let container_gc = Arc::new(ContainerGc::new(
             self.runtime.clone(),
             directory.clone(),

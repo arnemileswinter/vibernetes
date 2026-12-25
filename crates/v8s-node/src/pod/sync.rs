@@ -215,6 +215,10 @@ impl<R: Runtime> Syncer<R> {
         }
     }
 
+    pub(crate) fn pull_records(&self) -> Arc<crate::pod::pulled_images::PulledImages> {
+        self.images.pull_records()
+    }
+
     pub(crate) fn host_ips(&self) -> &[IpAddr] {
         &self.config.node_ips
     }

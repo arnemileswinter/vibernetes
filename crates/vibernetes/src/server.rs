@@ -426,10 +426,12 @@ async fn own_node(
             };
         }
     };
+    let network_client = Arc::new(InProcess::node_network(registry.clone(), &node_name));
     let client = Arc::new(InProcess::node(registry, &node_name));
     info!(node = node_name, "this server is a node");
     let run = node::run(
         client,
+        network_client,
         node::Options {
             node_name,
             node_ips,

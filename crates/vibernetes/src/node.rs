@@ -125,7 +125,11 @@ where
 ///
 /// # Errors
 /// When the node cannot be set up: no address, no runtime socket, unreadable machine.
-pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error> {
+pub async fn run(
+    client: Arc<dyn Client>,
+    network_client: Arc<dyn Client>,
+    options: Options,
+) -> Result<(), Error> {
     let node_ip = *options
         .node_ips
         .first()
@@ -145,7 +149,8 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
         network.closed_to_pods = vec![port];
     }
     network.mtu = options.mtu;
-    let network = Arc::new(PodNetwork::new(network)?);
+    let network =
+        Arc::new(PodNetwork::new(network)?.reading_the_cluster_with(network_client.clone()));
 
     let mut config = Config::new(&options.node_name, options.node_ips.clone());
     let dns = match options.cluster_dns {
@@ -235,7 +240,7 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
         tokio::select! {
             stopped = agent.run() => Err(Error::from(stopped)),
             // Neither ends while the node runs: an end without an error is one too.
-            proxy = v8s_proxy::run(client, proxy, shutdown) => {
+            proxy = v8s_proxy::run(network_client, proxy, shutdown) => {
                 proxy?;
                 Err(Error::from("the service proxy ended"))
             }

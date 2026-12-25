@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::{info, warn};
-use v8s_client::{HttpClient, Join, JoinError, JoinToken, Rotation, Server, load_kubeconfig};
+use v8s_client::{HttpClient, Join, JoinError, JoinToken, Joined, Server, load_kubeconfig};
 use v8s_crypto::cert::{CaPin, TrustBundle};
 use v8s_node::network::Cidr;
 
@@ -173,7 +173,7 @@ async fn join(
     options: &Options,
     node_name: &str,
     dir: PathBuf,
-) -> Result<(HttpClient, Rotation), Error> {
+) -> Result<Joined, Error> {
     let server = options.server.as_deref().ok_or("--server is required")?;
     let mut attempt = 0u32;
     loop {
@@ -191,7 +191,7 @@ async fn join(
             ca_file: options.ca_file.clone(),
         };
         match join.run().await {
-            Ok(joined) => return Ok((joined.client, joined.rotation)),
+            Ok(joined) => return Ok(joined),
             Err(error) if is_transient(&error) => {
                 attempt += 1;
                 warn!(%error, "not joined yet");
@@ -223,11 +223,15 @@ async fn run(mut options: Options) -> Result<(), Error> {
     };
     let root_dir = std::path::absolute(&root_dir)?;
 
-    let (client, rotation) = match &options.kubeconfig {
-        Some(path) => (HttpClient::new(load_kubeconfig(path, None)?)?, None),
+    // A kubeconfig is one identity: it then reads the cluster for proxy and pod network too.
+    let (client, network_client, rotation) = match &options.kubeconfig {
+        Some(path) => {
+            let client = HttpClient::new(load_kubeconfig(path, None)?)?;
+            (client.clone(), client, None)
+        }
         None => {
-            let (client, rotation) = join(&options, &node_name, root_dir.join("agent")).await?;
-            (client, Some(rotation))
+            let joined = join(&options, &node_name, root_dir.join("agent")).await?;
+            (joined.client, joined.network_client, Some(joined.rotation))
         }
     };
     info!(node = node_name, server = %client.server(), "node agent starting");
@@ -253,6 +257,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     };
     let node = node::run(
         Arc::new(client),
+        Arc::new(network_client),
         node::Options {
             node_name,
             node_ips: options.node_ips,

@@ -3,10 +3,12 @@ use std::sync::Arc;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use v8s_api::client::Object;
+use v8s_scheduler::config::Profile;
 use v8s_scheduler::framework::Cycle;
 use v8s_scheduler::model::{NodeInfo, Pod, Snapshot};
 use v8s_scheduler::plugins::Rejection;
 use v8s_scheduler::volumes::{Resource, Volumes};
+use v8s_scheduler::{Configuration, Connection};
 
 pub fn object(value: &Value) -> Object {
     Object::from_bytes(Bytes::from(value.to_string())).unwrap()
@@ -35,6 +37,21 @@ pub fn full_pod(namespace: &str, name: &str, labels: Value, spec: Value, status:
         "status": status,
     })))
     .unwrap()
+}
+
+/// The profile that scores nodes by one plugin with these arguments only.
+pub fn scoring_by(plugin: &str, args: &Value) -> Arc<Profile> {
+    let file = json!({
+        "apiVersion": "kubescheduler.config.k8s.io/v1",
+        "kind": "KubeSchedulerConfiguration",
+        "profiles": [{
+            "plugins": {"score": {"disabled": [{"name": "*"}], "enabled": [{"name": plugin}]}},
+            "pluginConfig": [{"name": plugin, "args": args}],
+        }],
+    });
+    let no_extenders = |_: Connection| Err("there are no extenders".to_owned());
+    let configuration = Configuration::parse(file.to_string().as_bytes(), &no_extenders).unwrap();
+    Arc::clone(configuration.profile("default-scheduler").unwrap())
 }
 
 /// A spec of one container with these requests.

@@ -4,6 +4,7 @@
 pub mod allocator;
 pub mod api;
 mod capacity;
+pub(crate) mod class_devices;
 pub mod extra_resources;
 pub mod pools;
 mod selector;

@@ -665,6 +665,15 @@ impl State {
         self.reserve(node).map(drop)
     }
 
+    /// What the pod asks of the node with what its devices take there; `None` if they
+    /// take nothing.
+    #[must_use]
+    pub fn demand(&self, node: &NodeInfo) -> Option<Requests> {
+        let pod = self.pod.as_ref().filter(|_| !self.taking.is_empty())?;
+        let entries = self.reserve(node).ok()?.extra_resources;
+        (!entries.is_empty()).then(|| pod.demand(&self.requests, &entries))
+    }
+
     /// Whether nodes differ in how well they serve the claims: only where a request
     /// names alternatives.
     #[must_use]

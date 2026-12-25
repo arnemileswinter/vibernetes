@@ -975,11 +975,8 @@ impl Scheduler<'_> {
                 {
                     // The pod holds its place in the cache with what its devices take.
                     let mut info = PodInfo::clone(&pod.info);
-                    let asked = &mut info.requests;
-                    let with_devices = shape.demand(&asked.requests, &entries);
-                    asked.non_zero_milli_cpu += with_devices.milli_cpu - asked.requests.milli_cpu;
-                    asked.non_zero_memory += with_devices.memory - asked.requests.memory;
-                    asked.requests = with_devices;
+                    let demand = shape.demand(&info.requests.requests, &entries);
+                    info.requests = info.requests.with(demand);
                     pod.info = Arc::new(info);
                     self.extra_resources
                         .insert(pod.meta().uid.clone(), (entries, false));

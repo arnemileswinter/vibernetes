@@ -10,11 +10,14 @@ fn filter(pod: &Pod, node: &NodeInfo) -> Result<(), Rejection> {
 }
 
 fn least_allocated_score(pod: &Pod, node: &NodeInfo) -> i64 {
-    node_resources::score(pod, node, &FitArgs::default())
+    node_resources::score(&pod.info.requests, node, &FitArgs::default())
 }
 
 fn balanced_allocation_score(pod: &Pod, node: &NodeInfo) -> Option<i64> {
-    node_resources::balanced_allocation_score(pod, node, &["cpu".into(), "memory".into()])
+    let resources = ["cpu".into(), "memory".into()];
+    let asked = &pod.info.requests;
+    node_resources::changes_balance(asked, &resources)
+        .then(|| node_resources::balanced_allocation_score(asked, node, &resources))
 }
 
 fn container(cpu: &str, memory: &str) -> Value {
@@ -440,11 +443,20 @@ fn scoring_goes_by_the_configured_resources_and_shape() {
         ..FitArgs::default()
     };
     let wanted = pod("p", json!({}), requests(json!({"example.com/gpu": "2"})));
-    assert_eq!(node_resources::score(&wanted, &gpus("0"), &args), 25);
-    assert_eq!(node_resources::score(&wanted, &gpus("4"), &args), 75);
+    assert_eq!(
+        node_resources::score(&wanted.info.requests, &gpus("0"), &args),
+        25
+    );
+    assert_eq!(
+        node_resources::score(&wanted.info.requests, &gpus("4"), &args),
+        75
+    );
     // A pod that does not ask for the resource is not scored by it.
     let other = pod("p", json!({}), requests(json!({"cpu": "2"})));
-    assert_eq!(node_resources::score(&other, &gpus("4"), &args), 0);
+    assert_eq!(
+        node_resources::score(&other.info.requests, &gpus("4"), &args),
+        0
+    );
 
     // Fractions 0.5, 0.5 and 0.75 with the pod, none, none and 0.5 without it.
     let resources: [Box<str>; 3] = ["cpu", "memory", "example.com/gpu"].map(Into::into);
@@ -453,9 +465,10 @@ fn scoring_goes_by_the_configured_resources_and_shape() {
         json!({}),
         requests(json!({"cpu": "5", "memory": "500", "example.com/gpu": "2"})),
     );
-    let balance = node_resources::balanced_allocation_score(&even, &gpus("4"), &resources);
+    let balance =
+        node_resources::balanced_allocation_score(&even.info.requests, &gpus("4"), &resources);
     // Deviations of 0.1179 and 0.2357.
-    assert_eq!(balance, Some(50 + (50 + 88 - 76) / 2));
+    assert_eq!(balance, 50 + (50 + 88 - 76) / 2);
 }
 
 #[test]

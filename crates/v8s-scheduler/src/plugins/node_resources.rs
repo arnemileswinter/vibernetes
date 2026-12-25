@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 
 use super::{MAX_NODE_SCORE, Plugin, Rejection, shape_score};
 use crate::model::{NodeInfo, Pod};
-use crate::resources::{CPU, EPHEMERAL_STORAGE, MEMORY, Resources, is_extended_resource_name};
+use crate::resources::{
+    CPU, EPHEMERAL_STORAGE, MEMORY, PodRequests, Resources, is_extended_resource_name,
+};
 
 pub const REASON_TOO_MANY_PODS: &str = "Too many pods";
 
@@ -226,8 +228,7 @@ struct Usage {
 
 /// What the pod asks of the resource. `defaults` counts containers that do not say what
 /// they need with a default, so that they do not look free.
-fn wanted(pod: &Pod, name: &str, defaults: bool) -> i64 {
-    let asked = &pod.info.requests;
+fn wanted(asked: &PodRequests, name: &str, defaults: bool) -> i64 {
     match name {
         CPU if defaults => asked.non_zero_milli_cpu,
         MEMORY if defaults => asked.non_zero_memory,
@@ -240,7 +241,7 @@ fn wanted(pod: &Pod, name: &str, defaults: bool) -> i64 {
 
 /// `None` for a resource that says nothing about the node: the node has none of it, or it
 /// is not one that every pod uses and this pod does not ask for it.
-fn usage(pod: &Pod, node: &NodeInfo, name: &str, defaults: bool) -> Option<Usage> {
+fn usage(asked: &PodRequests, node: &NodeInfo, name: &str, defaults: bool) -> Option<Usage> {
     let (offered, used) = (&node.allocatable, &node.requested);
     let (offered, allocated) = match name {
         CPU if defaults => (offered.milli_cpu, node.non_zero_milli_cpu),
@@ -250,7 +251,7 @@ fn usage(pod: &Pod, node: &NodeInfo, name: &str, defaults: bool) -> Option<Usage
         EPHEMERAL_STORAGE => (offered.ephemeral_storage, used.ephemeral_storage),
         name => (offered.scalar(name), used.scalar(name)),
     };
-    let wanted = wanted(pod, name, defaults);
+    let wanted = wanted(asked, name, defaults);
     let everywhere = [CPU, MEMORY, EPHEMERAL_STORAGE].contains(&name);
     (offered != 0 && (everywhere || wanted != 0)).then(|| Usage {
         offered,
@@ -259,13 +260,14 @@ fn usage(pod: &Pod, node: &NodeInfo, name: &str, defaults: bool) -> Option<Usage
     })
 }
 
-/// How well the node would be used with the pod on it, by the profile's strategy.
+/// How well the node would be used with a pod on it that asks for `asked`, by the
+/// profile's strategy.
 #[must_use]
-pub fn score(pod: &Pod, node: &NodeInfo, args: &FitArgs) -> i64 {
+pub fn score(asked: &PodRequests, node: &NodeInfo, args: &FitArgs) -> i64 {
     let mut total = 0;
     let mut weights = 0;
     for (name, weight) in &args.resources {
-        let Some(usage) = usage(pod, node, name, true) else {
+        let Some(usage) = usage(asked, node, name, true) else {
             continue;
         };
         let Usage {
@@ -318,22 +320,25 @@ fn balance(resources: &[Usage], taken: impl Fn(&Usage) -> i64) -> i64 {
     ((1.0 - deviation) * MAX_NODE_SCORE as f64) as i64
 }
 
-/// Favours the node whose use of `resources` the pod brings closer together. `None` for a
-/// pod that requests none of them: it cannot change the balance.
+/// Whether a pod that asks for `asked` can change the balance of `resources`.
+#[must_use]
+pub fn changes_balance(asked: &PodRequests, resources: &[Box<str>]) -> bool {
+    let mut resources = resources.iter();
+    resources.any(|name| wanted(asked, name, false) != 0)
+}
+
+/// Favours the node whose use of `resources` the pod brings closer together.
 #[must_use]
 pub fn balanced_allocation_score(
-    pod: &Pod,
+    asked: &PodRequests,
     node: &NodeInfo,
     resources: &[Box<str>],
-) -> Option<i64> {
-    if resources.iter().all(|name| wanted(pod, name, false) == 0) {
-        return None;
-    }
+) -> i64 {
     let used: Vec<Usage> = resources
         .iter()
-        .filter_map(|name| usage(pod, node, name, false))
+        .filter_map(|name| usage(asked, node, name, false))
         .collect();
     let with_pod = balance(&used, |usage| usage.requested);
     let without_pod = balance(&used, |usage| usage.allocated);
-    Some(MAX_NODE_SCORE / 2 + (MAX_NODE_SCORE / 2 + with_pod - without_pod) / 2)
+    MAX_NODE_SCORE / 2 + (MAX_NODE_SCORE / 2 + with_pod - without_pod) / 2
 }

@@ -427,6 +427,20 @@ pub struct PodRequests {
     pub non_zero_memory: i64,
 }
 
+impl PodRequests {
+    /// With `requests` in place of what the pod asks for: the defaults stay.
+    #[must_use]
+    pub(crate) fn with(&self, requests: Resources) -> Self {
+        let more_cpu = requests.milli_cpu - self.requests.milli_cpu;
+        let more_memory = requests.memory - self.requests.memory;
+        Self {
+            non_zero_milli_cpu: self.non_zero_milli_cpu + more_cpu,
+            non_zero_memory: self.non_zero_memory + more_memory,
+            requests,
+        }
+    }
+}
+
 #[must_use]
 pub fn pod_requests(pod: &view::Pod) -> PodRequests {
     let defaults = ResourceList::from([

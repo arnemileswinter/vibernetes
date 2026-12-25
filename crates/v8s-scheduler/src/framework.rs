@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::model::{NodeInfo, Pod, PodInfo, Snapshot};
+use crate::plugins::device_room::DeviceRoom;
 use crate::plugins::volume_binding::{PodClaims, PodVolumes};
 use crate::plugins::{
     Plugin, Rejection, deferred_pod_scheduling, dynamic_resources, image_locality,
@@ -169,6 +170,14 @@ impl<'a> Cycle<'a> {
     #[must_use]
     pub fn devices(&self) -> Option<&dynamic_resources::State> {
         self.devices.as_ref()
+    }
+
+    // The room on nodes for the pod in the resources `names`, devices counted in.
+    fn room<'n>(&'n self, names: impl Iterator<Item = &'n str>) -> DeviceRoom<'n> {
+        let filters = &self.snapshot.profile.filters;
+        let claims = self.devices.as_ref();
+        let claims = claims.filter(|_| filters.contains(&Plugin::DynamicResources));
+        DeviceRoom::new(self.pod, self.snapshot, claims, names)
     }
 
     /// What placing the pod on `node` binds and provisions; `None` for a pod without
@@ -440,7 +449,10 @@ fn scores_by(plugin: Plugin, cycle: &Cycle<'_>, feasible: &[&NodeInfo]) -> Optio
             node_affinity::normalize_scores(&mut affinity);
             affinity
         }
-        Plugin::NodeResourcesFit => per_node(&|node| node_resources::score(pod, node, &args.fit)),
+        Plugin::NodeResourcesFit => {
+            let room = cycle.room(args.fit.resources.iter().map(|(name, _)| &**name));
+            per_node(&|node| node_resources::score(&room.asked(node), &room.node(node), &args.fit))
+        }
         Plugin::PodTopologySpread => {
             let state = topology_spread::ScoreState::new(pod, snapshot, feasible)?;
             let raw: Vec<Option<i64>> = feasible.iter().map(|node| state.score(node)).collect();
@@ -452,9 +464,23 @@ fn scores_by(plugin: Plugin, cycle: &Cycle<'_>, feasible: &[&NodeInfo]) -> Optio
             state.normalize_scores(&mut affinity);
             affinity
         }
-        Plugin::NodeResourcesBalancedAllocation => per_node(&|node| {
-            node_resources::balanced_allocation_score(pod, node, &args.balanced).unwrap_or(0)
-        }),
+        Plugin::NodeResourcesBalancedAllocation => {
+            let resources = &args.balanced;
+            let room = cycle.room(resources.iter().map(|name| &**name));
+            let asked: Vec<_> = feasible.iter().map(|node| room.asked(node)).collect();
+            if !asked
+                .iter()
+                .any(|asked| node_resources::changes_balance(asked, resources))
+            {
+                return None;
+            }
+            let nodes = asked.iter().zip(feasible);
+            nodes
+                .map(|(asked, node)| {
+                    node_resources::balanced_allocation_score(asked, &room.node(node), resources)
+                })
+                .collect()
+        }
         Plugin::ImageLocality => per_node(&|node| image_locality::score(pod, node, snapshot)),
         Plugin::DynamicResources => {
             let devices = cycle.devices().filter(|devices| devices.scores())?;

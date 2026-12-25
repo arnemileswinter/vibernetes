@@ -7,11 +7,11 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use v8s_scheduler::dra::slice::Slice;
 use v8s_scheduler::dra::{Resource, Resources};
-use v8s_scheduler::framework::{Cycle, Decision, Rng, place};
+use v8s_scheduler::framework::{Cycle, Decision, Rng, place, scores};
 use v8s_scheduler::model::{Pod, Snapshot};
 use v8s_scheduler::plugins::dynamic_resources::Reservation;
 
-use crate::support::{full_pod, object, plain_node, reasons, requests, snapshot};
+use crate::support::{full_pod, node, object, plain_node, reasons, requests, scoring_by, snapshot};
 
 const DRIVER: &str = "gpu.example.com";
 
@@ -568,6 +568,39 @@ fn devices_stand_in_for_extended_resources() {
     );
     let cycle = Cycle::new(&the_pod, &cluster).unwrap();
     assert!(cycle.devices().unwrap().stale_extended().is_some());
+}
+
+#[test]
+fn devices_that_stand_in_for_a_resource_count_when_nodes_are_scored() {
+    let selector = json!({"cel": {"expression": "device.driver == 'gpu.example.com'"}});
+    let class = json!({
+        "metadata": {"name": "gpu"},
+        "spec": {"extendedResourceName": "example.com/gpu", "selectors": [selector]},
+    });
+    let mut others = slice("n2", gpus(&["other"]));
+    others.1["metadata"]["name"] = json!("others");
+    others.1["spec"]["driver"] = json!("other.example.com");
+    let objects = [
+        (Resource::Class, class),
+        slice("n1", gpus(&["gpu-0", "gpu-1", "gpu-2", "gpu-3"])),
+        slice("n2", gpus(&["gpu-0"])),
+        others,
+        claim("theirs", json!({}), allocated_on("n1", "gpu-0")),
+    ];
+    let mut cluster = cluster(&["n1", "n2"], &objects);
+    let own = json!({"cpu": "8", "memory": "16Gi", "pods": "110", "example.com/gpu": "10"});
+    let with_own = node("n3", json!({}), json!({}), own);
+    cluster.nodes.push(Arc::new(with_own));
+    let strategy = json!({
+        "type": "MostAllocated", "resources": [{"name": "example.com/gpu", "weight": 1}],
+    });
+    cluster.profile = scoring_by("NodeResourcesFit", &json!({"scoringStrategy": strategy}));
+    let spec = requests(json!({"example.com/gpu": "1"}));
+    let the_pod = full_pod("default", "pod", json!({}), spec, json!({}));
+    let cycle = Cycle::new(&the_pod, &cluster).unwrap();
+    let nodes: Vec<_> = cluster.nodes.iter().map(|node| &**node).collect();
+    // The second of four devices, the only one, and one of the node's own ten.
+    assert_eq!(scores(&cycle, &nodes), [50, 100, 10]);
 }
 
 #[test]

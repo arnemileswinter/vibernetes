@@ -4,10 +4,10 @@
 
 use serde_json::{Value, json};
 use v8s_scheduler::dra::{Resource, Resources};
-use v8s_scheduler::framework::Cycle;
+use v8s_scheduler::framework::{Cycle, scores};
 use v8s_scheduler::model::{NodeInfo, Pod, Snapshot};
 
-use crate::support::{full_pod, object, reasons, snapshot, with_pods};
+use crate::support::{full_pod, object, reasons, scoring_by, snapshot, with_pods};
 
 const DRIVER: &str = "cpu.example.com";
 const FEATURE: &str = "DRAExtraNodeAllocatableResources";
@@ -132,6 +132,32 @@ fn takes_cpu_and_memory() -> Value {
         "cpu": {"mapping": {"deviceMultiplier": "2"}},
         "memory": {"overhead": {"perPod": "1Gi", "perContainer": "256Mi"}},
     })
+}
+
+#[test]
+fn what_devices_take_counts_when_nodes_are_scored() {
+    let two_cpus = json!({"cpu": {"mapping": {"deviceMultiplier": "2"}}});
+    let score = |pod: &Pod, takes: &Value, plugin: &str, args: &Value| {
+        let mut cluster = cluster(roomy(), takes.clone(), json!({}));
+        cluster.profile = scoring_by(plugin, args);
+        let cycle = Cycle::new(pod, &cluster).unwrap();
+        scores(&cycle, &[cluster.node("n1").unwrap()])
+    };
+    let by_cpu = json!({"scoringStrategy": {
+        "type": "LeastAllocated", "resources": [{"name": "cpu", "weight": 1}],
+    }});
+    // One of eight CPUs, and three.
+    assert_eq!(score(&pod(), &json!({}), "NodeResourcesFit", &by_cpu), [87]);
+    assert_eq!(score(&pod(), &two_cpus, "NodeResourcesFit", &by_cpu), [62]);
+
+    let asks_nothing = pod_of(
+        json!({"containers": [container("c", json!({}), true)]}),
+        json!({}),
+    );
+    let balance = "NodeResourcesBalancedAllocation";
+    assert_eq!(score(&asks_nothing, &json!({}), balance, &json!({})), [0]);
+    // A quarter of the CPUs and no memory: a deviation of 0.125 where there was none.
+    assert_eq!(score(&asks_nothing, &two_cpus, balance, &json!({})), [68]);
 }
 
 #[test]

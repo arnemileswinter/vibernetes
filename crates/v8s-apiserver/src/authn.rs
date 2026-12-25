@@ -281,6 +281,10 @@ impl<T: TokenAuthenticator + ?Sized> TokenAuthenticator for Arc<T> {
         (**self).is_meant(token)
     }
 
+    fn knows_join_token(&self, id: &str) -> bool {
+        (**self).knows_join_token(id)
+    }
+
     fn passes_on(&self) -> bool {
         (**self).passes_on()
     }
@@ -386,6 +390,28 @@ mod tests {
         fn passes_on(&self) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn a_shared_authenticator_says_which_join_tokens_it_knows() {
+        struct Known;
+        impl TokenAuthenticator for Known {
+            fn authenticate_token(
+                &self,
+                _: &str,
+                _: SystemTime,
+            ) -> Result<Option<UserInfo>, AuthnError> {
+                Ok(None)
+            }
+
+            fn knows_join_token(&self, id: &str) -> bool {
+                id == "node01"
+            }
+        }
+        let shared: Arc<dyn TokenAuthenticator> = Arc::new(Known);
+        let chain = Chain::new(vec![Box::new(BearerToken::new(vec![Box::new(shared)]))]);
+        assert!(chain.knows_join_token("node01"));
+        assert!(!chain.knows_join_token("node02"));
     }
 
     struct NoBootstrapTokens;

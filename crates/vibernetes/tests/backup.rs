@@ -248,3 +248,70 @@ async fn a_member_restored_from_a_backup_leads_a_new_cluster_with_the_old_state(
     fill_more(&resumed.store).await;
     resumed.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_with_new_keys_leaves_nothing_for_the_old_key_to_open() {
+    use v8s_apiserver::sealer::KeyringSealer;
+    use v8s_crypto::alg::Aead;
+    use v8s_crypto::seal::{Keyring, SealingKey};
+
+    fn sealing(keys: Keyring) -> Config {
+        Config {
+            sealer: Some(std::sync::Arc::new(KeyringSealer(keys))),
+            sealed_prefixes: vec![Bytes::from_static(b"/sealed/")],
+            ..Config::default()
+        }
+    }
+    fn key(file: &Path) -> Keyring {
+        let secret = std::fs::read(file).unwrap();
+        Keyring::new(SealingKey::new("1", Aead::XChaCha20Poly1305, &secret).unwrap())
+    }
+    fn at(file: &Path, keys: Keyring) -> Result<Store, v8s_store::OpenError> {
+        Store::open(Box::new(Redb::open(file).unwrap()), sealing(keys))
+    }
+
+    let (from, to, files) = (
+        Dir::new("rekey-from"),
+        Dir::new("rekey-to"),
+        Dir::new("rekey-files"),
+    );
+    let old_key = from.0.join("sealing.key");
+    let store = at(&from.0.join("store.redb"), key(&old_key)).unwrap();
+    for (name, value) in [("/sealed/a", "secret"), ("/plain/b", "open")] {
+        let put = Op::Put {
+            key: Bytes::from_static(name.as_bytes()),
+            value: Bytes::from_static(value.as_bytes()),
+            revision_at: None,
+            expect: Expect::Any,
+            ttl: None,
+        };
+        store.commit(vec![put]).await.unwrap();
+    }
+    let original = store.dump().await.unwrap();
+    let serving = backup::serve(&from.0, store.clone(), None).unwrap();
+    let file = files.0.join("state.snap");
+    save(&from.0, &file).await;
+    serving.abort();
+    store.shutdown().await;
+
+    // The new directory holds no key; a key the file was not written with opens nothing.
+    std::fs::remove_file(to.0.join("sealing.key")).unwrap();
+    let wrong = files.0.join("wrong.key");
+    std::fs::write(&wrong, [9; 32]).unwrap();
+    let refused = backup::restore_with_new_keys(&file, &wrong, &to.0, &sealing, false).await;
+    assert!(refused.is_err());
+    assert!(!to.0.join("sealing.key").exists());
+
+    backup::restore_with_new_keys(&file, &old_key, &to.0, &sealing, false)
+        .await
+        .unwrap();
+    let new_key = to.0.join("sealing.key");
+    assert_ne!(std::fs::read(&new_key).unwrap(), [7; 32]);
+    let rekeyed = to.0.join(backup::REKEYING).join(backup::REKEYED_STORE);
+    let restored = at(&rekeyed, key(&new_key)).unwrap();
+    same(&restored.dump().await.unwrap(), &original);
+    assert_eq!(restored.get(b"/sealed/a").unwrap().bytes, "secret");
+    assert_eq!(restored.get(b"/plain/b").unwrap().bytes, "open");
+    restored.shutdown().await;
+    assert!(at(&rekeyed, key(&old_key)).is_err(), "the old key opens it");
+}

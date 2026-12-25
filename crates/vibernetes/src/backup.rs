@@ -23,7 +23,7 @@ use v8s_consensus::{
 };
 use v8s_crypto::alg::Aead;
 use v8s_crypto::seal::{Keyring, SealingKey};
-use v8s_store::Store;
+use v8s_store::{Config, Redb, Store};
 
 use crate::member::private_dir;
 use crate::replica;
@@ -233,6 +233,104 @@ pub async fn restore(dir: &Path, file: &Path, store: &Store) -> Result<(), Error
     let mut image = machine.sink()?;
     let meta = snapshot::read(&mut input, &mut image)?;
     machine.install(meta.index, image).await?;
+    Ok(())
+}
+
+/// Where [`restore_with_new_keys`] works, under the data directory.
+pub const REKEYING: &str = "rekeying";
+/// The image [`restore_with_new_keys`] leaves there for a replicated control plane.
+pub const REKEYED_IMAGE: &str = "image";
+pub const REKEYED_STORE: &str = "store.redb";
+/// The name the new key goes by while the old one still has its name.
+const PASSING: &str = "rekeying";
+const KEY: &str = "1";
+
+fn sealing_key(path: &Path, id: &str) -> Result<SealingKey, Error> {
+    let secret = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(SealingKey::new(id, Aead::XChaCha20Poly1305, &secret)?)
+}
+
+/// Makes a new sealing key for the data directory `dir`, which has none,
+/// and a store under [`REKEYING`] there that holds the state in `file`
+/// with every sealed value sealed by the new key. `file` is checked
+/// against the key it was written with, in `old_key`; that key opens
+/// nothing afterwards. `config` is the store's configuration for a
+/// keyring. With `image`, the state is also written out as the image a
+/// replicated control plane is restored from.
+pub async fn restore_with_new_keys(
+    file: &Path,
+    old_key: &Path,
+    dir: &Path,
+    config: &(dyn Fn(Keyring) -> Config + Sync),
+    image: bool,
+) -> Result<(), Error> {
+    let old = Keyring::new(sealing_key(old_key, KEY)?);
+    let mut input = verified(file, &old)?;
+    let new_key = dir.join(SEALING_KEY);
+    let named = |e: std::io::Error| format!("{}: {e}", new_key.display());
+    let secret = v8s_crypto::random::bytes::<32>()?;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&new_key)
+        .map_err(named)?;
+    out.write_all(&secret).map_err(named)?;
+    out.sync_all().map_err(named)?;
+    drop(out);
+    let work = dir.join(REKEYING);
+    private_dir(&work)?;
+    let path = work.join(REKEYED_STORE);
+    let open = |keys: Keyring| -> Result<Store, Error> {
+        Ok(Store::open(Box::new(Redb::open(&path)?), config(keys))?)
+    };
+    // A value names the key that sealed it, and a server knows its key by
+    // one name only. So the new key first seals everything under a passing
+    // name, beside the old key, and then under the name the old key had.
+    let passing = || -> Result<Keyring, Error> {
+        Ok(Keyring::new(sealing_key(&new_key, PASSING)?)
+            .with_retired(sealing_key(old_key, KEY)?)?)
+    };
+    let settled = || -> Result<Keyring, Error> {
+        Ok(Keyring::new(sealing_key(&new_key, KEY)?)
+            .with_retired(sealing_key(&new_key, PASSING)?)?)
+    };
+
+    let store = open(passing()?)?;
+    let installed = async {
+        let (mut machine, _) = replica::replica(store.clone());
+        let mut sink = machine.sink()?;
+        let meta = snapshot::read(&mut input, &mut sink)?;
+        machine.install(meta.index, sink).await?;
+        Ok::<_, Error>(())
+    }
+    .await;
+    store.shutdown().await;
+    installed?;
+    // Opened anew each time: opening is what finds the values another key sealed.
+    for keys in [passing()?, settled()?] {
+        let store = open(keys)?;
+        let resealed = store.reseal(Bytes::new()).await;
+        store.shutdown().await;
+        resealed?;
+    }
+    if image {
+        let store = open(Keyring::new(sealing_key(&new_key, KEY)?))?;
+        let written = async {
+            let (meta, mut source) = self::image(&store, None).await?;
+            let out = File::create_new(work.join(REKEYED_IMAGE))?;
+            let written = tokio::task::spawn_blocking(move || {
+                let mut out = BufWriter::new(out);
+                snapshot::write(&mut out, &meta, &mut *source)?;
+                out.flush()?;
+                Ok::<_, Error>(())
+            });
+            written.await?
+        }
+        .await;
+        store.shutdown().await;
+        written?;
+    }
     Ok(())
 }
 

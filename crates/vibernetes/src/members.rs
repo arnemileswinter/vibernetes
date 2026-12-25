@@ -26,7 +26,8 @@ gone no longer counts for the majority. Its data directory must not be
 started again; a replacement joins with an empty one. The removed server
 is no longer listened to, but its disk still holds the keys every server of
 the control plane has: if that disk is not in trusted hands, those
-keys are compromised and no command replaces them (docs/security.md).
+keys are replaced with `vibernetes snapshot restore --new-keys`
+(docs/security.md).
 
   --data-dir=<dir>  state directory (default /var/lib/vibernetes)";
 

@@ -9,7 +9,7 @@ use v8s_store::{Redb, Store};
 use vibernetes::{backup, member};
 
 use crate::flags;
-use crate::server::store_config;
+use crate::server::{store_config, store_config_with};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -26,6 +26,12 @@ and holds the sealing.key and pki/ of the cluster the backup is from. Start
 `vibernetes server` on it afterwards.
 
   --data-dir=<dir>      state directory (default /var/lib/vibernetes)
+  --new-keys            after a server's disk left trusted hands: restore into
+                        a directory without keys and make every key anew.
+                        Nodes join again, kubeconfigs are issued again, and
+                        service account tokens are no longer accepted
+  --sealing-key=<file>  with --new-keys: the sealing.key the snapshot was
+                        written with; it opens nothing afterwards
   --cluster-init        restore as the first server of a replicated control
                         plane; the others join it anew with empty directories
   --node-ip=<ip>        with --cluster-init: address the other servers reach
@@ -38,6 +44,8 @@ struct Options {
     cluster_init: bool,
     node_ip: IpAddr,
     cluster_port: u16,
+    new_keys: bool,
+    sealing_key: Option<PathBuf>,
 }
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Options, Error> {
@@ -46,6 +54,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, Error> {
         cluster_init: false,
         node_ip: Ipv4Addr::LOCALHOST.into(),
         cluster_port: v8s_consensus::net::DEFAULT_PORT,
+        new_keys: false,
+        sealing_key: None,
     };
     flags::parse(args, |flag| {
         match flag.name() {
@@ -53,6 +63,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, Error> {
             "cluster-init" => options.cluster_init = flag.switch()?,
             "node-ip" => options.node_ip = flag.parse()?,
             "cluster-port" => options.cluster_port = flag.parse()?,
+            "new-keys" => options.new_keys = flag.switch()?,
+            "sealing-key" => options.sealing_key = Some(flag.value()?.into()),
             _ => return Err(flag.unknown()),
         }
         Ok(())
@@ -88,6 +100,9 @@ async fn restore(file: &Path, options: &Options) -> Result<(), Error> {
             .into());
         }
     }
+    if options.new_keys {
+        return restore_with_new_keys(file, options).await;
+    }
     if let Some(missing) = missing_keys(dir) {
         return Err(format!(
             "{} lacks {missing}; copy sealing.key and pki/ from the backed-up cluster first: \
@@ -115,6 +130,50 @@ async fn restore(file: &Path, options: &Options) -> Result<(), Error> {
         store.shutdown().await;
         restored
     }
+}
+
+/// Restores into a directory that holds no key of the old cluster and gets none of
+/// them: the sealing key is made here, the authorities and the signing key by the
+/// first start, the authority of the control-plane servers with the new cluster.
+async fn restore_with_new_keys(file: &Path, options: &Options) -> Result<(), Error> {
+    let dir = &options.data_dir;
+    let old_key = options
+        .sealing_key
+        .as_deref()
+        .ok_or("--new-keys needs --sealing-key=<file>: the key the snapshot was written with")?;
+    if let Some(kept) = KEYS
+        .into_iter()
+        .chain(["pki", "peer", "join-token"])
+        .find(|name| dir.join(name).exists())
+    {
+        return Err(format!(
+            "{} holds {kept}; --new-keys makes every key anew and takes a directory without any",
+            dir.display()
+        )
+        .into());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let cluster = options.cluster_init;
+    backup::restore_with_new_keys(file, old_key, dir, &store_config_with, cluster).await?;
+    let work = dir.join(backup::REKEYING);
+    if cluster {
+        let address = SocketAddr::new(options.node_ip, options.cluster_port);
+        let settings = member::Settings {
+            dir: dir.clone(),
+            listen: address,
+            advertise: address,
+            mode: member::Mode::Init,
+        };
+        let image = work.join(backup::REKEYED_IMAGE);
+        let image = std::fs::File::open(&image).map_err(|e| format!("{}: {e}", image.display()))?;
+        let mut input = std::io::BufReader::new(image);
+        let backend = Box::new(Redb::open(&dir.join("store.redb"))?);
+        let config = store_config(dir)?;
+        member::restore(&settings, &mut input, backend, config, SystemTime::now()).await?;
+    } else {
+        std::fs::rename(work.join(backup::REKEYED_STORE), dir.join("store.redb"))?;
+    }
+    Ok(std::fs::remove_dir_all(&work)?)
 }
 
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {

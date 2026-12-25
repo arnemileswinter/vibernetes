@@ -47,15 +47,24 @@ authority, the keys of the cluster authorities, the service-account signing key 
 authority's key it can certify itself under the id of a server that is still a member; with the cluster authority's key it
 can certify any API client. Wipe the disk when the server is taken out in trusted hands.
 
-There is no command that replaces these keys, neither in a running control plane nor on restore: `vibernetes snapshot
-restore` needs the `sealing.key` the snapshot was written with and the cluster's `pki/` in the data directory, and keeps
-both. When a removed server's disk is not in trusted hands (theft, compromise), keep port 6444 and the API port closed to
-that host at the network, and treat every key named above as compromised: the cluster is rebuilt from a new installation
-and its workloads are applied to it again.
+When the disk is not in trusted hands (theft, compromise), every one of those keys is replaced together. The control plane
+stops for it:
 
-## Known limitations
+1. `vibernetes snapshot save <file>` on a remaining server; keep a copy of its `sealing.key`.
+2. Stop all servers. On the server to start from, empty the data directory.
+3. `vibernetes snapshot restore <file> --data-dir=<dir> --new-keys --sealing-key=<the copy> --cluster-init`. It checks the
+   snapshot against the old sealing key, makes a new sealing key, seals every sealed value with it, and founds a new control
+   plane with a new peer authority and join token. The first start makes the cluster authorities and the service-account
+   signing key anew. The old sealing key opens nothing in the restored state.
+4. Join the other servers anew from empty data directories, each with its own token.
 
-- **Serving certificates of nodes.** A `kubernetes.io/kubelet-serving` request is approved for the addresses and names in the requesting Node's `status.addresses`, which the node writes itself. Names of other Nodes and of the API server are refused. A compromised node can therefore obtain a server certificate, signed by the cluster CA, for a name or address no Node and no API server uses. Open: the API server stamps each CertificateSigningRequest with the source address of the connection that created it, and the approver accepts only that address and the node's own name.
+What follows from new keys: every node joins again (its certificate and the authority it pinned are of the old cluster),
+kubeconfigs are issued again, and service account tokens signed with the old key are refused until pods have new ones.
+
+What is not replaced: the contents of the state. The removed server held a copy of it and the key to its Secrets, so every
+credential stored there (bootstrap tokens, registry and application passwords, keys in Secrets) is known to it and is
+changed by its owner. Objects that embed the old authority (kubeconfigs in Secrets, `caBundle` fields) keep it until
+rewritten. There is no replacement of these keys in a running control plane.
 
 ## Repository settings
 

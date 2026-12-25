@@ -179,7 +179,7 @@ in `tests/processes.rs`.
 servers as local processes on loopback ports (no root, no virtual machine),
 writes and watches through all of them, and breaks one thing per scenario:
 `leader-kill`, `follower-kill`, `partition`, `rolling-restart` (an upgrade
-with `--next-binary`), `corrupt-tail`, `torn-write`, `member-replace`, `all-down`, `restore`.
+with `--next-binary`), `corrupt-tail`, `torn-write`, `member-replace`, `all-down`, `restore`, `rotate-after-removal` (a member is removed, the control plane is restored with every key made anew, and the removed server's directory and the old administrator certificate get nowhere).
 It prints one row per scenario (result, seconds until writes resumed, writes
 acknowledged and lost) and fails if an acknowledged write is gone or listed
 twice, the servers disagree on an object or its revision, a read does not find

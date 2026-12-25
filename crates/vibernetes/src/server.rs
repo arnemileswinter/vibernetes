@@ -48,9 +48,7 @@ use vibernetes::member::{self, Member};
 use vibernetes::panics::critical;
 
 use crate::flags::{self, FlagError};
-use crate::{
-    address, admission, cluster_dns, controllers, logging, node, private, renewal, token,
-};
+use crate::{address, admission, cluster_dns, controllers, logging, node, private, renewal, token};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -302,9 +300,11 @@ fn health_checks(
     });
     if let Some(member) = member {
         let leadership = member.node.leadership();
-        health.add("leader", &[Readyz], move || match leadership.borrow().leader {
-            Some(_) => Ok(()),
-            None => Err("the control plane has no leader".to_owned()),
+        health.add("leader", &[Readyz], move || {
+            match leadership.borrow().leader {
+                Some(_) => Ok(()),
+                None => Err("the control plane has no leader".to_owned()),
+            }
         });
     }
     let leaving = leaving.clone();
@@ -400,10 +400,14 @@ async fn own_node(
 /// the key its sealed values are sealed with.
 pub(crate) fn store_config(dir: &Path) -> Result<Config, Error> {
     let keyring = Keyring::new(sealing_key(&dir.join("sealing.key"))?);
-    Ok(Registry::store_config(Config {
+    Ok(store_config_with(keyring))
+}
+
+pub(crate) fn store_config_with(keyring: Keyring) -> Config {
+    Registry::store_config(Config {
         sealer: Some(Arc::new(KeyringSealer(keyring))),
         ..Config::default()
-    }))
+    })
 }
 
 async fn run(mut options: Options) -> Result<(), Error> {
@@ -539,7 +543,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
         let system = InProcess::new(registry.clone(), "system:vibernetes-server");
         let description = "The token of the server's --token-file.";
         if !token::provision_once(&system, token, token::DEFAULT_TTL, description).await? {
-            info!("the token of --token-file was made valid by an earlier start; its day is not extended");
+            info!(
+                "the token of --token-file was made valid by an earlier start; its day is not extended"
+            );
         }
     }
     let dns = cluster_dns::Settings {
@@ -559,9 +565,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
     )));
 
     let listen = SocketAddr::new(options.bind_address, options.secure_port);
-    let listener = TcpListener::bind(listen).await.map_err(|e| {
-        format!("cannot listen on {listen} (--bind-address, --secure-port): {e}")
-    })?;
+    let listener = TcpListener::bind(listen)
+        .await
+        .map_err(|e| format!("cannot listen on {listen} (--bind-address, --secure-port): {e}"))?;
     let address = SocketAddr::new(options.advertised(), options.secure_port);
     let issuer = format!("https://kubernetes.default.svc.{}", options.cluster_domain);
     let keys = pki.service_account_keys();
@@ -716,23 +722,28 @@ async fn run(mut options: Options) -> Result<(), Error> {
         let (tls, aggregator, pki) = (tls.clone(), aggregator.clone(), pki.clone());
         let admin = dir.join("admin.kubeconfig");
         let server = format!("https://127.0.0.1:{}", options.secure_port);
-        renewal::run("certificates of this server", LEAF_LIFETIME, renewal::RETRY, move |now| {
-            tls.rotate(&pki.issue_serving(now)?)?;
-            kubelet_identity.rotate(&pki.issue_kubelet_client(now)?)?;
-            aggregator.rotate(pki.issue_front_proxy_client(now)?);
-            // The file is the server's own; a copy an operator took ends with the
-            // certificate in it and is taken again from here.
-            write_private(&admin, pki.admin_kubeconfig(&server, now)?.as_bytes())?;
-            let (authority, remaining) = pki.observe_authorities(now);
-            if remaining < AUTHORITY_WARNING {
-                warn!(
-                    authority,
-                    days = remaining.as_secs() / 86400,
-                    "a certificate authority of the cluster expires soon; replace it"
-                );
-            }
-            Ok(())
-        })
+        renewal::run(
+            "certificates of this server",
+            LEAF_LIFETIME,
+            renewal::RETRY,
+            move |now| {
+                tls.rotate(&pki.issue_serving(now)?)?;
+                kubelet_identity.rotate(&pki.issue_kubelet_client(now)?)?;
+                aggregator.rotate(pki.issue_front_proxy_client(now)?);
+                // The file is the server's own; a copy an operator took ends with the
+                // certificate in it and is taken again from here.
+                write_private(&admin, pki.admin_kubeconfig(&server, now)?.as_bytes())?;
+                let (authority, remaining) = pki.observe_authorities(now);
+                if remaining < AUTHORITY_WARNING {
+                    warn!(
+                        authority,
+                        days = remaining.as_secs() / 86400,
+                        "a certificate authority of the cluster expires soon; replace it"
+                    );
+                }
+                Ok(())
+            },
+        )
     };
     let (authority, remaining) = pki.observe_authorities(now);
     if remaining < AUTHORITY_WARNING {
@@ -819,10 +830,16 @@ mod tests {
         assert_eq!(defaults.data_dir, PathBuf::from("/var/lib/vibernetes"));
         assert_eq!(defaults.max_requests_inflight, 400);
         assert_eq!(defaults.max_mutating_requests_inflight, 200);
-        let bounded = parse(&["--max-requests-inflight=7", "--max-mutating-requests-inflight=0"]);
+        let bounded = parse(&[
+            "--max-requests-inflight=7",
+            "--max-mutating-requests-inflight=0",
+        ]);
         let bounded = bounded.unwrap();
         assert_eq!(
-            (bounded.max_requests_inflight, bounded.max_mutating_requests_inflight),
+            (
+                bounded.max_requests_inflight,
+                bounded.max_mutating_requests_inflight
+            ),
             (7, 0)
         );
         assert_eq!(defaults.advertised(), IpAddr::from(Ipv4Addr::LOCALHOST));

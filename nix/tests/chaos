@@ -580,6 +580,103 @@ def restore(c, w):
     return took, [f"snapshot of {snapshot.stat().st_size} bytes from a follower; column is seconds until the restored server serves"]
 
 
+def rotate_after_removal(c, w):
+    """A removed server's disk is in the wrong hands: every key is made anew."""
+    leader = c.leaders()[0]
+    gone = next(n for n in c.procs if n != leader)
+    via = next(n for n in c.procs if n not in (leader, gone))
+    w.start(watch_on=leader)
+    time.sleep(3)
+    w.exclude(gone)
+    c.signal(gone, signal.SIGKILL)
+    address = f"127.0.0.1:{c.ports[gone][1]}"
+    identity, _ = c.members(via)[address]
+    c.run("member", "remove", identity, f"--data-dir={c.dir(via)}")
+    time.sleep(2)
+    w.stop_writing()
+    w.closed.set()
+    before = set(w.acked)
+    time.sleep(1)
+    snapshot = c.root / "state.snap"
+    c.run("snapshot", "save", snapshot, f"--data-dir={c.dir(via)}")
+    for n in (leader, via):
+        c.procs[n].send_signal(signal.SIGKILL)
+    for n in (1, 2, 3):
+        c.procs[n].wait()
+    # What the removed server still holds: its directory, and the credentials of an administrator.
+    stolen = c.root / "stolen"
+    shutil.copytree(c.dir(gone), stolen)
+    old_key = c.root / "old-sealing.key"
+    shutil.copy2(c.dir(via) / "sealing.key", old_key)
+    for n in (1, 2, 3):
+        shutil.rmtree(c.dir(n))
+    c.procs.clear()
+    began = time.time()
+    c.run("snapshot", "restore", snapshot, f"--data-dir={c.dir(1)}", "--new-keys", f"--sealing-key={old_key}",
+          "--cluster-init", "--node-ip=127.0.0.1", f"--cluster-port={c.ports[1][1]}")
+    c.start(1)
+    c.wait("the restored server", lambda: (c.dir(1) / "admin.kubeconfig").exists())
+    c.credentials(1)
+    c.wait("the restored server", lambda: c.ready(1))
+    took = time.time() - began
+    c.join(2, 3)
+    for name in ("sealing.key", "pki/ca.key", "pki/sa.key", "peer/ca.key"):
+        if (c.dir(1) / name).read_bytes() == (stolen / name).read_bytes():
+            raise Failed(f"{name} is the one the removed server holds")
+    for n in (1, 2, 3):
+        missing = before - c.names(n)
+        if missing:
+            raise Failed(f"server {n} lacks {len(missing)} of the writes the snapshot held")
+    # The old administrator's certificate gets no answer, whatever the client thinks of the server.
+    text = (stolen / "admin.kubeconfig").read_text()
+    old_admin = ssl.create_default_context()
+    old_admin.check_hostname = False
+    old_admin.verify_mode = ssl.CERT_NONE
+    with tempfile.NamedTemporaryFile(dir=c.root) as pem:
+        for name in ("client-certificate-data", "client-key-data"):
+            pem.write(base64.b64decode(re.search(name + r":\s*(\S+)", text).group(1)) + b"\n")
+        pem.flush()
+        old_admin.load_cert_chain(pem.name)
+    try:
+        conn = http.client.HTTPSConnection("127.0.0.1", c.ports[1][0], context=old_admin, timeout=5)
+        conn.request("GET", "/api/v1/namespaces")
+        status = conn.getresponse().status
+        conn.close()
+    except (OSError, http.client.HTTPException):
+        status = None
+    if status not in (None, 401, 403):
+        raise Failed(f"a certificate of the old authority is answered with {status}")
+    # The removed server comes back where its replacement was, with all it holds: nobody hears it.
+    def identities():
+        return {address: identity for address, (identity, _) in c.members(1).items()}
+
+    members = identities()
+    c.signal(gone, signal.SIGKILL)
+    c.procs[gone].wait()
+    kept = c.root / "kept"
+    c.dir(gone).rename(kept)
+    shutil.copytree(stolen, c.dir(gone))
+    c.start(gone)
+    time.sleep(8)
+    if identities() != members:
+        raise Failed(f"with the removed server back the control plane is {identities()}")
+    if c.running(gone):
+        c.signal(gone, signal.SIGKILL)
+    c.procs[gone].wait()
+    shutil.rmtree(c.dir(gone))
+    kept.rename(c.dir(gone))
+    c.restart(gone)
+    c.wait(f"server {gone}", lambda: c.ready(gone))
+    w.include(gone)
+    status, _ = c.call(1, "POST", "/api/v1/namespaces/default/configmaps",
+                       {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "after-rotation"}})
+    if status != 201:
+        raise Failed(f"no write after the rotation: {status}")
+    w.seen |= before
+    return took, ["every key made anew; the removed server's directory and the old administrator certificate are refused; "
+                  "column is seconds until the restored server serves"]
+
+
 def member_replace(c, w):
     leader = c.leaders()[0]
     gone = next(n for n in c.procs if n != leader)
@@ -649,6 +746,7 @@ SCENARIOS = {
     "member-replace": member_replace,
     "all-down": all_down,
     "restore": restore,
+    "rotate-after-removal": rotate_after_removal,
 }
 
 

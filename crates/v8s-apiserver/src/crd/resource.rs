@@ -715,14 +715,15 @@ impl Strategy for CustomResource {
     fn admit(
         &self,
         _ctx: &Context<'_>,
-        _object: &Value,
+        object: &Value,
         old: Option<&Value>,
     ) -> Result<(), Status> {
         if self.terminating && old.is_none() {
-            let mut status = Status::method_not_supported(&self.resource, "create");
-            status.message =
-                "create not allowed while custom resource definition is terminating".to_owned();
-            return Err(status);
+            return Err(Status::forbidden(
+                &self.resource,
+                object["metadata"]["name"].as_str().unwrap_or_default(),
+                "create not allowed while custom resource definition is terminating",
+            ));
         }
         Ok(())
     }

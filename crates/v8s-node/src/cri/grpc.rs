@@ -107,6 +107,13 @@ impl Runtime for GrpcRuntime {
         Ok(response.runtime_handlers)
     }
 
+    async fn runtime_features(&self) -> Result<Option<v1::RuntimeFeatures>> {
+        let mut client = self.runtime.clone();
+        let request = v1::StatusRequest { verbose: false };
+        let response = call(request, REQUEST_TIMEOUT, async |r| client.status(r).await).await?;
+        Ok(response.features)
+    }
+
     async fn runtime_config(&self) -> Result<v1::RuntimeConfigResponse> {
         let mut client = self.runtime.clone();
         call(v1::RuntimeConfigRequest {}, REQUEST_TIMEOUT, async |r| {

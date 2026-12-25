@@ -82,6 +82,13 @@ pub trait Runtime: Send + Sync + 'static {
         async { Ok(Vec::new()) }
     }
 
+    /// What the runtime supports as a whole, `None` when it does not tell.
+    fn runtime_features(
+        &self,
+    ) -> impl Future<Output = Result<Option<v1::RuntimeFeatures>>> + Send {
+        async { Ok(None) }
+    }
+
     /// Creates and starts a sandbox; returns its id.
     fn run_pod_sandbox(
         &self,

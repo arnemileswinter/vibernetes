@@ -10,7 +10,7 @@ use std::time::Duration;
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::api::core::v1::{
     ContainerImage, DaemonEndpoint, Node, NodeAddress, NodeCondition, NodeDaemonEndpoints,
-    NodeRuntimeHandler, NodeRuntimeHandlerFeatures, NodeSpec, NodeStatus, NodeSystemInfo,
+    NodeFeatures, NodeRuntimeHandler, NodeRuntimeHandlerFeatures, NodeSpec, NodeStatus, NodeSystemInfo,
     ObjectReference, Taint,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -318,6 +318,7 @@ pub struct NodeLifecycle<R> {
     /// What the runtime last reported: its images, largest first, and its handlers.
     images: Vec<ContainerImage>,
     runtime_handlers: Vec<NodeRuntimeHandler>,
+    features: Option<NodeFeatures>,
     node_uid: String,
     last_report: Option<Instant>,
     volumes_in_use: Option<Arc<VolumesInUse>>,
@@ -350,6 +351,7 @@ impl<R: Runtime> NodeLifecycle<R> {
             runtime_version: String::new(),
             images: Vec::new(),
             runtime_handlers: Vec::new(),
+            features: None,
             node_uid: String::new(),
             last_report: None,
             volumes_in_use: None,
@@ -496,6 +498,7 @@ impl<R: Runtime> NodeLifecycle<R> {
             images: (!self.images.is_empty()).then(|| self.images.clone()),
             runtime_handlers: (!self.runtime_handlers.is_empty())
                 .then(|| self.runtime_handlers.clone()),
+            features: self.features.clone(),
             conditions: Some(self.conditions(previous)),
             daemon_endpoints: Some(NodeDaemonEndpoints {
                 kubelet_endpoint: Some(DaemonEndpoint {
@@ -553,6 +556,14 @@ impl<R: Runtime> NodeLifecycle<R> {
                     .collect();
             }
             Err(error) => tracing::debug!(%error, "runtime handlers not listed"),
+        }
+        match self.runtime.runtime_features().await {
+            Ok(features) => {
+                self.features = features.map(|features| NodeFeatures {
+                    supplemental_groups_policy: Some(features.supplemental_groups_policy),
+                });
+            }
+            Err(error) => tracing::debug!(%error, "runtime features not told"),
         }
     }
 

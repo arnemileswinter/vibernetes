@@ -88,6 +88,7 @@ struct State {
     image_fs: v1::ImageFsInfoResponse,
     sandbox_stats: Vec<v1::PodSandboxStats>,
     runtime_handlers: Vec<v1::RuntimeHandler>,
+    runtime_features: Option<v1::RuntimeFeatures>,
 }
 
 pub struct FakeRuntime {
@@ -291,6 +292,11 @@ impl FakeRuntime {
         self.state().runtime_handlers = handlers;
     }
 
+    /// What the runtime reports to support as a whole; nothing until this is called.
+    pub fn set_runtime_features(&self, features: v1::RuntimeFeatures) {
+        self.state().runtime_features = Some(features);
+    }
+
     pub fn set_sandbox_stats(&self, stats: Vec<v1::PodSandboxStats>) {
         self.state().sandbox_stats = stats;
     }
@@ -467,6 +473,10 @@ impl Runtime for FakeRuntime {
 
     async fn runtime_handlers(&self) -> Result<Vec<v1::RuntimeHandler>> {
         Ok(self.state().runtime_handlers.clone())
+    }
+
+    async fn runtime_features(&self) -> Result<Option<v1::RuntimeFeatures>> {
+        Ok(self.state().runtime_features)
     }
 
     async fn runtime_config(&self) -> Result<v1::RuntimeConfigResponse> {

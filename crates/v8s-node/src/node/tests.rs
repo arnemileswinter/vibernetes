@@ -437,9 +437,19 @@ async fn status_lists_images_runtime_handlers_and_huge_pages() {
         }),
     }]);
     f.lifecycle.register().await.unwrap();
+    // A runtime that does not tell what it supports is not reported to support it.
+    assert_eq!(node(&f.client).await.status.unwrap().features, None);
+    f.runtime.set_runtime_features(v1::RuntimeFeatures {
+        supplemental_groups_policy: true,
+        ..Default::default()
+    });
     f.lifecycle.check_runtime().await;
     f.lifecycle.sync_status().await.unwrap();
     let status = node(&f.client).await.status.unwrap();
+    assert_eq!(
+        status.features.unwrap().supplemental_groups_policy,
+        Some(true)
+    );
 
     let images = status.images.unwrap();
     assert_eq!(

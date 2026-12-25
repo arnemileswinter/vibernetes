@@ -315,9 +315,15 @@ The join token of control-plane servers is single-use and good for an hour;
 - Container logs are under `/var/log/pods`, rotated at 10 MiB, 5 files per
   container.
 
-Exit code is 0 on a clean stop, 1 for every error, usage errors included, and
-101 when a task the process cannot work without panicked. The unit restarts
-the process every 2 s on failure, also for errors that cannot go away.
+| Exit code | Meaning |
+| --- | --- |
+| 0 | a clean stop, or the command did what it was asked for |
+| 1 | it failed; the last line says at what |
+| 2 | a flag, or a file a flag names, cannot be used; nothing was started |
+| 3 | the cluster turned this machine away: the join token is refused, the certificate request is denied, or the pinned hash is of another authority. An operator has to act |
+| 101 | a task the process cannot work without panicked |
+
+The unit restarts the process after 5 s, also for errors that cannot go away.
 
 ## Health and metrics
 
@@ -472,14 +478,16 @@ usually no containerd at `--cri-socket`. Fix it, or pass `--disable-agent`.
   missing.
 
 **Agent logs `not joined yet` again and again.** It retries every 5 to 30 s
-while the server is unreachable, answers with an error other than 401 or 403,
-or does not match the pin. The error in the line says which:
+while the server is unreachable or answers with an error other than 401 or
+403. The error in the line says which. `--server` must be reachable on 6443
+and name the server as its certificate does (`--tls-san`).
 
-- `… did not prove to belong to the pinned certificate authority`: the hash in
-  the token file or `--ca-cert-hash` is not this cluster's. Compare with
-  `vibernetes token ca-hash --ca-file=<data-dir>/pki/server-ca.crt` on the server.
-- A connection or certificate-name error: `--server` must be reachable on 6443
-  and name the server as its certificate does (`--tls-san`).
+**Agent ends with `… is not of the certificate authority whose hash was
+given`.** The hash in the token file or in `--ca-cert-hash` is not this
+cluster's, or `--server` names another cluster. Compare with
+`vibernetes token ca-hash --ca-file=<data-dir>/pki/server-ca.crt` on the
+server. While one of several servers does not answer, the agent keeps trying
+and logs this for the others.
 
 **Agent ends with `the server refused the join token`.** The server answered
 401 or 403: the token is unknown, expired or withdrawn (`vibernetes token
@@ -499,15 +507,20 @@ machine does not hold its certificate; delete the Node to join under the name.
 one`.** Its certificate expired while it was off: give `--token-file` with a
 fresh token.
 
-**A joining server ends with `<seed> did not let this server in`.** The seed's
-log says which:
+**A joining server ends with `<seed> did not let this server in`.** The seed
+takes connections and does not take the token. Its log says why, at
+`a server asked to join and was not let in`:
 
-- `a server asked to join, and there is no join token that is still good`: the
-  token was used already or is older than an hour. Run
-  `vibernetes member token` on the seed and copy the new file.
-- `a server asked to join with a wrong token`: the file is not the seed's
-  current token; `--join` must name the server that issued it.
-- nothing: TCP 6444 of the seed is not reachable.
+- `no such join token`: a one-time token that was used already or is of another
+  control plane. Run `vibernetes member token` on a member and copy the new
+  file.
+- `the join token is older than it may be`: the same.
+- `its standing join token is not this server's`, `this server's
+  --join-token-file holds no standing join token`: the two servers were not
+  started with the same file.
+
+`cannot ask <seed> to let this server in` means that TCP 6444 of the seed is
+not reachable.
 
 **No DNS in pods.**
 
@@ -518,13 +531,10 @@ log says which:
   by itself; pods made before it had an answer are to be deleted once.
 - Pods on another node than CoreDNS need the mesh: UDP 51820 open between the
   nodes, the `wireguard` module loaded.
-- An agent started with a `--cluster-cidr` that differs from the server's.
+- An agent started with a `--cluster-cidr` that differs from the server's: its
+  log names both, and its node has the event `ClusterCIDRMismatch`.
 
 **`vibernetes snapshot save` or `member list` says `no server to ask at` /
 `no member to ask at`.** `--data-dir` is not the server's, the server does not
 run, or the caller is not the server's user. `member` works only on a server
 of a replicated control plane.
-
-**`unknown flag --help`.** `vibernetes token create --help` and other third
-positions do not print help; use `vibernetes token --help`. `-h` is accepted
-only directly after `vibernetes`, `token`, `snapshot` and `member`.

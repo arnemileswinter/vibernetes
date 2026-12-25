@@ -8,9 +8,10 @@ use v8s_apiserver::pki::replace::{self, Role};
 use v8s_apiserver::pki::supplied;
 use v8s_crypto::alg::KeyType;
 
-use crate::{Error, flags, token};
+use crate::flags::{self, FlagError};
+use crate::{Error, token};
 
-const USAGE: &str = "\
+pub const USAGE: &str = "\
 usage: vibernetes certificate create-ca --out=<file>
        vibernetes certificate rotate-ca <step> --authority=<name> [--data-dir=<dir>]
 
@@ -42,7 +43,7 @@ fn create_ca(args: impl Iterator<Item = String>) -> Result<(), Error> {
         }
         Ok(())
     })?;
-    let out = out.ok_or("--out is required")?;
+    let out = out.ok_or(FlagError::Incomplete("--out is required"))?;
     let (pem, pin) = supplied::create(KeyType::DEFAULT, SystemTime::now())?;
     token::write_new_secret(&out, &pem)?;
     println!("{pin}");
@@ -50,20 +51,13 @@ fn create_ca(args: impl Iterator<Item = String>) -> Result<(), Error> {
 }
 
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
-    let usage = |e: Error| -> Error { format!("{e}\n{USAGE}").into() };
-    match args.next().as_deref() {
-        Some("rotate-ca") => {}
-        Some("create-ca") => return create_ca(args),
-        Some("help" | "--help" | "-h") | None => {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        Some(other) => return Err(usage(format!("unknown command {other:?}").into())),
+    let command = flags::command(&mut args)?;
+    match command.as_str() {
+        "rotate-ca" => {}
+        "create-ca" => return create_ca(args),
+        _ => return Err(FlagError::Command(command).into()),
     }
-    let step = match args.next() {
-        Some(step) if !step.starts_with("--") => step,
-        _ => return Err(usage("name the step".into())),
-    };
+    let step = flags::argument(&mut args, "name the step")?;
     let mut data_dir = PathBuf::from(flags::DATA_DIR);
     let mut authority = None::<String>;
     flags::parse(args, |flag| {
@@ -73,13 +67,16 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
             _ => return Err(flag.unknown()),
         }
         Ok(())
-    })
-    .map_err(|e| usage(e.into()))?;
-    let authority = authority.ok_or_else(|| usage("--authority is required".into()))?;
+    })?;
+    let authority = authority.ok_or(FlagError::Incomplete("--authority is required"))?;
     let role = Role::ALL
         .into_iter()
         .find_map(|(name, role)| (name == authority).then_some(role))
-        .ok_or_else(|| usage(format!("unknown authority {authority:?}").into()))?;
+        .ok_or_else(|| FlagError::Invalid {
+            name: "authority".to_owned(),
+            value: authority.clone(),
+            reason: "it is server, client or front-proxy".to_owned(),
+        })?;
     let dir = data_dir.join("pki");
     let next = match step.as_str() {
         "prepare" => {
@@ -96,7 +93,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
             replace::retire(&dir, role)?;
             "copy pki/ to the other servers, restart every server, then every agent"
         }
-        other => return Err(usage(format!("unknown step {other:?}").into())),
+        _ => return Err(FlagError::Command(step).into()),
     };
     println!(
         "{authority} authority: {step} done in {}. Next: {next}.",

@@ -326,6 +326,21 @@ pub fn pinned_client_config(pin: &CaPin) -> Result<(ClientConfig, PinnedAuthorit
     Ok((config, found))
 }
 
+/// Whether a handshake failed because no trusted or pinned authority vouches for the
+/// server, which another attempt does not change, and not for a connection that ended or
+/// a certificate that is not valid at this time.
+pub fn is_of_another_authority(failed: &std::io::Error) -> bool {
+    let failed = failed
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<rustls::Error>());
+    matches!(
+        failed,
+        Some(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer
+        ))
+    )
+}
+
 /// Accepts every server certificate; only the handshake signature is checked.
 #[derive(Debug)]
 struct AnyServer(Arc<CryptoProvider>);

@@ -8,12 +8,12 @@ use std::time::SystemTime;
 use v8s_store::{Redb, Store};
 use vibernetes::{backup, member};
 
-use crate::flags;
+use crate::flags::{self, FlagError};
 use crate::server::{store_config, store_config_with};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-const USAGE: &str = "\
+pub const USAGE: &str = "\
 usage: vibernetes snapshot save <file> [--data-dir=<dir>]
        vibernetes snapshot restore <file> --data-dir=<dir> [flags]
 
@@ -142,10 +142,9 @@ async fn restore(file: &Path, options: &Options) -> Result<(), Error> {
 /// first start, the authority of the control-plane servers with the new cluster.
 async fn restore_with_new_keys(file: &Path, options: &Options) -> Result<(), Error> {
     let dir = &options.data_dir;
-    let old_key = options
-        .sealing_key
-        .as_deref()
-        .ok_or("--new-keys needs --sealing-key=<file>: the key the snapshot was written with")?;
+    let old_key = options.sealing_key.as_deref().ok_or(FlagError::Incomplete(
+        "--new-keys needs --sealing-key=<file>: the key the snapshot was written with",
+    ))?;
     if let Some(kept) = KEYS
         .into_iter()
         .chain(["pki", "peer"])
@@ -183,21 +182,13 @@ async fn restore_with_new_keys(file: &Path, options: &Options) -> Result<(), Err
 }
 
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
-    let usage = |e: Error| -> Error { format!("{e}\n{USAGE}").into() };
-    let command = args.next();
-    let file = match command.as_deref() {
-        Some("save" | "restore") => match args.next() {
-            Some(file) if !file.starts_with("--") => PathBuf::from(file),
-            _ => return Err(usage("name the snapshot file".into())),
-        },
-        Some("help" | "--help" | "-h") | None => {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        Some(other) => return Err(usage(format!("unknown command {other:?}").into())),
-    };
-    let options = parse(args).map_err(usage)?;
-    if command.as_deref() == Some("save") {
+    let command = flags::command(&mut args)?;
+    if !["save", "restore"].contains(&command.as_str()) {
+        return Err(FlagError::Command(command).into());
+    }
+    let file = PathBuf::from(flags::argument(&mut args, "name the snapshot file")?);
+    let options = parse(args)?;
+    if command == "save" {
         let bytes = backup::save(&options.data_dir, &file)?;
         println!("{}: {bytes} bytes", file.display());
         return Ok(());

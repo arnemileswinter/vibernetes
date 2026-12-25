@@ -12,6 +12,13 @@ pub const DATA_DIR: &str = "/var/lib/vibernetes";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FlagError {
+    /// No mistake: the usage is wanted.
+    #[error("the usage was asked for")]
+    Help,
+    #[error("unknown command {0:?}")]
+    Command(String),
+    #[error("{0}")]
+    Incomplete(&'static str),
     #[error("unexpected argument {0:?}")]
     Positional(String),
     #[error("unknown flag --{0}")]
@@ -90,12 +97,39 @@ impl<I: Iterator<Item = String>> Flag<'_, I> {
     }
 }
 
-/// Calls `handle` for each flag of `args`.
+fn asks_for_help(arg: &str) -> bool {
+    matches!(arg, "--help" | "-h")
+}
+
+/// The command that comes next.
+pub fn command(args: &mut impl Iterator<Item = String>) -> Result<String, FlagError> {
+    args.next()
+        .filter(|command| command != "help" && !asks_for_help(command))
+        .ok_or(FlagError::Help)
+}
+
+/// The argument that comes next and is no flag; `missing` says what it is to be.
+pub fn argument(
+    args: &mut impl Iterator<Item = String>,
+    missing: &'static str,
+) -> Result<String, FlagError> {
+    match args.next() {
+        Some(arg) if asks_for_help(&arg) => Err(FlagError::Help),
+        Some(arg) if !arg.starts_with("--") => Ok(arg),
+        _ => Err(FlagError::Incomplete(missing)),
+    }
+}
+
+/// Calls `handle` for each flag of `args`. `--help` and `-h` end it wherever they are
+/// not the value of a flag.
 pub fn parse<I: Iterator<Item = String>>(
     mut args: I,
     mut handle: impl FnMut(Flag<'_, I>) -> Result<(), FlagError>,
 ) -> Result<(), FlagError> {
     while let Some(arg) = args.next() {
+        if asks_for_help(&arg) {
+            return Err(FlagError::Help);
+        }
         let Some(flag) = arg.strip_prefix("--").filter(|flag| !flag.is_empty()) else {
             return Err(FlagError::Positional(arg));
         };
@@ -139,6 +173,34 @@ mod tests {
 
     fn read_on(arg: &str) -> Result<bool, FlagError> {
         read(&[arg]).map(|(_, _, on)| on)
+    }
+
+    #[test]
+    fn help_is_found_in_any_position_but_as_a_value() {
+        for args in [
+            &["--help"][..],
+            &["-h"],
+            &["--port=1", "--on", "--help"],
+            &["--name", "a", "-h", "--nope"],
+        ] {
+            assert_eq!(read(args), Err(FlagError::Help), "{args:?}");
+        }
+        let named = read(&["--name", "--help", "--name=-h"]).unwrap();
+        assert_eq!(named.1, ["--help", "-h"]);
+
+        let args = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            args.into_iter()
+        };
+        for asking in [&["help"][..], &["--help"], &["-h", "list"], &[]] {
+            assert_eq!(command(&mut args(asking)), Err(FlagError::Help));
+        }
+        assert_eq!(command(&mut args(&["list"])).as_deref(), Ok("list"));
+        assert_eq!(argument(&mut args(&["a"]), "a file").as_deref(), Ok("a"));
+        let missing = Err(FlagError::Incomplete("a file"));
+        assert_eq!(argument(&mut args(&["-h"]), "a file"), Err(FlagError::Help));
+        assert_eq!(argument(&mut args(&["--on"]), "a file"), missing);
+        assert_eq!(argument(&mut args(&[]), "a file"), missing);
     }
 
     #[test]

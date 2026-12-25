@@ -20,7 +20,7 @@ use v8s_crypto::cert::CaPin;
 use crate::Error;
 use crate::flags::{self, FlagError};
 
-const USAGE: &str = "\
+pub const USAGE: &str = "\
 usage: vibernetes token <command> [flags]
 
   create     make a token; prints the content of a token file: the token and the hash
@@ -357,7 +357,7 @@ fn kubeconfig_only(args: impl Iterator<Item = String>) -> Result<Option<PathBuf>
 }
 
 async fn delete(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
-    let id = args.next().ok_or("which token? give its id")?;
+    let id = flags::argument(&mut args, "which token? give its id")?;
     let well_formed = id.len() == 6
         && id
             .bytes()
@@ -390,30 +390,25 @@ fn ca_hash(args: impl Iterator<Item = String>) -> Result<(), Error> {
         }
         Ok(())
     })?;
-    let file = file.ok_or("--ca-file is required")?;
+    let file = file.ok_or(FlagError::Incomplete("--ca-file is required"))?;
     println!("{}", pin_of(&file)?);
     Ok(())
 }
 
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
-    let command = args.next();
-    let usage = |e: Error| -> Error { format!("{e}\n{USAGE}").into() };
+    let command = flags::command(&mut args)?;
     let runtime = || {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
     };
-    match command.as_deref() {
-        Some("create") => runtime()?.block_on(create(args)),
-        Some("generate") => generate_file(args),
-        Some("list") => runtime()?.block_on(list(args)),
-        Some("delete") => runtime()?.block_on(delete(args)),
-        Some("ca-hash") => ca_hash(args),
-        Some("help" | "--help" | "-h") | None => {
-            println!("{USAGE}");
-            Ok(())
-        }
-        Some(other) => Err(usage(format!("unknown command {other:?}").into())),
+    match command.as_str() {
+        "create" => runtime()?.block_on(create(args)),
+        "generate" => generate_file(args),
+        "list" => runtime()?.block_on(list(args)),
+        "delete" => runtime()?.block_on(delete(args)),
+        "ca-hash" => ca_hash(args),
+        _ => Err(FlagError::Command(command).into()),
     }
 }
 

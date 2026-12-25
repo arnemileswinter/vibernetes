@@ -17,7 +17,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use v8s_api::status::Status;
 use v8s_crypto::cert::{CaPin, TrustBundle, Usage};
-use v8s_crypto::tls::pinned_client_config;
+use v8s_crypto::tls::{is_of_another_authority, pinned_client_config};
 
 use crate::config::{
     Config, Credentials, Error, Server, Servers, Token, certificates_from_pem, read,
@@ -47,8 +47,10 @@ pub enum JoinError {
     NoCredentials(PathBuf),
     #[error("{}: must be accessible by its owner only", .0.display())]
     InsecureDirectory(PathBuf),
-    #[error("{server} did not prove to belong to the pinned certificate authority: {reason}")]
-    Pin { server: String, reason: String },
+    #[error("{server} is not of the certificate authority whose hash was given")]
+    Pin { server: String },
+    #[error("cannot reach {server}: {reason}")]
+    Unreachable { server: String, reason: String },
     #[error("{0}")]
     Api(#[from] Status),
     #[error("certificate signing request {name} was {state}: {message}")]
@@ -160,7 +162,7 @@ pub struct Joined {
 /// Obtains the certificate of the pinned authority from the server. Only a handshake
 /// takes place; no request is sent.
 async fn discover(server: &Server, pin: &CaPin) -> Result<CertificateDer<'static>, JoinError> {
-    let failed = |reason: String| JoinError::Pin {
+    let failed = |reason: String| JoinError::Unreachable {
         server: server.authority.clone(),
         reason,
     };
@@ -174,6 +176,11 @@ async fn discover(server: &Server, pin: &CaPin) -> Result<CertificateDer<'static
     };
     match tokio::time::timeout(DISCOVERY_TIMEOUT, handshake).await {
         Ok(Ok(_)) => {}
+        Ok(Err(error)) if is_of_another_authority(&error) => {
+            return Err(JoinError::Pin {
+                server: server.authority.clone(),
+            });
+        }
         Ok(Err(error)) => return Err(failed(error.to_string())),
         Err(_) => return Err(failed("timed out".to_owned())),
     }
@@ -222,14 +229,19 @@ impl Join {
             None => Err(JoinError::NoTrust),
             Some(pin) if stored.iter().any(|certificate| pin.matches(certificate)) => Ok(stored),
             Some(pin) => {
-                let mut failed = JoinError::NoServer;
+                let (mut others, mut silent) = (None, None);
                 for server in servers::known(&self.dir, &self.servers) {
                     match discover(&server, pin).await {
                         Ok(certificate) => return Ok(vec![certificate]),
-                        Err(error) => failed = error,
+                        Err(error @ JoinError::Pin { .. }) => {
+                            tracing::warn!(%error, "not joining through this server");
+                            others = Some(error);
+                        }
+                        Err(error) => silent = Some(error),
                     }
                 }
-                Err(failed)
+                // One that did not answer may yet be of the cluster that is looked for.
+                Err(silent.or(others).unwrap_or(JoinError::NoServer))
             }
         }
     }

@@ -7,8 +7,10 @@ mod agent_token;
 mod authority;
 mod certificates;
 mod children;
+mod cluster_cidr;
 mod cluster_dns;
 mod controllers;
+mod exit;
 mod flags;
 mod late_client;
 mod logging;
@@ -25,6 +27,8 @@ mod token;
 mod uninstall;
 
 use std::process::ExitCode;
+
+use flags::FlagError;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -43,36 +47,33 @@ commands:
 
 `vibernetes <command> --help` lists the flags of a command.";
 
-fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
-    let result = match args.next().as_deref() {
-        Some("server") => server::main(args),
-        Some("agent") => agent::main(args),
-        Some("token") => token::main(args),
-        Some("snapshot") => snapshot::main(args),
-        Some("certificate") => authority::main(args),
-        Some("member") => members::main(args),
-        Some("uninstall") => uninstall::main(args),
-        Some("version" | "--version") => {
+fn run(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
+    let command = match flags::command(&mut args) {
+        Ok(command) => command,
+        Err(error) => return Err(exit::with_usage(error.into(), USAGE)),
+    };
+    let (result, usage) = match command.as_str() {
+        "server" => (server::main(args), server::usage()),
+        "agent" => (agent::main(args), agent::usage()),
+        "token" => (token::main(args), token::USAGE.to_owned()),
+        "snapshot" => (snapshot::main(args), snapshot::USAGE.to_owned()),
+        "certificate" => (authority::main(args), authority::USAGE.to_owned()),
+        "member" => (members::main(args), members::USAGE.to_owned()),
+        "uninstall" => (uninstall::main(args), uninstall::USAGE.to_owned()),
+        "version" | "--version" => {
             println!(
                 "vibernetes {} (commit {}), Kubernetes {}",
                 v8s_apiserver::version::VERSION,
                 v8s_apiserver::version::git_commit(),
                 v8s_apiserver::version::KUBERNETES_VERSION,
             );
-            Ok(())
+            return Ok(());
         }
-        Some("help" | "--help" | "-h") | None => {
-            println!("{USAGE}");
-            Ok(())
-        }
-        Some(other) => Err(format!("unknown command {other:?}\n{USAGE}").into()),
+        _ => (Err(FlagError::Command(command).into()), USAGE.to_owned()),
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("vibernetes: {error}");
-            ExitCode::FAILURE
-        }
-    }
+    result.map_err(|error| exit::with_usage(error, &usage))
+}
+
+fn main() -> ExitCode {
+    exit::tell(run(std::env::args().skip(1)))
 }

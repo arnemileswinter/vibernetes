@@ -20,7 +20,7 @@ use v8s_node::{NodeFlags, Policies, Reserved};
 use crate::address::PerFamily;
 use crate::flags::{self, FlagError};
 use crate::late_client::Late;
-use crate::{Error, address, children, cluster_dns, logging, node};
+use crate::{Error, address, children, cluster_cidr, cluster_dns, exit, logging, node};
 
 const PLACEMENT: &str = node::RESOURCE_MANAGER_USAGE;
 
@@ -135,7 +135,6 @@ struct Options {
     system_reserved: Reserved,
     kube_reserved: Reserved,
     node_flags: NodeFlags,
-    help: bool,
 }
 
 impl Options {
@@ -189,7 +188,6 @@ impl Options {
                 "network-kubeconfig" => {
                     options.network_kubeconfig = Some(flag.value()?.into());
                 }
-                "help" => options.help = flag.switch()?,
                 "system-reserved" => node::reserved_flag(&mut options.system_reserved, flag)?,
                 "kube-reserved" => node::reserved_flag(&mut options.kube_reserved, flag)?,
                 name if NodeFlags::FLAGS.contains(&name) => {
@@ -257,7 +255,7 @@ fn is_transient(error: &JoinError) -> bool {
         // The server answered and said no: the token has expired or was withdrawn, or
         // may not ask for this node's certificate. Asking again changes nothing.
         JoinError::Api(status) => !matches!(status.code, 401 | 403),
-        JoinError::Pin { .. } | JoinError::Issued(_) => true,
+        JoinError::Unreachable { .. } | JoinError::Issued(_) => true,
         _ => false,
     }
 }
@@ -273,7 +271,26 @@ fn advice(error: &JoinError) -> &'static str {
             "the cluster refused this node's certificate request; see the \
              CertificateSigningRequest on the server"
         }
+        JoinError::Pin { .. } => {
+            "this is another cluster, or the hash is wrong; compare --ca-cert-hash, or the hash \
+             in --token-file, with `vibernetes token ca-hash \
+             --ca-file=<data-dir>/pki/server-ca.crt` on a server"
+        }
         _ => "",
+    }
+}
+
+/// What ends the start when a join does not succeed by waiting.
+fn final_error(error: JoinError) -> Error {
+    match &error {
+        JoinError::TokenFile { .. }
+        | JoinError::NoTrust
+        | JoinError::NoServer
+        | JoinError::NoCredentials(_) => exit::unusable(error),
+        JoinError::Api(_) | JoinError::Pin { .. } | JoinError::Refused { .. } => {
+            exit::refused(format!("{error}: {}", advice(&error)))
+        }
+        _ => error.into(),
     }
 }
 
@@ -288,13 +305,14 @@ struct JoinSettings {
 
 async fn join(settings: &JoinSettings, node_name: &str, dir: PathBuf) -> Result<Joined, Error> {
     if settings.servers.is_empty() {
-        return Err("--server is required".into());
+        return Err(exit::unusable("--server is required"));
     }
     let servers = settings
         .servers
         .iter()
         .map(|url| Server::parse(url, None))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| exit::unusable(format!("--server: {error}")))?;
     let mut attempt = 0u32;
     loop {
         let join = Join {
@@ -306,7 +324,8 @@ async fn join(settings: &JoinSettings, node_name: &str, dir: PathBuf) -> Result<
                 .token_file
                 .as_deref()
                 .map(JoinToken::read)
-                .transpose()?,
+                .transpose()
+                .map_err(|error| exit::unusable(format!("--token-file: {error}")))?,
             token_file: settings.token_file.clone(),
             pin: settings.pin.clone(),
             ca_file: settings.ca_file.clone(),
@@ -318,12 +337,7 @@ async fn join(settings: &JoinSettings, node_name: &str, dir: PathBuf) -> Result<
                 warn!(%error, "not joined yet");
                 tokio::time::sleep(Duration::from_secs(u64::from(attempt.min(6)) * 5)).await;
             }
-            Err(error) => {
-                return Err(match advice(&error) {
-                    "" => error.into(),
-                    advice => format!("{error}: {advice}").into(),
-                });
-            }
+            Err(error) => return Err(final_error(error)),
         }
     }
 }
@@ -362,9 +376,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
             let network = options
                 .network_kubeconfig
                 .as_deref()
-                .ok_or(NO_NETWORK_IDENTITY)?;
+                .ok_or_else(|| exit::unusable(NO_NETWORK_IDENTITY))?;
             if same_file(path, network) {
-                return Err(ONE_IDENTITY.into());
+                return Err(exit::unusable(ONE_IDENTITY));
             }
             let given = HttpClient::new(load_kubeconfig(path, None)?)?;
             let given_network = HttpClient::new(load_kubeconfig(network, None)?)?;
@@ -376,11 +390,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
             (Box::pin(std::future::pending()), None)
         }
         None if options.network_kubeconfig.is_some() => {
-            return Err(
-                "--network-kubeconfig is for --kubeconfig: a node that joins gets \
-                        its network identity from the cluster"
-                    .into(),
-            );
+            return Err(exit::unusable(
+                "--network-kubeconfig is for --kubeconfig: a node that joins gets its network \
+                 identity from the cluster",
+            ));
         }
         None => {
             info!(node = node_name, "node agent starting");
@@ -456,6 +469,11 @@ async fn run(mut options: Options) -> Result<(), Error> {
             std::future::pending::<()>().await;
         }
     };
+    let compared = (client.clone(), node_name.clone(), cluster_cidrs.clone());
+    let comparing = async move {
+        let (client, node_name, cluster_cidrs) = compared;
+        cluster_cidr::compare(&*client, &node_name, &cluster_cidrs).await;
+    };
     let node = node::run(
         client,
         network_client,
@@ -507,16 +525,17 @@ async fn run(mut options: Options) -> Result<(), Error> {
             ended
         }
         joined = joining => joined,
-        () = one_identity => Err(ONE_IDENTITY.into()),
+        () = one_identity => Err(exit::unusable(ONE_IDENTITY)),
+        () = comparing => Ok(()),
     }
 }
 
+pub fn usage() -> String {
+    format!("{USAGE}\n{PLACEMENT}")
+}
+
 pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
-    let options = Options::parse(args).map_err(|e| format!("{e}\n{USAGE}\n{PLACEMENT}"))?;
-    if options.help {
-        println!("{USAGE}\n{PLACEMENT}");
-        return Ok(());
-    }
+    let options = Options::parse(args)?;
     logging::init(options.log_level.as_deref())?;
     vibernetes::panics::install();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -556,6 +575,22 @@ mod tests {
         let shaped = parse(&["--node-label", "disk=ssd", "--max-pods=200"]).unwrap();
         assert_ne!(shaped.node_flags, NodeFlags::default());
         assert!(parse(&["--node-label=node-role.kubernetes.io/x="]).is_err());
+    }
+
+    #[test]
+    fn a_join_that_waiting_does_not_help_ends_and_says_what_to_do() {
+        let server = "192.0.2.1:6443".to_owned();
+        let silent = JoinError::Unreachable {
+            server: server.clone(),
+            reason: "timed out".to_owned(),
+        };
+        assert!(is_transient(&silent));
+        let another = JoinError::Pin { server };
+        assert!(!is_transient(&another));
+        let said = final_error(another).to_string();
+        assert!(said.contains("192.0.2.1:6443"), "{said}");
+        assert!(said.contains("vibernetes token ca-hash"), "{said}");
+        assert!(!is_transient(&JoinError::NoTrust));
     }
 
     #[tokio::test]

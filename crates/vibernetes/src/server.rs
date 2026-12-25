@@ -59,8 +59,8 @@ use crate::flags::{self, FlagError};
 use crate::snapshot_schedule::{self, Schedule};
 use crate::store_probe::Probe;
 use crate::{
-    address, admission, children, cluster_dns, controllers, logging, manifests, node, private,
-    token,
+    address, admission, children, cluster_cidr, cluster_dns, controllers, exit, logging, manifests,
+    node, private, token,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -263,7 +263,6 @@ struct Options {
     system_reserved: Reserved,
     kube_reserved: Reserved,
     node_flags: NodeFlags,
-    help: bool,
 }
 
 impl Options {
@@ -324,7 +323,6 @@ impl Options {
             system_reserved: Reserved::default(),
             kube_reserved: Reserved::default(),
             node_flags: NodeFlags::default(),
-            help: false,
         };
         flags::parse(args, |flag| {
             match flag.name() {
@@ -406,7 +404,6 @@ impl Options {
                 "snapshot-retention" => options.snapshot_retention = flag.parse()?,
                 "snapshot-dir" => options.snapshot_dir = Some(flag.value()?.into()),
                 "disable-snapshots" => options.disable_snapshots = flag.switch()?,
-                "help" => options.help = flag.switch()?,
                 "system-reserved" => node::reserved_flag(&mut options.system_reserved, flag)?,
                 "kube-reserved" => node::reserved_flag(&mut options.kube_reserved, flag)?,
                 name if NodeFlags::FLAGS.contains(&name) => {
@@ -714,12 +711,12 @@ async fn run(mut options: Options) -> Result<(), Error> {
         .as_deref()
         .map(JoinToken::read)
         .transpose()
-        .map_err(|error| format!("--token-file: {error}"))?;
-    let agent_tokens = options.agent_tokens()?;
+        .map_err(|error| exit::unusable(format!("--token-file: {error}")))?;
+    let agent_tokens = options.agent_tokens().map_err(exit::unusable)?;
 
     // A joining server receives the authorities and the sealing key here,
     // before anything below reads them.
-    let membership = options.membership()?;
+    let membership = options.membership().map_err(exit::unusable)?;
     let prepared = match &membership {
         Some(settings) => Some(member::prepare(settings, now).await?),
         None => None,
@@ -727,9 +724,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
 
     if !options.node_ips.is_empty() {
         let is_ipv6: Vec<bool> = options.node_ips.iter().map(IpAddr::is_ipv6).collect();
-        address::one_per_family(&is_ipv6, "--node-ip")?;
+        address::one_per_family(&is_ipv6, "--node-ip").map_err(exit::unusable)?;
     }
-    let (service_cidrs, cluster_cidrs) = (options.service_cidrs()?, options.cluster_cidrs()?);
+    let service_cidrs = options.service_cidrs().map_err(exit::unusable)?;
+    let cluster_cidrs = options.cluster_cidrs().map_err(exit::unusable)?;
     // The `kubernetes` Service and cluster DNS have their address in the primary range.
     let service_cidr = service_cidrs[0];
     // The first address of the range is the `kubernetes` Service.
@@ -781,7 +779,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     );
     if let Some(file) = &options.server_ca_file
         && !supplied::install(&dir.join("pki"), file, now)
-            .map_err(|error| format!("--server-ca-file: {error}"))?
+            .map_err(|error| exit::unusable(format!("--server-ca-file: {error}")))?
     {
         warn!(
             "the cluster has another certificate authority than --server-ca-file: nodes that \
@@ -882,6 +880,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         .await?;
     let addons = InProcess::user(registry.clone(), "vibernetes:addons");
     cluster_dns::deploy(&addons, &dns, image).await?;
+    cluster_cidr::publish(&addons, &cluster_cidrs).await?;
     set_expression_check(v8s_apiserver::admission::check_expression);
     registry.set_admission(Arc::new(admission::chain(
         &registry,
@@ -1205,12 +1204,12 @@ const MIN_WORKERS: usize = 2;
 const MAX_WORKERS: usize = 4;
 const MAX_BLOCKING_THREADS: usize = 64;
 
+pub fn usage() -> String {
+    format!("{USAGE}\n{PLACEMENT}")
+}
+
 pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
-    let options = Options::parse(args).map_err(|e| format!("{e}\n{USAGE}\n{PLACEMENT}"))?;
-    if options.help {
-        println!("{USAGE}\n{PLACEMENT}");
-        return Ok(());
-    }
+    let options = Options::parse(args)?;
     logging::init(options.log_level.as_deref())?;
     vibernetes::panics::install();
     // More than one worker, so that a task stuck in a slow system call (the node role

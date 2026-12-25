@@ -2,8 +2,8 @@
 
 `vibernetes server` runs a control plane and, unless told otherwise, a node on
 the same machine. `vibernetes agent` runs a node that joins a server.
-`vibernetes <command> --help` prints the flags of a command; `--help` must be
-the first argument after `server`, `agent`, `token`, `snapshot` or `member`.
+`vibernetes <command> --help` prints the flags of a command; `--help` and
+`-h` are understood in any position.
 
 The NixOS module (`nix/module.nix`, `nixosModules.default` of the flake) is the
 tested install. On any other distribution the prerequisites below are set up by
@@ -402,8 +402,11 @@ Notes:
   machine, or a machine whose state directory was lost, join under that name,
   delete the Node first.
 - An agent on a cluster with another `--cluster-cidr` needs the same
-  `--cluster-cidr` (repeatable, one per address family); nothing checks that
-  they agree. Cluster DNS settings are read from the cluster.
+  `--cluster-cidr` (repeatable, one per address family). An agent that was
+  given others than the cluster has keeps running, says so in its log every
+  ten minutes and records the event `ClusterCIDRMismatch` about its node
+  (`kubectl get events -n default`). Cluster DNS settings are read from the
+  cluster.
 - `agent --kubeconfig=<file>` runs with that identity and does not join. Such
   a node has no node API: no logs, exec or port-forward. It also needs
   `--network-kubeconfig=<file>`, the identity its proxy and pod network read the

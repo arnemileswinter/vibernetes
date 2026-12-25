@@ -473,6 +473,17 @@ async fn nothing_is_sent_to_a_server_that_is_not_authenticated() {
     assert!(matches!(error, JoinError::Pin { .. }), "{error}");
     assert!(!error.to_string().contains("0123456789abcdef"));
 
+    // A server that does not answer may be of the cluster that is looked for.
+    let wrong_pin = CaPin::of(other.server_ca().certificate()).unwrap();
+    for silent_first in [true, false] {
+        let mut join = cluster.join(Some(TOKEN), Some(wrong_pin.clone()));
+        let silent = Server::parse("https://127.0.0.1:1", None).unwrap();
+        let at = if silent_first { 0 } else { join.servers.len() };
+        join.servers.insert(at, silent);
+        let error = join.run().await.err().unwrap();
+        assert!(matches!(error, JoinError::Unreachable { .. }), "{error}");
+    }
+
     // An authority file that is not the server's: the handshake fails before any request.
     let mut join = cluster.join(Some(TOKEN), None);
     let ca_file = cluster.dir.0.join("other-ca.crt");

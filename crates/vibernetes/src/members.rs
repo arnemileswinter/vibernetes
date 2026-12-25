@@ -5,11 +5,11 @@ use std::path::PathBuf;
 
 use vibernetes::member;
 
-use crate::flags;
+use crate::flags::{self, FlagError};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-const USAGE: &str = "\
+pub const USAGE: &str = "\
 usage: vibernetes member list [--data-dir=<dir>]
        vibernetes member token [--data-dir=<dir>]
        vibernetes member standing-token
@@ -50,23 +50,19 @@ majority of the servers may still be running somewhere (docs/operations.md).
   --data-dir=<dir>  state directory (default /var/lib/vibernetes)";
 
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
-    let usage = |e: Error| -> Error { format!("{e}\n{USAGE}").into() };
-    let request = match args.next().as_deref() {
-        Some(request @ ("list" | "token" | "reset")) => request.to_owned(),
-        Some("remove") => match args.next() {
-            Some(id) if !id.starts_with("--") => format!("remove {id}"),
-            _ => return Err(usage("name the server to remove".into())),
-        },
-        Some("standing-token") => {
-            flags::parse(args, |flag| Err(flag.unknown())).map_err(|e| usage(e.into()))?;
+    let command = flags::command(&mut args)?;
+    let request = match command.as_str() {
+        "list" | "token" | "reset" => command,
+        "remove" => {
+            let id = flags::argument(&mut args, "name the server to remove")?;
+            format!("remove {id}")
+        }
+        "standing-token" => {
+            flags::parse(args, |flag| Err(flag.unknown()))?;
             println!("{}", member::standing::generate()?);
             return Ok(());
         }
-        Some("help" | "--help" | "-h") | None => {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        Some(other) => return Err(usage(format!("unknown command {other:?}").into())),
+        _ => return Err(FlagError::Command(command).into()),
     };
     let mut dir = PathBuf::from(flags::DATA_DIR);
     let mut confirmed = false;
@@ -77,8 +73,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
             _ => return Err(flag.unknown()),
         }
         Ok(())
-    })
-    .map_err(|e| usage(e.into()))?;
+    })?;
     if request == "reset" {
         print!("{}", member::reset(&dir, confirmed)?);
         return Ok(());

@@ -22,7 +22,7 @@
 //! until it is used or an hour has passed. [`standing`] is the other way in,
 //! for servers declared before the control plane exists.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -382,6 +382,16 @@ impl Token {
     }
 }
 
+/// Why a server does not join, where trying again changes nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum JoinFailure {
+    /// The file with the token it has to show cannot be used.
+    #[error("--join-token-file: {0}")]
+    Token(Error),
+    #[error("{seed} did not let this server in: {reason}")]
+    Refused { seed: String, reason: String },
+}
+
 /// What a server that is no member shows to be let in.
 enum Credential {
     Once(Token),
@@ -409,7 +419,23 @@ impl Credential {
             }
             Self::Standing(token) => tls::enroll_sharing(seed, token.secret(), &server).await,
         };
-        answer.map_err(|e| format!("{seed} did not let this server in: {e}").into())
+        let refused = |reason: String| {
+            let seed = seed.to_owned();
+            Error::from(JoinFailure::Refused { seed, reason })
+        };
+        answer.map_err(|error| match error.kind() {
+            ErrorKind::PermissionDenied => refused(error.to_string()),
+            // How a server answers one it does not let in: with nothing.
+            ErrorKind::UnexpectedEof => refused(
+                "it does not take the join token: it was used, is older than an hour, or is not \
+                 of this control plane; its log says which"
+                    .to_owned(),
+            ),
+            ErrorKind::InvalidData => refused(format!(
+                "it does not belong to the control plane the join token names: {error}"
+            )),
+            _ => format!("cannot ask {seed} to let this server in: {error}").into(),
+        })
     }
 }
 
@@ -534,7 +560,7 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
         Mode::Resume => Err("this server is not a member of a replicated control plane".into()),
         Mode::Init => {
             if let Some(file) = &settings.standing_token {
-                Standing::load(file).map_err(|error| format!("--join-token-file: {error}"))?;
+                Standing::load(file).map_err(JoinFailure::Token)?;
             }
             let identity = Identity {
                 cluster: random_id()?,
@@ -557,8 +583,7 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
             })
         }
         Mode::Join { seed, token } => {
-            let credential =
-                Credential::load(token).map_err(|error| format!("--join-token-file: {error}"))?;
+            let credential = Credential::load(token).map_err(JoinFailure::Token)?;
             // The server that checks the token vouches for this id and
             // this key to the others. The key is made here and stays here.
             let node = random_id()?;

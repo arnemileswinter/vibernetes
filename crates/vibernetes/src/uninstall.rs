@@ -10,7 +10,7 @@ use crate::{flags, node};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-const USAGE: &str = "\
+pub const USAGE: &str = "\
 usage: vibernetes uninstall [flags]
 
 Stops and removes every pod of this machine, unmounts their volumes, and removes
@@ -33,31 +33,26 @@ struct Options {
     remove_data: bool,
 }
 
-fn parse(args: impl Iterator<Item = String>) -> Result<Option<Options>, flags::FlagError> {
+fn parse(args: impl Iterator<Item = String>) -> Result<Options, flags::FlagError> {
     let mut options = Options {
         cri_socket: node::DEFAULT_CRI_SOCKET.into(),
         data_dir: flags::DATA_DIR.into(),
         remove_data: false,
     };
-    let mut help = false;
     flags::parse(args, |flag| {
         match flag.name() {
             "cri-socket" => options.cri_socket = flag.value()?.into(),
             "data-dir" => options.data_dir = flag.value()?.into(),
             "remove-data" => options.remove_data = flag.switch()?,
-            "help" => help = flag.switch()?,
             _ => return Err(flag.unknown()),
         }
         Ok(())
     })?;
-    Ok((!help).then_some(options))
+    Ok(options)
 }
 
 pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
-    let Some(options) = parse(args).map_err(|e| format!("{e}\n{USAGE}"))? else {
-        println!("{USAGE}");
-        return Ok(());
-    };
+    let options = parse(args)?;
     // The teardown reads only where the node keeps its files, which `node::run` sets
     // the same way; who the node was does not matter any more.
     let config = Config::new("", Vec::new());
@@ -102,18 +97,16 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    fn parsed(args: &[&str]) -> Result<Option<Options>, flags::FlagError> {
+    fn parsed(args: &[&str]) -> Result<Options, flags::FlagError> {
         parse(args.iter().map(|arg| (*arg).to_owned()))
     }
 
     #[test]
     fn data_stays_unless_asked() {
-        let options = parsed(&[]).unwrap().unwrap();
+        let options = parsed(&[]).unwrap();
         assert!(!options.remove_data);
         assert_eq!(options.data_dir, PathBuf::from("/var/lib/vibernetes"));
-        let options = parsed(&["--remove-data", "--data-dir=/d"])
-            .unwrap()
-            .unwrap();
+        let options = parsed(&["--remove-data", "--data-dir=/d"]).unwrap();
         assert!(options.remove_data);
         assert_eq!(options.data_dir, PathBuf::from("/d"));
     }

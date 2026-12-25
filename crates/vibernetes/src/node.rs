@@ -79,6 +79,30 @@ pub struct Options {
     pub resource_managers: Policies,
     pub system_reserved: Reserved,
     pub kube_reserved: Reserved,
+    /// Called once, when the node is fit for pods for the first time: the container
+    /// runtime answers and is checked and the pod network is configured.
+    pub on_ready: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// How often a node that is not fit for pods yet says so.
+const NOT_READY_REMINDER: Duration = Duration::from_secs(30);
+
+/// Calls `announce` once `ready` resolves. A unit that waits for that call has no limit
+/// on its start, so the journal says what it is waiting for.
+async fn announce_when(ready: impl Future<Output = ()>, announce: impl FnOnce()) {
+    let mut ready = std::pin::pin!(ready);
+    let start = tokio::time::Instant::now() + NOT_READY_REMINDER;
+    let mut reminder = tokio::time::interval_at(start, NOT_READY_REMINDER);
+    loop {
+        tokio::select! {
+            () = &mut ready => break,
+            _ = reminder.tick() => warn!(
+                "the node is not fit for pods yet: the container runtime does not answer, \
+                 its cgroup driver is not the node's, or the pod network is not configured"
+            ),
+        }
+    }
+    announce();
 }
 
 /// Help for the flags [`resource_manager_flag`] and [`reserved_flag`] take.
@@ -378,6 +402,10 @@ pub async fn run(
     kubelet_api.serve_metrics(Arc::new(metrics));
     let (_running, shutdown) = tokio::sync::watch::channel(false);
     let node_shutdown = agent.shutdown();
+    // Before the checks: the one of the runtime waits for a runtime that is down.
+    if let Some(announce) = options.on_ready {
+        tokio::spawn(announce_when(agent.ready(), announce));
+    }
     agent.check_swap()?;
     agent.check_cgroups().await?;
     let running = async {
@@ -474,5 +502,31 @@ async fn machine_is_stopping() -> bool {
             false
         }
         Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn the_node_is_announced_when_it_is_ready_and_not_before() {
+        let (became_ready, ready) = tokio::sync::oneshot::channel::<()>();
+        let announced = Arc::new(AtomicBool::new(false));
+        let announce = {
+            let announced = announced.clone();
+            move || announced.store(true, Ordering::Relaxed)
+        };
+        let ready = async move {
+            let _ = ready.await;
+        };
+        let waiting = tokio::spawn(announce_when(ready, announce));
+        tokio::task::yield_now().await;
+        assert!(!announced.load(Ordering::Relaxed));
+        became_ready.send(()).unwrap();
+        waiting.await.unwrap();
+        assert!(announced.load(Ordering::Relaxed));
     }
 }

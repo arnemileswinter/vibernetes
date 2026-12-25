@@ -571,6 +571,8 @@ async fn own_node(
                 issued: Box::pin(std::future::ready(())),
             }))),
             pod_manifest_path: options.pod_manifest_path.clone(),
+            // The unit of a server is up when its API is ready, not its node.
+            on_ready: None,
             image_credential_provider_config: options.image_credential_provider_config.clone(),
             image_credential_provider_bin_dir: options.image_credential_provider_bin_dir.clone(),
             enable_system_log_handler: options.enable_system_log_handler,

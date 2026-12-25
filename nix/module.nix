@@ -824,7 +824,7 @@ in
           ++ cfg.extraFlags
         );
         # Up once the role says so: a server when /readyz passes, an agent
-        # when it has joined.
+        # when its node is fit for pods.
         Type = "notify";
         NotifyAccess = "main";
         # A server waits for a majority of its peers for as long as it takes.

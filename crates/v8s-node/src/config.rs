@@ -28,7 +28,9 @@ pub struct Config {
     pub hostname: String,
     /// Reported as the node's internal addresses, the first one being the primary.
     pub node_ips: Vec<IpAddr>,
-    /// Pod state: volumes, managed files. Shares its filesystem with emptyDir volumes.
+    /// The kubelet directory: `pods/<uid>` with volumes and managed files, `plugins` and
+    /// `plugins_registry`. Its layout and its default path are what CSI drivers and their
+    /// manifests expect of a node. Shares its filesystem with emptyDir volumes.
     pub root_dir: PathBuf,
     /// Where the runtime writes container logs, one directory per pod.
     pub pod_logs_dir: PathBuf,
@@ -62,7 +64,7 @@ impl Config {
             node_name: node_name.to_owned(),
             hostname: node_name.to_owned(),
             node_ips,
-            root_dir: PathBuf::from("/var/lib/vibernetes"),
+            root_dir: PathBuf::from("/var/lib/kubelet"),
             pod_logs_dir: PathBuf::from("/var/log/pods"),
             cluster_dns: Vec::new(),
             cluster_domain: "cluster.local".to_owned(),

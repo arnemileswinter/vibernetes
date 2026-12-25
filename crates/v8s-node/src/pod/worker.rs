@@ -452,6 +452,14 @@ impl<R: Runtime> Worker<R> {
             Phase::Terminating => {}
             Phase::Terminated => shared.probes.forget(pod_uid),
         }
+        let recursive_read_only = match syncer.recursive_read_only(pod).await {
+            Ok(supported) => Some(supported),
+            Err(error) => {
+                tracing::debug!(pod = %describe(pod), %error, "asking about mounts failed");
+                wait = wait.min(RETRY);
+                None
+            }
+        };
         let mut status = status::generate(&Inputs {
             pod,
             runtime: &runtime,
@@ -467,6 +475,7 @@ impl<R: Runtime> Worker<R> {
                 .map(|(reason, message)| (reason.as_str(), message.as_str())),
             allocations: Some(&syncer.allocations),
             restarting_all,
+            recursive_read_only,
         });
         syncer.devices.update_status(pod, &mut status);
         syncer.dra.update_status(pod, &mut status);

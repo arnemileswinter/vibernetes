@@ -2198,8 +2198,15 @@ async fn mounts_are_read_only_recursively_where_the_runtime_can() {
             }),
         }]);
     cluster.create_pod("able", spec("able", "IfPossible")).await;
-    cluster.wait_for("able", "ready", is_ready).await;
+    let able = cluster.wait_for("able", "ready", is_ready).await;
     assert!(recursive("able"));
+    let mounts = container(&able, "able").unwrap().volume_mounts.clone();
+    let told = serde_json::to_value(mounts).unwrap();
+    assert_eq!(
+        told,
+        json!([{"name": "data", "mountPath": "/data", "readOnly": true,
+            "recursiveReadOnly": "Enabled"}])
+    );
 }
 
 #[tokio::test(start_paused = true)]

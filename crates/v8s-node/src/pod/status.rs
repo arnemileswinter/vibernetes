@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use k8s_openapi::api::core::v1::{
     Container, ContainerState, ContainerStateRunning, ContainerStateTerminated,
     ContainerStateWaiting, ContainerStatus, HostIP, Pod, PodCondition, PodIP, PodSpec, PodStatus,
-    ResourceRequirements,
+    ResourceRequirements, VolumeMount, VolumeMountStatus,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity as QuantityText;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
@@ -22,6 +22,7 @@ use super::allocation::Allocations;
 use super::resources::{MIN_LIMIT_MILLI, MIN_SHARES_MILLI, effective_pod_resources, qos_class};
 use super::runtime_pod::{ContainerRecord, RuntimePod, State, uid};
 use crate::api;
+use crate::volume::recursive_read_only;
 
 /// Longest pod status message kept.
 const MAX_MESSAGE_BYTES: usize = 12 * 1024;
@@ -71,6 +72,9 @@ pub(crate) struct Inputs<'a> {
     pub allocations: Option<&'a Allocations>,
     /// All containers of the pod start over because one of them exited.
     pub restarting_all: bool,
+    /// Whether the runtime can make the pod's mounts read-only recursively; `None` while
+    /// it could not be asked.
+    pub recursive_read_only: Option<bool>,
 }
 
 fn waiting(reason: &str, message: &str) -> ContainerState {
@@ -108,7 +112,6 @@ fn convert(
         image: record.image.clone(),
         image_id: record.image_ref.clone(),
         container_id: Some(container_id.clone()),
-        volume_mounts: old.and_then(|o| o.volume_mounts.clone()),
         ..ContainerStatus::default()
     };
     let old_running = old.is_some_and(|o| o.state.as_ref().is_some_and(|s| s.running.is_some()));
@@ -142,6 +145,31 @@ fn convert(
         State::Created | State::Unknown => waiting("", ""),
     });
     status
+}
+
+/// Where the container has its volumes and how. Nothing is told as long as it is not
+/// known what the runtime can do.
+fn mount_statuses(
+    container: &Container,
+    recursive_read_only: Option<bool>,
+) -> Option<Vec<VolumeMountStatus>> {
+    let mounts = container.volume_mounts.as_ref().filter(|m| !m.is_empty())?;
+    let supported = recursive_read_only?;
+    let status = |mount: &VolumeMount| {
+        let read_only = mount.read_only == Some(true);
+        let recursive = match recursive_read_only::resolve(mount, supported) {
+            Ok(true) => "Enabled",
+            Ok(false) | Err(_) => "Disabled",
+        };
+        VolumeMountStatus {
+            name: mount.name.clone(),
+            mount_path: mount.mount_path.clone(),
+            read_only: read_only.then_some(true),
+            recursive_read_only: read_only.then(|| recursive.to_owned()),
+            ..VolumeMountStatus::default()
+        }
+    };
+    Some(mounts.iter().map(status).collect())
 }
 
 fn milli(list: Option<&std::collections::BTreeMap<String, QuantityText>>, name: &str) -> i64 {
@@ -339,6 +367,7 @@ fn container_statuses(
             name: container.name.clone(),
             image: container.image.clone().unwrap_or_default(),
             state: Some(waiting(default_reason, "")),
+            volume_mounts: mount_statuses(container, inputs.recursive_read_only),
             ..ContainerStatus::default()
         };
         if let Some(old) = old.get(container.name.as_str()) {
@@ -416,6 +445,12 @@ fn container_statuses(
             status.started = previous.started;
         }
         if let Some(container) = containers.iter().find(|c| c.name == record.name) {
+            // What was found for a container holds for as long as it exists.
+            let known = previous
+                .filter(|previous| previous.container_id == status.container_id)
+                .and_then(|previous| previous.volume_mounts.clone());
+            status.volume_mounts =
+                known.or_else(|| mount_statuses(container, inputs.recursive_read_only));
             status.resources = container_resources(inputs, container, record, &status, previous);
             status.allocated_resources = container
                 .resources

@@ -113,6 +113,7 @@ struct Case<'a> {
     probes: Probes,
     failures: HashMap<String, StartFailure>,
     restarting_all: bool,
+    recursive_read_only: Option<bool>,
 }
 
 impl<'a> Case<'a> {
@@ -125,6 +126,7 @@ impl<'a> Case<'a> {
             probes: Probes::default(),
             failures: HashMap::new(),
             restarting_all: false,
+            recursive_read_only: Some(false),
         }
     }
 
@@ -142,6 +144,7 @@ impl<'a> Case<'a> {
             failed: None,
             allocations: None,
             restarting_all: self.restarting_all,
+            recursive_read_only: self.recursive_read_only,
         })
     }
 }
@@ -626,6 +629,71 @@ fn host_network_pods_report_the_node_address() {
 }
 
 #[test]
+fn volume_mounts_are_told_as_they_are_in_force() {
+    let mount = |path: &str, mode: Option<&str>| VolumeMount {
+        name: "v".to_owned(),
+        mount_path: path.to_owned(),
+        read_only: mode.map(|_| true),
+        recursive_read_only: mode.map(str::to_owned),
+        ..VolumeMount::default()
+    };
+    let told = |path: &str, mode: Option<&str>| VolumeMountStatus {
+        name: "v".to_owned(),
+        mount_path: path.to_owned(),
+        read_only: mode.map(|_| true),
+        recursive_read_only: mode.map(str::to_owned),
+        ..VolumeMountStatus::default()
+    };
+    let mut p = pod("Always", &[], &["a"]);
+    p.spec.as_mut().unwrap().containers[0].volume_mounts = Some(vec![
+        mount("/rw", None),
+        mount("/ro", Some("Disabled")),
+        mount("/possible", Some("IfPossible")),
+    ]);
+    let with = |last: &str| {
+        Some(vec![
+            told("/rw", None),
+            told("/ro", Some("Disabled")),
+            told("/possible", Some(last)),
+        ])
+    };
+
+    // Before there is a container, for a new one, and for one that is known already.
+    let none = RuntimePod::default();
+    let running = runtime(vec![record("a", State::Running, 0)]);
+    for rt in [&none, &running] {
+        for (supported, mounts) in [
+            (Some(true), with("Enabled")),
+            (Some(false), with("Disabled")),
+            (None, None),
+        ] {
+            let mut case = Case::new(&p, rt);
+            case.recursive_read_only = supported;
+            assert_eq!(cs(&case.generate(), "a").volume_mounts, mounts);
+        }
+    }
+    let mut case = Case::new(&p, &running);
+    case.recursive_read_only = Some(true);
+    case.old = case.generate();
+    case.recursive_read_only = None;
+    assert_eq!(cs(&case.generate(), "a").volume_mounts, with("Enabled"));
+
+    // Another container is not told of by what held for the one before it.
+    let mut again = record("a", State::Running, 0);
+    again.id = "id-again".to_owned();
+    let again = runtime(vec![again]);
+    let mut next = Case::new(&p, &again);
+    next.old = case.generate();
+    assert_eq!(cs(&next.generate(), "a").volume_mounts, with("Disabled"));
+
+    let p = pod("Always", &[], &["a"]);
+    assert_eq!(
+        cs(&Case::new(&p, &none).generate(), "a").volume_mounts,
+        None
+    );
+}
+
+#[test]
 fn agent_failed_pods_carry_reason_and_message() {
     let p = pod("Always", &[], &["a"]);
     let rt = RuntimePod::default();
@@ -645,6 +713,7 @@ fn agent_failed_pods_carry_reason_and_message() {
         )),
         allocations: None,
         restarting_all: false,
+        recursive_read_only: Some(false),
     });
     assert_eq!(status.phase.as_deref(), Some("Failed"));
     assert_eq!(status.reason.as_deref(), Some("DeadlineExceeded"));

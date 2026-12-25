@@ -242,6 +242,26 @@ impl Strategy for ServiceAccount {
     }
 }
 
+/// No token is issued that would be refused: whoever asks keeps a token for long, and asks
+/// again soon after an error.
+fn refuse_withdrawn(ctx: &Context<'_>, binding: &Binding) -> Result<(), Status> {
+    let (Binding::Pod {
+        node: Some(node), ..
+    }
+    | Binding::Node(node)) = binding
+    else {
+        return Ok(());
+    };
+    let withdrawn = ServiceAccountLookup::is_withdrawn(ctx.registry, &node.name, ctx.now.unix())
+        .map_err(|e| Status::internal_error(e.0))?;
+    if withdrawn {
+        let resource = GroupResource::new("", "nodes");
+        let cause = "its identity was withdrawn, so that a token for it would be refused";
+        return Err(Status::conflict(&resource, &node.name, cause));
+    }
+    Ok(())
+}
+
 /// Fills a TokenRequest for the ServiceAccount `account` with a signed token.
 fn issue(ctx: &Context<'_>, account: &Value, request: &mut Value) -> Result<(), Status> {
     let Some(tokens) = ctx.registry.tokens() else {
@@ -293,6 +313,7 @@ fn issue(ctx: &Context<'_>, account: &Value, request: &mut Value) -> Result<(), 
         return Err(Status::invalid(&kind, "", &errors));
     }
     let binding = binding(ctx, namespace, name, request)?;
+    refuse_withdrawn(ctx, &binding)?;
     let spec = TokenSpec {
         namespace,
         service_account: &ObjectRef {

@@ -1470,6 +1470,57 @@ async fn a_revoked_node_loses_its_open_watches_and_is_nobody() {
 }
 
 #[tokio::test]
+async fn tokens_for_the_pods_of_a_node_are_issued_only_when_they_count() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    let accounts = "/api/v1/namespaces/default/serviceaccounts";
+    let pods = "/api/v1/namespaces/default/pods";
+    let pod = json!({"metadata": {"name": "web"}, "spec": {"nodeName": "n1",
+        "serviceAccountName": "robot", "containers": [{"name": "c", "image": "web:1"}]}});
+    for (path, body) in [
+        ("/api/v1/nodes", json!({"metadata": {"name": "n1"}})),
+        (accounts, json!({"metadata": {"name": "robot"}})),
+        (pods, pod),
+    ] {
+        let created = admin.post(path, &body).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    }
+    let path = format!("{accounts}/robot/token");
+    let request = json!({"spec": {"boundObjectRef": {"kind": "Pod", "name": "web"}}});
+    assert_eq!(
+        admin.post(&path, &request).await.status,
+        StatusCode::CREATED
+    );
+
+    let registry = Registry::new(server.store.clone());
+    let nodes = registry.node_identities();
+    nodes.revoke("n1").await.unwrap();
+    assert_eq!(
+        admin.post(&path, &request).await.status,
+        StatusCode::CONFLICT
+    );
+    nodes.allow("n1").await.unwrap();
+    let issued = timeout(Duration::from_secs(10), async {
+        loop {
+            let issued = admin.post(&path, &request).await;
+            if issued.status == StatusCode::CREATED {
+                return issued.json();
+            }
+            assert_eq!(issued.status, StatusCode::CONFLICT);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let review = json!({"spec": {"token": issued["status"]["token"]}});
+    let reviewed = admin
+        .post("/apis/authentication.k8s.io/v1/tokenreviews", &review)
+        .await
+        .json();
+    assert_eq!(reviewed["status"]["authenticated"], true, "{reviewed}");
+}
+
+#[tokio::test]
 async fn every_page_of_a_long_list_of_pods_is_the_network_view() {
     let server = server().await;
     let mut admin = server.admin().await;

@@ -8,8 +8,7 @@ use thiserror::Error;
 use v8s_api::patch::yaml;
 use v8s_api::value::Value;
 
-const VERSIONS: [&str; 2] = ["apiserver.config.k8s.io/v1", "apiserver.k8s.io/v1alpha1"];
-const KIND: &str = "AdmissionConfiguration";
+const KIND: (&str, &str) = ("apiserver.config.k8s.io/v1", "AdmissionConfiguration");
 /// Plugins whose configuration has no kind, with the key it is found under. A file that
 /// has such a key and no kind is that configuration itself.
 const UNVERSIONED: [(&str, &str); 2] = [
@@ -99,14 +98,15 @@ fn drop_nulls(value: &mut Value) {
     }
 }
 
-/// Reads `value` as a `T`, which is what each of `kinds`, an apiVersion and a kind, holds.
+/// Reads `value` as a `T`, which is what an object of `expected`, an apiVersion and a kind,
+/// holds.
 /// `T` declares neither of the two fields and is expected to refuse unknown ones.
 ///
 /// # Errors
 /// With what is wrong with the document.
 pub(super) fn decode<T: DeserializeOwned>(
     value: Value,
-    kinds: &[(&str, &str)],
+    expected: (&str, &str),
 ) -> Result<T, String> {
     let Value::Object(mut fields) = value else {
         return Err("not an object".to_owned());
@@ -117,9 +117,10 @@ pub(super) fn decode<T: DeserializeOwned>(
         None => Err(format!("{field} is missing")),
     };
     let (api_version, kind) = (type_meta("apiVersion")?, type_meta("kind")?);
-    if !kinds.contains(&(api_version.as_str(), kind.as_str())) {
+    if (api_version.as_str(), kind.as_str()) != expected {
         return Err(format!(
-            "no kind {kind:?} is registered for version {api_version:?}"
+            "no kind {kind:?} is registered for version {api_version:?}: expected {} of {}",
+            expected.1, expected.0
         ));
     }
     serde_json::from_value(Value::Object(fields)).map_err(|e| e.to_string())
@@ -145,8 +146,7 @@ impl AdmissionConfiguration {
                 .collect();
             return Ok(Self { plugins });
         }
-        let kinds = VERSIONS.map(|version| (version, KIND));
-        let file: File = decode(value, &kinds).map_err(|reason| ConfigurationError::Invalid {
+        let file: File = decode(value, KIND).map_err(|reason| ConfigurationError::Invalid {
             path: path.into(),
             reason,
         })?;
@@ -244,10 +244,8 @@ plugins:
 
     #[test]
     fn versions_and_kinds() {
-        for version in VERSIONS {
-            let text = format!("{{apiVersion: {version}, kind: AdmissionConfiguration}}");
-            assert!(configuration(&text).is_ok(), "{version}");
-        }
+        let bare = "{apiVersion: apiserver.config.k8s.io/v1, kind: AdmissionConfiguration}";
+        assert!(configuration(bare).is_ok());
         for (text, expected) in [
             ("kind: AdmissionConfiguration", "apiVersion is missing"),
             ("apiVersion: apiserver.config.k8s.io/v1", "kind is missing"),
@@ -256,8 +254,9 @@ plugins:
                 "no kind \"Pod\" is registered",
             ),
             (
-                "{apiVersion: apiserver.config.k8s.io/v2, kind: AdmissionConfiguration}",
-                "for version \"apiserver.config.k8s.io/v2\"",
+                "{apiVersion: apiserver.k8s.io/v1alpha1, kind: AdmissionConfiguration}",
+                "for version \"apiserver.k8s.io/v1alpha1\": expected AdmissionConfiguration of \
+                 apiserver.config.k8s.io/v1",
             ),
             (
                 "{apiVersion: apiserver.config.k8s.io/v1, kind: AdmissionConfiguration, plugin: []}",

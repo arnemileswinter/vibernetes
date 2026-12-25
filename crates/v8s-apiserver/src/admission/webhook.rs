@@ -59,11 +59,11 @@ impl WebhookConfiguration {
     /// # Errors
     /// When the value is of another kind or names a file by a relative path.
     pub(super) fn from_value(value: Value) -> Result<Self, String> {
-        let kinds = [(
+        let kind = (
             "apiserver.config.k8s.io/v1",
             "WebhookAdmissionConfiguration",
-        )];
-        let configuration: Self = decode(value, &kinds)?;
+        );
+        let configuration: Self = decode(value, kind)?;
         let file = &configuration.kube_config_file;
         if !file.as_os_str().is_empty() && !file.is_absolute() {
             return Err(format!(

@@ -64,8 +64,8 @@ impl EventRateLimitConfiguration {
     /// # Errors
     /// When the value is of another kind or a limit in it is impossible.
     pub(super) fn from_value(value: Value) -> Result<Self, String> {
-        let kinds = [("eventratelimit.admission.k8s.io/v1alpha1", "Configuration")];
-        let file: File = decode(value, &kinds)?;
+        let kind = ("eventratelimit.admission.k8s.io/v1alpha1", "Configuration");
+        let file: File = decode(value, kind)?;
         let mut errors = ErrorList::new();
         let path = Path::new("limits");
         if file.limits.is_empty() {

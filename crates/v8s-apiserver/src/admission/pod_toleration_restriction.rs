@@ -46,11 +46,11 @@ impl PodTolerationRestrictionConfiguration {
     /// # Errors
     /// When the value is of another kind or holds something that is no toleration.
     pub(super) fn from_value(value: Value) -> Result<Self, String> {
-        let kinds = [(
+        let kind = (
             "podtolerationrestriction.admission.k8s.io/v1alpha1",
             "Configuration",
-        )];
-        let configuration: Self = decode(value, &kinds)?;
+        );
+        let configuration: Self = decode(value, kind)?;
         let path = Path::new("podtolerationrestriction");
         let lists = [
             ("default", &configuration.default),

@@ -11,8 +11,7 @@ use thiserror::Error;
 use v8s_api::patch::yaml;
 use v8s_api::status::field::ErrorList;
 
-const GROUP: &str = "apiserver.config.k8s.io";
-const VERSIONS: [&str; 3] = ["v1", "v1beta1", "v1alpha1"];
+const API_VERSION: &str = "apiserver.config.k8s.io/v1";
 
 /// How often a file is read to see whether it changed.
 const POLL_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 10_000 });
@@ -70,14 +69,10 @@ pub(crate) fn decode<T: DeserializeOwned>(text: &[u8], kind: &str) -> Result<T, 
         _ => Err(decode(format!("Object '{name}' is missing"))),
     };
     let (api_version, found) = (header("apiVersion")?, header("kind")?);
-    let known = api_version
-        .strip_prefix(GROUP)
-        .and_then(|rest| rest.strip_prefix('/'))
-        .is_some_and(|version| VERSIONS.contains(&version));
-    if !known || found != kind {
+    if api_version != API_VERSION || found != kind {
         return Err(decode(format!(
             "no kind {found:?} is registered for version {api_version:?}: expected {kind} of \
-             {GROUP}/v1"
+             {API_VERSION}"
         )));
     }
     T::deserialize(document).map_err(|e| decode(format!("strict decoding error: {e}")))
@@ -150,9 +145,7 @@ mod tests {
             expected
         );
         assert_eq!(
-            sample(
-                r#"{"apiVersion":"apiserver.config.k8s.io/v1beta1","kind":"Sample","name":"a"}"#
-            ),
+            sample(r#"{"apiVersion":"apiserver.config.k8s.io/v1","kind":"Sample","name":"a"}"#),
             expected
         );
     }
@@ -170,6 +163,10 @@ mod tests {
             (
                 "apiVersion: v1\nkind: Sample\nname: a\n".to_owned(),
                 "no kind",
+            ),
+            (
+                "apiVersion: apiserver.config.k8s.io/v1beta1\nkind: Sample\nname: a\n".to_owned(),
+                "expected Sample of apiserver.config.k8s.io/v1",
             ),
             (
                 "apiVersion: apiserver.config.k8s.io/v1\nkind: Other\nname: a\n".to_owned(),

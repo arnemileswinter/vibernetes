@@ -356,8 +356,7 @@ pub(super) fn manifest_directory(
     kind: &str,
     registry: &Registry,
 ) -> Result<Option<Directory>, String> {
-    let kinds = [("apiserver.config.k8s.io/v1", kind)];
-    let configuration: PolicyConfiguration = decode(value, &kinds)?;
+    let configuration: PolicyConfiguration = decode(value, ("apiserver.config.k8s.io/v1", kind))?;
     Directory::open(&configuration.static_manifests_dir, registry)
 }
 

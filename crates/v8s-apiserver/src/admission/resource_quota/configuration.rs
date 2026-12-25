@@ -7,11 +7,8 @@ use v8s_api::value::Value;
 
 use crate::admission::plugin_configuration::decode;
 
-const KINDS: [(&str, &str); 3] = [
-    ("apiserver.config.k8s.io/v1", "ResourceQuotaConfiguration"),
-    ("resourcequota.admission.k8s.io/v1beta1", "Configuration"),
-    ("resourcequota.admission.k8s.io/v1alpha1", "Configuration"),
-];
+const API_VERSION: &str = "apiserver.config.k8s.io/v1";
+const KIND: &str = "ResourceQuotaConfiguration";
 const OPERATORS: [&str; 4] = ["DoesNotExist", "Exists", "In", "NotIn"];
 
 /// One requirement of a scope selector.
@@ -64,7 +61,7 @@ impl ResourceQuotaConfiguration {
     /// # Errors
     /// When the value is of another kind or a limit in it is impossible.
     pub(in crate::admission) fn from_value(value: Value) -> Result<Self, String> {
-        let configuration: Self = decode(value, &KINDS)?;
+        let configuration: Self = decode(value, (API_VERSION, KIND))?;
         let mut errors = ErrorList::new();
         let path = Path::new("limitedResources");
         for (i, limited) in configuration.limited_resources.iter().enumerate() {
@@ -102,28 +99,26 @@ mod tests {
 
     #[test]
     fn a_configuration_limits_resources() {
-        for (api_version, kind) in KINDS {
-            let file = json!({
-                "apiVersion": api_version,
-                "kind": kind,
-                "limitedResources": [{
-                    "resource": "pods",
-                    "matchScopes": [
-                        {"scopeName": "PriorityClass", "operator": "In", "values": ["a", "b"]},
-                    ],
-                }],
-            });
-            let read = ResourceQuotaConfiguration::from_value(file).unwrap();
-            let [limited] = &read.limited_resources[..] else {
-                panic!("{read:?}");
-            };
-            assert!(limited.is(&GroupResource::new("", "pods")));
-            assert!(!limited.is(&GroupResource::new("apps", "pods")));
-            assert_eq!(
-                limited.match_scopes[0].to_string(),
-                "{PriorityClass In [a b]}"
-            );
-        }
+        let file = json!({
+            "apiVersion": API_VERSION,
+            "kind": KIND,
+            "limitedResources": [{
+                "resource": "pods",
+                "matchScopes": [
+                    {"scopeName": "PriorityClass", "operator": "In", "values": ["a", "b"]},
+                ],
+            }],
+        });
+        let read = ResourceQuotaConfiguration::from_value(file).unwrap();
+        let [limited] = &read.limited_resources[..] else {
+            panic!("{read:?}");
+        };
+        assert!(limited.is(&GroupResource::new("", "pods")));
+        assert!(!limited.is(&GroupResource::new("apps", "pods")));
+        assert_eq!(
+            limited.match_scopes[0].to_string(),
+            "{PriorityClass In [a b]}"
+        );
     }
 
     #[test]
@@ -151,8 +146,8 @@ mod tests {
             ),
         ] {
             let refused = ResourceQuotaConfiguration::from_value(json!({
-                "apiVersion": KINDS[0].0,
-                "kind": KINDS[0].1,
+                "apiVersion": API_VERSION,
+                "kind": KIND,
                 "limitedResources": limited,
             }))
             .unwrap_err();

@@ -11,12 +11,8 @@ use super::PodSecurityConfiguration;
 use super::api::{AUDIT, ENFORCE, Level, LevelVersion, Policy, Version, WARN};
 use crate::admission::plugin_configuration::decode;
 
+const API_VERSION: &str = "pod-security.admission.config.k8s.io/v1";
 const KIND: &str = "PodSecurityConfiguration";
-const KINDS: [(&str, &str); 3] = [
-    ("pod-security.admission.config.k8s.io/v1", KIND),
-    ("pod-security.admission.config.k8s.io/v1beta1", KIND),
-    ("pod-security.admission.config.k8s.io/v1alpha1", KIND),
-];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,7 +93,7 @@ impl PodSecurityConfiguration {
         let File {
             defaults,
             exemptions,
-        } = decode(value, &KINDS)?;
+        } = decode(value, (API_VERSION, KIND))?;
         let mut errors = ErrorList::new();
         let mut mode =
             |mode, level: &str, version: &str| level_version(mode, level, version, &mut errors);
@@ -142,20 +138,14 @@ mod tests {
     use super::*;
 
     fn read(mut body: Value) -> Result<PodSecurityConfiguration, String> {
-        body["apiVersion"] = "pod-security.admission.config.k8s.io/v1".into();
+        body["apiVersion"] = API_VERSION.into();
         body["kind"] = KIND.into();
         PodSecurityConfiguration::from_value(body)
     }
 
     #[test]
     fn what_is_not_given_is_privileged_latest_and_exempts_nobody() {
-        for (version, kind) in KINDS {
-            let bare = json!({"apiVersion": version, "kind": kind});
-            assert_eq!(
-                PodSecurityConfiguration::from_value(bare),
-                Ok(PodSecurityConfiguration::default())
-            );
-        }
+        assert_eq!(read(json!({})), Ok(PodSecurityConfiguration::default()));
         let read = read(json!({"defaults": {"enforce": "baseline", "warn-version": "v1.30"}}));
         let defaults = read.unwrap().defaults;
         assert_eq!(defaults.enforce.to_string(), "baseline:latest");

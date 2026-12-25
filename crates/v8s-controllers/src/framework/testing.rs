@@ -119,7 +119,17 @@ impl Client for Faulty {
         body: Bytes,
         options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Object>> {
-        self.inner.update(target, body, options)
+        let mut scales = self.scales.lock().unwrap();
+        match scales.iter_mut().find(|(served, _)| served == target) {
+            Some((_, scale)) => {
+                let written = Object::from_bytes(body).map_err(Status::internal_error);
+                if let Ok(written) = &written {
+                    *scale = written.clone();
+                }
+                Box::pin(std::future::ready(written))
+            }
+            None => self.inner.update(target, body, options),
+        }
     }
 
     fn patch<'a>(
@@ -239,6 +249,23 @@ impl Harness {
     /// Answers SubjectAccessReviews, which are denied unless a rule says otherwise.
     pub(crate) fn allow_access(&self, rule: impl Fn(&Value) -> bool + Send + 'static) {
         *self.access.lock().unwrap() = Box::new(rule);
+    }
+
+    /// Serves `scale` as the `scale` subresource of `owner`; an update replaces it.
+    pub(crate) fn serve_scale_object(&self, owner: ResourceRef, scale: &Value) {
+        let scale = Object::from_bytes(Bytes::from(scale.to_string())).unwrap();
+        let mut scales = self.scales.lock().unwrap();
+        let target = owner.subresource("scale");
+        scales.retain(|(served, _)| *served != target);
+        scales.push((target, scale));
+    }
+
+    /// The scale served for `owner` as it was last written.
+    pub(crate) fn served_scale(&self, owner: ResourceRef) -> Value {
+        let target = owner.subresource("scale");
+        let scales = self.scales.lock().unwrap();
+        let (_, scale) = scales.iter().find(|(served, _)| *served == target).unwrap();
+        scale.decode().unwrap()
     }
 
     pub(crate) fn now(&self) -> Timestamp {

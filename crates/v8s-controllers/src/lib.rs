@@ -20,6 +20,7 @@ pub mod endpointslice_mirroring;
 pub mod ephemeral_volume;
 pub mod framework;
 pub mod garbagecollector;
+pub mod hpa;
 pub mod job;
 pub mod kubernetes_service;
 pub mod namespace;

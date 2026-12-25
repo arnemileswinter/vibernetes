@@ -1,0 +1,2792 @@
+{
+ "TestReplicaCalcResourceScale": {
+  "call": "resource",
+  "cases": [
+   {
+    "name": "scale up",
+    "fixture": {
+     "currentReplicas": 3,
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        300,
+        300
+       ],
+       [
+        500,
+        500
+       ],
+       [
+        700,
+        700
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 5,
+    "expectedUtilization": 50,
+    "expectedRawValue": 1000
+   },
+   {
+    "name": "scale up: container metric",
+    "fixture": {
+     "currentReplicas": 3,
+     "container": "container2",
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        1000,
+        300
+       ],
+       [
+        1000,
+        500
+       ],
+       [
+        1000,
+        700
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 5,
+    "expectedUtilization": 50,
+    "expectedRawValue": 500
+   },
+   {
+    "name": "scale up: unready pod scales less",
+    "fixture": {
+     "currentReplicas": 3,
+     "podReadiness": [
+      "False",
+      "True",
+      "True"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        300,
+        300
+       ],
+       [
+        500,
+        500
+       ],
+       [
+        700,
+        700
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 4,
+    "expectedUtilization": 60,
+    "expectedRawValue": 1200
+   },
+   {
+    "name": "scale up: replica count overflow saturates to MaxInt32",
+    "fixture": {
+     "currentReplicas": 3,
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        15000000000,
+        15000000000
+       ],
+       [
+        15000000000,
+        15000000000
+       ],
+       [
+        15000000000,
+        15000000000
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 1,
+    "expectedReplicas": 2147483647,
+    "expectedUtilization": 1500000000,
+    "expectedRawValue": 30000000000
+   },
+   {
+    "name": "scale up: replica count overflow with unready pod saturates to MaxInt32",
+    "fixture": {
+     "currentReplicas": 3,
+     "podReadiness": [
+      "False",
+      "True",
+      "True"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        15000000000,
+        15000000000
+       ],
+       [
+        15000000000,
+        15000000000
+       ],
+       [
+        15000000000,
+        15000000000
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 1,
+    "expectedReplicas": 2147483647,
+    "expectedUtilization": 1500000000,
+    "expectedRawValue": 30000000000
+   },
+   {
+    "name": "scale up: hot-CPU container scales less",
+    "fixture": {
+     "currentReplicas": 3,
+     "podStartTime": [
+      0.0,
+      -180.0,
+      -180.0
+     ],
+     "container": "container2",
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        0,
+        300
+       ],
+       [
+        0,
+        500
+       ],
+       [
+        0,
+        700
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 4,
+    "expectedUtilization": 60,
+    "expectedRawValue": 600
+   },
+   {
+    "name": "scale up: hot-CPU pod scales less",
+    "fixture": {
+     "currentReplicas": 3,
+     "podStartTime": [
+      0.0,
+      -180.0,
+      -180.0
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        300,
+        300
+       ],
+       [
+        500,
+        500
+       ],
+       [
+        700,
+        700
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 4,
+    "expectedUtilization": 60,
+    "expectedRawValue": 1200
+   },
+   {
+    "name": "no scale: unready pods ignored",
+    "fixture": {
+     "currentReplicas": 3,
+     "podReadiness": [
+      "True",
+      "False",
+      "False"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        400,
+        400
+       ],
+       [
+        500,
+        500
+       ],
+       [
+        700,
+        700
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 3,
+    "expectedUtilization": 40,
+    "expectedRawValue": 800
+   },
+   {
+    "name": "no scale: hot-CPU pods ignored",
+    "fixture": {
+     "currentReplicas": 3,
+     "podReadiness": [
+      "True",
+      "False",
+      "False"
+     ],
+     "podStartTime": [
+      -180.0,
+      0.0,
+      0.0
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        400,
+        400
+       ],
+       [
+        500,
+        500
+       ],
+       [
+        700,
+        700
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 3,
+    "expectedUtilization": 40,
+    "expectedRawValue": 800
+   },
+   {
+    "name": "scale up: failed pods ignored",
+    "fixture": {
+     "currentReplicas": 2,
+     "podReadiness": [
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Running",
+      "Failed",
+      "Failed"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        500,
+        500
+       ],
+       [
+        700,
+        700
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 4,
+    "expectedUtilization": 60,
+    "expectedRawValue": 1200
+   },
+   {
+    "name": "scale up: failed pods ignored with missing container metric",
+    "fixture": {
+     "currentReplicas": 2,
+     "podReadiness": [
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Running",
+      "Failed",
+      "Failed"
+     ],
+     "container": "container2",
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        1000,
+        500
+       ],
+       [
+        9000,
+        700
+       ],
+       [
+        1000
+       ],
+       [
+        9000
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 4,
+    "expectedUtilization": 60,
+    "expectedRawValue": 600
+   },
+   {
+    "name": "scale up: container metrics with failed pods ignored",
+    "fixture": {
+     "currentReplicas": 2,
+     "podReadiness": [
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Running",
+      "Failed",
+      "Failed"
+     ],
+     "container": "container2",
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        1000,
+        500
+       ],
+       [
+        9000,
+        700
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 4,
+    "expectedUtilization": 60,
+    "expectedRawValue": 600
+   },
+   {
+    "name": "scale up: succeeded pods ignored",
+    "fixture": {
+     "currentReplicas": 2,
+     "podReadiness": [
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Running",
+      "Succeeded",
+      "Succeeded"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        500,
+        500
+       ],
+       [
+        700,
+        700
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 4,
+    "expectedUtilization": 60,
+    "expectedRawValue": 1200
+   },
+   {
+    "name": "scale up: container metric with succeeded pods ignored",
+    "fixture": {
+     "currentReplicas": 2,
+     "podReadiness": [
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Running",
+      "Succeeded",
+      "Succeeded"
+     ],
+     "container": "container2",
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        1000,
+        500
+       ],
+       [
+        9000,
+        700
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 4,
+    "expectedUtilization": 60,
+    "expectedRawValue": 600
+   },
+   {
+    "name": "scale up: pods being deleted are ignored",
+    "fixture": {
+     "currentReplicas": 2,
+     "podReadiness": [
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Running",
+      "Running",
+      "Running"
+     ],
+     "podDeletionTimestamp": [
+      false,
+      false,
+      true,
+      true
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        500,
+        500
+       ],
+       [
+        700,
+        700
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 4,
+    "expectedUtilization": 60,
+    "expectedRawValue": 1200
+   },
+   {
+    "name": "scale up: container metrics with pods being deleted ignored",
+    "fixture": {
+     "currentReplicas": 2,
+     "podReadiness": [
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Running",
+      "Running",
+      "Running"
+     ],
+     "podDeletionTimestamp": [
+      false,
+      false,
+      true,
+      true
+     ],
+     "container": "container1",
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        500,
+        500
+       ],
+       [
+        700,
+        700
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 30,
+    "expectedReplicas": 4,
+    "expectedUtilization": 60,
+    "expectedRawValue": 600
+   },
+   {
+    "name": "scale down",
+    "fixture": {
+     "currentReplicas": 5,
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ],
+       [
+        300,
+        300
+       ],
+       [
+        500,
+        500
+       ],
+       [
+        250,
+        250
+       ],
+       [
+        250,
+        250
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 3,
+    "expectedUtilization": 28,
+    "expectedRawValue": 560
+   },
+   {
+    "name": "scale down: container metric",
+    "fixture": {
+     "currentReplicas": 5,
+     "container": "container2",
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        1000,
+        100
+       ],
+       [
+        1000,
+        300
+       ],
+       [
+        1000,
+        500
+       ],
+       [
+        1000,
+        250
+       ],
+       [
+        1000,
+        250
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 3,
+    "expectedUtilization": 28,
+    "expectedRawValue": 280
+   },
+   {
+    "name": "scale down: exclude unready pods",
+    "fixture": {
+     "currentReplicas": 5,
+     "podReadiness": [
+      "True",
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ],
+       [
+        300,
+        300
+       ],
+       [
+        500,
+        500
+       ],
+       [
+        250,
+        250
+       ],
+       [
+        250,
+        250
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 2,
+    "expectedUtilization": 30,
+    "expectedRawValue": 600
+   },
+   {
+    "name": "scale down: container metric excludes unready pods",
+    "fixture": {
+     "currentReplicas": 5,
+     "podReadiness": [
+      "True",
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "container": "container2",
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        1000,
+        100
+       ],
+       [
+        1000,
+        300
+       ],
+       [
+        1000,
+        500
+       ],
+       [
+        1000,
+        250
+       ],
+       [
+        1000,
+        250
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 2,
+    "expectedUtilization": 30,
+    "expectedRawValue": 300
+   },
+   {
+    "name": "scale down: exclude unscheduled pods",
+    "fixture": {
+     "currentReplicas": 5,
+     "podReadiness": [
+      "True",
+      "False",
+      "False",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Pending",
+      "Pending",
+      "Pending",
+      "Pending"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 1,
+    "expectedUtilization": 10,
+    "expectedRawValue": 200
+   },
+   {
+    "name": "scale down: container metric excludes unscheduled pods",
+    "fixture": {
+     "currentReplicas": 5,
+     "podReadiness": [
+      "True",
+      "False",
+      "False",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Pending",
+      "Pending",
+      "Pending",
+      "Pending"
+     ],
+     "container": "container2",
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        1000,
+        100
+       ],
+       [
+        1000,
+        300
+       ],
+       [
+        1000,
+        500
+       ],
+       [
+        1000,
+        250
+       ],
+       [
+        1000,
+        250
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 1,
+    "expectedUtilization": 10,
+    "expectedRawValue": 100
+   },
+   {
+    "name": "scale down: ignore hot-CPU pods",
+    "fixture": {
+     "currentReplicas": 5,
+     "podStartTime": [
+      -180.0,
+      -180.0,
+      -180.0,
+      0.0,
+      0.0
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ],
+       [
+        300,
+        300
+       ],
+       [
+        500,
+        500
+       ],
+       [
+        250,
+        250
+       ],
+       [
+        250,
+        250
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 2,
+    "expectedUtilization": 30,
+    "expectedRawValue": 600
+   },
+   {
+    "name": "scale down: container metric ignores hot-CPU pods",
+    "fixture": {
+     "currentReplicas": 5,
+     "podStartTime": [
+      -180.0,
+      -180.0,
+      -180.0,
+      0.0,
+      0.0
+     ],
+     "container": "container2",
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        1000,
+        100
+       ],
+       [
+        1000,
+        300
+       ],
+       [
+        1000,
+        500
+       ],
+       [
+        1000,
+        1000
+       ],
+       [
+        1000,
+        1000
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 2,
+    "expectedUtilization": 30,
+    "expectedRawValue": 300
+   },
+   {
+    "name": "scale down: failed pods ignored",
+    "fixture": {
+     "currentReplicas": 5,
+     "podReadiness": [
+      "True",
+      "True",
+      "True",
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Failed",
+      "Failed"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ],
+       [
+        300,
+        300
+       ],
+       [
+        500,
+        500
+       ],
+       [
+        250,
+        250
+       ],
+       [
+        250,
+        250
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 3,
+    "expectedUtilization": 28,
+    "expectedRawValue": 560
+   },
+   {
+    "name": "scale down: container metric with failed pods ignored",
+    "fixture": {
+     "currentReplicas": 5,
+     "podReadiness": [
+      "True",
+      "True",
+      "True",
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Failed",
+      "Failed"
+     ],
+     "container": "container2",
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        1000,
+        100
+       ],
+       [
+        1000,
+        300
+       ],
+       [
+        1000,
+        500
+       ],
+       [
+        1000,
+        250
+       ],
+       [
+        1000,
+        250
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 3,
+    "expectedUtilization": 28,
+    "expectedRawValue": 280
+   },
+   {
+    "name": "scale down: succeeded pods ignored",
+    "fixture": {
+     "currentReplicas": 5,
+     "podReadiness": [
+      "True",
+      "True",
+      "True",
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Succeeded",
+      "Succeeded"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ],
+       [
+        300,
+        300
+       ],
+       [
+        500,
+        500
+       ],
+       [
+        250,
+        250
+       ],
+       [
+        250,
+        250
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 3,
+    "expectedUtilization": 28,
+    "expectedRawValue": 560
+   },
+   {
+    "name": "scale down: container metric with succeeded pods ignored",
+    "fixture": {
+     "currentReplicas": 5,
+     "podReadiness": [
+      "True",
+      "True",
+      "True",
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Succeeded",
+      "Succeeded"
+     ],
+     "container": "container2",
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        1000,
+        100
+       ],
+       [
+        1000,
+        300
+       ],
+       [
+        1000,
+        500
+       ],
+       [
+        1000,
+        250
+       ],
+       [
+        1000,
+        250
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 3,
+    "expectedUtilization": 28,
+    "expectedRawValue": 280
+   },
+   {
+    "name": "scale down: pods being deleted are ignored",
+    "fixture": {
+     "currentReplicas": 5,
+     "podReadiness": [
+      "True",
+      "True",
+      "True",
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Running"
+     ],
+     "podDeletionTimestamp": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ],
+       [
+        300,
+        300
+       ],
+       [
+        500,
+        500
+       ],
+       [
+        250,
+        250
+       ],
+       [
+        250,
+        250
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 3,
+    "expectedUtilization": 28,
+    "expectedRawValue": 560
+   },
+   {
+    "name": "scale down: still-running pods being deleted are ignored",
+    "fixture": {
+     "currentReplicas": 5,
+     "podReadiness": [
+      "True",
+      "True",
+      "True",
+      "True",
+      "True",
+      "False",
+      "False"
+     ],
+     "podPhase": [
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Running",
+      "Running"
+     ],
+     "podDeletionTimestamp": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true
+     ],
+     "container": "container2",
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        1000,
+        100
+       ],
+       [
+        1000,
+        300
+       ],
+       [
+        1000,
+        500
+       ],
+       [
+        1000,
+        250
+       ],
+       [
+        1000,
+        250
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 3,
+    "expectedUtilization": 28,
+    "expectedRawValue": 280
+   }
+  ]
+ },
+ "TestReplicaCalcResourceTolerance": {
+  "call": "resource",
+  "cases": [
+   {
+    "name": "within default tolerance",
+    "fixture": {
+     "currentReplicas": 3,
+     "resource": {
+      "requests": [
+       "0.9",
+       "1.0",
+       "1.1"
+      ],
+      "levels": [
+       [
+        1010,
+        1010
+       ],
+       [
+        1030,
+        1030
+       ],
+       [
+        1020,
+        1020
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 100,
+    "expectedReplicas": 3,
+    "expectedUtilization": 102,
+    "expectedRawValue": 2040
+   },
+   {
+    "name": "outside 0% tolerance",
+    "tolerances": [
+     0.0,
+     0.0
+    ],
+    "fixture": {
+     "currentReplicas": 3,
+     "resource": {
+      "requests": [
+       "0.9",
+       "1.0",
+       "1.1"
+      ],
+      "levels": [
+       [
+        909,
+        909
+       ],
+       [
+        1010,
+        1010
+       ],
+       [
+        1111,
+        1111
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 100,
+    "expectedReplicas": 4,
+    "expectedUtilization": 101,
+    "expectedRawValue": 2020
+   },
+   {
+    "name": "within 200% scale-up tolerance",
+    "tolerances": [
+     0.1,
+     2.0
+    ],
+    "fixture": {
+     "currentReplicas": 3,
+     "resource": {
+      "requests": [
+       "0.9",
+       "1.0",
+       "1.1"
+      ],
+      "levels": [
+       [
+        1890,
+        1890
+       ],
+       [
+        1910,
+        1910
+       ],
+       [
+        1900,
+        1900
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 100,
+    "expectedReplicas": 3,
+    "expectedUtilization": 190,
+    "expectedRawValue": 3800
+   },
+   {
+    "name": "outside 8% scale-up tolerance (superfluous scale-down tolerance)",
+    "tolerances": [
+     2.0,
+     0.08
+    ],
+    "fixture": {
+     "currentReplicas": 3,
+     "resource": {
+      "requests": [
+       "0.9",
+       "1.0",
+       "1.1"
+      ],
+      "levels": [
+       [
+        1100,
+        1100
+       ],
+       [
+        1080,
+        1080
+       ],
+       [
+        1090,
+        1090
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 100,
+    "expectedReplicas": 4,
+    "expectedUtilization": 109,
+    "expectedRawValue": 2180
+   },
+   {
+    "name": "within 36% scale-down tolerance",
+    "tolerances": [
+     0.36,
+     0.1
+    ],
+    "fixture": {
+     "currentReplicas": 3,
+     "resource": {
+      "requests": [
+       "0.9",
+       "1.0",
+       "1.1"
+      ],
+      "levels": [
+       [
+        660,
+        660
+       ],
+       [
+        640,
+        640
+       ],
+       [
+        650,
+        650
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 100,
+    "expectedReplicas": 3,
+    "expectedUtilization": 65,
+    "expectedRawValue": 1300
+   },
+   {
+    "name": "outside 34% scale-down tolerance",
+    "tolerances": [
+     0.34,
+     0.1
+    ],
+    "fixture": {
+     "currentReplicas": 3,
+     "resource": {
+      "requests": [
+       "0.9",
+       "1.0",
+       "1.1"
+      ],
+      "levels": [
+       [
+        660,
+        660
+       ],
+       [
+        640,
+        640
+       ],
+       [
+        650,
+        650
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 100,
+    "expectedReplicas": 2,
+    "expectedUtilization": 65,
+    "expectedRawValue": 1300
+   }
+  ]
+ },
+ "TestReplicaCalcResourceMissingMetrics": {
+  "call": "resource",
+  "cases": [
+   {
+    "name": "superfluous metrics counted",
+    "fixture": {
+     "currentReplicas": 4,
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        4000,
+        4000
+       ],
+       [
+        9500,
+        9500
+       ],
+       [
+        3000,
+        3000
+       ],
+       [
+        7000,
+        7000
+       ],
+       [
+        3200,
+        3200
+       ],
+       [
+        2000,
+        2000
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 100,
+    "expectedReplicas": 24,
+    "expectedUtilization": 587,
+    "expectedRawValue": 11750
+   },
+   {
+    "name": "some pods missing metrics scales down",
+    "fixture": {
+     "currentReplicas": 4,
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        400,
+        400
+       ],
+       [
+        95,
+        95
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 100,
+    "expectedReplicas": 3,
+    "expectedUtilization": 24,
+    "expectedRawValue": 495
+   },
+   {
+    "name": "some pods missing metrics: replica count overflow saturates to MaxInt32",
+    "fixture": {
+     "currentReplicas": 3,
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        15000000000,
+        15000000000
+       ],
+       [
+        15000000000,
+        15000000000
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 1,
+    "expectedReplicas": 2147483647,
+    "expectedUtilization": 1500000000,
+    "expectedRawValue": 30000000000
+   },
+   {
+    "name": "no change: metric equal to target",
+    "fixture": {
+     "currentReplicas": 2,
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        1000,
+        1000
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 100,
+    "expectedReplicas": 2,
+    "expectedUtilization": 100,
+    "expectedRawValue": 2000
+   },
+   {
+    "name": "no change: metric above target",
+    "fixture": {
+     "currentReplicas": 2,
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        1900,
+        1900
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 100,
+    "expectedReplicas": 2,
+    "expectedUtilization": 190,
+    "expectedRawValue": 3800
+   },
+   {
+    "name": "no change: metric below target",
+    "fixture": {
+     "currentReplicas": 2,
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        600,
+        600
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 100,
+    "expectedReplicas": 2,
+    "expectedUtilization": 60,
+    "expectedRawValue": 1200
+   },
+   {
+    "name": "no change: unready pod metric missing",
+    "fixture": {
+     "currentReplicas": 3,
+     "podReadiness": [
+      "False",
+      "True",
+      "True"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ],
+       [
+        450,
+        450
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 3,
+    "expectedUtilization": 45,
+    "expectedRawValue": 900
+   },
+   {
+    "name": "no change: hot-CPU pod metric missing",
+    "fixture": {
+     "currentReplicas": 3,
+     "podStartTime": [
+      0.0,
+      -180.0,
+      -180.0
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ],
+       [
+        450,
+        450
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 3,
+    "expectedUtilization": 45,
+    "expectedRawValue": 900
+   },
+   {
+    "name": "scale up: unready pod metric missing",
+    "fixture": {
+     "currentReplicas": 3,
+     "podReadiness": [
+      "False",
+      "True",
+      "True"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ],
+       [
+        2000,
+        2000
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 4,
+    "expectedUtilization": 200,
+    "expectedRawValue": 4000
+   },
+   {
+    "name": "scale up: hot-CPU pod metric missing",
+    "fixture": {
+     "currentReplicas": 3,
+     "podReadiness": [
+      "False",
+      "True",
+      "True"
+     ],
+     "podStartTime": [
+      0.0,
+      -180.0,
+      -180.0
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ],
+       [
+        2000,
+        2000
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 4,
+    "expectedUtilization": 200,
+    "expectedRawValue": 4000
+   },
+   {
+    "name": "scale down: unready pod metric missing",
+    "fixture": {
+     "currentReplicas": 4,
+     "podReadiness": [
+      "False",
+      "True",
+      "True",
+      "True"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ],
+       [
+        100,
+        100
+       ],
+       [
+        100,
+        100
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 3,
+    "expectedUtilization": 10,
+    "expectedRawValue": 200
+   },
+   {
+    "name": "scale down: target over 100",
+    "fixture": {
+     "currentReplicas": 4,
+     "podReadiness": [
+      "False",
+      "True",
+      "True",
+      "True"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "2.0",
+       "2.0"
+      ],
+      "levels": [
+       [
+        200,
+        200
+       ],
+       [
+        100,
+        100
+       ],
+       [
+        100,
+        100
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 300,
+    "expectedReplicas": 2,
+    "expectedUtilization": 6,
+    "expectedRawValue": 200
+   },
+   {
+    "name": "rolling update with maxSurge: extra pod missing metric",
+    "fixture": {
+     "currentReplicas": 2,
+     "podPhase": [
+      "Running",
+      "Running",
+      "Running"
+     ],
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ],
+       [
+        100,
+        100
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 50,
+    "expectedReplicas": 2,
+    "expectedUtilization": 10,
+    "expectedRawValue": 200
+   },
+   {
+    "name": "disjoint pod and metric names",
+    "fixture": {
+     "currentReplicas": 1,
+     "resource": {
+      "requests": [
+       "1.0"
+      ],
+      "levels": [
+       [
+        100,
+        100
+       ]
+      ],
+      "podNames": [
+       "an-older-pod-name"
+      ]
+     }
+    },
+    "targetUtilization": 100,
+    "expectedError": "no metrics returned matched known pods"
+   },
+   {
+    "name": "no metrics returned from metrics API",
+    "fixture": {
+     "currentReplicas": 4,
+     "resource": {
+      "requests": [
+       "1.0",
+       "1.0",
+       "1.0"
+      ],
+      "levels": []
+     }
+    },
+    "targetUtilization": 100,
+    "expectedError": "unable to get metrics for resource cpu: no metrics returned from resource metrics API"
+   },
+   {
+    "name": "missing CPU request on container",
+    "fixture": {
+     "currentReplicas": 1,
+     "resource": {
+      "requests": [],
+      "levels": [
+       [
+        200,
+        200
+       ]
+      ]
+     }
+    },
+    "targetUtilization": 100,
+    "expectedError": "missing request for"
+   }
+  ]
+ },
+ "TestReplicaCalcPodMetric": {
+  "call": "pods",
+  "cases": [
+   {
+    "name": "scale up",
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       20000,
+       10000,
+       30000
+      ],
+      "kind": "pods"
+     }
+    },
+    "targetUsage": 15000,
+    "expectedReplicas": 4,
+    "expectedUsage": 20000
+   },
+   {
+    "name": "scale up: replica count overflow saturates to MaxInt32",
+    "fixture": {
+     "currentReplicas": 2,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       1500000000,
+       1500000000
+      ],
+      "kind": "pods"
+     }
+    },
+    "targetUsage": 1,
+    "expectedReplicas": 2147483647,
+    "expectedUsage": 1500000000
+   },
+   {
+    "name": "scale up: replica count overflow with missing metric saturates to MaxInt32",
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       1500000000,
+       1500000000
+      ],
+      "kind": "pods"
+     }
+    },
+    "targetUsage": 1,
+    "expectedReplicas": 2147483647,
+    "expectedUsage": 1500000000
+   },
+   {
+    "name": "scale up: replica count overflow with unready pod saturates to MaxInt32",
+    "fixture": {
+     "currentReplicas": 3,
+     "podPhase": [
+      "Running",
+      "Running",
+      "Pending"
+     ],
+     "metric": {
+      "name": "qps",
+      "levels": [
+       1500000000,
+       1500000000,
+       1500000000
+      ],
+      "kind": "pods"
+     }
+    },
+    "targetUsage": 1,
+    "expectedReplicas": 2147483647,
+    "expectedUsage": 1500000000
+   },
+   {
+    "name": "scale up: unready hot-CPU pod scales less",
+    "fixture": {
+     "currentReplicas": 3,
+     "podReadiness": [
+      "True",
+      "True",
+      "False"
+     ],
+     "podStartTime": [
+      -180.0,
+      -180.0,
+      0.0
+     ],
+     "metric": {
+      "name": "qps",
+      "levels": [
+       50000,
+       10000,
+       30000
+      ],
+      "kind": "pods"
+     }
+    },
+    "targetUsage": 15000,
+    "expectedReplicas": 6,
+    "expectedUsage": 30000
+   },
+   {
+    "name": "scale up: unready hot-CPU pods avoid scale-down",
+    "fixture": {
+     "currentReplicas": 3,
+     "podReadiness": [
+      "False",
+      "True",
+      "False"
+     ],
+     "podStartTime": [
+      0.0,
+      -180.0,
+      0.0
+     ],
+     "metric": {
+      "name": "qps",
+      "levels": [
+       50000,
+       15000,
+       30000
+      ],
+      "kind": "pods"
+     }
+    },
+    "targetUsage": 15000,
+    "expectedReplicas": 7,
+    "expectedUsage": 31666
+   },
+   {
+    "name": "scale down",
+    "fixture": {
+     "currentReplicas": 5,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       12000,
+       12000,
+       12000,
+       12000,
+       12000
+      ],
+      "kind": "pods"
+     }
+    },
+    "targetUsage": 20000,
+    "expectedReplicas": 3,
+    "expectedUsage": 12000
+   },
+   {
+    "name": "within default tolerance",
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       20000,
+       21000,
+       21000
+      ],
+      "kind": "pods"
+     }
+    },
+    "targetUsage": 20000,
+    "expectedReplicas": 3,
+    "expectedUsage": 20666
+   },
+   {
+    "name": "outside configurable 1% tolerance",
+    "tolerances": [
+     0.1,
+     0.01
+    ],
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       20000,
+       21000,
+       21000
+      ],
+      "kind": "pods"
+     }
+    },
+    "targetUsage": 20000,
+    "expectedReplicas": 4,
+    "expectedUsage": 20666
+   },
+   {
+    "name": "no change: missing metrics",
+    "fixture": {
+     "currentReplicas": 5,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       20000,
+       19000,
+       21000
+      ],
+      "kind": "pods"
+     }
+    },
+    "targetUsage": 20000,
+    "expectedReplicas": 5,
+    "expectedUsage": 20000
+   },
+   {
+    "name": "rolling update with maxSurge: extra pod missing metric",
+    "fixture": {
+     "currentReplicas": 2,
+     "podPhase": [
+      "Running",
+      "Running",
+      "Running"
+     ],
+     "metric": {
+      "name": "qps",
+      "levels": [
+       10000,
+       10000
+      ],
+      "kind": "pods"
+     }
+    },
+    "targetUsage": 17000,
+    "expectedReplicas": 2,
+    "expectedUsage": 10000
+   }
+  ]
+ },
+ "TestReplicaCalcObjectMetric": {
+  "call": "object",
+  "cases": [
+   {
+    "name": "scale up",
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       20000
+      ],
+      "kind": "object"
+     }
+    },
+    "targetUsage": 15000,
+    "expectedReplicas": 4,
+    "expectedUsage": 20000
+   },
+   {
+    "name": "scale up: very large metric saturates replicas to MaxInt32",
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       9223372036854775807
+      ],
+      "kind": "object"
+     }
+    },
+    "targetUsage": 1,
+    "expectedReplicas": 2147483647,
+    "expectedUsage": 9223372036854775807
+   },
+   {
+    "name": "scale up from zero: replica count overflow saturates to MaxInt32",
+    "fixture": {
+     "currentReplicas": 0,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       2147483648
+      ],
+      "kind": "object"
+     }
+    },
+    "targetUsage": 1,
+    "expectedReplicas": 2147483647,
+    "expectedUsage": 2147483648
+   },
+   {
+    "name": "scale up: ignores unready pods",
+    "fixture": {
+     "currentReplicas": 3,
+     "podReadiness": [
+      "False",
+      "True",
+      "False"
+     ],
+     "metric": {
+      "name": "qps",
+      "levels": [
+       50000
+      ],
+      "kind": "object"
+     }
+    },
+    "targetUsage": 10000,
+    "expectedReplicas": 5,
+    "expectedUsage": 50000
+   },
+   {
+    "name": "scale down",
+    "fixture": {
+     "currentReplicas": 5,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       12000
+      ],
+      "kind": "object"
+     }
+    },
+    "targetUsage": 20000,
+    "expectedReplicas": 3,
+    "expectedUsage": 12000
+   },
+   {
+    "name": "within default tolerance",
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       20666
+      ],
+      "kind": "object"
+     }
+    },
+    "targetUsage": 20000,
+    "expectedReplicas": 3,
+    "expectedUsage": 20666
+   },
+   {
+    "name": "outside configurable 1% tolerance",
+    "tolerances": [
+     0.1,
+     0.01
+    ],
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       20666
+      ],
+      "kind": "object"
+     }
+    },
+    "targetUsage": 20000,
+    "expectedReplicas": 4,
+    "expectedUsage": 20666
+   }
+  ]
+ },
+ "TestReplicaCalcObjectPerPodMetric": {
+  "call": "objectPerPod",
+  "cases": [
+   {
+    "name": "usage overflow with huge target leaves replicas unchanged",
+    "fixture": {
+     "currentReplicas": 1,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       9223372036854775807
+      ],
+      "kind": "object"
+     }
+    },
+    "perPodTargetUsage": 9223372036854775807,
+    "expectedReplicas": 1,
+    "expectedUsage": 9223372036854775807
+   },
+   {
+    "name": "scale up",
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       20000
+      ],
+      "kind": "object"
+     }
+    },
+    "perPodTargetUsage": 5000,
+    "expectedReplicas": 4,
+    "expectedUsage": 6667
+   },
+   {
+    "name": "scale up: replica count overflow saturates to MaxInt32",
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       2147483648
+      ],
+      "kind": "object"
+     }
+    },
+    "perPodTargetUsage": 1,
+    "expectedReplicas": 2147483647,
+    "expectedUsage": 715827883
+   },
+   {
+    "name": "scale down",
+    "fixture": {
+     "currentReplicas": 5,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       6000
+      ],
+      "kind": "object"
+     }
+    },
+    "perPodTargetUsage": 2000,
+    "expectedReplicas": 3,
+    "expectedUsage": 1200
+   },
+   {
+    "name": "within default tolerance",
+    "fixture": {
+     "currentReplicas": 4,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       20166
+      ],
+      "kind": "object"
+     }
+    },
+    "perPodTargetUsage": 5000,
+    "expectedReplicas": 4,
+    "expectedUsage": 5042
+   },
+   {
+    "name": "outside configurable 1% tolerance",
+    "tolerances": [
+     0.1,
+     0.01
+    ],
+    "fixture": {
+     "currentReplicas": 4,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       20208
+      ],
+      "kind": "object"
+     }
+    },
+    "perPodTargetUsage": 5000,
+    "expectedReplicas": 5,
+    "expectedUsage": 5052
+   },
+   {
+    "name": "statusReplicas zero does not overflow usage",
+    "fixture": {
+     "currentReplicas": 0,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       20000
+      ],
+      "kind": "object"
+     }
+    },
+    "perPodTargetUsage": 5000,
+    "expectedReplicas": 4,
+    "expectedUsage": 0
+   },
+   {
+    "name": "statusReplicas zero and metric zero does not underflow",
+    "fixture": {
+     "currentReplicas": 0,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       0
+      ],
+      "kind": "object"
+     }
+    },
+    "perPodTargetUsage": 5000,
+    "expectedReplicas": 0,
+    "expectedUsage": 0
+   }
+  ]
+ },
+ "TestReplicaCalcExternalMetric": {
+  "call": "external",
+  "cases": [
+   {
+    "name": "scale down: ignores unready pods (would otherwise scale up)",
+    "fixture": {
+     "currentReplicas": 3,
+     "podReadiness": [
+      "False",
+      "True",
+      "False"
+     ],
+     "metric": {
+      "name": "qps",
+      "levels": [
+       8600
+      ],
+      "kind": "external"
+     }
+    },
+    "targetUsage": 4400,
+    "expectedReplicas": 2,
+    "expectedUsage": 8600
+   },
+   {
+    "name": "scale down",
+    "fixture": {
+     "currentReplicas": 5,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       8600
+      ],
+      "kind": "external"
+     }
+    },
+    "targetUsage": 14334,
+    "expectedReplicas": 3,
+    "expectedUsage": 8600
+   },
+   {
+    "name": "within default tolerance",
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       8600
+      ],
+      "kind": "external"
+     }
+    },
+    "targetUsage": 8888,
+    "expectedReplicas": 3,
+    "expectedUsage": 8600
+   },
+   {
+    "name": "outside configurable 1% tolerance",
+    "tolerances": [
+     0.1,
+     0.01
+    ],
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       8900
+      ],
+      "kind": "external"
+     }
+    },
+    "targetUsage": 8800,
+    "expectedReplicas": 4,
+    "expectedUsage": 8900
+   },
+   {
+    "name": "usage overflow caps at MaxInt64",
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       4611686018427387904,
+       4611686018427387904
+      ],
+      "kind": "external"
+     }
+    },
+    "targetUsage": 9223372036854775807,
+    "expectedReplicas": 3,
+    "expectedUsage": 9223372036854775807
+   }
+  ]
+ },
+ "TestReplicaCalcExternalPerPodMetric": {
+  "call": "externalPerPod",
+  "cases": [
+   {
+    "name": "replica count overflow saturates to MaxInt32",
+    "fixture": {
+     "currentReplicas": 1,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       9223372036854775807
+      ],
+      "kind": "external"
+     }
+    },
+    "perPodTargetUsage": 1,
+    "expectedReplicas": 2147483647,
+    "expectedUsage": 9223372036854775807
+   },
+   {
+    "name": "usage overflow with huge target leaves replicas unchanged",
+    "fixture": {
+     "currentReplicas": 1,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       9223372036854775807
+      ],
+      "kind": "external"
+     }
+    },
+    "perPodTargetUsage": 9223372036854775807,
+    "expectedReplicas": 1,
+    "expectedUsage": 9223372036854775807
+   },
+   {
+    "name": "statusReplicas zero does not overflow usage",
+    "fixture": {
+     "currentReplicas": 0,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       20000
+      ],
+      "kind": "external"
+     }
+    },
+    "perPodTargetUsage": 5000,
+    "expectedReplicas": 4,
+    "expectedUsage": 0
+   },
+   {
+    "name": "statusReplicas zero and metric zero does not underflow",
+    "fixture": {
+     "currentReplicas": 0,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       0
+      ],
+      "kind": "external"
+     }
+    },
+    "perPodTargetUsage": 5000,
+    "expectedReplicas": 0,
+    "expectedUsage": 0
+   },
+   {
+    "name": "scale up",
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       8600
+      ],
+      "kind": "external"
+     }
+    },
+    "perPodTargetUsage": 2150,
+    "expectedReplicas": 4,
+    "expectedUsage": 2867
+   },
+   {
+    "name": "scale down",
+    "fixture": {
+     "currentReplicas": 5,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       8600
+      ],
+      "kind": "external"
+     }
+    },
+    "perPodTargetUsage": 2867,
+    "expectedReplicas": 3,
+    "expectedUsage": 1720
+   },
+   {
+    "name": "within default tolerance",
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       8600
+      ],
+      "kind": "external"
+     }
+    },
+    "perPodTargetUsage": 2900,
+    "expectedReplicas": 3,
+    "expectedUsage": 2867
+   },
+   {
+    "name": "outside configurable 1% tolerance",
+    "tolerances": [
+     0.1,
+     0.01
+    ],
+    "fixture": {
+     "currentReplicas": 3,
+     "metric": {
+      "name": "qps",
+      "levels": [
+       8600
+      ],
+      "kind": "external"
+     }
+    },
+    "perPodTargetUsage": 2800,
+    "expectedReplicas": 4,
+    "expectedUsage": 2867
+   }
+  ]
+ }
+}

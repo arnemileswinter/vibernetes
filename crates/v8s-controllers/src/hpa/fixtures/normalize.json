@@ -1,0 +1,1759 @@
+{
+ "scalingWithRules": [
+  {
+   "currentReplicas": 5,
+   "prenormalizedDesiredReplicas": 7,
+   "specMinReplicas": 3,
+   "specMaxReplicas": 8,
+   "expectedReplicas": 7,
+   "expectedCondition": "DesiredWithinRange",
+   "name": "prenormalized desired replicas within range"
+  },
+  {
+   "currentReplicas": 3,
+   "prenormalizedDesiredReplicas": 1,
+   "specMinReplicas": 2,
+   "specMaxReplicas": 8,
+   "expectedReplicas": 2,
+   "expectedCondition": "TooFewReplicas",
+   "name": "prenormalized desired replicas < minReplicas"
+  },
+  {
+   "currentReplicas": 1,
+   "prenormalizedDesiredReplicas": 0,
+   "specMinReplicas": 0,
+   "specMaxReplicas": 10,
+   "expectedReplicas": 0,
+   "expectedCondition": "DesiredWithinRange",
+   "name": "prenormalized desired replicas within range when minReplicas is 0"
+  },
+  {
+   "currentReplicas": 20,
+   "prenormalizedDesiredReplicas": 1000,
+   "specMinReplicas": 1,
+   "specMaxReplicas": 10,
+   "expectedReplicas": 10,
+   "expectedCondition": "TooManyReplicas",
+   "name": "maxReplicas is the limit because maxReplicas < scaleUpLimit"
+  },
+  {
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 1000,
+   "specMinReplicas": 100,
+   "specMaxReplicas": 150,
+   "expectedReplicas": 150,
+   "expectedCondition": "TooManyReplicas",
+   "name": "desired replica count is more than the maximum replica count"
+  },
+  {
+   "currentReplicas": 3,
+   "prenormalizedDesiredReplicas": 1000,
+   "specMinReplicas": 1,
+   "specMaxReplicas": 2000,
+   "expectedReplicas": 4,
+   "expectedCondition": "ScaleUpLimit",
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Percent",
+      "value": 1,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "name": "scaleUpLimit is the limit because scaleUpLimit < maxReplicas with user policies"
+  },
+  {
+   "name": "scaleUp with default behavior",
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 50,
+   "expectedReplicas": 20,
+   "expectedCondition": "ScaleUpLimit"
+  },
+  {
+   "name": "scaleUp with pods policy larger than percent policy",
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 100,
+      "periodSeconds": 60
+     },
+     {
+      "type": "Percent",
+      "value": 100,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 500,
+   "expectedReplicas": 110,
+   "expectedCondition": "ScaleUpLimit"
+  },
+  {
+   "name": "scaleUp with percent policy larger than pods policy",
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 2,
+      "periodSeconds": 60
+     },
+     {
+      "type": "Percent",
+      "value": 100,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 500,
+   "expectedReplicas": 20,
+   "expectedCondition": "ScaleUpLimit"
+  },
+  {
+   "name": "scaleUp with spec MaxReplicas limitation with large pod policy",
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 100,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 50,
+   "expectedReplicas": 50,
+   "expectedCondition": "DesiredWithinRange"
+  },
+  {
+   "name": "scaleUp with spec MaxReplicas limitation with large percent policy",
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 10000,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 50,
+   "expectedReplicas": 50,
+   "expectedCondition": "DesiredWithinRange"
+  },
+  {
+   "name": "scaleUp with pod policy limitation",
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 30,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 50,
+   "expectedReplicas": 40,
+   "expectedCondition": "ScaleUpLimit"
+  },
+  {
+   "name": "scaleUp with percent policy limitation",
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Percent",
+      "value": 200,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 50,
+   "expectedReplicas": 30,
+   "expectedCondition": "ScaleUpLimit"
+  },
+  {
+   "name": "scaleDown with percent policy larger than pod policy",
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 20,
+      "periodSeconds": 60
+     },
+     {
+      "type": "Percent",
+      "value": 1,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 2,
+   "expectedReplicas": 80,
+   "expectedCondition": "ScaleDownLimit"
+  },
+  {
+   "name": "scaleDown with pod policy larger than percent policy",
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 2,
+      "periodSeconds": 60
+     },
+     {
+      "type": "Percent",
+      "value": 1,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 2,
+   "expectedReplicas": 98,
+   "expectedCondition": "ScaleDownLimit"
+  },
+  {
+   "name": "scaleDown with spec MinReplicas limitation with large pod policy",
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 100,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 0,
+   "expectedReplicas": 1,
+   "expectedCondition": "TooFewReplicas"
+  },
+  {
+   "name": "scaleDown with spec MinReplicas limitation with large percent policy",
+   "specMinReplicas": 5,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Percent",
+      "value": 100,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 2,
+   "expectedReplicas": 5,
+   "expectedCondition": "TooFewReplicas"
+  },
+  {
+   "name": "scaleDown with pod policy limitation",
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 5,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 2,
+   "expectedReplicas": 5,
+   "expectedCondition": "ScaleDownLimit"
+  },
+  {
+   "name": "scaleDown with percent policy limitation",
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Percent",
+      "value": 50,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 5,
+   "expectedReplicas": 5,
+   "expectedCondition": "DesiredWithinRange"
+  },
+  {
+   "name": "scaleUp with spec MaxReplicas limitation with large pod policy and events",
+   "scaleUpEvents": [
+    [
+     1,
+     -100.0,
+     false
+    ],
+    [
+     5,
+     -60.0,
+     false
+    ],
+    [
+     9,
+     -20.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 200,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 300,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 500,
+   "expectedReplicas": 200,
+   "expectedCondition": "TooManyReplicas"
+  },
+  {
+   "name": "scaleUp with spec MaxReplicas limitation with large percent policy and events",
+   "scaleUpEvents": [
+    [
+     1,
+     -100.0,
+     false
+    ],
+    [
+     5,
+     -60.0,
+     false
+    ],
+    [
+     9,
+     -20.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 200,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Percent",
+      "value": 10000,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 500,
+   "expectedReplicas": 200,
+   "expectedCondition": "TooManyReplicas"
+  },
+  {
+   "name": "scaleUp with currentReplicas limitation with rate.PeriodSeconds with a lot of recent scale up events",
+   "scaleUpEvents": [
+    [
+     1,
+     -100.0,
+     false
+    ],
+    [
+     5,
+     -60.0,
+     false
+    ],
+    [
+     9,
+     -20.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 5,
+      "periodSeconds": 120
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 500,
+   "expectedReplicas": 100,
+   "expectedCondition": "ScaleUpLimit"
+  },
+  {
+   "name": "scaleUp with pod policy and previous scale up events",
+   "scaleUpEvents": [
+    [
+     1,
+     -100.0,
+     false
+    ],
+    [
+     5,
+     -60.0,
+     false
+    ],
+    [
+     9,
+     -20.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 150,
+      "periodSeconds": 120
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 500,
+   "expectedReplicas": 235,
+   "expectedCondition": "ScaleUpLimit"
+  },
+  {
+   "name": "scaleUp with percent policy and previous scale up events",
+   "scaleUpEvents": [
+    [
+     1,
+     -100.0,
+     false
+    ],
+    [
+     5,
+     -60.0,
+     false
+    ],
+    [
+     9,
+     -20.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Percent",
+      "value": 200,
+      "periodSeconds": 120
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 500,
+   "expectedReplicas": 255,
+   "expectedCondition": "ScaleUpLimit"
+  },
+  {
+   "name": "scaleUp with percent policy and previous scale up and down events",
+   "scaleUpEvents": [
+    [
+     4,
+     -60.0,
+     false
+    ]
+   ],
+   "scaleDownEvents": [
+    [
+     2,
+     -60.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Percent",
+      "value": 300,
+      "periodSeconds": 300
+     }
+    ]
+   },
+   "currentReplicas": 6,
+   "prenormalizedDesiredReplicas": 24,
+   "expectedReplicas": 16,
+   "expectedCondition": "ScaleUpLimit"
+  },
+  {
+   "name": "scaleDown with default policy and previous events",
+   "scaleDownEvents": [
+    [
+     1,
+     -100.0,
+     false
+    ],
+    [
+     5,
+     -60.0,
+     false
+    ],
+    [
+     9,
+     -20.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 5,
+   "expectedReplicas": 5,
+   "expectedCondition": "DesiredWithinRange"
+  },
+  {
+   "name": "scaleDown with spec MinReplicas=nil limitation with large pod policy and previous events",
+   "scaleDownEvents": [
+    [
+     1,
+     -100.0,
+     false
+    ],
+    [
+     5,
+     -60.0,
+     false
+    ],
+    [
+     9,
+     -20.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 115,
+      "periodSeconds": 120
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 0,
+   "expectedReplicas": 1,
+   "expectedCondition": "TooFewReplicas"
+  },
+  {
+   "name": "scaleDown with spec MinReplicas limitation with large pod policy and previous events",
+   "scaleDownEvents": [
+    [
+     1,
+     -100.0,
+     false
+    ],
+    [
+     5,
+     -60.0,
+     false
+    ],
+    [
+     9,
+     -20.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 5,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 130,
+      "periodSeconds": 120
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 0,
+   "expectedReplicas": 5,
+   "expectedCondition": "TooFewReplicas"
+  },
+  {
+   "name": "scaleDown with spec MinReplicas limitation with large percent policy and previous events",
+   "scaleDownEvents": [
+    [
+     1,
+     -100.0,
+     false
+    ],
+    [
+     5,
+     -60.0,
+     false
+    ],
+    [
+     9,
+     -20.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 5,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Percent",
+      "value": 100,
+      "periodSeconds": 120
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 2,
+   "expectedReplicas": 5,
+   "expectedCondition": "TooFewReplicas"
+  },
+  {
+   "name": "scaleDown with pod policy limitation and previous events",
+   "scaleDownEvents": [
+    [
+     1,
+     -100.0,
+     false
+    ],
+    [
+     5,
+     -60.0,
+     false
+    ],
+    [
+     9,
+     -20.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 5,
+      "periodSeconds": 120
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 2,
+   "expectedReplicas": 100,
+   "expectedCondition": "ScaleDownLimit"
+  },
+  {
+   "name": "scaleDown with percent policy limitation and previous events",
+   "scaleDownEvents": [
+    [
+     2,
+     -100.0,
+     false
+    ],
+    [
+     4,
+     -60.0,
+     false
+    ],
+    [
+     6,
+     -20.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Percent",
+      "value": 50,
+      "periodSeconds": 120
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 0,
+   "expectedReplicas": 56,
+   "expectedCondition": "ScaleDownLimit"
+  },
+  {
+   "name": "scaleDown with percent policy and previous scale up and down events",
+   "scaleUpEvents": [
+    [
+     2,
+     -60.0,
+     false
+    ]
+   ],
+   "scaleDownEvents": [
+    [
+     4,
+     -60.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Percent",
+      "value": 50,
+      "periodSeconds": 180
+     }
+    ]
+   },
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 1,
+   "expectedReplicas": 6,
+   "expectedCondition": "ScaleDownLimit"
+  },
+  {
+   "name": "scaleDown with previous events preventing further scale down",
+   "scaleDownEvents": [
+    [
+     10,
+     -100.0,
+     false
+    ],
+    [
+     10,
+     -60.0,
+     false
+    ],
+    [
+     10,
+     -20.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Percent",
+      "value": 10,
+      "periodSeconds": 120
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 0,
+   "expectedReplicas": 100,
+   "expectedCondition": "ScaleDownLimit"
+  },
+  {
+   "name": "scaleDown with with previous events still allowing more scale down",
+   "scaleDownEvents": [
+    [
+     10,
+     -100.0,
+     false
+    ],
+    [
+     10,
+     -60.0,
+     false
+    ],
+    [
+     10,
+     -20.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Percent",
+      "value": 1000,
+      "periodSeconds": 120
+     }
+    ]
+   },
+   "currentReplicas": 10,
+   "prenormalizedDesiredReplicas": 5,
+   "expectedReplicas": 5,
+   "expectedCondition": "DesiredWithinRange"
+  },
+  {
+   "name": "check 'outdated' flag for events for one behavior for up",
+   "scaleUpEvents": [
+    [
+     8,
+     -105.0,
+     false
+    ],
+    [
+     12,
+     -75.0,
+     false
+    ],
+    [
+     9,
+     -45.0,
+     false
+    ],
+    [
+     11,
+     -15.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 1000,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 200,
+   "expectedReplicas": 200,
+   "expectedCondition": "DesiredWithinRange"
+  },
+  {
+   "name": "check that events were not marked 'outdated' for two different policies in the behavior for up",
+   "scaleUpEvents": [
+    [
+     8,
+     -105.0,
+     false
+    ],
+    [
+     12,
+     -75.0,
+     false
+    ],
+    [
+     9,
+     -45.0,
+     false
+    ],
+    [
+     11,
+     -15.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 1000,
+      "periodSeconds": 120
+     },
+     {
+      "type": "Percent",
+      "value": 100,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 200,
+   "expectedReplicas": 200,
+   "expectedCondition": "DesiredWithinRange"
+  },
+  {
+   "name": "check that events were marked 'outdated' for two different policies in the behavior for up",
+   "scaleUpEvents": [
+    [
+     8,
+     -105.0,
+     false
+    ],
+    [
+     12,
+     -75.0,
+     false
+    ],
+    [
+     9,
+     -45.0,
+     false
+    ],
+    [
+     11,
+     -15.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleUpRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 1000,
+      "periodSeconds": 30
+     },
+     {
+      "type": "Percent",
+      "value": 100,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 200,
+   "expectedReplicas": 200,
+   "expectedCondition": "DesiredWithinRange"
+  },
+  {
+   "name": "check 'outdated' flag for events for one behavior for down",
+   "scaleDownEvents": [
+    [
+     8,
+     -105.0,
+     false
+    ],
+    [
+     12,
+     -75.0,
+     false
+    ],
+    [
+     9,
+     -45.0,
+     false
+    ],
+    [
+     11,
+     -15.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 1000,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 5,
+   "expectedReplicas": 5,
+   "expectedCondition": "DesiredWithinRange"
+  },
+  {
+   "name": "check that events were not marked 'outdated' for two different policies in the behavior for down",
+   "scaleDownEvents": [
+    [
+     8,
+     -105.0,
+     false
+    ],
+    [
+     12,
+     -75.0,
+     false
+    ],
+    [
+     9,
+     -45.0,
+     false
+    ],
+    [
+     11,
+     -15.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 1000,
+      "periodSeconds": 120
+     },
+     {
+      "type": "Percent",
+      "value": 100,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 5,
+   "expectedReplicas": 5,
+   "expectedCondition": "DesiredWithinRange"
+  },
+  {
+   "name": "check that events were marked 'outdated' for two different policies in the behavior for down",
+   "scaleDownEvents": [
+    [
+     8,
+     -105.0,
+     false
+    ],
+    [
+     12,
+     -75.0,
+     false
+    ],
+    [
+     9,
+     -45.0,
+     false
+    ],
+    [
+     11,
+     -15.0,
+     false
+    ]
+   ],
+   "specMinReplicas": 1,
+   "specMaxReplicas": 1000,
+   "scaleDownRules": {
+    "stabilizationWindowSeconds": 300,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 1000,
+      "periodSeconds": 30
+     },
+     {
+      "type": "Percent",
+      "value": 100,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 5,
+   "expectedReplicas": 5,
+   "expectedCondition": "DesiredWithinRange"
+  }
+ ],
+ "storeScaleEvents": [
+  {
+   "name": "empty entries with default behavior",
+   "replicaChange": 5,
+   "prevScaleEvents": [],
+   "newScaleEvents": [],
+   "expectedReplicasChange": 0
+  },
+  {
+   "name": "empty entries with two-policy-behavior",
+   "replicaChange": 5,
+   "prevScaleEvents": [],
+   "newScaleEvents": [
+    [
+     5,
+     0.0,
+     false
+    ]
+   ],
+   "scalingRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 10,
+      "periodSeconds": 60
+     },
+     {
+      "type": "Percent",
+      "value": 100,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "expectedReplicasChange": 0
+  },
+  {
+   "name": "one outdated entry to be kept untouched without behavior",
+   "replicaChange": 5,
+   "prevScaleEvents": [
+    [
+     7,
+     -61.0,
+     false
+    ]
+   ],
+   "newScaleEvents": [
+    [
+     7,
+     0.0,
+     false
+    ]
+   ],
+   "expectedReplicasChange": 0
+  },
+  {
+   "name": "one outdated entry to be replaced with behavior",
+   "replicaChange": 5,
+   "prevScaleEvents": [
+    [
+     7,
+     -61.0,
+     false
+    ]
+   ],
+   "newScaleEvents": [
+    [
+     5,
+     0.0,
+     false
+    ]
+   ],
+   "scalingRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 10,
+      "periodSeconds": 60
+     },
+     {
+      "type": "Percent",
+      "value": 100,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "expectedReplicasChange": 0
+  },
+  {
+   "name": "one actual entry to be not touched with behavior",
+   "replicaChange": 5,
+   "prevScaleEvents": [
+    [
+     7,
+     -58.0,
+     false
+    ]
+   ],
+   "newScaleEvents": [
+    [
+     7,
+     0.0,
+     false
+    ],
+    [
+     5,
+     0.0,
+     false
+    ]
+   ],
+   "scalingRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 10,
+      "periodSeconds": 60
+     },
+     {
+      "type": "Percent",
+      "value": 100,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "expectedReplicasChange": 7
+  },
+  {
+   "name": "two entries, one of them to be replaced",
+   "replicaChange": 5,
+   "prevScaleEvents": [
+    [
+     7,
+     -61.0,
+     false
+    ],
+    [
+     6,
+     -59.0,
+     false
+    ]
+   ],
+   "newScaleEvents": [
+    [
+     5,
+     0.0,
+     false
+    ],
+    [
+     6,
+     0.0,
+     false
+    ]
+   ],
+   "scalingRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 10,
+      "periodSeconds": 60
+     }
+    ]
+   },
+   "expectedReplicasChange": 6
+  },
+  {
+   "name": "replace one entry, use policies with different periods",
+   "replicaChange": 5,
+   "prevScaleEvents": [
+    [
+     8,
+     -29.0,
+     false
+    ],
+    [
+     6,
+     -59.0,
+     false
+    ],
+    [
+     7,
+     -61.0,
+     false
+    ],
+    [
+     9,
+     -61.0,
+     false
+    ]
+   ],
+   "newScaleEvents": [
+    [
+     8,
+     0.0,
+     false
+    ],
+    [
+     6,
+     0.0,
+     false
+    ],
+    [
+     7,
+     0.0,
+     true
+    ],
+    [
+     5,
+     0.0,
+     false
+    ]
+   ],
+   "scalingRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 10,
+      "periodSeconds": 60
+     },
+     {
+      "type": "Percent",
+      "value": 100,
+      "periodSeconds": 30
+     }
+    ]
+   },
+   "expectedReplicasChange": 14
+  },
+  {
+   "name": "two entries, both actual",
+   "replicaChange": 5,
+   "prevScaleEvents": [
+    [
+     7,
+     -58.0,
+     false
+    ],
+    [
+     6,
+     -59.0,
+     false
+    ]
+   ],
+   "newScaleEvents": [
+    [
+     7,
+     0.0,
+     false
+    ],
+    [
+     6,
+     0.0,
+     false
+    ],
+    [
+     5,
+     0.0,
+     false
+    ]
+   ],
+   "scalingRules": {
+    "stabilizationWindowSeconds": 0,
+    "selectPolicy": "Max",
+    "policies": [
+     {
+      "type": "Pods",
+      "value": 10,
+      "periodSeconds": 120
+     },
+     {
+      "type": "Percent",
+      "value": 100,
+      "periodSeconds": 30
+     }
+    ]
+   },
+   "expectedReplicasChange": 13
+  }
+ ],
+ "stabilizeWithBehaviors": [
+  {
+   "name": "empty recommendations for scaling down",
+   "key": "",
+   "recommendations": [],
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 5,
+   "expectedStabilizedReplicas": 5,
+   "expectedRecommendations": [
+    [
+     5,
+     0.0
+    ]
+   ]
+  },
+  {
+   "name": "simple scale down stabilization",
+   "key": "",
+   "recommendations": [
+    [
+     4,
+     -120.0
+    ],
+    [
+     5,
+     -60.0
+    ]
+   ],
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 3,
+   "expectedStabilizedReplicas": 5,
+   "expectedRecommendations": [
+    [
+     4,
+     0.0
+    ],
+    [
+     5,
+     0.0
+    ],
+    [
+     3,
+     0.0
+    ]
+   ],
+   "scaleDownStabilizationWindowSeconds": 180
+  },
+  {
+   "name": "simple scale up stabilization",
+   "key": "",
+   "recommendations": [
+    [
+     4,
+     -120.0
+    ],
+    [
+     5,
+     -60.0
+    ]
+   ],
+   "currentReplicas": 1,
+   "prenormalizedDesiredReplicas": 7,
+   "expectedStabilizedReplicas": 4,
+   "expectedRecommendations": [
+    [
+     4,
+     0.0
+    ],
+    [
+     5,
+     0.0
+    ],
+    [
+     7,
+     0.0
+    ]
+   ],
+   "scaleUpStabilizationWindowSeconds": 300
+  },
+  {
+   "name": "no scale down stabilization",
+   "key": "",
+   "recommendations": [
+    [
+     1,
+     -120.0
+    ],
+    [
+     2,
+     -60.0
+    ]
+   ],
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 3,
+   "expectedStabilizedReplicas": 3,
+   "expectedRecommendations": [
+    [
+     1,
+     0.0
+    ],
+    [
+     2,
+     0.0
+    ],
+    [
+     3,
+     0.0
+    ]
+   ],
+   "scaleUpStabilizationWindowSeconds": 300
+  },
+  {
+   "name": "no scale up stabilization",
+   "key": "",
+   "recommendations": [
+    [
+     4,
+     -120.0
+    ],
+    [
+     5,
+     -60.0
+    ]
+   ],
+   "currentReplicas": 1,
+   "prenormalizedDesiredReplicas": 3,
+   "expectedStabilizedReplicas": 3,
+   "expectedRecommendations": [
+    [
+     4,
+     0.0
+    ],
+    [
+     5,
+     0.0
+    ],
+    [
+     3,
+     0.0
+    ]
+   ],
+   "scaleDownStabilizationWindowSeconds": 300
+  },
+  {
+   "name": "no scale down stabilization, reuse recommendation element",
+   "key": "",
+   "recommendations": [
+    [
+     10,
+     -600.0
+    ],
+    [
+     9,
+     -540.0
+    ]
+   ],
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 3,
+   "expectedStabilizedReplicas": 3,
+   "expectedRecommendations": [
+    [
+     10,
+     0.0
+    ],
+    [
+     3,
+     0.0
+    ]
+   ]
+  },
+  {
+   "name": "no scale up stabilization, reuse recommendation element",
+   "key": "",
+   "recommendations": [
+    [
+     10,
+     -600.0
+    ],
+    [
+     9,
+     -540.0
+    ]
+   ],
+   "currentReplicas": 1,
+   "prenormalizedDesiredReplicas": 100,
+   "expectedStabilizedReplicas": 100,
+   "expectedRecommendations": [
+    [
+     10,
+     0.0
+    ],
+    [
+     100,
+     0.0
+    ]
+   ]
+  },
+  {
+   "name": "scale down stabilization, reuse one of obsolete recommendation element",
+   "key": "",
+   "recommendations": [
+    [
+     10,
+     -600.0
+    ],
+    [
+     4,
+     -60.0
+    ],
+    [
+     5,
+     -120.0
+    ],
+    [
+     9,
+     -540.0
+    ]
+   ],
+   "currentReplicas": 100,
+   "prenormalizedDesiredReplicas": 3,
+   "expectedStabilizedReplicas": 5,
+   "expectedRecommendations": [
+    [
+     10,
+     0.0
+    ],
+    [
+     4,
+     0.0
+    ],
+    [
+     5,
+     0.0
+    ],
+    [
+     3,
+     0.0
+    ]
+   ],
+   "scaleDownStabilizationWindowSeconds": 180
+  },
+  {
+   "name": "scale up stabilization, reuse one of obsolete recommendation element",
+   "key": "",
+   "recommendations": [
+    [
+     10,
+     -6000.0
+    ],
+    [
+     6,
+     -60.0
+    ],
+    [
+     5,
+     -120.0
+    ],
+    [
+     9,
+     -180.0
+    ]
+   ],
+   "currentReplicas": 1,
+   "prenormalizedDesiredReplicas": 100,
+   "expectedStabilizedReplicas": 5,
+   "expectedRecommendations": [
+    [
+     100,
+     0.0
+    ],
+    [
+     6,
+     0.0
+    ],
+    [
+     5,
+     0.0
+    ],
+    [
+     9,
+     0.0
+    ]
+   ],
+   "scaleUpStabilizationWindowSeconds": 300
+  },
+  {
+   "name": "scale up and down stabilization, do not scale up when prenormalized rec goes down",
+   "key": "",
+   "recommendations": [
+    [
+     2,
+     -6000.0
+    ],
+    [
+     3,
+     -180.0
+    ]
+   ],
+   "currentReplicas": 2,
+   "prenormalizedDesiredReplicas": 1,
+   "expectedStabilizedReplicas": 2,
+   "scaleUpStabilizationWindowSeconds": 300,
+   "scaleDownStabilizationWindowSeconds": 300
+  },
+  {
+   "name": "scale up and down stabilization, do not scale down when prenormalized rec goes up",
+   "key": "",
+   "recommendations": [
+    [
+     2,
+     -6000.0
+    ],
+    [
+     1,
+     -180.0
+    ]
+   ],
+   "currentReplicas": 2,
+   "prenormalizedDesiredReplicas": 3,
+   "expectedStabilizedReplicas": 2,
+   "scaleUpStabilizationWindowSeconds": 300,
+   "scaleDownStabilizationWindowSeconds": 300
+  }
+ ]
+}

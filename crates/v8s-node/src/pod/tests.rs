@@ -2925,6 +2925,34 @@ async fn a_pod_that_is_stopping_can_be_given_less_time() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_sandbox_that_is_finished_after_the_pod_ended_is_stopped() {
+    let cluster = Cluster::start();
+    cluster.runtime.plan_exits("a", &[0]);
+    let spec = json!({"restartPolicy": "Never", "containers": [{"name": "a"}]});
+    cluster.create_pod("job", spec).await;
+    cluster.wait_for_phase("job", "Succeeded").await;
+    let are_stopped = || {
+        let not_ready = i32::from(v1::PodSandboxState::SandboxNotready);
+        let sandboxes = cluster.runtime.sandbox_statuses();
+        sandboxes.iter().all(|sandbox| sandbox.state == not_ready)
+    };
+    cluster.wait_until("sandbox stopped", are_stopped).await;
+
+    let config = cluster.runtime.sandbox_configs().remove(0);
+    cluster
+        .runtime
+        .run_pod_sandbox(config, String::new())
+        .await
+        .unwrap();
+    assert!(!are_stopped());
+    cluster
+        .wait_until("late sandbox stopped", are_stopped)
+        .await;
+    let pod = cluster.pod("job").await.unwrap();
+    assert_eq!(phase(&pod), "Succeeded");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pod_stops_also_while_its_sync_waits_for_the_api() {
     let cluster = Cluster::start();
     let settings = json!({"apiVersion": "v1", "kind": "ConfigMap",

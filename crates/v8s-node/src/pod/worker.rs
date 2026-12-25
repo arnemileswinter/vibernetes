@@ -99,6 +99,10 @@ enum Next {
     Wait(Duration),
 }
 
+fn is_alive(runtime: &RuntimePod) -> bool {
+    runtime.containers.iter().any(|c| c.state != State::Exited) || runtime.has_ready_sandbox()
+}
+
 fn is_terminal(phase: Option<&str>) -> bool {
     matches!(phase, Some("Succeeded" | "Failed"))
 }
@@ -447,9 +451,7 @@ impl<R: Runtime> Worker<R> {
 
         if matches!(update, PodUpdate::Removed(_)) {
             shared.probes.forget(pod_uid);
-            let alive = runtime.containers.iter().any(|c| c.state != State::Exited)
-                || runtime.has_ready_sandbox();
-            if alive {
+            if is_alive(&runtime) {
                 if let Err(error) = syncer
                     .kill_pod(Some(pod), &runtime, Some(ORPHAN_GRACE_SECONDS))
                     .await
@@ -563,9 +565,21 @@ impl<R: Runtime> Worker<R> {
                 }
             }
             Phase::Terminated => {
+                // The runtime may finish a sandbox or a container although the sync that asked
+                // for it was given up.
+                let stopped = if is_alive(&runtime) {
+                    syncer
+                        .kill_pod(Some(pod), &runtime, Some(ORPHAN_GRACE_SECONDS))
+                        .await
+                } else {
+                    Ok(())
+                };
                 // Other pods and nodes may have the persistent volumes, and the node the
                 // space of the others, however long the pod stays in the API.
-                if let Err(error) = syncer.volumes.release(pod_uid).await {
+                if let Err(error) = stopped {
+                    tracing::warn!(pod = %describe(pod), %error, "stopping an ended pod failed");
+                    wait = RETRY;
+                } else if let Err(error) = syncer.volumes.release(pod_uid).await {
                     tracing::debug!(pod = %describe(pod), %error, "releasing volumes failed");
                     wait = RETRY;
                 } else if let Err(error) = syncer.release_slice(pod_uid).await {

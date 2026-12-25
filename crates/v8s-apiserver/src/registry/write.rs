@@ -246,6 +246,29 @@ fn spec_differs(a: &Value, b: &Value) -> bool {
 }
 
 /// Replaces every top-level field of `object` except the listed ones with that of `old`.
+/// What of the metadata a write of the status does not change, for the kinds of
+/// [`status_keeps_meta`].
+const STATUS_KEPT_META: [&str; 4] = ["labels", "annotations", "finalizers", "ownerReferences"];
+
+/// The built-in kinds whose status is written by another party than their spec, as
+/// group and resource.
+const STATUS_KEEPS_META: [(&str, &str); 7] = [
+    ("admissionregistration.k8s.io", "validatingadmissionpolicies"),
+    ("certificates.k8s.io", "podcertificaterequests"),
+    ("networking.k8s.io", "servicecidrs"),
+    ("resource.k8s.io", "devicetaintrules"),
+    ("resource.k8s.io", "resourceclaims"),
+    ("storage.k8s.io", "volumeattachments"),
+    ("storagemigration.k8s.io", "storageversionmigrations"),
+];
+
+/// Whether a write of the status leaves labels, annotations, finalizers and owners
+/// as they are: for every custom resource and the built-in kinds upstream does so for.
+fn status_keeps_meta(info: &ResourceInfo) -> bool {
+    let (group, resource) = (info.gvr.group.as_str(), info.gvr.resource.as_str());
+    info.is_custom() || STATUS_KEEPS_META.contains(&(group, resource))
+}
+
 fn keep_only(object: &mut Value, old: &Value, writable: &[&str]) {
     let (Some(new), Some(old)) = (object.as_object_mut(), old.as_object()) else {
         return;
@@ -762,6 +785,11 @@ impl Registry {
                     None => {}
                     Some("status") if info.has_status() => {
                         keep_only(&mut object, &old, &["metadata", "status"]);
+                        if status_keeps_meta(info) {
+                            for field in STATUS_KEPT_META {
+                                copy_meta(&mut object, &old, field);
+                            }
+                        }
                     }
                     Some(other) => {
                         object = strategy

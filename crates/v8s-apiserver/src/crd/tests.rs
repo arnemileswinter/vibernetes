@@ -1075,6 +1075,59 @@ async fn status_is_written_through_its_subresource_only() {
 }
 
 #[tokio::test]
+async fn a_status_write_leaves_labels_finalizers_and_owners_alone() {
+    let f = fixture().await;
+    f.define(&widgets_crd()).await;
+    let owner = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "name": "owner",
+        "uid": "11111111-2222-3333-4444-555555555555",
+    });
+    let created = f
+        .create(
+            &widgets(),
+            &json!({
+                "metadata": {
+                    "name": "w",
+                    "labels": {"tier": "kept"},
+                    "annotations": {"note": "kept"},
+                    "finalizers": ["example.com/hold"],
+                    "ownerReferences": [owner],
+                },
+                "spec": {"size": 1},
+            }),
+        )
+        .await
+        .unwrap();
+    let target = widgets().object("w").subresource("status");
+
+    let mut desired = created.clone();
+    desired["status"] = json!({"ready": true});
+    desired["metadata"]["labels"] = json!({"tier": "taken"});
+    desired["metadata"]["annotations"] = json!({});
+    desired["metadata"]["finalizers"] = json!([]);
+    desired["metadata"]["ownerReferences"][0]["name"] = "another".into();
+    let updated = f.update(&target, &desired).await.unwrap();
+    assert_eq!(updated["status"], json!({"ready": true}));
+    for field in ["labels", "annotations", "finalizers", "ownerReferences"] {
+        assert_eq!(updated["metadata"][field], created["metadata"][field], "{field}");
+    }
+
+    let mut desired = updated.clone();
+    desired["status"] = json!({"ready": false});
+    if let Some(metadata) = desired["metadata"].as_object_mut() {
+        metadata.remove("finalizers");
+        metadata.remove("ownerReferences");
+    }
+    let updated = f.update(&target, &desired).await.unwrap();
+    assert_eq!(updated["status"], json!({"ready": false}));
+    for field in ["finalizers", "ownerReferences"] {
+        assert_eq!(updated["metadata"][field], created["metadata"][field], "{field}");
+    }
+}
+
+#[tokio::test]
 async fn conflicting_names_are_not_accepted() {
     let f = fixture().await;
     f.define(&widgets_crd()).await;

@@ -125,6 +125,7 @@ impl Strategy for ServiceCidr {
 mod tests {
     use serde_json::json;
 
+    use super::super::fixture::Fixture;
     use super::*;
 
     fn cidr(cidrs: &[&str]) -> Value {
@@ -133,6 +134,30 @@ mod tests {
 
     fn bodies(errors: &ErrorList) -> Vec<String> {
         errors.iter().map(ToString::to_string).collect()
+    }
+
+    #[tokio::test]
+    async fn a_status_write_leaves_labels_finalizers_and_owners_alone() {
+        let f = Fixture::new("networking.k8s.io", "servicecidrs").await;
+        let mut body = cidr(&["192.168.0.0/24"]);
+        body["metadata"]["labels"] = json!({"tier": "kept"});
+        body["metadata"]["finalizers"] = json!(["example.com/hold"]);
+        let created = f.create(body).await.unwrap();
+
+        let mut changed = created.clone();
+        changed["metadata"]["labels"] = json!({"tier": "taken"});
+        changed["metadata"]["annotations"] = json!({"note": "added"});
+        changed["metadata"]["finalizers"] = json!([]);
+        changed["metadata"]["ownerReferences"] = json!([{
+            "apiVersion": "v1",
+            "kind": "Node",
+            "name": "n",
+            "uid": "11111111-2222-3333-4444-555555555555",
+        }]);
+        let updated = f.update(Some("status"), &changed).await.unwrap();
+        for field in ["labels", "annotations", "finalizers", "ownerReferences"] {
+            assert_eq!(updated["metadata"][field], created["metadata"][field], "{field}");
+        }
     }
 
     #[test]

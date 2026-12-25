@@ -7,13 +7,13 @@ mod place;
 use std::ffi::CString;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use rustix::fs::{Mode, OFlags, ResolveFlags};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags};
 use rustix::mount::MountFlags;
 
 pub use self::place::remove_root;
@@ -302,7 +302,7 @@ pub(crate) fn read_beneath(root: &Path, sub_path: &Path) -> io::Result<Vec<u8>> 
 /// can block forever.
 pub(crate) fn open_regular(found: &OwnedFd) -> io::Result<std::fs::File> {
     let irregular = || io::Error::new(io::ErrorKind::InvalidInput, "not a regular file");
-    if file_type(found)? != rustix::fs::FileType::RegularFile {
+    if file_type(found)? != FileType::RegularFile {
         return Err(irregular());
     }
     // The descriptor pins what was checked; opening it again cannot reach another file.
@@ -392,52 +392,118 @@ pub(crate) fn pin(path: &Path) -> io::Result<OwnedFd> {
     Ok(rustix::fs::open(path, flags, Mode::empty())?)
 }
 
+/// How many directories on the way down stay open while a tree is given to a group.
+const LEVELS_OPEN: usize = 32;
+/// Deeper than any path can name.
+const MAX_LEVELS: usize = 1 << 16;
+
+/// A directory on the way down whose listing goes on later.
+enum Level {
+    Open(Dir),
+    /// To be opened again from the one below it.
+    Closed {
+        identity: (u64, u64),
+        position: i64,
+    },
+}
+
+impl Level {
+    fn resume(self, below: &Dir) -> io::Result<Dir> {
+        let (known, position) = match self {
+            Self::Open(dir) => return Ok(dir),
+            Self::Closed { identity, position } => (identity, position),
+        };
+        let above = rustix::fs::openat2(
+            below.fd()?,
+            "..",
+            LISTED,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS,
+        )?;
+        // Whoever moves a directory away would have what is around it there changed.
+        if place::identity(&above)? != known {
+            return Err(io::Error::other(
+                "a directory was moved while its tree was given to a group",
+            ));
+        }
+        let mut dir = Dir::new(above)?;
+        dir.seek(position)?;
+        Ok(dir)
+    }
+}
+
 /// Gives everything in `dir` to the group `gid` and lets that group use it: read, and
 /// write unless `read_only`; directories keep new files in the group.
 ///
-/// The walk holds a descriptor of everything it changes and names an entry only relative
-/// to the descriptor of its directory, so that a pod renaming things or planting
-/// symbolic links in the volume meanwhile cannot steer a change to a file outside of it.
-/// A symbolic link gets the group itself and is never followed.
+/// The walk opens everything it changes and names an entry only relative to the descriptor
+/// of its directory, so that a pod renaming things or planting symbolic links in the volume
+/// meanwhile cannot steer a change to a file outside of it. A symbolic link gets the group
+/// itself and is never followed. However many directories there are, a fixed number is open.
 pub(crate) fn set_group_ownership(dir: &OwnedFd, gid: u32, read_only: bool) -> io::Result<()> {
-    let pinned = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    if file_type(dir)? == rustix::fs::FileType::Symlink {
-        let group = Some(rustix::fs::Gid::from_raw(gid));
-        return Ok(rustix::fs::chownat(
-            dir,
-            "",
-            None,
-            group,
-            rustix::fs::AtFlags::EMPTY_PATH,
-        )?);
+    if !give_to_group(dir, gid, read_only)? {
+        return Ok(());
     }
-    let group = if read_only { 0o040 } else { 0o060 };
-    let mut pending = vec![dir.try_clone()?];
-    while let Some(entry) = pending.pop() {
-        let status = rustix::fs::fstat(&entry)?;
-        let mode = status.st_mode & 0o7777;
-        let through = descriptor_path(&entry);
-        std::os::unix::fs::chown(&through, None, Some(gid))?;
-        if rustix::fs::FileType::from_raw_mode(status.st_mode) != rustix::fs::FileType::Directory {
-            std::fs::set_permissions(&through, PermissionsExt::from_mode(mode | group))?;
+    let pinned = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let listing = |dir: &OwnedFd| Dir::new(rustix::fs::openat(dir, ".", LISTED, Mode::empty())?);
+    let mut levels: Vec<Level> = Vec::new();
+    let mut current = listing(dir)?;
+    loop {
+        let Some(entry) = current.read() else {
+            let Some(level) = levels.pop() else {
+                return Ok(());
+            };
+            current = level.resume(&current)?;
+            continue;
+        };
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
             continue;
         }
-        std::fs::set_permissions(&through, PermissionsExt::from_mode(mode | group | 0o2010))?;
-        for child in std::fs::read_dir(&through)? {
-            let name = child?.file_name();
-            let child = rustix::fs::openat(&entry, &name, pinned, Mode::empty())?;
-            if file_type(&child)? == rustix::fs::FileType::Symlink {
-                lchown(through.join(&name), None, Some(gid))?;
-            } else {
-                pending.push(child);
-            }
+        let child = match rustix::fs::openat(current.fd()?, name, pinned, Mode::empty()) {
+            Err(rustix::io::Errno::NOENT) => continue,
+            child => child?,
+        };
+        if !give_to_group(&child, gid, read_only)? {
+            continue;
         }
+        if levels.len() == MAX_LEVELS {
+            return Err(io::Error::other("the directories are nested too deep"));
+        }
+        let identity = place::identity(current.fd()?)?;
+        let above = std::mem::replace(&mut current, listing(&child)?);
+        levels.push(if levels.len() < LEVELS_OPEN {
+            Level::Open(above)
+        } else {
+            Level::Closed {
+                identity,
+                position: entry.offset(),
+            }
+        });
     }
-    Ok(())
 }
 
-fn file_type(descriptor: &OwnedFd) -> io::Result<rustix::fs::FileType> {
-    Ok(rustix::fs::FileType::from_raw_mode(
+/// Gives one entry to the group, and tells whether it is a directory.
+fn give_to_group(entry: &OwnedFd, gid: u32, read_only: bool) -> io::Result<bool> {
+    let status = rustix::fs::fstat(entry)?;
+    let type_ = FileType::from_raw_mode(status.st_mode);
+    if type_ == FileType::Symlink {
+        let group = Some(rustix::fs::Gid::from_raw(gid));
+        rustix::fs::chownat(entry, "", None, group, AtFlags::EMPTY_PATH)?;
+        return Ok(false);
+    }
+    let is_directory = type_ == FileType::Directory;
+    let group = if read_only { 0o040 } else { 0o060 };
+    let group = if is_directory { group | 0o2010 } else { group };
+    let through = descriptor_path(entry);
+    std::os::unix::fs::chown(&through, None, Some(gid))?;
+    let mode = status.st_mode & 0o7777;
+    std::fs::set_permissions(&through, PermissionsExt::from_mode(mode | group))?;
+    Ok(is_directory)
+}
+
+fn file_type(descriptor: &OwnedFd) -> io::Result<FileType> {
+    Ok(FileType::from_raw_mode(
         rustix::fs::fstat(descriptor)?.st_mode,
     ))
 }
@@ -498,6 +564,63 @@ mod tests {
     }
 
     #[test]
+    fn a_group_gets_more_directories_than_can_be_open() {
+        const VOLUME: &str = "V8S_TEST_VOLUME";
+        const OPEN: u64 = 64;
+        let gid = rustix::process::getegid().as_raw();
+        if let Some(volume) = std::env::var_os(VOLUME) {
+            let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+            assert_eq!(limit.current, Some(OPEN));
+            set_group_ownership(&pin(Path::new(&volume)).unwrap(), gid, false).unwrap();
+            return;
+        }
+        let volume = temp("group-wide-and-deep");
+        for index in 0..1_000 {
+            std::fs::create_dir_all(volume.join(format!("wide/{index}/in"))).unwrap();
+            std::fs::write(volume.join(format!("wide/{index}/in/file")), "").unwrap();
+        }
+        let mut deep = volume.join("deep");
+        for _ in 0..100 {
+            // Before and after the one that leads on, whatever the order of the listing.
+            for beside in 0..5 {
+                std::fs::create_dir_all(deep.join(format!("beside-{beside}/in"))).unwrap();
+                std::fs::write(deep.join(format!("file-{beside}")), "").unwrap();
+            }
+            deep.push("on");
+        }
+
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("ulimit -S -n {OPEN} && exec \"$0\" \"$@\"")])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sys::tests::a_group_gets_more_directories_than_can_be_open",
+            ])
+            .env(VOLUME, &volume)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+
+        let mut pending = vec![volume.clone()];
+        let mut seen = 0;
+        while let Some(path) = pending.pop() {
+            seen += 1;
+            let metadata = std::fs::metadata(&path).unwrap();
+            let wanted = if metadata.is_dir() { 0o2070 } else { 0o060 };
+            assert_eq!(metadata.mode() & wanted, wanted, "{}", path.display());
+            if metadata.is_dir() {
+                let entries = std::fs::read_dir(&path).unwrap();
+                pending.extend(entries.map(|entry| entry.unwrap().path()));
+            }
+        }
+        // The volume, `wide` with 3 for each index, 100 levels with 3 for each beside.
+        assert_eq!(seen, 1 + 1 + 3 * 1_000 + 100 * (1 + 3 * 5));
+        std::fs::remove_dir_all(volume).unwrap();
+    }
+
+    #[test]
     fn files_are_read_only_inside_their_root() {
         let dir = temp("read-beneath");
         std::fs::create_dir(dir.join("root")).unwrap();
@@ -515,7 +638,7 @@ mod tests {
         rustix::fs::mknodat(
             rustix::fs::CWD,
             root.join("pipe"),
-            rustix::fs::FileType::Fifo,
+            FileType::Fifo,
             Mode::from_raw_mode(0o644),
             0,
         )

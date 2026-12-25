@@ -32,7 +32,7 @@ pub type Shutdown = watch::Receiver<bool>;
 
 /// Every rule and element is rewritten this often, to repair a table that something else
 /// has touched.
-const FULL_SYNC_PERIOD: Duration = Duration::from_secs(3600);
+const FULL_SYNC_PERIOD: Duration = Duration::from_secs(300);
 /// A chain is deleted no sooner than this after its last reference went away; older
 /// kernels release the reference late.
 const STALE_CHAIN_GRACE: Duration = Duration::from_secs(1);

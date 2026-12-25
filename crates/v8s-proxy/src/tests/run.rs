@@ -17,7 +17,7 @@ use crate::kernel::{FakeNft, Kernel};
 use crate::listeners::{At, Listeners};
 use crate::nft::Nft;
 use crate::proxy::{ConfigError, NodePortAddresses, ProxyConfig, run_with};
-use crate::ruleset::Op;
+use crate::ruleset::{Name, Op};
 use crate::status::Status;
 use crate::tables::{Stage, TableId, Tables};
 
@@ -509,14 +509,25 @@ async fn failures_escalate_from_differences_to_rewrite_to_replacement() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn rewrites_everything_every_hour() {
+async fn a_flushed_chain_is_back_after_five_minutes() {
     let harness = Harness::start(&[svc(json!({})), eps(&["10.180.0.1"])]).await;
     settle().await;
     assert_eq!(harness.scripts().len(), 1);
-    tokio::time::sleep(Duration::from_secs(3601)).await;
+    {
+        let mut kernel = harness.kernel.lock().unwrap();
+        let chains: Vec<Name> = kernel.table(Family::V4).chains.into_keys().collect();
+        let of_the_service = chains
+            .iter()
+            .filter(|name| name.to_string().contains("svc1"));
+        let flushes: Vec<Op<'_>> = of_the_service.map(Op::FlushChain).collect();
+        assert!(!flushes.is_empty());
+        kernel.run(Family::V4, 0, &flushes).unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(301)).await;
     let scripts = harness.scripts();
-    assert_eq!(scripts.len(), 2);
-    assert!(scripts[1].starts_with("add table ip v8s-proxy\nadd chain ip v8s-proxy "));
+    assert_eq!(scripts.len(), 3);
+    assert!(scripts[2].starts_with("add table ip v8s-proxy\nadd chain ip v8s-proxy "));
+    harness.flows(&[("cluster IP", POD, "172.30.0.41", 80, "10.180.0.1:80", false)]);
     assert_eq!(
         harness
             .status

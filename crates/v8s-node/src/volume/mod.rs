@@ -133,12 +133,41 @@ pub(crate) enum VolumeError {
     RecursiveReadOnly(#[from] recursive_read_only::RecursiveReadOnlyError),
     #[error("mounting sub paths needs privileges this agent does not have")]
     SubPathUnprivileged,
+    /// What kept a volume from being handed on as a block device.
+    #[error("{0}")]
+    Device(#[source] Box<VolumeError>),
 }
 
 impl VolumeError {
     /// Whether the volume is not attached because the node has as many as it can take.
     pub(crate) fn is_attach_limit(&self) -> bool {
-        matches!(self, Self::Csi(csi::CsiError::AttachLimit(_)))
+        match self {
+            Self::Csi(csi::CsiError::AttachLimit(_)) => true,
+            Self::Device(error) => error.is_attach_limit(),
+            _ => false,
+        }
+    }
+
+    fn is_expansion(&self) -> bool {
+        match self {
+            Self::Csi(csi::CsiError::Expand(_)) => true,
+            Self::Device(error) => error.is_expansion(),
+            _ => false,
+        }
+    }
+
+    /// Reason and message of the event about a volume that is not ready. `in_use` says
+    /// that it was before.
+    pub(crate) fn event(&self, volume: &str, in_use: bool) -> (&'static str, String) {
+        let (reason, step) = if in_use && self.is_expansion() {
+            ("VolumeResizeFailed", "NodeExpandVolume.NodeExpandVolume")
+        } else if matches!(self, Self::Device(_)) {
+            ("FailedMapVolume", "MapVolume.SetUpDevice")
+        } else {
+            ("FailedMount", "MountVolume.SetUp")
+        };
+        let message = format!("{step} failed for volume {volume:?} : {self}");
+        (reason, message)
     }
 }
 
@@ -181,6 +210,8 @@ pub(crate) struct PodVolumes {
     metered: BTreeMap<String, Metered>,
     /// The group a container has to be in to use a volume, by volume name.
     groups: BTreeMap<String, u32>,
+    /// The volumes that are to be block devices, ready or not.
+    devices: BTreeSet<String>,
 }
 
 impl PodVolumes {
@@ -861,14 +892,20 @@ impl VolumeManager {
             let mounted = match set_up {
                 Ok(mounted) => mounted,
                 Err(error) => {
+                    let error = if volumes.devices.contains(name) {
+                        VolumeError::Device(Box::new(error))
+                    } else {
+                        error
+                    };
                     let Some(ready) = earlier.get(name) else {
                         return Err((name.clone(), error));
                     };
+                    let (reason, message) = error.event(name, true);
                     volumes.notices.push(Notice {
                         claim: None,
                         type_: WARNING,
-                        reason: "FailedMount",
-                        message: format!("MountVolume.SetUp failed for volume {name:?} : {error}"),
+                        reason,
+                        message,
                     });
                     let failed = ready.failures.saturating_add(1);
                     failures.insert(name, failed);

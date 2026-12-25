@@ -604,6 +604,34 @@ async fn sub_path_mounts_need_privileges() {
     assert!(!node.root.join("pods").join(uid).exists());
 }
 
+#[test]
+fn the_event_names_what_failed() {
+    let failed = || csi::CsiError::Invalid("no".to_owned());
+    let expand = || VolumeError::Csi(csi::CsiError::Expand(Box::new(failed())));
+    let device = |error| VolumeError::Device(Box::new(error));
+    for (error, in_use, reason, step) in [
+        (failed().into(), false, "FailedMount", "MountVolume.SetUp"),
+        (failed().into(), true, "FailedMount", "MountVolume.SetUp"),
+        (
+            device(failed().into()),
+            false,
+            "FailedMapVolume",
+            "MapVolume.SetUpDevice",
+        ),
+        // A volume that is to grow before its pod starts is not ready for it.
+        (expand(), false, "FailedMount", "MountVolume.SetUp"),
+        (
+            device(expand()),
+            true,
+            "VolumeResizeFailed",
+            "NodeExpandVolume.NodeExpandVolume",
+        ),
+    ] {
+        let message = format!("{step} failed for volume \"data\" : {error}");
+        assert_eq!(error.event("data", in_use), (reason, message));
+    }
+}
+
 impl Node {
     /// A claim named `name` bound to a volume of the same name with this source.
     async fn bound_claim(&self, name: &str, volume_spec: Value) {
@@ -635,6 +663,11 @@ impl Node {
     }
 
     async fn claim_error(&self, volumes: Value) -> String {
+        self.claim_event(volumes).await.1
+    }
+
+    /// The reason of the event about the volume that is not ready, and the error.
+    async fn claim_event(&self, volumes: Value) -> (&'static str, String) {
         let pod = self.pod(volumes).await;
         let target = ResourceScope::namespaced(PODS, "default").object("p");
         let gone = v8s_api::client::DeleteOptions {
@@ -642,7 +675,8 @@ impl Node {
             ..Default::default()
         };
         self.api.delete(&target, &gone).await.unwrap();
-        self.volumes.set_up(&pod).await.unwrap_err().1.to_string()
+        let (volume, error) = self.volumes.set_up(&pod).await.unwrap_err();
+        (error.event(&volume, false).0, error.to_string())
     }
 }
 
@@ -753,12 +787,14 @@ async fn claims_lead_to_the_volumes_they_are_bound_to() {
             .await
             .contains("not found")
     );
-    let error = node.claim_error(claim("elsewhere")).await;
+    let (reason, error) = node.claim_event(claim("elsewhere")).await;
+    assert_eq!(reason, "FailedMount");
     assert!(
         error.contains("node affinity that does not match"),
         "{error}"
     );
-    let error = node.claim_error(claim("not-block")).await;
+    let (reason, error) = node.claim_event(claim("not-block")).await;
+    assert_eq!(reason, "FailedMapVolume");
     assert!(error.contains("is not a block device"), "{error}");
     assert_eq!(
         node.claim_error(claim("disk")).await,

@@ -380,12 +380,10 @@ impl<R: Runtime> Worker<R> {
                     }
                 }
                 Err((volume, error)) => {
-                    syncer.events.record(
-                        &pod_reference(pod, None),
-                        WARNING,
-                        "FailedMount",
-                        format!("MountVolume.SetUp failed for volume {volume:?} : {error}"),
-                    );
+                    let (reason, message) = error.event(&volume, false);
+                    syncer
+                        .events
+                        .record(&pod_reference(pod, None), WARNING, reason, message);
                     if error.is_attach_limit() {
                         let since = *self.attach_limit_since.get_or_insert_with(Instant::now);
                         if since.elapsed() >= ATTACH_LIMIT_PATIENCE {

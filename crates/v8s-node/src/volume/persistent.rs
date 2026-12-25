@@ -248,6 +248,9 @@ impl VolumeManager {
         if !self.csi.is_published(uid, &name) {
             self.check_node_affinity(&volume).await?;
         }
+        if block {
+            volumes.devices.insert(volume_name.to_owned());
+        }
         if let Some(source) = &spec.csi {
             let published = self
                 .csi

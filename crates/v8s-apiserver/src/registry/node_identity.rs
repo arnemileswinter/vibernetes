@@ -32,6 +32,8 @@ const KEYS_PER_ROLE: usize = 8;
 /// Attempts at a change that others make at the same time.
 const ATTEMPTS: u32 = 20;
 const RETRY: Duration = Duration::from_millis(50);
+/// Records written in one transaction when all are.
+const BATCH: usize = 512;
 
 /// What a certificate over a key lets its holder be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,7 +158,9 @@ pub enum ChangeError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
     pub name: String,
-    pub state: State,
+    /// `None` when the record cannot be read: the name is nobody's then, until it is
+    /// allowed or revoked.
+    pub state: Option<State>,
     /// A server waits for the name.
     pub claimed: bool,
     /// The keys of its client certificates, shortened.
@@ -284,7 +288,16 @@ fn parse(name: &str, bytes: &[u8]) -> Result<Record, LookupError> {
         .map_err(|error| LookupError(format!("the record of node {name:?}: {error}")))
 }
 
-fn all(store: &Store) -> Result<Vec<(String, Record)>, LookupError> {
+/// What to make of a record that cannot be read when its name is changed.
+#[derive(Clone, Copy)]
+enum Unreadable {
+    Refuse,
+    /// The change goes on as if there were none.
+    Replace,
+}
+
+/// The records of all names a node can have; an error for one that cannot be read.
+fn all(store: &Store) -> Result<Vec<(String, Result<Record, LookupError>)>, LookupError> {
     let page = store
         .range(Range {
             prefix: PREFIX,
@@ -293,14 +306,17 @@ fn all(store: &Store) -> Result<Vec<(String, Record)>, LookupError> {
             limit: 0,
         })
         .map_err(|error| LookupError(format!("the records of nodes: {error}")))?;
-    page.items
-        .iter()
-        .map(|item| {
-            let name = String::from_utf8_lossy(&item.key[PREFIX.len()..]).into_owned();
-            let record = parse(&name, &item.value.bytes)?;
-            Ok((name, record))
-        })
-        .collect()
+    let records = page.items.iter().filter_map(|item| {
+        let name = name_in(&item.key)?;
+        Some((name.to_owned(), parse(name, &item.value.bytes)))
+    });
+    Ok(records.collect())
+}
+
+/// The node name whose record has this key.
+fn name_in(key: &[u8]) -> Option<&str> {
+    let name = std::str::from_utf8(key.strip_prefix(PREFIX)?).ok()?;
+    valid_name(name).then_some(name)
 }
 
 impl NodeIdentities<'_> {
@@ -361,13 +377,18 @@ impl NodeIdentities<'_> {
     }
 
     /// The names and addresses of every server of the control plane that has started,
-    /// and of those that wait for their node's name.
+    /// and of those that wait for their node's name. Of a record that cannot be read it is
+    /// the name alone.
     ///
     /// # Errors
-    /// When a record cannot be read.
+    /// When the store cannot be read.
     pub fn server_names(&self) -> Result<Vec<String>, LookupError> {
         let mut names = BTreeSet::new();
         for (name, record) in all(self.0.store())? {
+            let Ok(record) = record else {
+                names.insert(name);
+                continue;
+            };
             if record.state == State::Server {
                 names.insert(name);
             }
@@ -378,14 +399,23 @@ impl NodeIdentities<'_> {
     }
 
     /// # Errors
-    /// When a record cannot be read.
+    /// When the store cannot be read.
     pub fn list(&self) -> Result<Vec<Listed>, LookupError> {
-        let listed = |(name, record): (String, Record)| {
+        let listed = |(name, record): (String, Result<Record, LookupError>)| {
+            let Ok(record) = record else {
+                return Listed {
+                    name,
+                    state: None,
+                    claimed: false,
+                    keys: Vec::new(),
+                    since: None,
+                };
+            };
             let bound = record.state == State::Bound;
             let keys = record.keys.iter();
             Listed {
                 name,
-                state: record.state,
+                state: Some(record.state),
                 claimed: record.claim.is_some(),
                 keys: keys
                     .filter(|key| bound && key.role == KeyRole::Client)
@@ -402,6 +432,7 @@ impl NodeIdentities<'_> {
     async fn change<T>(
         &self,
         name: &str,
+        unreadable: Unreadable,
         change: impl Fn(Option<Record>) -> (Option<Record>, T),
     ) -> Result<T, Status> {
         let key = key_of(name);
@@ -414,10 +445,14 @@ impl NodeIdentities<'_> {
                 Some(value) => Expect::ModRevision(value.mod_revision),
                 None => Expect::Absent,
             };
-            let record = stored
-                .map(|value| parse(name, &value.bytes))
-                .transpose()
-                .map_err(Status::internal_error)?;
+            let record = match (
+                stored.map(|value| parse(name, &value.bytes)).transpose(),
+                unreadable,
+            ) {
+                (Ok(record), _) => record,
+                (Err(_), Unreadable::Replace) => None,
+                (Err(error), Unreadable::Refuse) => return Err(Status::internal_error(error)),
+            };
             let (changed, outcome) = change(record);
             let Some(changed) = changed else {
                 return Ok(outcome);
@@ -455,7 +490,7 @@ impl NodeIdentities<'_> {
                 message: format!("{:?} is not a valid node name", request.node),
             }));
         }
-        self.change(request.node, |record| {
+        self.change(request.node, Unreadable::Refuse, |record| {
             if record.is_none() && request.role != KeyRole::Client {
                 return (None, not_joined(request.node));
             }
@@ -479,7 +514,7 @@ impl NodeIdentities<'_> {
     /// # Errors
     /// When the record cannot be read or written.
     pub async fn claim(&self, name: &str, names: &[String]) -> Result<Claim, Status> {
-        self.change(name, |record| {
+        self.change(name, Unreadable::Refuse, |record| {
             let before = record.clone();
             let mut record = record.unwrap_or_default();
             let claim = match record.state {
@@ -509,7 +544,7 @@ impl NodeIdentities<'_> {
         if !valid_name(name) {
             return Err(ChangeError::InvalidName(name.to_owned()));
         }
-        self.change(name, |record| {
+        self.change(name, Unreadable::Replace, |record| {
             let mut record = record.unwrap_or_default();
             if record.state == State::Server {
                 return (None, Err(ChangeError::Server(name.to_owned())));
@@ -531,7 +566,7 @@ impl NodeIdentities<'_> {
         if !valid_name(name) {
             return Err(ChangeError::InvalidName(name.to_owned()));
         }
-        self.change(name, |record| {
+        self.change(name, Unreadable::Replace, |record| {
             let record = record.unwrap_or_default();
             let state = match record.claim {
                 Some(_) => State::Server,
@@ -551,22 +586,62 @@ impl NodeIdentities<'_> {
     }
 
     /// Opens every bound name, for a control plane that starts with new authorities:
-    /// every node joins it anew. What is revoked, or a server's, stays so.
+    /// every node joins it anew. What is revoked, or a server's, stays so. A record that
+    /// cannot be read may have said either, so its name is revoked; what is recorded of
+    /// anything but a node name is dropped. Nothing else writes the records meanwhile.
     ///
     /// # Errors
     /// When the records cannot be read or written.
     pub async fn start_over(&self) -> Result<(), Status> {
-        for (name, _) in all(self.0.store()).map_err(Status::internal_error)? {
-            self.change(&name, |record| {
-                let bound = record.filter(|record| record.state == State::Bound);
-                let opened = bound.map(|record| Record {
-                    state: State::Open,
-                    since: now().unix(),
-                    ..record
-                });
-                (opened, ())
+        let page = self
+            .0
+            .store()
+            .range(Range {
+                prefix: PREFIX,
+                after: None,
+                revision: None,
+                limit: 0,
             })
-            .await?;
+            .map_err(Status::internal_error)?;
+        let since = now().unix();
+        let mut ops = Vec::new();
+        for item in page.items {
+            let Some(name) = name_in(&item.key) else {
+                ops.push(Op::Delete {
+                    key: item.key,
+                    last: None,
+                    revision_at: None,
+                    expect: Expect::Any,
+                });
+                continue;
+            };
+            let state = match parse(name, &item.value.bytes).map(|record| record.state) {
+                Ok(State::Revoked | State::Server) => continue,
+                Ok(State::Open | State::Bound) => State::Open,
+                Err(_) => State::Revoked,
+            };
+            let record = Record {
+                state,
+                since,
+                ..Record::default()
+            };
+            ops.push(Op::Put {
+                value: serde_json::to_vec(&record)
+                    .map_err(Status::internal_error)?
+                    .into(),
+                key: item.key,
+                revision_at: None,
+                expect: Expect::Any,
+                ttl: None,
+            });
+        }
+        while !ops.is_empty() {
+            let rest = ops.split_off(ops.len().min(BATCH));
+            let batch = std::mem::replace(&mut ops, rest);
+            self.0
+                .commit(batch)
+                .await
+                .map_err(|error| store_error(&error))?;
         }
         Ok(())
     }
@@ -767,17 +842,81 @@ mod tests {
         assert!((2..=9).all(held));
     }
 
-    #[tokio::test]
-    async fn an_unreadable_record_lets_nobody_in() {
-        let registry = registry();
+    async fn damage(registry: &Registry, name: &str) {
         let put = Op::Put {
-            key: key_of("n1").into(),
+            key: key_of(name).into(),
             value: b"{".to_vec().into(),
             revision_at: None,
             expect: Expect::Any,
             ttl: None,
         };
         registry.commit(vec![put]).await.unwrap();
+    }
+
+    fn states(registry: &Registry) -> Vec<(String, Option<State>)> {
+        let listed = registry.node_identities().list().unwrap();
+        listed.into_iter().map(|n| (n.name, n.state)).collect()
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_record_holds_up_nobody_else() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        nodes.claim("s1", &["10.0.0.1".to_owned()]).await.unwrap();
+        for name in ["n1", "n2"] {
+            damage(&registry, name).await;
+        }
+        // What was under the name before stays kept from the others.
+        assert_eq!(
+            nodes.server_names().unwrap(),
+            ["10.0.0.1", "n1", "n2", "s1"]
+        );
+        assert_eq!(
+            states(&registry),
+            [
+                ("n1".to_owned(), None),
+                ("n2".to_owned(), None),
+                ("s1".to_owned(), Some(State::Server)),
+            ]
+        );
+        // An operator decides whose the name is.
+        nodes.revoke("n1").await.unwrap();
+        assert_eq!(
+            refused(&registry, &joining("n1", ONE)).await,
+            Some("NodeRevoked")
+        );
+        assert_eq!(nodes.allow("n2").await.unwrap(), State::Open);
+        assert_eq!(refused(&registry, &joining("n2", ONE)).await, None);
+    }
+
+    #[tokio::test]
+    async fn new_authorities_start_over_whatever_the_records_say() {
+        let registry = registry();
+        damage(&registry, "n1").await;
+        for junk in ["", "N 1", "\u{1b}[2J"] {
+            damage(&registry, junk).await;
+        }
+        for n in 0..BATCH {
+            let name = format!("p{n}");
+            assert_eq!(refused(&registry, &joining(&name, ONE)).await, None);
+        }
+        registry.node_identities().start_over().await.unwrap();
+        let states = states(&registry);
+        assert_eq!(states.len(), 1 + BATCH);
+        assert_eq!(states[0], ("n1".to_owned(), Some(State::Revoked)));
+        let mut others = states[1..].iter();
+        assert!(others.all(|(_, state)| *state == Some(State::Open)));
+        let left = registry.store().range(Range {
+            prefix: PREFIX,
+            ..Range::default()
+        });
+        assert_eq!(left.unwrap().items.len(), states.len());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_record_lets_nobody_in() {
+        let registry = registry();
+        damage(&registry, "n1").await;
         let nodes = registry.node_identities();
         assert!(nodes.holds("n1", KeyRole::Client, ONE).is_err());
         assert!(nodes.check(&joining("n1", ONE)).is_err());
@@ -808,14 +947,12 @@ mod tests {
         nodes.revoke("n2").await.unwrap();
         nodes.claim("s1", &["10.0.0.1".to_owned()]).await.unwrap();
         nodes.start_over().await.unwrap();
-        let listed = nodes.list().unwrap();
-        let states: Vec<_> = listed.iter().map(|n| (&*n.name, n.state)).collect();
         assert_eq!(
-            states,
+            states(&registry),
             [
-                ("n1", State::Open),
-                ("n2", State::Revoked),
-                ("s1", State::Server),
+                ("n1".to_owned(), Some(State::Open)),
+                ("n2".to_owned(), Some(State::Revoked)),
+                ("s1".to_owned(), Some(State::Server)),
             ]
         );
     }

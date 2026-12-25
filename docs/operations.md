@@ -374,6 +374,7 @@ the state is elsewhere). `list` prints each name with its state:
 | `open` | the next machine that joins under it gets it |
 | `revoked` | nobody is this node |
 | `server` | the node of a control-plane server |
+| `unreadable` | the record is damaged and nobody is this node: `allow` or `revoke` replaces it. A restore with `--new-keys` makes it `revoked` |
 
 - A node is lost or not trusted: `revoke`, then `kubectl delete node <name>`
   ([security.md § When a node, a token or a server is stolen](security.md#when-a-node-a-token-or-a-server-is-stolen)).

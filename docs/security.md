@@ -197,7 +197,7 @@ or somebody with a join token.
 machine, `node allow <name>` gives it to the machine that joins next. The
 records are part of the replicated state and of a snapshot, and are no objects
 of the API: no role and no node reads or changes them. When a server cannot read
-a record it takes no certificate of that node.
+a record it takes no certificate of that node; the other nodes are served as before.
 
 A server claims the name of its own machine at every start, before it serves the
 API, with everything it is reached under. No machine joins under the name
@@ -346,6 +346,7 @@ stops for it:
    It lists in `pki/retired` the digests of the server authorities and of the tokens from files that the old control plane
    had in use, the kubelet authority among them. Every server of the new one has that list, refuses what is in it and names the file to replace. A file that
    was handed out and never used is not in the list, nor is anything in a snapshot of a version that kept no such digests.
+   The state can name at most 4096, those recorded first: the restore warns when the lost server had added more.
 4. Start the server, then join the other servers anew from empty data directories, each with its own token
    (`vibernetes member token`).
 

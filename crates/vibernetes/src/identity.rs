@@ -66,9 +66,9 @@ async fn answer(registry: &Registry, request: &str) -> Result<String, String> {
                 notes.push("a server waits for the name".to_owned());
             }
             let line = format!(
-                "{}  {:7}  {}",
+                "{}  {:10}  {}",
                 node.name,
-                node.state.as_str(),
+                node.state.map_or("unreadable", State::as_str),
                 notes.join(", ")
             );
             out.push_str(line.trim_end());
@@ -195,7 +195,7 @@ mod tests {
         assert!(joins(&registry, "n1", 1).await);
         assert!(!joins(&registry, "n1", 2).await);
         let listed = answer(&registry, "list").await.unwrap();
-        assert_eq!(listed, "n1  bound    key sha384:0101010101010101…\n");
+        assert_eq!(listed, "n1  bound       key sha384:0101010101010101…\n");
 
         assert!(answer(&registry, "revoke n1").await.is_ok());
         assert!(!joins(&registry, "n1", 1).await);

@@ -18,7 +18,8 @@ machine made. Asks the server that runs on the data directory; run it as the
 user the server runs as or as root, on any server of the control plane.
 
 list prints every name with its state: bound to a machine, open for the next one
-that joins, revoked, or the node of a server.
+that joins, revoked, or the node of a server. Nobody is a node whose record is
+unreadable, until revoke or allow replaces it.
 
 revoke is for a machine that is stolen or not trusted any more. Within seconds
 no server takes its certificates or the tokens of its pods, what it watches

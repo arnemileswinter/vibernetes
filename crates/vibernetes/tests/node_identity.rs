@@ -102,7 +102,7 @@ async fn stands(registry: &Registry) {
     ];
     assert_eq!(
         states,
-        expected.map(|(name, state, claimed)| (name.to_owned(), state, claimed))
+        expected.map(|(name, state, claimed)| (name.to_owned(), Some(state), claimed))
     );
     assert!(holds(registry, "n1", 1) && holds(registry, "s2", 4));
     assert!(!holds(registry, "n2", 2) && !holds(registry, "n3", 3));

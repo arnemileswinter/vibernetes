@@ -8,11 +8,12 @@
 
 use std::sync::Arc;
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::server::{NoServerSessionStorage, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 
 use crate::alg::KeyExchange;
 use crate::cert::TrustBundle;
@@ -50,16 +51,34 @@ pub fn server_config(
     client_trust: &TrustBundle,
     certificate: Arc<dyn ResolvesServerCert>,
 ) -> Result<ServerConfig, TlsError> {
+    server(client_trust, certificate, false)
+}
+
+/// A server configuration whose handshake fails unless the client presents a
+/// certificate chaining to `client_trust`.
+pub fn mutual_server_config(
+    client_trust: &TrustBundle,
+    certificate: Arc<dyn ResolvesServerCert>,
+) -> Result<ServerConfig, TlsError> {
+    server(client_trust, certificate, true)
+}
+
+fn server(
+    client_trust: &TrustBundle,
+    certificate: Arc<dyn ResolvesServerCert>,
+    client_required: bool,
+) -> Result<ServerConfig, TlsError> {
     let provider = provider();
-    let verifier = WebPkiClientVerifier::builder_with_provider(
+    let mut verifier = WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots(client_trust)?),
         provider.clone(),
-    )
-    .allow_unauthenticated()
-    .build()?;
+    );
+    if !client_required {
+        verifier = verifier.allow_unauthenticated();
+    }
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_client_cert_verifier(verifier)
+        .with_client_cert_verifier(verifier.build()?)
         .with_cert_resolver(certificate);
     config.ignore_client_order = true;
     config.session_storage = Arc::new(NoServerSessionStorage {});
@@ -81,6 +100,61 @@ pub fn client_config(
         }
         None => builder.with_no_client_auth(),
     })
+}
+
+/// Accepts every server certificate; only the handshake signature is checked.
+#[derive(Debug)]
+struct AnyServer(Arc<CryptoProvider>);
+
+impl ServerCertVerifier for AnyServer {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.0.signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let algorithms = &self.0.signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// A client configuration that encrypts without knowing whom it talks to: neither
+/// the chain nor the name of the server is checked, and no client certificate is
+/// presented. Only for the API server's proxy to pods and services, whose
+/// certificates no authority of the cluster issued; nothing secret may be sent
+/// over such a connection on the server's own behalf.
+pub fn unauthenticated_client_config() -> Result<ClientConfig, TlsError> {
+    let provider = provider();
+    Ok(ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyServer(provider)))
+        .with_no_client_auth())
 }
 
 /// Pairs a certificate chain with its key for a server certificate resolver.

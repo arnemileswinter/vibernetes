@@ -9,6 +9,7 @@ pub mod alg;
 pub mod cert;
 pub mod ct;
 mod der;
+pub mod digest;
 pub mod key;
 mod provider;
 pub mod random;

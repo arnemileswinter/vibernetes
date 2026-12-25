@@ -25,6 +25,12 @@ pub(crate) fn random(buf: &mut [u8]) -> Result<(), Failed> {
     SystemRandom::new().fill(buf).map_err(|_| Failed)
 }
 
+pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut out = [0; 20];
+    out.copy_from_slice(digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, data).as_ref());
+    out
+}
+
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(digest::digest(&digest::SHA256, data).as_ref());

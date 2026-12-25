@@ -88,6 +88,13 @@ The backend is one trait with two operations: load everything at start, and appl
 
 Volatile keys take revisions from the same sequence and go through the same log; only the backend skips them. Replicated servers therefore hold them in memory on every server, and they survive a change of leader but not a restart of all servers. A server that joins installs a dump of all state at one revision and applies the log from there. Expiry is a delete written to the log by the leader, never a timer on each server.
 
+Backup and restore. `vibernetes snapshot save <file> --data-dir=<dir>` asks the running server for a consistent image of
+its state and writes it with a digest; sealed values stay sealed, so `sealing.key` and `pki/` are kept with the file.
+`vibernetes snapshot restore <file> --data-dir=<dir>` fills an empty data directory that holds those keys. A replicated
+control plane is restored on one server with `--cluster-init --node-ip=<ip>`: that server becomes the only member of a
+new cluster with the old state and a new join token, and every other server joins it anew from an empty data directory.
+Both files carry a format version: a later version reads them, an earlier one refuses to open them.
+
 ## Type system
 
 One mechanism describes every resource, built-in or custom: a **schema table**.

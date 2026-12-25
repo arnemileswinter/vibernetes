@@ -95,11 +95,51 @@ pub struct Version<S = Validation> {
     pub selectable_fields: Vec<SelectableField>,
 }
 
+/// How many schemas may be within each other. Reading one takes far more of the stack than
+/// a level of any other value does.
+pub const MAX_SCHEMA_LEVELS: usize = 64;
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Validation {
-    #[serde(rename = "openAPIV3Schema")]
+    #[serde(rename = "openAPIV3Schema", deserialize_with = "bounded")]
     pub open_api_v3_schema: Option<Props>,
+}
+
+fn bounded<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Props>, D::Error> {
+    let schema = Value::deserialize(deserializer)?;
+    if !levels_fit(&schema, MAX_SCHEMA_LEVELS) {
+        return Err(serde::de::Error::custom(format_args!(
+            "a schema nests deeper than {MAX_SCHEMA_LEVELS} levels"
+        )));
+    }
+    serde_json::from_value(schema).map_err(serde::de::Error::custom)
+}
+
+/// Whether no more than `levels` schemas are within each other, `schema` included.
+fn levels_fit(schema: &Value, levels: usize) -> bool {
+    let Some(fields) = schema.as_object() else {
+        return true;
+    };
+    let Some(below) = levels.checked_sub(1) else {
+        return false;
+    };
+    fields.iter().all(|(name, value)| match name.as_str() {
+        "properties" | "patternProperties" | "definitions" => value
+            .as_object()
+            .is_none_or(|schemas| schemas.values().all(|schema| levels_fit(schema, below))),
+        "items"
+        | "not"
+        | "additionalProperties"
+        | "additionalItems"
+        | "allOf"
+        | "anyOf"
+        | "oneOf" => match value {
+            Value::Array(schemas) => schemas.iter().all(|schema| levels_fit(schema, below)),
+            schema => levels_fit(schema, below),
+        },
+        _ => true,
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]

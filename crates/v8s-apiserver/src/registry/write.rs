@@ -9,7 +9,7 @@ use v8s_api::apply::{FieldManager, PathElement, Set, builtin_zero_object};
 use v8s_api::ident::{GroupResource, GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::meta::StoreEncoding;
 use v8s_api::status::Status;
-use v8s_api::value::{Value, to_canonical_bytes};
+use v8s_api::value::{MAX_DEPTH, Value, height, to_canonical_bytes};
 use v8s_store::{Expect, Op, TxnError};
 
 use super::decode::{Decoded, decode, decode_form};
@@ -185,7 +185,14 @@ enum Source<'a> {
     Amend(Amendment<'a>),
 }
 
+/// An object that nests deeper than bodies may could be stored and never read again.
+/// `managedFields` nest by some levels more than the fields they name.
 pub(super) fn encode(object: &Value) -> Result<StoreEncoding, Status> {
+    if height(object, MAX_DEPTH).is_none() {
+        return Err(Status::bad_request(format!(
+            "the object or its managedFields would nest deeper than {MAX_DEPTH} levels"
+        )));
+    }
     StoreEncoding::new(object).map_err(Status::internal_error)
 }
 

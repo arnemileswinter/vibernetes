@@ -986,6 +986,77 @@ async fn an_invalid_definition_is_refused() {
     );
 }
 
+/// `leaf` after `levels` times `step`.
+fn nested(levels: usize, leaf: Value, step: impl Fn(Value) -> Value) -> Value {
+    (0..levels).fold(leaf, |inner, _| step(inner))
+}
+
+#[tokio::test]
+async fn the_schemas_of_a_definition_nest_only_so_deep() {
+    type Step = fn(Value) -> Value;
+    let steps: [(&str, Step); 3] = [
+        ("negations", |inner| json!({"not": inner})),
+        ("lists", |inner| json!({"type": "array", "items": inner})),
+        (
+            "maps",
+            |inner| json!({"type": "object", "additionalProperties": inner}),
+        ),
+    ];
+    let f = fixture().await;
+    let all = ResourceScope::all(definitions());
+    for (name, step) in steps {
+        let define = |levels: usize| {
+            let schema = nested(levels, json!({"type": "string"}), step);
+            let mut body = widgets_crd();
+            body["metadata"]["name"] = format!("{name}.example.com").into();
+            body["spec"]["names"] = json!({"plural": name, "kind": format!("{name}kind")});
+            // The root is a level of its own.
+            body["spec"]["versions"][0]["schema"]["openAPIV3Schema"] =
+                json!({"type": "object", "properties": {"a": schema}});
+            body
+        };
+        let refused = f.create(&all, &define(types::MAX_SCHEMA_LEVELS - 1)).await;
+        let message = refused.unwrap_err().message;
+        assert!(message.contains("deeper than 64 levels"), "{message}");
+        // Negations are refused for what they say, after they were gone through.
+        let result = f.create(&all, &define(types::MAX_SCHEMA_LEVELS - 2)).await;
+        if let Err(status) = &result {
+            assert!(!status.message.contains("levels"), "{}", status.message);
+        }
+        assert!(result.is_ok() || name == "negations");
+        f.extensions.sync().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_object_is_only_stored_when_it_can_be_read_again() {
+    let f = fixture().await;
+    let mut body = widgets_crd();
+    body["spec"]["versions"][0]["schema"]["openAPIV3Schema"] =
+        json!({"type": "object", "x-kubernetes-preserve-unknown-fields": true});
+    f.define(&body).await;
+    let mut stored = 0;
+    for levels in 110..=v8s_api::value::MAX_DEPTH - 1 {
+        let name = format!("w{levels}");
+        let deep = nested(levels, json!(1), |inner| json!({"a": inner}));
+        let object = json!({"metadata": {"name": name}, "a": deep});
+        match f.create(&widgets(), &object).await {
+            Ok(mut created) => {
+                stored = levels;
+                created["metadata"]["labels"] = json!({"a": "b"});
+                let target = widgets().object(name.as_str());
+                f.update(&target, &created).await.unwrap();
+                assert_eq!(f.get(&target)["metadata"]["labels"]["a"], "b");
+            }
+            Err(status) => {
+                assert_eq!(status.code, 400);
+                assert!(status.message.contains("managedFields would nest"));
+            }
+        }
+    }
+    assert!((115..126).contains(&stored), "{stored}");
+}
+
 #[tokio::test]
 async fn custom_resources_are_pruned_defaulted_and_validated() {
     let f = fixture().await;

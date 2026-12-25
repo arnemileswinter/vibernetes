@@ -128,6 +128,8 @@ pub struct Api {
     pub old_server: AtomicBool,
     /// Headers added to every answer of the API.
     pub warnings: Mutex<Vec<String>>,
+    /// Users whose certificates are not taken.
+    pub turned_away: Mutex<Vec<String>>,
 }
 
 impl Api {
@@ -541,6 +543,10 @@ impl Handler for Api {
             body: read_body(body, 4 * 1024 * 1024).await.unwrap(),
         };
         self.seen.lock().unwrap().push(seen.clone());
+        let turned_away = |peer| self.turned_away.lock().unwrap().contains(peer);
+        if seen.peer.as_ref().is_some_and(turned_away) {
+            return failure(&Status::unauthorized("not a certificate of the node"));
+        }
         let fault = self.faults.lock().unwrap().pop_front();
         match fault {
             Some(Fault::Hang) => std::future::pending().await,

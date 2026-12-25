@@ -577,6 +577,86 @@ async fn a_refused_or_wrong_certificate_is_not_used() {
     assert_eq!(all.items.len(), 4);
 }
 
+/// The keys the requests for a signer are for, oldest request first, by their names.
+async fn keys_asked_for(cluster: &Cluster, signer: &str) -> Vec<(String, [u8; 48])> {
+    let fake = &cluster.server.api.fake;
+    let all = fake.list(&requests(), &ListOptions::default()).await;
+    let mut requests: Vec<Value> = all
+        .unwrap()
+        .items
+        .iter()
+        .map(|item| item.decode().unwrap())
+        .filter(|csr: &Value| csr["spec"]["signerName"] == signer)
+        .collect();
+    requests.sort_by_key(|csr| {
+        let revision = csr["metadata"]["resourceVersion"].as_str().unwrap();
+        revision.parse::<u64>().unwrap()
+    });
+    requests
+        .iter()
+        .map(|csr| {
+            let request = STANDARD.decode(csr["spec"]["request"].as_str().unwrap());
+            let request = v8s_apiserver::pki::inspect_request(&request.unwrap()).unwrap();
+            let name = csr["metadata"]["name"].as_str().unwrap();
+            (name.to_owned(), request.public_key().pin())
+        })
+        .collect()
+}
+
+const NODE_SIGNER: &str = "kubernetes.io/kube-apiserver-client-kubelet";
+
+#[tokio::test]
+async fn a_node_the_cluster_does_not_know_any_more_joins_again_with_its_key() {
+    let cluster = Cluster::start(Decision::Sign).await;
+    let join = cluster.join(Some(TOKEN), Some(cluster.pin()));
+    let joined = join.run().await.unwrap();
+    let file = cluster.state().join("client.pem");
+    let first = std::fs::read(&file).unwrap();
+
+    let turned_away = &cluster.server.api.turned_away;
+    turned_away
+        .lock()
+        .unwrap()
+        .push("system:node:n1".to_owned());
+    let client = joined.client.clone();
+    let rotation = tokio::spawn(joined.rotation.run());
+    let refused = client.list(&requests(), &ListOptions::default()).await;
+    assert_eq!(refused.unwrap_err().code, 401);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while std::fs::read(&file).unwrap() == first {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    turned_away.lock().unwrap().clear();
+
+    let asked = keys_asked_for(&cluster, NODE_SIGNER).await;
+    assert_eq!(asked.len(), 2);
+    assert_ne!(asked[0].0, asked[1].0);
+    assert_eq!(asked[0].1, asked[1].1);
+    rotation.abort();
+}
+
+#[tokio::test]
+async fn a_join_the_cluster_did_not_complete_goes_on_with_the_same_key() {
+    // Expired when it is issued.
+    let cluster = Cluster::start(Decision::SignBackdated(Duration::from_secs(700))).await;
+    let join = || cluster.join(Some(TOKEN), Some(cluster.pin())).run();
+    let failed = join().await.err().unwrap();
+    assert!(matches!(failed, JoinError::Issued(_)), "{failed}");
+    let state = cluster.state();
+    assert!(!state.join("client.pem").exists());
+    assert_eq!(mode(&state.join("client.key.held")), 0o600);
+
+    *cluster.decision.lock().unwrap() = Decision::Sign;
+    join().await.unwrap();
+    assert!(!state.join("client.key.held").exists());
+    let asked = keys_asked_for(&cluster, NODE_SIGNER).await;
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].1, asked[1].1);
+}
+
 fn slice_of(index: usize, server: &TestServer) -> Bytes {
     json!({
         "apiVersion": "discovery.k8s.io/v1",

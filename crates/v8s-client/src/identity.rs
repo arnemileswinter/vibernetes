@@ -6,6 +6,12 @@
 //! is used only if it certifies that key and names this node. Whether its authority is
 //! trusted is for those to say who are shown it.
 //!
+//! The cluster gives a node name to the key that joined first, and takes a certificate
+//! only while it knows the key. A node whose certificate it does not take any more, since
+//! that has expired or the cluster was restored from before the node joined, asks for
+//! another through its join token with the same key. The other certificates of a node
+//! follow its client certificate, so that the cluster knows all keys of a node or none.
+//!
 //! The cluster has an authority for the API server, one for what nodes serve and one for
 //! what clients present. All are published. A node keeps a copy of two: the server
 //! authorities to verify the API server with, the client authorities to verify the
@@ -35,7 +41,8 @@ use v8s_crypto::cert::{LeafSpec, TrustBundle, Usage, certifies, inspect};
 use v8s_crypto::key::PrivateKey;
 
 use crate::config::{
-    Credentials, Error, Server, Servers, Token, certificates_from_pem, private_key_from_pem, read,
+    Config, Credentials, Error, Server, Servers, Token, certificates_from_pem,
+    private_key_from_pem, read,
 };
 use crate::connection::jitter;
 use crate::http::HttpClient;
@@ -153,11 +160,23 @@ impl Issued {
     /// When to replace it: after 70 to 90 percent of its life, so that the nodes of a
     /// cluster set up together do not all ask at once.
     fn renewal(&self) -> i64 {
+        self.after(jitter(self.tenths_of_life(7), self.tenths_of_life(9)))
+    }
+
+    /// When to replace it if the client certificate, which it follows, was not replaced
+    /// by then.
+    fn latest_renewal(&self) -> i64 {
+        self.after(self.tenths_of_life(9))
+    }
+
+    fn tenths_of_life(&self, tenths: u64) -> Duration {
         let life = u64::try_from(self.not_after - self.not_before).unwrap_or(0);
-        let low = Duration::from_secs(life / 10 * 7);
-        let high = Duration::from_secs(life / 10 * 9);
+        Duration::from_secs(life / 10 * tenths)
+    }
+
+    fn after(&self, time: Duration) -> i64 {
         self.not_before
-            .saturating_add(i64::try_from(jitter(low, high).as_secs()).unwrap_or(i64::MAX))
+            .saturating_add(i64::try_from(time.as_secs()).unwrap_or(i64::MAX))
     }
 }
 
@@ -267,6 +286,26 @@ pub(crate) fn forget(dir: &Path, kind: Kind) {
     let _ = std::fs::remove_file(dir.join(kind.file()));
 }
 
+/// Where the key of a client certificate is kept that the cluster did not take.
+const SET_ASIDE: &str = "client.key.held";
+
+/// Drops the stored client certificate and keeps its key, to which the cluster may have
+/// given the node name.
+pub(crate) fn set_aside(dir: &Path) {
+    let (stored, aside) = (dir.join(Kind::Client.file()), dir.join(SET_ASIDE));
+    let _ = std::fs::rename(stored, aside);
+}
+
+/// The key [`set_aside`] kept.
+pub(crate) fn key_set_aside(dir: &Path) -> Result<Option<Arc<PrivateKey>>, Error> {
+    let path = dir.join(SET_ASIDE);
+    if !exists(&path)? {
+        return Ok(None);
+    }
+    let key = private_key_from_pem(&read(&path)?, &path)?;
+    Ok(Some(Arc::new(key)))
+}
+
 /// Whether a node has joined from `dir` before: it holds a client certificate.
 pub(crate) fn is_member(dir: &Path) -> bool {
     dir.join(Kind::Client.file()).is_file()
@@ -365,6 +404,9 @@ fn store(dir: &Path, kind: Kind, issued: &Issued) -> Result<(), Error> {
     }
     write_private(&dir.join(kind.file()), contents.as_bytes())?;
     let _ = std::fs::remove_file(dir.join(kind.pending_file()));
+    if kind == Kind::Client {
+        let _ = std::fs::remove_file(dir.join(SET_ASIDE));
+    }
     Ok(())
 }
 
@@ -498,14 +540,20 @@ async fn issued(client: &dyn Client, name: &str, mut object: Object) -> Result<V
     }
 }
 
-/// Asks for a certificate, waits for it and stores it.
+/// Asks for a certificate, waits for it and stores it: for the key the node `held`, or
+/// else for a new one.
 pub(crate) async fn request(
     client: &dyn Client,
     dir: &Path,
     kind: Kind,
     node: &Node,
+    held: Option<Arc<PrivateKey>>,
 ) -> Result<Issued, JoinError> {
-    let key = pending_key(dir, kind)?;
+    let is_new = held.is_none();
+    let key = match held {
+        Some(key) => key,
+        None => Arc::new(pending_key(dir, kind)?),
+    };
     let (user, group) = node.subject(kind);
     let dns_names = match kind {
         Kind::Client | Kind::Network => Vec::new(),
@@ -523,7 +571,11 @@ pub(crate) async fn request(
         ip_addresses,
     };
     let der = v8s_crypto::csr::create(&spec, &key).map_err(Error::from)?;
-    let name = request_name(&key);
+    let mut name = request_name(&key);
+    if !is_new {
+        // The request the key had its last certificate from may still be there.
+        let _ = write!(name, "-{}", now());
+    }
     let body = json!({
         "apiVersion": "certificates.k8s.io/v1",
         "kind": "CertificateSigningRequest",
@@ -553,7 +605,9 @@ pub(crate) async fn request(
 
     let abandon = |error: JoinError| {
         // The next attempt starts over with a new key and so a new request.
-        let _ = std::fs::remove_file(dir.join(kind.pending_file()));
+        if is_new {
+            let _ = std::fs::remove_file(dir.join(kind.pending_file()));
+        }
         error
     };
     let certificate = match issued(client, &name, object).await {
@@ -565,8 +619,8 @@ pub(crate) async fn request(
     };
     let chain = certificates_from_pem(&certificate, Path::new("issued certificate"))
         .map_err(|e| abandon(JoinError::Issued(e.to_string())))?;
-    let issued = accept(chain, Arc::new(key), kind, node)
-        .map_err(|reason| abandon(JoinError::Issued(reason)))?;
+    let issued =
+        accept(chain, key, kind, node).map_err(|reason| abandon(JoinError::Issued(reason)))?;
     store(dir, kind, &issued)?;
     Ok(issued)
 }
@@ -584,10 +638,12 @@ pub struct Rotation {
     pub(crate) dir: PathBuf,
     pub(crate) node: Node,
     pub(crate) current: Issued,
-    /// What to fall back on should the client certificate expire unrenewed.
+    /// What to fall back on should the cluster not take the client certificate any more.
     pub(crate) token: Option<Token>,
     pub(crate) token_file: Option<PathBuf>,
     pub(crate) serving: tokio::sync::watch::Sender<Option<ServingCertificate>>,
+    /// Told of every new client certificate; the others follow it.
+    pub(crate) renewed: tokio::sync::watch::Sender<()>,
     /// Whom the node's own endpoint lets in: the kept client authorities, then the
     /// published ones.
     pub(crate) client_trust: tokio::sync::watch::Sender<TrustBundle>,
@@ -611,6 +667,31 @@ pub struct Rotation {
 pub(crate) struct Published {
     pub(crate) client: TrustBundle,
     pub(crate) server: Option<TrustBundle>,
+}
+
+/// Whether the cluster does not take the credentials of `client`. One that does not
+/// answer has not said so.
+async fn is_turned_away(client: &HttpClient) -> bool {
+    let answer = bundle(client, Authorities::Client.bundle()).await;
+    matches!(answer, Err(JoinError::Api(status)) if status.code == 401)
+}
+
+/// Resolves when the cluster stops taking the credentials of `client`.
+async fn turned_away(client: &HttpClient) {
+    loop {
+        client.unauthorized().await;
+        // The answer may have been to credentials that were replaced since.
+        if is_turned_away(client).await {
+            return;
+        }
+    }
+}
+
+/// Between two attempts to get a certificate: a refusal is not reconsidered within
+/// seconds.
+async fn pause(failures: u32) {
+    let pause = jitter(Duration::from_secs(15), Duration::from_secs(30));
+    tokio::time::sleep(pause * failures.min(10)).await;
 }
 
 async fn sleep_until(deadline: i64) {
@@ -737,47 +818,111 @@ impl Rotation {
         }
     }
 
-    async fn renew(&self, kind: Kind, expires: Option<i64>) -> Issued {
+    async fn renew(&self, kind: Kind) -> Issued {
         let mut failures = 0u32;
         loop {
-            if kind == Kind::Client
-                && expires.is_some_and(|expires| now() >= expires)
-                && let Some(token) = self.current_token()
-            {
-                self.client.set_credentials(Credentials::Token(token));
-            }
-            match request(&self.client, &self.dir, kind, &self.node).await {
+            match request(&self.client, &self.dir, kind, &self.node, None).await {
                 Ok(issued) => return issued,
                 Err(error) => {
                     failures += 1;
                     tracing::warn!(%error, signer = kind.signer_name(), "no certificate yet");
-                    match kind {
-                        Kind::Client => crate::metrics::client_certificate_not_renewed(),
-                        Kind::Serving => crate::metrics::serving_certificate_not_renewed(),
-                        Kind::Network => {}
+                    if kind == Kind::Serving {
+                        crate::metrics::serving_certificate_not_renewed();
                     }
-                    // A refusal is not reconsidered within seconds.
-                    let pause = jitter(Duration::from_secs(15), Duration::from_secs(30));
-                    tokio::time::sleep(pause * failures.min(10)).await;
+                    pause(failures).await;
                 }
             }
+        }
+    }
+
+    /// Asks through a join token for a certificate over the key the node has.
+    async fn readmission(&self, token: Token, current: &Issued) -> Result<Issued, JoinError> {
+        let trust = TrustBundle::clone(&self.client.trust());
+        let server = self.client.server().clone();
+        let mut config = Config::new(server, trust, Credentials::Token(token));
+        config.servers = Some(self.servers.clone());
+        let client = HttpClient::new(config)?;
+        let key = Some(current.key.clone());
+        request(&client, &self.dir, Kind::Client, &self.node, key).await
+    }
+
+    /// The next client certificate: asked for as the node with a new key or, once the
+    /// cluster does not take the current one, through the join token. `None` when it
+    /// takes the current one after all.
+    async fn renew_client(&self, current: &Issued, mut refused: bool) -> Option<Issued> {
+        let mut failures = 0u32;
+        loop {
+            let expired = now() >= current.not_after;
+            let token = if refused || expired {
+                self.current_token()
+            } else {
+                None
+            };
+            let asked = match token {
+                Some(token) => self.readmission(token, current).await,
+                None => request(&self.client, &self.dir, Kind::Client, &self.node, None).await,
+            };
+            let error = match asked {
+                Ok(issued) => return Some(issued),
+                Err(error) => error,
+            };
+            failures += 1;
+            crate::metrics::client_certificate_not_renewed();
+            tracing::warn!(%error, signer = Kind::Client.signer_name(), "no certificate yet");
+            pause(failures).await;
+            if refused && !expired && !is_turned_away(&self.client).await {
+                return None;
+            }
+            refused |= matches!(&error, JoinError::Api(status) if status.code == 401);
         }
     }
 
     async fn client_certificate(&self) {
         let mut current = self.current.clone();
         crate::metrics::client_certificate(current.not_after);
-        tokio::select! {
-            () = sleep_until(current.renewal()) => {}
-            () = self.superseded(Kind::Client, &current) => {}
-        }
+        let mut is_first = true;
         loop {
+            let renewal = current.renewal();
+            let refused = tokio::select! {
+                () = sleep_until(renewal) => false,
+                () = self.superseded(Kind::Client, &current), if is_first => false,
+                () = turned_away(&self.client) => true,
+            };
+            if refused {
+                tracing::error!(
+                    "the cluster does not take this node's certificate any more: the node is \
+                     revoked, its name was given to another machine, or the cluster was \
+                     restored from before it joined. Asking for another through the join token"
+                );
+            }
             // The old certificate stays in use and on disk until the new one is stored.
-            current = self.renew(Kind::Client, Some(current.not_after)).await;
+            let Some(issued) = self.renew_client(&current, refused).await else {
+                continue;
+            };
+            current = issued;
+            is_first = false;
             self.client.set_credentials(current.credentials());
             crate::metrics::client_certificate(current.not_after);
+            self.renewed.send_replace(());
             tracing::info!("client certificate renewed");
-            sleep_until(current.renewal()).await;
+        }
+    }
+
+    /// Resolves when a certificate that follows the client certificate is to be replaced.
+    async fn is_due(
+        &self,
+        kind: Kind,
+        current: &Issued,
+        is_first: bool,
+        renewed: &mut tokio::sync::watch::Receiver<()>,
+    ) {
+        tokio::select! {
+            () = sleep_until(current.latest_renewal()) => {}
+            () = self.superseded(kind, current), if is_first => {}
+            Ok(()) = renewed.changed() => {
+                // The certificates of a node are not all asked for at once.
+                tokio::time::sleep(jitter(Duration::from_secs(1), Duration::from_secs(5))).await;
+            }
         }
     }
 
@@ -785,10 +930,11 @@ impl Rotation {
         let stored = load(&self.dir, Kind::Serving, &self.node)
             .ok()
             .flatten()
-            .filter(|stored| stored.is_valid_at(now()) && now() < stored.renewal());
+            .filter(|stored| stored.is_valid_at(now()) && now() < stored.latest_renewal());
+        let mut renewed = self.renewed.subscribe();
         let mut current = match stored {
             Some(stored) => stored,
-            None => self.renew(Kind::Serving, None).await,
+            None => self.renew(Kind::Serving).await,
         };
         let serve = |issued: &Issued| {
             self.serving.send_replace(Some(ServingCertificate {
@@ -797,29 +943,30 @@ impl Rotation {
             }));
         };
         serve(&current);
-        tokio::select! {
-            () = sleep_until(current.renewal()) => {}
-            () = self.superseded(Kind::Serving, &current) => {}
-        }
+        let mut is_first = true;
         loop {
-            current = self.renew(Kind::Serving, None).await;
+            self.is_due(Kind::Serving, &current, is_first, &mut renewed)
+                .await;
+            is_first = false;
+            current = self.renew(Kind::Serving).await;
             tracing::info!("serving certificate renewed");
             serve(&current);
-            sleep_until(current.renewal()).await;
         }
     }
 
     async fn network_certificate(&self) {
         let mut current = self.network_current.clone();
-        tokio::select! {
-            () = sleep_until(current.renewal()) => {}
-            () = self.superseded(Kind::Network, &current) => {}
-        }
+        let mut renewed = self.renewed.subscribe();
+        let mut is_first = true;
         loop {
-            current = self.renew(Kind::Network, None).await;
+            tokio::select! {
+                () = self.is_due(Kind::Network, &current, is_first, &mut renewed) => {}
+                () = turned_away(&self.network) => {}
+            }
+            is_first = false;
+            current = self.renew(Kind::Network).await;
             self.network.set_credentials(current.credentials());
             tracing::info!("network client certificate renewed");
-            sleep_until(current.renewal()).await;
         }
     }
 

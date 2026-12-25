@@ -166,6 +166,8 @@ struct Inner {
     user_agent: HeaderValue,
     on_warning: WarningHook,
     credentials: Mutex<Arc<Credentials>>,
+    /// Told of every answer of 401.
+    unauthorized: tokio::sync::Notify,
     state: tokio::sync::Mutex<State>,
     watch_list_unsupported: AtomicBool,
 }
@@ -537,6 +539,9 @@ impl Inner {
     /// Counts the answers of 503 in a row. A server that gives nothing else is left for
     /// the next one and tried last for a while: it accepts connections, and does not serve.
     async fn observe(&self, id: u64, status: StatusCode) {
+        if status == StatusCode::UNAUTHORIZED {
+            self.unauthorized.notify_one();
+        }
         if status != StatusCode::SERVICE_UNAVAILABLE {
             self.unavailable.store(0, Ordering::Relaxed);
             return;
@@ -841,6 +846,7 @@ impl HttpClient {
                 user_agent,
                 on_warning,
                 credentials: Mutex::new(Arc::new(config.credentials)),
+                unauthorized: tokio::sync::Notify::new(),
                 state: tokio::sync::Mutex::new(State::default()),
                 watch_list_unsupported: AtomicBool::new(false),
             }),
@@ -855,6 +861,11 @@ impl HttpClient {
             .credentials
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(credentials);
+    }
+
+    /// Resolves once a server did not take the credentials, those of now or of before.
+    pub(crate) async fn unauthorized(&self) {
+        self.inner.unauthorized.notified().await;
     }
 
     #[must_use]

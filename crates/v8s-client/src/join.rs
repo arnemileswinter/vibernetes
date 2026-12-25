@@ -344,7 +344,9 @@ impl Join {
             ip_addresses: self.node_ips,
         };
         let token = self.token.map(|token| token.token);
-        let stored = identity::load(&self.dir, Kind::Client, &node)?
+        let held = identity::load(&self.dir, Kind::Client, &node)?;
+        let stored = held
+            .clone()
             .filter(|stored| stored.is_valid_at(identity::now()));
         let credentials = match (&stored, &token) {
             (Some(stored), _) => stored.credentials(),
@@ -361,7 +363,13 @@ impl Join {
         let current = match stored {
             Some(stored) => stored,
             None => {
-                let issued = identity::request(&client, &self.dir, Kind::Client, &node).await?;
+                // The name belongs to the key the node joined with.
+                let key = match held {
+                    Some(held) => Some(held.key),
+                    None => identity::key_set_aside(&self.dir)?,
+                };
+                let issued =
+                    identity::request(&client, &self.dir, Kind::Client, &node, key).await?;
                 client.set_credentials(issued.credentials());
                 tracing::info!(node = node.name, "joined the cluster");
                 issued
@@ -392,7 +400,7 @@ impl Join {
                 let client_trust = match asked {
                     Ok(trust) => trust,
                     Err(error) if fresh => {
-                        identity::forget(&self.dir, Kind::Client);
+                        identity::set_aside(&self.dir);
                         return Err(JoinError::Issued(format!(
                             "the cluster does not accept it: {error}"
                         )));
@@ -424,7 +432,8 @@ impl Join {
         let network_current = match stored {
             Some(stored) => stored,
             None => {
-                let issued = identity::request(&client, &self.dir, Kind::Network, &node).await?;
+                let issued =
+                    identity::request(&client, &self.dir, Kind::Network, &node, None).await?;
                 // As with the node's own: one the cluster does not accept is not kept.
                 if let Err(error) =
                     client_trust.verify(&issued.chain[..], Usage::Client, identity::now())
@@ -457,6 +466,7 @@ impl Join {
                 token,
                 token_file: self.token_file,
                 serving: tokio::sync::watch::Sender::new(None),
+                renewed: tokio::sync::watch::Sender::new(()),
             },
             client,
             authority_file,

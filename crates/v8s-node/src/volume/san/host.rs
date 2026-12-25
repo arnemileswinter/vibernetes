@@ -35,6 +35,15 @@ pub(super) struct Output {
     pub text: String,
 }
 
+/// How a service manager tells a process of files passed to it, which are not for the
+/// programs it runs.
+const PASSED_FILES: [&str; 4] = [
+    "LISTEN_PID",
+    "LISTEN_PIDFDID",
+    "LISTEN_FDS",
+    "LISTEN_FDNAMES",
+];
+
 impl Output {
     /// What the program printed if it succeeded, else an error about `what`.
     pub(super) fn checked(self, what: impl Into<String>) -> Result<String, SanError> {
@@ -84,6 +93,9 @@ impl Host {
         };
         let mut command = tokio::process::Command::new(path);
         command.args(args).stdin(Stdio::null()).kill_on_drop(true);
+        for variable in PASSED_FILES {
+            command.env_remove(variable);
+        }
         let output = match limit {
             Some(limit) => tokio::time::timeout(limit, command.output())
                 .await

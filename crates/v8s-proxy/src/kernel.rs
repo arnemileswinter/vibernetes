@@ -1,0 +1,245 @@
+//! A model of the kernel's side of nft for tests: it applies transactions with the
+//! kernel's all-or-nothing semantics and refuses what the kernel refuses (dangling
+//! references, deleting what is in use, conflicting redefinitions).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use v8s_api::client::BoxFuture;
+
+use crate::nft::{Nft, NftError};
+use crate::ruleset::{self, Family, Name, Op, Rule, Ruleset, Set, Stmt, Verdict, VerdictMap};
+
+#[derive(Default)]
+pub struct Kernel {
+    pub tables: BTreeMap<Family, Ruleset>,
+    /// Every transaction received, as nft would read it.
+    pub scripts: Vec<String>,
+    /// Transactions to refuse before accepting again.
+    pub failures: usize,
+}
+
+fn chain_refs(rule: &Rule) -> impl Iterator<Item = &Name> {
+    rule.stmts.iter().flat_map(|stmt| match stmt {
+        Stmt::Jump(chain) | Stmt::Goto(chain) => std::slice::from_ref(chain),
+        Stmt::GotoRandom(chains) => chains.as_slice(),
+        _ => &[],
+    })
+}
+
+fn map_refs(rule: &Rule) -> impl Iterator<Item = &Name> {
+    rule.stmts.iter().filter_map(|stmt| match stmt {
+        Stmt::DispatchDest(map) | Stmt::DispatchPort(map) => Some(map),
+        _ => None,
+    })
+}
+
+fn chain_in_use(table: &Ruleset, name: &Name) -> bool {
+    table
+        .chains
+        .values()
+        .flat_map(|chain| &chain.rules)
+        .any(|rule| chain_refs(rule).any(|chain| chain == name))
+        || table
+            .maps
+            .values()
+            .flat_map(|map| map.elements.values())
+            .any(|entry| entry.verdict == Verdict::Goto(name.clone()))
+}
+
+fn apply(
+    table: &mut Option<Ruleset>,
+    family: Family,
+    mark: u32,
+    op: &Op<'_>,
+) -> Result<(), String> {
+    if matches!(op, Op::AddTable) {
+        table.get_or_insert_with(|| Ruleset::new(family, mark));
+        return Ok(());
+    }
+    if matches!(op, Op::DeleteTable) {
+        return table
+            .take()
+            .map(|_| ())
+            .ok_or_else(|| "no table".to_owned());
+    }
+    let t = table.as_mut().ok_or("no table")?;
+    let missing = |what: &str, name: &Name| format!("{what} {name} does not exist");
+    match op {
+        Op::AddTable | Op::DeleteTable => {}
+        Op::FlushTable => t.chains.values_mut().for_each(|chain| chain.rules.clear()),
+        Op::AddChain(name, base) => {
+            let chain = t
+                .chains
+                .entry((*name).clone())
+                .or_insert_with(|| ruleset::Chain {
+                    base: *base,
+                    rules: Vec::new(),
+                });
+            if chain.base != *base {
+                return Err(format!("chain {name} exists with another hook"));
+            }
+        }
+        Op::FlushChain(name) => {
+            t.chains
+                .get_mut(*name)
+                .ok_or_else(|| missing("chain", name))?
+                .rules
+                .clear();
+        }
+        Op::DeleteChain(name) => {
+            if chain_in_use(t, name) {
+                return Err(format!("chain {name} is in use"));
+            }
+            t.chains
+                .remove(*name)
+                .ok_or_else(|| missing("chain", name))?;
+        }
+        Op::AddRule(name, rule) => {
+            if let Some(chain) = chain_refs(rule).find(|c| !t.chains.contains_key(*c)) {
+                return Err(missing("chain", chain));
+            }
+            if let Some(set) = rule.sets().find(|s| !t.sets.contains_key(*s)) {
+                return Err(missing("set", set));
+            }
+            if let Some(map) = map_refs(rule).find(|m| !t.maps.contains_key(*m)) {
+                return Err(missing("map", map));
+            }
+            t.chains
+                .get_mut(*name)
+                .ok_or_else(|| missing("chain", name))?
+                .rules
+                .push((*rule).clone());
+        }
+        Op::AddSet(name, kind) => {
+            let set = t
+                .sets
+                .entry((*name).clone())
+                .or_insert_with(|| Set::new(*kind));
+            if set.kind != *kind {
+                return Err(format!("set {name} exists with another definition"));
+            }
+        }
+        Op::FlushSet(name) => {
+            t.sets
+                .get_mut(*name)
+                .ok_or_else(|| missing("set", name))?
+                .elements
+                .clear();
+        }
+        Op::DeleteSet(name) => {
+            let in_use = t
+                .chains
+                .values()
+                .flat_map(|chain| &chain.rules)
+                .any(|rule| rule.sets().any(|set| set == *name));
+            if in_use {
+                return Err(format!("set {name} is in use"));
+            }
+            t.sets.remove(*name).ok_or_else(|| missing("set", name))?;
+        }
+        Op::AddMap(name, kind) => {
+            let map = t
+                .maps
+                .entry((*name).clone())
+                .or_insert_with(|| VerdictMap::new(*kind));
+            if map.kind != *kind {
+                return Err(format!("map {name} exists with another definition"));
+            }
+        }
+        Op::FlushMap(name) => {
+            t.maps
+                .get_mut(*name)
+                .ok_or_else(|| missing("map", name))?
+                .elements
+                .clear();
+        }
+        Op::AddSetElements(name, keys) => {
+            let set = t.sets.get_mut(*name).ok_or_else(|| missing("set", name))?;
+            set.elements.extend(keys.iter().map(|key| **key));
+        }
+        Op::DeleteSetElements(name, keys) => {
+            let set = t.sets.get_mut(*name).ok_or_else(|| missing("set", name))?;
+            for key in keys {
+                if !set.elements.remove(*key) {
+                    return Err(format!("no element {key} in {name}"));
+                }
+            }
+        }
+        Op::AddMapElements(name, entries) => {
+            for (key, entry) in entries {
+                if let Verdict::Goto(chain) = &entry.verdict
+                    && !t.chains.contains_key(chain)
+                {
+                    return Err(missing("chain", chain));
+                }
+                let map = t.maps.get_mut(*name).ok_or_else(|| missing("map", name))?;
+                if let Some(existing) = map.elements.insert(**key, (*entry).clone())
+                    && existing != **entry
+                {
+                    return Err(format!("element {key} exists in {name}"));
+                }
+            }
+        }
+        Op::DeleteMapElements(name, keys) => {
+            let map = t.maps.get_mut(*name).ok_or_else(|| missing("map", name))?;
+            for key in keys {
+                if map.elements.remove(*key).is_none() {
+                    return Err(format!("no element {key} in {name}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Kernel {
+    pub fn run(&mut self, family: Family, mark: u32, ops: &[Op<'_>]) -> Result<(), String> {
+        self.scripts.push(ruleset::render(family, mark, ops));
+        if self.failures > 0 {
+            self.failures -= 1;
+            return Err("injected failure".to_owned());
+        }
+        let mut table = self.tables.get(&family).cloned();
+        for op in ops {
+            apply(&mut table, family, mark, op).map_err(|error| format!("{op:?}: {error}"))?;
+        }
+        match table {
+            Some(table) => self.tables.insert(family, table),
+            None => self.tables.remove(&family),
+        };
+        Ok(())
+    }
+
+    /// The table without the chains that were emptied and await deletion.
+    pub fn table(&self, family: Family) -> Ruleset {
+        let mut table = self.tables[&family].clone();
+        let unused: Vec<Name> = table
+            .chains
+            .iter()
+            .filter(|(name, chain)| {
+                chain.rules.is_empty() && chain.base.is_none() && !chain_in_use(&table, name)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in unused {
+            table.chains.remove(&name);
+        }
+        table
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct FakeNft(pub Arc<Mutex<Kernel>>);
+
+impl Nft for FakeNft {
+    fn run<'a>(
+        &'a mut self,
+        family: Family,
+        mark: u32,
+        ops: &'a [Op<'a>],
+    ) -> BoxFuture<'a, Result<(), NftError>> {
+        let result = self.0.lock().unwrap().run(family, mark, ops);
+        Box::pin(async move { result.map_err(NftError::Rejected) })
+    }
+}

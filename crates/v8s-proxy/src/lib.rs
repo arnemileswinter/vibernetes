@@ -1,1 +1,28 @@
-//! Service proxy (nftables).
+//! Service proxy: the node's dataplane for Services, in nftables.
+//!
+//! [`run`] follows Services, EndpointSlices, this node's Node object and the ServiceCIDRs
+//! through the API client and keeps one nftables table per address family, named
+//! `v8s-proxy`, equal to what they ask for. [`Status`] is how the rest of the agent sees
+//! the proxy's health and counters.
+
+mod cache;
+mod conntrack;
+mod endpoints;
+mod healthcheck;
+mod nft;
+mod plan;
+mod proxy;
+mod ruleset;
+mod status;
+mod transaction;
+
+#[cfg(test)]
+mod kernel;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod trace;
+
+pub use self::proxy::{ConfigError, NodePortAddresses, ProxyConfig, Shutdown, run};
+pub use self::ruleset::Cidr;
+pub use self::status::{Health, Metrics, Status};

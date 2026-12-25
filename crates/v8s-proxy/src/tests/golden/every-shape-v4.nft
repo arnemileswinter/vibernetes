@@ -1,0 +1,84 @@
+add table ip v8s-proxy
+delete table ip v8s-proxy
+add table ip v8s-proxy
+add chain ip v8s-proxy cluster-ips-check
+add chain ip v8s-proxy endpoint-ns5/svc5/tcp/p80__10.180.0.3/80
+add chain ip v8s-proxy external-ns2/svc2/tcp/p80
+add chain ip v8s-proxy external-ns3/svc3/tcp/p80
+add chain ip v8s-proxy external-ns4/svc4/tcp/p80
+add chain ip v8s-proxy external-ns5/svc5/tcp/p80
+add chain ip v8s-proxy filter-forward { type filter hook forward priority 0 ; }
+add chain ip v8s-proxy filter-input { type filter hook input priority 0 ; }
+add chain ip v8s-proxy filter-output { type filter hook output priority 0 ; }
+add chain ip v8s-proxy filter-output-pre-dnat { type filter hook output priority -110 ; }
+add chain ip v8s-proxy filter-prerouting-pre-dnat { type filter hook prerouting priority -110 ; }
+add chain ip v8s-proxy firewall-check
+add chain ip v8s-proxy firewall-ns5/svc5/tcp/p80
+add chain ip v8s-proxy masquerading
+add chain ip v8s-proxy nat-output { type nat hook output priority -100 ; }
+add chain ip v8s-proxy nat-postrouting { type nat hook postrouting priority 100 ; }
+add chain ip v8s-proxy nat-prerouting { type nat hook prerouting priority -100 ; }
+add chain ip v8s-proxy nodeport-endpoints-check
+add chain ip v8s-proxy reject-chain
+add chain ip v8s-proxy service-endpoints-check
+add chain ip v8s-proxy service-ns1/svc1/tcp/p80
+add chain ip v8s-proxy service-ns2/svc2/tcp/p80
+add chain ip v8s-proxy service-ns3/svc3/tcp/p80
+add chain ip v8s-proxy service-ns4/svc4/tcp/p80
+add chain ip v8s-proxy service-ns5/svc5/tcp/p80
+add chain ip v8s-proxy services
+add set ip v8s-proxy affinity-ns5/svc5/tcp/p80__10.180.0.3/80 { type ipv4_addr ; flags dynamic,timeout ; timeout 10800s ; }
+add set ip v8s-proxy cluster-ips { type ipv4_addr ; }
+add element ip v8s-proxy cluster-ips { 172.30.0.41, 172.30.0.42, 172.30.0.43, 172.30.0.44, 172.30.0.45, 172.30.0.46 }
+add set ip v8s-proxy hairpin-connections { type ipv4_addr . ipv4_addr . inet_proto . inet_service ; }
+add element ip v8s-proxy hairpin-connections { 10.180.0.1 . 10.180.0.1 . tcp . 80, 10.180.0.3 . 10.180.0.3 . tcp . 80, 10.180.0.5 . 10.180.0.5 . tcp . 80 }
+add map ip v8s-proxy firewall-ips { type ipv4_addr . inet_proto . inet_service : verdict ; }
+add element ip v8s-proxy firewall-ips { 5.6.7.8 . tcp . 80 : goto firewall-ns5/svc5/tcp/p80 }
+add map ip v8s-proxy no-endpoint-nodeports { type inet_proto . inet_service : verdict ; }
+add element ip v8s-proxy no-endpoint-nodeports { tcp . 3001 comment "ns2/svc2:p80" : drop }
+add map ip v8s-proxy no-endpoint-services { type ipv4_addr . inet_proto . inet_service : verdict ; }
+add element ip v8s-proxy no-endpoint-services { 1.2.3.4 . tcp . 80 comment "ns2/svc2:p80" : drop, 172.30.0.46 . tcp . 80 comment "ns6/svc6:p80" : goto reject-chain, 192.168.99.22 . tcp . 80 comment "ns2/svc2:p80" : drop }
+add map ip v8s-proxy service-ips { type ipv4_addr . inet_proto . inet_service : verdict ; }
+add element ip v8s-proxy service-ips { 1.2.3.4 . tcp . 80 : goto external-ns2/svc2/tcp/p80, 5.6.7.8 . tcp . 80 : goto external-ns5/svc5/tcp/p80, 172.30.0.41 . tcp . 80 : goto service-ns1/svc1/tcp/p80, 172.30.0.42 . tcp . 80 : goto service-ns2/svc2/tcp/p80, 172.30.0.43 . tcp . 80 : goto service-ns3/svc3/tcp/p80, 172.30.0.44 . tcp . 80 : goto service-ns4/svc4/tcp/p80, 172.30.0.45 . tcp . 80 : goto service-ns5/svc5/tcp/p80, 192.168.99.22 . tcp . 80 : goto external-ns2/svc2/tcp/p80, 192.168.99.33 . tcp . 80 : goto external-ns4/svc4/tcp/p80 }
+add map ip v8s-proxy service-nodeports { type inet_proto . inet_service : verdict ; }
+add element ip v8s-proxy service-nodeports { tcp . 3001 : goto external-ns2/svc2/tcp/p80, tcp . 3002 : goto external-ns5/svc5/tcp/p80, tcp . 3003 : goto external-ns3/svc3/tcp/p80 }
+add rule ip v8s-proxy cluster-ips-check ip daddr @cluster-ips reject comment "Reject traffic to invalid ports of ClusterIPs"
+add rule ip v8s-proxy cluster-ips-check ip daddr { 172.30.0.0/16 } drop comment "Drop traffic to unallocated ClusterIPs"
+add rule ip v8s-proxy endpoint-ns5/svc5/tcp/p80__10.180.0.3/80 update @affinity-ns5/svc5/tcp/p80__10.180.0.3/80 { ip saddr }
+add rule ip v8s-proxy endpoint-ns5/svc5/tcp/p80__10.180.0.3/80 meta l4proto tcp dnat to 10.180.0.3:80
+add rule ip v8s-proxy external-ns2/svc2/tcp/p80 ip saddr 10.0.0.0/8 goto service-ns2/svc2/tcp/p80 comment "short-circuit pod traffic"
+add rule ip v8s-proxy external-ns2/svc2/tcp/p80 fib saddr type local mark set mark or 0x4000 comment "masquerade local traffic"
+add rule ip v8s-proxy external-ns2/svc2/tcp/p80 fib saddr type local goto service-ns2/svc2/tcp/p80 comment "short-circuit local traffic"
+add rule ip v8s-proxy external-ns3/svc3/tcp/p80 mark set mark or 0x4000 comment "masquerade"
+add rule ip v8s-proxy external-ns3/svc3/tcp/p80 goto service-ns3/svc3/tcp/p80
+add rule ip v8s-proxy external-ns4/svc4/tcp/p80 mark set mark or 0x4000 comment "masquerade"
+add rule ip v8s-proxy external-ns4/svc4/tcp/p80 goto service-ns4/svc4/tcp/p80
+add rule ip v8s-proxy external-ns5/svc5/tcp/p80 mark set mark or 0x4000 comment "masquerade"
+add rule ip v8s-proxy external-ns5/svc5/tcp/p80 goto service-ns5/svc5/tcp/p80
+add rule ip v8s-proxy filter-forward ct state new jump service-endpoints-check
+add rule ip v8s-proxy filter-forward ct state new jump cluster-ips-check
+add rule ip v8s-proxy filter-input ct state new jump nodeport-endpoints-check
+add rule ip v8s-proxy filter-input ct state new jump service-endpoints-check
+add rule ip v8s-proxy filter-output ct state new jump service-endpoints-check
+add rule ip v8s-proxy filter-output ct state new jump cluster-ips-check
+add rule ip v8s-proxy filter-output-pre-dnat ct state new jump firewall-check
+add rule ip v8s-proxy filter-prerouting-pre-dnat ct state new jump firewall-check
+add rule ip v8s-proxy firewall-check ip daddr . meta l4proto . th dport vmap @firewall-ips
+add rule ip v8s-proxy firewall-ns5/svc5/tcp/p80 ip saddr != { 203.0.113.0/25 } drop
+add rule ip v8s-proxy masquerading mark and 0x4000 != 0 mark set mark xor 0x4000 masquerade fully-random
+add rule ip v8s-proxy masquerading ct status dnat ip saddr . ip daddr . meta l4proto . th dport @hairpin-connections masquerade fully-random
+add rule ip v8s-proxy nat-output jump services
+add rule ip v8s-proxy nat-postrouting jump masquerading
+add rule ip v8s-proxy nat-prerouting jump services
+add rule ip v8s-proxy nodeport-endpoints-check ip daddr { 192.168.0.2 } meta l4proto . th dport vmap @no-endpoint-nodeports
+add rule ip v8s-proxy reject-chain reject
+add rule ip v8s-proxy service-endpoints-check ip daddr . meta l4proto . th dport vmap @no-endpoint-services
+add rule ip v8s-proxy service-ns1/svc1/tcp/p80 meta l4proto tcp dnat to 10.180.0.1:80
+add rule ip v8s-proxy service-ns2/svc2/tcp/p80 meta l4proto tcp dnat to 10.180.0.2:80
+add rule ip v8s-proxy service-ns3/svc3/tcp/p80 meta l4proto tcp dnat to 10.180.0.3:80
+add rule ip v8s-proxy service-ns4/svc4/tcp/p80 meta l4proto tcp dnat ip addr . port to numgen random mod 2 map { 0 : 10.180.0.4 . 80, 1 : 10.180.0.5 . 80 }
+add rule ip v8s-proxy service-ns5/svc5/tcp/p80 ip saddr @affinity-ns5/svc5/tcp/p80__10.180.0.3/80 goto endpoint-ns5/svc5/tcp/p80__10.180.0.3/80
+add rule ip v8s-proxy service-ns5/svc5/tcp/p80 numgen random mod 1 vmap { 0 : goto endpoint-ns5/svc5/tcp/p80__10.180.0.3/80 }
+add rule ip v8s-proxy services ip daddr @cluster-ips ip saddr != 10.0.0.0/8 mark set mark or 0x4000 comment "masquerade clusterIP traffic from outside cluster"
+add rule ip v8s-proxy services ip daddr . meta l4proto . th dport vmap @service-ips
+add rule ip v8s-proxy services fib daddr type local ip daddr != 127.0.0.0/8 ip daddr { 192.168.0.2 } meta l4proto . th dport vmap @service-nodeports

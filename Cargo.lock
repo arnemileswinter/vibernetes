@@ -1889,6 +1889,16 @@ dependencies = [
 [[package]]
 name = "v8s-proxy"
 version = "0.0.0"
+dependencies = [
+ "bytes",
+ "rustix",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "v8s-api",
+]
 
 [[package]]
 name = "v8s-scheduler"

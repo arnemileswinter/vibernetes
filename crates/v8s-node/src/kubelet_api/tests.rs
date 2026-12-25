@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1237,6 +1237,8 @@ async fn authorization_fails_closed_when_the_api_server_cannot_be_asked() {
 
 struct Host {
     logs: PathBuf,
+    /// Makes the health check panic, as a fault in a handler would.
+    faulty: AtomicBool,
 }
 
 impl PodHost for Host {
@@ -1290,6 +1292,7 @@ impl PodHost for Host {
     }
 
     fn health(&self) -> Result<(), String> {
+        assert!(!self.faulty.load(Ordering::Relaxed), "a fault in the handler");
         Ok(())
     }
 }
@@ -1360,6 +1363,7 @@ struct Rig {
     address: std::net::SocketAddr,
     streaming: TcpListener,
     runtime: Arc<Runtime>,
+    host: Arc<Host>,
     _logs: TempDir,
 }
 
@@ -1408,8 +1412,9 @@ async fn rig(caller: &'static str) -> Rig {
     settings.flags = [("node-name".to_owned(), "node-a".to_owned())].into();
     let host = Arc::new(Host {
         logs: logs.0.clone(),
+        faulty: AtomicBool::new(false),
     });
-    let api = KubeletApi::new(host, runtime.clone(), reviews, settings);
+    let api = KubeletApi::new(host.clone(), runtime.clone(), reviews, settings);
     let source = Arc::new(crate::metrics::tests::Fixed::default());
     api.serve_metrics(Arc::new(crate::metrics::Endpoints::new("node-a", source)));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1426,6 +1431,7 @@ async fn rig(caller: &'static str) -> Rig {
         address,
         streaming,
         runtime,
+        host,
         _logs: logs,
     }
 }
@@ -1989,4 +1995,61 @@ async fn serves_the_log_directory_and_nothing_outside_it() {
 fn the_log_directory_is_not_served_unless_asked_for() {
     let settings = Settings::new(&crate::Config::new("node-a", Vec::new()));
     assert_eq!(settings.system_logs, None);
+}
+
+#[tokio::test]
+async fn handler_that_panics_costs_its_request_and_nothing_else() {
+    let rig = rig("apiserver").await;
+    let before = crate::supervision::panics(super::server::REQUEST_TASK);
+    rig.host.faulty.store(true, Ordering::Relaxed);
+    let (status, _) = fetch(&rig, "GET", "/healthz").await;
+    assert_eq!(status, "HTTP/1.1 500 Internal Server Error");
+    assert_eq!(
+        crate::supervision::panics(super::server::REQUEST_TASK),
+        before + 1
+    );
+
+    // The next request on the same connection is served, and so are new connections.
+    let mut stream = TcpStream::connect(rig.address).await.unwrap();
+    for healthy in [false, true] {
+        rig.host.faulty.store(!healthy, Ordering::Relaxed);
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: node\r\n\r\n")
+            .await
+            .unwrap();
+        let (status, headers) = read_head(&mut stream).await;
+        let mut body = vec![0; headers["content-length"].parse().unwrap()];
+        stream.read_exact(&mut body).await.unwrap();
+        let expected = if healthy {
+            "HTTP/1.1 200 OK"
+        } else {
+            "HTTP/1.1 500 Internal Server Error"
+        };
+        assert_eq!(status, expected);
+    }
+    assert_eq!(
+        fetch(&rig, "GET", "/pods").await.0,
+        "HTTP/1.1 200 OK"
+    );
+}
+
+#[tokio::test]
+async fn connection_that_panics_gives_its_place_back() {
+    let places = Arc::new(tokio::sync::Semaphore::new(1));
+    let before = crate::supervision::panics(super::server::CONNECTION_TASK);
+    let remote = "192.0.2.1:4000".parse().unwrap();
+    let place = places.clone().try_acquire_owned().unwrap();
+    super::server::connection_task(place, remote, async { panic!("a fault in the connection") })
+        .await
+        .unwrap();
+    assert_eq!(places.available_permits(), 1);
+    assert_eq!(
+        crate::supervision::panics(super::server::CONNECTION_TASK),
+        before + 1
+    );
+    let place = places.clone().try_acquire_owned().unwrap();
+    super::server::connection_task(place, remote, async {})
+        .await
+        .unwrap();
+    assert_eq!(places.available_permits(), 1);
 }

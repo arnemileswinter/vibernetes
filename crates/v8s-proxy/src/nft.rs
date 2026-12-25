@@ -110,42 +110,77 @@ impl Nft for NftCommand {
         ops: &'a [Op<'a>],
     ) -> BoxFuture<'a, Result<(), NftError>> {
         let script = ruleset::render(family, mark, ops);
-        Box::pin(async move {
-            let mut child = Command::new("nft")
-                .args(["-f", "-"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
-            let finished = async {
-                if let Some(mut stdin) = child.stdin.take() {
-                    // nft may stop reading at the first error; its exit status tells.
-                    let _ = stdin.write_all(script.as_bytes()).await;
-                }
-                child.wait_with_output().await
-            };
-            // Dropping the child at the deadline kills it.
-            let output = tokio::time::timeout(NFT_TIMEOUT, finished)
-                .await
-                .map_err(|_| NftError::TimedOut)??;
-            if output.status.success() {
-                return Ok(());
-            }
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let end = stderr
-                .char_indices()
-                .map(|(i, _)| i)
-                .find(|i| *i >= STDERR_MAX)
-                .unwrap_or(stderr.len());
-            Err(NftError::Rejected(stderr[..end].trim().to_owned()))
-        })
+        Box::pin(async move { feed("nft", &script, NFT_TIMEOUT).await })
     }
+}
+
+/// Has `program` read `script` as `nft` reads a transaction, and waits for it at most
+/// `limit`.
+async fn feed(program: &str, script: &str, limit: Duration) -> Result<(), NftError> {
+    let mut child = Command::new(program)
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let finished = async {
+        if let Some(mut stdin) = child.stdin.take() {
+            // nft may stop reading at the first error; its exit status tells.
+            let _ = stdin.write_all(script.as_bytes()).await;
+        }
+        child.wait_with_output().await
+    };
+    // Dropping the child at the deadline kills it.
+    let output = tokio::time::timeout(limit, finished)
+        .await
+        .map_err(|_| NftError::TimedOut)??;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let end = stderr
+        .char_indices()
+        .map(|(i, _)| i)
+        .find(|i| *i >= STDERR_MAX)
+        .unwrap_or(stderr.len());
+    Err(NftError::Rejected(stderr[..end].trim().to_owned()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn program_that_does_not_finish_is_killed_at_its_deadline() {
+        let noted = std::env::temp_dir().join(format!("v8s-proxy-nft-pid-{}", std::process::id()));
+        // The shell reads the script as nft reads a transaction: `-f -`.
+        let script = format!("echo $$ > {}; exec sleep 600\n", noted.display());
+        let outcome = feed("sh", &script, Duration::from_secs(2)).await;
+        assert!(matches!(outcome, Err(NftError::TimedOut)), "{outcome:?}");
+        let pid = std::fs::read_to_string(&noted).unwrap();
+        std::fs::remove_file(&noted).unwrap();
+        let ended = || match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
+            Ok(stat) => stat.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')),
+            Err(_) => true,
+        };
+        for _ in 0..100 {
+            if ended() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("process {pid} outlived its deadline");
+    }
+
+    #[tokio::test]
+    async fn program_that_fails_is_reported_with_what_it_said() {
+        let outcome = feed("sh", "echo broken >&2; exit 3\n", Duration::from_secs(30)).await;
+        assert!(
+            matches!(&outcome, Err(NftError::Rejected(said)) if said == "broken"),
+            "{outcome:?}"
+        );
+    }
 
     #[test]
     fn reads_the_names_of_a_listed_table() {

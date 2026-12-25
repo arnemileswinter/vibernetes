@@ -137,6 +137,12 @@ pub(crate) fn crashed(task: &str, detail: &str, error: &JoinError) {
     tracing::error!(task, detail, %error, "a task of the agent crashed");
 }
 
+/// How many tasks of the kind `task` ended by a panic so far.
+#[cfg(test)]
+pub(crate) fn panics(task: &str) -> u64 {
+    PANICS.with(&[task]).get()
+}
+
 /// Spawns a task that is not started again: a panic in it ends only it, and is counted
 /// and reported as by [`crashed`]. Aborting the returned handle aborts the task.
 pub(crate) fn spawn_watched<F>(

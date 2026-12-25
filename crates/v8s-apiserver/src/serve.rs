@@ -43,6 +43,45 @@ pub fn empty() -> Body {
     Empty::new().map_err(|never| match never {}).boxed()
 }
 
+/// `body`, failing when it has not ended by `deadline`: for a response somebody else
+/// writes and that is not meant to stay open.
+pub fn ending_by(body: Body, deadline: tokio::time::Instant) -> Body {
+    Deadline {
+        body,
+        expiry: Box::pin(tokio::time::sleep_until(deadline)),
+    }
+    .boxed()
+}
+
+struct Deadline {
+    body: Body,
+    expiry: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl hyper::body::Body for Deadline {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        if self.expiry.as_mut().poll(context).is_ready() {
+            let late = "the response did not end within the allotted timeout";
+            return Poll::Ready(Some(Err(late.into())));
+        }
+        Pin::new(&mut self.body).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum BodyError {
     #[error("request body exceeds {0} bytes")]
@@ -611,5 +650,37 @@ mod tests {
         drop(activity.begin());
         assert!(timeout(Duration::from_secs(9), &mut idle).await.is_err());
         assert!(timeout(Duration::from_secs(2), &mut idle).await.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    /// A body nobody ever finishes.
+    struct Stalled;
+
+    impl hyper::body::Body for Stalled {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _context: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_that_does_not_end_in_time_fails() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let done = ending_by(full("all of it"), deadline);
+        assert_eq!(read_body(done, 64).await.unwrap(), "all of it");
+
+        let began = tokio::time::Instant::now();
+        let read = read_body(ending_by(Stalled.boxed(), deadline), 64).await;
+        assert!(matches!(read, Err(BodyError::Read(_))), "{read:?}");
+        assert_eq!(began.elapsed(), Duration::from_secs(60));
     }
 }

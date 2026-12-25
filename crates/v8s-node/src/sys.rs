@@ -162,14 +162,22 @@ pub(crate) fn mount_with_helper(
     }
     // Past `--` a source that starts with a dash is a source and no option.
     command.arg("--").arg(source).arg(target);
+    finish_within(command, MOUNT_TIMEOUT)
+}
+
+/// Runs `command` and waits for it at most `limit`; then it is killed, with every
+/// process it started in the meantime.
+fn finish_within(mut command: std::process::Command, limit: Duration) -> io::Result<()> {
+    let program = command.get_program().to_string_lossy().into_owned();
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        // Its own group, so that the helper `mount` starts can be killed with it.
+        // Its own group, so that what it starts, as `mount` its helper, can be killed
+        // with it.
         .process_group(0);
     let mut child = command.spawn()?;
-    let deadline = Instant::now() + MOUNT_TIMEOUT;
+    let deadline = Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -181,7 +189,7 @@ pub(crate) fn mount_with_helper(
             let _ = child.wait();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("mount did not finish within {MOUNT_TIMEOUT:?}"),
+                format!("{program} did not finish within {limit:?}"),
             ));
         }
         std::thread::sleep(MOUNT_POLL);
@@ -195,7 +203,7 @@ pub(crate) fn mount_with_helper(
         let _ = stderr.take(MOUNT_STDERR_MAX).read_to_end(&mut complaint);
     }
     Err(io::Error::other(format!(
-        "mount failed: {status}: {}",
+        "{program} failed: {status}: {}",
         String::from_utf8_lossy(&complaint).trim()
     )))
 }
@@ -375,6 +383,43 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    #[test]
+    fn command_that_does_not_finish_is_killed_with_what_it_started() {
+        let noted = std::env::temp_dir().join(format!("v8s-sys-pid-{}", std::process::id()));
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg(format!(
+            "sleep 600 & echo $! > {}; wait",
+            noted.display()
+        ));
+        let began = Instant::now();
+        let error = finish_within(command, Duration::from_secs(2)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(began.elapsed() < Duration::from_secs(30));
+        // The process the shell started is gone too, reaped or not.
+        let pid = std::fs::read_to_string(&noted).unwrap();
+        std::fs::remove_file(&noted).unwrap();
+        let ended = || match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
+            Ok(stat) => stat.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')),
+            Err(_) => true,
+        };
+        for _ in 0..100 {
+            if ended() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("process {pid} outlived the deadline of its parent");
+    }
+
+    #[test]
+    fn command_that_fails_is_reported_with_what_it_said() {
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg("echo no such server >&2; exit 32");
+        let error = finish_within(command, Duration::from_secs(30)).unwrap_err();
+        let said = error.to_string();
+        assert!(said.starts_with("sh failed: ") && said.ends_with(": no such server"), "{said}");
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("v8s-node-sys-{}-{name}", std::process::id()));

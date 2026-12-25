@@ -698,13 +698,16 @@ impl Handler for Api {
             let requester = Requester::from(&user);
             let proxy = aggregator.proxy();
             let response = proxy.proxy(request, requester, &backend, connection.clone());
-            // A backend gets as long to answer as the server gives itself; what stays
-            // open by design, a watch or an upgraded connection, has no deadline.
+            // A backend gets as long to answer, head and body, as the server gives
+            // itself; what stays open by design, a watch or an upgraded connection, has
+            // no deadline.
             let result = if limits::is_long_running(&info) {
                 Ok(response.await)
             } else {
-                tokio::time::timeout(self.limits.request_timeout(), response)
+                let deadline = tokio::time::Instant::now() + self.limits.request_timeout();
+                tokio::time::timeout_at(deadline, response)
                     .await
+                    .map(|response| response.map(|body| crate::serve::ending_by(body, deadline)))
                     .map_err(|_| {
                         Status::timeout("request did not complete within the allotted timeout", 0)
                     })

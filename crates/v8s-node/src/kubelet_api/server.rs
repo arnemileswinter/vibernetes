@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -22,7 +22,7 @@ use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use tokio_rustls::TlsAcceptor;
 use v8s_api::client::Client;
@@ -86,8 +86,8 @@ impl Drop for Handshake {
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The kinds of task a panic is counted under; which connection or route it was goes
 /// to the log.
-const CONNECTION_TASK: &str = "kubelet API connection";
-const REQUEST_TASK: &str = "kubelet API request";
+pub(super) const CONNECTION_TASK: &str = "kubelet API connection";
+pub(super) const REQUEST_TASK: &str = "kubelet API request";
 pub(super) const STREAM_TASK: &str = "kubelet API stream";
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -468,6 +468,20 @@ fn route(path: &str) -> Option<(Route<'_>, &'static [Method])> {
     })
 }
 
+/// Runs what serves one connection as a task of its own. The connection's place among
+/// the bounded ones is given back however the task ends: the permit lives and dies
+/// with it.
+pub(crate) fn connection_task(
+    permit: OwnedSemaphorePermit,
+    remote: SocketAddr,
+    serving: impl Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    supervision::spawn_watched(CONNECTION_TASK, remote.to_string(), async move {
+        let _permit = permit;
+        serving.await;
+    })
+}
+
 fn accept(headers: &HeaderMap) -> Option<&str> {
     headers.get(ACCEPT).and_then(|accept| accept.to_str().ok())
 }
@@ -558,10 +572,7 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
             };
             let acceptor = acceptor.clone();
             let api = self.clone();
-            // The connection's place among the bounded ones is given back however the
-            // task ends: the permit lives and dies with it.
-            supervision::spawn_watched(CONNECTION_TASK, remote.to_string(), async move {
-                let _permit = permit;
+            connection_task(permit, remote, async move {
                 let _ = stream.set_nodelay(true);
                 let accepted = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
                 drop(handshake);

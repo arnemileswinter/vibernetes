@@ -227,38 +227,40 @@ pub(crate) struct NftCommand;
 
 impl Nft for NftCommand {
     fn apply<'a>(&'a self, script: &'a str) -> Applying<'a> {
-        Box::pin(async move {
-            let mut child = tokio::process::Command::new("nft")
-                .args(["-f", "-"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
-            let finished = async {
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin.write_all(script.as_bytes()).await?;
-                }
-                child.wait_with_output().await
-            };
-            // Dropping the child at the deadline kills it.
-            let output = tokio::time::timeout(NFT_TIMEOUT, finished)
-                .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("nft did not finish within {NFT_TIMEOUT:?}"),
-                    )
-                })??;
-            if output.status.success() {
-                Ok(())
-            } else {
-                Err(io::Error::other(format!(
-                    "nft: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                )))
-            }
-        })
+        Box::pin(feed("nft", script, NFT_TIMEOUT))
+    }
+}
+
+/// Has `program` read `script` as `nft` reads a transaction, and waits for it at most
+/// `limit`.
+async fn feed(program: &str, script: &str, limit: Duration) -> io::Result<()> {
+    let mut child = tokio::process::Command::new(program)
+        .args(["-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let finished = async {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(script.as_bytes()).await?;
+        }
+        child.wait_with_output().await
+    };
+    // Dropping the child at the deadline kills it.
+    let output = tokio::time::timeout(limit, finished).await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{program} did not finish within {limit:?}"),
+        )
+    })??;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{program}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
     }
 }
 
@@ -266,6 +268,43 @@ impl Nft for NftCommand {
 mod tests {
     use super::super::hostport::{HostPort, Protocol};
     use super::*;
+
+    /// Whether the process has ended, reaped or not.
+    fn ended(pid: &str) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')),
+            Err(_) => true,
+        }
+    }
+
+    #[tokio::test]
+    async fn program_that_does_not_finish_is_killed_at_its_deadline() {
+        let noted = std::env::temp_dir().join(format!("v8s-nft-pid-{}", std::process::id()));
+        // The shell reads the script as nft reads a transaction: `-f -`.
+        let script = format!("echo $$ > {}; exec sleep 600\n", noted.display());
+        let began = std::time::Instant::now();
+        let error = feed("sh", &script, Duration::from_secs(2)).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(began.elapsed() < Duration::from_secs(30));
+        let pid = std::fs::read_to_string(&noted).unwrap();
+        std::fs::remove_file(&noted).unwrap();
+        for _ in 0..100 {
+            if ended(pid.trim()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("process {pid} outlived its deadline");
+    }
+
+    #[tokio::test]
+    async fn program_that_fails_is_reported_with_what_it_said() {
+        let error = feed("sh", "echo broken >&2; exit 3\n", Duration::from_secs(30))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "sh: broken");
+        feed("sh", "exit 0\n", Duration::from_secs(30)).await.unwrap();
+    }
 
     fn cidrs(texts: &[&str]) -> Vec<Cidr> {
         texts.iter().map(|text| text.parse().unwrap()).collect()

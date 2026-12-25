@@ -569,6 +569,10 @@ impl Reconciler for StorageVersionMigrationController {
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(self.reconcile(key))
     }
+
+    fn is_passing(&self, _: &Error) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

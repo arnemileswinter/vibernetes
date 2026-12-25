@@ -1036,6 +1036,10 @@ impl Reconciler for EndpointSliceController {
             Ok(result?)
         })
     }
+
+    fn is_passing(&self, _: &Error) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

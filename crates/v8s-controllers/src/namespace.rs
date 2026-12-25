@@ -271,6 +271,9 @@ fn without_finalizer(namespace: &Namespace) -> Namespace {
 enum SyncError {
     #[error("some content remains in the namespace, estimate {0} seconds before it is removed")]
     ResourcesRemaining(i64),
+    /// Objects were deleted and are still there, and none says why.
+    #[error("{}", .0.join(", "))]
+    Unexplained(Vec<String>),
     #[error("{}", .0.join(", "))]
     Failed(Vec<String>),
 }
@@ -317,6 +320,7 @@ impl Reconciler for NamespaceController {
                     self.queue.add_after(key.clone(), Duration::from_secs(wait));
                     Ok(())
                 }
+                Err(error @ SyncError::Unexplained(_)) => Err(Error::Pending(error.to_string())),
                 Err(error @ SyncError::Failed(_)) => Err(Error::Invalid(error.to_string())),
             }
         })
@@ -442,13 +446,7 @@ impl NamespaceController {
             return Ok(());
         }
 
-        let (estimate, errors) = self.delete_all_content(&mut namespace, deleted_at).await;
-        if !errors.is_empty() {
-            return Err(SyncError::Failed(errors));
-        }
-        if estimate > 0 {
-            return Err(SyncError::ResourcesRemaining(estimate));
-        }
+        self.delete_all_content(&mut namespace, deleted_at).await?;
         self.retry_on_conflict(namespace, "finalize", |namespace| {
             Some(without_finalizer(namespace))
         })
@@ -460,12 +458,14 @@ impl NamespaceController {
         &self,
         namespace: &mut Object,
         deleted_at: Time,
-    ) -> (i64, Vec<String>) {
+    ) -> Result<(), SyncError> {
         let name = namespace.meta.name.clone();
         let mut errors = Vec::new();
+        let mut unexplained_only = true;
         let mut delete_errors = Vec::new();
         let discovered = self.discovery.preferred_resources();
         let discovery_failure = discovered.failure_message().map(|message| {
+            unexplained_only = false;
             errors.push(message.clone());
             format!(
                 "Discovery failed for some groups, {} failing: {message}",
@@ -489,6 +489,7 @@ impl NamespaceController {
             let content = match self.delete_resource(resource, &name, deleted_at).await {
                 Ok(content) => content,
                 Err((content, status)) => {
+                    unexplained_only &= content.remaining > 0;
                     let message = if is_pods {
                         format!("failed to delete pods for namespace: {name}, err: {status}")
                     } else {
@@ -517,7 +518,17 @@ impl NamespaceController {
                 tracing::warn!(namespace = &*name, %error, "couldn't update status condition");
             }
         }
-        (estimate, errors)
+        if !errors.is_empty() {
+            return Err(if unexplained_only {
+                SyncError::Unexplained(errors)
+            } else {
+                SyncError::Failed(errors)
+            });
+        }
+        if estimate > 0 {
+            return Err(SyncError::ResourcesRemaining(estimate));
+        }
+        Ok(())
     }
 
     /// Puts what holds the namespace back into its conditions. `None` when they say so

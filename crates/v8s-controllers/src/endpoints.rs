@@ -505,6 +505,10 @@ impl Reconciler for EndpointsController {
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move { Ok(self.sync_service(key).await?) })
     }
+
+    fn is_passing(&self, _: &Error) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

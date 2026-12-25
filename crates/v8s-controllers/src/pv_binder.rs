@@ -821,6 +821,10 @@ impl Reconciler for PvBinder {
             }
         })
     }
+
+    fn is_passing(&self, error: &Error) -> bool {
+        matches!(error, Error::Api(status) if status.is_conflict())
+    }
 }
 
 #[cfg(test)]

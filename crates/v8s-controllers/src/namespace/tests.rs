@@ -23,6 +23,8 @@ const WIDGETS: GroupVersionResource =
 struct Api {
     fake: FakeClient,
     failing_lists: Mutex<Vec<GroupVersionResource>>,
+    /// Resources whose objects stay for a while after they were deleted.
+    lingering: Mutex<Vec<GroupVersionResource>>,
     conflicts: AtomicI64,
     /// The bodies of the namespace updates that were let through, by subresource.
     updates: Mutex<Vec<(String, Value)>>,
@@ -36,6 +38,7 @@ impl Api {
         Arc::new(Self {
             fake: FakeClient::new(),
             failing_lists: Mutex::default(),
+            lingering: Mutex::default(),
             conflicts: AtomicI64::new(0),
             updates: Mutex::default(),
         })
@@ -209,6 +212,9 @@ impl Client for Api {
         selection: &'a ListOptions,
         options: &'a DeleteOptions,
     ) -> BoxFuture<'a, Result<(), Status>> {
+        if self.lingering.lock().unwrap().contains(&scope.gvr) {
+            return Box::pin(async { Ok(()) });
+        }
         self.fake.delete_collection(scope, selection, options)
     }
 }
@@ -779,6 +785,31 @@ async fn resources_without_delete_collection_are_deleted_one_by_one() {
     assert!(f.api.names(CONFIGMAPS, "n").await.is_empty());
     assert!(f.api.names(WIDGETS, "n").await.is_empty());
     assert_eq!(f.api.names(DEPLOYMENTS, "n").await, ["d"]);
+    assert!(f.api.namespace("n").await.is_none());
+}
+
+#[tokio::test]
+async fn pods_past_their_grace_are_waited_for_without_a_warning() {
+    let f = standard();
+    f.api.create_namespace("n").await;
+    f.api
+        .create(PODS, Some("n"), pod("p", 0, "Running", &[]))
+        .await;
+    f.api.delete_namespace("n").await;
+    f.api.lingering.lock().unwrap().push(PODS);
+
+    let key = ObjectKey::new("", "n");
+    let error = f.controller.sync(&key).await.unwrap_err();
+    assert!(f.controller.is_passing(&error), "{error}");
+    assert!(error.to_string().contains("unexpected items still remain"));
+
+    f.api.failing_lists.lock().unwrap().push(PODS);
+    let error = f.controller.sync(&key).await.unwrap_err();
+    assert!(!f.controller.is_passing(&error), "{error}");
+
+    f.api.failing_lists.lock().unwrap().clear();
+    f.api.lingering.lock().unwrap().clear();
+    f.controller.sync(&key).await.unwrap();
     assert!(f.api.namespace("n").await.is_none());
 }
 

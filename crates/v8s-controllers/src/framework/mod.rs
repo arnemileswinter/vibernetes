@@ -61,6 +61,9 @@ pub enum Error {
     Decode(#[from] serde_json::Error),
     #[error("{0}")]
     Invalid(String),
+    /// What the sync waits for has not happened yet, and nothing is wrong so far.
+    #[error("{0}")]
+    Pending(String),
 }
 
 /// What a controller wants a client for.

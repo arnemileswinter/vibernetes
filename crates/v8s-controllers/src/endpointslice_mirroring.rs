@@ -596,6 +596,10 @@ impl Reconciler for EndpointSliceMirroringController {
             Ok(result?)
         })
     }
+
+    fn is_passing(&self, _: &Error) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

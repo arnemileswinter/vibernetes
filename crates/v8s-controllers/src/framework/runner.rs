@@ -18,6 +18,20 @@ pub trait Reconciler: Send + Sync + 'static {
     /// Brings the world closer to what the object under `key` asks for. An error requeues the
     /// key with backoff.
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>>;
+
+    /// Whether `error` is likely to be over at one of the next tries, so that only one that
+    /// stays is worth a warning.
+    fn is_passing(&self, error: &Error) -> bool {
+        matches!(error, Error::Pending(_))
+    }
+}
+
+/// The failures in a row after which none counts as passing: with the default pacing of a
+/// queue, close to three minutes.
+const PATIENCE: u32 = 15;
+
+fn is_worth_a_warning(controller: &dyn Reconciler, error: &Error, failures: u32) -> bool {
+    failures >= PATIENCE || !controller.is_passing(error)
 }
 
 /// Hands a key back to its queue if the sync that holds it does not come to an end: a panic
@@ -52,7 +66,11 @@ async fn work(controller: Arc<dyn Reconciler>) {
         match controller.sync(&key).await {
             Ok(()) => queue.forget(&key),
             Err(error) => {
-                tracing::warn!(controller = name, %key, %error, "sync failed");
+                if is_worth_a_warning(&*controller, &error, queue.num_requeues(&key)) {
+                    tracing::warn!(controller = name, %key, %error, "sync failed");
+                } else {
+                    tracing::debug!(controller = name, %key, %error, "sync failed, trying again");
+                }
                 metrics::retried(name);
                 queue.add_rate_limited(key.clone());
             }
@@ -128,5 +146,42 @@ pub async fn run_workers(
         if let Err(error) = ended {
             tracing::error!(controller = name, %error, "a worker ended abnormally at shutdown");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use v8s_api::ident::GroupResource;
+    use v8s_api::status::Status;
+
+    use super::*;
+
+    struct Patient(WorkQueue<ObjectKey>);
+
+    impl Reconciler for Patient {
+        fn name(&self) -> &'static str {
+            "patient"
+        }
+
+        fn queue(&self) -> &WorkQueue<ObjectKey> {
+            &self.0
+        }
+
+        fn sync<'a>(&'a self, _: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn a_failure_that_passes_is_a_warning_only_once_it_stays() {
+        let controller = Patient(WorkQueue::default());
+        let pending = Error::Pending("not there yet".into());
+        assert!(!is_worth_a_warning(&controller, &pending, 0));
+        assert!(!is_worth_a_warning(&controller, &pending, PATIENCE - 1));
+        assert!(is_worth_a_warning(&controller, &pending, PATIENCE));
+
+        let pods = GroupResource::from_static("", "pods");
+        let conflict = Error::Api(Status::conflict(&pods, "p", "modified"));
+        assert!(is_worth_a_warning(&controller, &conflict, 0));
     }
 }

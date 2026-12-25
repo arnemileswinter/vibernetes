@@ -830,6 +830,10 @@ impl Reconciler for DeploymentController {
             }
         })
     }
+
+    fn is_passing(&self, _: &Error) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

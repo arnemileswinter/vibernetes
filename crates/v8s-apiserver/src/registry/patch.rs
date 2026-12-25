@@ -4,6 +4,7 @@
 use v8s_api::ident::ResourceRef;
 use v8s_api::patch::{APPLY_PATCH_YAML, PatchOptions, patcher, yaml};
 use v8s_api::status::Status;
+use v8s_api::value::{Map, Value};
 
 use super::write::{Ownership, Transformed};
 use super::{FieldValidation, Registry, UserInfo, WriteOptions, Written, now};
@@ -49,6 +50,18 @@ impl Registry {
                 _ => None,
             };
             let current = viewed.as_ref().or(current);
+            // A status patch addresses `/status` even on an object that has none yet.
+            let with_status = current
+                .filter(|_| subresource == Some("status"))
+                .filter(|object| object.get("status").is_none_or(Value::is_null))
+                .map(|object| {
+                    let mut object = Clone::clone(object);
+                    if let Some(fields) = object.as_object_mut() {
+                        fields.insert("status".to_owned(), Value::Object(Map::new()));
+                    }
+                    object
+                });
+            let current = with_status.as_ref().or(current);
             let patch_options = PatchOptions {
                 resource: &resource,
                 name: &target.name,

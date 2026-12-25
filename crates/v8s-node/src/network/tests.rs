@@ -707,7 +707,8 @@ async fn the_proxy_is_told_which_tcp_ports_lead_to_pods() {
     let told = f.network.listeners().host_ports();
     assert!(told.borrow().is_empty());
     assert!(f.sync().await, "{:?}", f.network.not_ready());
-    assert_eq!(*told.borrow(), BTreeSet::from([30100]));
+    let every = |port: u16| (port, v8s_proxy::At::Every(Family::V4));
+    assert_eq!(*told.borrow(), BTreeSet::from([every(30100)]));
 
     let port = |protocol, host_port| HostPort {
         protocol,
@@ -717,9 +718,9 @@ async fn the_proxy_is_told_which_tcp_ports_lead_to_pods() {
     };
     let both = vec![port(Protocol::Tcp, 30101), port(Protocol::Udp, 30102)];
     f.network.set_host_ports("new", &[ip], both).await.unwrap();
-    assert_eq!(*told.borrow(), BTreeSet::from([30100, 30101]));
+    assert_eq!(*told.borrow(), BTreeSet::from([every(30100), every(30101)]));
     f.network.remove_host_ports(&old).await.unwrap();
-    assert_eq!(*told.borrow(), BTreeSet::from([30101]));
+    assert_eq!(*told.borrow(), BTreeSet::from([every(30101)]));
 }
 
 #[tokio::test]

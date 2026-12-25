@@ -276,8 +276,9 @@ of that number and reports it once as Event `NodePortRefused` on the Service.
 
 Health-check node ports are taken from the node port range, one per Service
 that has one. A host port wins over a node port, that of health checks included:
-the pod keeps it, whichever came first, and the health check is not answered on
-that node, which the Event `HealthCheckPortTaken` on the Service says. Give one of
+the pod keeps it, whichever came first, and the health check is not answered at
+the addresses of that node that the host port covers: all of them, or its
+`hostIP`. The Event `HealthCheckPortTaken` on the Service names them. Give one of
 the two another number.
 
 Metrics and health of the API server are paths on 6443, of a node on 10250.

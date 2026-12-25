@@ -7,6 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use crate::cache::{Service, ServiceName, ServicePort, Slice, State};
 use crate::conntrack::Frontends;
 use crate::endpoints::{self, PortEndpoint};
+use crate::listeners::At;
 use crate::ruleset::{
     BaseChain, Chain, ChainType, Cidr, Comment, Entry, Family, Hook, Key, MapKind, Name, Priority,
     Protocol, Rule, Ruleset, Set, SetKind, Stmt, Verdict, VerdictMap,
@@ -66,7 +67,7 @@ pub enum Wanted {
     /// A node port, that of the health checks included.
     NodePort(u16),
     /// The node port of the health checks, where it is a pod's.
-    HealthCheck(u16),
+    HealthCheck(u16, At),
 }
 
 const NODE_ADDRESS: &str = "is an address of a node";

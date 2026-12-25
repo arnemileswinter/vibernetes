@@ -641,14 +641,8 @@ impl PodNetwork {
                 }
             }
             dataplane.loaded_udp = forwarded;
-            let tcp = dataplane
-                .host_ports
-                .values()
-                .flat_map(|entry| &entry.ports)
-                .filter(|port| port.protocol == Protocol::Tcp)
-                .map(|port| port.host_port)
-                .collect();
-            self.listeners.set_host_ports(tcp);
+            self.listeners
+                .set_host_ports(hostport::tcp_places(&dataplane.host_ports));
         }
         Ok(())
     }

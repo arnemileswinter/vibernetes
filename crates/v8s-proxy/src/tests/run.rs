@@ -14,7 +14,7 @@ use super::*;
 use crate::conntrack::fake::FakeConntrack;
 use crate::conntrack::{Flow, Tuple};
 use crate::kernel::{FakeNft, Kernel};
-use crate::listeners::Listeners;
+use crate::listeners::{At, Listeners};
 use crate::nft::Nft;
 use crate::proxy::{ConfigError, NodePortAddresses, ProxyConfig, run_with};
 use crate::ruleset::Op;
@@ -583,10 +583,12 @@ async fn a_health_check_on_the_host_port_of_a_pod_is_reported_once() {
     }));
     let harness = Harness::start(&[checked]).await;
     settle().await;
-    harness.listeners.set_host_ports([1].into());
+    let address = At::Address("192.0.2.1".parse().unwrap());
+    let every = At::Every(v8s_api::cidr::Family::V4);
+    harness.listeners.set_host_ports([(1, every)].into());
     settle().await;
     assert!(harness.events().await.is_empty());
-    for host_ports in [vec![port], vec![port, 1]] {
+    for host_ports in [vec![(port, address)], vec![(1, every), (port, address)]] {
         harness
             .listeners
             .set_host_ports(BTreeSet::from_iter(host_ports));
@@ -598,11 +600,20 @@ async fn a_health_check_on_the_host_port_of_a_pod_is_reported_once() {
         assert_eq!(
             events[0]["note"],
             format!(
-                "health check node port {port} is not answered on node test-node: \
+                "health check node port {port} is not answered at 192.0.2.1 of node test-node: \
                  it is the host port of a pod there"
             )
         );
     }
+    harness.listeners.set_host_ports([(port, every)].into());
+    settle().await;
+    let events = harness.events().await;
+    assert_eq!(events.len(), 2);
+    let note = format!(
+        "health check node port {port} is not answered at any IPv4 address of node test-node: \
+         it is the host port of a pod there"
+    );
+    assert!(events.iter().any(|event| event["note"] == note));
     harness.stop().await;
 }
 

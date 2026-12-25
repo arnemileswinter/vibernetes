@@ -3,6 +3,9 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use k8s_openapi::api::core::v1::PodSpec;
+use v8s_proxy::At;
+
+use super::cidr::Family;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Protocol {
@@ -119,6 +122,27 @@ pub(crate) fn udp_targets(
         .collect()
 }
 
+/// Every TCP host port with where on the node it leads to a pod.
+pub(crate) fn tcp_places(host_ports: &BTreeMap<String, SandboxPorts>) -> BTreeSet<(u16, At)> {
+    let mut places = BTreeSet::new();
+    for sandbox in host_ports.values() {
+        let families: BTreeSet<Family> = sandbox.pod_ips.iter().map(Family::of).collect();
+        for port in &sandbox.ports {
+            if port.protocol != Protocol::Tcp {
+                continue;
+            }
+            match port.host_ip {
+                None => places.extend(families.iter().map(|f| (port.host_port, At::Every(*f)))),
+                Some(ip) if families.contains(&Family::of(&ip)) => {
+                    places.insert((port.host_port, At::Address(ip)));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    places
+}
+
 #[cfg(test)]
 mod tests {
     use k8s_openapi::api::core::v1::{Container, ContainerPort};
@@ -191,6 +215,45 @@ mod tests {
                 },
                 any(Protocol::Sctp, 9000, 9000),
             ]
+        );
+    }
+
+    #[test]
+    fn a_tcp_port_is_taken_only_where_it_leads_to_a_pod() {
+        let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
+        let port = |protocol, host_ip: Option<&str>, host_port| HostPort {
+            protocol,
+            host_ip: host_ip.map(ip),
+            host_port,
+            container_port: 80,
+        };
+        let sandbox = |pod_ips: &[&str], ports| SandboxPorts {
+            pod_ips: pod_ips.iter().copied().map(ip).collect(),
+            ports,
+        };
+        let both = vec![
+            port(Protocol::Tcp, None, 1),
+            port(Protocol::Udp, None, 2),
+            port(Protocol::Tcp, Some("fd00::1"), 3),
+        ];
+        let v4 = vec![
+            port(Protocol::Tcp, None, 4),
+            port(Protocol::Tcp, Some("192.0.2.1"), 5),
+            port(Protocol::Tcp, Some("fd00::1"), 6),
+        ];
+        let sandboxes = BTreeMap::from([
+            ("a".to_owned(), sandbox(&["10.42.0.2", "fd42::2"], both)),
+            ("b".to_owned(), sandbox(&["10.42.0.3"], v4)),
+        ]);
+        assert_eq!(
+            tcp_places(&sandboxes),
+            BTreeSet::from([
+                (1, At::Every(Family::V4)),
+                (1, At::Every(Family::V6)),
+                (3, At::Address(ip("fd00::1"))),
+                (4, At::Every(Family::V4)),
+                (5, At::Address(ip("192.0.2.1"))),
+            ])
         );
     }
 

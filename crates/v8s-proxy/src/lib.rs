@@ -34,7 +34,7 @@ mod trace;
 pub use self::conntrack::UdpFlows;
 pub use self::latency::Durations;
 pub use self::listen::listen;
-pub use self::listeners::Listeners;
+pub use self::listeners::{At, Listeners};
 pub use self::proxy::{ConfigError, NodePortAddresses, ProxyConfig, Shutdown, run};
 pub use self::proxy_health::{HEALTHZ_PORT, local_healthz};
 pub use self::ruleset::{Cidr, TABLE};

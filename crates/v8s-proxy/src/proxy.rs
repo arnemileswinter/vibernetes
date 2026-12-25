@@ -18,7 +18,7 @@ use crate::cache::{ServiceName, State};
 use crate::conntrack::{self, Conntrack, Frontends, Netlink};
 use crate::healthcheck::HealthChecks;
 use crate::latency::Waiting;
-use crate::listeners::Listeners;
+use crate::listeners::{At, Listeners};
 use crate::nft::{Nft, NftCommand, NftError};
 use crate::plan::{self, Dataplane, Plan, Wanted};
 use crate::proxy_health;
@@ -258,7 +258,7 @@ struct Proxy {
     status: Arc<Status>,
     owner: Owner,
     runtime_streams: watch::Receiver<Option<SocketAddr>>,
-    host_ports: watch::Receiver<BTreeSet<u16>>,
+    host_ports: watch::Receiver<BTreeSet<(u16, At)>>,
     client: Arc<dyn Client>,
     node_name: String,
     /// Refusals that already have their Event.
@@ -494,10 +494,10 @@ impl Proxy {
         }
         let host_ports = self.host_ports.borrow_and_update().clone();
         for (service, check) in &health_checks {
-            if host_ports.contains(&check.port) {
+            for (port, at) in host_ports.iter().filter(|(port, _)| *port == check.port) {
                 rejected.insert(plan::Rejected {
                     service: service.clone(),
-                    wanted: Wanted::HealthCheck(check.port),
+                    wanted: Wanted::HealthCheck(*port, *at),
                     reason: "is the host port of a pod there",
                 });
             }
@@ -544,10 +544,11 @@ impl Proxy {
                         "NodePortRefused",
                         format!("node port {port} is not served on node {node}: it {why}"),
                     ),
-                    Wanted::HealthCheck(port) => (
+                    Wanted::HealthCheck(port, at) => (
                         "HealthCheckPortTaken",
                         format!(
-                            "health check node port {port} is not answered on node {node}: it {why}"
+                            "health check node port {port} is not answered at {at} of node {node}: \
+                             it {why}"
                         ),
                     ),
                 };

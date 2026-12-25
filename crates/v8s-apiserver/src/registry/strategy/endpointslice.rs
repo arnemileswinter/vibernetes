@@ -721,4 +721,51 @@ mod tests {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn a_port_without_name_and_protocol_is_stored_with_both() {
+        use v8s_api::ident::{GroupVersionResource, ResourceScope};
+
+        use crate::registry::{Registry, WriteOptions, system_user};
+
+        let config = Registry::store_config(v8s_store::Config::default());
+        let store = v8s_store::Store::open(Box::new(v8s_store::Memory::new()), config).unwrap();
+        let registry = Registry::new(store);
+        registry.bootstrap().await.unwrap();
+        let (user, options) = (system_user("test"), WriteOptions::default());
+        let slices = GroupVersionResource::from_static("discovery.k8s.io", "v1", "endpointslices");
+        let scope = ResourceScope::namespaced(slices, "default");
+        let mut body = json!({
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSlice",
+            "metadata": {"name": "hand-written"},
+            "addressType": "IPv4",
+            "ports": [{"port": 80}],
+            "endpoints": [{"addresses": ["10.0.0.1"]}],
+        });
+        let stored = |object: &[u8]| serde_json::from_slice::<Value>(object).unwrap();
+        let defaulted = |port: i64| json!([{"name": "", "protocol": "TCP", "port": port}]);
+
+        let written = registry
+            .create(&user, &scope, body.to_string().as_bytes(), &options)
+            .await
+            .unwrap();
+        assert_eq!(stored(&written.object)["ports"], defaulted(80));
+        let target = scope.object("hand-written");
+        assert_eq!(
+            stored(&registry.get(&target).unwrap())["ports"],
+            defaulted(80)
+        );
+
+        body["ports"] = json!([{"port": 8080}]);
+        let written = registry
+            .update(&user, &target, body.to_string().as_bytes(), &options)
+            .await
+            .unwrap();
+        assert_eq!(stored(&written.object)["ports"], defaulted(8080));
+        assert_eq!(
+            stored(&registry.get(&target).unwrap())["ports"],
+            defaulted(8080)
+        );
+    }
 }

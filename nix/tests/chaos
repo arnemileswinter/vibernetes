@@ -638,6 +638,31 @@ def restore(c, w):
     return took, [f"snapshot of {snapshot.stat().st_size} bytes from a follower; column is seconds until the restored server serves"]
 
 
+def turned_away(c, seed, token, what):
+    """A machine that is no member shows server `seed` the join token `token`, and is not let in."""
+    thief = c.root / "thief"
+    shutil.rmtree(thief, ignore_errors=True)
+    thief.mkdir()
+    shown = c.root / "thief-token"
+    shown.unlink(missing_ok=True)
+    shown.touch(mode=0o600)
+    shown.write_text(token)
+    port = max(api for api, _ in c.ports.values()) + 10
+    before = set(c.members(seed))
+    try:
+        done = subprocess.run(
+            [c.binary, "server", "--disable-agent", f"--data-dir={thief}", f"--bind-address={HOST}",
+             f"--advertise-address={HOST}", f"--secure-port={port}", f"--cluster-port={port + 1}",
+             f"--join={HOST}:{c.ports[seed][1]}", f"--join-token-file={shown}"],
+            capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise Failed(f"{what}: the machine that shows it is not turned away; the members are {c.members(seed)}")
+    if done.returncode != 3:
+        raise Failed(f"{what}: the machine that shows it exits {done.returncode}: {done.stderr.strip()[-200:]}")
+    if (thief / "pki/server-ca.key").exists() or set(c.members(seed)) != before:
+        raise Failed(f"{what} gave the machine that shows it something: the members are {c.members(seed)}")
+
+
 def rotate_after_removal(c, w):
     """A removed server's disk is in the wrong hands: every key is made anew."""
     leader = c.leaders()[0]
@@ -646,11 +671,17 @@ def rotate_after_removal(c, w):
     w.start(watch_on=leader)
     time.sleep(3)
     w.exclude(gone)
+    # Whoever has the server makes a token of its own before anybody notices.
+    minted = c.token(gone)
     c.signal(gone, signal.SIGKILL)
     address = f"{HOST}:{c.ports[gone][1]}"
     identity, _ = c.members(via)[address]
     c.run("member", "remove", identity, f"--data-dir={c.dir(via)}")
     time.sleep(2)
+    for seed in (leader, via):
+        turned_away(c, seed, minted, "a token the removed server made")
+    # One that waits when the snapshot is taken, so that the snapshot holds its digest.
+    waiting = c.token(via)
     w.stop_writing()
     w.closed.set()
     before = set(w.acked)
@@ -677,6 +708,11 @@ def rotate_after_removal(c, w):
     c.credentials(1)
     c.wait("the restored server", lambda: c.ready(1))
     took = time.time() - began
+    # Who has an old secret knows the new authority and the new pins too: neither is a secret.
+    kind, _, authority, pins = c.token(1).strip().split(".")
+    for what, token in (("a token the removed server made", minted), ("a token the snapshot held", waiting)):
+        secret = token.strip().split(".")[1]
+        turned_away(c, 1, f"{kind}.{secret}.{authority}.{pins}\n", f"after the restore {what}")
     c.join(2, 3)
     for name in ("sealing.key", "pki/server-ca.key", "pki/kubelet-ca.key", "pki/client-ca.key",
                  "pki/front-proxy-ca.key", "pki/sa.key", "peer/ca.key", "peer/server.key"):
@@ -735,7 +771,7 @@ def rotate_after_removal(c, w):
     if status != 201:
         raise Failed(f"no write after the rotation: {status}")
     w.seen |= before
-    return took, ["every key made anew; the removed server's directory and the old administrator certificate are refused; "
+    return took, ["every key made anew; the removed server's directory, the join tokens it made and the old administrator certificate are refused; "
                   "column is seconds until the restored server serves"]
 
 

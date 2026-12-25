@@ -55,14 +55,14 @@ impl ResourceMetrics for Usage {
 
 /// An external metrics API with one value, remembering what it was asked.
 struct External {
-    value: &'static str,
+    value: Mutex<&'static str>,
     paths: Mutex<Vec<String>>,
 }
 
 impl AggregatedApi for External {
     fn get<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Bytes, Status>> {
         lock(&self.paths).push(path.to_owned());
-        let body = json!({"items": [{"metricName": "queue", "value": self.value}]});
+        let body = json!({"items": [{"metricName": "queue", "value": *lock(&self.value)}]});
         Box::pin(std::future::ready(Ok(Bytes::from(body.to_string()))))
     }
 }
@@ -576,7 +576,7 @@ async fn a_configured_tolerance_replaces_the_default() {
 #[tokio::test(start_paused = true)]
 async fn an_external_metric_is_read_through_the_aggregated_api() {
     let external = Arc::new(External {
-        value: "300",
+        value: Mutex::new("300"),
         paths: Mutex::new(Vec::new()),
     });
     let cluster = Cluster::new(external.clone());
@@ -609,6 +609,55 @@ async fn an_external_metric_is_read_through_the_aggregated_api() {
         message,
         "the HPA was able to successfully calculate a replica count from external metric queue(&LabelSelector{MatchLabels:map[string]string{queue: jobs,},MatchExpressions:[]LabelSelectorRequirement{},})"
     );
+    cluster.harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_target_the_controller_took_to_zero_comes_back_with_its_metric() {
+    let external = Arc::new(External {
+        value: Mutex::new("0"),
+        paths: Mutex::new(Vec::new()),
+    });
+    let cluster = Cluster::new(external.clone());
+    cluster.workload("web", 3, &WEB).await;
+    cluster.workload("other", 0, &[]).await;
+    let spec = json!({"minReplicas": 0, "maxReplicas": 20, "metrics": [{
+        "type": "External",
+        "external": {"metric": {"name": "queue"}, "target": {"type": "Value", "value": "100"}},
+    }]});
+    cluster.autoscaler("web", "web", spec.clone()).await;
+    cluster.harness.advance(Duration::from_secs(360)).await;
+    assert_eq!(cluster.replicas("web"), 0);
+    let to_zero = (
+        "True".to_owned(),
+        "ScaledToZero".to_owned(),
+        "the HPA controller scaled the workload to zero".to_owned(),
+    );
+    assert_eq!(cluster.condition("web", "ScaledToZero").await, to_zero);
+
+    // It stays there for as long as the metric asks for nothing.
+    cluster.harness.advance(Duration::from_secs(60)).await;
+    assert_eq!(cluster.replicas("web"), 0);
+    assert_eq!(cluster.condition("web", "ScaledToZero").await, to_zero);
+
+    *lock(&external.value) = "250";
+    cluster.harness.advance(Duration::from_secs(20)).await;
+    assert_eq!(cluster.replicas("web"), 3);
+    assert_eq!(
+        cluster.condition("web", "ScaledToZero").await,
+        (
+            "False".to_owned(),
+            "NotScaledToZero".to_owned(),
+            "the HPA controller did not scale the workload to zero".to_owned()
+        )
+    );
+
+    // What someone else took to zero is theirs to bring back.
+    cluster.autoscaler("other", "other", spec).await;
+    cluster.harness.advance(Duration::from_secs(20)).await;
+    assert_eq!(cluster.replicas("other"), 0);
+    let (active, reason, _) = cluster.condition("other", "ScalingActive").await;
+    assert_eq!((&*active, &*reason), ("False", "ScalingDisabled"));
     cluster.harness.stop().await;
 }
 

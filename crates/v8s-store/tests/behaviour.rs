@@ -1040,3 +1040,35 @@ async fn a_dump_keeps_what_is_stale_recognisable() {
     assert!(other.is_stale(b"secrets/a") && !other.is_stale(b"secrets/b"));
     assert_eq!(other.get(b"secrets/a").unwrap().bytes, b("old"));
 }
+
+#[tokio::test]
+async fn a_dump_the_sealer_opens_in_part_changes_nothing() {
+    let source = Store::open(Box::new(Memory::new()), sealed(1)).unwrap();
+    source.commit(vec![put("secrets/a", "one")]).await.unwrap();
+    source
+        .use_sealer(Arc::new(ToySealer { active: 2 }))
+        .await
+        .unwrap();
+    source.commit(vec![put("secrets/b", "two")]).await.unwrap();
+    let dump = source.dump().await.unwrap();
+
+    let disk = Memory::new();
+    let store = Store::open(Box::new(disk.clone()), sealed(1)).unwrap();
+    store.commit(vec![put("secrets/own", "x")]).await.unwrap();
+    let (revision, position) = (store.revision(), store.durable_position());
+    let refused = store.install(dump, 7).await.unwrap_err();
+    let TxnError::Image(reason) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(reason.to_string().contains("secrets/b"), "{reason}");
+    assert!(!store.backend_failing());
+    assert_eq!(store.durable_position(), position);
+    let holds_its_own = |store: &Store| {
+        assert_eq!(store.get(b"secrets/own").unwrap().bytes, b("x"));
+        assert!(store.get(b"secrets/a").is_none());
+    };
+    holds_its_own(&store);
+    assert_eq!(store.revision(), revision);
+    store.shutdown().await;
+    holds_its_own(&Store::open(Box::new(disk), sealed(1)).unwrap());
+}

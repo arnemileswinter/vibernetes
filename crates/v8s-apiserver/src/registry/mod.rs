@@ -248,7 +248,7 @@ impl Registry {
         if let Some(alias) = self.aliased(&target.gvr) {
             return self.stored_bytes(&alias.target(target));
         }
-        let stored = self.resource(&target.gvr).ok().and_then(|info| {
+        let stored = self.resource_of(target).ok().and_then(|info| {
             let key = info.key(target.namespace.as_deref(), &target.name);
             self.store().get(&key)
         });

@@ -154,6 +154,26 @@ fn membership_changes_under_faults() {
     assert!(stats.changes > 0 && stats.installs > 0, "{stats:?}");
 }
 
+/// A voter that restarts with more log waiting to be applied than it may
+/// hold back still tells a restarted leader what it holds, and so learns
+/// how far to apply: this schedule ends with exactly those two servers.
+#[test]
+fn a_backlog_beyond_the_bound_does_not_stall_a_restarted_cluster() {
+    let faults = Faults {
+        membership: true,
+        ..ALL
+    };
+    let run = World::new(Options {
+        voters: 1,
+        spares: 2,
+        faults,
+        chaos_ms: 30_000,
+        ..base(2510)
+    })
+    .run();
+    assert!(run.is_ok(), "{run:?}");
+}
+
 /// The harness must be able to fail: a disk that forgets acknowledged
 /// writes breaks Raft, and some seed has to notice.
 #[test]

@@ -1382,9 +1382,21 @@ impl Raft {
             Self::send(out, from, reply);
             return;
         }
+        let mut entries = entries;
         let pending = self.log.bytes_after(self.applied.min(self.persisted));
         if !entries.is_empty() && pending > self.cfg.max_pending_bytes as u64 {
-            return;
+            // Nothing new is taken while that much waits. What is held
+            // already is still confirmed: after a restart the backlog can
+            // only be applied once the leader has said how far it is committed.
+            let held = entries
+                .iter()
+                .take_while(|entry| self.log.term(entry.index) == Some(entry.term))
+                .count();
+            entries.truncate(held);
+            let confirmed = prev_index + held as u64;
+            if commit.min(confirmed) <= self.commit {
+                return;
+            }
         }
         let matched = prev_index + entries.len() as u64;
         for entry in entries {

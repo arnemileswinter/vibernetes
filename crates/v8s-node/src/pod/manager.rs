@@ -19,6 +19,7 @@ use v8s_api::ident::{ResourceRef, ResourceScope};
 
 use super::admission::{NodeFacts, Rejection, admit, asks_for_more};
 use super::allocation::Pending;
+use super::preemption;
 use super::resize;
 use super::resources::{QosClass, qos_class};
 use super::runtime_pod::{self, POD_UID_LABEL, uid};
@@ -307,6 +308,12 @@ impl<R: Runtime> PodManager<R> {
     }
 
     async fn admit(&self, pod: &Pod) -> Option<Rejection> {
+        self.admit_making_room(pod, false).await
+    }
+
+    /// Admits the pod; with `make_room`, a critical pod the node lacks resources for is
+    /// admitted at the cost of pods that give way to it, which are stopped.
+    async fn admit_making_room(&self, pod: &Pod, make_room: bool) -> Option<Rejection> {
         let syncer = &self.shared.syncer;
         let target = ResourceRef::cluster(NODES, syncer.config.node_name.as_str());
         let node = match syncer.client.get(&target).await.map(|o| o.decode::<Node>()) {
@@ -333,7 +340,30 @@ impl<R: Runtime> PodManager<R> {
             allowed_unsafe_sysctls: &syncer.config.allowed_unsafe_sysctls,
             kernel_release: &self.kernel_release,
         };
-        admit(pod, &others, &facts)
+        let mut admitted = admit(pod, &others, &facts);
+        if make_room
+            && admitted.is_err()
+            && let Some(victims) = preemption::victims(pod, &others, &facts)
+        {
+            for victim in victims.into_iter().map(|index| others[index]) {
+                tracing::info!(
+                    pod = uid(victim),
+                    critical = uid(pod),
+                    "stopping a pod to admit a critical pod"
+                );
+                syncer.events.record(
+                    &pod_reference(victim, None),
+                    WARNING,
+                    "Preempting",
+                    "Preempted in order to admit critical pod",
+                );
+                self.shared
+                    .pods
+                    .terminate(uid(victim), preemption::order(victim));
+            }
+            admitted = Ok(());
+        }
+        admitted
             .err()
             .or_else(|| crate::shutdown::admit(&self.shared.alerts))
             .or_else(|| crate::eviction::admit(pod, &self.shared.alerts))
@@ -441,7 +471,9 @@ impl<R: Runtime> PodManager<R> {
             None
         } else {
             // A pod met again after a restart is admitted with what it was granted.
-            let rejection = self.admit(&allocations.allocated_pod(&pod)).await;
+            let rejection = self
+                .admit_making_room(&allocations.allocated_pod(&pod), true)
+                .await;
             if rejection.is_none()
                 && let Err(error) = allocations.grant_admitted(&pod)
             {

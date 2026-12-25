@@ -38,7 +38,7 @@ use tokio::net::UnixListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
-use v8s_apiserver::pki::write_private;
+use v8s_apiserver::pki::{PkiError, supplied, write_private};
 use v8s_consensus::core::Config as CoreConfig;
 use v8s_consensus::net::{self, Limits, Net};
 use v8s_consensus::tls::{self, Enroller, ORGANIZATION, Question, Tls};
@@ -89,8 +89,13 @@ const TOKEN_LIFE: Duration = Duration::from_secs(3600);
 pub enum Mode {
     /// Start a new cluster with this server as its only member.
     Init,
-    /// Join the cluster that the server at `seed` belongs to.
-    Join { seed: String, token: PathBuf },
+    /// Join the cluster that the server at `seed` belongs to, and with the certificate
+    /// authority in the file `authority` no other than the one that has it.
+    Join {
+        seed: String,
+        token: PathBuf,
+        authority: Option<PathBuf>,
+    },
     /// Continue as the member this data directory already is.
     Resume,
 }
@@ -389,6 +394,16 @@ pub enum JoinFailure {
     Token(Error),
     #[error("{seed} did not let this server in: {reason}")]
     Refused { seed: String, reason: String },
+    #[error("--server-ca-file: {0}")]
+    Authority(#[source] PkiError),
+    /// Whoever answered has the join token and not the authority of the cluster.
+    #[error(
+        "{seed} answered for a cluster whose certificate authority is not the one of \
+         --server-ca-file {}: nothing it sent was kept. It is another cluster that has the \
+         same join token, or the authority was replaced and the file is an old one",
+        file.display()
+    )]
+    OtherCluster { seed: String, file: PathBuf },
 }
 
 /// What a server that is no member shows to be let in.
@@ -583,8 +598,17 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
                 known: None,
             })
         }
-        Mode::Join { seed, token } => {
+        Mode::Join {
+            seed,
+            token,
+            authority,
+        } => {
             let credential = Credential::load(token).map_err(JoinFailure::Token)?;
+            let expected = authority
+                .as_deref()
+                .map(|file| supplied::read(file, now).map(|(authority, _)| (file, authority)))
+                .transpose()
+                .map_err(JoinFailure::Authority)?;
             // The server that checks the token vouches for this id and
             // this key to the others. The key is made here and stays here.
             let node = random_id()?;
@@ -592,6 +616,18 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
             let welcome = credential.ask(seed, node, own).await?;
             let (cluster, members, files) =
                 decode_welcome(&welcome).ok_or("malformed answer to the join")?;
+            let received = |name: &str| {
+                let name = format!("{PKI}/{name}");
+                let file = files.iter().find(|(file, _)| *file == name);
+                file.map(|(_, contents)| contents.clone())
+                    .unwrap_or_default()
+            };
+            if let Some((file, authority)) = &expected
+                && !supplied::is_issuer(authority, &received, now)
+            {
+                let (seed, file) = (seed.clone(), file.to_path_buf());
+                return Err(JoinFailure::OtherCluster { seed, file }.into());
+            }
             private_dir(&dir.join("peer"))?;
             private_dir(&dir.join(PKI))?;
             for (name, contents) in &files {

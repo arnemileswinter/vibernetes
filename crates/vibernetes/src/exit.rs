@@ -53,7 +53,9 @@ pub fn code(error: &Error) -> u8 {
         return UNUSABLE;
     }
     match error.downcast_ref::<JoinFailure>() {
-        Some(JoinFailure::Token(_)) => UNUSABLE,
+        Some(
+            JoinFailure::Token(_) | JoinFailure::Authority(_) | JoinFailure::OtherCluster { .. },
+        ) => UNUSABLE,
         Some(JoinFailure::Refused { .. }) => REFUSED,
         None if error.is::<Refused>() => REFUSED,
         None => 1,
@@ -88,6 +90,11 @@ mod tests {
         assert_eq!(code(&mistake), 2);
         assert_eq!(mistake.to_string(), "unknown flag --x\nusage: v");
         assert_eq!(code(&JoinFailure::Token("gone".into()).into()), 2);
+        let elsewhere = JoinFailure::OtherCluster {
+            seed: "192.0.2.1:6444".to_owned(),
+            file: "ca.pem".into(),
+        };
+        assert_eq!(code(&elsewhere.into()), 2);
         assert_eq!(code(&refused("expired")), 3);
         let turned_away = JoinFailure::Refused {
             seed: "192.0.2.1:6444".to_owned(),

@@ -149,6 +149,7 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
         Mode::Join {
             seed: seed.clone(),
             token: forged,
+            authority: None,
         },
     );
     assert!(member::prepare(&stranger, SystemTime::now()).await.is_err());
@@ -159,6 +160,7 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
         Mode::Join {
             seed,
             token: genuine,
+            authority: None,
         },
     );
     let follower = start(&second).await;
@@ -186,6 +188,7 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
         Mode::Join {
             seed: first.advertise.to_string(),
             token: again,
+            authority: None,
         },
     );
     assert!(member::prepare(&late, SystemTime::now()).await.is_err());
@@ -318,6 +321,7 @@ async fn servers_declared_with_one_standing_token_let_each_other_in() {
         let mode = Mode::Join {
             seed: seed.advertise.to_string(),
             token: token.to_owned(),
+            authority: None,
         };
         Settings {
             standing_token: Some(token.to_owned()),
@@ -357,6 +361,50 @@ async fn servers_declared_with_one_standing_token_let_each_other_in() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_was_given_the_authority_joins_no_other_cluster() {
+    use v8s_apiserver::pki::supplied;
+    use v8s_crypto::alg::KeyType;
+
+    let (one, two) = (Dir::new("given-one"), Dir::new("given-two"));
+    let now = SystemTime::now();
+    let [own, other] = ["own", "other"].map(|name| {
+        let file = one.0.join(name);
+        let (pem, _) = supplied::create(KeyType::DEFAULT, now).unwrap();
+        write_private(&file, pem.as_bytes()).unwrap();
+        file
+    });
+    assert!(supplied::install(&one.0.join("pki"), &own, now).unwrap());
+    std::fs::write(one.0.join("sealing.key"), [7; 32]).unwrap();
+    let token = one.0.join("token");
+    let standing = member::standing::generate().unwrap();
+    write_private(&token, standing.as_bytes()).unwrap();
+    let mut first = settings(&one.0, Mode::Init);
+    first.standing_token = Some(token.clone());
+    let founder = start(&first).await;
+    founder.settled().await;
+
+    let join = |authority: &Path| {
+        let mode = Mode::Join {
+            seed: first.advertise.to_string(),
+            token: token.clone(),
+            authority: Some(authority.to_owned()),
+        };
+        settings(&two.0, mode)
+    };
+    let refused = member::prepare(&join(&other), now).await.err().unwrap();
+    assert!(
+        refused.to_string().contains("--server-ca-file"),
+        "{refused}"
+    );
+    for received in ["sealing.key", "pki", "peer/ca.key", "peer/members"] {
+        assert!(!two.0.join(received).exists(), "{received}");
+    }
+    drop(member::prepare(&join(&own), now).await.unwrap());
+    assert!(two.0.join("pki/server-ca.key").exists());
+    founder.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_whose_hour_is_over_is_let_in_again_with_a_new_token() {
     let (one, two) = (Dir::new("hour-one"), Dir::new("hour-two"));
     std::fs::create_dir_all(one.0.join("pki")).unwrap();
@@ -376,6 +424,7 @@ async fn a_server_whose_hour_is_over_is_let_in_again_with_a_new_token() {
         Mode::Join {
             seed: first.advertise.to_string(),
             token: token.clone(),
+            authority: None,
         },
     );
     drop(member::prepare(&second, SystemTime::now()).await.unwrap());

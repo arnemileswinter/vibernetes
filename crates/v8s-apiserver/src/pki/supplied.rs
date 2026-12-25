@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CaPin, CertificateAuthority, Validity};
+use v8s_crypto::key::PrivateKey;
 
 use super::{
     Authority, BACKDATE, CA_LIFETIME, PkiError, SERVER_CA, ensure_private_dir, expiry, io_error,
@@ -29,6 +30,35 @@ pub fn create(key_type: KeyType, now: SystemTime) -> Result<(String, CaPin), Pki
     Ok((pem, pin))
 }
 
+/// The authority in `file`, an owner-only PEM document of certificate and key.
+///
+/// # Errors
+/// When the file is missing, open to others or holds no usable authority.
+pub fn read(file: &Path, now: SystemTime) -> Result<(Authority, PrivateKey), PkiError> {
+    let pem =
+        read_private(file)?.ok_or_else(|| io_error(file)(std::io::ErrorKind::NotFound.into()))?;
+    Authority::read((file, &pem), (file, &pem), now)
+}
+
+/// Whether the server authority of another server's PKI directory, whose files `received`
+/// are by name, issues with the certificate of `supplied`. Holding the key as well is what
+/// tells the cluster this authority was made for from one that only knows its certificate.
+#[must_use]
+pub fn is_issuer(
+    supplied: &Authority,
+    received: &dyn Fn(&str) -> Vec<u8>,
+    now: SystemTime,
+) -> bool {
+    let (stem, _) = SERVER_CA;
+    let (key, certificates) = (format!("{stem}.key"), format!("{stem}.crt"));
+    let issuer = Authority::read(
+        (Path::new(&key), &received(&key)),
+        (Path::new(&certificates), &received(&certificates)),
+        now,
+    );
+    issuer.is_ok_and(|(issuer, _)| issuer.certificate() == supplied.certificate())
+}
+
 /// Makes the authority in `file`, an owner-only PEM document of certificate and key, the
 /// server authority of the PKI directory `dir` if that has none yet, and returns whether
 /// the directory's authorities include it. One that is there is never replaced: the
@@ -37,9 +67,7 @@ pub fn create(key_type: KeyType, now: SystemTime) -> Result<(String, CaPin), Pki
 /// # Errors
 /// When the file is missing, open to others or holds no usable authority.
 pub fn install(dir: &Path, file: &Path, now: SystemTime) -> Result<bool, PkiError> {
-    let pem =
-        read_private(file)?.ok_or_else(|| io_error(file)(std::io::ErrorKind::NotFound.into()))?;
-    let (supplied, key) = Authority::read((file, &pem), (file, &pem), now)?;
+    let (supplied, key) = read(file, now)?;
     let (stem, _) = SERVER_CA;
     let key_path = dir.join(format!("{stem}.key"));
     let cert_path = dir.join(format!("{stem}.crt"));
@@ -99,6 +127,32 @@ mod tests {
         assert!(!install(&config.dir, &file, now).unwrap());
         let pki = Pki::load_or_create(config, now).unwrap();
         assert!(pin.matches(pki.server_ca().certificate()));
+    }
+
+    #[test]
+    fn only_a_holder_of_the_key_passes_for_the_cluster_of_an_authority() {
+        let dir = TempDir::new();
+        let now = SystemTime::now();
+        let made = [(); 2].map(|()| create(KeyType::DEFAULT, now).unwrap().0);
+        let file = dir.0.join("supplied.pem");
+        write_private(&file, made[0].as_bytes()).unwrap();
+        let (supplied, _) = read(&file, now).unwrap();
+        let answers = |certificates: String, key: &str| {
+            let received = |name: &str| match name {
+                "server-ca.crt" => certificates.clone().into_bytes(),
+                "server-ca.key" => key.as_bytes().to_vec(),
+                _ => Vec::new(),
+            };
+            is_issuer(&supplied, &received, now)
+        };
+        let certificate = |pem: &str| pem.split("-----BEGIN PRIVATE").next().unwrap().to_owned();
+        let [own, other] = &made;
+        assert!(answers(certificate(own), own));
+        assert!(!answers(certificate(other), other));
+        // The right certificate beside, or in front of, a key that is not its own.
+        assert!(!answers(certificate(own), other));
+        assert!(!answers(certificate(own) + &certificate(other), other));
+        assert!(!answers(String::new(), ""));
     }
 
     #[test]

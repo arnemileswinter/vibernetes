@@ -265,7 +265,8 @@ in
         File holding certificate and key of the certificate authority a new
         cluster is to have, as `vibernetes certificate create-ca` makes it.
         Agents can then be given its hash before the first server has started.
-        Without effect on a cluster that has an authority.
+        Without effect on a cluster that has an authority; a server that joins
+        one with another authority refuses to.
       '';
     };
 

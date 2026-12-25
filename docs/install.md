@@ -460,7 +460,7 @@ hosts, mode 0600 or 0400 and not in the Nix store. Only what these commands make
 is safe to use: they draw it at random. A server refuses a token somebody
 evidently made up, as `abcdef.0123456789abcdef`, but cannot recognise every one.
 
-- `server --server-ca-file=server-ca.pem` gives a new cluster that certificate
+- `server --server-ca-file=server-ca.pem`, on every server, gives a new cluster that certificate
   authority, so its hash is known. A cluster that has an authority keeps it;
   the server warns when it is another one.
 - `server --agent-token-file=agent-token`, the same on every server, lets
@@ -522,6 +522,11 @@ vibernetes member standing-token --out=server-token              # mode 0600
 vibernetes server --node-ip=192.0.2.10 --cluster-init --join-token-file=server-token ...
 vibernetes server --node-ip=192.0.2.20 --join=192.0.2.10:6444 --join-token-file=server-token ...
 ```
+
+Give the joining servers the `--server-ca-file` of the first one, if it has one:
+they then join no cluster with another certificate authority. After the server
+authority was replaced, the file holds an old one and is replaced or left out.
+Every cluster has a standing token of its own.
 
 A new server refuses to start when the file is missing, empty or open to
 others. To exchange the token, replace the file on every server; it is read

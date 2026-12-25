@@ -209,8 +209,10 @@ that waited when it was taken; none of them is good for longer than its hour.
 
 A standing token (`vibernetes member standing-token`, the same `--join-token-file` on every server) is for hosts declared
 before the control plane exists. Both servers prove over the TLS connection that they hold its 256-bit secret, bound to
-that one connection (RFC 8446 exporter, HMAC-SHA-384), and neither shows it, so the new server trusts nothing it cannot
-check. The difference to a token of `member token`:
+that one connection (RFC 8446 exporter, HMAC-SHA-384), and neither shows it. The token is all they prove: whoever holds it
+can also answer a new server in the cluster's place and hand it keys of their own. A new server that is started with
+`--server-ca-file` as well refuses that before it writes anything it was sent: only the cluster has the key of that
+authority. Two clusters never share a standing token: each would take the other's servers. The difference to a token of `member token`:
 
 | | One-time (the default) | Standing |
 |---|---|---|

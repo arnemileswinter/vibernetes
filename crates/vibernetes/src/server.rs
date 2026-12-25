@@ -440,6 +440,7 @@ impl Options {
             (Some(seed), Some(token), false) => member::Mode::Join {
                 seed: seed.clone(),
                 token: token.clone(),
+                authority: self.server_ca_file.clone(),
             },
             (Some(_), None, false) => return Err("--join needs --join-token-file".into()),
             (None, _, true) => member::Mode::Init,

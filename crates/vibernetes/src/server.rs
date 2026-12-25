@@ -458,8 +458,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
     set_expression_check(v8s_apiserver::admission::check_expression);
     registry.set_admission(Arc::new(admission::chain(&registry)));
 
-    let listener =
-        TcpListener::bind(SocketAddr::new(options.bind_address, options.secure_port)).await?;
+    let listen = SocketAddr::new(options.bind_address, options.secure_port);
+    let listener = TcpListener::bind(listen).await.map_err(|e| {
+        format!("cannot listen on {listen} (--bind-address, --secure-port): {e}")
+    })?;
     let address = SocketAddr::new(options.advertised(), options.secure_port);
     let issuer = format!("https://kubernetes.default.svc.{}", options.cluster_domain);
     let keys = pki.service_account_keys();

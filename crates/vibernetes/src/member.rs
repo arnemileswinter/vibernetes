@@ -544,7 +544,12 @@ impl Member {
         }
         let serving = peers.issue(identity.node, Usage::Server, &addresses, now)?;
         let dialling = peers.issue(identity.node, Usage::Client, &addresses, now)?;
-        let listener = TcpListener::bind(settings.listen).await?;
+        let listener = TcpListener::bind(settings.listen).await.map_err(|e| {
+            format!(
+                "cannot listen for the other servers on {} (--cluster-port): {e}",
+                settings.listen
+            )
+        })?;
         let channel = Tls::new(
             listener,
             (serving.0, &serving.1),

@@ -161,7 +161,7 @@ struct Inner {
     servers: Servers,
     /// Answers of 503 in a row on the current connection.
     unavailable: AtomicU32,
-    trust: TrustBundle,
+    trust: Mutex<Arc<TrustBundle>>,
     request_timeout: Duration,
     user_agent: HeaderValue,
     on_warning: WarningHook,
@@ -372,8 +372,15 @@ impl Inner {
             .clone()
     }
 
+    fn trust(&self) -> Arc<TrustBundle> {
+        self.trust
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn tls(&self, credentials: &Credentials) -> Result<(Arc<ClientConfig>, Option<Stamp>), Error> {
-        let trust = &self.trust;
+        let trust = &*self.trust();
         let (mut config, stamp) = match credentials {
             Credentials::Certificate { chain, key } => (
                 v8s_crypto::tls::client_config(trust, Some((chain.clone(), key)))?,
@@ -817,7 +824,7 @@ impl HttpClient {
                 servers: config.servers.unwrap_or_default(),
                 unavailable: AtomicU32::new(0),
                 server: config.server,
-                trust: config.trust,
+                trust: Mutex::new(Arc::new(config.trust)),
                 request_timeout: config.request_timeout,
                 user_agent,
                 on_warning,
@@ -843,9 +850,20 @@ impl HttpClient {
         &self.inner.server
     }
 
+    /// The authorities a server is verified with.
     #[must_use]
-    pub fn trust(&self) -> &TrustBundle {
-        &self.inner.trust
+    pub fn trust(&self) -> Arc<TrustBundle> {
+        self.inner.trust()
+    }
+
+    /// Replaces the authorities a server is verified with, for connections made from
+    /// now on.
+    pub fn set_trust(&self, trust: TrustBundle) {
+        *self
+            .inner
+            .trust
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(trust);
     }
 }
 

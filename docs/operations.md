@@ -213,7 +213,10 @@ After **every** step:
 1. Copy `<data-dir>/pki/` to every other control-plane server (owner only,
    as it is).
 2. Restart the servers, one after the other.
-3. Restart every agent. An agent reads the cluster's authorities at start.
+3. Restart every agent. An agent starts with the authorities it kept, asks the
+   cluster for the published ones once after its start and uses them from then
+   on, without waiting for the answer to run its pods. While no server answers
+   it logs `using the authorities kept earlier` and asks again.
 
 | Step | What it changes | After the restarts |
 | --- | --- | --- |

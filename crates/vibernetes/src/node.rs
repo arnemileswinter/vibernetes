@@ -143,8 +143,8 @@ pub struct KubeletServing {
     /// PEM files of the serving certificate and its key; read again when they change.
     pub certificate: PathBuf,
     pub key: PathBuf,
-    /// Whose clients may call: the API server's authority.
-    pub client_trust: TrustBundle,
+    /// Whose clients may call: the cluster's client authorities, as they change.
+    pub client_trust: tokio::sync::watch::Receiver<TrustBundle>,
     /// Resolves once the files hold a certificate.
     pub issued: Pin<Box<dyn Future<Output = ()> + Send>>,
 }
@@ -173,10 +173,16 @@ where
         return std::future::pending().await;
     };
     let serving = serving.await;
-    serving.issued.await;
+    let KubeletServing {
+        certificate,
+        key,
+        client_trust: mut authorities,
+        issued,
+    } = serving;
+    issued.await;
     let tls = loop {
-        let (certificate, key) = (serving.certificate.clone(), serving.key.clone());
-        match Tls::new(certificate, key, &serving.client_trust) {
+        let client_trust = authorities.borrow_and_update().clone();
+        match Tls::new(certificate.clone(), key.clone(), &client_trust) {
             Ok(tls) => break tls,
             Err(error) => {
                 warn!(%error, "the node's API cannot start yet");
@@ -188,7 +194,23 @@ where
         .await
         .map_err(|e| format!("node API on {address}: {e}"))?;
     info!(%address, "serving the node's API");
-    api.serve(listener, tls, std::future::pending()).await;
+    let follow_trust = {
+        let tls = tls.clone();
+        async move {
+            while authorities.changed().await.is_ok() {
+                let client_trust = authorities.borrow_and_update().clone();
+                match tls.trust_clients(&client_trust) {
+                    Ok(()) => info!("the node's API accepts the cluster's new client authorities"),
+                    Err(error) => warn!(%error, "the node's API keeps its client authorities"),
+                }
+            }
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::join!(
+        api.serve(listener, tls, std::future::pending()),
+        follow_trust
+    );
     Ok(())
 }
 

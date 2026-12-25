@@ -248,8 +248,8 @@ async fn create(args: impl Iterator<Item = String>) -> Result<(), Error> {
         Ok(())
     })?;
     let client = admin(kubeconfig)?;
-    let authority = client
-        .trust()
+    let trust = client.trust();
+    let authority = trust
         .certificates()
         .first()
         .ok_or("the kubeconfig names no certificate authority")?;

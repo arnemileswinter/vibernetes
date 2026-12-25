@@ -23,7 +23,7 @@ use crate::config::{
     Config, Credentials, Error, Server, Servers, Token, certificates_from_pem, read,
 };
 use crate::http::HttpClient;
-use crate::identity::{self, Authorities, Kind, Node, Rotation};
+use crate::identity::{self, Authorities, Kind, Node, Published, Rotation};
 use crate::servers;
 
 const AUTHORITY_FILE: &str = Authorities::Server.file();
@@ -277,46 +277,62 @@ impl Join {
             Some(stored) => stored,
             None => {
                 let issued =
-                    identity::request(&client, &self.dir, Kind::Client, &node, client.trust())
+                    identity::request(&client, &self.dir, Kind::Client, &node, &client.trust())
                         .await?;
                 client.set_credentials(issued.credentials());
                 tracing::info!(node = node.name, "joined the cluster");
                 issued
             }
         };
-        // The first use of a new certificate shows whether the cluster accepts it; one
-        // it does not accept is not kept, so that the next attempt asks again.
-        let client_trust = identity::authorities(&client, &self.dir, Authorities::Client)
-            .await
-            .and_then(|trust| {
-                let chain = &current.chain[..];
-                match trust.verify(chain, Usage::Client, identity::now()) {
-                    Err(error) if fresh => Err(JoinError::Issued(error.to_string())),
-                    _ => Ok(trust),
-                }
-            });
-        let client_trust = match client_trust {
-            Ok(trust) => trust,
-            Err(error) if fresh => {
-                identity::forget(&self.dir, Kind::Client);
-                return Err(JoinError::Issued(format!(
-                    "the cluster does not accept it: {error}"
-                )));
-            }
-            Err(error) => return Err(error),
-        };
-        // Read at the next start: an authority that is being replaced is trusted before
-        // anything is signed by it. An authority file the operator gave is the operator's
-        // to keep current.
-        let server_trust = if from_file {
+        // A member starts with the authorities it kept and hears of new ones while it
+        // runs: its start does not hang on the cluster. Everyone else asks first.
+        let kept = if fresh {
             None
         } else {
-            match identity::authorities(&client, &self.dir, Authorities::Server).await {
-                Ok(trust) => Some(trust),
-                Err(error) => {
-                    tracing::warn!(%error, "the server authorities were not refreshed");
+            identity::kept_authorities(&self.dir, Authorities::Client)?
+        };
+        let (client_trust, published) = match kept {
+            Some(kept) => (kept, None),
+            None => {
+                // The first use of a new certificate shows whether the cluster accepts
+                // it; one it does not accept is not kept, so that the next attempt asks
+                // again.
+                let asked = identity::authorities(&client, &self.dir, Authorities::Client)
+                    .await
+                    .and_then(|trust| {
+                        let chain = &current.chain[..];
+                        match trust.verify(chain, Usage::Client, identity::now()) {
+                            Err(error) if fresh => Err(JoinError::Issued(error.to_string())),
+                            _ => Ok(trust),
+                        }
+                    });
+                let client_trust = match asked {
+                    Ok(trust) => trust,
+                    Err(error) if fresh => {
+                        identity::forget(&self.dir, Kind::Client);
+                        return Err(JoinError::Issued(format!(
+                            "the cluster does not accept it: {error}"
+                        )));
+                    }
+                    Err(error) => return Err(error),
+                };
+                // An authority file the operator gave is the operator's to keep current.
+                let server = if from_file {
                     None
-                }
+                } else {
+                    match identity::authorities(&client, &self.dir, Authorities::Server).await {
+                        Ok(trust) => Some(trust),
+                        Err(error) => {
+                            tracing::warn!(%error, "the server authorities were not refreshed");
+                            None
+                        }
+                    }
+                };
+                let published = Published {
+                    client: client_trust.clone(),
+                    server,
+                };
+                (client_trust, Some(published))
             }
         };
         // Asked for as the node: only a node is given the network identity of its name.
@@ -326,7 +342,7 @@ impl Join {
             Some(stored) => stored,
             None => {
                 let issued =
-                    identity::request(&client, &self.dir, Kind::Network, &node, client.trust())
+                    identity::request(&client, &self.dir, Kind::Network, &node, &client.trust())
                         .await?;
                 // As with the node's own: one the cluster does not accept is not kept.
                 if let Err(error) =
@@ -350,8 +366,9 @@ impl Join {
                 named,
                 network,
                 network_current,
-                client_trust,
-                server_trust,
+                client_trust: tokio::sync::watch::Sender::new(client_trust),
+                published: tokio::sync::watch::Sender::new(published),
+                follows_server_authorities: !from_file,
                 client: client.clone(),
                 dir: self.dir,
                 node,

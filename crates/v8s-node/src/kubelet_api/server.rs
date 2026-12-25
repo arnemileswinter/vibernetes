@@ -543,7 +543,6 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
     ) {
         let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let handshakes = Handshakes::default();
-        let acceptor = TlsAcceptor::from(tls.config());
         let mut shutdown = pin!(shutdown);
         let mut certificate_check = interval(CERTIFICATE_CHECK);
         certificate_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -570,7 +569,7 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
             let Some(handshake) = handshakes.begin(remote.ip()) else {
                 continue;
             };
-            let acceptor = acceptor.clone();
+            let acceptor = TlsAcceptor::from(tls.config());
             let api = self.clone();
             connection_task(permit, remote, async move {
                 let _ = stream.set_nodelay(true);

@@ -376,7 +376,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 let _ = serving.send(node::KubeletServing {
                     certificate: file.clone(),
                     key: file,
-                    client_trust: joined.rotation.client_trust().clone(),
+                    client_trust: joined.rotation.client_trust(),
                     issued: Box::pin(async move {
                         let _ = issued.wait_for(Option::is_some).await;
                     }),

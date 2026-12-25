@@ -84,8 +84,17 @@ impl ResolvesServerCert for ServingCertificate {
 /// The TLS side of the listener.
 #[derive(Debug, Clone)]
 pub struct Tls {
-    config: Arc<ServerConfig>,
+    config: Arc<RwLock<Arc<ServerConfig>>>,
     serving: Arc<ServingCertificate>,
+}
+
+fn config(
+    client_trust: &TrustBundle,
+    serving: &Arc<ServingCertificate>,
+) -> Result<Arc<ServerConfig>, TlsError> {
+    let mut config = mutual_server_config(client_trust, serving.clone())?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
 }
 
 impl Tls {
@@ -105,16 +114,27 @@ impl Tls {
             key,
             loaded,
         });
-        let mut config = mutual_server_config(client_trust, serving.clone())?;
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
-            config: Arc::new(config),
+            config: Arc::new(RwLock::new(config(client_trust, &serving)?)),
             serving,
         })
     }
 
     pub(crate) fn config(&self) -> Arc<ServerConfig> {
-        self.config.clone()
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the authorities whose clients are accepted, for handshakes from now on.
+    ///
+    /// # Errors
+    /// When no configuration can be made of them; the current one stays.
+    pub fn trust_clients(&self, client_trust: &TrustBundle) -> Result<(), TlsError> {
+        let config = config(client_trust, &self.serving)?;
+        *self.config.write().unwrap_or_else(PoisonError::into_inner) = config;
+        Ok(())
     }
 
     /// Picks up a rotated certificate. A pair that does not load, as while the files are

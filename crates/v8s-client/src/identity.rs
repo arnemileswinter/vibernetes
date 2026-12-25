@@ -10,8 +10,9 @@
 //!
 //! The cluster has one authority for what is served and one for what clients present.
 //! Both are published, and a node keeps a copy of each: the server authorities to verify
-//! the API server with from the next start on, the client authorities to verify the
-//! callers of its own endpoint with.
+//! the API server with, the client authorities to verify the callers of its own endpoint
+//! with. A node that is a member starts with its copies and takes over what the cluster
+//! publishes once a server answers.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -325,8 +326,20 @@ struct BundleSpec {
     trust_bundle: String,
 }
 
+/// The authorities an earlier start kept in `dir`, if it kept any.
+pub(crate) fn kept_authorities(
+    dir: &Path,
+    which: Authorities,
+) -> Result<Option<TrustBundle>, JoinError> {
+    let path = dir.join(which.file());
+    if !exists(&path)? {
+        return Ok(None);
+    }
+    let kept = certificates_from_pem(&read(&path)?, &path)?;
+    Ok(Some(TrustBundle::new(kept).map_err(Error::from)?))
+}
+
 /// The authorities as the cluster publishes them now, kept in `dir` for the next start.
-/// Without an answer from the cluster: the copy an earlier start kept.
 pub(crate) async fn authorities(
     client: &dyn Client,
     dir: &Path,
@@ -338,21 +351,14 @@ pub(crate) async fn authorities(
         "v1",
         "clustertrustbundles",
     ));
-    let published = match client.get(&bundles.object(which.bundle())).await {
-        Ok(object) => object
-            .decode::<Bundle>()
-            .map_err(|e| JoinError::Authorities(e.to_string())),
-        Err(status) => Err(JoinError::Api(status)),
-    };
-    let pem = match published {
-        Ok(bundle) => bundle.spec.trust_bundle.into_bytes(),
-        Err(error) if exists(&path)? => {
-            tracing::warn!(%error, path = %path.display(), "using the authorities kept earlier");
-            let kept = certificates_from_pem(&read(&path)?, &path)?;
-            return TrustBundle::new(kept).map_err(|e| Error::from(e).into());
-        }
-        Err(error) => return Err(error),
-    };
+    let object = client
+        .get(&bundles.object(which.bundle()))
+        .await
+        .map_err(JoinError::Api)?;
+    let bundle = object
+        .decode::<Bundle>()
+        .map_err(|e| JoinError::Authorities(e.to_string()))?;
+    let pem = bundle.spec.trust_bundle.into_bytes();
     let origin = Path::new(which.bundle());
     let trust = TrustBundle::new(certificates_from_pem(&pem, origin)?).map_err(Error::from)?;
     if std::fs::read(&path).ok().as_deref() != Some(&pem[..]) {
@@ -591,15 +597,29 @@ pub struct Rotation {
     /// What to fall back on should the client certificate expire unrenewed.
     pub(crate) token: Option<Token>,
     pub(crate) serving: tokio::sync::watch::Sender<Option<ServingCertificate>>,
-    pub(crate) client_trust: TrustBundle,
-    /// The server authorities as published at this start, when the cluster answered.
-    pub(crate) server_trust: Option<TrustBundle>,
+    /// Whom the node's own endpoint lets in: the kept client authorities, then the
+    /// published ones.
+    pub(crate) client_trust: tokio::sync::watch::Sender<TrustBundle>,
+    /// What the cluster publishes, once it has told: a node that starts from the
+    /// authorities it kept does not wait for the cluster to answer.
+    pub(crate) published: tokio::sync::watch::Sender<Option<Published>>,
+    /// Whether the server authorities come from the cluster; not when the operator
+    /// names a file of them.
+    pub(crate) follows_server_authorities: bool,
     /// The client of the node's network identity and its certificate.
     pub(crate) network: HttpClient,
     pub(crate) network_current: Issued,
     /// The servers both clients turn to, and those of them named at start.
     pub(crate) servers: Servers,
     pub(crate) named: Vec<Server>,
+}
+
+/// The cluster's authorities as it published them. The server authorities are absent
+/// when the cluster's are not followed or it did not tell them.
+#[derive(Clone)]
+pub(crate) struct Published {
+    pub(crate) client: TrustBundle,
+    pub(crate) server: Option<TrustBundle>,
 }
 
 async fn sleep_until(deadline: i64) {
@@ -626,11 +646,75 @@ impl Rotation {
         self.dir.join(Kind::Serving.file())
     }
 
-    /// The cluster's client authorities as of this start: whom the node's own endpoint
-    /// lets in.
+    /// The cluster's client authorities, whom the node's own endpoint lets in: those
+    /// the node holds at start, replaced by what the cluster publishes.
     #[must_use]
-    pub fn client_trust(&self) -> &TrustBundle {
-        &self.client_trust
+    pub fn client_trust(&self) -> tokio::sync::watch::Receiver<TrustBundle> {
+        self.client_trust.subscribe()
+    }
+
+    async fn publication(&self) -> Result<Published, JoinError> {
+        let client = authorities(&self.client, &self.dir, Authorities::Client).await?;
+        let server = if self.follows_server_authorities {
+            Some(authorities(&self.client, &self.dir, Authorities::Server).await?)
+        } else {
+            None
+        };
+        Ok(Published { client, server })
+    }
+
+    /// Puts into force what the cluster publishes, asking until it answers unless the
+    /// join already heard it.
+    async fn follow_authorities(&self) {
+        let heard = self.published.borrow().clone();
+        let published = match heard {
+            Some(published) => published,
+            None => {
+                let mut failures = 0u32;
+                loop {
+                    match self.publication().await {
+                        Ok(published) => break published,
+                        Err(error) => {
+                            failures += 1;
+                            tracing::warn!(%error, "using the authorities kept earlier");
+                            let pause = jitter(Duration::from_secs(5), Duration::from_secs(10));
+                            tokio::time::sleep(pause * failures.min(12)).await;
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(server) = &published.server {
+            self.client.set_trust(server.clone());
+            self.network.set_trust(server.clone());
+        }
+        self.client_trust.send_if_modified(|held| {
+            let news = held.certificates() != published.client.certificates();
+            if news {
+                *held = published.client.clone();
+            }
+            news
+        });
+        self.published.send_replace(Some(published));
+    }
+
+    /// Resolves when the cluster's authorities show that `issued` is of one that is
+    /// being replaced, and never when it is not.
+    async fn superseded(&self, kind: Kind, issued: &Issued) {
+        let mut published = self.published.subscribe();
+        let current = match published.wait_for(Option::is_some).await {
+            Ok(published) => published.as_ref().is_none_or(|published| {
+                let authorities = match kind {
+                    Kind::Serving => published.server.as_ref(),
+                    Kind::Client | Kind::Network => Some(&published.client),
+                };
+                authorities.is_none_or(|authorities| issued.is_current(kind, authorities))
+            }),
+            Err(_) => true,
+        };
+        if current {
+            std::future::pending::<()>().await;
+        }
     }
 
     /// The serving certificate: absent until the first one is issued, which needs the
@@ -651,7 +735,7 @@ impl Rotation {
                     .set_credentials(Credentials::Token(token.clone()));
             }
             let trust = self.client.trust();
-            match request(&self.client, &self.dir, kind, &self.node, trust).await {
+            match request(&self.client, &self.dir, kind, &self.node, &trust).await {
                 Ok(issued) => return issued,
                 Err(error) => {
                     failures += 1;
@@ -666,54 +750,58 @@ impl Rotation {
 
     async fn client_certificate(&self) {
         let mut current = self.current.clone();
-        let mut due = !current.is_current(Kind::Client, &self.client_trust);
+        tokio::select! {
+            () = sleep_until(current.renewal()) => {}
+            () = self.superseded(Kind::Client, &current) => {}
+        }
         loop {
-            if !std::mem::take(&mut due) {
-                sleep_until(current.renewal()).await;
-            }
             // The old certificate stays in use and on disk until the new one is stored.
             current = self.renew(Kind::Client, Some(current.not_after)).await;
             self.client.set_credentials(current.credentials());
             tracing::info!("client certificate renewed");
+            sleep_until(current.renewal()).await;
         }
     }
 
     async fn serving_certificate(&self) {
-        let trust = self.client.trust();
-        let stored = load(&self.dir, Kind::Serving, &self.node, trust)
+        let stored = load(&self.dir, Kind::Serving, &self.node, &self.client.trust())
             .ok()
             .flatten()
-            .filter(|stored| stored.is_valid_at(now()) && now() < stored.renewal())
-            .filter(|stored| {
-                self.server_trust
-                    .as_ref()
-                    .is_none_or(|published| stored.is_current(Kind::Serving, published))
-            });
+            .filter(|stored| stored.is_valid_at(now()) && now() < stored.renewal());
         let mut current = match stored {
             Some(stored) => stored,
             None => self.renew(Kind::Serving, None).await,
         };
-        loop {
+        let serve = |issued: &Issued| {
             self.serving.send_replace(Some(ServingCertificate {
-                chain: current.chain.clone(),
-                key: current.key.clone(),
+                chain: issued.chain.clone(),
+                key: issued.key.clone(),
             }));
-            sleep_until(current.renewal()).await;
+        };
+        serve(&current);
+        tokio::select! {
+            () = sleep_until(current.renewal()) => {}
+            () = self.superseded(Kind::Serving, &current) => {}
+        }
+        loop {
             current = self.renew(Kind::Serving, None).await;
             tracing::info!("serving certificate renewed");
+            serve(&current);
+            sleep_until(current.renewal()).await;
         }
     }
 
     async fn network_certificate(&self) {
         let mut current = self.network_current.clone();
-        let mut due = !current.is_current(Kind::Network, &self.client_trust);
+        tokio::select! {
+            () = sleep_until(current.renewal()) => {}
+            () = self.superseded(Kind::Network, &current) => {}
+        }
         loop {
-            if !std::mem::take(&mut due) {
-                sleep_until(current.renewal()).await;
-            }
             current = self.renew(Kind::Network, None).await;
             self.network.set_credentials(current.credentials());
             tracing::info!("network client certificate renewed");
+            sleep_until(current.renewal()).await;
         }
     }
 
@@ -724,6 +812,7 @@ impl Rotation {
             self.client_certificate(),
             self.serving_certificate(),
             self.network_certificate(),
+            self.follow_authorities(),
             // Read as the network identity, which may list the slices of a Service.
             servers::follow(&self.network, &self.servers, &self.named, &self.dir),
         );

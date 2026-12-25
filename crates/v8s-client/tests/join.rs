@@ -213,7 +213,7 @@ async fn a_node_joins_with_a_token_and_the_pin_of_the_authority() {
         pki.client_ca().trust_pem()
     );
     assert_eq!(
-        joined.rotation.client_trust().certificates(),
+        joined.rotation.client_trust().borrow().certificates(),
         pki.client_ca().trust().certificates()
     );
     let stored = std::fs::read_to_string(state.join("client.pem")).unwrap();
@@ -302,15 +302,14 @@ async fn a_node_joins_with_a_token_and_the_pin_of_the_authority() {
             .starts_with("node-csr-")
     );
 
-    // Coming back needs neither token nor pin, and asks for the authorities only.
+    // Coming back needs neither token nor pin, and nothing of the cluster: the node
+    // starts with what it kept, whether or not a server answers.
     let before = cluster.seen().len();
     let again = cluster.join(None, None).run().await.unwrap();
-    let asked = cluster.seen().split_off(before);
-    assert_eq!(asked.len(), 2);
-    assert!(
-        asked
-            .iter()
-            .all(|(_, _, method, target)| *method == Method::GET && target.starts_with(BUNDLES))
+    assert_eq!(cluster.seen().len(), before);
+    assert_eq!(
+        again.rotation.client_trust().borrow().certificates(),
+        pki.client_ca().trust().certificates()
     );
     again
         .client
@@ -362,8 +361,17 @@ async fn a_member_learns_of_a_new_server_authority_and_outlives_its_pin() {
     )
     .await
     .unwrap();
-    cluster.join(None, None).run().await.unwrap();
-    assert_eq!(std::fs::read_to_string(state.join("ca.crt")).unwrap(), both);
+    // A member hears of it while it runs, and keeps it for its next start.
+    let back = cluster.join(None, None).run().await.unwrap();
+    let rotation = tokio::spawn(back.rotation.run());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while std::fs::read_to_string(state.join("ca.crt")).unwrap() != both {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    rotation.abort();
 
     // A pin of an authority the member no longer holds does not shut it out: what it
     // was told as a member stands.

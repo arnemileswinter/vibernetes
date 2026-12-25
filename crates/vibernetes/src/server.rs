@@ -511,7 +511,7 @@ async fn own_node(
             kubelet_serving: Some(Box::pin(std::future::ready(node::KubeletServing {
                 certificate: file.clone(),
                 key: file.clone(),
-                client_trust: pki.client_ca().trust().clone(),
+                client_trust: watch::Sender::new(pki.client_ca().trust().clone()).subscribe(),
                 issued: Box::pin(std::future::ready(())),
             }))),
             pod_manifest_path: options.pod_manifest_path.clone(),

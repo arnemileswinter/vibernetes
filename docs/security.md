@@ -92,8 +92,8 @@ names both usages or neither.
 A node pins the server CA when it joins. The client CA it learns from the API
 server, over that verified connection; both are published as
 ClusterTrustBundles (`kubernetes.io:kube-apiserver-serving:authorities`,
-`vibernetes.io:kube-apiserver-client:authorities`), and a node reads them at
-every start. Whoever may write those two objects (update on
+`vibernetes.io:kube-apiserver-client:authorities`), and a node reads them once
+after every start; until a server answers it goes on with the copies it kept. Whoever may write those two objects (update on
 `clustertrustbundles` and `attest` on their signer) decides whom nodes trust.
 
 A data directory with a single `pki/ca.key` is from before the split and is

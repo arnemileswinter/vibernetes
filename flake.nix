@@ -118,6 +118,9 @@
           cluster = pkgs.testers.runNixOSTest (
             import ./nix/tests/cluster.nix { module = self.nixosModules.default; }
           );
+          server-only = pkgs.testers.runNixOSTest (
+            import ./nix/tests/server-only.nix { module = self.nixosModules.default; }
+          );
         }
       );
 

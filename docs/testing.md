@@ -23,9 +23,16 @@ kernel modules, containerd with crun and the CNI plugin directory, and that the
 The topology exists twice:
 
 - `checks.x86_64-linux.cluster` is hermetic: the package comes from the flake
-  and the machines have no network. CI runs it. Do not build it locally; it
-  builds the Rust package in the Nix store.
+  and the machines have no network. A pod of a preloaded image runs on each
+  machine, with a memory and a disk volume and an `fsGroup`, and the pods reach
+  each other; the unit holds the capabilities of `nix/module.nix` and nothing it
+  asked for was refused. CI runs it. Do not build it locally; it builds the Rust
+  package in the Nix store.
 - `vm-cluster` is the dev loop below.
+
+`checks.x86_64-linux.server-only` boots one machine of 1 GB with
+`disableAgent` and shows that the server serves, restarts and saves snapshots
+under the limits it then runs with. CI runs it too.
 
 ## Dev loop
 

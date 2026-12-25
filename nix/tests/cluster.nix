@@ -53,10 +53,109 @@ let
     ln -s ${devBinDir}/vibernetes $out/bin/vibernetes
   '';
 
+  # Hermetic machines reach no registry: what their pods run comes with them.
+  image = pkgs.dockerTools.buildImage {
+    name = "localhost/probe";
+    tag = "1";
+    copyToRoot = [ pkgs.pkgsStatic.busybox ];
+  };
+  pause = pkgs.dockerTools.buildImage {
+    name = "localhost/pause";
+    tag = "1";
+    config.Entrypoint = [ (lib.getExe' pkgs.kubernetes.pause "pause") ];
+  };
+  registryPassword = "probe:secret";
+  # A pod on every node, with the volumes a node mounts and owns for it.
+  probe = pkgs.writeText "probe.json" (
+    builtins.toJSON {
+      apiVersion = "apps/v1";
+      kind = "DaemonSet";
+      metadata.name = "probe";
+      spec = {
+        selector.matchLabels.app = "probe";
+        template = {
+          metadata.labels.app = "probe";
+          spec = {
+            tolerations = [ { operator = "Exists"; } ];
+            securityContext = {
+              runAsUser = 1000;
+              fsGroup = 2000;
+            };
+            containers = [
+              {
+                name = "probe";
+                image = "localhost/probe:1";
+                command = [
+                  "/bin/httpd"
+                  "-f"
+                  "-p"
+                  "8080"
+                  "-h"
+                  "/memory"
+                ];
+                lifecycle.postStart.exec.command = [
+                  "/bin/sh"
+                  "-c"
+                  "echo ok >/memory/index.html && echo ok >/disk/file && test -s /var/run/secrets/kubernetes.io/serviceaccount/token"
+                ];
+                readinessProbe.httpGet = {
+                  path = "/index.html";
+                  port = 8080;
+                };
+                volumeMounts = [
+                  {
+                    name = "memory";
+                    mountPath = "/memory";
+                  }
+                  {
+                    name = "disk";
+                    mountPath = "/disk";
+                  }
+                ];
+              }
+            ];
+            volumes = [
+              {
+                name = "memory";
+                emptyDir = {
+                  medium = "Memory";
+                  sizeLimit = "1Mi";
+                };
+              }
+              {
+                name = "disk";
+                emptyDir = { };
+              }
+            ];
+          };
+        };
+      };
+    }
+  );
+
+  hermetic = {
+    services.vibernetes = {
+      preloadImages = [
+        image
+        pause
+      ];
+      registries."mirrored.example.org".mirrors = [
+        {
+          url = "https://mirror.example.org";
+          credentialsFile = "/run/registry-password";
+        }
+      ];
+    };
+    systemd.tmpfiles.rules = [ "f /run/registry-password 0400 root root - ${registryPassword}" ];
+    virtualisation.containerd.settings.plugins."io.containerd.cri.v1.images".pinned_images.sandbox =
+      "localhost/pause:1";
+    environment.systemPackages = [ pkgs.kubectl ];
+  };
+
   node =
     { config, ... }:
     {
-      imports = [ module ];
+      imports = [ module ] ++ lib.optional (!dev) hermetic;
 
       services.vibernetes = {
         enable = true;
@@ -241,6 +340,40 @@ in
         with subtest(f"{m.name}: vibernetes unit"):
             m.succeed("test $(systemctl show -P Result vibernetes.service) = success")
             m.succeed("test $(systemctl show -P ExecMainStatus vibernetes.service) = 0")
+
+        with subtest(f"{m.name}: registries and images"):
+            m.wait_for_unit("vibernetes-registries.service")
+            m.wait_for_unit("vibernetes-images.service")
+            hosts = "/run/vibernetes-registries/hosts/mirrored.example.org/hosts.toml"
+            m.succeed(f"grep -q \"Basic $(printf %s ${registryPassword} | base64)\" {hosts}")
+            m.succeed("test $(stat -c %a /run/vibernetes-registries) = 700")
+            m.succeed("crictl images | grep -q localhost/probe")
+
+    kubectl = "kubectl --kubeconfig=/var/lib/vibernetes/admin.kubeconfig"
+
+    with subtest("a pod runs on every node, with its volumes and its network"):
+        server.wait_until_succeeds(f"test $({kubectl} get nodes -o name | wc -l) = {len(machines)}", timeout=120)
+        server.succeed(f"{kubectl} apply -f ${probe}")
+        server.wait_until_succeeds(
+            f"test $({kubectl} get daemonset probe -o jsonpath={{.status.numberReady}}) = {len(machines)}",
+            timeout=180,
+        )
+        pods = server.succeed(f"{kubectl} get pods -l app=probe -o jsonpath='{{.items[*].metadata.name}}'").split()
+        addresses = server.succeed(f"{kubectl} get pods -l app=probe -o jsonpath='{{.items[*].status.podIP}}'").split()
+        for pod in pods:
+            for address in addresses:
+                server.succeed(f"{kubectl} exec {pod} -- wget -qO- http://{address}:8080/index.html | grep -q ok")
+            owner = server.succeed(f"{kubectl} exec {pod} -- stat -c %g:%a /disk").strip()
+            assert owner == "2000:2777", f"{pod}: /disk is {owner}"
+
+    for m in machines:
+        with subtest(f"{m.name}: the unit is confined and misses nothing"):
+            pid = m.succeed("systemctl show -P MainPID vibernetes.service").strip()
+            # chown, dac_override, fowner, fsetid, net_bind_service, net_admin, sys_admin
+            held = sum(1 << number for number in (0, 1, 3, 4, 10, 12, 21))
+            bounding = m.succeed(f"grep CapBnd /proc/{pid}/status").split()[1]
+            assert int(bounding, 16) == held, f"CapBnd is {bounding}"
+            m.fail("journalctl -u vibernetes.service | grep -i 'operation not permitted'")
   ''
   + ''
 

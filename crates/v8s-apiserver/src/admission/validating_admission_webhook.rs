@@ -11,6 +11,7 @@ use super::configuration::Compiled;
 use super::equivalent::View;
 use super::matching::{Matched, is_admission_configuration};
 use super::webhook::{Failure, Hook, SharedClient, Verdict, hooks};
+use super::webhook_client::WebhookUsers;
 use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::authz::Authorizer;
 use crate::settle::settled;
@@ -51,11 +52,15 @@ async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
 }
 
 impl ValidatingAdmissionWebhook {
-    pub(super) fn new(client: SharedClient, authorizer: Arc<dyn Authorizer>) -> Self {
+    pub(super) fn new(
+        client: SharedClient,
+        authorizer: Arc<dyn Authorizer>,
+        users: WebhookUsers,
+    ) -> Self {
         Self {
             client,
             authorizer,
-            configurations: Compiled::new(CONFIGURATIONS, hooks),
+            configurations: Compiled::new(CONFIGURATIONS, move |c| hooks(c, &users)),
         }
     }
 

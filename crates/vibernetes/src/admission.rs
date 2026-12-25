@@ -37,6 +37,7 @@ pub fn chain(
         authorizer: Arc::new(registry.authorizer()),
         quota: Arc::new(Quotas(Arc::new(Stored(registry.clone())))),
         dialer: Arc::new(Endpoints(EndpointResolver::new(Arc::new(registry.clone())))),
+        kubeconfigs: Arc::new(crate::webhook_kubeconfig::Files),
         configuration,
         default_tolerations,
         selection,

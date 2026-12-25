@@ -12,6 +12,8 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
@@ -22,8 +24,10 @@ use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Valid
 use v8s_crypto::key::PrivateKey;
 use v8s_crypto::tls::{certified_key, server_config};
 
-use super::tests::{CONFIGMAPS, Fixture};
-use super::webhook_client::{Client, Connection, Dialer, Target};
+use super::tests::{CONFIGMAPS, Fixture, PODS, pod};
+use super::webhook_client::{
+    Backend, Client, Connection, Dialer, Endpoint, Identity, Target, WebhookUsers,
+};
 use super::*;
 use crate::pki::pem_encode;
 use crate::registry::WriteOptions;
@@ -61,6 +65,8 @@ struct Server {
     ca_bundle: String,
     /// The `request` of every review received, with the path it was posted to.
     received: Arc<Mutex<Vec<(String, Value)>>>,
+    /// The authorization of every review received.
+    authorizations: Arc<Mutex<Vec<Option<String>>>>,
     connections: Arc<AtomicUsize>,
 }
 
@@ -110,6 +116,8 @@ impl Server {
         let received = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(AtomicUsize::new(0));
         let (log, count) = (Arc::clone(&received), Arc::clone(&connections));
+        let authorizations = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&authorizations);
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -118,6 +126,7 @@ impl Server {
                 count.fetch_add(1, Ordering::SeqCst);
                 let (acceptor, answer, log) =
                     (acceptor.clone(), Arc::clone(&answer), Arc::clone(&log));
+                let seen = Arc::clone(&seen);
                 tokio::spawn(async move {
                     let Ok(stream) = acceptor.accept(stream).await else {
                         return;
@@ -125,10 +134,35 @@ impl Server {
                     let service =
                         service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
                             let (answer, log) = (Arc::clone(&answer), Arc::clone(&log));
+                            let authorization = request
+                                .headers()
+                                .get(http::header::AUTHORIZATION)
+                                .map(|value| value.to_str().unwrap().to_owned());
+                            seen.lock().unwrap().push(authorization);
                             async move {
                                 let path = request.uri().path().to_owned();
                                 let body = request.into_body().collect().await?.to_bytes();
                                 let review: Value = serde_json::from_slice(&body).unwrap();
+                                if path == "/images" {
+                                    assert_eq!(review["apiVersion"], "imagepolicy.k8s.io/v1alpha1");
+                                    assert_eq!(review["kind"], "ImageReview");
+                                    log.lock()
+                                        .unwrap()
+                                        .push((path.clone(), review["spec"].clone()));
+                                    let answer = answer(&path, &review["spec"]);
+                                    let status = answer["code"].as_u64().unwrap_or(200);
+                                    let review = json!({
+                                        "apiVersion": review["apiVersion"],
+                                        "kind": review["kind"],
+                                        "status": answer,
+                                    });
+                                    let mut response = hyper::Response::new(Full::new(
+                                        Bytes::from(review.to_string()),
+                                    ));
+                                    *response.status_mut() =
+                                        u16::try_from(status).unwrap().try_into().unwrap();
+                                    return Ok::<_, hyper::Error>(response);
+                                }
                                 log.lock()
                                     .unwrap()
                                     .push((path.clone(), review["request"].clone()));
@@ -161,6 +195,7 @@ impl Server {
             address,
             ca_bundle: STANDARD.encode(pem_encode("CERTIFICATE", authority.certificate())),
             received,
+            authorizations,
             connections,
         }
     }
@@ -217,13 +252,22 @@ impl crate::authz::Authorizer for NoAccess {
 }
 
 async fn fixture(server: &Server) -> Fixture {
+    fixture_with(server, WebhookUsers::default).await
+}
+
+async fn fixture_with(server: &Server, users: impl Fn() -> WebhookUsers) -> Fixture {
     let client = Arc::new(Client::new(Arc::new(ToAddress(server.address))));
     Fixture::new(vec![
         Step::asynchronous(MutatingAdmissionWebhook::new(
             Arc::clone(&client),
             Arc::new(NoAccess),
+            users(),
         )),
-        Step::asynchronous(ValidatingAdmissionWebhook::new(client, Arc::new(NoAccess))),
+        Step::asynchronous(ValidatingAdmissionWebhook::new(
+            client,
+            Arc::new(NoAccess),
+            users(),
+        )),
     ])
     .await
 }
@@ -1026,4 +1070,190 @@ async fn an_exact_match_policy_ignores_other_versions() {
         .await
         .unwrap_err();
     assert!(refused.message.ends_with("called"), "{}", refused.message);
+}
+
+fn with_token(token: &str) -> Arc<Identity> {
+    let identity = Identity::default();
+    identity.set_token(token).unwrap();
+    Arc::new(identity)
+}
+
+#[tokio::test]
+async fn a_webhook_is_shown_the_user_that_is_for_it() {
+    let server = Server::start(Duration::ZERO, allow()).await;
+    let f = fixture_with(&server, || WebhookUsers {
+        by_server: [("hook.default.svc".to_owned(), with_token("hook"))].into(),
+        current: None,
+    })
+    .await;
+    let port = server.address.port();
+    let mut by_url = server.webhook("url.example.com", "/");
+    by_url["clientConfig"] = json!({
+        "url": format!("https://localhost:{port}/"),
+        "caBundle": server.ca_bundle,
+    });
+    let webhooks = [server.webhook("service.example.com", "/"), by_url];
+    f.create(&MUTATING, None, config("m", &webhooks))
+        .await
+        .unwrap();
+    create_map(&f, "a").await.unwrap();
+    assert_eq!(
+        *server.authorizations.lock().unwrap(),
+        [Some("Bearer hook".to_owned()), None]
+    );
+}
+
+async fn image_policy(server: &Server, policy: &Value) -> Fixture {
+    let mut file = json!({"imagePolicy": {"kubeConfigFile": "/unread", "retryBackoff": 1}});
+    for (key, value) in policy.as_object().unwrap() {
+        file["imagePolicy"][key] = value.clone();
+    }
+    let authority = STANDARD.decode(&server.ca_bundle).unwrap();
+    let trust = CertificateDer::from_pem_slice(&authority).unwrap();
+    let backend = Backend {
+        host: "localhost".to_owned(),
+        port: server.address.port(),
+        path: "/images".to_owned(),
+        server_name: "localhost".try_into().unwrap(),
+        trust: TrustBundle::new([trust]).unwrap(),
+        identity: with_token("images"),
+    };
+    Fixture::new(vec![Step::asynchronous(ImagePolicyWebhook::new(
+        ImagePolicyWebhookConfiguration::from_value(file).unwrap(),
+        Endpoint::of(backend).unwrap(),
+        Arc::new(Client::new(Arc::new(ToAddress(server.address)))),
+    ))])
+    .await
+}
+
+/// Allows every image but those called `bad`.
+fn no_bad_images() -> Handler {
+    Arc::new(|_, spec| {
+        let images = spec["containers"].as_array().unwrap();
+        if images.iter().any(|container| container["image"] == "bad") {
+            json!({"allowed": false, "reason": "not allowed"})
+        } else {
+            json!({"allowed": true, "auditAnnotations": {"seen": "yes", "not a name": "x"}})
+        }
+    })
+}
+
+fn pod_with(name: &str, init: &str, image: &str) -> Value {
+    let mut body = pod(name);
+    body["spec"]["initContainers"] = json!([{"name": "i", "image": init}]);
+    body["spec"]["containers"][0]["image"] = image.into();
+    body
+}
+
+#[tokio::test]
+async fn images_are_reviewed_once_for_as_long_as_an_answer_holds() {
+    let server = Server::start(Duration::ZERO, no_bad_images()).await;
+    let f = image_policy(&server, &json!({"denyTTL": -1})).await;
+    let mut body = pod_with("a", "init", "good");
+    body["metadata"]["annotations"] = json!({
+        "my.image-policy.k8s.io/ticket": "1",
+        "other": "2",
+    });
+    let scope = v8s_api::ident::ResourceScope::namespaced(PODS.clone(), "default");
+    let written = f
+        .registry
+        .create(
+            &f.user,
+            &scope,
+            body.to_string().as_bytes(),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        written.audit_annotations,
+        [(
+            "imagepolicywebhook.image-policy.k8s.io/seen".to_owned(),
+            "yes".to_owned()
+        )]
+    );
+    assert_eq!(
+        server.requests(),
+        [(
+            "/images".to_owned(),
+            json!({
+                "containers": [{"image": "init"}, {"image": "good"}],
+                "annotations": {"my.image-policy.k8s.io/ticket": "1"},
+                "namespace": "default",
+            })
+        )]
+    );
+    assert_eq!(
+        server.authorizations.lock().unwrap()[0].as_deref(),
+        Some("Bearer images")
+    );
+
+    body["metadata"]["name"] = "b".into();
+    f.create(&PODS, Some("default"), body).await.unwrap();
+    assert_eq!(server.requests().len(), 1);
+
+    for (name, init, image) in [
+        ("c", "bad", "good"),
+        ("d", "good", "bad"),
+        ("d", "good", "bad"),
+    ] {
+        let refused = f
+            .create(&PODS, Some("default"), pod_with(name, init, image))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 403);
+        assert_eq!(
+            refused.message,
+            format!(
+                "pods \"{name}\" is forbidden: image policy webhook backend denied one or more \
+                 images: not allowed"
+            )
+        );
+    }
+    assert_eq!(server.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn without_an_answer_the_configured_default_decides() {
+    let failing: Handler = Arc::new(|_, _| json!({"code": 500, "allowed": true}));
+    let server = Server::start(Duration::ZERO, failing).await;
+    let closed = image_policy(&server, &json!({})).await;
+    let refused = closed
+        .create(&PODS, Some("default"), pod("p"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 403);
+    assert!(refused.message.contains("status 500"), "{refused:?}");
+    assert_eq!(server.requests().len(), 5);
+
+    let open = image_policy(&server, &json!({"defaultAllow": true})).await;
+    let scope = v8s_api::ident::ResourceScope::namespaced(PODS.clone(), "default");
+    let written = open
+        .registry
+        .create(
+            &open.user,
+            &scope,
+            pod("p").to_string().as_bytes(),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        written.audit_annotations,
+        [(
+            "imagepolicywebhook.image-policy.k8s.io/failed-open".to_owned(),
+            "true".to_owned()
+        )]
+    );
+
+    let denied: Handler = Arc::new(|_, _| json!({"code": 403}));
+    let server = Server::start(Duration::ZERO, denied).await;
+    let closed = image_policy(&server, &json!({})).await;
+    assert!(
+        closed
+            .create(&PODS, Some("default"), pod("p"))
+            .await
+            .is_err()
+    );
+    assert_eq!(server.requests().len(), 1);
 }

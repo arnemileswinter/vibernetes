@@ -381,7 +381,8 @@ jwt:
 run by default. `--enable-admission-plugins` adds upstream's optional ones,
 `--disable-admission-plugins` takes plugins away. An unknown name, or one in
 both lists, stops the server. The optional ones are `AlwaysPullImages`,
-`EventRateLimit`, `ExtendedResourceToleration`, `LimitPodHardAntiAffinityTopology`,
+`EventRateLimit`, `ExtendedResourceToleration`, `ImagePolicyWebhook`,
+`LimitPodHardAntiAffinityTopology`,
 `NamespaceAutoProvision`, `NamespaceExists`, `PodNodeSelector`,
 `PodTolerationRestriction`, `AlwaysAdmit` and `AlwaysDeny`.
 
@@ -457,6 +458,40 @@ users or sources are told apart at a time (default 4096):
     - {type: Server, qps: 50, burst: 100}
     - {type: Namespace, qps: 5, burst: 20, cacheSize: 2000}
 ```
+
+`ImagePolicyWebhook` asks another server about the images of every pod and does
+not start without its address, that of the current context of a kubeconfig. How
+long an answer holds is given in seconds, the first wait before asking again in
+milliseconds; -1 stands for no time. `defaultAllow: true` admits pods while the
+server does not answer:
+
+```yaml
+- name: ImagePolicyWebhook
+  configuration:
+    imagePolicy:
+      kubeConfigFile: /etc/vibernetes/image-policy.kubeconfig
+      allowTTL: 300
+      denyTTL: 30
+      retryBackoff: 500
+      defaultAllow: false
+```
+
+`MutatingAdmissionWebhook` and `ValidatingAdmissionWebhook` take a kubeconfig
+whose users are what the API server presents to webhooks: a token or a client
+certificate. A user is named after the server it is for, `<service>.<namespace>.svc`
+or a host, with the port unless it is 443; `*` stands for any first labels or any
+server. Certificates and tokens in files are read again every minute.
+
+```yaml
+- name: ValidatingAdmissionWebhook
+  configuration:
+    apiVersion: apiserver.config.k8s.io/v1
+    kind: WebhookAdmissionConfiguration
+    kubeConfigFile: /etc/vibernetes/webhooks.kubeconfig
+```
+
+Such a kubeconfig may not use credential plugins, basic authentication or
+impersonation.
 
 ### IPv4 and IPv6
 

@@ -54,6 +54,8 @@ struct User {
     auth_provider: Option<Value>,
     username: Option<String>,
     password: Option<String>,
+    #[serde(rename = "as")]
+    impersonate: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -114,6 +116,11 @@ fn credentials(user: User, dir: &Path) -> Result<Credentials, Error> {
             "credential plugins are not supported".to_owned(),
         ));
     }
+    if user.impersonate.is_some() {
+        return Err(Error::Kubeconfig(
+            "impersonation is not supported".to_owned(),
+        ));
+    }
     if user.username.is_some() || user.password.is_some() {
         return Err(Error::Kubeconfig(
             "basic authentication is not supported".to_owned(),
@@ -170,6 +177,46 @@ fn credentials(user: User, dir: &Path) -> Result<Credentials, Error> {
     Ok(Credentials::Anonymous)
 }
 
+/// The users of a kubeconfig, for a client that chooses among them by server.
+#[derive(Debug)]
+pub struct Users {
+    pub users: Vec<(String, Credentials)>,
+    /// The user of the current context.
+    pub current: Option<String>,
+}
+
+fn users(text: &str, dir: &Path) -> Result<Users, Error> {
+    let file: File = serde_json::from_value(parse_document(text)?)
+        .map_err(|_| Error::Kubeconfig("a field has the wrong type or is missing".to_owned()))?;
+    let current = match file.current_context.as_deref() {
+        None | Some("") => None,
+        Some(name) => Some(find(file.contexts, "context", name)?.user),
+    };
+    let users = file
+        .users
+        .into_iter()
+        .flatten()
+        .map(|named| {
+            let user = named.entry.unwrap_or_default();
+            if (user.client_certificate.is_some() || user.client_certificate_data.is_some())
+                && (user.token.is_some() || user.token_file.is_some())
+            {
+                return Err(Error::Kubeconfig(format!(
+                    "user {:?}: a client certificate and a token together are not supported",
+                    named.name
+                )));
+            }
+            credentials(user, dir)
+                .map(|credentials| (named.name.clone(), credentials))
+                .map_err(|e| Error::Kubeconfig(format!("user {:?}: {e}", named.name)))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Users {
+        users,
+        current: current.filter(|name| !name.is_empty()),
+    })
+}
+
 fn config(text: &str, dir: &Path, context: Option<&str>) -> Result<Config, Error> {
     let file: File = serde_json::from_value(parse_document(text)?)
         .map_err(|_| Error::Kubeconfig("a field has the wrong type or is missing".to_owned()))?;
@@ -207,12 +254,26 @@ fn config(text: &str, dir: &Path, context: Option<&str>) -> Result<Config, Error
 /// # Errors
 /// When the file cannot be read, is not a kubeconfig, or asks for what is not supported.
 pub fn load(path: &Path, context: Option<&str>) -> Result<Config, Error> {
+    let (text, dir) = open(path)?;
+    config(&text, dir, context)
+}
+
+/// Loads every user of the file.
+///
+/// # Errors
+/// When the file cannot be read, is not a kubeconfig, or asks for what is not supported.
+pub fn load_users(path: &Path) -> Result<Users, Error> {
+    let (text, dir) = open(path)?;
+    users(&text, dir)
+}
+
+/// The text of a file and the directory its relative paths start from.
+fn open(path: &Path) -> Result<(String, &Path), Error> {
     let text = String::from_utf8(read(path)?).map_err(|_| Error::Invalid {
         path: path.into(),
         reason: "not text".to_owned(),
     })?;
-    let dir = path.parent().unwrap_or(Path::new("."));
-    config(&text, dir, context)
+    Ok((text, path.parent().unwrap_or(Path::new("."))))
 }
 
 #[cfg(test)]
@@ -323,6 +384,7 @@ flag: true
         assert!(error(&kubeconfig("    exec: {}\n")).contains("plugins"));
         assert!(error(&kubeconfig("    username: a\n    password: b\n")).contains("basic"));
         assert!(error(&kubeconfig("    client-certificate: a.crt\n")).contains("together"));
+        assert!(error(&kubeconfig("    token: t\n    as: admin\n")).contains("impersonation"));
         let insecure = kubeconfig("    token: t\n").replace(
             "    server:",
             "    insecure-skip-tls-verify: true\n    server:",
@@ -370,8 +432,32 @@ flag: true
             "users: secret",
             "users: [{name: u, user: secret}]",
         ] {
-            let error = error(text);
-            assert!(!error.contains('`') && !error.contains("secret"), "{error}");
+            let of_users = users(text, Path::new("/etc")).unwrap_err().to_string();
+            for error in [error(text), of_users] {
+                assert!(!error.contains('`') && !error.contains("secret"), "{error}");
+            }
         }
+    }
+
+    #[test]
+    fn every_user_of_a_file() {
+        let read = |text: &str| users(text, Path::new("/etc/v8s"));
+        let text = "users:\n- name: '*.default.svc'\n  user: {token: a}\n- name: '*'\n  user: {tokenFile: b}\n- name: none\n";
+        let found = read(text).unwrap();
+        assert_eq!(found.current, None);
+        assert!(matches!(
+            &found.users[..],
+            [(services, Credentials::Token(_)), (rest, Credentials::TokenFile(file)), (none, Credentials::Anonymous)]
+                if services == "*.default.svc" && rest == "*" && none == "none"
+                    && file == Path::new("/etc/v8s/b")
+        ));
+        let context = "contexts:\n- name: x\n  context: {user: none}\ncurrent-context: x\n";
+        let found = read(&format!("{text}{context}")).unwrap();
+        assert_eq!(found.current.as_deref(), Some("none"));
+        let refused = read("users:\n- name: u\n  user: {username: a}\n").unwrap_err();
+        assert!(refused.to_string().contains("user \"u\""), "{refused}");
+        let both = "users:\n- name: u\n  user: {client-certificate: c, client-key: k, token: t}\n";
+        assert!(read(both).unwrap_err().to_string().contains("together"));
+        assert!(read("current-context: x\n").is_err());
     }
 }

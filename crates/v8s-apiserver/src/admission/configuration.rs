@@ -15,15 +15,18 @@ use crate::registry::{ListOptions, Registry};
 /// What was compiled from the objects of one resource, keyed by their stored bytes.
 pub(super) struct Compiled<T> {
     resource: GroupVersionResource,
-    compile: fn(&Value) -> T,
+    compile: Box<dyn Fn(&Value) -> T + Send + Sync>,
     entries: Mutex<HashMap<Bytes, Arc<T>>>,
 }
 
 impl<T> Compiled<T> {
-    pub(super) fn new(resource: GroupVersionResource, compile: fn(&Value) -> T) -> Self {
+    pub(super) fn new(
+        resource: GroupVersionResource,
+        compile: impl Fn(&Value) -> T + Send + Sync + 'static,
+    ) -> Self {
         Self {
             resource,
-            compile,
+            compile: Box::new(compile),
             entries: Mutex::new(HashMap::new()),
         }
     }

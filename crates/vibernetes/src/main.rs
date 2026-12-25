@@ -30,6 +30,7 @@ mod snapshot_schedule;
 mod store_probe;
 mod token;
 mod uninstall;
+mod webhook_kubeconfig;
 
 use std::process::ExitCode;
 

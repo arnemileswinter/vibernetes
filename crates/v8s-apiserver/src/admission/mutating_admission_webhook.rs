@@ -11,6 +11,7 @@ use super::configuration::Compiled;
 use super::equivalent::View;
 use super::matching::{Matched, is_admission_configuration};
 use super::webhook::{Failure, Hook, SharedClient, hooks};
+use super::webhook_client::WebhookUsers;
 use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::audit::PATCH_PREFIX;
 use crate::authz::Authorizer;
@@ -48,11 +49,15 @@ pub struct MutatingAdmissionWebhook {
 }
 
 impl MutatingAdmissionWebhook {
-    pub(super) fn new(client: SharedClient, authorizer: Arc<dyn Authorizer>) -> Self {
+    pub(super) fn new(
+        client: SharedClient,
+        authorizer: Arc<dyn Authorizer>,
+        users: WebhookUsers,
+    ) -> Self {
         Self {
             client,
             authorizer,
-            configurations: Compiled::new(CONFIGURATIONS, hooks),
+            configurations: Compiled::new(CONFIGURATIONS, move |c| hooks(c, &users)),
         }
     }
 

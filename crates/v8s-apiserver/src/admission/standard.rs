@@ -4,20 +4,22 @@ use std::sync::Arc;
 
 use tracing::warn;
 
+use super::webhook::WebhookConfiguration;
+use super::webhook_client::{Client, Endpoint, Kubeconfigs, WebhookUsers};
 use super::{
     AdmissionConfiguration, AlwaysDeny, AlwaysPullImages, CertificateApproval, CertificateSigning,
     CertificateSubjectRestriction, Chain, ClusterTrustBundleAttest, ConfigurationError,
     DefaultIngressClass, DefaultStorageClass, DefaultTolerationSeconds, DenyServiceExternalIPs,
     Dialer, EventRateLimit, EventRateLimitConfiguration, ExtendedResourceToleration,
-    LimitPodHardAntiAffinityTopology, LimitRanger, MutatingAdmissionPolicy,
-    MutatingAdmissionWebhook, NamespaceAutoProvision, NamespaceExists, NamespaceLifecycle,
-    NodeDeclaredFeatureValidator, NodeRestriction, OwnerReferencesPermissionEnforcement,
-    PersistentVolumeClaimResize, PodNodeSelector, PodNodeSelectorConfiguration, PodResizeValidator,
-    PodSecurity, PodSecurityConfiguration, PodTolerationRestriction,
-    PodTolerationRestrictionConfiguration, PodTopologyLabels, Priority, QuotaEvaluator,
-    ResourceQuota, ResourceQuotaConfiguration, RuntimeClass, ServiceAccount, Step,
+    ImagePolicyWebhook, ImagePolicyWebhookConfiguration, LimitPodHardAntiAffinityTopology,
+    LimitRanger, MutatingAdmissionPolicy, MutatingAdmissionWebhook, NamespaceAutoProvision,
+    NamespaceExists, NamespaceLifecycle, NodeDeclaredFeatureValidator, NodeRestriction,
+    OwnerReferencesPermissionEnforcement, PersistentVolumeClaimResize, PodNodeSelector,
+    PodNodeSelectorConfiguration, PodResizeValidator, PodSecurity, PodSecurityConfiguration,
+    PodTolerationRestriction, PodTolerationRestrictionConfiguration, PodTopologyLabels, Priority,
+    QuotaEvaluator, ResourceQuota, ResourceQuotaConfiguration, RuntimeClass, ServiceAccount, Step,
     StorageObjectInUseProtection, TaintNodesByCondition, ValidatingAdmissionPolicy,
-    ValidatingAdmissionWebhook, webhook_client,
+    ValidatingAdmissionWebhook,
 };
 use crate::authz::Authorizer;
 
@@ -27,6 +29,8 @@ pub struct Dependencies {
     pub quota: Arc<dyn QuotaEvaluator>,
     /// Connects to admission webhooks.
     pub dialer: Arc<dyn Dialer>,
+    /// Reads what the configuration says of webhooks.
+    pub kubeconfigs: Arc<dyn Kubeconfigs>,
     /// What the operator set for single plugins.
     pub configuration: AdmissionConfiguration,
     pub default_tolerations: DefaultTolerationSeconds,
@@ -90,9 +94,25 @@ use Unnamed::{Guards, Rests, Runs};
 struct Parts {
     authorizer: Arc<dyn Authorizer>,
     quota: Arc<dyn QuotaEvaluator>,
-    webhooks: Arc<webhook_client::Client>,
+    webhooks: Arc<Client>,
+    kubeconfigs: Arc<dyn Kubeconfigs>,
     configuration: AdmissionConfiguration,
     default_tolerations: DefaultTolerationSeconds,
+}
+
+impl Parts {
+    /// Who the server is to the webhooks of `plugin`.
+    fn webhook_users(&mut self, plugin: &str) -> Result<WebhookUsers, ConfigurationError> {
+        let kubeconfigs = &self.kubeconfigs;
+        let users = self.configuration.take(plugin, |value| {
+            let configuration = WebhookConfiguration::from_value(value)?;
+            configuration
+                .kubeconfig()
+                .map(|path| kubeconfigs.users(path))
+                .transpose()
+        })?;
+        Ok(users.flatten().unwrap_or_default())
+    }
 }
 
 type Make = fn(&mut Parts) -> Result<Step, ConfigurationError>;
@@ -122,7 +142,7 @@ const fn idle(name: &'static str, unnamed: Unnamed) -> Builtin {
     }
 }
 
-static BUILTINS: [Builtin; 39] = [
+static BUILTINS: [Builtin; 40] = [
     idle("AlwaysAdmit", Rests),
     plugin("NamespaceAutoProvision", Rests, |_| {
         Ok(Step::asynchronous(NamespaceAutoProvision))
@@ -146,6 +166,22 @@ static BUILTINS: [Builtin; 39] = [
     }),
     plugin("AlwaysPullImages", Rests, |_| {
         Ok(Step::sync(AlwaysPullImages))
+    }),
+    plugin("ImagePolicyWebhook", Rests, |parts| {
+        let kubeconfigs = &parts.kubeconfigs;
+        let (configuration, endpoint) = parts
+            .configuration
+            .take("ImagePolicyWebhook", |value| {
+                let configuration = ImagePolicyWebhookConfiguration::from_value(value)?;
+                let backend = kubeconfigs.backend(configuration.kubeconfig())?;
+                Ok((configuration, Endpoint::of(backend)?))
+            })?
+            .ok_or(ConfigurationError::Missing("ImagePolicyWebhook"))?;
+        Ok(Step::asynchronous(ImagePolicyWebhook::new(
+            configuration,
+            endpoint,
+            parts.webhooks.clone(),
+        )))
     }),
     plugin("PodSecurity", Guards, |parts| {
         let configuration = parts
@@ -240,9 +276,11 @@ static BUILTINS: [Builtin; 39] = [
         )))
     }),
     plugin("MutatingAdmissionWebhook", Guards, |parts| {
+        let users = parts.webhook_users("MutatingAdmissionWebhook")?;
         Ok(Step::asynchronous(MutatingAdmissionWebhook::new(
             parts.webhooks.clone(),
             parts.authorizer.clone(),
+            users,
         )))
     }),
     plugin("ValidatingAdmissionPolicy", Guards, |parts| {
@@ -252,9 +290,11 @@ static BUILTINS: [Builtin; 39] = [
     }),
     idle("AuthorizationConditionsEnforcer", Runs),
     plugin("ValidatingAdmissionWebhook", Guards, |parts| {
+        let users = parts.webhook_users("ValidatingAdmissionWebhook")?;
         Ok(Step::asynchronous(ValidatingAdmissionWebhook::new(
             parts.webhooks.clone(),
             parts.authorizer.clone(),
+            users,
         )))
     }),
     plugin("ResourceQuota", Guards, |parts| {
@@ -282,6 +322,7 @@ impl Chain {
             authorizer,
             quota,
             dialer,
+            kubeconfigs,
             configuration,
             default_tolerations,
             selection,
@@ -290,7 +331,8 @@ impl Chain {
         let mut parts = Parts {
             authorizer,
             quota,
-            webhooks: Arc::new(webhook_client::Client::new(dialer)),
+            webhooks: Arc::new(Client::new(dialer)),
+            kubeconfigs,
             configuration,
             default_tolerations,
         };

@@ -1,11 +1,13 @@
 //! What the mutating and the validating webhook plugin share: a webhook as configured,
 //! whether it applies to a request, and one call to it.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use serde::Deserialize;
 use serde_json::json;
 use v8s_api::ident::{GroupVersionKind, GroupVersionResource};
 use v8s_api::status::Status;
@@ -13,8 +15,9 @@ use v8s_api::value::Value;
 use v8s_cel::{Env, Type};
 
 use super::matching::{Criteria, Matched};
+use super::plugin_configuration::decode;
 use super::policy::{Conditions, Inputs};
-use super::webhook_client::{Client, Endpoint};
+use super::webhook_client::{Client, Endpoint, WebhookUsers};
 use super::{Operation, Options, Request};
 use crate::authz::Authorizer;
 use crate::registry::new_uid;
@@ -26,6 +29,38 @@ const REVIEW_KIND: &str = "AdmissionReview";
 
 fn text<'a>(value: &'a Value, field: &str) -> &'a str {
     value.get(field).and_then(Value::as_str).unwrap_or("")
+}
+
+/// What the operator sets for one of the webhook plugins.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct WebhookConfiguration {
+    #[serde(default)]
+    kube_config_file: PathBuf,
+}
+
+impl WebhookConfiguration {
+    /// # Errors
+    /// When the value is of another kind or names a file by a relative path.
+    pub(super) fn from_value(value: Value) -> Result<Self, String> {
+        let kinds = [(
+            "apiserver.config.k8s.io/v1",
+            "WebhookAdmissionConfiguration",
+        )];
+        let configuration: Self = decode(value, &kinds)?;
+        let file = &configuration.kube_config_file;
+        if !file.as_os_str().is_empty() && !file.is_absolute() {
+            return Err(format!(
+                "kubeConfigFile: Invalid value: {file:?}: must be an absolute file path"
+            ));
+        }
+        Ok(configuration)
+    }
+
+    /// The file whose users the server is to the webhooks.
+    pub(super) fn kubeconfig(&self) -> Option<&PathBuf> {
+        Some(&self.kube_config_file).filter(|file| !file.as_os_str().is_empty())
+    }
 }
 
 /// One entry of `webhooks` of a webhook configuration.
@@ -45,7 +80,7 @@ pub(super) struct Hook {
 }
 
 /// The webhooks of one configuration, in the order they are written.
-pub(super) fn hooks(configuration: &Value) -> Vec<Hook> {
+pub(super) fn hooks(configuration: &Value, users: &WebhookUsers) -> Vec<Hook> {
     let configuration_name = configuration
         .pointer("/metadata/name")
         .and_then(Value::as_str)
@@ -74,7 +109,10 @@ pub(super) fn hooks(configuration: &Value) -> Vec<Hook> {
                 uid: format!("{configuration_name}/{name}/{index}"),
                 criteria: Criteria::of_webhook(webhook),
                 conditions: Conditions::compile(webhook, &conditions_env),
-                endpoint: Endpoint::parse(webhook.get("clientConfig").unwrap_or(&Value::Null)),
+                endpoint: Endpoint::parse(
+                    webhook.get("clientConfig").unwrap_or(&Value::Null),
+                    users,
+                ),
                 fail_open: text(webhook, "failurePolicy") == "Ignore",
                 side_effects: text(webhook, "sideEffects").to_owned(),
                 timeout: Duration::from_secs(timeout),

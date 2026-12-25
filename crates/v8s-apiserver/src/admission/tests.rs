@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -1461,11 +1462,24 @@ impl Dialer for NoNetwork {
     }
 }
 
+struct NoFiles;
+
+impl Kubeconfigs for NoFiles {
+    fn backend(&self, path: &Path) -> Result<Backend, String> {
+        Err(format!("no kubeconfig {path:?}"))
+    }
+
+    fn users(&self, path: &Path) -> Result<WebhookUsers, String> {
+        Err(format!("no kubeconfig {path:?}"))
+    }
+}
+
 fn standard(selection: PluginSelection) -> Result<Chain, ConfigurationError> {
     Chain::standard(Dependencies {
         authorizer: authorizer(|_, _| true),
         quota: Arc::new(resource_quota::tests::Counting),
         dialer: Arc::new(NoNetwork),
+        kubeconfigs: Arc::new(NoFiles),
         configuration: AdmissionConfiguration::default(),
         default_tolerations: DefaultTolerationSeconds::default(),
         selection,

@@ -47,7 +47,9 @@ impl Token {
         Ok(Self(token))
     }
 
-    pub(crate) fn expose(&self) -> &str {
+    /// The token itself, for whoever sends it.
+    #[must_use]
+    pub fn expose(&self) -> &str {
         &self.0
     }
 }
@@ -74,6 +76,23 @@ pub enum Credentials {
         certificate: PathBuf,
         key: PathBuf,
     },
+}
+
+impl Credentials {
+    /// These credentials with what their files hold now in place of the files.
+    ///
+    /// # Errors
+    /// When a file cannot be read or holds something else.
+    pub fn read(&self) -> Result<Self, Error> {
+        Ok(match self {
+            Self::TokenFile(path) => Self::Token(read_token(path)?),
+            Self::CertificateFiles { certificate, key } => Self::Certificate {
+                chain: certificates_from_pem(&read(certificate)?, certificate)?,
+                key: private_key_from_pem(&read(key)?, key)?.into(),
+            },
+            Self::Anonymous | Self::Token(_) | Self::Certificate { .. } => self.clone(),
+        })
+    }
 }
 
 impl fmt::Debug for Credentials {
@@ -115,6 +134,18 @@ impl Server {
     #[must_use]
     pub const fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The path of the URL without a trailing slash, empty for the root.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.base_path
+    }
+
+    /// The name the server's certificate has to be for.
+    #[must_use]
+    pub const fn tls_name(&self) -> &ServerName<'static> {
+        &self.tls_name
     }
 
     /// Parses `https://host[:port][/prefix]`. `tls_server_name` replaces the host for

@@ -20,6 +20,7 @@ mod equivalent;
 mod event_rate_limit;
 mod expression_check;
 mod extended_resource_toleration;
+mod image_policy_webhook;
 mod limit_pod_hard_anti_affinity_topology;
 mod limit_ranger;
 mod matching;
@@ -87,6 +88,7 @@ pub use self::deny_service_external_ips::DenyServiceExternalIPs;
 pub use self::event_rate_limit::{EventRateLimit, EventRateLimitConfiguration};
 pub use self::expression_check::check_expression;
 pub use self::extended_resource_toleration::ExtendedResourceToleration;
+pub use self::image_policy_webhook::{ImagePolicyWebhook, ImagePolicyWebhookConfiguration};
 pub use self::limit_pod_hard_anti_affinity_topology::LimitPodHardAntiAffinityTopology;
 pub use self::limit_ranger::LimitRanger;
 pub use self::mutating_admission_policy::MutatingAdmissionPolicy;
@@ -120,7 +122,9 @@ pub use self::taint_nodes_by_condition::TaintNodesByCondition;
 pub use self::type_checking::{ExpressionWarning, check_types};
 pub use self::validating_admission_policy::ValidatingAdmissionPolicy;
 pub use self::validating_admission_webhook::ValidatingAdmissionWebhook;
-pub use self::webhook_client::{Connection, Dialer, Target};
+pub use self::webhook_client::{
+    Backend, Connection, Dialer, Identity, Kubeconfigs, Target, WebhookUsers,
+};
 use crate::authz::{Attributes, Authorization, Authorizer};
 use crate::registry::{ListOptions, Registry, UserInfo};
 use crate::remarks;

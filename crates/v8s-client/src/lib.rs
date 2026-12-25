@@ -18,5 +18,7 @@ pub use self::config::{
 pub use self::http::HttpClient;
 pub use self::identity::{Rotation, ServingCertificate};
 pub use self::join::{Join, JoinError, JoinToken, Joined};
-pub use self::kubeconfig::load as load_kubeconfig;
+pub use self::kubeconfig::{
+    Users as KubeconfigUsers, load as load_kubeconfig, load_users as load_kubeconfig_users,
+};
 pub use self::metrics::{collect_metrics, serving_certificate_not_renewed};

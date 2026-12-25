@@ -6,9 +6,11 @@
 //! implements [`Strategy`], and one line for it in [`for_resource`].
 
 mod access;
+pub mod admissionregistration;
 mod apimachinery;
 mod certificatesigningrequest;
 mod clustertrustbundle;
+mod conditions;
 mod configmap;
 mod controllerrevision;
 mod cronjob;
@@ -29,6 +31,9 @@ mod ipaddress;
 mod job;
 mod lease;
 mod limitrange;
+mod mutatingadmissionpolicy;
+mod mutatingadmissionpolicybinding;
+mod mutatingwebhookconfiguration;
 mod namespace;
 mod networkpolicy;
 mod node;
@@ -59,6 +64,10 @@ mod signername;
 mod statefulset;
 mod subjectaccessreview;
 mod tokenreview;
+mod validatingadmissionpolicy;
+mod validatingadmissionpolicybinding;
+mod validatingwebhookconfiguration;
+mod webhookconfiguration;
 mod x509;
 
 use std::future::Future;
@@ -442,6 +451,24 @@ fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy {
             &horizontalpodautoscaler::HorizontalPodAutoscaler
         }
         ("", "configmaps") => &configmap::ConfigMap,
+        ("admissionregistration.k8s.io", "mutatingadmissionpolicies") => {
+            &mutatingadmissionpolicy::MutatingAdmissionPolicy
+        }
+        ("admissionregistration.k8s.io", "mutatingadmissionpolicybindings") => {
+            &mutatingadmissionpolicybinding::MutatingAdmissionPolicyBinding
+        }
+        ("admissionregistration.k8s.io", "mutatingwebhookconfigurations") => {
+            &mutatingwebhookconfiguration::MutatingWebhookConfiguration
+        }
+        ("admissionregistration.k8s.io", "validatingadmissionpolicies") => {
+            &validatingadmissionpolicy::ValidatingAdmissionPolicy
+        }
+        ("admissionregistration.k8s.io", "validatingadmissionpolicybindings") => {
+            &validatingadmissionpolicybinding::ValidatingAdmissionPolicyBinding
+        }
+        ("admissionregistration.k8s.io", "validatingwebhookconfigurations") => {
+            &validatingwebhookconfiguration::ValidatingWebhookConfiguration
+        }
         ("flowcontrol.apiserver.k8s.io", "flowschemas") => &flowschema::FlowSchema,
         ("flowcontrol.apiserver.k8s.io", "prioritylevelconfigurations") => {
             &prioritylevelconfiguration::PriorityLevelConfiguration

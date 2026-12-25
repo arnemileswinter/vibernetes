@@ -34,7 +34,7 @@ pub use self::conntrack::UdpFlows;
 pub use self::latency::Durations;
 pub use self::listen::listen;
 pub use self::proxy::{ConfigError, NodePortAddresses, ProxyConfig, Shutdown, run};
-pub use self::proxy_health::HEALTHZ_PORT;
+pub use self::proxy_health::{HEALTHZ_PORT, local_healthz};
 pub use self::ruleset::{Cidr, TABLE};
 pub use self::status::{Answers, Health, Metrics, Status};
 pub use self::tables::{Look, Owner, Stage, TableId, Tables};

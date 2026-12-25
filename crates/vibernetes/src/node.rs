@@ -3,7 +3,7 @@
 //! with; a server that is also a node runs it on its own.
 
 use std::future::Future;
-use std::net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{AddrParseError, IpAddr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -40,22 +40,6 @@ const KUBELET_PORT: u16 = 10250;
 /// Where the service proxy tells load balancers whether to send this node connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxyHealthz(SocketAddr);
-
-impl ProxyHealthz {
-    /// The machine itself, in the family of the node's primary address.
-    const fn local(node_ip: IpAddr) -> Self {
-        let ip = match node_ip {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        };
-        Self(SocketAddr::new(ip, v8s_proxy::HEALTHZ_PORT))
-    }
-
-    /// The port no pod may take on the node's addresses.
-    fn taken_port(self) -> Option<u16> {
-        (!self.0.ip().is_loopback()).then_some(self.0.port())
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyHealthzError {
@@ -431,10 +415,8 @@ pub async fn run(
         .extend(options.kubelet_healthz_port);
     let proxy_healthz = options
         .proxy_healthz
-        .unwrap_or_else(|| ProxyHealthz::local(node_ip));
-    network
-        .reserved_host_ports
-        .extend(proxy_healthz.taken_port());
+        .map_or_else(|| v8s_proxy::local_healthz(node_ip), |given| given.0);
+    network.reserved_host_ports.push(proxy_healthz.port());
     if options.pods_reach_kubelet {
         network.closed_to_pods.retain(|port| *port != KUBELET_PORT);
     }
@@ -530,7 +512,7 @@ pub async fn run(
 
     let mut proxy = ProxyConfig::new(options.node_name, options.node_ips);
     proxy.tables = tables;
-    proxy.healthz_address = Some(proxy_healthz.0);
+    proxy.healthz_address = Some(proxy_healthz);
     metrics.add_shared(proxy.status.clone());
     metrics.add(v8s_client::collect_metrics);
     kubelet_api.serve_metrics(Arc::new(metrics));
@@ -649,19 +631,17 @@ mod tests {
             ("192.0.2.1", "127.0.0.1:10256"),
             ("2001:db8::1", "[::1]:10256"),
         ] {
-            let local = ProxyHealthz::local(node_ip.parse().unwrap());
-            assert_eq!(local, address.parse().unwrap());
-            assert_eq!(local.taken_port(), None);
+            let local = v8s_proxy::local_healthz(node_ip.parse().unwrap());
+            assert_eq!(local.to_string(), address);
         }
-        for (text, address, port) in [
-            ("0.0.0.0", "0.0.0.0:10256", 10256),
-            ("::", "[::]:10256", 10256),
-            ("192.0.2.1:9000", "192.0.2.1:9000", 9000),
-            ("[2001:db8::1]:9000", "[2001:db8::1]:9000", 9000),
+        for (text, address) in [
+            ("0.0.0.0", "0.0.0.0:10256"),
+            ("::", "[::]:10256"),
+            ("192.0.2.1:9000", "192.0.2.1:9000"),
+            ("[2001:db8::1]:9000", "[2001:db8::1]:9000"),
         ] {
             let healthz: ProxyHealthz = text.parse().unwrap();
             assert_eq!(healthz.0.to_string(), address);
-            assert_eq!(healthz.taken_port(), Some(port));
         }
         for wrong in ["", "10256", ":10256", "localhost", "0.0.0.0:0"] {
             assert!(wrong.parse::<ProxyHealthz>().is_err(), "{wrong}");

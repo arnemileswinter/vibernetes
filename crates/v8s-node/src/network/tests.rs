@@ -655,6 +655,49 @@ async fn host_ports_of_the_node_itself_are_refused() {
 }
 
 #[tokio::test]
+async fn no_rule_leads_from_a_port_of_the_node_itself_to_a_pod() {
+    let f = fixture("reserved-hostport-rules", |config| {
+        config.reserved_host_ports.push(10248);
+    });
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    // Both sandboxes run already when the agent starts.
+    f.pod_with_sandbox("old", json!([{"containerPort": 80, "hostPort": 10256}]))
+        .await;
+    let (sandbox, ip) = f
+        .pod_with_sandbox("web", json!([{"containerPort": 80, "hostPort": 8080}]))
+        .await;
+    assert!(f.sync().await, "{:?}", f.network.not_ready());
+    let to_pods = |script: &str| -> Vec<String> {
+        script
+            .lines()
+            .filter(|line| line.contains(" dnat to "))
+            .map(str::to_owned)
+            .collect()
+    };
+    let before = to_pods(&f.last_script());
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!(before[0].contains(" host-ports tcp dport 8080 dnat to "));
+
+    for reserved in [6443, 6444, 10248, 10250, 10256, 51820] {
+        for host_ip in [None, Some("127.0.0.1"), Some("192.168.1.1"), Some("::1")] {
+            let ports = vec![HostPort {
+                protocol: Protocol::Tcp,
+                host_ip: host_ip.map(|ip| ip.parse().unwrap()),
+                host_port: reserved,
+                container_port: 80,
+            }];
+            let refused = f.network.set_host_ports(&sandbox, &[ip], ports).await;
+            assert!(
+                matches!(&refused, Err(NetworkError::ReservedHostPort(port)) if *port == reserved),
+                "{reserved} on {host_ip:?}: {refused:?}"
+            );
+        }
+    }
+    assert!(f.sync().await);
+    assert_eq!(to_pods(&f.last_script()), before);
+}
+
+#[tokio::test]
 async fn nodes_and_servers_without_a_node_are_closed_to_pods_alike() {
     let f = fixture("node-set", |_| {});
     f.node("n1", Some("10.42.0.0/24"), None).await;

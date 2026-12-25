@@ -179,10 +179,10 @@ async fn node() {
             .map(|entry| entry.ports.clone())
             .unwrap_or_default();
         ports.push(port);
-        network
-            .set_host_ports(&sandbox, &[pod_ip], ports)
-            .await
-            .unwrap();
+        match network.set_host_ports(&sandbox, &[pod_ip], ports).await {
+            Err(NetworkError::ReservedHostPort(port)) => println!("refused-host-port={port}"),
+            set => set.unwrap(),
+        }
     }
     // The second pass must find everything in place.
     assert!(network.sync(&*client, &*runtime, &keys, &infos).await);

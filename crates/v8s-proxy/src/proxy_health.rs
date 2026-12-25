@@ -2,7 +2,7 @@
 //! whether to send it connections, a probe at `/livez` whether the proxy works.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,6 +15,18 @@ use crate::status::Status;
 
 /// The port of the endpoint where none is named.
 pub const HEALTHZ_PORT: u16 = 10256;
+
+/// Where the endpoint is for the machine itself alone, in the family of the node's
+/// primary address.
+#[must_use]
+pub const fn local_healthz(node_ip: IpAddr) -> SocketAddr {
+    let ip = match node_ip {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+    };
+    SocketAddr::new(ip, HEALTHZ_PORT)
+}
+
 /// How soon an address that cannot be listened on is tried again.
 const RETRY: Duration = Duration::from_secs(5);
 
@@ -111,8 +123,6 @@ pub async fn serve(address: SocketAddr, status: Arc<Status>) {
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
-
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;

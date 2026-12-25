@@ -214,11 +214,11 @@ measured.
 | 10256 | TCP, plain HTTP | every node, 127.0.0.1 (`::1` when its first address is IPv6) | external load balancers, once it listens for them | `--proxy-healthz-bind-address` |
 | health-check node ports | TCP, plain HTTP | every node, all addresses | external load balancers | none |
 
-A pod cannot take the API, consensus, kubelet, WireGuard or `/healthz` port of
+A pod cannot take the API, consensus, kubelet, WireGuard or a `/healthz` port of
 its node as a host port, whatever numbers the flags give them: such a pod runs
 without its host ports and gets the event `FailedHostPorts` with the port named.
-The port of `--proxy-healthz-bind-address` is among them unless that is a
-loopback address.
+The two `/healthz` ports are kept although they listen on loopback: a host port
+without an address, or on 127.0.0.1, catches what the node sends to itself too.
 
 Health-check node ports are taken from the node port range, one per Service
 that has one. Metrics and health of the API server are paths on 6443, of a node
@@ -1043,9 +1043,9 @@ Every node also keeps pods away from its own services, in the table
 - pods get no answer on the server-to-server port and the WireGuard port of a
   node; 6443 and 10250 stay reachable and authenticate;
 - a pod that asks for host port 6443, 10250, the WireGuard port, the
-  server-to-server port, the port of `--kubelet-healthz-port` or that of a
-  `--proxy-healthz-bind-address` that is not loopback runs without its host ports
-  and gets the event `FailedHostPorts`.
+  server-to-server port, 10256 or the port `--proxy-healthz-bind-address` names,
+  or the port of `--kubelet-healthz-port` runs without its host ports and gets the
+  event `FailedHostPorts`.
 
 Traffic between pods on different nodes travels the WireGuard mesh `v8s-wg` and
 is always encrypted. There is no flag to turn the built-in pod network off or

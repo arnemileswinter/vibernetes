@@ -100,7 +100,9 @@ pub struct NetworkConfig {
     /// TCP ports that only nodes speak to, such as the consensus port and the kubelet's:
     /// pods get no answer on them from any node, and no host port may take them.
     pub closed_to_pods: Vec<u16>,
-    /// Ports the node's own services listen on, which no host port may take.
+    /// Ports the node's own services listen on, on whatever address, which no host port
+    /// may take. A loopback listener needs it as well: what the node sends to its own
+    /// loopback addresses is forwarded to a pod like the rest.
     pub reserved_host_ports: Vec<u16>,
 }
 
@@ -121,7 +123,7 @@ impl NetworkConfig {
             udp_flows: Some(Arc::new(v8s_proxy::UdpFlows)),
             api_servers: Vec::new(),
             closed_to_pods: vec![6444, 10250],
-            reserved_host_ports: vec![6443, 10250],
+            reserved_host_ports: vec![6443, 10250, v8s_proxy::HEALTHZ_PORT],
         }
     }
 }
@@ -351,9 +353,6 @@ impl PodNetwork {
             .await
             .map_err(|error| NetworkError::Policy(error.to_string()))?;
         let ports = spec.map(HostPort::of_pod).unwrap_or_default();
-        if let Some(port) = self.reserved_host_port(&ports) {
-            return Err(NetworkError::ReservedHostPort(port));
-        }
         self.set_host_ports(sandbox_id, pod_ips, ports).await
     }
 
@@ -398,13 +397,16 @@ impl PodNetwork {
     }
 
     /// Forwards the host ports of a sandbox to it, replacing what was forwarded to that
-    /// sandbox before.
+    /// sandbox before. Refuses all of them when one belongs to the node itself.
     async fn set_host_ports(
         &self,
         sandbox_id: &str,
         pod_ips: &[IpAddr],
         ports: Vec<HostPort>,
     ) -> Result<(), NetworkError> {
+        if let Some(port) = self.reserved_host_port(&ports) {
+            return Err(NetworkError::ReservedHostPort(port));
+        }
         let mut dataplane = self.dataplane.lock().await;
         let entry = SandboxPorts {
             pod_ips: pod_ips.to_vec(),

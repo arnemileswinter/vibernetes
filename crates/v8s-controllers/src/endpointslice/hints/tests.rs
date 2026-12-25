@@ -172,7 +172,6 @@ fn traffic_distribution_hints_new_and_changed_slices() {
         [["zone-a/", "zone-a/"], ["zone-b/", "zone-c/"]],
     ];
     let cases = [
-        ("PreferClose", zoned, same_zone),
         ("PreferSameZone", zoned, same_zone),
         (
             "PreferSameNode",
@@ -188,7 +187,7 @@ fn traffic_distribution_hints_new_and_changed_slices() {
                 ],
             ],
         ),
-        ("PreferClose", unzoned, [[["-", "-"]; 2]; 2]),
+        ("PreferSameZone", unzoned, [[["-", "-"]; 2]; 2]),
         (
             "PreferSameNode",
             unzoned,
@@ -228,7 +227,7 @@ fn traffic_distribution_corrects_and_removes_hints() {
     };
 
     let (_, updated) = run(
-        Some("PreferClose"),
+        Some("PreferSameZone"),
         vec![],
         vec![vec![with("zone-a", "node-1", "zone-b")]],
         vec![
@@ -242,7 +241,7 @@ fn traffic_distribution_corrects_and_removes_hints() {
     // Endpoints that are not ready cause no update.
     for ready in [Some(false), None] {
         let unready = vec![vec![endpoint("zone-b", "node-2", ready)]];
-        let (_, updated) = run(Some("PreferClose"), vec![], vec![], unready);
+        let (_, updated) = run(Some("PreferSameZone"), vec![], vec![], unready);
         assert!(updated.is_empty());
     }
 
@@ -258,7 +257,7 @@ fn traffic_distribution_corrects_and_removes_hints() {
     let (_, updated) = run(Some("PreferSameNode"), vec![], vec![], vec![vec![both()]]);
     assert!(updated.is_empty());
 
-    for distribution in [Some("Unknown"), None] {
+    for distribution in [Some("Unknown"), Some("PreferClose"), None] {
         let (created, updated) = run(
             distribution,
             vec![vec![
@@ -955,11 +954,11 @@ fn the_annotation_shares_out_the_endpoints_of_existing_slices() {
 fn metrics_name_what_decides_the_hints() {
     let cases = [
         ("", None, ["Disabled", ""]),
-        ("", Some("PreferClose"), ["Disabled", "PreferClose"]),
+        ("", Some("PreferClose"), ["Disabled", ""]),
         ("", Some("PreferSameZone"), ["Disabled", "PreferSameZone"]),
         ("", Some("PreferSameNode"), ["Disabled", "PreferSameNode"]),
         ("", Some("example.com/other"), ["Disabled", ""]),
-        ("Auto", Some("PreferClose"), ["Auto", ""]),
+        ("Auto", Some("PreferSameZone"), ["Auto", ""]),
     ];
     for (annotation, distribution, labels) in cases {
         let service = web(json!({TOPOLOGY_MODE: annotation}), distribution);
@@ -974,8 +973,8 @@ fn the_annotation_goes_before_the_field() {
     let own = || counts(&[("zone-a", 1), ("zone-b", 3), ("zone-c", 2)]);
     let even = counts(&[("zone-a", 2), ("zone-b", 2), ("zone-c", 2)]);
     let cases = [
-        (Some("PreferClose"), "Disabled", own(), 0, false),
-        (Some("PreferClose"), "Auto", even, 1, false),
+        (Some("PreferSameZone"), "Disabled", own(), 0, false),
+        (Some("PreferSameZone"), "Auto", even, 1, false),
         (None, "", counts(&[]), 0, false),
         (Some("PreferSameNode"), "Disabled", own(), 0, true),
     ];

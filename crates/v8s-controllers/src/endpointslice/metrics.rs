@@ -9,8 +9,8 @@ use v8s_metrics::{CounterVec, GaugeVec, Group, HistogramVec};
 
 use super::SyncError;
 
-/// `PreferClose`, `PreferSameZone` and `PreferSameNode`.
-const DISTRIBUTIONS: usize = 3;
+/// `PreferSameZone` and `PreferSameNode`.
+const DISTRIBUTIONS: usize = 2;
 
 /// Buckets for numbers of endpoints.
 pub(crate) const ENDPOINT_COUNTS: &[f64] = &[
@@ -346,54 +346,38 @@ mod tests {
         // Each step sets the distribution of a Service, or forgets the Service.
         type Step<'a> = (&'a str, Option<&'a str>, &'a [(&'a str, usize)]);
         let steps: [Step<'_>; 9] = [
-            ("svc1", Some("PreferClose"), &[("PreferClose", 1)]),
-            ("svc1", Some("PreferClose"), &[("PreferClose", 1)]),
-            ("svc2", Some("PreferClose"), &[("PreferClose", 2)]),
+            ("svc1", Some("PreferSameZone"), &[("PreferSameZone", 1)]),
+            ("svc1", Some("PreferSameZone"), &[("PreferSameZone", 1)]),
+            ("svc2", Some("PreferSameZone"), &[("PreferSameZone", 2)]),
             (
                 "svc3",
-                Some("PreferSameZone"),
-                &[("PreferClose", 2), ("PreferSameZone", 1)],
+                Some("PreferSameNode"),
+                &[("PreferSameNode", 1), ("PreferSameZone", 2)],
             ),
             (
                 "svc4",
                 Some(""),
-                &[("PreferClose", 2), ("PreferSameZone", 1)],
+                &[("PreferSameNode", 1), ("PreferSameZone", 2)],
             ),
             (
                 "svc2",
                 Some("PreferSameNode"),
-                &[
-                    ("PreferClose", 1),
-                    ("PreferSameNode", 1),
-                    ("PreferSameZone", 1),
-                ],
+                &[("PreferSameNode", 2), ("PreferSameZone", 1)],
             ),
             (
                 "svc3",
                 None,
-                &[
-                    ("PreferClose", 1),
-                    ("PreferSameNode", 1),
-                    ("PreferSameZone", 0),
-                ],
+                &[("PreferSameNode", 1), ("PreferSameZone", 1)],
             ),
             (
                 "svc1",
                 Some(""),
-                &[
-                    ("PreferClose", 0),
-                    ("PreferSameNode", 1),
-                    ("PreferSameZone", 0),
-                ],
+                &[("PreferSameNode", 1), ("PreferSameZone", 0)],
             ),
             (
                 "svc2",
                 Some(""),
-                &[
-                    ("PreferClose", 0),
-                    ("PreferSameNode", 0),
-                    ("PreferSameZone", 0),
-                ],
+                &[("PreferSameNode", 0), ("PreferSameZone", 0)],
             ),
         ];
         for (step, (service, distribution, expected)) in steps.into_iter().enumerate() {

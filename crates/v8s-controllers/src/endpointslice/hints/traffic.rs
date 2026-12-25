@@ -16,7 +16,7 @@ pub(super) enum Preference {
 impl Preference {
     pub(super) fn of(traffic_distribution: &str) -> Option<Self> {
         match traffic_distribution {
-            "PreferClose" | "PreferSameZone" => Some(Self::SameZone),
+            "PreferSameZone" => Some(Self::SameZone),
             "PreferSameNode" => Some(Self::SameNode),
             _ => None,
         }

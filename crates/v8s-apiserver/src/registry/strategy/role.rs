@@ -10,7 +10,7 @@ use v8s_api::value::Value;
 use super::{Column, Context, Strategy};
 use crate::authz::Attributes;
 use crate::authz::rbac::{API_GROUP, PolicyRule, confirm_no_escalation, may_escalate};
-use crate::registry::objectmeta::meta_str;
+use crate::registry::objectmeta::{meta_str, metadata, set_meta};
 
 pub struct Role {
     pub cluster: bool,
@@ -43,6 +43,48 @@ pub(super) fn rules(object: &Value) -> Vec<PolicyRule> {
         .cloned()
         .and_then(|rules| serde_json::from_value(rules).ok())
         .unwrap_or_default()
+}
+
+/// Whether an update leaves the role as it was but for what the garbage collector writes
+/// to delete it in the end. Any other change is a new grant: a label alone can make the
+/// role part of an aggregated one.
+fn changes_only_what_collection_writes(object: &Value, old: &Value) -> bool {
+    let mut settled = object.clone();
+    for key in [
+        "ownerReferences",
+        "finalizers",
+        "selfLink",
+        "managedFields",
+        "resourceVersion",
+    ] {
+        set_meta(&mut settled, key, metadata(old).get(key).cloned());
+    }
+    settled == *old
+}
+
+/// Whether the role gathers its rules from other roles.
+fn aggregates(role: &Value) -> bool {
+    role.pointer("/aggregationRule/clusterRoleSelectors")
+        .and_then(Value::as_array)
+        .is_some_and(|selectors| !selectors.is_empty())
+}
+
+/// Everything: what a role that aggregates may come to hold.
+fn full_authority() -> [PolicyRule; 2] {
+    let all = || vec!["*".to_owned()];
+    [
+        PolicyRule {
+            verbs: all(),
+            api_groups: all(),
+            resources: all(),
+            ..PolicyRule::default()
+        },
+        PolicyRule {
+            verbs: all(),
+            non_resource_urls: all(),
+            ..PolicyRule::default()
+        },
+    ]
 }
 
 impl Role {
@@ -116,7 +158,7 @@ impl Strategy for Role {
     }
 
     fn admit(&self, ctx: &Context<'_>, object: &Value, old: Option<&Value>) -> Result<(), Status> {
-        if old.is_some_and(|old| old.get("rules") == object.get("rules")) {
+        if old.is_some_and(|old| changes_only_what_collection_writes(object, old)) {
             return Ok(());
         }
         let (name, namespace) = (meta_str(object, "name"), meta_str(object, "namespace"));
@@ -137,8 +179,17 @@ impl Strategy for Role {
         if may_escalate(&ctx.registry.authorizer(), &request) {
             return Ok(());
         }
-        confirm_no_escalation(ctx.registry, ctx.user, namespace, &rules(object)).map_err(|e| {
-            Status::forbidden(&GroupResource::new(API_GROUP, self.resource()), name, e)
-        })
+        let forbidden = |cause: &dyn std::fmt::Display| {
+            Status::forbidden(&GroupResource::new(API_GROUP, self.resource()), name, cause)
+        };
+        confirm_no_escalation(ctx.registry, ctx.user, namespace, &rules(object))
+            .map_err(|e| forbidden(&e))?;
+        // An aggregation rule can gather anything, and keeps a role from being tightened.
+        if aggregates(object) || old.is_some_and(aggregates) {
+            confirm_no_escalation(ctx.registry, ctx.user, namespace, &full_authority()).map_err(
+                |_| forbidden(&"must have cluster-admin privileges to use the aggregationRule"),
+            )?;
+        }
+        Ok(())
     }
 }

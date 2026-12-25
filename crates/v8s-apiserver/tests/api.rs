@@ -775,6 +775,96 @@ async fn finalizers_gate_deletion() {
 }
 
 #[tokio::test]
+async fn an_aggregation_rule_needs_cluster_admin() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    let mut eve = server.client(Some(("eve", "devs"))).await;
+    let roles = "/apis/rbac.authorization.k8s.io/v1/clusterroles";
+    let bindings = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings";
+    let held = json!([
+        {"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["clusterroles"],
+         "verbs": ["create", "update", "get"]},
+        {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]},
+    ]);
+    let editor = json!({"metadata": {"name": "role-editor"}, "rules": held});
+    assert_eq!(admin.post(roles, &editor).await.status, StatusCode::CREATED);
+    let binding = json!({
+        "metadata": {"name": "eve-edits-roles"},
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "ClusterRole",
+            "name": "role-editor",
+        },
+        "subjects": [{"kind": "User", "name": "eve"}],
+    });
+    assert_eq!(
+        admin.post(bindings, &binding).await.status,
+        StatusCode::CREATED
+    );
+    let gathering = json!({"clusterRoleSelectors": [
+        {"matchLabels": {"kubernetes.io/bootstrapping": "rbac-defaults"}},
+    ]});
+    let refused = |reply: &Reply| {
+        assert_eq!(reply.status, StatusCode::FORBIDDEN, "{:?}", reply.body);
+        let message = reply.json()["message"].as_str().unwrap().to_owned();
+        assert!(
+            message.contains("must have cluster-admin privileges to use the aggregationRule"),
+            "{message}"
+        );
+    };
+
+    // What she holds she may put into a role; that it gathers the rest she may not add.
+    let plain = json!({
+        "metadata": {"name": "plain"},
+        "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}],
+    });
+    let created = eve.post(roles, &plain).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let mut grown = created.json();
+    grown["aggregationRule"] = gathering.clone();
+    refused(&eve.put(&format!("{roles}/plain"), &grown).await);
+    let fresh = json!({"metadata": {"name": "gather"}, "aggregationRule": gathering});
+    refused(&eve.post(roles, &fresh).await);
+
+    // Nor may she write the rules of a role that gathers.
+    let made = admin.post(roles, &fresh).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+    let mut rewritten = made.json();
+    rewritten["rules"] = plain["rules"].clone();
+    refused(&eve.put(&format!("{roles}/gather"), &rewritten).await);
+    rewritten["aggregationRule"] = Value::Null;
+    refused(&eve.put(&format!("{roles}/gather"), &rewritten).await);
+
+    grown["metadata"]["resourceVersion"] = Value::Null;
+    let allowed = admin.put(&format!("{roles}/plain"), &grown).await;
+    assert_eq!(allowed.status, StatusCode::OK, "{:?}", allowed.body);
+
+    // A label makes a role part of an aggregated one, so it is a grant like a rule: not
+    // hers to put on a role whose rules she does not hold.
+    let powerful = json!({
+        "metadata": {"name": "powerful"},
+        "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["*"]}],
+    });
+    let made = admin.post(roles, &powerful).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+    let mut labelled = made.json();
+    labelled["metadata"]["labels"] = json!({"rbac.authorization.k8s.io/aggregate-to-view": "true"});
+    let reply = eve.put(&format!("{roles}/powerful"), &labelled).await;
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{:?}", reply.body);
+    assert!(
+        reply.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("attempting to grant RBAC permissions not currently held")
+    );
+    // What the garbage collector writes is no grant.
+    let mut held_back = made.json();
+    held_back["metadata"]["finalizers"] = json!(["example.com/hold"]);
+    let reply = eve.put(&format!("{roles}/powerful"), &held_back).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+}
+
+#[tokio::test]
 async fn rbac_allows_and_denies() {
     let server = server().await;
     let mut admin = server.admin().await;

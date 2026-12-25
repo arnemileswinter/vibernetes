@@ -100,6 +100,39 @@ pub fn clean(
     Ok(stale.len())
 }
 
+fn forget_translated(
+    conntrack: &dyn Conntrack,
+    port: u16,
+    target: SocketAddr,
+) -> io::Result<usize> {
+    let mut stale = Vec::new();
+    conntrack.udp_flows(Family::of(&target.ip()), &mut |flow| {
+        if flow.original.dst.port() == port && flow.reply.src == target {
+            stale.push(flow);
+        }
+    })?;
+    for flow in &stale {
+        conntrack.delete(flow)?;
+    }
+    Ok(stale.len())
+}
+
+/// The kernel's tracked UDP flows, for whoever translates addresses beside the proxy and
+/// has to end the flows of a translation it removed.
+#[derive(Debug, Default)]
+pub struct UdpFlows;
+
+impl UdpFlows {
+    /// Deletes every UDP flow that was sent to `port` and is translated to `target`, and
+    /// returns how many there were. Blocks while it reads the table.
+    ///
+    /// # Errors
+    /// When the table cannot be read or a flow cannot be deleted.
+    pub fn forget_translated(&self, port: u16, target: SocketAddr) -> io::Result<usize> {
+        forget_translated(&Netlink, port, target)
+    }
+}
+
 #[cfg(test)]
 pub mod fake {
     use std::sync::Mutex;
@@ -198,6 +231,32 @@ mod tests {
         let deleted = clean(&conntrack, Family::V4, &current, Some(&previous)).unwrap();
         assert_eq!(deleted, stale.len());
         assert_eq!(*conntrack.flows.lock().unwrap(), keep);
+    }
+
+    #[test]
+    fn forgets_the_flows_of_one_translation() {
+        let conntrack = FakeConntrack::default();
+        let keep = [
+            flow("10.0.2.1:1000", "192.168.0.2:5353", "10.0.1.2:53"),
+            flow("10.0.2.1:1001", "192.168.0.2:5354", "10.0.1.1:53"),
+            flow("10.0.2.1:1002", "192.168.0.2:5353", "10.0.1.1:54"),
+        ];
+        let stale = [
+            flow("10.0.2.1:2000", "192.168.0.2:5353", "10.0.1.1:53"),
+            flow("10.0.2.9:2001", "127.0.0.1:5353", "10.0.1.1:53"),
+        ];
+        conntrack
+            .flows
+            .lock()
+            .unwrap()
+            .extend(keep.iter().chain(&stale));
+        let target = "10.0.1.1:53".parse().unwrap();
+        assert_eq!(forget_translated(&conntrack, 5353, target).unwrap(), 2);
+        assert_eq!(*conntrack.flows.lock().unwrap(), keep);
+        assert_eq!(
+            forget_translated(&conntrack, 5353, "[fd00::1]:53".parse().unwrap()).unwrap(),
+            0
+        );
     }
 
     #[test]

@@ -24,6 +24,7 @@ mod tests;
 #[cfg(test)]
 mod trace;
 
+pub use self::conntrack::UdpFlows;
 pub use self::proxy::{ConfigError, NodePortAddresses, ProxyConfig, Shutdown, run};
 pub use self::ruleset::Cidr;
 pub use self::status::{Health, Metrics, Status};

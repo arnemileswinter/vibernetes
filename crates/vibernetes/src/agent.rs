@@ -177,8 +177,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The user the cluster takes this client for. Asked until the cluster answers: the node
-/// does not start under identities nobody has told apart.
+/// The user the cluster takes this client for, asked until the cluster answers.
 async fn user_of(client: &dyn Client) -> String {
     let reviews = ResourceScope::all(GroupVersionResource::from_static(
         "authentication.k8s.io",
@@ -295,9 +294,6 @@ async fn run(mut options: Options) -> Result<(), Error> {
             }
             let client = HttpClient::new(load_kubeconfig(path, None)?)?;
             let network_client = HttpClient::new(load_kubeconfig(network, None)?)?;
-            if user_of(&client).await == user_of(&network_client).await {
-                return Err(ONE_IDENTITY.into());
-            }
             (client, network_client, None)
         }
         None if options.network_kubeconfig.is_some() => {
@@ -330,6 +326,17 @@ async fn run(mut options: Options) -> Result<(), Error> {
             })
         }
         None => None,
+    };
+    // Who the cluster takes the two for is known once it answers; the node does not wait
+    // for that to run its pods.
+    let one_identity = {
+        let told_apart = rotation.is_some();
+        let (client, network_client) = (client.clone(), network_client.clone());
+        async move {
+            if told_apart || user_of(&client).await != user_of(&network_client).await {
+                std::future::pending::<()>().await;
+            }
+        }
     };
     let node = node::run(
         Arc::new(client),
@@ -375,6 +382,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             ended
         }
         () = rotate => Ok(()),
+        () = one_identity => Err(ONE_IDENTITY.into()),
     }
 }
 

@@ -268,9 +268,11 @@ Notes:
   exits at start with `--kubeconfig needs --network-kubeconfig`, before it
   contacts the cluster; nothing of the node runs. The two must be two users:
   the agent exits with `--kubeconfig and --network-kubeconfig name the same
-  identity` when both are the same file, and, once the cluster has answered
-  who each is (a SelfSubjectReview, asked again every 5 s until it answers),
-  when both are the same user.
+  identity` at start when both are the same file. Two files of one user are
+  found out while the node runs: the agent asks the cluster who each is (a
+  SelfSubjectReview, again every 5 s until it answers) and exits with the same
+  message then. It does not wait for that answer to run its pods, so a node
+  starts while the API server is down.
 
 ## Three control-plane servers
 

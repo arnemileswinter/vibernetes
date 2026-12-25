@@ -129,7 +129,7 @@ impl Cidr {
     /// The first address after the network address: the gateway `host-local` hands to pods
     /// and never to a pod.
     pub(crate) fn gateway(&self) -> IpAddr {
-        address(self.family(), bits(self.address) + 1)
+        address(self.family(), bits(self.address).saturating_add(1))
     }
 }
 

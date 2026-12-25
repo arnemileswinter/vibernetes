@@ -196,7 +196,10 @@ pub(crate) struct Allocatable {
 
 impl Allocatable {
     pub(crate) fn of(config: &Config, machine: &Machine) -> Self {
-        let cpu = config.system_reserved.cpu_millis + config.kube_reserved.cpu_millis;
+        let cpu = config
+            .system_reserved
+            .cpu_millis
+            .saturating_add(config.kube_reserved.cpu_millis);
         let eviction = |signal, capacity| config.eviction.hard_reservation(signal, capacity);
         // Memory set aside as huge pages is offered as those pages and not as memory.
         let hugepages: u64 = machine
@@ -204,13 +207,17 @@ impl Allocatable {
             .iter()
             .map(|(size, pages)| size.saturating_mul(*pages))
             .fold(0, u64::saturating_add);
-        let memory = config.system_reserved.memory_bytes
-            + config.kube_reserved.memory_bytes
-            + eviction(Signal::MemoryAvailable, machine.memory_bytes)
-            + hugepages;
-        let storage = config.system_reserved.ephemeral_storage_bytes
-            + config.kube_reserved.ephemeral_storage_bytes
-            + eviction(Signal::NodeFsAvailable, machine.ephemeral_storage_bytes);
+        let memory = config
+            .system_reserved
+            .memory_bytes
+            .saturating_add(config.kube_reserved.memory_bytes)
+            .saturating_add(eviction(Signal::MemoryAvailable, machine.memory_bytes))
+            .saturating_add(hugepages);
+        let storage = config
+            .system_reserved
+            .ephemeral_storage_bytes
+            .saturating_add(config.kube_reserved.ephemeral_storage_bytes)
+            .saturating_add(eviction(Signal::NodeFsAvailable, machine.ephemeral_storage_bytes));
         Self {
             cpu_millis: (u64::from(machine.cpus) * 1000).saturating_sub(cpu),
             memory_bytes: machine.memory_bytes.saturating_sub(memory),

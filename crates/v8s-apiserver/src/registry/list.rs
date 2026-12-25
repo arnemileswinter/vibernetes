@@ -488,7 +488,8 @@ impl Registry {
                     list.items.push(item.value.bytes);
                     list.keys.push(item.key);
                     if limit > 0 && list.items.len() == limit {
-                        more += (count - index - 1) as u64;
+                        let rest = count.saturating_sub(index + 1);
+                        more = more.saturating_add(u64::try_from(rest).unwrap_or(u64::MAX));
                         break;
                     }
                 }

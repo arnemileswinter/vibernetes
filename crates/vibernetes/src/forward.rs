@@ -175,7 +175,12 @@ pub fn encode_outcome(outcome: &Result<Revision, TxnError>) -> Bytes {
         Err(TxnError::VolatileFull) => out.put_u8(6),
         Err(TxnError::Overloaded) => out.put_u8(7),
         Err(TxnError::Following | TxnError::Closed) => out.put_u8(8),
-        Err(TxnError::Unknown | TxnError::OutOfOrder { .. } | TxnError::Backend(_)) => {
+        Err(
+            TxnError::Unknown
+            | TxnError::OutOfOrder { .. }
+            | TxnError::RevisionsExhausted
+            | TxnError::Backend(_),
+        ) => {
             out.put_u8(9);
         }
     }

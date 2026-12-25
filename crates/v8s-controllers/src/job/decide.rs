@@ -155,7 +155,7 @@ fn deadline_left(spec: &Spec, status: &Status, now: Timestamp) -> Option<SignedD
     if spec.suspended() {
         return None;
     }
-    Some(SignedDuration::from_secs(deadline) - now.duration_since(started.0))
+    Some(SignedDuration::from_secs(deadline).saturating_sub(now.duration_since(started.0)))
 }
 
 fn fail_job_message(spec: &Spec, pods: &[Pod]) -> Option<String> {

@@ -524,7 +524,7 @@ impl DaemonSetController {
             .map(Value::take)
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
-        status["collisionCount"] = (fresh_count.unwrap_or(0) + 1).into();
+        status["collisionCount"] = fresh_count.unwrap_or(0).saturating_add(1).into();
         update_status(&*self.client, &DAEMON_SETS, &fresh, &status).await?;
         Err(taken.into())
     }
@@ -589,7 +589,7 @@ impl DaemonSetController {
                 old.push(revision);
             }
         }
-        let number = revision::max_number(&old) + 1;
+        let number = revision::max_number(&old).saturating_add(1);
         let Some(keep) = revision::keeper(&current).cloned() else {
             return Ok((self.snapshot(set, number).await?, old));
         };

@@ -441,7 +441,10 @@ impl TaintEvictionController {
                     created_at = scheduled.created_at;
                     self.cancel(state, &pod);
                 }
-                state.schedule(pod, created_at, now + time);
+                // A stay longer than the clock can tell is one without end.
+                if let Some(due) = now.checked_add(time) {
+                    state.schedule(pod, created_at, due);
+                }
             }
         }
         self.rescheduled.notify_one();

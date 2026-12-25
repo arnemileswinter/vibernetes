@@ -40,7 +40,10 @@ pub fn is_pod_available(pod: &Pod, min_ready_seconds: i32, now: Timestamp) -> bo
     };
     min_ready_seconds == 0
         || ready.last_transition_time.as_ref().is_some_and(|since| {
-            since.0 + SignedDuration::from_secs(i64::from(min_ready_seconds)) <= now
+            since
+                .0
+                .checked_add(SignedDuration::from_secs(i64::from(min_ready_seconds)))
+                .is_ok_and(|ready| ready <= now)
         })
 }
 
@@ -76,7 +79,10 @@ pub fn next_availability_check(
         .filter(|pod| is_pod_ready(pod))
         .filter_map(|pod| pod_condition(pod, "Ready")?.last_transition_time.as_ref())
         .filter_map(|since| {
-            let wait = (since.0 + SignedDuration::from_secs(i64::from(min_ready_seconds)))
+            let wait = since
+                .0
+                .checked_add(SignedDuration::from_secs(i64::from(min_ready_seconds)))
+                .unwrap_or(Timestamp::MAX)
                 .duration_since(now);
             Duration::try_from(wait).ok().filter(|wait| !wait.is_zero())
         })

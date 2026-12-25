@@ -83,7 +83,7 @@ impl Progress {
 
     pub fn acknowledge(&mut self, index: Index) {
         self.matched = self.matched.max(index);
-        self.next = self.next.max(index + 1);
+        self.next = self.next.max(index.saturating_add(1));
         while self.inflight.front().is_some_and(|sent| sent.0 <= index) {
             if let Some(sent) = self.inflight.pop_front() {
                 self.inflight_bytes -= sent.1;
@@ -92,7 +92,7 @@ impl Progress {
     }
 
     pub fn probe(&mut self, next: Index, paused: bool) {
-        self.next = next.max(self.matched + 1);
+        self.next = next.max(self.matched.saturating_add(1));
         self.flow = Flow::Probe { paused };
         self.inflight.clear();
         self.inflight_bytes = 0;

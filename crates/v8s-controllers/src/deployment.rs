@@ -362,7 +362,7 @@ impl Sync<'_> {
         create: bool,
     ) -> Result<Option<ReplicaSet>, Error> {
         let now = self.controller.clock.now();
-        let new_revision = (max_revision(old) + 1).to_string();
+        let new_revision = max_revision(old).saturating_add(1).to_string();
         if let Some(existing) = find_new_replica_set(&self.d, sets) {
             let mut annotations = existing.annotations.clone();
             let annotations_updated = set_new_replica_set_annotations(
@@ -463,7 +463,7 @@ impl Sync<'_> {
                     (existing, true)
                 } else {
                     self.d.status.collision_count =
-                        Some(self.d.status.collision_count.unwrap_or(0) + 1);
+                        Some(self.d.status.collision_count.unwrap_or(0).saturating_add(1));
                     // The next pass computes a new hash; the conflict is the error either way.
                     if let Err(error) = self.write_status().await {
                         tracing::warn!(%error, "the collision count was not recorded; the next pass meets the same collision");
@@ -524,7 +524,7 @@ impl Sync<'_> {
             return Ok((false, set.clone()));
         }
         let desired = self.d.spec.replicas;
-        let max = desired + self.d.max_surge();
+        let max = self.d.max_replicas();
         let size_changes = set.spec.replicas != replicas;
         if !size_changes && !replicas_annotations_need_update(&set.annotations, desired, max) {
             return Ok((false, set.clone()));

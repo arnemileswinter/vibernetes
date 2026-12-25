@@ -254,7 +254,11 @@ impl Store {
         // changes that were never persisted.
         // A replica continues exactly where the backend stands: the log
         // brings back what the backend had not been given yet.
-        let revision = if logged { ceiling } else { ceiling + 1 };
+        let revision = if logged {
+            ceiling
+        } else {
+            ceiling.saturating_add(1)
+        };
         shared.state = RwLock::new(State::new(index, revision));
         let position = backend.position()?;
         shared.position = AtomicU64::new(position);

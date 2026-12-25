@@ -157,7 +157,7 @@ impl LogStore for Memory {
         let mut bytes = 0;
         for (index, entry) in state.entries.range(from..=to) {
             bytes += entry.size();
-            let gap = *index != from + entries.len() as u64;
+            let gap = *index != from.saturating_add(entries.len() as u64);
             if gap || (bytes > max_bytes && !entries.is_empty()) {
                 break;
             }

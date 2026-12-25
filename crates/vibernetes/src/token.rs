@@ -64,7 +64,9 @@ pub async fn provision(
         "usage-bootstrap-authentication": encode("true"),
     });
     if let Some(ttl) = ttl {
-        let expires = SystemTime::now() + ttl;
+        let expires = SystemTime::now()
+            .checked_add(ttl)
+            .ok_or("the time to live is out of range")?;
         let seconds = expires.duration_since(UNIX_EPOCH)?.as_secs();
         let expires = Timestamp::from_second(i64::try_from(seconds)?).map_err(|e| e.to_string())?;
         data["expiration"] = json!(encode(&expires.to_string()));

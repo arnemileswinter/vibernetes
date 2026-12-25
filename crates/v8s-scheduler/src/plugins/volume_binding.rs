@@ -356,7 +356,7 @@ fn shape_score(shape: &[(i64, i64)], utilization: i64) -> i64 {
     let scale = MAX_NODE_SCORE / MAX_CUSTOM_SCORE;
     let mut previous: Option<(i64, i64)> = None;
     for &(at, score) in shape {
-        let score = score * scale;
+        let score = score.saturating_mul(scale);
         if utilization <= at {
             return match previous {
                 Some((before, earlier)) if at != before => {
@@ -384,14 +384,14 @@ pub fn score(pod_volumes: &PodVolumes, scoring: &Scoring) -> i64 {
                 continue;
             };
             let class = classes.entry(&provision.claim.class).or_default();
-            class.0 += provision.claim.requested().value();
+            class.0 = class.0.saturating_add(provision.claim.requested().value());
             class.1 = capacity.capacity.as_ref().map_or(0, Quantity::value);
         }
     } else {
         for binding in &pod_volumes.bindings {
             let class = classes.entry(&binding.volume.class).or_default();
-            class.0 += binding.claim.requested().value();
-            class.1 += binding.volume.capacity.value();
+            class.0 = class.0.saturating_add(binding.claim.requested().value());
+            class.1 = class.1.saturating_add(binding.volume.capacity.value());
         }
     }
     if classes.is_empty() {
@@ -403,7 +403,7 @@ pub fn score(pod_volumes: &PodVolumes, scoring: &Scoring) -> i64 {
             if capacity == 0 || requested > capacity {
                 shape_score(shape, MAX_UTILIZATION)
             } else {
-                shape_score(shape, requested * MAX_UTILIZATION / capacity)
+                shape_score(shape, requested.saturating_mul(MAX_UTILIZATION) / capacity)
             }
         })
         .sum();

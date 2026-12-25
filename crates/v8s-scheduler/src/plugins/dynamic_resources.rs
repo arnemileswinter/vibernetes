@@ -107,9 +107,9 @@ fn container_request(
         resource: resource.into(),
         request: request.to_owned(),
     };
-    let mut sum = 0;
+    let mut sum = 0i64;
     for request in reusable.iter().flatten() {
-        sum += request.count;
+        sum = sum.saturating_add(request.count);
         mappings.push(mapping(&request.name));
         if sum >= *wanted {
             return (None, mappings);
@@ -120,7 +120,7 @@ fn container_request(
     let request = ExtendedRequest {
         name,
         class: class.name.clone(),
-        count: wanted - sum,
+        count: wanted.saturating_sub(sum),
     };
     (Some(request), mappings)
 }

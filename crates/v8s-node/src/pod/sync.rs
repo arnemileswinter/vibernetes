@@ -788,7 +788,9 @@ impl<R: Runtime> Syncer<R> {
 
     fn restart_count(&self, pod: &Pod, container: &Container, status: &RuntimePod) -> u32 {
         if let Some(record) = status.find(&container.name) {
-            return u32::try_from(record.restart_count).unwrap_or(0) + 1;
+            return u32::try_from(record.restart_count)
+                .unwrap_or(0)
+                .saturating_add(1);
         }
         // The runtime forgot the container; its logs still tell how often it ran.
         let dir = pod_log_dir(&self.config.pod_logs_dir, pod).join(&container.name);
@@ -805,7 +807,7 @@ impl<R: Runtime> Syncer<R> {
                     .ok()
             })
             .max()
-            .map_or(0, |last| last + 1)
+            .map_or(0, |last| last.saturating_add(1))
     }
 
     /// Whether the container exited too recently to be started again, per its back-off.

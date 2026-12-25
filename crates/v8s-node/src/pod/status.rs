@@ -129,7 +129,7 @@ fn convert(
             ..ContainerState::default()
         },
         State::Unknown if old_running => {
-            status.restart_count = old.map_or(0, |o| o.restart_count) + 1;
+            status.restart_count = old.map_or(0, |o| o.restart_count).saturating_add(1);
             ContainerState {
                 terminated: Some(terminated(
                     137,
@@ -367,7 +367,7 @@ fn container_statuses(
                     terminated: Some(terminated(137, RESTARTING_ALL, RESTARTING_ALL_MESSAGE)),
                     ..ContainerState::default()
                 });
-                status.restart_count = old.restart_count + 1;
+                status.restart_count = old.restart_count.saturating_add(1);
             }
             continue;
         }

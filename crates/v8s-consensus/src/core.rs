@@ -356,7 +356,7 @@ impl Raft {
             applying: None,
             loading_apply: false,
             persisted: log.last_index(),
-            unstable: log.last_index() + 1,
+            unstable: log.last_index().saturating_add(1),
             membership,
             memberships: memberships.into(),
             floor_membership: floor.membership,
@@ -390,7 +390,7 @@ impl Raft {
             leader: self.leader,
             commit: self.commit,
             applied: self.applied,
-            first_index: self.log.floor_index() + 1,
+            first_index: self.log.floor_index().saturating_add(1),
             last_index: self.log.last_index(),
             log_bytes: self.log_bytes(),
             buffered_bytes: self.log.buffer_bytes(),
@@ -465,12 +465,17 @@ impl Raft {
 
     fn reset_election(&mut self) {
         let wait = self.random(self.cfg.election_min_ms, self.cfg.election_max_ms);
-        self.election_deadline = self.now + wait + 3 * self.slow_ms;
+        self.election_deadline = self.patience_from(self.now.saturating_add(wait));
+    }
+
+    /// A wait stretched by how slow this node's disk has lately been.
+    fn patience_from(&self, wait: u64) -> u64 {
+        wait.saturating_add(self.slow_ms.saturating_mul(3))
     }
 
     /// How long an unanswered append or snapshot chunk is given.
     fn patience(&self) -> u64 {
-        self.cfg.election_max_ms + 3 * self.slow_ms
+        self.patience_from(self.cfg.election_max_ms)
     }
 
     fn send(out: &mut Vec<Effect>, to: NodeId, message: Message) {
@@ -632,7 +637,7 @@ impl Raft {
         out: &mut Vec<Effect>,
     ) -> Result<(), Rejected> {
         self.now = now;
-        let deadline = now + self.patience();
+        let deadline = now.saturating_add(self.patience());
         let last = self.log.last_index();
         let term = self.term;
         let Some(lead) = &mut self.lead else {
@@ -661,7 +666,7 @@ impl Raft {
         };
         self.saves_done = generation;
         self.persisted = self.persisted.max(ticket.last);
-        self.slow_ms = (now - ticket.started).max(self.slow_ms - self.slow_ms / 8);
+        self.slow_ms = now.saturating_sub(ticket.started).max(self.slow_ms - self.slow_ms / 8);
         while self
             .held
             .front()
@@ -710,7 +715,7 @@ impl Raft {
         match token {
             Load::Apply => {
                 self.loading_apply = false;
-                let fits = entries.first().is_some_and(|e| e.index == self.applied + 1)
+                let fits = entries.first().is_some_and(|e| e.index == self.applied.saturating_add(1))
                     && entries
                         .last()
                         .is_some_and(|e| e.index <= self.commit.min(self.persisted));
@@ -804,7 +809,7 @@ impl Raft {
                     let meta = meta.clone();
                     progress.flow = Flow::Snapshot(Snap::Sent {
                         meta: meta.clone(),
-                        offset: offset + data.len() as u64,
+                        offset: offset.saturating_add(data.len() as u64),
                         done,
                         at: now,
                     });
@@ -833,7 +838,7 @@ impl Raft {
         self.now = now;
         let written = self.incoming.as_mut().and_then(|incoming| {
             let (len, done) = incoming.writing.take()?;
-            incoming.next += len;
+            incoming.next = incoming.next.saturating_add(len);
             Some((incoming.meta.index, incoming.next, done))
         });
         match written {
@@ -881,7 +886,7 @@ impl Raft {
             self.applied = meta.index;
             self.applying = None;
             self.persisted = meta.index;
-            self.unstable = meta.index + 1;
+            self.unstable = meta.index.saturating_add(1);
             self.truncate = Some(meta.index);
             self.floor_dirty = true;
             if let Some(ticket) = &mut self.ticket {
@@ -931,7 +936,7 @@ impl Raft {
         if self.applied >= target {
             return;
         }
-        let from = self.applied + 1;
+        let from = self.applied.saturating_add(1);
         match self.log.slice(from, target, self.cfg.max_message_bytes) {
             Some(entries) => {
                 self.applying = entries.last().map(|e| e.index);
@@ -1022,7 +1027,7 @@ impl Raft {
             self.own_vote_at = Some(self.saves_issued + 1);
         }
         let request = Message::Vote {
-            term: if pre { self.term + 1 } else { self.term },
+            term: if pre { self.term.saturating_add(1) } else { self.term },
             last_index: self.log.last_index(),
             last_term: self.log.last_term(),
             pre,
@@ -1066,7 +1071,7 @@ impl Raft {
     }
 
     fn become_leader(&mut self, out: &mut Vec<Effect>) {
-        let next = self.log.last_index() + 1;
+        let next = self.log.last_index().saturating_add(1);
         self.role = Role::Leader;
         self.leader = Some(self.cfg.id);
         self.lead = Some(Leader {
@@ -1080,7 +1085,7 @@ impl Raft {
             first_index: next,
             seq: 0,
             heartbeat_due: 0,
-            quorum_due: self.now + self.cfg.election_min_ms,
+            quorum_due: self.now.saturating_add(self.cfg.election_min_ms),
             reads: VecDeque::new(),
             transfer: None,
         });
@@ -1113,7 +1118,7 @@ impl Raft {
 
     fn append_new(&mut self, payload: Payload) -> (Index, Term) {
         let entry = Entry {
-            index: self.log.last_index() + 1,
+            index: self.log.last_index().saturating_add(1),
             term: self.term,
             payload,
         };
@@ -1147,6 +1152,7 @@ impl Raft {
     }
 
     fn truncate_from(&mut self, index: Index) {
+        let before = index.saturating_sub(1);
         self.log.truncate_from(index);
         while self.memberships.back().is_some_and(|(at, _)| *at >= index) {
             self.memberships.pop_back();
@@ -1156,12 +1162,12 @@ impl Raft {
             .back()
             .map_or_else(|| self.floor_membership.clone(), |(_, m)| m.clone());
         if index < self.unstable {
-            self.truncate = Some(self.truncate.map_or(index - 1, |t| t.min(index - 1)));
+            self.truncate = Some(self.truncate.map_or(before, |t| t.min(before)));
             self.unstable = index;
         }
-        self.persisted = self.persisted.min(index - 1);
+        self.persisted = self.persisted.min(before);
         if let Some(ticket) = &mut self.ticket {
-            ticket.last = ticket.last.min(index - 1);
+            ticket.last = ticket.last.min(before);
         }
     }
 
@@ -1309,7 +1315,7 @@ impl Raft {
             if self.role != Role::PreCandidate {
                 return;
             }
-            if granted && term == self.term + 1 {
+            if granted && term == self.term.saturating_add(1) {
                 self.votes.insert(from);
                 if self.has_quorum() {
                     self.campaign(false, false, out);
@@ -1393,12 +1399,12 @@ impl Raft {
                 .take_while(|entry| self.log.term(entry.index) == Some(entry.term))
                 .count();
             entries.truncate(held);
-            let confirmed = prev_index + held as u64;
+            let confirmed = prev_index.saturating_add(held as u64);
             if commit.min(confirmed) <= self.commit {
                 return;
             }
         }
-        let matched = prev_index + entries.len() as u64;
+        let matched = prev_index.saturating_add(entries.len() as u64);
         for entry in entries {
             if entry.index <= self.commit {
                 continue;
@@ -1408,7 +1414,7 @@ impl Raft {
                 Some(_) => self.truncate_from(entry.index),
                 None => {}
             }
-            if entry.index != self.log.last_index() + 1 {
+            if entry.index != self.log.last_index().saturating_add(1) {
                 return;
             }
             self.append_entry(entry);
@@ -1445,7 +1451,7 @@ impl Raft {
             }
             progress.acknowledge(index);
             if matches!(progress.flow, Flow::Probe { .. }) {
-                progress.next = progress.matched + 1;
+                progress.next = progress.matched.saturating_add(1);
                 progress.flow = Flow::Replicate;
             }
             if let Some((to, _, sent)) = &mut lead.transfer
@@ -1458,10 +1464,10 @@ impl Raft {
             }
             self.advance_commit(out);
         } else {
-            let next = index.min(hint + 1);
+            let next = index.min(hint.saturating_add(1));
             match progress.flow {
                 Flow::Replicate if index > progress.matched => progress.probe(next, false),
-                Flow::Probe { .. } if progress.next == index + 1 => progress.probe(next, false),
+                Flow::Probe { .. } if progress.next == index.saturating_add(1) => progress.probe(next, false),
                 _ => return,
             }
         }
@@ -1595,7 +1601,7 @@ impl Raft {
             progress.probe(progress.next, true);
         } else {
             progress.acknowledge(index);
-            progress.probe(index + 1, false);
+            progress.probe(index.saturating_add(1), false);
             self.advance_commit(out);
             self.send_append(from, false, out);
         }
@@ -1608,7 +1614,7 @@ impl Raft {
         let install_timeout = self.cfg.install_timeout_ms;
         let Some(lead) = &mut self.lead else { return };
         if now >= lead.quorum_due {
-            lead.quorum_due = now + window;
+            lead.quorum_due = now.saturating_add(window);
             let active = 1 + self
                 .membership
                 .voters()
@@ -1634,10 +1640,10 @@ impl Raft {
                 Flow::Replicate => progress
                     .inflight
                     .front()
-                    .is_some_and(|sent| now - sent.2 > patience),
-                Flow::Snapshot(Snap::Sent { at, .. }) => now - at > patience,
+                    .is_some_and(|sent| now.saturating_sub(sent.2) > patience),
+                Flow::Snapshot(Snap::Sent { at, .. }) => now.saturating_sub(*at) > patience,
                 Flow::Snapshot(Snap::Installing { since, .. }) => {
-                    silent || now - since > install_timeout
+                    silent || now.saturating_sub(*since) > install_timeout
                 }
                 _ => false,
             };
@@ -1645,7 +1651,7 @@ impl Raft {
                 if progress.in_snapshot() {
                     out.push(Effect::SnapshotClose { to: *to });
                 }
-                progress.probe(progress.matched + 1, true);
+                progress.probe(progress.matched.saturating_add(1), true);
             }
         }
         if now >= lead.heartbeat_due {
@@ -1656,7 +1662,7 @@ impl Raft {
     fn broadcast_heartbeat(&mut self, out: &mut Vec<Effect>) {
         let Some(lead) = &mut self.lead else { return };
         lead.seq += 1;
-        lead.heartbeat_due = self.now + self.cfg.heartbeat_ms;
+        lead.heartbeat_due = self.now.saturating_add(self.cfg.heartbeat_ms);
         for (to, progress) in &lead.peers {
             let commit = self.commit.min(progress.matched);
             Self::send(

@@ -85,7 +85,7 @@ pub(crate) fn normalize(scores: &mut [i64], reverse: bool) {
         *score = if max == 0 {
             if reverse { MAX_NODE_SCORE } else { *score }
         } else {
-            let scaled = MAX_NODE_SCORE * *score / max;
+            let scaled = MAX_NODE_SCORE.saturating_mul(*score) / max;
             if reverse {
                 MAX_NODE_SCORE - scaled
             } else {

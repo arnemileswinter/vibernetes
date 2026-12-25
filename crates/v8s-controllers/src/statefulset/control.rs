@@ -243,9 +243,9 @@ impl<'a> Planner<'a> {
         let below = match &set.spec.update_strategy.rolling_update {
             None => {
                 set.strategy() == Strategy::RollingUpdate
-                    && ordinal < set.start_ordinal() + set.status.current_replicas
+                    && ordinal < set.start_ordinal().saturating_add(set.status.current_replicas)
             }
-            Some(rolling_update) => ordinal < set.start_ordinal() + rolling_update.partition,
+            Some(rolling_update) => ordinal < set.start_ordinal().saturating_add(rolling_update.partition),
         };
         if below {
             Revision::Current

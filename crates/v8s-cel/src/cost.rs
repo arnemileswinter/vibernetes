@@ -169,11 +169,16 @@ fn regex(size: u64) -> u64 {
 fn deep_traversal(value: &Value) -> u64 {
     match value {
         Value::String(_) | Value::Bytes(_) => size(value) / 10,
-        Value::List(items) => items.iter().map(deep_traversal).sum(),
+        Value::List(items) => items
+            .iter()
+            .map(deep_traversal)
+            .fold(0, u64::saturating_add),
         Value::Map(entries) => entries
             .iter()
-            .map(|(key, value)| deep_traversal(&key.to_value()) + deep_traversal(value))
-            .sum(),
+            .map(|(key, value)| {
+                deep_traversal(&key.to_value()).saturating_add(deep_traversal(value))
+            })
+            .fold(0, u64::saturating_add),
         _ => 1,
     }
 }
@@ -198,11 +203,18 @@ pub(crate) fn call(function: &str, args: &[Value]) -> u64 {
     };
     match function {
         "check" => 350_000,
-        "sets.contains" | "sets.intersects" => 1 + arg(0) * arg(1),
-        "sets.equivalent" => 1 + 2 * arg(0) * arg(1),
+        "sets.contains" | "sets.intersects" => arg(0).saturating_mul(arg(1)).saturating_add(1),
+        "sets.equivalent" => arg(0)
+            .saturating_mul(arg(1))
+            .saturating_mul(2)
+            .saturating_add(1),
         "fieldSelector" | "labelSelector" if args.len() >= 2 => {
             let length = arg(1);
-            LIST_CREATE + traversal(length) + length.div_ceil(2) * (LIST_CREATE + STRUCT_CREATE)
+            length
+                .div_ceil(2)
+                .saturating_mul(LIST_CREATE + STRUCT_CREATE)
+                .saturating_add(traversal(length))
+                .saturating_add(LIST_CREATE)
         }
         "isSorted" | "sum" | "max" | "min" | "indexOf" | "lastIndexOf" | "includes"
             if !args.is_empty() =>
@@ -233,29 +245,35 @@ pub(crate) fn call(function: &str, args: &[Value]) -> u64 {
         "ip" if matches!(args.first(), Some(Value::String(_))) => traversal(arg(0)),
         "bytes" if matches!(args.first(), Some(Value::String(_))) => traversal(arg(0)),
         "string" if matches!(args.first(), Some(Value::Bytes(_))) => traversal(arg(0)),
-        "replace" | "split" | "ip.isCanonical" if !args.is_empty() => (arg(0) * 2).div_ceil(10),
+        "replace" | "split" | "ip.isCanonical" if !args.is_empty() => {
+            arg(0).saturating_mul(2).div_ceil(10)
+        }
         "join" => 0,
-        "find" | "findAll" | "matches" if args.len() >= 2 => traversal(arg(0) + 1) * regex(arg(1)),
+        "find" | "findAll" | "matches" if args.len() >= 2 => {
+            traversal(arg(0).saturating_add(1)).saturating_mul(regex(arg(1)))
+        }
         "validate" => match args {
             [Value::Format(format), text] => {
-                traversal(size(text) + 1) * regex(format.max_regex_size())
+                traversal(size(text).saturating_add(1)).saturating_mul(regex(format.max_regex_size()))
             }
             _ => 1,
         },
         "contains" if matches!(args, [Value::String(_), Value::String(_)]) => {
-            traversal(arg(0)) * traversal(arg(1))
+            traversal(arg(0)).saturating_mul(traversal(arg(1)))
         }
         "containsIP" if args.len() >= 2 => {
-            let base = traversal(arg(0) * 2);
+            let base = traversal(arg(0).saturating_mul(2));
             match &args[1] {
-                Value::String(_) => base + traversal(arg(1)),
+                Value::String(_) => base.saturating_add(traversal(arg(1))),
                 _ => base,
             }
         }
         "containsCIDR" if args.len() >= 2 => {
-            let base = traversal(arg(0) * 2) + traversal(arg(0)) + 1;
+            let base = traversal(arg(0).saturating_mul(2))
+                .saturating_add(traversal(arg(0)))
+                .saturating_add(1);
             match &args[1] {
-                Value::String(_) => base + traversal(arg(1)),
+                Value::String(_) => base.saturating_add(traversal(arg(1))),
                 _ => base,
             }
         }
@@ -270,7 +288,7 @@ pub(crate) fn call(function: &str, args: &[Value]) -> u64 {
                 [Value::String(_), Value::String(_)] | [Value::Bytes(_), Value::Bytes(_)]
             ) =>
         {
-            traversal(arg(0) + arg(1))
+            traversal(arg(0).saturating_add(arg(1)))
         }
         _ => 1,
     }
@@ -278,5 +296,5 @@ pub(crate) fn call(function: &str, args: &[Value]) -> u64 {
 
 /// The cost of `join`, from its result.
 pub(crate) fn join(result_len: usize) -> u64 {
-    (result_len as u64 * 2).div_ceil(10)
+    (result_len as u64).saturating_mul(2).div_ceil(10)
 }

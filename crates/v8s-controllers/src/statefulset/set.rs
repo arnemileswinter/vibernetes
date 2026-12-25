@@ -208,7 +208,7 @@ impl Set {
     }
 
     pub(super) fn end_ordinal(&self) -> i32 {
-        self.start_ordinal() + self.replicas() - 1
+        self.start_ordinal().saturating_add(self.replicas() - 1)
     }
 
     pub(super) fn in_ordinal_range(&self, ordinal: i32) -> bool {

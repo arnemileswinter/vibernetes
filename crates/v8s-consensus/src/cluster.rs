@@ -24,6 +24,8 @@ pub enum ClusterError {
     Initialized,
     #[error("the log store belongs to no cluster")]
     Uninitialized,
+    #[error("the log has no term or index left to go on from")]
+    Exhausted,
 }
 
 fn fresh(log: &mut dyn LogStore) -> Result<(), ClusterError> {
@@ -76,9 +78,15 @@ pub fn force_new_cluster(
 ) -> Result<Identity, ClusterError> {
     let identity = log.identity()?.ok_or(ClusterError::Uninitialized)?;
     let recovered = log.load()?;
-    let term = recovered.hard.term + 1;
+    let term = recovered.hard.term.checked_add(1);
+    let index = (recovered.entries.len() as u64)
+        .checked_add(1)
+        .and_then(|after| recovered.floor.index.checked_add(after));
+    let (Some(term), Some(index)) = (term, index) else {
+        return Err(ClusterError::Exhausted);
+    };
     let alone = Entry {
-        index: recovered.floor.index + recovered.entries.len() as u64 + 1,
+        index,
         term,
         payload: Payload::Membership(Membership::single(identity.node, address)),
     };

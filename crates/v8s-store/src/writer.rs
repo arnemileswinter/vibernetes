@@ -85,6 +85,9 @@ pub enum TxnError {
     VolatileFull,
     #[error("commit queue is full")]
     Overloaded,
+    /// No write can follow the last revision a `u64` holds; nothing was changed.
+    #[error("the store has used every revision there is")]
+    RevisionsExhausted,
     #[error("store is closed")]
     Closed,
     /// The store applies a log that another server orders and does not take
@@ -426,7 +429,10 @@ impl Writer {
             }
         }
 
-        let revision = pending.revision + 1;
+        let revision = pending
+            .revision
+            .checked_add(1)
+            .ok_or(TxnError::RevisionsExhausted)?;
         let mut staged = Vec::with_capacity(ops.len());
         let mut volatile_bytes = pending.volatile_bytes;
         for (index, op) in ops.iter().enumerate() {
@@ -530,10 +536,11 @@ impl Writer {
         let mut events = Vec::with_capacity(batch.changes.len());
         for (index, change) in batch.changes.iter().enumerate() {
             // A transaction's changes share a revision; the next transaction takes the next one.
+            let next = revision.checked_add(1);
             let continues = if index == 0 {
-                change.revision == revision + 1
+                Some(change.revision) == next
             } else {
-                change.revision == revision || change.revision == revision + 1
+                change.revision == revision || Some(change.revision) == next
             };
             if !continues {
                 return Err(TxnError::OutOfOrder {
@@ -607,7 +614,7 @@ impl Writer {
         if logged {
             persist.ceiling = Some(revision);
         } else if revision > self.ceiling {
-            persist.ceiling = Some(revision + CEILING_STEP);
+            persist.ceiling = Some(revision.saturating_add(CEILING_STEP));
         }
         if logged
             || !persist.puts.is_empty()
@@ -709,7 +716,7 @@ impl Writer {
         let ceiling = if logged {
             dump.revision
         } else {
-            dump.revision + CEILING_STEP
+            dump.revision.saturating_add(CEILING_STEP)
         };
         let mut persist = Batch {
             ceiling: Some(ceiling),

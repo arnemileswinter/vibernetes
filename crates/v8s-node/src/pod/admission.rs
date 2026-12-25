@@ -51,9 +51,9 @@ impl Requests {
 
     fn plus(self, other: Self) -> Self {
         Self {
-            cpu: self.cpu + other.cpu,
-            memory: self.memory + other.memory,
-            storage: self.storage + other.storage,
+            cpu: self.cpu.saturating_add(other.cpu),
+            memory: self.memory.saturating_add(other.memory),
+            storage: self.storage.saturating_add(other.storage),
         }
     }
 
@@ -229,7 +229,7 @@ fn fits_resources(pod: &Pod, others: &[&Pod], allocatable: &Allocatable) -> Resu
         ),
     ];
     for (resource, requested, used, capacity) in checks {
-        if requested > 0 && requested > capacity - used {
+        if requested > 0 && requested > capacity.saturating_sub(used) {
             return Err(out_of(resource, requested, used, capacity));
         }
     }

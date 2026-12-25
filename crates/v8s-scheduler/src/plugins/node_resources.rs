@@ -33,7 +33,7 @@ pub fn insufficient_resources(
         return lacking;
     }
     let mut check = |name: &str, wanted: i64, allocatable: i64, used: i64| {
-        if wanted > 0 && wanted > allocatable - used {
+        if wanted > 0 && wanted > allocatable.saturating_sub(used) {
             lacking.push(Insufficient {
                 reason: format!("Insufficient {name}").into(),
                 unresolvable: wanted > allocatable,

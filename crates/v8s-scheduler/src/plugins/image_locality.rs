@@ -31,7 +31,7 @@ pub fn score(pod: &Pod, node: &NodeInfo, snapshot: &Snapshot) -> i64 {
             )]
             Some((size as f64 * (holders as f64 / total_nodes as f64)) as i64)
         })
-        .sum();
+        .fold(0, i64::saturating_add);
     let max_threshold = MAX_CONTAINER_THRESHOLD * i64::try_from(pod.images.len()).unwrap_or(1);
     let sum = sum.clamp(MIN_THRESHOLD, max_threshold);
     MAX_NODE_SCORE * (sum - MIN_THRESHOLD) / (max_threshold - MIN_THRESHOLD)

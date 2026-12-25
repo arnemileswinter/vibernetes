@@ -41,7 +41,7 @@ impl Log {
 
     fn push_meta(&mut self, term: Term, size: u64) {
         if term != self.last_term() {
-            self.runs.push_back((self.last_index() + 1, term));
+            self.runs.push_back((self.last_index().saturating_add(1), term));
         }
         self.ends.push_back(self.total() + size);
     }
@@ -162,7 +162,7 @@ impl Log {
     pub fn buffer_first(&self) -> Index {
         self.buffer
             .front()
-            .map_or(self.last_index() + 1, |entry| entry.index)
+            .map_or(self.last_index().saturating_add(1), |entry| entry.index)
     }
 
     /// Entries `from..=to` while they fit in `max_bytes`, at least one.

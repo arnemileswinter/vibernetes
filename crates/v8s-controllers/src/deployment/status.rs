@@ -115,7 +115,8 @@ pub(super) fn deployment_timed_out(
                 .last_update_time
                 .as_ref()
                 .map_or(Timestamp::UNIX_EPOCH, |time| time.0);
-            from + SignedDuration::from_secs(i64::from(deadline)) < now
+            from.checked_add(SignedDuration::from_secs(i64::from(deadline)))
+                .is_ok_and(|due| due < now)
         }
     }
 }
@@ -265,7 +266,10 @@ pub(super) fn stuck_recheck(
         .last_update_time
         .as_ref()
         .map_or(Timestamp::UNIX_EPOCH, |time| time.0);
-    let after = (from + SignedDuration::from_secs(i64::from(deadline))).duration_since(now);
+    let after = from
+        .checked_add(SignedDuration::from_secs(i64::from(deadline)))
+        .unwrap_or(Timestamp::MAX)
+        .duration_since(now);
     if after < SignedDuration::from_secs(1) {
         return Some(Duration::ZERO);
     }

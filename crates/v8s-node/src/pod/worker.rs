@@ -179,7 +179,11 @@ impl<R: Runtime> Worker<R> {
     fn deadline_in(&self, pod: &Pod) -> Option<i64> {
         let deadline = pod.spec.as_ref()?.active_deadline_seconds?;
         let started = self.last_status.start_time.as_ref()?.0.as_second();
-        Some(started + deadline - self.shared.syncer.clock.unix_seconds())
+        Some(
+            started
+                .saturating_add(deadline)
+                .saturating_sub(self.shared.syncer.clock.unix_seconds()),
+        )
     }
 
     /// Stops the pod's containers. `None` when the pod changed in a way that calls for

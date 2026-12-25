@@ -252,7 +252,7 @@ pub(crate) fn observe(summary: &Summary) -> Observations {
         node.memory.as_ref().and_then(|m| {
             observation(
                 m.available_bytes,
-                Some(m.available_bytes? + m.working_set_bytes?),
+                Some(m.available_bytes?.saturating_add(m.working_set_bytes?)),
             )
         }),
     );
@@ -263,7 +263,7 @@ pub(crate) fn observe(summary: &Summary) -> Observations {
             .and_then(|m| {
                 observation(
                     m.available_bytes,
-                    Some(m.available_bytes? + m.working_set_bytes?),
+                    Some(m.available_bytes?.saturating_add(m.working_set_bytes?)),
                 )
             }),
     );
@@ -279,7 +279,7 @@ pub(crate) fn observe(summary: &Summary) -> Observations {
         node.rlimit.as_ref().and_then(|r| {
             let max = r.max_pid?;
             Some(Observation {
-                available: max - r.running_processes?,
+                available: max.saturating_sub(r.running_processes?),
                 capacity: max,
             })
         }),

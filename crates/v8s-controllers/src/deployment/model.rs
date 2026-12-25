@@ -242,6 +242,11 @@ impl Deployment {
         self.fenceposts().0
     }
 
+    /// The most pods the deployment may have during a rolling update.
+    pub(super) fn max_replicas(&self) -> i32 {
+        self.spec.replicas.saturating_add(self.max_surge())
+    }
+
     #[cfg(test)]
     pub(super) fn min_available(&self) -> i32 {
         if !self.is_rolling_update() {
@@ -474,11 +479,15 @@ pub(super) fn last_revision<'a>(sets: impl IntoIterator<Item = &'a ReplicaSet>) 
 }
 
 pub(super) fn spec_replicas<'a>(sets: impl IntoIterator<Item = &'a ReplicaSet>) -> i32 {
-    sets.into_iter().map(|set| set.spec.replicas).sum()
+    sets.into_iter()
+        .map(|set| set.spec.replicas)
+        .fold(0, i32::saturating_add)
 }
 
 pub(super) fn actual_replicas<'a>(sets: impl IntoIterator<Item = &'a ReplicaSet>) -> i32 {
-    sets.into_iter().map(|set| set.status.replicas).sum()
+    sets.into_iter()
+        .map(|set| set.status.replicas)
+        .fold(0, i32::saturating_add)
 }
 
 pub(super) fn available_replicas<'a>(sets: impl IntoIterator<Item = &'a ReplicaSet>) -> i32 {
@@ -586,7 +595,7 @@ pub(super) fn set_new_replica_set_annotations(
         && set_replicas_annotations(
             set,
             deployment.spec.replicas,
-            deployment.spec.replicas + deployment.max_surge(),
+            deployment.max_replicas(),
         )
     {
         changed = true;
@@ -653,7 +662,7 @@ pub(super) fn new_set_new_replicas(
     if !deployment.is_rolling_update() {
         return deployment.spec.replicas;
     }
-    let max_total = deployment.spec.replicas + deployment.max_surge();
+    let max_total = deployment.max_replicas();
     let current = spec_replicas(all.iter().copied());
     if current >= max_total {
         return new_replicas;
@@ -671,7 +680,7 @@ fn replica_set_fraction(set: &ReplicaSet, deployment: &Deployment) -> i32 {
     if deployment.spec.replicas == 0 {
         return -set.spec.replicas;
     }
-    let max_now = deployment.spec.replicas + deployment.max_surge();
+    let max_now = deployment.max_replicas();
     let max_before = match replicas_annotation(&set.annotations, MAX_REPLICAS_ANNOTATION) {
         Some(max) if max != 0 => max,
         _ if deployment.status.replicas == 0 => return 0,
@@ -708,11 +717,11 @@ pub(super) fn proportional_sizes(
 ) -> Vec<(String, i32)> {
     let mut sets: Vec<&ReplicaSet> = active.to_vec();
     let allowed = if deployment.spec.replicas > 0 {
-        deployment.spec.replicas + deployment.max_surge()
+        deployment.max_replicas()
     } else {
         0
     };
-    let to_add = allowed - spec_replicas(sets.iter().copied());
+    let to_add = allowed.saturating_sub(spec_replicas(sets.iter().copied()));
     match to_add.cmp(&0) {
         Ordering::Greater => sets.sort_by(|a, b| by_size_newer(a, b)),
         Ordering::Less => sets.sort_by(|a, b| by_size_older(a, b)),

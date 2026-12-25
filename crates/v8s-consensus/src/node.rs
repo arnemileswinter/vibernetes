@@ -934,7 +934,7 @@ impl<T: Transport> Driver<T> {
                     self.applied = index;
                     self.synced = index;
                     // The entries these waited for were replaced unseen.
-                    let later = self.waiters.split_off(&(index + 1));
+                    let later = self.waiters.split_off(&(index.saturating_add(1)));
                     for (index, (_, waiter)) in std::mem::replace(&mut self.waiters, later) {
                         waiter.resolve(index, None);
                     }

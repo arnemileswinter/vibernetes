@@ -145,7 +145,7 @@ pub fn next_revision(revisions: &[ControllerRevision]) -> i64 {
         .iter()
         .filter_map(|revision| revision.revision)
         .max()
-        .map_or(1, |newest| newest + 1)
+        .map_or(1, |newest| newest.saturating_add(1))
 }
 
 /// The ControllerRevisions of the cluster.

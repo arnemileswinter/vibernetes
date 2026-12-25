@@ -153,7 +153,7 @@ impl LogStore for Redb {
         let mut memberships = Vec::new();
         for item in table.iter().map_err(engine)? {
             let (index, record) = item.map_err(engine)?;
-            let expected = floor.index + entries.len() as u64 + 1;
+            let expected = floor.index.saturating_add(entries.len() as u64 + 1);
             if index.value() != expected {
                 return Err(StorageError::Corrupt(expected));
             }
@@ -233,7 +233,7 @@ impl LogStore for Redb {
         let mut bytes = 0;
         for item in table.range(from..=to).map_err(engine)? {
             let (index, record) = item.map_err(engine)?;
-            let expected = from + entries.len() as u64;
+            let expected = from.saturating_add(entries.len() as u64);
             if index.value() != expected {
                 break;
             }

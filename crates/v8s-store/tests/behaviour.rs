@@ -313,7 +313,9 @@ async fn pages_read_the_pinned_revision_while_writes_continue() {
 
 #[tokio::test]
 async fn unpinned_and_expired_revisions_are_compacted() {
+    // Without a ring to read the past from, a pin is all that keeps it.
     let config = Config {
+        ring_max_events: 0,
         max_snapshots: 2,
         snapshot_ttl: Duration::from_millis(60),
         ..Config::default()
@@ -385,6 +387,53 @@ async fn unpinned_and_expired_revisions_are_compacted() {
 
     let future = store.range(at(current + 1)).unwrap_err();
     assert_eq!(future, RangeError::FutureRevision { current });
+}
+
+#[tokio::test]
+async fn the_recent_past_is_read_without_a_pin() {
+    let store = open(Config {
+        max_snapshots: 1,
+        ..Config::default()
+    });
+    for i in 0..3 {
+        store
+            .commit(vec![put(&format!("p/{i}"), "old")])
+            .await
+            .unwrap();
+    }
+    let under = |revision| Range {
+        prefix: b"p/",
+        revision,
+        ..Range::default()
+    };
+    let whole = store.range(under(None)).unwrap();
+    store.commit(vec![put("p/1", "new")]).await.unwrap();
+    store.commit(vec![put("p/7", "new")]).await.unwrap();
+    // Other readers take the one pin there is; that takes nothing from this one.
+    for i in 0..2 {
+        let page = Range {
+            limit: 1,
+            ..under(None)
+        };
+        store.range(page).unwrap();
+        store
+            .commit(vec![put("p/8", &i.to_string())])
+            .await
+            .unwrap();
+    }
+    let past = store.range(under(Some(whole.revision))).unwrap();
+    assert_eq!(past.items, whole.items);
+    assert_eq!(past.revision, whole.revision);
+    assert_ne!(store.range(under(None)).unwrap().items, whole.items);
+
+    // A page of the past takes a pin, which holds what the ring gave.
+    let first = Range {
+        limit: 1,
+        ..under(Some(whole.revision))
+    };
+    assert_eq!(store.range(first).unwrap().items, whole.items[..1]);
+    store.commit(vec![put("p/0", "new")]).await.unwrap();
+    assert_eq!(store.range(under(Some(whole.revision))).unwrap().items, whole.items);
 }
 
 #[tokio::test]

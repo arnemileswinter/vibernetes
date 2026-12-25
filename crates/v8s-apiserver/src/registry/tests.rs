@@ -687,6 +687,7 @@ async fn list_selects_by_labels_and_fields() {
 async fn a_long_list_is_read_in_pages_at_one_revision() {
     let config = Config {
         max_snapshots: 2,
+        ring_max_events: 2,
         ..Config::default()
     };
     let f = fixture_with(config).await;
@@ -724,8 +725,9 @@ async fn a_long_list_is_read_in_pages_at_one_revision() {
     assert!(limited.is_done() && limited.continue_token().is_some());
     assert_eq!(limited.remaining(), Some(51));
 
-    // The store keeps two past revisions readable. Two more lists at later revisions
-    // take them, and the first list fails as an expired continue token does.
+    // The store pins two past revisions and its ring reaches two changes back. Two
+    // more lists at later revisions take the pins, and the first list fails as an
+    // expired continue token does.
     cursor.rewind();
     for name in ["cm-601", "cm-602"] {
         f.configmap(name, json!({})).await;
@@ -809,7 +811,12 @@ async fn list_pages_are_consistent_and_expire() {
 
 #[tokio::test]
 async fn list_resource_version_rules() {
-    let f = fixture().await;
+    // A store that keeps little of its past: revision 1 is long gone.
+    let config = Config {
+        ring_max_events: 2,
+        ..Config::default()
+    };
+    let f = fixture_with(config).await;
     f.configmap("a", json!({})).await;
     let current = f.registry.revision();
     let scope = scope(&CONFIGMAPS);

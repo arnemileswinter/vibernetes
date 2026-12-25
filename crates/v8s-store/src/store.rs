@@ -37,9 +37,10 @@ pub struct Config {
     pub watch_queue_bytes: usize,
     pub max_watchers: usize,
     /// Revisions that paginated reads can be pinned at concurrently; the
-    /// oldest pin is dropped for a new one.
+    /// oldest pin is dropped for a new one. A pin keeps a revision readable that
+    /// the event ring no longer reaches; one the ring reaches needs none.
     pub max_snapshots: usize,
-    /// How long a pinned revision stays readable.
+    /// How long a past revision stays readable, pinned or not.
     pub snapshot_ttl: Duration,
     /// Transactions that may wait for the writer; also the largest group commit.
     pub commit_queue: usize,
@@ -84,7 +85,8 @@ pub enum OpenError {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RangeError {
-    /// The revision is not the current one and no longer pinned. Reading on
+    /// The revision is not the current one, and it is too old to read: the event
+    /// ring no longer reaches it and no pin holds it, or its time is up. Reading on
     /// from the same key at `current` is possible but not consistent with
     /// earlier pages.
     #[error("revision is no longer readable; current revision is {current}")]

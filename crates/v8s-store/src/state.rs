@@ -32,6 +32,8 @@ pub(crate) struct State {
     pub compacted: Revision,
     ring: VecDeque<Arc<Event>>,
     ring_bytes: usize,
+    /// When each revision the ring reaches back to stopped being the current one.
+    stamps: VecDeque<(Revision, Instant)>,
     snapshots: Mutex<Vec<Snapshot>>,
     pub watchers: Vec<Watcher>,
     pub closed: bool,
@@ -64,6 +66,7 @@ impl State {
             compacted: revision,
             ring: VecDeque::new(),
             ring_bytes: 0,
+            stamps: VecDeque::new(),
             snapshots: Mutex::new(Vec::new()),
             watchers: Vec::new(),
             closed: false,
@@ -115,6 +118,9 @@ impl State {
                 sent
             });
         }
+        if revision != self.revision && !events.is_empty() {
+            self.stamps.push_back((self.revision, Instant::now()));
+        }
         self.revision = revision;
 
         while self.ring.len() > limits.ring_max_events || self.ring_bytes > limits.ring_max_bytes {
@@ -134,6 +140,39 @@ impl State {
                 self.ring_bytes -= cost(&event);
             }
         }
+        while self
+            .stamps
+            .front()
+            .is_some_and(|(stamped, _)| *stamped < self.compacted)
+        {
+            self.stamps.pop_front();
+        }
+    }
+
+    /// Whether `revision` can be read from the ring: every change after it is still
+    /// there, and it was the current revision not longer ago than a past revision
+    /// stays readable.
+    fn reaches(&self, revision: Revision, limits: &Limits) -> bool {
+        let at = self
+            .stamps
+            .partition_point(|(stamped, _)| *stamped < revision);
+        revision >= self.compacted
+            && self
+                .stamps
+                .get(at)
+                .is_some_and(|(_, since)| since.elapsed() < limits.snapshot_ttl)
+    }
+
+    /// What the keys changed after `revision` held at it, from the ring.
+    fn undone(&self, revision: Revision) -> Overlay {
+        let from = self.ring.partition_point(|event| event.revision <= revision);
+        let mut overlay = Overlay::new();
+        for event in self.ring.range(from..) {
+            overlay
+                .entry(event.key.clone())
+                .or_insert_with(|| event.previous.clone());
+        }
+        overlay
     }
 
     /// Swaps in other state at `revision`. History and pins do not carry
@@ -144,6 +183,7 @@ impl State {
         self.compacted = revision;
         self.ring.clear();
         self.ring_bytes = 0;
+        self.stamps.clear();
         self.snapshots
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner)
@@ -195,12 +235,22 @@ impl State {
             .unwrap_or_else(PoisonError::into_inner);
         snapshots.retain(|s| s.pinned.elapsed() < limits.snapshot_ttl);
         let pinned = snapshots.iter().position(|s| s.revision == revision);
+        // A past revision the ring reaches is read without a pin, so that no other
+        // reader can take it away; a pin keeps one readable that the ring has left.
+        let mut replayed = None;
         if pinned.is_none() && revision != self.revision {
-            return Err(ReadAt::Compacted);
+            if !self.reaches(revision, limits) {
+                return Err(ReadAt::Compacted);
+            }
+            replayed = Some(self.undone(revision));
         }
 
         let empty = Overlay::new();
-        let overlay = pinned.map_or(&empty, |i| &snapshots[i].overlay);
+        let overlay = match (pinned, &replayed) {
+            (Some(i), _) => &snapshots[i].overlay,
+            (None, Some(overlay)) => overlay,
+            (None, None) => &empty,
+        };
         let mut items = Vec::new();
         let mut remaining = 0;
         if let Some(bounds) = bounds(prefix, after) {
@@ -227,7 +277,7 @@ impl State {
             snapshots.push(Snapshot {
                 revision,
                 pinned: Instant::now(),
-                overlay: Overlay::new(),
+                overlay: replayed.unwrap_or_default(),
             });
         }
         Ok((items, remaining))

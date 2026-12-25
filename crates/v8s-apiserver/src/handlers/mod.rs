@@ -672,10 +672,16 @@ impl Handler for Api {
     }
 }
 
+fn is_read(parts: &Parts) -> bool {
+    parts.method == Method::GET || parts.method == Method::HEAD
+}
+
 impl Api {
     /// The extension API server that serves `path`, if one does.
     fn remote(&self, path: &str) -> Option<(&Aggregator, Arc<Backend>)> {
         let aggregator = self.aggregator.as_deref()?;
+        // Its OpenAPI v3 documents are its own to serve, as its resources are.
+        let path = path.strip_prefix("/openapi/v3").unwrap_or(path);
         let mut segments = path.strip_prefix("/apis/")?.split('/');
         let (group, version) = (segments.next()?, segments.next()?);
         match aggregator.proxy().route(group, version)? {
@@ -694,6 +700,14 @@ impl Api {
         connection: &Arc<ConnectionInfo>,
     ) -> Result<Response<Body>, Status> {
         if !info.is_resource_request {
+            if let Some(aggregator) = self.aggregator.as_deref().filter(|_| is_read(parts))
+                && let Some(merged) = self
+                    .openapi
+                    .respond_merged(parts.uri.path(), &parts.headers, aggregator)
+                    .await
+            {
+                return merged;
+            }
             return self.non_resource(parts);
         }
         match &self.streaming {

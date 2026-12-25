@@ -793,12 +793,19 @@ async fn the_controller_registers_local_group_versions_and_checks_remote_ones() 
     );
 
     let local_v2 = Bytes::from(json!({"paths": {"/api/v1": {}}}).to_string());
-    let merged_v2 = aggregator.openapi_v2("\"local\"", &local_v2).await.unwrap();
+    let merged_v2 = aggregator
+        .openapi_v2("\"local\"", || local_v2.clone())
+        .await
+        .unwrap()
+        .unwrap();
     let merged_v2: Value = serde_json::from_slice(&merged_v2).unwrap();
     assert_eq!(merged_v2["paths"].as_object().unwrap().len(), 2);
     assert!(merged_v2["definitions"]["com.example.wardle.Flunder"].is_object());
     let requests = extension.log.lock().unwrap().len();
-    aggregator.openapi_v2("\"local\"", &local_v2).await.unwrap();
+    aggregator
+        .openapi_v2("\"local\"", || local_v2.clone())
+        .await
+        .unwrap();
     assert_eq!(extension.log.lock().unwrap().len(), requests);
     let mut index = json!({"paths": {}});
     aggregator.openapi_v3_index(&mut index).await;

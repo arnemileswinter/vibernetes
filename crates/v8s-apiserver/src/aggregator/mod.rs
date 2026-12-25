@@ -226,10 +226,24 @@ impl Aggregator {
         Ok(document)
     }
 
-    /// The OpenAPI v2 document of everything served: `local`, this server's own, with
-    /// what available extension API servers document for their groups. Merged when
-    /// asked for, and again only when `local_etag` or a remote document changed.
-    pub async fn openapi_v2(&self, local_etag: &str, local: &Bytes) -> Result<Bytes, Status> {
+    /// Whether an extension API server is available, so that documents of this server
+    /// alone do not describe everything served.
+    #[must_use]
+    pub fn serves_remote(&self) -> bool {
+        self.services()
+            .iter()
+            .any(|s| s.spec.service.is_some() && s.is_available())
+    }
+
+    /// The OpenAPI v2 document of everything served: this server's own, which `local`
+    /// reads and `local_etag` identifies, with what available extension API servers
+    /// document for their groups. `None` when they document nothing. Merged when asked
+    /// for, and again only when `local_etag` or a remote document changed.
+    pub async fn openapi_v2(
+        &self,
+        local_etag: &str,
+        local: impl FnOnce() -> Bytes,
+    ) -> Result<Option<Bytes>, Status> {
         let mut inputs = vec![local_etag.to_owned()];
         let mut remote = Vec::new();
         for backend in self.available_backends() {
@@ -247,14 +261,14 @@ impl Aggregator {
             }
         }
         if remote.is_empty() {
-            return Ok(local.clone());
+            return Ok(None);
         }
         if let Some((cached, merged)) = &self.remote().openapi_v2
             && *cached == inputs
         {
-            return Ok(merged.clone());
+            return Ok(Some(merged.clone()));
         }
-        let mut merged: Value = serde_json::from_slice(local).map_err(Status::internal_error)?;
+        let mut merged: Value = serde_json::from_slice(&local()).map_err(Status::internal_error)?;
         for (group, document) in &remote {
             if let Ok(document) = serde_json::from_slice::<Value>(&document.body) {
                 openapi::merge_v2(&mut merged, &document, group);
@@ -262,7 +276,7 @@ impl Aggregator {
         }
         let merged = Bytes::from(serde_json::to_vec(&merged).map_err(Status::internal_error)?);
         self.remote().openapi_v2 = Some((inputs, merged.clone()));
-        Ok(merged)
+        Ok(Some(merged))
     }
 
     /// Adds the group-versions of available extension API servers to `local`, this

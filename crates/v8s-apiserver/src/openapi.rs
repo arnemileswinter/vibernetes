@@ -5,10 +5,12 @@ use http::header::{ACCEPT, CACHE_CONTROL, EXPIRES};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Response};
 use serde_json::{Map, Value, json};
 use v8s_api::status::Status;
 
+use crate::aggregator::Aggregator;
 use crate::crd::{CustomResources, Flavor, Published, document_v3};
 use crate::document::Document;
 use crate::query;
@@ -28,6 +30,9 @@ pub struct OpenApi {
     root: Document,
     custom: Option<Arc<CustomResources>>,
     cache: Mutex<CustomCache>,
+    /// The last version 2 document with those of extension API servers merged in,
+    /// next to the bytes it was made from.
+    merged_v2: Mutex<Option<(Bytes, Arc<Document>)>>,
     shared: OnceLock<Map<String, Value>>,
 }
 
@@ -105,6 +110,7 @@ impl OpenApi {
             root: Document::new(root),
             custom: None,
             cache: Mutex::default(),
+            merged_v2: Mutex::default(),
             shared: OnceLock::new(),
         }
     }
@@ -241,6 +247,67 @@ impl OpenApi {
         cache.v2 = Some((published.hash.clone(), Arc::clone(&document)));
         cache.fit("");
         Ok(document)
+    }
+
+    /// The answer to a GET of a document that extension API servers add to: version 2
+    /// and the index of version 3. `None` for every other path, and while no extension
+    /// API server is available.
+    ///
+    /// # Errors
+    /// 406 when the client accepts only a form that is not published.
+    pub async fn respond_merged(
+        &self,
+        path: &str,
+        request: &HeaderMap,
+        aggregator: &Aggregator,
+    ) -> Option<Result<Response<Body>, Status>> {
+        let path = path.trim_end_matches('/');
+        if !matches!(path, "/openapi/v2" | "/openapi/v3") || !aggregator.serves_remote() {
+            return None;
+        }
+        let published = self
+            .custom
+            .as_ref()
+            .map(|custom| custom.published())
+            .filter(|published| !published.groups.is_empty());
+        if path == "/openapi/v3" {
+            let root = published.as_ref().map(|p| self.custom_root(p));
+            let root = root.as_deref().unwrap_or(&self.root);
+            let mut index = serde_json::from_slice(&root.plain()).unwrap_or_default();
+            aggregator.openapi_v3_index(&mut index).await;
+            return Some(Ok(to_document(&index).respond(request, JSON)));
+        }
+        if !accepts_json(request) {
+            return Some(Err(Status::not_acceptable(&[JSON])));
+        }
+        let local = match &published {
+            Some(published) => match self.custom_v2(published) {
+                Ok(document) => document,
+                Err(status) => return Some(Err(status)),
+            },
+            None => Arc::new(Document::from_gzip(V2.1, V2.0)),
+        };
+        let etag = String::from_utf8_lossy(local.etag().as_bytes()).into_owned();
+        let merged = match aggregator.openapi_v2(&etag, || local.plain()).await {
+            Ok(Some(merged)) => merged,
+            Ok(None) => return Some(Ok(local.respond(request, JSON))),
+            Err(status) => return Some(Err(status)),
+        };
+        let mut kept = self
+            .merged_v2
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let document = match kept.as_ref() {
+            // The aggregator hands out the same bytes until it merges again.
+            Some((from, document)) if from.as_ptr() == merged.as_ptr() => Arc::clone(document),
+            _ => {
+                let document = Arc::new(Document::compressed(&merged));
+                *kept = Some((merged, Arc::clone(&document)));
+                document
+            }
+        };
+        drop(kept);
+        Some(Ok(document.respond(request, JSON)))
     }
 
     /// The answer to a GET below `/openapi/`, or `None` if `path` names no document.

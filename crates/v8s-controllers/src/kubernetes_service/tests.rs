@@ -1,5 +1,5 @@
 use v8s_api::client::fake::FakeClient;
-use v8s_api::client::{DeleteOptions, Patch};
+use v8s_api::client::Patch;
 
 use super::*;
 
@@ -74,9 +74,102 @@ async fn service_endpoints_and_slice_are_created_once() {
         json!([{"name": "https", "port": 6443, "protocol": "TCP"}])
     );
 
-    let revision = f.client.revision();
     f.controller.reconcile().await.unwrap();
-    assert_eq!(f.client.revision(), revision);
+    assert_eq!(
+        f.get(ENDPOINTS).await["metadata"]["resourceVersion"],
+        endpoints["metadata"]["resourceVersion"]
+    );
+    assert_eq!(
+        f.get(ENDPOINT_SLICES).await["metadata"]["resourceVersion"],
+        slice["metadata"]["resourceVersion"]
+    );
+}
+
+fn lease_of(address: &str) -> v8s_api::ident::ResourceRef {
+    ResourceScope::namespaced(LEASES, LEASE_NAMESPACE)
+        .object(lease_name(address.parse().unwrap()).as_str())
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_server_with_a_lease_is_named_until_it_stops_renewing() {
+    let client = Arc::new(FakeClient::new());
+    let server =
+        |address: &str| KubernetesService::new(client.clone(), config(address, "10.96.0.0/12"));
+    let (first, second) = (server("192.168.1.10"), server("192.168.1.11"));
+    second.reconcile().await.unwrap();
+    first.reconcile().await.unwrap();
+    let both = json!([{"ip": "192.168.1.10"}, {"ip": "192.168.1.11"}]);
+    let endpoints = first.get(ENDPOINTS).await.unwrap().unwrap();
+    assert_eq!(endpoints["subsets"][0]["addresses"], both);
+    let slice = first.get(ENDPOINT_SLICES).await.unwrap().unwrap();
+    assert_eq!(
+        slice["endpoints"],
+        json!([
+            {"addresses": ["192.168.1.10"], "conditions": {"ready": true}},
+            {"addresses": ["192.168.1.11"], "conditions": {"ready": true}},
+        ])
+    );
+
+    tokio::time::sleep(LEASE_DURATION - Duration::from_secs(1)).await;
+    first.reconcile().await.unwrap();
+    let endpoints = first.get(ENDPOINTS).await.unwrap().unwrap();
+    assert_eq!(endpoints["subsets"][0]["addresses"], both);
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    first.reconcile().await.unwrap();
+    let endpoints = first.get(ENDPOINTS).await.unwrap().unwrap();
+    assert_eq!(
+        endpoints["subsets"][0]["addresses"],
+        json!([{"ip": "192.168.1.10"}])
+    );
+    let slice = first.get(ENDPOINT_SLICES).await.unwrap().unwrap();
+    assert_eq!(
+        slice["endpoints"],
+        json!([{"addresses": ["192.168.1.10"], "conditions": {"ready": true}}])
+    );
+    let gone = client.get(&lease_of("192.168.1.11")).await.unwrap_err();
+    assert!(gone.is_not_found(), "{gone}");
+    assert!(client.get(&lease_of("192.168.1.10")).await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_is_not_ready_is_not_registered() {
+    let client = Arc::new(FakeClient::new());
+    let ready = Arc::new(AtomicBool::new(false));
+    let controller = KubernetesService::new(client.clone(), config("192.168.1.10", "10.96.0.0/12"))
+        .ready_when({
+            let ready = ready.clone();
+            move || ready.load(Ordering::Relaxed)
+        });
+    let controller = Arc::new(controller);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn({
+        let controller = controller.clone();
+        async move { controller.run(stopped).await }
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(controller.get(ENDPOINTS).await.unwrap().is_none());
+    assert!(client.get(&lease_of("192.168.1.10")).await.is_err());
+
+    ready.store(true, Ordering::Relaxed);
+    tokio::time::sleep(INTERVAL).await;
+    assert!(controller.get(ENDPOINTS).await.unwrap().is_some());
+    assert!(client.get(&lease_of("192.168.1.10")).await.is_ok());
+
+    stop.send_replace(true);
+    running.await.unwrap();
+}
+
+#[test]
+fn a_lease_is_named_after_the_address_in_a_way_object_names_allow() {
+    assert_eq!(
+        lease_name("192.168.1.10".parse().unwrap()),
+        "apiserver-192.168.1.10"
+    );
+    assert_eq!(
+        lease_name("fd00::".parse().unwrap()),
+        "apiserver-fd000000000000000000000000000000"
+    );
 }
 
 #[tokio::test]
@@ -181,5 +274,6 @@ async fn run_reconciles_at_once_and_every_interval_and_withdraws_on_shutdown() {
     assert_eq!(slice["endpoints"], json!([]));
     let endpoints = controller.get(ENDPOINTS).await.unwrap().unwrap();
     assert_eq!(endpoints["subsets"], json!([]));
+    assert!(client.get(&lease_of("192.168.1.10")).await.is_err());
     assert!(controller.get(SERVICES).await.unwrap().is_some());
 }

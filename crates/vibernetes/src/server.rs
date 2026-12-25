@@ -650,9 +650,11 @@ async fn run(mut options: Options) -> Result<(), Error> {
         "serving the Kubernetes API"
     );
 
-    // Asked to stop, the server first takes itself out of the `kubernetes` Service, so
-    // that clients are sent elsewhere, and only then stops accepting.
-    let leave = KubernetesService::new(
+    // Every server keeps itself in the `kubernetes` Service while it is ready, whoever
+    // leads. Asked to stop, it first takes itself out, so that clients are sent elsewhere,
+    // and only then stops accepting.
+    let readiness = health_checks(&registry, member.as_ref(), &leaving);
+    let kubernetes = KubernetesService::new(
         Arc::new(InProcess::new(registry.clone(), "system:apiserver")),
         KubernetesServiceConfig {
             advertise_address: options.advertised(),
@@ -661,11 +663,23 @@ async fn run(mut options: Options) -> Result<(), Error> {
             service_port: controllers::SERVICE_PORT,
         },
     )
-    .leaving_with(leaving.clone());
+    .leaving_with(leaving.clone())
+    .ready_when(move || {
+        readiness
+            .results()
+            .iter()
+            .all(|(_, endpoint, healthy)| *healthy || *endpoint != "readyz")
+    });
+    let kubernetes = Arc::new(kubernetes);
+    let (stop_registration, registration_stopped) = watch::channel(false);
+    let registration = tokio::spawn({
+        let kubernetes = kubernetes.clone();
+        async move { kubernetes.run(registration_stopped).await }
+    });
     let stopping = async {
         node::terminated().await;
         info!("asked to stop: leaving the kubernetes Service, then draining connections");
-        leave.leave().await;
+        kubernetes.leave().await;
     };
 
     let this_node = own_node(&options, &pki, registry.clone(), cluster_cidr, dns, now);
@@ -676,9 +690,6 @@ async fn run(mut options: Options) -> Result<(), Error> {
         registry,
         resource_metrics,
         aggregator: aggregator.clone(),
-        advertise_address: options.advertised(),
-        secure_port: options.secure_port,
-        leaving: leaving.clone(),
         service_cidr,
         cluster_cidr,
         root_ca: pki.cluster_ca().trust_pem().into(),
@@ -738,6 +749,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
         }
     }
     info!("shutting down");
+    stop_registration.send_replace(true);
+    registration.await?;
     // The node stops its pods first when the machine is going down; they need the API.
     if !node_ended && !options.disable_agent {
         this_node.await?;

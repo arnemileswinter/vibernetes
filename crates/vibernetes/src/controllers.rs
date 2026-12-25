@@ -2,9 +2,7 @@
 //! while this server leads, and keep nothing between terms: all they know is derived from
 //! the API again when a term starts.
 
-use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -32,7 +30,6 @@ use v8s_controllers::garbagecollector::GarbageCollector;
 use v8s_controllers::hpa::{
     self, AggregatedApi, ContainerMetrics, HorizontalPodAutoscalerController, HpaConfig,
 };
-use v8s_controllers::kubernetes_service::{KubernetesService, KubernetesServiceConfig};
 use v8s_controllers::namespace::NamespaceController;
 use v8s_controllers::nodeipam::{IpamError, NodeIpamConfig, NodeIpamController};
 use v8s_controllers::nodelifecycle::{NodeLifecycleConfig, NodeLifecycleController};
@@ -65,10 +62,6 @@ pub struct Settings {
     pub registry: Registry,
     pub resource_metrics: ResourceMetrics,
     pub aggregator: Arc<Aggregator>,
-    pub advertise_address: IpAddr,
-    pub secure_port: u16,
-    /// Set when this server is on its way out of the `kubernetes` Service.
-    pub leaving: Arc<AtomicBool>,
     pub service_cidr: Cidr,
     pub cluster_cidr: Cidr,
     /// The certificates clients in the cluster trust the API server by, as PEM.
@@ -245,18 +238,6 @@ fn start(
     let signer = Arc::new(SecretTokens(registry.clone()));
     let tokens = ServiceAccountTokenController::new(&ctx, signer, root_ca.subscribe());
     tasks.spawn(tokens.run(stop.clone()));
-    let kubernetes = KubernetesService::new(
-        client,
-        KubernetesServiceConfig {
-            advertise_address: settings.advertise_address,
-            secure_port: settings.secure_port,
-            service_cidr: settings.service_cidr,
-            service_port: SERVICE_PORT,
-        },
-    )
-    .leaving_with(settings.leaving.clone());
-    let stopped = stop.clone();
-    tasks.spawn(async move { kubernetes.run(stopped).await });
 
     let scheduler: Arc<dyn Client> =
         Arc::new(InProcess::new(registry.clone(), "system:kube-scheduler"));

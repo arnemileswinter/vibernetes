@@ -479,6 +479,13 @@ impl Store {
         (state.count(prefix), state.revision)
     }
 
+    /// Number of watches that see a change of `key`.
+    pub fn watchers_of(&self, key: &[u8]) -> usize {
+        let state = self.read();
+        let sees = |w: &&Watcher| !w.queue.is_closed() && key.starts_with(&w.prefix);
+        state.watchers.iter().filter(sees).count()
+    }
+
     /// Watches keys under `prefix` for every change after `revision`.
     pub fn watch(&self, prefix: Bytes, revision: Revision) -> Result<Watch, WatchError> {
         let mut state = self

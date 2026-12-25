@@ -374,6 +374,9 @@ impl Dra {
     /// when the pod's containers have stopped and before that is reported.
     pub(crate) async fn unprepare(&self, pod: &Pod) -> Result<(), DraError> {
         let claim_names = self.cache().claim_names_for_pod(uid(pod));
+        if claim_names.is_empty() {
+            return Ok(());
+        }
         self.unprepare_claims(uid(pod), namespace(pod), &claim_names)
             .await
             .map_err(|error| DraError(format!("unprepare dynamic resources: {error}")))

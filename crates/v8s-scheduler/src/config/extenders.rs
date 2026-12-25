@@ -142,7 +142,9 @@ pub(super) fn connect(
 ) -> Result<Vec<Arc<Extender>>, ConfigError> {
     let mut connected = Vec::with_capacity(extenders.len());
     for (index, extender) in extenders.into_iter().enumerate() {
-        let timeout = extender.http_timeout.and_then(|t| t.to_std());
+        let timeout = extender
+            .http_timeout
+            .and_then(v8s_api::time::Duration::to_std);
         let endpoint = connect(Connection {
             url: extender.url_prefix.clone(),
             tls: extender.tls_config,

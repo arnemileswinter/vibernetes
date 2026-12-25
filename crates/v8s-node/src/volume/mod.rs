@@ -689,7 +689,12 @@ impl VolumeManager {
             let path = volumes_dir
                 .join("kubernetes.io~empty-dir")
                 .join(&volume.name);
-            if !path.is_dir() {
+            let in_memory = source.medium.as_deref() == Some("Memory") && sys::is_root();
+            // A reboot keeps the directory and loses the tmpfs that was mounted on it.
+            let unmounted = in_memory
+                && path.is_dir()
+                && !sys::is_mount_point(&path).map_err(io_error("inspecting emptyDir"))?;
+            if !path.is_dir() || unmounted {
                 std::fs::create_dir_all(&path).map_err(io_error("creating emptyDir"))?;
                 let in_memory = source.medium.as_deref() == Some("Memory");
                 if in_memory && sys::is_root() {
@@ -725,9 +730,13 @@ impl VolumeManager {
             *refresh_in = Some(refresh_in.map_or(wait, |r| r.min(wait)));
         }
         let path = volumes_dir.join(kind).join(&volume.name);
-        if !path.is_dir() {
+        // Secrets and tokens stay off the disk wherever the agent can mount. A reboot keeps
+        // the directory and loses the tmpfs that was mounted on it.
+        let unmounted = sys::is_root()
+            && path.is_dir()
+            && !sys::is_mount_point(&path).map_err(io_error("inspecting volume directory"))?;
+        if !path.is_dir() || unmounted {
             std::fs::create_dir_all(&path).map_err(io_error("creating volume directory"))?;
-            // Secrets and tokens stay off the disk wherever the agent can mount.
             if sys::is_root() {
                 sys::mount_tmpfs(&path, None).map_err(io_error("mounting tmpfs"))?;
             }

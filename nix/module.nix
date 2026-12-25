@@ -107,6 +107,8 @@ in
 {
   imports = [
     ./images.nix
+    ./node-flags.nix
+    ./server-flags.nix
     (lib.mkRenamedOptionModule
       [ "services" "vibernetes" "extraArgs" ]
       [ "services" "vibernetes" "extraFlags" ]
@@ -1010,8 +1012,6 @@ in
         # Pods live in their own cgroups and outlive a restart of the agent.
         Delegate = runsNode;
         KillMode = if runsNode then "process" else "control-group";
-        # Above the time a node takes to stop its pods when the machine goes down.
-        TimeoutStopSec = 60;
         TasksMax = "infinity";
         LimitNOFILE = 1048576;
         OOMScoreAdjust = -999;

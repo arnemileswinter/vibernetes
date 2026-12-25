@@ -98,6 +98,15 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `failSwapOn` | both | `--fail-swap-on`; refuse to start on a machine with swap on (default: start and warn) |
 | `swapBehavior` | both | `--swap-behavior`; `NoSwap` (default) keeps the machine's swap from pods, `LimitedSwap` shares it among burstable pods |
 | `registries`, `preloadImages` | both | where containerd gets images, see [Registries and images](#registries-and-images) |
+| `nodeLabels`, `nodeTaints`, `nodeExternalIps`, `maxPods`, `podMaxPids`, `allowedUnsafeSysctls` | both | `--node-label`, `--node-taint`, `--node-external-ip`, `--max-pods`, `--pod-max-pids`, `--allowed-unsafe-sysctls` |
+| `eviction.{hard,soft,softGracePeriod,minimumReclaim,maxPodGracePeriod,pressureTransitionPeriod}` | both | `--eviction-*`; `hard` replaces all defaults |
+| `imageGc.{highThreshold,lowThreshold,minimumAge,maximumAge}` | both | `--image-gc-high-threshold`, `--image-gc-low-threshold`, `--minimum-image-ttl-duration`, `--maximum-image-ttl-duration` |
+| `containerLogMaxSize`, `containerLogMaxFiles` | both | `--container-log-max-size`, `--container-log-max-files` |
+| `shutdownGracePeriod`, `shutdownGracePeriodCriticalPods` | both | `--shutdown-grace-period`, `--shutdown-grace-period-critical-pods`, in seconds; the unit's `TimeoutStopSec` follows |
+| `audit.{policyFile,logPath,maxSize,maxBackups,maxAge}` | server | `--audit-policy-file`, `--audit-log-path`, `--audit-log-maxsize`, `--audit-log-maxbackup`, `--audit-log-maxage` |
+| `authorizationConfig`, `tokenWebhook.{configFile,version,cacheTtl}` | server | `--authorization-config`, `--authentication-token-webhook-*` |
+| `defaultNotReadyTolerationSeconds`, `defaultUnreachableTolerationSeconds` | server | `--default-not-ready-toleration-seconds`, `--default-unreachable-toleration-seconds` |
+| `manifests`, `disableManifests` | server | objects the cluster is to have, as files or Nix values, in `/etc/vibernetes/manifests`; `--manifests-dir`, `--disable-manifests`. No Secrets: the Nix store is readable by every user |
 | `extraFlags` | both | further flags, appended; `extraArgs` is its former name and still accepted |
 
 `openFirewall` opens, for IPv4 and IPv6 alike:

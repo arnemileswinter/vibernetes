@@ -110,7 +110,7 @@
               ''
                 cd ${rustSrc}
                 cargo fmt --all --check
-                nixfmt --check ${./flake.nix} ${./nix/module.nix} ${./nix/images.nix} ${./nix/conformance-tools.nix} ${./nix/tests/cluster.nix} ${./nix/tests/server-only.nix} ${./nix/tests/manifests.nix}
+                nixfmt --check ${./flake.nix} ${./nix/module.nix} ${./nix/images.nix} ${./nix/node-flags.nix} ${./nix/server-flags.nix} ${./nix/conformance-tools.nix} ${./nix/tests/cluster.nix} ${./nix/tests/server-only.nix} ${./nix/tests/manifests.nix}
                 touch $out
               '';
         }

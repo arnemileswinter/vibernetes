@@ -176,6 +176,8 @@ struct Status {
 /// The agent's nftables table as last loaded, and what goes into it.
 struct Dataplane {
     pod_cidrs: Vec<Cidr>,
+    /// The addresses of every node of the cluster.
+    node_addresses: BTreeSet<IpAddr>,
     host_ports: BTreeMap<String, SandboxPorts>,
     /// Whether `host_ports` holds every sandbox's ports. Until the sandboxes that outlived
     /// the last agent are accounted for, the host port rules in the kernel stay as found.
@@ -224,6 +226,7 @@ impl PodNetwork {
             }),
             dataplane: tokio::sync::Mutex::new(Dataplane {
                 pod_cidrs: Vec::new(),
+                node_addresses: BTreeSet::new(),
                 host_ports: BTreeMap::new(),
                 host_ports_complete: false,
                 loaded: None,
@@ -349,6 +352,7 @@ impl PodNetwork {
                     family,
                     pod_cidrs: &dataplane.pod_cidrs,
                     cluster_cidrs: &self.config.cluster_cidrs,
+                    node_addresses: &dataplane.node_addresses,
                     closed_to_pods: &self.config.closed_to_pods,
                     wireguard_port: self.config.wireguard_port,
                     host_ports: dataplane
@@ -545,6 +549,7 @@ impl PodNetwork {
                 dataplane.host_ports_complete = true;
             }
             dataplane.pod_cidrs.clone_from(&pod_cidrs);
+            dataplane.node_addresses = nodes.values().flat_map(NodeInfo::node_addresses).collect();
             self.load(&mut dataplane, true).await?;
         }
 

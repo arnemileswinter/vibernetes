@@ -26,6 +26,15 @@ Verify a download: `gh attestation verify <file> --repo <owner>/vibernetes`.
 
 Requests of the group `vibernetes:cluster-admins` are exempt from API Priority and Fairness (FlowSchema `vibernetes-cluster-admins`), as upstream exempts `system:masters`: an administrator is never queued or refused, and a leaked administrator credential is not slowed either.
 
+## What pods reach on nodes
+
+The node agent's own nftables rules decide this, on every node and for IPv4 and IPv6 alike, whatever the host firewall allows:
+
+- **Consensus port (6444) and WireGuard port (51820):** dropped from pods towards every node of the cluster — on the pod's own node where the packet arrives, towards other nodes where it leaves the pod, before it takes the node's address. A Service or EndpointSlice that points at such a port is caught too.
+- **Kubelet (10250) and the API (6443):** reachable from pods. Both authenticate and authorize every request; metrics collectors in pods need the kubelet.
+- **Pods in the host network** are the node and are not filtered.
+- A pod sends only from the addresses assigned to it; anything else is dropped at its interface.
+
 ## What a node can read
 
 To enforce NetworkPolicy a node lists the pods, namespaces and policies of the

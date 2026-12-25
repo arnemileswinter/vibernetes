@@ -1,7 +1,7 @@
 //! Which nodes this node tunnels to, decided from the Node objects alone.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use serde::Deserialize;
 use v8s_api::client::Object;
@@ -20,6 +20,8 @@ pub(crate) struct NodeInfo {
     pub pod_cidrs: Vec<String>,
     pub public_key: Option<String>,
     pub endpoint: Option<String>,
+    /// `InternalIP` and `ExternalIP` of the node's status.
+    pub addresses: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -39,12 +41,28 @@ struct Spec {
     pod_cidrs: Option<Vec<String>>,
 }
 
+#[derive(Deserialize, Default)]
+struct Address {
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    address: String,
+}
+
+#[derive(Deserialize, Default)]
+struct Status {
+    #[serde(default)]
+    addresses: Option<Vec<Address>>,
+}
+
 #[derive(Deserialize)]
 struct Node {
     #[serde(default)]
     metadata: Meta,
     #[serde(default)]
     spec: Option<Spec>,
+    #[serde(default)]
+    status: Option<Status>,
 }
 
 impl NodeInfo {
@@ -67,7 +85,28 @@ impl NodeInfo {
             pod_cidrs,
             public_key: annotations.remove(PUBLIC_KEY_ANNOTATION),
             endpoint: annotations.remove(ENDPOINT_ANNOTATION),
+            addresses: node
+                .status
+                .and_then(|status| status.addresses)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|address| matches!(address.kind.as_str(), "InternalIP" | "ExternalIP"))
+                .map(|address| address.address)
+                .collect(),
         }
+    }
+
+    /// Every address the node is reached at: those of its status and its tunnel endpoint.
+    pub(crate) fn node_addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        let endpoint = self
+            .endpoint
+            .as_deref()
+            .and_then(|endpoint| endpoint.parse::<SocketAddr>().ok())
+            .map(|endpoint| endpoint.ip());
+        self.addresses
+            .iter()
+            .filter_map(|address| address.parse().ok())
+            .chain(endpoint)
     }
 }
 
@@ -225,6 +264,7 @@ mod tests {
             pod_cidrs: cidrs.iter().map(|c| (*c).to_owned()).collect(),
             public_key: Some(key(key_byte).to_base64()),
             endpoint: Some(endpoint.to_owned()),
+            addresses: Vec::new(),
         }
     }
 
@@ -255,7 +295,9 @@ mod tests {
             "node.vibernetes.io/wireguard-public-key":"a2V5","other":"x",
             "node.vibernetes.io/wireguard-endpoint":"192.168.1.2:51820"}},
             "spec":{"podCIDR":"10.42.1.0/24","podCIDRs":["10.42.1.0/24","fd00:42:0:1::/64"]},
-            "status":{"images":[{"names":["x"]}]}}"#,
+            "status":{"images":[{"names":["x"]}],"addresses":[
+            {"type":"InternalIP","address":"192.168.1.2"},{"type":"Hostname","address":"n2"},
+            {"type":"ExternalIP","address":"2001:db8::2"}]}}"#,
         ))
         .unwrap();
         assert_eq!(
@@ -265,8 +307,14 @@ mod tests {
                 pod_cidrs: vec!["10.42.1.0/24".to_owned(), "fd00:42:0:1::/64".to_owned()],
                 public_key: Some("a2V5".to_owned()),
                 endpoint: Some("192.168.1.2:51820".to_owned()),
+                addresses: vec!["192.168.1.2".to_owned(), "2001:db8::2".to_owned()],
             }
         );
+        let addresses: Vec<String> = NodeInfo::of(&object)
+            .node_addresses()
+            .map(|address| address.to_string())
+            .collect();
+        assert_eq!(addresses, ["192.168.1.2", "2001:db8::2", "192.168.1.2"]);
         let bare = Object::from_bytes(Bytes::from_static(
             br#"{"metadata":{"name":"n3","uid":"u"},"spec":{"podCIDR":"10.42.2.0/24"}}"#,
         ))

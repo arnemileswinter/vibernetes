@@ -1,7 +1,7 @@
 //! The agent's nftables table. Every change is one transaction fed to `nft -f -`; the text
 //! is built from typed values only, so nothing in it can be mistaken for syntax.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io;
@@ -35,6 +35,8 @@ pub(crate) struct Ruleset<'a> {
     /// This node's pod ranges.
     pub pod_cidrs: &'a [Cidr],
     pub cluster_cidrs: &'a [Cidr],
+    /// The addresses of every node of the cluster, of both families.
+    pub node_addresses: &'a BTreeSet<IpAddr>,
     /// By sandbox id. `None` leaves the host port rules in the kernel as they are.
     pub host_ports: Option<&'a BTreeMap<String, SandboxPorts>>,
     /// TCP ports of this node that pods get no answer on.
@@ -73,6 +75,10 @@ impl Ruleset<'_> {
     /// The transaction that brings the table to this state, whatever it held before.
     pub(crate) fn render(&self) -> String {
         let (ip, loopback, multicast) = family_name(self.family);
+        let address_type = match self.family {
+            Family::V4 => "ipv4_addr",
+            Family::V6 => "ipv6_addr",
+        };
         let table = format!("{ip} {TABLE}");
         let mesh = MESH_INTERFACE;
         let in_family = |cidr: &&Cidr| cidr.family() == self.family;
@@ -87,6 +93,7 @@ impl Ruleset<'_> {
         for (chain, kind, hook, priority) in [
             ("guard", "filter", "prerouting", RAW_PRIORITY),
             ("pod-input", "filter", "input", INPUT_PRIORITY),
+            ("pod-forward", "filter", "forward", INPUT_PRIORITY),
             ("prerouting", "nat", "prerouting", HOST_PORT_PRIORITY),
             ("output", "nat", "output", HOST_PORT_PRIORITY),
             ("postrouting", "nat", "postrouting", SOURCE_NAT_PRIORITY),
@@ -124,6 +131,36 @@ impl Ruleset<'_> {
                 self.wireguard_port
             ));
         }
+        // A pod's packet to another node leaves with this node's address, so that node
+        // cannot tell it from this node's own: what pods may not ask of a node is refused
+        // here, after any service translation, whichever node it is for.
+        let nodes: Vec<String> = self
+            .node_addresses
+            .iter()
+            .filter(|address| Family::of(address) == self.family)
+            .map(ToString::to_string)
+            .collect();
+        line(format_args!(
+            "add set {table} nodes {{ type {address_type}; }}"
+        ));
+        line(format_args!("flush set {table} nodes"));
+        if !nodes.is_empty() {
+            line(format_args!(
+                "add element {table} nodes {{ {} }}",
+                nodes.join(", ")
+            ));
+        }
+        if !closed.is_empty() {
+            line(format_args!(
+                "add rule {table} pod-forward iifname \"{POD_INTERFACES}\" {ip} daddr @nodes tcp \
+                 dport {{ {closed} }} drop"
+            ));
+        }
+        line(format_args!(
+            "add rule {table} pod-forward iifname \"{POD_INTERFACES}\" {ip} daddr @nodes udp dport \
+             {} drop",
+            self.wireguard_port
+        ));
         if self.family == Family::V6 {
             // Link-local addresses are in no policy set; pods need them for neighbour
             // discovery only.
@@ -332,6 +369,13 @@ mod tests {
         }
     }
 
+    fn nodes() -> BTreeSet<IpAddr> {
+        ["192.168.1.2", "192.168.1.3", "fd00::2"]
+            .iter()
+            .map(|address| address.parse().unwrap())
+            .collect()
+    }
+
     const BASE: &str = r#"add table ip v8s-node
 add chain ip v8s-node host-ports
 add chain ip v8s-node host-port-hairpin
@@ -339,6 +383,8 @@ add chain ip v8s-node guard { type filter hook prerouting priority -300; }
 flush chain ip v8s-node guard
 add chain ip v8s-node pod-input { type filter hook input priority 0; }
 flush chain ip v8s-node pod-input
+add chain ip v8s-node pod-forward { type filter hook forward priority 0; }
+flush chain ip v8s-node pod-forward
 add chain ip v8s-node prerouting { type nat hook prerouting priority -101; }
 flush chain ip v8s-node prerouting
 add chain ip v8s-node output { type nat hook output priority -101; }
@@ -349,6 +395,11 @@ add rule ip v8s-node guard iifname != "lo" ip daddr 127.0.0.0/8 drop
 add rule ip v8s-node guard iifname "veth*" fib saddr . iif oif missing drop
 add rule ip v8s-node pod-input ip saddr 10.42.0.0/16 tcp dport { 6444, 7000 } drop
 add rule ip v8s-node pod-input ip saddr 10.42.0.0/16 udp dport 51820 drop
+add set ip v8s-node nodes { type ipv4_addr; }
+flush set ip v8s-node nodes
+add element ip v8s-node nodes { 192.168.1.2, 192.168.1.3 }
+add rule ip v8s-node pod-forward iifname "veth*" ip daddr @nodes tcp dport { 6444, 7000 } drop
+add rule ip v8s-node pod-forward iifname "veth*" ip daddr @nodes udp dport 51820 drop
 add rule ip v8s-node prerouting fib daddr type local jump host-ports
 add rule ip v8s-node output fib daddr type local jump host-ports
 add rule ip v8s-node postrouting jump host-port-hairpin
@@ -360,11 +411,13 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
     fn masquerades_pod_traffic_that_leaves_the_cluster() {
         let pod = cidrs(&["10.42.3.0/24", "fd00:42:0:3::/64"]);
         let cluster = cidrs(&["10.42.0.0/16", "fd00:42::/48"]);
+        let nodes = nodes();
         let ruleset = Ruleset {
             family: Family::V4,
             pod_cidrs: &pod,
             cluster_cidrs: &cluster,
             host_ports: None,
+            node_addresses: &nodes,
             closed_to_pods: &[6444, 7000],
             wireguard_port: 51820,
         };
@@ -387,6 +440,12 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
             "add rule ip6 v8s-node pod-input ip6 saddr fd00:42::/48 tcp dport { 6444, 7000 } drop\n"
         ));
         assert!(v6.contains(
+            "add set ip6 v8s-node nodes { type ipv6_addr; }\nflush set ip6 v8s-node nodes\n\
+             add element ip6 v8s-node nodes { fd00::2 }\n\
+             add rule ip6 v8s-node pod-forward iifname \"veth*\" ip6 daddr @nodes tcp dport \
+             { 6444, 7000 } drop\n"
+        ));
+        assert!(v6.contains(
             "add rule ip6 v8s-node pod-input iifname \"veth*\" ip6 saddr fe80::/10 meta l4proto \
              != ipv6-icmp drop\n"
         ));
@@ -397,6 +456,7 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
     fn forwards_host_ports_with_specific_addresses_first() {
         let pod = cidrs(&["10.42.3.0/24"]);
         let cluster = cidrs(&["10.42.0.0/16"]);
+        let nodes = nodes();
         let host_ports = BTreeMap::from([
             (
                 "aaa1".to_owned(),
@@ -430,6 +490,7 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
             pod_cidrs: &pod,
             cluster_cidrs: &cluster,
             host_ports: Some(&host_ports),
+            node_addresses: &nodes,
             closed_to_pods: &[6444, 7000],
             wireguard_port: 51820,
         };
@@ -463,6 +524,7 @@ add rule ip v8s-node host-ports tcp dport 8080 dnat to 10.42.3.5:80 comment "aaa
     #[test]
     fn nothing_untrusted_reaches_the_script_as_syntax() {
         let pod = cidrs(&["10.42.3.0/24"]);
+        let nodes = nodes();
         let hostile = [
             "x\"; flush ruleset; #",
             "a\nadd rule ip v8s-node guard drop",
@@ -485,13 +547,14 @@ add rule ip v8s-node host-ports tcp dport 8080 dnat to 10.42.3.5:80 comment "aaa
             pod_cidrs: &pod,
             cluster_cidrs: &[],
             host_ports: Some(&host_ports),
+            node_addresses: &nodes,
             closed_to_pods: &[6444, 7000],
             wireguard_port: 51820,
         }
         .render();
         assert!(!script.contains("flush ruleset"));
         assert!(!script.contains("comment"));
-        let allowed = |c: char| c.is_ascii_alphanumeric() || " \n\"{}.,:;/!=-_*".contains(c);
+        let allowed = |c: char| c.is_ascii_alphanumeric() || " \n\"{}.,:;/!=-_*@".contains(c);
         assert!(script.chars().all(allowed), "{script}");
         assert_eq!(
             script
@@ -502,9 +565,17 @@ add rule ip v8s-node host-ports tcp dport 8080 dnat to 10.42.3.5:80 comment "aaa
         );
         for line in script.lines() {
             assert!(
-                ["add table ", "add chain ", "add rule ", "flush chain "]
-                    .iter()
-                    .any(|start| line.starts_with(start)),
+                [
+                    "add table ",
+                    "add chain ",
+                    "add rule ",
+                    "flush chain ",
+                    "add set ",
+                    "flush set ",
+                    "add element ",
+                ]
+                .iter()
+                .any(|start| line.starts_with(start)),
                 "{line}"
             );
             assert_eq!(line.matches('"').count() % 2, 0, "{line}");

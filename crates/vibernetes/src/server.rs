@@ -1065,9 +1065,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         .as_ref()
         .map(AgentTokenFile::accepted)
         .unwrap_or_default();
-    let others = options
-        .access
-        .token_authenticators(std::slice::from_ref(&issuer))?;
+    let others = options.access.token_authenticators(&issuer)?;
     let token_authenticators = || -> Vec<Box<dyn TokenAuthenticator>> {
         let audiences = vec![issuer.clone()];
         let mut authenticators: Vec<Box<dyn TokenAuthenticator>> = vec![

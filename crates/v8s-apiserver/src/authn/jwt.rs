@@ -12,6 +12,9 @@ pub(super) struct Header {
     pub alg: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kid: Option<String>,
+    /// Extensions a reader has to understand; there are none that are understood here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crit: Option<serde_json::Value>,
 }
 
 /// A token taken apart. Nothing in it is verified.

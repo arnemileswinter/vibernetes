@@ -21,6 +21,7 @@ mod attempts;
 mod bootstrap_token;
 mod jwt;
 mod legacy_token;
+mod oidc;
 mod request_header;
 mod service_account;
 mod webhook;
@@ -31,6 +32,7 @@ pub use attempts::{JoinAttempts, is_join};
 pub use bootstrap_token::{BootstrapToken, BootstrapTokenAuthenticator, BootstrapTokens};
 pub(crate) use legacy_token::METRICS as LEGACY_TOKEN_METRICS;
 pub use legacy_token::TokenSecret;
+pub use oidc::{AuthenticationConfig, JwtAuthenticators, OidcFlags};
 pub use request_header::{RequestHeader, RequestHeaderConfig};
 pub use service_account::{
     Binding, BoundKind, IssuedToken, JWKS_CONTENT_TYPE, JWKS_PATH, LiveObject,

@@ -313,7 +313,8 @@ pub(crate) mod testing {
     }
 
     impl Server {
-        /// `answer` gives the status and the document for a request.
+        /// `answer` gives the status and the document for a request; a string is sent
+        /// as it is.
         pub async fn start(
             answer: impl Fn(&Received) -> (u16, Value) + Send + Sync + 'static,
         ) -> Self {
@@ -366,7 +367,11 @@ pub(crate) mod testing {
                                     };
                                     let (status, document) = answer(&received);
                                     log.lock().unwrap().push(received);
-                                    let body = Full::new(Bytes::from(document.to_string()));
+                                    let body = match document {
+                                        Value::String(text) => text,
+                                        document => document.to_string(),
+                                    };
+                                    let body = Full::new(Bytes::from(body));
                                     let mut response = http::Response::new(body);
                                     *response.status_mut() = status.try_into().unwrap();
                                     Ok::<_, Infallible>(response)

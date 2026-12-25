@@ -381,7 +381,7 @@ jwt:
 run by default. `--enable-admission-plugins` adds upstream's optional ones,
 `--disable-admission-plugins` takes plugins away. An unknown name, or one in
 both lists, stops the server. The optional ones are `AlwaysPullImages`,
-`ExtendedResourceToleration`, `LimitPodHardAntiAffinityTopology`,
+`EventRateLimit`, `ExtendedResourceToleration`, `LimitPodHardAntiAffinityTopology`,
 `NamespaceAutoProvision`, `NamespaceExists`, `PodNodeSelector`,
 `PodTolerationRestriction`, `AlwaysAdmit` and `AlwaysDeny`.
 
@@ -426,6 +426,20 @@ namespaces without the annotations `scheduler.alpha.kubernetes.io/node-selector`
     default: []
     whitelist:
     - {key: pool, operator: Exists}
+```
+
+`EventRateLimit` does not start without its limits. `type` is `Server`,
+`Namespace`, `User` or `SourceAndObject`; `cacheSize` is how many namespaces,
+users or sources are told apart at a time (default 4096):
+
+```yaml
+- name: EventRateLimit
+  configuration:
+    apiVersion: eventratelimit.admission.k8s.io/v1alpha1
+    kind: Configuration
+    limits:
+    - {type: Server, qps: 50, burst: 100}
+    - {type: Namespace, qps: 5, burst: 20, cacheSize: 2000}
 ```
 
 ### IPv4 and IPv6

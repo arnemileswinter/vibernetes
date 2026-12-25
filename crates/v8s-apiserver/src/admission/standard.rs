@@ -8,15 +8,15 @@ use super::{
     AdmissionConfiguration, AlwaysDeny, AlwaysPullImages, CertificateApproval, CertificateSigning,
     CertificateSubjectRestriction, Chain, ClusterTrustBundleAttest, ConfigurationError,
     DefaultIngressClass, DefaultStorageClass, DefaultTolerationSeconds, DenyServiceExternalIPs,
-    Dialer, ExtendedResourceToleration, LimitPodHardAntiAffinityTopology, LimitRanger,
-    MutatingAdmissionPolicy, MutatingAdmissionWebhook, NamespaceAutoProvision, NamespaceExists,
-    NamespaceLifecycle, NodeDeclaredFeatureValidator, NodeRestriction,
-    OwnerReferencesPermissionEnforcement, PersistentVolumeClaimResize, PodNodeSelector,
-    PodNodeSelectorConfiguration, PodResizeValidator, PodSecurity, PodSecurityConfiguration,
-    PodTolerationRestriction, PodTolerationRestrictionConfiguration, PodTopologyLabels, Priority,
-    QuotaEvaluator, ResourceQuota, RuntimeClass, ServiceAccount, Step,
-    StorageObjectInUseProtection, TaintNodesByCondition, ValidatingAdmissionPolicy,
-    ValidatingAdmissionWebhook, webhook_client,
+    Dialer, EventRateLimit, EventRateLimitConfiguration, ExtendedResourceToleration,
+    LimitPodHardAntiAffinityTopology, LimitRanger, MutatingAdmissionPolicy,
+    MutatingAdmissionWebhook, NamespaceAutoProvision, NamespaceExists, NamespaceLifecycle,
+    NodeDeclaredFeatureValidator, NodeRestriction, OwnerReferencesPermissionEnforcement,
+    PersistentVolumeClaimResize, PodNodeSelector, PodNodeSelectorConfiguration, PodResizeValidator,
+    PodSecurity, PodSecurityConfiguration, PodTolerationRestriction,
+    PodTolerationRestrictionConfiguration, PodTopologyLabels, Priority, QuotaEvaluator,
+    ResourceQuota, RuntimeClass, ServiceAccount, Step, StorageObjectInUseProtection,
+    TaintNodesByCondition, ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, webhook_client,
 };
 use crate::authz::Authorizer;
 
@@ -121,7 +121,7 @@ const fn idle(name: &'static str, unnamed: Unnamed) -> Builtin {
     }
 }
 
-static BUILTINS: [Builtin; 38] = [
+static BUILTINS: [Builtin; 39] = [
     idle("AlwaysAdmit", Rests),
     plugin("NamespaceAutoProvision", Rests, |_| {
         Ok(Step::asynchronous(NamespaceAutoProvision))
@@ -173,6 +173,13 @@ static BUILTINS: [Builtin; 38] = [
             )?
             .unwrap_or_default();
         Ok(Step::sync(PodTolerationRestriction::new(configuration)))
+    }),
+    plugin("EventRateLimit", Rests, |parts| {
+        let configuration = parts
+            .configuration
+            .take("EventRateLimit", EventRateLimitConfiguration::from_value)?
+            .ok_or(ConfigurationError::Missing("EventRateLimit"))?;
+        Ok(Step::sync(EventRateLimit::new(configuration)))
     }),
     plugin("ExtendedResourceToleration", Rests, |_| {
         Ok(Step::sync(ExtendedResourceToleration))

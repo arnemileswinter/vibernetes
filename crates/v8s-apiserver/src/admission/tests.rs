@@ -1533,6 +1533,10 @@ fn plugins_are_enabled_and_disabled_by_name() {
 
     let refused = |selection| standard(selection).err().unwrap().to_string();
     assert_eq!(
+        refused(selection(&["EventRateLimit"], &[])),
+        "admission plugin EventRateLimit needs a configuration in --admission-control-config-file"
+    );
+    assert_eq!(
         refused(selection(&["Foo"], &[])),
         "enable-admission-plugins plugin \"Foo\" is unknown"
     );

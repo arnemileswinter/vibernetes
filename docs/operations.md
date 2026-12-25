@@ -13,8 +13,15 @@ switch to the new configuration.
   `rolling-restart --next-binary` (`docs/testing.md`) does this between two
   binaries.
 - Then restart the agents.
-- No version skew between servers, or between servers and agents, is promised.
-  Keep the time in which versions are mixed short.
+- Supported while versions are mixed: servers of two neighbouring minor
+  versions, for the time of the rolling restart; agents at the servers' minor
+  version or one below, never above. So upgrade all servers first, then the
+  agents, one minor version at a time.
+- Nothing checks this. A server and an agent of any two versions talk to each
+  other, and what happens outside the supported range is not tested. Only the
+  server-to-server protocol carries a version: a server refuses a peer that
+  speaks another one (`protocol version` in its log), and such a peer then
+  counts as down.
 - Downgrade is not supported.
 
 What a restart does:

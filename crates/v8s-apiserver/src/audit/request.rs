@@ -65,6 +65,7 @@ struct Record {
     verb: String,
     user: UserInfo,
     impersonated: Option<UserInfo>,
+    impersonation_constraint: Option<&'static str>,
     source_ips: [String; 1],
     user_agent: String,
     object_ref: Option<ObjectReference>,
@@ -151,10 +152,12 @@ impl Audited {
         headers.insert(&AUDIT_ID, self.id.clone());
     }
 
-    /// Notes that the request is carried out as `user`.
-    pub fn impersonates(&self, user: &UserInfo) {
+    /// Notes whom else the request is carried out as, and by which narrow permission.
+    pub fn impersonates(&self, user: Option<&UserInfo>, constraint: Option<&'static str>) {
         if let Some(open) = &self.open {
-            open.record().impersonated = Some(user.clone());
+            let mut record = open.record();
+            record.impersonated = user.cloned();
+            record.impersonation_constraint = constraint;
         }
     }
 
@@ -258,6 +261,7 @@ impl Open {
                 verb: info.verb.clone(),
                 user: origin.user.clone(),
                 impersonated: None,
+                impersonation_constraint: None,
                 source_ips: [origin.connection.remote_addr.ip().to_string()],
                 user_agent: match agent.get(..MAX_USER_AGENT) {
                     Some(start) if agent.len() > MAX_USER_AGENT => format!("{start}...TRUNCATED"),
@@ -355,6 +359,7 @@ impl Open {
             verb: &record.verb,
             user: &record.user,
             impersonated: record.impersonated.as_ref(),
+            impersonation_constraint: record.impersonation_constraint,
             source_ips: &record.source_ips,
             user_agent: &record.user_agent,
             object_ref: record.object_ref.as_ref(),

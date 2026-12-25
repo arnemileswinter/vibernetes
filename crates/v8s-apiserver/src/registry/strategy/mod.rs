@@ -97,6 +97,7 @@ use v8s_api::time::Time;
 use v8s_api::value::Value;
 use v8s_store::Op;
 
+pub(crate) use self::apimachinery::domain_prefixed_path;
 pub use self::pod::default_and_validate as default_and_validate_pod;
 pub use self::service::{InvalidServiceNetwork, ServiceNetwork};
 pub use self::statefulset::set_defaults as default_stateful_set;

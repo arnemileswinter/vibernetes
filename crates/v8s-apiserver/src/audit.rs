@@ -122,6 +122,8 @@ pub struct Event<'a> {
     pub user: &'a UserInfo,
     /// Who it acted as, when that is someone else.
     pub impersonated: Option<&'a UserInfo>,
+    /// The narrow impersonation permission that let it, such as `impersonate:user-info`.
+    pub impersonation_constraint: Option<&'a str>,
     pub source_ips: &'a [String],
     pub user_agent: &'a str,
     /// None for a request that is not about a resource.
@@ -133,6 +135,12 @@ pub struct Event<'a> {
     pub request_received: SystemTime,
     pub stage_time: SystemTime,
     pub annotations: &'a BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthenticationMetadata<'a> {
+    impersonation_constraint: &'a str,
 }
 
 #[derive(Serialize)]
@@ -166,6 +174,8 @@ struct Line<'a> {
     stage_timestamp: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     annotations: &'a BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authentication_metadata: Option<AuthenticationMetadata<'a>>,
 }
 
 fn timestamp(time: SystemTime) -> String {
@@ -199,6 +209,11 @@ impl Event<'_> {
             request_received_timestamp: timestamp(self.request_received),
             stage_timestamp: timestamp(self.stage_time),
             annotations: self.annotations,
+            authentication_metadata: self.impersonation_constraint.map(|constraint| {
+                AuthenticationMetadata {
+                    impersonation_constraint: constraint,
+                }
+            }),
         };
         let mut bytes = serde_json::to_vec(&line)?;
         bytes.push(b'\n');
@@ -514,6 +529,7 @@ mod tests {
             verb: &request.verb,
             user,
             impersonated: None,
+            impersonation_constraint: None,
             source_ips: &[],
             user_agent: "",
             object_ref,
@@ -556,6 +572,7 @@ mod tests {
         };
         log.record(&Event {
             impersonated: Some(&acted_as),
+            impersonation_constraint: Some("impersonate:user-info"),
             ..event(&request, None, &user(), &BTreeMap::new())
         });
         assert_eq!(log.close(), 0);
@@ -566,6 +583,10 @@ mod tests {
         assert_eq!(
             event["impersonatedUser"],
             serde_json::json!({"username": "system:admin", "groups": ["system:masters"]})
+        );
+        assert_eq!(
+            event["authenticationMetadata"],
+            serde_json::json!({"impersonationConstraint": "impersonate:user-info"})
         );
     }
 

@@ -40,6 +40,42 @@ pub(super) fn qualified_name(value: &str, path: &Path) -> ErrorList {
     invalid_each(value, path, is_qualified_name(value))
 }
 
+const HTTP_PATH_FORMAT: &str = r"[A-Za-z0-9/\-._~%!$&'()*+,;=:]+";
+
+fn is_http_path(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-._~%!$&'()*+,;=:".contains(&b))
+}
+
+/// A DNS subdomain, a slash and an HTTP path, such as `acme.io/foo`.
+pub(crate) fn domain_prefixed_path(path: &Path, value: &str) -> ErrorList {
+    if value.is_empty() {
+        return Error::required(path, "").into();
+    }
+    let Some((host, rest)) = value
+        .split_once('/')
+        .filter(|(host, rest)| !host.is_empty() && !rest.is_empty())
+    else {
+        return Error::invalid(
+            path,
+            value,
+            "must be a domain-prefixed path (such as \"acme.io/foo\")",
+        )
+        .into();
+    };
+    let mut errors = dns1123_subdomain(host, path);
+    if !is_http_path(rest) {
+        errors.push(Error::invalid(
+            path,
+            rest,
+            regex_error("Invalid path", HTTP_PATH_FORMAT, &[]),
+        ));
+    }
+    errors
+}
+
 /// A label map: every key a qualified name, every value a label value.
 pub(super) fn labels<'a>(
     labels: impl IntoIterator<Item = (&'a str, &'a str)>,

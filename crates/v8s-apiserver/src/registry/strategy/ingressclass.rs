@@ -3,12 +3,11 @@ use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
 use super::access::{at, default_to, existing_mut, field, opt_string, string};
-use super::apimachinery::{immutable, regex_error};
+use super::apimachinery::{domain_prefixed_path, immutable};
 use super::{AGE_COLUMN, Column, Context, NAME_COLUMN, Strategy};
 
 const MAX_CONTROLLER_LENGTH: usize = 250;
 const SCOPES: [&str; 2] = ["Cluster", "Namespace"];
-const HTTP_PATH_FORMAT: &str = r"[A-Za-z0-9/\-._~%!$&'()*+,;=:]+";
 
 pub struct IngressClass;
 
@@ -17,40 +16,6 @@ fn invalid_each(path: &Path, value: &str, messages: Vec<String>) -> ErrorList {
         .into_iter()
         .map(|message| Error::invalid(path, value, message))
         .collect()
-}
-
-fn is_http_path(path: &str) -> bool {
-    !path.is_empty()
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"/-._~%!$&'()*+,;=:".contains(&b))
-}
-
-/// A DNS subdomain, a slash and an HTTP path, such as `acme.io/foo`.
-fn domain_prefixed_path(path: &Path, value: &str) -> ErrorList {
-    if value.is_empty() {
-        return Error::required(path, "").into();
-    }
-    let Some((host, rest)) = value
-        .split_once('/')
-        .filter(|(host, rest)| !host.is_empty() && !rest.is_empty())
-    else {
-        return Error::invalid(
-            path,
-            value,
-            "must be a domain-prefixed path (such as \"acme.io/foo\")",
-        )
-        .into();
-    };
-    let mut errors = invalid_each(path, host, is_dns1123_subdomain(host));
-    if !is_http_path(rest) {
-        errors.push(Error::invalid(
-            path,
-            rest,
-            regex_error("Invalid path", HTTP_PATH_FORMAT, &[]),
-        ));
-    }
-    errors
 }
 
 fn validate_parameters(parameters: &Value, path: &Path) -> ErrorList {

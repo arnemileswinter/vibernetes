@@ -942,14 +942,19 @@ impl Api {
             self.join_attempts.succeeded(address);
         }
         let authenticated = user.clone();
-        let user = match impersonate::resolve(&*self.authorizer, user, &parts.headers) {
-            Ok(user) => user,
+        let impersonated = impersonate::requested(&mut parts.headers).and_then(|wanted| {
+            let attributes = Attributes::new(&authenticated, &info);
+            wanted
+                .map(|wanted| impersonate::authorize(&*self.authorizer, &wanted, &attributes))
+                .transpose()
+        });
+        let (user, constraint) = match impersonated {
+            Ok(None) => (user, None),
+            Ok(Some(impersonated)) => (impersonated.user, impersonated.constraint),
             Err(status) => return audited.respond(error(&status)),
         };
         // The record names who came; who they acted as goes beside it.
-        if user != authenticated {
-            audited.impersonates(&user);
-        }
+        audited.impersonates((user != authenticated).then_some(&user), constraint);
         // Only who is authenticated counts as in flight: nobody else can fill the bounds.
         let flows = self.registry.flow_configuration();
         let work = || {

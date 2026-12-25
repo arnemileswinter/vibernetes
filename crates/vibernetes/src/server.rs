@@ -461,12 +461,14 @@ fn health_checks(
     health.add("etcd-readiness", &[Readyz], move || current.current());
     if let Some(member) = member {
         let consensus = member.node.failure();
-        health.add("consensus", &[Healthz, Livez, Readyz], move || {
-            match &*consensus.borrow() {
+        health.add(
+            "consensus",
+            &[Healthz, Livez, Readyz],
+            move || match &*consensus.borrow() {
                 Some(failure) => Err(failure.to_string()),
                 None => Ok(()),
-            }
-        });
+            },
+        );
         let leadership = member.node.leadership();
         health.add("leader", &[Readyz], move || {
             match leadership.borrow().leader {

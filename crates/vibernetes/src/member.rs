@@ -285,13 +285,11 @@ impl Token {
         {
             return None;
         }
-        let members = members.chunks_exact(48);
+        let (members, _) = members.as_chunks::<48>();
         Some(Self {
             secret,
             authority,
-            members: members
-                .filter_map(|pin| Some(KeyPin(pin.try_into().ok()?)))
-                .collect(),
+            members: members.iter().map(|pin| KeyPin(*pin)).collect(),
         })
     }
 
@@ -729,12 +727,9 @@ async fn admit(dir: &Path, cluster: u64, admitting: &Admission, request: &[u8]) 
         return None;
     }
     let from = dir.to_owned();
-    let files = match tokio::task::spawn_blocking(move || shared_files(&from)).await {
-        Ok(Ok(files)) => files,
-        _ => {
-            warn!("cannot read what a joining server needs");
-            return None;
-        }
+    let Ok(Ok(files)) = tokio::task::spawn_blocking(move || shared_files(&from)).await else {
+        warn!("cannot read what a joining server needs");
+        return None;
     };
     let until = now + i64::try_from(net::ADMISSION.as_secs()).unwrap_or(i64::MAX);
     let spent = vec![

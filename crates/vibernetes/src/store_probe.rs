@@ -70,7 +70,9 @@ impl Probe {
         );
         let behind = match timeout(self.patience, self.store.linearize()).await {
             Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(format!("this server cannot tell that it is up to date: {error}")),
+            Ok(Err(error)) => Some(format!(
+                "this server cannot tell that it is up to date: {error}"
+            )),
             Err(_) => Some("this server got no answer on whether it is up to date".to_owned()),
         };
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
@@ -161,7 +163,10 @@ mod tests {
         let store = Store::open(Box::new(Memory::default()), Config::default()).unwrap();
         let probe = Probe::new(store);
         assert_eq!(probe.writes(), Ok(()));
-        assert!(probe.current().is_err(), "nothing is known before the first round");
+        assert!(
+            probe.current().is_err(),
+            "nothing is known before the first round"
+        );
         probe.ask().await;
         assert_eq!(probe.writes(), Ok(()));
         assert_eq!(probe.current(), Ok(()));

@@ -797,7 +797,11 @@ impl<C: Channel> Net<C> {
             loop {
                 let (stream, peer) = match shared.channel.accept().await {
                     Ok(accepted) => accepted,
-                    Err(error) if error.get_ref().is_some_and(|inner| inner.is::<Closed>()) => {
+                    Err(error)
+                        if error
+                            .get_ref()
+                            .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Closed>) =>
+                    {
                         tracing::error!(%error, "no longer listening for the other servers");
                         return;
                     }

@@ -119,24 +119,15 @@ fn the_annotation_table() {
     let cases = [
         (json!(null), false),
         (json!({"topology-hints": "enabled"}), false),
-        (json!({TOPOLOGY_AWARE_HINTS: "enabled"}), false),
-        (json!({TOPOLOGY_AWARE_HINTS: "aUto"}), false),
-        (json!({TOPOLOGY_AWARE_HINTS: "auto"}), true),
-        (json!({TOPOLOGY_AWARE_HINTS: "Auto"}), true),
-        (json!({TOPOLOGY_AWARE_HINTS: "disabled"}), false),
+        (
+            json!({"service.kubernetes.io/topology-aware-hints": "auto"}),
+            false,
+        ),
         (json!({TOPOLOGY_MODE: "enabled"}), false),
         (json!({TOPOLOGY_MODE: "aUto"}), false),
         (json!({TOPOLOGY_MODE: "auto"}), true),
         (json!({TOPOLOGY_MODE: "Auto"}), true),
         (json!({TOPOLOGY_MODE: "disabled"}), false),
-        (
-            json!({TOPOLOGY_MODE: "disabled", TOPOLOGY_AWARE_HINTS: "auto"}),
-            true,
-        ),
-        (
-            json!({TOPOLOGY_MODE: "auto", TOPOLOGY_AWARE_HINTS: "disabled"}),
-            false,
-        ),
     ];
     for (annotations, enabled) in cases {
         let service = web(annotations.clone(), None).service;
@@ -926,7 +917,7 @@ fn the_annotation_shares_out_the_endpoints_of_existing_slices() {
             })
             .collect();
         let pods = pods.concat();
-        let service = web(json!({TOPOLOGY_AWARE_HINTS: annotation}), None);
+        let service = web(json!({TOPOLOGY_MODE: annotation}), None);
         let topology = thirds();
         let plan = planned(&service, &pods, &topology, &existing);
         assert_eq!(plan.update.len(), updates, "{name}");
@@ -971,7 +962,7 @@ fn metrics_name_what_decides_the_hints() {
         ("Auto", Some("PreferClose"), ["Auto", ""]),
     ];
     for (annotation, distribution, labels) in cases {
-        let service = web(json!({TOPOLOGY_AWARE_HINTS: annotation}), distribution);
+        let service = web(json!({TOPOLOGY_MODE: annotation}), distribution);
         assert_eq!(metric_labels(&service), labels);
     }
 }
@@ -989,7 +980,7 @@ fn the_annotation_goes_before_the_field() {
         (Some("PreferSameNode"), "Disabled", own(), 0, true),
     ];
     for (distribution, annotation, hints, cross_zone, for_nodes) in cases {
-        let service = web(json!({TOPOLOGY_AWARE_HINTS: annotation}), distribution);
+        let service = web(json!({TOPOLOGY_MODE: annotation}), distribution);
         let plan = planned(&service, &pods, &thirds(), &[]);
         assert_eq!(plan.create.len(), 1);
         assert_eq!(

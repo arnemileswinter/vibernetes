@@ -14,8 +14,6 @@ use super::{AddressType, Plan, ServiceView, endpoints_of, name_of};
 use crate::framework::EventType;
 
 const TOPOLOGY_MODE: &str = "service.kubernetes.io/topology-mode";
-/// Counts instead of [`TOPOLOGY_MODE`] where both are set.
-const TOPOLOGY_AWARE_HINTS: &str = "service.kubernetes.io/topology-aware-hints";
 
 /// Something to tell the Service's owner about its hints.
 #[derive(Debug, PartialEq)]
@@ -118,7 +116,7 @@ fn for_zone(zone: &str) -> EndpointHints {
 /// Whether the annotations ask for hints in proportion to the zones' CPUs.
 fn is_topology_aware(annotations: Option<&BTreeMap<String, String>>) -> bool {
     annotations
-        .and_then(|a| a.get(TOPOLOGY_AWARE_HINTS).or_else(|| a.get(TOPOLOGY_MODE)))
+        .and_then(|a| a.get(TOPOLOGY_MODE))
         .is_some_and(|mode| mode == "Auto" || mode == "auto")
 }
 

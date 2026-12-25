@@ -78,18 +78,26 @@ Where containers of this node get CPUs, memory and devices from:
   --cpu-manager-policy=<policy>
                              none or static: with static, containers of Guaranteed pods
                              that ask for whole CPUs get them for themselves (default none)
+  --cpu-manager-policy-options=<name>=<value>[,...]
+                             full-pcpus-only, distribute-cpus-across-numa,
+                             strict-cpu-reservation, prefer-align-cpus-by-uncorecache
   --memory-manager-policy=<policy>
                              None or Static: with Static, memory of Guaranteed pods is set
                              aside on NUMA nodes (default None)
   --topology-manager-policy=<policy>
                              none, best-effort, restricted or single-numa-node: how far
                              CPUs, memory and devices must share NUMA nodes (default none)
+  --topology-manager-policy-options=<name>=<value>[,...]
+                             prefer-closest-numa-nodes, max-allowable-numa-nodes
   --topology-manager-scope=<scope>
                              container or pod (default container)
   --reserved-cpus=<list>     CPUs of the system that no container gets for itself, such
                              as 0-1; the static CPU policy needs them
-  --reserved-memory=<node>:memory=<quantity>
-                             memory of a NUMA node that is the system's; repeatable";
+  --reserved-memory=<node>:<type>=<quantity>[,...][;...]
+                             memory or huge pages of a NUMA node that are the system's,
+                             such as 0:memory=1Gi,hugepages-2Mi=64Mi; repeatable. With the
+                             Static memory policy it must add up to what the node keeps
+                             from pods";
 
 /// Takes one of the flags [`Policies::FLAGS`] names.
 pub fn resource_manager_flag<I: Iterator<Item = String>>(

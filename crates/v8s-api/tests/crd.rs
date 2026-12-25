@@ -576,6 +576,51 @@ fn junctors_report_at_the_root_and_name_the_field() {
 }
 
 #[test]
+fn the_alternative_that_fits_best_is_reported() {
+    let clauses = json!([
+        { "properties": { "kind": { "enum": ["udp"] } } },
+        {
+            "properties": { "kind": { "enum": ["tcp"] }, "port": { "minimum": 1 } },
+            "required": ["host"],
+        },
+        { "properties": { "kind": { "enum": ["unix"] } } },
+    ]);
+    let object = json!({ "field": { "kind": "tcp", "port": 0 } });
+    for (junctor, message) in [
+        ("anyOf", "at least one schema (anyOf)"),
+        ("oneOf", "one and only one schema (oneOf). Found none valid"),
+    ] {
+        // What the schema and the alternative both demand is reported once.
+        let mut field = json!({ "type": "object", "required": ["host"], "properties": {
+            "kind": { "type": "string" },
+            "port": { "type": "integer" },
+            "host": { "type": "string" },
+        }});
+        field[junctor] = clauses.clone();
+        let schema = json!({ "properties": { "field": field } });
+        assert_eq!(
+            errors(&schema, object.clone()),
+            [
+                format!(r#"<nil>: Invalid value: "": "field" must validate {message}"#),
+                "field.host: Required value".to_owned(),
+                "field.port: Invalid value: 0: field.port in body should be greater than or \
+                 equal to 1"
+                    .to_owned(),
+            ]
+        );
+    }
+
+    // Among equals the first is reported.
+    let schema = json!({ "properties": { "field": {
+        "anyOf": [{ "maximum": 1 }, { "maximum": 2 }],
+    }}});
+    assert_eq!(
+        errors(&schema, json!({ "field": 3 }))[1],
+        "field: Invalid value: 3: field in body should be less than or equal to 1"
+    );
+}
+
+#[test]
 fn value_constraints_are_enforced() {
     let schema = json!({
         "type": "object",

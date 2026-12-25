@@ -105,6 +105,9 @@ struct Validator<'p> {
     base: &'p Path,
     parts: Parts,
     errors: Vec<Error>,
+    /// How many checks the value came to and passed, counted as upstream counts them:
+    /// of alternatives that all fail, the one with the most is the one reported.
+    matches: usize,
 }
 
 fn join(name: &str, key: &str) -> String {
@@ -271,6 +274,7 @@ impl<'p> Validator<'p> {
             base,
             parts,
             errors: Vec::new(),
+            matches: 0,
         }
     }
 
@@ -304,10 +308,26 @@ impl<'p> Validator<'p> {
             .push(Error::type_invalid(&self.at(name), "", detail));
     }
 
-    fn passes(&self, value: &Value, schema: Schema<'_>, name: &str) -> Vec<Error> {
+    fn alternative(&self, value: &Value, schema: Schema<'_>, name: &str) -> Self {
         let mut nested = Validator::new(self.base, self.parts);
         nested.check(value, schema, name, false, None);
-        nested.errors
+        nested
+    }
+
+    fn merge(&mut self, mut other: Self) {
+        self.errors.append(&mut other.errors);
+        self.matches += other.matches;
+    }
+
+    /// Drops every error since `start` that repeats another one: a clause may demand what
+    /// the schema around it does.
+    fn drop_repeated(&mut self, start: usize) {
+        let mut seen = HashSet::new();
+        let found = self.errors.split_off(start);
+        let distinct = found
+            .into_iter()
+            .filter(|error| seen.insert(error.to_string()));
+        self.errors.extend(distinct);
     }
 
     /// Checks a value and what it holds. All of it is accepted if `old` says that it is
@@ -322,6 +342,10 @@ impl<'p> Validator<'p> {
     ) {
         let before = self.errors.len();
         self.check_changed(value, schema, name, resource, old);
+        let v = schema.validation();
+        if v.any_of().len() + v.one_of().len() + v.all_of().len() > 0 {
+            self.drop_repeated(before);
+        }
         if self.errors.len() > before && old.is_some_and(Correlated::unchanged) {
             self.errors.truncate(before);
         }
@@ -367,8 +391,9 @@ impl<'p> Validator<'p> {
             // The zero time is written as null.
             let allowed =
                 schema.nullable() || matches!(kind, Kind::Untyped | Kind::Time | Kind::MicroTime);
-            if !allowed && let Some((ty, _)) = expected_type(kind, value) {
-                self.wrong_type(name, "null", ty, "null");
+            match expected_type(kind, value).filter(|_| !allowed) {
+                Some((ty, _)) => self.wrong_type(name, "null", ty, "null"),
+                None => self.matches += 1,
             }
             self.enumeration(value, schema, name);
             return;
@@ -377,17 +402,29 @@ impl<'p> Validator<'p> {
         let format = v
             .format()
             .filter(|format| known_format(declared_type(kind), format));
+        // What every value has checked: its enumeration, its clauses (which count twice) and
+        // itself.
+        self.matches += 4;
+        let typed = format.is_some() || expected_type(kind, value).is_some();
+        self.matches += usize::from(typed);
         if let Some((ty, got)) = type_mismatch(kind, format, value) {
             self.wrong_type(name, got, ty, got);
+        } else {
+            self.matches += usize::from(typed);
         }
         self.junctors(value, schema, name);
         match value {
             Value::String(text) => {
+                self.matches += 1 + usize::from(format.is_some());
                 self.length_and_pattern(text, schema, name);
                 self.string_format(text, kind, format, name);
             }
-            Value::Number(_) => self.number(value, schema, format, name),
+            Value::Number(_) => {
+                self.matches += 2;
+                self.number(value, schema, format, name);
+            }
             Value::Array(items) => {
+                self.matches += 2;
                 if self.parts.lists && schema.list_type_declared() {
                     self.list_uniqueness(items, schema, name);
                 }
@@ -416,6 +453,7 @@ impl<'p> Validator<'p> {
         let Value::Object(object) = value else {
             return;
         };
+        self.matches += 1;
         let length = count(object.len());
         if let Some(min) = v.min_properties().filter(|min| length < *min) {
             self.errors
@@ -581,75 +619,74 @@ impl<'p> Validator<'p> {
     fn junctors(&mut self, value: &Value, schema: Schema<'_>, name: &str) {
         let v = schema.validation();
         let quoted = gofmt::quote(name);
-        let fail = |this: &mut Self, what: String, mut causes: Vec<Error>| {
+        let fail = |this: &mut Self, what: &str| {
             this.errors
                 .push(Error::invalid(this.base, "", format!("{quoted} {what}")));
-            this.errors.append(&mut causes);
+        };
+        let closer = |found: &Self, closest: Option<&Self>| {
+            closest.is_none_or(|closest| found.matches > closest.matches)
         };
 
-        let mut alternatives: Vec<Vec<Error>> = v
-            .any_of()
-            .map(|clause| self.passes(value, clause, name))
-            .collect();
-        if !alternatives.is_empty() && alternatives.iter().all(|errors| !errors.is_empty()) {
-            alternatives.sort_by_key(Vec::len);
-            let closest = alternatives.swap_remove(0);
-            fail(
-                self,
-                "must validate at least one schema (anyOf)".to_owned(),
-                closest,
-            );
+        let mut closest = None;
+        for clause in v.any_of() {
+            let found = self.alternative(value, clause, name);
+            if found.errors.is_empty() {
+                closest = Some(found);
+                break;
+            }
+            if closer(&found, closest.as_ref()) {
+                closest = Some(found);
+            }
+        }
+        if let Some(closest) = closest {
+            if !closest.errors.is_empty() {
+                fail(self, "must validate at least one schema (anyOf)");
+            }
+            self.merge(closest);
         }
 
-        let mut alternatives: Vec<Vec<Error>> = v
-            .one_of()
-            .map(|clause| self.passes(value, clause, name))
-            .collect();
-        let valid = alternatives
-            .iter()
-            .filter(|errors| errors.is_empty())
-            .count();
-        if !alternatives.is_empty() && valid != 1 {
-            let found = match valid {
-                0 => "Found none valid".to_owned(),
-                n => format!("Found {n} valid alternatives"),
-            };
-            alternatives.sort_by_key(Vec::len);
-            let closest = if valid == 0 {
-                alternatives.swap_remove(0)
-            } else {
-                Vec::new()
-            };
-            fail(
-                self,
-                format!("must validate one and only one schema (oneOf). {found}"),
-                closest,
-            );
+        let mut valid = 0;
+        let mut closest = None;
+        for clause in v.one_of() {
+            let found = self.alternative(value, clause, name);
+            let passed = found.errors.is_empty();
+            if valid == 0 && (passed || closer(&found, closest.as_ref())) {
+                closest = Some(found);
+            }
+            valid += usize::from(passed);
+        }
+        if let Some(closest) = closest {
+            let what = "must validate one and only one schema (oneOf)";
+            match valid {
+                0 => {
+                    fail(self, &format!("{what}. Found none valid"));
+                    self.merge(closest);
+                }
+                1 => self.merge(closest),
+                n => fail(self, &format!("{what}. Found {n} valid alternatives")),
+            }
         }
 
-        let clauses: Vec<Vec<Error>> = v
-            .all_of()
-            .map(|clause| self.passes(value, clause, name))
-            .collect();
-        if clauses.iter().any(|errors| !errors.is_empty()) {
-            let none = clauses.iter().all(|errors| !errors.is_empty());
-            let suffix = if none { ". None validated" } else { "" };
-            self.errors.extend(clauses.into_iter().flatten());
+        let clauses = v.all_of();
+        let count = clauses.len();
+        let mut valid = 0;
+        for clause in clauses {
+            let found = self.alternative(value, clause, name);
+            valid += usize::from(found.errors.is_empty());
+            self.merge(found);
+        }
+        if valid < count {
+            let none = if valid == 0 { ". None validated" } else { "" };
             fail(
                 self,
-                format!("must validate all the schemas (allOf){suffix}"),
-                Vec::new(),
+                &format!("must validate all the schemas (allOf){none}"),
             );
         }
 
         if let Some(clause) = v.none_of()
-            && self.passes(value, clause, name).is_empty()
+            && self.alternative(value, clause, name).errors.is_empty()
         {
-            fail(
-                self,
-                "must not validate the schema (not)".to_owned(),
-                Vec::new(),
-            );
+            fail(self, "must not validate the schema (not)");
         }
     }
 

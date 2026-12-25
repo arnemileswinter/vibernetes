@@ -14,18 +14,20 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use http::header::{CONTENT_TYPE, HeaderName, RETRY_AFTER, USER_AGENT, X_CONTENT_TYPE_OPTIONS};
 use http::request::Parts;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use v8s_api::ident::{GroupResource, GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::meta::ObjectMeta;
 use v8s_api::patch::yaml;
 use v8s_api::proto::{Envelope, ListEncoder};
 use v8s_api::schema::Tables;
 use v8s_api::status::Status;
+use v8s_api::time::Time;
 
 use self::negotiate::{JSON, Output, PROTOBUF, Transform, YAML};
 use self::options::Query;
@@ -44,7 +46,8 @@ use crate::health::HealthChecks;
 use crate::limits::{self, RequestLimits};
 use crate::openapi::OpenApi;
 use crate::registry::{
-    Deleted, List, Registry, ResourceInfo, WriteOptions, Written, inconsistent_continue, not_served,
+    Cursor, Deleted, Registry, ResourceInfo, WriteOptions, Written, inconsistent_continue,
+    not_served,
 };
 use crate::request_info::RequestInfo;
 use crate::resource_metrics::ResourceMetrics;
@@ -228,6 +231,113 @@ impl Rendering<'_> {
         Ok(response(StatusCode::OK, PROTOBUF, body::pulled(parts)))
     }
 
+    /// A list that did not end with its first page. It is sent while it is read, so
+    /// that the request holds a page of it and not the list. What stands ahead of the
+    /// items and is known only after them, the length of a protobuf list and where a
+    /// limited list goes on, takes reading the list once before it is sent.
+    async fn long_list(
+        &self,
+        resource: Arc<ResourceInfo>,
+        mut cursor: Cursor,
+        first: Vec<Bytes>,
+    ) -> Result<Response<Body>, Status> {
+        let protobuf = self.output.protobuf();
+        if protobuf && !matches!(self.output.transform, Transform::None) {
+            // A metadata list has no protobuf form that is written in pieces.
+            let mut items = first;
+            while let Some(page) = cursor.next_page().await? {
+                items.extend(page);
+            }
+            return self.list(items, &list_meta(&cursor));
+        }
+        let gvk = &self.resource.gvk;
+        let kind = format!("{}List", gvk.kind);
+        let mut measure = if protobuf {
+            let unacceptable = || Status::not_acceptable(&[JSON]);
+            let schema = Tables::builtin()
+                .kind(&gvk.group, &gvk.version, &kind)
+                .ok_or_else(unacceptable)?;
+            Some(ListEncoder::new(schema).map_err(|_| unacceptable())?)
+        } else {
+            None
+        };
+        let mut expected = Sent::default();
+        let mut ready = Some(first);
+        if protobuf || cursor.is_limited() {
+            let mut page = ready.take();
+            while let Some(items) = page {
+                if let Some(list) = &mut measure {
+                    for item in &items {
+                        let body = self.encodings.body(item)?;
+                        let envelope = Envelope::parse(&body).map_err(Status::internal_error)?;
+                        list.count_message(envelope.raw.len());
+                        expected.add(envelope.raw.len());
+                    }
+                }
+                page = cursor.next_page().await?;
+            }
+        }
+        let meta = list_meta(&cursor).to_value();
+        if ready.is_none() {
+            cursor.rewind();
+        }
+        let version = self.output.meta_version;
+        let (shape, head, tail, content_type) = match (measure, self.output.transform) {
+            (Some(list), _) => {
+                let list = list
+                    .finish(&gvk.api_version(), &kind, &meta)
+                    .map_err(Status::internal_error)?;
+                let shape = Shape::Protobuf {
+                    encodings: self.encodings.clone(),
+                    expected,
+                    sent: Sent::default(),
+                };
+                (shape, list.head, Bytes::from_static(list.tail), PROTOBUF)
+            }
+            (None, Transform::None) => {
+                let head = json!({
+                    "kind": self.resource.list_kind(),
+                    "apiVersion": gvk.api_version(),
+                    "metadata": meta,
+                });
+                let head = opening(&head, "items", self.pretty)?;
+                (Shape::Stored, head, closing(self.pretty), JSON)
+            }
+            (None, Transform::PartialObjectMetadata) => {
+                let head = json!({
+                    "kind": "PartialObjectMetadataList",
+                    "apiVersion": format!("meta.k8s.io/{version}"),
+                    "metadata": meta,
+                });
+                let head = opening(&head, "items", self.pretty)?;
+                (Shape::Metadata { version }, head, closing(self.pretty), JSON)
+            }
+            (None, Transform::Table) => {
+                let head = table::head(self.resource, &meta, version);
+                let head = opening(&head, "rows", self.pretty)?;
+                let shape = Shape::Rows {
+                    resource,
+                    include: self.include,
+                    version,
+                    now: crate::registry::now(),
+                };
+                (shape, head, closing(self.pretty), JSON)
+            }
+        };
+        let (sender, receiver) = mpsc::channel(LIST_PARTS);
+        let pretty = self.pretty;
+        tokio::spawn(async move {
+            let fed = feed(&sender, cursor, shape, pretty, ready, head, tail).await;
+            if let Err(error) = fed
+                && !sender.is_closed()
+            {
+                tracing::warn!(%error, "a list ended before its last object");
+                let _ = sender.send(Err(error)).await;
+            }
+        });
+        Ok(response(StatusCode::OK, content_type, body::fed(receiver)))
+    }
+
     fn list(&self, items: Vec<Bytes>, meta: &ListMeta) -> Result<Response<Body>, Status> {
         let version = self.output.meta_version;
         let kind = self.resource.list_kind();
@@ -322,11 +432,12 @@ impl Rendering<'_> {
     }
 }
 
-fn list_meta(list: &List) -> ListMeta {
+/// The metadata of a list as far as its cursor has read it.
+fn list_meta(cursor: &Cursor) -> ListMeta {
     ListMeta {
-        resource_version: list.revision.to_string(),
-        continue_token: list.continue_token.clone(),
-        remaining: list.remaining,
+        resource_version: cursor.revision().to_string(),
+        continue_token: cursor.continue_token(),
+        remaining: cursor.remaining(),
     }
 }
 
@@ -544,21 +655,31 @@ impl Api {
                 if current(&options.resource_version) && current(&options.continue_token) {
                     registry.linearize().await?;
                 }
-                match registry.list_served(&scope, &options).await {
-                    Ok(list) => {
-                        let meta = list_meta(&list);
-                        if network_view(options.field_selector.as_deref()) {
-                            let items = list.items.iter().map(pod_network_view::of).collect();
-                            let encodings = self.encodings.of_view(pod_network_view::NAME);
-                            let rendering = Rendering {
-                                encodings: &encodings,
-                                ..rendering
-                            };
-                            rendering.list(items, &meta)
-                        } else {
-                            rendering.list(list.items, &meta)
-                        }
+                // The view is set before anything is read and the view's encodings are
+                // the only ones the response is built with, so no page escapes it.
+                let viewed = network_view(options.field_selector.as_deref());
+                let encodings = if viewed {
+                    self.encodings.of_view(pod_network_view::NAME)
+                } else {
+                    self.encodings.clone()
+                };
+                let rendering = Rendering {
+                    encodings: &encodings,
+                    ..rendering
+                };
+                let listed = async {
+                    let mut cursor = registry.cursor(&scope, &options)?;
+                    if viewed {
+                        cursor.view_through(pod_network_view::of);
                     }
+                    let first = cursor.next_page().await?.unwrap_or_default();
+                    if cursor.is_done() {
+                        return rendering.list(first, &list_meta(&cursor));
+                    }
+                    rendering.long_list(resource.clone(), cursor, first).await
+                };
+                match listed.await {
+                    Ok(response) => Ok(response),
                     Err(status) => {
                         // An expired continue token is answered with one that still works.
                         let fresh = options
@@ -873,6 +994,174 @@ impl<'a> Actor<'a> {
             impersonated: None,
         }
     }
+}
+
+/// Parts of a long list that may wait for a slow client, each of about
+/// [`LIST_PART_BYTES`].
+const LIST_PARTS: usize = 2;
+const LIST_PART_BYTES: usize = 256 * 1024;
+
+/// How many items a protobuf list holds and how long their messages are together.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Sent {
+    items: usize,
+    bytes: usize,
+}
+
+impl Sent {
+    fn add(&mut self, len: usize) {
+        self.items = self.items.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(len);
+    }
+}
+
+/// What the items of a long list are sent as.
+enum Shape {
+    /// The stored objects as they are.
+    Stored,
+    Metadata {
+        version: &'static str,
+    },
+    Rows {
+        resource: Arc<ResourceInfo>,
+        include: IncludeObject,
+        version: &'static str,
+        now: Time,
+    },
+    /// The head of the list states `expected`, measured in a first reading.
+    Protobuf {
+        encodings: protobuf::Encodings,
+        expected: Sent,
+        sent: Sent,
+    },
+}
+
+impl Shape {
+    fn item(&mut self, item: &Bytes, pretty: bool) -> Result<Bytes, BoxError> {
+        let value: Value = match self {
+            Self::Stored if !pretty => return Ok(item.clone()),
+            Self::Stored => serde_json::from_slice(item)?,
+            Self::Metadata { version } => {
+                table::metadata(item, *version).map_err(|status| status.message)?
+            }
+            Self::Rows {
+                resource,
+                include,
+                version,
+                now,
+            } => table::row(resource, item, *include, *version, *now)
+                .map_err(|status| status.message)?,
+            Self::Protobuf {
+                encodings, sent, ..
+            } => {
+                let body = encodings.body(item).map_err(|status| status.message)?;
+                let envelope = Envelope::parse(&body).map_err(|error| error.to_string())?;
+                sent.add(envelope.raw.len());
+                return Ok(ListEncoder::framed(envelope.raw));
+            }
+        };
+        if pretty {
+            return Ok(indented(&value)?);
+        }
+        Ok(serde_json::to_vec(&value)?.into())
+    }
+
+    fn separates(&self) -> bool {
+        !matches!(self, Self::Protobuf { .. })
+    }
+
+    /// Whether what was sent is what the head of the list said would come.
+    fn complete(&self) -> Result<(), BoxError> {
+        match self {
+            Self::Protobuf { expected, sent, .. } if expected != sent => {
+                Err("a list changed between measuring and sending it".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// `head` up to where the items of its list begin.
+fn opening(head: &Value, items: &str, pretty: bool) -> Result<Bytes, Status> {
+    let mut out = if pretty {
+        serde_json::to_vec_pretty(head)
+    } else {
+        serde_json::to_vec(head)
+    }
+    .map_err(Status::internal_error)?;
+    if pretty {
+        out.truncate(out.len().saturating_sub(2));
+        out.extend_from_slice(format!(",\n  \"{items}\": [").as_bytes());
+    } else {
+        out.pop();
+        out.extend_from_slice(format!(",\"{items}\":[").as_bytes());
+    }
+    Ok(out.into())
+}
+
+fn closing(pretty: bool) -> Bytes {
+    let tail: &'static [u8] = if pretty { b"\n  ]\n}" } else { b"]}\n" };
+    Bytes::from_static(tail)
+}
+
+/// A list item pretty-printed where it stands, two levels into its list. Line breaks
+/// inside strings are escaped, so every line break is one of the layout.
+fn indented(value: &Value) -> Result<Bytes, serde_json::Error> {
+    let text = serde_json::to_vec_pretty(value)?;
+    let mut out = Vec::with_capacity(text.len() + text.len() / 8 + 5);
+    out.extend_from_slice(b"\n    ");
+    for byte in text {
+        out.push(byte);
+        if byte == b'\n' {
+            out.extend_from_slice(b"    ");
+        }
+    }
+    Ok(out.into())
+}
+
+/// Sends a long list: its head, the items a page at a time as they are read, its tail.
+async fn feed(
+    sender: &mpsc::Sender<Result<Bytes, BoxError>>,
+    mut cursor: Cursor,
+    mut shape: Shape,
+    pretty: bool,
+    mut ready: Option<Vec<Bytes>>,
+    head: Bytes,
+    tail: Bytes,
+) -> Result<(), BoxError> {
+    let mut out = BytesMut::from(&head[..]);
+    let mut first = true;
+    loop {
+        let items = match ready.take() {
+            Some(items) => items,
+            None => match cursor.next_page().await {
+                Ok(Some(items)) => items,
+                Ok(None) => break,
+                Err(status) => return Err(status.message.into()),
+            },
+        };
+        for item in &items {
+            if !first && shape.separates() {
+                out.put_u8(b',');
+            }
+            first = false;
+            out.extend_from_slice(&shape.item(item, pretty)?);
+            if out.len() >= LIST_PART_BYTES {
+                put(sender, out.split().freeze()).await?;
+            }
+        }
+    }
+    shape.complete()?;
+    out.extend_from_slice(&tail);
+    put(sender, out.freeze()).await
+}
+
+async fn put(
+    sender: &mpsc::Sender<Result<Bytes, BoxError>>,
+    part: Bytes,
+) -> Result<(), BoxError> {
+    let gone = |_| BoxError::from("the client of a list has gone");
+    sender.send(Ok(part)).await.map_err(gone)
 }
 
 /// Encoded items a protobuf list keeps from measuring them until they are sent.

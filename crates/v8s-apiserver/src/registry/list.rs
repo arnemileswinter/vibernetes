@@ -1,5 +1,7 @@
 //! List: selectors, pagination and the resource version rules.
 
+use std::sync::Arc;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
@@ -12,6 +14,7 @@ use v8s_api::status::{CAUSE_RESOURCE_VERSION_TOO_LARGE, Status, StatusCause};
 use v8s_api::value::Value;
 use v8s_store::{Range, RangeError};
 
+use super::alias::Aliased;
 use super::resource::ResourceInfo;
 use super::resource::StrategyRef;
 use super::strategy::Strategy;
@@ -21,6 +24,8 @@ pub(super) const NOT_OLDER_THAN: &str = "NotOlderThan";
 const EXACT: &str = "Exact";
 /// Keys read per store call while a selector filters a page.
 const FILTER_BATCH: usize = 512;
+/// Objects a [`Cursor`] reads at a time.
+const PAGE: usize = 512;
 
 const INCONSISTENT_CONTINUE: &str = "The provided continue parameter is too old to display a \
     consistent list result. You can start a new list without the continue parameter, or use \
@@ -40,6 +45,182 @@ pub struct ListOptions {
     pub resource_version_match: Option<String>,
     pub allow_watch_bookmarks: bool,
     pub send_initial_events: Option<bool>,
+}
+
+/// A list read a page at a time, every page at the revision of the first, so that what
+/// the request holds of it is a page however long the list is. The store keeps a past
+/// revision readable for a limited time and for a limited number of lists; a page asked
+/// for after that fails as an expired continue token does.
+pub struct Cursor {
+    registry: Registry,
+    info: Arc<ResourceInfo>,
+    alias: Option<Aliased>,
+    selection: Selection,
+    namespace: Option<String>,
+    prefix: Bytes,
+    limit: usize,
+    /// The list goes on from a continue token.
+    continued: bool,
+    /// The selector pins one name: a lookup, not a walk.
+    single: bool,
+    start: Option<Bytes>,
+    after: Option<Bytes>,
+    revision: Option<u64>,
+    taken: usize,
+    /// Keys in the store after the last one read.
+    more: u64,
+    done: bool,
+    view: Option<fn(&Bytes) -> Bytes>,
+}
+
+impl Cursor {
+    /// Shows the client `view` of every object of every page read from here on.
+    pub fn view_through(&mut self, view: fn(&Bytes) -> Bytes) {
+        self.view = Some(view);
+    }
+
+    /// The next objects of the list in their served version, at most 512 of them, or
+    /// `None` after the last. A page can be empty before the last.
+    ///
+    /// # Errors
+    /// As [`Registry::list_served`].
+    pub async fn next_page(&mut self) -> Result<Option<Vec<Bytes>>, Status> {
+        if self.done {
+            return Ok(None);
+        }
+        let mut items = self.read()?;
+        convert::view_all(&*self.info.strategy, &mut items);
+        let mut items = self.registry.served_form(&self.info, items).await?;
+        if self.selection.defers() {
+            items.retain(|item| self.selection.matches_served(item));
+        }
+        if let Some(alias) = self.alias {
+            for item in &mut items {
+                *item = alias.outward(item);
+            }
+        }
+        if let Some(view) = self.view {
+            for item in &mut items {
+                *item = view(item);
+            }
+        }
+        Ok(Some(items))
+    }
+
+    fn read(&mut self) -> Result<Vec<Bytes>, Status> {
+        let store = self.registry.store();
+        if self.single {
+            let name = self.selection.name().unwrap_or_default();
+            let key = self.info.key(self.namespace.as_deref(), name);
+            self.revision = Some(store.revision());
+            self.done = true;
+            let found = store
+                .get(&key)
+                .filter(|value| self.selection.matches(&value.bytes));
+            return Ok(found.into_iter().map(|value| value.bytes).collect());
+        }
+        let want = match self.limit {
+            0 => PAGE,
+            limit => limit.saturating_sub(self.taken).min(PAGE),
+        };
+        let batch = if self.selection.is_everything() {
+            want
+        } else {
+            PAGE
+        };
+        let mut items = Vec::new();
+        loop {
+            let range = Range {
+                prefix: &self.prefix,
+                after: self.after.as_deref(),
+                revision: self.revision,
+                limit: batch,
+            };
+            let page = store
+                .range(range)
+                .map_err(|error| unreadable(&error, self.revision, self.continued))?;
+            self.revision = Some(page.revision);
+            let mut more = page.remaining;
+            let count = page.items.len();
+            for (index, item) in page.items.into_iter().enumerate() {
+                let matches = self.selection.matches(&item.value.bytes);
+                self.after = Some(item.key);
+                if matches {
+                    items.push(item.value.bytes);
+                    if items.len() == want {
+                        let rest = count.saturating_sub(index + 1);
+                        more = more.saturating_add(u64::try_from(rest).unwrap_or(u64::MAX));
+                        break;
+                    }
+                }
+            }
+            self.more = more;
+            if more == 0 || items.len() == want {
+                break;
+            }
+        }
+        self.taken = self.taken.saturating_add(items.len());
+        self.done = self.more == 0 || (self.limit > 0 && self.taken >= self.limit);
+        Ok(items)
+    }
+
+    /// Nothing is left to read.
+    #[must_use]
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// The request named how many objects it wants at most.
+    #[must_use]
+    pub fn is_limited(&self) -> bool {
+        self.limit > 0
+    }
+
+    /// The revision the list is consistent at, known from the first page on.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision.unwrap_or_default()
+    }
+
+    /// Where a list that stopped at its limit goes on, known after its last page.
+    #[must_use]
+    pub fn continue_token(&self) -> Option<String> {
+        let last = self.after.as_ref().filter(|_| self.done && self.more > 0)?;
+        let revision = i64::try_from(self.revision()).unwrap_or(i64::MAX);
+        let start = String::from_utf8_lossy(self.info.relative(last));
+        Some(encode_continue(revision, &start))
+    }
+
+    /// Objects after the last one of a list that stopped at its limit, where that is
+    /// known without reading them.
+    #[must_use]
+    pub fn remaining(&self) -> Option<u64> {
+        (self.done && self.more > 0 && self.selection.is_everything()).then_some(self.more)
+    }
+
+    /// Back to the first object, at the same revision.
+    pub fn rewind(&mut self) {
+        self.after.clone_from(&self.start);
+        self.taken = 0;
+        self.more = 0;
+        self.done = false;
+    }
+}
+
+/// What a read the store refused is to the client.
+fn unreadable(error: &RangeError, pinned: Option<u64>, continued: bool) -> Status {
+    match error {
+        RangeError::Compacted { .. } if continued => {
+            Status::resource_expired(INCONSISTENT_CONTINUE)
+        }
+        RangeError::Compacted { current } => Status::resource_expired(format!(
+            "too old resource version: {} ({current})",
+            pinned.unwrap_or_default()
+        )),
+        RangeError::FutureRevision { current } => {
+            too_large(pinned.unwrap_or_default(), *current)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +399,11 @@ fn decode_continue(token: &str) -> Result<ContinueToken, Status> {
     Ok(token)
 }
 
+/// The continue token of a request that carries one.
+fn continues(options: &ListOptions) -> Option<&str> {
+    options.continue_token.as_deref().filter(|t| !t.is_empty())
+}
+
 /// The token that continues an expired list from the same key at the current state,
 /// giving up consistency with the pages already returned. It goes into the 410 answer.
 #[must_use]
@@ -379,6 +565,91 @@ impl Registry {
         Ok(list)
     }
 
+    /// [`Registry::list_served`] a page at a time: for a list that may be too long to
+    /// hold.
+    ///
+    /// # Errors
+    /// As [`Registry::list`]; nothing is read yet.
+    pub fn cursor(&self, scope: &ResourceScope, options: &ListOptions) -> Result<Cursor, Status> {
+        let alias = self.aliased(&scope.gvr);
+        let target = alias.map(|alias| alias.scope(scope));
+        let scope = target.as_ref().unwrap_or(scope);
+        let info = self.resource(&scope.gvr)?;
+        validate(options, false)?;
+        let mut selection = Selection::parse(&info, options)?;
+        if alias.is_none() {
+            selection.defer_converted_fields();
+        }
+        let namespace = scope.namespace.as_deref().filter(|_| info.namespaced);
+        let prefix = info.prefix(namespace);
+        let limit = usize::try_from(options.limit.unwrap_or(0)).unwrap_or(0);
+        let (after, pinned) = self.start(&info, &prefix, options, limit)?;
+        let single = selection.name().is_some()
+            && after.is_none()
+            && pinned.is_none()
+            && (namespace.is_some() || !info.namespaced);
+        Ok(Cursor {
+            registry: self.clone(),
+            alias,
+            selection,
+            namespace: namespace.map(str::to_owned),
+            prefix,
+            limit,
+            continued: continues(options).is_some(),
+            single,
+            start: after.clone(),
+            after,
+            revision: pinned,
+            taken: 0,
+            more: 0,
+            done: false,
+            view: None,
+            info,
+        })
+    }
+
+    /// The key a list goes on after and the revision it is to be read at, as its
+    /// continue token or its resource version say.
+    fn start(
+        &self,
+        info: &ResourceInfo,
+        prefix: &[u8],
+        options: &ListOptions,
+        limit: usize,
+    ) -> Result<(Option<Bytes>, Option<u64>), Status> {
+        let version = options.resource_version.as_deref().unwrap_or_default();
+        if let Some(token) = continues(options) {
+            if !version.is_empty() && version != "0" {
+                return Err(Status::bad_request(
+                    "specifying resource version is not allowed when using continue",
+                ));
+            }
+            let token = decode_continue(token)?;
+            let mut key = info.resource_prefix().as_bytes().to_vec();
+            key.extend_from_slice(token.start.as_bytes());
+            if !key.starts_with(prefix) {
+                return Err(Status::bad_request(
+                    "continue key is not valid: the key is outside of the requested collection",
+                ));
+            }
+            return Ok((Some(key.into()), u64::try_from(token.rv).ok()));
+        }
+        if version.is_empty() || version == "0" {
+            return Ok((None, None));
+        }
+        let requested = parse_resource_version(version)?;
+        let current = self.store().revision();
+        if requested > current {
+            return Err(too_large(requested, current));
+        }
+        let exact = match options.resource_version_match.as_deref() {
+            Some(EXACT) => true,
+            Some(_) => false,
+            None => limit > 0,
+        };
+        Ok((None, exact.then_some(requested)))
+    }
+
     pub(super) fn select(
         &self,
         info: &ResourceInfo,
@@ -390,41 +661,8 @@ impl Registry {
         let prefix = info.prefix(namespace);
         let limit = usize::try_from(options.limit.unwrap_or(0)).unwrap_or(0);
         let current = self.store().revision();
-
-        let version = options.resource_version.as_deref().unwrap_or_default();
-        let token = options.continue_token.as_deref().filter(|t| !t.is_empty());
-        let mut after: Option<Bytes> = None;
-        let mut pinned: Option<u64> = None;
-        if let Some(token) = token {
-            if !version.is_empty() && version != "0" {
-                return Err(Status::bad_request(
-                    "specifying resource version is not allowed when using continue",
-                ));
-            }
-            let token = decode_continue(token)?;
-            let mut key = info.resource_prefix().as_bytes().to_vec();
-            key.extend_from_slice(token.start.as_bytes());
-            if !key.starts_with(&prefix) {
-                return Err(Status::bad_request(
-                    "continue key is not valid: the key is outside of the requested collection",
-                ));
-            }
-            after = Some(key.into());
-            pinned = u64::try_from(token.rv).ok();
-        } else if !version.is_empty() && version != "0" {
-            let requested = parse_resource_version(version)?;
-            if requested > current {
-                return Err(too_large(requested, current));
-            }
-            let exact = match options.resource_version_match.as_deref() {
-                Some(EXACT) => true,
-                Some(_) => false,
-                None => limit > 0,
-            };
-            if exact {
-                pinned = Some(requested);
-            }
-        }
+        let continued = continues(options).is_some();
+        let (mut after, mut pinned) = self.start(info, &prefix, options, limit)?;
 
         // A pinned name is one lookup, whatever the size of the collection.
         if let Some(name) = selection.name()
@@ -466,18 +704,10 @@ impl Registry {
                 revision: pinned,
                 limit: batch,
             };
-            let page = self.store().range(range).map_err(|error| match error {
-                RangeError::Compacted { .. } if token.is_some() => {
-                    Status::resource_expired(INCONSISTENT_CONTINUE)
-                }
-                RangeError::Compacted { current } => Status::resource_expired(format!(
-                    "too old resource version: {} ({current})",
-                    pinned.unwrap_or_default()
-                )),
-                RangeError::FutureRevision { current } => {
-                    too_large(pinned.unwrap_or_default(), current)
-                }
-            })?;
+            let page = self
+                .store()
+                .range(range)
+                .map_err(|error| unreadable(&error, pinned, continued))?;
             list.revision = page.revision;
             pinned = Some(page.revision);
             let mut more = page.remaining;

@@ -684,6 +684,67 @@ async fn list_selects_by_labels_and_fields() {
 }
 
 #[tokio::test]
+async fn a_long_list_is_read_in_pages_at_one_revision() {
+    let config = Config {
+        max_snapshots: 2,
+        ..Config::default()
+    };
+    let f = fixture_with(config).await;
+    for i in 0..600 {
+        f.configmap(&format!("cm-{i:03}"), json!({})).await;
+    }
+    let scope = scope(&CONFIGMAPS);
+    let mut cursor = f.registry.cursor(&scope, &ListOptions::default()).unwrap();
+    let first = cursor.next_page().await.unwrap().unwrap();
+    assert_eq!((first.len(), cursor.is_done()), (512, false));
+    assert!(cursor.continue_token().is_none() && cursor.remaining().is_none());
+    let revision = cursor.revision();
+
+    // What is written meanwhile is not in the list.
+    f.configmap("cm-600", json!({})).await;
+    let second = cursor.next_page().await.unwrap().unwrap();
+    assert_eq!((second.len(), cursor.is_done()), (88, true));
+    assert_eq!(cursor.revision(), revision);
+    assert!(cursor.next_page().await.unwrap().is_none());
+    assert_eq!(parse(&second[87])["metadata"]["name"], "cm-599");
+
+    // Read again from its start, it is the same list.
+    cursor.rewind();
+    assert_eq!(cursor.next_page().await.unwrap().unwrap(), first);
+
+    // A list that stops at its limit says where it goes on once it has been read.
+    let limited = ListOptions {
+        limit: Some(550),
+        ..ListOptions::default()
+    };
+    let mut limited = f.registry.cursor(&scope, &limited).unwrap();
+    assert_eq!(limited.next_page().await.unwrap().unwrap().len(), 512);
+    assert!(!limited.is_done() && limited.continue_token().is_none());
+    assert_eq!(limited.next_page().await.unwrap().unwrap().len(), 38);
+    assert!(limited.is_done() && limited.continue_token().is_some());
+    assert_eq!(limited.remaining(), Some(51));
+
+    // The store keeps two past revisions readable. Two more lists at later revisions
+    // take them, and the first list fails as an expired continue token does.
+    cursor.rewind();
+    for name in ["cm-601", "cm-602"] {
+        f.configmap(name, json!({})).await;
+        let page = ListOptions {
+            limit: Some(1),
+            ..ListOptions::default()
+        };
+        f.registry.list(&scope, &page).unwrap();
+    }
+    let expired = cursor.next_page().await.unwrap_err();
+    assert_eq!((expired.code, expired.reason), (410, Reason::Expired));
+    assert!(
+        expired.message.starts_with("too old resource version: "),
+        "{}",
+        expired.message
+    );
+}
+
+#[tokio::test]
 async fn list_pages_are_consistent_and_expire() {
     let config = Config {
         snapshot_ttl: Duration::from_millis(50),

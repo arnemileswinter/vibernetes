@@ -754,6 +754,143 @@ async fn a_node_sees_its_own_pods_whole_and_the_others_as_network_peers() {
 }
 
 #[tokio::test]
+async fn every_page_of_a_long_list_of_pods_is_the_network_view() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    let pods = "/api/v1/namespaces/default/pods";
+    for i in 0..600 {
+        let pod = json!({
+            "metadata": {"name": format!("peer-{i:03}"), "annotations": {"note": "private"}},
+            "spec": {
+                "nodeName": "n2",
+                "containers": [{
+                    "name": "c",
+                    "image": "registry.example/private:1",
+                    "env": [{"name": "PASSWORD", "value": "hunter2"}],
+                }],
+            },
+        });
+        let created = admin.post(pods, &pod).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    }
+    let granted = [
+        ("impersonate-user", "system:node:n1"),
+        ("impersonate-group", "system:nodes"),
+        ("impersonate-group", "system:masters"),
+    ];
+    let all = admin.call(Method::GET, pods, &granted, "").await;
+    assert_eq!(all.status, StatusCode::OK, "{:?}", all.body);
+    let text = String::from_utf8_lossy(&all.body);
+    assert!(!text.contains("hunter2"));
+    assert!(!text.contains("registry.example"));
+    assert!(!text.contains("private"));
+    let all = all.json();
+    let items = all["items"].as_array().unwrap();
+    assert_eq!(items.len(), 600);
+    for item in items {
+        assert_eq!(item["spec"]["nodeName"], "n2");
+        assert_eq!(item["spec"]["containers"][0]["name"], "c");
+    }
+
+    let mut accept = granted.to_vec();
+    accept.push(("accept", "application/vnd.kubernetes.protobuf"));
+    let encoded = admin.call(Method::GET, pods, &accept, "").await;
+    assert_eq!(encoded.status, StatusCode::OK);
+    let text = String::from_utf8_lossy(&encoded.body);
+    assert!(text.contains("peer-599"));
+    assert!(!text.contains("hunter2"));
+    assert!(!text.contains("registry.example"));
+}
+
+#[tokio::test]
+async fn a_long_list_is_whole_in_every_form() {
+    use v8s_api::proto;
+    use v8s_api::schema::Tables;
+
+    let server = server().await;
+    let mut client = server.admin().await;
+    for i in 0..600 {
+        let object = json!({"metadata": {"name": format!("long-{i:03}")}, "data": {"k": "v"}});
+        let created = client.post(CONFIGMAPS, &object).await;
+        assert_eq!(created.status, StatusCode::CREATED);
+    }
+    let long = |items: &Value| {
+        let names: Vec<String> = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.pointer("/metadata/name")?.as_str())
+            .filter(|name| name.starts_with("long-"))
+            .map(str::to_owned)
+            .collect();
+        assert!(names.is_sorted(), "{names:?}");
+        names.len()
+    };
+
+    let list = client.get(CONFIGMAPS).await.json();
+    assert_eq!(list["kind"], "ConfigMapList");
+    assert_eq!(long(&list["items"]), 600);
+    assert!(list["metadata"]["resourceVersion"].is_string());
+    assert!(list["metadata"].get("continue").is_none());
+    let total = list["items"].as_array().unwrap().len();
+
+    let pretty = client.get(&format!("{CONFIGMAPS}?pretty=true")).await;
+    assert!(pretty.body.starts_with(b"{\n  \""));
+    assert_eq!(pretty.json()["items"], list["items"]);
+
+    let table = client
+        .call(Method::GET, CONFIGMAPS, &[("accept", TABLE)], "")
+        .await
+        .json();
+    assert_eq!(table["kind"], "Table");
+    assert_eq!(table["columnDefinitions"][0]["name"], "Name");
+    let rows = table["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), total);
+    let objects: Vec<Value> = rows.iter().map(|row| row["object"].clone()).collect();
+    assert_eq!(long(&Value::Array(objects)), 600);
+
+    let partial = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1";
+    let metadata = client
+        .call(Method::GET, CONFIGMAPS, &[("accept", partial)], "")
+        .await
+        .json();
+    assert_eq!(metadata["kind"], "PartialObjectMetadataList");
+    assert_eq!(long(&metadata["items"]), 600);
+    assert!(metadata["items"][0].get("data").is_none());
+
+    let listed = client
+        .call(Method::GET, CONFIGMAPS, &[("accept", PROTOBUF)], "")
+        .await;
+    assert_eq!(listed.headers[CONTENT_TYPE], PROTOBUF);
+    let decoded = proto::decode(&listed.body, Tables::builtin()).unwrap();
+    assert_eq!(decoded["kind"], "ConfigMapList");
+    assert!(decoded["metadata"]["resourceVersion"].is_string());
+    assert_eq!(long(&decoded["items"]), 600);
+
+    // A limit beyond a page: the list says ahead of its items where it goes on.
+    let limited = client.get(&format!("{CONFIGMAPS}?limit=550")).await.json();
+    assert_eq!(limited["items"].as_array().unwrap().len(), 550);
+    assert_eq!(limited["metadata"]["remainingItemCount"], total - 550);
+    let token = limited["metadata"]["continue"].as_str().unwrap();
+    let rest = client
+        .get(&format!("{CONFIGMAPS}?limit=550&continue={token}"))
+        .await
+        .json();
+    assert_eq!(rest["items"].as_array().unwrap().len(), total - 550);
+    assert!(rest["metadata"].get("continue").is_none());
+    assert_eq!(
+        limited["metadata"]["resourceVersion"],
+        rest["metadata"]["resourceVersion"]
+    );
+
+    let selected = client
+        .get(&format!("{CONFIGMAPS}?labelSelector=absent"))
+        .await
+        .json();
+    assert_eq!(selected["items"], json!([]));
+}
+
+#[tokio::test]
 async fn request_bodies_nested_beyond_the_limit_are_refused() {
     let server = server().await;
     let mut client = server.admin().await;

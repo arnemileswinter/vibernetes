@@ -57,6 +57,28 @@ where
     Pulled(parts).boxed()
 }
 
+struct Fed(mpsc::Receiver<Result<Bytes, BoxError>>);
+
+impl hyper::body::Body for Fed {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|part| part.map(|part| part.map(Frame::data)))
+    }
+}
+
+/// A body made by a task of its own, which waits when the client is slow; an error
+/// ends the response where it stands, the sender dropped ends it whole.
+pub(super) fn fed(receiver: mpsc::Receiver<Result<Bytes, BoxError>>) -> Body {
+    Fed(receiver).boxed()
+}
+
 struct Stream(mpsc::Receiver<Bytes>);
 
 impl hyper::body::Body for Stream {

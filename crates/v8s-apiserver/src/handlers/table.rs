@@ -6,7 +6,7 @@ use v8s_api::status::Status;
 use v8s_api::time::Time;
 
 use crate::registry::ResourceInfo;
-use crate::registry::strategy::{CustomColumn, human_duration};
+use crate::registry::strategy::human_duration;
 
 /// How much of each object a table row carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +90,7 @@ pub(super) fn metadata_list(
     }))
 }
 
-/// Objects as a `Table` with the columns of the resource's strategy.
+/// Objects as a `Table` with the columns of the resource.
 pub(super) fn table(
     info: &ResourceInfo,
     items: &[Bytes],
@@ -99,33 +99,78 @@ pub(super) fn table(
     meta_version: &str,
     now: Time,
 ) -> Result<Value, Status> {
-    if let Some(columns) = info.strategy.custom_columns() {
-        return custom_table(info, columns, items, meta, include, meta_version);
-    }
-    let columns = info.strategy.columns();
-    let definitions: Vec<Value> = columns
+    let rows = items
         .iter()
-        .map(|column| {
-            json!({
-                "name": column.name,
-                "type": column.kind,
-                "format": column.format,
-                "description": column.description,
-                "priority": column.priority,
+        .map(|bytes| row(info, bytes, include, meta_version, now))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut table = head(info, meta, meta_version);
+    table["rows"] = rows.into();
+    Ok(table)
+}
+
+/// A `Table` of the resource without its rows: the columns are those of its strategy,
+/// or data of its definition.
+pub(super) fn head(info: &ResourceInfo, meta: &Value, meta_version: &str) -> Value {
+    let definitions: Vec<Value> = match info.strategy.custom_columns() {
+        Some(columns) => columns
+            .iter()
+            .map(|column| {
+                json!({
+                    "name": column.name,
+                    "type": column.kind,
+                    "format": column.format,
+                    "description": column.description,
+                    "priority": column.priority,
+                })
             })
-        })
-        .collect();
-    let mut rows = Vec::with_capacity(items.len());
-    for bytes in items {
-        let object = parse(bytes)?;
-        let mut own = info.strategy.cells(&object).into_iter();
-        let cells: Vec<Value> = columns
+            .collect(),
+        None => info
+            .strategy
+            .columns()
+            .iter()
+            .map(|column| {
+                json!({
+                    "name": column.name,
+                    "type": column.kind,
+                    "format": column.format,
+                    "description": column.description,
+                    "priority": column.priority,
+                })
+            })
+            .collect(),
+    };
+    json!({
+        "kind": "Table",
+        "apiVersion": format!("meta.k8s.io/{meta_version}"),
+        "metadata": meta,
+        "columnDefinitions": definitions,
+    })
+}
+
+/// The row of one object in the resource's `Table`.
+pub(super) fn row(
+    info: &ResourceInfo,
+    bytes: &[u8],
+    include: IncludeObject,
+    meta_version: &str,
+    now: Time,
+) -> Result<Value, Status> {
+    let object = parse(bytes)?;
+    let name = || {
+        object
+            .pointer("/metadata/name")
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut own = info.strategy.cells(&object).into_iter();
+    let cells: Vec<Value> = if info.strategy.custom_columns().is_some() {
+        std::iter::once(name()).chain(own).collect()
+    } else {
+        info.strategy
+            .columns()
             .iter()
             .map(|column| match column.name {
-                "Name" => object
-                    .pointer("/metadata/name")
-                    .cloned()
-                    .unwrap_or_default(),
+                "Name" => name(),
                 "Age" => object
                     .pointer("/metadata/creationTimestamp")
                     .and_then(Value::as_str)
@@ -137,70 +182,15 @@ pub(super) fn table(
                     .into(),
                 _ => own.next().unwrap_or_default(),
             })
-            .collect();
-        let mut row = json!({"cells": cells});
-        match include {
-            IncludeObject::None => {}
-            IncludeObject::Metadata => row["object"] = partial(&object, meta_version),
-            IncludeObject::Object => row["object"] = object,
-        }
-        rows.push(row);
+            .collect()
+    };
+    let mut row = json!({"cells": cells});
+    match include {
+        IncludeObject::None => {}
+        IncludeObject::Metadata => row["object"] = partial(&object, meta_version),
+        IncludeObject::Object => row["object"] = object,
     }
-    Ok(json!({
-        "kind": "Table",
-        "apiVersion": format!("meta.k8s.io/{meta_version}"),
-        "metadata": meta,
-        "columnDefinitions": definitions,
-        "rows": rows,
-    }))
-}
-
-/// A `Table` whose columns are data of the resource's definition.
-fn custom_table(
-    info: &ResourceInfo,
-    columns: &[CustomColumn],
-    items: &[Bytes],
-    meta: &Value,
-    include: IncludeObject,
-    meta_version: &str,
-) -> Result<Value, Status> {
-    let definitions: Vec<Value> = columns
-        .iter()
-        .map(|column| {
-            json!({
-                "name": column.name,
-                "type": column.kind,
-                "format": column.format,
-                "description": column.description,
-                "priority": column.priority,
-            })
-        })
-        .collect();
-    let mut rows = Vec::with_capacity(items.len());
-    for bytes in items {
-        let object = parse(bytes)?;
-        let mut cells = vec![
-            object
-                .pointer("/metadata/name")
-                .cloned()
-                .unwrap_or_default(),
-        ];
-        cells.extend(info.strategy.cells(&object));
-        let mut row = json!({"cells": cells});
-        match include {
-            IncludeObject::None => {}
-            IncludeObject::Metadata => row["object"] = partial(&object, meta_version),
-            IncludeObject::Object => row["object"] = object,
-        }
-        rows.push(row);
-    }
-    Ok(json!({
-        "kind": "Table",
-        "apiVersion": format!("meta.k8s.io/{meta_version}"),
-        "metadata": meta,
-        "columnDefinitions": definitions,
-        "rows": rows,
-    }))
+    Ok(row)
 }
 
 #[cfg(test)]

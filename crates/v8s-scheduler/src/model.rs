@@ -1,0 +1,643 @@
+//! What the scheduler knows about pods and nodes: compact, decoded once per object version,
+//! and free of I/O so that every decision is a function of these values.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use v8s_api::client::Object;
+use v8s_api::meta::{ObjectMeta, StringMap};
+use v8s_api::selector::labels::{LabelSelector, Selector, SelectorError};
+use v8s_api::time::Time;
+
+use crate::resources::{PODS, PodRequests, Resources, pod_requests};
+use crate::view;
+
+pub const DEFAULT_SCHEDULER_NAME: &str = "default-scheduler";
+pub const LABEL_HOSTNAME: &str = "kubernetes.io/hostname";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ModelError {
+    #[error("decoding object: {0}")]
+    Decode(#[from] serde_json::Error),
+    #[error("parsing pod: {0}")]
+    Selector(#[from] SelectorError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostPort {
+    pub ip: Box<str>,
+    pub protocol: Box<str>,
+    pub port: i32,
+}
+
+impl HostPort {
+    fn new(port: &view::ContainerPort) -> Self {
+        Self {
+            ip: if port.host_ip.is_empty() {
+                "0.0.0.0".into()
+            } else {
+                port.host_ip.as_str().into()
+            },
+            protocol: if port.protocol.is_empty() {
+                "TCP".into()
+            } else {
+                port.protocol.as_str().into()
+            },
+            port: port.host_port,
+        }
+    }
+
+    // The wildcard address collides with every address.
+    #[must_use]
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        self.port == other.port
+            && self.protocol == other.protocol
+            && (self.ip == other.ip || &*self.ip == "0.0.0.0" || &*other.ip == "0.0.0.0")
+    }
+}
+
+/// One term of pod affinity or anti-affinity.
+#[derive(Debug, Clone)]
+pub struct AffinityTerm {
+    pub namespaces: BTreeSet<Box<str>>,
+    pub namespace_selector: Selector,
+    pub has_namespace_selector: bool,
+    pub selector: Selector,
+    pub topology_key: Box<str>,
+}
+
+impl AffinityTerm {
+    fn new(term: &view::PodAffinityTerm, own_namespace: &str) -> Result<Self, SelectorError> {
+        let mut namespaces: BTreeSet<Box<str>> =
+            term.namespaces.iter().map(|n| n.as_str().into()).collect();
+        if namespaces.is_empty() && term.namespace_selector.is_none() {
+            namespaces.insert(own_namespace.into());
+        }
+        Ok(Self {
+            namespaces,
+            namespace_selector: selector_or_nothing(term.namespace_selector.as_ref())?,
+            has_namespace_selector: term.namespace_selector.is_some(),
+            selector: selector_or_nothing(term.label_selector.as_ref())?,
+            topology_key: term.topology_key.as_str().into(),
+        })
+    }
+
+    #[must_use]
+    pub fn matches(&self, pod: &ObjectMeta, namespace_labels: &StringMap) -> bool {
+        (self.namespaces.contains(&pod.namespace)
+            || self.namespace_selector.matches(namespace_labels))
+            && self.selector.matches(&pod.labels)
+    }
+}
+
+pub fn selector_or_nothing(selector: Option<&LabelSelector>) -> Result<Selector, SelectorError> {
+    v8s_api::selector::labels::label_selector_as_selector(selector)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PodAffinity {
+    pub required_affinity: Vec<AffinityTerm>,
+    pub required_anti_affinity: Vec<AffinityTerm>,
+    pub preferred_affinity: Vec<(i32, AffinityTerm)>,
+    pub preferred_anti_affinity: Vec<(i32, AffinityTerm)>,
+}
+
+impl PodAffinity {
+    fn new(affinity: &view::Affinity, namespace: &str) -> Result<Option<Box<Self>>, SelectorError> {
+        let required = |side: Option<&view::PodAffinity>| {
+            side.map_or(&[][..], |a| {
+                &a.required_during_scheduling_ignored_during_execution
+            })
+            .iter()
+            .map(|term| AffinityTerm::new(term, namespace))
+            .collect::<Result<Vec<_>, _>>()
+        };
+        let preferred = |side: Option<&view::PodAffinity>| {
+            side.map_or(&[][..], |a| {
+                &a.preferred_during_scheduling_ignored_during_execution
+            })
+            .iter()
+            .map(|term| {
+                Ok((
+                    term.weight,
+                    AffinityTerm::new(&term.pod_affinity_term, namespace)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, SelectorError>>()
+        };
+        let terms = Self {
+            required_affinity: required(affinity.pod_affinity.as_ref())?,
+            required_anti_affinity: required(affinity.pod_anti_affinity.as_ref())?,
+            preferred_affinity: preferred(affinity.pod_affinity.as_ref())?,
+            preferred_anti_affinity: preferred(affinity.pod_anti_affinity.as_ref())?,
+        };
+        let empty = terms.required_affinity.is_empty()
+            && terms.required_anti_affinity.is_empty()
+            && terms.preferred_affinity.is_empty()
+            && terms.preferred_anti_affinity.is_empty();
+        Ok((!empty).then(|| Box::new(terms)))
+    }
+
+    pub fn terms(&self) -> impl Iterator<Item = &AffinityTerm> {
+        self.required_affinity
+            .iter()
+            .chain(&self.required_anti_affinity)
+            .chain(self.preferred_affinity.iter().map(|(_, term)| term))
+            .chain(self.preferred_anti_affinity.iter().map(|(_, term)| term))
+    }
+}
+
+/// What a pod costs the node it is on, and what other pods' placement may depend on. This is
+/// all that is kept of an assigned pod.
+#[derive(Debug, Clone)]
+pub struct PodInfo {
+    pub meta: Arc<ObjectMeta>,
+    pub priority: i32,
+    pub start_time: Option<Time>,
+    pub requests: PodRequests,
+    pub host_ports: Box<[HostPort]>,
+    pub affinity: Option<Box<PodAffinity>>,
+    /// Being deleted because this scheduler evicted it for a more important pod.
+    pub preempted: bool,
+}
+
+impl PodInfo {
+    #[must_use]
+    pub fn required_anti_affinity(&self) -> &[AffinityTerm] {
+        self.affinity
+            .as_ref()
+            .map_or(&[], |a| &a.required_anti_affinity)
+    }
+
+    #[must_use]
+    pub fn is_terminating(&self) -> bool {
+        self.meta.deletion_timestamp.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeOperator {
+    In,
+    NotIn,
+    Exists,
+    DoesNotExist,
+    Gt(i64),
+    Lt(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeRequirement {
+    pub key: Box<str>,
+    pub operator: NodeOperator,
+    pub values: Box<[Box<str>]>,
+}
+
+impl NodeRequirement {
+    fn new(requirement: &view::NodeSelectorRequirement) -> Option<Self> {
+        let count = requirement.values.len();
+        let operator = match requirement.operator.as_str() {
+            "In" if count > 0 => NodeOperator::In,
+            "NotIn" if count > 0 => NodeOperator::NotIn,
+            "Exists" if count == 0 => NodeOperator::Exists,
+            "DoesNotExist" if count == 0 => NodeOperator::DoesNotExist,
+            "Gt" if count == 1 => NodeOperator::Gt(requirement.values[0].parse().ok()?),
+            "Lt" if count == 1 => NodeOperator::Lt(requirement.values[0].parse().ok()?),
+            _ => return None,
+        };
+        Some(Self {
+            key: requirement.key.as_str().into(),
+            operator,
+            values: requirement
+                .values
+                .iter()
+                .map(|v| v.as_str().into())
+                .collect(),
+        })
+    }
+
+    fn matches(&self, value: Option<&str>) -> bool {
+        match (&self.operator, value) {
+            (NodeOperator::In, Some(value)) => self.values.iter().any(|v| &**v == value),
+            (NodeOperator::NotIn, Some(value)) => !self.values.iter().any(|v| &**v == value),
+            (NodeOperator::Exists, Some(_))
+            | (NodeOperator::NotIn | NodeOperator::DoesNotExist, None) => true,
+            (NodeOperator::Gt(bound), Some(value)) => {
+                value.parse::<i64>().is_ok_and(|v| v > *bound)
+            }
+            (NodeOperator::Lt(bound), Some(value)) => {
+                value.parse::<i64>().is_ok_and(|v| v < *bound)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A term that could not be parsed is not valid and matches no node, as does an empty one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeSelectorTerm {
+    pub expressions: Vec<NodeRequirement>,
+    pub fields: Vec<NodeRequirement>,
+    valid: bool,
+}
+
+impl NodeSelectorTerm {
+    fn new(term: &view::NodeSelectorTerm) -> Self {
+        let expressions: Option<Vec<_>> = term
+            .match_expressions
+            .iter()
+            .map(NodeRequirement::new)
+            .collect();
+        // A field requirement names the node: `metadata.name` with exactly one value.
+        let fields: Option<Vec<_>> = term
+            .match_fields
+            .iter()
+            .map(|f| {
+                NodeRequirement::new(f).filter(|r| {
+                    &*r.key == "metadata.name"
+                        && r.values.len() == 1
+                        && matches!(r.operator, NodeOperator::In | NodeOperator::NotIn)
+                })
+            })
+            .collect();
+        match (expressions, fields) {
+            (Some(expressions), Some(fields)) => Self {
+                expressions,
+                fields,
+                valid: true,
+            },
+            _ => Self::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn matches(&self, node: &NodeInfo) -> bool {
+        self.valid
+            && !(self.expressions.is_empty() && self.fields.is_empty())
+            && self
+                .expressions
+                .iter()
+                .all(|r| r.matches(node.labels().get(&r.key)))
+            && self.fields.iter().all(|r| r.matches(Some(node.name())))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NodeAffinity {
+    /// `spec.nodeSelector`: every label must be on the node.
+    pub node_selector: Vec<(Box<str>, Box<str>)>,
+    /// Required terms: one of them must match. `None` when the pod has none.
+    pub required: Option<Vec<NodeSelectorTerm>>,
+    pub preferred: Vec<(i32, NodeSelectorTerm)>,
+}
+
+impl NodeAffinity {
+    fn new(spec: &view::PodSpec) -> Self {
+        let affinity = spec
+            .affinity
+            .as_ref()
+            .and_then(|a| a.node_affinity.as_ref());
+        Self {
+            node_selector: spec
+                .node_selector
+                .iter()
+                .map(|(k, v)| (k.as_str().into(), v.as_str().into()))
+                .collect(),
+            required: affinity
+                .and_then(|a| {
+                    a.required_during_scheduling_ignored_during_execution
+                        .as_ref()
+                })
+                .map(|s| {
+                    s.node_selector_terms
+                        .iter()
+                        .map(NodeSelectorTerm::new)
+                        .collect()
+                }),
+            preferred: affinity
+                .map_or(&[][..], |a| {
+                    &a.preferred_during_scheduling_ignored_during_execution
+                })
+                .iter()
+                .map(|t| (t.weight, NodeSelectorTerm::new(&t.preference)))
+                .collect(),
+        }
+    }
+
+    #[must_use]
+    pub fn required_matches(&self, node: &NodeInfo) -> bool {
+        self.node_selector
+            .iter()
+            .all(|(key, value)| node.labels().get(key) == Some(&**value))
+            && self
+                .required
+                .as_ref()
+                .is_none_or(|terms| terms.iter().any(|term| term.matches(node)))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SpreadConstraint {
+    pub max_skew: i32,
+    pub topology_key: Box<str>,
+    pub hard: bool,
+    pub selector: Selector,
+    pub min_domains: i32,
+    pub honor_node_affinity: bool,
+    pub honor_node_taints: bool,
+}
+
+impl SpreadConstraint {
+    fn new(
+        constraint: &view::TopologySpreadConstraint,
+        labels: &StringMap,
+    ) -> Result<Self, SelectorError> {
+        let mut selector = constraint.label_selector.clone();
+        if let Some(selector) = &mut selector {
+            for key in &constraint.match_label_keys {
+                if let Some(value) = labels.get(key) {
+                    selector.match_labels.insert(key.clone(), value.to_owned());
+                }
+            }
+        }
+        Ok(Self {
+            max_skew: constraint.max_skew,
+            topology_key: constraint.topology_key.as_str().into(),
+            hard: constraint.when_unsatisfiable != "ScheduleAnyway",
+            selector: selector_or_nothing(selector.as_ref())?,
+            min_domains: constraint.min_domains.unwrap_or(1),
+            honor_node_affinity: constraint.node_affinity_policy.as_deref() != Some("Ignore"),
+            honor_node_taints: constraint.node_taints_policy.as_deref() == Some("Honor"),
+        })
+    }
+}
+
+/// A pod that is to be placed: its cost plus everything that constrains where it may go.
+#[derive(Debug, Clone)]
+pub struct Pod {
+    pub info: Arc<PodInfo>,
+    pub scheduler_name: Box<str>,
+    pub node_name: Box<str>,
+    pub nominated_node_name: Box<str>,
+    pub terminal: bool,
+    pub preemption_never: bool,
+    pub tolerations: Vec<view::Toleration>,
+    pub node_affinity: NodeAffinity,
+    pub spread: Vec<SpreadConstraint>,
+    /// What the pods of this pod's services and controller have in common; the cluster's
+    /// default soft spreading goes by it. It comes from other objects, so whoever decodes
+    /// the pod fills it in.
+    pub default_spread_selector: Option<Selector>,
+    /// Images of the init containers, containers and image volumes, normalised, one entry
+    /// per use.
+    pub images: Vec<Box<str>>,
+    pub scheduling_gates: Vec<Box<str>>,
+    /// Names of the claims the pod mounts, in its own namespace.
+    pub volume_claims: Vec<Box<str>>,
+    pub has_resource_claims: bool,
+    pub scheduled_condition: Option<(Box<str>, Box<str>, Box<str>)>,
+}
+
+fn normalized_image_name(name: &str) -> Box<str> {
+    // A colon before the last slash belongs to a registry port, not to a tag.
+    if name.rfind(':') <= name.rfind('/') {
+        format!("{name}:latest").into()
+    } else {
+        name.into()
+    }
+}
+
+impl Pod {
+    /// # Errors
+    /// When the bytes are not a pod or one of its selectors is invalid.
+    pub fn decode(object: &Object) -> Result<Self, ModelError> {
+        let pod: view::Pod = object.decode()?;
+        Self::new(Arc::clone(&object.meta), &pod)
+    }
+
+    pub(crate) fn new(meta: Arc<ObjectMeta>, pod: &view::Pod) -> Result<Self, ModelError> {
+        let spec = &pod.spec;
+        let host_ports = spec
+            .containers
+            .iter()
+            .chain(
+                spec.init_containers
+                    .iter()
+                    .filter(|c| c.restart_policy.as_deref() == Some("Always")),
+            )
+            .flat_map(|c| &c.ports)
+            .filter(|p| p.host_port > 0)
+            .map(HostPort::new)
+            .collect();
+        let affinity = match &spec.affinity {
+            Some(affinity) => PodAffinity::new(affinity, &meta.namespace)?,
+            None => None,
+        };
+        let spread = spec
+            .topology_spread_constraints
+            .iter()
+            .map(|c| SpreadConstraint::new(c, &meta.labels))
+            .collect::<Result<_, _>>()?;
+        let images = spec
+            .init_containers
+            .iter()
+            .chain(&spec.containers)
+            .map(|c| c.image.as_str())
+            .chain(
+                spec.volumes
+                    .iter()
+                    .filter_map(|v| v.image.as_ref().map(|i| i.reference.as_str())),
+            )
+            .map(normalized_image_name)
+            .collect();
+        let volume_claims = spec
+            .volumes
+            .iter()
+            .filter_map(|v| match (&v.persistent_volume_claim, &v.ephemeral) {
+                (Some(claim), _) => Some(claim.claim_name.as_str().into()),
+                (None, Some(_)) => Some(format!("{}-{}", meta.name, v.name).into()),
+                (None, None) => None,
+            })
+            .collect();
+        let scheduled_condition = pod
+            .status
+            .conditions
+            .iter()
+            .find(|c| c.kind == "PodScheduled")
+            .map(|c| {
+                (
+                    c.status.as_str().into(),
+                    c.reason.as_str().into(),
+                    c.message.as_str().into(),
+                )
+            });
+        Ok(Self {
+            info: Arc::new(PodInfo {
+                priority: spec.priority.unwrap_or(0),
+                start_time: pod.status.start_time,
+                requests: pod_requests(pod),
+                host_ports,
+                affinity,
+                preempted: meta.deletion_timestamp.is_some()
+                    && pod
+                        .status
+                        .conditions
+                        .iter()
+                        .find(|c| c.kind == "DisruptionTarget")
+                        .is_some_and(|c| c.status == "True" && c.reason == "PreemptionByScheduler"),
+                meta,
+            }),
+            scheduler_name: spec.scheduler_name.as_str().into(),
+            node_name: spec.node_name.as_str().into(),
+            nominated_node_name: pod.status.nominated_node_name.as_str().into(),
+            terminal: matches!(pod.status.phase.as_str(), "Succeeded" | "Failed"),
+            preemption_never: spec.preemption_policy == "Never",
+            tolerations: spec.tolerations.clone(),
+            node_affinity: NodeAffinity::new(spec),
+            spread,
+            default_spread_selector: None,
+            images,
+            scheduling_gates: spec
+                .scheduling_gates
+                .iter()
+                .map(|g| g.name.as_str().into())
+                .collect(),
+            volume_claims,
+            has_resource_claims: !spec.resource_claims.is_empty(),
+            scheduled_condition,
+        })
+    }
+
+    #[must_use]
+    pub fn meta(&self) -> &ObjectMeta {
+        &self.info.meta
+    }
+
+    #[must_use]
+    pub fn is_ours(&self) -> bool {
+        self.scheduler_name.is_empty() || &*self.scheduler_name == DEFAULT_SCHEDULER_NAME
+    }
+}
+
+/// A node and the sum of the pods on it.
+#[derive(Debug, Clone)]
+pub struct NodeInfo {
+    meta: Arc<ObjectMeta>,
+    pub unschedulable: bool,
+    pub taints: Box<[view::Taint]>,
+    pub allocatable: Resources,
+    pub allowed_pods: i64,
+    /// Image name to size in bytes, sorted by name.
+    pub images: Arc<[(Box<str>, i64)]>,
+    pub pods: Vec<Arc<PodInfo>>,
+    pub requested: Resources,
+    pub non_zero_milli_cpu: i64,
+    pub non_zero_memory: i64,
+}
+
+impl NodeInfo {
+    /// # Errors
+    /// When the bytes are not a node.
+    pub fn decode(object: &Object) -> Result<Self, ModelError> {
+        let node: view::Node = object.decode()?;
+        Ok(Self::new(Arc::clone(&object.meta), &node))
+    }
+
+    pub(crate) fn new(meta: Arc<ObjectMeta>, node: &view::Node) -> Self {
+        let mut images: Vec<(Box<str>, i64)> = node
+            .status
+            .images
+            .iter()
+            .flat_map(|image| {
+                image
+                    .names
+                    .iter()
+                    .map(|name| (name.as_str().into(), image.size_bytes))
+            })
+            .collect();
+        images.sort();
+        images.dedup_by(|a, b| a.0 == b.0);
+        Self {
+            meta,
+            unschedulable: node.spec.unschedulable,
+            taints: node.spec.taints.clone().into(),
+            allocatable: Resources::from_list(&node.status.allocatable),
+            allowed_pods: node
+                .status
+                .allocatable
+                .get(PODS)
+                .map_or(0, v8s_api::quantity::Quantity::value),
+            images: images.into(),
+            pods: Vec::new(),
+            requested: Resources::default(),
+            non_zero_milli_cpu: 0,
+            non_zero_memory: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.meta.name
+    }
+
+    #[must_use]
+    pub fn labels(&self) -> &StringMap {
+        &self.meta.labels
+    }
+
+    #[must_use]
+    pub fn image_size(&self, image: &str) -> Option<i64> {
+        self.images
+            .binary_search_by(|(name, _)| (**name).cmp(image))
+            .ok()
+            .map(|i| self.images[i].1)
+    }
+
+    pub fn add_pod(&mut self, pod: Arc<PodInfo>) {
+        self.requested.add(&pod.requests.requests);
+        self.non_zero_milli_cpu += pod.requests.non_zero_milli_cpu;
+        self.non_zero_memory += pod.requests.non_zero_memory;
+        self.pods.push(pod);
+    }
+
+    /// Removes the pod with this UID and returns it.
+    pub fn remove_pod(&mut self, uid: &str) -> Option<Arc<PodInfo>> {
+        let index = self.pods.iter().position(|p| &*p.meta.uid == uid)?;
+        let pod = self.pods.swap_remove(index);
+        self.requested.sub(&pod.requests.requests);
+        self.non_zero_milli_cpu -= pod.requests.non_zero_milli_cpu;
+        self.non_zero_memory -= pod.requests.non_zero_memory;
+        Some(pod)
+    }
+
+    pub fn used_ports(&self) -> impl Iterator<Item = &HostPort> {
+        self.pods.iter().flat_map(|p| &*p.host_ports)
+    }
+}
+
+/// The cluster as one scheduling cycle sees it.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    /// In node name order.
+    pub nodes: Vec<Arc<NodeInfo>>,
+    /// Labels of the namespaces that affinity terms with a namespace selector may ask
+    /// about. A namespace that is not here has no labels.
+    pub namespace_labels: BTreeMap<Box<str>, StringMap>,
+    /// By node name, the pending pods that preemption has made room for there.
+    pub nominated: BTreeMap<Box<str>, Vec<Arc<PodInfo>>>,
+}
+
+impl Snapshot {
+    #[must_use]
+    pub fn namespace_labels(&self, namespace: &str) -> &StringMap {
+        static NONE: std::sync::LazyLock<StringMap> = std::sync::LazyLock::new(StringMap::default);
+        self.namespace_labels.get(namespace).unwrap_or(&NONE)
+    }
+
+    #[must_use]
+    pub fn node(&self, name: &str) -> Option<&Arc<NodeInfo>> {
+        self.nodes
+            .binary_search_by(|n| n.name().cmp(name))
+            .ok()
+            .map(|i| &self.nodes[i])
+    }
+}

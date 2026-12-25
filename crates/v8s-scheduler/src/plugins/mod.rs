@@ -1,0 +1,89 @@
+//! The filter and score rules of the default profile, one module per plugin. Each is a
+//! function of a pod and node state; none reads a clock or the API.
+
+use std::borrow::Cow;
+use std::fmt;
+
+pub mod image_locality;
+pub mod inter_pod_affinity;
+pub mod node_affinity;
+pub mod node_name;
+pub mod node_ports;
+pub mod node_resources;
+pub mod node_unschedulable;
+pub mod taint_toleration;
+pub mod topology_spread;
+pub mod volume_binding;
+
+pub const MAX_NODE_SCORE: i64 = 100;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Plugin {
+    DynamicResources,
+    InterPodAffinity,
+    NodeAffinity,
+    NodeName,
+    NodePorts,
+    NodeResourcesFit,
+    NodeUnschedulable,
+    PodTopologySpread,
+    SchedulingGates,
+    TaintToleration,
+    VolumeBinding,
+}
+
+impl fmt::Display for Plugin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+/// Why a node, or with a pre-filter every node, cannot take the pod.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejection {
+    pub plugin: Plugin,
+    /// Removing pods from the node would not help.
+    pub unresolvable: bool,
+    pub reasons: Vec<Cow<'static, str>>,
+}
+
+impl Rejection {
+    pub(crate) fn unschedulable(plugin: Plugin, reason: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            plugin,
+            unresolvable: false,
+            reasons: vec![reason.into()],
+        }
+    }
+
+    pub(crate) fn unresolvable(plugin: Plugin, reason: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            plugin,
+            unresolvable: true,
+            reasons: vec![reason.into()],
+        }
+    }
+
+    #[must_use]
+    pub fn message(&self) -> String {
+        self.reasons.join(", ")
+    }
+}
+
+/// Scales raw scores to `0..=MAX_NODE_SCORE` by the highest one; `reverse` turns the
+/// highest raw score into the lowest result.
+pub(crate) fn normalize(scores: &mut [i64], reverse: bool) {
+    let max = scores.iter().copied().max().unwrap_or(0).max(0);
+    for score in scores {
+        *score = if max == 0 {
+            if reverse { MAX_NODE_SCORE } else { *score }
+        } else {
+            let scaled = MAX_NODE_SCORE * *score / max;
+            if reverse {
+                MAX_NODE_SCORE - scaled
+            } else {
+                scaled
+            }
+        };
+    }
+}

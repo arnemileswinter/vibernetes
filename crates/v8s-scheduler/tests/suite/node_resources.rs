@@ -1,0 +1,366 @@
+use serde_json::{Value, json};
+use v8s_scheduler::plugins::node_resources::{
+    balanced_allocation_score, filter, least_allocated_score,
+};
+
+use crate::support::{node, plain_node, pod, reasons, requests, with_pods};
+
+fn container(cpu: &str, memory: &str) -> Value {
+    json!({"name": "c", "resources": {"requests": {"cpu": cpu, "memory": memory}}})
+}
+
+// Allocatable: 10m CPU, 20 bytes of memory, 32 pods, 5 of an extended resource, 20 bytes of
+// ephemeral storage, 5 huge pages.
+fn small_node(used_cpu: &str, used_memory: &str) -> v8s_scheduler::model::NodeInfo {
+    let existing = pod(
+        "existing",
+        json!({}),
+        json!({"containers": [container(used_cpu, used_memory)]}),
+    );
+    with_pods(
+        node(
+            "n",
+            json!({}),
+            json!({}),
+            json!({
+                "cpu": "10m", "memory": "20", "pods": "32", "example.com/aaa": "5",
+                "ephemeral-storage": "20", "hugepages-2Mi": "5",
+            }),
+        ),
+        &[&existing],
+    )
+}
+
+#[test]
+fn requests_must_fit_what_is_left() {
+    let cases = [
+        (
+            "no resources requested always fits",
+            json!({"containers": [{"name": "c"}]}),
+            ("10m", "20"),
+            vec![],
+        ),
+        (
+            "too many resources fails",
+            json!({"containers": [container("1m", "1")]}),
+            ("10m", "20"),
+            vec!["Insufficient cpu", "Insufficient memory"],
+        ),
+        (
+            "an init container larger than the containers counts",
+            json!({"containers": [container("1m", "1")], "initContainers": [container("3m", "1")]}),
+            ("8m", "19"),
+            vec!["Insufficient cpu"],
+        ),
+        (
+            "the largest init container counts",
+            json!({
+                "containers": [container("1m", "1")],
+                "initContainers": [container("3m", "1"), container("2m", "1")],
+            }),
+            ("8m", "19"),
+            vec!["Insufficient cpu"],
+        ),
+        (
+            "init containers smaller than the containers do not add up",
+            json!({"containers": [container("1m", "1")], "initContainers": [container("1m", "1")]}),
+            ("9m", "19"),
+            vec![],
+        ),
+        (
+            "both resources fit",
+            json!({"containers": [container("1m", "1")]}),
+            ("5m", "5"),
+            vec![],
+        ),
+        (
+            "memory fits, cpu does not",
+            json!({"containers": [container("2m", "1")]}),
+            ("9m", "5"),
+            vec!["Insufficient cpu"],
+        ),
+        (
+            "cpu fits, memory does not",
+            json!({"containers": [container("1m", "2")]}),
+            ("5m", "19"),
+            vec!["Insufficient memory"],
+        ),
+        (
+            "equal edge case",
+            json!({"containers": [container("5m", "1")]}),
+            ("5m", "19"),
+            vec![],
+        ),
+        (
+            "containers add up",
+            json!({"containers": [container("3m", "1"), container("3m", "1")]}),
+            ("5m", "5"),
+            vec!["Insufficient cpu"],
+        ),
+        (
+            "overhead is part of the request",
+            json!({"containers": [container("1m", "1")], "overhead": {"cpu": "3m", "memory": "13"}}),
+            ("5m", "5"),
+            vec![],
+        ),
+        (
+            "overhead that does not fit",
+            json!({"containers": [container("1m", "1")], "overhead": {"cpu": "1m", "memory": "15"}}),
+            ("5m", "5"),
+            vec!["Insufficient memory"],
+        ),
+        (
+            "restartable init containers run alongside the containers",
+            json!({
+                "containers": [container("1m", "1")],
+                "initContainers": [{
+                    "name": "sidecar", "restartPolicy": "Always",
+                    "resources": {"requests": {"cpu": "4m", "memory": "1"}},
+                }],
+            }),
+            ("6m", "5"),
+            vec!["Insufficient cpu"],
+        ),
+        (
+            "an init container after a restartable one runs on top of it",
+            json!({
+                "containers": [container("1m", "1")],
+                "initContainers": [
+                    {"name": "sidecar", "restartPolicy": "Always",
+                     "resources": {"requests": {"cpu": "2m", "memory": "1"}}},
+                    container("3m", "1"),
+                ],
+            }),
+            ("6m", "5"),
+            vec!["Insufficient cpu"],
+        ),
+        (
+            "pod-level requests replace the container sum",
+            json!({
+                "containers": [container("4m", "1"), container("4m", "1")],
+                "resources": {"requests": {"cpu": "5m", "memory": "2"}},
+            }),
+            ("5m", "5"),
+            vec![],
+        ),
+        (
+            "pod-level requests that do not fit",
+            json!({
+                "containers": [container("1m", "1")],
+                "resources": {"requests": {"cpu": "6m"}},
+            }),
+            ("5m", "5"),
+            vec!["Insufficient cpu"],
+        ),
+        (
+            "ephemeral storage",
+            requests(json!({"ephemeral-storage": "25"})),
+            ("1m", "1"),
+            vec!["Insufficient ephemeral-storage"],
+        ),
+        (
+            "extended resource fits",
+            requests(json!({"example.com/aaa": "5"})),
+            ("1m", "1"),
+            vec![],
+        ),
+        (
+            "extended resource beyond capacity",
+            requests(json!({"example.com/aaa": "10"})),
+            ("1m", "1"),
+            vec!["Insufficient example.com/aaa"],
+        ),
+        (
+            "extended resource the node does not have",
+            requests(json!({"example.com/bbb": "1"})),
+            ("1m", "1"),
+            vec!["Insufficient example.com/bbb"],
+        ),
+        (
+            "huge pages",
+            requests(json!({"hugepages-2Mi": "6"})),
+            ("1m", "1"),
+            vec!["Insufficient hugepages-2Mi"],
+        ),
+    ];
+    for (name, spec, (used_cpu, used_memory), want) in cases {
+        let node = small_node(used_cpu, used_memory);
+        let (_, got) = reasons(filter(&pod("p", json!({}), spec), &node));
+        assert_eq!(got, want, "{name}");
+    }
+}
+
+#[test]
+fn extended_resources_in_use_count() {
+    let existing = pod(
+        "existing",
+        json!({}),
+        requests(json!({"example.com/aaa": "2"})),
+    );
+    let node = with_pods(
+        node(
+            "n",
+            json!({}),
+            json!({}),
+            json!({"pods": "10", "example.com/aaa": "5"}),
+        ),
+        &[&existing],
+    );
+    let wants = |amount: &str| pod("p", json!({}), requests(json!({"example.com/aaa": amount})));
+    assert!(filter(&wants("3"), &node).is_ok());
+    let rejection = filter(&wants("4"), &node).unwrap_err();
+    assert!(
+        !rejection.unresolvable,
+        "evicting the other pod would make room"
+    );
+    assert!(filter(&wants("6"), &node).unwrap_err().unresolvable);
+}
+
+#[test]
+fn a_request_beyond_the_empty_node_is_unresolvable() {
+    let node = small_node("1m", "1");
+    let (unresolvable, got) = reasons(filter(
+        &pod("p", json!({}), requests(json!({"cpu": "11m"}))),
+        &node,
+    ));
+    assert_eq!(got, ["Insufficient cpu"]);
+    assert!(unresolvable);
+    let (unresolvable, _) = reasons(filter(
+        &pod("p", json!({}), requests(json!({"cpu": "10m"}))),
+        &node,
+    ));
+    assert!(!unresolvable);
+}
+
+#[test]
+fn a_full_node_takes_no_more_pods() {
+    let existing = pod("existing", json!({}), json!({}));
+    let node = with_pods(
+        node("n", json!({}), json!({}), json!({"cpu": "1", "pods": "1"})),
+        &[&existing],
+    );
+    let (unresolvable, got) = reasons(filter(
+        &pod("p", json!({}), requests(json!({"cpu": "2"}))),
+        &node,
+    ));
+    assert_eq!(got, ["Too many pods", "Insufficient cpu"]);
+    assert!(unresolvable);
+    let (unresolvable, got) = reasons(filter(&pod("p", json!({}), json!({})), &node));
+    assert_eq!(got, ["Too many pods"]);
+    assert!(!unresolvable);
+}
+
+#[test]
+fn status_resources_count_while_a_resize_is_in_progress() {
+    let resizing = crate::support::full_pod(
+        "default",
+        "resizing",
+        json!({}),
+        json!({"containers": [container("2m", "1")]}),
+        json!({"containerStatuses": [{"name": "c", "allocatedResources": {"cpu": "6m", "memory": "1"}}]}),
+    );
+    let node = with_pods(
+        node(
+            "n",
+            json!({}),
+            json!({}),
+            json!({"cpu": "10m", "memory": "20", "pods": "10"}),
+        ),
+        &[&resizing],
+    );
+    assert_eq!(node.requested.milli_cpu, 6);
+}
+
+#[test]
+fn least_allocated_prefers_the_emptier_node() {
+    let gib = 1024 * 1024 * 1024_i64;
+    let machine = |name: &str, cpu: &str, memory: i64| {
+        node(
+            name,
+            json!({}),
+            json!({}),
+            json!({"cpu": cpu, "memory": memory.to_string(), "pods": "10"}),
+        )
+    };
+    // Nothing requested: the defaults of 100m and 200Mi count.
+    let idle = pod("p", json!({}), json!({"containers": [{"name": "c"}]}));
+    assert_eq!(
+        least_allocated_score(&idle, &machine("a", "4", 10 * gib)),
+        (97 + 98) / 2
+    );
+
+    let wanted = pod(
+        "p",
+        json!({}),
+        json!({"containers": [container("3", "5Gi")]}),
+    );
+    // CPU: (4-3)/4 = 25; memory: (10-5)/10 = 50.
+    assert_eq!(
+        least_allocated_score(&wanted, &machine("a", "4", 10 * gib)),
+        37
+    );
+    // CPU: (6-3)/6 = 50; memory 50.
+    assert_eq!(
+        least_allocated_score(&wanted, &machine("b", "6", 10 * gib)),
+        50
+    );
+
+    let used = pod(
+        "u",
+        json!({}),
+        json!({"containers": [container("3", "5Gi")]}),
+    );
+    let busy = with_pods(machine("c", "10", 20 * gib), &[&used]);
+    // CPU: (10-6)/10 = 40; memory: (20-10)/20 = 50.
+    assert_eq!(least_allocated_score(&wanted, &busy), 45);
+    // A request larger than the node scores nothing for that resource.
+    assert_eq!(
+        least_allocated_score(&wanted, &machine("d", "2", 10 * gib)),
+        25
+    );
+}
+
+#[test]
+fn balanced_allocation_prefers_even_use() {
+    let machine = |name: &str| {
+        node(
+            name,
+            json!({}),
+            json!({}),
+            json!({"cpu": "10", "memory": "20000", "pods": "10"}),
+        )
+    };
+    let wanted = pod(
+        "p",
+        json!({}),
+        json!({"containers": [container("3", "5000")]}),
+    );
+    // Fractions 0.3 and 0.25 on an empty node: deviation 0.025 with the pod, none without.
+    assert_eq!(
+        balanced_allocation_score(&wanted, &machine("a")),
+        Some(50 + (50 + 97 - 100) / 2)
+    );
+
+    let lopsided = pod(
+        "u",
+        json!({}),
+        json!({"containers": [container("6", "2000")]}),
+    );
+    let node = with_pods(machine("b"), &[&lopsided]);
+    // Without: |0.6-0.1|/2 = 0.25 → 75. With memory-heavy pod: |0.6-0.6|/2 = 0 → 100.
+    let evening = pod(
+        "p",
+        json!({}),
+        json!({"containers": [container("0", "10000")]}),
+    );
+    assert_eq!(
+        balanced_allocation_score(&evening, &node),
+        Some(50 + (50 + 100 - 75) / 2)
+    );
+
+    let best_effort = pod("p", json!({}), json!({"containers": [{"name": "c"}]}));
+    assert_eq!(
+        balanced_allocation_score(&best_effort, &plain_node("c", json!({}))),
+        None
+    );
+}

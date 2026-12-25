@@ -83,7 +83,9 @@ The store persists **current state and one revision counter**. It keeps no histo
 - A store error is returned to the caller. The process never exits because the disk was slow.
 - The write path is a log: the writer turns each transaction into one self-contained, deterministic batch (keys, values, the revision it takes) and applies batches strictly in order. A single server applies its own log; replicated servers agree on the log by consensus before applying it, and a follower that applies the same batches holds the same state and emits the same watch events. Nothing outside the store depends on which of the two is in use.
 
-The backend is one trait with a small surface (get, range, atomic batch, snapshot). The on-disk engine behind it is chosen by benchmark on throttled storage; exactly one engine stays in the tree.
+The backend is one trait with two operations: load everything at start, and apply an atomic durable batch. The on-disk engine behind it is redb, one file, one fsync per commit. After a restart the store continues above every revision it handed out before, so clients relist rather than resume.
+
+Volatile keys take revisions from the same sequence and go through the same log; only the backend skips them. Replicated servers therefore hold them in memory on every server, and they survive a change of leader but not a restart of all servers. A server that joins installs a dump of all state at one revision and applies the log from there. Expiry is a delete written to the log by the leader, never a timer on each server.
 
 ## Type system
 

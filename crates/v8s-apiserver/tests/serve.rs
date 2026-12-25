@@ -116,7 +116,7 @@ fn client_identity(pki: &Pki, name: &str, group: Option<&str>) -> Identity {
         dns_names: &[],
         ip_addresses: &[],
     };
-    pki.cluster_ca()
+    pki.client_ca()
         .issue_with_key(
             &spec,
             KeyType::DEFAULT,
@@ -143,7 +143,8 @@ async fn start(limits: Limits) -> Server {
     let tls = Arc::new(
         Tls::new(
             &serving,
-            pki.cluster_ca().trust(),
+            pki.server_ca().trust(),
+            pki.client_ca().trust(),
             pki.front_proxy_ca().trust(),
         )
         .unwrap(),

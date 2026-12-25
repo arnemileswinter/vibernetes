@@ -123,7 +123,7 @@ mod tests {
         let dir = scratch("keys");
         directory(&dir.join("pki")).unwrap();
         keys_are_private(&dir).unwrap();
-        for file in ["sealing.key", "pki/ca.key"] {
+        for file in ["sealing.key", "pki/server-ca.key", "pki/client-ca.key"] {
             let path = dir.join(file);
             fs::write(&path, b"x").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -137,8 +137,12 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         }
         // A certificate is public.
-        fs::write(dir.join("pki/ca.crt"), b"x").unwrap();
-        fs::set_permissions(dir.join("pki/ca.crt"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(dir.join("pki/server-ca.crt"), b"x").unwrap();
+        fs::set_permissions(
+            dir.join("pki/server-ca.crt"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
         keys_are_private(&dir).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }

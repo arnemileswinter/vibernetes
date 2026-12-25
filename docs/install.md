@@ -228,7 +228,7 @@ bootstrap token and the hash of the cluster's certificate authority.
 
    `<id>` is 6 and `<secret>` 16 characters of `[a-z0-9]`. The second word is
    the CA pin: the digest of the authority's public key.
-   `vibernetes token ca-hash --ca-file=/var/lib/vibernetes/pki/ca.crt` prints
+   `vibernetes token ca-hash --ca-file=/var/lib/vibernetes/pki/server-ca.crt` prints
    it. Copy the file to the agent and keep it readable by root only.
 
 3. On the agent:
@@ -481,7 +481,7 @@ Server, under `--data-dir`:
 | --- | --- |
 | `store.redb` | cluster state |
 | `sealing.key` | key Secrets are sealed with at rest |
-| `pki/` | `ca.crt`, `ca.key`, `front-proxy-ca.crt`, `front-proxy-ca.key`, `sa.key`; directory 0700, files 0600, looser modes are refused |
+| `pki/` | `server-ca.crt`, `server-ca.key`, `client-ca.crt`, `client-ca.key`, `front-proxy-ca.crt`, `front-proxy-ca.key`, `sa.key`; directory 0700, files 0600, looser modes are refused |
 | `admin.kubeconfig` | cluster-admin identity, rewritten at every start |
 | `audit.log` | audit log and up to 3 rotated files of 64 MiB each |
 | `control/` | sockets `snapshot` and `member` talk to; owner only |
@@ -492,7 +492,7 @@ Agent, under `--data-dir`:
 
 | Path | Content |
 | --- | --- |
-| `agent/` | `ca.crt`, the node's keys and certificates; owner only |
+| `agent/` | `ca.crt` (the server authorities), `client-ca.crt` (the client authorities), the node's keys and certificates; owner only |
 | `cni/net.d/` | CNI configuration, written once the node has its pod CIDR |
 | `network/wireguard.key` | private key of the mesh |
 

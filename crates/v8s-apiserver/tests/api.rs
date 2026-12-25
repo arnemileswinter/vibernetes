@@ -76,7 +76,8 @@ async fn server_on(backend: Box<dyn Backend>, config: Config, limits: RequestLim
     let now = SystemTime::now();
     let tls = Tls::new(
         &pki.issue_serving(now).unwrap(),
-        pki.cluster_ca().trust(),
+        pki.server_ca().trust(),
+        pki.client_ca().trust(),
         pki.front_proxy_ca().trust(),
     )
     .unwrap();
@@ -163,7 +164,7 @@ impl Server {
                 dns_names: &[],
                 ip_addresses: &[],
             };
-            let authority = self.pki.cluster_ca();
+            let authority = self.pki.client_ca();
             let lifetime = Duration::from_secs(3600);
             authority
                 .issue_with_key(&spec, KeyType::DEFAULT, lifetime, SystemTime::now())

@@ -79,7 +79,6 @@ async fn decide(fake: Arc<FakeClient>, pki: Pki, decision: Arc<Mutex<Decision>>)
             let sign = |pki: &Pki, request: &[u8], backdate: Duration| {
                 let ttl = Duration::from_secs(600);
                 let pem = pki
-                    .cluster_ca()
                     .sign_request(request, &usages, ttl, SystemTime::now() - backdate)
                     .unwrap();
                 STANDARD.encode(pem)
@@ -112,6 +111,38 @@ impl Cluster {
         let server = TestServer::start().await;
         let decision = Arc::new(Mutex::new(decision));
         let pki = common::pki_at(&server);
+        for (name, authority) in [
+            (
+                "kubernetes.io:kube-apiserver-serving:authorities",
+                pki.server_ca(),
+            ),
+            (
+                "vibernetes.io:kube-apiserver-client:authorities",
+                pki.client_ca(),
+            ),
+        ] {
+            let bundle = json!({
+                "apiVersion": "certificates.k8s.io/v1",
+                "kind": "ClusterTrustBundle",
+                "metadata": {"name": name},
+                "spec": {"trustBundle": authority.trust_pem()},
+            });
+            let bundles = ResourceScope::all(GroupVersionResource::from_static(
+                "certificates.k8s.io",
+                "v1",
+                "clustertrustbundles",
+            ));
+            server
+                .api
+                .fake
+                .create(
+                    &bundles,
+                    Bytes::from(bundle.to_string()),
+                    &WriteOptions::default(),
+                )
+                .await
+                .unwrap();
+        }
         tokio::spawn(decide(server.api.fake.clone(), pki, decision.clone()));
         Self {
             server,
@@ -121,7 +152,7 @@ impl Cluster {
     }
 
     fn pin(&self) -> CaPin {
-        CaPin::of(self.server.pki.cluster_ca().certificate()).unwrap()
+        CaPin::of(self.server.pki.server_ca().certificate()).unwrap()
     }
 
     fn state(&self) -> std::path::PathBuf {
@@ -159,6 +190,7 @@ fn mode(path: &Path) -> u32 {
 }
 
 const CSRS: &str = "/apis/certificates.k8s.io/v1/certificatesigningrequests";
+const BUNDLES: &str = "/apis/certificates.k8s.io/v1/clustertrustbundles/";
 
 #[tokio::test]
 async fn a_node_joins_with_a_token_and_the_pin_of_the_authority() {
@@ -170,21 +202,46 @@ async fn a_node_joins_with_a_token_and_the_pin_of_the_authority() {
 
     let state = cluster.state();
     assert_eq!(mode(&state), 0o700);
-    for file in ["client.pem", "ca.crt"] {
+    for file in ["client.pem", "ca.crt", "client-ca.crt"] {
         assert_eq!(mode(&state.join(file)), 0o600, "{file}");
     }
     assert!(!state.join("client.key.pending").exists());
     assert_eq!(joined.authority_file, state.join("ca.crt"));
+    let pki = &cluster.server.pki;
+    assert_eq!(
+        std::fs::read_to_string(state.join("client-ca.crt")).unwrap(),
+        pki.client_ca().trust_pem()
+    );
+    assert_eq!(
+        joined.rotation.client_trust().certificates(),
+        pki.client_ca().trust().certificates()
+    );
     let stored = std::fs::read_to_string(state.join("client.pem")).unwrap();
     assert!(stored.contains("BEGIN PRIVATE KEY") && stored.contains("BEGIN CERTIFICATE"));
 
-    // The token went out with the request for the certificate and with nothing after it.
+    // The token went out with the request for the certificate and with nothing after
+    // it: the authorities were asked for as the node.
     let seen = cluster.seen();
     assert_eq!(seen[0], (None, true, Method::POST, CSRS.to_owned()));
-    // Whatever followed was the node asking, with its certificate, for its network identity.
-    assert!(seen.iter().all(|(peer, token, ..)| match peer.as_deref() {
-        None => *token,
-        Some(peer) => peer == "system:node:n1" && !token,
+    let as_node = seen.iter().position(|(peer, ..)| peer.is_some()).unwrap();
+    assert!(
+        seen[..as_node]
+            .iter()
+            .all(|(peer, token, _, target)| peer.is_none() && *token && target.starts_with(CSRS))
+    );
+    // As the node, with its certificate: the authorities, and its network identity.
+    let bundles = |target: &String| target.starts_with(BUNDLES);
+    assert_eq!(
+        seen[as_node..]
+            .iter()
+            .filter(|(_, _, method, target)| *method == Method::GET && bundles(target))
+            .count(),
+        2
+    );
+    assert!(seen[as_node..].iter().all(|(peer, token, _, target)| {
+        peer.as_deref() == Some("system:node:n1")
+            && !token
+            && (bundles(target) || target.starts_with(CSRS))
     }));
     joined
         .client
@@ -245,10 +302,16 @@ async fn a_node_joins_with_a_token_and_the_pin_of_the_authority() {
             .starts_with("node-csr-")
     );
 
-    // Coming back needs neither token nor pin, and asks for nothing.
+    // Coming back needs neither token nor pin, and asks for the authorities only.
     let before = cluster.seen().len();
     let again = cluster.join(None, None).run().await.unwrap();
-    assert_eq!(cluster.seen().len(), before);
+    let asked = cluster.seen().split_off(before);
+    assert_eq!(asked.len(), 2);
+    assert!(
+        asked
+            .iter()
+            .all(|(_, _, method, target)| *method == Method::GET && target.starts_with(BUNDLES))
+    );
     again
         .client
         .list(&requests(), &ListOptions::default())
@@ -261,6 +324,129 @@ async fn a_node_joins_with_a_token_and_the_pin_of_the_authority() {
 }
 
 #[tokio::test]
+async fn a_member_learns_of_a_new_server_authority_and_outlives_its_pin() {
+    let cluster = Cluster::start(Decision::Sign).await;
+    cluster
+        .join(Some(TOKEN), Some(cluster.pin()))
+        .run()
+        .await
+        .unwrap();
+    let state = cluster.state();
+    let pki = &cluster.server.pki;
+    assert_eq!(
+        std::fs::read_to_string(state.join("ca.crt")).unwrap(),
+        pki.server_ca().trust_pem()
+    );
+
+    // The cluster announces a second server authority.
+    let next = common::pki(&TempDir::new());
+    let both = pki.server_ca().trust_pem() + &next.server_ca().trust_pem();
+    let name = "kubernetes.io:kube-apiserver-serving:authorities";
+    let bundles = ResourceScope::all(GroupVersionResource::from_static(
+        "certificates.k8s.io",
+        "v1",
+        "clustertrustbundles",
+    ));
+    let fake = &cluster.server.api.fake;
+    let mut bundle: Value = fake
+        .get(&bundles.object(name))
+        .await
+        .unwrap()
+        .decode()
+        .unwrap();
+    bundle["spec"]["trustBundle"] = both.clone().into();
+    fake.update(
+        &bundles.object(name),
+        Bytes::from(bundle.to_string()),
+        &WriteOptions::default(),
+    )
+    .await
+    .unwrap();
+    cluster.join(None, None).run().await.unwrap();
+    assert_eq!(std::fs::read_to_string(state.join("ca.crt")).unwrap(), both);
+
+    // A pin of an authority the member no longer holds does not shut it out: what it
+    // was told as a member stands.
+    std::fs::write(state.join("ca.crt"), pki.server_ca().trust_pem()).unwrap();
+    let stale = CaPin::of(next.server_ca().certificate()).unwrap();
+    cluster.join(None, Some(stale)).run().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_member_renews_at_once_when_its_authority_is_being_replaced() {
+    let cluster = Cluster::start(Decision::Sign).await;
+    cluster
+        .join(Some(TOKEN), Some(cluster.pin()))
+        .run()
+        .await
+        .unwrap();
+    let state = cluster.state();
+    let first = std::fs::read(state.join("client.pem")).unwrap();
+
+    // Nothing is due while the authority that signed the certificate still signs.
+    let unchanged = cluster.join(None, None).run().await.unwrap();
+    let rotation = tokio::spawn(unchanged.rotation.run());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    rotation.abort();
+    let client_requests =
+        pending_or_signed(&cluster, "kubernetes.io/kube-apiserver-client-kubelet").await;
+    assert_eq!(client_requests, 1);
+    assert_eq!(std::fs::read(state.join("client.pem")).unwrap(), first);
+
+    // Another authority leads the published ones: it signs from now on.
+    let next = common::pki(&TempDir::new());
+    let pki = &cluster.server.pki;
+    let both = next.client_ca().trust_pem() + &pki.client_ca().trust_pem();
+    let name = "vibernetes.io:kube-apiserver-client:authorities";
+    let bundles = ResourceScope::all(GroupVersionResource::from_static(
+        "certificates.k8s.io",
+        "v1",
+        "clustertrustbundles",
+    ));
+    let fake = &cluster.server.api.fake;
+    let mut bundle: Value = fake
+        .get(&bundles.object(name))
+        .await
+        .unwrap()
+        .decode()
+        .unwrap();
+    bundle["spec"]["trustBundle"] = both.into();
+    fake.update(
+        &bundles.object(name),
+        Bytes::from(bundle.to_string()),
+        &WriteOptions::default(),
+    )
+    .await
+    .unwrap();
+    let back = cluster.join(None, None).run().await.unwrap();
+    let rotation = tokio::spawn(back.rotation.run());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while std::fs::read(state.join("client.pem")).unwrap() == first {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    rotation.abort();
+}
+
+/// How many requests for a signer the cluster holds.
+async fn pending_or_signed(cluster: &Cluster, signer: &str) -> usize {
+    let all = cluster
+        .server
+        .api
+        .fake
+        .list(&requests(), &ListOptions::default())
+        .await
+        .unwrap();
+    all.items
+        .iter()
+        .map(|item| item.decode::<Value>().unwrap())
+        .filter(|csr| csr["spec"]["signerName"] == signer)
+        .count()
+}
+
+#[tokio::test]
 async fn nothing_is_sent_to_a_server_that_is_not_authenticated() {
     let cluster = Cluster::start(Decision::Sign).await;
 
@@ -268,7 +454,7 @@ async fn nothing_is_sent_to_a_server_that_is_not_authenticated() {
     assert!(matches!(no_trust, Err(JoinError::NoTrust)));
 
     let other = common::pki(&TempDir::new());
-    let wrong_pin = CaPin::of(other.cluster_ca().certificate()).unwrap();
+    let wrong_pin = CaPin::of(other.server_ca().certificate()).unwrap();
     let error = cluster
         .join(Some(TOKEN), Some(wrong_pin))
         .run()
@@ -281,7 +467,7 @@ async fn nothing_is_sent_to_a_server_that_is_not_authenticated() {
     // An authority file that is not the server's: the handshake fails before any request.
     let mut join = cluster.join(Some(TOKEN), None);
     let ca_file = cluster.dir.0.join("other-ca.crt");
-    std::fs::write(&ca_file, other.cluster_ca().trust_pem()).unwrap();
+    std::fs::write(&ca_file, other.server_ca().trust_pem()).unwrap();
     join.ca_file = Some(ca_file);
     let join = tokio::time::timeout(Duration::from_secs(20), join.run()).await;
     assert!(matches!(join, Ok(Err(JoinError::Api(_)))));
@@ -298,7 +484,7 @@ async fn nothing_is_sent_to_a_server_that_is_not_authenticated() {
 async fn the_authority_can_come_from_a_file() {
     let cluster = Cluster::start(Decision::Sign).await;
     let ca_file = cluster.dir.0.join("ca.crt");
-    std::fs::write(&ca_file, cluster.server.pki.cluster_ca().trust_pem()).unwrap();
+    std::fs::write(&ca_file, cluster.server.pki.server_ca().trust_pem()).unwrap();
     let mut join = cluster.join(Some(TOKEN), None);
     join.ca_file = Some(ca_file.clone());
     let joined = join.run().await.unwrap();

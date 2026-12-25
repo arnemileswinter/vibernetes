@@ -260,12 +260,12 @@ impl Backend {
         let addresses = [address.parse().unwrap()];
         let spec = node_serving("system:node:n1", &[], &addresses);
         let identity = issuer
-            .cluster_ca()
+            .server_ca()
             .issue_with_key(&spec, KeyType::DEFAULT, LEAF_LIFETIME, SystemTime::now())
             .unwrap();
         let key = certified_key(vec![identity.certificate.clone()], &identity.private_key).unwrap();
         let resolver = Arc::new(SingleCertAndKey::from(key));
-        let config = mutual_server_config(clients.cluster_ca().trust(), resolver).unwrap();
+        let config = mutual_server_config(clients.client_ca().trust(), resolver).unwrap();
         Self::start(Some(TlsAcceptor::from(Arc::new(config))), answer).await
     }
 
@@ -275,7 +275,7 @@ impl Backend {
         let identity = other.issue_serving(SystemTime::now()).unwrap();
         let key = certified_key(vec![identity.certificate.clone()], &identity.private_key).unwrap();
         let resolver = Arc::new(SingleCertAndKey::from(key));
-        let config = server_config(other.cluster_ca().trust(), resolver).unwrap();
+        let config = server_config(other.client_ca().trust(), resolver).unwrap();
         Self::start(Some(TlsAcceptor::from(Arc::new(config))), answer).await
     }
 }
@@ -350,7 +350,7 @@ async fn rig(pki: &Pki, objects: Fake, verbs: &'static [&'static str]) -> Rig {
         objects: Box::new(objects),
         transport: Transport {
             dialer: dialed.clone(),
-            kubelet: Arc::new(kubelet_client(pki.cluster_ca().trust(), &identity).unwrap()),
+            kubelet: Arc::new(kubelet_client(pki.server_ca().trust(), &identity).unwrap()),
             unauthenticated: Arc::new(unauthenticated),
         },
         rotation: AtomicUsize::new(0),

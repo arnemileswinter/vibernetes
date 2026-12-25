@@ -586,7 +586,8 @@ impl TestServer {
         let tls = Arc::new(
             Tls::new(
                 &serving,
-                pki.cluster_ca().trust(),
+                pki.server_ca().trust(),
+                pki.client_ca().trust(),
                 pki.front_proxy_ca().trust(),
             )
             .unwrap(),
@@ -659,7 +660,7 @@ impl TestServer {
     pub fn config(&self, credentials: Credentials) -> Config {
         Config::new(
             Server::parse(&self.url(), None).unwrap(),
-            self.pki.cluster_ca().trust().clone(),
+            self.pki.server_ca().trust().clone(),
             credentials,
         )
     }

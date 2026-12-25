@@ -100,8 +100,8 @@ vibernetes snapshot restore /backup/v8s.snap --data-dir=/var/lib/vibernetes.new
 Then make that directory the server's state directory and start the server.
 
 - `restore` refuses a directory that holds state, a file that does not match
-  its digest, and a directory that lacks one of `sealing.key`, `pki/ca.crt`,
-  `pki/ca.key`, `pki/front-proxy-ca.crt`, `pki/front-proxy-ca.key`,
+  its digest, and a directory that lacks one of `sealing.key`, `pki/server-ca.crt`,
+  `pki/server-ca.key`, `pki/client-ca.crt`, `pki/client-ca.key`, `pki/front-proxy-ca.crt`, `pki/front-proxy-ca.key`,
   `pki/sa.key`; it names the missing file.
 - The key files must be mode 0600: the server does not start on keys that
   group or others can read.
@@ -169,7 +169,7 @@ Algorithms: ECDSA P-384, TLS 1.3 only.
 
 | Certificate | Lifetime | Renewed |
 | --- | --- | --- |
-| Cluster CA, front-proxy CA (`pki/`) | 10 years | never |
+| Server CA, client CA, front-proxy CA (`pki/`) | 10 years | never; replaced by hand, see [Replacing an authority](#replacing-an-authority) |
 | Server-to-server CA (`peer/`) | 10 years | never |
 | API serving certificate | 90 days | at start, and every 72 days while the server runs |
 | API server's client certificate towards nodes | 90 days | the same |
@@ -195,10 +195,53 @@ logs `renewed`; open connections stay. A failed renewal is logged
 An agent that was off for longer than its client certificate lives joins again
 with a bootstrap token: give it a fresh token file.
 
-No command rotates an authority, the service-account key or `sealing.key`. The
-files accept sets (several certificates in `pki/ca.crt`, several keys in
-`pki/sa.key`), as [security.md § Rotation](security.md#rotation) describes; a
-procedure with commands does not exist.
+No command rotates the service-account key, `sealing.key` or the
+server-to-server CA. `pki/sa.key` accepts several keys, as
+[security.md § Rotation](security.md#rotation) describes; a procedure with
+commands does not exist for them.
+
+### Replacing an authority
+
+`vibernetes certificate rotate-ca <step> --authority=<server|client|front-proxy>`
+replaces one authority in three steps. No valid certificate is refused at any
+point: everyone trusts the successor before it signs, and the old authority
+stays trusted until its certificates are gone. Run each step on one server as
+the user the server runs as; it changes files in `<data-dir>/pki` only.
+
+After **every** step:
+
+1. Copy `<data-dir>/pki/` to every other control-plane server (owner only,
+   as it is).
+2. Restart the servers, one after the other.
+3. Restart every agent. An agent reads the cluster's authorities at start.
+
+| Step | What it changes | After the restarts |
+| --- | --- | --- |
+| `prepare` | Makes the successor. Its certificate is added to `<authority>.crt`, its key waits in `<authority>-next.key`. | Everyone trusts both. The old authority still signs. |
+| `activate` | The successor's key becomes `<authority>.key`; the old key is deleted. | The successor signs. Servers issue their certificates anew at start; an agent whose certificate is of the old authority asks for a new one at start. |
+| `finish` | Removes every other certificate from `<authority>.crt`. | Certificates of the old authority are refused. |
+
+Before `finish`, make sure nothing of the old authority is still in use:
+
+- Every agent was restarted after `activate` and logged
+  `client certificate renewed` (client authority) or
+  `serving certificate renewed` (server authority).
+- Kubeconfigs with client certificates you handed out were issued again
+  (client authority), and every kubeconfig and every `--ca-file` holds the
+  new server authority (server authority): take a new copy of
+  `admin.kubeconfig`, which names both from `prepare` on.
+- Join tokens made before `activate` carry the hash of the old server
+  authority. Make new ones after `activate`; `vibernetes token ca-hash
+  --ca-file=<data-dir>/pki/server-ca.crt` prints the new hash.
+- Extension API servers read the client and front-proxy authorities from
+  `kube-system/extension-apiserver-authentication`; restart those that do not
+  watch it.
+
+Pods are not restarted: `kube-root-ca.crt` follows the server authorities.
+A step can be repeated on another server only by copying the files; running
+`prepare` twice makes two different successors. If the old key is believed
+stolen, the three steps in a row with the restarts between them are the
+fastest way to end its use; until `finish` it still signs what everyone trusts.
 
 ## Tokens
 
@@ -381,7 +424,7 @@ or does not match the pin. The error in the line says which:
 
 - `… did not prove to belong to the pinned certificate authority`: the hash in
   the token file or `--ca-cert-hash` is not this cluster's. Compare with
-  `vibernetes token ca-hash --ca-file=<data-dir>/pki/ca.crt` on the server.
+  `vibernetes token ca-hash --ca-file=<data-dir>/pki/server-ca.crt` on the server.
 - A connection or certificate-name error: `--server` must be reachable on 6443
   and name the server as its certificate does (`--tls-san`).
 

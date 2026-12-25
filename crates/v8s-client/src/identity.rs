@@ -3,8 +3,15 @@
 //!
 //! The private key is written down before the request is filed, and the request is named
 //! after the key, so a process that restarts while waiting finds both again. A certificate
-//! is used only if it certifies that key, names this node and verifies under the cluster's
-//! authority.
+//! is used only if it certifies that key and names this node; the serving certificate
+//! must also verify under the cluster's server authority. The client certificate is for
+//! the server to verify: the node does not know the client authority before it is a
+//! client.
+//!
+//! The cluster has one authority for what is served and one for what clients present.
+//! Both are published, and a node keeps a copy of each: the server authorities to verify
+//! the API server with from the next start on, the client authorities to verify the
+//! callers of its own endpoint with.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -126,6 +133,17 @@ impl Issued {
         self.not_before <= now && now < self.not_after
     }
 
+    /// Whether the authority that signs today signed this one. The published
+    /// authorities name it first; a certificate of an authority that is being replaced
+    /// is renewed at once, so that the old authority can be retired.
+    pub(crate) fn is_current(&self, kind: Kind, authorities: &TrustBundle) -> bool {
+        let Some(issuing) = authorities.certificates().first() else {
+            return true;
+        };
+        TrustBundle::new([issuing.clone()])
+            .is_ok_and(|issuing| issuing.verify(&self.chain, kind.usage(), now()).is_ok())
+    }
+
     pub(crate) fn credentials(&self) -> Credentials {
         Credentials::Certificate {
             chain: self.chain.clone(),
@@ -204,8 +222,8 @@ fn exists(path: &Path) -> Result<bool, Error> {
     })
 }
 
-/// Checks that a chain is what this node asked for: its key, its name, the cluster's
-/// authority.
+/// Checks that a chain is what this node asked for: its key, its name and, for what
+/// it serves, the cluster's server authority.
 fn accept(
     chain: Vec<CertificateDer<'static>>,
     key: Arc<PrivateKey>,
@@ -225,9 +243,11 @@ fn accept(
     // Checked where it starts to be valid: its use begins now, and whether it has ended
     // is the caller's question.
     let at = at.clamp(info.not_before, info.not_after.max(info.not_before));
-    trust
-        .verify(&chain, kind.usage(), at)
-        .map_err(|e| e.to_string())?;
+    if kind == Kind::Serving {
+        trust
+            .verify(&chain, kind.usage(), at)
+            .map_err(|e| e.to_string())?;
+    }
     Ok(Issued {
         chain,
         key,
@@ -257,6 +277,88 @@ pub(crate) fn load(
             Ok(None)
         }
     }
+}
+
+/// Drops the stored certificate of `kind`.
+pub(crate) fn forget(dir: &Path, kind: Kind) {
+    let _ = std::fs::remove_file(dir.join(kind.file()));
+}
+
+/// Whether a node has joined from `dir` before: it holds a client certificate.
+pub(crate) fn is_member(dir: &Path) -> bool {
+    dir.join(Kind::Client.file()).is_file()
+}
+
+/// One of the two sets of authorities the cluster publishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Authorities {
+    /// Sign what the API server and the nodes serve.
+    Server,
+    /// Sign what clients present.
+    Client,
+}
+
+impl Authorities {
+    fn bundle(self) -> &'static str {
+        match self {
+            Self::Server => "kubernetes.io:kube-apiserver-serving:authorities",
+            Self::Client => "vibernetes.io:kube-apiserver-client:authorities",
+        }
+    }
+
+    pub(crate) const fn file(self) -> &'static str {
+        match self {
+            Self::Server => "ca.crt",
+            Self::Client => "client-ca.crt",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Bundle {
+    spec: BundleSpec,
+}
+
+#[derive(Deserialize)]
+struct BundleSpec {
+    #[serde(rename = "trustBundle")]
+    trust_bundle: String,
+}
+
+/// The authorities as the cluster publishes them now, kept in `dir` for the next start.
+/// Without an answer from the cluster: the copy an earlier start kept.
+pub(crate) async fn authorities(
+    client: &dyn Client,
+    dir: &Path,
+    which: Authorities,
+) -> Result<TrustBundle, JoinError> {
+    let path = dir.join(which.file());
+    let bundles = ResourceScope::all(GroupVersionResource::new(
+        "certificates.k8s.io",
+        "v1",
+        "clustertrustbundles",
+    ));
+    let published = match client.get(&bundles.object(which.bundle())).await {
+        Ok(object) => object
+            .decode::<Bundle>()
+            .map_err(|e| JoinError::Authorities(e.to_string())),
+        Err(status) => Err(JoinError::Api(status)),
+    };
+    let pem = match published {
+        Ok(bundle) => bundle.spec.trust_bundle.into_bytes(),
+        Err(error) if exists(&path)? => {
+            tracing::warn!(%error, path = %path.display(), "using the authorities kept earlier");
+            let kept = certificates_from_pem(&read(&path)?, &path)?;
+            return TrustBundle::new(kept).map_err(|e| Error::from(e).into());
+        }
+        Err(error) => return Err(error),
+    };
+    let origin = Path::new(which.bundle());
+    let trust = TrustBundle::new(certificates_from_pem(&pem, origin)?).map_err(Error::from)?;
+    if std::fs::read(&path).ok().as_deref() != Some(&pem[..]) {
+        write_private(&path, &pem)?;
+    }
+    Ok(trust)
 }
 
 fn store(dir: &Path, kind: Kind, issued: &Issued) -> Result<(), Error> {
@@ -489,6 +591,9 @@ pub struct Rotation {
     /// What to fall back on should the client certificate expire unrenewed.
     pub(crate) token: Option<Token>,
     pub(crate) serving: tokio::sync::watch::Sender<Option<ServingCertificate>>,
+    pub(crate) client_trust: TrustBundle,
+    /// The server authorities as published at this start, when the cluster answered.
+    pub(crate) server_trust: Option<TrustBundle>,
     /// The client of the node's network identity and its certificate.
     pub(crate) network: HttpClient,
     pub(crate) network_current: Issued,
@@ -519,6 +624,13 @@ impl Rotation {
     #[must_use]
     pub fn serving_file(&self) -> PathBuf {
         self.dir.join(Kind::Serving.file())
+    }
+
+    /// The cluster's client authorities as of this start: whom the node's own endpoint
+    /// lets in.
+    #[must_use]
+    pub fn client_trust(&self) -> &TrustBundle {
+        &self.client_trust
     }
 
     /// The serving certificate: absent until the first one is issued, which needs the
@@ -554,8 +666,11 @@ impl Rotation {
 
     async fn client_certificate(&self) {
         let mut current = self.current.clone();
+        let mut due = !current.is_current(Kind::Client, &self.client_trust);
         loop {
-            sleep_until(current.renewal()).await;
+            if !std::mem::take(&mut due) {
+                sleep_until(current.renewal()).await;
+            }
             // The old certificate stays in use and on disk until the new one is stored.
             current = self.renew(Kind::Client, Some(current.not_after)).await;
             self.client.set_credentials(current.credentials());
@@ -568,7 +683,12 @@ impl Rotation {
         let stored = load(&self.dir, Kind::Serving, &self.node, trust)
             .ok()
             .flatten()
-            .filter(|stored| stored.is_valid_at(now()) && now() < stored.renewal());
+            .filter(|stored| stored.is_valid_at(now()) && now() < stored.renewal())
+            .filter(|stored| {
+                self.server_trust
+                    .as_ref()
+                    .is_none_or(|published| stored.is_current(Kind::Serving, published))
+            });
         let mut current = match stored {
             Some(stored) => stored,
             None => self.renew(Kind::Serving, None).await,
@@ -586,8 +706,11 @@ impl Rotation {
 
     async fn network_certificate(&self) {
         let mut current = self.network_current.clone();
+        let mut due = !current.is_current(Kind::Network, &self.client_trust);
         loop {
-            sleep_until(current.renewal()).await;
+            if !std::mem::take(&mut due) {
+                sleep_until(current.renewal()).await;
+            }
             current = self.renew(Kind::Network, None).await;
             self.network.set_credentials(current.credentials());
             tracing::info!("network client certificate renewed");

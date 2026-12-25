@@ -62,14 +62,14 @@ fn unix(time: SystemTime) -> i64 {
 struct ServingCertificate(RwLock<Arc<CertifiedKey>>);
 
 impl ServingCertificate {
-    /// The chain ends with the cluster's authorities: a joining node that knows only
-    /// the pin of an authority's key takes the certificate from here.
+    /// The chain ends with the cluster's server authorities: a joining node that knows
+    /// only the pin of an authority's key takes the certificate from here.
     fn certified(
         identity: &Identity,
-        cluster: &TrustBundle,
+        authorities: &TrustBundle,
     ) -> Result<Arc<CertifiedKey>, TlsError> {
         let mut chain = vec![identity.certificate.clone()];
-        chain.extend(cluster.certificates().iter().cloned());
+        chain.extend(authorities.certificates().iter().cloned());
         Ok(Arc::new(certified_key(chain, &identity.private_key)?))
     }
 }
@@ -88,20 +88,23 @@ impl ResolvesServerCert for ServingCertificate {
 pub struct Tls {
     config: Arc<ServerConfig>,
     serving: Arc<ServingCertificate>,
+    /// The authorities of what is served, shown with it.
+    authorities: TrustBundle,
     cluster: TrustBundle,
     front_proxy: TrustBundle,
 }
 
 impl Tls {
-    /// `cluster` and `front_proxy` are the authorities whose client
-    /// certificates are accepted; a client may also present none.
+    /// `authorities` signed `serving`. `cluster` and `front_proxy` are the authorities
+    /// whose client certificates are accepted; a client may also present none.
     pub fn new(
         serving: &Identity,
+        authorities: &TrustBundle,
         cluster: &TrustBundle,
         front_proxy: &TrustBundle,
     ) -> Result<Self, TlsError> {
         let serving = Arc::new(ServingCertificate(RwLock::new(
-            ServingCertificate::certified(serving, cluster)?,
+            ServingCertificate::certified(serving, authorities)?,
         )));
         let accepted = TrustBundle::new(
             cluster
@@ -115,6 +118,7 @@ impl Tls {
         Ok(Self {
             config: Arc::new(config),
             serving,
+            authorities: authorities.clone(),
             cluster: cluster.clone(),
             front_proxy: front_proxy.clone(),
         })
@@ -126,7 +130,7 @@ impl Tls {
 
     /// Replaces the serving certificate for all handshakes from now on.
     pub fn rotate(&self, serving: &Identity) -> Result<(), TlsError> {
-        let certified = ServingCertificate::certified(serving, &self.cluster)?;
+        let certified = ServingCertificate::certified(serving, &self.authorities)?;
         *self
             .serving
             .0

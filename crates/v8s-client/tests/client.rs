@@ -457,7 +457,7 @@ async fn certificates_identify_the_client_and_are_replaced_without_restart() {
         };
         server
             .pki
-            .cluster_ca()
+            .client_ca()
             .issue_with_key(
                 &spec,
                 v8s_crypto::alg::KeyType::DEFAULT,
@@ -504,7 +504,7 @@ async fn a_kubeconfig_with_certificate_files_connects() {
     };
     let identity = server
         .pki
-        .cluster_ca()
+        .client_ca()
         .issue_with_key(
             &spec,
             v8s_crypto::alg::KeyType::DEFAULT,
@@ -514,7 +514,7 @@ async fn a_kubeconfig_with_certificate_files_connects() {
         .unwrap();
     write_private(
         &dir.0.join("ca.crt"),
-        server.pki.cluster_ca().trust_pem().as_bytes(),
+        server.pki.server_ca().trust_pem().as_bytes(),
     )
     .unwrap();
     write_private(

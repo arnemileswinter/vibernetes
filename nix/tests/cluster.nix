@@ -179,7 +179,7 @@ in
     start_all()
 
     with subtest("agent is told the certificate authority of the cluster"):
-        ca = "/var/lib/vibernetes/pki/ca.crt"
+        ca = "/var/lib/vibernetes/pki/server-ca.crt"
         server.wait_for_file(ca)
         pin = server.succeed(f"vibernetes token ca-hash --ca-file={ca}").strip()
         agent.wait_for_unit("multi-user.target")

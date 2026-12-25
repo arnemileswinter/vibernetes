@@ -53,7 +53,7 @@ pub fn pki(dir: &TempDir) -> Pki {
 
 pub fn client_config(pki: &Pki, identity: Option<&Identity>, alpn: &[&str]) -> ClientConfig {
     let identity = identity.map(|i| (vec![i.certificate.clone()], &i.private_key));
-    let mut config = v8s_crypto::tls::client_config(pki.cluster_ca().trust(), identity).unwrap();
+    let mut config = v8s_crypto::tls::client_config(pki.server_ca().trust(), identity).unwrap();
     config.alpn_protocols = alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
     config
 }

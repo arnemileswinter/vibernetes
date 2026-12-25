@@ -42,7 +42,7 @@ impl AuthenticationInfo {
     #[must_use]
     pub fn new(pki: &Pki, request_header: RequestHeaderConfig) -> Self {
         Self {
-            client_ca: pki.cluster_ca().trust_pem(),
+            client_ca: pki.client_ca().trust_pem(),
             request_header_ca: pki.front_proxy_ca().trust_pem(),
             request_header,
         }

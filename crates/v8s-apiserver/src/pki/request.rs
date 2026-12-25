@@ -9,7 +9,7 @@ use thiserror::Error;
 use v8s_crypto::cert::{CertError, Validity, inspect};
 use v8s_crypto::csr::{CertificateRequest, CsrError, ExtendedKeyUsage, KeyUsage};
 
-use super::{Authority, BACKDATE, pem_encode, unix};
+use super::{Authority, BACKDATE, Pki, pem_encode, unix};
 
 /// Certificates living shorter than this are not cut short by the backdating.
 const SHORT: Duration = Duration::from_secs(8 * 3600);
@@ -22,6 +22,11 @@ pub enum RequestError {
     Request(#[from] CsrError),
     #[error("unrecognized usage values: {0:?}")]
     Usages(Vec<String>),
+    #[error(
+        "usages must name exactly one of \"server auth\" and \"client auth\": a certificate \
+         is signed either for serving or for a client"
+    )]
+    Role,
     #[error("the signer has expired")]
     AuthorityExpired,
     #[error("failed to sign certificate: {0}")]
@@ -129,6 +134,27 @@ impl Authority {
     }
 }
 
+impl Pki {
+    /// Signs a request with the authority of the role its usages name: the server
+    /// authority for `server auth`, the client authority for `client auth`. A request
+    /// for both, or for neither, would pass in both roles and is refused.
+    pub fn sign_request(
+        &self,
+        request: &[u8],
+        usages_wanted: &[String],
+        ttl: Duration,
+        now: SystemTime,
+    ) -> Result<String, RequestError> {
+        let wants = |usage: &str| usages_wanted.iter().any(|wanted| wanted == usage);
+        let authority = match (wants("server auth"), wants("client auth")) {
+            (true, false) => self.server_ca(),
+            (false, true) => self.client_ca(),
+            _ => return Err(RequestError::Role),
+        };
+        authority.sign_request(request, usages_wanted, ttl, now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use v8s_crypto::alg::KeyType;
@@ -159,7 +185,7 @@ mod tests {
     fn a_signed_request_verifies_for_its_usage_and_lifetime() {
         let dir = TempDir::new();
         let pki = test_pki(&dir);
-        let ca = pki.cluster_ca();
+        let ca = pki.client_ca();
         let now = SystemTime::now();
         let at = unix(now);
 
@@ -196,18 +222,37 @@ mod tests {
         }
 
         let serving = request_pem("system:node:n1", &["n1".to_owned()]);
-        let pem = ca
-            .sign_request(
-                &serving,
-                &names(&["digital signature", "key encipherment", "server auth"]),
-                Duration::from_secs(3600),
-                now,
-            )
+        let server = names(&["digital signature", "key encipherment", "server auth"]);
+        let pem = pki
+            .sign_request(&serving, &server, Duration::from_secs(3600), now)
             .unwrap();
-        let certificate = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
-        ca.trust()
-            .verify(&[certificate], Usage::Server, at)
+        let certificate = [CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()];
+        pki.server_ca()
+            .trust()
+            .verify(&certificate, Usage::Server, at)
             .unwrap();
+        for usage in [Usage::Server, Usage::Client] {
+            assert!(ca.trust().verify(&certificate, usage, at).is_err());
+        }
+
+        // The usages choose the authority, and must choose one.
+        let pem = pki
+            .sign_request(&request, &client, Duration::from_secs(3600), now)
+            .unwrap();
+        let certificate = [CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()];
+        ca.trust().verify(&certificate, Usage::Client, at).unwrap();
+        for usage in [Usage::Server, Usage::Client] {
+            let trust = pki.server_ca().trust();
+            assert!(trust.verify(&certificate, usage, at).is_err());
+        }
+        for usages in [
+            &["digital signature", "server auth", "client auth"][..],
+            &["digital signature"],
+            &[],
+        ] {
+            let refused = pki.sign_request(&request, &names(usages), Duration::from_secs(600), now);
+            assert!(matches!(refused, Err(RequestError::Role)), "{usages:?}");
+        }
 
         // Beyond the authority there is nothing to issue.
         let long = ca

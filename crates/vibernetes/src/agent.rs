@@ -13,7 +13,7 @@ use tracing::{info, warn};
 use v8s_api::client::{Client, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_client::{HttpClient, Join, JoinError, JoinToken, Joined, Server, load_kubeconfig};
-use v8s_crypto::cert::{CaPin, TrustBundle};
+use v8s_crypto::cert::CaPin;
 use v8s_node::network::Cidr;
 use v8s_node::{Policies, Reserved};
 
@@ -376,7 +376,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 let _ = serving.send(node::KubeletServing {
                     certificate: file.clone(),
                     key: file,
-                    client_trust: TrustBundle::new(joined.client.trust().certificates().to_vec())?,
+                    client_trust: joined.rotation.client_trust().clone(),
                     issued: Box::pin(async move {
                         let _ = issued.wait_for(Option::is_some).await;
                     }),

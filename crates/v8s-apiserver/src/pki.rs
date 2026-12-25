@@ -5,15 +5,21 @@
 //!
 //! Files in the PKI directory, all PEM:
 //!
-//! - `ca.key`, `front-proxy-ca.key`: the PKCS#8 key of the issuing authority.
-//! - `ca.crt`, `front-proxy-ca.crt`: every trusted authority certificate. The
-//!   one belonging to the key issues; the others are still (or already)
-//!   trusted while an authority is replaced.
+//! - `server-ca.key`, `client-ca.key`, `front-proxy-ca.key`: the PKCS#8 key of
+//!   the issuing authority. The server authority signs what is served: the API
+//!   server's and the nodes' serving certificates. The client authority signs
+//!   what is presented: every client certificate. Neither is trusted in the
+//!   other's role, so a serving certificate never passes as a client's.
+//! - `server-ca.crt`, `client-ca.crt`, `front-proxy-ca.crt`: every trusted
+//!   authority certificate. The one belonging to the key issues; the others are
+//!   still (or already) trusted while an authority is replaced.
 //! - `sa.key`: PKCS#8 service-account keys. The first signs tokens; all verify.
 //!
 //! PKCS#8 names the algorithm of each key, so the files stay readable when
 //! the configured key type changes.
 
+pub mod published;
+pub mod replace;
 mod request;
 
 use std::fs;
@@ -57,7 +63,10 @@ pub const LEAF_LIFETIME: Duration = Duration::from_secs(90 * 86400);
 /// Certificates are valid from slightly in the past to tolerate clock skew.
 const BACKDATE: i64 = 300;
 
-const CLUSTER_CA: (&str, &str) = ("ca", "vibernetes-ca");
+const SERVER_CA: (&str, &str) = ("server-ca", "vibernetes-server-ca");
+const CLIENT_CA: (&str, &str) = ("client-ca", "vibernetes-client-ca");
+/// What a directory made before the authority was split in two holds.
+const SINGLE_AUTHORITY: [&str; 2] = ["ca.key", "ca.crt"];
 const FRONT_PROXY_CA: (&str, &str) = ("front-proxy-ca", "vibernetes-front-proxy-ca");
 const SERVICE_ACCOUNT_KEYS: &str = "sa.key";
 
@@ -73,6 +82,11 @@ pub enum PkiError {
     Incomplete(PathBuf),
     #[error("{path}: {reason}")]
     Invalid { path: PathBuf, reason: &'static str },
+    #[error(
+        "{0} is of a layout with one authority for serving and client certificates, which \
+         this version does not read: set the cluster up anew"
+    )]
+    SingleAuthority(PathBuf),
     #[error("{path}: {source}")]
     Key { path: PathBuf, source: KeyError },
     #[error(transparent)]
@@ -81,6 +95,10 @@ pub enum PkiError {
     Generate(#[from] KeyError),
     #[error("certificate authority has expired")]
     AuthorityExpired,
+    #[error("{0} holds a successor that is not active yet: activate it first")]
+    SuccessorWaits(PathBuf),
+    #[error("{0} does not exist: no successor was prepared")]
+    NoSuccessor(PathBuf),
     #[error("system random generator failed")]
     Random,
 }
@@ -103,7 +121,7 @@ static AUTHORITY_EXPIRY: GaugeVec<1> = GaugeVec::new(
     "vibernetes_certificate_authority_expiration_seconds",
     "Seconds until the certificate of a certificate authority of this server expires.",
     ["authority"],
-    2,
+    3,
     (),
 );
 
@@ -219,10 +237,12 @@ impl Authority {
                 if issuer.not_after() <= unix(now) {
                     return Err(PkiError::AuthorityExpired);
                 }
-                Ok(Self {
-                    issuer,
-                    trust: TrustBundle::new(certificates)?,
-                })
+                // The issuing authority comes first, so that who reads the bundle knows
+                // which one new certificates chain to.
+                let issuing = issuer.certificate().clone();
+                let others = certificates.into_iter().filter(|c| *c != issuing);
+                let trust = TrustBundle::new(std::iter::once(issuing.clone()).chain(others))?;
+                Ok(Self { issuer, trust })
             }
         }
     }
@@ -295,7 +315,8 @@ impl Authority {
 
 pub struct Pki {
     config: PkiConfig,
-    cluster_ca: Authority,
+    server_ca: Authority,
+    client_ca: Authority,
     front_proxy_ca: Authority,
     service_account_keys: Vec<Arc<PrivateKey>>,
 }
@@ -304,7 +325,14 @@ impl Pki {
     /// Loads the authorities from `config.dir`, creating whatever a first start lacks.
     pub fn load_or_create(config: PkiConfig, now: SystemTime) -> Result<Self, PkiError> {
         ensure_private_dir(&config.dir)?;
-        let cluster_ca = Authority::load_or_create(&config.dir, CLUSTER_CA, config.key_type, now)?;
+        for file in SINGLE_AUTHORITY {
+            let path = config.dir.join(file);
+            if path.try_exists().map_err(io_error(&path))? {
+                return Err(PkiError::SingleAuthority(path));
+            }
+        }
+        let server_ca = Authority::load_or_create(&config.dir, SERVER_CA, config.key_type, now)?;
+        let client_ca = Authority::load_or_create(&config.dir, CLIENT_CA, config.key_type, now)?;
         let front_proxy_ca =
             Authority::load_or_create(&config.dir, FRONT_PROXY_CA, config.key_type, now)?;
         let sa_path = config.dir.join(SERVICE_ACCOUNT_KEYS);
@@ -327,15 +355,22 @@ impl Pki {
         };
         Ok(Self {
             config,
-            cluster_ca,
+            server_ca,
+            client_ca,
             front_proxy_ca,
             service_account_keys,
         })
     }
 
-    /// Signs client certificates and the serving certificates of server and nodes.
-    pub fn cluster_ca(&self) -> &Authority {
-        &self.cluster_ca
+    /// Signs the serving certificates of server and nodes; what clients verify a server
+    /// with.
+    pub fn server_ca(&self) -> &Authority {
+        &self.server_ca
+    }
+
+    /// Signs client certificates; what a server verifies a client with.
+    pub fn client_ca(&self) -> &Authority {
+        &self.client_ca
     }
 
     /// Signs only the identity the server uses towards aggregated API servers.
@@ -387,7 +422,7 @@ impl Pki {
             dns_names: &dns_names,
             ip_addresses: &ip_addresses,
         };
-        self.cluster_ca
+        self.server_ca
             .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
     }
 
@@ -395,7 +430,7 @@ impl Pki {
     /// that user may do on their node.
     pub fn issue_kubelet_client(&self, now: SystemTime) -> Result<Identity, PkiError> {
         let spec = client(KUBELET_CLIENT, None);
-        self.cluster_ca
+        self.client_ca
             .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
     }
 
@@ -410,7 +445,7 @@ impl Pki {
         let user = format!("system:node:{node_name}");
         let dns_names = [node_name.to_owned()];
         let spec = node_serving(&user, &dns_names, ip_addresses);
-        self.cluster_ca
+        self.server_ca
             .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
     }
 
@@ -419,17 +454,20 @@ impl Pki {
     /// the operator's rotation.
     pub fn observe_authorities(&self, now: SystemTime) -> (&'static str, Duration) {
         let authorities = [
-            ("cluster", self.cluster_ca.remaining(now)),
+            ("server", self.server_ca.remaining(now)),
+            ("client", self.client_ca.remaining(now)),
             ("front-proxy", self.front_proxy_ca.remaining(now)),
         ];
         for (name, remaining) in authorities {
             AUTHORITY_EXPIRY.with(&[name]).set(remaining.as_secs_f64());
         }
-        if authorities[0].1 <= authorities[1].1 {
-            authorities[0]
-        } else {
-            authorities[1]
+        let mut soonest = authorities[0];
+        for authority in authorities {
+            if authority.1 < soonest.1 {
+                soonest = authority;
+            }
         }
+        soonest
     }
 
     pub fn issue_front_proxy_client(&self, now: SystemTime) -> Result<Identity, PkiError> {
@@ -443,11 +481,11 @@ impl Pki {
     pub fn admin_kubeconfig(&self, server: &str, now: SystemTime) -> Result<String, PkiError> {
         let spec = client(ADMIN_USER, Some(ADMIN_GROUP));
         let admin =
-            self.cluster_ca
+            self.client_ca
                 .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)?;
         Ok(kubeconfig(
             server,
-            &self.cluster_ca.trust_pem(),
+            &self.server_ca.trust_pem(),
             &admin.certificate_pem(),
             &admin.private_key_pem(),
         ))
@@ -660,11 +698,13 @@ pub(crate) mod tests {
         assert_eq!(
             names,
             [
-                "ca.crt",
-                "ca.key",
+                "client-ca.crt",
+                "client-ca.key",
                 "front-proxy-ca.crt",
                 "front-proxy-ca.key",
-                "sa.key"
+                "sa.key",
+                "server-ca.crt",
+                "server-ca.key"
             ]
         );
         for name in &names {
@@ -672,18 +712,26 @@ pub(crate) mod tests {
         }
         let second = test_pki(&dir);
         assert_eq!(
-            first.cluster_ca().certificate(),
-            second.cluster_ca().certificate()
+            first.server_ca().certificate(),
+            second.server_ca().certificate()
+        );
+        assert_eq!(
+            first.client_ca().certificate(),
+            second.client_ca().certificate()
         );
         assert_eq!(
             first.front_proxy_ca().certificate(),
             second.front_proxy_ca().certificate()
         );
         assert_eq!(first.service_account_keys(), second.service_account_keys());
-        assert_ne!(
-            first.cluster_ca().certificate(),
-            first.front_proxy_ca().certificate()
-        );
+        let authorities = [
+            first.server_ca().certificate(),
+            first.client_ca().certificate(),
+            first.front_proxy_ca().certificate(),
+        ];
+        assert_ne!(authorities[0], authorities[1]);
+        assert_ne!(authorities[0], authorities[2]);
+        assert_ne!(authorities[1], authorities[2]);
         assert_eq!(
             first.service_account_signing_key().key_type(),
             KeyType::DEFAULT
@@ -691,23 +739,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn serving_certificate_chains_to_the_cluster_ca_only() {
+    fn serving_certificate_chains_to_the_server_authority_only() {
         let dir = TempDir::new();
         let pki = test_pki(&dir);
         let now = SystemTime::now();
         let chain = [pki.issue_serving(now).unwrap().certificate];
-        pki.cluster_ca()
+        pki.server_ca()
             .trust()
             .verify(&chain, Usage::Server, unix(now))
             .unwrap();
+        for other in [pki.client_ca(), pki.front_proxy_ca()] {
+            for usage in [Usage::Server, Usage::Client] {
+                assert!(other.trust().verify(&chain, usage, unix(now)).is_err());
+            }
+        }
         assert!(
-            pki.front_proxy_ca()
-                .trust()
-                .verify(&chain, Usage::Server, unix(now))
-                .is_err()
-        );
-        assert!(
-            pki.cluster_ca()
+            pki.server_ca()
                 .trust()
                 .verify(&chain, Usage::Client, unix(now))
                 .is_err()
@@ -746,12 +793,12 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let now = SystemTime::now();
         let pki = Pki::load_or_create(config(&dir), now).unwrap();
-        let ca = inspect(pki.cluster_ca().certificate()).unwrap();
+        let ca = inspect(pki.client_ca().certificate()).unwrap();
         assert_eq!(ca.not_after, unix(now) + 10 * 365 * 86400);
 
         let century = Duration::from_secs(100 * 365 * 86400);
         let long = pki
-            .cluster_ca()
+            .client_ca()
             .issue_with_key(&client("someone", None), KeyType::DEFAULT, century, now)
             .unwrap();
         assert_eq!(inspect(&long.certificate).unwrap().not_after, ca.not_after);
@@ -777,12 +824,28 @@ pub(crate) mod tests {
             .trust()
             .verify(&proxy, Usage::Client, unix(now))
             .unwrap();
-        assert!(
-            pki.cluster_ca()
-                .trust()
-                .verify(&proxy, Usage::Client, unix(now))
-                .is_err()
-        );
+        let kubelet_client = [pki.issue_kubelet_client(now).unwrap().certificate];
+        pki.client_ca()
+            .trust()
+            .verify(&kubelet_client, Usage::Client, unix(now))
+            .unwrap();
+        for other in [pki.client_ca(), pki.server_ca()] {
+            assert!(
+                other
+                    .trust()
+                    .verify(&proxy, Usage::Client, unix(now))
+                    .is_err()
+            );
+        }
+        // What the client authority signs is nothing a server is verified with.
+        for usage in [Usage::Server, Usage::Client] {
+            assert!(
+                pki.server_ca()
+                    .trust()
+                    .verify(&kubelet_client, usage, unix(now))
+                    .is_err()
+            );
+        }
         let info = inspect(&proxy[0]).unwrap();
         assert_eq!(info.common_name.as_deref(), Some(FRONT_PROXY_CLIENT));
         assert!(info.organizations.is_empty());
@@ -805,10 +868,10 @@ pub(crate) mod tests {
         assert!(text.contains("    server: \"https://127.0.0.1:6443\"\n"));
         assert_eq!(
             field("certificate-authority-data"),
-            pki.cluster_ca().trust_pem().as_bytes()
+            pki.server_ca().trust_pem().as_bytes()
         );
         let cert = CertificateDer::from_pem_slice(&field("client-certificate-data")).unwrap();
-        pki.cluster_ca()
+        pki.client_ca()
             .trust()
             .verify(std::slice::from_ref(&cert), Usage::Client, unix(now))
             .unwrap();
@@ -836,10 +899,10 @@ pub(crate) mod tests {
             let public = PublicKey::from_spki(node_key.public_key().spki()).unwrap();
 
             let cert = pki
-                .cluster_ca()
+                .client_ca()
                 .issue(&node_client("system:node:n1"), &public, HOUR, now)
                 .unwrap();
-            pki.cluster_ca()
+            pki.client_ca()
                 .trust()
                 .verify(std::slice::from_ref(&cert), Usage::Client, unix(now))
                 .unwrap();
@@ -850,8 +913,8 @@ pub(crate) mod tests {
             let dns = ["n1".to_owned()];
             let ips = ["192.0.2.10".parse().unwrap()];
             let spec = node_serving("system:node:n1", &dns, &ips);
-            let cert = pki.cluster_ca().issue(&spec, &public, HOUR, now).unwrap();
-            pki.cluster_ca()
+            let cert = pki.server_ca().issue(&spec, &public, HOUR, now).unwrap();
+            pki.server_ca()
                 .trust()
                 .verify(&[cert], Usage::Server, unix(now))
                 .unwrap();
@@ -867,7 +930,7 @@ pub(crate) mod tests {
         let old_sa = old.service_account_signing_key().public_key().clone();
         let pki_dir = dir.0.join("pki");
 
-        // Replace the cluster authority and the token key with Ed25519 ones,
+        // Replace the server authority and the token key with Ed25519 ones,
         // keeping the old certificate and key in the files.
         let other_dir = TempDir::new();
         let new = Pki::load_or_create(
@@ -879,29 +942,41 @@ pub(crate) mod tests {
             now,
         )
         .unwrap();
-        fs::copy(other_dir.0.join("pki/ca.key"), pki_dir.join("ca.key")).unwrap();
-        let bundle = new.cluster_ca().trust_pem() + &old.cluster_ca().trust_pem();
-        write_private(&pki_dir.join("ca.crt"), bundle.as_bytes()).unwrap();
+        fs::copy(
+            other_dir.0.join("pki/server-ca.key"),
+            pki_dir.join("server-ca.key"),
+        )
+        .unwrap();
+        let bundle = new.server_ca().trust_pem() + &old.server_ca().trust_pem();
+        write_private(&pki_dir.join("server-ca.crt"), bundle.as_bytes()).unwrap();
         let keys = private_key_pem(&new.service_account_signing_key())
             + &private_key_pem(&old.service_account_signing_key());
         write_private(&pki_dir.join("sa.key"), keys.as_bytes()).unwrap();
 
         let rotated = test_pki(&dir);
         assert_eq!(
-            rotated.cluster_ca().certificate(),
-            new.cluster_ca().certificate()
+            rotated.server_ca().certificate(),
+            new.server_ca().certificate()
         );
-        assert_eq!(rotated.cluster_ca().trust().certificates().len(), 2);
+        assert_eq!(rotated.server_ca().trust().certificates().len(), 2);
+        // Whatever the order in the file, the issuing authority leads the bundle.
+        let reordered = old.server_ca().trust_pem() + &new.server_ca().trust_pem();
+        write_private(&pki_dir.join("server-ca.crt"), reordered.as_bytes()).unwrap();
+        let leading = test_pki(&dir);
+        assert_eq!(
+            &leading.server_ca().trust().certificates()[0],
+            new.server_ca().certificate()
+        );
         let new_leaf = [rotated.issue_serving(now).unwrap().certificate];
         for leaf in [&old_leaf, &new_leaf] {
             rotated
-                .cluster_ca()
+                .server_ca()
                 .trust()
                 .verify(leaf, Usage::Server, unix(now))
                 .unwrap();
         }
         assert!(
-            old.cluster_ca()
+            old.server_ca()
                 .trust()
                 .verify(&new_leaf, Usage::Server, unix(now))
                 .is_err()
@@ -921,7 +996,7 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         test_pki(&dir);
         let pki_dir = dir.0.join("pki");
-        let key = pki_dir.join("ca.key");
+        let key = pki_dir.join("client-ca.key");
         let load = || {
             Pki::load_or_create(config(&dir), SystemTime::now())
                 .err()
@@ -939,17 +1014,25 @@ pub(crate) mod tests {
         // A certificate that belongs to another key.
         let other = TempDir::new();
         test_pki(&other);
-        fs::copy(other.0.join("pki/ca.crt"), pki_dir.join("ca.crt")).unwrap();
+        fs::copy(
+            other.0.join("pki/client-ca.crt"),
+            pki_dir.join("client-ca.crt"),
+        )
+        .unwrap();
         assert!(matches!(load(), PkiError::Invalid { reason, .. } if reason.contains("belongs")));
 
-        fs::write(pki_dir.join("ca.crt"), "garbage").unwrap();
+        fs::write(pki_dir.join("client-ca.crt"), "garbage").unwrap();
         assert!(matches!(load(), PkiError::Invalid { reason, .. } if reason.contains("belongs")));
 
-        fs::remove_file(pki_dir.join("ca.crt")).unwrap();
+        fs::remove_file(pki_dir.join("client-ca.crt")).unwrap();
         assert!(matches!(load(), PkiError::Incomplete(p) if p == key));
 
-        fs::copy(other.0.join("pki/ca.crt"), pki_dir.join("ca.crt")).unwrap();
-        fs::copy(other.0.join("pki/ca.key"), &key).unwrap();
+        fs::copy(
+            other.0.join("pki/client-ca.crt"),
+            pki_dir.join("client-ca.crt"),
+        )
+        .unwrap();
+        fs::copy(other.0.join("pki/client-ca.key"), &key).unwrap();
         fs::write(pki_dir.join("sa.key"), "garbage").unwrap();
         assert!(matches!(
             load(),
@@ -963,6 +1046,24 @@ pub(crate) mod tests {
         assert!(
             matches!(load(), PkiError::Invalid { reason, .. } if reason.contains("exactly one"))
         );
+    }
+
+    #[test]
+    fn a_directory_with_a_single_authority_is_refused() {
+        for file in SINGLE_AUTHORITY {
+            let dir = TempDir::new();
+            let pki_dir = dir.0.join("pki");
+            fs::DirBuilder::new().mode(0o700).create(&pki_dir).unwrap();
+            let old = pki_dir.join(file);
+            fs::write(&old, "anything").unwrap();
+            let refused = Pki::load_or_create(config(&dir), SystemTime::now())
+                .err()
+                .unwrap();
+            assert!(matches!(&refused, PkiError::SingleAuthority(p) if *p == old));
+            assert!(refused.to_string().contains("set the cluster up anew"));
+            // Nothing was created next to it.
+            assert_eq!(fs::read_dir(&pki_dir).unwrap().count(), 1);
+        }
     }
 
     #[test]

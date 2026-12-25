@@ -16,17 +16,17 @@ use rustls_pki_types::CertificateDer;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use v8s_api::status::Status;
-use v8s_crypto::cert::{CaPin, TrustBundle};
+use v8s_crypto::cert::{CaPin, TrustBundle, Usage};
 use v8s_crypto::tls::pinned_client_config;
 
 use crate::config::{
     Config, Credentials, Error, Server, Servers, Token, certificates_from_pem, read,
 };
 use crate::http::HttpClient;
-use crate::identity::{self, Kind, Node, Rotation};
+use crate::identity::{self, Authorities, Kind, Node, Rotation};
 use crate::servers;
 
-const AUTHORITY_FILE: &str = "ca.crt";
+const AUTHORITY_FILE: &str = Authorities::Server.file();
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +59,8 @@ pub enum JoinError {
     },
     #[error("the issued certificate is not usable: {0}")]
     Issued(String),
+    #[error("the cluster's published authorities are not usable: {0}")]
+    Authorities(String),
 }
 
 /// A bootstrap token and, optionally, the pin of the authority of the cluster it is for.
@@ -147,7 +149,8 @@ pub struct Joined {
     /// may not, and write nothing but events.
     pub network_client: HttpClient,
     pub rotation: Rotation,
-    /// The cluster's authority, as PEM, for whatever else must verify the API server.
+    /// The cluster's server authorities, as PEM, for whatever else must verify the API
+    /// server.
     pub authority_file: PathBuf,
 }
 
@@ -209,7 +212,9 @@ impl Join {
             .as_ref()
             .or_else(|| self.token.as_ref().and_then(|token| token.pin.as_ref()));
         match pin {
-            // What an earlier join authenticated stays authenticated.
+            // What an earlier join authenticated stays authenticated, and so does what a
+            // member was told since: the pin names the authority of the day it joined.
+            _ if !stored.is_empty() && identity::is_member(&self.dir) => Ok(stored),
             None if !stored.is_empty() => Ok(stored),
             None => Err(JoinError::NoTrust),
             Some(pin) if stored.iter().any(|certificate| pin.matches(certificate)) => Ok(stored),
@@ -245,6 +250,7 @@ impl Join {
         {
             identity::write_private(&authority_file, pem.as_bytes())?;
         }
+        let from_file = self.ca_file.is_some();
         let authority_file = self.ca_file.clone().unwrap_or(authority_file);
         let trust = TrustBundle::new(authority).map_err(Error::from)?;
 
@@ -266,6 +272,7 @@ impl Join {
         let mut config = Config::new(first.clone(), trust.clone(), credentials);
         config.servers = Some(known.clone());
         let client = HttpClient::new(config)?;
+        let fresh = stored.is_none();
         let current = match stored {
             Some(stored) => stored,
             None => {
@@ -277,13 +284,60 @@ impl Join {
                 issued
             }
         };
+        // The first use of a new certificate shows whether the cluster accepts it; one
+        // it does not accept is not kept, so that the next attempt asks again.
+        let client_trust = identity::authorities(&client, &self.dir, Authorities::Client)
+            .await
+            .and_then(|trust| {
+                let chain = &current.chain[..];
+                match trust.verify(chain, Usage::Client, identity::now()) {
+                    Err(error) if fresh => Err(JoinError::Issued(error.to_string())),
+                    _ => Ok(trust),
+                }
+            });
+        let client_trust = match client_trust {
+            Ok(trust) => trust,
+            Err(error) if fresh => {
+                identity::forget(&self.dir, Kind::Client);
+                return Err(JoinError::Issued(format!(
+                    "the cluster does not accept it: {error}"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
+        // Read at the next start: an authority that is being replaced is trusted before
+        // anything is signed by it. An authority file the operator gave is the operator's
+        // to keep current.
+        let server_trust = if from_file {
+            None
+        } else {
+            match identity::authorities(&client, &self.dir, Authorities::Server).await {
+                Ok(trust) => Some(trust),
+                Err(error) => {
+                    tracing::warn!(%error, "the server authorities were not refreshed");
+                    None
+                }
+            }
+        };
         // Asked for as the node: only a node is given the network identity of its name.
         let stored = identity::load(&self.dir, Kind::Network, &node, &trust)?
             .filter(|stored| stored.is_valid_at(identity::now()));
         let network_current = match stored {
             Some(stored) => stored,
             None => {
-                identity::request(&client, &self.dir, Kind::Network, &node, client.trust()).await?
+                let issued =
+                    identity::request(&client, &self.dir, Kind::Network, &node, client.trust())
+                        .await?;
+                // As with the node's own: one the cluster does not accept is not kept.
+                if let Err(error) =
+                    client_trust.verify(&issued.chain[..], Usage::Client, identity::now())
+                {
+                    identity::forget(&self.dir, Kind::Network);
+                    return Err(JoinError::Issued(format!(
+                        "the cluster does not accept it: {error}"
+                    )));
+                }
+                issued
             }
         };
         let mut config = Config::new(first, trust, network_current.credentials());
@@ -296,6 +350,8 @@ impl Join {
                 named,
                 network,
                 network_current,
+                client_trust,
+                server_trust,
                 client: client.clone(),
                 dir: self.dir,
                 node,

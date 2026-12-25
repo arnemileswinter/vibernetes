@@ -3,6 +3,7 @@
 mod address;
 mod admission;
 mod agent;
+mod authority;
 mod certificates;
 mod cluster_dns;
 mod controllers;
@@ -32,6 +33,7 @@ commands:
   agent      run a worker node
   token      manage the tokens nodes join with
   snapshot   back up a running server, or restore a backup
+  certificate replace a certificate authority of the cluster
   member     list or remove the servers of a replicated control plane
   uninstall  take a stopped node off this machine
   version    print the version
@@ -45,6 +47,7 @@ fn main() -> ExitCode {
         Some("agent") => agent::main(args),
         Some("token") => token::main(args),
         Some("snapshot") => snapshot::main(args),
+        Some("certificate") => authority::main(args),
         Some("member") => members::main(args),
         Some("uninstall") => uninstall::main(args),
         Some("version" | "--version") => {

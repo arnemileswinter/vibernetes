@@ -22,7 +22,8 @@ impl v8s_controllers::certificates::Pki for ClusterPki {
         })
     }
 
-    /// Every built-in signer is the cluster's authority.
+    /// Every built-in signer is one of the cluster's two authorities: which, the usages
+    /// say.
     fn sign(
         &self,
         _signer_name: &str,
@@ -33,7 +34,6 @@ impl v8s_controllers::certificates::Pki for ClusterPki {
     ) -> Result<Vec<u8>, String> {
         let now = u64::try_from(now.as_second()).map_err(|e| e.to_string())?;
         self.0
-            .cluster_ca()
             .sign_request(request, usages, ttl, UNIX_EPOCH + Duration::from_secs(now))
             .map(String::into_bytes)
             .map_err(|e| e.to_string())

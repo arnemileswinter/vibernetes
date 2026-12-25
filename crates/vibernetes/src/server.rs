@@ -29,7 +29,9 @@ use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::limits::RequestLimits;
 use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
 use v8s_apiserver::openapi::OpenApi;
-use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, LEAF_LIFETIME, Pki, PkiConfig, write_private};
+use v8s_apiserver::pki::{
+    FRONT_PROXY_CLIENT, LEAF_LIFETIME, Pki, PkiConfig, published, write_private,
+};
 use v8s_apiserver::registry::strategy::admissionregistration::set_expression_check;
 use v8s_apiserver::registry::{Registry, ServiceNetwork, Tokens};
 use v8s_apiserver::resource_metrics::{Kubelets, ResourceMetrics};
@@ -509,7 +511,7 @@ async fn own_node(
             kubelet_serving: Some(Box::pin(std::future::ready(node::KubeletServing {
                 certificate: file.clone(),
                 key: file.clone(),
-                client_trust: pki.cluster_ca().trust().clone(),
+                client_trust: pki.client_ca().trust().clone(),
                 issued: Box::pin(std::future::ready(())),
             }))),
             pod_manifest_path: options.pod_manifest_path.clone(),
@@ -639,7 +641,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
     write_private(&dir.join("admin.kubeconfig"), kubeconfig.as_bytes())?;
     let tls = Arc::new(Tls::new(
         &pki.issue_serving(now)?,
-        pki.cluster_ca().trust(),
+        pki.server_ca().trust(),
+        pki.client_ca().trust(),
         pki.front_proxy_ca().trust(),
     )?);
 
@@ -750,6 +753,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         &AuthenticationInfo::new(&pki, front_proxy.clone()),
     )
     .await?;
+    published::reconcile(&registry, &pki).await?;
     let custom = Arc::new(
         CustomResources::new(registry.clone())
             .with_converters(Arc::new(WebhookConverters::new(resolver)))
@@ -763,7 +767,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         async move { custom.run().await }
     });
     let (kubelet, kubelet_identity) =
-        renewable_kubelet_client(pki.cluster_ca().trust(), &pki.issue_kubelet_client(now)?)?;
+        renewable_kubelet_client(pki.server_ca().trust(), &pki.issue_kubelet_client(now)?)?;
     let resource_metrics = ResourceMetrics::new(registry.clone());
     let kubelets: Arc<dyn Kubelets> = Arc::new(Streaming::new(
         registry.clone(),
@@ -870,7 +874,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let own_url = format!("https://127.0.0.1:{}", options.secure_port);
     let endpoint = controllers::Endpoint {
         server: Server::parse(&own_url, None)?,
-        trust: pki.cluster_ca().trust().clone(),
+        trust: pki.server_ca().trust().clone(),
     };
     let flow_objects = registry.clone();
     let settings = controllers::Settings {
@@ -880,7 +884,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         endpoint,
         service_cidr,
         cluster_cidr,
-        root_ca: pki.cluster_ca().trust_pem().into(),
+        root_ca: pki.server_ca().trust_pem().into(),
         pki: pki.clone(),
         api_server_names,
         informer_sync,

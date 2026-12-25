@@ -533,6 +533,11 @@ const SYSTEM_BUNDLES: [&str; 6] = [
     "/etc/ssl/cert.pem",
 ];
 
+/// The value of the object identifier 1.3.6.1.5.5.7.3.1.
+const ID_KP_SERVER_AUTH: &[u8] = &[43, 6, 1, 5, 5, 7, 3, 1];
+/// The value of the object identifier 1.3.6.1.5.5.7.3.2.
+const ID_KP_CLIENT_AUTH: &[u8] = &[43, 6, 1, 5, 5, 7, 3, 2];
+
 /// The authorities trusted for one purpose. A bundle holds several while an
 /// authority is being replaced.
 #[derive(Debug, Clone)]
@@ -579,7 +584,8 @@ impl TrustBundle {
     }
 
     /// Verifies that `chain` (leaf first) leads to an authority of the
-    /// bundle, is valid at `now` and permits `usage`.
+    /// bundle, is valid at `now` and names `usage`. A certificate that names no
+    /// usage at all is good for none here.
     pub fn verify(
         &self,
         chain: &[CertificateDer<'_>],
@@ -596,10 +602,10 @@ impl TrustBundle {
         let now = UnixTime::since_unix_epoch(std::time::Duration::from_secs(
             u64::try_from(now).unwrap_or(0),
         ));
-        let usage = match usage {
-            Usage::Client => KeyUsage::client_auth(),
-            Usage::Server => KeyUsage::server_auth(),
-        };
+        let usage = KeyUsage::required(match usage {
+            Usage::Client => ID_KP_CLIENT_AUTH,
+            Usage::Server => ID_KP_SERVER_AUTH,
+        });
         end_entity
             .verify_for_usage(
                 webpki::ALL_VERIFICATION_ALGS,
@@ -729,6 +735,23 @@ mod tests {
                     .verify(std::slice::from_ref(&client), Usage::Client, NOW)
                     .unwrap();
                 assert!(trust.verify(&[client], Usage::Server, NOW).is_err());
+
+                // A certificate that names no usage is neither a client's nor a server's.
+                let unnamed = issuer
+                    .issue_for_request(
+                        &request(&key, &[], &[]),
+                        &[KeyUsageBit::DigitalSignature],
+                        &[],
+                        window,
+                    )
+                    .unwrap();
+                for usage in [Usage::Client, Usage::Server] {
+                    assert!(
+                        trust
+                            .verify(std::slice::from_ref(&unnamed), usage, NOW)
+                            .is_err()
+                    );
+                }
             }
         }
     }

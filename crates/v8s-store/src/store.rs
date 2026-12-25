@@ -8,6 +8,7 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::backend::{Backend, BackendError};
+use crate::log::{Dump, LogBatch, LogSink};
 use crate::seal::{SealError, Sealer};
 use crate::state::{Limits, ReadAt, State, Watcher};
 use crate::watch::{Watch, WatchError};
@@ -38,6 +39,9 @@ pub struct Config {
     pub snapshot_ttl: Duration,
     /// Transactions that may wait for the writer; also the largest group commit.
     pub commit_queue: usize,
+    /// Called on the writer thread with every batch this store originated,
+    /// after it was applied.
+    pub log: Option<LogSink>,
 }
 
 impl Default for Config {
@@ -54,6 +58,7 @@ impl Default for Config {
             max_snapshots: 16,
             snapshot_ttl: Duration::from_secs(300),
             commit_queue: 1024,
+            log: None,
         }
     }
 }
@@ -105,6 +110,7 @@ pub(crate) struct Shared {
     pub limits: Limits,
     pub volatile_max_bytes: usize,
     pub commit_queue: usize,
+    pub log: Option<LogSink>,
     volatile_prefixes: Vec<Bytes>,
     sealer: Option<Arc<dyn Sealer>>,
     sealed_prefixes: Vec<Bytes>,
@@ -148,6 +154,7 @@ impl Store {
             },
             volatile_max_bytes: config.volatile_max_bytes,
             commit_queue: config.commit_queue.max(1),
+            log: config.log,
             volatile_prefixes: config.volatile_prefixes,
             sealer: config.sealer,
             sealed_prefixes: config.sealed_prefixes,
@@ -208,6 +215,7 @@ impl Store {
             deadlines: BTreeSet::new(),
             deadline_of: HashMap::new(),
             retry_at: Instant::now(),
+            following: false,
         };
         std::thread::Builder::new()
             .name("store-writer".into())
@@ -221,6 +229,32 @@ impl Store {
     pub async fn commit(&self, ops: Vec<Op>) -> Result<Revision, TxnError> {
         let (reply, result) = oneshot::channel();
         self.send(Msg::Txn { ops, reply })?;
+        result.await.unwrap_or(Err(TxnError::Closed))
+    }
+
+    /// Applies a batch that another store originated. From the first call on
+    /// this store follows that log: it takes no transactions of its own and
+    /// leaves expiry to the batches it is given.
+    pub async fn replay(&self, batch: LogBatch) -> Result<(), TxnError> {
+        let (reply, result) = oneshot::channel();
+        self.send(Msg::Replay { batch, reply })?;
+        result.await.unwrap_or(Err(TxnError::Closed))
+    }
+
+    /// All state at the current revision, consistent with the log: the next
+    /// batch applies on top of it.
+    pub async fn dump(&self) -> Result<Dump, TxnError> {
+        let (reply, result) = oneshot::channel();
+        self.send(Msg::Dump(reply))?;
+        result.await.unwrap_or(Err(TxnError::Closed))
+    }
+
+    /// Replaces all state, in memory and in the backend, with `dump`. Its
+    /// revision must not be older than the current one. Open watches end, and
+    /// the store follows the log the dump came from, as after [`Store::replay`].
+    pub async fn install(&self, dump: Dump) -> Result<(), TxnError> {
+        let (reply, result) = oneshot::channel();
+        self.send(Msg::Install { dump, reply })?;
         result.await.unwrap_or(Err(TxnError::Closed))
     }
 
@@ -309,18 +343,18 @@ impl Store {
         }
         let replay = state.replay(&prefix, revision).into_iter();
         let (queue, live) = mpsc::channel(self.shared.watch_queue);
-        let slow = Arc::new(AtomicBool::new(false));
+        let lagged = Arc::new(AtomicBool::new(false));
         if !state.closed {
             state.watchers.push(Watcher {
                 prefix,
                 queue,
-                slow: Arc::clone(&slow),
+                lagged: Arc::clone(&lagged),
             });
         }
         Ok(Watch {
             replay,
             live,
-            slow,
+            lagged,
             shared: Arc::clone(&self.shared),
         })
     }

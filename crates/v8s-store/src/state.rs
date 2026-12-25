@@ -45,7 +45,7 @@ struct Snapshot {
 pub(crate) struct Watcher {
     pub prefix: Bytes,
     pub queue: mpsc::Sender<Arc<Event>>,
-    pub slow: Arc<AtomicBool>,
+    pub lagged: Arc<AtomicBool>,
 }
 
 pub(crate) enum ReadAt {
@@ -98,7 +98,7 @@ impl State {
                 match w.queue.try_send(Arc::clone(event)) {
                     Ok(()) => true,
                     Err(mpsc::error::TrySendError::Full(_)) => {
-                        w.slow.store(true, atomic::Ordering::Release);
+                        w.lagged.store(true, atomic::Ordering::Release);
                         false
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -123,6 +123,23 @@ impl State {
             if let Some(event) = self.ring.pop_front() {
                 self.ring_bytes -= cost(&event);
             }
+        }
+    }
+
+    /// Swaps in other state at `revision`. History and pins do not carry
+    /// over, and watchers are closed as having missed events.
+    pub fn replace(&mut self, index: Index, revision: Revision) {
+        self.index = index;
+        self.revision = revision;
+        self.compacted = revision;
+        self.ring.clear();
+        self.ring_bytes = 0;
+        self.snapshots
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        for watcher in self.watchers.drain(..) {
+            watcher.lagged.store(true, atomic::Ordering::Release);
         }
     }
 

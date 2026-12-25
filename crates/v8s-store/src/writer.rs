@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, PoisonError};
@@ -8,6 +8,7 @@ use bytes::Bytes;
 use tokio::sync::oneshot;
 
 use crate::backend::{Backend, BackendError, Batch, Record};
+use crate::log::{Change, Dump, DumpEntry, LogBatch};
 use crate::state::State;
 use crate::store::Shared;
 use crate::{Event, Revision, Value};
@@ -85,6 +86,12 @@ pub enum TxnError {
     Overloaded,
     #[error("store is closed")]
     Closed,
+    /// The store applies a replicated log and does not take transactions.
+    #[error("store follows a log")]
+    Following,
+    /// A replayed batch or installed dump does not continue from the current revision.
+    #[error("log does not continue from revision {current}")]
+    OutOfOrder { current: Revision },
     /// The backend failed; nothing of the transaction is visible.
     #[error("backend: {0}")]
     Backend(Arc<BackendError>),
@@ -108,6 +115,15 @@ pub(crate) enum Msg {
         ops: Vec<Op>,
         reply: Reply<Revision>,
     },
+    Replay {
+        batch: LogBatch,
+        reply: Reply<()>,
+    },
+    Dump(Reply<Dump>),
+    Install {
+        dump: Dump,
+        reply: Reply<()>,
+    },
     Reseal {
         prefix: Bytes,
         reply: Reply<usize>,
@@ -115,6 +131,11 @@ pub(crate) enum Msg {
     Shutdown(oneshot::Sender<()>),
 }
 
+/// The write path has two halves. `evaluate` checks transactions against
+/// current state and turns them into one [`LogBatch`]; it alone reads the
+/// clock and seals. `apply` makes a batch durable and visible and depends on
+/// nothing but the batch and the state before it, so every store that applies
+/// the same batches in the same order ends up identical.
 pub(crate) struct Writer {
     pub shared: Arc<Shared>,
     pub backend: Box<dyn Backend>,
@@ -124,39 +145,35 @@ pub(crate) struct Writer {
     /// Durable keys whose envelope on disk is not sealed with the active key.
     pub stale: BTreeSet<Bytes>,
     pub volatile_bytes: usize,
+    /// When volatile keys with a time to live expire. Only a store that
+    /// originates batches acts on them, by logging the deletes.
     pub deadlines: BTreeSet<(Instant, Bytes)>,
     pub deadline_of: HashMap<Bytes, Instant>,
     /// Expiry is not retried before this instant after the backend failed.
     pub retry_at: Instant,
+    /// Set once a batch was replayed or a dump installed: the log is ordered elsewhere.
+    pub following: bool,
 }
 
-/// A transaction evaluated against the batch so far.
-struct Staged {
-    reply: Option<Reply<Revision>>,
-    result: Result<Revision, TxnError>,
-    /// Volatile keys it wrote, with their new deadline if any.
-    deadlines: Vec<(Bytes, Option<Instant>)>,
-}
-
-/// The batch being built: state as it will be once every staged transaction is committed.
+/// State as it will be once the batch under evaluation is applied.
 struct Pending {
     view: HashMap<Bytes, Option<Value>>,
     revision: Revision,
     volatile_bytes: usize,
-    events: Vec<Arc<Event>>,
+    changes: Vec<Change>,
 }
+
+type Txn = (Vec<Op>, Option<Reply<Revision>>);
 
 impl Writer {
     pub fn run(mut self) {
         let mut closing = None;
         loop {
-            let first = match self.deadlines.first() {
+            let first = match self.deadlines.first().filter(|_| !self.following) {
                 Some((deadline, _)) => {
                     let wake = (*deadline).max(self.retry_at);
-                    match self
-                        .queue
-                        .recv_timeout(wake.saturating_duration_since(Instant::now()))
-                    {
+                    let wait = wake.saturating_duration_since(Instant::now());
+                    match self.queue.recv_timeout(wait) {
                         Ok(msg) => Some(msg),
                         Err(RecvTimeoutError::Timeout) => None,
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -188,9 +205,20 @@ impl Writer {
             }
             self.commit(txns);
 
+            // A receiver that gave up waiting needs no reply.
             match other {
+                Some(Msg::Replay { batch, reply }) => {
+                    self.following = true;
+                    let _ = reply.send(self.apply(&batch));
+                }
+                Some(Msg::Dump(reply)) => {
+                    let _ = reply.send(Ok(self.dump()));
+                }
+                Some(Msg::Install { dump, reply }) => {
+                    self.following = true;
+                    let _ = reply.send(self.install(&dump));
+                }
                 Some(Msg::Reseal { prefix, reply }) => {
-                    // The receiver may have given up; nothing to do then.
                     let _ = reply.send(self.reseal(&prefix));
                 }
                 Some(Msg::Shutdown(done)) => {
@@ -215,16 +243,26 @@ impl Writer {
         }
     }
 
-    fn commit(&mut self, mut txns: Vec<(Vec<Op>, Option<Reply<Revision>>)>) {
+    /// Evaluates the transactions and what has expired into one batch, applies
+    /// it and answers the callers.
+    fn commit(&mut self, mut txns: Vec<Txn>) {
+        if self.following {
+            for (_, reply) in txns {
+                if let Some(reply) = reply {
+                    let _ = reply.send(Err(TxnError::Following));
+                }
+            }
+            return;
+        }
         let now = Instant::now();
         let expired: Vec<Op> = self
             .deadlines
             .iter()
             .take_while(|(deadline, _)| *deadline <= now)
             .map(|(_, key)| Op::Delete {
-                revision_at: None,
-                last: None,
                 key: key.clone(),
+                last: None,
+                revision_at: None,
                 expect: Expect::Any,
             })
             .collect();
@@ -235,83 +273,71 @@ impl Writer {
             return;
         }
 
-        let shared = Arc::clone(&self.shared);
-        let state = shared.state.read().unwrap_or_else(PoisonError::into_inner);
-        let mut pending = Pending {
-            view: HashMap::new(),
-            revision: state.revision,
-            volatile_bytes: self.volatile_bytes,
-            events: Vec::new(),
-        };
-        let mut staged: Vec<Staged> = txns
-            .into_iter()
-            .map(|(ops, reply)| {
-                let (result, deadlines) = match self.stage(&state, &mut pending, &ops, now) {
-                    Ok(deadlines) => (Ok(pending.revision), deadlines),
-                    Err(error) => (Err(error), Vec::new()),
-                };
-                Staged {
-                    reply,
-                    result,
-                    deadlines,
-                }
-            })
-            .collect();
-        drop(state);
-
-        let persisted = if pending.events.is_empty() {
-            Ok(None)
-        } else {
-            self.persist(&pending)
-        };
-        match persisted {
-            Ok(ceiling) => {
-                if let Some(ceiling) = ceiling {
-                    self.ceiling = ceiling;
-                }
-                self.volatile_bytes = pending.volatile_bytes;
-                for (key, deadline) in staged.iter_mut().flat_map(|s| s.deadlines.drain(..)) {
-                    if let Some(old) = self.deadline_of.remove(&key) {
-                        self.deadlines.remove(&(old, key.clone()));
-                    }
-                    if let Some(deadline) = deadline {
-                        self.deadline_of.insert(key.clone(), deadline);
-                        self.deadlines.insert((deadline, key));
+        let (batch, mut results) = self.evaluate(txns);
+        if !batch.changes.is_empty() {
+            match self.apply(&batch) {
+                Ok(()) => {
+                    if let Some(log) = &self.shared.log {
+                        log(&batch);
                     }
                 }
-                for event in &pending.events {
-                    self.stale.remove(&event.key);
-                }
-                if !pending.events.is_empty() {
-                    let mut state = shared.state.write().unwrap_or_else(PoisonError::into_inner);
-                    state.publish(&pending.events, pending.revision, &shared.limits);
-                }
-            }
-            Err(error) => {
-                self.retry_at = now + BACKEND_RETRY;
-                let error = TxnError::Backend(Arc::new(error));
-                for txn in &mut staged {
-                    txn.result = Err(error.clone());
+                Err(error) => {
+                    self.retry_at = now + BACKEND_RETRY;
+                    for (_, result) in &mut results {
+                        *result = Err(error.clone());
+                    }
                 }
             }
         }
-        for txn in staged {
-            if let Some(reply) = txn.reply {
+        for (reply, result) in results {
+            if let Some(reply) = reply {
                 // A caller that stopped waiting still had its transaction committed.
-                let _ = reply.send(txn.result);
+                let _ = reply.send(result);
             }
         }
     }
 
+    /// First half of the write path: transactions in, one batch and the
+    /// answer for each transaction out. Answers hold once the batch is applied.
+    #[expect(clippy::type_complexity, reason = "one local use")]
+    fn evaluate(
+        &self,
+        txns: Vec<Txn>,
+    ) -> (
+        LogBatch,
+        Vec<(Option<Reply<Revision>>, Result<Revision, TxnError>)>,
+    ) {
+        let state = self
+            .shared
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut pending = Pending {
+            view: HashMap::new(),
+            revision: state.revision,
+            volatile_bytes: self.volatile_bytes,
+            changes: Vec::new(),
+        };
+        let results = txns
+            .into_iter()
+            .map(|(ops, reply)| {
+                let result = self
+                    .stage(&state, &mut pending, &ops)
+                    .map(|()| pending.revision);
+                (reply, result)
+            })
+            .collect();
+        (
+            LogBatch {
+                changes: pending.changes,
+            },
+            results,
+        )
+    }
+
     /// Evaluates one transaction on top of `pending`. Either all of it is
     /// added and takes the next revision, or none of it.
-    fn stage(
-        &self,
-        state: &State,
-        pending: &mut Pending,
-        ops: &[Op],
-        now: Instant,
-    ) -> Result<Vec<(Bytes, Option<Instant>)>, TxnError> {
+    fn stage(&self, state: &State, pending: &mut Pending, ops: &[Op]) -> Result<(), TxnError> {
         let mut keys = HashSet::with_capacity(ops.len());
         for op in ops {
             if op.key().is_empty() {
@@ -337,8 +363,7 @@ impl Writer {
         }
 
         let revision = pending.revision + 1;
-        let mut events = Vec::with_capacity(ops.len());
-        let mut deadlines = Vec::new();
+        let mut staged = Vec::with_capacity(ops.len());
         let mut volatile_bytes = pending.volatile_bytes;
         for (index, op) in ops.iter().enumerate() {
             let key = op.key();
@@ -360,16 +385,19 @@ impl Writer {
                     revision: pending.revision,
                 });
             }
-            let (current, last) = match op {
+            let (current, last, ttl) = match op {
                 Op::Put {
-                    value, revision_at, ..
+                    value,
+                    revision_at,
+                    ttl,
+                    ..
                 } => {
                     let value = Value {
                         bytes: splice(value, *revision_at, revision),
                         create_revision: previous.as_ref().map_or(revision, |v| v.create_revision),
                         mod_revision: revision,
                     };
-                    (Some(value), None)
+                    (Some(value), None, *ttl)
                 }
                 Op::Delete { .. } if previous.is_none() => continue,
                 Op::Delete {
@@ -378,17 +406,109 @@ impl Writer {
                     None,
                     last.as_ref()
                         .map(|last| splice(last, *revision_at, revision)),
+                    None,
                 ),
             };
             if self.shared.is_volatile(key) {
                 let size = |v: &Option<Value>| v.as_ref().map_or(0, |v| key.len() + v.bytes.len());
                 volatile_bytes = volatile_bytes - size(&previous) + size(&current);
-                let ttl = match op {
-                    Op::Put { ttl, .. } => *ttl,
-                    Op::Delete { .. } => None,
-                };
-                deadlines.push((key.clone(), ttl.map(|ttl| now + ttl)));
             }
+            let stored = |bytes: &Bytes| match self.shared.sealer_for(key) {
+                Some(sealer) => sealer.seal(key, bytes).map(Bytes::from),
+                None => Ok(bytes.clone()),
+            };
+            let seal_failed = |e| TxnError::Backend(Arc::new(BackendError::new(e)));
+            let change = Change {
+                revision,
+                key: key.clone(),
+                value: current
+                    .as_ref()
+                    .map(|v| stored(&v.bytes))
+                    .transpose()
+                    .map_err(seal_failed)?,
+                last: last.as_ref().map(stored).transpose().map_err(seal_failed)?,
+                ttl,
+            };
+            staged.push((change, current));
+        }
+
+        if staged.is_empty() {
+            return Ok(());
+        }
+        if volatile_bytes > self.shared.volatile_max_bytes
+            && volatile_bytes > pending.volatile_bytes
+        {
+            return Err(TxnError::VolatileFull);
+        }
+        for (change, current) in staged {
+            pending.view.insert(change.key.clone(), current);
+            pending.changes.push(change);
+        }
+        pending.volatile_bytes = volatile_bytes;
+        pending.revision = revision;
+        Ok(())
+    }
+
+    /// Second half of the write path: makes `batch` durable, then visible.
+    /// Deterministic in the batch and the state before it.
+    fn apply(&mut self, batch: &LogBatch) -> Result<(), TxnError> {
+        let shared = Arc::clone(&self.shared);
+        let state = shared.state.read().unwrap_or_else(PoisonError::into_inner);
+        let mut revision = state.revision;
+        let mut view: HashMap<&Bytes, Option<Value>> = HashMap::new();
+        let mut durable: HashMap<&Bytes, Option<Record>> = HashMap::new();
+        let mut events = Vec::with_capacity(batch.changes.len());
+        for (index, change) in batch.changes.iter().enumerate() {
+            // A transaction's changes share a revision; the next transaction takes the next one.
+            let continues = if index == 0 {
+                change.revision == revision + 1
+            } else {
+                change.revision == revision || change.revision == revision + 1
+            };
+            if !continues {
+                return Err(TxnError::OutOfOrder {
+                    current: state.revision,
+                });
+            }
+            revision = change.revision;
+
+            let key = &change.key;
+            let opened = |bytes: &Bytes| match shared.sealer_for(key) {
+                Some(sealer) => sealer.open(key, bytes).map(Bytes::from),
+                None => Ok(bytes.clone()),
+            };
+            let open_failed = |e| TxnError::Backend(Arc::new(BackendError::new(e)));
+            let previous = match view.get(key) {
+                Some(earlier) => earlier.clone(),
+                None => state.index.get(key).cloned(),
+            };
+            let current = match &change.value {
+                Some(stored) => Some(Value {
+                    bytes: opened(stored).map_err(open_failed)?,
+                    create_revision: previous.as_ref().map_or(revision, |v| v.create_revision),
+                    mod_revision: revision,
+                }),
+                None => None,
+            };
+            if !shared.is_volatile(key) {
+                let record = current
+                    .as_ref()
+                    .zip(change.value.as_ref())
+                    .map(|(value, stored)| Record {
+                        key: key.clone(),
+                        value: stored.clone(),
+                        create_revision: value.create_revision,
+                        mod_revision: revision,
+                    });
+                durable.insert(key, record);
+            }
+            view.insert(key, current.clone());
+            let last = change
+                .last
+                .as_ref()
+                .map(opened)
+                .transpose()
+                .map_err(open_failed)?;
             events.push(Arc::new(Event {
                 revision,
                 key: key.clone(),
@@ -397,46 +517,54 @@ impl Writer {
                 last,
             }));
         }
-
+        drop(state);
         if events.is_empty() {
-            return Ok(deadlines);
+            return Ok(());
         }
-        if volatile_bytes > self.shared.volatile_max_bytes
-            && volatile_bytes > pending.volatile_bytes
-        {
-            return Err(TxnError::VolatileFull);
+
+        let mut persist = Batch::default();
+        for (key, record) in durable {
+            match record {
+                Some(record) => persist.puts.push(record),
+                None => persist.deletes.push(key.clone()),
+            }
         }
-        for event in &events {
-            pending
-                .view
-                .insert(event.key.clone(), event.current.clone());
+        if revision > self.ceiling {
+            persist.ceiling = Some(revision + CEILING_STEP);
         }
-        pending.events.append(&mut events);
-        pending.volatile_bytes = volatile_bytes;
-        pending.revision = revision;
-        Ok(deadlines)
+        if !persist.puts.is_empty() || !persist.deletes.is_empty() || persist.ceiling.is_some() {
+            self.backend
+                .apply(&persist)
+                .map_err(|e| TxnError::Backend(Arc::new(e)))?;
+        }
+        if let Some(ceiling) = persist.ceiling {
+            self.ceiling = ceiling;
+        }
+
+        let now = Instant::now();
+        for (event, change) in events.iter().zip(&batch.changes) {
+            self.stale.remove(&event.key);
+            if shared.is_volatile(&event.key) {
+                let size =
+                    |v: &Option<Value>| v.as_ref().map_or(0, |v| event.key.len() + v.bytes.len());
+                self.volatile_bytes =
+                    self.volatile_bytes - size(&event.previous) + size(&event.current);
+                self.set_deadline(&event.key, change.ttl.map(|ttl| now + ttl));
+            }
+        }
+        let mut state = shared.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.publish(&events, revision, &shared.limits);
+        Ok(())
     }
 
-    /// Makes the durable part of `pending` durable. Returns the new ceiling if it moved.
-    fn persist(&mut self, pending: &Pending) -> Result<Option<Revision>, BackendError> {
-        let mut batch = Batch::default();
-        for (key, value) in &pending.view {
-            if self.shared.is_volatile(key) {
-                continue;
-            }
-            match value {
-                Some(value) => batch.puts.push(self.record(key, value)?),
-                None => batch.deletes.push(key.clone()),
-            }
+    fn set_deadline(&mut self, key: &Bytes, deadline: Option<Instant>) {
+        if let Some(old) = self.deadline_of.remove(key) {
+            self.deadlines.remove(&(old, key.clone()));
         }
-        if pending.revision > self.ceiling {
-            batch.ceiling = Some(pending.revision + CEILING_STEP);
+        if let Some(deadline) = deadline {
+            self.deadline_of.insert(key.clone(), deadline);
+            self.deadlines.insert((deadline, key.clone()));
         }
-        if batch.puts.is_empty() && batch.deletes.is_empty() && batch.ceiling.is_none() {
-            return Ok(None);
-        }
-        self.backend.apply(&batch)?;
-        Ok(batch.ceiling)
     }
 
     fn record(&self, key: &Bytes, value: &Value) -> Result<Record, BackendError> {
@@ -453,6 +581,83 @@ impl Writer {
             create_revision: value.create_revision,
             mod_revision: value.mod_revision,
         })
+    }
+
+    /// Everything a store needs to continue from the current revision.
+    fn dump(&self) -> Dump {
+        let state = self
+            .shared
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let entries = state
+            .index
+            .iter()
+            .map(|(key, value)| DumpEntry {
+                key: key.clone(),
+                value: value.clone(),
+                ttl: self
+                    .deadline_of
+                    .get(key)
+                    .map(|d| d.saturating_duration_since(now)),
+            })
+            .collect();
+        Dump {
+            revision: state.revision,
+            entries,
+        }
+    }
+
+    /// Replaces all state with `dump`. Watches end, because the events
+    /// between the old state and the new were never seen here.
+    fn install(&mut self, dump: &Dump) -> Result<(), TxnError> {
+        let shared = Arc::clone(&self.shared);
+        let backend_failed = |e| TxnError::Backend(Arc::new(e));
+        let mut persist = Batch {
+            ceiling: Some(dump.revision + CEILING_STEP),
+            ..Batch::default()
+        };
+        let mut index = BTreeMap::new();
+        for entry in &dump.entries {
+            if !shared.is_volatile(&entry.key) {
+                persist.puts.push(
+                    self.record(&entry.key, &entry.value)
+                        .map_err(backend_failed)?,
+                );
+            }
+            index.insert(entry.key.clone(), entry.value.clone());
+        }
+        {
+            let state = shared.state.read().unwrap_or_else(PoisonError::into_inner);
+            if dump.revision < state.revision {
+                return Err(TxnError::OutOfOrder {
+                    current: state.revision,
+                });
+            }
+            let gone = state
+                .index
+                .keys()
+                .filter(|k| !shared.is_volatile(k) && !index.contains_key(*k));
+            persist.deletes.extend(gone.cloned());
+        }
+        self.backend.apply(&persist).map_err(backend_failed)?;
+        self.ceiling = dump.revision + CEILING_STEP;
+
+        let now = Instant::now();
+        self.stale.clear();
+        self.deadlines.clear();
+        self.deadline_of.clear();
+        self.volatile_bytes = 0;
+        for entry in &dump.entries {
+            if shared.is_volatile(&entry.key) {
+                self.volatile_bytes += entry.key.len() + entry.value.bytes.len();
+                self.set_deadline(&entry.key, entry.ttl.map(|ttl| now + ttl));
+            }
+        }
+        let mut state = shared.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.replace(index, dump.revision);
+        Ok(())
     }
 
     /// Rewrites stale envelopes under `prefix` with the active key. Revisions

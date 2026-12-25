@@ -4,8 +4,13 @@
 //! One writer thread assigns revisions, group-commits durable keys to the
 //! [`Backend`] and publishes changes to the index, the event ring and watchers.
 //! History exists only in the ring; nothing but current state reaches disk.
+//!
+//! The writer works in two halves with [`LogBatch`] between them: evaluating
+//! transactions into a batch, and applying a batch. A store either originates
+//! its log ([`Store::commit`]) or follows one ([`Store::replay`]).
 
 mod backend;
+mod log;
 mod seal;
 mod state;
 mod store;
@@ -15,6 +20,7 @@ mod writer;
 use bytes::Bytes;
 
 pub use backend::{Backend, BackendError, Batch, Memory, Record};
+pub use log::{Change, Dump, DumpEntry, LogBatch, LogSink};
 pub use seal::{SealError, Sealer};
 pub use store::{Config, OpenError, Page, Range, RangeError, Store};
 pub use watch::{Watch, WatchClosed, WatchError};

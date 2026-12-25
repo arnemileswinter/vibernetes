@@ -11,7 +11,7 @@ use crate::{Event, Revision};
 pub struct Watch {
     pub(crate) replay: std::vec::IntoIter<Arc<Event>>,
     pub(crate) live: mpsc::Receiver<Arc<Event>>,
-    pub(crate) slow: Arc<AtomicBool>,
+    pub(crate) lagged: Arc<AtomicBool>,
     pub(crate) shared: Arc<Shared>,
 }
 
@@ -32,8 +32,9 @@ pub enum WatchError {
 /// Why a watch ended. Events received before it are valid; events after are missing.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum WatchClosed {
-    #[error("watcher fell behind and its queue filled up")]
-    SlowConsumer,
+    /// The watcher's queue filled up, or the state was replaced by a dump.
+    #[error("watcher missed events")]
+    Lagged,
     #[error("store is closed")]
     StoreClosed,
 }
@@ -45,7 +46,7 @@ impl Watch {
         }
         match self.live.recv().await {
             Some(event) => Ok(event),
-            None if self.slow.load(Ordering::Acquire) => Err(WatchClosed::SlowConsumer),
+            None if self.lagged.load(Ordering::Acquire) => Err(WatchClosed::Lagged),
             None => Err(WatchClosed::StoreClosed),
         }
     }

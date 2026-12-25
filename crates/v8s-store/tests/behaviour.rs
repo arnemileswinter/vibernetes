@@ -510,7 +510,7 @@ async fn slow_watcher_is_closed_without_blocking_writes() {
         assert_eq!(slow.recv().await.unwrap().key, b(&format!("k/{i}")));
     }
     assert_eq!(slow.progress(), None);
-    assert_eq!(slow.recv().await.unwrap_err(), WatchClosed::SlowConsumer);
+    assert_eq!(slow.recv().await.unwrap_err(), WatchClosed::Lagged);
     assert_eq!(slow.progress(), None);
 
     // A watcher with nothing to receive is unaffected, and replay is not limited by the queue.

@@ -13,7 +13,6 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustls::sign::SingleCertAndKey;
 use rustls_pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,7 +21,10 @@ use tokio::task::JoinHandle;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use v8s_crypto::cert::{TrustBundle, inspect};
 use v8s_crypto::key::PrivateKey;
-use v8s_crypto::tls::{TlsError, certified_key, client_config, server_config};
+use v8s_crypto::tls::{
+    ClientCertificate, ServerCertificate, TlsError, client_config, renewable_client_config,
+    server_config,
+};
 
 use crate::entry::NodeId;
 use crate::net::{Channel, Peer};
@@ -117,6 +119,7 @@ pub struct Tls {
     connector: TlsConnector,
     accepted: Mutex<mpsc::Receiver<(TlsStream<TcpStream>, Peer)>>,
     accepting: JoinHandle<()>,
+    certificates: Certificates,
 }
 
 impl Tls {
@@ -131,9 +134,14 @@ impl Tls {
         trust: &TrustBundle,
         enroller: Option<Enroller>,
     ) -> Result<Self, TlsError> {
-        let resolver = SingleCertAndKey::from(certified_key(serving.0, serving.1)?);
-        let acceptor = TlsAcceptor::from(Arc::new(server_config(trust, Arc::new(resolver))?));
-        let connector = TlsConnector::from(Arc::new(client_config(trust, Some(dialling))?));
+        let serving = ServerCertificate::new(serving.0, serving.1)?;
+        let dialling = ClientCertificate::new(dialling.0, dialling.1)?;
+        let acceptor = TlsAcceptor::from(Arc::new(server_config(trust, serving.clone())?));
+        let connector = TlsConnector::from(Arc::new(renewable_client_config(
+            trust,
+            dialling.clone(),
+        )?));
+        let certificates = Certificates { serving, dialling };
         let (ready, accepted) = mpsc::channel(HANDSHAKES);
         let slots = Arc::new(Semaphore::new(HANDSHAKES));
         // Handshakes run beside the accept loop: a connection that stalls in
@@ -182,7 +190,33 @@ impl Tls {
             connector,
             accepted: Mutex::new(accepted),
             accepting,
+            certificates,
         })
+    }
+
+    /// The handle that replaces this server's certificates while the channel is in use.
+    pub fn certificates(&self) -> Certificates {
+        self.certificates.clone()
+    }
+}
+
+/// The two certificates of a channel, replaceable for all handshakes from then on.
+#[derive(Clone)]
+pub struct Certificates {
+    serving: Arc<ServerCertificate>,
+    dialling: Arc<ClientCertificate>,
+}
+
+impl Certificates {
+    /// # Errors
+    /// When a key cannot sign; that certificate stays as it was.
+    pub fn renew(
+        &self,
+        serving: (Vec<CertificateDer<'static>>, &PrivateKey),
+        dialling: (Vec<CertificateDer<'static>>, &PrivateKey),
+    ) -> Result<(), TlsError> {
+        self.serving.replace(serving.0, serving.1)?;
+        self.dialling.replace(dialling.0, dialling.1)
     }
 }
 

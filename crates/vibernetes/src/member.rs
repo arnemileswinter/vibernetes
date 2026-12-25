@@ -557,6 +557,7 @@ impl Member {
             &peers.trust,
             Some(enroller(settings.dir.clone(), identity.cluster)),
         )?;
+        let certificates = channel.certificates();
         let advertise = settings.advertise.to_string();
         let net = Arc::new(Net::new(
             channel,
@@ -589,6 +590,36 @@ impl Member {
             )),
         ];
         info!(address = %settings.listen, node = identity.node, "serving the other control-plane servers");
+
+        // The certificates the servers show each other are this server's to renew; the
+        // authority that issues them is in its data directory.
+        let lifetime = Duration::from_secs(CERTIFICATE_DAYS.unsigned_abs() * 86_400);
+        let node_id = identity.node;
+        tasks.push(tokio::spawn(async move {
+            let mut wait = lifetime.mul_f64(0.8);
+            loop {
+                tokio::time::sleep(wait).await;
+                let now = SystemTime::now();
+                let renewed = peers
+                    .issue(node_id, Usage::Server, &addresses, now)
+                    .and_then(|serving| {
+                        let dialling = peers.issue(node_id, Usage::Client, &addresses, now)?;
+                        certificates
+                            .renew((serving.0, &serving.1), (dialling.0, &dialling.1))
+                            .map_err(Error::from)
+                    });
+                wait = match renewed {
+                    Ok(()) => {
+                        info!("certificates for the other control-plane servers renewed");
+                        lifetime.mul_f64(0.8)
+                    }
+                    Err(error) => {
+                        warn!(%error, "renewing the certificates for the other control-plane servers failed");
+                        Duration::from_secs(3600)
+                    }
+                };
+            }
+        }));
 
         let (leads, leading) = watch::channel(false);
         let mut leadership = node.leadership();

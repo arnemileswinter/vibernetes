@@ -1,10 +1,12 @@
-//! Label selectors and field selectors.
+//! Label selectors, field selectors and shard selectors.
 
 pub mod fields;
 pub mod labels;
+pub mod shard;
 
 pub use fields::FieldSelector;
 pub use labels::{LabelSelector, LabelSelectorRequirement, Selector};
+pub use shard::ShardSelector;
 
 /// How a key relates to the values of a requirement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

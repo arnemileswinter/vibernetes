@@ -462,6 +462,7 @@ fn list_meta(cursor: &Cursor) -> ListMeta {
         resource_version: cursor.revision().to_string(),
         continue_token: cursor.continue_token(),
         remaining: cursor.remaining(),
+        shard: cursor.shard().map(ToString::to_string),
     }
 }
 
@@ -784,12 +785,14 @@ impl Api {
             }
             "deletecollection" => {
                 let selection = query.list()?;
+                let shard = selection.shard()?;
                 let options = query.delete(&read_object(parts, body, delete_options).await?)?;
                 let items = registry
                     .delete_collection(user, &scope, &selection, &options)
                     .await?;
                 let meta = ListMeta {
                     resource_version: registry.revision().to_string(),
+                    shard: shard.map(|shard| shard.to_string()),
                     ..ListMeta::default()
                 };
                 rendering.list(items, &meta)

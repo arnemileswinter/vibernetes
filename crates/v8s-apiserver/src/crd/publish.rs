@@ -701,6 +701,7 @@ fn query_parameters(action: &str) -> &'static [(&'static str, &'static str)] {
             ("resourceVersion", "string"),
             ("resourceVersionMatch", "string"),
             ("sendInitialEvents", "boolean"),
+            ("shardSelector", "string"),
             ("timeoutSeconds", "integer"),
             ("watch", "boolean"),
         ],

@@ -9,7 +9,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use v8s_api::ident::{GroupKind, ResourceScope};
 use v8s_api::meta::ObjectMeta;
-use v8s_api::selector::{FieldSelector, Selector};
+use v8s_api::selector::{FieldSelector, Selector, ShardSelector};
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::status::{CAUSE_RESOURCE_VERSION_TOO_LARGE, Status, StatusCause};
 use v8s_api::value::Value;
@@ -46,6 +46,20 @@ pub struct ListOptions {
     pub resource_version_match: Option<String>,
     pub allow_watch_bookmarks: bool,
     pub send_initial_events: Option<bool>,
+    pub shard_selector: Option<String>,
+}
+
+impl ListOptions {
+    /// The share of the collection the request is about, if not all of it.
+    ///
+    /// # Errors
+    /// 400 for a shard selector that does not parse.
+    pub fn shard(&self) -> Result<Option<ShardSelector>, Status> {
+        let text = self.shard_selector.as_deref().filter(|t| !t.is_empty());
+        text.map(ShardSelector::parse)
+            .transpose()
+            .map_err(|e| Status::bad_request(format!("invalid shard selector: {e}")))
+    }
 }
 
 /// A list read a page at a time, every page at the revision of the first, so that what
@@ -199,6 +213,12 @@ impl Cursor {
         (self.done && self.more > 0 && self.selection.is_everything()).then_some(self.more)
     }
 
+    /// The share of the collection the list is of, if not all of it.
+    #[must_use]
+    pub fn shard(&self) -> Option<&ShardSelector> {
+        self.selection.shard.as_ref()
+    }
+
     /// Back to the first object, at the same revision.
     pub fn rewind(&mut self) {
         self.after.clone_from(&self.start);
@@ -237,6 +257,7 @@ pub struct List {
 pub(super) struct Selection {
     labels: Selector,
     fields: FieldSelector,
+    shard: Option<ShardSelector>,
     /// A field selector names a field outside the metadata.
     decodes: bool,
     /// Field selectors are left to [`Selection::matches_served`].
@@ -272,6 +293,7 @@ impl Selection {
         Ok(Self {
             labels,
             fields,
+            shard: options.shard()?,
             decodes,
             deferred: false,
             strategy: info.strategy.clone(),
@@ -304,7 +326,7 @@ impl Selection {
     }
 
     pub fn is_everything(&self) -> bool {
-        self.labels.is_empty() && self.fields.is_empty()
+        self.labels.is_empty() && self.fields.is_empty() && self.shard.is_none()
     }
 
     /// The object name the selector pins, if any.
@@ -325,6 +347,10 @@ impl Selection {
             return false;
         };
         if !self.labels.matches(&meta.labels) {
+            return false;
+        }
+        let shard = self.shard.as_ref();
+        if shard.is_some_and(|shard| !shard.matches(&meta.uid, &meta.namespace)) {
             return false;
         }
         if self.fields.is_empty() || !fields {

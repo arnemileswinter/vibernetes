@@ -36,6 +36,8 @@ pub(super) struct ListMeta {
     pub resource_version: String,
     pub continue_token: Option<String>,
     pub remaining: Option<u64>,
+    /// The shard selector the list was made with.
+    pub shard: Option<String>,
 }
 
 impl ListMeta {
@@ -50,6 +52,9 @@ impl ListMeta {
         }
         if let Some(remaining) = self.remaining {
             meta.insert("remainingItemCount".to_owned(), remaining.into());
+        }
+        if let Some(selector) = &self.shard {
+            meta.insert("shardInfo".to_owned(), json!({"selector": selector}));
         }
         meta.into()
     }

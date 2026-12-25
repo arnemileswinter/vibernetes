@@ -728,6 +728,30 @@ async fn a_follower_answers_current_reads_with_what_was_acknowledged_before_them
 }
 
 #[tokio::test]
+async fn a_list_says_which_share_of_the_collection_it_is() {
+    let server = server().await;
+    let mut client = server.admin().await;
+    client.create_configmap("a", &json!({})).await;
+    let selector = "shardRange(object.metadata.uid, '0x0000000000000000', '0x10000000000000000')";
+    let written = selector.replace(' ', "%20").replace('\'', "%27");
+    let path = format!("{CONFIGMAPS}?shardSelector={written}");
+    let list = client.get(&path).await.json();
+    assert_eq!(list["metadata"]["shardInfo"]["selector"], selector);
+    assert_eq!(list["items"][0]["metadata"]["name"], "a");
+    let whole = client.get(CONFIGMAPS).await.json();
+    assert!(whole["metadata"].get("shardInfo").is_none());
+    let table = [("accept", TABLE)];
+    let table = client.call(Method::GET, &path, &table, "").await.json();
+    assert_eq!(table["metadata"]["shardInfo"]["selector"], selector);
+    let refused = client
+        .get(&format!("{CONFIGMAPS}?shardSelector=metadata.uid"))
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    let message = refused.json()["message"].as_str().unwrap().to_owned();
+    assert!(message.starts_with("invalid shard selector: "), "{message}");
+}
+
+#[tokio::test]
 async fn a_watch_timeout_beyond_any_deadline_is_clamped() {
     let server = server().await;
     let mut client = server.admin().await;

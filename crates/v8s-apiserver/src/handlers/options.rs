@@ -60,6 +60,7 @@ impl<'a> Query<'a> {
             resource_version_match: self.text("resourceVersionMatch"),
             allow_watch_bookmarks: self.flag("allowWatchBookmarks").unwrap_or(false),
             send_initial_events: self.flag("sendInitialEvents"),
+            shard_selector: self.text("shardSelector"),
         })
     }
 

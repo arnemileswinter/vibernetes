@@ -1097,6 +1097,59 @@ async fn watch_from_a_forgotten_revision_reports_expiry_as_an_event() {
     );
 }
 
+const SHARES: [&str; 2] = [
+    "shardRange(object.metadata.uid, '0x0000000000000000', '0x8000000000000000')",
+    "shardRange(object.metadata.uid, '0x8000000000000000', '0x10000000000000000')",
+];
+
+fn share(index: usize) -> ListOptions {
+    ListOptions {
+        shard_selector: Some(SHARES[index].into()),
+        ..ListOptions::default()
+    }
+}
+
+#[tokio::test]
+async fn shares_of_a_collection_are_listed_watched_and_deleted_apart() {
+    let f = fixture().await;
+    let scope = scope(&CONFIGMAPS);
+    let mut watches = [0, 1].map(|index| f.registry.watch(&scope, &share(index)).unwrap());
+    for index in 0..40 {
+        f.configmap(&format!("cm-{index:02}"), json!({})).await;
+    }
+    let [lower, upper] = [0, 1].map(|index| f.names(&share(index)));
+    assert!(!lower.is_empty() && !upper.is_empty());
+    let mut together = [lower.clone(), upper.clone()].concat();
+    together.sort();
+    assert_eq!(together, f.names(&ListOptions::default()));
+    for (watch, names) in watches.iter_mut().zip([&lower, &upper]) {
+        for name in names {
+            assert_eq!(next(watch).await, ("ADDED", name.clone()));
+        }
+    }
+    let limited = ListOptions {
+        limit: Some(1),
+        ..share(0)
+    };
+    let page = f.registry.list(&scope, &limited).unwrap();
+    assert_eq!((page.items.len(), page.remaining), (1, None));
+
+    let deleted = f
+        .registry
+        .delete_collection(&f.user, &scope, &share(0), &DeleteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(deleted.len(), lower.len());
+    assert_eq!(f.names(&ListOptions::default()), upper);
+
+    let broken = ListOptions {
+        shard_selector: Some("shardRange(object.metadata.name, '0x0', '0x1')".into()),
+        ..ListOptions::default()
+    };
+    assert_eq!(f.registry.list(&scope, &broken).unwrap_err().code, 400);
+    assert_eq!(f.registry.watch(&scope, &broken).err().unwrap().code, 400);
+}
+
 #[tokio::test]
 async fn delete_collection_removes_the_selection() {
     let f = fixture().await;

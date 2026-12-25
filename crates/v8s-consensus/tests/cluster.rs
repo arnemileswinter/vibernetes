@@ -12,7 +12,7 @@ use v8s_consensus::core::{Change, Config, Recovered, Rejected, Role, Save};
 use v8s_consensus::{
     ChangeError, Entry, Identity, Index, LogStore, MachineError, Membership, Memory, Message, Node,
     NodeId, Options, ProposeError, Reply, SnapshotMeta, SnapshotSink, SnapshotSource, StateMachine,
-    StorageError, Transport, TransportError,
+    StorageError, Transport, TransportError, cluster,
 };
 
 #[derive(Default)]
@@ -529,4 +529,86 @@ async fn a_restart_replays_what_the_state_machine_had_not_made_durable() {
     // A clean stop leaves nothing to replay.
     let (_, kv) = cluster.stop(victim).await;
     assert_eq!(kv.reopen().applied(), kv.applied());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_file_restores_into_a_new_cluster_of_one() {
+    let cluster = Cluster::new(3).await;
+    cluster.put("a", "1").await;
+    let last = cluster.put("b", "2").await;
+    cluster.settled(last).await;
+    let leader = cluster.leader().await;
+    let mut export = cluster.node(leader).export().await.unwrap();
+    let mut file = Vec::new();
+    v8s_consensus::snapshot::write(&mut file, &export.meta, &mut *export.source).unwrap();
+
+    let identity = Identity {
+        cluster: 9,
+        node: 50,
+    };
+    // A damaged file restores nothing and leaves the server uninitialised.
+    let mut damaged = file.clone();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    let (mut log, mut kv) = (Memory::default(), Kv::default());
+    let refused =
+        cluster::restore(&mut log, &mut kv, &mut &damaged[..], identity, "50".into()).await;
+    assert!(refused.is_err());
+    assert_eq!(log.identity().unwrap(), None);
+
+    let meta = cluster::restore(&mut log, &mut kv, &mut &file[..], identity, "50".into())
+        .await
+        .unwrap();
+    assert_eq!(meta.index, export.meta.index);
+    assert_eq!(log.identity().unwrap(), Some(identity));
+    let mut restored = Cluster {
+        hub: Arc::default(),
+        servers: BTreeMap::new(),
+    };
+    restored.start(50, log, kv).await;
+    restored.put("c", "3").await;
+    let kv = &restored.servers[&50].kv;
+    for (key, value) in [("a", "1"), ("b", "2"), ("c", "3")] {
+        assert_eq!(kv.get(key).as_deref(), Some(value));
+    }
+    let status = restored.node(50).status().await.unwrap();
+    assert_eq!(status.membership.members.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn force_new_cluster_makes_the_survivor_a_cluster_of_one() {
+    let mut cluster = Cluster::new(3).await;
+    let last = cluster.put("a", "1").await;
+    cluster.settled(last).await;
+    // Two servers are gone for good.
+    cluster.stop(1).await;
+    cluster.stop(2).await;
+    let alone = cluster.node(3).propose("b=2".into());
+    let stuck = tokio::time::timeout(Duration::from_secs(20), alone).await;
+    assert!(!matches!(stuck, Ok(Ok(_))), "one of three committed alone");
+    let (mut log, kv) = cluster.stop(3).await;
+
+    let fresh = cluster::force_new_cluster(&mut Memory::default(), 2, "3".into());
+    assert!(matches!(fresh, Err(cluster::ClusterError::Uninitialized)));
+    log.set_identity(Identity {
+        cluster: 1,
+        node: 3,
+    })
+    .unwrap();
+    let identity = cluster::force_new_cluster(&mut log, 2, "3".into()).unwrap();
+    assert_eq!(
+        identity,
+        Identity {
+            cluster: 2,
+            node: 3
+        }
+    );
+    assert_eq!(log.identity().unwrap(), Some(identity));
+
+    cluster.start(3, log, kv).await;
+    cluster.put("c", "3").await;
+    assert_eq!(cluster.servers[&3].kv.get("a").as_deref(), Some("1"));
+    assert_eq!(cluster.servers[&3].kv.get("c").as_deref(), Some("3"));
+    let status = cluster.node(3).status().await.unwrap();
+    assert_eq!(status.membership.members.len(), 1);
 }

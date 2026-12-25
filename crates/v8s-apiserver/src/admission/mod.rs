@@ -309,7 +309,7 @@ impl Access<'_> {
 }
 
 /// Whether the user holds `verb` on the signer, by its name or by its whole domain.
-pub(super) fn allowed_for_signer(
+pub(crate) fn allowed_for_signer(
     authorizer: &dyn Authorizer,
     user: &UserInfo,
     verb: &str,

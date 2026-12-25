@@ -5,6 +5,7 @@
 
 mod alias;
 mod bootstrap;
+mod connect;
 mod convert;
 mod decode;
 mod delete;

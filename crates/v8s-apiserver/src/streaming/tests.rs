@@ -80,6 +80,16 @@ impl Objects for Fake {
             .cloned()
             .collect())
     }
+
+    fn admit_connect<'a>(
+        &'a self,
+        _: &'a UserInfo,
+        _: &'a RequestInfo,
+        _: &'a str,
+        _: Value,
+    ) -> BoxFuture<'a, Result<(), Status>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 fn node(port: u16) -> Value {

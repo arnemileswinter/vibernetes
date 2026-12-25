@@ -5,9 +5,12 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use serde_json::Value;
+use v8s_api::client::BoxFuture;
 use v8s_api::status::Status;
 
+use crate::authn::UserInfo;
 use crate::egress::{ResolveError, ServicePort, pick_endpoint};
+use crate::request_info::RequestInfo;
 
 /// The kubelet's port when the Node object names none.
 const KUBELET_PORT: u16 = 10250;
@@ -33,6 +36,16 @@ pub(super) trait Objects: Send + Sync {
 
     /// The EndpointSlices of a Service.
     fn endpoint_slices(&self, namespace: &str, service: &str) -> Result<Vec<Value>, Status>;
+
+    /// Admission of a request that connects to a subresource; `options` is its options
+    /// object of the core kind `kind`.
+    fn admit_connect<'a>(
+        &'a self,
+        user: &'a UserInfo,
+        info: &'a RequestInfo,
+        kind: &'a str,
+        options: Value,
+    ) -> BoxFuture<'a, Result<(), Status>>;
 }
 
 /// How the connection to a backend is protected.

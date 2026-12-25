@@ -23,7 +23,8 @@ use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use rustls::ClientConfig;
-use serde_json::Value;
+use serde_json::{Value, json};
+use v8s_api::client::BoxFuture;
 use v8s_api::ident::{GroupKind, GroupResource, GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::field::{Error as FieldError, ErrorList, Path};
 use v8s_api::status::{Reason, Status};
@@ -101,6 +102,26 @@ impl Objects for Registry {
             .map(|item| serde_json::from_slice(item).map_err(Status::internal_error))
             .collect()
     }
+
+    fn admit_connect<'a>(
+        &'a self,
+        user: &'a UserInfo,
+        info: &'a RequestInfo,
+        kind: &'a str,
+        options: Value,
+    ) -> BoxFuture<'a, Result<(), Status>> {
+        Box::pin(async move {
+            let target = ResourceRef {
+                gvr: GroupVersionResource::new(&info.api_group, &info.api_version, &info.resource),
+                namespace: Some(info.namespace.as_str())
+                    .filter(|namespace| !namespace.is_empty())
+                    .map(Into::into),
+                name: info.name.as_str().into(),
+                subresource: Some(info.subresource.as_str().into()),
+            };
+            Registry::admit_connect(self, user, &target, kind, options).await
+        })
+    }
 }
 
 /// Who asks, and for what.
@@ -110,6 +131,33 @@ struct Caller<'a> {
     user: &'a UserInfo,
     authorizer: &'a dyn Authorizer,
     remote: IpAddr,
+}
+
+/// The options object admission sees for a connect request, and its kind.
+fn connect_options(info: &RequestInfo, query: &str) -> (&'static str, Value) {
+    let kind = match (info.resource.as_str(), info.subresource.as_str()) {
+        ("pods", "exec") => "PodExecOptions",
+        ("pods", "attach") => "PodAttachOptions",
+        ("pods", "portforward") => "PodPortForwardOptions",
+        ("pods", _) => "PodProxyOptions",
+        ("services", _) => "ServiceProxyOptions",
+        _ => "NodeProxyOptions",
+    };
+    let mut options = json!({"apiVersion": "v1", "kind": kind});
+    if matches!(kind, "PodExecOptions" | "PodAttachOptions") {
+        if let Some(container) = query::values(query, "container").next() {
+            options["container"] = container.into();
+        }
+        for stream in ["stdin", "stdout", "stderr", "tty"] {
+            if query::values(query, stream).any(|value| value == "true" || value == "1") {
+                options[stream] = true.into();
+            }
+        }
+    }
+    if kind == "PodExecOptions" {
+        options["command"] = query::values(query, "command").collect();
+    }
+    (kind, options)
 }
 
 pub struct Streaming {
@@ -434,6 +482,10 @@ impl Streaming {
                 self.session(info, query)?
             }
         };
+        let (kind, options) = connect_options(info, query);
+        self.objects
+            .admit_connect(user, info, kind, options)
+            .await?;
         self.transport
             .forward(forward, parts, body, remote, hold)
             .await

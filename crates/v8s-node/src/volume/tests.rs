@@ -76,16 +76,26 @@ impl Node {
         .await;
     }
 
-    /// A pod as the API would hold it, with the given volumes and one container.
+    /// A pod as the API would hold it, with the given volumes and one container that
+    /// mounts them all.
     async fn pod(&self, volumes: Value) -> Pod {
         self.pod_named("p", volumes).await
     }
 
     async fn pod_named(&self, name: &str, volumes: Value) -> Pod {
+        let mounts: Vec<Value> = volumes
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|volume| {
+                let name = volume["name"].as_str().unwrap();
+                json!({"name": name, "mountPath": format!("/volumes/{name}")})
+            })
+            .collect();
         let body = json!({"apiVersion": "v1", "kind": "Pod",
             "metadata": {"name": name, "namespace": "default", "labels": {"app": "web"}},
             "spec": {"nodeName": "n1", "serviceAccountName": "builder", "volumes": volumes,
-                "containers": [{"name": "a", "image": "busybox:1",
+                "containers": [{"name": "a", "image": "busybox:1", "volumeMounts": mounts,
                     "resources": {"limits": {"cpu": "500m", "memory": "64Mi"}}}]}});
         self.api
             .create(
@@ -310,7 +320,12 @@ async fn projected_token_is_replaced_at_four_fifths_of_its_life() {
     let volumes = node.volumes.set_up(&pod).await.unwrap();
     assert_eq!(read(&volumes.by_name["access"], "token"), second);
     tokio::time::advance(Duration::from_secs(200)).await;
-    assert!(node.volumes.set_up(&pod).await.is_err());
+    let volumes = node.volumes.set_up(&pod).await.unwrap();
+    assert_eq!(volumes.notices[0].reason, "FailedMount");
+    // Nothing starts on a token that has expired.
+    let mut next = pod.clone();
+    next.metadata.uid = Some("next".to_owned());
+    assert!(node.volumes.set_up(&next).await.is_err());
 }
 
 #[tokio::test]
@@ -679,19 +694,28 @@ async fn a_ready_volume_outlives_its_source() {
     assert_eq!(notice.reason, "FailedMount");
     assert!(notice.message.contains("not found"), "{}", notice.message);
 
-    // A pod that has yet to start gets neither.
+    // A pod that has yet to start is not given what is gone.
     let mut next = pod.clone();
     next.metadata.uid = Some("next".to_owned());
-    next.spec
+    let (name, _) = node.volumes.set_up(&next).await.unwrap_err();
+    assert_eq!(name, "settings");
+}
+
+#[tokio::test]
+async fn volumes_no_container_uses_are_left_alone() {
+    let node = Node::new();
+    let mut pod = node
+        .pod(json!([{"name": "scratch", "emptyDir": {}},
+            {"name": "absent", "configMap": {"name": "absent"}}]))
+        .await;
+    let spec = pod.spec.as_mut().unwrap();
+    spec.containers[0]
+        .volume_mounts
         .as_mut()
         .unwrap()
-        .volumes
-        .as_mut()
-        .unwrap()
-        .remove(0);
-    let (name, error) = node.volumes.set_up(&next).await.unwrap_err();
-    assert_eq!(name, "data");
-    assert!(error.to_string().contains("is being deleted"), "{error}");
+        .truncate(1);
+    let volumes = node.volumes.set_up(&pod).await.unwrap();
+    assert_eq!(volumes.by_name.keys().collect::<Vec<_>>(), ["scratch"]);
 }
 
 #[tokio::test]

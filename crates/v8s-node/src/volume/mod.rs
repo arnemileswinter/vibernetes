@@ -18,7 +18,7 @@ mod pod_certificate;
 mod trust_bundle;
 mod usage;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -291,6 +291,32 @@ fn credential_owner_and_mode(
         mode_of(None, projected.default_mode)
     };
     (owner.and_then(|o| u32::try_from(o).ok()), mode)
+}
+
+/// The names of the volumes that containers of the pod mount or use as devices.
+fn used_volumes(pod: &Pod) -> BTreeSet<&str> {
+    let Some(spec) = &pod.spec else {
+        return BTreeSet::new();
+    };
+    let containers = spec
+        .init_containers
+        .iter()
+        .flatten()
+        .chain(&spec.containers)
+        .map(|c| (&c.volume_mounts, &c.volume_devices));
+    let ephemeral = spec
+        .ephemeral_containers
+        .iter()
+        .flatten()
+        .map(|c| (&c.volume_mounts, &c.volume_devices));
+    containers
+        .chain(ephemeral)
+        .flat_map(|(mounts, devices)| {
+            let mounts = mounts.iter().flatten().map(|mount| mount.name.as_str());
+            let devices = devices.iter().flatten().map(|device| device.name.as_str());
+            mounts.chain(devices)
+        })
+        .collect()
 }
 
 /// The files a config map or secret contributes: all of its keys, or the chosen `items`.
@@ -751,10 +777,10 @@ impl VolumeManager {
         resizes
     }
 
-    /// Makes every volume of the pod ready, and current where its content comes from
-    /// the API. A volume that was ready before and cannot be brought up to date stays as
-    /// it is, so that a pod keeps its containers while the API server or a driver is away
-    /// or the claim it uses is being deleted.
+    /// Makes every volume that a container of the pod uses ready, and current where its
+    /// content comes from the API. A volume that was ready before and cannot be brought
+    /// up to date stays as it is, so that a pod keeps its containers while the API server
+    /// or a driver is away.
     pub(crate) async fn set_up(&self, pod: &Pod) -> Result<PodVolumes, (String, VolumeError)> {
         let uid = pod.metadata.uid.clone().unwrap_or_default();
         let earlier = self
@@ -764,9 +790,13 @@ impl VolumeManager {
             .get(&uid)
             .cloned()
             .unwrap_or_default();
+        let used = used_volumes(pod);
         let mut volumes = PodVolumes::default();
         for volume in pod.spec.iter().flat_map(|s| s.volumes.iter().flatten()) {
             let name = &volume.name;
+            if !used.contains(name.as_str()) {
+                continue;
+            }
             let mount = crate::metrics::Mount::start(pod, volume);
             let set_up = self.set_up_volume(pod, volume, &mut volumes).await;
             mount.end(set_up.is_ok());

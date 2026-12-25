@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::PoisonError;
 
 use k8s_openapi::api::core::v1::{
     Node, NodeSelectorRequirement, NodeSelectorTerm, ObjectReference, PersistentVolume,
@@ -19,6 +18,9 @@ use super::{
 use crate::api::{NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES};
 use crate::events::WARNING;
 use crate::pod::generate::pod_dir;
+
+/// The finalizer that keeps a claim until no pod uses it any more.
+const PROTECTION: &str = "kubernetes.io/pvc-protection";
 
 fn requirement_matches(requirement: &NodeSelectorRequirement, value: Option<&str>) -> bool {
     let values = requirement.values.as_deref().unwrap_or_default();
@@ -92,13 +94,11 @@ fn claim_reference(claim: &PersistentVolumeClaim) -> ObjectReference {
 }
 
 impl VolumeManager {
-    /// The claim and the volume it is bound to. A claim that is being deleted is no good
-    /// for a pod that does not have it yet, and stays until the pod that does is gone.
+    /// The claim and the volume it is bound to.
     async fn bound_volume(
         &self,
         namespace: &str,
         claim_name: &str,
-        in_use: bool,
     ) -> Result<(PersistentVolumeClaim, PersistentVolume), VolumeError> {
         let target =
             ResourceScope::namespaced(PERSISTENT_VOLUME_CLAIMS, namespace).object(claim_name);
@@ -117,12 +117,19 @@ impl VolumeManager {
                 "PersistentVolumeClaim {namespace}/{claim_name} {why}"
             ))
         };
-        if object.meta.is_deleting() && !in_use {
-            return Err(unusable("is being deleted"));
-        }
         let claim: PersistentVolumeClaim = object
             .decode()
             .map_err(|error| unusable(&format!("cannot be decoded: {error}")))?;
+        // A protected claim stays as long as a pod uses it, which may be this one.
+        let protected = claim
+            .metadata
+            .finalizers
+            .iter()
+            .flatten()
+            .any(|finalizer| finalizer == PROTECTION);
+        if claim.metadata.deletion_timestamp.is_some() && !protected {
+            return Err(unusable("is being deleted"));
+        }
         let phase = claim.status.as_ref().and_then(|s| s.phase.as_deref());
         let volume_name = claim
             .spec
@@ -199,13 +206,7 @@ impl VolumeManager {
     ) -> Result<MountedVolume, VolumeError> {
         let namespace = pod.metadata.namespace.as_deref().unwrap_or_default();
         let uid = pod.metadata.uid.as_deref().unwrap_or_default();
-        let in_use = self
-            .ready
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(uid)
-            .is_some_and(|volumes| volumes.contains_key(volume_name));
-        let (claim, volume) = self.bound_volume(namespace, claim_name, in_use).await?;
+        let (claim, volume) = self.bound_volume(namespace, claim_name).await?;
         // A claim that merely has the name of the pod's ephemeral volume is not the pod's.
         let owned = claim
             .metadata

@@ -86,8 +86,9 @@ let
         };
       };
 
-      # The dev loop runs suites whose pods listen on arbitrary host ports.
-      networking.firewall.enable = !dev;
+      # The dev loop runs suites whose pods listen on arbitrary host ports;
+      # V8S_FIREWALL=1 (impure) keeps the firewall of a real install on.
+      networking.firewall.enable = !dev || builtins.getEnv "V8S_FIREWALL" == "1";
 
       environment.systemPackages = [
         pkgs.cri-tools

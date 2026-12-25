@@ -23,6 +23,7 @@ usage: vm up [--release] [--keep] [--servers 3]
                                     boot the machines, wait until all are ready;
                                     with --servers 3 a replicated control plane of
                                     server, server2, server3, and the agent
+       V8S_FIREWALL=1 vm up         the same with the NixOS firewall on, as an install has it
        vm down                      shut all down
        vm reload [--release]        copy the current binary in and restart vibernetes
        vm ssh <node> [cmd]          run a command (or a shell) in a VM
@@ -123,7 +124,8 @@ cmd_up() {
   fi
   install_binary $release
   [ -f "$state/ssh/id" ] || ssh-keygen -q -t ed25519 -N "" -C vibernetes-vm -f "$state/ssh/id"
-  nix build "$repo#$attr.driver" --out-link "$state/driver"
+  # shellcheck disable=SC2046
+  nix build $([ "${V8S_FIREWALL:-}" = 1 ] && echo --impure) "$repo#$attr.driver" --out-link "$state/driver"
   echo "$servers" >"$state/servers"
 
   rm -f "$state/ready" "$state/stop" "$state/kubeconfig"

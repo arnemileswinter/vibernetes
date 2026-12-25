@@ -97,6 +97,7 @@ async fn registers_with_labels_capacity_and_conditions() {
             cpu_millis: 200,
             memory_bytes: 50 * 1024 * 1024,
             ephemeral_storage_bytes: 1024 * 1024 * 1024,
+            pids: 0,
         };
         config
             .node_labels

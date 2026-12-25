@@ -114,6 +114,15 @@ pub(crate) struct PodsCgroup {
     pods: Arc<PodDirectory>,
     memory_max: u64,
     cpu_millis: i64,
+    /// The process IDs the machine has less those reserved; `None` when the kernel
+    /// does not tell how many it has.
+    pids_max: Option<u64>,
+}
+
+/// The process IDs the kernel gives out.
+pub(crate) fn pid_capacity() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/pid_max").ok()?;
+    text.trim().parse().ok()
 }
 
 /// Writes a value into a cgroup that exists; the runtime creates them with the first pod
@@ -136,11 +145,16 @@ impl PodsCgroup {
             .cpu_millis
             .saturating_add(config.kube_reserved.cpu_millis);
         let cpu_millis = (u64::from(machine.cpus) * 1000).saturating_sub(reserved_cpu);
+        let reserved_pids = config
+            .system_reserved
+            .pids
+            .saturating_add(config.kube_reserved.pids);
         Self {
             root: config.cgroup_root.join(PODS_CGROUP),
             pods,
             memory_max: machine.memory_bytes.saturating_sub(reserved_memory),
             cpu_millis: i64::try_from(cpu_millis).unwrap_or(i64::MAX),
+            pids_max: pid_capacity().map(|pids| pids.saturating_sub(reserved_pids)),
         }
     }
 
@@ -148,6 +162,9 @@ impl PodsCgroup {
     /// keeps free is not part of the bound: there the agent acts before the kernel does.
     pub(crate) fn enforce(&self) -> io::Result<()> {
         write(&self.root, "memory.max", self.memory_max)?;
+        if let Some(pids) = self.pids_max {
+            write(&self.root, "pids.max", pids)?;
+        }
         write(&self.root, "cpu.weight", cpu_weight_of(self.cpu_millis))?;
         let burstable: i64 = self
             .pods
@@ -237,6 +254,7 @@ mod tests {
         config.system_reserved.memory_bytes = 100 << 20;
         config.kube_reserved.memory_bytes = 50 << 20;
         config.system_reserved.cpu_millis = 500;
+        config.kube_reserved.pids = 1000;
         let machine = Machine {
             cpus: 2,
             memory_bytes: 1 << 30,
@@ -271,6 +289,10 @@ mod tests {
         assert_eq!(
             read(pods_dir.join("memory.max")),
             ((1u64 << 30) - (150 << 20)).to_string()
+        );
+        assert_eq!(
+            read(pods_dir.join("pids.max")),
+            (pid_capacity().unwrap() - 1000).to_string()
         );
         // 1500 millicores are 1536 shares, a full core of requests 1024.
         assert_eq!(read(pods_dir.join("cpu.weight")), "59");

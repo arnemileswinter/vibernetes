@@ -3,7 +3,11 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::eviction::EvictionConfig;
+use v8s_api::quantity::Quantity;
+
+use crate::eviction::{EvictionConfig, Signal};
+use crate::node::Machine;
+use crate::pods_cgroup::pid_capacity;
 use crate::resource_managers::Policies;
 use crate::swap::SwapBehavior;
 
@@ -17,6 +21,44 @@ pub struct Reserved {
     pub cpu_millis: u64,
     pub memory_bytes: u64,
     pub ephemeral_storage_bytes: u64,
+    /// Process IDs.
+    pub pids: u64,
+}
+
+impl Reserved {
+    /// Sets what `<resource>=<quantity>[,...]` names, as the kubelet's
+    /// `--system-reserved` and `--kube-reserved` take it, and keeps the rest.
+    ///
+    /// # Errors
+    /// With upstream's words, for a resource other than `cpu`, `memory`,
+    /// `ephemeral-storage` and `pid`, or a quantity that is none or negative.
+    pub fn set(&mut self, text: &str) -> Result<(), String> {
+        for pair in text.split(',').filter(|pair| !pair.is_empty()) {
+            let (name, value) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("malformed pair, expect string=string, got {pair:?}"))?;
+            let (name, value) = (name.trim(), value.trim());
+            if !matches!(name, "cpu" | "memory" | "ephemeral-storage" | "pid") {
+                return Err(format!("cannot reserve {name:?} resource"));
+            }
+            let quantity: Quantity = value.parse().map_err(|_| {
+                format!("failed to parse quantity {value:?} for {name:?} resource")
+            })?;
+            let negative =
+                || format!("resource quantity for {name:?} cannot be negative: {value}");
+            let whole = u64::try_from(quantity.value()).map_err(|_| negative())?;
+            match name {
+                "cpu" => {
+                    self.cpu_millis =
+                        u64::try_from(quantity.milli_value()).map_err(|_| negative())?;
+                }
+                "memory" => self.memory_bytes = whole,
+                "ephemeral-storage" => self.ephemeral_storage_bytes = whole,
+                _ => self.pids = whole,
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +150,57 @@ pub struct Config {
 }
 
 impl Config {
+    /// Whether the machine has what the node is to keep from pods: the reservations
+    /// and, for memory and storage, what eviction keeps free.
+    ///
+    /// # Errors
+    /// With upstream's words, naming every resource of which more is reserved than
+    /// there is.
+    pub fn check_reserved(&self, machine: &Machine) -> Result<(), String> {
+        let kept = |of: fn(&Reserved) -> u64| {
+            of(&self.system_reserved).saturating_add(of(&self.kube_reserved))
+        };
+        let evicted = |signal, capacity| self.eviction.hard_reservation(signal, capacity);
+        let memory = machine.memory_bytes;
+        let storage = machine.ephemeral_storage_bytes;
+        let mut checked = vec![
+            ("cpu", kept(|r| r.cpu_millis), u64::from(machine.cpus) * 1000),
+            (
+                "memory",
+                kept(|r| r.memory_bytes).saturating_add(evicted(Signal::MemoryAvailable, memory)),
+                memory,
+            ),
+            (
+                "ephemeral-storage",
+                kept(|r| r.ephemeral_storage_bytes)
+                    .saturating_add(evicted(Signal::NodeFsAvailable, storage)),
+                storage,
+            ),
+        ];
+        if let Some(pids) = pid_capacity() {
+            checked.push(("pid", kept(|r| r.pids), pids));
+        }
+        let short: Vec<String> = checked
+            .into_iter()
+            .filter(|(_, reserved, capacity)| reserved > capacity)
+            .map(|(resource, reserved, capacity)| {
+                let unit = if resource == "cpu" { "m" } else { "" };
+                format!(
+                    "Resource {resource:?} has a reservation of {reserved}{unit} but capacity \
+                     of {capacity}{unit}. Expected capacity >= reservation."
+                )
+            })
+            .collect();
+        if short.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "invalid Node Allocatable configuration. {}",
+                short.join(" ")
+            ))
+        }
+    }
+
     /// The configuration of a node with upstream's defaults.
     #[must_use]
     pub fn new(node_name: &str, node_ips: Vec<IpAddr>) -> Self {
@@ -152,5 +245,64 @@ impl Config {
             enable_system_log_handler: false,
             resource_managers: Policies::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reservations_are_read_as_the_kubelet_reads_them() {
+        let mut reserved = Reserved::default();
+        reserved.set("cpu=200m,memory=500Mi").unwrap();
+        reserved.set("ephemeral-storage=1Gi,pid=1000,cpu=1").unwrap();
+        let expected = Reserved {
+            cpu_millis: 1000,
+            memory_bytes: 500 << 20,
+            ephemeral_storage_bytes: 1 << 30,
+            pids: 1000,
+        };
+        assert_eq!(reserved, expected);
+        assert_eq!(
+            reserved.set("hugepages-2Mi=1Gi").unwrap_err(),
+            "cannot reserve \"hugepages-2Mi\" resource"
+        );
+        assert!(reserved.set("memory").is_err());
+        assert!(reserved.set("memory=much").is_err());
+        assert!(reserved.set("memory=-1Gi").is_err());
+        assert_eq!(reserved, expected);
+    }
+
+    #[test]
+    fn more_reserved_than_the_machine_has_is_an_error() {
+        let mut config = Config::new("n1", vec!["192.168.1.7".parse().unwrap()]);
+        let machine = Machine {
+            cpus: 2,
+            memory_bytes: 1 << 30,
+            ephemeral_storage_bytes: 10 << 30,
+            machine_id: String::new(),
+            system_uuid: String::new(),
+            boot_id: String::new(),
+            kernel_version: String::new(),
+            os_image: String::new(),
+        };
+        config.check_reserved(&machine).unwrap();
+        config.system_reserved.cpu_millis = 1500;
+        config.kube_reserved.cpu_millis = 1000;
+        // The hundred MiB eviction keeps free count as well.
+        config.system_reserved.memory_bytes = 1000 << 20;
+        let error = config.check_reserved(&machine).unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "invalid Node Allocatable configuration. Resource \"cpu\" has a reservation \
+                 of 2500m but capacity of 2000m. Expected capacity >= reservation. Resource \
+                 \"memory\" has a reservation of {} but capacity of {}. Expected capacity >= \
+                 reservation.",
+                1100_u64 << 20,
+                1_u64 << 30
+            )
+        );
     }
 }

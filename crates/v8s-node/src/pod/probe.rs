@@ -167,6 +167,7 @@ impl<R: Runtime> ProbeManager<R> {
                         // Without its entry the probe is started again by the pod's next
                         // sync; until then the container keeps its last result.
                         tokio::time::sleep(CRASH_PAUSE).await;
+                        supervision::restarted("probe worker");
                         this.entries().remove(&crashed);
                         poke.notify_one();
                     }

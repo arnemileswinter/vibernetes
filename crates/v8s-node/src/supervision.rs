@@ -3,22 +3,49 @@
 //! cannot do without it, ends the agent for the service manager to start afresh.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
+use v8s_metrics::{CounterVec, Encoder};
 
-static ENDED: AtomicU64 = AtomicU64::new(0);
+// The same families as the server's, so that one query covers both.
+static RESTARTS: CounterVec<1> = CounterVec::new(
+    "v8s_task_restarts_total",
+    "Counter of long-lived tasks of the process that ended and were started again or ended the process, by task.",
+    ["task"],
+    32,
+    (),
+);
+static PANICS: CounterVec<1> = CounterVec::new(
+    "v8s_panics_total",
+    "Counter of panics caught at a task boundary, by the kind of task that panicked.",
+    ["task"],
+    32,
+    (),
+);
+
+/// Writes the counters of ended and crashed tasks.
+pub(crate) fn collect(out: &mut Encoder) {
+    out.collect(&RESTARTS);
+    out.collect(&PANICS);
+}
+
+/// Counts the end of the long-lived task `task`: it is started again, or its end ends
+/// the agent. `task` is one of a fixed set of names, never the name of a pod.
+pub(crate) fn restarted(task: &str) {
+    RESTARTS.with(&[task]).inc();
+}
+
+/// Counts and reports a task of the kind `task` that ended although it should not
+/// have. `detail` says which one it was and goes to the log only.
+pub(crate) fn ended(task: &str, detail: &str) {
+    restarted(task);
+    tracing::error!(task, detail, "a task of the agent ended");
+}
 
 const RESTART_MIN: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(60);
-
-/// How many tasks of the agent have ended although they should not, since it started.
-#[must_use]
-pub fn ended_tasks() -> u64 {
-    ENDED.load(Ordering::Relaxed)
-}
 
 /// The pause before the next start of something that has now ended `times` in a row.
 pub(crate) fn restart_delay(times: u32) -> Duration {
@@ -38,7 +65,7 @@ where
     loop {
         let began = Instant::now();
         start().await;
-        ENDED.fetch_add(1, Ordering::Relaxed);
+        restarted(name);
         times = if began.elapsed() >= RESTART_MAX {
             1
         } else {
@@ -65,16 +92,37 @@ pub(crate) async fn isolated<T: Send + 'static>(
     (&mut running.0).await
 }
 
-/// Counts and reports a task that ended by a panic.
-pub(crate) fn crashed(name: &str, detail: &str, error: &JoinError) {
-    ENDED.fetch_add(1, Ordering::Relaxed);
-    tracing::error!(task = name, detail, %error, "a task of the agent crashed");
+/// Counts and reports a task of the kind `task` that ended by a panic. `detail` says
+/// which one it was (a pod, a route) and goes to the log only.
+pub(crate) fn crashed(task: &str, detail: &str, error: &JoinError) {
+    PANICS.with(&[task]).inc();
+    tracing::error!(task, detail, %error, "a task of the agent crashed");
+}
+
+/// Spawns a task that is not started again: a panic in it ends only it, and is counted
+/// and reported as by [`crashed`]. Aborting the returned handle aborts the task.
+pub(crate) fn spawn_watched<F>(
+    task: &'static str,
+    detail: impl Into<String>,
+    future: F,
+) -> JoinHandle<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let detail = detail.into();
+    tokio::spawn(async move {
+        if let Err(error) = isolated(future).await
+            && error.is_panic()
+        {
+            crashed(task, &detail, &error);
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
 
@@ -95,6 +143,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(8)).await;
         // Started at 0 s, and again after pauses of 1, 2 and 4 seconds.
         assert_eq!(starts.load(Ordering::Relaxed), 4);
+        assert_eq!(RESTARTS.with(&["test"]).get(), 4);
         running.abort();
     }
 
@@ -106,5 +155,12 @@ mod tests {
         .await;
         assert!(ended.unwrap_err().is_panic());
         assert_eq!(isolated(async { 7 }).await.unwrap(), 7);
+
+        spawn_watched("watched", "detail", async {
+            assert!(std::hint::black_box(false), "boom");
+        })
+        .await
+        .unwrap();
+        assert_eq!(PANICS.with(&["watched"]).get(), 1);
     }
 }

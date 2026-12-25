@@ -176,6 +176,7 @@ pub(super) fn write(node_name: &str, counts: Option<RuntimeCounts>, out: &mut En
     out.collect(&RUNTIME_OPERATIONS);
     out.collect(&RUNTIME_OPERATIONS_ERRORS);
     out.collect(&RUNTIME_OPERATIONS_DURATION);
+    crate::supervision::collect(out);
     let minor = KUBERNETES_VERSION.split('.').nth(1).unwrap_or_default();
     let platform = if cfg!(target_arch = "aarch64") {
         "linux/arm64"

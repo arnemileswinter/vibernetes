@@ -168,8 +168,15 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     let running = async {
         tokio::select! {
             stopped = agent.run() => Err(Error::from(stopped)),
-            proxy = v8s_proxy::run(client, proxy, shutdown) => Ok(proxy?),
-            served = serve_kubelet_api(kubelet_api, options.kubelet_serving, kubelet_address) => served,
+            // Neither ends while the node runs: an end without an error is one too.
+            proxy = v8s_proxy::run(client, proxy, shutdown) => {
+                proxy?;
+                Err(Error::from("the service proxy ended"))
+            }
+            served = serve_kubelet_api(kubelet_api, options.kubelet_serving, kubelet_address) => {
+                served?;
+                Err(Error::from("the kubelet API listener ended"))
+            }
         }
     };
     let mut running = std::pin::pin!(running);

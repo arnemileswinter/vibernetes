@@ -288,6 +288,7 @@ impl<R: Runtime> Agent<R> {
             () = pods_cgroup.run() => "pods cgroup",
             () = restartable => "restartable tasks",
         };
+        supervision::restarted(ended);
         tracing::error!(task = ended, "a task the node cannot do without ended");
         AgentStopped(ended)
     }

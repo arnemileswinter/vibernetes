@@ -286,6 +286,7 @@ impl<R: Runtime> PodManager<R> {
         *crashes = crashes.saturating_add(1);
         let pause = supervision::restart_delay(*crashes);
         tracing::error!(pod = %pod_uid, ?pause, "the pod's worker crashed; it gets a new one");
+        supervision::restarted("pod worker");
         self.restarting.insert(pod_uid.clone(), pod);
         self.tasks.spawn(async move {
             tokio::time::sleep(pause).await;

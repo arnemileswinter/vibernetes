@@ -31,5 +31,4 @@ pub use eviction::{Amount, EvictionConfig, Signal, Threshold};
 pub use pod::host::PodView;
 pub use pods_cgroup::CgroupSetupError;
 pub use shutdown::NodeShutdown;
-pub use supervision::ended_tasks;
 pub use volume::csi::Sha256;

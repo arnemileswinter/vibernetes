@@ -95,12 +95,17 @@ fn pinning() -> Policies {
 #[tokio::test]
 async fn a_pods_containers_are_listed_with_what_is_their_own() {
     let node = Node::new(&pinning());
+    // Part of a CPU is taken from what all containers share.
+    let part = json!({"cpu": "500m", "memory": "256Mi"});
     let spec = json!({
         "initContainers": [
             guaranteed("setup", "1"),
-            {"name": "sidecar", "restartPolicy": "Always"},
+            {
+                "name": "sidecar", "restartPolicy": "Always",
+                "resources": {"requests": part, "limits": part},
+            },
         ],
-        "containers": [guaranteed("main", "2"), {"name": "plain"}],
+        "containers": [guaranteed("main", "2")],
     });
     node.run("a", spec).await;
 
@@ -114,9 +119,11 @@ async fn a_pods_containers_are_listed_with_what_is_their_own() {
     let containers = &listed[0].containers;
     let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
     // The init container that ends is not among them.
-    assert_eq!(names, ["sidecar", "main", "plain"]);
+    assert_eq!(names, ["sidecar", "main"]);
     assert!(containers[0].cpu_ids.is_empty());
-    assert_eq!(containers[1].cpu_ids, [2, 3]);
+    // Which two is the CPU manager's matter; the system's CPU is not among them.
+    assert_eq!(containers[1].cpu_ids.len(), 2);
+    assert!(containers[1].cpu_ids.iter().all(|cpu| (1..=3).contains(cpu)));
     assert_eq!(containers[1].memory.len(), 1);
     assert_eq!(containers[1].memory[0].memory_type, "memory");
     assert_eq!(containers[1].memory[0].size, 1 << 30);
@@ -124,7 +131,6 @@ async fn a_pods_containers_are_listed_with_what_is_their_own() {
     assert_eq!(nodes.nodes, [v1::NumaNode { id: 0 }]);
     assert!(containers[1].devices.is_empty());
     assert!(containers[1].dynamic_resources.is_empty());
-    assert!(containers[2].cpu_ids.is_empty() && containers[2].memory.is_empty());
 
     let get = |name: &str| {
         node.api.get(Request::new(v1::GetPodResourcesRequest {

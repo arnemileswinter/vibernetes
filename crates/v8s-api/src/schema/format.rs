@@ -300,33 +300,35 @@ fn is_mac(text: &str) -> bool {
     hex(2, ':') || hex(2, '-') || hex(4, '.')
 }
 
-/// The digits of `text`, which has none but those, whitespace and dashes; the last one of
-/// an ISBN-10 may be `X`.
-fn isbn_digits(text: &str) -> Option<Vec<u32>> {
+/// The `count` digits of `text`, which has none but those, whitespace and dashes; the last
+/// one of an ISBN-10 may be `X`.
+fn isbn_digits(text: &str, count: usize) -> Option<Vec<u32>> {
     let text: String = text
         .chars()
         .filter(|c| !(c.is_ascii_whitespace() || *c == '-'))
         .collect();
-    let last = text.len().checked_sub(1)?;
+    if text.len() != count {
+        return None;
+    }
     text.char_indices()
         .map(|(i, c)| match c {
-            'X' if i == last && i == 9 => Some(10),
+            'X' if count == 10 && i == 9 => Some(10),
             _ => c.to_digit(10),
         })
         .collect()
 }
 
 fn is_isbn10(text: &str) -> bool {
-    isbn_digits(text).is_some_and(|digits| {
+    isbn_digits(text, 10).is_some_and(|digits| {
         let sum: u32 = (1..).zip(&digits).map(|(at, digit)| at * digit).sum();
-        digits.len() == 10 && sum.is_multiple_of(11)
+        sum.is_multiple_of(11)
     })
 }
 
 fn is_isbn13(text: &str) -> bool {
-    isbn_digits(text).is_some_and(|digits| {
+    isbn_digits(text, 13).is_some_and(|digits| {
         let sum: u32 = [1, 3].iter().cycle().zip(&digits).map(|(f, d)| f * d).sum();
-        digits.len() == 13 && sum.is_multiple_of(10)
+        sum.is_multiple_of(10)
     })
 }
 
@@ -754,6 +756,16 @@ mod tests {
                 assert!(!format_accepts(format, text), "{format}: {text:?}");
             }
         }
+    }
+
+    #[test]
+    fn every_format_takes_a_text_of_any_length() {
+        for (format, _) in STRING_FORMATS {
+            for part in ["9", "X", "a.", "%", "(", "\u{e9}"] {
+                format_accepts(format, &part.repeat(100_000));
+            }
+        }
+        assert_eq!(isbn_digits(&"9".repeat(100_000), 10), None);
     }
 
     #[test]

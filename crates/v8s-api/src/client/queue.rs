@@ -315,6 +315,12 @@ impl<K: Hash + Eq + Clone> WorkQueue<K> {
         self.changed.notify_waiters();
         self.changed.notify_one();
     }
+
+    /// Whether the queue was shut down: a sync that takes long ends early then.
+    #[must_use]
+    pub fn is_shut_down(&self) -> bool {
+        self.lock().shut_down
+    }
 }
 
 #[cfg(test)]

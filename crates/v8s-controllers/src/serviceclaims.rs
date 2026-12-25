@@ -40,10 +40,17 @@ pub struct Finding {
     pub message: String,
 }
 
+#[derive(Debug, Default)]
+pub struct Repaired {
+    pub findings: Vec<Finding>,
+    /// Why the pass did not get to its end.
+    pub failure: Option<Status>,
+}
+
 /// Implemented by the server, which alone can change a claim and be sure of what it holds.
 pub trait ServiceClaims: Send + Sync {
-    /// Repairs what can be repaired and says what was wrong.
-    fn repair(&self) -> BoxFuture<'_, Result<Vec<Finding>, Status>>;
+    /// Repairs what can be repaired and says what was wrong, until `go_on` says no.
+    fn repair<'a>(&'a self, go_on: &'a (dyn Fn() -> bool + Sync)) -> BoxFuture<'a, Repaired>;
 }
 
 pub struct ServiceClaimsController {
@@ -81,7 +88,10 @@ impl ServiceClaimsController {
     }
 
     async fn pass(&self) -> Result<(), Error> {
-        for found in self.claims.repair().await? {
+        // Another server may lead by now, and the loops here are given little time to end.
+        let go_on = || !self.queue.is_shut_down();
+        let repaired = self.claims.repair(&go_on).await;
+        for found in repaired.findings {
             let (resource, api_version, kind) = if found.object.namespace.is_empty() {
                 (&IP_ADDRESS, "networking.k8s.io/v1", "IPAddress")
             } else {
@@ -100,7 +110,9 @@ impl ServiceClaimsController {
             events.event(&regarding, EventType::Warning, found.reason, found.message);
         }
         self.queue.add_after(all(), INTERVAL);
-        Ok(())
+        repaired
+            .failure
+            .map_or(Ok(()), |failure| Err(failure.into()))
     }
 }
 
@@ -132,6 +144,7 @@ mod tests {
     struct Scripted {
         passes: Mutex<usize>,
         findings: Mutex<Vec<Finding>>,
+        failure: Mutex<Option<Status>>,
     }
 
     impl Scripted {
@@ -141,10 +154,12 @@ mod tests {
     }
 
     impl ServiceClaims for Scripted {
-        fn repair(&self) -> BoxFuture<'_, Result<Vec<Finding>, Status>> {
+        fn repair<'a>(&'a self, _: &'a (dyn Fn() -> bool + Sync)) -> BoxFuture<'a, Repaired> {
             *self.passes.lock().unwrap() += 1;
-            let findings = std::mem::take(&mut *self.findings.lock().unwrap());
-            Box::pin(std::future::ready(Ok(findings)))
+            Box::pin(std::future::ready(Repaired {
+                findings: std::mem::take(&mut *self.findings.lock().unwrap()),
+                failure: self.failure.lock().unwrap().take(),
+            }))
         }
     }
 
@@ -199,9 +214,11 @@ mod tests {
             finding(Claim::ClusterIp, "ns", "web", "ClusterIPNotAllocated"),
             finding(Claim::NodePort, "ns", "web", "PortNotAllocated"),
         ];
-        let controller = ServiceClaimsController::new(&harness.ctx, claims);
+        *claims.failure.lock().unwrap() = Some(Status::internal_error("half way"));
+        let controller = ServiceClaimsController::new(&harness.ctx, claims.clone());
         harness.start(controller);
         harness.settle().await;
+        assert_eq!(claims.passes(), 2);
         let events: Vec<serde_json::Value> = harness
             .list_as(&crate::framework::resource::EVENTS, "")
             .await;
@@ -231,5 +248,29 @@ mod tests {
             ]
         );
         harness.stop().await;
+    }
+    /// Goes on for as long as it may.
+    struct Endless;
+
+    impl ServiceClaims for Endless {
+        fn repair<'a>(&'a self, go_on: &'a (dyn Fn() -> bool + Sync)) -> BoxFuture<'a, Repaired> {
+            Box::pin(async move {
+                while go_on() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Repaired::default()
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_ends_with_the_leadership() {
+        let mut harness = Harness::new();
+        let controller = ServiceClaimsController::new(&harness.ctx, Arc::new(Endless));
+        harness.start(controller);
+        harness.settle().await;
+        tokio::time::timeout(Duration::from_secs(1), harness.stop())
+            .await
+            .unwrap();
     }
 }

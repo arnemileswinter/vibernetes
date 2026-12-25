@@ -58,7 +58,9 @@ use v8s_controllers::serviceaccount_token::{
     LegacyTokenClaims, ServiceAccountTokenController, TokenSignError, TokenSigner,
 };
 use v8s_controllers::servicecidr::ServiceCidrController;
-use v8s_controllers::serviceclaims::{Claim, Finding, ServiceClaims, ServiceClaimsController};
+use v8s_controllers::serviceclaims::{
+    Claim, Finding, Repaired, ServiceClaims, ServiceClaimsController,
+};
 use v8s_controllers::storage;
 use v8s_controllers::storageversionmigration::StorageVersionMigrationController;
 use v8s_controllers::tainteviction::TaintEvictionController;
@@ -866,9 +868,9 @@ impl TokenSigner for SecretTokens {
 struct StoredClaims(Registry);
 
 impl ServiceClaims for StoredClaims {
-    fn repair(&self) -> BoxFuture<'_, Result<Vec<Finding>, Status>> {
+    fn repair<'a>(&'a self, go_on: &'a (dyn Fn() -> bool + Sync)) -> BoxFuture<'a, Repaired> {
         Box::pin(async move {
-            let found = self.0.repair_service_claims().await?;
+            let found = self.0.repair_service_claims(go_on).await;
             let of = |claim, findings: Vec<ClaimFinding>| {
                 findings.into_iter().map(move |found| Finding {
                     claim,
@@ -877,9 +879,12 @@ impl ServiceClaims for StoredClaims {
                     message: found.message,
                 })
             };
-            Ok(of(Claim::ClusterIp, found.cluster_ips)
-                .chain(of(Claim::NodePort, found.node_ports))
-                .collect())
+            Repaired {
+                findings: of(Claim::ClusterIp, found.cluster_ips)
+                    .chain(of(Claim::NodePort, found.node_ports))
+                    .collect(),
+                failure: found.failure,
+            }
         })
     }
 }

@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use serde_json::{Value, json};
 use v8s_api::client::DeleteOptions;
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
@@ -1860,6 +1862,17 @@ fn told(findings: &[ClaimFinding]) -> Vec<String> {
 }
 
 impl Fixture {
+    async fn put_bytes(&self, key: &str, value: &'static [u8]) {
+        let op = Op::Put {
+            key: key.to_owned().into(),
+            value: value.into(),
+            revision_at: None,
+            expect: Expect::Any,
+            ttl: None,
+        };
+        self.registry.commit(vec![op]).await.unwrap();
+    }
+
     /// Writes past everything that keeps claims and Services in step.
     async fn put(&self, gvr: &GroupVersionResource, namespace: Option<&str>, object: &Value) {
         let name = object["metadata"]["name"].as_str().unwrap();
@@ -1876,12 +1889,16 @@ impl Fixture {
 
     async fn repaired_ips(&self, later: i64) -> Vec<String> {
         let now = Time::from_unix(NOW + later);
-        told(&repair(&self.registry, now).await.unwrap().cluster_ips)
+        let findings = repair(&self.registry, now, &|| true).await;
+        assert!(findings.failure.is_none());
+        told(&findings.cluster_ips)
     }
 
     async fn repaired_ports(&self) -> Vec<String> {
         let now = Time::from_unix(NOW);
-        told(&repair(&self.registry, now).await.unwrap().node_ports)
+        let findings = repair(&self.registry, now, &|| true).await;
+        assert!(findings.failure.is_none());
+        told(&findings.node_ports)
     }
 }
 
@@ -2120,29 +2137,14 @@ async fn a_deleted_address_comes_back_and_cannot_be_taken_meanwhile() {
     let f = fixture().await;
     let body = service("web", json!({"ports": one_port(), "clusterIP": "10.0.0.9"}));
     f.create(body).await.unwrap();
-    assert!(
-        told(
-            &f.registry
-                .repair_service_claims()
-                .await
-                .unwrap()
-                .cluster_ips
-        )
-        .is_empty()
-    );
+    assert!(told(&f.registry.repair_service_claims(&|| true).await.cluster_ips).is_empty());
     let target = ResourceScope::all(IP_ADDRESSES.clone()).object("10.0.0.9");
     f.registry
         .delete(&f.user, &target, &DeleteOptions::default())
         .await
         .unwrap();
     assert_eq!(
-        told(
-            &f.registry
-                .repair_service_claims()
-                .await
-                .unwrap()
-                .cluster_ips
-        ),
+        told(&f.registry.repair_service_claims(&|| true).await.cluster_ips),
         ["ClusterIPNotAllocated Cluster IP [IPv4]: 10.0.0.9 is not allocated; repairing"]
     );
     let body = service(
@@ -2198,4 +2200,148 @@ async fn node_port_claims_are_repaired_as_upstream() {
     let held: Vec<i64> = (100..=201).filter(|port| f.port_is_held(*port)).collect();
     assert_eq!(held, [111, 122, 133, 144]);
     assert_eq!(f.repaired_ports().await, [twice, outside]);
+}
+
+const SERVICE_UNREAD: &str = "UnknownError The Service cannot be read from the store; no cluster \
+                              IP is released while that is so";
+
+#[tokio::test]
+async fn nothing_is_released_while_a_service_cannot_be_read() {
+    let one_ip = |ip: &str| json!({"clusterIP": ip, "clusterIPs": [ip]});
+    let broken: [&[u8]; 3] = [
+        b"{",
+        br#"{"metadata": {}, "spec": {"clusterIPs": "10.0.1.1"}}"#,
+        br#"{"metadata": {}, "spec": {"ports": [{"nodePort": "111"}]}}"#,
+    ];
+    for bytes in broken {
+        let f = repairable().await;
+        f.put_bytes("/core/services/bar/broken", bytes).await;
+        for (name, ip) in [
+            ("lost", "10.0.1.2"),
+            ("wrong", "10.0.1.3"),
+            ("same", "10.0.1.1"),
+        ] {
+            let mut spec = one_ip(ip);
+            if name == "lost" {
+                spec["ports"] = json!([{"nodePort": 122}]);
+            }
+            let service = stored_service(name, &spec);
+            f.put(&SERVICES, Some("bar"), &service).await;
+        }
+        for (ip, resource, name) in [
+            ("10.0.1.1", "services", "broken"),
+            ("10.0.1.3", "services", "gone"),
+            ("10.0.1.4", "services", "gone"),
+            ("10.0.1.5", "gateways", "gone"),
+            ("10.0.1.6", "services", "lost"),
+        ] {
+            let address = stored_address(ip, resource, name);
+            f.put(&IP_ADDRESSES, None, &address).await;
+        }
+        f.put_bytes("/core/servicenodeports/150", b"bar/gone").await;
+
+        assert_eq!(
+            f.repaired_ips(70).await,
+            [
+                SERVICE_UNREAD,
+                "ClusterIPNotAllocated Cluster IP [IPv4]: 10.0.1.2 is not allocated; repairing",
+                "UnknownError Unable to allocate ClusterIP [IPv4]: 10.0.1.1 due to an unknown \
+                 error",
+                "ClusterIPNotAllocated the ClusterIP [IPv4]: 10.0.1.3 for Service bar/wrong has \
+                 a wrong reference; repairing",
+                "UnknownError Unable to get parent Service for IPAddress 10.0.1.1 due to an \
+                 unknown error",
+            ]
+        );
+        for last in 1..=6 {
+            assert!(f.address(&format!("10.0.1.{last}")).is_some(), "{last}");
+        }
+        let kept = f.address("10.0.1.1").unwrap();
+        assert_eq!(kept["spec"]["parentRef"]["name"], "broken");
+        assert!(f.port_is_held(122) && f.port_is_held(150));
+
+        let gone = Op::Delete {
+            key: "/core/services/bar/broken".into(),
+            last: None,
+            revision_at: None,
+            expect: Expect::Any,
+        };
+        f.registry.commit(vec![gone]).await.unwrap();
+        assert_eq!(f.repaired_ips(70).await.len(), 4);
+        let left = (1..=6).filter(|last| f.address(&format!("10.0.1.{last}")).is_some());
+        assert_eq!(left.collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(f.port_is_held(122) && !f.port_is_held(150));
+    }
+}
+
+#[tokio::test]
+async fn a_claim_that_cannot_be_read_stays_as_it_is() {
+    let f = repairable().await;
+    let spec = json!({"clusterIP": "10.0.1.1", "clusterIPs": ["10.0.1.1"]});
+    let service = stored_service("test-svc", &spec);
+    f.put(&SERVICES, Some("bar"), &service).await;
+    let keys = ["10.0.1.1", "10.0.1.2"].map(|ip| format!("/networking.k8s.io/ipaddresses/{ip}"));
+    for key in &keys {
+        f.put_bytes(key, b"{").await;
+    }
+    assert_eq!(
+        f.repaired_ips(70).await,
+        ["UnknownError Unable to allocate ClusterIP [IPv4]: 10.0.1.1 due to an unknown error"]
+    );
+    for key in &keys {
+        let kept = f.registry.store().get(key.as_bytes()).unwrap();
+        assert_eq!(&kept.bytes[..], b"{");
+    }
+}
+
+#[tokio::test]
+async fn an_address_is_claimed_while_a_range_cannot_be_read() {
+    let f = repairable().await;
+    f.put_bytes("/networking.k8s.io/servicecidrs/broken", b"{")
+        .await;
+    let spec = json!({"clusterIP": "192.168.1.1", "clusterIPs": ["192.168.1.1"]});
+    let service = stored_service("test-svc", &spec);
+    f.put(&SERVICES, Some("bar"), &service).await;
+    assert_eq!(
+        f.repaired_ips(0).await,
+        ["ClusterIPNotAllocated Cluster IP [IPv4]: 192.168.1.1 is not allocated; repairing"]
+    );
+}
+
+async fn two_unclaimed() -> Fixture {
+    let f = repairable().await;
+    for (name, ip) in [("a", "10.0.1.1"), ("b", "10.0.1.2")] {
+        let spec = json!({"clusterIP": ip, "clusterIPs": [ip], "ports": [{"nodePort": 111}]});
+        f.put(&SERVICES, Some("bar"), &stored_service(name, &spec))
+            .await;
+    }
+    f
+}
+
+#[tokio::test]
+async fn a_pass_ends_before_the_next_object_when_told_to() {
+    let f = two_unclaimed().await;
+    let asked = AtomicUsize::new(0);
+    let go_on = || asked.fetch_add(1, Ordering::Relaxed) == 0;
+    let findings = f.registry.repair_service_claims(&go_on).await;
+    assert!(findings.failure.is_none());
+    assert_eq!(findings.cluster_ips.len(), 1);
+    assert!(findings.node_ports.is_empty());
+    assert!(f.address("10.0.1.1").is_some() && f.address("10.0.1.2").is_none());
+}
+
+#[tokio::test]
+async fn a_store_that_refuses_a_claim_is_told_on_the_service() {
+    let f = two_unclaimed().await;
+    f.registry.store().shutdown().await;
+    let findings = f.registry.repair_service_claims(&|| true).await;
+    assert!(findings.failure.is_some());
+    assert_eq!(
+        told(&findings.cluster_ips),
+        ["UnknownError Unable to allocate ClusterIP [IPv4]: 10.0.1.1 due to an unknown error"]
+    );
+    assert_eq!(
+        told(&findings.node_ports),
+        ["UnknownError Unable to allocate port 111 due to an unknown error"]
+    );
 }

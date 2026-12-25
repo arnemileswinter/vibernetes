@@ -30,7 +30,7 @@ v8s-scheduler = { path = "../v8s-scheduler" }
 v8s-store = { path = "../v8s-store" }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

@@ -36,6 +36,9 @@ use crate::connection::jitter;
 use crate::http::HttpClient;
 use crate::join::JoinError;
 
+#[cfg(test)]
+mod tests;
+
 /// One of the certificates of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -495,9 +498,14 @@ pub struct Rotation {
 }
 
 async fn sleep_until(deadline: i64) {
+    sleep_until_by(deadline, now).await;
+}
+
+/// Waits until `clock` reads `deadline`.
+async fn sleep_until_by(deadline: i64, clock: impl Fn() -> i64) {
     // In steps, as the wall clock may be set while waiting.
     loop {
-        let remaining = deadline.saturating_sub(now());
+        let remaining = deadline.saturating_sub(clock());
         if remaining <= 0 {
             return;
         }

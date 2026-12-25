@@ -43,6 +43,36 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn renewal_keeps_ninety_day_certificates_valid_over_a_year_with_a_failure() {
+        const DAY: u64 = 86_400;
+        let started = tokio::time::Instant::now();
+        let mut calls = Vec::new();
+        let renewing = run("test", Duration::from_secs(90 * DAY), RETRY, |_| {
+            calls.push(started.elapsed().as_secs());
+            // The second renewal fails once.
+            if calls.len() == 2 {
+                return Err("no".into());
+            }
+            Ok(())
+        });
+        let _ = tokio::time::timeout(Duration::from_secs(365 * DAY), renewing).await;
+        let hour = RETRY.as_secs();
+        assert_eq!(
+            calls,
+            [
+                72 * DAY,
+                144 * DAY,
+                144 * DAY + hour,
+                216 * DAY + hour,
+                288 * DAY + hour,
+                360 * DAY + hour,
+            ]
+        );
+        // Each certificate was replaced before its ninety days ended, the failure included.
+        assert!(calls[2] < 72 * DAY + 90 * DAY);
+    }
+
     #[tokio::test]
     async fn renews_before_the_lifetime_ends_and_again_after_a_failure() {
         let lifetime = Duration::from_millis(50);

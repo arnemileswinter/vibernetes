@@ -12,6 +12,7 @@ pub mod endpointslice_mirroring;
 pub mod framework;
 pub mod kubernetes_service;
 pub mod namespace;
+pub mod nodelifecycle;
 pub mod podgc;
 pub mod replicaset;
 pub mod resourcequota;

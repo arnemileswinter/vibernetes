@@ -150,7 +150,7 @@ fn nothing_from_the_api_reaches_the_script_as_text() {
             }],
             0,
         );
-        world.policy(
+        let unread = world.policy_in_part(
             text,
             text,
             &json!({
@@ -164,6 +164,14 @@ fn nothing_from_the_api_reaches_the_script_as_text() {
                     "ports": [{"port": text, "protocol": text}, {"port": text}],
                 }],
             }),
+        );
+        let parts: Vec<_> = unread
+            .iter()
+            .map(|t| t.split_once(": ").unwrap().0)
+            .collect();
+        assert_eq!(
+            parts,
+            ["spec.ingress[0].from[1]", "spec.ingress[0].ports[0]"]
         );
     }
     let loaded = compile(&world.seen_from(0), &FAMILIES);

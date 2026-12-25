@@ -111,9 +111,15 @@ impl World {
     }
 
     fn policy(&mut self, namespace: &str, name: &str, spec: &Value) {
-        let (policy, unread) = Policy::read(json!({ "spec": spec }).to_string().as_bytes());
+        let unread = self.policy_in_part(namespace, name, spec);
         assert!(unread.is_empty(), "{unread:?}");
+    }
+
+    /// Returns what of the policy cannot be read.
+    fn policy_in_part(&mut self, namespace: &str, name: &str, spec: &Value) -> Vec<String> {
+        let (policy, unread) = Policy::read(json!({ "spec": spec }).to_string().as_bytes());
         self.cluster.policies.insert(key(namespace, name), policy);
+        unread
     }
 
     fn ips(&self, pod: &str) -> Vec<IpAddr> {

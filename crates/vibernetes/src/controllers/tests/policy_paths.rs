@@ -1,0 +1,578 @@
+//! What makes the control loops go down the paths that plain workloads do not: volumes,
+//! nodes in trouble, devices and custom resources, and the parts of the server that write
+//! to the API without being a control loop.
+
+use v8s_apiserver::authz::{Attributes, Authorizer};
+use v8s_apiserver::crd::CustomResources;
+use v8s_controllers::framework::Clock;
+use v8s_controllers::kubernetes_service::{
+    ControlPorts, KubernetesService, KubernetesServiceConfig,
+};
+
+use super::*;
+use crate::{cluster_dns, token};
+
+const NAMESPACE: &str = "paths";
+const NODE: &str = "well";
+const CSI_DRIVER: &str = "csi.example.com";
+const DEVICE_DRIVER: &str = "dra.example.com";
+
+/// An object of a `v1` API; the empty namespace stands for none.
+fn v1(group: &str, resource: &str, namespace: &str, name: &str) -> ResourceRef {
+    let gvr = GroupVersionResource::new(group, "v1", resource);
+    if namespace.is_empty() {
+        ResourceRef::cluster(gvr, name)
+    } else {
+        ResourceRef::namespaced(gvr, namespace, name)
+    }
+}
+
+fn condition<'a>(object: &'a Value, type_: &str) -> &'a str {
+    let conditions = object["status"]["conditions"].as_array();
+    conditions
+        .into_iter()
+        .flatten()
+        .find(|condition| condition["type"] == type_)
+        .and_then(|condition| condition["status"].as_str())
+        .unwrap_or_default()
+}
+
+fn finalized(object: &Value) -> bool {
+    let finalizers = object["metadata"]["finalizers"].as_array();
+    finalizers.is_some_and(|finalizers| !finalizers.is_empty())
+}
+
+/// Whether the object is on its way out or gone.
+fn leaving(object: &Value) -> bool {
+    object.is_null() || object["metadata"]["deletionTimestamp"].is_string()
+}
+
+pub(super) struct Paths<'a> {
+    pub(super) registry: &'a Registry,
+    pub(super) admin: &'a InProcess,
+    pub(super) refusals: &'a Refusals,
+}
+
+impl Paths<'_> {
+    /// The object as stored, or null while there is none.
+    async fn read(&self, target: &ResourceRef) -> Value {
+        match self.admin.get(target).await {
+            Ok(object) => serde_json::from_slice(&object.bytes).unwrap(),
+            Err(status) if status.is_not_found() => Value::Null,
+            Err(status) => panic!("read {}: {status}", target.name),
+        }
+    }
+
+    async fn until(&self, what: &str, target: &ResourceRef, done: impl Fn(&Value) -> bool) {
+        eventually(what, self.refusals, || async {
+            done(&self.read(target).await)
+        })
+        .await;
+    }
+
+    async fn names(&self, scope: &ResourceScope) -> Vec<String> {
+        let listed = self.admin.list(scope, &ListOptions::default()).await;
+        let listed = listed.unwrap().items;
+        listed.iter().map(|o| o.meta.name.to_string()).collect()
+    }
+
+    async fn make(&self, group: &str, resource: &str, body: &Value) {
+        made(self.admin, group, "v1", resource, body).await;
+    }
+
+    async fn patch(&self, target: &ResourceRef, patch: &Value) {
+        let patch = Patch::merge(patch.to_string());
+        self.admin
+            .patch(target, patch, &WriteOptions::default())
+            .await
+            .unwrap();
+    }
+
+    async fn delete_now(&self, target: &ResourceRef) {
+        let now = DeleteOptions {
+            grace_period_seconds: Some(0),
+            ..DeleteOptions::default()
+        };
+        self.admin.delete(target, &now).await.unwrap();
+    }
+
+    /// Walks all of them.
+    pub(super) async fn walk(&self) {
+        self.make("", "namespaces", &json!({"metadata": {"name": NAMESPACE}}))
+            .await;
+        let heartbeat = self.nodes().await;
+        self.volumes().await;
+        self.devices().await;
+        self.custom_scale().await;
+        heartbeat.abort();
+        self.parts_outside_the_loops().await;
+    }
+
+    /// One node that is well and stays so, and one that is not and loses its pod.
+    async fn nodes(&self) -> tokio::task::JoinHandle<()> {
+        let node = |name: &str, ready: &str| {
+            json!({
+                "metadata": {
+                    "name": name,
+                    "annotations": {
+                        "volumes.kubernetes.io/controller-managed-attach-detach": "true",
+                    },
+                },
+                "status": {
+                    "capacity": {"cpu": "4", "memory": "8Gi", "pods": "110"},
+                    "conditions": [{"type": "Ready", "status": ready}],
+                },
+            })
+        };
+        self.make("", "nodes", &node(NODE, "True")).await;
+        self.make("", "nodes", &node("ill", "False")).await;
+        self.make(
+            "coordination.k8s.io",
+            "leases",
+            &json!({
+                "metadata": {"name": NODE, "namespace": "kube-node-lease"},
+                "spec": {"holderIdentity": NODE, "leaseDurationSeconds": 40},
+            }),
+        )
+        .await;
+        let admin = InProcess::new(self.registry.clone(), "system:test");
+        let heartbeat = tokio::spawn(async move {
+            let lease = v1("coordination.k8s.io", "leases", "kube-node-lease", NODE);
+            loop {
+                let now = format!("{:.6}", SystemClock.now());
+                let patch = json!({"spec": {"renewTime": now}});
+                let patch = Patch::merge(patch.to_string());
+                let renewed = admin.patch(&lease, patch, &WriteOptions::default()).await;
+                assert!(renewed.is_ok(), "renew the lease: {renewed:?}");
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let mut pod = template();
+        pod["metadata"] = json!({"name": "evicted", "namespace": NAMESPACE});
+        pod["spec"]["nodeName"] = "ill".into();
+        self.make("", "pods", &pod).await;
+        let ill = v1("", "nodes", "", "ill");
+        self.until("the eviction taint of a node", &ill, |node| {
+            let taints = node["spec"]["taints"].as_array();
+            taints.into_iter().flatten().any(|taint| {
+                taint["key"] == "node.kubernetes.io/not-ready" && taint["effect"] == "NoExecute"
+            })
+        })
+        .await;
+        let evicted = v1("", "pods", NAMESPACE, "evicted");
+        self.until("the eviction of a pod", &evicted, leaving).await;
+        self.until("the TTL annotation of a node", &ill, |node| {
+            node["metadata"]["annotations"]["node.alpha.kubernetes.io/ttl"].is_string()
+        })
+        .await;
+        heartbeat
+    }
+
+    /// A claim from its volume to its end, and one that is provisioned for a pod.
+    async fn volumes(&self) {
+        let size = json!({"storage": "1Gi"});
+        self.make(
+            "storage.k8s.io",
+            "storageclasses",
+            &json!({"metadata": {"name": "external"}, "provisioner": CSI_DRIVER}),
+        )
+        .await;
+        self.make(
+            "storage.k8s.io",
+            "volumeattributesclasses",
+            &json!({
+                "metadata": {"name": "gold"},
+                "driverName": CSI_DRIVER,
+                "parameters": {"tier": "gold"},
+            }),
+        )
+        .await;
+        self.make(
+            "",
+            "persistentvolumes",
+            &json!({
+                "metadata": {"name": "disk"},
+                "spec": {
+                    "capacity": size,
+                    "accessModes": ["ReadWriteOnce"],
+                    "persistentVolumeReclaimPolicy": "Retain",
+                    "storageClassName": "manual",
+                    "csi": {"driver": CSI_DRIVER, "volumeHandle": "disk-1"},
+                },
+            }),
+        )
+        .await;
+        self.make(
+            "",
+            "persistentvolumeclaims",
+            &json!({
+                "metadata": {"name": "disk", "namespace": NAMESPACE},
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "storageClassName": "manual",
+                    "resources": {"requests": size},
+                },
+            }),
+        )
+        .await;
+        let class = v1("storage.k8s.io", "volumeattributesclasses", "", "gold");
+        let volume = v1("", "persistentvolumes", "", "disk");
+        let claim = v1("", "persistentvolumeclaims", NAMESPACE, "disk");
+        self.until("the protection of a class", &class, finalized)
+            .await;
+        self.until("the protection of a volume", &volume, finalized)
+            .await;
+        self.until("an unused claim with its volume", &claim, |claim| {
+            claim["status"]["phase"] == "Bound"
+                && condition(claim, "Unused") == "True"
+                && finalized(claim)
+        })
+        .await;
+
+        let mut reader = template();
+        reader["metadata"] = json!({"name": "reader", "namespace": NAMESPACE});
+        reader["spec"]["nodeName"] = NODE.into();
+        reader["spec"]["volumes"] = json!([
+            {"name": "disk", "persistentVolumeClaim": {"claimName": "disk"}},
+        ]);
+        self.make("", "pods", &reader).await;
+        self.until("the use of a claim", &claim, |claim| {
+            condition(claim, "Unused") == "False"
+        })
+        .await;
+        let attachments = ResourceScope::all(GroupVersionResource::new(
+            "storage.k8s.io",
+            "v1",
+            "volumeattachments",
+        ));
+        eventually("the attachment of a volume", self.refusals, || async {
+            self.names(&attachments).await.len() == 1
+        })
+        .await;
+        for name in self.names(&attachments).await {
+            let attachment = attachments.object(name.as_str()).subresource("status");
+            let attached = json!({"status": {"attached": true}});
+            self.patch(&attachment, &attached).await;
+        }
+        let node = v1("", "nodes", "", NODE);
+        self.until("the attached volumes of a node", &node, |node| {
+            let attached = node["status"]["volumesAttached"].as_array();
+            attached.is_some_and(|attached| attached.len() == 1)
+        })
+        .await;
+        self.delete_now(&v1("", "pods", NAMESPACE, "reader")).await;
+        eventually("the detachment of a volume", self.refusals, || async {
+            self.names(&attachments).await.is_empty()
+        })
+        .await;
+        self.delete_now(&claim).await;
+        self.until("the end of a claim", &claim, Value::is_null)
+            .await;
+        self.until("the release of a volume", &volume, |volume| {
+            volume["status"]["phase"] == "Released"
+        })
+        .await;
+
+        let mut scratch = template();
+        scratch["metadata"] = json!({"name": "scratch", "namespace": NAMESPACE});
+        scratch["spec"]["volumes"] = json!([{
+            "name": "data",
+            "ephemeral": {"volumeClaimTemplate": {"spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": "external",
+                "resources": {"requests": size},
+            }}},
+        }]);
+        self.make("", "pods", &scratch).await;
+        let claim = v1("", "persistentvolumeclaims", NAMESPACE, "scratch-data");
+        self.until("the provisioning of a pod's own claim", &claim, |claim| {
+            let annotations = &claim["metadata"]["annotations"];
+            annotations["volume.kubernetes.io/storage-provisioner"] == CSI_DRIVER
+        })
+        .await;
+    }
+
+    /// A claim for a device from the pod's template to the end of the pod, which a taint of
+    /// the device evicts.
+    async fn devices(&self) {
+        let group = "resource.k8s.io";
+        self.make(
+            group,
+            "deviceclasses",
+            &json!({"metadata": {"name": "gpu"}, "spec": {}}),
+        )
+        .await;
+        self.make(
+            group,
+            "resourceslices",
+            &json!({
+                "metadata": {"name": "well-gpus"},
+                "spec": {
+                    "driver": DEVICE_DRIVER,
+                    "nodeName": NODE,
+                    "pool": {"name": NODE, "generation": 1, "resourceSliceCount": 1},
+                    "devices": [{"name": "gpu-0"}],
+                },
+            }),
+        )
+        .await;
+        self.make(
+            group,
+            "resourceclaimtemplates",
+            &json!({
+                "metadata": {"name": "gpu", "namespace": NAMESPACE},
+                "spec": {"spec": {"devices": {"requests": [
+                    {"name": "gpu", "exactly": {"deviceClassName": "gpu"}},
+                ]}}},
+            }),
+        )
+        .await;
+        let mut pod = template();
+        pod["metadata"] = json!({"name": "computes", "namespace": NAMESPACE});
+        pod["spec"]["resourceClaims"] =
+            json!([{"name": "gpu", "resourceClaimTemplateName": "gpu"}]);
+        pod["spec"]["containers"][0]["resources"]["claims"] = json!([{"name": "gpu"}]);
+        self.make("", "pods", &pod).await;
+        let pod = v1("", "pods", NAMESPACE, "computes");
+        self.until("the device of a pod", &pod, |pod| {
+            pod["spec"]["nodeName"] == NODE
+        })
+        .await;
+
+        self.make(
+            group,
+            "devicetaintrules",
+            &json!({
+                "metadata": {"name": "broken"},
+                "spec": {
+                    "deviceSelector": {"driver": DEVICE_DRIVER},
+                    "taint": {"key": "dra.example.com/broken", "effect": "NoExecute"},
+                },
+            }),
+        )
+        .await;
+        self.until("the eviction from a device", &pod, leaving)
+            .await;
+        let rule = v1(group, "devicetaintrules", "", "broken");
+        self.until("the status of a device taint", &rule, |rule| {
+            rule["status"]["conditions"].is_array()
+        })
+        .await;
+        if !self.read(&pod).await.is_null() {
+            self.delete_now(&pod).await;
+        }
+        let claims = GroupVersionResource::new(group, "v1", "resourceclaims");
+        let claims = ResourceScope::namespaced(claims, NAMESPACE);
+        eventually("the end of a device claim", self.refusals, || async {
+            self.names(&claims).await.is_empty()
+        })
+        .await;
+    }
+
+    /// A disruption budget over the pods of a custom resource with a scale.
+    async fn custom_scale(&self) {
+        let group = "loops.example.com";
+        let custom = CustomResources::new(self.registry.clone());
+        let serving = tokio::spawn(async move { custom.run().await });
+        let count = json!({
+            "type": "object",
+            "properties": {"replicas": {"type": "integer"}},
+        });
+        self.make(
+            "apiextensions.k8s.io",
+            "customresourcedefinitions",
+            &json!({
+                "metadata": {"name": "fleets.loops.example.com"},
+                "spec": {
+                    "group": group,
+                    "scope": "Namespaced",
+                    "names": {"plural": "fleets", "kind": "Fleet"},
+                    "versions": [{
+                        "name": "v1",
+                        "served": true,
+                        "storage": true,
+                        "subresources": {"status": {}, "scale": {
+                            "specReplicasPath": ".spec.replicas",
+                            "statusReplicasPath": ".status.replicas",
+                        }},
+                        "schema": {"openAPIV3Schema": {
+                            "type": "object",
+                            "properties": {"spec": count, "status": count},
+                        }},
+                    }],
+                },
+            }),
+        )
+        .await;
+        let fleets = GroupVersionResource::new(group, "v1", "fleets");
+        eventually("serving a custom resource", self.refusals, || async {
+            self.registry.catalog().get(&fleets).is_some()
+        })
+        .await;
+        self.make(
+            group,
+            "fleets",
+            &json!({
+                "apiVersion": "loops.example.com/v1",
+                "kind": "Fleet",
+                "metadata": {"name": "fleet", "namespace": NAMESPACE},
+                "spec": {"replicas": 4},
+            }),
+        )
+        .await;
+        let fleet = self.read(&v1(group, "fleets", NAMESPACE, "fleet")).await;
+        let mut ship = template();
+        ship["metadata"] = json!({
+            "name": "ship",
+            "namespace": NAMESPACE,
+            "labels": {"app": "ship"},
+            "ownerReferences": [{
+                "apiVersion": "loops.example.com/v1",
+                "kind": "Fleet",
+                "name": "fleet",
+                "uid": fleet["metadata"]["uid"],
+                "controller": true,
+            }],
+        });
+        self.make("", "pods", &ship).await;
+        self.make(
+            "policy",
+            "poddisruptionbudgets",
+            &json!({
+                "metadata": {"name": "ships", "namespace": NAMESPACE},
+                "spec": {"maxUnavailable": 1, "selector": {"matchLabels": {"app": "ship"}}},
+            }),
+        )
+        .await;
+        let budget = v1("policy", "poddisruptionbudgets", NAMESPACE, "ships");
+        self.until("the scale of a custom resource", &budget, |budget| {
+            budget["status"]["expectedPods"] == 4
+        })
+        .await;
+        serving.abort();
+    }
+
+    /// The parts of a server that write to the API under a name of their own, once as at
+    /// its first start and once as at a later one.
+    async fn parts_outside_the_loops(&self) {
+        self.registry.bootstrap_cluster_dns(true).await.unwrap();
+        let addons = InProcess::user(self.registry.clone(), "vibernetes:addons");
+        let dns = cluster_dns::Settings {
+            address: "10.43.0.10".parse().unwrap(),
+            domain: "cluster.local".to_owned(),
+        };
+        let tokens = InProcess::user(self.registry.clone(), "vibernetes:join-token");
+        let token = v8s_client::JoinToken::parse("abcdef.0123456789abcdef").unwrap();
+        let address = "192.0.2.1".parse().unwrap();
+        let service = KubernetesService::new(
+            Arc::new(InProcess::user(self.registry.clone(), "system:apiserver")),
+            KubernetesServiceConfig {
+                advertise_address: address,
+                secure_port: 6443,
+                service_cidr: "10.43.0.0/16".parse().unwrap(),
+                service_port: SERVICE_PORT,
+                control: Some(ControlPorts {
+                    port: 6444,
+                    addresses: vec![address],
+                }),
+            },
+        );
+        for first in [true, false] {
+            cluster_dns::deploy(&addons, &dns, Some("registry.example/coredns:1"))
+                .await
+                .unwrap();
+            let ttl = token::DEFAULT_TTL;
+            let valid = token::provision_once(&tokens, &token, ttl, "for the test").await;
+            assert_eq!(valid.unwrap(), first);
+            service.reconcile().await.unwrap();
+        }
+        let endpoints = v1("", "endpoints", "default", "kubernetes");
+        let named = |endpoints: &Value| {
+            endpoints["subsets"][0]["addresses"][0]["ip"] == address.to_string()
+        };
+        assert!(named(&self.read(&endpoints).await));
+        service.leave().await;
+        assert!(!named(&self.read(&endpoints).await));
+    }
+}
+
+/// Whether the default policy allows a controller `verb` on `target`.
+fn may(registry: &Registry, account: &str, verb: &str, target: &ResourceRef) -> bool {
+    let user = v8s_apiserver::registry::UserInfo {
+        name: format!("system:serviceaccount:{ACCOUNT_NAMESPACE}:{account}"),
+        groups: vec!["system:authenticated".to_owned()],
+        ..Default::default()
+    };
+    let attributes = Attributes {
+        user: &user,
+        verb,
+        is_resource_request: true,
+        path: "",
+        namespace: target.namespace.as_deref().unwrap_or_default(),
+        api_group: &target.gvr.group,
+        api_version: &target.gvr.version,
+        resource: &target.gvr.resource,
+        subresource: target.subresource.as_deref().unwrap_or_default(),
+        name: &target.name,
+        field_selector: "",
+        label_selector: "",
+    };
+    registry.authorizer().authorize(&attributes).is_allowed()
+}
+
+/// What the loops do only after a minute or a year, asked of the policy instead.
+pub(super) fn assert_the_slow_paths_are_allowed(registry: &Registry) {
+    let system = ACCOUNT_NAMESPACE;
+    let secret = v1("", "secrets", NAMESPACE, "token");
+    let pod = v1("", "pods", NAMESPACE, "pod");
+    let job = v1("batch", "jobs", NAMESPACE, "job");
+    let node = v1("", "nodes", "", NODE);
+    let lease = v1("coordination.k8s.io", "leases", "kube-node-lease", NODE);
+    let tracking = v1(
+        "",
+        "configmaps",
+        system,
+        v8s_api::legacy_token::TRACKING_CONFIG_MAP,
+    );
+    let signing = |resource| v1("certificates.k8s.io", resource, "", "request");
+    let legacy = "legacy-service-account-token-cleaner";
+    for (account, verb, target) in [
+        ("node-controller", "get", lease),
+        ("node-controller", "update", node.subresource("status")),
+        ("pod-garbage-collector", "get", pod.clone()),
+        ("pod-garbage-collector", "delete", pod.clone()),
+        ("pod-garbage-collector", "update", pod.subresource("status")),
+        ("ttl-after-finished-controller", "get", job.clone()),
+        ("ttl-after-finished-controller", "delete", job),
+        (
+            "token-cleaner",
+            "delete",
+            v1("", "secrets", system, "token"),
+        ),
+        (
+            "certificate-controller",
+            "delete",
+            signing("certificatesigningrequests"),
+        ),
+        (
+            "podcertificaterequestcleaner",
+            "delete",
+            signing("podcertificaterequests"),
+        ),
+        (legacy, "get", tracking),
+        (legacy, "patch", secret.clone()),
+        (legacy, "delete", secret.clone()),
+    ] {
+        assert!(
+            may(registry, account, verb, &target),
+            "{account} {verb} {} {:?}",
+            target.gvr,
+            target.subresource
+        );
+    }
+    assert!(!may(registry, legacy, "get", &secret));
+    assert!(!may(registry, legacy, "list", &secret));
+    let other = v1("", "configmaps", system, "other");
+    assert!(!may(registry, legacy, "get", &other));
+}

@@ -990,8 +990,11 @@ pub async fn run(settings: Settings, mut leading: watch::Receiver<bool>) -> Resu
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use v8s_apiserver::registry::ServiceNetwork;
 
     use super::*;
+
+    mod policy_paths;
 
     /// Whether the default policy allows the certificate controller `verb` for `signer`,
     /// asked as admission asks.
@@ -1175,7 +1178,10 @@ mod tests {
         let config = Registry::store_config(v8s_store::Config::default());
         let store = v8s_store::Store::open(Box::new(v8s_store::Memory::new()), config).unwrap();
         let registry = Registry::new(store);
+        let services = ServiceNetwork::new(&["10.43.0.0/16"], 30000..=32767).unwrap();
+        registry.set_service_network(services);
         registry.bootstrap().await.unwrap();
+        policy_paths::assert_the_slow_paths_are_allowed(&registry);
         let settings = bootstrapped(&registry, &scratch);
         let refusals = Arc::<Refusals>::default();
         let (root_ca, _) = watch::channel(settings.root_ca.clone());
@@ -1373,6 +1379,13 @@ mod tests {
             some(&admin, "", "pods", "daemons")
         })
         .await;
+
+        let paths = policy_paths::Paths {
+            registry: &registry,
+            admin: &admin,
+            refusals: &refusals,
+        };
+        paths.walk().await;
 
         // The loops that had nothing to wait for above get to make their first requests.
         tokio::time::sleep(Duration::from_secs(3)).await;

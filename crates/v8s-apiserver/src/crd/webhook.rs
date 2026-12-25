@@ -90,7 +90,7 @@ fn build(
     } else {
         ServerTrust::from_pem(&bundle).map_err(|e| e.to_string())?
     };
-    let (callee, path, server_name) = match (&config.url, &config.service) {
+    let (callee, path, server_name, authority) = match (&config.url, &config.service) {
         (Some(url), _) => {
             let uri: Uri = url.parse().map_err(|e| format!("url: {e}"))?;
             let host = uri.host().ok_or("url: no host")?.to_owned();
@@ -103,22 +103,27 @@ fn build(
                 },
                 path,
                 host,
+                uri.authority().map(ToString::to_string).unwrap_or_default(),
             )
         }
         (None, Some(service)) => {
             let server_name = format!("{}.{}.svc", service.name, service.namespace);
+            let port = u16::try_from(service.port.unwrap_or(443))
+                .map_err(|_| "service.port is not a port".to_owned())?;
             let callee = Callee::Service {
                 namespace: service.namespace.clone(),
                 name: service.name.clone(),
-                port: u16::try_from(service.port.unwrap_or(443))
-                    .map_err(|_| "service.port is not a port".to_owned())?,
+                port,
             };
+            let authority = format!("{server_name}:{port}");
             let path = service.path.clone().unwrap_or_else(|| "/".to_owned());
-            (callee, path, server_name)
+            (callee, path, server_name, authority)
         }
         (None, None) => return Err("clientConfig names neither a url nor a service".into()),
     };
-    let client = Client::new(&trust, None, &server_name).map_err(|e| e.to_string())?;
+    let client = Client::new(&trust, None, &server_name)
+        .map_err(|e| e.to_string())?
+        .with_authority(authority);
     Ok(Webhook {
         definition: definition.to_owned(),
         callee,
@@ -346,9 +351,11 @@ mod tests {
                         let seen = seen.clone();
                         async move {
                             let path = request.uri().path().to_owned();
+                            let host = request.uri().authority().unwrap().to_string();
                             let body = read_body(request.into_body(), MAX_RESPONSE).await.unwrap();
-                            let review: Value = serde_json::from_slice(&body).unwrap();
+                            let mut review: Value = serde_json::from_slice(&body).unwrap();
                             let answer = answer(&path, &review);
+                            review["host"] = host.into();
                             seen.lock().unwrap().push(review);
                             let body: Body = full(serde_json::to_vec(&answer).unwrap());
                             Ok::<_, Infallible>(Response::new(body))
@@ -442,6 +449,7 @@ mod tests {
         let converted = convert(&conversion, Arc::new(To(addr))).await.unwrap();
         assert_eq!(converted.len(), 2);
         assert_eq!(reviews.lock().unwrap().len(), 1);
+        assert_eq!(reviews.lock().unwrap()[0]["host"], "hook.gears.svc:443");
 
         // The certificate has to name the Service.
         let mut other = conversion.clone();

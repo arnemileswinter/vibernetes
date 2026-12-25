@@ -374,6 +374,7 @@ pub struct Client {
     negotiating: Arc<ClientConfig>,
     http1_only: Arc<ClientConfig>,
     server_name: ServerName<'static>,
+    authority: Option<String>,
     dialer: Arc<dyn Dialer>,
     pooled: Mutex<HashMap<SocketAddr, http2::SendRequest<Body>>>,
 }
@@ -400,6 +401,7 @@ impl Client {
             negotiating: Arc::new(config),
             http1_only: Arc::new(http1_only),
             server_name,
+            authority: None,
             dialer: Arc::new(Direct),
             pooled: Mutex::new(HashMap::new()),
         })
@@ -410,6 +412,22 @@ impl Client {
     pub fn with_dialer(mut self, dialer: Arc<dyn Dialer>) -> Self {
         self.dialer = dialer;
         self
+    }
+
+    /// Names the callee `authority` in requests instead of by the address dialled.
+    #[must_use]
+    pub fn with_authority(mut self, authority: String) -> Self {
+        self.authority = Some(authority);
+        self
+    }
+
+    fn address(&self, request: &mut Request<Body>, addr: SocketAddr, version: Version) {
+        let authority = self.authority.clone();
+        address(
+            request,
+            &authority.unwrap_or_else(|| addr.to_string()),
+            version,
+        );
     }
 
     async fn dial(
@@ -458,7 +476,7 @@ impl Client {
     ) -> Result<Response<Incoming>, EgressError> {
         strip_hop_by_hop(request.headers_mut());
         if let Some(mut sender) = self.pooled(addr) {
-            address(&mut request, addr, Version::HTTP_2);
+            self.address(&mut request, addr, Version::HTTP_2);
             return Ok(sender.send_request(request).await?);
         }
         let stream = self.dial(addr, &self.negotiating).await?;
@@ -467,12 +485,12 @@ impl Client {
                 http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await?;
             tokio::spawn(connection);
             self.pool(addr, sender.clone());
-            address(&mut request, addr, Version::HTTP_2);
+            self.address(&mut request, addr, Version::HTTP_2);
             Ok(sender.send_request(request).await?)
         } else {
             let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
             tokio::spawn(connection);
-            address(&mut request, addr, Version::HTTP_11);
+            self.address(&mut request, addr, Version::HTTP_11);
             Ok(sender.send_request(request).await?)
         }
     }
@@ -487,13 +505,12 @@ impl Client {
         let stream = self.dial(addr, &self.http1_only).await?;
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(connection.with_upgrades());
-        address(&mut request, addr, Version::HTTP_11);
+        self.address(&mut request, addr, Version::HTTP_11);
         Ok(sender.send_request(request).await?)
     }
 }
 
-fn address(request: &mut Request<Body>, addr: SocketAddr, version: Version) {
-    let authority = addr.to_string();
+fn address(request: &mut Request<Body>, authority: &str, version: Version) {
     let path = request
         .uri()
         .path_and_query()
@@ -502,7 +519,7 @@ fn address(request: &mut Request<Body>, addr: SocketAddr, version: Version) {
     *request.version_mut() = version;
     request.headers_mut().remove(HOST);
     if version == Version::HTTP_2 {
-        let uri = Authority::try_from(authority.as_str()).ok().and_then(|a| {
+        let uri = Authority::try_from(authority).ok().and_then(|a| {
             Uri::builder()
                 .scheme(Scheme::HTTPS)
                 .authority(a)

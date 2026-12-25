@@ -100,8 +100,6 @@ meets that is not as in a kubeadm cluster:
 - Scheduler: one profile, `default-scheduler`; no extenders, no configuration.
 - CertificateSigningRequests with a P-521 key are refused; P-256, P-384,
   Ed25519 and RSA-2048 keys are read.
-- A webhook (admission, CRD conversion) with an empty `caBundle` is not
-  called; there is no fallback to the host's trust store.
 - aarch64 is built and not tested in a cluster.
 
 ## Admission

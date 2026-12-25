@@ -67,5 +67,6 @@ add rule inet v8s-policy forward-ingress ip6 daddr @set-0-v6 goto ingress
 add chain inet v8s-policy input-egress { type filter hook input priority 0; policy accept; }
 add rule inet v8s-policy input-egress ct state established,related accept
 add rule inet v8s-policy input-egress icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept
+add rule inet v8s-policy input-egress iifname veth* ip6 saddr fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff meta l4proto { tcp, udp, sctp } drop
 add rule inet v8s-policy input-egress ip saddr @set-1-v4 goto egress
 add rule inet v8s-policy input-egress ip6 saddr @set-1-v6 goto egress

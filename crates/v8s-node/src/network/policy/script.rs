@@ -265,6 +265,14 @@ impl Ruleset {
                     "add rule {TABLE} {chain} icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} accept"
                 );
             }
+            if hook == "input" {
+                // A pod's link-local address is in no set; without this rule it would
+                // be a way around the pod's egress rules to its node.
+                let _ = writeln!(
+                    out,
+                    "add rule {TABLE} {chain} iifname veth* ip6 saddr fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff meta l4proto {{ tcp, udp, sctp }} drop"
+                );
+            }
             let (subject, _) = direction.fields();
             for family in families {
                 let (ip, suffix) = ip(*family);

@@ -180,7 +180,7 @@ fn nothing_from_the_api_reaches_the_script_as_text() {
         script.contains("ip daddr . th dport @set-"),
         "named ports are in use"
     );
-    let allowed = |c: char| c.is_ascii_alphanumeric() || " \n{}.,:;@-_".contains(c);
+    let allowed = |c: char| c.is_ascii_alphanumeric() || " \n{}.,:;@-_*".contains(c);
     assert!(script.chars().all(allowed), "{script}");
     for line in script.lines() {
         let words = [

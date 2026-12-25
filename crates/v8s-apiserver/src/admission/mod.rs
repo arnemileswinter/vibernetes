@@ -17,6 +17,7 @@ mod namespace_lifecycle;
 mod node_restriction;
 mod owner_references_permission_enforcement;
 mod persistent_volume_claim_resize;
+mod pod_security;
 mod pod_topology_labels;
 mod priority;
 mod resource_quota;
@@ -50,6 +51,9 @@ pub use self::namespace_lifecycle::NamespaceLifecycle;
 pub use self::node_restriction::NodeRestriction;
 pub use self::owner_references_permission_enforcement::OwnerReferencesPermissionEnforcement;
 pub use self::persistent_volume_claim_resize::PersistentVolumeClaimResize;
+pub use self::pod_security::{
+    Level, LevelVersion, PodSecurity, PodSecurityConfiguration, Policy, Version,
+};
 pub use self::pod_topology_labels::PodTopologyLabels;
 pub use self::priority::Priority;
 pub use self::resource_quota::{Charge, QuotaEvaluator, ResourceList, ResourceQuota};
@@ -372,6 +376,7 @@ impl Step {
 pub struct Dependencies {
     pub authorizer: Arc<dyn Authorizer>,
     pub quota: Arc<dyn QuotaEvaluator>,
+    pub pod_security: PodSecurityConfiguration,
 }
 
 pub struct Chain {
@@ -388,13 +393,18 @@ impl Chain {
     /// the validating phase both walk this order.
     #[must_use]
     pub fn standard(dependencies: Dependencies) -> Self {
-        let Dependencies { authorizer, quota } = dependencies;
+        let Dependencies {
+            authorizer,
+            quota,
+            pod_security,
+        } = dependencies;
         Self::new(vec![
             Step::sync(NamespaceLifecycle),
             Step::sync(LimitRanger),
             Step::sync(ServiceAccount),
             Step::sync(NodeRestriction::new(Arc::clone(&authorizer))),
             Step::sync(TaintNodesByCondition),
+            Step::sync(PodSecurity::new(pod_security)),
             Step::sync(Priority),
             Step::sync(DefaultTolerationSeconds),
             Step::sync(DefaultStorageClass),

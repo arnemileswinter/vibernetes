@@ -1419,6 +1419,7 @@ fn the_standard_chain_runs_in_upstream_order() {
     let chain = Chain::standard(Dependencies {
         authorizer: authorizer(|_, _| true),
         quota: Arc::new(resource_quota::tests::Counting),
+        pod_security: PodSecurityConfiguration::default(),
     });
     assert_eq!(
         chain.names().collect::<Vec<_>>(),
@@ -1428,6 +1429,7 @@ fn the_standard_chain_runs_in_upstream_order() {
             "ServiceAccount",
             "NodeRestriction",
             "TaintNodesByCondition",
+            "PodSecurity",
             "Priority",
             "DefaultTolerationSeconds",
             "DefaultStorageClass",

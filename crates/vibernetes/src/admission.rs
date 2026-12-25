@@ -8,7 +8,7 @@ use v8s_api::ident::GroupResource;
 use v8s_api::time::Time;
 use v8s_api::value::{Value, to_canonical_bytes};
 use v8s_apiserver::admission::{
-    Chain, Charge, Dependencies, Operation, QuotaEvaluator, ResourceList,
+    Chain, Charge, Dependencies, Operation, PodSecurityConfiguration, QuotaEvaluator, ResourceList,
 };
 use v8s_apiserver::registry::Registry;
 use v8s_controllers::resourcequota::evaluator::{Evaluator, Quota};
@@ -18,6 +18,7 @@ pub fn chain(registry: &Registry) -> Chain {
     Chain::standard(Dependencies {
         authorizer: Arc::new(registry.authorizer()),
         quota: Arc::new(Quotas),
+        pod_security: PodSecurityConfiguration::default(),
     })
 }
 

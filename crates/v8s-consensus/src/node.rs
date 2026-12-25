@@ -40,6 +40,11 @@ pub struct Options {
     pub queue: usize,
     /// Proposals that may wait for their commit.
     pub max_waiters: usize,
+    /// Jobs that may wait for the log thread, and for the state machine
+    /// task. The protocol keeps few in flight (one save, one apply, one
+    /// load and one image per other server); what does not fit waits with
+    /// the driver, which takes on nothing new meanwhile.
+    pub worker_queue: usize,
 }
 
 impl Options {
@@ -53,6 +58,7 @@ impl Options {
             request_timeout: Duration::from_secs(10),
             queue: 1024,
             max_waiters: 4096,
+            worker_queue: 64,
         }
     }
 }
@@ -303,7 +309,7 @@ impl Node {
         transport: Arc<T>,
     ) -> Result<Self, StartError> {
         let (done_tx, done_rx) = mpsc::channel(64);
-        let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<LogJob>(64);
+        let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<LogJob>(options.worker_queue.max(1));
         let (loaded_tx, loaded_rx) = oneshot::channel();
         let log_done = done_tx.clone();
         let (log_alive, log_ended) = oneshot::channel::<()>();
@@ -322,7 +328,7 @@ impl Node {
         let applied = machine.durable().await?;
         let id = options.core.id;
         let raft = Raft::new(options.core.clone(), recovered, applied, 0)?;
-        let (machine_tx, machine_rx) = mpsc::channel(64);
+        let (machine_tx, machine_rx) = mpsc::channel(options.worker_queue.max(1));
         let applying = tokio::spawn(machine_task(machine, machine_rx, done_tx));
         let (input_tx, input_rx) = mpsc::channel(options.queue);
         let (leadership_tx, leadership_rx) = watch::channel(raft.leadership());

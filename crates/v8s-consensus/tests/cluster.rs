@@ -11,8 +11,8 @@ use bytes::Bytes;
 use v8s_consensus::core::{Change, Config, Recovered, Rejected, Role, Save};
 use v8s_consensus::{
     ChangeError, Entry, Identity, Index, LogStore, MachineError, Membership, Memory, Message, Node,
-    NodeId, Options, ProposeError, Reply, SnapshotMeta, SnapshotSink, SnapshotSource, StateMachine,
-    StorageError, Transport, TransportError, cluster,
+    NodeId, Options, ProposeError, ReadError, Reply, SnapshotMeta, SnapshotSink, SnapshotSource,
+    StateMachine, StorageError, Transport, TransportError, cluster,
 };
 
 #[derive(Default)]
@@ -147,6 +147,9 @@ impl StateMachine for Kv {
     }
 
     async fn snapshot(&mut self) -> Result<(Index, Image), MachineError> {
+        while self.stalled.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let live = self.live.lock().unwrap();
         let mut image = Vec::new();
         for (key, value) in &live.1 {
@@ -231,6 +234,8 @@ struct Server {
 struct Cluster {
     hub: Arc<Hub>,
     servers: BTreeMap<NodeId, Server>,
+    /// Jobs that may wait for each worker of a server.
+    worker_queue: usize,
 }
 
 fn options(id: NodeId) -> Options {
@@ -254,6 +259,10 @@ fn options(id: NodeId) -> Options {
 
 impl Cluster {
     async fn new(voters: u64) -> Self {
+        Self::with_queue(voters, 64).await
+    }
+
+    async fn with_queue(voters: u64, worker_queue: usize) -> Self {
         let membership = Membership {
             members: (1..=voters)
                 .map(|id| {
@@ -271,6 +280,7 @@ impl Cluster {
         let mut cluster = Self {
             hub: Arc::default(),
             servers: BTreeMap::new(),
+            worker_queue,
         };
         for id in 1..=voters {
             let floor = SnapshotMeta {
@@ -295,7 +305,9 @@ impl Cluster {
             hub: self.hub.clone(),
             id,
         });
-        let node = Node::start(options(id), Box::new(store), kv.clone(), link)
+        let mut options = options(id);
+        options.worker_queue = self.worker_queue;
+        let node = Node::start(options, Box::new(store), kv.clone(), link)
             .await
             .unwrap();
         self.hub.nodes.lock().unwrap().insert(id, node.clone());
@@ -586,6 +598,78 @@ async fn a_disk_that_stalls_is_waited_for() {
     }
 }
 
+/// More work than a worker's queue holds waits with the driver, which
+/// tells callers to come back and takes on nothing new; no work is lost
+/// and nothing has failed when the worker has caught up.
+#[tokio::test(start_paused = true)]
+async fn work_beyond_a_workers_queue_waits_and_callers_come_back() {
+    let order = std::sync::atomic::Ordering::Release;
+    let mut cluster = Cluster::with_queue(7, 1).await;
+    let first = cluster.put("before", "1").await;
+    cluster.settled(first).await;
+    let leader = cluster.leader().await;
+    let behind: Vec<NodeId> = cluster
+        .servers
+        .keys()
+        .copied()
+        .filter(|id| *id != leader)
+        .collect();
+    let mut stopped = Vec::new();
+    for id in &behind[..3] {
+        stopped.push((*id, cluster.stop(*id).await));
+    }
+    // More than the leader keeps in memory: each of the three needs a read
+    // from the leader's disk, or an image of its state.
+    for round in 0..200 {
+        cluster
+            .put(&format!("key{}", round % 20), &"x".repeat(40))
+            .await;
+    }
+    let leader = cluster.leader().await;
+    cluster.servers[&leader].stuck.store(true, order);
+    cluster.servers[&leader].kv.stall(true);
+    let held = tokio::spawn({
+        let node = cluster.node(leader).clone();
+        async move { node.propose("held=1".into()).await }
+    });
+    for (id, (log, kv)) in stopped {
+        cluster.start(id, log, kv.reopen()).await;
+    }
+    // What makes work is put off, writes and reads alike.
+    let mut put_off = false;
+    for _ in 0..2000 {
+        let node = cluster.node(leader);
+        let moment = Duration::from_millis(10);
+        let write = tokio::time::timeout(moment, node.propose("more=1".into())).await;
+        assert_ne!(
+            write,
+            Ok(Err(ProposeError::Unhealthy)),
+            "slowness taken for a fault"
+        );
+        let read = tokio::time::timeout(moment, node.read_barrier()).await;
+        put_off = write == Ok(Err(ProposeError::Busy)) && read == Ok(Err(ReadError::Busy));
+        if put_off {
+            break;
+        }
+    }
+    assert!(put_off, "no worker's queue ever overflowed");
+    // What only looks is answered.
+    let status = cluster.node(leader).status().await.unwrap();
+    assert!(!status.failed, "{status:?}");
+    assert_eq!(*cluster.node(leader).failure().borrow(), None);
+
+    cluster.servers[&leader].stuck.store(false, order);
+    cluster.servers[&leader].kv.stall(false);
+    assert_ne!(held.await.unwrap(), Err(ProposeError::Unhealthy));
+    let last = cluster.put("after", "1").await;
+    cluster.settled(last).await;
+    for (id, server) in &cluster.servers {
+        assert_eq!(server.kv.get("after").as_deref(), Some("1"), "server {id}");
+        assert_eq!(server.kv.get("key7"), Some("x".repeat(40)), "server {id}");
+        assert_eq!(*server.node.failure().borrow(), None, "server {id}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_server_whose_disk_fails_steps_down_and_stays_up() {
     let cluster = Cluster::new(3).await;
@@ -699,6 +783,7 @@ async fn a_snapshot_file_restores_into_a_new_cluster_of_one() {
     let mut restored = Cluster {
         hub: Arc::default(),
         servers: BTreeMap::new(),
+        worker_queue: 64,
     };
     restored.start(50, log, kv).await;
     restored.put("c", "3").await;

@@ -27,8 +27,9 @@ const SOURCE_NAT_PRIORITY: i32 = 100;
 /// Before connection tracking.
 const RAW_PRIORITY: i32 = -300;
 const INPUT_PRIORITY: i32 = 0;
-/// CNI names the host end of every pod link `veth<random>`.
-const POD_INTERFACES: &str = "veth*";
+/// The interface group the host end of every pod's link is put into. Its name, `veth` and
+/// something random, is one that links of other programs have too.
+pub(crate) const POD_LINKS: u32 = 0x7638;
 
 /// What the table holds for one address family.
 pub(crate) struct Ruleset<'a> {
@@ -131,7 +132,7 @@ impl Ruleset<'_> {
             Family::V6 => "ip6 saddr != :: ",
         };
         line(format_args!(
-            "add rule {table} guard iifname \"{POD_INTERFACES}\" {specified}fib saddr . iif oif \
+            "add rule {table} guard iifgroup {POD_LINKS} {specified}fib saddr . iif oif \
              missing drop"
         ));
         let closed: Vec<String> = self.closed_to_pods.iter().map(u16::to_string).collect();
@@ -168,12 +169,12 @@ impl Ruleset<'_> {
         }
         if !closed.is_empty() {
             line(format_args!(
-                "add rule {table} pod-forward iifname \"{POD_INTERFACES}\" {ip} daddr @nodes tcp \
+                "add rule {table} pod-forward iifgroup {POD_LINKS} {ip} daddr @nodes tcp \
                  dport {{ {closed} }} drop"
             ));
         }
         line(format_args!(
-            "add rule {table} pod-forward iifname \"{POD_INTERFACES}\" {ip} daddr @nodes udp dport \
+            "add rule {table} pod-forward iifgroup {POD_LINKS} {ip} daddr @nodes udp dport \
              {} drop",
             self.wireguard_port
         ));
@@ -196,7 +197,7 @@ impl Ruleset<'_> {
                 ));
             }
             line(format_args!(
-                "add rule {table} pod-forward iifname \"{POD_INTERFACES}\" {ip} daddr . {protocol} \
+                "add rule {table} pod-forward iifgroup {POD_LINKS} {ip} daddr . {protocol} \
                  dport @control-{protocol} drop"
             ));
         }
@@ -204,7 +205,7 @@ impl Ruleset<'_> {
             // Link-local addresses are in no policy set; pods need them for neighbour
             // discovery only.
             line(format_args!(
-                "add rule {table} pod-input iifname \"{POD_INTERFACES}\" ip6 saddr fe80::/10 \
+                "add rule {table} pod-input iifgroup {POD_LINKS} ip6 saddr fe80::/10 \
                  meta l4proto != ipv6-icmp drop"
             ));
         }
@@ -522,22 +523,22 @@ flush chain ip v8s-node output
 add chain ip v8s-node postrouting { type nat hook postrouting priority 100; }
 flush chain ip v8s-node postrouting
 add rule ip v8s-node guard iifname != "lo" ip daddr 127.0.0.0/8 drop
-add rule ip v8s-node guard iifname "veth*" fib saddr . iif oif missing drop
+add rule ip v8s-node guard iifgroup 30264 fib saddr . iif oif missing drop
 add rule ip v8s-node pod-input ip saddr 10.42.0.0/16 tcp dport { 6444, 7000 } drop
 add rule ip v8s-node pod-input ip saddr 10.42.0.0/16 udp dport 51820 drop
 add set ip v8s-node nodes { type ipv4_addr; }
 flush set ip v8s-node nodes
 add element ip v8s-node nodes { 192.168.1.2, 192.168.1.3 }
-add rule ip v8s-node pod-forward iifname "veth*" ip daddr @nodes tcp dport { 6444, 7000 } drop
-add rule ip v8s-node pod-forward iifname "veth*" ip daddr @nodes udp dport 51820 drop
+add rule ip v8s-node pod-forward iifgroup 30264 ip daddr @nodes tcp dport { 6444, 7000 } drop
+add rule ip v8s-node pod-forward iifgroup 30264 ip daddr @nodes udp dport 51820 drop
 add set ip v8s-node control-tcp { type ipv4_addr . inet_service; }
 flush set ip v8s-node control-tcp
 add element ip v8s-node control-tcp { 192.168.1.9 . 7443 }
-add rule ip v8s-node pod-forward iifname "veth*" ip daddr . tcp dport @control-tcp drop
+add rule ip v8s-node pod-forward iifgroup 30264 ip daddr . tcp dport @control-tcp drop
 add set ip v8s-node control-udp { type ipv4_addr . inet_service; }
 flush set ip v8s-node control-udp
 add element ip v8s-node control-udp { 192.168.1.2 . 51821 }
-add rule ip v8s-node pod-forward iifname "veth*" ip daddr . udp dport @control-udp drop
+add rule ip v8s-node pod-forward iifgroup 30264 ip daddr . udp dport @control-udp drop
 add rule ip v8s-node prerouting fib daddr type local jump host-ports
 add rule ip v8s-node output fib daddr type local jump host-ports
 add rule ip v8s-node postrouting jump host-port-hairpin
@@ -573,7 +574,7 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
         ));
         assert!(v6.contains("iifname != \"lo\" ip6 daddr ::1/128 drop\n"));
         assert!(v6.contains(
-            "add rule ip6 v8s-node guard iifname \"veth*\" ip6 saddr != :: fib saddr . iif oif \
+            "add rule ip6 v8s-node guard iifgroup 30264 ip6 saddr != :: fib saddr . iif oif \
              missing drop\n"
         ));
         assert!(v6.contains(
@@ -582,16 +583,16 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
         assert!(v6.contains(
             "add set ip6 v8s-node nodes { type ipv6_addr; }\nflush set ip6 v8s-node nodes\n\
              add element ip6 v8s-node nodes { fd00::2 }\n\
-             add rule ip6 v8s-node pod-forward iifname \"veth*\" ip6 daddr @nodes tcp dport \
+             add rule ip6 v8s-node pod-forward iifgroup 30264 ip6 daddr @nodes tcp dport \
              { 6444, 7000 } drop\n"
         ));
         assert!(v6.contains(
-            "add rule ip6 v8s-node pod-input iifname \"veth*\" ip6 saddr fe80::/10 meta l4proto \
+            "add rule ip6 v8s-node pod-input iifgroup 30264 ip6 saddr fe80::/10 meta l4proto \
              != ipv6-icmp drop\n"
         ));
         assert!(v6.contains(
             "add element ip6 v8s-node control-tcp { fd00::9 . 7443 }\n\
-             add rule ip6 v8s-node pod-forward iifname \"veth*\" ip6 daddr . tcp dport \
+             add rule ip6 v8s-node pod-forward iifgroup 30264 ip6 daddr . tcp dport \
              @control-tcp drop\n"
         ));
         assert!(!v6.contains("add element ip6 v8s-node control-udp"));

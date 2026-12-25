@@ -467,6 +467,41 @@ async fn follows_the_nodes_of_the_cluster() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pod_is_admitted_once_the_rules_apply_to_its_link() {
+    let f = fixture("links", |_| {});
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    let network = f.network.clone();
+    let client: Arc<dyn Client> = f.client.clone();
+    let runtime = f.runtime.clone();
+    let task = tokio::spawn(async move { network.run(client, runtime).await });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The links of pods that were there before the agent.
+    let range: Vec<Cidr> = vec!["10.42.0.0/24".parse().unwrap()];
+    assert_eq!(f.kernel.state().marked[0], range);
+
+    let mut pod: Pod = serde_json::from_value(json!({
+        "metadata": {"namespace": "ns", "name": "web"}, "spec": {"containers": []},
+    }))
+    .unwrap();
+    let ip: IpAddr = "10.42.0.5".parse().unwrap();
+    let admit = async |pod: &Pod, ip| f.network.admit_sandbox("sandbox", pod, &[ip]).await;
+    f.kernel.state().marked.clear();
+    admit(&pod, ip).await.unwrap();
+    assert_eq!(f.kernel.state().marked, [vec![Cidr::host(ip)]]);
+
+    f.kernel.state().pods_unrouted = true;
+    let refused = admit(&pod, ip).await.unwrap_err();
+    assert!(matches!(refused, NetworkError::Policy(_)));
+    assert_eq!(
+        refused.to_string(),
+        "no link of the node leads to the pod address 10.42.0.5"
+    );
+    pod.spec.as_mut().unwrap().host_network = Some(true);
+    admit(&pod, "192.168.1.1".parse().unwrap()).await.unwrap();
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn flushed_tables_are_written_again_the_policies_first() {
     let f = fixture("flushed", |_| {});
     f.node("n1", Some("10.42.0.0/24"), None).await;

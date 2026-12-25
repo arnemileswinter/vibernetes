@@ -339,15 +339,38 @@ impl PodNetwork {
         pod: &Pod,
         pod_ips: &[IpAddr],
     ) -> Result<(), NetworkError> {
+        let spec = pod.spec.as_ref();
+        if !spec.is_some_and(|spec| spec.host_network == Some(true)) {
+            self.mark_links_to(pod_ips)?;
+        }
         self.policies
             .announce(&*self.nft, sandbox_id, pod, pod_ips)
             .await
             .map_err(|error| NetworkError::Policy(error.to_string()))?;
-        let ports = pod.spec.as_ref().map(HostPort::of_pod).unwrap_or_default();
+        let ports = spec.map(HostPort::of_pod).unwrap_or_default();
         if let Some(port) = self.reserved_host_port(&ports) {
             return Err(NetworkError::ReservedHostPort(port));
         }
         self.set_host_ports(sandbox_id, pod_ips, ports).await
+    }
+
+    /// Has the rules for what pods send apply to the links that lead to `pod_ips`.
+    fn mark_links_to(&self, pod_ips: &[IpAddr]) -> Result<(), NetworkError> {
+        let hosts: Vec<Cidr> = pod_ips.iter().copied().map(Cidr::host).collect();
+        let marked = self
+            .kernel
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mark_pod_links(&hosts)
+            .map_err(|error| {
+                NetworkError::Policy(format!("the pod's link cannot be marked: {error}"))
+            })?;
+        match pod_ips.iter().find(|ip| !marked.contains(ip)) {
+            None => Ok(()),
+            Some(ip) => Err(NetworkError::Policy(format!(
+                "no link of the node leads to the pod address {ip}"
+            ))),
+        }
     }
 
     /// The first of `ports` that would take a port of the node's own services, on
@@ -654,6 +677,10 @@ impl PodNetwork {
                     .enable_forwarding(cidr.family())
                     .map_err(NetworkError::Kernel)?;
             }
+            // The tables tell pods by the group of their link.
+            kernel
+                .mark_pod_links(&pod_cidrs)
+                .map_err(NetworkError::Kernel)?;
             let underlay = match self.config.mtu {
                 Some(_) => 0,
                 None => kernel

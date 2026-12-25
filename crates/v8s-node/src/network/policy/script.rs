@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 
 use super::super::cidr::Family;
+use super::super::nft::POD_LINKS;
 use super::ruleset::{
     Allow, Chain, Change, Element, ISOLATED_EGRESS, ISOLATED_INGRESS, PeerMatch, PortMatch,
     Ruleset, SetKind,
@@ -270,7 +271,7 @@ impl Ruleset {
                 // be a way around the pod's egress rules to its node.
                 let _ = writeln!(
                     out,
-                    "add rule {TABLE} {chain} iifname veth* ip6 saddr fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff meta l4proto {{ tcp, udp, sctp }} drop"
+                    "add rule {TABLE} {chain} iifgroup {POD_LINKS} ip6 saddr fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff meta l4proto {{ tcp, udp, sctp }} drop"
                 );
             }
             let (subject, _) = direction.fields();

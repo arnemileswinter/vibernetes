@@ -8,7 +8,7 @@ use v8s_crypto::wireguard::{KEY_LEN, PrivateKey, PublicKey};
 
 use super::cidr::{Cidr, Family};
 use super::netlink::{Link, Route, RouteSocket};
-use super::nft::MESH_INTERFACE;
+use super::nft::{MESH_INTERFACE, POD_LINKS};
 use super::wireguard::{DeviceState, PeerConfig, PeerState, WireguardSocket};
 
 /// The parts of the kernel the pod network configures.
@@ -20,6 +20,9 @@ pub(crate) trait Kernel: Send {
     fn link(&mut self, name: &str) -> io::Result<Option<Link>>;
     fn link_addresses(&mut self, link: u32) -> io::Result<Vec<IpAddr>>;
     fn link_routes(&mut self, link: u32) -> io::Result<Vec<Route>>;
+    /// Puts the links the host routes inside `cidrs` lead to into the group
+    /// [`POD_LINKS`], and returns where those routes lead.
+    fn mark_pod_links(&mut self, cidrs: &[Cidr]) -> io::Result<Vec<IpAddr>>;
     fn add_wireguard_link(&mut self, name: &str) -> io::Result<()>;
     fn set_link_up(&mut self, link: u32, mtu: u32) -> io::Result<()>;
     fn add_address(&mut self, link: u32, address: &IpAddr) -> io::Result<()>;
@@ -30,6 +33,8 @@ pub(crate) trait Kernel: Send {
     fn set_peer(&mut self, name: &str, peer: &PeerConfig) -> io::Result<()>;
     fn remove_peer(&mut self, name: &str, peer: &PublicKey) -> io::Result<()>;
 }
+
+const ENODEV: i32 = 19;
 
 pub(crate) struct Desired<'a> {
     pub mtu: u32,
@@ -157,6 +162,23 @@ pub(crate) fn reconcile(
     Ok(kernel.device(name)?.peers)
 }
 
+/// The addresses inside `cidrs` that a route of their own leads to, each with its link.
+/// Not those of the tunnel, whose own IPv6 address has such a route as well.
+fn pod_links<'a>(routes: &[Route], links: &'a [Link], cidrs: &[Cidr]) -> Vec<(IpAddr, &'a Link)> {
+    routes
+        .iter()
+        .filter(|route| route.destination.prefix() == route.destination.family().bits())
+        .filter(|route| {
+            let address = route.destination.address();
+            cidrs.iter().any(|cidr| cidr.contains(address))
+        })
+        .filter_map(|route| {
+            let link = links.iter().find(|link| Some(link.index) == route.link)?;
+            (link.name != MESH_INTERFACE).then_some((route.destination.address(), link))
+        })
+        .collect()
+}
+
 /// The running kernel, over netlink and `/proc/sys`.
 pub(crate) struct LinuxKernel {
     routes: RouteSocket,
@@ -255,6 +277,25 @@ impl Kernel for LinuxKernel {
         Ok(routes)
     }
 
+    fn mark_pod_links(&mut self, cidrs: &[Cidr]) -> io::Result<Vec<IpAddr>> {
+        let mut routes = self.routes.routes(Family::V4)?;
+        routes.extend(self.routes.routes(Family::V6)?);
+        let links = self.routes.links()?;
+        let pods = pod_links(&routes, &links, cidrs);
+        for (_, link) in &pods {
+            if link.group == POD_LINKS {
+                continue;
+            }
+            match self.routes.set_link_group(link.index, POD_LINKS) {
+                Ok(()) => {}
+                // The pod went away in between, and its route with the link.
+                Err(error) if error.raw_os_error() == Some(ENODEV) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(pods.into_iter().map(|(address, _)| address).collect())
+    }
+
     fn add_wireguard_link(&mut self, name: &str) -> io::Result<()> {
         self.routes.add_wireguard_link(name)
     }
@@ -308,6 +349,10 @@ pub(crate) mod fake {
         pub forwarding: Vec<Family>,
         pub wireguard_missing: bool,
         pub underlay_mtu: u32,
+        /// Whether pods have no link the node knows of.
+        pub pods_unrouted: bool,
+        /// What was asked to be marked, call by call.
+        pub marked: Vec<Vec<Cidr>>,
         /// Calls that changed something.
         pub writes: usize,
     }
@@ -346,6 +391,16 @@ pub(crate) mod fake {
             Ok(self.state().routes.clone())
         }
 
+        fn mark_pod_links(&mut self, cidrs: &[Cidr]) -> io::Result<Vec<IpAddr>> {
+            let mut state = self.state();
+            state.marked.push(cidrs.to_vec());
+            Ok(cidrs
+                .iter()
+                .filter(|cidr| !state.pods_unrouted && cidr.prefix() == cidr.family().bits())
+                .map(Cidr::address)
+                .collect())
+        }
+
         fn add_wireguard_link(&mut self, name: &str) -> io::Result<()> {
             let mut state = self.state();
             if state.wireguard_missing {
@@ -357,6 +412,7 @@ pub(crate) mod fake {
                 name: name.to_owned(),
                 mtu: 1420,
                 up: false,
+                group: 0,
             });
             Ok(())
         }
@@ -462,6 +518,50 @@ mod tests {
             keepalive_seconds: 0,
             allowed_ips: allowed.iter().map(|ip| ip.parse().unwrap()).collect(),
         }
+    }
+
+    #[test]
+    fn only_routes_of_single_pods_lead_to_pod_links() {
+        let route = |to: &str, link| Route {
+            destination: to.parse().unwrap(),
+            link,
+            priority: 0,
+            source: None,
+            is_static: false,
+        };
+        let routes = [
+            route("0.0.0.0/0", Some(1)),
+            route("10.42.0.0/24", Some(7)),
+            route("10.42.0.5/32", Some(9)),
+            route("10.42.0.6/32", None),
+            route("10.42.1.5/32", Some(10)),
+            route("172.17.0.2/32", Some(11)),
+            route("fd00:42::1/128", Some(7)),
+            route("fd00:42::5/128", Some(9)),
+        ];
+        let links = [
+            (1, "eth0"),
+            (7, MESH_INTERFACE),
+            (9, "vethpod"),
+            (10, "vethother"),
+            (11, "vethforeign"),
+        ]
+        .map(|(index, name)| Link {
+            index,
+            name: name.to_owned(),
+            mtu: 1500,
+            up: true,
+            group: 0,
+        });
+        let own: [Cidr; 2] = ["10.42.0.0/24", "fd00:42::/64"].map(|cidr| cidr.parse().unwrap());
+        let found: Vec<(String, u32)> = pod_links(&routes, &links, &own)
+            .into_iter()
+            .map(|(address, link)| (address.to_string(), link.index))
+            .collect();
+        assert_eq!(
+            found,
+            [("10.42.0.5".to_owned(), 9), ("fd00:42::5".to_owned(), 9)]
+        );
     }
 
     fn apply(

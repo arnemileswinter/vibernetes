@@ -16,17 +16,17 @@ let
   flag = name: value: lib.optional (value != null) "--${name}=${toString value}";
   optionsFlag =
     name: options:
-    lib.optional (options != { }) "--${name}=${
-      lib.concatStringsSep "," (lib.mapAttrsToList (option: value: "${option}=${value}") options)
-    }";
+    lib.optional (options != { })
+      "--${name}=${
+        lib.concatStringsSep "," (lib.mapAttrsToList (option: value: "${option}=${value}") options)
+      }";
 
-  # CNI names the host end of a pod's link veth<random>; the two firewall
-  # backends spell the wildcard differently.
-  podInterfaces = [
-    "v8s-wg"
-    (if config.networking.nftables.enable then "veth*" else "veth+")
-  ];
-  podInterfaceSet = lib.concatMapStringsSep ", " (name: ''"${name}"'') podInterfaces;
+  # Pods of other nodes arrive through the mesh interface, the node's own through
+  # links that the agent puts into this interface group (POD_LINKS in v8s-node).
+  meshInterface = "v8s-wg";
+  podLinkGroup = "30264";
+  notFromPods = ''iifname != "${meshInterface}" iifgroup != ${podLinkGroup}'';
+  podHostPortList = lib.concatMapStringsSep "," toString cfg.podHostPorts;
 
   # The node agent mounts pod volumes that containerd must see, so the unit
   # stays in the host mount namespace: no option that implies a private one
@@ -659,64 +659,76 @@ in
         # let a node port without endpoints be refused instead of dropped.
         allowedTCPPortRanges = [ cfg.nodePortRange ];
         allowedUDPPortRanges = [ cfg.nodePortRange ];
-        # Pods reach the node through their veth, pods of other nodes through
-        # the mesh interface.
-        interfaces = lib.genAttrs podInterfaces (_: {
-          allowedTCPPorts = cfg.podHostPorts;
-        });
+        interfaces.${meshInterface}.allowedTCPPorts = cfg.podHostPorts;
       }
       // (
         if config.networking.nftables.enable then
           {
-            extraInputRules = ''
-              ${
-                lib.optionalString (!cfg.podsReachKubelet) "iifname != { ${podInterfaceSet} } "
-              }tcp dport 10250 accept comment "kubelet"
-            ''
-            + lib.optionalString (cfg.role == "server") (
-              if cfg.controlPlanePeers == [ ] then
-                ''
-                  iifname != { ${podInterfaceSet} } tcp dport ${toString cfg.clusterPort} accept comment "control plane"
-                ''
-              else
-                lib.concatMapStrings (peer: ''
-                  iifname != { ${podInterfaceSet} } ${
-                    if lib.hasInfix ":" peer then "ip6" else "ip"
-                  } saddr ${peer} tcp dport ${toString cfg.clusterPort} accept comment "control plane"
-                '') cfg.controlPlanePeers
-            );
+            extraInputRules =
+              lib.optionalString (cfg.podHostPorts != [ ]) ''
+                iifgroup ${podLinkGroup} tcp dport { ${podHostPortList} } accept comment "from pods"
+              ''
+              + ''
+                ${
+                  lib.optionalString (!cfg.podsReachKubelet) "${notFromPods} "
+                }tcp dport 10250 accept comment "kubelet"
+              ''
+              + lib.optionalString (cfg.role == "server") (
+                if cfg.controlPlanePeers == [ ] then
+                  ''
+                    ${notFromPods} tcp dport ${toString cfg.clusterPort} accept comment "control plane"
+                  ''
+                else
+                  lib.concatMapStrings (peer: ''
+                    ${notFromPods} ${
+                      if lib.hasInfix ":" peer then "ip6" else "ip"
+                    } saddr ${peer} tcp dport ${toString cfg.clusterPort} accept comment "control plane"
+                  '') cfg.controlPlanePeers
+              );
           }
         else
           {
             # Runs after the rules for the allowed ports and before the final refusal.
-            extraCommands = ''
-              ${lib.concatMapStrings (name: ''
-                ip46tables -A nixos-fw -i ${name} -p tcp -m multiport --dports ${
-                  lib.optionalString (!cfg.podsReachKubelet) "10250,"
-                }${toString cfg.clusterPort} -j nixos-fw-refuse
-              '') podInterfaces}
-              ip46tables -A nixos-fw -p tcp --dport 10250 -j nixos-fw-accept
-            ''
-            + lib.optionalString (cfg.role == "server") (
-              if cfg.controlPlanePeers == [ ] then
-                ''
-                  ip46tables -A nixos-fw -p tcp --dport ${toString cfg.clusterPort} -j nixos-fw-accept
-                ''
-              else
-                lib.concatMapStrings (peer: ''
-                  ${
-                    if lib.hasInfix ":" peer then "ip6tables" else "iptables"
-                  } -A nixos-fw -s ${peer} -p tcp --dport ${toString cfg.clusterPort} -j nixos-fw-accept
-                '') cfg.controlPlanePeers
-            );
+            extraCommands =
+              lib.optionalString (cfg.podHostPorts != [ ]) ''
+                ip46tables -A nixos-fw -m devgroup --src-group ${podLinkGroup} -p tcp -m multiport --dports ${podHostPortList} -j nixos-fw-accept
+              ''
+              + ''
+                ${lib.concatMapStrings
+                  (fromPods: ''
+                    ip46tables -A nixos-fw ${fromPods} -p tcp -m multiport --dports ${
+                      lib.optionalString (!cfg.podsReachKubelet) "10250,"
+                    }${toString cfg.clusterPort} -j nixos-fw-refuse
+                  '')
+                  [
+                    "-i ${meshInterface}"
+                    "-m devgroup --src-group ${podLinkGroup}"
+                  ]
+                }
+                ip46tables -A nixos-fw -p tcp --dport 10250 -j nixos-fw-accept
+              ''
+              + lib.optionalString (cfg.role == "server") (
+                if cfg.controlPlanePeers == [ ] then
+                  ''
+                    ip46tables -A nixos-fw -p tcp --dport ${toString cfg.clusterPort} -j nixos-fw-accept
+                  ''
+                else
+                  lib.concatMapStrings (peer: ''
+                    ${
+                      if lib.hasInfix ":" peer then "ip6tables" else "iptables"
+                    } -A nixos-fw -s ${peer} -p tcp --dport ${toString cfg.clusterPort} -j nixos-fw-accept
+                  '') cfg.controlPlanePeers
+              );
           }
       )
       // {
         # Only read when the firewall filters forwarded packets, which needs the
         # nftables backend. Forwarded host ports are accepted there already.
         extraForwardRules = ''
-          iifname { ${podInterfaceSet} } accept comment "from pods"
-          oifname { ${podInterfaceSet} } accept comment "to pods"
+          iifname "${meshInterface}" accept comment "from pods of other nodes"
+          iifgroup ${podLinkGroup} accept comment "from pods"
+          oifname "${meshInterface}" accept comment "to pods of other nodes"
+          oifgroup ${podLinkGroup} accept comment "to pods"
         '';
       }
     );

@@ -28,6 +28,7 @@ const NLA_TYPE_MASK: u16 = 0x3fff;
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const RTM_GETLINK: u16 = 18;
+const RTM_SETLINK: u16 = 19;
 const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
@@ -37,6 +38,7 @@ const RTM_GETROUTE: u16 = 26;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
 const IFLA_LINKINFO: u16 = 18;
+const IFLA_GROUP: u16 = 27;
 const IFLA_INFO_KIND: u16 = 1;
 const IFF_UP: u32 = 1;
 
@@ -255,6 +257,7 @@ pub(crate) struct Link {
     pub name: String,
     pub mtu: u32,
     pub up: bool,
+    pub group: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,11 +292,13 @@ fn parse_link(payload: &[u8]) -> Option<Link> {
         name: String::new(),
         mtu: 0,
         up: u32_of(&header[8..])? & IFF_UP != 0,
+        group: 0,
     };
     for (kind, value) in attributes(&payload[16..]) {
         match kind {
             IFLA_IFNAME => link.name = string_of(value)?.to_owned(),
             IFLA_MTU => link.mtu = u32_of(value)?,
+            IFLA_GROUP => link.group = u32_of(value)?,
             _ => {}
         }
     }
@@ -434,6 +439,12 @@ impl RouteSocket {
     pub(crate) fn set_link_up(&mut self, index: u32, mtu: u32) -> io::Result<()> {
         let mut request = Request::new(RTM_NEWLINK, NLM_F_ACK, &link_header(index, IFF_UP, IFF_UP));
         request.attribute(IFLA_MTU, &mtu.to_ne_bytes());
+        self.0.request(request).map(drop)
+    }
+
+    pub(crate) fn set_link_group(&mut self, index: u32, group: u32) -> io::Result<()> {
+        let mut request = Request::new(RTM_SETLINK, NLM_F_ACK, &link_header(index, 0, 0));
+        request.attribute(IFLA_GROUP, &group.to_ne_bytes());
         self.0.request(request).map(drop)
     }
 

@@ -429,6 +429,16 @@ expect_matrix "no policy, TCP 80" TCP 80 "1111 1111 1111 1111"
 expect_matrix "no policy, UDP 53" UDP 53 "1111 1111 1111 1111"
 expect_probe "pod to its node without policy" 1 on agent $work/probe ya TCP 18090 $ip_agent
 
+step "the rules for pods apply to the links of pods alone"
+on server "ip link add vethforeign type veth peer name foreignpeer"
+mesh server | grep -o 'test result.*'
+for name in server agent; do
+  on "$name" "ip -o route show | awk '\$1 ~ /^10\\.142\\./ && \$1 !~ /\\// { print \$3 }' | while read -r link; do ip -o link show dev \"\$link\" | grep -q 'group 30264' || exit 1; done"
+done
+[ "$(on server "ip -o link show group 30264 | grep -cE 'vethforeign|foreignpeer|v8s-wg' || true")" = 0 ]
+on server ip link del vethforeign
+echo "ok"
+
 step "pods reach neither the kubelet port nor the consensus port of any node"
 # Stand-ins for the kubelet and the control plane: nothing else listens there here.
 for name in server agent; do

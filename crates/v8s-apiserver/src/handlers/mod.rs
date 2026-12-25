@@ -653,7 +653,7 @@ impl Api {
         &self,
         parts: &Parts,
         info: &RequestInfo,
-        user: &UserInfo,
+        actor: Actor<'_>,
         connection: &ConnectionInfo,
         received: SystemTime,
         code: StatusCode,
@@ -673,7 +673,8 @@ impl Api {
             stage,
             request_uri: parts.uri.path_and_query().map_or("", |p| p.as_str()),
             request: info,
-            user,
+            user: actor.user,
+            impersonated: actor.impersonated,
             source_ips: &[connection.remote_addr.ip().to_string()],
             user_agent: agent.unwrap_or_default(),
             response_code: Some(code.as_u16()),
@@ -707,14 +708,22 @@ impl Handler for Api {
                 tracing::info!(%reason, peer = %connection.remote_addr, "authentication failed");
                 let nobody = UserInfo::default();
                 let code = StatusCode::UNAUTHORIZED;
-                self.record(&parts, &info, &nobody, &connection, received, code);
+                self.record(&parts, &info, Actor::only(&nobody), &connection, received, code);
                 return error(&Status::unauthorized("Unauthorized"));
             }
         };
+        let authenticated = user.clone();
         let user = match impersonate::resolve(&*self.authorizer, user, &parts.headers) {
             Ok(user) => user,
-            Err(status) => return error(&status),
+            Err(status) => {
+                let response = error(&status);
+                let (actor, code) = (Actor::only(&authenticated), response.status());
+                self.record(&parts, &info, actor, &connection, received, code);
+                return response;
+            }
         };
+        // The record names who came; who they acted as goes beside it.
+        let impersonator = (user != authenticated).then_some(authenticated);
         // Only who is authenticated counts as in flight: nobody else can fill the bounds.
         let _in_flight = match self.limits.admit(&info, &user.groups) {
             Ok(in_flight) => in_flight,
@@ -790,15 +799,32 @@ impl Handler for Api {
             (parts, result)
         };
         let response = result.unwrap_or_else(|status| error(&status));
-        self.record(
-            &parts,
-            &info,
-            &user,
-            &connection,
-            received,
-            response.status(),
-        );
+        let actor = match &impersonator {
+            Some(authenticated) => Actor {
+                user: authenticated,
+                impersonated: Some(&user),
+            },
+            None => Actor::only(&user),
+        };
+        let code = response.status();
+        self.record(&parts, &info, actor, &connection, received, code);
         response
+    }
+}
+
+/// Who a request came from and, when that is someone else, who it acted as.
+#[derive(Clone, Copy)]
+struct Actor<'a> {
+    user: &'a UserInfo,
+    impersonated: Option<&'a UserInfo>,
+}
+
+impl<'a> Actor<'a> {
+    fn only(user: &'a UserInfo) -> Self {
+        Self {
+            user,
+            impersonated: None,
+        }
     }
 }
 

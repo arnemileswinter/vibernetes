@@ -61,6 +61,17 @@ struct User<'a> {
     extra: &'a BTreeMap<String, Vec<String>>,
 }
 
+impl<'a> User<'a> {
+    fn of(user: &'a UserInfo) -> Self {
+        Self {
+            username: &user.name,
+            uid: &user.uid,
+            groups: &user.groups,
+            extra: &user.extra,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 struct ResponseStatus {
     code: u16,
@@ -75,7 +86,10 @@ pub struct Event<'a> {
     /// Path and query as received.
     pub request_uri: &'a str,
     pub request: &'a RequestInfo,
+    /// Who the request came from.
     pub user: &'a UserInfo,
+    /// Who it acted as, when that is someone else.
+    pub impersonated: Option<&'a UserInfo>,
     pub source_ips: &'a [String],
     pub user_agent: &'a str,
     /// The HTTP status code of the response.
@@ -98,6 +112,8 @@ struct Line<'a> {
     request_uri: &'a str,
     verb: &'a str,
     user: User<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    impersonated_user: Option<User<'a>>,
     #[serde(rename = "sourceIPs", skip_serializing_if = "<[String]>::is_empty")]
     source_ips: &'a [String],
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -133,12 +149,8 @@ impl Event<'_> {
             stage: self.stage,
             request_uri: self.request_uri,
             verb: &request.verb,
-            user: User {
-                username: &self.user.name,
-                uid: &self.user.uid,
-                groups: &self.user.groups,
-                extra: &self.user.extra,
-            },
+            user: User::of(self.user),
+            impersonated_user: self.impersonated.map(User::of),
             source_ips: self.source_ips,
             user_agent: self.user_agent,
             object_ref: request.is_resource_request.then(|| ObjectReference {
@@ -366,6 +378,7 @@ mod tests {
             request_uri: uri,
             request,
             user: &user(),
+            impersonated: None,
             source_ips: &["10.0.0.7".to_owned()],
             user_agent: "kubectl/v1.38.0",
             response_code: Some(200),
@@ -377,6 +390,42 @@ mod tests {
             )]
             .into(),
         });
+    }
+
+    #[test]
+    fn an_impersonated_request_names_both_users() {
+        let dir = TempDir::new("impersonated");
+        let path = dir.0.join("audit.log");
+        let log = AuditLog::open(&AuditConfig::new(path.clone())).unwrap();
+        let request = RequestInfo::resolve(&Method::GET, "/api/v1/pods", None).unwrap();
+        let acted_as = UserInfo {
+            name: "system:admin".to_owned(),
+            groups: vec!["system:masters".to_owned()],
+            ..UserInfo::default()
+        };
+        log.record(&Event {
+            audit_id: "id-2",
+            stage: Stage::ResponseComplete,
+            request_uri: "/api/v1/pods",
+            request: &request,
+            user: &user(),
+            impersonated: Some(&acted_as),
+            source_ips: &[],
+            user_agent: "",
+            response_code: Some(200),
+            request_received: UNIX_EPOCH,
+            stage_time: UNIX_EPOCH,
+            annotations: &BTreeMap::new(),
+        });
+        assert_eq!(log.close(), 0);
+
+        let written = fs::read_to_string(&path).unwrap();
+        let event: serde_json::Value = serde_json::from_str(written.trim_end()).unwrap();
+        assert_eq!(event["user"]["username"], "jane");
+        assert_eq!(
+            event["impersonatedUser"],
+            serde_json::json!({"username": "system:admin", "groups": ["system:masters"]})
+        );
     }
 
     #[test]

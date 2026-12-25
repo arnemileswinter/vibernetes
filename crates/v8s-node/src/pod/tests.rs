@@ -1,0 +1,1673 @@
+//! The pod lifecycle end to end, against the in-memory runtime and API.
+
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_core::Stream;
+use k8s_openapi::api::core::v1::{ContainerStatus, Pod, PodCondition};
+use k8s_openapi::jiff::Timestamp;
+use serde_json::{Value, json};
+use tokio::task::JoinSet;
+use v8s_api::client::fake::FakeClient;
+use v8s_api::client::{
+    BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, Result, WatchEvent,
+    WatchOptions, WatchStream, WriteOptions,
+};
+use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_api::status::Status;
+
+use super::manager::PodManager;
+use super::probe::ProbeManager;
+use super::sync::Syncer;
+use super::worker::Shared;
+use crate::api::{CONFIGMAPS, EVENTS, PODS, SECRETS};
+use crate::cri::fake::{EXIT_SIGKILL, EXIT_SIGTERM, ExecResult, FakeRuntime};
+use crate::cri::{ErrorKind, Runtime, RuntimeError, v1};
+use crate::events::EventRecorder;
+use crate::node::{Allocatable, RuntimeHealth};
+use crate::{Clock, Config};
+
+const GRACEFUL: &str = "test/graceful";
+const GRACE: &str = "test/grace-period-seconds";
+
+/// The in-memory API plus the one thing it lacks for pods: a deletion with a grace
+/// period marks the pod, with that period, and leaves the removal to the node.
+pub(crate) struct Api {
+    inner: FakeClient,
+    clock: Clock,
+    token_requests: Mutex<Vec<(String, Value)>>,
+    fail_token_requests: AtomicBool,
+}
+
+impl Api {
+    pub(crate) fn new(clock: Clock) -> Self {
+        Self {
+            inner: FakeClient::new(),
+            clock,
+            token_requests: Mutex::new(Vec::new()),
+            fail_token_requests: AtomicBool::new(false),
+        }
+    }
+
+    /// The service account and body of every token request so far.
+    pub(crate) fn token_requests(&self) -> Vec<(String, Value)> {
+        self.token_requests.lock().unwrap().clone()
+    }
+
+    pub(crate) fn fail_token_requests(&self, fail: bool) {
+        self.fail_token_requests.store(fail, Ordering::Relaxed);
+    }
+
+    async fn change_finalizers(
+        &self,
+        target: &ResourceRef,
+        mut patch: Value,
+        change: impl Fn(&mut Vec<Value>),
+    ) -> Result<()> {
+        let object = self.inner.get(target).await?;
+        let value: Value = serde_json::from_slice(&object.bytes).unwrap();
+        let mut finalizers = value["metadata"]["finalizers"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        change(&mut finalizers);
+        patch["metadata"]["finalizers"] = json!(finalizers);
+        let patch = Patch::merge(patch.to_string());
+        self.inner
+            .patch(target, patch, &WriteOptions::default())
+            .await?;
+        Ok(())
+    }
+}
+
+/// Shows a pod under graceful deletion with the grace period its deletion asked for.
+fn with_grace(object: Object) -> Object {
+    if object.meta.deletion_timestamp.is_none() {
+        return object;
+    }
+    let mut value: Value = serde_json::from_slice(&object.bytes).unwrap();
+    let Some(grace) = value["metadata"]["annotations"][GRACE]
+        .as_str()
+        .and_then(|g| g.parse::<i64>().ok())
+    else {
+        return object;
+    };
+    value["metadata"]["deletionGracePeriodSeconds"] = json!(grace);
+    Object::from_bytes(Bytes::from(value.to_string())).unwrap()
+}
+
+struct Graceful(WatchStream);
+
+impl Stream for Graceful {
+    type Item = Result<WatchEvent>;
+
+    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.as_mut().poll_next(context).map(|item| {
+            item.map(|event| {
+                event.map(|event| match event {
+                    WatchEvent::Added(object) => WatchEvent::Added(with_grace(object)),
+                    WatchEvent::Modified(object) => WatchEvent::Modified(with_grace(object)),
+                    other => other,
+                })
+            })
+        })
+    }
+}
+
+impl Client for Api {
+    fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
+        Box::pin(async move { self.inner.get(target).await.map(with_grace) })
+    }
+    fn list<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a ListOptions,
+    ) -> BoxFuture<'a, Result<ObjectList>> {
+        Box::pin(async move {
+            let mut list = self.inner.list(scope, options).await?;
+            list.items = list.items.into_iter().map(with_grace).collect();
+            Ok(list)
+        })
+    }
+    fn watch<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a WatchOptions,
+    ) -> BoxFuture<'a, Result<WatchStream>> {
+        Box::pin(async move {
+            let stream = self.inner.watch(scope, options).await?;
+            Ok(Box::pin(Graceful(stream)) as WatchStream)
+        })
+    }
+    fn create<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        body: Bytes,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Object>> {
+        self.inner.create(scope, body, options)
+    }
+    fn create_subresource<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        body: Bytes,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Bytes>> {
+        if target.subresource.as_deref() != Some("token") {
+            return self.inner.create_subresource(target, body, options);
+        }
+        Box::pin(async move {
+            if self.fail_token_requests.load(Ordering::Relaxed) {
+                return Err(Status::internal_error("token requests fail"));
+            }
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let mut requests = self.token_requests.lock().unwrap();
+            requests.push((target.name.to_string(), request.clone()));
+            let lifetime = request["spec"]["expirationSeconds"].as_i64().unwrap();
+            let expires = Timestamp::from_second(self.clock.unix_seconds() + lifetime).unwrap();
+            let answer = json!({"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest",
+                "spec": request["spec"],
+                "status": {"token": format!("token-{}-{}", target.name, requests.len()),
+                    "expirationTimestamp": expires.to_string()}});
+            Ok(Bytes::from(answer.to_string()))
+        })
+    }
+    fn update<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        body: Bytes,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Object>> {
+        self.inner.update(target, body, options)
+    }
+    fn patch<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        patch: Patch,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Object>> {
+        self.inner.patch(target, patch, options)
+    }
+    fn delete<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        options: &'a DeleteOptions,
+    ) -> BoxFuture<'a, Result<Option<Object>>> {
+        Box::pin(async move {
+            let marked = match options.grace_period_seconds {
+                Some(0) => {
+                    self.change_finalizers(target, json!({}), |f| f.retain(|f| f != GRACEFUL))
+                        .await
+                }
+                grace => {
+                    let grace = grace.unwrap_or(30).to_string();
+                    let patch = json!({"metadata": {"annotations": {GRACE: grace}}});
+                    self.change_finalizers(target, patch, |f| f.push(json!(GRACEFUL)))
+                        .await
+                }
+            };
+            match marked {
+                Err(error) if !error.is_not_found() => return Err(error),
+                _ => {}
+            }
+            match self.inner.delete(target, options).await {
+                Err(error) if error.is_not_found() && options.grace_period_seconds == Some(0) => {
+                    Ok(None)
+                }
+                other => other,
+            }
+        })
+    }
+    fn delete_collection<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        selection: &'a ListOptions,
+        options: &'a DeleteOptions,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.inner.delete_collection(scope, selection, options)
+    }
+}
+
+static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
+
+struct Cluster {
+    api: Arc<Api>,
+    runtime: Arc<FakeRuntime>,
+    clock: Clock,
+    root: PathBuf,
+    config: Config,
+    agent: JoinSet<()>,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Cluster {
+    /// An API and a runtime with the images `busybox:1` and `busybox:2` on the node, and
+    /// a running agent.
+    fn start() -> Self {
+        let clock = Clock::starting_at(1_700_000_000);
+        let root = std::env::temp_dir().join(format!(
+            "v8s-node-pods-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut config = Config::new("n1", vec!["192.168.1.7".parse().unwrap()]);
+        config.root_dir = root.join("state");
+        config.pod_logs_dir = root.join("logs");
+        config.cgroup_root = root.join("cgroup");
+        config.resolv_conf = PathBuf::new();
+        config.cluster_dns = vec!["10.96.0.10".parse().unwrap()];
+        let runtime = FakeRuntime::new(clock);
+        runtime.add_local_image("busybox:1");
+        runtime.add_local_image("busybox:2");
+        let mut cluster = Self {
+            api: Arc::new(Api::new(clock)),
+            runtime,
+            clock,
+            root,
+            config,
+            agent: JoinSet::new(),
+        };
+        cluster.start_agent();
+        cluster
+    }
+
+    fn start_agent(&mut self) {
+        let client: Arc<dyn Client> = self.api.clone();
+        let config = Arc::new(self.config.clone());
+        let (events, write_events) = EventRecorder::new(client.clone(), self.clock, "n1");
+        let allocatable = Allocatable {
+            cpu_millis: 4000,
+            memory_bytes: 4 << 30,
+            ephemeral_storage_bytes: 100 << 30,
+            pods: 110,
+        };
+        let syncer = Arc::new(Syncer::new(
+            self.runtime.clone(),
+            client,
+            events.clone(),
+            config,
+            self.clock,
+            allocatable,
+            4 << 30,
+            Arc::new(RuntimeHealth::default()),
+            None,
+        ));
+        let probes = Arc::new(ProbeManager::new(
+            self.runtime.clone(),
+            events,
+            self.clock,
+            None,
+        ));
+        let shared = Arc::new(Shared {
+            syncer,
+            probes,
+            runtime_name: "fake".to_owned(),
+        });
+        self.agent.spawn(write_events);
+        self.agent
+            .spawn(PodManager::new(shared, "6.12.0".to_owned()).run());
+    }
+
+    /// Stops the agent the way a crash does: nothing is cleaned up.
+    async fn stop_agent(&mut self) {
+        self.agent.shutdown().await;
+    }
+
+    async fn create(&self, resource: GroupVersionResource, body: Value) -> Object {
+        let namespace = body["metadata"]["namespace"].as_str().unwrap_or("default");
+        self.api
+            .create(
+                &ResourceScope::namespaced(resource, namespace),
+                Bytes::from(body.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Creates a pod named `name` in `default`, bound to this node.
+    async fn create_pod(&self, name: &str, mut spec: Value) -> Pod {
+        spec["nodeName"] = json!("n1");
+        for list in ["containers", "initContainers"] {
+            for container in spec[list].as_array_mut().into_iter().flatten() {
+                if container.get("image").is_none() {
+                    container["image"] = json!("busybox:1");
+                }
+            }
+        }
+        let body = json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": "default"}, "spec": spec});
+        self.create(PODS, body).await.decode().unwrap()
+    }
+
+    async fn pod(&self, name: &str) -> Option<Pod> {
+        let target = ResourceScope::namespaced(PODS, "default").object(name);
+        match self.api.get(&target).await {
+            Ok(object) => Some(object.decode().unwrap()),
+            Err(error) if error.is_not_found() => None,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// Lets (virtual) time pass until the pod satisfies `done`.
+    async fn wait_for(&self, name: &str, what: &str, done: impl Fn(&Pod) -> bool) -> Pod {
+        let mut last = None;
+        for _ in 0..12_000 {
+            last = self.pod(name).await;
+            if let Some(pod) = last.as_ref().filter(|p| done(p)) {
+                return pod.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "pod {name} never reached: {what}\nstatus: {}\ncalls: {:#?}\nevents: {:#?}",
+            serde_json::to_string_pretty(&last.and_then(|p| p.status)).unwrap(),
+            self.runtime.calls(),
+            self.events().await,
+        );
+    }
+
+    async fn wait_for_phase(&self, name: &str, phase: &str) -> Pod {
+        self.wait_for(name, phase, |p| self::phase(p) == phase)
+            .await
+    }
+
+    async fn wait_until_gone(&self, name: &str) {
+        for _ in 0..12_000 {
+            if self.pod(name).await.is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "pod {name} was never removed; calls: {:#?}",
+            self.runtime.calls()
+        );
+    }
+
+    async fn wait_for_event(&self, reason: &str, message: &str) {
+        for _ in 0..12_000 {
+            if self.has_event(reason, message).await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "no event {reason}: {message}; events: {:#?}",
+            self.events().await
+        );
+    }
+
+    async fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
+        for _ in 0..12_000 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never happened: {what}; calls: {:#?}", self.runtime.calls());
+    }
+
+    async fn delete_pod(&self, name: &str, grace: Option<i64>) {
+        let target = ResourceScope::namespaced(PODS, "default").object(name);
+        let options = DeleteOptions {
+            grace_period_seconds: grace,
+            ..DeleteOptions::default()
+        };
+        self.api.delete(&target, &options).await.unwrap();
+    }
+
+    async fn patch_pod(&self, name: &str, patch: Value) {
+        let target = ResourceScope::namespaced(PODS, "default").object(name);
+        self.api
+            .patch(
+                &target,
+                Patch::merge(patch.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// `(reason, message)` of every event written so far.
+    async fn events(&self) -> Vec<(String, String)> {
+        let list = self
+            .api
+            .list(&ResourceScope::all(EVENTS), &ListOptions::default())
+            .await
+            .unwrap();
+        list.items
+            .iter()
+            .map(|o| {
+                let event: Value = serde_json::from_slice(&o.bytes).unwrap();
+                (
+                    event["reason"].as_str().unwrap_or_default().to_owned(),
+                    event["message"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    async fn has_event(&self, reason: &str, message: &str) -> bool {
+        self.events()
+            .await
+            .iter()
+            .any(|(r, m)| r == reason && m.contains(message))
+    }
+
+    fn calls_of(&self, method: &str) -> Vec<String> {
+        self.runtime
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with(method))
+            .collect()
+    }
+}
+
+fn phase(pod: &Pod) -> &str {
+    pod.status
+        .as_ref()
+        .and_then(|s| s.phase.as_deref())
+        .unwrap_or_default()
+}
+
+fn condition<'a>(pod: &'a Pod, type_: &str) -> Option<&'a PodCondition> {
+    pod.status
+        .as_ref()?
+        .conditions
+        .as_ref()?
+        .iter()
+        .find(|c| c.type_ == type_)
+}
+
+fn is_ready(pod: &Pod) -> bool {
+    condition(pod, "Ready").is_some_and(|c| c.status == "True")
+}
+
+fn container<'a>(pod: &'a Pod, name: &str) -> Option<&'a ContainerStatus> {
+    let status = pod.status.as_ref()?;
+    status
+        .container_statuses
+        .iter()
+        .chain(&status.init_container_statuses)
+        .flatten()
+        .find(|c| c.name == name)
+}
+
+fn waiting_reason<'a>(pod: &'a Pod, name: &str) -> Option<&'a str> {
+    container(pod, name)?
+        .state
+        .as_ref()?
+        .waiting
+        .as_ref()?
+        .reason
+        .as_deref()
+}
+
+fn exit_code(pod: &Pod, name: &str) -> Option<i32> {
+    Some(
+        container(pod, name)?
+            .state
+            .as_ref()?
+            .terminated
+            .as_ref()?
+            .exit_code,
+    )
+}
+
+fn restarts(pod: &Pod, name: &str) -> i32 {
+    container(pod, name).map_or(-1, |c| c.restart_count)
+}
+
+#[tokio::test(start_paused = true)]
+async fn pod_starts_and_reports_running() {
+    let cluster = Cluster::start();
+    let created = cluster
+        .create_pod(
+            "web",
+            json!({"containers": [
+                {"name": "a", "command": ["serve", "$(MODE)"], "args": ["--port", "$(PORT)"],
+                 "env": [{"name": "MODE", "value": "fast"}, {"name": "PORT", "value": "80"}],
+                 "ports": [{"containerPort": 80, "hostPort": 8080}]},
+                {"name": "b"}]}),
+        )
+        .await;
+    let uid = created.metadata.uid.clone().unwrap();
+    let pod = cluster.wait_for("web", "ready", is_ready).await;
+    let status = pod.status.as_ref().unwrap();
+    assert_eq!(status.phase.as_deref(), Some("Running"));
+    assert_eq!(status.pod_ip.as_deref(), Some("10.88.0.1"));
+    assert_eq!(status.host_ip.as_deref(), Some("192.168.1.7"));
+    assert_eq!(status.qos_class.as_deref(), Some("BestEffort"));
+    assert!(status.start_time.is_some());
+    for type_ in [
+        "PodReadyToStartContainers",
+        "Initialized",
+        "ContainersReady",
+        "PodScheduled",
+    ] {
+        assert_eq!(condition(&pod, type_).unwrap().status, "True", "{type_}");
+    }
+    let a = container(&pod, "a").unwrap();
+    assert!(a.ready);
+    assert_eq!(a.started, Some(true));
+    assert_eq!(a.restart_count, 0);
+    assert!(a.container_id.as_deref().unwrap().starts_with("fake://"));
+    assert!(a.state.as_ref().unwrap().running.is_some());
+
+    let sandbox = &cluster.runtime.sandbox_configs()[0];
+    let metadata = sandbox.metadata.as_ref().unwrap();
+    assert_eq!(
+        (metadata.name.as_str(), metadata.namespace.as_str()),
+        ("web", "default")
+    );
+    assert_eq!(metadata.uid, uid);
+    assert_eq!(metadata.attempt, 0);
+    assert_eq!(sandbox.hostname, "web");
+    assert_eq!(sandbox.labels["io.kubernetes.pod.uid"], uid);
+    assert_eq!(
+        sandbox.log_directory,
+        cluster
+            .config
+            .pod_logs_dir
+            .join(format!("default_web_{uid}"))
+            .to_string_lossy()
+    );
+    let linux = sandbox.linux.as_ref().unwrap();
+    assert_eq!(
+        linux.cgroup_parent,
+        format!("kubepods-besteffort-pod{}.slice", uid.replace('-', "_"))
+    );
+    assert_eq!(sandbox.port_mappings[0].host_port, 8080);
+    let dns = sandbox.dns_config.as_ref().unwrap();
+    assert_eq!(dns.servers, ["10.96.0.10"]);
+    assert_eq!(dns.searches[0], "default.svc.cluster.local");
+
+    let config = cluster.runtime.container_config("a").unwrap();
+    assert_eq!(config.command, ["serve", "fast"]);
+    assert_eq!(config.args, ["--port", "80"]);
+    assert_eq!(config.log_path, "a/0.log");
+    assert_eq!(config.labels["io.kubernetes.container.name"], "a");
+    assert_eq!(config.labels["io.kubernetes.pod.name"], "web");
+    assert_eq!(
+        config.annotations["io.kubernetes.container.restartCount"],
+        "0"
+    );
+    assert_eq!(
+        config.image.as_ref().unwrap().user_specified_image,
+        "busybox:1"
+    );
+    let mounted: Vec<&str> = config
+        .mounts
+        .iter()
+        .map(|m| m.container_path.as_str())
+        .collect();
+    assert_eq!(mounted, ["/etc/hosts", "/dev/termination-log"]);
+    let hosts = std::fs::read_to_string(&config.mounts[0].host_path).unwrap();
+    assert!(hosts.contains("10.88.0.1\tweb"), "{hosts}");
+    assert!(
+        cluster
+            .config
+            .pod_logs_dir
+            .join(format!("default_web_{uid}/a"))
+            .is_dir()
+    );
+
+    for (reason, message) in [
+        (
+            "Pulled",
+            "Container image \"busybox:1\" already present on machine",
+        ),
+        ("Created", "Container created"),
+        ("Started", "Container started"),
+    ] {
+        assert!(cluster.has_event(reason, message).await, "{reason}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn crashing_container_restarts_with_growing_back_off() {
+    let cluster = Cluster::start();
+    cluster.runtime.plan_exits("a", &[1, 1, 1]);
+    cluster
+        .create_pod("crash", json!({"containers": [{"name": "a"}]}))
+        .await;
+    let pod = cluster
+        .wait_for("crash", "crash loop", |p| {
+            waiting_reason(p, "a") == Some("CrashLoopBackOff")
+        })
+        .await;
+    let a = container(&pod, "a").unwrap();
+    let waiting = a.state.as_ref().unwrap().waiting.as_ref().unwrap();
+    assert!(
+        waiting
+            .message
+            .as_deref()
+            .unwrap()
+            .starts_with("back-off 10s restarting failed container=a pod=crash_default("),
+        "{waiting:?}"
+    );
+    assert_eq!(
+        a.last_state
+            .as_ref()
+            .unwrap()
+            .terminated
+            .as_ref()
+            .unwrap()
+            .exit_code,
+        1
+    );
+    assert_eq!(phase(&pod), "Running");
+    assert!(!is_ready(&pod));
+
+    let pod = cluster
+        .wait_for("crash", "running for good", |p| {
+            restarts(p, "a") == 3 && is_ready(p)
+        })
+        .await;
+    assert_eq!(phase(&pod), "Running");
+    // Four instances ran; the dead ones beyond the newest were removed.
+    let instances = cluster.runtime.containers_named("a");
+    assert!(instances.len() <= 2, "{}", instances.len());
+    let created: Vec<i64> = cluster
+        .calls_of("StartContainer")
+        .iter()
+        .map(|_| 0)
+        .collect();
+    assert_eq!(created.len(), 4);
+    assert!(
+        cluster
+            .has_event(
+                "BackOff",
+                "Back-off restarting failed container a in pod crash_default("
+            )
+            .await
+    );
+    assert_eq!(
+        cluster.runtime.container_config("a").unwrap().log_path,
+        "a/3.log"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn back_off_doubles_between_restarts() {
+    let cluster = Cluster::start();
+    cluster.runtime.plan_exits("a", &[1, 1, 1, 1]);
+    cluster
+        .create_pod("crash", json!({"containers": [{"name": "a"}]}))
+        .await;
+    let mut starts = Vec::new();
+    for count in 0..=4 {
+        cluster
+            .wait_until("next start", || {
+                cluster.calls_of("StartContainer").len() > count
+            })
+            .await;
+        starts.push(cluster.clock.unix_seconds());
+    }
+    let gaps: Vec<i64> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+    // The first restart is immediate, then 10 s, 20 s, 40 s.
+    assert!(gaps[0] <= 1, "{gaps:?}");
+    for (gap, want) in gaps[1..].iter().zip([10, 20, 40]) {
+        assert!((want..=want + 2).contains(gap), "{gaps:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restart_policies_decide_the_final_phase() {
+    // (policy, exits of the container, phase, restarts)
+    let cases = [
+        ("Never", vec![0], "Succeeded", 0),
+        ("Never", vec![3], "Failed", 0),
+        ("OnFailure", vec![0], "Succeeded", 0),
+        ("OnFailure", vec![2, 0], "Succeeded", 1),
+    ];
+    for (policy, exits, want, restarted) in cases {
+        let cluster = Cluster::start();
+        cluster.runtime.plan_exits("a", &exits);
+        cluster
+            .create_pod(
+                "job",
+                json!({"restartPolicy": policy, "containers": [{"name": "a"}]}),
+            )
+            .await;
+        let pod = cluster.wait_for_phase("job", want).await;
+        assert_eq!(restarts(&pod, "a"), restarted, "{policy} {exits:?}");
+        assert_eq!(
+            exit_code(&pod, "a"),
+            exits.last().copied(),
+            "{policy} {exits:?}"
+        );
+        let ready = condition(&pod, "Ready").unwrap();
+        assert_eq!(ready.status, "False");
+        let reason = if want == "Succeeded" {
+            "PodCompleted"
+        } else {
+            "PodFailed"
+        };
+        assert_eq!(ready.reason.as_deref(), Some(reason));
+        // The sandbox of a finished pod is stopped; its containers stay for their logs.
+        cluster
+            .wait_until("sandbox stopped", || {
+                cluster.runtime.sandbox_statuses()[0].state
+                    == i32::from(v1::PodSandboxState::SandboxNotready)
+            })
+            .await;
+        assert!(!cluster.runtime.containers_named("a").is_empty());
+        assert_eq!(cluster.calls_of("StartContainer").len(), exits.len());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn init_containers_run_in_order_before_the_rest() {
+    let cluster = Cluster::start();
+    cluster.runtime.plan_exits("i1", &[0]);
+    cluster.runtime.plan_exits("i2", &[1, 1, 0]);
+    cluster
+        .create_pod(
+            "init",
+            json!({"initContainers": [{"name": "i1"}, {"name": "i2"}],
+                   "containers": [{"name": "a"}]}),
+        )
+        .await;
+    let pending = cluster
+        .wait_for("init", "second init container backing off", |p| {
+            waiting_reason(p, "i2") == Some("CrashLoopBackOff")
+        })
+        .await;
+    assert_eq!(exit_code(&pending, "i1"), Some(0));
+    assert_eq!(phase(&pending), "Pending");
+    assert_eq!(condition(&pending, "Initialized").unwrap().status, "False");
+    assert_eq!(waiting_reason(&pending, "a"), Some("PodInitializing"));
+
+    let pod = cluster.wait_for("init", "ready", is_ready).await;
+    assert_eq!(condition(&pod, "Initialized").unwrap().status, "True");
+    assert_eq!(restarts(&pod, "i2"), 2);
+    let order: Vec<String> = cluster
+        .calls_of("CreateContainer")
+        .iter()
+        .map(|c| c.rsplit(' ').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(order, ["i1", "i2", "i2", "i2", "a"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_init_container_fails_a_pod_that_never_restarts() {
+    let cluster = Cluster::start();
+    cluster.runtime.plan_exits("i1", &[7]);
+    cluster
+        .create_pod(
+            "init",
+            json!({"restartPolicy": "Never", "initContainers": [{"name": "i1"}],
+                   "containers": [{"name": "a"}]}),
+        )
+        .await;
+    let pod = cluster.wait_for_phase("init", "Failed").await;
+    assert_eq!(exit_code(&pod, "i1"), Some(7));
+    assert!(cluster.runtime.containers_named("a").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn image_pull_failures_back_off_and_recover() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod(
+            "img",
+            json!({"containers": [{"name": "a", "image": "registry.test/app:1"}]}),
+        )
+        .await;
+    let pod = cluster
+        .wait_for("img", "pull error", |p| {
+            waiting_reason(p, "a") == Some("ErrImagePull")
+        })
+        .await;
+    assert_eq!(phase(&pod), "Pending");
+    cluster
+        .wait_for("img", "pull back-off", |p| {
+            waiting_reason(p, "a") == Some("ImagePullBackOff")
+        })
+        .await;
+    assert!(
+        cluster
+            .has_event("Failed", "Failed to pull image \"registry.test/app:1\"")
+            .await
+    );
+    assert!(
+        cluster
+            .has_event("BackOff", "Back-off pulling image \"registry.test/app:1\"")
+            .await
+    );
+
+    cluster
+        .runtime
+        .add_registry_image("registry.test/app:1", None, "");
+    cluster.wait_for("img", "ready", is_ready).await;
+    assert!(
+        cluster
+            .has_event("Pulling", "Pulling image \"registry.test/app:1\"")
+            .await
+    );
+    assert!(
+        cluster
+            .has_event(
+                "Pulled",
+                "Successfully pulled image \"registry.test/app:1\""
+            )
+            .await
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pull_policy_and_pull_secrets() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod(
+            "never",
+            json!({"containers": [{"name": "a", "image": "registry.test/absent:1", "imagePullPolicy": "Never"}]}),
+        )
+        .await;
+    let pod = cluster
+        .wait_for("never", "never pull", |p| {
+            waiting_reason(p, "a") == Some("ErrImageNeverPull")
+        })
+        .await;
+    let message = container(&pod, "a")
+        .unwrap()
+        .state
+        .as_ref()
+        .unwrap()
+        .waiting
+        .as_ref()
+        .unwrap()
+        .message
+        .clone();
+    assert_eq!(
+        message.as_deref(),
+        Some("Container image \"registry.test/absent:1\" is not present with pull policy of Never")
+    );
+    assert!(cluster.calls_of("PullImage").is_empty());
+
+    // "user:pass"
+    let auths = json!({"auths": {"registry.test": {"auth": "dXNlcjpwYXNz"}}}).to_string();
+    let encoded = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(auths)
+    };
+    cluster
+        .create(
+            SECRETS,
+            json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "regcred", "namespace": "default"},
+                "type": "kubernetes.io/dockerconfigjson", "data": {".dockerconfigjson": encoded}}),
+        )
+        .await;
+    cluster
+        .runtime
+        .add_registry_image("registry.test/private:1", None, "");
+    cluster
+        .create_pod(
+            "private",
+            json!({"imagePullSecrets": [{"name": "regcred"}, {"name": "missing"}],
+                   "containers": [{"name": "b", "image": "registry.test/private:1", "imagePullPolicy": "Always"}]}),
+        )
+        .await;
+    cluster.wait_for("private", "ready", is_ready).await;
+    let auth = cluster.runtime.pull_auth().pop().unwrap().unwrap();
+    assert_eq!(
+        (auth.username.as_str(), auth.password.as_str()),
+        ("user", "pass")
+    );
+    assert!(
+        cluster
+            .has_event("FailedToRetrieveImagePullSecret", "(missing)")
+            .await
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_config_blocks_the_container_until_it_appears() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod(
+            "cfg",
+            json!({"containers": [{"name": "a", "env": [
+                {"name": "COLOR", "valueFrom": {"configMapKeyRef": {"name": "settings", "key": "color"}}},
+                {"name": "ME", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}}]}]}),
+        )
+        .await;
+    let pod = cluster
+        .wait_for("cfg", "config error", |p| {
+            waiting_reason(p, "a") == Some("CreateContainerConfigError")
+        })
+        .await;
+    assert_eq!(phase(&pod), "Pending");
+    cluster
+        .create(
+            CONFIGMAPS,
+            json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "settings", "namespace": "default"}, "data": {"color": "blue"}}),
+        )
+        .await;
+    cluster.wait_for("cfg", "ready", is_ready).await;
+    let config = cluster.runtime.container_config("a").unwrap();
+    let env: Vec<(String, String)> = config
+        .envs
+        .iter()
+        .map(|kv| (kv.key.clone(), String::from_utf8(kv.value.clone()).unwrap()))
+        .collect();
+    assert!(env.contains(&("COLOR".to_owned(), "blue".to_owned())));
+    assert!(env.contains(&("ME".to_owned(), "10.88.0.1".to_owned())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn runtime_errors_show_as_waiting_reasons() {
+    let cluster = Cluster::start();
+    cluster.runtime.fail_next(
+        "CreateContainer",
+        RuntimeError::new(ErrorKind::Other, "no space left"),
+    );
+    cluster
+        .create_pod("err", json!({"containers": [{"name": "a"}]}))
+        .await;
+    let pod = cluster
+        .wait_for("err", "create error", |p| {
+            waiting_reason(p, "a") == Some("CreateContainerError")
+        })
+        .await;
+    let waiting = container(&pod, "a")
+        .unwrap()
+        .state
+        .as_ref()
+        .unwrap()
+        .waiting
+        .clone()
+        .unwrap();
+    assert_eq!(waiting.message.as_deref(), Some("no space left"));
+    assert!(cluster.has_event("Failed", "Error: no space left").await);
+    cluster.wait_for("err", "ready", is_ready).await;
+
+    cluster.runtime.fail_next(
+        "RunPodSandbox",
+        RuntimeError::new(ErrorKind::Other, "cni down"),
+    );
+    cluster
+        .create_pod("sandbox", json!({"containers": [{"name": "b"}]}))
+        .await;
+    cluster.wait_for("sandbox", "ready", is_ready).await;
+    assert!(
+        cluster
+            .has_event(
+                "FailedCreatePodSandBox",
+                "Failed to create pod sandbox: cni down"
+            )
+            .await
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn deleted_pod_is_stopped_gracefully_and_removed() {
+    let cluster = Cluster::start();
+    cluster.runtime.set_exec(|_, _| ExecResult::exit(0));
+    let created = cluster
+        .create_pod(
+            "bye",
+            json!({"terminationGracePeriodSeconds": 30, "containers": [
+                {"name": "a", "lifecycle": {"preStop": {"exec": {"command": ["drain"]}}}},
+                {"name": "stubborn"}]}),
+        )
+        .await;
+    let uid = created.metadata.uid.clone().unwrap();
+    cluster.runtime.ignore_sigterm("stubborn");
+    cluster.wait_for("bye", "ready", is_ready).await;
+    let pod_dir = cluster.config.root_dir.join("pods").join(&uid);
+    let log_dir = cluster
+        .config
+        .pod_logs_dir
+        .join(format!("default_bye_{uid}"));
+    assert!(pod_dir.is_dir() && log_dir.is_dir());
+
+    cluster.runtime.clear_calls();
+    // Something else holds the object, so its last status stays visible.
+    cluster
+        .patch_pod("bye", json!({"metadata": {"finalizers": ["test/hold"]}}))
+        .await;
+    cluster.delete_pod("bye", Some(30)).await;
+    let stopping = cluster
+        .wait_for("bye", "containers terminated", |p| {
+            exit_code(p, "a").is_some() && exit_code(p, "stubborn").is_some()
+        })
+        .await;
+    assert_eq!(exit_code(&stopping, "a"), Some(EXIT_SIGTERM));
+    assert_eq!(exit_code(&stopping, "stubborn"), Some(EXIT_SIGKILL));
+    assert!(stopping.metadata.deletion_timestamp.is_some());
+    // A pod that was stopped for good is not about to restart anything.
+    assert_eq!(phase(&stopping), "Failed");
+    cluster
+        .wait_for("bye", "released by the node", |p| {
+            p.metadata.finalizers.as_deref() == Some(&["test/hold".to_owned()])
+        })
+        .await;
+    cluster
+        .patch_pod("bye", json!({"metadata": {"finalizers": null}}))
+        .await;
+    cluster.wait_until_gone("bye").await;
+    cluster
+        .wait_until("sandbox removed", || {
+            cluster.runtime.sandbox_statuses().is_empty()
+        })
+        .await;
+    assert!(cluster.runtime.containers_named("a").is_empty());
+    cluster
+        .wait_until("directories removed", || {
+            !pod_dir.exists() && !log_dir.exists()
+        })
+        .await;
+
+    let calls = cluster.runtime.calls();
+    let position = |prefix: &str| calls.iter().position(|c| c.starts_with(prefix)).unwrap();
+    assert!(
+        position("ExecSync container-2") < position("StopContainer container-2"),
+        "{calls:#?}"
+    );
+    assert!(
+        position("StopContainer") < position("StopPodSandbox"),
+        "{calls:#?}"
+    );
+    assert!(
+        position("StopPodSandbox") < position("RemovePodSandbox"),
+        "{calls:#?}"
+    );
+    assert!(cluster.has_event("Killing", "Stopping container a").await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn force_deleted_pod_is_cleaned_up() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod("gone", json!({"containers": [{"name": "a"}]}))
+        .await;
+    cluster.wait_for("gone", "ready", is_ready).await;
+    cluster.delete_pod("gone", Some(0)).await;
+    assert!(cluster.pod("gone").await.is_none());
+    cluster
+        .wait_until("runtime emptied", || {
+            cluster.runtime.sandbox_statuses().is_empty()
+                && cluster.runtime.containers_named("a").is_empty()
+        })
+        .await;
+    // Stopped with the short grace of a pod that is gone already.
+    assert!(cluster.calls_of("StopContainer")[0].ends_with(" 2"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn failing_liveness_probe_restarts_the_container() {
+    let cluster = Cluster::start();
+    let healthy = Arc::new(AtomicBool::new(false));
+    let flag = healthy.clone();
+    cluster
+        .runtime
+        .set_exec(move |_, _| ExecResult::exit(i32::from(!flag.load(Ordering::Relaxed))));
+    cluster
+        .create_pod(
+            "live",
+            json!({"terminationGracePeriodSeconds": 30, "containers": [{"name": "a", "livenessProbe": {
+                "exec": {"command": ["check"]}, "periodSeconds": 5, "failureThreshold": 2,
+                "terminationGracePeriodSeconds": 7}}]}),
+        )
+        .await;
+    let pod = cluster
+        .wait_for("live", "restarted", |p| restarts(p, "a") == 1)
+        .await;
+    assert_eq!(phase(&pod), "Running");
+    assert!(
+        cluster
+            .has_event("Unhealthy", "Liveness probe failed:")
+            .await
+    );
+    assert!(
+        cluster
+            .has_event(
+                "Killing",
+                "Container a failed liveness probe, will be restarted"
+            )
+            .await
+    );
+    // The probe's own grace period applies to this kill.
+    assert!(cluster.calls_of("StopContainer")[0].ends_with(" 7"));
+    healthy.store(true, Ordering::Relaxed);
+    let restarted = restarts(&cluster.pod("live").await.unwrap(), "a");
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let pod = cluster.wait_for("live", "ready", is_ready).await;
+    assert!(restarts(&pod, "a") <= restarted + 1);
+    let settled = restarts(&pod, "a");
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(restarts(&cluster.pod("live").await.unwrap(), "a"), settled);
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_and_startup_probes_gate_the_conditions() {
+    let cluster = Cluster::start();
+    let state = Arc::new(std::sync::Mutex::new((false, false)));
+    let shared = state.clone();
+    cluster.runtime.set_exec(move |_, command| {
+        let (started, ready) = *shared.lock().unwrap();
+        let ok = match command[0].as_str() {
+            "started" => started,
+            _ => ready,
+        };
+        ExecResult::exit(i32::from(!ok))
+    });
+    cluster
+        .create_pod(
+            "gated",
+            json!({"containers": [{"name": "a",
+                "startupProbe": {"exec": {"command": ["started"]}, "periodSeconds": 2, "failureThreshold": 100},
+                "readinessProbe": {"exec": {"command": ["ready"]}, "periodSeconds": 2, "successThreshold": 2}}]}),
+        )
+        .await;
+    let pod = cluster.wait_for_phase("gated", "Running").await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let pod_now = cluster.pod("gated").await.unwrap();
+    assert_eq!(container(&pod_now, "a").unwrap().started, Some(false));
+    assert!(!is_ready(&pod_now));
+    assert_eq!(restarts(&pod, "a"), 0);
+    // The readiness probe does not run before the container has started.
+    assert!(
+        cluster
+            .calls_of("ExecSync")
+            .iter()
+            .all(|c| c.ends_with("started"))
+    );
+
+    state.lock().unwrap().0 = true;
+    let pod = cluster
+        .wait_for("gated", "started", |p| {
+            container(p, "a").is_some_and(|c| c.started == Some(true))
+        })
+        .await;
+    assert!(!is_ready(&pod));
+    let ready = condition(&pod, "Ready").unwrap();
+    assert_eq!(ready.reason.as_deref(), Some("ContainersNotReady"));
+    assert_eq!(
+        ready.message.as_deref(),
+        Some("containers with unready status: [a]")
+    );
+
+    state.lock().unwrap().1 = true;
+    cluster.wait_for("gated", "ready", is_ready).await;
+    state.lock().unwrap().1 = false;
+    cluster
+        .wait_for("gated", "unready again", |p| !is_ready(p))
+        .await;
+    assert!(
+        cluster
+            .has_event("Unhealthy", "Readiness probe failed:")
+            .await
+    );
+    assert_eq!(restarts(&cluster.pod("gated").await.unwrap(), "a"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_post_start_hook_kills_the_container() {
+    let cluster = Cluster::start();
+    let attempts = Arc::new(AtomicU32::new(0));
+    let counter = attempts.clone();
+    cluster.runtime.set_exec(move |_, _| {
+        ExecResult::exit(i32::from(counter.fetch_add(1, Ordering::Relaxed) == 0))
+    });
+    cluster
+        .create_pod(
+            "hook",
+            json!({"containers": [{"name": "a", "lifecycle": {"postStart": {"exec": {"command": ["setup"]}}}}]}),
+        )
+        .await;
+    cluster
+        .wait_for("hook", "hook error", |p| {
+            waiting_reason(p, "a") == Some("PostStartHookError")
+                || container(p, "a").is_some_and(|c| c.last_state.is_some())
+        })
+        .await;
+    assert!(
+        cluster
+            .has_event("FailedPostStartHook", "PostStartHook failed")
+            .await
+    );
+    let pod = cluster.wait_for("hook", "ready", is_ready).await;
+    assert_eq!(restarts(&pod, "a"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_deadline_fails_the_pod() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod(
+            "slow",
+            json!({"activeDeadlineSeconds": 30, "containers": [{"name": "a"}]}),
+        )
+        .await;
+    cluster.wait_for("slow", "ready", is_ready).await;
+    let started = cluster.clock.unix_seconds();
+    let pod = cluster.wait_for_phase("slow", "Failed").await;
+    let elapsed = cluster.clock.unix_seconds() - started;
+    assert!((25..=40).contains(&elapsed), "{elapsed}");
+    let status = pod.status.as_ref().unwrap();
+    assert_eq!(status.reason.as_deref(), Some("DeadlineExceeded"));
+    assert_eq!(
+        status.message.as_deref(),
+        Some("Pod was active on the node longer than the specified deadline")
+    );
+    cluster
+        .wait_for("slow", "stopped", |p| exit_code(p, "a").is_some())
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pod_that_does_not_fit_is_rejected() {
+    let cluster = Cluster::start();
+    let big = json!({"requests": {"cpu": "3"}});
+    cluster
+        .create_pod(
+            "first",
+            json!({"containers": [{"name": "a", "resources": big}]}),
+        )
+        .await;
+    cluster.wait_for("first", "ready", is_ready).await;
+    cluster
+        .create_pod(
+            "second",
+            json!({"containers": [{"name": "b", "resources": big}]}),
+        )
+        .await;
+    let pod = cluster.wait_for_phase("second", "Failed").await;
+    let status = pod.status.as_ref().unwrap();
+    assert_eq!(status.reason.as_deref(), Some("OutOfcpu"));
+    assert_eq!(
+        status.message.as_deref(),
+        Some(
+            "Pod was rejected: Node didn't have enough resource: cpu, requested: 3000, used: 3000, capacity: 4000"
+        )
+    );
+    assert_eq!(cluster.calls_of("RunPodSandbox").len(), 1);
+    assert!(
+        cluster
+            .has_event("OutOfcpu", "Node didn't have enough resource: cpu")
+            .await
+    );
+    assert!(is_ready(&cluster.pod("first").await.unwrap()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn changed_image_restarts_only_that_container() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod("upd", json!({"containers": [{"name": "a"}, {"name": "b"}]}))
+        .await;
+    cluster.wait_for("upd", "ready", is_ready).await;
+    cluster
+        .patch_pod(
+            "upd",
+            json!({"spec": {"containers": [{"name": "a", "image": "busybox:2"}, {"name": "b", "image": "busybox:1"}]}}),
+        )
+        .await;
+    let pod = cluster
+        .wait_for("upd", "restarted with the new image", |p| {
+            restarts(p, "a") == 1 && is_ready(p)
+        })
+        .await;
+    assert_eq!(restarts(&pod, "b"), 0);
+    let image = cluster
+        .runtime
+        .container_config("a")
+        .unwrap()
+        .image
+        .unwrap();
+    assert_eq!(image.user_specified_image, "busybox:2");
+    assert!(
+        cluster
+            .has_event(
+                "Killing",
+                "Container a definition changed, will be restarted"
+            )
+            .await
+    );
+    assert_eq!(cluster.calls_of("RunPodSandbox").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn container_exit_is_noticed_and_restarted() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod("exit", json!({"containers": [{"name": "a"}]}))
+        .await;
+    cluster.wait_for("exit", "ready", is_ready).await;
+    let before = cluster.clock.unix_seconds();
+    cluster.runtime.exit_container_with("a", 137, "OOMKilled");
+    let pod = cluster
+        .wait_for("exit", "restarted", |p| {
+            restarts(p, "a") == 1 && is_ready(p)
+        })
+        .await;
+    // The runtime's event woke the worker; no periodic sync had to come by.
+    assert!(cluster.clock.unix_seconds() - before <= 2);
+    let last = container(&pod, "a")
+        .unwrap()
+        .last_state
+        .as_ref()
+        .unwrap()
+        .terminated
+        .clone()
+        .unwrap();
+    assert_eq!(last.exit_code, 137);
+    assert_eq!(last.reason.as_deref(), Some("OOMKilled"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn missed_runtime_events_are_caught_by_the_comparison() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod("quiet", json!({"containers": [{"name": "a"}]}))
+        .await;
+    cluster.wait_for("quiet", "ready", is_ready).await;
+    cluster.runtime.close_event_streams();
+    cluster.runtime.exit_container("a", 1);
+    let before = cluster.clock.unix_seconds();
+    cluster
+        .wait_for("quiet", "restarted", |p| {
+            restarts(p, "a") == 1 && is_ready(p)
+        })
+        .await;
+    assert!(cluster.clock.unix_seconds() - before <= 15);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dead_sandbox_is_replaced() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod("box", json!({"containers": [{"name": "a"}]}))
+        .await;
+    cluster.wait_for("box", "ready", is_ready).await;
+    let first = cluster.runtime.sandbox_statuses()[0].id.clone();
+    cluster.runtime.stop_pod_sandbox(&first).await.unwrap();
+    let pod = cluster
+        .wait_for("box", "running in a new sandbox", |p| {
+            restarts(p, "a") == 1 && is_ready(p)
+        })
+        .await;
+    assert_ne!(
+        pod.status.as_ref().unwrap().pod_ip.as_deref(),
+        Some("10.88.0.1")
+    );
+    let attempts: Vec<u32> = cluster
+        .runtime
+        .sandbox_configs()
+        .iter()
+        .map(|c| c.metadata.as_ref().unwrap().attempt)
+        .collect();
+    assert_eq!(attempts, [0, 1]);
+    assert!(
+        cluster
+            .has_event(
+                "SandboxChanged",
+                "Pod sandbox changed, it will be killed and re-created."
+            )
+            .await
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_network_pod_reports_the_node_address() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod(
+            "host",
+            json!({"hostNetwork": true, "containers": [{"name": "a"}]}),
+        )
+        .await;
+    let pod = cluster.wait_for("host", "ready", is_ready).await;
+    assert_eq!(
+        pod.status.as_ref().unwrap().pod_ip.as_deref(),
+        Some("192.168.1.7")
+    );
+    let config = cluster.runtime.container_config("a").unwrap();
+    let hosts = std::fs::read_to_string(&config.mounts[0].host_path).unwrap();
+    assert!(
+        hosts.starts_with("# Kubernetes-managed hosts file (host network)."),
+        "{hosts}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarted_agent_adopts_running_pods_without_restarting_them() {
+    let mut cluster = Cluster::start();
+    cluster.runtime.plan_exits("a", &[1]);
+    cluster
+        .create_pod(
+            "keep",
+            json!({"containers": [{"name": "a"}, {"name": "b"}]}),
+        )
+        .await;
+    let before = cluster
+        .wait_for("keep", "ready after one restart", |p| {
+            restarts(p, "a") == 1 && is_ready(p)
+        })
+        .await;
+    cluster.stop_agent().await;
+    cluster.runtime.clear_calls();
+
+    cluster.start_agent();
+    tokio::time::sleep(Duration::from_secs(180)).await;
+    let after = cluster.pod("keep").await.unwrap();
+    assert!(is_ready(&after));
+    assert_eq!(restarts(&after, "a"), 1);
+    assert_eq!(restarts(&after, "b"), 0);
+    assert_eq!(
+        container(&after, "a").unwrap().container_id,
+        container(&before, "a").unwrap().container_id
+    );
+    assert_eq!(
+        after.status.as_ref().unwrap().start_time,
+        before.status.as_ref().unwrap().start_time
+    );
+    for method in [
+        "RunPodSandbox",
+        "CreateContainer",
+        "StartContainer",
+        "StopContainer",
+        "StopPodSandbox",
+        "RemoveContainer",
+    ] {
+        assert!(
+            cluster.calls_of(method).is_empty(),
+            "{method}: {:?}",
+            cluster.calls_of(method)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restarted_agent_removes_pods_deleted_meanwhile() {
+    let mut cluster = Cluster::start();
+    let created = cluster
+        .create_pod("orphan", json!({"containers": [{"name": "a"}]}))
+        .await;
+    cluster
+        .create_pod("stays", json!({"containers": [{"name": "b"}]}))
+        .await;
+    cluster.wait_for("orphan", "ready", is_ready).await;
+    cluster.wait_for("stays", "ready", is_ready).await;
+    let pod_dir = cluster
+        .config
+        .root_dir
+        .join("pods")
+        .join(created.metadata.uid.as_deref().unwrap());
+    assert!(pod_dir.is_dir());
+
+    cluster.stop_agent().await;
+    cluster.delete_pod("orphan", Some(0)).await;
+    cluster.start_agent();
+    cluster
+        .wait_until("orphan removed", || {
+            cluster.runtime.containers_named("a").is_empty()
+                && cluster.runtime.sandbox_statuses().len() == 1
+                && !pod_dir.exists()
+        })
+        .await;
+    assert_eq!(cluster.runtime.containers_named("b").len(), 1);
+    assert!(is_ready(&cluster.pod("stays").await.unwrap()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn sidecar_starts_first_and_stops_last() {
+    let cluster = Cluster::start();
+    cluster.runtime.plan_exits("main", &[0]);
+    cluster
+        .create_pod(
+            "side",
+            json!({"restartPolicy": "Never",
+                   "initContainers": [{"name": "proxy", "restartPolicy": "Always"}],
+                   "containers": [{"name": "main"}]}),
+        )
+        .await;
+    let pod = cluster.wait_for_phase("side", "Succeeded").await;
+    assert_eq!(exit_code(&pod, "main"), Some(0));
+    cluster
+        .wait_for("side", "sidecar stopped", |p| {
+            exit_code(p, "proxy").is_some()
+        })
+        .await;
+    let created: Vec<String> = cluster
+        .calls_of("CreateContainer")
+        .iter()
+        .map(|c| c.rsplit(' ').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(created, ["proxy", "main"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn volumes_are_ready_before_the_pod_starts_and_follow_their_source() {
+    let cluster = Cluster::start();
+    let created = cluster
+        .create_pod(
+            "vol",
+            json!({"volumes": [{"name": "settings", "configMap": {"name": "settings"}},
+                               {"name": "scratch", "emptyDir": {}},
+                               {"name": "access", "projected": {"sources": [
+                                   {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}}]}}],
+                   "containers": [{"name": "a", "volumeMounts": [
+                       {"name": "settings", "mountPath": "/etc/settings"},
+                       {"name": "scratch", "mountPath": "/work"},
+                       {"name": "access", "mountPath": "/var/run/secrets/tokens"}]}]}),
+        )
+        .await;
+    let uid = created.metadata.uid.clone().unwrap();
+    cluster
+        .wait_for_event(
+            "FailedMount",
+            "MountVolume.SetUp failed for volume \"settings\" : configmap \"settings\" not found",
+        )
+        .await;
+    let pod = cluster.pod("vol").await.unwrap();
+    assert_eq!(phase(&pod), "Pending");
+    assert_eq!(waiting_reason(&pod, "a"), Some("ContainerCreating"));
+    assert!(cluster.calls_of("RunPodSandbox").is_empty());
+
+    cluster
+        .create(
+            CONFIGMAPS,
+            json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "settings", "namespace": "default"}, "data": {"color": "blue"}}),
+        )
+        .await;
+    cluster.wait_for("vol", "ready", is_ready).await;
+    let config = cluster.runtime.container_config("a").unwrap();
+    let mount = |path: &str| {
+        config
+            .mounts
+            .iter()
+            .find(|m| m.container_path == path)
+            .unwrap()
+            .clone()
+    };
+    let pod_dir = cluster.config.root_dir.join("pods").join(&uid);
+    let settings = mount("/etc/settings");
+    assert!(settings.readonly);
+    assert_eq!(
+        settings.host_path,
+        pod_dir
+            .join("volumes/kubernetes.io~configmap/settings")
+            .to_string_lossy()
+    );
+    let color = PathBuf::from(&settings.host_path).join("color");
+    assert_eq!(std::fs::read_to_string(&color).unwrap(), "blue");
+    assert!(!mount("/work").readonly);
+    let token = PathBuf::from(mount("/var/run/secrets/tokens").host_path).join("token");
+    let first = std::fs::read_to_string(&token).unwrap();
+    assert_eq!(cluster.api.token_requests()[0].0, "default");
+
+    let target = ResourceScope::namespaced(CONFIGMAPS, "default").object("settings");
+    let patch = Patch::merge(json!({"data": {"color": "green"}}).to_string());
+    cluster
+        .api
+        .patch(&target, patch, &WriteOptions::default())
+        .await
+        .unwrap();
+    cluster
+        .wait_until("content follows the config map", || {
+            std::fs::read_to_string(&color).is_ok_and(|c| c == "green")
+        })
+        .await;
+    // The token is replaced when four fifths of its ten minutes have passed.
+    assert_eq!(std::fs::read_to_string(&token).unwrap(), first);
+    cluster
+        .wait_until("token replaced", || {
+            std::fs::read_to_string(&token).is_ok_and(|t| t != first)
+        })
+        .await;
+    let age = cluster.clock.unix_seconds() - 1_700_000_000;
+    assert!((480..=545).contains(&age), "{age}");
+    assert_eq!(restarts(&cluster.pod("vol").await.unwrap(), "a"), 0);
+
+    cluster.delete_pod("vol", Some(1)).await;
+    cluster.wait_until_gone("vol").await;
+    cluster
+        .wait_until("volumes removed", || !pod_dir.exists())
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mount_of_an_unknown_volume_is_a_config_error() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod(
+            "bad",
+            json!({"containers": [{"name": "a", "volumeMounts": [{"name": "nope", "mountPath": "/x"}]}]}),
+        )
+        .await;
+    let pod = cluster
+        .wait_for("bad", "config error", |p| {
+            waiting_reason(p, "a") == Some("CreateContainerConfigError")
+        })
+        .await;
+    let waiting = container(&pod, "a")
+        .unwrap()
+        .state
+        .as_ref()
+        .unwrap()
+        .waiting
+        .clone()
+        .unwrap();
+    assert_eq!(
+        waiting.message.as_deref(),
+        Some("cannot find volume \"nope\" to mount into container \"a\"")
+    );
+}

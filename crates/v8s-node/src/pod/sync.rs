@@ -1,0 +1,1008 @@
+//! Carries out a pod sync against the runtime: creates the sandbox, starts and kills
+//! containers, runs their lifecycle hooks, and removes what a pod leaves behind.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::{Container, LifecycleHandler, Pod, PodSpec};
+use k8s_openapi::api::node::v1::RuntimeClass;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+use v8s_api::client::Client;
+use v8s_api::ident::ResourceRef;
+
+use super::action::{self, TlsConnector};
+use super::actions::{self, KillReason, ProbeView, is_restartable_init};
+use super::backoff::Backoff;
+use super::dns::DnsConfigurer;
+use super::env::{self, EnvContext};
+use super::generate::{self, ContainerInputs, SandboxInputs, pod_dir, pod_log_dir};
+use super::hosts::{host_network_hosts, managed_hosts, pod_hostname_and_domain, sandbox_hostname};
+use super::image::{ImageManager, PresentImage};
+use super::resources::{pod_cgroup, pod_cgroup_path};
+use super::runtime_pod::{ContainerRecord, RuntimePod, State, describe, ephemeral_containers, uid};
+use super::status::StartFailure;
+use crate::api::RUNTIME_CLASSES;
+use crate::cri::{Runtime, RuntimeError, v1};
+use crate::events::{EventRecorder, NORMAL, WARNING, pod_reference};
+use crate::node::{Allocatable, RuntimeHealth};
+use crate::volume::{PodVolumes, VolumeManager};
+use crate::{Clock, Config};
+
+const BACKOFF_INITIAL: Duration = Duration::from_secs(10);
+const BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// A sync that failed is tried again after this long.
+const RETRY_AFTER_ERROR: Duration = Duration::from_secs(10);
+/// No container is given less time than this to stop.
+const MINIMUM_GRACE_SECONDS: i64 = 2;
+/// Grace given to the containers of a pod that no longer exists.
+pub(crate) const ORPHAN_GRACE_SECONDS: i64 = 1;
+const NODE_HOSTS: &str = "/etc/hosts";
+/// How long an HTTP hook without a deadline of its own may take.
+const HOOK_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct SyncError(String);
+
+impl From<RuntimeError> for SyncError {
+    fn from(error: RuntimeError) -> Self {
+        Self(error.message)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Init,
+    Regular,
+    Ephemeral,
+}
+
+impl Kind {
+    fn field_path(self, name: &str) -> String {
+        let list = match self {
+            Self::Init => "initContainers",
+            Self::Regular => "containers",
+            Self::Ephemeral => "ephemeralContainers",
+        };
+        format!("spec.{list}{{{name}}}")
+    }
+}
+
+struct StartError {
+    failure: StartFailure,
+    retry_after: Duration,
+}
+
+impl StartError {
+    fn new(reason: &str, message: impl Into<String>) -> Self {
+        Self {
+            failure: StartFailure {
+                reason: reason.to_owned(),
+                message: message.into(),
+            },
+            retry_after: RETRY_AFTER_ERROR,
+        }
+    }
+}
+
+/// The sandbox a sync starts containers in.
+struct Sandbox {
+    id: String,
+    config: v1::PodSandboxConfig,
+    pod_ips: Vec<String>,
+}
+
+/// What every container start of one sync shares.
+struct StartContext<'a> {
+    pod: &'a Pod,
+    sandbox: &'a Sandbox,
+    status: &'a RuntimePod,
+    volumes: &'a PodVolumes,
+}
+
+pub(crate) struct Syncer<R> {
+    pub runtime: Arc<R>,
+    pub client: Arc<dyn Client>,
+    pub events: EventRecorder,
+    pub config: Arc<Config>,
+    pub clock: Clock,
+    pub allocatable: Allocatable,
+    pub volumes: VolumeManager,
+    health: Arc<RuntimeHealth>,
+    images: ImageManager<R>,
+    backoff: Backoff,
+    dns: DnsConfigurer,
+    node_memory_bytes: i64,
+    tls: Option<Arc<dyn TlsConnector>>,
+}
+
+fn find_spec<'a>(pod: &'a Pod, name: &str) -> Option<(&'a Container, Kind)> {
+    let spec = pod.spec.as_ref()?;
+    spec.containers
+        .iter()
+        .map(|c| (c, Kind::Regular))
+        .chain(
+            spec.init_containers
+                .iter()
+                .flatten()
+                .map(|c| (c, Kind::Init)),
+        )
+        .find(|(c, _)| c.name == name)
+}
+
+fn is_host_network(pod: &Pod) -> bool {
+    pod.spec.as_ref().and_then(|s| s.host_network) == Some(true)
+}
+
+impl<R: Runtime> Syncer<R> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the agent's shared parts, wired once"
+    )]
+    pub(crate) fn new(
+        runtime: Arc<R>,
+        client: Arc<dyn Client>,
+        events: EventRecorder,
+        config: Arc<Config>,
+        clock: Clock,
+        allocatable: Allocatable,
+        node_memory_bytes: u64,
+        health: Arc<RuntimeHealth>,
+        tls: Option<Arc<dyn TlsConnector>>,
+    ) -> Self {
+        let dns = DnsConfigurer::new(
+            config.cluster_dns.clone(),
+            config.cluster_domain.clone(),
+            config.resolv_conf.clone(),
+        )
+        .with_node_ips(config.node_ips.clone());
+        Self {
+            images: ImageManager::new(runtime.clone(), client.clone(), events.clone()),
+            volumes: VolumeManager::new(
+                client.clone(),
+                clock,
+                config.root_dir.clone(),
+                config.node_ips.clone(),
+                allocatable,
+            ),
+            runtime,
+            client,
+            events,
+            config,
+            clock,
+            allocatable,
+            health,
+            backoff: Backoff::new(BACKOFF_INITIAL, BACKOFF_MAX),
+            dns,
+            node_memory_bytes: i64::try_from(node_memory_bytes).unwrap_or(i64::MAX),
+            tls,
+        }
+    }
+
+    pub(crate) fn host_ips(&self) -> &[IpAddr] {
+        &self.config.node_ips
+    }
+
+    /// Runs a lifecycle handler of `container`. A zero `timeout` is no limit for commands.
+    async fn run_handler(
+        &self,
+        handler: &LifecycleHandler,
+        container: &Container,
+        container_id: &str,
+        pod_ips: &[String],
+        timeout: Duration,
+    ) -> Result<(), String> {
+        if let Some(exec) = &handler.exec {
+            let command = exec.command.clone().unwrap_or_default();
+            let result = action::exec(&*self.runtime, container_id, command.clone(), timeout).await;
+            return if result.success {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Exec lifecycle hook ({command:?}) for Container {:?} failed - message: {:?}",
+                    container.name, result.output
+                ))
+            };
+        }
+        if let Some(http) = &handler.http_get {
+            let host = match http.host.as_deref() {
+                Some(host) if !host.is_empty() => host.to_owned(),
+                _ => pod_ips
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| "failed to find networking container: no pod IP".to_owned())?,
+            };
+            let port = action::resolve_port(&http.port, container)?;
+            let timeout = if timeout.is_zero() {
+                HOOK_HTTP_TIMEOUT
+            } else {
+                timeout
+            };
+            let result = action::http_get(
+                http,
+                &host,
+                port,
+                "kube-lifecycle/1.38",
+                self.tls.as_ref(),
+                timeout,
+            )
+            .await;
+            return if result.success {
+                Ok(())
+            } else {
+                Err(format!(
+                    "HTTP lifecycle hook ({}) for Container {:?} failed - error: {}",
+                    http.path.as_deref().unwrap_or_default(),
+                    container.name,
+                    result.output
+                ))
+            };
+        }
+        if let Some(sleep) = &handler.sleep {
+            let seconds = u64::try_from(sleep.seconds).unwrap_or(0);
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+        }
+        Ok(())
+    }
+
+    /// Stops one container: pre-stop hook, then the stop signal, then a kill once the grace
+    /// period is over.
+    async fn kill_container(
+        &self,
+        pod: Option<&Pod>,
+        record: &ContainerRecord,
+        message: &str,
+        reason: KillReason,
+        grace_override: Option<i64>,
+        pod_ips: &[String],
+    ) -> Result<(), RuntimeError> {
+        let spec = pod.and_then(|p| find_spec(p, &record.name));
+        let mut grace = MINIMUM_GRACE_SECONDS;
+        if let Some(pod) = pod {
+            let pod_grace = pod
+                .spec
+                .as_ref()
+                .and_then(|s| s.termination_grace_period_seconds);
+            if let Some(deletion) = pod.metadata.deletion_grace_period_seconds {
+                grace = deletion;
+            } else if let Some(pod_grace) = pod_grace {
+                let probe = spec.and_then(|(c, _)| match reason {
+                    KillReason::StartupProbe => c.startup_probe.as_ref(),
+                    KillReason::LivenessProbe => c.liveness_probe.as_ref(),
+                    _ => None,
+                });
+                grace = probe
+                    .and_then(|p| p.termination_grace_period_seconds)
+                    .unwrap_or(pod_grace);
+            }
+        }
+        if let Some(seconds) = grace_override {
+            grace = seconds;
+        }
+        if let Some(pod) = pod {
+            let kind = spec.map_or(Kind::Ephemeral, |(_, kind)| kind);
+            let message = if message.is_empty() {
+                format!("Stopping container {}", record.name)
+            } else {
+                message.to_owned()
+            };
+            self.events.record(
+                &pod_reference(pod, Some(kind.field_path(&record.name))),
+                NORMAL,
+                "Killing",
+                message,
+            );
+        }
+        let pre_stop = spec.and_then(|(c, kind)| {
+            let handler = c.lifecycle.as_ref()?.pre_stop.as_ref()?;
+            Some((c, kind, handler))
+        });
+        if let Some((container, kind, handler)) = pre_stop
+            && record.state == State::Running
+            && grace > 0
+        {
+            let started = Instant::now();
+            let limit = Duration::from_secs(grace.unsigned_abs());
+            let outcome = tokio::time::timeout(
+                limit,
+                self.run_handler(handler, container, &record.id, pod_ips, limit),
+            )
+            .await;
+            if let (Ok(Err(error)), Some(pod)) = (&outcome, pod) {
+                tracing::debug!(%error, container = %record.name, "pre-stop hook failed");
+                self.events.record(
+                    &pod_reference(pod, Some(kind.field_path(&record.name))),
+                    WARNING,
+                    "FailedPreStopHook",
+                    "PreStopHook failed",
+                );
+            }
+            grace -= i64::try_from(started.elapsed().as_secs()).unwrap_or(grace);
+        }
+        let grace = grace.max(MINIMUM_GRACE_SECONDS).unsigned_abs();
+        match self
+            .runtime
+            .stop_container(&record.id, Duration::from_secs(grace))
+            .await
+        {
+            Err(error) if !error.is_not_found() => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Stops every container of the pod, regular ones first and then the sidecars in
+    /// reverse order of their start, and its sandboxes.
+    pub(crate) async fn kill_pod(
+        self: &Arc<Self>,
+        pod: Option<&Arc<Pod>>,
+        status: &RuntimePod,
+        grace_override: Option<i64>,
+    ) -> Result<(), RuntimeError> {
+        let default_spec = PodSpec::default();
+        let spec = pod.and_then(|p| p.spec.as_ref()).unwrap_or(&default_spec);
+        let sidecar_position = |name: &str| {
+            spec.init_containers
+                .iter()
+                .flatten()
+                .position(|c| c.name == name && is_restartable_init(c))
+        };
+        let alive = |record: &&ContainerRecord| record.state != State::Exited;
+        let mut first_error = None;
+
+        let mut stopping = JoinSet::new();
+        for record in status.containers.iter().filter(alive) {
+            if sidecar_position(&record.name).is_some() {
+                continue;
+            }
+            let (this, pod, record, ips) = (
+                self.clone(),
+                pod.cloned(),
+                record.clone(),
+                status.ips.clone(),
+            );
+            stopping.spawn(async move {
+                this.kill_container(
+                    pod.as_deref(),
+                    &record,
+                    "",
+                    KillReason::Unspecified,
+                    grace_override,
+                    &ips,
+                )
+                .await
+            });
+        }
+        while let Some(joined) = stopping.join_next().await {
+            if let Ok(Err(error)) = joined {
+                first_error.get_or_insert(error);
+            }
+        }
+
+        let mut sidecars: Vec<(usize, &ContainerRecord)> = status
+            .containers
+            .iter()
+            .filter(alive)
+            .filter_map(|r| Some((sidecar_position(&r.name)?, r)))
+            .collect();
+        sidecars.sort_by_key(|sidecar| std::cmp::Reverse(sidecar.0));
+        for (_, record) in sidecars {
+            let killed = self
+                .kill_container(
+                    pod.map(AsRef::as_ref),
+                    record,
+                    "",
+                    KillReason::Unspecified,
+                    grace_override,
+                    &status.ips,
+                )
+                .await;
+            if let Err(error) = killed {
+                first_error.get_or_insert(error);
+            }
+        }
+
+        for sandbox in &status.sandboxes {
+            match self.runtime.stop_pod_sandbox(&sandbox.id).await {
+                Err(error) if !error.is_not_found() => {
+                    first_error.get_or_insert(error);
+                }
+                _ => {}
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    async fn remove_container(&self, record: &ContainerRecord, log_dir: Option<&Path>) {
+        match self.runtime.remove_container(&record.id).await {
+            Err(error) if !error.is_not_found() => {
+                tracing::debug!(%error, container = %record.name, "removing container failed");
+            }
+            _ => {
+                if let Some(dir) = log_dir {
+                    let log = dir
+                        .join(&record.name)
+                        .join(format!("{}.log", record.restart_count));
+                    let _ = std::fs::remove_file(log);
+                }
+            }
+        }
+    }
+
+    /// Removes the dead instances of each container beyond the newest, and dead sandboxes
+    /// that hold nothing any more.
+    async fn collect_garbage(&self, pod: &Pod, status: &RuntimePod) {
+        let log_dir = pod_log_dir(&self.config.pod_logs_dir, pod);
+        let mut dead_seen: HashMap<&str, u32> = HashMap::new();
+        let mut kept_in: HashMap<&str, u32> = HashMap::new();
+        for record in &status.containers {
+            if record.state == State::Exited {
+                let seen = dead_seen.entry(&record.name).or_default();
+                *seen += 1;
+                if *seen > 1 {
+                    self.remove_container(record, Some(&log_dir)).await;
+                    continue;
+                }
+            }
+            *kept_in.entry(&record.sandbox_id).or_default() += 1;
+        }
+        let ready = i32::from(v1::PodSandboxState::SandboxReady);
+        for sandbox in status.sandboxes.iter().skip(1) {
+            if sandbox.state != ready && !kept_in.contains_key(sandbox.id.as_str()) {
+                let _ = self.runtime.remove_pod_sandbox(&sandbox.id).await;
+            }
+        }
+    }
+
+    /// Removes everything the runtime and the node hold for a pod whose containers have
+    /// stopped.
+    pub(crate) async fn remove_pod(
+        &self,
+        pod_uid: &str,
+        status: &RuntimePod,
+        log_dir: Option<&Path>,
+    ) {
+        for record in &status.containers {
+            self.remove_container(record, None).await;
+        }
+        for sandbox in &status.sandboxes {
+            let _ = self.runtime.stop_pod_sandbox(&sandbox.id).await;
+            if let Err(error) = self.runtime.remove_pod_sandbox(&sandbox.id).await
+                && !error.is_not_found()
+            {
+                tracing::debug!(%error, pod = pod_uid, "removing sandbox failed");
+            }
+        }
+        match log_dir {
+            Some(dir) => {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            // Without the pod, its log directory is the one that ends in its uid.
+            None => {
+                let suffix = format!("_{pod_uid}");
+                let logs = std::fs::read_dir(&self.config.pod_logs_dir);
+                for entry in logs.into_iter().flatten().flatten() {
+                    if entry.file_name().to_string_lossy().ends_with(&suffix) {
+                        let _ = std::fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+        }
+        if let Err(error) = self.volumes.tear_down(pod_uid) {
+            tracing::warn!(%error, pod = pod_uid, "removing the pod's directory failed");
+        }
+    }
+
+    async fn runtime_handler(&self, pod: &Pod) -> Result<String, SyncError> {
+        let Some(class) = pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.runtime_class_name.as_deref())
+            .filter(|c| !c.is_empty())
+        else {
+            return Ok(String::new());
+        };
+        let target = ResourceRef::cluster(RUNTIME_CLASSES, class);
+        let object = self.client.get(&target).await.map_err(|status| {
+            SyncError(format!("failed to get RuntimeClass {class:?}: {status}"))
+        })?;
+        let class: RuntimeClass = object
+            .decode()
+            .map_err(|e| SyncError(format!("decoding RuntimeClass: {e}")))?;
+        Ok(class.handler)
+    }
+
+    fn sandbox_config(&self, pod: &Pod, attempt: u32) -> Result<v1::PodSandboxConfig, SyncError> {
+        let dns = self
+            .dns
+            .pod_dns(pod)
+            .map_err(|e| SyncError(e.to_string()))?;
+        for (reason, message) in dns.warnings {
+            self.events
+                .record(&pod_reference(pod, None), WARNING, reason, message);
+        }
+        let (hostname, domain) = pod_hostname_and_domain(pod, &self.config.cluster_domain)
+            .map_err(|e| SyncError(e.to_string()))?;
+        let hostname =
+            sandbox_hostname(pod, &hostname, &domain).map_err(|e| SyncError(e.to_string()))?;
+        generate::sandbox_config(SandboxInputs {
+            pod,
+            attempt,
+            dns: dns.config,
+            hostname,
+            logs_dir: &self.config.pod_logs_dir,
+        })
+        .map_err(|e| SyncError(e.to_string()))
+    }
+
+    async fn create_sandbox(&self, pod: &Pod, attempt: u32) -> Result<Sandbox, SyncError> {
+        if !is_host_network(pod)
+            && let Some(error) = self.health.network_error()
+        {
+            let message = format!("network is not ready: {error}");
+            self.events.record(
+                &pod_reference(pod, None),
+                WARNING,
+                "NetworkNotReady",
+                &*message,
+            );
+            return Err(SyncError(message));
+        }
+        let failed = |error: String| {
+            let message = format!("Failed to create pod sandbox: {error}");
+            self.events.record(
+                &pod_reference(pod, None),
+                WARNING,
+                "FailedCreatePodSandBox",
+                &*message,
+            );
+            SyncError(message)
+        };
+        let config = self.sandbox_config(pod, attempt).map_err(|e| failed(e.0))?;
+        let handler = self.runtime_handler(pod).await.map_err(|e| failed(e.0))?;
+        std::fs::create_dir_all(&config.log_directory).map_err(|e| failed(e.to_string()))?;
+        let id = self
+            .runtime
+            .run_pod_sandbox(config.clone(), handler)
+            .await
+            .map_err(|e| failed(e.message))?;
+        let cgroup = self.config.cgroup_root.join(pod_cgroup_path(pod));
+        if let Err(error) = pod_cgroup(pod, self.config.pod_pids_limit).apply(&cgroup) {
+            tracing::debug!(pod = %describe(pod), %error, "pod cgroup limits not applied");
+        }
+        let status = self
+            .runtime
+            .pod_sandbox_status(&id)
+            .await
+            .map_err(|error| {
+                let message = format!("Unable to get pod sandbox status: {}", error.message);
+                self.events.record(
+                    &pod_reference(pod, None),
+                    WARNING,
+                    "FailedStatusPodSandBox",
+                    &*message,
+                );
+                SyncError(message)
+            })?;
+        let mut pod_ips = Vec::new();
+        if let Some(network) = status.network
+            && !network.ip.is_empty()
+        {
+            pod_ips.push(network.ip);
+            pod_ips.extend(network.additional_ips.into_iter().map(|ip| ip.ip));
+        }
+        Ok(Sandbox {
+            id,
+            config,
+            pod_ips,
+        })
+    }
+
+    /// Writes the pod's hosts file and returns its path.
+    fn write_hosts_file(&self, pod: &Pod, pod_ips: &[String]) -> Result<PathBuf, String> {
+        let aliases = pod
+            .spec
+            .as_ref()
+            .and_then(|s| s.host_aliases.as_deref())
+            .unwrap_or_default();
+        let content = if is_host_network(pod) {
+            let node_hosts = std::fs::read(NODE_HOSTS).unwrap_or_default();
+            host_network_hosts(&node_hosts, aliases)
+        } else {
+            let (hostname, domain) = pod_hostname_and_domain(pod, &self.config.cluster_domain)
+                .map_err(|e| e.to_string())?;
+            managed_hosts(pod_ips, &hostname, &domain, aliases)
+        };
+        let dir = pod_dir(&self.config.root_dir, uid(pod));
+        let path = dir.join("etc-hosts");
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&path, content))
+            .and_then(|()| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)))
+            .map_err(|e| format!("writing {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
+    /// Creates the file the container writes its termination message to.
+    fn create_termination_log(&self, pod: &Pod, container: &Container) -> Result<PathBuf, String> {
+        let dir = pod_dir(&self.config.root_dir, uid(pod))
+            .join("containers")
+            .join(&container.name);
+        #[expect(
+            clippy::cast_sign_loss,
+            clippy::cast_possible_truncation,
+            reason = "low bits make the name"
+        )]
+        let path = dir.join(format!("{:08x}", self.clock.unix_nanos() as u32));
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&path, b""))
+            .and_then(|()| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)))
+            .map_err(|e| format!("creating termination log {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
+    fn restart_count(&self, pod: &Pod, container: &Container, status: &RuntimePod) -> u32 {
+        if let Some(record) = status.find(&container.name) {
+            return u32::try_from(record.restart_count).unwrap_or(0) + 1;
+        }
+        // The runtime forgot the container; its logs still tell how often it ran.
+        let dir = pod_log_dir(&self.config.pod_logs_dir, pod).join(&container.name);
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                entry
+                    .file_name()
+                    .to_str()?
+                    .strip_suffix(".log")?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .max()
+            .map_or(0, |last| last + 1)
+    }
+
+    /// Whether the container exited too recently to be started again, per its back-off.
+    fn check_backoff(
+        &self,
+        pod: &Pod,
+        container: &Container,
+        kind: Kind,
+        status: &RuntimePod,
+    ) -> Result<(), StartError> {
+        let Some(record) = status
+            .find(&container.name)
+            .filter(|r| r.state == State::Exited)
+        else {
+            return Ok(());
+        };
+        let finished = self.clock.instant_at(record.finished_at);
+        let key = format!("{}_{}", describe(pod), container.name);
+        if !self.backoff.is_in_backoff_since(&key, finished) {
+            self.backoff.next(&key, finished);
+            return Ok(());
+        }
+        self.events.record(
+            &pod_reference(pod, Some(kind.field_path(&container.name))),
+            WARNING,
+            "BackOff",
+            format!(
+                "Back-off restarting failed container {} in pod {}",
+                container.name,
+                describe(pod)
+            ),
+        );
+        let delay = self.backoff.get(&key);
+        let remaining = delay.saturating_sub(Instant::now().saturating_duration_since(finished));
+        Err(StartError {
+            failure: StartFailure {
+                reason: "CrashLoopBackOff".to_owned(),
+                message: format!(
+                    "back-off {}s restarting failed container={} pod={}",
+                    delay.as_secs(),
+                    container.name,
+                    describe(pod)
+                ),
+            },
+            retry_after: remaining.max(Duration::from_secs(1)),
+        })
+    }
+
+    #[expect(clippy::too_many_lines, reason = "one start, step by step")]
+    async fn start_container(
+        &self,
+        context: &StartContext<'_>,
+        container: &Container,
+        kind: Kind,
+        target: Option<&str>,
+    ) -> Result<(), StartError> {
+        let StartContext {
+            pod,
+            sandbox,
+            status,
+            volumes,
+        } = *context;
+        self.check_backoff(pod, container, kind, status)?;
+        let object = pod_reference(pod, Some(kind.field_path(&container.name)));
+        let image = self
+            .images
+            .ensure(pod, container, &object, &sandbox.config)
+            .await
+            .map_err(|e| StartError::new(e.reason(), e.to_string()))?;
+        // An image that names no user runs as root.
+        let image = PresentImage {
+            uid: image.uid.or(image.username.is_empty().then_some(0)),
+            ..image
+        };
+
+        let config_error = |message: String| {
+            self.events
+                .record(&object, WARNING, "Failed", format!("Error: {message}"));
+            StartError::new("CreateContainerConfigError", message)
+        };
+        let host_ips = self.host_ips();
+        let env = env::resolve(
+            &EnvContext {
+                client: &*self.client,
+                pod,
+                pod_ips: &sandbox.pod_ips,
+                host_ips,
+                allocatable: &self.allocatable,
+            },
+            container,
+        )
+        .await
+        .map_err(|e| config_error(e.to_string()))?;
+        let restart_count = self.restart_count(pod, container, status);
+        let hosts_file = if sandbox.pod_ips.is_empty() {
+            None
+        } else {
+            Some(
+                self.write_hosts_file(pod, &sandbox.pod_ips)
+                    .map_err(config_error)?,
+            )
+        };
+        let termination_log = self
+            .create_termination_log(pod, container)
+            .map_err(config_error)?;
+        let log_dir = pod_log_dir(&self.config.pod_logs_dir, pod).join(&container.name);
+        std::fs::create_dir_all(&log_dir)
+            .map_err(|e| config_error(format!("creating {}: {e}", log_dir.display())))?;
+        let target_id = target
+            .and_then(|name| status.find(name))
+            .filter(|r| r.state == State::Running)
+            .map(|r| r.id.as_str());
+        let volume_mounts = self
+            .volumes
+            .container_mounts(pod, container, &env, volumes)
+            .map_err(|e| config_error(e.to_string()))?;
+        let config = generate::container_config(ContainerInputs {
+            pod,
+            container,
+            image: &image,
+            env,
+            restart_count,
+            volume_mounts,
+            hosts_file: hosts_file.as_deref(),
+            termination_log: Some(&termination_log),
+            node_memory_bytes: self.node_memory_bytes,
+            target_id,
+        })
+        .map_err(|e| config_error(e.to_string()))?;
+
+        let failed = |reason: &str, error: RuntimeError| {
+            self.events.record(
+                &object,
+                WARNING,
+                "Failed",
+                format!("Error: {}", error.message),
+            );
+            StartError::new(reason, error.message)
+        };
+        let id = self
+            .runtime
+            .create_container(&sandbox.id, config, sandbox.config.clone())
+            .await
+            .map_err(|e| failed("CreateContainerError", e))?;
+        self.events
+            .record(&object, NORMAL, "Created", "Container created");
+        self.runtime
+            .start_container(&id)
+            .await
+            .map_err(|e| failed("RunContainerError", e))?;
+        self.events
+            .record(&object, NORMAL, "Started", "Container started");
+
+        let post_start = container
+            .lifecycle
+            .as_ref()
+            .and_then(|l| l.post_start.as_ref());
+        if let Some(handler) = post_start {
+            // The hook has as long as it takes: the container counts as started only
+            // once it returned.
+            let outcome = self
+                .run_handler(handler, container, &id, &sandbox.pod_ips, Duration::ZERO)
+                .await;
+            if let Err(message) = outcome {
+                self.events.record(
+                    &object,
+                    WARNING,
+                    "FailedPostStartHook",
+                    "PostStartHook failed",
+                );
+                let record = ContainerRecord {
+                    id,
+                    name: container.name.clone(),
+                    sandbox_id: sandbox.id.clone(),
+                    state: State::Running,
+                    created_at: 0,
+                    started_at: 0,
+                    finished_at: 0,
+                    exit_code: 0,
+                    image: String::new(),
+                    image_ref: String::new(),
+                    reason: String::new(),
+                    message: String::new(),
+                    hash: 0,
+                    restart_count: 0,
+                };
+                let killed = self
+                    .kill_container(
+                        Some(pod),
+                        &record,
+                        "FailedPostStartHook",
+                        KillReason::FailedPostStartHook,
+                        None,
+                        &sandbox.pod_ips,
+                    )
+                    .await;
+                if let Err(error) = killed {
+                    tracing::debug!(%error, "killing container after its post-start hook failed");
+                }
+                return Err(StartError::new("PostStartHookError", message));
+            }
+        }
+        Ok(())
+    }
+
+    /// Brings the runtime to what the pod asks for. Returns when to sync again if this
+    /// sync left something undone.
+    pub(crate) async fn sync(
+        self: &Arc<Self>,
+        pod: &Arc<Pod>,
+        status: &RuntimePod,
+        probes: &dyn ProbeView,
+        volumes: &PodVolumes,
+        failures: &mut HashMap<String, StartFailure>,
+    ) -> Result<Option<Duration>, SyncError> {
+        let plan = actions::compute(pod, status, probes);
+        let default_spec = PodSpec::default();
+        let spec = pod.spec.as_ref().unwrap_or(&default_spec);
+        if plan.create_sandbox && !plan.sandbox_id.is_empty() {
+            self.events.record(
+                &pod_reference(pod, None),
+                NORMAL,
+                "SandboxChanged",
+                "Pod sandbox changed, it will be killed and re-created.",
+            );
+        }
+        if plan.kill_pod {
+            self.kill_pod(Some(pod), status, None).await?;
+            if plan.create_sandbox {
+                // A new sandbox runs the init containers again.
+                let log_dir = pod_log_dir(&self.config.pod_logs_dir, pod);
+                for record in &status.containers {
+                    let is_init = spec
+                        .init_containers
+                        .iter()
+                        .flatten()
+                        .any(|c| c.name == record.name);
+                    if is_init {
+                        self.remove_container(record, Some(&log_dir)).await;
+                    }
+                }
+            }
+        } else {
+            for kill in &plan.containers_to_kill {
+                let Some(record) = status.containers.iter().find(|r| r.id == kill.id) else {
+                    continue;
+                };
+                self.kill_container(
+                    Some(pod),
+                    record,
+                    &kill.message,
+                    kill.reason,
+                    None,
+                    &status.ips,
+                )
+                .await?;
+            }
+        }
+        self.collect_garbage(pod, status).await;
+
+        let nothing_to_start = plan.init_containers_to_start.is_empty()
+            && plan.containers_to_start.is_empty()
+            && plan.ephemeral_containers_to_start.is_empty();
+        if nothing_to_start && !plan.create_sandbox {
+            return Ok(None);
+        }
+        let mut sandbox = if plan.create_sandbox {
+            self.create_sandbox(pod, plan.attempt).await?
+        } else {
+            Sandbox {
+                id: plan.sandbox_id.clone(),
+                config: self.sandbox_config(pod, plan.attempt)?,
+                pod_ips: status.ips.clone(),
+            }
+        };
+        if is_host_network(pod) {
+            sandbox.pod_ips = self.host_ips().iter().map(ToString::to_string).collect();
+        }
+
+        let mut retry: Option<Duration> = None;
+        let mut note = |failures: &mut HashMap<String, StartFailure>,
+                        name: &str,
+                        outcome: Result<(), StartError>| {
+            match outcome {
+                Ok(()) => {
+                    failures.remove(name);
+                    true
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        pod = %describe(pod),
+                        container = name,
+                        reason = %error.failure.reason,
+                        message = %error.failure.message,
+                        "container not started"
+                    );
+                    failures.insert(name.to_owned(), error.failure);
+                    retry = Some(retry.map_or(error.retry_after, |r| r.min(error.retry_after)));
+                    false
+                }
+            }
+        };
+
+        let context = StartContext {
+            pod,
+            sandbox: &sandbox,
+            status,
+            volumes,
+        };
+        let ephemeral = ephemeral_containers(pod);
+        for index in &plan.ephemeral_containers_to_start {
+            let Some((container, target)) = ephemeral.get(*index) else {
+                continue;
+            };
+            let outcome = self
+                .start_container(&context, container, Kind::Ephemeral, target.as_deref())
+                .await;
+            note(failures, &container.name, outcome);
+        }
+        for index in &plan.init_containers_to_start {
+            let Some(container) = spec.init_containers.iter().flatten().nth(*index) else {
+                continue;
+            };
+            let outcome = self
+                .start_container(&context, container, Kind::Init, None)
+                .await;
+            if !note(failures, &container.name, outcome) && !is_restartable_init(container) {
+                return Ok(retry);
+            }
+        }
+        for index in &plan.containers_to_start {
+            let Some(container) = spec.containers.get(*index) else {
+                continue;
+            };
+            let outcome = self
+                .start_container(&context, container, Kind::Regular, None)
+                .await;
+            note(failures, &container.name, outcome);
+        }
+        Ok(retry)
+    }
+}

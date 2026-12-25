@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use k8s_openapi::api::core::v1::{Event, EventSource, ObjectReference};
+use k8s_openapi::api::core::v1::{Event, EventSource, ObjectReference, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use tokio::sync::mpsc;
 use v8s_api::client::{Client, Patch, WriteOptions};
@@ -22,8 +22,21 @@ const QUEUE_CAPACITY: usize = 256;
 const DEDUP_CAPACITY: usize = 256;
 
 pub(crate) const NORMAL: &str = "Normal";
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod workers"))]
 pub(crate) const WARNING: &str = "Warning";
+
+/// A reference to `pod`, or to one of its containers when `field_path` names it, as in
+/// `spec.containers{name}`.
+pub(crate) fn pod_reference(pod: &Pod, field_path: Option<String>) -> ObjectReference {
+    ObjectReference {
+        api_version: Some("v1".to_owned()),
+        kind: Some("Pod".to_owned()),
+        name: pod.metadata.name.clone(),
+        namespace: pod.metadata.namespace.clone(),
+        uid: pod.metadata.uid.clone(),
+        resource_version: pod.metadata.resource_version.clone(),
+        field_path,
+    }
+}
 
 struct Record {
     object: ObjectReference,

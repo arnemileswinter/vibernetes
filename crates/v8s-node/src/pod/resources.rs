@@ -1,7 +1,8 @@
 //! QoS class, cgroup v2 values and cgroup placement of a pod and its containers.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use k8s_openapi::api::core::v1::{Container, Pod, PodSpec, ResourceRequirements};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity as QuantityText;
@@ -28,7 +29,6 @@ const NODE_CRITICAL_PRIORITY_CLASS: &str = "system-node-critical";
 const CONFIG_SOURCE_ANNOTATION: &str = "kubernetes.io/config.source";
 const CONFIG_MIRROR_ANNOTATION: &str = "kubernetes.io/config.mirror";
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QosClass {
     Guaranteed,
@@ -36,7 +36,6 @@ pub(crate) enum QosClass {
     BestEffort,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 impl QosClass {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
@@ -57,7 +56,6 @@ impl QosClass {
 }
 
 /// The class recorded in the status wins: it is immutable for the life of the pod.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 pub(crate) fn qos_class(pod: &Pod) -> QosClass {
     QosClass::from_status(pod).unwrap_or_else(|| computed_qos_class(pod))
 }
@@ -66,7 +64,6 @@ pub(crate) fn qos_class(pod: &Pod) -> QosClass {
 /// `memory.oom.group`, `memory.swap.max`, `memory.min` and `memory.low`.
 /// `hugepage_limits` lists only the sizes the pod or container limits; the sizes the
 /// node supports beyond those have to be limited to zero by the caller.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 pub(crate) fn container_resources(
     pod: &Pod,
     container: &Container,
@@ -100,7 +97,6 @@ pub(crate) fn container_resources(
 }
 
 /// `(overhead, resources)` of the sandbox.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 pub(crate) fn sandbox_resources(
     pod: &Pod,
 ) -> (
@@ -134,7 +130,23 @@ pub(crate) struct PodCgroup {
     pub pids_max: Option<i64>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
+impl PodCgroup {
+    /// Writes the limits into the pod's cgroup directory.
+    pub(crate) fn apply(&self, cgroup: &Path) -> io::Result<()> {
+        let or_max = |value: Option<i64>| value.map_or_else(|| "max".to_owned(), |v| v.to_string());
+        if let Some(weight) = self.cpu_weight {
+            std::fs::write(cgroup.join("cpu.weight"), weight.to_string())?;
+        }
+        let cpu_max = match self.cpu_max {
+            Some((quota, period)) => format!("{quota} {period}"),
+            None => "max".to_owned(),
+        };
+        std::fs::write(cgroup.join("cpu.max"), cpu_max)?;
+        std::fs::write(cgroup.join("memory.max"), or_max(self.memory_max))?;
+        std::fs::write(cgroup.join("pids.max"), or_max(self.pids_max))
+    }
+}
+
 pub(crate) fn pod_cgroup(pod: &Pod, pod_pids_limit: Option<i64>) -> PodCgroup {
     let requested = pod_requests(pod, true);
     let limited = pod_limits(pod, true);
@@ -160,12 +172,10 @@ pub(crate) fn pod_cgroup(pod: &Pod, pod_pids_limit: Option<i64>) -> PodCgroup {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 pub(crate) fn pod_cgroup_parent(pod: &Pod) -> String {
     systemd_slice_path(&pod_cgroup_name(pod))
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 pub(crate) fn pod_cgroup_path(pod: &Pod) -> PathBuf {
     PathBuf::from(pod_cgroup_parent(pod).trim_start_matches('/'))
 }

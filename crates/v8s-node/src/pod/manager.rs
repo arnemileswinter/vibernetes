@@ -1,0 +1,333 @@
+//! Feeds the pod workers: pods bound to this node from the API, container events from
+//! the runtime, and a periodic comparison of the two that also clears away what no pod
+//! claims any more.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::future::poll_fn;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::{Node, Pod};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinSet;
+use v8s_api::client::{ListWatch, ListWatchEvent, ListWatchOptions, Object};
+use v8s_api::ident::{ResourceRef, ResourceScope};
+
+use super::admission::{NodeFacts, Rejection, admit};
+use super::runtime_pod::{self, POD_UID_LABEL, uid};
+use super::sync::{ORPHAN_GRACE_SECONDS, Syncer};
+use super::worker::{PodUpdate, Shared, Worker};
+use crate::api::{NODES, PODS};
+use crate::cri::{ContainerEvents, Runtime};
+use crate::events::{WARNING, pod_reference};
+
+/// How often the runtime's containers are compared with what the workers know, while
+/// the runtime's event stream is connected and while it is not.
+const RELIST_WITH_EVENTS: Duration = Duration::from_secs(10);
+const RELIST_WITHOUT_EVENTS: Duration = Duration::from_secs(2);
+/// Pod changes waiting to be dispatched; the reader of the API stops reading beyond.
+const UPDATE_QUEUE: usize = 64;
+const LIST_RETRY: Duration = Duration::from_secs(1);
+
+struct Handle {
+    updates: watch::Sender<PodUpdate>,
+    poke: Arc<Notify>,
+    rejected: bool,
+}
+
+enum Finished {
+    Worker(String),
+    Cleanup(String),
+    Reader,
+}
+
+pub(crate) struct PodManager<R> {
+    shared: Arc<Shared<R>>,
+    kernel_release: String,
+    workers: HashMap<String, Handle>,
+    /// Pods of the runtime that no worker owns and that are being removed.
+    cleaning: HashSet<String>,
+    /// What the runtime held per pod at the last comparison.
+    fingerprints: HashMap<String, u64>,
+    /// The pods of this node have been listed at least once.
+    synced: bool,
+    tasks: JoinSet<Finished>,
+}
+
+fn is_terminal(pod: &Pod) -> bool {
+    matches!(
+        pod.status.as_ref().and_then(|s| s.phase.as_deref()),
+        Some("Succeeded" | "Failed")
+    )
+}
+
+async fn read_pods(mut pods: ListWatch, updates: mpsc::Sender<ListWatchEvent>) -> Finished {
+    loop {
+        match pods.next().await {
+            Ok(event) => {
+                if updates.send(event).await.is_err() {
+                    return Finished::Reader;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "reading pods failed");
+                tokio::time::sleep(LIST_RETRY).await;
+            }
+        }
+    }
+}
+
+impl<R: Runtime> PodManager<R> {
+    pub(crate) fn new(shared: Arc<Shared<R>>, kernel_release: String) -> Self {
+        Self {
+            shared,
+            kernel_release,
+            workers: HashMap::new(),
+            cleaning: HashSet::new(),
+            fingerprints: HashMap::new(),
+            synced: false,
+            tasks: JoinSet::new(),
+        }
+    }
+
+    pub(crate) async fn run(mut self) {
+        let syncer = self.shared.syncer.clone();
+        let options = ListWatchOptions {
+            field_selector: Some(format!("spec.nodeName={}", syncer.config.node_name)),
+            ..ListWatchOptions::default()
+        };
+        let pods = ListWatch::new(syncer.client.clone(), ResourceScope::all(PODS), options);
+        let (sender, mut updates) = mpsc::channel(UPDATE_QUEUE);
+        self.tasks.spawn(read_pods(pods, sender));
+        let mut events = syncer.runtime.container_events().await.ok();
+        loop {
+            let relist = if events.is_some() {
+                RELIST_WITH_EVENTS
+            } else {
+                RELIST_WITHOUT_EVENTS
+            };
+            tokio::select! {
+                update = updates.recv() => match update {
+                    Some(ListWatchEvent::Replace(objects)) => self.replace(&objects).await,
+                    Some(ListWatchEvent::Apply(object)) => self.apply(&object).await,
+                    Some(ListWatchEvent::Delete(object)) => {
+                        self.remove(&object.meta.uid);
+                    }
+                    None => return,
+                },
+                event = next_event(&mut events) => match event {
+                    Some(Ok(event)) => {
+                        let uid = event
+                            .pod_sandbox_status
+                            .as_ref()
+                            .and_then(|s| s.metadata.as_ref())
+                            .map(|m| m.uid.as_str());
+                        if let Some(handle) = uid.and_then(|uid| self.workers.get(uid)) {
+                            handle.poke.notify_one();
+                        }
+                    }
+                    Some(Err(_)) | None => events = None,
+                },
+                Some(finished) = self.tasks.join_next() => match finished {
+                    Ok(Finished::Worker(uid)) => {
+                        self.workers.remove(&uid);
+                        self.fingerprints.remove(&uid);
+                    }
+                    Ok(Finished::Cleanup(uid)) => {
+                        self.cleaning.remove(&uid);
+                    }
+                    Ok(Finished::Reader) | Err(_) => {}
+                },
+                () = tokio::time::sleep(relist) => {
+                    if events.is_none() {
+                        events = syncer.runtime.container_events().await.ok();
+                    }
+                    self.compare_with_runtime().await;
+                }
+            }
+        }
+    }
+
+    async fn replace(&mut self, objects: &[Object]) {
+        let mut pods: Vec<Arc<Pod>> = objects
+            .iter()
+            .filter_map(|o| o.decode().ok().map(Arc::new))
+            .collect();
+        pods.sort_by(|a, b| {
+            let created = |p: &Pod| p.metadata.creation_timestamp.as_ref().map(|t| t.0);
+            created(a).cmp(&created(b))
+        });
+        let listed: HashSet<&str> = pods.iter().map(|p| uid(p)).collect();
+        let gone: Vec<String> = self
+            .workers
+            .keys()
+            .filter(|uid| !listed.contains(uid.as_str()))
+            .cloned()
+            .collect();
+        for uid in gone {
+            self.remove(&uid);
+        }
+        for pod in pods {
+            self.dispatch(pod).await;
+        }
+        self.synced = true;
+    }
+
+    async fn apply(&mut self, object: &Object) {
+        match object.decode::<Pod>() {
+            Ok(pod) => self.dispatch(Arc::new(pod)).await,
+            Err(error) => tracing::warn!(%error, "undecodable pod"),
+        }
+    }
+
+    fn remove(&mut self, pod_uid: &str) {
+        if let Some(handle) = self.workers.get(pod_uid) {
+            let last = handle.updates.borrow().pod().clone();
+            handle.updates.send_replace(PodUpdate::Removed(last));
+        }
+    }
+
+    async fn admit(&self, pod: &Pod) -> Option<Rejection> {
+        let syncer = &self.shared.syncer;
+        let target = ResourceRef::cluster(NODES, syncer.config.node_name.as_str());
+        let node = match syncer.client.get(&target).await.map(|o| o.decode::<Node>()) {
+            Ok(Ok(node)) => node,
+            // Without the node object only what the agent knows itself is checked.
+            _ => Node::default(),
+        };
+        let current: Vec<Arc<Pod>> = self
+            .workers
+            .values()
+            .filter(|h| !h.rejected)
+            .filter_map(|h| match &*h.updates.borrow() {
+                PodUpdate::Present(pod) if !is_terminal(pod) => Some(pod.clone()),
+                _ => None,
+            })
+            .collect();
+        let others: Vec<&Pod> = current.iter().map(AsRef::as_ref).collect();
+        let facts = NodeFacts {
+            node: &node,
+            allocatable: &syncer.allocatable,
+            allowed_unsafe_sysctls: &syncer.config.allowed_unsafe_sysctls,
+            kernel_release: &self.kernel_release,
+        };
+        admit(pod, &others, &facts).err()
+    }
+
+    async fn dispatch(&mut self, pod: Arc<Pod>) {
+        let pod_uid = uid(&pod).to_owned();
+        if let Some(handle) = self.workers.get(&pod_uid) {
+            handle.updates.send_replace(PodUpdate::Present(pod));
+            return;
+        }
+        let rejection = if is_terminal(&pod) {
+            None
+        } else {
+            self.admit(&pod).await
+        };
+        if let Some(rejection) = &rejection {
+            self.shared.syncer.events.record(
+                &pod_reference(&pod, None),
+                WARNING,
+                &rejection.reason,
+                &*rejection.message,
+            );
+        }
+        let (updates, receiver) = watch::channel(PodUpdate::Present(pod));
+        let poke = Arc::new(Notify::new());
+        let rejected = rejection.is_some();
+        let worker = Worker::new(self.shared.clone(), receiver, poke.clone(), rejection);
+        self.tasks
+            .spawn(async move { Finished::Worker(worker.run().await) });
+        self.workers.insert(
+            pod_uid,
+            Handle {
+                updates,
+                poke,
+                rejected,
+            },
+        );
+    }
+
+    /// Wakes the workers whose containers changed without an event, and removes pods the
+    /// runtime or the node's directories still hold although no pod claims them.
+    async fn compare_with_runtime(&mut self) {
+        let syncer = self.shared.syncer.clone();
+        let (Ok(sandboxes), Ok(containers)) = (
+            syncer.runtime.list_pod_sandbox(None).await,
+            syncer.runtime.list_containers(None).await,
+        ) else {
+            return;
+        };
+        let mut seen: HashMap<String, Vec<(String, i32)>> = HashMap::new();
+        for sandbox in sandboxes {
+            if let Some(uid) = sandbox.labels.get(POD_UID_LABEL) {
+                seen.entry(uid.clone())
+                    .or_default()
+                    .push((sandbox.id, sandbox.state));
+            }
+        }
+        for container in containers {
+            if let Some(uid) = container.labels.get(POD_UID_LABEL) {
+                seen.entry(uid.clone())
+                    .or_default()
+                    .push((container.id, container.state));
+            }
+        }
+        let on_disk = std::fs::read_dir(syncer.config.root_dir.join("pods"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok());
+        for uid in on_disk {
+            seen.entry(uid).or_default();
+        }
+        for (uid, mut parts) in seen {
+            if let Some(handle) = self.workers.get(&uid) {
+                parts.sort();
+                let mut hasher = DefaultHasher::new();
+                parts.hash(&mut hasher);
+                let fingerprint = hasher.finish();
+                if self.fingerprints.insert(uid, fingerprint) != Some(fingerprint) {
+                    handle.poke.notify_one();
+                }
+            } else if self.synced && self.cleaning.insert(uid.clone()) {
+                let syncer = syncer.clone();
+                self.tasks.spawn(async move {
+                    remove_orphan(&syncer, &uid).await;
+                    Finished::Cleanup(uid)
+                });
+            }
+        }
+    }
+}
+
+async fn next_event(
+    events: &mut Option<ContainerEvents>,
+) -> Option<crate::cri::Result<crate::cri::v1::ContainerEventResponse>> {
+    match events {
+        Some(stream) => poll_fn(|cx| stream.as_mut().poll_next(cx)).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Stops and removes what is left of a pod that is not in the API any more.
+async fn remove_orphan<R: Runtime>(syncer: &Arc<Syncer<R>>, pod_uid: &str) {
+    let Ok(status) = runtime_pod::fetch(&*syncer.runtime, pod_uid).await else {
+        return;
+    };
+    if let Err(error) = syncer
+        .kill_pod(None, &status, Some(ORPHAN_GRACE_SECONDS))
+        .await
+    {
+        tracing::warn!(pod = pod_uid, %error, "stopping orphaned pod failed");
+        return;
+    }
+    let Ok(status) = runtime_pod::fetch(&*syncer.runtime, pod_uid).await else {
+        return;
+    };
+    tracing::info!(pod = pod_uid, "removing orphaned pod");
+    syncer.remove_pod(pod_uid, &status, None).await;
+}

@@ -1,5 +1,4 @@
 //! DNS resolver configuration of a pod's sandbox.
-#![cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 
 use std::io::Read as _;
 use std::net::IpAddr;

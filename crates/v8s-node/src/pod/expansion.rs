@@ -1,5 +1,4 @@
 //! `$(VAR)` references in container commands, arguments and environment values.
-#![cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 
 /// Replaces every `$(NAME)` with what `lookup` returns for it; `$$` yields a literal `$`.
 ///

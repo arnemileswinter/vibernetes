@@ -6,8 +6,6 @@
 //! so readers see either the old version or the new one. Names starting with
 //! `..` are reserved. Calls for one target directory must not overlap.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "used by the volume managers"))]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write as _};

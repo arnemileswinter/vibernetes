@@ -25,7 +25,6 @@ const APPARMOR_LOCALHOST_PREFIX: &str = "localhost/";
 
 const SYSCTL_MAX_LENGTH: usize = 253;
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SecurityError {
     #[error("container's runAsUser breaks non-root policy (pod: {pod:?}, container: {container})")]
@@ -72,7 +71,6 @@ pub(crate) enum SecurityError {
     SysctlNotNamespaced(String),
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 pub(crate) fn network_namespace(pod: &Pod) -> v1::NamespaceMode {
     if spec_flag(pod, |s| s.host_network) {
         v1::NamespaceMode::Node
@@ -81,7 +79,6 @@ pub(crate) fn network_namespace(pod: &Pod) -> v1::NamespaceMode {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 pub(crate) fn pod_namespaces(pod: &Pod) -> v1::NamespaceOption {
     let ipc = if spec_flag(pod, |s| s.host_ipc) {
         v1::NamespaceMode::Node
@@ -103,7 +100,6 @@ pub(crate) fn pod_namespaces(pod: &Pod) -> v1::NamespaceOption {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 pub(crate) fn sandbox_security_context(
     pod: &Pod,
 ) -> Result<v1::LinuxSandboxSecurityContext, SecurityError> {
@@ -128,7 +124,6 @@ pub(crate) fn sandbox_security_context(
     Ok(context)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 pub(crate) fn sandbox_sysctls(pod: &Pod) -> HashMap<String, String> {
     pod_security_context(pod)
         .and_then(|sc| sc.sysctls.as_ref())
@@ -139,7 +134,6 @@ pub(crate) fn sandbox_sysctls(pod: &Pod) -> HashMap<String, String> {
 }
 
 /// Patterns in `allowed_unsafe` that `validate_sysctl_patterns` rejects allow nothing.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 pub(crate) fn admit_sysctls(
     pod: &Pod,
     allowed_unsafe: &[String],
@@ -171,14 +165,12 @@ pub(crate) fn admit_sysctls(
 }
 
 /// Checks the configured unsafe sysctl patterns once, where the configuration is read.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 pub(crate) fn validate_sysctl_patterns(patterns: &[String]) -> Result<(), SecurityError> {
     patterns
         .iter()
         .try_for_each(|p| parse_sysctl_pattern(p).map(|_| ()))
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 pub(crate) fn container_security_context(
     pod: &Pod,
     container: &Container,

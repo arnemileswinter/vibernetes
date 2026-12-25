@@ -1,0 +1,294 @@
+//! The CRI configuration of a pod's sandbox and containers.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use k8s_openapi::api::core::v1::{Container, Pod, PodSpec};
+
+use super::expansion::expand;
+use super::image::PresentImage;
+use super::resources::{container_resources, pod_cgroup_parent, sandbox_resources};
+use super::runtime_pod::{
+    CONTAINER_NAME_LABEL, HASH_ANNOTATION, POD_NAME_LABEL, POD_NAMESPACE_LABEL, POD_UID_LABEL,
+    RESTART_COUNT_ANNOTATION, TERMINATION_GRACE_ANNOTATION, TERMINATION_MESSAGE_PATH_ANNOTATION,
+    TERMINATION_MESSAGE_POLICY_ANNOTATION, container_hash, name, namespace, uid,
+};
+use super::security::{
+    SecurityError, container_security_context, sandbox_security_context, sandbox_sysctls,
+};
+use crate::cri::v1;
+
+pub(crate) const DEFAULT_TERMINATION_MESSAGE_PATH: &str = "/dev/termination-log";
+const HOSTS_PATH: &str = "/etc/hosts";
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum GenerateError {
+    #[error("{0}")]
+    Security(#[from] SecurityError),
+    #[error("invalid stop signal {0:?}")]
+    StopSignal(String),
+}
+
+/// Where the logs of the pod's containers go: `<logs>/<namespace>_<name>_<uid>`.
+pub(crate) fn pod_log_dir(logs: &Path, pod: &Pod) -> PathBuf {
+    logs.join(format!("{}_{}_{}", namespace(pod), name(pod), uid(pod)))
+}
+
+/// The agent's directory for the pod `uid`.
+pub(crate) fn pod_dir(root: &Path, uid: &str) -> PathBuf {
+    root.join("pods").join(uid)
+}
+
+fn protocol(name: Option<&str>) -> v1::Protocol {
+    match name {
+        Some("UDP") => v1::Protocol::Udp,
+        Some("SCTP") => v1::Protocol::Sctp,
+        _ => v1::Protocol::Tcp,
+    }
+}
+
+fn pod_labels(pod: &Pod) -> HashMap<String, String> {
+    HashMap::from([
+        (POD_NAME_LABEL.to_owned(), name(pod).to_owned()),
+        (POD_NAMESPACE_LABEL.to_owned(), namespace(pod).to_owned()),
+        (POD_UID_LABEL.to_owned(), uid(pod).to_owned()),
+    ])
+}
+
+pub(crate) struct SandboxInputs<'a> {
+    pub pod: &'a Pod,
+    pub attempt: u32,
+    pub dns: v1::DnsConfig,
+    pub hostname: String,
+    pub logs_dir: &'a Path,
+}
+
+pub(crate) fn sandbox_config(
+    inputs: SandboxInputs<'_>,
+) -> Result<v1::PodSandboxConfig, GenerateError> {
+    let pod = inputs.pod;
+    let default_spec = PodSpec::default();
+    let spec = pod.spec.as_ref().unwrap_or(&default_spec);
+    let mut labels: HashMap<String, String> = pod
+        .metadata
+        .labels
+        .iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    labels.extend(pod_labels(pod));
+    let port_mappings = spec
+        .containers
+        .iter()
+        .chain(spec.init_containers.iter().flatten())
+        .flat_map(|c| c.ports.iter().flatten())
+        .map(|port| v1::PortMapping {
+            protocol: protocol(port.protocol.as_deref()).into(),
+            container_port: port.container_port,
+            host_port: port.host_port.unwrap_or(0),
+            host_ip: port.host_ip.clone().unwrap_or_default(),
+        })
+        .collect();
+    let (overhead, resources) = sandbox_resources(pod);
+    // The runtime's systemd driver takes the slice by name and derives its place in the
+    // hierarchy from the name itself.
+    let parent = pod_cgroup_parent(pod);
+    let cgroup_parent = parent.rsplit('/').next().unwrap_or_default().to_owned();
+    Ok(v1::PodSandboxConfig {
+        metadata: Some(v1::PodSandboxMetadata {
+            name: name(pod).to_owned(),
+            uid: uid(pod).to_owned(),
+            namespace: namespace(pod).to_owned(),
+            attempt: inputs.attempt,
+        }),
+        hostname: inputs.hostname,
+        log_directory: pod_log_dir(inputs.logs_dir, pod)
+            .to_string_lossy()
+            .into_owned(),
+        dns_config: Some(inputs.dns),
+        port_mappings,
+        labels,
+        annotations: pod
+            .metadata
+            .annotations
+            .iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        linux: Some(v1::LinuxPodSandboxConfig {
+            cgroup_parent,
+            security_context: Some(sandbox_security_context(pod)?),
+            sysctls: sandbox_sysctls(pod),
+            overhead,
+            resources,
+        }),
+        ..v1::PodSandboxConfig::default()
+    })
+}
+
+/// The grace period a pod's containers get to stop: the one of its deletion when it is
+/// being deleted, else the one of its spec.
+pub(crate) fn termination_grace_seconds(pod: &Pod) -> i64 {
+    pod.metadata
+        .deletion_grace_period_seconds
+        .or_else(|| {
+            pod.spec
+                .as_ref()
+                .and_then(|s| s.termination_grace_period_seconds)
+        })
+        .unwrap_or(30)
+}
+
+pub(crate) struct ContainerInputs<'a> {
+    pub pod: &'a Pod,
+    pub container: &'a Container,
+    pub image: &'a PresentImage,
+    pub env: Vec<(String, String)>,
+    pub restart_count: u32,
+    /// The mounts of the pod's volumes into this container.
+    pub volume_mounts: Vec<v1::Mount>,
+    /// The pod's hosts file, when the agent manages one.
+    pub hosts_file: Option<&'a Path>,
+    /// The host file the container's termination message is written to.
+    pub termination_log: Option<&'a Path>,
+    pub node_memory_bytes: i64,
+    /// The container whose process namespace an ephemeral container joins.
+    pub target_id: Option<&'a str>,
+}
+
+fn mounts(inputs: &ContainerInputs<'_>) -> Vec<v1::Mount> {
+    let container = inputs.container;
+    let mut mounts = inputs.volume_mounts.clone();
+    let mounts_hosts = mounts.iter().any(|m| m.container_path == HOSTS_PATH);
+    if let Some(hosts) = inputs.hosts_file
+        && !mounts_hosts
+    {
+        mounts.push(v1::Mount {
+            container_path: HOSTS_PATH.to_owned(),
+            host_path: hosts.to_string_lossy().into_owned(),
+            ..v1::Mount::default()
+        });
+    }
+    if let Some(log) = inputs.termination_log {
+        mounts.push(v1::Mount {
+            container_path: termination_message_path(container).to_owned(),
+            host_path: log.to_string_lossy().into_owned(),
+            ..v1::Mount::default()
+        });
+    }
+    mounts
+}
+
+pub(crate) fn termination_message_path(container: &Container) -> &str {
+    container
+        .termination_message_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .unwrap_or(DEFAULT_TERMINATION_MESSAGE_PATH)
+}
+
+fn stop_signal(container: &Container) -> Result<i32, GenerateError> {
+    let Some(name) = container
+        .lifecycle
+        .as_ref()
+        .and_then(|l| l.stop_signal.as_deref())
+    else {
+        return Ok(v1::Signal::RuntimeDefault.into());
+    };
+    v1::Signal::from_str_name(name)
+        .map(Into::into)
+        .ok_or_else(|| GenerateError::StopSignal(name.to_owned()))
+}
+
+pub(crate) fn container_config(
+    inputs: ContainerInputs<'_>,
+) -> Result<v1::ContainerConfig, GenerateError> {
+    let (pod, container) = (inputs.pod, inputs.container);
+    let lookup = |name: &str| {
+        inputs
+            .env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let expand_all = |values: Option<&Vec<String>>| -> Vec<String> {
+        values
+            .into_iter()
+            .flatten()
+            .map(|v| expand(v, &lookup))
+            .collect()
+    };
+    let mut labels = pod_labels(pod);
+    labels.insert(CONTAINER_NAME_LABEL.to_owned(), container.name.clone());
+    let annotations = HashMap::from([
+        (
+            HASH_ANNOTATION.to_owned(),
+            format!("{:x}", container_hash(container)),
+        ),
+        (
+            RESTART_COUNT_ANNOTATION.to_owned(),
+            inputs.restart_count.to_string(),
+        ),
+        (
+            TERMINATION_MESSAGE_PATH_ANNOTATION.to_owned(),
+            termination_message_path(container).to_owned(),
+        ),
+        (
+            TERMINATION_MESSAGE_POLICY_ANNOTATION.to_owned(),
+            container
+                .termination_message_policy
+                .clone()
+                .unwrap_or_else(|| "File".to_owned()),
+        ),
+        (
+            TERMINATION_GRACE_ANNOTATION.to_owned(),
+            termination_grace_seconds(pod).to_string(),
+        ),
+    ]);
+    let security_context = container_security_context(
+        pod,
+        container,
+        inputs.image.uid,
+        &inputs.image.username,
+        inputs.target_id,
+    )?;
+    Ok(v1::ContainerConfig {
+        metadata: Some(v1::ContainerMetadata {
+            name: container.name.clone(),
+            attempt: inputs.restart_count,
+        }),
+        image: Some(v1::ImageSpec {
+            image: inputs.image.reference.clone(),
+            user_specified_image: container.image.clone().unwrap_or_default(),
+            ..v1::ImageSpec::default()
+        }),
+        command: expand_all(container.command.as_ref()),
+        args: expand_all(container.args.as_ref()),
+        working_dir: container.working_dir.clone().unwrap_or_default(),
+        mounts: mounts(&inputs),
+        labels,
+        annotations,
+        log_path: format!("{}/{}.log", container.name, inputs.restart_count),
+        stdin: container.stdin == Some(true),
+        stdin_once: container.stdin_once == Some(true),
+        tty: container.tty == Some(true),
+        linux: Some(v1::LinuxContainerConfig {
+            resources: Some(container_resources(
+                pod,
+                container,
+                inputs.node_memory_bytes,
+            )),
+            security_context: Some(security_context),
+        }),
+        stop_signal: stop_signal(container)?,
+        envs: inputs
+            .env
+            .into_iter()
+            .map(|(key, value)| v1::KeyValue {
+                key,
+                value: value.into_bytes(),
+            })
+            .collect(),
+        ..v1::ContainerConfig::default()
+    })
+}

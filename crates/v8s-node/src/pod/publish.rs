@@ -1,0 +1,238 @@
+//! Writes a pod's status to the API and removes the pod object once it has terminated.
+
+use bytes::Bytes;
+use k8s_openapi::api::core::v1::{Pod, PodStatus};
+use serde_json::{Map, Value};
+use v8s_api::client::{Client, DeleteOptions, Preconditions, WriteOptions};
+use v8s_api::ident::ResourceScope;
+use v8s_api::status::Status;
+
+use super::runtime_pod::{name, namespace, uid};
+use super::status::is_owned_condition;
+use crate::api::PODS;
+
+const CONFLICT_RETRIES: usize = 3;
+
+/// The status fields the agent decides; everything else in a pod's status is left as found.
+const OWNED_FIELDS: [&str; 14] = [
+    "phase",
+    "conditions",
+    "message",
+    "reason",
+    "hostIP",
+    "hostIPs",
+    "podIP",
+    "podIPs",
+    "startTime",
+    "initContainerStatuses",
+    "containerStatuses",
+    "ephemeralContainerStatuses",
+    "qosClass",
+    "observedGeneration",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Published {
+    Written,
+    /// The pod is gone from the API, or another pod took its name.
+    Gone,
+}
+
+fn merge(current: &mut Map<String, Value>, wanted: Map<String, Value>) {
+    let mut conditions: Vec<Value> = current
+        .get("conditions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|c| {
+            c.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| !is_owned_condition(t))
+        })
+        .cloned()
+        .collect();
+    for field in OWNED_FIELDS {
+        current.remove(field);
+    }
+    for (field, value) in wanted {
+        if field == "conditions" {
+            let owned = value.as_array().into_iter().flatten().filter(|c| {
+                c.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_owned_condition)
+            });
+            conditions.extend(owned.cloned());
+        } else if OWNED_FIELDS.contains(&field.as_str()) {
+            current.insert(field, value);
+        }
+    }
+    current.insert("conditions".to_owned(), Value::Array(conditions));
+}
+
+/// Makes `status` the status of `pod` in the API, keeping what other writers put there.
+pub(crate) async fn publish(
+    client: &dyn Client,
+    pod: &Pod,
+    status: &PodStatus,
+) -> Result<Published, Status> {
+    let target = ResourceScope::namespaced(PODS, namespace(pod)).object(name(pod));
+    let Ok(Value::Object(wanted)) = serde_json::to_value(status) else {
+        return Err(Status::bad_request("encoding pod status"));
+    };
+    let mut attempt = 0;
+    loop {
+        let current = match client.get(&target).await {
+            Ok(object) => object,
+            Err(error) if error.is_not_found() => return Ok(Published::Gone),
+            Err(error) => return Err(error),
+        };
+        if &*current.meta.uid != uid(pod) {
+            return Ok(Published::Gone);
+        }
+        let mut object: Map<String, Value> = serde_json::from_slice(&current.bytes)
+            .map_err(|e| Status::bad_request(format!("decoding pod: {e}")))?;
+        let mut merged = match object.remove("status") {
+            Some(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        let before = merged.clone();
+        merge(&mut merged, wanted.clone());
+        if merged == before {
+            return Ok(Published::Written);
+        }
+        object.insert("status".to_owned(), Value::Object(merged));
+        let body = serde_json::to_vec(&object)
+            .map(Bytes::from)
+            .map_err(|e| Status::bad_request(format!("encoding pod: {e}")))?;
+        let written = client
+            .update(
+                &target.clone().subresource("status"),
+                body,
+                &WriteOptions::default(),
+            )
+            .await;
+        match written {
+            Ok(_) => return Ok(Published::Written),
+            Err(error) if error.is_not_found() => return Ok(Published::Gone),
+            Err(error) if error.is_conflict() && attempt < CONFLICT_RETRIES => attempt += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Removes the pod object now that its containers have stopped: a deletion with no grace
+/// left, bound to this very pod.
+pub(crate) async fn delete(client: &dyn Client, pod: &Pod) -> Result<(), Status> {
+    let target = ResourceScope::namespaced(PODS, namespace(pod)).object(name(pod));
+    let options = DeleteOptions {
+        grace_period_seconds: Some(0),
+        preconditions: Preconditions {
+            uid: Some(uid(pod).to_owned()),
+            resource_version: None,
+        },
+        ..DeleteOptions::default()
+    };
+    match client.delete(&target, &options).await {
+        Err(error) if !error.is_not_found() && !error.is_conflict() => Err(error),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use v8s_api::client::fake::FakeClient;
+
+    use super::*;
+
+    async fn create_pod(client: &FakeClient) -> Pod {
+        let body = json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "namespace": "ns"},
+            "spec": {"containers": [{"name": "a", "image": "busybox"}]}});
+        let created = client
+            .create(
+                &ResourceScope::namespaced(PODS, "ns"),
+                Bytes::from(body.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        created.decode().unwrap()
+    }
+
+    async fn stored(client: &FakeClient) -> Value {
+        let target = ResourceScope::namespaced(PODS, "ns").object("p");
+        serde_json::from_slice(&client.get(&target).await.unwrap().bytes).unwrap()
+    }
+
+    fn status(value: Value) -> PodStatus {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn keeps_foreign_fields_and_conditions() {
+        let client = FakeClient::new();
+        let pod = create_pod(&client).await;
+        let foreign = json!({"metadata": {"name": "p", "namespace": "ns", "resourceVersion": stored(&client).await["metadata"]["resourceVersion"]},
+            "status": {"nominatedNodeName": "n2", "futureField": {"x": 1}, "podIP": "10.9.9.9",
+                "conditions": [{"type": "example.com/gate", "status": "True"}, {"type": "Ready", "status": "True"}]}});
+        let target = ResourceScope::namespaced(PODS, "ns")
+            .object("p")
+            .subresource("status");
+        let mut full = stored(&client).await;
+        full["status"] = foreign["status"].clone();
+        client
+            .update(
+                &target,
+                Bytes::from(full.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let wanted = status(json!({"phase": "Running",
+            "conditions": [{"type": "Ready", "status": "False"}, {"type": "example.com/gate", "status": "False"}]}));
+        assert_eq!(
+            publish(&client, &pod, &wanted).await.unwrap(),
+            Published::Written
+        );
+        let got = stored(&client).await;
+        assert_eq!(got["status"]["phase"], "Running");
+        assert_eq!(got["status"]["nominatedNodeName"], "n2");
+        assert_eq!(got["status"]["futureField"]["x"], 1);
+        assert!(got["status"].get("podIP").is_none());
+        assert_eq!(
+            got["status"]["conditions"],
+            json!([{"type": "example.com/gate", "status": "True"}, {"type": "Ready", "status": "False"}])
+        );
+
+        let revision = client.revision();
+        assert_eq!(
+            publish(&client, &pod, &wanted).await.unwrap(),
+            Published::Written
+        );
+        assert_eq!(
+            client.revision(),
+            revision,
+            "an unchanged status is not written"
+        );
+    }
+
+    #[tokio::test]
+    async fn gone_pods_are_reported() {
+        let client = FakeClient::new();
+        let mut pod = create_pod(&client).await;
+        pod.metadata.uid = Some("someone-else".to_owned());
+        let wanted = status(json!({"phase": "Running"}));
+        assert_eq!(
+            publish(&client, &pod, &wanted).await.unwrap(),
+            Published::Gone
+        );
+        pod.metadata.name = Some("absent".to_owned());
+        assert_eq!(
+            publish(&client, &pod, &wanted).await.unwrap(),
+            Published::Gone
+        );
+        delete(&client, &pod).await.unwrap();
+    }
+}

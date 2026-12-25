@@ -1,5 +1,4 @@
 //! A pod's `/etc/hosts` content and the hostname its sandbox gets.
-#![cfg_attr(not(test), expect(dead_code, reason = "used by the pod worker"))]
 
 use std::fmt::Write as _;
 

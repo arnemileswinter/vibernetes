@@ -1,0 +1,215 @@
+use bytes::Bytes;
+use k8s_openapi::api::core::v1::PodSpec;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use serde_json::json;
+use v8s_api::client::WriteOptions;
+use v8s_api::client::fake::FakeClient;
+use v8s_api::ident::GroupVersionResource;
+
+use super::*;
+
+async fn create(
+    client: &FakeClient,
+    resource: GroupVersionResource,
+    ns: &str,
+    body: serde_json::Value,
+) {
+    client
+        .create(
+            &ResourceScope::namespaced(resource, ns),
+            Bytes::from(body.to_string()),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+async fn cluster() -> FakeClient {
+    let client = FakeClient::new();
+    create(
+        &client,
+        SERVICES,
+        "default",
+        json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "kubernetes", "namespace": "default"},
+            "spec": {"clusterIP": "10.96.0.1", "ports": [{"name": "https", "port": 443, "protocol": "TCP"}]}}),
+    )
+    .await;
+    create(
+        &client,
+        SERVICES,
+        "ns",
+        json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "my-db", "namespace": "ns"},
+            "spec": {"clusterIP": "fd00::5", "ports": [{"port": 5432}, {"name": "metrics", "port": 9000, "protocol": "UDP"}]}}),
+    )
+    .await;
+    create(
+        &client,
+        SERVICES,
+        "ns",
+        json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "headless", "namespace": "ns"},
+            "spec": {"clusterIP": "None", "ports": [{"port": 80}]}}),
+    )
+    .await;
+    create(
+        &client,
+        CONFIGMAPS,
+        "ns",
+        json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cm", "namespace": "ns"},
+            "data": {"a": "1", "b": "2"}}),
+    )
+    .await;
+    create(
+        &client,
+        SECRETS,
+        "ns",
+        json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "sec", "namespace": "ns"},
+            "data": {"password": "aHVudGVyMg=="}}),
+    )
+    .await;
+    client
+}
+
+fn pod(links: Option<bool>) -> Pod {
+    Pod {
+        metadata: ObjectMeta {
+            name: Some("p".to_owned()),
+            namespace: Some("ns".to_owned()),
+            ..ObjectMeta::default()
+        },
+        spec: Some(PodSpec {
+            enable_service_links: links,
+            ..PodSpec::default()
+        }),
+        status: None,
+    }
+}
+
+async fn run(
+    client: &FakeClient,
+    pod: &Pod,
+    container: serde_json::Value,
+) -> Result<BTreeMap<String, String>, EnvError> {
+    let container: Container = serde_json::from_value(container).unwrap();
+    let allocatable = Allocatable {
+        cpu_millis: 2000,
+        memory_bytes: 1 << 30,
+        ephemeral_storage_bytes: 0,
+        pods: 110,
+    };
+    let context = EnvContext {
+        client,
+        pod,
+        pod_ips: &["10.0.0.9".to_owned()],
+        host_ips: &[],
+        allocatable: &allocatable,
+    };
+    resolve(&context, &container)
+        .await
+        .map(|env| env.into_iter().collect())
+}
+
+#[tokio::test]
+async fn service_variables_follow_service_links() {
+    let client = cluster().await;
+    let env = run(&client, &pod(None), json!({"name": "c"}))
+        .await
+        .unwrap();
+    let want = [
+        ("KUBERNETES_SERVICE_HOST", "10.96.0.1"),
+        ("KUBERNETES_SERVICE_PORT", "443"),
+        ("KUBERNETES_SERVICE_PORT_HTTPS", "443"),
+        ("KUBERNETES_PORT", "tcp://10.96.0.1:443"),
+        ("KUBERNETES_PORT_443_TCP", "tcp://10.96.0.1:443"),
+        ("KUBERNETES_PORT_443_TCP_PROTO", "tcp"),
+        ("KUBERNETES_PORT_443_TCP_PORT", "443"),
+        ("KUBERNETES_PORT_443_TCP_ADDR", "10.96.0.1"),
+        ("MY_DB_SERVICE_HOST", "fd00::5"),
+        ("MY_DB_SERVICE_PORT", "5432"),
+        ("MY_DB_SERVICE_PORT_METRICS", "9000"),
+        ("MY_DB_PORT", "tcp://[fd00::5]:5432"),
+        ("MY_DB_PORT_5432_TCP", "tcp://[fd00::5]:5432"),
+        ("MY_DB_PORT_5432_TCP_PROTO", "tcp"),
+        ("MY_DB_PORT_5432_TCP_PORT", "5432"),
+        ("MY_DB_PORT_5432_TCP_ADDR", "fd00::5"),
+        ("MY_DB_PORT_9000_UDP", "udp://[fd00::5]:9000"),
+        ("MY_DB_PORT_9000_UDP_PROTO", "udp"),
+        ("MY_DB_PORT_9000_UDP_PORT", "9000"),
+        ("MY_DB_PORT_9000_UDP_ADDR", "fd00::5"),
+    ];
+    let want: BTreeMap<String, String> = want
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    assert_eq!(env, want);
+
+    let env = run(&client, &pod(Some(false)), json!({"name": "c"}))
+        .await
+        .unwrap();
+    assert_eq!(env.len(), 8);
+    assert!(env.keys().all(|k| k.starts_with("KUBERNETES_")));
+}
+
+#[tokio::test]
+async fn references_and_expansion() {
+    let client = cluster().await;
+    let container = json!({"name": "c",
+    "envFrom": [
+        {"configMapRef": {"name": "cm"}},
+        {"prefix": "S_", "secretRef": {"name": "sec"}},
+        {"configMapRef": {"name": "absent", "optional": true}}
+    ],
+    "env": [
+        {"name": "PLAIN", "value": "x"},
+        {"name": "FROM_PLAIN", "value": "$(PLAIN)-$(a)-$(KUBERNETES_SERVICE_PORT)-$(UNSET)-$$(PLAIN)"},
+        {"name": "LATER", "value": "$(DEFINED_AFTER)"},
+        {"name": "DEFINED_AFTER", "value": "y"},
+        {"name": "b", "value": "overridden"},
+        {"name": "KUBERNETES_SERVICE_HOST", "value": "mine"},
+        {"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+        {"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}},
+        {"name": "CPU", "valueFrom": {"resourceFieldRef": {"resource": "limits.cpu"}}},
+        {"name": "CM_A", "valueFrom": {"configMapKeyRef": {"name": "cm", "key": "a"}}},
+        {"name": "PW", "valueFrom": {"secretKeyRef": {"name": "sec", "key": "password"}}},
+        {"name": "OPT_KEY", "valueFrom": {"configMapKeyRef": {"name": "cm", "key": "zz", "optional": true}}},
+        {"name": "OPT_OBJ", "valueFrom": {"secretKeyRef": {"name": "nope", "key": "k", "optional": true}}},
+        {"name": "EMPTY"}
+    ]});
+    let env = run(&client, &pod(Some(false)), container).await.unwrap();
+    let get = |k: &str| env.get(k).map(String::as_str);
+    assert_eq!(get("a"), Some("1"));
+    assert_eq!(get("b"), Some("overridden"));
+    assert_eq!(get("S_password"), Some("hunter2"));
+    assert_eq!(get("FROM_PLAIN"), Some("x-1-443-$(UNSET)-$(PLAIN)"));
+    assert_eq!(get("LATER"), Some("$(DEFINED_AFTER)"));
+    assert_eq!(get("KUBERNETES_SERVICE_HOST"), Some("mine"));
+    assert_eq!(get("POD_NAME"), Some("p"));
+    assert_eq!(get("POD_IP"), Some("10.0.0.9"));
+    assert_eq!(get("CPU"), Some("2"));
+    assert_eq!(get("CM_A"), Some("1"));
+    assert_eq!(get("PW"), Some("hunter2"));
+    assert_eq!(get("EMPTY"), Some(""));
+    assert!(!env.contains_key("OPT_KEY"));
+    assert!(!env.contains_key("OPT_OBJ"));
+}
+
+#[tokio::test]
+async fn missing_sources_fail_the_container() {
+    let client = cluster().await;
+    let p = pod(Some(false));
+    let error = run(
+        &client,
+        &p,
+        json!({"name": "c", "envFrom": [{"configMapRef": {"name": "absent"}}]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(&error, EnvError::Api(status) if status.is_not_found()));
+    let error = run(
+        &client,
+        &p,
+        json!({"name": "c", "env": [{"name": "X", "valueFrom": {"secretKeyRef": {"name": "sec", "key": "zz"}}}]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.to_string(), "couldn't find key zz in Secret ns/sec");
+}

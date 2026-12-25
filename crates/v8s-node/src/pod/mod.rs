@@ -1,7 +1,25 @@
 //! Pod lifecycle: from a Pod object to sandboxes and containers in the runtime.
 
+pub(crate) mod action;
+pub(crate) mod actions;
+pub(crate) mod admission;
+pub(crate) mod backoff;
 pub(crate) mod dns;
+pub(crate) mod downward;
+pub(crate) mod env;
 pub(crate) mod expansion;
+pub(crate) mod generate;
 pub(crate) mod hosts;
+pub(crate) mod image;
+pub(crate) mod manager;
+pub(crate) mod probe;
+pub(crate) mod publish;
 pub(crate) mod resources;
+pub(crate) mod runtime_pod;
 pub(crate) mod security;
+pub(crate) mod status;
+pub(crate) mod sync;
+pub(crate) mod worker;
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -37,6 +37,16 @@ impl Clock {
         Instant::now()
     }
 
+    /// The instant of a CRI timestamp. Times before this clock existed map to its origin.
+    #[must_use]
+    pub fn instant_at(&self, unix_nanos: i64) -> Instant {
+        let since_origin = i128::from(unix_nanos) - self.epoch_nanos;
+        match u64::try_from(since_origin) {
+            Ok(nanos) => self.origin + Duration::from_nanos(nanos),
+            Err(_) => self.origin,
+        }
+    }
+
     /// Nanoseconds since the Unix epoch, the unit of CRI timestamps.
     #[must_use]
     pub fn unix_nanos(&self) -> i64 {

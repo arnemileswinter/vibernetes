@@ -1,0 +1,394 @@
+//! One worker per pod: it alone drives the pod's containers and reports its status, from
+//! the first sync until the pod has terminated and left the API.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::{Pod, PodStatus};
+use tokio::sync::{Notify, watch};
+
+use super::admission::Rejection;
+use super::generate::pod_log_dir;
+use super::probe::ProbeManager;
+use super::publish::{self, Published};
+use super::runtime_pod::{self, RuntimePod, State, describe, uid};
+use super::status::{self, Inputs, StartFailure, is_owned_condition};
+use super::sync::{ORPHAN_GRACE_SECONDS, Syncer};
+use crate::api;
+use crate::cri::Runtime;
+use crate::events::{WARNING, pod_reference};
+
+/// A pod without news is synced again after this long.
+const RESYNC: Duration = Duration::from_secs(60);
+const RETRY: Duration = Duration::from_secs(10);
+
+pub(crate) struct Shared<R> {
+    pub syncer: Arc<Syncer<R>>,
+    pub probes: Arc<ProbeManager<R>>,
+    /// The runtime's name, the scheme of container ids in pod statuses.
+    pub runtime_name: String,
+}
+
+#[derive(Clone)]
+pub(crate) enum PodUpdate {
+    Present(Arc<Pod>),
+    /// The pod left the API; this is how it looked last.
+    Removed(Arc<Pod>),
+}
+
+impl PodUpdate {
+    pub(crate) fn pod(&self) -> &Arc<Pod> {
+        match self {
+            Self::Present(pod) | Self::Removed(pod) => pod,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Containers are started and kept running.
+    Syncing,
+    /// Containers are being stopped.
+    Terminating,
+    /// Every container has stopped for good.
+    Terminated,
+}
+
+enum Next {
+    Done,
+    Again,
+    Wait(Duration),
+}
+
+fn is_terminal(phase: Option<&str>) -> bool {
+    matches!(phase, Some("Succeeded" | "Failed"))
+}
+
+/// Whether the pod changed in something the node acts on. Writes of the status the
+/// agent itself reports come back as updates and are none.
+fn calls_for_sync(old: &PodUpdate, new: &PodUpdate) -> bool {
+    let (PodUpdate::Present(old), PodUpdate::Present(new)) = (old, new) else {
+        return true;
+    };
+    let acted_on = |pod: &Pod| {
+        let mut metadata = pod.metadata.clone();
+        metadata.resource_version = None;
+        metadata.managed_fields = None;
+        let status = pod.status.as_ref();
+        let foreign_conditions: Vec<_> = status
+            .and_then(|s| s.conditions.as_ref())
+            .into_iter()
+            .flatten()
+            .filter(|c| !is_owned_condition(&c.type_))
+            .map(|c| (c.type_.clone(), c.status.clone()))
+            .collect();
+        let terminal = is_terminal(status.and_then(|s| s.phase.as_deref()));
+        (metadata, foreign_conditions, terminal)
+    };
+    old.spec != new.spec || acted_on(old) != acted_on(new)
+}
+
+pub(crate) struct Worker<R> {
+    shared: Arc<Shared<R>>,
+    updates: watch::Receiver<PodUpdate>,
+    poke: Arc<Notify>,
+    phase: Phase,
+    failures: HashMap<String, StartFailure>,
+    /// The status generated last; before the first, the one found in the API.
+    last_status: PodStatus,
+    published: Option<PodStatus>,
+    /// Why the agent failed the pod, if it did.
+    failed: Option<(String, String)>,
+    delete_requested: bool,
+}
+
+impl<R: Runtime> Worker<R> {
+    pub(crate) fn new(
+        shared: Arc<Shared<R>>,
+        updates: watch::Receiver<PodUpdate>,
+        poke: Arc<Notify>,
+        rejection: Option<Rejection>,
+    ) -> Self {
+        let last_status = updates.borrow().pod().status.clone().unwrap_or_default();
+        Self {
+            shared,
+            updates,
+            poke,
+            phase: if rejection.is_some() {
+                Phase::Terminated
+            } else {
+                Phase::Syncing
+            },
+            failures: HashMap::new(),
+            last_status,
+            published: None,
+            failed: rejection.map(|r| (r.reason, format!("Pod was rejected: {}", r.message))),
+            delete_requested: false,
+        }
+    }
+
+    /// Runs until the pod is gone from the API and from the node; returns its uid.
+    pub(crate) async fn run(mut self) -> String {
+        let pod_uid = uid(self.updates.borrow().pod()).to_owned();
+        'pod: loop {
+            let update = self.updates.borrow_and_update().clone();
+            let wait = match self.step(&update).await {
+                Next::Done => break,
+                Next::Again => continue,
+                Next::Wait(wait) => wait,
+            };
+            let sleep = tokio::time::sleep(wait);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    changed = self.updates.changed() => {
+                        if changed.is_err() {
+                            break 'pod;
+                        }
+                        if !calls_for_sync(&update, &self.updates.borrow()) {
+                            continue;
+                        }
+                    }
+                    () = self.poke.notified() => {}
+                    () = &mut sleep => {}
+                }
+                break;
+            }
+        }
+        self.shared.probes.forget(&pod_uid);
+        pod_uid
+    }
+
+    /// Seconds until the pod's active deadline, if it has one and has started.
+    fn deadline_in(&self, pod: &Pod) -> Option<i64> {
+        let deadline = pod.spec.as_ref()?.active_deadline_seconds?;
+        let started = self.last_status.start_time.as_ref()?.0.as_second();
+        Some(started + deadline - self.shared.syncer.clock.unix_seconds())
+    }
+
+    /// Stops the pod's containers. `None` when the pod changed in a way that calls for
+    /// starting over: it left the API, or its deletion got less patient.
+    async fn terminate(&mut self, pod: &Arc<Pod>, status: &RuntimePod) -> Option<bool> {
+        let syncer = self.shared.syncer.clone();
+        let kill = syncer.kill_pod(Some(pod), status, None);
+        tokio::pin!(kill);
+        let grace = pod.metadata.deletion_grace_period_seconds;
+        let mut watching = true;
+        loop {
+            tokio::select! {
+                killed = &mut kill => {
+                    if let Err(error) = &killed {
+                        self.shared.syncer.events.record(
+                            &pod_reference(pod, None),
+                            WARNING,
+                            "FailedKillPod",
+                            format!("error killing pod: {error}"),
+                        );
+                    }
+                    return Some(killed.is_ok());
+                }
+                changed = self.updates.changed(), if watching => {
+                    if changed.is_err() {
+                        watching = false;
+                        continue;
+                    }
+                    let impatient = match &*self.updates.borrow() {
+                        PodUpdate::Removed(_) => true,
+                        PodUpdate::Present(new) => {
+                            match (new.metadata.deletion_grace_period_seconds, grace) {
+                                (Some(new), Some(old)) => new < old,
+                                (Some(_), None) => true,
+                                _ => false,
+                            }
+                        }
+                    };
+                    if impatient {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_lines, reason = "one pass over the pod's lifecycle")]
+    async fn step(&mut self, update: &PodUpdate) -> Next {
+        let shared = self.shared.clone();
+        let syncer = &shared.syncer;
+        let pod = update.pod();
+        let pod_uid = uid(pod);
+        let Ok(mut runtime) = runtime_pod::fetch(&*syncer.runtime, pod_uid).await else {
+            return Next::Wait(RETRY);
+        };
+
+        if matches!(update, PodUpdate::Removed(_)) {
+            shared.probes.forget(pod_uid);
+            let alive = runtime.containers.iter().any(|c| c.state != State::Exited)
+                || runtime.has_ready_sandbox();
+            if alive {
+                if let Err(error) = syncer
+                    .kill_pod(Some(pod), &runtime, Some(ORPHAN_GRACE_SECONDS))
+                    .await
+                {
+                    tracing::warn!(pod = %describe(pod), %error, "stopping removed pod failed");
+                    return Next::Wait(RETRY);
+                }
+                match runtime_pod::fetch(&*syncer.runtime, pod_uid).await {
+                    Ok(fetched) => runtime = fetched,
+                    Err(_) => return Next::Wait(RETRY),
+                }
+            }
+            let log_dir = pod_log_dir(&syncer.config.pod_logs_dir, pod);
+            syncer.remove_pod(pod_uid, &runtime, Some(&log_dir)).await;
+            return Next::Done;
+        }
+
+        if self.phase == Phase::Syncing {
+            if self.deadline_in(pod).is_some_and(|left| left <= 0) {
+                self.failed = Some((
+                    "DeadlineExceeded".to_owned(),
+                    "Pod was active on the node longer than the specified deadline".to_owned(),
+                ));
+                syncer.events.record(
+                    &pod_reference(pod, None),
+                    "Normal",
+                    "DeadlineExceeded",
+                    "Pod was active on the node longer than the specified deadline",
+                );
+            }
+            let api_phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+            if self.failed.is_some()
+                || pod.metadata.deletion_timestamp.is_some()
+                || is_terminal(api_phase)
+                || is_terminal(self.last_status.phase.as_deref())
+            {
+                self.phase = Phase::Terminating;
+            }
+        }
+
+        let host_ips = syncer.host_ips();
+        let probe_host = |runtime: &RuntimePod| {
+            runtime
+                .ips
+                .first()
+                .cloned()
+                .or_else(|| host_ips.first().map(ToString::to_string))
+        };
+        let mut wait = RESYNC;
+        match self.phase {
+            Phase::Syncing => match syncer.volumes.set_up(pod).await {
+                Ok(volumes) => {
+                    if let Some(refresh) = volumes.refresh_in {
+                        wait = wait.min(refresh);
+                    }
+                    let synced = syncer
+                        .sync(pod, &runtime, &*shared.probes, &volumes, &mut self.failures)
+                        .await;
+                    match synced {
+                        Ok(Some(retry)) => wait = wait.min(retry),
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::debug!(pod = %describe(pod), %error, "pod sync failed");
+                            wait = RETRY;
+                        }
+                    }
+                }
+                Err((volume, error)) => {
+                    syncer.events.record(
+                        &pod_reference(pod, None),
+                        WARNING,
+                        "FailedMount",
+                        format!("MountVolume.SetUp failed for volume {volume:?} : {error}"),
+                    );
+                    wait = RETRY;
+                }
+            },
+            Phase::Terminating => {
+                shared.probes.reconcile(
+                    pod,
+                    &runtime,
+                    probe_host(&runtime).as_deref(),
+                    true,
+                    &self.poke,
+                );
+                match self.terminate(pod, &runtime).await {
+                    None => return Next::Again,
+                    Some(true) => self.phase = Phase::Terminated,
+                    Some(false) => wait = RETRY,
+                }
+            }
+            Phase::Terminated => {}
+        }
+
+        match runtime_pod::fetch(&*syncer.runtime, pod_uid).await {
+            Ok(fetched) => runtime = fetched,
+            Err(_) => return Next::Wait(RETRY),
+        }
+        match self.phase {
+            Phase::Syncing => shared.probes.reconcile(
+                pod,
+                &runtime,
+                probe_host(&runtime).as_deref(),
+                false,
+                &self.poke,
+            ),
+            Phase::Terminating => {}
+            Phase::Terminated => shared.probes.forget(pod_uid),
+        }
+        let mut status = status::generate(&Inputs {
+            pod,
+            runtime: &runtime,
+            old: &self.last_status,
+            terminal: self.phase == Phase::Terminated,
+            probes: &*shared.probes,
+            start_failures: &self.failures,
+            host_ips,
+            runtime_name: &shared.runtime_name,
+            failed: self
+                .failed
+                .as_ref()
+                .map(|(reason, message)| (reason.as_str(), message.as_str())),
+        });
+        status::finalize(
+            &mut status,
+            &self.last_status,
+            pod.metadata.generation,
+            &api::time(syncer.clock.unix_seconds()),
+        );
+        self.last_status = status;
+
+        if self.published.as_ref() != Some(&self.last_status) {
+            match publish::publish(&*syncer.client, pod, &self.last_status).await {
+                Ok(Published::Written) => self.published = Some(self.last_status.clone()),
+                // The removal arrives as an update of its own.
+                Ok(Published::Gone) => {}
+                Err(error) => {
+                    tracing::debug!(pod = %describe(pod), %error, "publishing pod status failed");
+                    wait = wait.min(RETRY);
+                }
+            }
+        }
+        if self.phase == Phase::Syncing && is_terminal(self.last_status.phase.as_deref()) {
+            return Next::Again;
+        }
+        if self.phase == Phase::Terminated
+            && pod.metadata.deletion_timestamp.is_some()
+            && self.published.as_ref() == Some(&self.last_status)
+            && !self.delete_requested
+        {
+            match publish::delete(&*syncer.client, pod).await {
+                Ok(()) => self.delete_requested = true,
+                Err(error) => {
+                    tracing::debug!(pod = %describe(pod), %error, "deleting terminated pod failed");
+                    wait = wait.min(RETRY);
+                }
+            }
+        }
+        if self.phase == Phase::Syncing
+            && let Some(left) = self.deadline_in(pod)
+        {
+            wait = wait.min(Duration::from_secs(left.unsigned_abs().max(1)));
+        }
+        Next::Wait(wait)
+    }
+}

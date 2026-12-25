@@ -1,10 +1,275 @@
-//! The one place where the agent makes system calls that std does not offer.
+//! The privileged and low-level operations of the agent, in one place: mounts, path
+//! resolution confined to a directory, ownership, filesystem facts.
 
+use std::ffi::CString;
 use std::io;
-use std::path::Path;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::fs::{PermissionsExt, lchown};
+use std::path::{Component, Path, PathBuf};
 
-/// Total size in bytes of the filesystem holding `path`.
+use rustix::fs::{Mode, OFlags, ResolveFlags};
+use rustix::mount::{MountFlags, UnmountFlags};
+
+/// Size in bytes of the filesystem that holds `path`.
 pub(crate) fn filesystem_capacity(path: &Path) -> io::Result<u64> {
     let stat = rustix::fs::statvfs(path)?;
     Ok(stat.f_blocks.saturating_mul(stat.f_frsize))
+}
+
+/// Whether the agent may mount and change ownership at all.
+pub(crate) fn is_root() -> bool {
+    rustix::process::geteuid().is_root()
+}
+
+/// Mounts a tmpfs at `target`, limited to `size_bytes` when given.
+pub(crate) fn mount_tmpfs(target: &Path, size_bytes: Option<u64>) -> io::Result<()> {
+    let data = size_bytes
+        .map(|size| CString::new(format!("size={size}")))
+        .transpose()
+        .map_err(io::Error::other)?;
+    rustix::mount::mount(
+        "tmpfs",
+        target,
+        "tmpfs",
+        MountFlags::NOSUID | MountFlags::NODEV,
+        data.as_deref(),
+    )?;
+    Ok(())
+}
+
+/// Bind-mounts the file or directory behind `source` at `target`. Going through the
+/// descriptor binds exactly what was opened, whatever happens to its path meanwhile.
+pub(crate) fn bind_mount(source: &OwnedFd, target: &Path) -> io::Result<()> {
+    rustix::mount::mount_bind(descriptor_path(source), target)?;
+    Ok(())
+}
+
+fn descriptor_path(descriptor: &OwnedFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", descriptor.as_raw_fd()))
+}
+
+/// Whether the descriptor refers to a directory.
+pub(crate) fn is_directory(descriptor: &OwnedFd) -> io::Result<bool> {
+    Ok(std::fs::metadata(descriptor_path(descriptor))?.is_dir())
+}
+
+fn unescape_mount_path(field: &str) -> PathBuf {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let octal = bytes
+            .get(index + 1..index + 4)
+            .filter(|_| bytes[index] == b'\\')
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        if let Some(byte) = octal {
+            out.push(byte);
+            index += 4;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// The mount points at or below `dir` according to a mount table in the format of
+/// `/proc/self/mountinfo`, deepest first.
+fn mount_points_below(mount_table: &str, dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = mount_table
+        .lines()
+        .filter_map(|line| line.split(' ').nth(4))
+        .map(unescape_mount_path)
+        .filter(|point| point.starts_with(dir))
+        .collect();
+    found.sort_by_key(|point| std::cmp::Reverse(point.components().count()));
+    found
+}
+
+/// Unmounts everything mounted at or below `dir`. After it returned without error
+/// nothing below `dir` reaches into another filesystem any more.
+pub(crate) fn unmount_below(dir: &Path) -> io::Result<()> {
+    let read = || std::fs::read_to_string("/proc/self/mountinfo");
+    for point in mount_points_below(&read()?, dir) {
+        rustix::mount::unmount(&point, UnmountFlags::DETACH)?;
+    }
+    match mount_points_below(&read()?, dir).first() {
+        Some(left) => Err(io::Error::other(format!(
+            "{} is still mounted",
+            left.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn open_in(root: &OwnedFd, path: &Path, flags: OFlags) -> io::Result<OwnedFd> {
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    Ok(rustix::fs::openat2(
+        root.as_fd(),
+        path,
+        flags | OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::IN_ROOT,
+    )?)
+}
+
+/// Opens `sub_path` below `root` such that no symbolic link, `..` or absolute component
+/// can lead out of `root`: the kernel resolves the whole path as if `root` were `/`.
+/// Missing directories are created. The descriptor stays valid for what it refers to
+/// even if the path is changed afterwards.
+pub(crate) fn open_beneath(root: &Path, sub_path: &Path) -> io::Result<OwnedFd> {
+    let root: OwnedFd = std::fs::File::open(root)?.into();
+    match open_in(&root, sub_path, OFlags::empty()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        other => return other,
+    }
+    let mut walked = PathBuf::new();
+    for component in sub_path.components() {
+        let Component::Normal(name) = component else {
+            walked.push(component);
+            continue;
+        };
+        let parent = open_in(&root, &walked, OFlags::DIRECTORY)?;
+        walked.push(name);
+        if matches!(open_in(&root, &walked, OFlags::empty()), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            match rustix::fs::mkdirat(parent.as_fd(), name, Mode::from_raw_mode(0o750)) {
+                Err(rustix::io::Errno::EXIST) | Ok(()) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    open_in(&root, sub_path, OFlags::empty())
+}
+
+/// Gives everything in `dir` to the group `gid` and lets that group use it: read, and
+/// write unless `read_only`; directories keep new files in the group.
+pub(crate) fn set_group_ownership(dir: &Path, gid: u32, read_only: bool) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(dir)?;
+    lchown(dir, None, Some(gid))?;
+    if metadata.is_symlink() {
+        return Ok(());
+    }
+    let mode = metadata.permissions().mode() & 0o7777;
+    let group = if read_only { 0o040 } else { 0o060 };
+    if metadata.is_dir() {
+        std::fs::set_permissions(dir, PermissionsExt::from_mode(mode | group | 0o2010))?;
+        for entry in std::fs::read_dir(dir)? {
+            set_group_ownership(&entry?.path(), gid, read_only)?;
+        }
+    } else {
+        std::fs::set_permissions(dir, PermissionsExt::from_mode(mode | group))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("v8s-node-sys-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn target(descriptor: &OwnedFd) -> PathBuf {
+        std::fs::read_link(descriptor_path(descriptor)).unwrap()
+    }
+
+    #[test]
+    fn sub_paths_cannot_leave_the_volume() {
+        let base = temp("beneath");
+        let volume = base.join("volume");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(volume.join("data/inner")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "x").unwrap();
+        symlink(&outside, volume.join("escape-absolute")).unwrap();
+        symlink("../outside", volume.join("escape-relative")).unwrap();
+        symlink("data/inner", volume.join("inside")).unwrap();
+        symlink("/data", volume.join("rooted")).unwrap();
+        let volume = volume.canonicalize().unwrap();
+
+        let cases = [
+            "data",
+            "data/inner",
+            "inside",
+            "rooted/inner",
+            "escape-absolute",
+            "escape-relative/secret",
+            "../outside",
+            "data/../../outside/secret",
+            "/data",
+            "new/nested/dir",
+        ];
+        for sub_path in cases {
+            match open_beneath(&volume, Path::new(sub_path)) {
+                Ok(opened) => {
+                    let resolved = target(&opened);
+                    assert!(
+                        resolved.starts_with(&volume),
+                        "{sub_path} resolved to {}",
+                        resolved.display()
+                    );
+                }
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound, "{sub_path}"),
+            }
+        }
+        assert_eq!(
+            target(&open_beneath(&volume, Path::new("inside")).unwrap()),
+            volume.join("data/inner")
+        );
+        assert_eq!(
+            target(&open_beneath(&volume, Path::new("rooted/inner")).unwrap()),
+            volume.join("data/inner")
+        );
+        assert!(volume.join("new/nested/dir").is_dir());
+        assert!(!outside.join("nested").exists());
+        // Creating below a link that points outside creates inside the volume instead.
+        let created = open_beneath(&volume, Path::new("escape-relative/made")).unwrap();
+        assert!(target(&created).starts_with(&volume));
+        assert!(!outside.join("made").exists());
+        assert!(is_directory(&created).unwrap());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn mount_points_are_found_deepest_first() {
+        let table = "\
+36 35 98:0 / /var/lib/v/pods/u1/volumes/a rw - tmpfs tmpfs rw
+37 35 98:0 / /var/lib/v/pods/u1/volumes/a/b\\040c rw - tmpfs tmpfs rw
+38 35 98:0 / /var/lib/v/pods/u10/volumes/x rw - tmpfs tmpfs rw
+39 35 98:0 / /proc rw - proc proc rw
+";
+        assert_eq!(
+            mount_points_below(table, Path::new("/var/lib/v/pods/u1")),
+            [
+                PathBuf::from("/var/lib/v/pods/u1/volumes/a/b c"),
+                PathBuf::from("/var/lib/v/pods/u1/volumes/a"),
+            ]
+        );
+    }
+
+    #[test]
+    fn group_ownership_opens_files_to_the_group() {
+        let dir = temp("group");
+        std::fs::write(dir.join("file"), "x").unwrap();
+        std::fs::set_permissions(dir.join("file"), PermissionsExt::from_mode(0o600)).unwrap();
+        // The process's own group needs no privilege.
+        let gid = rustix::process::getegid().as_raw();
+        set_group_ownership(&dir, gid, false).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&dir.join("file")), 0o660);
+        assert_eq!(mode(&dir) & 0o2070, 0o2070);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

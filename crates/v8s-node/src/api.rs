@@ -12,6 +12,17 @@ use v8s_api::status::Status;
 pub(crate) const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
 pub(crate) const EVENTS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "events");
+pub(crate) const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
+pub(crate) const CONFIGMAPS: GroupVersionResource =
+    GroupVersionResource::from_static("", "v1", "configmaps");
+pub(crate) const SECRETS: GroupVersionResource =
+    GroupVersionResource::from_static("", "v1", "secrets");
+pub(crate) const SERVICE_ACCOUNTS: GroupVersionResource =
+    GroupVersionResource::from_static("", "v1", "serviceaccounts");
+pub(crate) const SERVICES: GroupVersionResource =
+    GroupVersionResource::from_static("", "v1", "services");
+pub(crate) const RUNTIME_CLASSES: GroupVersionResource =
+    GroupVersionResource::from_static("node.k8s.io", "v1", "runtimeclasses");
 pub(crate) const LEASES: GroupVersionResource =
     GroupVersionResource::from_static("coordination.k8s.io", "v1", "leases");
 

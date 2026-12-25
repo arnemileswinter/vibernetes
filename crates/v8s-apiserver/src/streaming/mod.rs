@@ -41,6 +41,7 @@ use v8s_crypto::tls::{
 
 use self::location::{Backend, Objects};
 use self::proxy::{Forward, Transport};
+use crate::audit::Audited;
 use crate::authn::UserInfo;
 use crate::authz::{Attributes, Authorizer, forbidden_message};
 use crate::egress::Dialer;
@@ -486,23 +487,24 @@ impl Streaming {
     ///
     /// # Errors
     /// The `Status` the client gets instead of a connection.
-    pub async fn connect(
+    pub(crate) async fn connect(
         &self,
         parts: &Parts,
         body: Incoming,
         info: &RequestInfo,
         user: &UserInfo,
         authorizer: &dyn Authorizer,
-        connection: Arc<ConnectionInfo>,
+        hold: (Arc<ConnectionInfo>, Option<Audited>),
     ) -> Result<Response<Body>, Status> {
         let caller = Caller {
             info,
             user,
             authorizer,
-            remote: connection.remote_addr.ip(),
+            remote: hold.0.remote_addr.ip(),
         };
-        // The connection counts against the server's limit for as long as it is held.
-        self.answer(parts, body, &caller, connection).await
+        // For as long as it is held, the connection counts against the server's limit
+        // and the request is not over for the audit log.
+        self.answer(parts, body, &caller, hold).await
     }
 
     async fn answer(

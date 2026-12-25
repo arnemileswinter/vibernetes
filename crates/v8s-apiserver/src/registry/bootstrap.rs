@@ -1,5 +1,6 @@
-//! Objects every cluster has from the start. Reconciled at each start; creation is
-//! idempotent, so several servers may run it at once.
+//! Objects every cluster has from the start. Reconciled at each start: what is missing is
+//! created, and rules and subjects missing from the default RBAC policy are added back.
+//! Every step is idempotent, so several servers may run it at once.
 
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::status::Status;
@@ -9,6 +10,9 @@ use crate::authz::bootstrap_policy::{self, ADMIN_CLUSTER_ROLE_BINDING};
 use crate::authz::rbac::API_GROUP as GROUP;
 
 use super::{Registry, UserInfo, WriteOptions, system_user};
+
+/// Set to `false` on an RBAC object, it keeps the object as its administrator left it.
+const AUTOUPDATE: &str = "/metadata/annotations/rbac.authorization.kubernetes.io~1autoupdate";
 
 const NAMESPACES: [&str; 4] = ["default", "kube-system", "kube-public", "kube-node-lease"];
 
@@ -20,7 +24,8 @@ pub struct BootstrapError {
 }
 
 impl Registry {
-    /// Creates what is missing of the default namespaces and of the default RBAC policy.
+    /// Creates what is missing of the default namespaces and of the default RBAC policy, and
+    /// completes the policy objects that lost rules or subjects.
     ///
     /// # Errors
     /// When an object cannot be written.
@@ -29,8 +34,8 @@ impl Registry {
         let namespaces =
             ResourceScope::all(GroupVersionResource::from_static("", "v1", "namespaces"));
         for name in NAMESPACES {
-            let body = format!(r#"{{"metadata":{{"name":"{name}"}}}}"#);
-            self.ensure(&user, &namespaces, body.as_bytes())
+            let namespace = serde_json::json!({"metadata": {"name": name}});
+            self.ensure(&user, &namespaces, &namespace)
                 .await
                 .map_err(|status| BootstrapError {
                     what: format!("namespace {name}"),
@@ -61,8 +66,7 @@ impl Registry {
                     gvr: rbac(resource),
                     namespace: namespace.map(Into::into),
                 };
-                let body = serde_json::to_vec(object).unwrap_or_default();
-                self.ensure(&user, &scope, &body)
+                self.ensure(&user, &scope, object)
                     .await
                     .map_err(|status| BootstrapError {
                         what: format!("default RBAC policy, {resource}"),
@@ -77,15 +81,48 @@ impl Registry {
         &self,
         user: &UserInfo,
         scope: &ResourceScope,
-        body: &[u8],
+        expected: &Value,
     ) -> Result<(), Status> {
-        match self
-            .create(user, scope, body, &WriteOptions::default())
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(status) if status.is_already_exists() => Ok(()),
-            Err(status) => Err(status),
+        let options = WriteOptions::default();
+        let body = serde_json::to_vec(expected).map_err(Status::internal_error)?;
+        match self.create(user, scope, &body, &options).await {
+            Ok(_) => return Ok(()),
+            Err(status) if status.is_already_exists() => {}
+            Err(status) => return Err(status),
+        }
+        let name = expected.pointer("/metadata/name").and_then(Value::as_str);
+        let target = scope.object(name.unwrap_or_default());
+        let mut live: Value =
+            serde_json::from_slice(&self.get(&target)?).map_err(Status::internal_error)?;
+        if live.pointer(AUTOUPDATE).and_then(Value::as_str) == Some("false") {
+            return Ok(());
+        }
+        let mut changed = false;
+        for list in ["rules", "subjects"] {
+            let wanted = expected.get(list).and_then(Value::as_array);
+            let present = live.get(list).and_then(Value::as_array);
+            let missing: Vec<Value> = wanted
+                .into_iter()
+                .flatten()
+                .filter(|entry| !present.is_some_and(|present| present.contains(entry)))
+                .cloned()
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let mut entries = present.cloned().unwrap_or_default();
+            entries.extend(missing);
+            live[list] = entries.into();
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        let body = serde_json::to_vec(&live).map_err(Status::internal_error)?;
+        match self.update(user, &target, &body, &options).await {
+            // Another server completed the object first.
+            Err(status) if status.is_conflict() => Ok(()),
+            other => other.map(|_| ()),
         }
     }
 }

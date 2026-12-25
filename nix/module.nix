@@ -1005,6 +1005,8 @@ in
             bin_dirs = [ "${pkgs.cni-plugins}/bin" ];
             conf_dir = cniConfDir;
           };
+          # containerd leaves the huge page limits of containers out by default.
+          disable_hugetlb_controller = false;
         };
       };
     };

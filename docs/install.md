@@ -17,13 +17,13 @@ Every machine, server or agent, runs a node unless the server has
 | What | Detail |
 | --- | --- |
 | Architecture | x86-64 (baseline, no x86-64-v2) or aarch64 |
-| Service manager | systemd. The unit needs `Delegate=true` and `KillMode=process`; the agent calls `systemctl is-system-running` when it stops |
+| Service manager | systemd. The unit needs `Delegate=true` and `KillMode=process`; the agent has systemd make the slices of pods and asks it whether the machine goes down, as root on `/run/systemd/private` |
 | cgroups | cgroup v2 at `/sys/fs/cgroup`, systemd cgroup driver in the runtime (`SystemdCgroup = true`) |
 | Kernel modules | `overlay`, `nf_tables`, `nf_conntrack`, `nf_nat`, `wireguard`, `veth`; for pods with bandwidth annotations also `ifb`, `sch_tbf`, `sch_ingress`, `cls_u32` and `act_mirred`, which the kernel loads on demand |
 | sysctl | `net.ipv4.ip_forward=1`, `vm.overcommit_memory=1` |
 | Container runtime | containerd serving CRI `runtime.v1` on `/run/containerd/containerd.sock` (`--cri-socket` names another path), with crun as the OCI runtime |
 | CNI plugins | `ptp`, `host-local` and `bandwidth` (the configuration the agent writes, CNI spec 1.0.0) and `loopback` (containerd, unless it runs with `use_internal_loopback`), executable in a directory that containerd's `bin_dirs` names. All of them are needed whatever the pods ask for: the agent looks when it starts and every 30 s, and while one is missing the node is NotReady with a reason that names it and the directories. The NixOS module provides them |
-| On `PATH` of the unit | `nft` (nftables), `mount` (util-linux), `systemctl` |
+| On `PATH` of the unit | `nft` (nftables), `mount` (util-linux) |
 | For `iscsi` and `fc` volumes, also on `PATH` | `blkid`, `blockdev` and `fsck` (util-linux), `mkfs.<type>` and `fsck.<type>` of the filesystems in use, `iscsiadm` with a running `iscsid` (open-iscsi) for `iscsi`, its records in `/var/lib/iscsi` or `/etc/iscsi` if volumes use CHAP, `multipath` with a running `multipathd` where disks have several paths. The module adds them from `services.openiscsi`, `services.multipath` and `boot.supportedFilesystems` |
 | User | root |
 
@@ -37,6 +37,9 @@ containerd reads the CNI configuration from a directory the agent writes to,
 
 ```toml
 version = 4
+
+[plugins."io.containerd.cri.v1.runtime"]
+disable_hugetlb_controller = false
 
 [plugins."io.containerd.cri.v1.runtime".containerd]
 default_runtime_name = "crun"
@@ -52,6 +55,11 @@ SystemdCgroup = true
 bin_dirs = ["/opt/cni/bin"]
 conf_dir = "/var/lib/vibernetes/cni/net.d"
 ```
+
+By default containerd leaves out the limits on huge pages, and a container may
+use more than it asks for. With `disable_hugetlb_controller = false` it sets
+them, and only logs a warning for each container where the kernel has no
+`hugetlb` controller.
 
 The systemd unit for other distributions is `dist/vibernetes.service`; it
 reads `V8S_ROLE` and `V8S_FLAGS` from `/etc/vibernetes/env`
@@ -1073,7 +1081,8 @@ a node yet.
    agent would start again what the next step stops.
 2. `vibernetes uninstall`, as root, with the container runtime running and
    `nft` on the search path. It stops and removes every pod sandbox and
-   container of the runtime, unmounts everything below `/var/lib/kubelet`,
+   container of the runtime, removes `kubepods.slice` with all below it, killing
+   what still runs there, unmounts everything below `/var/lib/kubelet`,
    removes the interface `v8s-wg`, the nftables tables `v8s-node`, `v8s-policy`
    and `v8s-proxy`, and the CNI configuration. It tries every step, lists what
    failed and exits with an error then; run it again.

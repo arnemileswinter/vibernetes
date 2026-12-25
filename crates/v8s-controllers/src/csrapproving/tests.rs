@@ -49,6 +49,31 @@ async fn approval(h: &Harness, name: &str) -> Option<String> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_bootstrapper_is_denied_the_identity_of_a_registered_node() {
+    let h = start();
+    grant(&h, &[(BOOTSTRAPPER, "nodeclient")]);
+    h.create(&crate::framework::resource::NODES, "", &node("n1", &[]))
+        .await;
+    h.settle().await;
+    let request = csr(
+        "node-csr-taken",
+        KUBE_APISERVER_CLIENT_KUBELET,
+        BOOTSTRAPPER,
+        BOOTSTRAPPERS,
+        &node_request("n1"),
+        CLIENT_USAGES,
+    );
+    h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    h.settle().await;
+    let stored: CertificateSigningRequest =
+        h.get(&CERTIFICATE_SIGNING_REQUESTS, "", "node-csr-taken").await;
+    let conditions = certificates::conditions(&stored);
+    assert_eq!(conditions.len(), 1, "{conditions:?}");
+    assert_eq!(conditions[0].type_, "Denied");
+    assert_eq!(conditions[0].reason.as_deref(), Some("NodeExists"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_bootstrapper_gets_a_node_client_certificate_approved() {
     let h = start();
     let asked = grant(&h, &[(BOOTSTRAPPER, "nodeclient")]);

@@ -250,9 +250,19 @@ impl CsrApprovingController {
     }
 
     async fn approve(&self, cached: &Object, message: &str) -> Result<(), Error> {
+        self.decide(cached, APPROVED, "AutoApproved", message).await
+    }
+
+    async fn decide(
+        &self,
+        cached: &Object,
+        decision: &str,
+        reason: &str,
+        message: &str,
+    ) -> Result<(), Error> {
         let mut body: Value = cached.decode()?;
         let condition = json!({
-            "type": APPROVED, "status": "True", "reason": "AutoApproved", "message": message,
+            "type": decision, "status": "True", "reason": reason, "message": message,
         });
         match body["status"]["conditions"].as_array_mut() {
             Some(conditions) => conditions.push(condition),
@@ -299,6 +309,19 @@ impl CsrApprovingController {
                                    SubjectAccessReview.";
                     return self.approve(&cached, message).await;
                 }
+            }
+            // Whoever is not the node itself gets the identity of a new node only. The
+            // name of a registered node is that node's: with it come its pods' secrets.
+            let node = request
+                .common_name
+                .strip_prefix(NODE_USER_PREFIX)
+                .unwrap_or_default();
+            if self.nodes.list().iter().any(|n| *n.meta.name == *node) {
+                let message = format!(
+                    "Node {node:?} is registered: only the node itself renews its certificate. \
+                     Delete the Node to let another machine join under its name."
+                );
+                return self.decide(&cached, DENIED, "NodeExists", &message).await;
             }
             tried.push("nodeclient");
             if self.is_authorized(&csr, "nodeclient").await? {

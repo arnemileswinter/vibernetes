@@ -44,7 +44,7 @@ The control loops and the server's own parts call the API in process. Each call 
 | Scheduler | user `system:kube-scheduler` | upstream's `system:kube-scheduler` and `system:volume-scheduler` |
 | `kubernetes` Service reconciler | user `system:apiserver` | Roles `vibernetes:kubernetes-service` in `default` and `kube-system` |
 | Join token of `--token-file` | user `vibernetes:join-token` | Role `vibernetes:join-token` in `kube-system` |
-| Cluster DNS addon and node settings | user `vibernetes:addons` | ClusterRole and Role `vibernetes:addons` |
+| Cluster DNS addon and node settings | user `vibernetes:addons` | ClusterRole and Role `vibernetes:addons`: its workload objects by name, no RBAC objects |
 | A server's own node agent | `system:node:<name>` | node authorizer, as any node |
 
 - **Beyond upstream.** Where a controller here uses a verb upstream's role lacks, the rule is in a ClusterRole `vibernetes:controller:<name>`: approving kubelet serving certificates, `patch` on Deployments, `get` on Pods for the workload controllers and pod garbage collection, `patch` on PersistentVolumeClaims for StatefulSets.

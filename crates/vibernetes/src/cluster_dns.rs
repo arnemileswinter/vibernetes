@@ -69,10 +69,6 @@ fn core(resource: &'static str) -> GroupVersionResource {
     GroupVersionResource::from_static("", "v1", resource)
 }
 
-fn rbac(resource: &'static str) -> GroupVersionResource {
-    GroupVersionResource::from_static("rbac.authorization.k8s.io", "v1", resource)
-}
-
 fn in_namespace(gvr: GroupVersionResource, name: &str) -> ResourceRef {
     ResourceRef::namespaced(gvr, NAMESPACE, name)
 }
@@ -98,7 +94,7 @@ fn priority_classes() -> Vec<(ResourceRef, Value)> {
     .collect()
 }
 
-/// The settings as nodes read them, and the right of every node to do so.
+/// The settings as nodes read them. The default policy lets every node do so.
 fn node_settings(settings: &Settings) -> Vec<(ResourceRef, Value)> {
     let configuration = json!({
         "apiVersion": "kubelet.config.k8s.io/v1beta1",
@@ -106,50 +102,15 @@ fn node_settings(settings: &Settings) -> Vec<(ResourceRef, Value)> {
         "clusterDNS": [settings.address.to_string()],
         "clusterDomain": settings.domain,
     });
-    let role = "vibernetes:kubelet-config";
-    vec![
-        (
-            in_namespace(core("configmaps"), NODE_SETTINGS),
-            json!({
-                "apiVersion": "v1",
-                "kind": "ConfigMap",
-                "metadata": {"name": NODE_SETTINGS, "namespace": NAMESPACE},
-                "data": {NODE_SETTINGS_KEY: configuration.to_string()},
-            }),
-        ),
-        (
-            in_namespace(rbac("roles"), role),
-            json!({
-                "apiVersion": "rbac.authorization.k8s.io/v1",
-                "kind": "Role",
-                "metadata": {"name": role, "namespace": NAMESPACE},
-                "rules": [{
-                    "apiGroups": [""],
-                    "resources": ["configmaps"],
-                    "resourceNames": [NODE_SETTINGS],
-                    "verbs": ["get"],
-                }],
-            }),
-        ),
-        (
-            in_namespace(rbac("rolebindings"), role),
-            json!({
-                "apiVersion": "rbac.authorization.k8s.io/v1",
-                "kind": "RoleBinding",
-                "metadata": {"name": role, "namespace": NAMESPACE},
-                "roleRef": {
-                    "apiGroup": "rbac.authorization.k8s.io",
-                    "kind": "Role",
-                    "name": role,
-                },
-                "subjects": [{
-                    "apiGroup": "rbac.authorization.k8s.io",
-                    "kind": "Group",
-                    "name": "system:nodes",
-                }],
-            }),
-        ),
-    ]
+    vec![(
+        in_namespace(core("configmaps"), NODE_SETTINGS),
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": NODE_SETTINGS, "namespace": NAMESPACE},
+            "data": {NODE_SETTINGS_KEY: configuration.to_string()},
+        }),
+    )]
 }
 
 /// CoreDNS as kubeadm deploys it. The number of replicas is left to whoever scales the
@@ -258,8 +219,6 @@ fn coredns(settings: &Settings, image: &str) -> Vec<(ResourceRef, Value)> {
             ],
         },
     });
-    let role = "system:coredns";
-    let cluster = |resource, name: &str| ResourceRef::cluster(rbac(resource), name);
     vec![
         (
             in_namespace(core("serviceaccounts"), "coredns"),
@@ -267,40 +226,6 @@ fn coredns(settings: &Settings, image: &str) -> Vec<(ResourceRef, Value)> {
                 "apiVersion": "v1",
                 "kind": "ServiceAccount",
                 "metadata": {"name": "coredns", "namespace": NAMESPACE},
-            }),
-        ),
-        (
-            cluster("clusterroles", role),
-            json!({
-                "apiVersion": "rbac.authorization.k8s.io/v1",
-                "kind": "ClusterRole",
-                "metadata": {"name": role},
-                "rules": [
-                    {
-                        "apiGroups": [""],
-                        "resources": ["endpoints", "services", "pods", "namespaces"],
-                        "verbs": ["list", "watch"],
-                    },
-                    {
-                        "apiGroups": ["discovery.k8s.io"],
-                        "resources": ["endpointslices"],
-                        "verbs": ["list", "watch"],
-                    },
-                ],
-            }),
-        ),
-        (
-            cluster("clusterrolebindings", role),
-            json!({
-                "apiVersion": "rbac.authorization.k8s.io/v1",
-                "kind": "ClusterRoleBinding",
-                "metadata": {"name": role},
-                "roleRef": {
-                    "apiGroup": "rbac.authorization.k8s.io",
-                    "kind": "ClusterRole",
-                    "name": role,
-                },
-                "subjects": [{"kind": "ServiceAccount", "name": "coredns", "namespace": NAMESPACE}],
             }),
         ),
         (
@@ -474,11 +399,7 @@ mod tests {
         let (target, config_map) = &objects[0];
         assert_eq!(target.name.as_str(), "kubelet-config");
         assert_eq!(parse(config_map), Some(settings()));
-        assert_eq!(
-            objects[1].1["rules"][0]["resourceNames"],
-            json!(["kubelet-config"])
-        );
-        assert_eq!(objects[2].1["subjects"][0]["name"], "system:nodes");
+        assert_eq!(objects.len(), 1);
         assert_eq!(parse(&json!({"data": {"kubelet": "{}"}})), None);
     }
 

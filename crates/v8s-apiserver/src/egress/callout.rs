@@ -70,7 +70,8 @@ impl Callout {
             host: host.to_owned(),
             port: authority.port_u16().unwrap_or(443),
             path: uri.path().trim_end_matches('/').to_owned(),
-            client: Client::presenting(trust, identity, server_name.unwrap_or(host))?,
+            client: Client::presenting(trust, identity, server_name.unwrap_or(host))?
+                .with_authority(authority.as_str().to_owned()),
             timeout,
         })
     }

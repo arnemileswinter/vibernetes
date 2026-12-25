@@ -447,6 +447,53 @@ async fn delete_removes_at_once_without_finalizers() {
 }
 
 #[tokio::test]
+async fn delete_with_a_grace_period_waits_for_the_final_deletion() {
+    let client = FakeClient::new();
+    client.set_now(Time::from_unix(500));
+    let target = pod("default", "a");
+    create_pod(&client, "a", json!({})).await;
+    let graceful = |seconds| DeleteOptions {
+        grace_period_seconds: Some(seconds),
+        ..DeleteOptions::default()
+    };
+
+    let pending = client
+        .delete(&target, &graceful(30))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.meta.deletion_timestamp, Some(Time::from_unix(530)));
+    assert_eq!(pending.meta.deletion_grace_period_seconds, Some(30));
+
+    client.set_now(Time::from_unix(510));
+    let same = client
+        .delete(&target, &graceful(60))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(same, pending);
+    let same = client
+        .delete(&target, &DeleteOptions::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(same, pending);
+
+    let shorter = client.delete(&target, &graceful(5)).await.unwrap().unwrap();
+    assert_eq!(shorter.meta.deletion_timestamp, Some(Time::from_unix(515)));
+    assert_eq!(shorter.meta.deletion_grace_period_seconds, Some(5));
+
+    assert!(
+        client
+            .delete(&target, &graceful(0))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(client.get(&target).await.unwrap_err().is_not_found());
+}
+
+#[tokio::test]
 async fn delete_waits_for_finalizers() {
     let client = FakeClient::new();
     client.set_now(Time::from_unix(500));

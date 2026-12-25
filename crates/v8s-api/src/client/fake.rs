@@ -222,6 +222,13 @@ fn metadata_str<'a>(object: &'a Value, key: &str) -> &'a str {
         .unwrap_or_default()
 }
 
+fn grace_period(object: &Value) -> i64 {
+    object
+        .pointer("/metadata/deletionGracePeriodSeconds")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+}
+
 fn finalizers(object: &Value) -> Vec<String> {
     object
         .get("metadata")
@@ -365,7 +372,7 @@ impl State {
     /// it is marked for deletion and the last finalizer is gone.
     fn settle(&mut self, key: Key, new: &Value) -> Result<Option<Object>> {
         let deleting = !metadata_str(new, "deletionTimestamp").is_empty();
-        if deleting && finalizers(new).is_empty() {
+        if deleting && finalizers(new).is_empty() && grace_period(new) == 0 {
             self.remove(key, new)?;
             return Ok(None);
         }
@@ -571,8 +578,14 @@ impl State {
                 .map_err(|e| bad_object(&e))?
                 .insert("finalizers".to_owned(), finalizers.into());
         }
-        if object.meta.deletion_timestamp.is_none() {
-            meta::set_deletion(&mut value, Some(self.now), Some(0)).map_err(|e| bad_object(&e))?;
+        // A deletion with a grace period leaves the object, marked, to whoever ends it
+        // with a deletion without one; a later deletion can only shorten the period.
+        let asked = options.grace_period_seconds.map(|seconds| seconds.max(0));
+        let shorter = asked.is_some_and(|seconds| seconds < grace_period(&value));
+        if object.meta.deletion_timestamp.is_none() || shorter {
+            let grace = asked.unwrap_or(0);
+            let time = Time::from_unix(self.now.unix().saturating_add(grace));
+            meta::set_deletion(&mut value, Some(time), Some(grace)).map_err(|e| bad_object(&e))?;
         }
         self.settle(key, &value)
     }

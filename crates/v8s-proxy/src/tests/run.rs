@@ -390,7 +390,7 @@ async fn failures_escalate_from_differences_to_rewrite_to_replacement() {
             .scripts()
             .pop()
             .unwrap()
-            .starts_with("add table ip v8s-proxy\nflush table")
+            .starts_with("add table ip v8s-proxy\nadd chain")
     );
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert!(harness.scripts().pop().unwrap().contains("delete table"));
@@ -421,7 +421,7 @@ async fn rewrites_everything_every_hour() {
     tokio::time::sleep(Duration::from_secs(3601)).await;
     let scripts = harness.scripts();
     assert_eq!(scripts.len(), 2);
-    assert!(scripts[1].starts_with("add table ip v8s-proxy\nflush table ip v8s-proxy\n"));
+    assert!(scripts[1].starts_with("add table ip v8s-proxy\nadd chain ip v8s-proxy "));
     assert_eq!(harness.status.metrics().sync_full_proxy_rules_count, 2);
     harness.stop().await;
 }

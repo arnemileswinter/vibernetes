@@ -1,24 +1,28 @@
 //! The proxy's loop: follow the API, keep the kernel's tables in step.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use v8s_api::client::{Client, ListWatch, ListWatchEvent, ListWatchOptions};
+use v8s_api::client::{Client, ListWatch, ListWatchEvent, ListWatchOptions, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
+use v8s_api::time::MicroTime;
 
-use crate::cache::State;
+use crate::cache::{ServiceName, State};
 use crate::conntrack::{self, Conntrack, Frontends, Netlink};
 use crate::healthcheck::HealthChecks;
 use crate::nft::{Nft, NftCommand, NftError};
 use crate::plan::{self, Dataplane, Plan};
 use crate::ruleset::{Cidr, Family, Name, Op, Ruleset};
 use crate::status::Status;
-use crate::transaction::transaction;
+use crate::transaction::{replace, rewrite, transaction};
 
 /// Set to `true` to stop the proxy.
 pub type Shutdown = watch::Receiver<bool>;
@@ -39,6 +43,8 @@ const PROXIED: &str = "!service.kubernetes.io/service-proxy-name,!service.kubern
 const SERVICES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "services");
 const SLICES: GroupVersionResource =
     GroupVersionResource::from_static("discovery.k8s.io", "v1", "endpointslices");
+const EVENTS: GroupVersionResource =
+    GroupVersionResource::from_static("events.k8s.io", "v1", "events");
 const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
 const SERVICE_CIDRS: GroupVersionResource =
     GroupVersionResource::from_static("networking.k8s.io", "v1", "servicecidrs");
@@ -218,6 +224,8 @@ struct FamilyState {
     stale_chains: BTreeMap<Name, Instant>,
     last_full_sync: Instant,
     force_full_sync: bool,
+    /// Whether a table of unknown content is to be rewritten in place, not replaced.
+    adopt: bool,
     frontends: Option<Frontends>,
 }
 
@@ -228,6 +236,8 @@ struct Proxy {
     conntrack: Arc<dyn Conntrack>,
     health_checks: HealthChecks,
     status: Arc<Status>,
+    client: Arc<dyn Client>,
+    node_name: String,
 }
 
 impl Proxy {
@@ -295,20 +305,40 @@ impl Proxy {
         let full = family.applied.is_some()
             && (family.force_full_sync
                 || start.duration_since(family.last_full_sync) >= FULL_SYNC_PERIOD);
-        let everything = full || family.applied.is_none();
-        let tx = transaction(family.applied.as_ref(), &plan.ruleset, full);
-        if !tx.ops.is_empty()
-            && let Err(error) = nft.run(family_id, mark, &tx.ops).await
-        {
-            // A failed transaction changes nothing. Rewrite everything next; if that
-            // was already the attempt, replace the table.
-            if full {
-                family.applied = None;
-            } else {
-                family.force_full_sync = true;
+        // What an earlier proxy left is rewritten in place, so that clients stay with the
+        // endpoints their affinity gave them; a table that cannot be is replaced.
+        let found = match &family.applied {
+            None if family.adopt => nft.existing(family_id).await,
+            _ => None,
+        };
+        let rewritten = match (&family.applied, &found) {
+            (Some(applied), _) if full => rewrite(&applied.into(), &plan.ruleset),
+            (None, Some(found)) => rewrite(&found.into(), &plan.ruleset),
+            _ => None,
+        };
+        let in_place = rewritten.is_some();
+        let everything = in_place || family.applied.is_none();
+        let tx = match (rewritten, &family.applied) {
+            (Some(tx), _) => tx,
+            (None, Some(applied)) => transaction(Some(applied), &plan.ruleset, false),
+            (None, None) => replace(&plan.ruleset),
+        };
+        for piece in tx.pieces(family_id, mark) {
+            if let Err(error) = nft.run(family_id, mark, piece).await {
+                // A piece that failed changed nothing, but earlier ones did. Write
+                // everything next; if that was already the attempt, replace the table.
+                if everything {
+                    family.applied = None;
+                    if in_place {
+                        family.adopt = false;
+                    }
+                } else {
+                    family.force_full_sync = true;
+                }
+                return Err(error);
             }
-            return Err(error);
         }
+        family.adopt = true;
         if family.applied.is_none() {
             family.stale_chains.clear();
         }
@@ -390,9 +420,57 @@ impl Proxy {
             }
         });
         if ok {
-            self.health_checks.sync(&health_checks).await;
+            for (service, port, error) in self.health_checks.sync(&health_checks).await {
+                let node = &self.node_name;
+                Self::report_health_check(&*self.client, node, &service, port, &error).await;
+            }
         }
         ok
+    }
+
+    /// Tells the service's owner, as upstream does, that load balancers get no answer
+    /// from this node.
+    async fn report_health_check(
+        client: &dyn Client,
+        node: &str,
+        service: &ServiceName,
+        port: u16,
+        error: &io::Error,
+    ) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let time = MicroTime::from_unix(
+            i64::try_from(now.as_secs()).unwrap_or(i64::MAX),
+            now.subsec_nanos(),
+        );
+        let event = serde_json::json!({
+            "apiVersion": "events.k8s.io/v1",
+            "kind": "Event",
+            "metadata": {
+                "namespace": &*service.namespace,
+                "name": format!("{}.{:x}", service.name, now.as_nanos()),
+            },
+            "regarding": {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "namespace": &*service.namespace,
+                "name": &*service.name,
+            },
+            "type": "Warning",
+            "reason": "FailedToStartServiceHealthcheck",
+            "action": "Listen",
+            "note": format!("node {node} failed to start the health check on port {port}: {error}"),
+            "eventTime": time.to_string(),
+            "reportingController": "vibernetes-proxy",
+            "reportingInstance": node,
+        });
+        let scope = ResourceScope::namespaced(EVENTS, &*service.namespace);
+        let body = Bytes::from(event.to_string());
+        let created = client.create(&scope, body, &WriteOptions::default()).await;
+        if let Err(status) = created {
+            tracing::warn!(?status, "cannot record the health check event");
+        }
     }
 
     async fn clean_conntrack(
@@ -453,6 +531,7 @@ pub(crate) async fn run_with(
                 stale_chains: BTreeMap::new(),
                 last_full_sync: now,
                 force_full_sync: false,
+                adopt: true,
                 frontends: None,
             })
             .collect(),
@@ -460,6 +539,8 @@ pub(crate) async fn run_with(
         conntrack,
         health_checks: HealthChecks::new(bind, Arc::clone(&status)),
         status,
+        client: Arc::clone(&client),
+        node_name: config.node_name.clone(),
     };
 
     let (sender, mut events) = mpsc::channel(EVENT_BUFFER);

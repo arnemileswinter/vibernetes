@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use v8s_api::client::BoxFuture;
 
-use crate::nft::{Nft, NftError};
-use crate::ruleset::{self, Family, Name, Op, Rule, Ruleset, Set, Stmt, Verdict, VerdictMap};
+use crate::nft::{Existing, Nft, NftError};
+use crate::ruleset::{self, Family, Name, Op, Ruleset, Set, SetKind, Verdict, VerdictMap};
 
 #[derive(Default)]
 pub struct Kernel {
@@ -19,27 +19,12 @@ pub struct Kernel {
     pub failures: usize,
 }
 
-fn chain_refs(rule: &Rule) -> impl Iterator<Item = &Name> {
-    rule.stmts.iter().flat_map(|stmt| match stmt {
-        Stmt::Jump(chain) | Stmt::Goto(chain) => std::slice::from_ref(chain),
-        Stmt::GotoRandom(chains) => chains.as_slice(),
-        _ => &[],
-    })
-}
-
-fn map_refs(rule: &Rule) -> impl Iterator<Item = &Name> {
-    rule.stmts.iter().filter_map(|stmt| match stmt {
-        Stmt::DispatchDest(map) | Stmt::DispatchPort(map) => Some(map),
-        _ => None,
-    })
-}
-
 fn chain_in_use(table: &Ruleset, name: &Name) -> bool {
     table
         .chains
         .values()
         .flat_map(|chain| &chain.rules)
-        .any(|rule| chain_refs(rule).any(|chain| chain == name))
+        .any(|rule| rule.chains().any(|chain| chain == name))
         || table
             .maps
             .values()
@@ -67,7 +52,6 @@ fn apply(
     let missing = |what: &str, name: &Name| format!("{what} {name} does not exist");
     match op {
         Op::AddTable | Op::DeleteTable => {}
-        Op::FlushTable => t.chains.values_mut().for_each(|chain| chain.rules.clear()),
         Op::AddChain(name, base) => {
             let chain = t
                 .chains
@@ -96,13 +80,13 @@ fn apply(
                 .ok_or_else(|| missing("chain", name))?;
         }
         Op::AddRule(name, rule) => {
-            if let Some(chain) = chain_refs(rule).find(|c| !t.chains.contains_key(*c)) {
+            if let Some(chain) = rule.chains().find(|c| !t.chains.contains_key(*c)) {
                 return Err(missing("chain", chain));
             }
             if let Some(set) = rule.sets().find(|s| !t.sets.contains_key(*s)) {
                 return Err(missing("set", set));
             }
-            if let Some(map) = map_refs(rule).find(|m| !t.maps.contains_key(*m)) {
+            if let Some(map) = rule.maps().find(|m| !t.maps.contains_key(*m)) {
                 return Err(missing("map", map));
             }
             t.chains
@@ -153,6 +137,17 @@ fn apply(
                 .ok_or_else(|| missing("map", name))?
                 .elements
                 .clear();
+        }
+        Op::DeleteMap(name) => {
+            let in_use = t
+                .chains
+                .values()
+                .flat_map(|chain| &chain.rules)
+                .any(|rule| rule.maps().any(|map| map == *name));
+            if in_use {
+                return Err(format!("map {name} is in use"));
+            }
+            t.maps.remove(*name).ok_or_else(|| missing("map", name))?;
         }
         Op::AddSetElements(name, keys) => {
             let set = t.sets.get_mut(*name).ok_or_else(|| missing("set", name))?;
@@ -233,6 +228,26 @@ impl Kernel {
 pub struct FakeNft(pub Arc<Mutex<Kernel>>);
 
 impl Nft for FakeNft {
+    fn existing(&mut self, family: Family) -> BoxFuture<'_, Option<Existing>> {
+        let kernel = self.0.lock().unwrap();
+        let existing = kernel.tables.get(&family).map(|table| Existing {
+            chains: table.chains.keys().cloned().collect(),
+            sets: table
+                .sets
+                .iter()
+                .map(|(name, set)| {
+                    let timeout = match set.kind {
+                        SetKind::Affinity { timeout_seconds } => Some(timeout_seconds),
+                        _ => None,
+                    };
+                    (name.clone(), timeout)
+                })
+                .collect(),
+            maps: table.maps.keys().cloned().collect(),
+        });
+        Box::pin(std::future::ready(existing))
+    }
+
     fn run<'a>(
         &'a mut self,
         family: Family,

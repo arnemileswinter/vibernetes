@@ -29,7 +29,7 @@ impl Family {
         }
     }
 
-    const fn nft(self) -> &'static str {
+    pub(crate) const fn nft(self) -> &'static str {
         match self {
             Self::V4 => "ip",
             Self::V6 => "ip6",
@@ -307,6 +307,23 @@ pub struct Rule {
 }
 
 impl Rule {
+    /// The chains this rule sends packets to.
+    pub fn chains(&self) -> impl Iterator<Item = &Name> {
+        self.stmts.iter().flat_map(|stmt| match stmt {
+            Stmt::Jump(chain) | Stmt::Goto(chain) => std::slice::from_ref(chain),
+            Stmt::GotoRandom(chains) => chains.as_slice(),
+            _ => &[],
+        })
+    }
+
+    /// The verdict maps this rule looks into.
+    pub fn maps(&self) -> impl Iterator<Item = &Name> {
+        self.stmts.iter().filter_map(|stmt| match stmt {
+            Stmt::DispatchDest(map) | Stmt::DispatchPort(map) => Some(map),
+            _ => None,
+        })
+    }
+
     /// The sets this rule looks into or writes to.
     pub fn sets(&self) -> impl Iterator<Item = &Name> {
         self.stmts.iter().filter_map(|stmt| match stmt {
@@ -451,8 +468,6 @@ impl Ruleset {
 pub enum Op<'a> {
     AddTable,
     DeleteTable,
-    /// Removes every rule of every chain; chains, sets and maps stay.
-    FlushTable,
     AddChain(&'a Name, Option<BaseChain>),
     FlushChain(&'a Name),
     DeleteChain(&'a Name),
@@ -462,6 +477,7 @@ pub enum Op<'a> {
     DeleteSet(&'a Name),
     AddMap(&'a Name, MapKind),
     FlushMap(&'a Name),
+    DeleteMap(&'a Name),
     AddSetElements(&'a Name, Vec<&'a Key>),
     DeleteSetElements(&'a Name, Vec<&'a Key>),
     AddMapElements(&'a Name, Vec<(&'a Key, &'a Entry)>),
@@ -497,7 +513,6 @@ impl Writer<'_> {
         match op {
             Op::AddTable => write!(self.out, "add table {ip} {TABLE}")?,
             Op::DeleteTable => write!(self.out, "delete table {ip} {TABLE}")?,
-            Op::FlushTable => write!(self.out, "flush table {ip} {TABLE}")?,
             Op::AddChain(name, None) => write!(self.out, "add chain {ip} {TABLE} {name}")?,
             Op::AddChain(name, Some(base)) => {
                 write!(self.out, "add chain {ip} {TABLE} {name} {base}")?;
@@ -541,6 +556,7 @@ impl Writer<'_> {
                 )?;
             }
             Op::FlushMap(name) => write!(self.out, "flush map {ip} {TABLE} {name}")?,
+            Op::DeleteMap(name) => write!(self.out, "delete map {ip} {TABLE} {name}")?,
             Op::AddSetElements(name, keys) => self.keys("add", name, keys)?,
             Op::DeleteSetElements(name, keys) | Op::DeleteMapElements(name, keys) => {
                 self.keys("delete", name, keys)?;

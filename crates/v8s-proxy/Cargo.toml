@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+bytes.workspace = true
 rustix = { workspace = true, features = ["net"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -17,7 +18,6 @@ v8s-api = { path = "../v8s-api" }
 v8s-metrics = { path = "../v8s-metrics" }
 
 [dev-dependencies]
-bytes.workspace = true
 tokio = { workspace = true, features = ["io-std", "test-util"] }
 
 [lints]

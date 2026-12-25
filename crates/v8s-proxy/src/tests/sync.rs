@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::kernel::Kernel;
-use crate::ruleset::{Op, Ruleset, SetKind};
-use crate::transaction::transaction;
+use crate::ruleset::{Key, Name, Op, Ruleset, SetKind};
+use crate::transaction::{replace, rewrite, transaction};
 
 #[derive(Default)]
 struct Synced {
@@ -334,7 +334,7 @@ fn a_full_rewrite_repairs_the_table_and_keeps_affinity_sets() {
     );
 
     let script = synced.sync_with(&fixture, true);
-    assert!(script.starts_with("add table ip v8s-proxy\nflush table ip v8s-proxy\n"));
+    assert!(script.starts_with("add table ip v8s-proxy\nadd chain ip v8s-proxy "));
     assert!(!script.contains("delete"), "{script}");
     assert!(
         !script.contains("flush set ip v8s-proxy affinity-"),
@@ -370,6 +370,163 @@ fn a_refused_transaction_changes_nothing() {
     );
     assert!(refused.is_err());
     assert_eq!(kernel.table(Family::V4), before);
+}
+
+fn reach(table: &Ruleset, service: usize) -> String {
+    let dst = std::net::SocketAddr::new(ip(&format!("172.30.0.{}", service + 1)), 80);
+    trace(table, &[ip(NODE_IP)], ip("10.99.0.1"), Protocol::Tcp, dst).0
+}
+
+#[test]
+fn a_rewrite_cut_anywhere_it_allows_never_leaves_a_service_half_written() {
+    let old = many(40, 3, None).plan().ruleset;
+    let mut after = many(39, 3, Some(17));
+    after
+        .state
+        .delete_slice(&slice("ns", "svc5", "http", 8080, json!([])));
+    let new = after.plan().ruleset;
+    let mut kernel = Kernel::default();
+    kernel.run(Family::V4, MARK, &replace(&old).ops).unwrap();
+
+    let tx = rewrite(&(&old).into(), &new).unwrap();
+    assert!(tx.cuts.len() > 50);
+    let mut start = 0;
+    for cut in tx.cuts.iter().copied().chain([tx.ops.len()]) {
+        if cut == start {
+            continue;
+        }
+        if let Err(error) = kernel.run(Family::V4, MARK, &tx.ops[start..cut]) {
+            panic!(
+                "kernel refused: {error}\n{}",
+                kernel.scripts.last().unwrap()
+            );
+        }
+        start = cut;
+        let table = &kernel.tables[&Family::V4];
+        for service in [0, 17, 38] {
+            let got = reach(table, service);
+            assert!(
+                got == reach(&old, service) || got == reach(&new, service),
+                "service {service} after {cut} commands: {got:?}"
+            );
+        }
+    }
+    assert_eq!(kernel.table(Family::V4), new);
+    assert_ne!(reach(&old, 17), reach(&new, 17));
+}
+
+#[test]
+fn large_transactions_go_in_pieces_the_kernel_takes() {
+    let desired = many(1000, 3, None).plan().ruleset;
+    let changed = many(1000, 3, Some(500)).plan().ruleset;
+    let mut kernel = Kernel::default();
+
+    let load = replace(&desired);
+    let pieces = load.pieces(Family::V4, MARK);
+    assert!(pieces.len() > 5, "{}", pieces.len());
+    assert_eq!(pieces.concat(), load.ops);
+    for piece in pieces {
+        let size = crate::ruleset::render(Family::V4, MARK, piece).len();
+        assert!(size <= 32 * 1024, "{size}");
+        kernel.run(Family::V4, MARK, piece).unwrap();
+    }
+    assert_eq!(kernel.table(Family::V4), desired);
+
+    let again = rewrite(&(&desired).into(), &changed).unwrap();
+    let pieces = again.pieces(Family::V4, MARK);
+    assert!(pieces.len() > 5, "{}", pieces.len());
+    for piece in pieces {
+        kernel.run(Family::V4, MARK, piece).unwrap();
+    }
+    assert_eq!(kernel.table(Family::V4), changed);
+
+    let small = transaction(Some(&changed), &desired, false);
+    assert_eq!(small.pieces(Family::V4, MARK).len(), 1);
+    assert!(
+        transaction(Some(&desired), &desired, false)
+            .pieces(Family::V4, MARK)
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_table_found_at_start_is_rewritten_around_its_affinity_sets() {
+    let sticky = |timeout: u32, more: bool| {
+        let mut services = vec![service(
+            "ns1",
+            "svc1",
+            spec(json!({
+                "sessionAffinity": "ClientIP",
+                "sessionAffinityConfig": { "clientIP": { "timeoutSeconds": timeout } },
+            })),
+            &[],
+        )];
+        let mut slices = vec![endpoints(&["10.180.0.1", "10.180.0.2"])];
+        if more {
+            services.push(service(
+                "ns1",
+                "gone",
+                json!({ "clusterIP": "172.30.0.77", "ports": [tcp("p80", 80, 0)] }),
+                &[],
+            ));
+            let endpoints = json!([endpoint("10.180.0.9", NODE)]);
+            slices.push(slice("ns1", "gone", "p80", 80, endpoints));
+        }
+        Fixture::new().with(&services, &slices)
+    };
+    let earlier = sticky(600, true).plan().ruleset;
+    let nft = crate::kernel::FakeNft::default();
+    let client = Key::Addr(ip("10.99.0.1"));
+    let affinity: Vec<Name> = earlier
+        .sets
+        .iter()
+        .filter(|(_, set)| matches!(set.kind, SetKind::Affinity { .. }))
+        .map(|(name, _)| name.clone())
+        .collect();
+    assert!(!affinity.is_empty());
+    {
+        let mut kernel = nft.0.lock().unwrap();
+        kernel
+            .run(Family::V4, MARK, &replace(&earlier).ops)
+            .unwrap();
+        for name in &affinity {
+            let table = kernel.tables.get_mut(&Family::V4).unwrap();
+            table.sets.get_mut(name).unwrap().elements.insert(client);
+        }
+    }
+
+    let found = crate::nft::Nft::existing(&mut nft.clone(), Family::V4)
+        .await
+        .unwrap();
+    let desired = sticky(600, false).plan().ruleset;
+    let tx = rewrite(&(&found).into(), &desired).unwrap();
+    assert!(!tx.ops.contains(&Op::DeleteTable));
+    assert!(!tx.stale_chains.is_empty());
+    {
+        let mut kernel = nft.0.lock().unwrap();
+        kernel.run(Family::V4, MARK, &tx.ops).unwrap();
+        let table = kernel.tables[&Family::V4].clone();
+        for name in &affinity {
+            assert!(table.sets[name].elements.contains(&client), "{name}");
+        }
+        let stale: Vec<Op<'_>> = tx.stale_chains.iter().map(Op::DeleteChain).collect();
+        kernel.run(Family::V4, MARK, &stale).unwrap();
+        let mut remembered = desired.clone();
+        for name in &affinity {
+            let set = remembered.sets.get_mut(name).unwrap();
+            set.elements.insert(client);
+        }
+        assert_eq!(kernel.table(Family::V4), remembered);
+    }
+
+    let redefined = sticky(700, false).plan().ruleset;
+    assert!(rewrite(&(&found).into(), &redefined).is_none());
+    let mut empty = crate::kernel::FakeNft::default();
+    assert!(
+        crate::nft::Nft::existing(&mut empty, Family::V4)
+            .await
+            .is_none()
+    );
 }
 
 fn resident_kib() -> usize {

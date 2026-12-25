@@ -14,7 +14,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use v8s_api::client::BoxFuture;
 
-use crate::ruleset::{self, Family, Op};
+use crate::ruleset::{self, Family, Name, Op};
 
 /// How much of nft's complaint is kept.
 const STDERR_MAX: usize = 2048;
@@ -27,7 +27,44 @@ pub enum NftError {
     Rejected(String),
 }
 
+/// What a table of an earlier proxy holds, by name: its chains, its sets with the timeout
+/// of their elements where they have one, and its maps.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Existing {
+    pub chains: Vec<Name>,
+    pub sets: Vec<(Name, Option<u32>)>,
+    pub maps: Vec<Name>,
+}
+
+impl Existing {
+    /// Reads the output of `nft -j list table`. `None` when it is not that, or names
+    /// something the proxy would never have named.
+    fn parse(json: &[u8]) -> Option<Self> {
+        let document: serde_json::Value = serde_json::from_slice(json).ok()?;
+        let mut existing = Self::default();
+        for item in document.get("nftables")?.as_array()? {
+            let name = |object: &serde_json::Value| Name::new(object.get("name")?.as_str()?);
+            if let Some(chain) = item.get("chain") {
+                existing.chains.push(name(chain)?);
+            } else if let Some(set) = item.get("set") {
+                let timeout = match set.get("timeout") {
+                    Some(timeout) => Some(u32::try_from(timeout.as_u64()?).ok()?),
+                    None => None,
+                };
+                existing.sets.push((name(set)?, timeout));
+            } else if let Some(map) = item.get("map") {
+                existing.maps.push(name(map)?);
+            }
+        }
+        Some(existing)
+    }
+}
+
 pub trait Nft: Send {
+    /// What the table of `family` holds, or `None` when there is no table to keep
+    /// anything of.
+    fn existing(&mut self, family: Family) -> BoxFuture<'_, Option<Existing>>;
+
     /// Applies `ops` to the table of `family` as one transaction.
     fn run<'a>(
         &'a mut self,
@@ -42,6 +79,23 @@ pub trait Nft: Send {
 pub struct NftCommand;
 
 impl Nft for NftCommand {
+    fn existing(&mut self, family: Family) -> BoxFuture<'_, Option<Existing>> {
+        Box::pin(async move {
+            let output = Command::new("nft")
+                .args(["-j", "list", "table", family.nft(), ruleset::TABLE])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await
+                .ok()?;
+            output
+                .status
+                .success()
+                .then(|| Existing::parse(&output.stdout))?
+        })
+    }
+
     fn run<'a>(
         &'a mut self,
         family: Family,
@@ -73,5 +127,44 @@ impl Nft for NftCommand {
                 .unwrap_or(stderr.len());
             Err(NftError::Rejected(stderr[..end].trim().to_owned()))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_names_of_a_listed_table() {
+        let listed = br#"{"nftables": [
+            {"metainfo": {"version": "1.1.3", "json_schema_version": 1}},
+            {"table": {"family": "ip", "name": "v8s-proxy", "handle": 3}},
+            {"chain": {"family": "ip", "table": "v8s-proxy", "name": "services", "handle": 1}},
+            {"chain": {"family": "ip", "table": "v8s-proxy", "name": "nat-prerouting", "handle": 2,
+                "type": "nat", "hook": "prerouting", "prio": -100, "policy": "accept"}},
+            {"set": {"family": "ip", "name": "affinity-ns/svc/tcp/p80", "table": "v8s-proxy",
+                "type": "ipv4_addr", "handle": 4, "flags": ["timeout", "dynamic"], "timeout": 10800,
+                "elem": [{"elem": {"val": "10.0.0.1", "expires": 9000}}]}},
+            {"set": {"family": "ip", "name": "cluster-ips", "table": "v8s-proxy", "type": "ipv4_addr", "handle": 5}},
+            {"map": {"family": "ip", "name": "service-ips", "table": "v8s-proxy", "handle": 6}},
+            {"rule": {"family": "ip", "table": "v8s-proxy", "chain": "services", "handle": 7, "expr": []}}
+        ]}"#;
+        let name = |text| Name::new(text).unwrap();
+        assert_eq!(
+            Existing::parse(listed),
+            Some(Existing {
+                chains: vec![name("services"), name("nat-prerouting")],
+                sets: vec![
+                    (name("affinity-ns/svc/tcp/p80"), Some(10800)),
+                    (name("cluster-ips"), None)
+                ],
+                maps: vec![name("service-ips")],
+            })
+        );
+        assert_eq!(Existing::parse(b"table ip v8s-proxy {}"), None);
+        assert_eq!(
+            Existing::parse(br#"{"nftables": [{"chain": {"name": "a; flush ruleset"}}]}"#),
+            None
+        );
     }
 }

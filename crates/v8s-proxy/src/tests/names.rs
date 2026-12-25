@@ -250,8 +250,8 @@ fn names_at_the_api_limits_fit() {
         &[],
     );
     let script = script(&empty);
-    let comment = script.split('"').nth(1).unwrap();
-    assert_eq!(comment.len(), 128);
+    let longest = script.split('"').skip(1).step_by(2).map(str::len).max();
+    assert_eq!(longest, Some(128));
 }
 
 #[test]

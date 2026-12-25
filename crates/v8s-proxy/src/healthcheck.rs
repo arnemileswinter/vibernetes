@@ -3,6 +3,7 @@
 //! where the answer is yes.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,6 +39,8 @@ pub struct HealthChecks {
     bind: IpAddr,
     status: Arc<Status>,
     responders: BTreeMap<ServiceName, Responder>,
+    /// Ports that could not be opened and have been reported.
+    refused: BTreeMap<ServiceName, u16>,
 }
 
 fn response(service: &ServiceName, local_endpoints: usize, proxy_healthy: bool) -> String {
@@ -111,15 +114,22 @@ impl HealthChecks {
             bind,
             status,
             responders: BTreeMap::new(),
+            refused: BTreeMap::new(),
         }
     }
 
     /// Opens, closes and updates responders to match `checks`. A port that cannot be
-    /// opened is tried again at the next call.
-    pub async fn sync(&mut self, checks: &BTreeMap<ServiceName, HealthCheck>) {
+    /// opened is tried again at the next call; the result names it the first time.
+    pub async fn sync(
+        &mut self,
+        checks: &BTreeMap<ServiceName, HealthCheck>,
+    ) -> Vec<(ServiceName, u16, io::Error)> {
+        let mut failures = Vec::new();
         self.responders.retain(|service, responder| {
             checks.get(service).map(|c| c.port) == Some(responder.port)
         });
+        self.refused
+            .retain(|service, port| checks.get(service).map(|c| c.port) == Some(*port));
         for (service, check) in checks {
             if let Some(responder) = self.responders.get(service) {
                 responder
@@ -137,9 +147,13 @@ impl HealthChecks {
                         %error,
                         "cannot open the health check node port"
                     );
+                    if self.refused.insert(service.clone(), check.port) != Some(check.port) {
+                        failures.push((service.clone(), check.port, error));
+                    }
                     continue;
                 }
             };
+            self.refused.remove(service);
             let local_endpoints = Arc::new(AtomicUsize::new(check.local_endpoints));
             let task = tokio::spawn(serve(
                 listener,
@@ -156,6 +170,7 @@ impl HealthChecks {
                 },
             );
         }
+        failures
     }
 
     #[cfg(test)]
@@ -239,6 +254,29 @@ mod tests {
 
         checks.sync(&BTreeMap::new()).await;
         assert!(checks.ports().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_port_that_cannot_be_opened_is_reported_once() {
+        let taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let mut checks = HealthChecks::new(Ipv4Addr::LOCALHOST.into(), Arc::new(Status::new()));
+        let service = ServiceName::new("ns", "svc");
+        let wanted = BTreeMap::from([(
+            service.clone(),
+            HealthCheck {
+                port,
+                local_endpoints: 1,
+            },
+        )]);
+        let failures = checks.sync(&wanted).await;
+        assert_eq!(failures.len(), 1);
+        assert_eq!((&failures[0].0, failures[0].1), (&service, port));
+        assert!(checks.sync(&wanted).await.is_empty());
+
+        drop(taken);
+        assert!(checks.sync(&wanted).await.is_empty());
+        assert_eq!(checks.ports(), [port]);
     }
 
     #[tokio::test(start_paused = true)]

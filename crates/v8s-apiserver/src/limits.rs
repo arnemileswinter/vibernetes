@@ -482,7 +482,8 @@ mod tests {
     /// Whether `name` gets a small body read within a second.
     async fn gets_through(limits: &RequestLimits, name: &str, vital: bool) -> bool {
         let account = account(limits, name, vital);
-        let read = account.read(&length(300), Full::new(Bytes::from(vec![b' '; 300])));
+        let headers = length(300);
+        let read = account.read(&headers, Full::new(Bytes::from(vec![b' '; 300])));
         let read = timeout(Duration::from_secs(1), read).await;
         read.is_ok_and(|read| read.is_ok())
     }

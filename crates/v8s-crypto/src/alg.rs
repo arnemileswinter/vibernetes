@@ -92,6 +92,31 @@ algorithms!(
 );
 
 algorithms!(
+    /// Key types generated on behalf of a workload that asks a signer for a certificate.
+    /// The tree never signs or verifies its own artefacts with them.
+    RequestKeyType, "request key", {
+        /// Ed25519.
+        Ed25519 => "ed25519",
+        /// ECDSA over P-256.
+        EcdsaP256 => "ecdsa-p256",
+        /// ECDSA over P-384.
+        EcdsaP384 => "ecdsa-p384",
+        /// ECDSA over P-521.
+        EcdsaP521 => "ecdsa-p521",
+        /// RSA with a 3072-bit modulus.
+        Rsa3072 => "rsa-3072",
+        /// RSA with a 4096-bit modulus.
+        Rsa4096 => "rsa-4096",
+        /// ML-DSA-44 (FIPS 204).
+        MlDsa44 => "ml-dsa-44",
+        /// ML-DSA-65 (FIPS 204).
+        MlDsa65 => "ml-dsa-65",
+        /// ML-DSA-87 (FIPS 204).
+        MlDsa87 => "ml-dsa-87",
+    }
+);
+
+algorithms!(
     /// TLS key exchange groups, identified by their IANA name.
     KeyExchange, "key exchange", {
         /// X25519 combined with ML-KEM-768.
@@ -141,6 +166,9 @@ mod tests {
         }
         for key in KeyType::ALL {
             assert_eq!(key.to_string().parse::<KeyType>().unwrap(), *key);
+        }
+        for key in RequestKeyType::ALL {
+            assert_eq!(key.id().parse::<RequestKeyType>().unwrap(), *key);
         }
         for group in KeyExchange::ALL {
             assert_eq!(group.id().parse::<KeyExchange>().unwrap(), *group);

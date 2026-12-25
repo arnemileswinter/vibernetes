@@ -7,6 +7,7 @@
 
 pub mod alg;
 pub mod cert;
+pub mod csr;
 pub mod ct;
 mod der;
 pub mod digest;

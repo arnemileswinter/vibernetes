@@ -5,18 +5,21 @@
 
 use std::sync::Arc;
 
-use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der, PublicKeyX509Der};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{
-    ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED,
-    ECDSA_P384_SHA384_FIXED_SIGNING, ED25519, EcdsaKeyPair, Ed25519KeyPair, KeyPair as _,
-    RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256, RsaKeyPair, UnparsedPublicKey,
+    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING,
+    ECDSA_P384_SHA384_ASN1_SIGNING, ECDSA_P384_SHA384_FIXED, ECDSA_P384_SHA384_FIXED_SIGNING,
+    ECDSA_P521_SHA512_ASN1_SIGNING, ED25519, EcdsaKeyPair, EcdsaSigningAlgorithm, Ed25519KeyPair,
+    KeyPair as _, ML_DSA_44_SIGNING, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair,
+    PqdsaSigningAlgorithm, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256, RsaKeyPair,
+    UnparsedPublicKey,
 };
 use aws_lc_rs::{agreement, digest, hkdf, rsa};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{cipher_suite, default_provider, kx_group};
 
-use crate::alg::{KeyExchange, KeyType};
+use crate::alg::{KeyExchange, KeyType, RequestKeyType};
 
 /// The operation failed, or the library cannot handle the key type.
 pub(crate) struct Failed;
@@ -141,6 +144,106 @@ pub(crate) fn verify(key_type: KeyType, bits: &[u8], message: &[u8], signature: 
         KeyType::MlDsa65 | KeyType::MlDsa87 => return false,
     }
     .is_ok()
+}
+
+/// A freshly generated request key: its PKCS#8 form, its `SubjectPublicKeyInfo`, and its
+/// signature over what `to_sign` makes of that public key. ECDSA signs with the hash of
+/// its curve's size and in ASN.1 form, RSA with PKCS#1 v1.5 and SHA-256.
+pub(crate) struct RequestKey {
+    pub pkcs8: Vec<u8>,
+    pub spki: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+pub(crate) fn generate_request_key(
+    key_type: RequestKeyType,
+    to_sign: &dyn Fn(&[u8]) -> Vec<u8>,
+) -> Result<RequestKey, Failed> {
+    let rng = SystemRandom::new();
+    let spki_of =
+        |key: &dyn AsDer<PublicKeyX509Der<'static>>| key.as_der().map(|der| der.as_ref().to_vec());
+    let ecdsa = |algorithm: &'static EcdsaSigningAlgorithm| {
+        let pair = EcdsaKeyPair::generate(algorithm)?;
+        let spki = spki_of(pair.public_key())?;
+        let signature = pair.sign(&rng, &to_sign(&spki))?.as_ref().to_vec();
+        Ok(RequestKey {
+            pkcs8: pair.to_pkcs8v1()?.as_ref().to_vec(),
+            spki,
+            signature,
+        })
+    };
+    let rsa = |size| {
+        let pair = RsaKeyPair::generate(size)?;
+        let spki = spki_of(pair.public_key())?;
+        let mut signature = vec![0u8; pair.public_modulus_len()];
+        pair.sign(&RSA_PKCS1_SHA256, &rng, &to_sign(&spki), &mut signature)?;
+        let pkcs8: Pkcs8V1Der<'_> = pair.as_der()?;
+        Ok(RequestKey {
+            pkcs8: pkcs8.as_ref().to_vec(),
+            spki,
+            signature,
+        })
+    };
+    let ml_dsa = |algorithm: &'static PqdsaSigningAlgorithm| {
+        let pair = PqdsaKeyPair::generate(algorithm)?;
+        let spki = spki_of(pair.public_key())?;
+        let mut signature = vec![0u8; algorithm.signature_len()];
+        let len = pair.sign(&to_sign(&spki), &mut signature)?;
+        signature.truncate(len);
+        Ok(RequestKey {
+            pkcs8: pair.to_pkcs8v1()?.as_ref().to_vec(),
+            spki,
+            signature,
+        })
+    };
+    let generated: Result<RequestKey, aws_lc_rs::error::Unspecified> = match key_type {
+        RequestKeyType::Ed25519 => (|| {
+            let pair = Ed25519KeyPair::generate()?;
+            let spki = spki_of(pair.public_key())?;
+            let signature = pair.sign(&to_sign(&spki)).as_ref().to_vec();
+            Ok(RequestKey {
+                pkcs8: pair.to_pkcs8v1()?.as_ref().to_vec(),
+                spki,
+                signature,
+            })
+        })(),
+        RequestKeyType::EcdsaP256 => ecdsa(&ECDSA_P256_SHA256_ASN1_SIGNING),
+        RequestKeyType::EcdsaP384 => ecdsa(&ECDSA_P384_SHA384_ASN1_SIGNING),
+        RequestKeyType::EcdsaP521 => ecdsa(&ECDSA_P521_SHA512_ASN1_SIGNING),
+        RequestKeyType::Rsa3072 => rsa(rsa::KeySize::Rsa3072),
+        RequestKeyType::Rsa4096 => rsa(rsa::KeySize::Rsa4096),
+        RequestKeyType::MlDsa44 => ml_dsa(&ML_DSA_44_SIGNING),
+        RequestKeyType::MlDsa65 => ml_dsa(&ML_DSA_65_SIGNING),
+        RequestKeyType::MlDsa87 => ml_dsa(&ML_DSA_87_SIGNING),
+    };
+    generated.map_err(|_| Failed)
+}
+
+/// Whether `signature` is the request key's signature of `message`.
+#[cfg(test)]
+pub(crate) fn verify_request_key(
+    key_type: RequestKeyType,
+    spki: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    use aws_lc_rs::signature::{
+        ECDSA_P256_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, ECDSA_P521_SHA512_ASN1, ML_DSA_44,
+        ML_DSA_65, ML_DSA_87, RSA_PKCS1_2048_8192_SHA256 as RSA, VerificationAlgorithm,
+    };
+    let algorithm: &dyn VerificationAlgorithm = match key_type {
+        RequestKeyType::Ed25519 => &ED25519,
+        RequestKeyType::EcdsaP256 => &ECDSA_P256_SHA256_ASN1,
+        RequestKeyType::EcdsaP384 => &ECDSA_P384_SHA384_ASN1,
+        RequestKeyType::EcdsaP521 => &ECDSA_P521_SHA512_ASN1,
+        RequestKeyType::Rsa3072 | RequestKeyType::Rsa4096 => &RSA,
+        RequestKeyType::MlDsa44 => &ML_DSA_44,
+        RequestKeyType::MlDsa65 => &ML_DSA_65,
+        RequestKeyType::MlDsa87 => &ML_DSA_87,
+    };
+    UnparsedPublicKey::new(algorithm, spki)
+        .verify(message, signature)
+        .is_ok()
 }
 
 /// Key exchange groups offered and accepted in TLS, most preferred first.

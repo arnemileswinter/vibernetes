@@ -16,7 +16,7 @@ use crate::core::{
     Change, Config, Effect, Leadership, Load, Raft, RecoverError, Recovered, Rejected, Save, Status,
 };
 use crate::entry::{Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta, Term};
-use crate::machine::{MachineError, SnapshotSink, SnapshotSource, StateMachine};
+use crate::machine::{InstallError, MachineError, SnapshotSink, SnapshotSource, StateMachine};
 use crate::message::Message;
 use crate::storage::{LogStore, StorageError};
 use crate::transport::{Reply, Transport, TransportError};
@@ -212,11 +212,11 @@ enum Done {
         chunk: Option<(Bytes, bool)>,
     },
     SnapshotWritten {
-        ok: bool,
+        result: Result<(), MachineError>,
     },
     SnapshotInstalled {
         index: Index,
-        ok: bool,
+        result: Result<(), InstallError>,
     },
     Synced {
         result: Result<Index, MachineError>,
@@ -640,21 +640,24 @@ async fn machine_task<M: StateMachine>(
                 continue;
             }
             MachineJob::SnapshotWrite { offset, data } => {
-                if offset == 0 {
-                    sink = machine.sink().ok();
-                }
-                let ok = sink.as_mut().is_some_and(|sink| sink.write(data).is_ok());
-                if !ok {
-                    sink = None;
-                }
-                Done::SnapshotWritten { ok }
+                let staged = match (offset, sink.take()) {
+                    (0, _) => machine.sink(),
+                    (_, Some(staged)) => Ok(staged),
+                    (_, None) => Err(MachineError::new("nothing is staged")),
+                };
+                let result = staged.and_then(|mut staged| {
+                    staged.write(data)?;
+                    sink = Some(staged);
+                    Ok(())
+                });
+                Done::SnapshotWritten { result }
             }
             MachineJob::SnapshotInstall { index } => {
-                let ok = match sink.take() {
-                    Some(image) => machine.install(index, image).await.is_ok(),
-                    None => false,
+                let result = match sink.take() {
+                    Some(image) => machine.install(index, image).await,
+                    None => Err(InstallError::Image(MachineError::new("nothing is staged"))),
                 };
-                Done::SnapshotInstalled { index, ok }
+                Done::SnapshotInstalled { index, result }
             }
             MachineJob::Sync => Done::Synced {
                 result: machine.sync().await,
@@ -1113,9 +1116,29 @@ impl<T: Transport> Driver<T> {
             Done::SnapshotChunk { to, offset, chunk } => {
                 self.raft.snapshot_chunk(now, to, offset, chunk, out);
             }
-            Done::SnapshotWritten { ok } => self.raft.snapshot_written(now, ok, out),
-            Done::SnapshotInstalled { index, ok } => {
-                if ok {
+            Done::SnapshotWritten { result } => {
+                // No fault of what this server has promised to keep: the
+                // leader starts over, and there may be room by then.
+                if let Err(error) = &result {
+                    tracing::warn!(
+                        node = self.options.core.id,
+                        %error,
+                        "cannot stage the image of the state the leader sends"
+                    );
+                }
+                self.raft.snapshot_written(now, result.is_ok(), out);
+            }
+            // The log says that an image was being installed, and must go on
+            // saying so: the state may be the old one or the new one, and
+            // recovery needs to know what the new one stands for.
+            Done::SnapshotInstalled {
+                result: Err(InstallError::Storage(e)),
+                ..
+            } => self.unhealthy(&e.to_string(), out),
+            Done::SnapshotInstalled { index, result } => {
+                if let Err(error) = &result {
+                    tracing::error!(node = self.options.core.id, index, %error);
+                } else {
                     self.applied = index;
                     self.synced = index;
                     // The entries these waited for were replaced unseen.
@@ -1124,7 +1147,7 @@ impl<T: Transport> Driver<T> {
                         waiter.resolve(index, None);
                     }
                 }
-                self.raft.snapshot_installed(now, ok, out);
+                self.raft.snapshot_installed(now, result.is_ok(), out);
                 self.release_reads();
             }
             Done::Synced { result } => {

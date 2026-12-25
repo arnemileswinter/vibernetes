@@ -15,8 +15,8 @@ use v8s_consensus::core::{Change, Config};
 use v8s_consensus::net::{Channel, Limits, Net};
 use v8s_consensus::tls::{ORGANIZATION, Question, Tls, common_name};
 use v8s_consensus::{
-    Identity, Index, KeyPin, MachineError, Membership, Memory, Node, NodeId, Options, SnapshotSink,
-    SnapshotSource, StateMachine, Transport, cluster,
+    Identity, Index, InstallError, KeyPin, MachineError, Membership, Memory, Node, NodeId, Options,
+    SnapshotSink, SnapshotSource, StateMachine, Transport, cluster,
 };
 use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
@@ -223,8 +223,8 @@ impl StateMachine for Applied {
         Ok(Nothing)
     }
 
-    async fn install(&mut self, _: Index, _: Nothing) -> Result<(), MachineError> {
-        Err(MachineError::new("not in this test"))
+    async fn install(&mut self, _: Index, _: Nothing) -> Result<(), InstallError> {
+        Err(InstallError::Image(MachineError::new("not in this test")))
     }
 }
 

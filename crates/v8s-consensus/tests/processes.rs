@@ -20,8 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 use v8s_consensus::core::{Config, Save};
 use v8s_consensus::net::{Channel, Limits, Net, Peer};
 use v8s_consensus::{
-    Identity, Index, KeyPin, LogStore, MachineError, Member, Membership, Node, NodeId, Options,
-    Redb, SnapshotMeta, SnapshotSink, SnapshotSource, StateMachine,
+    Identity, Index, InstallError, KeyPin, LogStore, MachineError, Member, Membership, Node,
+    NodeId, Options, Redb, SnapshotMeta, SnapshotSink, SnapshotSource, StateMachine,
 };
 
 const DIR: &str = "V8S_PROCESS_DIR";
@@ -112,8 +112,10 @@ impl StateMachine for Journal {
         Ok(Nothing)
     }
 
-    async fn install(&mut self, _: Index, _: Nothing) -> Result<(), MachineError> {
-        Err(MachineError::new("the log is never cut in this test"))
+    async fn install(&mut self, _: Index, _: Nothing) -> Result<(), InstallError> {
+        Err(InstallError::Image(MachineError::new(
+            "the log is never cut in this test",
+        )))
     }
 }
 

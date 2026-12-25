@@ -16,9 +16,10 @@ use std::time::Duration;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::sync::mpsc;
 use v8s_consensus::{
-    Index, MachineError, Node, ProposeError, SnapshotSink, SnapshotSource, StateMachine,
+    Index, InstallError, MachineError, Node, ProposeError, SnapshotSink, SnapshotSource,
+    StateMachine,
 };
-use v8s_store::{Change, Dump, DumpEntry, LogBatch, LogSink, Store, TxnError};
+use v8s_store::{Change, DumpEntry, Image, ImageError, LogBatch, LogSink, Store, TxnError};
 
 const BATCH: u8 = 1;
 const NO_TTL: u64 = u64::MAX;
@@ -173,39 +174,76 @@ impl Incoming {
         })
     }
 
-    /// Everything that was written, as the dump it is.
-    fn read(mut self) -> Result<Dump, MachineError> {
-        let malformed = || MachineError::new(Malformed);
-        let mut file = self.file.take().ok_or_else(malformed)?;
+    /// Everything that was written, as the image it is.
+    fn image(mut self) -> Result<Image, MachineError> {
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| MachineError::new(Malformed))?;
         file.flush().map_err(MachineError::new)?;
         drop(file);
         let file = File::open(&self.path).map_err(MachineError::new)?;
-        let mut left = file.metadata().map_err(MachineError::new)?.len();
-        let mut file = BufReader::new(file);
-        let mut take = |len: u64, left: &mut u64| -> Result<Bytes, MachineError> {
-            // A length the file cannot hold is never allocated.
-            *left = left.checked_sub(len).ok_or_else(malformed)?;
-            let mut bytes = vec![0; usize::try_from(len).map_err(|_| malformed())?];
-            file.read_exact(&mut bytes).map_err(MachineError::new)?;
-            Ok(bytes.into())
+        let mut staged = Staged {
+            left: file.metadata().map_err(MachineError::new)?.len(),
+            input: BufReader::new(file),
+            _file: self,
         };
-        let revision = take_u64(&mut take(8, &mut left)?).map_err(MachineError::new)?;
-        let mut entries = Vec::new();
-        while left > 0 {
-            let body = take_u32(&mut take(4, &mut left)?).map_err(MachineError::new)?;
-            let mut entry = take(u64::from(body), &mut left)?;
-            let key = take_bytes(&mut entry).map_err(MachineError::new)?;
-            let mut number = || take_u64(&mut entry).map_err(MachineError::new);
-            let (create_revision, mod_revision, ttl) = (number()?, number()?, ttl_from(number()?));
-            entries.push(DumpEntry {
-                key,
-                value: entry,
-                create_revision,
-                mod_revision,
-                ttl,
-            });
+        let mut revision = staged.bytes(8).map_err(MachineError::new)?;
+        Ok(Image {
+            revision: take_u64(&mut revision).map_err(MachineError::new)?,
+            entries: Box::new(staged),
+        })
+    }
+}
+
+/// The entries of an image, read from the file as they are asked for.
+struct Staged {
+    left: u64,
+    input: BufReader<File>,
+    /// Removes the file when the last entry was read.
+    _file: Incoming,
+}
+
+impl Staged {
+    fn bytes(&mut self, len: usize) -> Result<Bytes, ImageError> {
+        // A length the file cannot hold is never allocated.
+        self.left = self.left.checked_sub(len as u64).ok_or(Malformed)?;
+        let mut bytes = vec![0; len];
+        self.input.read_exact(&mut bytes)?;
+        Ok(bytes.into())
+    }
+
+    /// Key and value get memory of their own: the store keeps the key for
+    /// longer than the value.
+    fn entry(&mut self) -> Result<DumpEntry, ImageError> {
+        let mut lengths = self.bytes(8)?;
+        let body = take_u32(&mut lengths)? as usize;
+        let key = take_u32(&mut lengths)? as usize;
+        let value = body.checked_sub(ENTRY_FRAME - 4 + key).ok_or(Malformed)?;
+        let key = self.bytes(key)?;
+        let mut numbers = self.bytes(24)?;
+        Ok(DumpEntry {
+            key,
+            create_revision: take_u64(&mut numbers)?,
+            mod_revision: take_u64(&mut numbers)?,
+            ttl: ttl_from(take_u64(&mut numbers)?),
+            value: self.bytes(value)?,
+        })
+    }
+}
+
+impl Iterator for Staged {
+    type Item = Result<DumpEntry, ImageError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.left == 0 {
+            return None;
         }
-        Ok(Dump { revision, entries })
+        let entry = self.entry();
+        if entry.is_err() {
+            self.left = 0;
+        }
+        Some(entry)
     }
 }
 
@@ -285,13 +323,18 @@ impl StateMachine for Replica {
         Incoming::create(&self.staging)
     }
 
-    async fn install(&mut self, index: Index, image: Incoming) -> Result<(), MachineError> {
-        let dump = tokio::task::spawn_blocking(move || image.read())
-            .await
-            .map_err(MachineError::new)??;
-        self.store.install(dump, index).await.map_err(failed)?;
-        self.applied = index;
-        Ok(())
+    async fn install(&mut self, index: Index, image: Incoming) -> Result<(), InstallError> {
+        let image = image.image().map_err(InstallError::Image)?;
+        match self.store.install(image, index).await {
+            Ok(()) => {
+                self.applied = index;
+                Ok(())
+            }
+            Err(error @ (TxnError::Image(_) | TxnError::OutOfOrder { .. })) => {
+                Err(InstallError::Image(failed(error)))
+            }
+            Err(error) => Err(InstallError::Storage(failed(error))),
+        }
     }
 }
 
@@ -440,9 +483,11 @@ mod tests {
             assert_eq!(sent, source.size());
             let staged = sink.path.clone();
             assert!(staged.exists());
-            let dump = sink.read().unwrap();
+            let image = sink.image().unwrap();
+            assert_eq!(image.revision, 4711);
+            let read: Result<Vec<_>, _> = image.entries.collect();
             assert!(!staged.exists(), "what was staged is gone once it is read");
-            assert_eq!((dump.revision, &dump.entries), (4711, &entries));
+            assert_eq!(read.unwrap(), entries);
         }
         std::fs::remove_dir_all(&staging).unwrap();
     }

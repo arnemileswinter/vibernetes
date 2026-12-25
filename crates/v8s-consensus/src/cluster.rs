@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::core::{Change, HardState, Rejected, Save};
 use crate::entry::{Entry, KeyPin, Membership, NodeId, Payload, SnapshotMeta};
-use crate::machine::{MachineError, StateMachine};
+use crate::machine::{InstallError, MachineError, StateMachine};
 use crate::snapshot::SnapshotError;
 use crate::storage::{Identity, LogStore, StorageError};
 use crate::transport::{Reply, Transport};
@@ -20,6 +20,8 @@ pub enum ClusterError {
     Snapshot(#[from] SnapshotError),
     #[error(transparent)]
     Machine(#[from] MachineError),
+    #[error(transparent)]
+    Install(#[from] InstallError),
     #[error("the log store already belongs to a cluster")]
     Initialized,
     #[error("the log store belongs to no cluster")]

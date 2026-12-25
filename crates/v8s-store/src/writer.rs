@@ -9,7 +9,7 @@ use bytes::Bytes;
 use tokio::sync::oneshot;
 
 use crate::backend::{Backend, BackendError, Batch, Record};
-use crate::log::{Change, Dump, DumpEntry, LogBatch};
+use crate::log::{Change, Dump, DumpEntry, Image, ImageError, LogBatch};
 use crate::seal::{SealError, Sealer};
 use crate::state::State;
 use crate::store::{OpenError, Shared};
@@ -115,6 +115,10 @@ pub enum TxnError {
     /// A replayed batch or installed dump does not continue from the current revision.
     #[error("log does not continue from revision {current}")]
     OutOfOrder { current: Revision },
+    /// The image to install is not one this store can hold: it could not be
+    /// read to its end, or a value in it not opened. Nothing was changed.
+    #[error("image of the state: {0}")]
+    Image(Arc<ImageError>),
     /// The backend failed; nothing of the transaction is visible.
     #[error("backend: {0}")]
     Backend(Arc<BackendError>),
@@ -148,7 +152,7 @@ pub(crate) enum Msg {
     Checkpoint(Reply<u64>),
     Dump(Reply<Dump>),
     Install {
-        dump: Dump,
+        image: Image,
         position: u64,
         reply: Reply<()>,
     },
@@ -326,12 +330,12 @@ impl Writer {
                     let _ = reply.send(self.dump());
                 }
                 Some(Msg::Install {
-                    dump,
+                    image,
                     position,
                     reply,
                 }) => {
                     self.leading &= self.shared.log.is_some();
-                    let _ = reply.send(self.install(&dump, position));
+                    let _ = reply.send(self.install(image, position));
                 }
                 Some(Msg::Reseal { prefix, reply }) => {
                     let _ = reply.send(self.reseal(&prefix));
@@ -784,78 +788,105 @@ impl Writer {
         applied.map_err(|e| TxnError::Backend(Arc::new(e)))
     }
 
-    /// Replaces all state with `dump`. Watches end, because the events
+    /// Replaces all state with `image`. Watches end, because the events
     /// between the old state and the new were never seen here.
-    fn install(&mut self, dump: &Dump, position: u64) -> Result<(), TxnError> {
+    fn install(&mut self, image: Image, position: u64) -> Result<(), TxnError> {
         let shared = Arc::clone(&self.shared);
         let logged = shared.log.is_some();
-        let backend_failed = |e| TxnError::Backend(Arc::new(e));
+        let read = || shared.state.read().unwrap_or_else(PoisonError::into_inner);
+        let Image {
+            revision,
+            mut entries,
+        } = image;
+        let current = read().revision;
+        if revision < current {
+            return Err(TxnError::OutOfOrder { current });
+        }
         let ceiling = if logged {
-            dump.revision
+            revision
         } else {
-            dump.revision.saturating_add(CEILING_STEP)
+            revision.saturating_add(CEILING_STEP)
         };
-        let mut persist = Batch {
-            ceiling: Some(ceiling),
-            position: Some(position),
-            ..Batch::default()
-        };
+
         let mut index = BTreeMap::new();
         let mut stale = BTreeSet::new();
-        for entry in &dump.entries {
-            let bytes = self
-                .open(&entry.key, &entry.value)
-                .map_err(backend_failed)?;
-            if self.needs_reseal(&entry.key, &entry.value) {
-                stale.insert(entry.key.clone());
+        let mut lives = Vec::new();
+        let mut volatile_bytes = 0;
+        let sealer = self.sealer.clone();
+        let mut take = |entry: DumpEntry| -> Result<Option<Record>, ImageError> {
+            let sealer = sealer.as_deref().filter(|_| shared.is_sealed(&entry.key));
+            let bytes = match sealer {
+                Some(sealer) => sealer
+                    .open(&entry.key, &entry.value)
+                    .map_err(|e| unopened(&entry.key, e))?,
+                None => entry.value.clone(),
+            };
+            // What did not change is there already, and not kept twice.
+            let known = read()
+                .index
+                .get_key_value(&entry.key)
+                .filter(|(_, value)| value.bytes == bytes)
+                .map(|(key, value)| (key.clone(), value.bytes.clone()));
+            let (key, bytes) = known.unwrap_or_else(|| (entry.key.clone(), bytes));
+            if sealer.is_some_and(|sealer| sealer.needs_reseal(&key, &entry.value)) {
+                stale.insert(key.clone());
             }
-            if logged || !shared.is_volatile(&entry.key) {
-                persist.puts.push(Record {
-                    key: entry.key.clone(),
-                    value: entry.value.clone(),
-                    create_revision: entry.create_revision,
-                    mod_revision: entry.mod_revision,
-                    ttl: entry.ttl,
-                });
+            let volatile = shared.is_volatile(&key);
+            if volatile {
+                volatile_bytes += key.len() + bytes.len();
+                lives.extend(entry.ttl.map(|ttl| (key.clone(), ttl)));
             }
             let value = Value {
                 bytes,
                 create_revision: entry.create_revision,
                 mod_revision: entry.mod_revision,
             };
-            index.insert(entry.key.clone(), value);
-        }
-        {
-            let state = shared.state.read().unwrap_or_else(PoisonError::into_inner);
-            if dump.revision < state.revision {
-                return Err(TxnError::OutOfOrder {
-                    current: state.revision,
-                });
+            if index.insert(key, value).is_some() {
+                return Err("a key appears twice".into());
             }
-            let gone = state
-                .index
-                .keys()
-                .filter(|k| (logged || !shared.is_volatile(k)) && !index.contains_key(*k));
-            persist.deletes.extend(gone.cloned());
+            Ok((logged || !volatile).then_some(Record {
+                key: entry.key,
+                value: entry.value,
+                create_revision: entry.create_revision,
+                mod_revision: entry.mod_revision,
+                ttl: entry.ttl,
+            }))
+        };
+        let mut refused = None;
+        let replaced = self.backend.replace(ceiling, position, &mut || {
+            for entry in entries.by_ref() {
+                match entry.and_then(&mut take) {
+                    Ok(None) => {}
+                    Ok(record) => return Ok(record),
+                    Err(error) => {
+                        refused = Some(error);
+                        return Err(BackendError::new("the image is not usable"));
+                    }
+                }
+            }
+            Ok(None)
+        });
+        if let Some(error) = refused {
+            return Err(TxnError::Image(Arc::new(error)));
         }
-        self.persist(&persist)?;
+        shared
+            .backend_failing
+            .store(replaced.is_err(), Ordering::Release);
+        replaced.map_err(|e| TxnError::Backend(Arc::new(e)))?;
         self.ceiling = ceiling;
         self.position = position;
         shared.position.store(position, Ordering::Release);
 
         let now = Instant::now();
         *shared.stale() = stale;
+        self.volatile_bytes = volatile_bytes;
         self.deadlines.clear();
         self.deadline_of.clear();
-        self.volatile_bytes = 0;
-        for entry in &dump.entries {
-            if shared.is_volatile(&entry.key) {
-                self.volatile_bytes += entry.key.len() + index[&entry.key].bytes.len();
-                self.set_deadline(&entry.key, entry.ttl.map(|ttl| now + ttl));
-            }
+        for (key, ttl) in lives {
+            self.set_deadline(&key, Some(now + ttl));
         }
         let mut state = shared.state.write().unwrap_or_else(PoisonError::into_inner);
-        state.replace(index, dump.revision);
+        state.replace(index, revision);
         Ok(())
     }
 

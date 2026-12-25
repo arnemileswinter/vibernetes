@@ -1,3 +1,5 @@
+#[cfg(test)]
+pub(crate) mod faulty_disk;
 mod redb;
 
 use std::collections::BTreeMap;
@@ -47,6 +49,17 @@ pub trait Backend: Send + 'static {
     /// is relaxed. On error nothing of the batch is visible after a restart.
     /// Deleting a missing key is not an error.
     fn apply(&mut self, batch: &Batch) -> Result<(), BackendError>;
+
+    /// Replaces all that is stored with the records `next` yields until it
+    /// yields `None`, atomically and durably. Holds a bounded part of them in
+    /// memory at a time. When `next` fails, what was stored stays; when the
+    /// storage fails, a restart finds the one state or the other, whole.
+    fn replace(
+        &mut self,
+        ceiling: Revision,
+        position: u64,
+        next: &mut dyn FnMut() -> Result<Option<Record>, BackendError>,
+    ) -> Result<(), BackendError>;
 
     /// The log position stored with the last batch that carried one.
     fn position(&mut self) -> Result<u64, BackendError>;
@@ -104,6 +117,24 @@ impl Backend for Memory {
         if let Some(position) = batch.position {
             state.position = position;
         }
+        Ok(())
+    }
+
+    fn replace(
+        &mut self,
+        ceiling: Revision,
+        position: u64,
+        next: &mut dyn FnMut() -> Result<Option<Record>, BackendError>,
+    ) -> Result<(), BackendError> {
+        let mut records = BTreeMap::new();
+        while let Some(record) = next()? {
+            records.insert(record.key.clone(), record);
+        }
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = MemoryState {
+            records,
+            ceiling,
+            position,
+        };
         Ok(())
     }
 

@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use v8s_consensus::core::{Change, Config, Recovered, Save};
 use v8s_consensus::{
-    Entry, Identity, Index, LogStore, MachineError, Member, Membership, Memory, Message, Node,
-    NodeId, Options, Reply, SnapshotMeta, SnapshotSink, SnapshotSource, StateMachine, StorageError,
-    Transport, TransportError,
+    Entry, Identity, Index, InstallError, LogStore, MachineError, Member, Membership, Memory,
+    Message, Node, NodeId, Options, Reply, SnapshotMeta, SnapshotSink, SnapshotSource,
+    StateMachine, StorageError, Transport, TransportError,
 };
 
 #[derive(Default)]
@@ -131,7 +131,7 @@ impl StateMachine for Blob {
         Ok(Count(self.received.clone()))
     }
 
-    async fn install(&mut self, index: Index, _: Count) -> Result<(), MachineError> {
+    async fn install(&mut self, index: Index, _: Count) -> Result<(), InstallError> {
         self.applied = index;
         Ok(())
     }

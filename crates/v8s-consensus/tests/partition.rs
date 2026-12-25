@@ -18,8 +18,8 @@ use tokio::sync::mpsc;
 use v8s_consensus::core::Config;
 use v8s_consensus::net::{Channel, Limits, Net, Peer};
 use v8s_consensus::{
-    Identity, Index, KeyPin, MachineError, Membership, Memory, Node, NodeId, Options, ProposeError,
-    SnapshotSink, SnapshotSource, StateMachine, cluster,
+    Identity, Index, InstallError, KeyPin, MachineError, Membership, Memory, Node, NodeId, Options,
+    ProposeError, SnapshotSink, SnapshotSource, StateMachine, cluster,
 };
 
 type Incoming = mpsc::Sender<(Link, Peer)>;
@@ -213,8 +213,10 @@ impl StateMachine for Kv {
         Ok(Image)
     }
 
-    async fn install(&mut self, _: Index, _: Image) -> Result<(), MachineError> {
-        Err(MachineError::new("the logs of this test stay short"))
+    async fn install(&mut self, _: Index, _: Image) -> Result<(), InstallError> {
+        Err(InstallError::Image(MachineError::new(
+            "the logs of this test stay short",
+        )))
     }
 }
 

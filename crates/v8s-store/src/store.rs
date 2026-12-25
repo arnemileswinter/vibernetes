@@ -10,7 +10,7 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::backend::{Backend, BackendError};
-use crate::log::{Dump, LogBatch, LogSink};
+use crate::log::{Dump, Image, LogBatch, LogSink};
 use crate::seal::{SealError, Sealer};
 use crate::state::{Limits, ReadAt, State, Watcher};
 use crate::watch::{Watch, WatchError};
@@ -454,14 +454,18 @@ impl Store {
         result.await.unwrap_or(Err(TxnError::Closed))
     }
 
-    /// Replaces all state, in memory and durably in the backend, with `dump`,
+    /// Replaces all state, in memory and durably in the backend, with `image`,
     /// which stands for the log up to `position`. Its revision must not be
     /// older than the current one. Open watches end, and the store follows
-    /// the log the dump came from, as after [`Store::replay`].
-    pub async fn install(&self, dump: Dump, position: u64) -> Result<(), TxnError> {
+    /// the log the image came from, as after [`Store::replay`].
+    ///
+    /// Reads are served from the old state until all of the new one is
+    /// durable, and stay so if it cannot be. Besides the old state this
+    /// takes memory for the values that differ from it and for one entry.
+    pub async fn install(&self, image: impl Into<Image>, position: u64) -> Result<(), TxnError> {
         let (reply, result) = oneshot::channel();
         self.control(Msg::Install {
-            dump,
+            image: image.into(),
             position,
             reply,
         })?;

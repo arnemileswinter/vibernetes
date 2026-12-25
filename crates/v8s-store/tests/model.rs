@@ -321,6 +321,15 @@ impl v8s_store::Backend for Slow {
         self.0.apply(batch)
     }
 
+    fn replace(
+        &mut self,
+        ceiling: Revision,
+        position: u64,
+        next: &mut dyn FnMut() -> Result<Option<v8s_store::Record>, v8s_store::BackendError>,
+    ) -> Result<(), v8s_store::BackendError> {
+        self.0.replace(ceiling, position, next)
+    }
+
     fn position(&mut self) -> Result<u64, v8s_store::BackendError> {
         self.0.position()
     }
@@ -801,4 +810,31 @@ async fn a_replica_restarts_at_its_checkpoint_with_every_key_and_the_exact_revis
         (4, &b"v/event"[..])
     );
     assert!(expiry.changes[0].value.is_none());
+}
+
+#[tokio::test]
+async fn an_installed_image_keeps_one_copy_of_what_did_not_change() {
+    let (sink, _log) = recording();
+    let store = Store::open(Box::new(Memory::new()), replicated(Some(sink))).unwrap();
+    let entry = |key: &str, value: &str| v8s_store::DumpEntry {
+        key: Bytes::copy_from_slice(key.as_bytes()),
+        value: Bytes::copy_from_slice(value.as_bytes()),
+        create_revision: 1,
+        mod_revision: 5,
+        ttl: None,
+    };
+    let dump = |revision, entries| v8s_store::Dump { revision, entries };
+    let first = vec![entry("a/changes", "1"), entry("a/stays", "same")];
+    store.install(dump(5, first), 5).await.unwrap();
+    let before = store.get(b"a/stays").unwrap().bytes;
+    let second = vec![entry("a/changes", "2"), entry("a/stays", "same")];
+    store.install(dump(9, second), 9).await.unwrap();
+    assert_eq!(store.get(b"a/changes").unwrap().bytes, "2");
+    let after = store.get(b"a/stays").unwrap().bytes;
+    assert_eq!(after.as_ptr(), before.as_ptr());
+
+    let twice = vec![entry("a/x", "1"), entry("a/x", "2")];
+    let refused = store.install(dump(10, twice), 10).await;
+    assert!(matches!(refused, Err(TxnError::Image(_))), "{refused:?}");
+    assert_eq!((store.revision(), store.count(b"").0), (9, 2));
 }

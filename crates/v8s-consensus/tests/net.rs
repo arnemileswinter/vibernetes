@@ -15,8 +15,9 @@ use tokio::sync::mpsc;
 use v8s_consensus::core::{Change, Config};
 use v8s_consensus::net::{Channel, Limits, Net, Peer};
 use v8s_consensus::{
-    Identity, Index, KeyPin, LogStore, MachineError, Membership, Memory, Node, NodeId, Options,
-    Reply, SnapshotSink, SnapshotSource, StateMachine, Transport, TransportError, cluster,
+    Identity, Index, InstallError, KeyPin, LogStore, MachineError, Membership, Memory, Node,
+    NodeId, Options, Reply, SnapshotSink, SnapshotSource, StateMachine, Transport, TransportError,
+    cluster,
 };
 
 type Incoming = mpsc::Sender<(DuplexStream, Peer)>;
@@ -136,8 +137,8 @@ impl StateMachine for Kv {
         Ok(Image(Vec::new()))
     }
 
-    async fn install(&mut self, _: Index, _: Image) -> Result<(), MachineError> {
-        Err(MachineError::new("not in this test"))
+    async fn install(&mut self, _: Index, _: Image) -> Result<(), InstallError> {
+        Err(InstallError::Image(MachineError::new("not in this test")))
     }
 }
 

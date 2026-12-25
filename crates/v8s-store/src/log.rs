@@ -47,6 +47,25 @@ pub struct DumpEntry {
     pub ttl: Option<Duration>,
 }
 
+/// A [`Dump`] as it arrives, one entry at a time: it need not be in memory
+/// as a whole.
+pub struct Image {
+    pub revision: Revision,
+    /// Ends with the first error, which says that the image is not usable.
+    pub entries: Box<dyn Iterator<Item = Result<DumpEntry, ImageError>> + Send>,
+}
+
+pub type ImageError = Box<dyn std::error::Error + Send + Sync>;
+
+impl From<Dump> for Image {
+    fn from(dump: Dump) -> Self {
+        Self {
+            revision: dump.revision,
+            entries: Box::new(dump.entries.into_iter().map(Ok)),
+        }
+    }
+}
+
 /// Orders the batches a store originates among the servers that replicate
 /// it. Called on the writer thread and must not block. Whatever becomes of
 /// the batch, [`Store::settle`](crate::Store::settle) must be called once

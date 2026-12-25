@@ -44,7 +44,7 @@ pub trait StateMachine: Send + 'static {
         &mut self,
         index: Index,
         image: Self::Sink,
-    ) -> impl Future<Output = Result<(), MachineError>> + Send;
+    ) -> impl Future<Output = Result<(), InstallError>> + Send;
 }
 
 pub trait SnapshotSource: Send + 'static {
@@ -58,6 +58,19 @@ pub trait SnapshotSource: Send + 'static {
 
 pub trait SnapshotSink: Send + 'static {
     fn write(&mut self, chunk: Bytes) -> Result<(), MachineError>;
+}
+
+/// Why an image of the state was not installed.
+#[derive(Debug, thiserror::Error)]
+pub enum InstallError {
+    /// The image is not one the state machine can hold. Nothing changed,
+    /// and another image may be tried.
+    #[error("refused an image of the state: {0}")]
+    Image(#[source] MachineError),
+    /// The storage failed. Which state is durable, the old one or the new
+    /// one, only a restart tells.
+    #[error(transparent)]
+    Storage(MachineError),
 }
 
 #[derive(Debug, thiserror::Error)]

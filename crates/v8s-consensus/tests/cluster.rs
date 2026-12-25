@@ -10,9 +10,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use v8s_consensus::core::{Change, Config, Recovered, Rejected, Role, Save};
 use v8s_consensus::{
-    ChangeError, Entry, Identity, Index, LogStore, MachineError, Membership, Memory, Message, Node,
-    NodeId, Options, ProposeError, ReadError, Reply, SnapshotMeta, SnapshotSink, SnapshotSource,
-    StateMachine, StorageError, Transport, TransportError, cluster,
+    ChangeError, Entry, Identity, Index, InstallError, LogStore, MachineError, Membership, Memory,
+    Message, Node, NodeId, Options, ProposeError, ReadError, Reply, SnapshotMeta, SnapshotSink,
+    SnapshotSource, StateMachine, StorageError, Transport, TransportError, cluster,
 };
 
 #[derive(Default)]
@@ -52,6 +52,19 @@ impl Transport for Link {
 
 type Table = BTreeMap<Bytes, Bytes>;
 
+/// What goes wrong once while a state machine takes an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trouble {
+    /// There is no room to stage it.
+    Staging,
+    /// It is not one the state machine can hold.
+    Image,
+    /// The storage fails before the new state is durable.
+    StorageBefore,
+    /// The storage says it failed, but the new state is durable.
+    StorageAfter,
+}
+
 /// Registers set by `key=value` commands. What `sync` and `install` wrote
 /// survives a restart; the rest is replayed from the log.
 #[derive(Clone, Default)]
@@ -60,9 +73,18 @@ struct Kv {
     disk: Arc<Mutex<(Index, Table)>>,
     /// While set, nothing is applied: a disk that takes its time.
     stalled: Arc<std::sync::atomic::AtomicBool>,
+    trouble: Arc<Mutex<Option<Trouble>>>,
 }
 
 impl Kv {
+    fn troubled(&self, by: Trouble) -> bool {
+        self.trouble
+            .lock()
+            .unwrap()
+            .take_if(|trouble| *trouble == by)
+            .is_some()
+    }
+
     fn get(&self, key: &str) -> Option<String> {
         let live = self.live.lock().unwrap();
         live.1
@@ -81,6 +103,7 @@ impl Kv {
             live: Arc::new(Mutex::new(disk.clone())),
             disk: Arc::new(Mutex::new(disk)),
             stalled: Arc::default(),
+            trouble: Arc::default(),
         }
     }
 
@@ -108,11 +131,13 @@ impl SnapshotSource for Image {
     }
 }
 
-#[derive(Default)]
-struct Staged(Vec<u8>);
+struct Staged(Vec<u8>, Kv);
 
 impl SnapshotSink for Staged {
     fn write(&mut self, chunk: Bytes) -> Result<(), MachineError> {
+        if self.1.troubled(Trouble::Staging) {
+            return Err(MachineError::new("no space left on device"));
+        }
         self.0.extend_from_slice(&chunk);
         Ok(())
     }
@@ -162,10 +187,18 @@ impl StateMachine for Kv {
     }
 
     fn sink(&mut self) -> Result<Staged, MachineError> {
-        Ok(Staged::default())
+        Ok(Staged(Vec::new(), self.clone()))
     }
 
-    async fn install(&mut self, index: Index, image: Staged) -> Result<(), MachineError> {
+    async fn install(&mut self, index: Index, image: Staged) -> Result<(), InstallError> {
+        if self.troubled(Trouble::Image) {
+            let error = MachineError::new("sealed with another key");
+            return Err(InstallError::Image(error));
+        }
+        let failed = || InstallError::Storage(MachineError::new("the sync failed"));
+        if self.troubled(Trouble::StorageBefore) {
+            return Err(failed());
+        }
         let mut raw = Bytes::from(image.0);
         let mut table = Table::new();
         let part = |raw: &mut Bytes| {
@@ -177,6 +210,9 @@ impl StateMachine for Kv {
             table.insert(key, part(&mut raw));
         }
         *self.disk.lock().unwrap() = (index, table.clone());
+        if self.troubled(Trouble::StorageAfter) {
+            return Err(failed());
+        }
         *self.live.lock().unwrap() = (index, table);
         Ok(())
     }
@@ -667,6 +703,83 @@ async fn work_beyond_a_workers_queue_waits_and_callers_come_back() {
         assert_eq!(server.kv.get("after").as_deref(), Some("1"), "server {id}");
         assert_eq!(server.kv.get("key7"), Some("x".repeat(40)), "server {id}");
         assert_eq!(*server.node.failure().borrow(), None, "server {id}");
+    }
+}
+
+/// A cluster of three with one server stopped for so long that it needs an
+/// image of the state, and what that server holds.
+async fn one_far_behind() -> (Cluster, NodeId, Memory, Kv) {
+    let mut cluster = Cluster::new(3).await;
+    let first = cluster.put("before", "1").await;
+    cluster.settled(first).await;
+    let leader = cluster.leader().await;
+    let behind = *cluster.servers.keys().find(|id| **id != leader).unwrap();
+    let (log, kv) = cluster.stop(behind).await;
+    for round in 0..200 {
+        cluster
+            .put(&format!("key{}", round % 20), &"x".repeat(40))
+            .await;
+    }
+    // Long enough for the others to sync their state and cut their logs.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    for id in cluster.servers.keys() {
+        let status = cluster.node(*id).status().await.unwrap();
+        assert!(status.first_index > 100, "log was cut: {status:?}");
+    }
+    (cluster, behind, log, kv.reopen())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_image_that_cannot_be_staged_or_held_is_sent_again() {
+    for trouble in [Trouble::Staging, Trouble::Image] {
+        let (mut cluster, behind, log, kv) = one_far_behind().await;
+        *kv.trouble.lock().unwrap() = Some(trouble);
+        cluster.start(behind, log, kv).await;
+        let last = cluster.put("after", "1").await;
+        cluster.settled(last).await;
+        let server = &cluster.servers[&behind];
+        assert_eq!(*server.kv.trouble.lock().unwrap(), None, "{trouble:?}");
+        assert_eq!(server.kv.get("key7"), Some("x".repeat(40)));
+        assert_eq!(*server.node.failure().borrow(), None, "{trouble:?}");
+    }
+}
+
+/// A sync that failed says nothing of what is on the disk. The server stops
+/// taking part, its log goes on saying what was being installed, and its
+/// next start tells from the state which of the two it is.
+#[tokio::test(start_paused = true)]
+async fn a_server_whose_storage_fails_during_an_install_goes_on_after_a_restart() {
+    for trouble in [Trouble::StorageBefore, Trouble::StorageAfter] {
+        let (mut cluster, behind, log, kv) = one_far_behind().await;
+        *kv.trouble.lock().unwrap() = Some(trouble);
+        cluster.start(behind, log, kv).await;
+        let failed = cluster.node(behind).clone();
+        let failure = tokio::time::timeout(Duration::from_secs(60), failed.failed())
+            .await
+            .expect("the failure went unnoticed");
+        assert_eq!(failure.part, v8s_consensus::Part::Storage, "{trouble:?}");
+        assert!(cluster.node(behind).status().await.unwrap().failed);
+        // The others go on without it, and it does not touch its log again.
+        for n in 0..20 {
+            cluster.put("meanwhile", &n.to_string()).await;
+        }
+        let (mut log, kv) = cluster.stop(behind).await;
+        let intent = log.load().unwrap().intent.unwrap();
+        let installed = kv.disk.lock().unwrap().0 == intent.index;
+        assert_eq!(installed, trouble == Trouble::StorageAfter);
+
+        cluster.start(behind, log, kv.reopen()).await;
+        let last = cluster.put("after", "1").await;
+        cluster.settled(last).await;
+        for (id, server) in &cluster.servers {
+            assert_eq!(server.kv.get("key7"), Some("x".repeat(40)), "server {id}");
+            assert_eq!(server.kv.get("meanwhile").as_deref(), Some("19"));
+            assert_eq!(*server.node.failure().borrow(), None, "server {id}");
+        }
+        let mut log = cluster.servers[&behind].log.clone();
+        while log.load().unwrap().intent.is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 

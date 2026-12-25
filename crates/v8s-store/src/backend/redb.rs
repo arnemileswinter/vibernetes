@@ -37,6 +37,10 @@ impl Redb {
         let db = std::panic::catch_unwind(opening)
             .map_err(|_| BackendError::new("the store file is damaged"))?
             .map_err(error)?;
+        Self::on(db)
+    }
+
+    fn on(db: Database) -> Result<Self, BackendError> {
         let txn = db.begin_write().map_err(error)?;
         {
             let mut meta = txn.open_table(META).map_err(error)?;
@@ -57,6 +61,24 @@ impl Redb {
         txn.commit().map_err(error)?;
         Ok(Self { db })
     }
+}
+
+/// Writes `record` in the layout of [`KEYS`]; `buffer` is reused between calls.
+fn insert(
+    keys: &mut redb::Table<'_, &[u8], &[u8]>,
+    record: &Record,
+    buffer: &mut Vec<u8>,
+) -> Result<(), BackendError> {
+    buffer.clear();
+    buffer.extend_from_slice(&record.create_revision.to_le_bytes());
+    buffer.extend_from_slice(&record.mod_revision.to_le_bytes());
+    let ttl = record.ttl.map_or(u64::MAX, |ttl| {
+        u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX - 1)
+    });
+    buffer.extend_from_slice(&ttl.to_le_bytes());
+    buffer.extend_from_slice(&record.value);
+    keys.insert(&record.key[..], &buffer[..]).map_err(error)?;
+    Ok(())
 }
 
 fn error(e: impl Into<redb::Error>) -> BackendError {
@@ -115,15 +137,7 @@ impl Backend for Redb {
             let mut meta = txn.open_table(META).map_err(error)?;
             let mut buffer = Vec::new();
             for record in &batch.puts {
-                buffer.clear();
-                buffer.extend_from_slice(&record.create_revision.to_le_bytes());
-                buffer.extend_from_slice(&record.mod_revision.to_le_bytes());
-                let ttl = record.ttl.map_or(u64::MAX, |ttl| {
-                    u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX - 1)
-                });
-                buffer.extend_from_slice(&ttl.to_le_bytes());
-                buffer.extend_from_slice(&record.value);
-                keys.insert(&record.key[..], &buffer[..]).map_err(error)?;
+                insert(&mut keys, record, &mut buffer)?;
             }
             for key in &batch.deletes {
                 keys.remove(&key[..]).map_err(error)?;
@@ -134,6 +148,31 @@ impl Backend for Redb {
             if let Some(position) = batch.position {
                 meta.insert(POSITION, position).map_err(error)?;
             }
+        }
+        txn.commit().map_err(error)
+    }
+
+    /// One transaction: the engine writes its pages out as its cache fills,
+    /// and they count from the commit on.
+    fn replace(
+        &mut self,
+        ceiling: Revision,
+        position: u64,
+        next: &mut dyn FnMut() -> Result<Option<Record>, BackendError>,
+    ) -> Result<(), BackendError> {
+        let mut txn = self.db.begin_write().map_err(error)?;
+        txn.set_durability(Durability::Immediate).map_err(error)?;
+        txn.set_two_phase_commit(true);
+        txn.delete_table(KEYS).map_err(error)?;
+        {
+            let mut keys = txn.open_table(KEYS).map_err(error)?;
+            let mut buffer = Vec::new();
+            while let Some(record) = next()? {
+                insert(&mut keys, &record, &mut buffer)?;
+            }
+            let mut meta = txn.open_table(META).map_err(error)?;
+            meta.insert(CEILING, ceiling).map_err(error)?;
+            meta.insert(POSITION, position).map_err(error)?;
         }
         txn.commit().map_err(error)
     }
@@ -267,6 +306,216 @@ mod tests {
         assert!(refused > 0, "no page mattered");
         for (page, records, position) in short {
             assert_eq!(records as u64, position, "page {page}");
+        }
+    }
+
+    use std::collections::BTreeMap;
+
+    use crate::backend::faulty_disk::{Fault, FaultyDisk};
+    use crate::{Config, Dump, DumpEntry, Image, Store, TxnError};
+
+    fn on_disk(disk: &FaultyDisk) -> Redb {
+        let db = Database::builder().create_with_backend(disk.clone());
+        Redb::on(db.unwrap()).unwrap()
+    }
+
+    fn numbered(range: std::ops::Range<u64>, revision: u64) -> Vec<Record> {
+        range
+            .map(|n| Record {
+                key: Bytes::from(format!("/key/{n:03}")),
+                value: Bytes::from(vec![revision as u8; 1500 + n as usize]),
+                create_revision: 1,
+                mod_revision: revision,
+                ttl: None,
+            })
+            .collect()
+    }
+
+    type Contents = (BTreeMap<Bytes, Record>, Revision, u64);
+
+    fn contents(store: &mut Redb) -> Contents {
+        let mut records = BTreeMap::new();
+        let ceiling = store
+            .load(&mut |record| {
+                records.insert(record.key.clone(), record);
+            })
+            .unwrap();
+        (records, ceiling, store.position().unwrap())
+    }
+
+    fn after_power_cut(disk: &FaultyDisk, seed: u64) -> Contents {
+        contents(&mut on_disk(&FaultyDisk::holding(disk.power_cut(seed))))
+    }
+
+    fn replace(store: &mut Redb, records: Vec<Record>) -> Result<(), BackendError> {
+        let mut records = records.into_iter();
+        store.replace(200, 20, &mut || Ok(records.next()))
+    }
+
+    /// A store of forty records on a disk that holds them durably, with a
+    /// change on top that need not be there after a power cut.
+    fn before() -> (FaultyDisk, Redb, [Contents; 2]) {
+        let disk = FaultyDisk::default();
+        let mut store = on_disk(&disk);
+        let first = Batch {
+            puts: numbered(0..40, 100),
+            ceiling: Some(100),
+            position: Some(10),
+            ..Batch::default()
+        };
+        store.apply(&first).unwrap();
+        let synced = contents(&mut store);
+        let second = Batch {
+            puts: numbered(5..8, 101),
+            deletes: vec![Bytes::from("/key/030")],
+            ceiling: Some(101),
+            position: Some(11),
+            relaxed: true,
+        };
+        store.apply(&second).unwrap();
+        let relaxed = contents(&mut store);
+        (disk, store, [synced, relaxed])
+    }
+
+    /// Does `step` over and over, each time with another call to the disk
+    /// failing in another way, and hands `check` the outcome.
+    fn with_every_fault(
+        step: impl Fn(&mut Redb) -> Result<(), BackendError>,
+        check: impl Fn(&FaultyDisk, &mut Redb, [Contents; 2], Result<(), BackendError>, &str),
+    ) {
+        let (disk, mut store, _) = before();
+        disk.arm(usize::MAX, Fault::Error);
+        step(&mut store).unwrap();
+        let calls = disk.calls();
+        for fault in [Fault::Error, Fault::LostSync, Fault::Full] {
+            let mut struck = 0;
+            for call in 1..=calls {
+                let (disk, mut store, old) = before();
+                disk.arm(call, fault);
+                let outcome = step(&mut store);
+                struck += usize::from(disk.struck());
+                let what = format!("{fault:?} at call {call} of {calls}");
+                check(&disk, &mut store, old, outcome, &what);
+            }
+            assert!(struck > 0, "{fault:?} never struck");
+        }
+    }
+
+    /// Whichever call to the disk fails while all state is replaced, and
+    /// whatever of it a power cut leaves, the next start finds the state
+    /// before or the state after, whole, and after a success the latter.
+    #[test]
+    fn a_replacement_that_fails_leaves_the_old_state_or_the_new_one() {
+        let records = || numbered(20..70, 200);
+        let new = || -> Contents {
+            let records = records().into_iter();
+            let records = records.map(|record| (record.key.clone(), record));
+            (records.collect(), 200, 20)
+        };
+        with_every_fault(
+            |store| replace(store, records()),
+            |disk, _, old, outcome, what| {
+                for seed in 1..=6 {
+                    let found = after_power_cut(disk, seed);
+                    let whole = found == new() || (outcome.is_err() && old.contains(&found));
+                    assert!(
+                        whole,
+                        "{what}: {outcome:?}, then {} records at {}",
+                        found.0.len(),
+                        found.2
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn a_batch_that_was_acknowledged_survives_every_failure_after_and_before_it() {
+        let batch = |revision: u64| Batch {
+            puts: numbered(35..45, revision),
+            deletes: vec![Bytes::from("/key/001")],
+            ceiling: Some(revision),
+            position: Some(revision),
+            relaxed: false,
+        };
+        with_every_fault(
+            |store| store.apply(&batch(150)),
+            |disk, store, old, outcome, what| {
+                for seed in 1..=6 {
+                    let found = after_power_cut(disk, seed);
+                    let whole = found.2 == 150 && found.1 == 150 && found.0.len() == 43;
+                    let kept = outcome.is_err() && old.contains(&found);
+                    assert!(whole || kept, "{what}: {outcome:?}, then {}", found.2);
+                }
+                // The disk works again: what is acknowledged now is as good.
+                let again = store.apply(&batch(151));
+                for seed in 1..=6 {
+                    let found = after_power_cut(disk, seed);
+                    assert!(again.is_err() || found.2 == 151, "{what}: {again:?}");
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn an_image_that_ends_early_changes_nothing() {
+        let (disk, mut store, old) = before();
+        let mut left = numbered(0..30, 200).into_iter();
+        let outcome = store.replace(200, 20, &mut || match left.next() {
+            Some(record) => Ok(Some(record)),
+            None => Err(BackendError::new("cut short")),
+        });
+        assert!(outcome.is_err());
+        assert_eq!(contents(&mut store), old[1]);
+        for seed in 1..=6 {
+            assert!(old.contains(&after_power_cut(&disk, seed)));
+        }
+        replace(&mut store, numbered(0..3, 200)).unwrap();
+        assert_eq!(contents(&mut store).0.len(), 3);
+    }
+
+    /// The store on top serves the old state on, says that it was the
+    /// backend, and claims no new position; an image it cannot read is
+    /// told apart from that.
+    #[tokio::test]
+    async fn a_store_that_cannot_install_serves_what_it_had() {
+        let entry = |record: Record| DumpEntry {
+            key: record.key,
+            value: record.value,
+            create_revision: record.create_revision,
+            mod_revision: record.mod_revision,
+            ttl: record.ttl,
+        };
+        let dump = || Dump {
+            revision: 200,
+            entries: numbered(20..70, 200).into_iter().map(entry).collect(),
+        };
+        let logged = || Config {
+            log: Some(std::sync::Arc::new(|_| {})),
+            ..Config::default()
+        };
+        for fault in [Fault::Error, Fault::LostSync, Fault::Full] {
+            let (disk, backend, _) = before();
+            let store = Store::open(Box::new(backend), logged()).unwrap();
+            let held = store.range(crate::Range::default()).unwrap().items;
+            let mut cut = dump().entries.into_iter().map(Ok).collect::<Vec<_>>();
+            cut.push(Err("cut short".into()));
+            let cut = Image {
+                revision: 200,
+                entries: Box::new(cut.into_iter()),
+            };
+            let refused = store.install(cut, 20).await;
+            assert!(matches!(refused, Err(TxnError::Image(_))), "{refused:?}");
+            assert!(!store.backend_failing());
+
+            disk.arm(1, fault);
+            let failed = store.install(dump(), 20).await;
+            assert!(matches!(failed, Err(TxnError::Backend(_))), "{failed:?}");
+            assert!(disk.struck());
+            assert!(store.backend_failing());
+            assert_eq!(store.durable_position(), 11);
+            assert_eq!(store.revision(), 101);
+            assert_eq!(store.range(crate::Range::default()).unwrap().items, held);
         }
     }
 }

@@ -139,6 +139,15 @@ mod tests {
             self.inner.apply(batch)
         }
 
+        fn replace(
+            &mut self,
+            ceiling: Revision,
+            position: u64,
+            next: &mut dyn FnMut() -> Result<Option<Record>, BackendError>,
+        ) -> Result<(), BackendError> {
+            self.inner.replace(ceiling, position, next)
+        }
+
         fn position(&mut self) -> Result<u64, BackendError> {
             self.inner.position()
         }

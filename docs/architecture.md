@@ -135,7 +135,9 @@ events and returns effects, a driver (`node`) that performs the effects, and a t
   only a digest. Servers declared before the cluster exists share a standing token instead (`vibernetes member
   standing-token`), which both sides prove to hold without sending it.
 - A server takes an image of the state from a leader only up to a bound (8 GiB), told its length first, and stages it in a
-  file of its data directory until it is whole.
+  file of its data directory until it is whole. It then goes from that file into the state file entry by entry, in one
+  transaction. Reads go on from the old state until that is durable, so in memory the old state and the new one overlap:
+  values that are the same in both are kept once.
 - A worker that is behind (a slow disk, a state machine that is applying) is no fault: the driver hands it work as it has
   room, takes on nothing new meanwhile and answers callers with "busy", so what waits stays bounded and followers that fall
   behind catch up. A member fails for good only on an error from its log store or state machine or when one of its tasks

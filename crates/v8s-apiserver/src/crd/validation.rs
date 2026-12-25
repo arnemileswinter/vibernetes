@@ -1972,3 +1972,107 @@ impl Walk<'_> {
         }
     }
 }
+
+/// The tables of upstream's `TestCostInfo` and `TestPerCRDEstimatedCost` (v1.38).
+#[cfg(test)]
+mod cost_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// How often a leaf below these schemas, outermost first, can occur.
+    fn cardinality(schemas: &[Value]) -> Option<u64> {
+        let root = State {
+            allow_defaults: true,
+            no_defaults_reason: "",
+            inside_meta: false,
+            uncorrelatable: None,
+            cardinality: Some(1),
+        };
+        schemas
+            .iter()
+            .fold(root, |state, schema| {
+                let props: Props = serde_json::from_value(schema.clone()).unwrap();
+                state.below(&props)
+            })
+            .cardinality
+    }
+
+    #[test]
+    fn cardinality_multiplies_the_bounds_above_a_schema() {
+        let map = |max: Option<i64>| {
+            let mut schema = json!({"type": "object", "additionalProperties": {"type": "string"}});
+            if let Some(max) = max {
+                schema["maxProperties"] = json!(max);
+            }
+            schema
+        };
+        let array = |max: Option<i64>| {
+            let mut schema = json!({"type": "array"});
+            if let Some(max) = max {
+                schema["maxItems"] = json!(max);
+            }
+            schema
+        };
+        let object = || json!({"type": "object"});
+        assert_eq!(cardinality(&[object()]), Some(1));
+        assert_eq!(cardinality(&[array(Some(5))]), Some(5));
+        assert_eq!(cardinality(&[array(None)]), None);
+        assert_eq!(cardinality(&[map(Some(10))]), Some(10));
+        assert_eq!(cardinality(&[map(None)]), None);
+        assert_eq!(cardinality(&[map(Some(5)), array(Some(5))]), Some(25));
+        assert_eq!(cardinality(&[map(Some(5)), array(None)]), None);
+        assert_eq!(cardinality(&[array(Some(3)), object()]), Some(3));
+        assert_eq!(
+            cardinality(&[array(Some(2)), object(), map(Some(4))]),
+            Some(8)
+        );
+        assert_eq!(
+            cardinality(&[array(Some(i64::MAX)), array(Some(100))]),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn the_total_keeps_the_four_most_expensive_rules() {
+        let half = u64::MAX / 2;
+        let cases: [(&[u64], &[u64], u64); 8] = [
+            (&[], &[], 0),
+            (&[1_000_000], &[1_000_000], 1_000_000),
+            // Below a hundredth of the limit a rule is not named.
+            (&[900_000], &[], 900_000),
+            (
+                &[5_000_000, 25_000_000],
+                &[25_000_000, 5_000_000],
+                30_000_000,
+            ),
+            (
+                &[5_000_000, 25_000_000, 900_000],
+                &[25_000_000, 5_000_000],
+                30_900_000,
+            ),
+            (
+                &[16_000_000, 50_000_000, 34_000_000, 50_000_000],
+                &[50_000_000, 50_000_000, 34_000_000, 16_000_000],
+                150_000_000,
+            ),
+            (
+                &[
+                    16_000_000, 50_000_000, 900_000, 34_000_000, 50_000_000, 50_000_001,
+                ],
+                &[50_000_001, 50_000_000, 50_000_000, 34_000_000],
+                200_900_001,
+            ),
+            (&[half, half, 1, 10, 100, 1000], &[half, half], u64::MAX),
+        ];
+        for (costs, expensive, total) in cases {
+            let mut found = Found::default();
+            for cost in costs {
+                found.observe(Path::new("rule"), *cost);
+            }
+            let named: Vec<u64> = found.most_expensive.iter().map(|(_, cost)| *cost).collect();
+            assert_eq!(named, expensive, "{costs:?}");
+            assert_eq!(found.total_cost, total, "{costs:?}");
+        }
+    }
+}

@@ -2178,3 +2178,50 @@ async fn a_rule_too_expensive_for_its_schema_is_refused() {
     })))
     .await;
 }
+
+/// A definition of its own name around one schema.
+fn rules_crd(index: usize, schema: &Value) -> Value {
+    json!({
+        "metadata": {"name": format!("rules{index}.example.com")},
+        "spec": {
+            "group": "example.com",
+            "scope": "Namespaced",
+            "names": {"plural": format!("rules{index}"), "kind": format!("Rules{index}")},
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": {"openAPIV3Schema": schema},
+            }],
+        },
+    })
+}
+
+/// Every schema with validation rules that upstream's end-to-end tests define
+/// (`test/e2e/apimachinery/crd_validation_rules.go` and
+/// `crd_validation_ratcheting.go`, v1.38): the ones they expect to be accepted fit the
+/// cost limits, the others are refused.
+#[tokio::test]
+async fn the_rule_schemas_of_the_end_to_end_tests_are_judged_as_upstream_does() {
+    let f = fixture().await;
+    let schemas: Value =
+        serde_json::from_str(include_str!("testdata/e2e_rule_schemas.json")).unwrap();
+    let scope = ResourceScope::all(definitions());
+    let accepted = schemas["accepted"].as_array().unwrap();
+    for (index, schema) in accepted.iter().enumerate() {
+        if let Err(refused) = f.create(&scope, &rules_crd(index, schema)).await {
+            panic!("schema {index} is refused: {}", refused.message);
+        }
+    }
+    // A field the schema does not have, a syntax error, and a rule too expensive.
+    let mut messages = Vec::new();
+    for (index, schema) in schemas["refused"].as_array().unwrap().iter().enumerate() {
+        let status = f
+            .create(&scope, &rules_crd(accepted.len() + index, schema))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code, 422, "{}", status.message);
+        messages.push(status.message);
+    }
+    assert!(messages[2].contains("exceeds budget"), "{}", messages[2]);
+}

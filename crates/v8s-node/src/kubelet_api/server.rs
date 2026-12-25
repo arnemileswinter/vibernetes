@@ -36,6 +36,7 @@ use super::websocket::has_token;
 use super::{ContainerInstances, LookupError, PodHost, StreamingRuntime, logs, tunnel, websocket};
 use crate::cri::v1;
 use crate::metrics::Endpoints;
+use crate::supervision;
 
 /// Connections served at once, handshakes included.
 const MAX_CONNECTIONS: usize = 128;
@@ -80,6 +81,11 @@ impl Drop for Handshake {
     }
 }
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The kinds of task a panic is counted under; which connection or route it was goes
+/// to the log.
+const CONNECTION_TASK: &str = "kubelet API connection";
+const REQUEST_TASK: &str = "kubelet API request";
+const STREAM_TASK: &str = "kubelet API stream";
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// How often the serving certificate's files are looked at.
@@ -493,7 +499,9 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
             };
             let acceptor = acceptor.clone();
             let api = self.clone();
-            tokio::spawn(async move {
+            // The connection's place among the bounded ones is given back however the
+            // task ends: the permit lives and dies with it.
+            supervision::spawn_watched(CONNECTION_TASK, remote.to_string(), async move {
                 let _permit = permit;
                 let _ = stream.set_nodelay(true);
                 let accepted = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
@@ -517,10 +525,24 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let user = Arc::new(user);
-        let service = service_fn(move |request| {
+        let service = service_fn(move |request: Request<Incoming>| {
             let api = self.clone();
             let user = user.clone();
-            async move { Ok::<_, Infallible>(api.handle(&user, request).await) }
+            async move {
+                let route = format!("{} {}", request.method(), request.uri().path());
+                // A handler that panics costs this request a 500 and nothing else.
+                let handled =
+                    supervision::isolated(async move { api.handle(&user, request).await });
+                Ok::<_, Infallible>(match handled.await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        if error.is_panic() {
+                            supervision::crashed(REQUEST_TASK, &route, &error);
+                        }
+                        text(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error\n")
+                    }
+                })
+            }
         });
         let served = http1::Builder::new()
             .timer(TokioTimer::new())
@@ -706,7 +728,8 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         };
         let (chunks, body) = mpsc::channel(LOG_CHUNKS);
         let runtime = self.runtime.clone();
-        tokio::spawn(async move {
+        let detail = format!("log of {}", path.display());
+        supervision::spawn_watched(STREAM_TASK, detail, async move {
             let running = || runtime.container_running(&id);
             if let Err(error) = logs::read(file, &path, &query.options, running, &chunks).await {
                 tracing::warn!(%error, path = %path.display(), "reading container log");
@@ -814,9 +837,11 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
             Ok(key) => key,
             Err(message) => return text(StatusCode::BAD_REQUEST, message),
         };
+        let route = request.uri().path().to_owned();
         let client = hyper::upgrade::on(&mut request);
         let idle = self.settings.stream_idle_timeout;
-        tokio::spawn(async move {
+        // The connection to the runtime belongs to the task and closes with it.
+        supervision::spawn_watched(STREAM_TASK, route, async move {
             let Ok(client) = client.await else {
                 return;
             };
@@ -834,9 +859,10 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         headers.remove(TRANSFER_ENCODING);
         match upstream::request(url, request.method().clone(), headers).await {
             Ok(Answer::Upgraded(headers, runtime)) => {
+                let route = request.uri().path().to_owned();
                 let client = hyper::upgrade::on(&mut request);
                 let idle = self.settings.stream_idle_timeout;
-                tokio::spawn(async move {
+                supervision::spawn_watched(STREAM_TASK, route, async move {
                     if let Ok(client) = client.await {
                         splice(TokioIo::new(client), runtime, idle).await;
                     }
@@ -913,9 +939,10 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
                     .get(upstream::STREAM_PROTOCOL)
                     .and_then(|protocol| protocol.to_str().ok())
                     .map(|protocol| format!("{}{}", tunnel::PROTOCOL_PREFIX, protocol.trim()));
+                let route = request.uri().path().to_owned();
                 let client = hyper::upgrade::on(&mut request);
                 let idle = self.settings.stream_idle_timeout;
-                tokio::spawn(async move {
+                supervision::spawn_watched(STREAM_TASK, route, async move {
                     if let Ok(client) = client.await {
                         tunnel::tunnel(TokioIo::new(client), runtime, idle).await;
                     }

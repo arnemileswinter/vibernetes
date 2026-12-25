@@ -233,7 +233,9 @@ impl Transport {
         };
         let exchange = async {
             let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
-            tokio::spawn(connection.with_upgrades());
+            super::spawn_session("connection to a backend", async move {
+                let _ = connection.with_upgrades().await;
+            });
             sender.send_request(request).await
         };
         match timeout(response_timeout, exchange).await {
@@ -387,7 +389,7 @@ impl Transport {
         *answer.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
         *answer.headers_mut() = response.headers().clone();
         let backend = hyper::upgrade::on(response);
-        tokio::spawn(async move {
+        super::spawn_session(parts.uri.path(), async move {
             let _hold = hold;
             let joined = timeout(UPGRADE_TIMEOUT, async { tokio::join!(client, backend) });
             if let Ok((Ok(client), Ok(backend))) = joined.await {

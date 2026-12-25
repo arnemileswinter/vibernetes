@@ -68,7 +68,9 @@ async fn dial(url: &str, method: Method, mut headers: HeaderMap) -> Result<Answe
     let tcp = TcpStream::connect(address).await.map_err(Error::Connect)?;
     let _ = tcp.set_nodelay(true);
     let (mut sender, connection) = http1::handshake(TokioIo::new(tcp)).await?;
-    tokio::spawn(connection.with_upgrades());
+    crate::supervision::spawn_watched("kubelet API stream", "connection to the runtime", async move {
+        let _ = connection.with_upgrades().await;
+    });
 
     let host = HeaderValue::from_str(authority.as_str()).map_err(|_| Error::Url(url.to_owned()))?;
     headers.insert(HOST, host);

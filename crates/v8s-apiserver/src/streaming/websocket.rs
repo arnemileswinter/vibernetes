@@ -234,7 +234,7 @@ pub(super) fn answer(
     if let Some(protocol) = protocol {
         headers.insert(SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_static(protocol));
     }
-    tokio::spawn(async move {
+    super::spawn_session(parts.uri.path(), async move {
         let _hold = hold;
         if let Ok(client) = client.await {
             serve(TokioIo::new(client), source, encoding).await;

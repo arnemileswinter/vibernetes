@@ -15,6 +15,7 @@ mod splice;
 mod tests;
 mod websocket;
 
+use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -48,6 +49,22 @@ use crate::query;
 use crate::registry::{ListOptions, Registry};
 use crate::request_info::RequestInfo;
 use crate::serve::{Body, BoxError, ConnectionInfo, empty};
+
+/// Runs what goes on after its request was answered, a spliced or framed connection, as
+/// a task whose panic ends only it and is counted and reported with the request's path.
+/// What the session holds, its place among the server's connections and its connection
+/// to the backend, is let go however it ends.
+fn spawn_session(path: &str, session: impl Future<Output = ()> + Send + 'static) {
+    let path = path.to_owned();
+    tokio::spawn(async move {
+        if let Err(error) = tokio::spawn(session).await
+            && error.is_panic()
+        {
+            crate::metrics::panicked("session");
+            tracing::error!(%path, %error, "a streaming session panicked");
+        }
+    });
+}
 
 /// Time a kubelet has to start answering a log request.
 const LOG_TIMEOUT: Duration = Duration::from_secs(30);

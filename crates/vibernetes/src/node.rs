@@ -20,7 +20,9 @@ use v8s_node::kubelet_api::{KubeletApi, Settings, Tls, serve_healthz};
 use v8s_node::metrics::Endpoints;
 use v8s_node::network::{ApiSecret, Cidr, NetworkConfig, PodNetwork};
 use v8s_node::node::Machine;
-use v8s_node::{Agent, Clock, Config, NodeFlags, Policies, Reserved, SwapBehavior};
+use v8s_node::{
+    Agent, Clock, Config, NodeFlags, Policies, Reserved, SwapBehavior, machine_is_stopping,
+};
 use v8s_proxy::ProxyConfig;
 use vibernetes::panics::critical;
 
@@ -579,25 +581,6 @@ pub async fn terminated() {
     tokio::select! {
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}
-    }
-}
-
-/// Whether the service manager is taking the whole machine down, as opposed to stopping or
-/// restarting this service alone, which leaves the pods running for the next start.
-async fn machine_is_stopping() -> bool {
-    let asked = tokio::task::spawn_blocking(|| {
-        std::process::Command::new("systemctl")
-            .arg("is-system-running")
-            .output()
-    })
-    .await;
-    match asked {
-        Ok(Ok(output)) => output.stdout.trim_ascii() == b"stopping",
-        Ok(Err(error)) => {
-            warn!(%error, "cannot ask systemd whether the machine is going down");
-            false
-        }
-        Err(_) => false,
     }
 }
 

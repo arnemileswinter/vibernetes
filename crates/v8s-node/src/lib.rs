@@ -31,6 +31,7 @@ mod stats;
 mod supervision;
 mod swap;
 mod sys;
+mod systemd;
 mod teardown;
 mod volume;
 
@@ -46,7 +47,7 @@ pub use pods_cgroup::CgroupSetupError;
 pub use resource_managers::{
     CpuOptions, CpuPolicy, MemoryPolicy, Policies, TopologyOptions, TopologyPolicy, TopologyScope,
 };
-pub use shutdown::NodeShutdown;
+pub use shutdown::{NodeShutdown, machine_is_stopping};
 pub use swap::{SwapBehavior, SwapError, UnknownSwapBehavior};
 pub use teardown::{TeardownReport, teardown};
 pub use volume::csi::Sha256;

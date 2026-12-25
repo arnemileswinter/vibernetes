@@ -12,6 +12,7 @@ use crate::node::Alerts;
 use crate::pod::admission::{Obstacle, Rejection};
 use crate::pod::directory::{PodDirectory, Termination};
 use crate::pod::runtime_pod::uid;
+use crate::systemd::Systemd;
 
 const REJECTION_REASON: &str = "NodeShutdown";
 const REJECTION_MESSAGE: &str = "Pod was rejected as the node is shutting down.";
@@ -32,6 +33,18 @@ pub(crate) fn admit(alerts: &Alerts) -> Option<Rejection> {
 
 fn is_critical(pod: &Pod) -> bool {
     pod.spec.as_ref().and_then(|s| s.priority).unwrap_or(0) >= CRITICAL_PRIORITY
+}
+
+/// Whether systemd is taking the whole machine down, as opposed to stopping or restarting
+/// this service alone, which leaves the pods running for the next start.
+pub async fn machine_is_stopping() -> bool {
+    match Systemd::new().state().await {
+        Ok(state) => state == "stopping",
+        Err(error) => {
+            tracing::warn!(%error, "cannot ask systemd whether the machine is going down");
+            false
+        }
+    }
 }
 
 /// Stops the node's pods ahead of the machine going down. Whoever learns of the shutdown

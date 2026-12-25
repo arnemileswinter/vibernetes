@@ -169,6 +169,20 @@ fn issue(ctx: &Context<'_>, account: &Value, request: &mut Value) -> Result<(), 
         return Err(Status::bad_request("the body must be a TokenRequest"));
     }
     let (namespace, name) = (meta_str(account, "namespace"), meta_str(account, "name"));
+    // A body that names an account names the one the token is asked of.
+    for (field, expected) in [
+        ("name", name),
+        ("namespace", namespace),
+        ("uid", meta_str(account, "uid")),
+    ] {
+        let given = meta_str(request, field);
+        if !given.is_empty() && given != expected {
+            let detail = format!("must match the service account {field} if specified");
+            let error = Error::invalid(&Path::new("metadata").child(field), given, detail);
+            let kind = GroupKind::new("authentication.k8s.io", "TokenRequest");
+            return Err(Status::invalid(&kind, name, &error.into()));
+        }
+    }
     let requested = request
         .pointer("/spec/expirationSeconds")
         .and_then(Value::as_i64);

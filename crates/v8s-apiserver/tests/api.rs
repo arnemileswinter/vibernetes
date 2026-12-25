@@ -1519,6 +1519,27 @@ async fn service_account_tokens_are_issued_and_accepted() {
         .post(&format!("{accounts}/nobody/token"), &request)
         .await;
     assert_eq!(nobody.status, StatusCode::NOT_FOUND);
+    for metadata in [
+        json!({"name": "another"}),
+        json!({"namespace": "kube-system"}),
+        json!({"uid": "11111111-2222-3333-4444-555555555555"}),
+    ] {
+        let mismatched = json!({"metadata": metadata, "spec": {"expirationSeconds": 600}});
+        let refused = admin
+            .post(&format!("{accounts}/robot/token"), &mismatched)
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{:?}",
+            refused.body
+        );
+    }
+    let named = json!({"metadata": {"name": "robot", "namespace": "default"}, "spec": {}});
+    let issued_named = admin
+        .post(&format!("{accounts}/robot/token"), &named)
+        .await;
+    assert_eq!(issued_named.status, StatusCode::CREATED);
 
     let mut robot = server.client(None).await;
     let bearer = format!("Bearer {token}");

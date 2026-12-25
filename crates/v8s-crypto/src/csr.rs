@@ -4,7 +4,9 @@
 
 mod request;
 
-pub use self::request::{CertificateRequest, CsrError, ExtendedKeyUsage, KeyUsage, create};
+pub use self::request::{
+    CertificateRequest, CsrError, ExtendedKeyUsage, KeyUsage, RequestSubject, create,
+};
 
 use crate::alg::RequestKeyType;
 use crate::der::{self, BIT_STRING, SEQUENCE};

@@ -61,6 +61,28 @@ pub struct CertificateRequest {
     public_key: PublicKey,
 }
 
+/// Who a request asks a certificate for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestSubject {
+    /// The last one, if the subject has several.
+    pub common_name: Option<String>,
+    pub organizations: Vec<String>,
+}
+
+impl RequestSubject {
+    /// Reads the subject of a DER request as it is read from the certificate issued
+    /// for it, whatever string type an attribute is encoded in. A subject with a string
+    /// type no certificate is read with is malformed. Whether the holder of the
+    /// private key made the request is not verified.
+    pub fn from_der(der: &[u8]) -> Result<Self, CsrError> {
+        let fields = der::parse_request(der).map_err(|_| CsrError::Malformed)?;
+        Ok(Self {
+            common_name: fields.common_name,
+            organizations: fields.organizations,
+        })
+    }
+}
+
 impl CertificateRequest {
     /// Reads a DER request and verifies that the holder of the private key made it.
     pub fn from_der(der: &[u8]) -> Result<Self, CsrError> {

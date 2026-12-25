@@ -988,6 +988,18 @@ async fn client_certificates_for_the_privileged_group_are_refused() {
         "certificatesigningrequests.certificates.k8s.io \"bad\" is forbidden: use of \
          kubernetes.io/kube-apiserver-client signer with system:masters group is not allowed"
     );
+    // The group is the same group in whatever string type the request spells it.
+    let mut wide = csr("wide", client, &[], "alice");
+    wide["spec"]["request"] =
+        certificate_subject_restriction::tests::csr_bmp("system:masters", "alice").into();
+    let refused = f.create(&CSRS, None, wide).await.unwrap_err();
+    assert!(
+        refused
+            .message
+            .ends_with("with system:masters group is not allowed"),
+        "{}",
+        refused.message
+    );
     let mut broken = csr("broken", client, &[], "x");
     broken["spec"]["request"] = "AAAA".into();
     let refused = f.create(&CSRS, None, broken).await.unwrap_err();

@@ -5,7 +5,7 @@ use v8s_api::ident::{GroupResource, GroupVersionResource};
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
-use super::certificate_subject_restriction::subject_values;
+use super::certificate_subject_restriction::subject;
 use super::{Access, Operation, Outcome, Plugin, Request};
 use crate::authz::Authorizer;
 
@@ -27,8 +27,6 @@ const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
 const RESTRICTED_LABEL_NAMESPACE: &str = "node-restriction.kubernetes.io";
 const KUBELET_SERVING_SIGNER: &str = "kubernetes.io/kubelet-serving";
 const KUBELET_CLIENT_SIGNER: &str = "kubernetes.io/kube-apiserver-client-kubelet";
-/// DER of the attribute type `commonName`, 2.5.4.3.
-const OID_COMMON_NAME: [u8; 3] = [0x55, 0x04, 0x03];
 
 /// Labels a kubelet may set on its own Node although they are in a Kubernetes namespace.
 const KUBELET_LABELS: [&str; 11] = [
@@ -915,10 +913,10 @@ impl Check<'_> {
         {
             return Ok(());
         }
-        let names = subject_values(text(self.object, "/spec/request"), &OID_COMMON_NAME)
+        let subject = subject(text(self.object, "/spec/request"))
             .map_err(|e| self.forbidden(format_args!("unable to parse csr: {e}")))?;
         let expected = format!("{NODE_USER_PREFIX}{}", self.node);
-        if names.last().map(String::as_str) != Some(&expected) {
+        if subject.common_name.as_deref() != Some(expected.as_str()) {
             return Err(self.forbidden(format_args!(
                 "can only create a node CSR with CN={expected}"
             )));

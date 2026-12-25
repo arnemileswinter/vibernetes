@@ -107,6 +107,8 @@ impl Cache {
     /// The pod is counted on `node` from now on, ahead of the API saying so.
     pub fn assume(&mut self, node: &str, pod: Arc<PodInfo>) {
         let uid = pod.meta.uid.clone();
+        // It would count twice against others.
+        self.clear_nomination(&uid);
         self.set_pod(node, pod);
         if let Some(assigned) = self.assigned.get_mut(&uid) {
             assigned.assumed = true;

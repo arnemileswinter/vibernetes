@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use v8s_api::client::fake::FakeClient;
 use v8s_api::client::{BoxFuture, Client, WriteOptions};
 use v8s_api::ident::ResourceRef;
+use v8s_metrics::{Format, parse, render};
+use v8s_scheduler::metrics::METRICS;
+use v8s_scheduler::model::DEFAULT_SCHEDULER_NAME;
 use v8s_scheduler::{Configuration, Connection, Endpoint};
 
 use crate::end_to_end::{Cluster, NS, PODS, cpu, with};
@@ -31,10 +34,13 @@ impl Endpoint for Extender {
     ) -> BoxFuture<'a, Result<(u16, Bytes), String>> {
         Box::pin(async move {
             let question: Value = serde_json::from_slice(&body).unwrap();
+            if verb.starts_with("slow") {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
             let (status, answer) = (self.answer)(verb, &question);
             let called = format!("{}/{verb}", self.url);
             self.calls.lock().unwrap().push((called, question.clone()));
-            if verb == "bind" && answer["Error"].is_null() {
+            if verb.ends_with("bind") && answer["Error"].is_null() {
                 let name = question["PodName"].as_str().unwrap();
                 let target = ResourceRef::namespaced(PODS, NS, name).subresource("binding");
                 let binding = json!({
@@ -54,6 +60,11 @@ impl Endpoint for Extender {
 
 /// A cluster whose scheduler has these extenders, all of which answer with `answer`.
 fn cluster(extenders: Value, answer: Answer) -> (Cluster, Calls) {
+    cluster_of(DEFAULT_SCHEDULER_NAME, extenders, answer)
+}
+
+/// As [`cluster`], with a scheduler of another name.
+fn cluster_of(scheduler: &str, extenders: Value, answer: Answer) -> (Cluster, Calls) {
     let client: Arc<dyn Client> = Arc::new(FakeClient::new());
     let calls = Calls::default();
     let connect = |connection: Connection| -> Result<Arc<dyn Endpoint>, String> {
@@ -67,6 +78,7 @@ fn cluster(extenders: Value, answer: Answer) -> (Cluster, Calls) {
     let file = json!({
         "apiVersion": "kubescheduler.config.k8s.io/v1",
         "kind": "KubeSchedulerConfiguration",
+        "profiles": [{"schedulerName": scheduler}],
         "extenders": extenders,
     });
     let configuration = Configuration::parse(file.to_string().as_bytes(), &connect).unwrap();
@@ -229,13 +241,64 @@ async fn cluster_uid(cluster: &Cluster, name: &str) -> Value {
 #[tokio::test(start_paused = true)]
 async fn a_binding_that_an_extender_refuses_is_reported() {
     let extenders = json!([{"urlPrefix": "https://one", "bindVerb": "bind"}]);
-    let (cluster, _) = cluster(extenders, |_, _| (200, json!({"Error": "not today"})));
+    let answer: Answer = |_, _| (200, json!({"Error": "not today"}));
+    let (cluster, _) = cluster_of("refused", extenders, answer);
     cluster.node("n1", "4").await;
     settle().await;
-    cluster.pod("p", cpu("1")).await;
+    let spec = with(cpu("1"), json!({"schedulerName": "refused"}));
+    cluster.pod("p", spec).await;
     let why = cluster.unschedulable("p").await;
     assert_eq!(why, "SchedulerError: binding rejected: not today");
     assert_eq!(cluster.node_of("p").await, "");
+
+    let text = render(Format::Text, &[&METRICS]);
+    let results: Vec<String> = parse(&text)
+        .map(Result::unwrap)
+        .filter(|sample| sample.name == "scheduler_schedule_attempts_total")
+        .filter(|sample| sample.label("profile") == Some("refused"))
+        .map(|sample| sample.label("result").unwrap().to_owned())
+        .collect();
+    assert_eq!(results, ["error"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_binding_holds_up_no_other_pod() {
+    let extenders = json!([{
+        "urlPrefix": "https://gpus", "bindVerb": "slow-bind",
+        "managedResources": [{"name": "example.com/gpu", "ignoredByScheduler": true}],
+    }]);
+    let (cluster, calls) = cluster(extenders, |_, _| (200, json!({})));
+    cluster.node("n1", "1").await;
+    settle().await;
+    cluster.pod("slow", gpu("1")).await;
+    settle().await;
+    cluster.pod("quick", cpu("1")).await;
+    assert_eq!(cluster.bound("quick").await, "n1");
+    assert!(called(&calls).is_empty());
+    assert_eq!(cluster.bound("slow").await, "n1");
+    assert_eq!(called(&calls), ["https://gpus/slow-bind"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn extenders_share_the_time_they_may_take() {
+    let slow = |url: &str| json!({"urlPrefix": url, "filterVerb": "slow-filter", "nodeCacheCapable": true});
+    let extenders = json!([
+        slow("https://one"),
+        slow("https://two"),
+        slow("https://three")
+    ]);
+    let (cluster, calls) = cluster(extenders, |_, question| {
+        (200, json!({"NodeNames": question["NodeNames"]}))
+    });
+    cluster.node("n1", "4").await;
+    settle().await;
+    cluster.pod("p", cpu("1")).await;
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert_eq!(
+        cluster.unschedulable("p").await,
+        "SchedulerError: the extenders took too long together"
+    );
+    assert_eq!(called(&calls), ["https://one/slow-filter"]);
 }
 
 #[tokio::test(start_paused = true)]

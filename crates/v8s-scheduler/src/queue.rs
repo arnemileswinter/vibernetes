@@ -104,6 +104,16 @@ enum Place {
     },
 }
 
+/// What the queue knows of a pod's way to a node.
+#[derive(Debug, Clone, Copy)]
+pub struct History {
+    pub attempts: u32,
+    /// When the pod became schedulable.
+    pub schedulable: Instant,
+    /// When the last attempt began.
+    pub tried: Instant,
+}
+
 #[derive(Debug, Clone)]
 struct Entry {
     key: ObjectKey,
@@ -113,6 +123,8 @@ struct Entry {
     queued: Instant,
     /// When the pod first became schedulable.
     first_queued: Instant,
+    /// When it was last popped; when it was first queued if it never was.
+    tried: Instant,
     sequence: u64,
     attempts: u32,
     /// Attempts that ended with the pod fitting nowhere.
@@ -304,6 +316,7 @@ impl Queue {
                     priority,
                     queued: now,
                     first_queued: now,
+                    tried: now,
                     sequence: self.sequence,
                     attempts: 0,
                     rejections: 0,
@@ -354,6 +367,7 @@ impl Queue {
         self.cycle += 1;
         let entry = self.pods.get_mut(&uid)?;
         entry.attempts += 1;
+        entry.tried = now;
         entry.place = Place::InFlight {
             cycle: self.cycle,
             updated: false,
@@ -403,19 +417,21 @@ impl Queue {
         }
     }
 
-    /// How often the pod was tried and how long it has been schedulable.
     #[must_use]
-    pub fn history(&self, uid: &str, now: Instant) -> Option<(u32, Duration)> {
-        let entry = self.pods.get(uid)?;
-        Some((
-            entry.attempts,
-            now.saturating_duration_since(entry.first_queued),
-        ))
+    pub fn history(&self, uid: &str) -> Option<History> {
+        self.pods.get(uid).map(|entry| History {
+            attempts: entry.attempts,
+            schedulable: entry.first_queued,
+            tried: entry.tried,
+        })
     }
 
-    /// The pod in flight was placed.
+    /// The pod in flight was placed. One that waits by now does so for something else.
     pub fn done_scheduled(&mut self, uid: &str) {
-        self.remove(uid);
+        let entry = self.pods.get(uid);
+        if entry.is_some_and(|entry| matches!(entry.place, Place::InFlight { .. })) {
+            self.remove(uid);
+        }
     }
 
     /// The pod in flight fits nowhere. It is parked, unless a change that may help it

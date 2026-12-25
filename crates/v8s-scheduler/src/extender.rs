@@ -7,12 +7,14 @@ use std::fmt;
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 
 use bytes::Bytes;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
+use tokio::time::{Instant, timeout_at};
 use v8s_api::client::cache::{ObjectKey, Store};
 use v8s_api::client::{BoxFuture, Object};
 use v8s_api::meta::ObjectMeta;
@@ -23,6 +25,10 @@ use crate::framework::{
 use crate::model::{NodeInfo, Pod, PodInfo, Snapshot};
 use crate::plugins::{MAX_NODE_SCORE, Plugin, Rejection};
 use crate::preemption::{self, Candidate, Outcome};
+
+/// How long the extenders together may hold up one attempt, unless a single call may take
+/// longer than that.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 /// The highest score an extender gives.
 const MAX_SCORE: i64 = 10;
@@ -42,6 +48,8 @@ pub trait Endpoint: Send + Sync {
 pub(crate) struct Extender {
     pub url: String,
     pub endpoint: Arc<dyn Endpoint>,
+    /// The time one call may take.
+    pub timeout: Duration,
     pub filter_verb: String,
     pub prioritize_verb: String,
     pub preempt_verb: String,
@@ -245,10 +253,28 @@ impl Extender {
         Ok(scores)
     }
 
-    async fn bind(&self, question: Bytes) -> Result<(), String> {
+    async fn ask_bind(&self, pod: &ObjectMeta, node: &str) -> Result<(), String> {
+        let question = json(&Binding {
+            name: &pod.name,
+            namespace: &pod.namespace,
+            uid: &pod.uid,
+            node,
+        })?;
         let mut answer = self.call(&self.bind_verb, question).await?;
         let error: String = take(&mut answer, "Error")?;
         if error.is_empty() { Ok(()) } else { Err(error) }
+    }
+
+    /// Has the extender bind the pod; `None` if it failed and may be ignored.
+    pub(crate) async fn bind(&self, pod: &ObjectMeta, node: &str) -> Option<Result<(), String>> {
+        match self.ask_bind(pod, node).await {
+            Ok(()) => Some(Ok(())),
+            Err(error) => self.excused(error).err().map(Err),
+        }
+    }
+
+    fn is_asked_about(&self, resources: &BTreeSet<String>) -> bool {
+        self.managed.is_empty() || !self.managed.is_disjoint(resources)
     }
 
     /// The nodes to evict pods from, and which, after the extender had its say.
@@ -327,12 +353,22 @@ fn resources(pod: &Object) -> BTreeSet<String> {
         .collect()
 }
 
-/// The extenders that have a say about one pod.
+/// The extender that is to bind the pod, if one is.
+pub(crate) fn binder(extenders: &[Arc<Extender>], pod: &Object) -> Option<Arc<Extender>> {
+    let binder = extenders.iter().find(|e| !e.bind_verb.is_empty())?;
+    binder
+        .is_asked_about(&resources(pod))
+        .then(|| Arc::clone(binder))
+}
+
+/// The extenders that have a say about one pod, for one attempt to place it.
 pub(crate) struct Interested<'a> {
     extenders: Vec<Arc<Extender>>,
     pod: Object,
     nodes: &'a Store<ObjectKey>,
     pods: &'a Store<ObjectKey>,
+    /// When they must have answered all that they are asked.
+    deadline: Instant,
 }
 
 impl<'a> Interested<'a> {
@@ -349,15 +385,23 @@ impl<'a> Interested<'a> {
         let asked = resources(pod);
         let extenders: Vec<Arc<Extender>> = extenders
             .iter()
-            .filter(|e| e.managed.is_empty() || !e.managed.is_disjoint(&asked))
+            .filter(|extender| extender.is_asked_about(&asked))
             .cloned()
             .collect();
-        (!extenders.is_empty()).then(|| Self {
+        let longest = extenders.iter().map(|extender| extender.timeout).max()?;
+        Some(Self {
             extenders,
             pod: pod.clone(),
             nodes,
             pods,
+            deadline: Instant::now() + longest.max(PATIENCE),
         })
+    }
+
+    async fn in_time<T>(&self, call: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+        timeout_at(self.deadline, call)
+            .await
+            .unwrap_or_else(|_| Err("the extenders took too long together".to_owned()))
     }
 
     fn nodes_question(&self, extender: &Extender, nodes: &[&NodeInfo]) -> Result<Bytes, String> {
@@ -389,7 +433,7 @@ impl<'a> Interested<'a> {
         nodes: &[&NodeInfo],
     ) -> Result<Filtered, String> {
         let question = self.nodes_question(extender, nodes)?;
-        extender.filter(nodes, question).await
+        self.in_time(extender.filter(nodes, question)).await
     }
 
     /// Those of the nodes that all extenders let through; why they did not is added to
@@ -440,7 +484,7 @@ impl<'a> Interested<'a> {
         nodes: &[&NodeInfo],
     ) -> Result<Vec<(String, i64)>, String> {
         let question = self.nodes_question(extender, nodes)?;
-        extender.prioritize(question).await
+        self.in_time(extender.prioritize(question)).await
     }
 
     /// Adds the extenders' scores to those of the plugins. One that fails gives none.
@@ -516,34 +560,6 @@ impl<'a> Interested<'a> {
         Ok(Decision::Node(best(&feasible, &totals, rng)))
     }
 
-    /// Lets the extender that binds do so; `None` if there is none for the pod.
-    pub(crate) async fn bind(&self, pod: &ObjectMeta, node: &str) -> Option<Result<(), String>> {
-        let question = json(&Binding {
-            name: &pod.name,
-            namespace: &pod.namespace,
-            uid: &pod.uid,
-            node,
-        });
-        for extender in &self.extenders {
-            if extender.bind_verb.is_empty() {
-                continue;
-            }
-            let bound = match &question {
-                Ok(question) => extender.bind(question.clone()).await,
-                Err(error) => Err(error.clone()),
-            };
-            match bound {
-                Ok(()) => return Some(Ok(())),
-                Err(error) => {
-                    if let Err(error) = extender.excused(error) {
-                        return Some(Err(error));
-                    }
-                }
-            }
-        }
-        None
-    }
-
     /// Whether one of the extenders chooses pods to evict.
     pub(crate) fn preempts(&self) -> bool {
         self.extenders.iter().any(|e| !e.preempt_verb.is_empty())
@@ -605,7 +621,8 @@ impl<'a> Interested<'a> {
                 continue;
             }
             let question = self.preemption_question(extender, &candidates)?;
-            let mut chosen = match extender.preempt(snapshot, question).await {
+            let answer = self.in_time(extender.preempt(snapshot, question)).await;
+            let mut chosen = match answer {
                 Ok(chosen) => chosen,
                 Err(error) => {
                     extender.excused(error)?;

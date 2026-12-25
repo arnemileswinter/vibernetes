@@ -112,8 +112,9 @@ meets that is not as in a kubeadm cluster:
   verified: against `tlsConfig.caFile` or `caData`, else against the authorities
   the system trusts. An `http://` URL and `tlsConfig.insecure` are refused at the
   start. Upstream does not verify an extender that `enableHTTPS` is set for
-  without an authority. Keys are PKCS#8. The scheduler waits for the binding of
-  an extender before it places the next pod.
+  without an authority. Keys are PKCS#8. While a pod is placed, all extenders
+  together get 30 seconds, or the longest `httpTimeout` if that is longer. At
+  most 256 pods are being bound at a time.
 - CertificateSigningRequests with a P-224 key or an RSA key below 2048 bits
   are refused when they are created.
 - aarch64 is built and not tested in a cluster.

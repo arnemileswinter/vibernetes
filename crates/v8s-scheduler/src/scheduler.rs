@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
+use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
 use v8s_api::client::cache::{Change, ObjectKey, Store, reflect};
 use v8s_api::client::{
@@ -28,7 +29,7 @@ use crate::config::{Configuration, Profile};
 use crate::dra;
 use crate::dra::extra_resources::Entry;
 use crate::events::{Event, EventType, Recorder, wall_clock};
-use crate::extender::Interested;
+use crate::extender::{Interested, binder};
 use crate::framework::{Cycle, Decision, FitError, NoFit, Rng, place};
 use crate::metrics;
 use crate::model::{
@@ -38,7 +39,7 @@ use crate::plugins::Plugin;
 use crate::plugins::dynamic_resources::{ExtendedClaim, Placement, Reservation};
 use crate::plugins::volume_binding::{self, PodVolumes, Progress};
 use crate::preemption::{Candidate, DisruptionBudget, Outcome, candidates, preempt};
-use crate::queue::{ClusterEvent, Queue};
+use crate::queue::{ClusterEvent, History, Queue};
 use crate::view;
 use crate::volumes::{ANN_BOUND_BY_CONTROLLER, ANN_SELECTED_NODE, Resource, Volumes};
 
@@ -111,6 +112,8 @@ const BUDGETS: GroupVersionResource =
 /// Changes a reflector may have waiting for the scheduler; beyond it the reflector stops
 /// reading its watch until the scheduler catches up.
 const CHANGE_BUFFER: usize = 1024;
+/// Bindings under way beyond which no further pod is placed until one is through.
+const MAX_BINDS: usize = 256;
 /// Attempts at a status write that loses against concurrent writers.
 const STATUS_ATTEMPTS: usize = 3;
 
@@ -215,6 +218,7 @@ pub async fn run(client: Arc<dyn Client>, config: Config) {
         reserved: BTreeMap::new(),
         extra_resources: BTreeMap::new(),
         binding: BTreeMap::new(),
+        binds: JoinSet::new(),
         waiting: BTreeMap::new(),
         synced: config.synced,
         queue: Queue::new(configuration.initial_backoff, configuration.max_backoff),
@@ -280,6 +284,22 @@ struct Binding {
     pod: Pod,
     node: Box<str>,
     deadline: Instant,
+}
+
+/// A pod whose binding is through.
+struct Bound {
+    pod: Pod,
+    node: Box<str>,
+    history: Option<History>,
+    outcome: Result<(), BindError>,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum BindError {
+    #[error("the pod is gone")]
+    Gone,
+    #[error("binding rejected: {0}")]
+    Rejected(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -392,6 +412,26 @@ fn set_condition(conditions: &mut Vec<Value>, condition: &Condition<'_>, generat
     !same
 }
 
+async fn write_binding(client: &dyn Client, pod: &ObjectMeta, node: &str) -> Result<(), BindError> {
+    let binding = json!({
+        "apiVersion": "v1",
+        "kind": "Binding",
+        "metadata": {"name": &*pod.name, "namespace": &*pod.namespace, "uid": &*pod.uid},
+        "target": {"apiVersion": "v1", "kind": "Node", "name": node},
+    });
+    let target = ResourceRef::namespaced(PODS, &*pod.namespace, &*pod.name).subresource("binding");
+    let options = WriteOptions::default();
+    let body = Bytes::from(binding.to_string());
+    match client.create_subresource(&target, body, &options).await {
+        Ok(_) => Ok(()),
+        Err(status) if status.is_not_found() => Err(BindError::Gone),
+        Err(status) => {
+            let reason = format!("running Bind plugin \"DefaultBinder\": {status}");
+            Err(BindError::Rejected(reason))
+        }
+    }
+}
+
 struct Scheduler<'a> {
     client: Arc<dyn Client>,
     pods: &'a Store<ObjectKey>,
@@ -409,6 +449,8 @@ struct Scheduler<'a> {
     extra_resources: BTreeMap<Box<str>, (Vec<Entry>, bool)>,
     /// By pod UID; a subset of `reserved`.
     binding: BTreeMap<Box<str>, Binding>,
+    /// The pods that are being bound, each of which holds a place in the cache.
+    binds: JoinSet<Bound>,
     /// By pod UID. Each holds a place in the cache, so there are no more than pending pods.
     waiting: BTreeMap<Box<str>, Waiting>,
     synced: watch::Sender<bool>,
@@ -463,19 +505,23 @@ impl Scheduler<'_> {
                 && self.storage.iter().all(Store::has_synced);
             self.synced
                 .send_if_modified(|told| std::mem::replace(told, synced) != synced);
+            while let Some(bound) = self.binds.try_join_next() {
+                self.finish_bind(bound).await;
+            }
             if synced {
                 self.check_waiting().await;
                 self.check_binding().await;
             }
-            if synced && let Some((uid, key)) = self.queue.pop(Instant::now()) {
-                let attempt = metrics::Attempt::begin();
+            let may_place = synced && self.binds.len() < MAX_BINDS;
+            if may_place && let Some((uid, key)) = self.queue.pop(Instant::now()) {
                 if let Err(error) = self.attempt(&uid, &key).await {
                     tracing::warn!(pod = %key, %error, "scheduling attempt failed");
                     let pod = self.pods.get(&key).and_then(|pod| Pod::decode(&pod).ok());
-                    metrics::failed(pod.as_ref().map_or(DEFAULT_SCHEDULER_NAME, Pod::scheduler));
+                    let profile = pod.as_ref().map_or(DEFAULT_SCHEDULER_NAME, Pod::scheduler);
+                    metrics::failed(profile, self.queue.history(&uid).as_ref());
                     self.queue.done_error(&uid, Instant::now());
                 }
-                attempt.end(&self.queue.counts());
+                metrics::pending(&self.queue.counts());
                 continue;
             }
             let wake = async {
@@ -483,7 +529,8 @@ impl Scheduler<'_> {
                 let timeout = volumes
                     .chain(self.binding.values().map(|b| b.deadline))
                     .min();
-                let next = match (self.queue.next_wake(), timeout) {
+                let queue = self.queue.next_wake().filter(|_| may_place);
+                let next = match (queue, timeout) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
@@ -513,6 +560,7 @@ impl Scheduler<'_> {
                 Some((resource, change)) = next_storage_change(&mut devices) => {
                     self.on_device(resource, &change);
                 }
+                Some(bound) = self.binds.join_next() => self.finish_bind(bound).await,
                 () = self.pods.wait_synced(), if !self.pods.has_synced() => {}
                 () = self.nodes.wait_synced(), if !self.nodes.has_synced() => {}
                 () = unsynced => {}
@@ -857,7 +905,6 @@ impl Scheduler<'_> {
         let decision = match decision {
             Ok(decision) => decision,
             Err(reason) => {
-                metrics::failed(pod.scheduler());
                 self.failed(&pod, &reason).await;
                 return Ok(());
             }
@@ -912,7 +959,6 @@ impl Scheduler<'_> {
                         failure.message()
                     );
                     drop(cycle);
-                    metrics::failed(pod.scheduler());
                     self.failed(&pod, &message).await;
                     return Ok(());
                 }
@@ -921,6 +967,7 @@ impl Scheduler<'_> {
                 if error.nodes > 0 {
                     let helpable = error.rejections.values().any(|r| !r.unresolvable);
                     let preempts = profile.makes_room_by(Plugin::DefaultPreemption);
+                    let evaluation = preempts.then(|| metrics::Evaluation::begin(false));
                     let budgets = if preempts && helpable && !pod.preemption_never {
                         self.budgets().await?
                     } else {
@@ -946,8 +993,8 @@ impl Scheduler<'_> {
                         }
                         None => Some(preempt(&pod, &snapshot, cycle_state, &error, &budgets)),
                     };
-                    if let Some(Outcome::Preempt(candidate)) = &outcome {
-                        metrics::preempting(candidate.victims.len());
+                    if let Some((evaluation, outcome)) = evaluation.zip(outcome.as_ref()) {
+                        evaluation.found(outcome);
                     }
                     let mut notes: Vec<String> = outcome.iter().map(Outcome::message).collect();
                     let devices = cycle
@@ -1057,6 +1104,7 @@ impl Scheduler<'_> {
         };
         let helpable = error.rejections.values().any(|r| !r.unresolvable);
         let preempts = profile.makes_room_by(Plugin::DefaultPreemption);
+        let evaluation = preempts.then(|| metrics::Evaluation::begin(true));
         let budgets = if preempts && helpable && !pod.preemption_never {
             self.budgets().await.map_err(|s| s.to_string())?
         } else {
@@ -1064,6 +1112,9 @@ impl Scheduler<'_> {
         };
         let outcome = preempts.then(|| preempt(pod, &snapshot, cycle.as_ref(), &error, &budgets));
         drop(cycle);
+        if let Some((evaluation, outcome)) = evaluation.zip(outcome.as_ref()) {
+            evaluation.found(outcome);
+        }
         let waits = self.pods.get(&ObjectKey::of(object)).is_some_and(|now| {
             now.meta.uid == meta.uid && Pod::decode(&now).is_ok_and(|pod| pod.resize.is_some())
         });
@@ -1072,12 +1123,10 @@ impl Scheduler<'_> {
             return Ok(());
         }
         if let Some(outcome) = &outcome {
-            metrics::resize_preemption_attempted();
             error.post_filter = outcome.message();
         }
         if let Some(Outcome::Preempt(candidate)) = &outcome {
             let victims = candidate.victims.len();
-            metrics::preempting_for_resize(victims);
             error.post_filter = match self.evict(pod, candidate).await {
                 Ok(()) => format!(
                     "preemption: found potential victims for pod resize on node {}, preempting \
@@ -1684,7 +1733,7 @@ impl Scheduler<'_> {
             return self.devices_failed(pod, &reason).await;
         }
         let Some(mut claims) = self.reserved.remove(&meta.uid) else {
-            return self.bind(pod, node).await;
+            return self.bind(pod, node);
         };
         let mut outcome = Ok(());
         for claim in &mut claims {
@@ -1707,7 +1756,7 @@ impl Scheduler<'_> {
             return self.devices_failed(pod, &reason).await;
         }
         match self.binding_progress(pod) {
-            Progress::Bound => self.bind(pod, node).await,
+            Progress::Bound => self.bind(pod, node),
             Progress::Failed(reason) => self.devices_failed(pod, &reason).await,
             Progress::Waiting => {
                 let note = format!("waiting for binding conditions for device on node {node}");
@@ -1785,7 +1834,7 @@ impl Scheduler<'_> {
             };
             match progress {
                 Progress::Failed(reason) => self.devices_failed(&binding.pod, &reason).await,
-                _ => self.bind(&binding.pod, &binding.node).await,
+                _ => self.bind(&binding.pod, &binding.node),
             }
         }
     }
@@ -1814,9 +1863,16 @@ impl Scheduler<'_> {
             .await;
     }
 
-    /// Reports an attempt that failed for a reason that is not the pod's and queues the
-    /// pod for another.
+    /// Counts and reports an attempt that failed for a reason that is not the pod's and
+    /// queues the pod for another.
     async fn failed(&mut self, pod: &Pod, message: &str) {
+        let history = self.queue.history(&pod.meta().uid);
+        metrics::failed(pod.scheduler(), history.as_ref());
+        self.retry(pod, message).await;
+    }
+
+    /// Reports why the pod was not placed or bound and queues it for another attempt.
+    async fn retry(&mut self, pod: &Pod, message: &str) {
         let meta = pod.meta();
         let uid = &*meta.uid;
         self.report_failure(pod, message).await;
@@ -1836,60 +1892,62 @@ impl Scheduler<'_> {
         self.queue.done_error(uid, Instant::now());
     }
 
-    async fn write_binding(&self, meta: &ObjectMeta, node: &str) -> Result<Bytes, Status> {
-        let binding = json!({
-            "apiVersion": "v1",
-            "kind": "Binding",
-            "metadata": {"name": &*meta.name, "namespace": &*meta.namespace, "uid": &*meta.uid},
-            "target": {"apiVersion": "v1", "kind": "Node", "name": node},
-        });
-        let target =
-            ResourceRef::namespaced(PODS, &*meta.namespace, &*meta.name).subresource("binding");
-        self.client
-            .create_subresource(
-                &target,
-                Bytes::from(binding.to_string()),
-                &WriteOptions::default(),
-            )
-            .await
-    }
-
-    async fn bind(&mut self, pod: &Pod, node: &str) {
+    /// Has the pod bound to the node; [`Self::finish_bind`] sees to what comes of it, so
+    /// that who binds the pod holds up no other.
+    fn bind(&mut self, pod: &Pod, node: &str) {
         let meta = pod.meta();
-        let uid = &*meta.uid;
-        let now = Instant::now();
         self.cache.assume(node, Arc::clone(&pod.info));
-        let key = ObjectKey::new(&meta.namespace, &meta.name);
         let current = self
             .pods
-            .get(&key)
+            .get(&ObjectKey::new(&meta.namespace, &meta.name))
             .filter(|object| object.meta.uid == meta.uid);
-        let bound_by_extender = match current.and_then(|object| self.extenders(&object)) {
-            Some(extenders) => extenders.bind(meta, node).await,
-            None => None,
-        };
-        let bound = match bound_by_extender {
-            Some(bound) => bound,
-            None => match self.write_binding(meta, node).await {
-                Ok(_) => Ok(()),
-                Err(status) if status.is_not_found() => {
-                    self.unbound(meta).await;
-                    self.queue.remove(uid);
-                    return;
-                }
-                Err(status) => Err(format!("running Bind plugin \"DefaultBinder\": {status}")),
+        let binder = current.and_then(|object| binder(&self.configuration.extenders, &object));
+        let history = self.queue.history(&meta.uid);
+        let client = Arc::clone(&self.client);
+        let (pod, node) = (pod.clone(), Box::<str>::from(node));
+        self.binds.spawn(async move {
+            let by_extender = match &binder {
+                Some(binder) => binder.bind(pod.meta(), &node).await,
+                None => None,
+            };
+            let outcome = match by_extender {
+                Some(bound) => bound.map_err(BindError::Rejected),
+                None => write_binding(&*client, pod.meta(), &node).await,
+            };
+            Bound {
+                pod,
+                node,
+                history,
+                outcome,
+            }
+        });
+    }
+
+    async fn finish_bind(&mut self, bound: Result<Bound, JoinError>) {
+        let Bound {
+            pod,
+            node,
+            history,
+            outcome,
+        } = match bound {
+            Ok(bound) => bound,
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(_) => return,
             },
         };
-        match bound {
+        let meta = pod.meta();
+        let uid = &*meta.uid;
+        match outcome {
             Ok(()) => {
                 // The claims show what was written; nothing is left to remember.
                 self.reserved.remove(uid);
                 self.extra_resources.remove(uid);
-                metrics::scheduled(pod.scheduler(), self.queue.history(uid, now));
+                metrics::scheduled(pod.scheduler(), history.as_ref());
                 self.queue.done_scheduled(uid);
                 self.cache.clear_nomination(uid);
                 self.queue
-                    .cluster_changed(ClusterEvent::AssignedPodChanged, now);
+                    .cluster_changed(ClusterEvent::AssignedPodChanged, Instant::now());
                 let note = format!(
                     "Successfully assigned {}/{} to {node}",
                     meta.namespace, meta.name
@@ -1906,20 +1964,33 @@ impl Scheduler<'_> {
                     })
                     .await;
             }
-            Err(reason) => {
+            Err(error) => {
+                metrics::failed(pod.scheduler(), history.as_ref());
+                let key = ObjectKey::new(&meta.namespace, &meta.name);
+                let current = self
+                    .pods
+                    .get(&key)
+                    .filter(|object| object.meta.uid == meta.uid);
+                let bound = current
+                    .as_ref()
+                    .and_then(|object| Pod::decode(object).ok())
+                    .is_some_and(|now| !now.node_name.is_empty());
+                if bound {
+                    // Who bound the pod failed to say so. It keeps what it was given.
+                    self.reserved.remove(uid);
+                    self.extra_resources.remove(uid);
+                    self.queue.done_scheduled(uid);
+                    return;
+                }
                 self.unbound(meta).await;
-                // Who bound the pod may have done so and failed to say it.
-                let current = self.pods.get(&key).and_then(|pod| Pod::decode(&pod).ok());
-                if current
-                    .is_some_and(|now| now.meta().uid == meta.uid && !now.node_name.is_empty())
-                {
+                if current.is_none() || matches!(error, BindError::Gone) {
                     self.queue.remove(uid);
                     return;
                 }
-                let message = format!("binding rejected: {reason}");
-                self.failed(pod, &message).await;
+                self.retry(&pod, &error.to_string()).await;
             }
         }
+        metrics::pending(&self.queue.counts());
     }
 
     /// Gives back what a pod held that was not bound to the node it was placed on.
@@ -1940,7 +2011,7 @@ impl Scheduler<'_> {
             }
             Nomination::Set(node) => self.cache.nominate(node, Arc::clone(&pod.info)),
         }
-        metrics::unschedulable(pod.scheduler());
+        metrics::unschedulable(pod.scheduler(), self.queue.history(uid).as_ref());
         self.queue
             .done_unschedulable(uid, error.plugins(), Instant::now());
         let message = error.to_string();
@@ -2036,6 +2107,15 @@ impl Scheduler<'_> {
     /// Evicts the candidate's victims and withdraws the nominations of less important pods
     /// that were waiting for the same node.
     async fn evict(&mut self, pod: &Pod, candidate: &Candidate) -> Result<(), Status> {
+        let resize = pod.resize.is_some();
+        metrics::preempting(resize, candidate);
+        let began = Instant::now();
+        let evicted = self.make_room(pod, candidate).await;
+        metrics::preempted(resize, evicted.is_ok(), began.elapsed());
+        evicted
+    }
+
+    async fn make_room(&mut self, pod: &Pod, candidate: &Candidate) -> Result<(), Status> {
         let preemptor = pod.meta();
         let message = format!(
             "{}: preempting to accommodate a higher priority pod",

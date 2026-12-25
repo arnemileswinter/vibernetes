@@ -144,19 +144,20 @@ pub(super) fn connect(
     for (index, extender) in extenders.into_iter().enumerate() {
         let timeout = extender
             .http_timeout
-            .and_then(v8s_api::time::Duration::to_std);
+            .and_then(v8s_api::time::Duration::to_std)
+            .filter(|timeout| !timeout.is_zero())
+            .unwrap_or(DEFAULT_TIMEOUT);
         let endpoint = connect(Connection {
             url: extender.url_prefix.clone(),
             tls: extender.tls_config,
-            timeout: timeout
-                .filter(|timeout| !timeout.is_zero())
-                .unwrap_or(DEFAULT_TIMEOUT),
+            timeout,
         })
         .map_err(|reason| ConfigError::Extender { index, reason })?;
         let managed = extender.managed_resources.into_iter();
         connected.push(Arc::new(Extender {
             url: extender.url_prefix,
             endpoint,
+            timeout,
             filter_verb: extender.filter_verb,
             prioritize_verb: extender.prioritize_verb,
             preempt_verb: extender.preempt_verb,

@@ -586,6 +586,103 @@ mod tests {
 
     use super::*;
 
+    /// What a rule on `schema` finds wrong with `object`.
+    fn problems(schema: &Value, rule: &str, object: &Value) -> Vec<String> {
+        let mut schema = schema.clone();
+        schema["x-kubernetes-validations"] = json!([{"rule": rule}]);
+        let rules = Rules::compile(&schema, Place::Elsewhere).unwrap();
+        let errors = rules.check(object, None);
+        errors.iter().map(ToString::to_string).collect()
+    }
+
+    /// The cases `escaping` and `map keys are not escaped` of upstream's
+    /// `TestValidationExpressions` (v1.38).
+    #[test]
+    fn properties_are_selected_by_escaped_names_and_map_keys_as_they_are() {
+        let numbers = json!({
+            "true": 1, "false": 2, "null": 3, "in": 4, "as": 5,
+            "break": 6, "const": 7, "continue": 8, "else": 9,
+            "for": 10, "function": 11, "if": 12, "import": 13,
+            "let": 14, "loop": 15, "package": 16, "namespace": 17,
+            "return": 18, "var": 19, "void": 20, "while": 21,
+            "int": 101, "uint": 102, "double": 103, "bool": 104,
+            "string": 105, "bytes": 106, "list": 107, "map": 108,
+            "null_type": 109, "type": 110,
+            "self": 201, "getDate": 202, "all": 203, "size": 204, "_true": 301,
+            "dot.dot": 401, "dash-dash": 402, "slash/slash": 403,
+            "underscore_underscore": 404, "doubleunderscore__doubleunderscore": 405,
+        });
+        let numbers = numbers.as_object().unwrap();
+        let properties: serde_json::Map<String, Value> = numbers
+            .keys()
+            .map(|name| (name.clone(), json!({"type": "integer"})))
+            .collect();
+        let schema = json!({"type": "object", "properties": properties});
+        let object = Value::Object(numbers.clone());
+        for (name, number) in numbers {
+            let rule = format!("self.{} == {number}", escape(name).unwrap());
+            assert_eq!(problems(&schema, &rule, &object), [""; 0], "{rule}");
+        }
+        for name in v8s_cel::RESERVED {
+            let rule = format!("self.{name} == {}", numbers[name]);
+            // These are literals or operators wherever they stand.
+            let literal = matches!(name, "true" | "false" | "null" | "in");
+            assert_eq!(
+                problems(&schema, &rule, &object).is_empty(),
+                !literal,
+                "{rule}"
+            );
+        }
+        let illegal = problems(&schema, "self.__illegal__ == 301", &object);
+        assert!(illegal[0].contains("undefined field '__illegal__'"));
+
+        let schema = json!({"type": "object", "properties": {
+            "m": {"type": "object", "additionalProperties": {"type": "integer"}}}});
+        let object = json!({"m": {"@": 1, "9": 2, "int": 3, "./-": 4, "a__dash__b": 5, "a-b": 6}});
+        for rule in [
+            "self.m['@'] == 1",
+            "self.m['9'] == 2",
+            "self.m['int'] == 3",
+            "self.m['./-'] == 4",
+            "self.m['a__dash__b'] == 5",
+            "self.m.a__dash__b == 5",
+        ] {
+            assert_eq!(problems(&schema, rule, &object), [""; 0], "{rule}");
+        }
+    }
+
+    /// The case `embedded object with usage of reserved keywords` of the same table.
+    #[test]
+    fn reserved_words_select_declared_fields_of_embedded_objects() {
+        let text = || json!({"type": "string"});
+        let metadata = json!({"type": "object", "properties": {
+            "name": text(), "generateName": text(), "namespace": text()}});
+        let schema = json!({"type": "object", "properties": {"embedded": {
+            "type": "object",
+            "x-kubernetes-embedded-resource": true,
+            "properties": {
+                "kind": text(),
+                "apiVersion": text(),
+                "metadata": metadata,
+                "spec": {"type": "object", "properties": {"if": text()}},
+            },
+        }}});
+        let object = json!({"embedded": {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "foo", "generateName": "pickItForMe", "namespace": "ns"},
+            "spec": {"if": "reserved_keyword_if"},
+        }});
+        for rule in [
+            "has(self.embedded.metadata.namespace)",
+            "self.embedded.metadata.namespace == 'ns'",
+            "has(self.embedded.spec.if)",
+            "self.embedded.spec.if == 'reserved_keyword_if'",
+        ] {
+            assert_eq!(problems(&schema, rule, &object), [""; 0], "{rule}");
+        }
+    }
+
     #[test]
     fn a_stored_rule_that_does_not_compile_refuses_every_write() {
         let raw = json!({

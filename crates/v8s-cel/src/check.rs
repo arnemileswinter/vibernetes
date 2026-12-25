@@ -7,6 +7,7 @@ use v8s_api::schema::{Kind, Schema};
 use crate::ast::{Expr, Node};
 use crate::functions::{self, Known, Libraries};
 use crate::interp::type_ident;
+use crate::reserved;
 
 #[derive(Debug, Clone)]
 pub(crate) enum Declared<'s> {
@@ -135,7 +136,14 @@ impl<'e, 's> Checker<'e, 's> {
                 let schema = self.node(operand)?;
                 match schema.kind() {
                     Kind::Struct => {
-                        let child = schema.child(field);
+                        let mut child = schema.child(field);
+                        if child.is_none()
+                            && let Some(name) = reserved::declared(field)
+                            && let Some(property) = schema.child(&name)
+                        {
+                            *field = name;
+                            child = Some(property);
+                        }
                         if child.is_none() && !schema.preserve_unknown_fields() {
                             self.problem(id, format!("undefined field '{field}'"));
                         }

@@ -11,6 +11,7 @@ mod error;
 mod estimate;
 mod functions;
 mod interp;
+mod reserved;
 mod time;
 mod value;
 
@@ -20,6 +21,7 @@ pub use crate::cost::{Budget, MATCH_CONDITIONS_BUDGET, PER_CALL_LIMIT, RUNTIME_B
 pub use crate::error::{CompileError, EvalError};
 pub use crate::functions::{AccessCheck, Authorizer, Decision, ResourceTarget, Target};
 pub use crate::interp::{Activation, LazyVariables};
+pub use crate::reserved::RESERVED;
 pub use crate::value::{Key, MapValue, NotJson, ObjectValue, Value};
 
 use crate::ast::Node;
@@ -180,7 +182,12 @@ impl<'s> Env<'s> {
             return Err(CompileError { message });
         }
         let max_cost = estimate::Estimator::new(&self.variables).max_cost(&parsed.root);
+        let typed = self
+            .variables
+            .iter()
+            .any(|(_, declared)| matches!(declared, Declared::Schema(_)));
         Ok(Program {
+            typed,
             root: parsed.root,
             libraries: self.libraries,
             max_cost,
@@ -191,6 +198,8 @@ impl<'s> Env<'s> {
 /// A checked expression, ready to evaluate any number of times.
 #[derive(Debug)]
 pub struct Program {
+    /// Whether a schema names the fields of its values.
+    typed: bool,
     root: Node,
     libraries: Libraries,
     max_cost: u64,
@@ -223,7 +232,7 @@ impl Program {
         budget: &mut Budget,
     ) -> Result<Value, EvalError> {
         let tracker = cost::Tracker::new(budget);
-        let mut interp = interp::Interp::new(activation, tracker, self.libraries);
+        let mut interp = interp::Interp::new(activation, tracker, self.libraries, self.typed);
         let result = interp.eval(&self.root);
         interp.finish();
         match result {

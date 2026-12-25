@@ -6,32 +6,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use v8s_api::schema::{Kind, Schema};
-use v8s_cel::{Key, MapValue};
-
-/// Words the grammar of expressions reserves.
-const RESERVED: [&str; 21] = [
-    "as",
-    "break",
-    "const",
-    "continue",
-    "else",
-    "false",
-    "for",
-    "function",
-    "if",
-    "import",
-    "in",
-    "let",
-    "loop",
-    "namespace",
-    "null",
-    "package",
-    "return",
-    "true",
-    "var",
-    "void",
-    "while",
-];
+use v8s_cel::{Key, MapValue, RESERVED};
 
 /// What the name of an object may be long, and one that something is still appended to.
 const NAME_LENGTH: i64 = 253;

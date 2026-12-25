@@ -8,6 +8,7 @@ use crate::ast::{Comprehension, Entry, Expr, Node};
 use crate::cost::{self, Tracker};
 use crate::error::{EvalError, Result};
 use crate::functions::{self, Authorizer, Cx, Libraries};
+use crate::reserved;
 use crate::value::{Key, MapValue, ObjectValue, Value};
 
 /// The values an expression sees.
@@ -85,6 +86,8 @@ pub(crate) struct Interp<'p, 't> {
     activation: &'p Activation<'p>,
     tracker: Tracker<'t>,
     libraries: Libraries,
+    /// Whether values may have fields under the names a schema has for them.
+    typed: bool,
     scope: Vec<(&'p str, Value)>,
     /// Where the stack stood when evaluation began.
     stack_base: Option<usize>,
@@ -116,11 +119,17 @@ pub(crate) fn type_ident(name: &str) -> Option<Value> {
 }
 
 impl<'p, 't> Interp<'p, 't> {
-    pub fn new(activation: &'p Activation<'p>, tracker: Tracker<'t>, libraries: Libraries) -> Self {
+    pub fn new(
+        activation: &'p Activation<'p>,
+        tracker: Tracker<'t>,
+        libraries: Libraries,
+        typed: bool,
+    ) -> Self {
         Self {
             activation,
             tracker,
             libraries,
+            typed,
             scope: Vec::new(),
             stack_base: None,
         }
@@ -163,7 +172,7 @@ impl<'p, 't> Interp<'p, 't> {
                     return self.lazy(variables, field, *test);
                 }
                 let value = self.eval_charged(operand, !is_attribute(operand))?;
-                select(&value, field, *test)
+                select(&value, field, *test, self.typed)
             }
             Expr::Call {
                 function,
@@ -337,8 +346,8 @@ impl<'p, 't> Interp<'p, 't> {
                     Value::Optional(Some(inner)) => inner.as_ref(),
                     other => other,
                 };
-                match select(inner, field, true)? {
-                    Value::Bool(true) => select(inner, field, false).map(Value::some),
+                match select(inner, field, true, self.typed)? {
+                    Value::Bool(true) => select(inner, field, false, self.typed).map(Value::some),
                     _ => Ok(Value::Optional(None)),
                 }
             }
@@ -556,12 +565,21 @@ fn not_optional(value: &Value) -> EvalError {
     ))
 }
 
-/// Field selection, or the presence test `has()` makes of it.
-pub(crate) fn select(value: &Value, field: &str, test: bool) -> Result {
+/// Field selection, or the presence test `has()` makes of it. With `typed`, a reserved
+/// word also selects the property a schema has for it.
+fn select(value: &Value, field: &str, test: bool, typed: bool) -> Result {
+    let property = |entries: &MapValue| {
+        let name = reserved::declared(field).filter(|_| typed)?;
+        entries.lookup_field(&name).cloned()
+    };
     match value {
-        Value::Map(entries) => match entries.lookup_field(field) {
+        Value::Map(entries) => match entries
+            .lookup_field(field)
+            .cloned()
+            .or_else(|| property(entries))
+        {
             Some(_) if test => Ok(Value::Bool(true)),
-            Some(found) => Ok(found.clone()),
+            Some(found) => Ok(found),
             None if test => Ok(Value::Bool(false)),
             None => Err(EvalError::new(format!("no such key: {field}"))),
         },
@@ -572,8 +590,8 @@ pub(crate) fn select(value: &Value, field: &str, test: bool) -> Result {
             None => Err(EvalError::new(format!("no such key: {field}"))),
         },
         Value::Optional(None) if !test => Ok(Value::Optional(None)),
-        Value::Optional(Some(inner)) if !test => match select(inner, field, true)? {
-            Value::Bool(true) => select(inner, field, false).map(Value::some),
+        Value::Optional(Some(inner)) if !test => match select(inner, field, true, typed)? {
+            Value::Bool(true) => select(inner, field, false, typed).map(Value::some),
             _ => Ok(Value::Optional(None)),
         },
         other => Err(EvalError::new(format!(

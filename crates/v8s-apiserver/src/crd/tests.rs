@@ -1979,6 +1979,7 @@ async fn rules_select_escaped_names_and_the_name_of_every_resource() {
         "x-kubernetes-validations": [
             {"rule": "!has(self.a__dash__b) || self.a__dash__b < 5", "message": "a-b"},
             {"rule": "!has(self.__namespace__) || self.__namespace__ != 'x'", "message": "ns"},
+            {"rule": "!has(self.namespace) || self.namespace != 'z'", "message": "plain ns"},
             {"rule": "!has(self.day) || self.day.getFullYear() > 2000", "message": "day"},
         ],
     }));
@@ -2005,6 +2006,11 @@ async fn rules_select_escaped_names_and_the_name_of_every_resource() {
             "w3",
             json!({"namespace": "x"}),
             "spec.extra: Invalid value: ns",
+        ),
+        (
+            "w6",
+            json!({"namespace": "z"}),
+            "spec.extra: Invalid value: plain ns",
         ),
         (
             "w4",

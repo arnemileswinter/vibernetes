@@ -372,7 +372,6 @@ impl<'s> Object<'s> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Sig {
     Dyn,
-    Null,
     Bool,
     Int,
     Uint,
@@ -405,7 +404,6 @@ impl Sig {
         };
         match self {
             Self::Dyn => Ty::Dyn,
-            Self::Null => Ty::Null,
             Self::Bool => Ty::Bool,
             Self::Int => Ty::Int,
             Self::Uint => Ty::Uint,
@@ -421,9 +419,9 @@ impl Sig {
             Self::Map(keys, values) => Ty::map(keys.ty(), values.ty()),
             Self::Type(of) => Ty::type_of(of.ty()),
             Self::Optional(of) => Ty::optional(of.ty()),
-            Self::Opaque(name) => Ty::compound(Head::Opaque(*name), Vec::new()),
+            Self::Opaque(name) => Ty::compound(Head::Opaque(name), Vec::new()),
             Self::Hidden(name) => object(name, Fields::Hidden),
-            Self::Object(name, fields) => object(name, Fields::Declared(*fields)),
+            Self::Object(name, fields) => object(name, Fields::Declared(fields)),
         }
     }
 }

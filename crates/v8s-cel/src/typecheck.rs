@@ -342,7 +342,7 @@ impl<'e, 's> TypeChecker<'e, 's> {
 
     /// The declaration with type parameters of its own.
     fn instantiate(&mut self, overload: &Overload) -> (Vec<Ty<'s>>, Ty<'s>) {
-        let args: Vec<Ty<'s>> = overload.args.iter().map(|sig| sig.ty()).collect();
+        let args: Vec<Ty<'s>> = overload.args.iter().map(super::types::Sig::ty).collect();
         let result = overload.result.ty();
         let mut declared = Vec::new();
         for ty in args.iter().chain([&result]) {

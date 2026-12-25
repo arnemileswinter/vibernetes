@@ -3,6 +3,8 @@ use v8s_api::client::Patch;
 use v8s_api::client::fake::FakeClient;
 
 use super::*;
+use crate::framework::testing::FakeClock;
+use v8s_api::ident::ResourceScope;
 
 fn taint(index: u32) -> Value {
     json!({"key": format!("testTaint{index}"), "value": format!("test{index}"), "effect": "NoExecute"})
@@ -38,25 +40,23 @@ fn pod(name: &str, node: &str, tolerations: &[Value]) -> Value {
 
 struct Cluster {
     api: Arc<FakeClient>,
-    running: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Cluster {
-    fn drop(&mut self) {
-        self.running.abort();
-    }
+    _tasks: tokio::task::JoinSet<()>,
+    _stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl Cluster {
     async fn start(objects: Vec<Value>) -> Self {
         let api = Arc::new(FakeClient::new());
+        let ctx = Arc::new(Context::new(api.clone(), Arc::new(FakeClock::new())));
+        let controller = TaintEvictionController::new(&ctx);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(controller.run(stopped.clone()));
+        tasks.spawn(async move { ctx.run(stopped).await });
         let cluster = Self {
-            api: api.clone(),
-            running: tokio::spawn(async move {
-                TaintEvictionController::new(api, Arc::new(|| Time::from_unix(1000)))
-                    .run()
-                    .await;
-            }),
+            api,
+            _tasks: tasks,
+            _stop: stop,
         };
         for object in objects {
             cluster.create(object).await;
@@ -67,9 +67,9 @@ impl Cluster {
 
     fn scope(object: &Value) -> ResourceScope {
         if object["kind"] == "Node" {
-            ResourceScope::all(NODES)
+            ResourceScope::all(NODES.clone())
         } else {
-            ResourceScope::namespaced(PODS, "default")
+            ResourceScope::namespaced(PODS.clone(), "default")
         }
     }
 
@@ -106,7 +106,7 @@ impl Cluster {
 
     async fn exists(&self, pod: &str) -> bool {
         self.api
-            .get(&ResourceRef::namespaced(PODS, "default", pod))
+            .get(&ResourceRef::namespaced(PODS.clone(), "default", pod))
             .await
             .is_ok()
     }
@@ -325,7 +325,7 @@ async fn eviction_marks_the_pod_as_disrupted() {
     let cluster = Cluster::start(vec![node("node1", &[taint(1)]), held]).await;
     let pod: Value = cluster
         .api
-        .get(&ResourceRef::namespaced(PODS, "default", "pod1"))
+        .get(&ResourceRef::namespaced(PODS.clone(), "default", "pod1"))
         .await
         .unwrap()
         .decode()
@@ -473,7 +473,7 @@ async fn changed_tolerations() {
     cluster
         .api
         .patch(
-            &ResourceRef::namespaced(PODS, "default", "status-only"),
+            &ResourceRef::namespaced(PODS.clone(), "default", "status-only"),
             Patch::merge(r#"{"status":{"phase":"Running"}}"#),
             &WriteOptions::default(),
         )
@@ -490,7 +490,7 @@ async fn a_deleted_pod_is_forgotten() {
         pod("pod1", "node1", &[toleration(1, 5)]),
     ])
     .await;
-    let target = ResourceRef::namespaced(PODS, "default", "pod1");
+    let target = ResourceRef::namespaced(PODS.clone(), "default", "pod1");
     cluster
         .api
         .delete(&target, &DeleteOptions::default())
@@ -505,4 +505,46 @@ async fn a_deleted_pod_is_forgotten() {
     assert!(cluster.exists("pod1").await);
     cluster.after(Duration::from_millis(400)).await;
     assert!(!cluster.exists("pod1").await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn evictions_and_cancellations_are_recorded() {
+    let cluster = Cluster::start(vec![
+        node("node1", &[taint(1)]),
+        pod("pod1", "node1", &[]),
+        pod("pod2", "node1", &[toleration(1, 10)]),
+    ])
+    .await;
+    cluster.replace(node("node1", &[])).await;
+    cluster.settle().await;
+
+    let events = cluster
+        .api
+        .list(
+            &ResourceScope::all(crate::framework::resource::EVENTS.clone()),
+            &v8s_api::client::ListOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut recorded: Vec<(String, String)> = events
+        .items
+        .iter()
+        .map(|event| {
+            let event: Value = event.decode().unwrap();
+            let text = |field: &str| event[field].as_str().unwrap_or_default().to_owned();
+            (text("reason"), text("message"))
+        })
+        .collect();
+    recorded.sort();
+    let reason = "TaintManagerEviction".to_owned();
+    assert_eq!(
+        recorded,
+        [
+            (
+                reason.clone(),
+                "Cancelling deletion of Pod default/pod2".to_owned()
+            ),
+            (reason, "Marking for deletion Pod default/pod1".to_owned()),
+        ]
+    );
 }

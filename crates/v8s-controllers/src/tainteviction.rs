@@ -2,34 +2,32 @@
 //! once or when the shortest matching `tolerationSeconds` has run out.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
 use k8s_openapi::api::core::v1::{Taint, Toleration};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use tokio::time::Instant;
-use v8s_api::client::cache::{Change, ObjectKey, Store, reflect};
-use v8s_api::client::{Client, DeleteOptions, ListWatch, ListWatchOptions, Object, WriteOptions};
-use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_api::client::cache::{Change, ObjectKey};
+use v8s_api::client::{Client, DeleteOptions, Object, WriteOptions};
+use v8s_api::ident::ResourceRef;
+use v8s_api::meta::ObjectMeta;
 use v8s_api::status::Status;
 use v8s_api::time::Time;
 
-use crate::Now;
+use crate::framework::resource::{NODES, PODS};
+use crate::framework::{Clock, Context, EventRecorder, EventType, Informer, Owner, Shutdown};
 
-const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
-const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
+const COMPONENT: &str = "taint-eviction-controller";
 
 const NO_EXECUTE: &str = "NoExecute";
 
 /// Attempts to delete one pod before giving up on it.
 const DELETE_RETRIES: u32 = 5;
 const DELETE_RETRY_PAUSE: Duration = Duration::from_millis(10);
-
-/// Changes a reflector may have produced that the loop has not handled yet.
-const CHANGE_BUFFER: usize = 256;
 
 /// Whether the toleration accepts the taint. The numeric comparison operators belong to a
 /// feature that is off, so a toleration using them matches nothing.
@@ -231,81 +229,112 @@ impl State {
 
 pub struct TaintEvictionController {
     client: Arc<dyn Client>,
-    now: Now,
+    clock: Arc<dyn Clock>,
+    recorder: EventRecorder,
+    pods: Arc<Informer>,
+    state: Mutex<State>,
+    /// Tells the loop that the earliest eviction may have changed.
+    rescheduled: Notify,
 }
 
 impl TaintEvictionController {
     #[must_use]
-    pub fn new(client: Arc<dyn Client>, now: Now) -> Self {
-        Self { client, now }
-    }
-
-    /// Runs until dropped.
-    pub async fn run(&self) {
-        let pods = Store::<ObjectKey>::default();
-        let nodes = Store::<ObjectKey>::default();
-        let (pod_changes, mut pod_changed) = mpsc::channel(CHANGE_BUFFER);
-        let (node_changes, mut node_changed) = mpsc::channel(CHANGE_BUFFER);
-        let watch = |gvr| {
-            ListWatch::new(
-                self.client.clone(),
-                ResourceScope::all(gvr),
-                ListWatchOptions::default(),
-            )
-        };
-        let reflecting = async {
-            tokio::join!(
-                reflect(watch(PODS), &pods, pod_changes),
-                reflect(watch(NODES), &nodes, node_changes),
-            );
-        };
-        let deciding = async {
-            let mut state = State::default();
-            loop {
-                let next = state.timers.first().map(|(fire_at, _)| *fire_at);
-                let timer = async {
-                    match next {
-                        Some(fire_at) => tokio::time::sleep_until(fire_at).await,
-                        None => std::future::pending().await,
-                    }
-                };
-                // Taints first: a pod change is judged against what is known of its node.
-                tokio::select! {
-                    biased;
-                    Some(change) = node_changed.recv() => {
-                        self.node_changed(&mut state, &pods, &change).await;
-                    }
-                    Some(change) = pod_changed.recv() => {
-                        self.pod_changed(&mut state, &change).await;
-                    }
-                    () = timer => {
-                        if let Some((_, pod)) = state.timers.pop_first() {
-                            state.scheduled.remove(&pod);
-                            self.evict(&pod).await;
-                        }
-                    }
-                }
+    pub fn new(ctx: &Context) -> Arc<Self> {
+        let controller = Arc::new(Self {
+            client: ctx.client.clone(),
+            clock: ctx.clock.clone(),
+            recorder: ctx.recorder(COMPONENT),
+            pods: ctx.informers.informer(&PODS),
+            state: Mutex::default(),
+            rescheduled: Notify::new(),
+        });
+        // Whichever of a node and its pods is seen first, the pod is judged once both are
+        // known: a node change looks at the pods assigned to it, a pod change at the taints
+        // of its node.
+        let weak: Weak<Self> = Arc::downgrade(&controller);
+        ctx.informers.informer(&NODES).on_change(move |change| {
+            if let Some(controller) = weak.upgrade() {
+                controller.node_changed(change);
             }
-        };
-        tokio::join!(reflecting, deciding);
+        });
+        let weak = Arc::downgrade(&controller);
+        controller.pods.on_change(move |change| {
+            if let Some(controller) = weak.upgrade() {
+                controller.pod_changed(change);
+            }
+        });
+        controller
     }
 
-    fn record(pod: &ObjectKey, message: &str) {
-        tracing::info!(%pod, reason = "TaintManagerEviction", "{message} {pod}");
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn cancel(state: &mut State, pod: &ObjectKey) {
-        if state.cancel(pod) {
-            Self::record(pod, "Cancelling deletion of Pod");
+    /// Evicts pods as their time on a tainted node runs out, until shutdown.
+    pub async fn run(self: Arc<Self>, mut shutdown: Shutdown) {
+        loop {
+            let next = self.state().timers.first().map(|(fire_at, _)| *fire_at);
+            let timer = async {
+                match next {
+                    Some(fire_at) => tokio::time::sleep_until(fire_at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let fired = tokio::select! {
+                () = timer => true,
+                () = self.rescheduled.notified() => false,
+                _ = shutdown.wait_for(|stop| *stop) => return,
+            };
+            if !fired {
+                continue;
+            }
+            let due = {
+                let mut state = self.state();
+                let due = state.timers.pop_first().map(|(_, pod)| pod);
+                if let Some(pod) = &due {
+                    state.scheduled.remove(pod);
+                }
+                due
+            };
+            if let Some(pod) = due {
+                self.evict(&pod).await;
+            }
         }
     }
 
-    async fn node_changed(
-        &self,
-        state: &mut State,
-        pods: &Store<ObjectKey>,
-        change: &Change<ObjectKey>,
-    ) {
+    fn record(&self, pod: &ObjectKey, message: &str) {
+        let meta = self.pods.get_key(pod).map_or_else(
+            || {
+                Arc::new(ObjectMeta {
+                    namespace: pod.namespace.clone(),
+                    name: pod.name.clone(),
+                    ..ObjectMeta::default()
+                })
+            },
+            |pod| pod.meta,
+        );
+        let regarding = Owner {
+            resource: &PODS,
+            api_version: "v1",
+            kind: "Pod",
+            meta: &meta,
+        };
+        self.recorder.event(
+            &regarding,
+            EventType::Normal,
+            "TaintManagerEviction",
+            format!("{message} {pod}"),
+        );
+    }
+
+    fn cancel(&self, state: &mut State, pod: &ObjectKey) {
+        if state.cancel(pod) {
+            self.record(pod, "Cancelling deletion of Pod");
+        }
+    }
+
+    fn node_changed(&self, change: &Change<ObjectKey>) {
+        let mut state = self.state();
         let (name, taints) = match change {
             Change::Deleted { key, .. } => {
                 state.tainted.remove(&key.name);
@@ -332,20 +361,20 @@ impl TaintEvictionController {
             .unwrap_or_default();
         if taints.is_empty() {
             for pod in &assigned {
-                Self::cancel(state, pod);
+                self.cancel(&mut state, pod);
             }
             return;
         }
         let now = Instant::now();
         for key in assigned {
-            if let Some(pod) = pods.get(&key) {
+            if let Some(pod) = self.pods.get_key(&key) {
                 let tolerations = pod_spec(&pod).tolerations.unwrap_or_default();
-                self.judge(state, key, &tolerations, &taints, now).await;
+                self.judge(&mut state, key, &tolerations, &taints, now);
             }
         }
     }
 
-    async fn pod_changed(&self, state: &mut State, change: &Change<ObjectKey>) {
+    fn pod_changed(&self, change: &Change<ObjectKey>) {
         let (key, old, new) = match change {
             Change::Added { key, new } => (key, None, Some(pod_spec(new))),
             Change::Updated { key, old, new } => (key, Some(pod_spec(old)), Some(pod_spec(new))),
@@ -357,9 +386,10 @@ impl TaintEvictionController {
                 .filter(|n| !n.is_empty())
         };
         let (old_node, new_node) = (node_of(&old), node_of(&new));
+        let mut state = self.state();
         state.assign(key, old_node.as_deref(), new_node.as_deref());
         let Some(new) = new else {
-            Self::cancel(state, key);
+            self.cancel(&mut state, key);
             return;
         };
         if old.is_some_and(|old| old == new) {
@@ -372,12 +402,17 @@ impl TaintEvictionController {
             return;
         };
         let tolerations = new.tolerations.unwrap_or_default();
-        self.judge(state, key.clone(), &tolerations, &taints, Instant::now())
-            .await;
+        self.judge(
+            &mut state,
+            key.clone(),
+            &tolerations,
+            &taints,
+            Instant::now(),
+        );
     }
 
     /// Decides the fate of one pod on a node with `taints`, which is not empty.
-    async fn judge(
+    fn judge(
         &self,
         state: &mut State,
         pod: ObjectKey,
@@ -386,10 +421,10 @@ impl TaintEvictionController {
         now: Instant,
     ) {
         match stay(taints, tolerations) {
-            Stay::Forever => Self::cancel(state, &pod),
+            Stay::Forever => self.cancel(state, &pod),
             Stay::For(Duration::ZERO) => {
-                Self::cancel(state, &pod);
-                self.evict(&pod).await;
+                self.cancel(state, &pod);
+                state.schedule(pod, now, now);
             }
             Stay::For(time) => {
                 let mut created_at = now;
@@ -399,15 +434,16 @@ impl TaintEvictionController {
                         return;
                     }
                     created_at = scheduled.created_at;
-                    Self::cancel(state, &pod);
+                    self.cancel(state, &pod);
                 }
                 state.schedule(pod, created_at, now + time);
             }
         }
+        self.rescheduled.notify_one();
     }
 
     async fn evict(&self, pod: &ObjectKey) {
-        Self::record(pod, "Marking for deletion Pod");
+        self.record(pod, "Marking for deletion Pod");
         let mut failure = None;
         for _ in 0..DELETE_RETRIES {
             match self.mark_and_delete(pod).await {
@@ -423,7 +459,7 @@ impl TaintEvictionController {
     }
 
     async fn mark_and_delete(&self, pod: &ObjectKey) -> Result<(), Status> {
-        let target = ResourceRef::namespaced(PODS, &*pod.namespace, &*pod.name);
+        let target = ResourceRef::namespaced(PODS.clone(), &*pod.namespace, &*pod.name);
         let current = self.client.get(&target).await?;
         let mut value: Value = current
             .decode()
@@ -432,7 +468,7 @@ impl TaintEvictionController {
             &mut value,
             "DeletionByTaintManager",
             "Taint manager: deleting due to NoExecute taint",
-            (self.now)(),
+            Time::from_unix(self.clock.now().as_second()),
         ) {
             let body = serde_json::to_vec(&value)
                 .map_err(|e| Status::internal_error(format_args!("encoding pod: {e}")))?;

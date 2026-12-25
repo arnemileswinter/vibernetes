@@ -3,15 +3,21 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::PoisonError;
 
 use k8s_openapi::api::core::v1::{
-    Node, NodeSelectorRequirement, NodeSelectorTerm, PersistentVolume, PersistentVolumeClaim, Pod,
+    Node, NodeSelectorRequirement, NodeSelectorTerm, ObjectReference, PersistentVolume,
+    PersistentVolumeClaim, Pod,
 };
 use v8s_api::ident::{ResourceRef, ResourceScope};
 
+use super::csi::Growth;
 use super::usage::Meter;
-use super::{MountedVolume, PodVolumes, VolumeError, VolumeManager, check_host_path, local, nfs};
+use super::{
+    MountedVolume, Notice, PodVolumes, VolumeError, VolumeManager, check_host_path, local, nfs,
+};
 use crate::api::{NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES};
+use crate::events::WARNING;
 use crate::pod::generate::pod_dir;
 
 fn requirement_matches(requirement: &NodeSelectorRequirement, value: Option<&str>) -> bool {
@@ -73,12 +79,26 @@ fn node_affinity_matches(
         .any(|term| term_matches(term, node_name, labels))
 }
 
+fn claim_reference(claim: &PersistentVolumeClaim) -> ObjectReference {
+    ObjectReference {
+        api_version: Some("v1".to_owned()),
+        kind: Some("PersistentVolumeClaim".to_owned()),
+        name: claim.metadata.name.clone(),
+        namespace: claim.metadata.namespace.clone(),
+        uid: claim.metadata.uid.clone(),
+        resource_version: claim.metadata.resource_version.clone(),
+        field_path: None,
+    }
+}
+
 impl VolumeManager {
-    /// The claim and the volume it is bound to.
+    /// The claim and the volume it is bound to. A claim that is being deleted is no good
+    /// for a pod that does not have it yet, and stays until the pod that does is gone.
     async fn bound_volume(
         &self,
         namespace: &str,
         claim_name: &str,
+        in_use: bool,
     ) -> Result<(PersistentVolumeClaim, PersistentVolume), VolumeError> {
         let target =
             ResourceScope::namespaced(PERSISTENT_VOLUME_CLAIMS, namespace).object(claim_name);
@@ -97,7 +117,7 @@ impl VolumeManager {
                 "PersistentVolumeClaim {namespace}/{claim_name} {why}"
             ))
         };
-        if object.meta.is_deleting() {
+        if object.meta.is_deleting() && !in_use {
             return Err(unusable("is being deleted"));
         }
         let claim: PersistentVolumeClaim = object
@@ -178,7 +198,14 @@ impl VolumeManager {
         volumes: &mut PodVolumes,
     ) -> Result<MountedVolume, VolumeError> {
         let namespace = pod.metadata.namespace.as_deref().unwrap_or_default();
-        let (claim, volume) = self.bound_volume(namespace, claim_name).await?;
+        let uid = pod.metadata.uid.as_deref().unwrap_or_default();
+        let in_use = self
+            .ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .is_some_and(|volumes| volumes.contains_key(volume_name));
+        let (claim, volume) = self.bound_volume(namespace, claim_name, in_use).await?;
         // A claim that merely has the name of the pod's ephemeral volume is not the pod's.
         let owned = claim
             .metadata
@@ -204,11 +231,40 @@ impl VolumeManager {
             read_only,
             block,
         };
+        if !self.csi.is_published(uid, &name) {
+            self.check_node_affinity(&volume).await?;
+        }
         if let Some(source) = &spec.csi {
             let published = self
                 .csi
                 .set_up_persistent(pod, &volume, &claim, read_only)
                 .await?;
+            if let Some(growth) = published.growth {
+                let node = &self.node_name;
+                let (type_, reason, message) = match growth {
+                    Growth::Done => (
+                        "Normal",
+                        "FileSystemResizeSuccessful",
+                        format!(
+                            "MountVolume.NodeExpandVolume succeeded for volume {name:?} {node}"
+                        ),
+                    ),
+                    Growth::ReadOnly => (
+                        WARNING,
+                        "FileSystemResizeFailed",
+                        format!(
+                            "MountVolume.NodeExpandVolume failed for volume {name:?} requested \
+                             read-only file system"
+                        ),
+                    ),
+                };
+                volumes.notices.push(Notice {
+                    claim: Some(claim_reference(&claim)),
+                    type_,
+                    reason,
+                    message,
+                });
+            }
             if let Some(wait) = published.refresh_in {
                 volumes.refresh_within(wait);
             }
@@ -220,7 +276,6 @@ impl VolumeManager {
             volumes.meter(volume_name, Some(claim_name), meter);
             return Ok(mounted(published.path));
         }
-        self.check_node_affinity(&volume).await?;
         if let Some(source) = &spec.host_path {
             check_host_path(&source.path, source.type_.as_deref().unwrap_or_default())?;
             return Ok(mounted(PathBuf::from(&source.path)));
@@ -247,7 +302,6 @@ impl VolumeManager {
             return Ok(mounted(path));
         }
         if let Some(source) = &spec.nfs {
-            let uid = pod.metadata.uid.as_deref().unwrap_or_default();
             let target = pod_dir(&self.root_dir, uid)
                 .join("volumes")
                 .join(nfs::PLUGIN_DIR)

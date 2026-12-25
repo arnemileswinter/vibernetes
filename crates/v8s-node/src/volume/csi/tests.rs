@@ -1376,12 +1376,14 @@ async fn the_node_grows_a_volume_its_claim_waits_for() {
         .await;
     let target = ResourceScope::namespaced(PERSISTENT_VOLUME_CLAIMS, "default").object("data");
 
-    // A size the driver refuses is final for this claim.
+    // A size the driver refuses is final for this claim, and keeps the pod waiting.
     driver.fail(Some(("expand", Code::OutOfRange)));
-    node.csi
+    let error = node
+        .csi
         .set_up_persistent(&pod, &pv, &claim(waiting.clone()), false)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(matches!(error, CsiError::Expand(_)), "{error}");
     let status = &node.get(&target).await["status"];
     assert_eq!(
         status["allocatedResourceStatuses"]["storage"],
@@ -1403,10 +1405,12 @@ async fn the_node_grows_a_volume_its_claim_waits_for() {
     driver.fail(None);
     driver.take_calls();
 
-    node.csi
+    let mounted = node
+        .csi
         .set_up_persistent(&pod, &pv, &claim(waiting), false)
         .await
         .unwrap();
+    assert_eq!(mounted.growth, Some(Growth::Done));
     let calls = driver.take_calls();
     let [Call::Expand(expand)] = calls.as_slice() else {
         panic!("{calls:?}");
@@ -1433,6 +1437,175 @@ async fn the_node_grows_a_volume_its_claim_waits_for() {
         .await
         .unwrap();
     assert!(driver.take_calls().is_empty());
+}
+
+#[tokio::test]
+async fn whether_the_node_grows_a_volume_is_for_the_claim_to_say() {
+    // (name, volume, claim, read only, the size reported after an expansion)
+    let cases = [
+        (
+            "a controller that keeps no record",
+            json!({"accessModes": ["ReadWriteOnce"]}),
+            json!({"status": {"capacity": {"storage": "1Gi"}}}),
+            false,
+            Some("2Gi"),
+        ),
+        (
+            "the controller is not done",
+            json!({}),
+            json!({"status": {"capacity": {"storage": "1Gi"},
+                "allocatedResources": {"storage": "2Gi"},
+                "allocatedResourceStatuses": {"storage": "ControllerResizeInProgress"}}}),
+            false,
+            None,
+        ),
+        (
+            "given up",
+            json!({}),
+            json!({"status": {"capacity": {"storage": "1Gi"},
+                "allocatedResources": {"storage": "2Gi"},
+                "allocatedResourceStatuses": {"storage": "NodeResizeInfeasible"}}}),
+            false,
+            None,
+        ),
+        (
+            "for reading only",
+            json!({}),
+            json!({"status": {"capacity": {"storage": "1Gi"},
+                "allocatedResources": {"storage": "2Gi"},
+                "allocatedResourceStatuses": {"storage": "NodeResizePending"}}}),
+            true,
+            None,
+        ),
+    ];
+    for (name, pv_spec, claimed, read_only, reported) in cases {
+        let (node, driver) = Node::with_driver(&[Rpc::ExpandVolume]).await;
+        node.csi_driver(spec(NO_ATTACH)).await;
+        let pod = node.pod("p", json!({})).await;
+        let mut pv = volume("pv", pv_spec);
+        pv.spec.as_mut().unwrap().capacity =
+            serde_json::from_value(json!({"storage": "2Gi"})).unwrap();
+        let mut body = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "data", "namespace": "default"},
+            "spec": {"volumeName": "pv"}});
+        v8s_api_merge(&mut body, claimed);
+        node.create(PERSISTENT_VOLUME_CLAIMS, Some("default"), body.clone())
+            .await;
+        let mounted = node
+            .csi
+            .set_up_persistent(&pod, &pv, &serde_json::from_value(body).unwrap(), read_only)
+            .await
+            .unwrap();
+        let expected: &[&str] = if reported.is_some() {
+            &["publish", "expand"]
+        } else {
+            &["publish"]
+        };
+        assert_eq!(driver.take_names(), expected, "{name}");
+        let growth = match (reported, read_only) {
+            (Some(_), _) => Some(Growth::Done),
+            (None, true) => Some(Growth::ReadOnly),
+            (None, false) => None,
+        };
+        assert_eq!(mounted.growth, growth, "{name}");
+        let target = ResourceScope::namespaced(PERSISTENT_VOLUME_CLAIMS, "default").object("data");
+        assert_eq!(
+            node.get(&target).await["status"]["capacity"]["storage"],
+            reported.unwrap_or("1Gi"),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_node_of_a_shared_volume_grows_it() {
+    let (node, driver) = Node::with_driver(&[Rpc::ExpandVolume]).await;
+    node.csi_driver(spec(NO_ATTACH)).await;
+    let pod = node.pod("p", json!({})).await;
+    let shared = json!({"accessModes": ["ReadWriteMany"]});
+    let small = json!({"phase": "Bound", "capacity": {"storage": "1Gi"}});
+    node.csi
+        .set_up_persistent(&pod, &volume("pv", shared.clone()), &claim(small), false)
+        .await
+        .unwrap();
+    driver.take_calls();
+
+    // Another node was first and has reported the size already.
+    let mut pv = volume("pv", shared);
+    pv.spec.as_mut().unwrap().capacity = serde_json::from_value(json!({"storage": "2Gi"})).unwrap();
+    let grown = json!({"phase": "Bound", "capacity": {"storage": "2Gi"},
+        "allocatedResources": {"storage": "2Gi"}});
+    for expected in [&["expand"][..], &[]] {
+        node.csi
+            .set_up_persistent(&pod, &pv, &claim(grown.clone()), false)
+            .await
+            .unwrap();
+        assert_eq!(driver.take_names(), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_volume_for_one_pod_is_refused_to_the_next() {
+    let (node, driver) = Node::with_driver(&[]).await;
+    node.csi_driver(spec(NO_ATTACH)).await;
+    let first = node.pod("first", json!({})).await;
+    let second = node.pod("second", json!({})).await;
+    let pv = volume("pv", json!({"accessModes": ["ReadWriteOncePod"]}));
+    let set_up = async |pod: &Pod| node.csi.set_up_persistent(pod, &pv, &bound(), false).await;
+    set_up(&first).await.unwrap();
+    assert!(matches!(
+        set_up(&second).await,
+        Err(CsiError::InUseByOtherPod)
+    ));
+    set_up(&first).await.unwrap();
+    node.csi.tear_down_pod(uid(&first)).await.unwrap();
+    set_up(&second).await.unwrap();
+    assert_eq!(driver.take_names(), ["publish", "unpublish", "publish"]);
+}
+
+#[tokio::test]
+async fn a_full_node_asks_the_driver_for_its_limit_again() {
+    let (node, _driver) = Node::with_driver(&[]).await;
+    node.csi_driver(json!({"nodeAllocatableUpdatePeriodSeconds": 3600}))
+        .await;
+    let csi_node = ResourceRef::cluster(CSI_NODES, NODE);
+    eventually("the driver is listed", async || {
+        node.get(&csi_node).await["spec"]["drivers"][0]["name"] == DRIVER
+    })
+    .await;
+    let stale = json!({"spec": {"drivers": [
+        {"name": DRIVER, "nodeID": "driver-node-id", "topologyKeys": [],
+            "allocatable": {"count": 99}}]}});
+    node.api
+        .patch(
+            &csi_node,
+            Patch::merge(stale.to_string()),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let full = json!({"attached": false,
+        "attachError": {"message": "no slot is free", "errorCode": 8}});
+    node.attach("vol-1", full).await;
+    let pod = node.pod("p", json!({})).await;
+
+    let error = node
+        .csi
+        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, CsiError::AttachLimit(_)), "{error}");
+    let limit = &node.get(&csi_node).await["spec"]["drivers"][0]["allocatable"]["count"];
+    assert_eq!(limit, 16);
+}
+
+#[test]
+fn a_connection_that_breaks_says_nothing_about_the_call() {
+    let broken: CsiError = tonic::Status::from_error("the connection was reset".into()).into();
+    assert!(!broken.is_final(), "{broken}");
+    let answered: CsiError = tonic::Status::unknown("the driver does not know").into();
+    assert!(answered.is_final(), "{answered}");
 }
 
 #[test]

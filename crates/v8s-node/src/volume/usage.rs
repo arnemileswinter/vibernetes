@@ -245,10 +245,18 @@ impl VolumeManager {
     pub(crate) async fn measure(&self, usage: &Arc<VolumeUsage>) {
         loop {
             let metered = self
-                .metered
+                .ready
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .clone();
+                .iter()
+                .map(|(pod_uid, volumes)| {
+                    let metered = volumes
+                        .iter()
+                        .filter_map(|(name, ready)| Some((name.clone(), ready.metered.clone()?)))
+                        .collect();
+                    (pod_uid.clone(), metered)
+                })
+                .collect();
             usage.refresh(metered, &self.csi, self.clock).await;
             tokio::time::sleep(PERIOD).await;
         }

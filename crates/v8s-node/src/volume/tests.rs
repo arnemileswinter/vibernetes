@@ -638,6 +638,63 @@ async fn claims_lead_to_the_volumes_they_are_bound_to() {
 }
 
 #[tokio::test]
+async fn a_ready_volume_outlives_its_source() {
+    let node = Node::new();
+    let dir = node.root.join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    node.config_map("settings", json!({"color": "blue"})).await;
+    node.bound_claim("data", json!({"hostPath": {"path": dir.to_string_lossy()}}))
+        .await;
+    let sources = json!([
+        {"name": "settings", "configMap": {"name": "settings"}},
+        {"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]);
+    let pod = node.pod(sources).await;
+    let ready = node.volumes.set_up(&pod).await.unwrap();
+    assert!(ready.notices.is_empty());
+
+    // The claim waits for its pod to end; the config map is gone at once.
+    let claim = ResourceScope::namespaced(PERSISTENT_VOLUME_CLAIMS, "default").object("data");
+    let held = json!({"metadata": {"finalizers": ["kubernetes.io/pvc-protection"]}});
+    node.api
+        .patch(
+            &claim,
+            v8s_api::client::Patch::merge(held.to_string()),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let settings = ResourceScope::namespaced(CONFIGMAPS, "default").object("settings");
+    for target in [&claim, &settings] {
+        node.api
+            .delete(target, &v8s_api::client::DeleteOptions::default())
+            .await
+            .unwrap();
+    }
+    let kept = node.volumes.set_up(&pod).await.unwrap();
+    assert_eq!(kept.by_name, ready.by_name);
+    assert_eq!(read(&kept.by_name["settings"], "color"), "blue");
+    let [notice] = kept.notices.as_slice() else {
+        panic!("{:?}", kept.notices);
+    };
+    assert_eq!(notice.reason, "FailedMount");
+    assert!(notice.message.contains("not found"), "{}", notice.message);
+
+    // A pod that has yet to start gets neither.
+    let mut next = pod.clone();
+    next.metadata.uid = Some("next".to_owned());
+    next.spec
+        .as_mut()
+        .unwrap()
+        .volumes
+        .as_mut()
+        .unwrap()
+        .remove(0);
+    let (name, error) = node.volumes.set_up(&next).await.unwrap_err();
+    assert_eq!(name, "data");
+    assert!(error.to_string().contains("is being deleted"), "{error}");
+}
+
+#[tokio::test]
 async fn volume_types_without_support_are_named() {
     let node = Node::new();
     let cases = [

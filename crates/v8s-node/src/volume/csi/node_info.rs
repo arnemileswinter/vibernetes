@@ -280,6 +280,16 @@ pub(super) async fn install(
         Ok(id || labels)
     })
     .await?;
+    update(client, node_name, driver, info).await
+}
+
+/// Writes what the registered driver tells now into the CSINode.
+pub(super) async fn update(
+    client: &dyn Client,
+    node_name: &str,
+    driver: &str,
+    info: &NodeInfo,
+) -> Result<(), CsiError> {
     update_csi_node(client, node_name, &|object| {
         install_driver(object, driver, info)
     })

@@ -36,6 +36,8 @@ use v8s_api::status::Status;
 
 pub(crate) use self::client::channel;
 use self::client::{Access, DriverClient, volume_capability};
+pub(crate) use self::expand::Growth;
+use self::expand::Size;
 pub(crate) use self::registration::PluginHandler;
 use self::registration::{Drivers, Registrar};
 use self::vol_data::{EPHEMERAL, PERSISTENT, VolData};
@@ -122,6 +124,12 @@ pub(crate) enum CsiError {
     NodeInfo(String),
     #[error("volume {0} is not attached to this node yet")]
     NotAttached(String),
+    #[error("volume attachment limit exceeded for volume {0}")]
+    AttachLimit(String),
+    #[error("volume uses the ReadWriteOncePod access mode and is already in use by another pod")]
+    InUseByOtherPod,
+    #[error("expanding the volume: {0}")]
+    Expand(#[source] Box<CsiError>),
     #[error("{0}")]
     Invalid(String),
     #[error("this agent was started without SHA-256 and cannot use CSI volumes")]
@@ -303,6 +311,8 @@ pub(crate) struct Mounted {
     pub volume_handle: String,
     /// When the driver wants the volume published again.
     pub refresh_in: Option<Duration>,
+    /// What became of a wish for more size, if there was one.
+    pub growth: Option<Growth>,
 }
 
 #[derive(Clone)]
@@ -313,6 +323,7 @@ struct Published {
     block: bool,
     republish: bool,
     at: Instant,
+    size: Size,
 }
 
 impl Published {
@@ -322,6 +333,7 @@ impl Published {
             block: self.block,
             volume_handle: self.volume_handle.clone(),
             refresh_in: self.republish.then_some(REPUBLISH_PERIOD),
+            growth: None,
         }
     }
 }
@@ -685,7 +697,13 @@ impl Csi {
                     .collect(),
             ));
         }
-        match status.attach_error.and_then(|error| error.message) {
+        let Some(error) = status.attach_error else {
+            return Ok(None);
+        };
+        if error.error_code == Some(i32::from(Code::ResourceExhausted)) {
+            return Err(CsiError::AttachLimit(unique_name.to_owned()));
+        }
+        match error.message {
             Some(message) => Err(CsiError::Invalid(message)),
             None => Ok(None),
         }
@@ -695,18 +713,45 @@ impl Csi {
         &self,
         unique_name: &str,
         setup: &Setup<'_>,
+        limit_is_followed: bool,
     ) -> Result<HashMap<String, String>, CsiError> {
         let attachment = self.attachment_name(&setup.volume_handle, setup.driver)?;
         let deadline = Instant::now() + ATTACH_WAIT;
         loop {
-            if let Some(context) = self.attachment(unique_name, &attachment).await? {
-                return Ok(context);
+            match self.attachment(unique_name, &attachment).await {
+                Ok(Some(context)) => return Ok(context),
+                Ok(None) => {}
+                Err(error @ CsiError::AttachLimit(_)) => {
+                    if !limit_is_followed {
+                        return Err(CsiError::Invalid(error.to_string()));
+                    }
+                    // The scheduler is to know the limit before it places the next pod.
+                    if let Err(error) = self.refresh_node_info(setup.driver).await {
+                        tracing::warn!(%error, driver = setup.driver, "updating the driver's volume limit failed");
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
             }
             if Instant::now() >= deadline {
                 return Err(CsiError::NotAttached(setup.volume_handle.clone()));
             }
             tokio::time::sleep(ATTACH_POLL).await;
         }
+    }
+
+    /// Asks the driver again how many volumes this node takes.
+    async fn refresh_node_info(&self, driver: &str) -> Result<(), CsiError> {
+        let info = self.drivers.client(driver)?.node_info().await?;
+        node_info::update(&*self.client, &self.node_name, driver, &info).await
+    }
+
+    /// Whether the persistent volume is published for the pod.
+    pub(crate) fn is_published(&self, pod_uid: &str, volume: &str) -> bool {
+        self.published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&(pod_uid.to_owned(), volume.to_owned()))
     }
 
     /// Makes a persistent volume ready for the pod: attached, staged, published, grown to
@@ -757,10 +802,15 @@ impl Csi {
             pv_access_modes: Some(access_modes.unwrap_or_default()),
         };
         let published = self.set_up(&setup).await?;
-        if let Err(error) = self.expand_if_needed(volume, claim, &published).await {
-            tracing::warn!(%error, volume = name, "expanding the volume on the node failed");
-        }
-        Ok(published.mounted())
+        // A pod does not start on a volume that is still to grow.
+        let growth = self
+            .expand_if_needed(&setup, volume, claim, &published)
+            .await
+            .map_err(|error| CsiError::Expand(Box::new(error)))?;
+        Ok(Mounted {
+            growth,
+            ..published.mounted()
+        })
     }
 
     /// Makes an inline CSI volume of the pod ready.
@@ -847,8 +897,19 @@ impl Csi {
             self.in_use.claim(&unique_name, pod_uid);
         }
         let _guard = self.locks.lock(&unique_name).await;
+        let exclusive = matches!(
+            setup.pv_access_modes.as_deref(),
+            Some([mode]) if mode == "ReadWriteOncePod"
+        );
+        if first && exclusive && self.staged_for_other_pod(setup, pod_uid) {
+            return Err(CsiError::InUseByOtherPod);
+        }
         let publish_context = if attach {
-            self.wait_attached(&unique_name, setup).await?
+            let limit_is_followed = driver_spec
+                .as_ref()
+                .is_some_and(|spec| spec.node_allocatable_update_period_seconds.is_some());
+            self.wait_attached(&unique_name, setup, limit_is_followed)
+                .await?
         } else {
             HashMap::new()
         };
@@ -906,13 +967,13 @@ impl Csi {
 
         let mut volume_context = attributes;
         let mut secrets = self.credentials(setup.publish_secret.as_ref()).await?;
-        if !setup.block
-            && let Some(spec) = &driver_spec
-        {
+        if let Some(spec) = &driver_spec {
             if spec.pod_info_on_mount == Some(true) {
                 volume_context.extend(pod_info(pod, setup.lifecycle));
             }
-            if let Some(tokens) = self.service_account_tokens(pod, spec).await? {
+            if !setup.block
+                && let Some(tokens) = self.service_account_tokens(pod, spec).await?
+            {
                 let key = "csi.storage.k8s.io/serviceAccount.tokens".to_owned();
                 if spec.service_account_token_in_secrets == Some(true) {
                     secrets.insert(key, tokens);
@@ -988,6 +1049,7 @@ impl Csi {
             republish: !setup.block
                 && driver_spec.is_some_and(|spec| spec.requires_republish == Some(true)),
             at: Instant::now(),
+            size: earlier.map(|earlier| earlier.size).unwrap_or_default(),
         };
         self.published
             .lock()

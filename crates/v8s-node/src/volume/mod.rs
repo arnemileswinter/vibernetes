@@ -27,8 +27,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use k8s_openapi::api::core::v1::{
-    ConfigMap, Container, DownwardAPIVolumeFile, KeyToPath, PersistentVolumeSpec, Pod,
-    ProjectedVolumeSource, Secret, ServiceAccountTokenProjection, Volume,
+    ConfigMap, Container, DownwardAPIVolumeFile, KeyToPath, ObjectReference, PersistentVolumeSpec,
+    Pod, ProjectedVolumeSource, Secret, ServiceAccountTokenProjection, Volume,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity as ApiQuantity;
 use serde_json::{Value, json};
@@ -47,6 +47,7 @@ use self::usage::{Meter, Metered};
 pub(crate) use self::usage::{VolumeUsage, collect_metrics};
 use crate::api::{CONFIGMAPS, SECRETS, SERVICE_ACCOUNTS};
 use crate::cri::v1;
+use crate::events::WARNING;
 use crate::node::Allocatable;
 use crate::pod::downward::{FieldContext, container_named, field_value, resource_value};
 use crate::pod::expansion::expand;
@@ -117,6 +118,13 @@ pub(crate) enum VolumeError {
     SubPathUnprivileged,
 }
 
+impl VolumeError {
+    /// Whether the volume is not attached because the node has as many as it can take.
+    pub(crate) fn is_attach_limit(&self) -> bool {
+        matches!(self, Self::Csi(csi::CsiError::AttachLimit(_)))
+    }
+}
+
 fn io_error(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> VolumeError {
     let context = context.into();
     move |source| VolumeError::Io { context, source }
@@ -132,10 +140,21 @@ pub(crate) struct MountedVolume {
     pub block: bool,
 }
 
+/// Something about a volume that the pod's events are to tell, and those of the claim
+/// behind the volume if it is named.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Notice {
+    pub claim: Option<ObjectReference>,
+    pub type_: &'static str,
+    pub reason: &'static str,
+    pub message: String,
+}
+
 /// The volumes of one pod after a setup.
 #[derive(Debug, Default)]
 pub(crate) struct PodVolumes {
     pub by_name: BTreeMap<String, MountedVolume>,
+    pub notices: Vec<Notice>,
     /// When content with a lifetime, a token, wants to be written again.
     pub refresh_in: Option<Duration>,
     /// What tells how full the volumes are, by volume name.
@@ -152,6 +171,13 @@ impl PodVolumes {
         self.metered
             .insert(volume.to_owned(), Metered { claim, meter });
     }
+}
+
+/// A volume that is set up, with what measures it.
+#[derive(Clone)]
+struct Ready {
+    mounted: MountedVolume,
+    metered: Option<Metered>,
 }
 
 struct Token {
@@ -173,8 +199,8 @@ pub(crate) struct VolumeManager {
     tokens: Mutex<HashMap<(String, String, String, i64), Token>>,
     trust_bundles: TrustBundles,
     pod_certificates: PodCertificates,
-    /// By pod uid, the volumes that are set up and can be measured.
-    metered: Mutex<HashMap<String, BTreeMap<String, Metered>>>,
+    /// By pod uid, the volumes of the pods that have had all of theirs set up.
+    ready: Mutex<HashMap<String, BTreeMap<String, Ready>>>,
 }
 
 /// A mounted memory-backed emptyDir and the size it is to get.
@@ -335,7 +361,7 @@ impl VolumeManager {
             host_ips,
             allocatable,
             tokens: Mutex::new(HashMap::new()),
-            metered: Mutex::new(HashMap::new()),
+            ready: Mutex::new(HashMap::new()),
         }
     }
 
@@ -726,25 +752,59 @@ impl VolumeManager {
     }
 
     /// Makes every volume of the pod ready, and current where its content comes from
-    /// the API.
+    /// the API. A volume that was ready before and cannot be brought up to date stays as
+    /// it is, so that a pod keeps its containers while the API server or a driver is away
+    /// or the claim it uses is being deleted.
     pub(crate) async fn set_up(&self, pod: &Pod) -> Result<PodVolumes, (String, VolumeError)> {
-        let mut volumes = PodVolumes::default();
-        for volume in pod.spec.iter().flat_map(|s| s.volumes.iter().flatten()) {
-            let mount = crate::metrics::Mount::start(pod, volume);
-            let mounted = self
-                .set_up_volume(pod, volume, &mut volumes)
-                .await;
-            mount.end(mounted.is_ok());
-            let mounted = mounted.map_err(|e| (volume.name.clone(), e))?;
-            volumes.by_name.insert(volume.name.clone(), mounted);
-        }
-        self.metered
+        let uid = pod.metadata.uid.clone().unwrap_or_default();
+        let earlier = self
+            .ready
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                pod.metadata.uid.clone().unwrap_or_default(),
-                volumes.metered.clone(),
-            );
+            .get(&uid)
+            .cloned()
+            .unwrap_or_default();
+        let mut volumes = PodVolumes::default();
+        for volume in pod.spec.iter().flat_map(|s| s.volumes.iter().flatten()) {
+            let name = &volume.name;
+            let mount = crate::metrics::Mount::start(pod, volume);
+            let set_up = self.set_up_volume(pod, volume, &mut volumes).await;
+            mount.end(set_up.is_ok());
+            let mounted = match set_up {
+                Ok(mounted) => mounted,
+                Err(error) => {
+                    let Some(ready) = earlier.get(name) else {
+                        return Err((name.clone(), error));
+                    };
+                    volumes.notices.push(Notice {
+                        claim: None,
+                        type_: WARNING,
+                        reason: "FailedMount",
+                        message: format!("MountVolume.SetUp failed for volume {name:?} : {error}"),
+                    });
+                    if let Some(metered) = &ready.metered {
+                        volumes.metered.insert(name.clone(), metered.clone());
+                    }
+                    ready.mounted.clone()
+                }
+            };
+            volumes.by_name.insert(name.clone(), mounted);
+        }
+        let ready = volumes
+            .by_name
+            .iter()
+            .map(|(name, mounted)| {
+                let ready = Ready {
+                    mounted: mounted.clone(),
+                    metered: volumes.metered.get(name).cloned(),
+                };
+                (name.clone(), ready)
+            })
+            .collect();
+        self.ready
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(uid, ready);
         Ok(volumes)
     }
 
@@ -1033,7 +1093,7 @@ impl VolumeManager {
     /// into them, then the volumes of CSI drivers, which are told to unpublish. Safe to
     /// call again; a pod whose containers have stopped needs none of it any more.
     pub(crate) async fn release(&self, pod_uid: &str) -> Result<(), VolumeError> {
-        self.metered
+        self.ready
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(pod_uid);

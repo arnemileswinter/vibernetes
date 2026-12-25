@@ -29,6 +29,9 @@ use crate::node::Alerts;
 /// A pod without news is synced again after this long.
 const RESYNC: Duration = Duration::from_secs(60);
 const RETRY: Duration = Duration::from_secs(10);
+/// How long a pod may wait for another volume to leave a node that takes no more; then it
+/// fails, so that its owner can place it elsewhere.
+const ATTACH_LIMIT_PATIENCE: Duration = Duration::from_secs(123);
 
 pub(crate) struct Shared<R> {
     pub syncer: Arc<Syncer<R>>,
@@ -117,6 +120,8 @@ pub(crate) struct Worker<R> {
     disruption: Option<String>,
     delete_requested: bool,
     startup: Startup,
+    /// Since when a volume is kept from being attached by the node's limit.
+    attach_limit_since: Option<Instant>,
 }
 
 impl<R: Runtime> Worker<R> {
@@ -146,6 +151,7 @@ impl<R: Runtime> Worker<R> {
             disruption: None,
             delete_requested: false,
             startup,
+            attach_limit_since: None,
         }
     }
 
@@ -324,6 +330,18 @@ impl<R: Runtime> Worker<R> {
         match self.phase {
             Phase::Syncing => match syncer.volumes.set_up(pod).await {
                 Ok(volumes) => {
+                    self.attach_limit_since = None;
+                    let reference = pod_reference(pod, None);
+                    for notice in &volumes.notices {
+                        for object in std::iter::once(&reference).chain(&notice.claim) {
+                            syncer.events.record(
+                                object,
+                                notice.type_,
+                                notice.reason,
+                                notice.message.clone(),
+                            );
+                        }
+                    }
                     if let Some(refresh) = volumes.refresh_in {
                         wait = wait.min(refresh);
                     }
@@ -368,6 +386,22 @@ impl<R: Runtime> Worker<R> {
                         "FailedMount",
                         format!("MountVolume.SetUp failed for volume {volume:?} : {error}"),
                     );
+                    if error.is_attach_limit() {
+                        let since = *self.attach_limit_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= ATTACH_LIMIT_PATIENCE {
+                            self.failed = Some((
+                                "VolumeAttachmentLimitExceeded".to_owned(),
+                                format!(
+                                    "Node has reached its volume attachment limit, rejecting \
+                                     pod. unmounted volumes=[{volume}]: {error}"
+                                ),
+                            ));
+                            self.phase = Phase::Terminating;
+                            return Next::Again;
+                        }
+                    } else {
+                        self.attach_limit_since = None;
+                    }
                     wait = RETRY;
                 }
             },

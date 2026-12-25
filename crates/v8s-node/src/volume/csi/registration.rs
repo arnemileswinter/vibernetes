@@ -9,19 +9,24 @@ use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
 
+use k8s_openapi::api::storage::v1::CSIDriver;
 use tokio::time::Instant;
 use tonic::Request;
 use v8s_api::client::{BoxFuture, Client};
+use v8s_api::ident::ResourceRef;
 
 use super::client::{DriverClient, channel};
 use super::pluginregistration::registration_client::RegistrationClient;
 use super::pluginregistration::{InfoRequest, RegistrationStatus};
 use super::{CsiError, node_info};
+use crate::api::CSI_DRIVERS;
 
 /// How often the registry directory is read.
 const POLL_PERIOD: Duration = Duration::from_secs(1);
 /// Deadline of the calls to a plugin's registration socket.
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the CSIDriver objects are asked whether a driver's volume limit changes.
+const LIMIT_CHECK_PERIOD: Duration = Duration::from_secs(60);
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(120);
 /// Directory levels below the registry that are searched for sockets.
@@ -127,6 +132,15 @@ impl Drivers {
             return Err(format!("this node already has {MAX_PLUGINS} CSI drivers"));
         }
         Ok(version)
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.by_name
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
     }
 
     fn insert(&self, driver: &str, client: DriverClient, version: Version) {
@@ -239,10 +253,73 @@ impl Registrar<'_> {
             retry = (retry * 2).min(RETRY_MAX);
         }
         let mut known = self.sockets.0.lock().await;
+        let scan = async {
+            loop {
+                self.scan(&mut known).await;
+                tokio::time::sleep(POLL_PERIOD).await;
+            }
+        };
+        tokio::join!(scan, self.follow_limits());
+    }
+
+    /// Asks the drivers whose CSIDriver object wants it how many volumes the node takes,
+    /// as often as the object says.
+    async fn follow_limits(&self) {
+        let mut asked_at: HashMap<String, Instant> = HashMap::new();
         loop {
-            self.scan(&mut known).await;
-            tokio::time::sleep(POLL_PERIOD).await;
+            let names = self.drivers.names();
+            asked_at.retain(|driver, _| names.contains(driver));
+            let mut wait = LIMIT_CHECK_PERIOD;
+            for driver in names {
+                let asked = *asked_at.entry(driver.clone()).or_insert_with(Instant::now);
+                let period = match self.limit_period(&driver).await {
+                    Ok(Some(period)) => period,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::debug!(%error, %driver, "reading the CSIDriver object failed");
+                        continue;
+                    }
+                };
+                let due = asked + period;
+                let now = Instant::now();
+                if now < due {
+                    wait = wait.min(due - now);
+                    continue;
+                }
+                asked_at.insert(driver.clone(), now);
+                wait = wait.min(period);
+                if let Err(error) = self.update_limit(&driver).await {
+                    tracing::warn!(%error, %driver, "updating the driver's volume limit failed");
+                }
+            }
+            tokio::time::sleep(wait).await;
         }
+    }
+
+    async fn limit_period(&self, driver: &str) -> Result<Option<Duration>, CsiError> {
+        let object = match self
+            .client
+            .get(&ResourceRef::cluster(CSI_DRIVERS, driver))
+            .await
+        {
+            Ok(object) => object,
+            Err(status) if status.is_not_found() => return Ok(None),
+            Err(status) => return Err(status.into()),
+        };
+        let object: CSIDriver = object
+            .decode()
+            .map_err(|error| CsiError::Invalid(error.to_string()))?;
+        Ok(object
+            .spec
+            .node_allocatable_update_period_seconds
+            .and_then(|seconds| u64::try_from(seconds).ok())
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs))
+    }
+
+    async fn update_limit(&self, driver: &str) -> Result<(), CsiError> {
+        let info = self.drivers.client(driver)?.node_info().await?;
+        node_info::update(self.client, self.node_name, driver, &info).await
     }
 
     async fn scan(&self, known: &mut HashMap<PathBuf, Socket>) {

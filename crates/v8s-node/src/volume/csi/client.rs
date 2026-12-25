@@ -55,8 +55,16 @@ pub(crate) struct DriverClient {
 
 impl From<Status> for CsiError {
     fn from(status: Status) -> Self {
+        // An error with a cause did not come from the driver: the connection broke, and
+        // the driver may still be working on the call.
+        let broken = matches!(status.code(), Code::Unknown | Code::Internal)
+            && std::error::Error::source(&status).is_some();
         Self::Rpc {
-            code: status.code(),
+            code: if broken {
+                Code::Unavailable
+            } else {
+                status.code()
+            },
             message: status.message().to_owned(),
         }
     }

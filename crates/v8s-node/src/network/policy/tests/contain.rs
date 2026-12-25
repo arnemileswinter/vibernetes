@@ -3,7 +3,7 @@
 
 use v8s_api::selector::Selector;
 
-use super::super::cidr::Cidr;
+use super::super::super::cidr::Cidr;
 use super::*;
 
 fn ranges(cidr: &Cidr, except: &[Cidr]) -> Vec<(IpAddr, IpAddr)> {

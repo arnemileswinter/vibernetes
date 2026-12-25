@@ -126,8 +126,10 @@ mod tests {
         let mut declared = vars(&envs);
         let service = BTreeMap::new();
         for (name, value) in envs {
-            let lookup = lookup_in(&[&declared, &service]);
-            let expanded = expand(value, &mut Room::new(), &lookup).unwrap();
+            let expanded = {
+                let contexts = [&declared, &service];
+                expand(value, &mut Room::new(), &lookup_in(&contexts)).unwrap()
+            };
             declared.insert(name, expanded);
         }
         assert_eq!(

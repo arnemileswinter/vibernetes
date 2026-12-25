@@ -911,20 +911,11 @@ fn update_validation_as_upstream() {
             0,
         ),
         (
-            "legacy loadBalancerSourceRanges stay valid",
+            "stored loadBalancerSourceRanges with leading zeros are refused",
             |s| {
                 balancer(s);
                 s["spec"]["loadBalancerSourceRanges"] = json!(["010.0.0.0/8"]);
             },
-            |s| {
-                balancer(s);
-                s["spec"]["loadBalancerSourceRanges"] = json!(["010.0.0.0/8"]);
-            },
-            0,
-        ),
-        (
-            "new legacy loadBalancerSourceRanges are refused",
-            balancer,
             |s| {
                 balancer(s);
                 s["spec"]["loadBalancerSourceRanges"] = json!(["010.0.0.0/8"]);
@@ -932,10 +923,10 @@ fn update_validation_as_upstream() {
             1,
         ),
         (
-            "legacy clusterIP stays valid",
+            "stored clusterIP with leading zeros is refused",
             |s| ips(s, &["001.002.003.004"]),
             |s| ips(s, &["001.002.003.004"]),
-            0,
+            1,
         ),
         (
             "stored externalIPs are refused",
@@ -1123,7 +1114,7 @@ fn status_validation_as_upstream() {
     ];
     for (kind, ingress, expected) in cases {
         let service = with(kind, ingress.clone());
-        let errors = validate_status_update(&service, &valid());
+        let errors = validate_status_update(&service);
         assert_eq!(
             errors.len(),
             expected,
@@ -1131,11 +1122,6 @@ fn status_validation_as_upstream() {
             bodies(&errors)
         );
     }
-    let old = with(
-        "LoadBalancer",
-        json!([{"ip": "001.002.003.004", "ipMode": "VIP"}]),
-    );
-    assert!(validate_status_update(&old, &old).is_empty());
 }
 
 static SERVICES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "services");

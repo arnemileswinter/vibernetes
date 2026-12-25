@@ -8,7 +8,7 @@ use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::Value;
 
 use super::access::{at, field, list, opt_string, remove, string, strings};
-use super::apimachinery::{is_valid_port_name, is_valid_port_num, legacy_ip, parse_ip_sloppy};
+use super::apimachinery::{any_ip, is_valid_port_name, is_valid_port_num, parse_ip_sloppy};
 use super::{AGE_COLUMN, Column, Context, NAME_COLUMN, Strategy};
 
 const CLASS_ANNOTATION: &str = "kubernetes.io/ingress.class";
@@ -326,18 +326,13 @@ fn ingress_points(object: &Value) -> &[Value] {
         .unwrap_or_default()
 }
 
-fn validate_status_update(object: &Value, old: &Value) -> ErrorList {
-    let existing: Vec<&str> = ingress_points(old)
-        .iter()
-        .map(|point| string(point, "ip"))
-        .filter(|ip| !ip.is_empty())
-        .collect();
+fn validate_status_update(object: &Value) -> ErrorList {
     let path = Path::new("status").child("loadBalancer").child("ingress");
     let mut errors = ErrorList::new();
     for (i, point) in ingress_points(object).iter().enumerate() {
         let ip = string(point, "ip");
         if !ip.is_empty() {
-            errors.append(legacy_ip(&path.index(i).child("ip"), ip, true, &existing));
+            errors.append(any_ip(&path.index(i).child("ip"), ip));
         }
         let hostname = string(point, "hostname");
         if !hostname.is_empty() {
@@ -439,7 +434,7 @@ impl Strategy for Ingress {
 
     fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
         if ctx.subresource == Some("status") {
-            validate_status_update(object, old)
+            validate_status_update(object)
         } else {
             validate_update(object, old)
         }
@@ -740,13 +735,11 @@ mod tests {
     #[test]
     fn status_update_table() {
         let status = |points: Value| tweaked("/status/loadBalancer/ingress", points);
-        let old = status(json!([{"ip": "127.0.0.1", "hostname": "foo.bar.com"}]));
         let new = status(json!([{"ip": "127.0.0.2", "hostname": "foo.com"}]));
-        assert!(validate_status_update(&new, &old).is_empty());
-        let legacy = status(json!([{"ip": "001.002.003.004", "hostname": "foo.com"}]));
-        assert!(validate_status_update(&legacy, &legacy).is_empty());
+        assert!(validate_status_update(&new).is_empty());
+        let leading_zeros = status(json!([{"ip": "001.002.003.004", "hostname": "foo.com"}]));
         assert_eq!(
-            texts(&validate_status_update(&legacy, &old)),
+            texts(&validate_status_update(&leading_zeros)),
             [
                 "status.loadBalancer.ingress[0].ip: Invalid value: \"001.002.003.004\": must not \
               have leading 0s"
@@ -754,7 +747,7 @@ mod tests {
         );
         let invalid_ip = status(json!([{"ip": "abcd", "hostname": "foo.com"}]));
         assert_eq!(
-            texts(&validate_status_update(&invalid_ip, &old)),
+            texts(&validate_status_update(&invalid_ip)),
             [
                 "status.loadBalancer.ingress[0].ip: Invalid value: \"abcd\": must be a valid IP \
               address, (e.g. 10.9.8.7 or 2001:db8::ffff)"
@@ -762,7 +755,7 @@ mod tests {
         );
         let invalid_hostname = status(json!([{"ip": "127.0.0.1", "hostname": "127.0.0.1"}]));
         assert_eq!(
-            texts(&validate_status_update(&invalid_hostname, &old)),
+            texts(&validate_status_update(&invalid_hostname)),
             [
                 "status.loadBalancer.ingress[0].hostname: Invalid value: \"127.0.0.1\": must be a \
               DNS name, not an IP address"

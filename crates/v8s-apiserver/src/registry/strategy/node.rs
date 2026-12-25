@@ -6,7 +6,7 @@ use v8s_api::status::field::{BadValue, Error, ErrorList, ErrorType, Path};
 use v8s_api::value::Value;
 
 use super::access::{at, existing_mut, int, is_true, list, list_mut, map, remove, set, string};
-use super::apimachinery::{legacy_cidr, parse_cidr_sloppy, positive, qualified_name};
+use super::apimachinery::{any_cidr, parse_cidr_sloppy, positive, qualified_name};
 use super::resources::{quantity, validate_quantity_value};
 use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy, field_at};
 
@@ -179,7 +179,7 @@ fn validate_node(object: &Value) -> ErrorList {
     let cidrs = pod_cidrs(object);
     let path = Path::new("spec").child("podCIDRs");
     for (i, cidr) in cidrs.iter().enumerate() {
-        errors.append(legacy_cidr(&path.index(i), cidr, true, &[]));
+        errors.append(any_cidr(&path.index(i), cidr));
     }
     if cidrs.len() > 1 {
         let families: Option<Vec<bool>> = cidrs

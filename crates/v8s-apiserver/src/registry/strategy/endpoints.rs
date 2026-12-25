@@ -3,7 +3,7 @@ use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
 use super::access::{self, default_to};
-use super::apimachinery::{self, is_valid_port_num, legacy_ip};
+use super::apimachinery::{self, any_ip, is_valid_port_num};
 use super::service::{PROTOCOLS, endpoint_ip};
 use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy};
 
@@ -11,7 +11,7 @@ pub struct Endpoints;
 
 fn address(address: &Value, path: &Path) -> ErrorList {
     let ip = access::string(address, "ip");
-    let mut errors = legacy_ip(&path.child("ip"), ip, true, &[]);
+    let mut errors = any_ip(&path.child("ip"), ip);
     let hostname = access::string(address, "hostname");
     if !hostname.is_empty() {
         errors.append(apimachinery::dns1123_label(

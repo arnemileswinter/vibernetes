@@ -6,7 +6,7 @@ use v8s_api::value::Value;
 
 use super::super::access;
 use super::super::apimachinery::{
-    self, is_valid_port_name, is_valid_port_num, legacy_cidr, legacy_ip, parse_ip_sloppy,
+    self, any_cidr, any_ip, is_valid_port_name, is_valid_port_num, parse_ip_sloppy,
 };
 use super::{
     CLUSTER_IP, EXTERNAL_NAME, HEADLESS, LOAD_BALANCER, NODE_PORT, cluster_ips,
@@ -103,7 +103,7 @@ fn is_ipv6(ip: &str) -> bool {
 }
 
 /// `clusterIPs`, `ipFamilies` and `ipFamilyPolicy`, each alone and against each other.
-pub(super) fn cluster_ips_related_fields(service: &Value, old: Option<&Value>) -> ErrorList {
+pub(super) fn cluster_ips_related_fields(service: &Value) -> ErrorList {
     let mut errors = ErrorList::new();
     if kind(service) == EXTERNAL_NAME {
         return errors;
@@ -158,7 +158,6 @@ pub(super) fn cluster_ips_related_fields(service: &Value, old: Option<&Value>) -
         ));
     }
 
-    let existing = old.map(cluster_ips).unwrap_or_default();
     let mut has_invalid = false;
     for (i, ip) in ips.iter().enumerate() {
         if i == 0 && *ip == HEADLESS {
@@ -172,7 +171,7 @@ pub(super) fn cluster_ips_related_fields(service: &Value, old: Option<&Value>) -
             }
             continue;
         }
-        let found = legacy_ip(&ips_path.index(i), ip, true, &existing);
+        let found = any_ip(&ips_path.index(i), ip);
         has_invalid |= !found.is_empty();
         errors.append(found);
     }
@@ -398,7 +397,7 @@ fn duplicate_port(path: &Path, protocol: &str, port: i64) -> Error {
     }
 }
 
-fn source_ranges(service: &Value, old: Option<&Value>) -> ErrorList {
+fn source_ranges(service: &Value) -> ErrorList {
     const ONLY_BALANCER: &str = "may only be used when `type` is 'LoadBalancer'";
     let mut errors = ErrorList::new();
     let ranges: Vec<&str> = access::strings(spec(service), "loadBalancerSourceRanges").collect();
@@ -412,15 +411,8 @@ fn source_ranges(service: &Value, old: Option<&Value>) -> ErrorList {
         if kind(service) != LOAD_BALANCER {
             errors.push(Error::forbidden(&path, ONLY_BALANCER));
         }
-        let existing: Vec<&str> = old
-            .map(|old| {
-                access::strings(spec(old), "loadBalancerSourceRanges")
-                    .map(str::trim)
-                    .collect()
-            })
-            .unwrap_or_default();
         for (i, range) in ranges.iter().enumerate() {
-            errors.append(legacy_cidr(&path.index(i), range.trim(), true, &existing));
+            errors.append(any_cidr(&path.index(i), range.trim()));
         }
     } else if let Some(value) = annotation(service) {
         let path = Path::new("metadata")
@@ -429,16 +421,16 @@ fn source_ranges(service: &Value, old: Option<&Value>) -> ErrorList {
         if kind(service) != LOAD_BALANCER {
             errors.push(Error::forbidden(&path, ONLY_BALANCER));
         }
-        if old.and_then(annotation) != Some(value) && !value.trim().is_empty() {
+        if !value.trim().is_empty() {
             for range in value.trim().split(',') {
-                errors.append(legacy_cidr(&path, range.trim(), true, &[]));
+                errors.append(any_cidr(&path, range.trim()));
             }
         }
     }
     errors
 }
 
-fn service(service: &Value, old: Option<&Value>) -> ErrorList {
+fn service(service: &Value) -> ErrorList {
     let mut errors = ErrorList::new();
     let spec_path = Path::new("spec");
     let spec = spec(service);
@@ -531,7 +523,7 @@ fn service(service: &Value, old: Option<&Value>) -> ErrorList {
         ));
     }
 
-    errors.append(cluster_ips_related_fields(service, old));
+    errors.append(cluster_ips_related_fields(service));
 
     // Whoever may write a Service would decide where the nodes send traffic for an
     // address of their choosing.
@@ -583,7 +575,7 @@ fn service(service: &Value, old: Option<&Value>) -> ErrorList {
         }
     }
 
-    errors.append(source_ranges(service, old));
+    errors.append(source_ranges(service));
 
     let allocate = access::field(spec, "allocateLoadBalancerNodePorts");
     if allocate.is_some() && kind != LOAD_BALANCER {
@@ -607,7 +599,7 @@ fn service(service: &Value, old: Option<&Value>) -> ErrorList {
 }
 
 pub(super) fn validate_create(object: &Value) -> ErrorList {
-    service(object, None)
+    service(object)
 }
 
 fn upgrade_downgrade_cluster_ips(new: &Value, old: &Value) -> ErrorList {
@@ -730,7 +722,7 @@ pub(super) fn validate_update(object: &Value, old: &Value) -> ErrorList {
             "field is immutable",
         ));
     }
-    errors.append(service(object, Some(old)));
+    errors.append(service(object));
     errors
 }
 
@@ -741,7 +733,7 @@ fn ingress(object: &Value) -> &[Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-pub(super) fn validate_status_update(object: &Value, old: &Value) -> ErrorList {
+pub(super) fn validate_status_update(object: &Value) -> ErrorList {
     const IP_MODES: [&str; 2] = ["Proxy", "VIP"];
     let mut errors = ErrorList::new();
     let path = Path::new("status").child("loadBalancer").child("ingress");
@@ -753,16 +745,11 @@ pub(super) fn validate_status_update(object: &Value, old: &Value) -> ErrorList {
         ));
         return errors;
     }
-    let existing: Vec<&str> = ingress(old)
-        .iter()
-        .map(|entry| access::string(entry, "ip"))
-        .filter(|ip| !ip.is_empty())
-        .collect();
     for (i, entry) in entries.iter().enumerate() {
         let path = path.index(i);
         let ip = access::string(entry, "ip");
         if !ip.is_empty() {
-            errors.append(legacy_ip(&path.child("ip"), ip, true, &existing));
+            errors.append(any_ip(&path.child("ip"), ip));
         }
         match access::opt_string(entry, "ipMode") {
             None if !ip.is_empty() => errors.push(Error::required(

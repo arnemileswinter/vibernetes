@@ -499,7 +499,7 @@ impl Strategy for Service {
 
     fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
         if ctx.subresource == Some("status") {
-            validation::validate_status_update(object, old)
+            validation::validate_status_update(object)
         } else {
             validation::validate_update(object, old)
         }

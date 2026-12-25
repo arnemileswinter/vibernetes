@@ -255,8 +255,8 @@ fn parse_ipv4_sloppy(value: &str) -> Option<Ipv4Addr> {
     parts.next().is_none().then(|| Ipv4Addr::from(octets))
 }
 
-/// An address in any form older servers accepted. IPv4-mapped IPv6 addresses come back as
-/// IPv4, as Go treats them.
+/// An address in any form Go's legacy parser takes, so that one a field refuses is known for
+/// an address. IPv4-mapped IPv6 addresses come back as IPv4, as Go treats them.
 pub(super) fn parse_ip_sloppy(value: &str) -> Option<IpAddr> {
     if let Some(v4) = parse_ipv4_sloppy(value) {
         return Some(IpAddr::V4(v4));
@@ -273,7 +273,7 @@ pub(super) fn parse_ip_sloppy(value: &str) -> Option<IpAddr> {
     Some(v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4))
 }
 
-fn parse_ip(path: &Path, value: &str, strict: bool) -> Result<IpAddr, ErrorList> {
+fn parse_ip(path: &Path, value: &str) -> Result<IpAddr, ErrorList> {
     let Some(ip) = parse_ip_sloppy(value) else {
         return Err(Error::invalid(
             path,
@@ -282,28 +282,19 @@ fn parse_ip(path: &Path, value: &str, strict: bool) -> Result<IpAddr, ErrorList>
         )
         .into());
     };
-    let mut errors = ErrorList::new();
-    if strict {
-        match value.parse::<IpAddr>() {
-            Err(_) => errors.push(Error::invalid(path, value, "must not have leading 0s")),
-            Ok(IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_some() => errors.push(Error::invalid(
-                path,
-                value,
-                "must not be an IPv4-mapped IPv6 address",
-            )),
-            Ok(_) => {}
+    let detail = match value.parse::<IpAddr>() {
+        Err(_) => "must not have leading 0s",
+        Ok(IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_some() => {
+            "must not be an IPv4-mapped IPv6 address"
         }
-    }
-    if errors.is_empty() {
-        Ok(ip)
-    } else {
-        Err(errors)
-    }
+        Ok(_) => return Ok(ip),
+    };
+    Err(Error::invalid(path, value, detail).into())
 }
 
 /// An IP address in canonical form.
 pub(super) fn ip(path: &Path, value: &str) -> ErrorList {
-    match parse_ip(path, value, true) {
+    match parse_ip(path, value) {
         Err(errors) => errors,
         Ok(ip) if ip.to_string() != value => Error::invalid(
             path,
@@ -315,18 +306,14 @@ pub(super) fn ip(path: &Path, value: &str) -> ErrorList {
     }
 }
 
-/// An IP address in a field that used to accept non-canonical forms: values the stored
-/// object already has stay valid.
-pub(super) fn legacy_ip(path: &Path, value: &str, strict: bool, valid_old: &[&str]) -> ErrorList {
-    if valid_old.contains(&value) {
-        return ErrorList::new();
-    }
-    parse_ip(path, value, strict).err().unwrap_or_default()
+/// An IP address that need not be in canonical form.
+pub(super) fn any_ip(path: &Path, value: &str) -> ErrorList {
+    parse_ip(path, value).err().unwrap_or_default()
 }
 
 pub(super) use v8s_api::cidr::Cidr;
 
-/// The address as written and the network it lies in, accepting what older servers did.
+/// The address as written and the network it lies in; the address as `parse_ip_sloppy` takes it.
 pub(super) fn parse_cidr_sloppy(value: &str) -> Option<(IpAddr, Cidr)> {
     let (address, length) = value.split_once('/')?;
     let v6_syntax = address.contains(':');
@@ -342,7 +329,7 @@ pub(super) fn parse_cidr_sloppy(value: &str) -> Option<(IpAddr, Cidr)> {
     Some((ip, Cidr::new(ip, prefix)?))
 }
 
-fn parse_cidr(path: &Path, value: &str, strict: bool) -> Result<Cidr, ErrorList> {
+fn parse_cidr(path: &Path, value: &str) -> Result<Cidr, ErrorList> {
     let Some((ip, cidr)) = parse_cidr_sloppy(value) else {
         return Err(Error::invalid(
             path,
@@ -351,32 +338,25 @@ fn parse_cidr(path: &Path, value: &str, strict: bool) -> Result<Cidr, ErrorList>
         )
         .into());
     };
-    if strict {
-        let (address, length) = value.split_once('/').unwrap_or_default();
-        let parsed = address
-            .parse::<IpAddr>()
-            .ok()
-            .filter(|_| length == "0" || !length.starts_with('0'));
-        let detail = match parsed {
-            None => Some("must not have leading 0s in IP or prefix length"),
-            Some(IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_some() => {
-                Some("must not have an IPv4-mapped IPv6 address")
-            }
-            Some(_) if ip != cidr.address() => {
-                Some("must not have bits set beyond the prefix length")
-            }
-            Some(_) => None,
-        };
-        if let Some(detail) = detail {
-            return Err(Error::invalid(path, value, detail).into());
+    let (address, length) = value.split_once('/').unwrap_or_default();
+    let parsed = address
+        .parse::<IpAddr>()
+        .ok()
+        .filter(|_| length == "0" || !length.starts_with('0'));
+    let detail = match parsed {
+        None => "must not have leading 0s in IP or prefix length",
+        Some(IpAddr::V6(v6)) if v6.to_ipv4_mapped().is_some() => {
+            "must not have an IPv4-mapped IPv6 address"
         }
-    }
-    Ok(cidr)
+        Some(_) if ip != cidr.address() => "must not have bits set beyond the prefix length",
+        Some(_) => return Ok(cidr),
+    };
+    Err(Error::invalid(path, value, detail).into())
 }
 
 /// A CIDR in canonical form.
 pub(super) fn cidr(path: &Path, value: &str) -> ErrorList {
-    match parse_cidr(path, value, true) {
+    match parse_cidr(path, value) {
         Err(errors) => errors,
         Ok(cidr) if cidr.to_string() != value => Error::invalid(
             path,
@@ -388,11 +368,9 @@ pub(super) fn cidr(path: &Path, value: &str) -> ErrorList {
     }
 }
 
-pub(super) fn legacy_cidr(path: &Path, value: &str, strict: bool, valid_old: &[&str]) -> ErrorList {
-    if valid_old.contains(&value) {
-        return ErrorList::new();
-    }
-    parse_cidr(path, value, strict).err().unwrap_or_default()
+/// A CIDR that need not be in canonical form.
+pub(super) fn any_cidr(path: &Path, value: &str) -> ErrorList {
+    parse_cidr(path, value).err().unwrap_or_default()
 }
 
 /// The `LabelSelector` in an object, if it has the shape of one.
@@ -572,8 +550,8 @@ mod tests {
               2001:db8::ffff)"
             ]
         );
-        assert!(legacy_ip(&path, "010.1.1.1", false, &[]).is_empty());
-        assert!(legacy_ip(&path, "bad", true, &["bad"]).is_empty());
+        assert!(any_ip(&path, "2001:DB8::1").is_empty());
+        assert_eq!(any_ip(&path, "010.1.1.1").len(), 1);
         assert_eq!(parse_ip_sloppy("::ffff:1.2.3.4"), "1.2.3.4".parse().ok());
         assert_eq!(parse_ip_sloppy("1.2.3.256"), None);
         assert_eq!(parse_ip_sloppy("001.002.003.004"), "1.2.3.4".parse().ok());
@@ -608,7 +586,8 @@ mod tests {
               2001:db8::/64)"
             ]
         );
-        assert!(legacy_cidr(&path, "10.1.2.3/8", false, &[]).is_empty());
+        assert!(any_cidr(&path, "2001:DB8::/64").is_empty());
+        assert_eq!(any_cidr(&path, "10.1.2.3/8").len(), 1);
         let (ip, net) = parse_cidr_sloppy("10.1.2.3/8").unwrap();
         assert_eq!(ip.to_string(), "10.1.2.3");
         assert_eq!(net.to_string(), "10.0.0.0/8");

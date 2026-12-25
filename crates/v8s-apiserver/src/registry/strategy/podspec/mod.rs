@@ -24,7 +24,7 @@ use v8s_api::value::Value;
 
 use super::access::{boolean, field, int, is_true, list, string, string_map};
 use super::apimachinery::{
-    self, dns1123_label, dns1123_subdomain, inclusive_range_error, legacy_ip, qualified_name,
+    self, any_ip, dns1123_label, dns1123_subdomain, inclusive_range_error, qualified_name,
 };
 use super::resources::{self, RequirementOptions, resource_list};
 
@@ -660,11 +660,9 @@ fn validate_dns_config(config: Option<&Value>, policy: &str, path: &Path) -> Err
         ));
     }
     for (i, nameserver) in nameservers.iter().enumerate() {
-        errors.append(legacy_ip(
+        errors.append(any_ip(
             &path.child("nameservers").index(i),
             nameserver.as_str().unwrap_or_default(),
-            true,
-            &[],
         ));
     }
     let searches: Vec<&str> = super::access::strings(config, "searches").collect();
@@ -823,7 +821,7 @@ fn validate_host_aliases(aliases: &[Value], path: &Path) -> ErrorList {
     let mut errors = ErrorList::new();
     for (i, alias) in aliases.iter().enumerate() {
         let at = path.index(i);
-        errors.append(legacy_ip(&at.child("ip"), string(alias, "ip"), true, &[]));
+        errors.append(any_ip(&at.child("ip"), string(alias, "ip")));
         for (j, hostname) in super::access::strings(alias, "hostnames").enumerate() {
             errors.append(dns1123_subdomain(hostname, &at.child("hostnames").index(j)));
         }

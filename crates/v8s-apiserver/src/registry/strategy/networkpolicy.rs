@@ -3,7 +3,7 @@ use v8s_api::value::Value;
 
 use super::access::{at, default_to, existing_mut, field, int, list, list_mut, opt_string, string};
 use super::apimachinery::{
-    is_valid_port_name, is_valid_port_num, label_selector, legacy_cidr, parse_cidr_sloppy,
+    any_cidr, is_valid_port_name, is_valid_port_num, label_selector, parse_cidr_sloppy,
     parse_label_selector,
 };
 use super::{AGE_COLUMN, Column, Context, NAME_COLUMN, Strategy};
@@ -17,9 +17,8 @@ pub struct NetworkPolicy;
 
 /// What an update keeps accepting because the stored object already has it.
 #[derive(Default)]
-struct Options<'a> {
+struct Options {
     allow_invalid_label_value_in_selector: bool,
-    allow_cidrs_even_if_invalid: Vec<&'a str>,
 }
 
 fn validate_port(port: &Value, path: &Path) -> ErrorList {
@@ -79,20 +78,19 @@ fn validate_port(port: &Value, path: &Path) -> ErrorList {
     errors
 }
 
-fn validate_ip_block(block: &Value, path: &Path, options: &Options<'_>) -> ErrorList {
+fn validate_ip_block(block: &Value, path: &Path) -> ErrorList {
     let cidr = string(block, "cidr");
     if cidr.is_empty() {
         return Error::required(&path.child("cidr"), "").into();
     }
-    let allowed = &options.allow_cidrs_even_if_invalid;
-    let mut errors = legacy_cidr(&path.child("cidr"), cidr, true, allowed);
+    let mut errors = any_cidr(&path.child("cidr"), cidr);
     let Some((_, network)) = parse_cidr_sloppy(cidr) else {
         return errors;
     };
     for (i, except) in list(block, "except").iter().enumerate() {
         let except = except.as_str().unwrap_or_default();
         let except_path = path.child("except").index(i);
-        errors.append(legacy_cidr(&except_path, except, true, allowed));
+        errors.append(any_cidr(&except_path, except));
         let Some((_, excepted)) = parse_cidr_sloppy(except) else {
             continue;
         };
@@ -107,7 +105,7 @@ fn validate_ip_block(block: &Value, path: &Path, options: &Options<'_>) -> Error
     errors
 }
 
-fn validate_peer(peer: &Value, path: &Path, options: &Options<'_>) -> ErrorList {
+fn validate_peer(peer: &Value, path: &Path, options: &Options) -> ErrorList {
     let mut errors = ErrorList::new();
     let mut peers = 0;
     for key in ["podSelector", "namespaceSelector"] {
@@ -123,7 +121,7 @@ fn validate_peer(peer: &Value, path: &Path, options: &Options<'_>) -> ErrorList 
     let block = field(peer, "ipBlock");
     if let Some(block) = block {
         peers += 1;
-        errors.append(validate_ip_block(block, &path.child("ipBlock"), options));
+        errors.append(validate_ip_block(block, &path.child("ipBlock")));
     }
     if peers == 0 {
         errors.push(Error::required(path, "must specify a peer"));
@@ -136,7 +134,7 @@ fn validate_peer(peer: &Value, path: &Path, options: &Options<'_>) -> ErrorList 
     errors
 }
 
-fn validate_spec(object: &Value, options: &Options<'_>) -> ErrorList {
+fn validate_spec(object: &Value, options: &Options) -> ErrorList {
     let empty = Value::Object(Default::default());
     let spec = field(object, "spec").unwrap_or(&empty);
     let path = Path::new("spec");
@@ -182,32 +180,11 @@ fn validate_spec(object: &Value, options: &Options<'_>) -> ErrorList {
     errors
 }
 
-fn options_from(old: &Value) -> Options<'_> {
-    let mut options = Options {
-        allow_invalid_label_value_in_selector: !label_selector(
-            at(old, "spec/podSelector"),
-            &Path::new(""),
-            false,
-        )
-        .is_empty(),
-        ..Options::default()
-    };
-    let Some(spec) = field(old, "spec") else {
-        return options;
-    };
-    for (direction, peers) in DIRECTIONS {
-        for rule in list(spec, direction) {
-            for block in list(rule, peers)
-                .iter()
-                .filter_map(|peer| field(peer, "ipBlock"))
-            {
-                let cidrs = &mut options.allow_cidrs_even_if_invalid;
-                cidrs.push(string(block, "cidr"));
-                cidrs.extend(list(block, "except").iter().filter_map(Value::as_str));
-            }
-        }
+fn options_from(old: &Value) -> Options {
+    let stored = label_selector(at(old, "spec/podSelector"), &Path::new(""), false);
+    Options {
+        allow_invalid_label_value_in_selector: !stored.is_empty(),
     }
-    options
 }
 
 fn set_defaults(object: &mut Value) {
@@ -354,7 +331,6 @@ mod tests {
             object,
             &Options {
                 allow_invalid_label_value_in_selector: true,
-                ..Options::default()
             },
         )
     }
@@ -603,30 +579,16 @@ mod tests {
     }
 
     #[test]
-    fn update_keeps_accepting_the_stored_cidrs() {
-        let with_except =
-            |except: Value| from(json!({"ipBlock": {"cidr": "192.168.0.0/16", "except": except}}));
-        let old = with_except(json!(["192.168.2.0/24", "192.168.3.1/24"]));
-        let fixed = with_except(json!(["192.168.2.0/24", "192.168.3.0/24"]));
-        let kept = with_except(json!([
-            "192.168.1.0/24",
-            "192.168.2.0/24",
-            "192.168.3.1/24"
-        ]));
-        let check = |new: &Value, old: &Value| validate_spec(new, &options_from(old));
-        assert!(check(&fixed, &old).is_empty());
-        assert!(check(&kept, &old).is_empty());
-        assert!(check(&old, &old).is_empty());
-        let added = with_except(json!(["192.168.2.0/24", "192.168.4.1/24"]));
+    fn a_stored_cidr_must_be_valid_in_an_update() {
+        let cidrs = json!({"cidr": "192.168.0.0/16", "except": ["192.168.3.1/24"]});
+        let old = from(json!({"ipBlock": cidrs}));
         assert_eq!(
-            texts(&check(&added, &old)),
+            texts(&validate_spec(&old, &options_from(&old))),
             [
-                "spec.ingress[0].from[0].ipBlock.except[1]: Invalid value: \"192.168.4.1/24\": must \
+                "spec.ingress[0].from[0].ipBlock.except[0]: Invalid value: \"192.168.3.1/24\": must \
               not have bits set beyond the prefix length"
             ]
         );
-        let changed_cidr = from(json!({"ipBlock": {"cidr": "10.0.0.1/8"}}));
-        assert_eq!(check(&changed_cidr, &old).len(), 1);
     }
 
     #[test]

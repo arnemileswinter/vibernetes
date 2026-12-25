@@ -5,7 +5,7 @@ use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::Value;
 
 use super::access::{self, default_to, remove, set};
-use super::apimachinery::{self, IMMUTABLE, legacy_ip, parse_ip_sloppy};
+use super::apimachinery::{self, IMMUTABLE, any_ip, parse_ip_sloppy};
 use super::service::{PROTOCOLS, endpoint_ip};
 use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy};
 use crate::registry::objectmeta::metadata;
@@ -65,7 +65,7 @@ fn endpoints(object: &Value) -> ErrorList {
             match address_type {
                 "IPv4" | "IPv6" => {
                     let found = if address_type == "IPv4" {
-                        legacy_ip(&path, address, true, &[])
+                        any_ip(&path, address)
                     } else {
                         apimachinery::ip(&path, address)
                     };

@@ -344,7 +344,7 @@ pub(super) fn init_ip_family_fields(
         }
     }
 
-    let errors = cluster_ips_related_fields(service, old);
+    let errors = cluster_ips_related_fields(service);
     if !errors.is_empty() {
         return Err(invalid(ctx, service, &errors));
     }

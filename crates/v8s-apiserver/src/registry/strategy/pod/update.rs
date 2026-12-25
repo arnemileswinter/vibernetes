@@ -8,7 +8,7 @@ use v8s_api::value::Value;
 use super::super::access::{
     existing_mut, field, int, list, list_mut, map, remove, semantic_eq, set, string, string_map,
 };
-use super::super::apimachinery::{immutable, legacy_ip, parse_ip_sloppy, qualified_name};
+use super::super::apimachinery::{any_ip, immutable, parse_ip_sloppy, qualified_name};
 use super::super::podspec::{self, Options, containers};
 use super::super::resources;
 use super::{
@@ -298,12 +298,12 @@ fn one_per_family(addresses: &[&str]) -> bool {
     addresses.len() <= 2 && (addresses.len() < 2 || families[0] != families[1])
 }
 
-fn validate_ips(pod: &Value, old: &Value, key: &str) -> ErrorList {
+fn validate_ips(pod: &Value, key: &str) -> ErrorList {
     let mut errors = ErrorList::new();
     let path = Path::new("status").child(key);
-    let (new, existing) = (ips(status(pod), key), ips(status(old), key));
+    let new = ips(status(pod), key);
     for (i, ip) in new.iter().enumerate() {
-        errors.append(legacy_ip(&path.index(i), ip, true, &existing));
+        errors.append(any_ip(&path.index(i), ip));
     }
     if new.len() > 1 && !one_per_family(&new) {
         errors.push(Error::invalid(
@@ -361,7 +361,7 @@ pub(super) fn validate_status(pod: &Value, old: &Value, options: &Options) -> Er
         field(old_status, "qosClass"),
         &path.child("qosClass"),
     ));
-    errors.append(validate_ips(pod, old, "podIPs"));
+    errors.append(validate_ips(pod, "podIPs"));
     if let Some(first) = ips(new_status, "hostIPs").first()
         && *first != string(new_status, "hostIP")
     {
@@ -371,7 +371,7 @@ pub(super) fn validate_status(pod: &Value, old: &Value, options: &Options) -> Er
             "must be equal to `hostIP`",
         ));
     }
-    errors.append(validate_ips(pod, old, "hostIPs"));
+    errors.append(validate_ips(pod, "hostIPs"));
     errors
 }
 

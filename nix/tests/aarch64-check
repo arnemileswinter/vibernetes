@@ -1,0 +1,40 @@
+#!/bin/sh
+# An aarch64 node beside an x86-64 server, in the machines of
+# `vm up --agent-system aarch64-linux`: runs the smoke rung, then parts of the
+# node and network rungs with every pod on the emulated agent. See docs/testing.md.
+set -eu
+
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+vm=$repo/nix/tests/vm
+rung=$repo/nix/tests/rung
+kubectl=${V8S_CONFORMANCE_BIN:-$HOME/.cache/vibernetes-conformance/bin}/kubectl
+
+# What differs between architectures is the binary, the kernel and the runtime:
+# volumes, probes, hooks, exec and logs, users, and pods of both machines
+# talking to each other. 55 tests and 4.
+node_tests='EmptyDir volumes|InitContainer|Container Lifecycle Hook|sig-node\] Pods should|Probing container should|(ConfigMap|Secrets) should be consumable from pods in volume|Projected combined|runAsUser|KubeletManagedEtcHosts'
+network_tests='Granular Checks'
+
+KUBECONFIG=$("$vm" kubeconfig)
+export KUBECONFIG
+taint=node-role.kubernetes.io/control-plane:NoSchedule
+
+architecture=$("$kubectl" get node agent -o 'jsonpath={.status.nodeInfo.architecture}')
+[ "$architecture" = arm64 ] || { echo "the agent is ${architecture:-not there}, not arm64" >&2; exit 1; }
+"$kubectl" wait --for=condition=Ready node/agent --timeout=300s
+
+failed=
+"$rung" smoke || failed="$failed smoke"
+
+# e2e.test waits for no node with this taint, and its pods do not tolerate it.
+trap '"$kubectl" taint node server "$taint-" >/dev/null 2>&1 || true' EXIT
+"$kubectl" taint --overwrite node server "$taint"
+"$rung" node --focus "$node_tests" || failed="$failed node"
+
+# These need a pod on each machine.
+"$kubectl" taint node server "$taint-"
+"$rung" network --focus "$network_tests" || failed="$failed network"
+
+"$vm" mem
+[ -z "$failed" ] || { echo "failed:$failed" >&2; exit 1; }
+echo "aarch64: smoke, node and network parts passed"

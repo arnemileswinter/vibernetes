@@ -8,14 +8,19 @@
 # `servers = 3` replicates the control plane: `server` starts it, `server2` and
 # `server3` join it, each with a token `server` makes for it, and the agent
 # joins through `server`.
+#
+# `agentSystem = "aarch64-linux"` makes the agent a machine of that system,
+# emulated without KVM.
 {
   module,
   dev ? false,
   servers ? 1,
+  agentSystem ? null,
 }:
 { pkgs, lib, ... }:
 let
   replicated = servers > 1;
+  emulated = agentSystem != null;
   joiners = map (n: "server${toString n}") (lib.range 2 servers);
 
   # nix/tests/vm knows these numbers.
@@ -48,10 +53,13 @@ let
   memberToken = "/run/vibernetes-join/member-token";
 
   devBinDir = "/run/vibernetes-dev";
-  devPackage = pkgs.runCommand "vibernetes-dev" { meta.mainProgram = "vibernetes"; } ''
-    mkdir -p $out/bin
-    ln -s ${devBinDir}/vibernetes $out/bin/vibernetes
-  '';
+  # A link to what `nix/tests/vm` puts into the shared directory.
+  devPackage =
+    binary:
+    pkgs.runCommand "vibernetes-dev" { meta.mainProgram = "vibernetes"; } ''
+      mkdir -p $out/bin
+      ln -s ${devBinDir}/${binary} $out/bin/vibernetes
+    '';
 
   # Hermetic machines reach no registry: what their pods run comes with them.
   image = pkgs.dockerTools.buildImage {
@@ -153,13 +161,13 @@ let
   };
 
   node =
-    { config, ... }:
+    { config, pkgs, ... }:
     {
       imports = [ module ] ++ lib.optional (!dev) hermetic;
 
       services.vibernetes = {
         enable = true;
-        package = lib.mkIf dev devPackage;
+        package = lib.mkIf dev (lib.mkDefault (devPackage "vibernetes"));
         openFirewall = true;
       };
       services.openssh = lib.mkIf dev {
@@ -169,8 +177,11 @@ let
 
       virtualisation = {
         diskSize = 20480;
-        # x86-64 baseline only, like the target thin client: no SSE4.2, no AVX.
-        qemu.options = [ "-cpu qemu64" ];
+        # Baselines only: x86-64 without SSE4.2 and AVX, like the target thin
+        # client, and ARMv8.0 without its atomics, like the target boards.
+        qemu.options = [
+          (if pkgs.stdenv.hostPlatform.isx86_64 then "-cpu qemu64" else "-cpu cortex-a72")
+        ];
         forwardPorts = lib.optional dev {
           from = "host";
           host.address = "127.0.0.1";
@@ -256,7 +267,22 @@ in
       };
     };
 
-  imports = [ { nodes = lib.genAttrs joiners (_: joiner); } ];
+  imports = [
+    { nodes = lib.genAttrs joiners (_: joiner); }
+  ]
+  ++ lib.optional emulated {
+    # Each machine then has the nixpkgs of its own system.
+    node.pkgsReadOnly = false;
+    nodes.agent = {
+      nixpkgs.system = lib.mkForce agentSystem;
+      services.vibernetes.package = devPackage "vibernetes-${agentSystem}";
+      # qemu_kvm and qemu_test emulate the host's own system only.
+      virtualisation.qemu.package = lib.mkForce pkgs.qemu;
+      virtualisation.cores = lib.mkForce 2;
+      # Nothing here is needed, and each would be built under emulation.
+      documentation.enable = false;
+    };
+  };
 
   nodes.agent =
     { config, ... }:
@@ -290,6 +316,7 @@ in
         )
 
     machines = [${machines}]
+    emulated = [${lib.optionalString emulated "agent"}]
 
     for joining in machines[2:]:
         with subtest(f"{joining.name} joins the control plane"):
@@ -308,11 +335,15 @@ in
         m.wait_for_unit("containerd.service")
         m.wait_for_unit("multi-user.target")
 
-        with subtest(f"{m.name}: baseline CPU under KVM"):
-            flags = m.succeed("grep -m1 '^flags' /proc/cpuinfo").split()
-            for flag in ("ssse3", "sse4_1", "sse4_2", "popcnt", "avx", "avx2"):
-                assert flag not in flags, f"CPU flag {flag} is exposed"
-            m.succeed("test $(systemd-detect-virt) = kvm")
+        with subtest(f"{m.name}: baseline CPU"):
+            if m in emulated:
+                m.succeed("test $(uname -m) = ${lib.head (lib.splitString "-" (toString agentSystem))}")
+                m.fail("grep -m1 '^Features' /proc/cpuinfo | grep -w atomics")
+            else:
+                flags = m.succeed("grep -m1 '^flags' /proc/cpuinfo").split()
+                for flag in ("ssse3", "sse4_1", "sse4_2", "popcnt", "avx", "avx2"):
+                    assert flag not in flags, f"CPU flag {flag} is exposed"
+                m.succeed("test $(systemd-detect-virt) = kvm")
 
         with subtest(f"{m.name}: kernel prerequisites"):
             m.succeed("test $(stat -fc %T /sys/fs/cgroup) = cgroup2fs")
@@ -324,7 +355,7 @@ in
 
         with subtest(f"{m.name}: containerd with crun and CNI"):
             info = "crictl info"
-            m.wait_until_succeeds(info, timeout=60)
+            m.wait_until_succeeds(info, timeout=600 if m in emulated else 60)
             m.succeed(f"{info} | jq -e '.config.containerd.defaultRuntimeName == \"crun\"'")
             m.succeed(f"{info} | jq -e '.config.containerd.runtimes.crun.options.SystemdCgroup'")
             m.succeed(f"{info} | jq -e '.config.cni.confDir == \"/var/lib/vibernetes/cni/net.d\"'")

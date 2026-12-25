@@ -19,10 +19,11 @@ nodes() {
 
 usage() {
   cat >&2 <<USAGE
-usage: vm up [--release] [--keep] [--servers 3]
+usage: vm up [--release] [--keep] [--servers 3 | --agent-system aarch64-linux]
                                     boot the machines, wait until all are ready;
                                     with --servers 3 a replicated control plane of
-                                    server, server2, server3, and the agent
+                                    server, server2, server3, and the agent; with
+                                    --agent-system an emulated agent of that system
        V8S_FIREWALL=1 vm up         the same with the NixOS firewall on, as an install has it
        vm down                      shut all down
        vm reload [--release]        copy the current binary in and restart vibernetes
@@ -58,12 +59,19 @@ ssh_port() {
   esac
 }
 
+# The system of an agent that is emulated, or nothing.
+agent_system() {
+  cat "$state/agent-system" 2>/dev/null || true
+}
+
 vm_ssh() {
   node=$1
   shift
+  patience=5
+  [ "$node" = agent ] && [ -n "$(agent_system)" ] && patience=60
   ssh -q -i "$state/ssh/id" -p "$(ssh_port "$node")" \
     -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-    -o ConnectTimeout=5 root@127.0.0.1 "$@"
+    -o ConnectTimeout="$patience" root@127.0.0.1 "$@"
 }
 
 running() {
@@ -73,13 +81,19 @@ running() {
 install_binary() {
   profile=debug
   [ "${1:-}" = --release ] && profile=release
-  bin=$target/$profile/vibernetes
-  [ -x "$bin" ] || { echo "no binary at $bin; build it with cargo first" >&2; exit 1; }
+  put_binary "$target/$profile/vibernetes" vibernetes "cargo build"
+  system=$(agent_system)
+  [ -z "$system" ] || put_binary "$target/${system%-linux}-unknown-linux-gnu/$profile/vibernetes" \
+    "vibernetes-$system" "nix develop .#${system%-linux} -c cargo build"
+}
+
+put_binary() {
+  [ -x "$1" ] || { echo "no binary at $1; build it with: $3 -p vibernetes" >&2; exit 1; }
   mkdir -p "$state/bin"
   # Replace by rename: a running VM keeps executing the old inode.
-  cp "$bin" "$state/bin/vibernetes.new"
-  mv "$state/bin/vibernetes.new" "$state/bin/vibernetes"
-  echo "binary: $bin ($("$bin" --version 2>/dev/null | head -n1))"
+  cp "$1" "$state/bin/$2.new"
+  mv "$state/bin/$2.new" "$state/bin/$2"
+  echo "binary: $1 ($("$1" --version 2>/dev/null | head -n1))"
 }
 
 free_mb() {
@@ -90,6 +104,7 @@ cmd_up() {
   release=
   keep=
   servers=1
+  system=
   while [ $# -gt 0 ]; do
     case $1 in
       --release) release=--release ;;
@@ -97,6 +112,11 @@ cmd_up() {
       --servers)
         [ "${2:-}" = 1 ] || [ "${2:-}" = 3 ] || usage
         servers=$2
+        shift
+        ;;
+      --agent-system)
+        [ "${2:-}" = aarch64-linux ] || usage
+        system=$2
         shift
         ;;
       *) usage ;;
@@ -108,6 +128,12 @@ cmd_up() {
   if [ "$servers" = 3 ]; then
     attr=vm-cluster-ha
     need_mb=4600
+  fi
+  if [ -n "$system" ]; then
+    [ "$servers" = 1 ] || usage
+    attr=vm-cluster-aarch64-agent
+    # The emulator keeps translated code beside the memory of its machine.
+    need_mb=4500
   fi
   if running; then
     echo "already up" >&2
@@ -122,6 +148,7 @@ cmd_up() {
     echo "less than $need_mb MB of memory available for the VMs" >&2
     exit 1
   fi
+  printf '%s' "$system" >"$state/agent-system"
   install_binary $release
   [ -f "$state/ssh/id" ] || ssh-keygen -q -t ed25519 -N "" -C vibernetes-vm -f "$state/ssh/id"
   # shellcheck disable=SC2046

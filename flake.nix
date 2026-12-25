@@ -142,28 +142,65 @@
               servers = 3;
             }
           );
+      # The same with an emulated aarch64 agent, for nix/tests/aarch64-check.
+      legacyPackages.x86_64-linux.vm-cluster-aarch64-agent =
+        nixpkgs.legacyPackages.x86_64-linux.testers.runNixOSTest
+          (
+            import ./nix/tests/cluster.nix {
+              module = ./nix/module.nix;
+              dev = true;
+              agentSystem = "aarch64-linux";
+            }
+          );
 
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          packages = with pkgs; [
-            rustc
-            cargo
-            clippy
-            rustfmt
-            rust-analyzer
-            cargo-deny
-            cargo-nextest
-            pkg-config
-            protobuf
-            kubectl
-            qemu_kvm
-          ];
-          RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
-          shellHook = ''
-            export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$HOME/.cache/vibernetes-target}"
-          '';
-        };
-      });
+      devShells = forAllSystems (
+        pkgs:
+        {
+          default = pkgs.mkShell {
+            packages = with pkgs; [
+              rustc
+              cargo
+              clippy
+              rustfmt
+              rust-analyzer
+              cargo-deny
+              cargo-nextest
+              pkg-config
+              protobuf
+              kubectl
+              qemu_kvm
+            ];
+            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
+            shellHook = ''
+              export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$HOME/.cache/vibernetes-target}"
+            '';
+          };
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
+          # Builds for aarch64 on x86_64: `cargo build` in it needs no flags.
+          aarch64 =
+            let
+              cross = pkgs.pkgsCross.aarch64-multiplatform;
+              cc = "${cross.stdenv.cc}/bin/${cross.stdenv.cc.targetPrefix}";
+            in
+            pkgs.mkShell {
+              packages = [
+                cross.buildPackages.rustc
+                pkgs.cargo
+                pkgs.pkg-config
+                pkgs.protobuf
+              ];
+              CARGO_BUILD_TARGET = "aarch64-unknown-linux-gnu";
+              CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER = "${cc}cc";
+              CC_aarch64_unknown_linux_gnu = "${cc}cc";
+              CXX_aarch64_unknown_linux_gnu = "${cc}c++";
+              AR_aarch64_unknown_linux_gnu = "${cc}ar";
+              shellHook = ''
+                export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-$HOME/.cache/vibernetes-target}"
+              '';
+            };
+        }
+      );
 
       nixosModules.default =
         { lib, pkgs, ... }:

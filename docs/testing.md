@@ -85,6 +85,46 @@ step that failed. The pods are agnhost; `--image` names another tag. It has not
 been run yet. The replacement of `member-replace` has the address of the server
 it replaces, so that the agent's list of servers changes is not shown.
 
+### An aarch64 agent
+
+`nix/tests/vm up --agent-system aarch64-linux` boots the x86-64 `server` under
+KVM and, instead of the usual agent, an aarch64 machine of 1 GB that QEMU
+emulates: a Cortex-A72 with two cores, ARMv8.0 without the later atomics, which
+is what the target boards have. Everything on it is the aarch64 build: kernel,
+containerd, crun, `vibernetes`.
+
+```sh
+nix develop -c cargo build -p vibernetes -j2            # for the server
+nix develop .#aarch64 -c cargo build -p vibernetes -j2  # for the agent, by cross-compilation
+nix/tests/vm up --agent-system aarch64-linux
+nix/tests/aarch64-check                                 # smoke, 55 tests of node, 4 of network
+nix/tests/vm down
+```
+
+`aarch64-check` keeps the pods of the node tests on the agent with a taint on
+the server, and ends with `vm mem`; the budget of the agent is 100 MiB.
+
+| What | Cost |
+|---|---|
+| shell `.#aarch64`: cross gcc and the Rust standard library, from the binary cache | 120 MiB download, 520 MiB in the store |
+| the machines: QEMU for all systems and what of the aarch64 packages is not there | 230 MiB download, 1.3 GiB in the store |
+| about 130 small files of the aarch64 system, built through `qemu-user` | minutes |
+| the cross build | that of a second debug build: a full compile of all crates, its directory in the shared target directory |
+| memory | 4.5 GB available: 2 GB and 1 GB of machines, the emulator's translated code |
+
+The first two are for a store that has the x86-64 machines already. Emulated
+code is about ten times slower than native: count on minutes to boot and one to
+two hours for the check. That is an estimate; it has not been run.
+
+Nix must be able to build for aarch64: `extra-platforms = aarch64-linux` in
+`nix.conf` and `qemu-aarch64` registered in `/proc/sys/fs/binfmt_misc` with the
+flag `F` (on NixOS `boot.binfmt.emulatedSystems = [ "aarch64-linux" ]`, on
+Debian and Ubuntu the package `qemu-user-static`).
+
+What emulation does not show is speed, and hardware: the memory order of real
+cores is weaker than that of an x86-64 host the emulator runs on, and the
+drivers and the firmware of a board are not there.
+
 | Host | Guest |
 |---|---|
 | `127.0.0.1:16443` | `server:6443`, the API |

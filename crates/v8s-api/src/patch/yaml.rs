@@ -9,7 +9,7 @@ use saphyr_parser::{Event, Parser, ScalarStyle, ScanError, Span, Tag};
 use serde_json::{Map, Number, Value};
 
 use crate::gofmt::{FloatStyle, float, quote};
-use crate::value::{MAX_DEPTH, height};
+use crate::value::{MAX_DEPTH, MAX_REQUEST_BODY, height};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum YamlError {
@@ -34,6 +34,8 @@ pub enum YamlError {
     Number(&'static str),
 }
 
+const CORE_TAGS: &str = "tag:yaml.org,2002:";
+
 type Result<T> = std::result::Result<T, YamlError>;
 
 /// One document of a YAML text.
@@ -51,8 +53,8 @@ pub struct Document {
 ///
 /// # Errors
 ///
-/// The text is not YAML, nests too deep, expands aliases beyond what a
-/// document plausibly needs, or holds what JSON cannot: a map key that is
+/// The text is not YAML, nests too deep, has anchors, aliases and tags that expand it by
+/// more than [`MAX_REQUEST_BODY`], or holds what JSON cannot: a map key that is
 /// not a string, integer or boolean, or a number that is not finite.
 pub fn to_value(text: &[u8]) -> Result<Value> {
     first(text).map(|document| document.value)
@@ -99,20 +101,60 @@ fn reader(text: &[u8]) -> Result<Reader<impl Iterator<Item = Next<'_>>>> {
         anchors: BTreeMap::new(),
         decoded: 0,
         aliased: 0,
+        copied: 0,
         line: 0,
         duplicates: Vec::new(),
     })
 }
 
+/// What a value takes: its nodes, map keys among them, and the memory of these with their
+/// text.
+#[derive(Debug, Clone, Copy)]
+struct Size {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl Size {
+    const NODE: Self = Self {
+        nodes: 1,
+        bytes: size_of::<Value>(),
+    };
+
+    fn of_scalar(value: &Value) -> Self {
+        Self {
+            nodes: 1,
+            bytes: size_of::<Value>() + value.as_str().map_or(0, str::len),
+        }
+    }
+
+    fn add(&mut self, other: Self) {
+        self.nodes += other.nodes;
+        self.bytes += other.bytes;
+    }
+}
+
 struct Reader<I> {
     events: I,
-    /// Finished anchored values with the number of nodes in each.
-    anchors: BTreeMap<usize, (Value, usize)>,
+    /// Finished anchored values.
+    anchors: BTreeMap<usize, (Value, Size)>,
     decoded: usize,
     aliased: usize,
+    /// The bytes the document has beyond its text: what [`charge`] allowed.
+    copied: usize,
     /// Where the event read last starts.
     line: usize,
     duplicates: Vec<String>,
+}
+
+/// The bytes copied so far with `bytes` more, which are about to be. The size of an alias
+/// says nothing about that of its value, so all copies of a document together are held to
+/// what a body may have.
+fn charge(copied: usize, bytes: usize) -> Result<usize> {
+    copied
+        .checked_add(bytes)
+        .filter(|copied| *copied <= MAX_REQUEST_BODY)
+        .ok_or(YamlError::ExcessiveAliasing)
 }
 
 /// The share of nodes that may come from aliases: nearly all of a small
@@ -138,7 +180,7 @@ impl<'t, I: Iterator<Item = Next<'t>>> Reader<I> {
     /// The next document, `None` after the last. Anchors do not reach across documents.
     fn document(&mut self) -> Result<Option<Document>> {
         self.anchors.clear();
-        (self.decoded, self.aliased) = (0, 0);
+        (self.decoded, self.aliased, self.copied) = (0, 0, 0);
         loop {
             match self.next()? {
                 Event::StreamStart | Event::Nothing | Event::DocumentEnd => {}
@@ -159,6 +201,14 @@ impl<'t, I: Iterator<Item = Next<'t>>> Reader<I> {
         match self.events.next() {
             Some(Ok((event, span))) => {
                 self.line = span.start.line();
+                if let Event::Scalar(_, _, _, Some(tag))
+                | Event::SequenceStart(_, Some(tag))
+                | Event::MappingStart(_, Some(tag)) = &event
+                    && tag.handle != CORE_TAGS
+                {
+                    // A `%TAG` directive gives one long prefix to every tag.
+                    self.copied = charge(self.copied, tag.handle.len())?;
+                }
                 Ok(event)
             }
             Some(Err(e)) => Err(YamlError::Syntax(e.to_string())),
@@ -166,58 +216,61 @@ impl<'t, I: Iterator<Item = Next<'t>>> Reader<I> {
         }
     }
 
-    fn anchored(&mut self, anchor: usize, value: Value, nodes: usize) -> (Value, usize) {
+    fn anchored(&mut self, anchor: usize, value: Value, size: Size) -> Result<(Value, Size)> {
         if anchor != 0 {
-            self.anchors.insert(anchor, (value.clone(), nodes));
+            self.copied = charge(self.copied, size.bytes)?;
+            self.anchors.insert(anchor, (value.clone(), size));
         }
-        (value, nodes)
+        Ok((value, size))
     }
 
-    /// The value `event` starts, below `depth` maps and lists, and the number of nodes
-    /// in it. Nesting beyond [`MAX_DEPTH`] is refused, also where aliases would build it.
-    fn node(&mut self, event: Event<'t>, depth: usize) -> Result<(Value, usize)> {
+    /// The value `event` starts, below `depth` maps and lists, and its size. Nesting
+    /// beyond [`MAX_DEPTH`] is refused, also where aliases would build it.
+    fn node(&mut self, event: Event<'t>, depth: usize) -> Result<(Value, Size)> {
         let room = MAX_DEPTH.checked_sub(depth).ok_or(YamlError::TooDeep)?;
         if room == 0 && matches!(event, Event::SequenceStart(..) | Event::MappingStart(..)) {
             return Err(YamlError::TooDeep);
         }
         match event {
             Event::Alias(anchor) => {
-                let (value, nodes) = self
+                let (value, size) = self
                     .anchors
                     .get(&anchor)
                     .ok_or(YamlError::RecursiveAnchor)?;
+                self.copied = charge(self.copied, size.bytes)?;
                 if height(value, room).is_none() {
                     return Err(YamlError::TooDeep);
                 }
-                self.aliased = self.aliased.saturating_add(*nodes);
-                self.decoded = self.decoded.saturating_add(*nodes);
+                self.aliased = self.aliased.saturating_add(size.nodes);
+                self.decoded = self.decoded.saturating_add(size.nodes);
                 if excessive(self.aliased, self.decoded) {
                     return Err(YamlError::ExcessiveAliasing);
                 }
-                Ok((value.clone(), *nodes))
+                Ok((value.clone(), *size))
             }
             Event::Scalar(text, style, anchor, tag) => {
                 self.decoded += 1;
                 let value = scalar(&text, style, tag.as_deref())?;
-                Ok(self.anchored(anchor, value, 1))
+                let size = Size::of_scalar(&value);
+                self.anchored(anchor, value, size)
             }
             Event::SequenceStart(anchor, _) => {
                 self.decoded += 1;
-                let (mut items, mut nodes) = (Vec::new(), 1);
+                let (mut items, mut size) = (Vec::new(), Size::NODE);
                 loop {
                     let event = self.next()?;
                     if event == Event::SequenceEnd {
                         break;
                     }
-                    let (item, count) = self.node(event, depth + 1)?;
+                    let (item, item_size) = self.node(event, depth + 1)?;
                     items.push(item);
-                    nodes += count;
+                    size.add(item_size);
                 }
-                Ok(self.anchored(anchor, Value::Array(items), nodes))
+                self.anchored(anchor, Value::Array(items), size)
             }
             Event::MappingStart(anchor, _) => {
                 self.decoded += 1;
-                let (mut members, mut nodes) = (Map::new(), 1);
+                let (mut members, mut size) = (Map::new(), Size::NODE);
                 loop {
                     let event = self.next()?;
                     if event == Event::MappingEnd {
@@ -227,11 +280,12 @@ impl<'t, I: Iterator<Item = Next<'t>>> Reader<I> {
                         &event,
                         Event::Scalar(text, ScalarStyle::Plain, _, None) if text == "<<"
                     );
-                    let (key, key_nodes) = self.node(event, depth + 1)?;
+                    let (key, key_size) = self.node(event, depth + 1)?;
                     let next = self.next()?;
                     let line = self.line;
-                    let (value, value_nodes) = self.node(next, depth + 1)?;
-                    nodes += key_nodes + value_nodes;
+                    let (value, value_size) = self.node(next, depth + 1)?;
+                    size.add(key_size);
+                    size.add(value_size);
                     if merges {
                         merge(&mut members, value)?;
                     } else {
@@ -245,7 +299,7 @@ impl<'t, I: Iterator<Item = Next<'t>>> Reader<I> {
                         }
                     }
                 }
-                Ok(self.anchored(anchor, Value::Object(members), nodes))
+                self.anchored(anchor, Value::Object(members), size)
             }
             _ => Err(YamlError::Syntax("unexpected event".to_owned())),
         }
@@ -283,7 +337,7 @@ fn key_text(key: Value) -> Result<String> {
 
 fn scalar(text: &str, style: ScalarStyle, tag: Option<&Tag>) -> Result<Value> {
     let core = tag
-        .filter(|tag| tag.handle == "tag:yaml.org,2002:")
+        .filter(|tag| tag.handle == CORE_TAGS)
         .map(|tag| tag.suffix.as_str());
     match (tag, core) {
         (None, _) if style == ScalarStyle::Plain => plain(text),
@@ -568,6 +622,70 @@ both:
             text.push_str(&format!("a{level}: &a{level} [{items}]\n"));
         }
         assert_eq!(to_value(text.as_bytes()), Err(YamlError::ExcessiveAliasing));
+    }
+
+    /// Reads the document of `text` and gives the bytes copied for it as well.
+    fn copying(text: &str) -> (Result<Option<Document>>, usize) {
+        let mut reader = reader(text.as_bytes()).unwrap();
+        let read = reader.document();
+        (read, reader.copied)
+    }
+
+    fn weight(value: &Value) -> usize {
+        let below = match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(weight).sum(),
+            Value::Object(members) => members
+                .iter()
+                .map(|(key, value)| size_of::<Value>() + key.len() + weight(value))
+                .sum(),
+            _ => 0,
+        };
+        size_of::<Value>() + below
+    }
+
+    #[test]
+    fn copies_are_held_to_the_size_of_a_body() {
+        let long = "x".repeat(2_900_000);
+        let aliases = |count: usize| vec!["*a"; count].join(", ");
+        let nested = "&n [".repeat(120) + &long + &"]".repeat(120);
+        let distinct: String = (0..20).fold(long.clone(), |inner, i| format!("&n{i} [{inner}]"));
+        let plain = vec!["1"; 210].join(", ");
+        for attack in [
+            format!("a: &a \"{long}\"\nb: [{}]\n", aliases(900)),
+            format!("a: &a \"{long}\"\nb: [{plain}]\nc: [{}]\n", aliases(20_000)),
+            format!("a: &a {{k: \"{long}\"}}\nb: {{<<: [{}]}}\n", aliases(90)),
+            format!("a: &a {{k: \"{long}\"}}\nb: {{<<: *a}}\nc: {{<<: *a}}\n"),
+            format!("a: &a \"{long}\"\nb: {{*a : 1}}\n"),
+            nested,
+            distinct,
+            format!(
+                "%TAG !t! {}\n---\n[{}]\n",
+                "p".repeat(1 << 20),
+                vec!["!t!x y"; 300_000].join(", ")
+            ),
+        ] {
+            let (read, copied) = copying(&attack);
+            assert_eq!(read, Err(YamlError::ExcessiveAliasing), "{}", &attack[..20]);
+            assert!(copied <= MAX_REQUEST_BODY);
+        }
+    }
+
+    #[test]
+    fn copies_within_the_budget_are_made_and_counted() {
+        let long = "x".repeat(700_000);
+        let text = format!("a: &a [\"{long}\"]\nb: *a\nc: {{d: *a}}\n");
+        let (read, copied) = copying(&text);
+        let value = read.unwrap().unwrap().value;
+        assert_eq!(value["b"], value["a"]);
+        assert_eq!(value["c"]["d"], value["a"]);
+        assert_eq!(copied, 3 * weight(&value["a"]));
+        assert!(weight(&value) <= 2 * MAX_REQUEST_BODY);
+
+        let plain = format!("a: \"{}\"\n", "x".repeat(MAX_REQUEST_BODY));
+        let (read, copied) = copying(&plain);
+        assert!(read.is_ok());
+        assert_eq!(copied, 0);
     }
 
     #[test]

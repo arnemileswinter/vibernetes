@@ -30,8 +30,7 @@ use crate::tls::{PeerCertificate, Tls};
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type Body = BoxBody<Bytes, BoxError>;
 
-/// Largest request body a handler should accept, as upstream.
-pub const MAX_REQUEST_BODY: usize = 3 * 1024 * 1024;
+pub use v8s_api::value::MAX_REQUEST_BODY;
 
 pub fn full(bytes: impl Into<Bytes>) -> Body {
     Full::new(bytes.into())

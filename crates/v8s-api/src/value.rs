@@ -17,6 +17,9 @@ use crate::gofmt::{self, FloatStyle};
 /// keeps every recursive walk over a value far from the end of the stack.
 pub const MAX_DEPTH: usize = 127;
 
+/// The largest request body in bytes. What a request expands to is held to it as well.
+pub const MAX_REQUEST_BODY: usize = 3 * 1024 * 1024;
+
 /// How deep objects and arrays nest in `value`, `None` if deeper than `limit`. A scalar
 /// has height zero. The walk itself never goes deeper than `limit`.
 #[must_use]

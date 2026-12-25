@@ -372,6 +372,8 @@ impl<'s> Object<'s> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Sig {
     Dyn,
+    #[cfg(test)]
+    Null,
     Bool,
     Int,
     Uint,
@@ -404,6 +406,8 @@ impl Sig {
         };
         match self {
             Self::Dyn => Ty::Dyn,
+            #[cfg(test)]
+            Self::Null => Ty::Null,
             Self::Bool => Ty::Bool,
             Self::Int => Ty::Int,
             Self::Uint => Ty::Uint,

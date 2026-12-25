@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::Config;
+use crate::cri::{ErrorKind, Runtime, v1};
 use crate::node::Machine;
 use crate::pod::directory::PodDirectory;
 use crate::pod::resources::{QosClass, cpu_request_millis, cpu_weight_of, qos_class};
@@ -16,6 +17,73 @@ use crate::stats::PODS_CGROUP;
 pub(crate) const PERIOD: Duration = Duration::from_secs(60);
 const BURSTABLE: &str = "kubepods-burstable.slice";
 const BEST_EFFORT: &str = "kubepods-besteffort.slice";
+
+/// How often and how long apart the runtime is asked for its cgroup driver while it
+/// cannot be reached.
+const DRIVER_ATTEMPTS: u32 = 30;
+const DRIVER_RETRY: Duration = Duration::from_secs(2);
+
+/// Why pods on this machine would not get the limits their specs ask for.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CgroupSetupError {
+    #[error(
+        "{0} is not the root of a cgroup v2 hierarchy (it has no cgroup.controllers file); \
+         this agent needs the unified hierarchy"
+    )]
+    NotUnified(PathBuf),
+    #[error(
+        "the container runtime uses the cgroupfs cgroup driver; this agent places pods in \
+         systemd slices, so the runtime must use the systemd cgroup driver"
+    )]
+    CgroupfsDriver,
+    #[error("the container runtime reports no cgroup driver")]
+    NoDriver,
+    #[error("asking the container runtime for its cgroup driver failed: {0}")]
+    Runtime(String),
+}
+
+/// Checks that pod limits can take effect: the machine has the unified cgroup hierarchy
+/// at `cgroup_root` and the runtime places containers through systemd, as the names of
+/// the pod cgroups assume. A runtime that is not up yet is waited for; one that still
+/// does not answer, or is too old to tell, is not held against the setup.
+pub(crate) async fn check_setup<R: Runtime>(
+    runtime: &R,
+    cgroup_root: &Path,
+) -> Result<(), CgroupSetupError> {
+    if !cgroup_root.join("cgroup.controllers").is_file() {
+        return Err(CgroupSetupError::NotUnified(cgroup_root.to_path_buf()));
+    }
+    for attempt in 1..=DRIVER_ATTEMPTS {
+        match runtime.runtime_config().await {
+            Ok(config) => {
+                let Some(linux) = config.linux else {
+                    return Err(CgroupSetupError::NoDriver);
+                };
+                return match v1::CgroupDriver::try_from(linux.cgroup_driver) {
+                    Ok(v1::CgroupDriver::Systemd) => Ok(()),
+                    Ok(v1::CgroupDriver::Cgroupfs) => Err(CgroupSetupError::CgroupfsDriver),
+                    Err(_) => Err(CgroupSetupError::NoDriver),
+                };
+            }
+            Err(error) if error.kind == ErrorKind::Unimplemented => {
+                tracing::warn!("the container runtime cannot tell its cgroup driver; systemd is assumed");
+                return Ok(());
+            }
+            Err(error)
+                if matches!(
+                    error.kind,
+                    ErrorKind::Unavailable | ErrorKind::DeadlineExceeded
+                ) =>
+            {
+                tracing::warn!(%error, attempt, "waiting for the container runtime to tell its cgroup driver");
+                tokio::time::sleep(DRIVER_RETRY).await;
+            }
+            Err(error) => return Err(CgroupSetupError::Runtime(error.message)),
+        }
+    }
+    tracing::warn!("the container runtime did not answer; its cgroup driver is unchecked");
+    Ok(())
+}
 
 pub(crate) struct PodsCgroup {
     root: PathBuf,
@@ -91,6 +159,45 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unsupported_cgroup_setup_is_refused() {
+        use crate::cri::RuntimeError;
+        use crate::cri::fake::FakeRuntime;
+
+        let root =
+            std::env::temp_dir().join(format!("v8s-cgroup-setup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let runtime = FakeRuntime::new(crate::Clock::starting_at(1_000));
+        assert_eq!(
+            check_setup(&*runtime, &root).await,
+            Err(CgroupSetupError::NotUnified(root.clone()))
+        );
+        std::fs::write(root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        assert_eq!(check_setup(&*runtime, &root).await, Ok(()));
+
+        // A runtime that is still starting is waited for.
+        runtime.fail_next(
+            "RuntimeConfig",
+            RuntimeError::new(ErrorKind::Unavailable, "not up"),
+        );
+        assert_eq!(check_setup(&*runtime, &root).await, Ok(()));
+        runtime.fail_next(
+            "RuntimeConfig",
+            RuntimeError::new(ErrorKind::Unimplemented, "unknown method"),
+        );
+        assert_eq!(check_setup(&*runtime, &root).await, Ok(()));
+        runtime.fail_next(
+            "RuntimeConfig",
+            RuntimeError::new(ErrorKind::Other, "broken"),
+        );
+        assert_eq!(
+            check_setup(&*runtime, &root).await,
+            Err(CgroupSetupError::Runtime("broken".to_owned()))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn pods_are_bounded_by_the_machine_less_the_reservations() {

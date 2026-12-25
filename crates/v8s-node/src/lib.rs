@@ -28,5 +28,6 @@ pub use clock::Clock;
 pub use config::{Config, KUBERNETES_VERSION, Reserved, Taint};
 pub use eviction::{Amount, EvictionConfig, Signal, Threshold};
 pub use pod::host::PodView;
+pub use pods_cgroup::CgroupSetupError;
 pub use shutdown::NodeShutdown;
 pub use volume::csi::Sha256;

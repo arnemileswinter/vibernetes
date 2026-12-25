@@ -22,7 +22,7 @@ use crate::pod::probe_tls::ProbeTls;
 use crate::pod::security::validate_sysctl_patterns;
 use crate::pod::sync::Syncer;
 use crate::pod::worker::Shared;
-use crate::pods_cgroup::PodsCgroup;
+use crate::pods_cgroup::{self, CgroupSetupError, PodsCgroup};
 use crate::shutdown::NodeShutdown;
 use crate::stats::StatsProvider;
 use crate::volume::csi::{PluginHandler, Sha256};
@@ -127,6 +127,15 @@ impl<R: Runtime> Agent<R> {
     #[must_use]
     pub fn shutdown(&self) -> NodeShutdown {
         NodeShutdown::new(self.pods.clone(), self.alerts.clone(), &self.config)
+    }
+
+    /// Checks that the machine and the container runtime place pods in cgroups the way
+    /// this agent limits them. To be called before [`Agent::run`].
+    ///
+    /// # Errors
+    /// When pods would run without the limits of their specs.
+    pub async fn check_cgroups(&self) -> Result<(), CgroupSetupError> {
+        pods_cgroup::check_setup(&*self.runtime, &self.config.cgroup_root).await
     }
 
     /// Runs the agent until the returned future is dropped. Containers keep running when it

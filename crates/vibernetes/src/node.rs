@@ -164,6 +164,7 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     kubelet_api.serve_metrics(Arc::new(metrics));
     let (_running, shutdown) = tokio::sync::watch::channel(false);
     let node_shutdown = agent.shutdown();
+    agent.check_cgroups().await?;
     let running = async {
         tokio::select! {
             () = agent.run() => Ok(()),

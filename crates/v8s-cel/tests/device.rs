@@ -1,5 +1,7 @@
 //! Device selectors of dynamic resource allocation.
 
+#![allow(clippy::expect_used, reason = "test helpers fail by panicking")]
+
 use v8s_api::quantity::Quantity;
 use v8s_cel::device::{Attribute, Device, env, is_version};
 

@@ -36,6 +36,7 @@ fn pod_uses(pod: &Value, kind: NodeObject, name: &str) -> bool {
             list(pod, "/spec/resourceClaims").any(|claim| named(claim, "/resourceClaimName"))
                 || list(pod, "/status/resourceClaimStatuses")
                     .any(|claim| named(claim, "/resourceClaimName"))
+                || named(pod, "/status/extendedResourceClaimStatus/resourceClaimName")
         }
         NodeObject::Secret | NodeObject::ConfigMap => {
             let secret = kind == NodeObject::Secret;
@@ -201,7 +202,10 @@ mod tests {
                 ],
                 "resourceClaims": [{"resourceClaimName": "gpu"}],
             },
-            "status": {"resourceClaimStatuses": [{"resourceClaimName": "p-generated"}]},
+            "status": {
+                "resourceClaimStatuses": [{"resourceClaimName": "p-generated"}],
+                "extendedResourceClaimStatus": {"resourceClaimName": "p-extended"},
+            },
         });
         let uses = [
             (NodeObject::ServiceAccount, "sa"),
@@ -215,6 +219,7 @@ mod tests {
             (NodeObject::PersistentVolumeClaim, "p-d"),
             (NodeObject::ResourceClaim, "gpu"),
             (NodeObject::ResourceClaim, "p-generated"),
+            (NodeObject::ResourceClaim, "p-extended"),
         ];
         for (kind, name) in uses {
             assert!(pod_uses(&pod, kind, name), "{kind:?} {name}");

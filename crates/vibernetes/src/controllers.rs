@@ -529,7 +529,8 @@ fn accounts(settings: &Settings, refusals: &Arc<Refusals>) -> Accounts {
     let endpoint = settings.endpoint.clone();
     let manager = Arc::new(InProcess::user(registry.clone(), CONTROLLER_MANAGER));
     let tokens: Mutex<HashMap<&'static str, Arc<AccountToken>>> = Mutex::default();
-    let made: Mutex<HashMap<(&'static str, Purpose), Arc<dyn Client>>> = Mutex::default();
+    type Made = HashMap<(&'static str, Purpose), Arc<dyn Client>>;
+    let made: Mutex<Made> = Mutex::default();
     Arc::new(move |account, purpose| {
         let mut made = made.lock().unwrap_or_else(PoisonError::into_inner);
         let client = made.entry((account, purpose)).or_insert_with(|| {

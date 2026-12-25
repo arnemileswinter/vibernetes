@@ -55,13 +55,6 @@ meets that is not as in a kubeadm cluster:
 - No alpha or beta version of a built-in group is served, and no flag turns one
   on. Groups that have only such versions (`internal.apiserver.k8s.io`,
   `lifecycle.k8s.io`) are absent.
-- `componentstatuses` (`kubectl get cs`), deprecated upstream, is not served.
-- Admission and conversion webhooks are called with `v1` reviews only.
-  `admissionReviewVersions` has to include `v1`; a CustomResourceDefinition whose
-  `conversionReviewVersions` lack it gets a warning, and its webhook a `v1` review.
-- Authentication and authorization webhooks are asked in `v1` only: there is no
-  `--authentication-token-webhook-version` (upstream's default is `v1beta1`),
-  and `subjectAccessReviewVersion` has to be `v1`.
 - `metrics.k8s.io/v1beta1` is served by the API server itself; `kubectl top`
   works without metrics-server.
 - CustomResourceDefinitions, and Services behind webhooks and APIServices, are
@@ -77,6 +70,40 @@ meets that is not as in a kubeadm cluster:
 - Aggregated APIServices are served and proxied. As upstream, namespace
   deletion, garbage collection, quota and PodDisruptionBudgets include the
   objects that an extension API server holds.
+
+## Deprecated upstream and not supported
+
+"Refused" is an error, which names the replacement where there is one; "no
+effect" means that the value is stored and nothing reads it. There is no
+exception for objects already stored.
+
+| What | Here |
+| --- | --- |
+| `componentstatuses` (`kubectl get cs`), paths under `/api/v1/watch/` and `/api/v1/proxy/` | not served |
+| Tables and partial metadata in `meta.k8s.io/v1beta1`; `/statusz` and `/flagz` in `v1alpha1` | 406, unless the client accepts another form |
+| Reviews of admission, conversion, authentication and authorization webhooks | `v1` only. `admissionReviewVersions` has to include it and `subjectAccessReviewVersion` has to be `v1`; a CustomResourceDefinition whose `conversionReviewVersions` lack it gets a warning, and its webhook a `v1` review. There is no `--authentication-token-webhook-version` |
+| Configuration files of the server and of credential providers in a version before `v1`, where there is a `v1`; KMS plugins that answer `v2beta1` | refused |
+| Service `spec.externalIPs`, `trafficDistribution: PreferClose` | refused |
+| Service annotation `service.kubernetes.io/topology-aware-hints` | no effect, with a warning |
+| EndpointSlice `deprecatedTopology`, address type `FQDN` | refused |
+| Volumes `awsElasticBlockStore`, `azureDisk`, `azureFile`, `cephfs`, `cinder`, `flexVolume`, `flocker`, `gcePersistentDisk`, `gitRepo`, `glusterfs`, `photonPersistentDisk`, `portworxVolume`, `quobyte`, `rbd`, `scaleIO`, `storageos`, `vsphereVolume` | refused, in static pods too |
+| Reclaim policy `Recycle` | refused |
+| Annotation `volume.beta.kubernetes.io/storage-class` | refused |
+| Annotation `storageclass.beta.kubernetes.io/is-default-class` | no effect, with a warning |
+| AppArmor and seccomp annotations | refused, by the node too. Pod Security still reads them |
+| `tcpSocket` in lifecycle hooks | refused |
+| Node `spec.configSource`, `spec.externalID`, `status.config` | refused |
+| ServiceAccount annotation `kubernetes.io/enforce-mountable-secrets` | refused; the list `secrets` has no effect |
+| IP addresses and CIDRs with leading zeros | refused, also in an update of an object that has one |
+| Signer `kubernetes.io/legacy-unknown` | refused |
+| Deletes with `orphanDependents: true` | refused; `false` is accepted |
+| Node labels `beta.kubernetes.io/{os,arch,instance-type}`, `failure-domain.beta.kubernetes.io/{zone,region}`, `node-role.kubernetes.io/master` | not set; a pod or template that selects by one gets a warning |
+| Annotations `deprecated.deployment.rollback.to`, `deprecated.daemonset.template.generation`, `scheduler.alpha.kubernetes.io/*`, `pod.{alpha,beta}.kubernetes.io/init-container*`, `flowcontrol.k8s.io/v1beta3-preserve-zero-concurrency-shares` | no effect |
+| Labels `kubernetes.io/legacy-token-last-used` and `legacy-token-invalid-since` on token Secrets | not written, no effect: deleting the Secret revokes its token |
+| Admission plugins `AlwaysAdmit`, `AlwaysDeny` | unknown |
+| Roles for the cloud provider and the cleaner of token Secrets, rules for the group `extensions` | absent |
+| Device health of DRA drivers in `v1alpha1` | not read; the devices are of unknown health |
+| Metrics `apiserver_admission_webhook_rejection_count`, `…_fail_open_count`, `apiserver_storage_objects`, `endpoint_slice_controller_changes` | under the names that replace them |
 
 ## Not implemented
 
@@ -157,7 +184,6 @@ or repeated field stops the server.
 - No load-balancer implementation: a Service of type LoadBalancer gets a node
   port and no external address.
 - No StorageClass and no volume provisioner. CSI drivers can be installed.
-- No reclaim policy `Recycle`: a PersistentVolume that asks for it is refused.
 - No ingress controller.
 - No Helm controller. A directory of manifests is applied
   ([install.md § Manifests](install.md#manifests)); the only addon that comes
@@ -168,12 +194,11 @@ or repeated field stops the server.
 - Only a Service in `kube-system` gets the cluster DNS address, and only when it
   asks for it. Any other is told that the address is allocated, also when no
   Service has it; upstream gives it to the first that asks.
-- `spec.externalIPs` is always refused; upstream allows it by default.
-- The service proxy never answers for an external IP or a load-balancer
-  ingress address that lies in a Service range or a pod range, or is the
-  cluster IP of a Service, an address of a node or an address of the API
-  server. Of two Services that ask for the same address, protocol and port the
-  older keeps it. Each refusal is an Event `AddressRefused` on the Service.
+- The service proxy never answers for a load-balancer ingress address that
+  lies in a Service range or a pod range, or is the cluster IP of a Service,
+  an address of a node or an address of the API server. Of two Services that
+  ask for the same address, protocol and port the older keeps it. Each refusal
+  is an Event `AddressRefused` on the Service.
 - A load balancer may report node addresses as ingress addresses. The service
   proxy leaves them alone, without an Event: what listens there, such as the
   load balancer's own pods with host ports, gets the traffic. Upstream

@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use v8s_api::status::Status;
 use v8s_api::status::field::{Error, Path};
 use v8s_api::value::Value;
 
-use super::{Operation, Outcome, Plugin, Request};
+use super::{Operation, Outcome, Plugin, Request, by_name};
 
 const CONTAINERS: [&str; 3] = ["initContainers", "containers", "ephemeralContainers"];
 const ALWAYS: &str = "Always";
@@ -24,19 +24,20 @@ fn text<'a>(object: &'a Value, key: &str) -> &'a str {
     object.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-fn named<'a>(pod: &'a Value, list: &str, element: &Value) -> Option<&'a Value> {
-    let name = text(element, "name");
-    elements(pod, list).iter().find(|e| text(e, "name") == name)
+type Named<'a> = HashMap<&'a str, &'a Value>;
+
+fn named<'a>(before: &Named<'a>, element: &Value) -> Option<&'a Value> {
+    before.get(text(element, "name")).copied()
 }
 
 fn image_volume(volume: &Value) -> Option<&Value> {
     volume.get("image").filter(|image| image.is_object())
 }
 
-/// Whether `volume` holds an image that the volume of its name in `old` does not.
-fn is_new_image_volume(old: &Value, volume: &Value) -> bool {
+/// Whether `volume` holds an image that the volume of its name before did not.
+fn is_new_image_volume(before: &Named<'_>, volume: &Value) -> bool {
     image_volume(volume).is_some_and(|image| {
-        named(old, "volumes", volume)
+        named(before, volume)
             .and_then(image_volume)
             .is_none_or(|before| text(before, "reference") != text(image, "reference"))
     })
@@ -50,13 +51,15 @@ fn brings_images(old: &Value, pod: &Value) -> bool {
             .map(|container| text(container, "image"))
     };
     let before: HashSet<&str> = images(old).collect();
+    let containers = by_name(elements(old, "containers"));
+    let volumes = by_name(elements(old, "volumes"));
     images(pod).any(|image| !before.contains(image))
         || elements(pod, "containers")
             .iter()
-            .any(|container| named(old, "containers", container).is_none())
+            .any(|container| named(&containers, container).is_none())
         || elements(pod, "volumes")
             .iter()
-            .any(|volume| is_new_image_volume(old, volume))
+            .any(|volume| is_new_image_volume(&volumes, volume))
 }
 
 /// Where a pull policy must be `Always`: the list, the position in it and the field.
@@ -75,11 +78,13 @@ fn pulled(request: &Request<'_>, pod: &Value) -> Vec<(&'static str, usize, &'sta
     }
     let dynamic = old.filter(|_| request.subresource == "dynamic");
     let mut places = Vec::new();
+    let before = |list: &str| dynamic.map(|old| by_name(elements(old, list)));
     for list in CONTAINERS {
+        let before = before(list);
         for (index, container) in elements(pod, list).iter().enumerate() {
-            let is_pulled = dynamic.is_none_or(|old| {
+            let is_pulled = before.as_ref().is_none_or(|before| {
                 list != "ephemeralContainers"
-                    && named(old, list, container)
+                    && named(before, container)
                         .is_none_or(|before| text(before, "image") != text(container, "image"))
             });
             if is_pulled {
@@ -87,9 +92,10 @@ fn pulled(request: &Request<'_>, pod: &Value) -> Vec<(&'static str, usize, &'sta
             }
         }
     }
+    let before = before("volumes");
     for (index, volume) in elements(pod, "volumes").iter().enumerate() {
-        let is_pulled = match dynamic {
-            Some(old) => is_new_image_volume(old, volume),
+        let is_pulled = match &before {
+            Some(before) => is_new_image_volume(before, volume),
             None => image_volume(volume).is_some(),
         };
         if is_pulled {

@@ -2,6 +2,9 @@
 
 use v8s_api::value::Value;
 
+/// The most tolerations that are merged, as each is compared with every other.
+pub(super) const MAX_MERGED: usize = 1024;
+
 /// The fields of a toleration, absent ones as their zero value.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Fields<'a> {

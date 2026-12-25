@@ -3,6 +3,7 @@ use v8s_api::quantity::Quantity;
 use v8s_api::status::Status;
 use v8s_api::value::{Map, Value};
 
+use super::tolerations::MAX_MERGED;
 use super::{Operation, Outcome, Plugin, Request};
 
 static RUNTIME_CLASSES: GroupVersionResource =
@@ -179,10 +180,17 @@ impl Plugin for RuntimeClass {
         }
         let list =
             |value: Option<&Value>| value.and_then(Value::as_array).cloned().unwrap_or_default();
-        let tolerations = merge_tolerations(
-            &list(pod.pointer("/spec/tolerations")),
-            &list(scheduling.get("tolerations")),
+        let (own, added) = (
+            list(pod.pointer("/spec/tolerations")),
+            list(scheduling.get("tolerations")),
         );
+        if own.len() + added.len() > MAX_MERGED {
+            return Err(request.forbidden(
+                pod,
+                format_args!("more than {MAX_MERGED} tolerations cannot be merged"),
+            ));
+        }
+        let tolerations = merge_tolerations(&own, &added);
         if let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) {
             if let Some(selector) = selector.filter(|s| !s.is_empty()) {
                 spec.insert("nodeSelector".to_owned(), selector.into());

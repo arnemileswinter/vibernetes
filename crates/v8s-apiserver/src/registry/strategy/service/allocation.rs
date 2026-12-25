@@ -8,7 +8,7 @@
 
 pub(super) mod repair;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
 
@@ -804,25 +804,21 @@ impl Plan<'_> {
     fn init_node_ports(&mut self, service: &mut Value) -> Result<(), Status> {
         let ports = access::list(spec(service), "ports").to_vec();
         let allocate = should_allocate_node_ports(service);
-        let mut by_port: Vec<(i64, i64)> = Vec::new();
+        let mut requested: BTreeMap<i64, i64> = BTreeMap::new();
+        for port in ports.iter().filter(|port| node_port(port) != 0) {
+            let number = access::int(port, "port").unwrap_or(0);
+            requested.entry(number).or_insert_with(|| node_port(port));
+        }
+        let mut by_port: BTreeMap<i64, i64> = BTreeMap::new();
         for (i, port) in ports.iter().enumerate() {
             let wanted = node_port(port);
             if wanted == 0 && !allocate {
                 continue;
             }
             let number = access::int(port, "port").unwrap_or(0);
-            let shared = by_port
-                .iter()
-                .find(|(port, _)| *port == number)
-                .map(|(_, node)| *node);
-            match shared {
+            match by_port.get(&number).copied() {
                 None => {
-                    let requested = ports
-                        .iter()
-                        .filter(|p| access::int(p, "port").unwrap_or(0) == number)
-                        .map(node_port)
-                        .find(|node| *node != 0);
-                    let node = match requested {
+                    let node = match requested.get(&number).copied() {
                         Some(node) => {
                             self.allocate_port(node).map_err(|error| {
                                 self.refused_node_port(service, i, node, &error)
@@ -832,7 +828,7 @@ impl Plan<'_> {
                         None => self.next_node_port()?,
                     };
                     set_node_port(service, i, node);
-                    by_port.push((number, node));
+                    by_port.insert(number, node);
                 }
                 Some(node) if wanted == 0 => set_node_port(service, i, node),
                 Some(node) if wanted != node => {

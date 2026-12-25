@@ -1,5 +1,7 @@
 //! What a pod spec may keep because the spec it replaces already has it.
 
+use std::collections::BTreeMap;
+
 use v8s_api::meta::validation::is_label_value;
 use v8s_api::status::field::Path;
 use v8s_api::value::Value;
@@ -95,12 +97,12 @@ fn has_invalid_topology_spread_constraint_match_label_keys(spec: &Value) -> bool
 }
 
 fn has_init_container_limits_exceeding_pod_limits(spec: &Value) -> bool {
-    let pod_limits: Vec<_> = resource_list(resources_of(spec), "limits").collect();
+    let pod_limits: BTreeMap<_, _> = resource_list(resources_of(spec), "limits").collect();
     list(spec, "initContainers").iter().any(|container| {
         resource_list(resources_of(container), "limits").any(|(name, limit)| {
             pod_limits
-                .iter()
-                .any(|(pod_name, pod_limit)| *pod_name == name && limit > *pod_limit)
+                .get(name)
+                .is_some_and(|pod_limit| limit > *pod_limit)
         })
     })
 }

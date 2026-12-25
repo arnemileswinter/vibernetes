@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use v8s_api::ident::GroupVersionResource;
 use v8s_api::status::Status;
 use v8s_api::value::Value;
@@ -152,12 +154,17 @@ const FEATURES: &[Feature] = &[
         name: "InPlacePodVerticalScalingMemoryBackedVolumes",
         placed: never,
         updated: |old, new| {
+            let mut named = HashMap::new();
+            for volume in list(old, "/spec/volumes") {
+                named.entry(volume.get("name")).or_insert(volume);
+            }
             list(new, "/spec/volumes").any(|volume| {
                 let Some(after) = memory_volume(volume) else {
                     return false;
                 };
-                let before = list(old, "/spec/volumes")
-                    .find(|other| other.get("name") == volume.get("name"))
+                let before = named
+                    .get(&volume.get("name"))
+                    .copied()
                     .and_then(memory_volume);
                 before.is_some_and(|before| {
                     quantity(before.get("sizeLimit")) != quantity(after.get("sizeLimit"))

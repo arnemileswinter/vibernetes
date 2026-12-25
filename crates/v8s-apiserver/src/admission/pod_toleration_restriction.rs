@@ -5,6 +5,7 @@ use v8s_api::status::field::Path;
 use v8s_api::value::Value;
 
 use super::plugin_configuration::decode;
+use super::tolerations::MAX_MERGED;
 use super::{Operation, Outcome, Plugin, Request, tolerations};
 use crate::registry::strategy::{PodOptions, pod_qos, validate_tolerations};
 
@@ -158,7 +159,14 @@ impl Plugin for PodTolerationRestriction {
             }));
         }
         if !added.is_empty() {
-            let merged = tolerations::merge(tolerations_of(object), &added);
+            let own = tolerations_of(object);
+            if own.len() + added.len() > MAX_MERGED {
+                return Err(request.forbidden(
+                    object,
+                    format_args!("more than {MAX_MERGED} tolerations cannot be merged"),
+                ));
+            }
+            let merged = tolerations::merge(own, &added);
             if let Some(spec) = object.get_mut("spec").and_then(Value::as_object_mut) {
                 spec.insert("tolerations".to_owned(), Value::Array(merged));
             }

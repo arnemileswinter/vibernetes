@@ -1,7 +1,7 @@
 //! Where a pod may run: tolerations, node and pod affinity, topology spread constraints
 //! and scheduling gates.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use v8s_api::meta::validation::{is_dns1123_label, is_label_value, name_is_dns_subdomain};
 use v8s_api::status::field::{Error, ErrorList, Path};
@@ -150,7 +150,7 @@ pub(crate) fn validate_only_added_tolerations(
     path: &Path,
     options: &Options,
 ) -> ErrorList {
-    let kept: Vec<_> = new.iter().map(toleration_identity).collect();
+    let kept: HashSet<_> = new.iter().map(toleration_identity).collect();
     if old
         .iter()
         .any(|toleration| !kept.contains(&toleration_identity(toleration)))

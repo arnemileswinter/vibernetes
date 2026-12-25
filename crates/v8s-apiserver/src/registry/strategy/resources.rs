@@ -2,7 +2,7 @@
 //! `ResourceList` and `ResourceRequirements` values.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use v8s_api::meta::validation::is_qualified_name;
 use v8s_api::quantity::Quantity;
@@ -229,6 +229,9 @@ fn validate_claim_names(claims: &[Value], pod_claims: &BTreeSet<&str>, path: &Pa
     let mut errors = ErrorList::new();
     let mut names: BTreeSet<String> = BTreeSet::new();
     for (i, claim) in claims.iter().enumerate() {
+        if errors.is_full() {
+            break;
+        }
         let at = path.index(i);
         let (name, request) = (string(claim, "name"), string(claim, "request"));
         if name.is_empty() {
@@ -246,9 +249,10 @@ fn validate_claim_names(claims: &[Value], pod_claims: &BTreeSet<&str>, path: &Pa
             if names.contains(&key) {
                 errors.push(Error::duplicate(&at, key.as_str()));
             } else if request.is_empty() {
+                let with_request = format!("{name}/");
                 for _ in names
-                    .iter()
-                    .filter(|k| k.split_once('/').is_some_and(|(n, _)| n == name))
+                    .range(with_request.clone()..)
+                    .take_while(|key| key.starts_with(&with_request))
                 {
                     errors.push(Error::duplicate(&at, name));
                 }
@@ -292,7 +296,7 @@ fn validate_requirements(
             .collect()
     };
     let (mut compute, mut huge_pages) = (false, false);
-    let limits: Vec<(&str, Quantity)> = resource_list(requirements, "limits").collect();
+    let limits: BTreeMap<&str, Quantity> = resource_list(requirements, "limits").collect();
     for (name, quantity) in &limits {
         let at = limits_path.key(name);
         errors.append(name_errors(name, &at, options));
@@ -318,8 +322,8 @@ fn validate_requirements(
             }
             continue;
         }
-        match limits.iter().find(|(limit, _)| *limit == name) {
-            Some((_, limit)) => {
+        match limits.get(name) {
+            Some(limit) => {
                 if quantity != *limit && !is_overcommit_allowed(name) {
                     errors.push(Error::invalid(
                         &requests_path,

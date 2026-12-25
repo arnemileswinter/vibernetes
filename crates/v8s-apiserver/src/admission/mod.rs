@@ -64,6 +64,7 @@ mod webhook_client;
 #[cfg(test)]
 mod webhook_tests;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -369,6 +370,16 @@ impl Access<'_> {
             label_selector: "",
         })
     }
+}
+
+/// The elements of a list by their `name`, of several with one name the first.
+pub(crate) fn by_name(list: &[Value]) -> HashMap<&str, &Value> {
+    let mut found = HashMap::with_capacity(list.len());
+    for element in list {
+        let name = element.get("name").and_then(Value::as_str);
+        found.entry(name.unwrap_or_default()).or_insert(element);
+    }
+    found
 }
 
 /// Whether the user holds `verb` on the signer, by its name or by its whole domain.

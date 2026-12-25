@@ -6,7 +6,7 @@ use v8s_api::quantity::Quantity;
 use v8s_api::status::Status;
 use v8s_api::value::{Map, Value};
 
-use super::{Operation, Outcome, Plugin, Request};
+use super::{Operation, Outcome, Plugin, Request, by_name};
 
 static LIMIT_RANGES: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "limitranges");
@@ -316,13 +316,12 @@ fn validate_pod(range: &Value, pod: &Value, old: Option<&Value>, errors: &mut Ve
             "Container" => {
                 for kind in ["containers", "initContainers"] {
                     let pointer = format!("/spec/{kind}");
+                    let before = old.map(|old| by_name(list(old, &pointer)));
                     for container in list(pod, &pointer) {
-                        let before = old.and_then(|old| {
-                            list(old, &pointer)
-                                .iter()
-                                .find(|c| text(c, "/name") == text(container, "/name"))
-                                .map(Usage::of_container)
-                        });
+                        let before = before
+                            .as_ref()
+                            .and_then(|before| before.get(text(container, "/name")).copied())
+                            .map(Usage::of_container);
                         Usage::of_container(container).check(
                             item,
                             "Container",

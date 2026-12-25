@@ -9,6 +9,8 @@ mod printer;
 mod tests;
 mod update;
 
+use std::collections::BTreeMap;
+
 use serde_json::json;
 use v8s_api::ident::ResourceRef;
 use v8s_api::quantity::Quantity;
@@ -360,16 +362,17 @@ fn keep_observed_generations(pod: &mut Value, old: &Value) {
     {
         set(status, "observedGeneration", observed.clone());
     }
-    let mut used = vec![false; list(old_status, "conditions").len()];
+    // Conditions of one type correspond in their order.
+    let mut unused: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for condition in list(old_status, "conditions").iter().rev() {
+        let of_type = unused.entry(string(condition, "type")).or_default();
+        of_type.push(condition);
+    }
     for condition in list_mut(status, "conditions") {
-        let previous = list(old_status, "conditions")
-            .iter()
-            .enumerate()
-            .find(|(i, c)| !used[*i] && string(c, "type") == string(condition, "type"));
-        let Some((index, previous)) = previous else {
+        let of_type = unused.get_mut(string(condition, "type"));
+        let Some(previous) = of_type.and_then(Vec::pop) else {
             continue;
         };
-        used[index] = true;
         if int(condition, "observedGeneration").unwrap_or(0) == 0
             && let Some(observed) = field(previous, "observedGeneration")
         {

@@ -6,7 +6,7 @@ use v8s_api::schema::{
 };
 use v8s_api::status::Status;
 use v8s_api::status::field::{ErrorType, Path};
-use v8s_api::value::{Map, Value};
+use v8s_api::value::{MAX_PATH_BYTES, Map, Value, paths_fit};
 
 use super::FieldValidation;
 use super::resource::{Form, ResourceInfo};
@@ -65,6 +65,11 @@ pub(super) fn decode_form(
              version/kind; json parse error: {e}"
         ))
     })?;
+    if !paths_fit(&object, MAX_PATH_BYTES) {
+        return Err(Status::bad_request(format!(
+            "{kind} cannot be handled: too many fields are below long keys"
+        )));
+    }
     let Some(top) = object.as_object_mut() else {
         return Err(Status::bad_request(format!(
             "the object provided is unrecognized (must be of type {kind}): couldn't get \

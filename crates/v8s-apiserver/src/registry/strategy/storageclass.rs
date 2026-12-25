@@ -75,15 +75,14 @@ fn validate(object: &Value) -> ErrorList {
         }
         Some(_) => {}
     }
-    let mut seen: Vec<BTreeMap<&str, BTreeSet<&str>>> = Vec::new();
+    let mut seen: BTreeSet<BTreeMap<&str, BTreeSet<&str>>> = BTreeSet::new();
     for (i, term) in list(object, "allowedTopologies").iter().enumerate() {
         let at = Path::new("allowedTopologies").index(i);
         let (expressions, found) = validate_topology_selector_term(term, &at);
         errors.append(found);
-        if seen.contains(&expressions) {
+        if !seen.insert(expressions) {
             errors.push(Error::duplicate(&at.child("matchLabelExpressions"), ""));
         }
-        seen.push(expressions);
     }
     errors
 }

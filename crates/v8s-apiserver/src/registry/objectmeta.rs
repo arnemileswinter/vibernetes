@@ -1,5 +1,7 @@
 //! Object metadata on the write path: the fields the server owns, and validation.
 
+use std::collections::HashSet;
+
 use v8s_api::meta::object_meta::validate_object_meta;
 use v8s_api::meta::validation::ValidateNameFn;
 use v8s_api::status::Status;
@@ -129,7 +131,7 @@ pub(crate) fn validate_update(object: &Value, old: &Value) -> ErrorList {
         }
     }
     if is_deleting(old) {
-        let before = finalizers(old);
+        let before: HashSet<&str> = finalizers(old).into_iter().collect();
         let added: Vec<&str> = finalizers(object)
             .into_iter()
             .filter(|f| !before.contains(f))
@@ -158,6 +160,20 @@ mod tests {
     use v8s_api::meta::validation::name_is_dns_subdomain;
 
     use super::*;
+
+    #[test]
+    fn an_object_being_deleted_takes_no_new_finalizers_however_many_it_has() {
+        let object = |finalizers: Vec<String>| {
+            let deleted = "2001-01-01T00:00:00Z";
+            json!({"metadata": {"deletionTimestamp": deleted, "finalizers": finalizers}})
+        };
+        let many = || (0..100_000).map(|i| format!("a/{i}"));
+        let old = object(many().collect());
+        assert!(validate_update(&old, &old).is_empty());
+        assert!(validate_update(&object(many().skip(1).collect()), &old).is_empty());
+        let added = object(many().chain(["b/1".to_owned()]).collect());
+        assert_eq!(validate_update(&added, &old).len(), 1);
+    }
 
     #[test]
     fn uid_is_a_version_4_uuid() {

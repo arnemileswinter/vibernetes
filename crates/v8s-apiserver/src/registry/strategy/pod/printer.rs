@@ -1,5 +1,7 @@
 //! The table row of a pod, with the status text `kubectl get pods` shows.
 
+use std::collections::HashSet;
+
 use v8s_api::time::Time;
 use v8s_api::value::Value;
 
@@ -101,22 +103,15 @@ pub(super) fn cells(pod: &Value, now: Time) -> Vec<Value> {
     }
 
     let init_containers = list(pod_spec, "initContainers");
-    let restartable = |name: &str| {
-        init_containers
-            .iter()
-            .any(|c| string(c, "name") == name && is_restartable_init(c))
-    };
-    let total = list(pod_spec, "containers").len()
-        + init_containers
-            .iter()
-            .filter(|c| is_restartable_init(c))
-            .count();
+    let sidecars = init_containers.iter().filter(|c| is_restartable_init(c));
+    let total = list(pod_spec, "containers").len() + sidecars.clone().count();
+    let restartable: HashSet<&str> = sidecars.map(|c| string(c, "name")).collect();
     let (mut ready, mut restarts, mut sidecar_restarts) = (0, 0, 0);
     let (mut last_restart, mut last_sidecar_restart): (Option<Time>, Option<Time>) = (None, None);
     let mut initializing = false;
     for (i, container) in list(pod_status, "initContainerStatuses").iter().enumerate() {
         let count = int(container, "restartCount").unwrap_or(0);
-        let sidecar = restartable(string(container, "name"));
+        let sidecar = restartable.contains(string(container, "name"));
         restarts += count;
         last_restart = last_restart.max(finished_at(container));
         if sidecar {

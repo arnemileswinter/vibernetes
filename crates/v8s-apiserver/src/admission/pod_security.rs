@@ -14,7 +14,7 @@ use v8s_api::value::Value;
 use self::api::{AUDIT, ENFORCE, WARN, label, policy_to_evaluate};
 pub use self::api::{Level, LevelVersion, Policy, Version};
 use self::policy::{Finding, evaluate};
-use super::{Operation, Outcome, Plugin, Request};
+use super::{Operation, Outcome, Plugin, Request, by_name};
 
 static NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
 static PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
@@ -87,10 +87,6 @@ fn forbidden_detail(findings: &[Finding]) -> String {
         .join(", ")
 }
 
-fn named<'a>(items: &'a [Value], name: &str) -> Option<&'a Value> {
-    items.iter().find(|item| text(item, "/name") == name)
-}
-
 /// Whether an update can change what the pod violates: only images and volumes can
 /// change in a pod's spec, besides fields no check reads.
 fn is_significant_pod_update(pod: &Value, old: &Value) -> bool {
@@ -109,9 +105,9 @@ fn is_significant_pod_update(pod: &Value, old: &Value) -> bool {
         }
         volume
     };
-    let old_volumes = list(old, "/spec/volumes");
+    let old_volumes = by_name(list(old, "/spec/volumes"));
     for volume in list(pod, "/spec/volumes") {
-        let Some(before) = named(old_volumes, text(volume, "/name")) else {
+        let Some(before) = old_volumes.get(text(volume, "/name")).copied() else {
             return true;
         };
         let both_empty_dir = [volume, before]
@@ -127,9 +123,9 @@ fn is_significant_pod_update(pod: &Value, old: &Value) -> bool {
         }
     }
     for kind in ["/spec/containers", "/spec/ephemeralContainers"] {
-        let before = list(old, kind);
+        let before = by_name(list(old, kind));
         for container in list(pod, kind) {
-            match named(before, text(container, "/name")) {
+            match before.get(text(container, "/name")).copied() {
                 Some(old) if !image_changed(container, old) => {}
                 _ => return true,
             }

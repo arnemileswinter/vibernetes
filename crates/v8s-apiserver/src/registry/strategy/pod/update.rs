@@ -15,6 +15,7 @@ use super::{
     MIRROR_ANNOTATION, compute_qos, is_restartable_init, metadata, qos, spec, status,
     validate_metadata_and_spec,
 };
+use crate::admission::by_name;
 
 const UPDATABLE: &str = "`spec.containers[*].image`,`spec.initContainers[*].image`,\
     `spec.activeDeadlineSeconds`,`spec.tolerations` (only additions to existing tolerations),\
@@ -402,10 +403,10 @@ pub(super) fn validate_ephemeral_containers(
     let mut errors = validate_metadata_and_spec(pod, options);
     errors.append(annotation_updates(pod, old, options));
     let path = Path::new("spec").child("ephemeralContainers");
-    let new = list(spec(pod), "ephemeralContainers");
+    let new = by_name(list(spec(pod), "ephemeralContainers"));
     for old in list(spec(old), "ephemeralContainers") {
         let name = string(old, "name");
-        match new.iter().find(|c| string(c, "name") == name) {
+        match new.get(name).copied() {
             None => errors.push(Error::forbidden(
                 &path,
                 format!("existing ephemeral containers {name:?} may not be removed\n"),

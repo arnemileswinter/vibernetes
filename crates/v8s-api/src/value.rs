@@ -42,6 +42,32 @@ pub fn height(value: &Value, limit: usize) -> Option<usize> {
     below.map(|_| deepest + 1)
 }
 
+/// The most bytes the paths of all values of an object may have together.
+pub const MAX_PATH_BYTES: usize = 256 * 1024 * 1024;
+
+/// Whether the paths of all values in `value` together have at most `limit` bytes. What
+/// names the fields it visits, as validation does, makes a path for each: one long key
+/// above many elements costs far more than the text of both.
+#[must_use]
+pub fn paths_fit(value: &Value, limit: usize) -> bool {
+    fn walk(value: &Value, above: usize, room: &mut usize) -> Option<()> {
+        *room = room.checked_sub(above)?;
+        match value {
+            Value::Array(items) => {
+                // An index with its brackets.
+                items
+                    .iter()
+                    .try_for_each(|item| walk(item, above + 3, room))
+            }
+            Value::Object(members) => members
+                .iter()
+                .try_for_each(|(key, member)| walk(member, above + 1 + key.len(), room)),
+            _ => Some(()),
+        }
+    }
+    walk(value, 0, &mut { limit }).is_some()
+}
+
 struct Canonical;
 
 impl serde_json::ser::Formatter for Canonical {
@@ -103,6 +129,22 @@ mod tests {
         assert_eq!(height(&value, 3), Some(3));
         assert_eq!(height(&value, MAX_DEPTH), Some(3));
         assert_eq!(height(&value, 2), None);
+    }
+
+    #[test]
+    fn a_long_key_counts_for_everything_below_it() {
+        let value: Value = serde_json::from_str(r#"{"ab": [1, {"c": 2}], "d": 3}"#).unwrap();
+        // ab, ab[0], ab[1], ab[1].c and d with a separator each.
+        assert!(paths_fit(&value, 3 + 6 + 6 + 8 + 2));
+        assert!(!paths_fit(&value, 3 + 6 + 6 + 8 + 1));
+
+        let key = "k".repeat(1_500_000);
+        let attack = Value::from_iter([(key, Value::from(vec![1; 750_000]))]);
+        assert!(!paths_fit(&attack, MAX_PATH_BYTES));
+        let plain: Value = (0..100_000)
+            .map(|i| (format!("k{i}"), Value::from_iter([("name", "v")])))
+            .collect();
+        assert!(paths_fit(&plain, MAX_PATH_BYTES));
     }
 
     #[test]

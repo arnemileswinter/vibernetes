@@ -66,29 +66,19 @@ static GET_REQUESTS: CounterVec<1> = family(
     "kubelet_pod_resources_endpoint_requests_get",
     "Number of requests to the PodResource Get endpoint. Broken down by server api version.",
 );
-static LIST_ERRORS: CounterVec<1> = family(
-    "kubelet_pod_resources_endpoint_errors_list",
-    "Number of requests to the PodResource List endpoint which returned error. Broken down by server api version.",
-);
-static ALLOCATABLE_ERRORS: CounterVec<1> = family(
-    "kubelet_pod_resources_endpoint_errors_get_allocatable",
-    "Number of requests to the PodResource GetAllocatableResources endpoint which returned error. Broken down by server api version.",
-);
 static GET_ERRORS: CounterVec<1> = family(
     "kubelet_pod_resources_endpoint_errors_get",
     "Number of requests to the PodResource Get endpoint which returned error. Broken down by server api version.",
 );
 
 /// Writes the API's families. List and GetAllocatableResources cannot fail here, so
-/// their error counts stay at zero.
+/// they have no error count.
 pub(crate) fn collect_metrics(out: &mut Encoder) {
     for family in [
         &REQUESTS,
         &LIST_REQUESTS,
         &ALLOCATABLE_REQUESTS,
         &GET_REQUESTS,
-        &LIST_ERRORS,
-        &ALLOCATABLE_ERRORS,
         &GET_ERRORS,
     ] {
         // The series is there from the first scrape, as upstream's is.

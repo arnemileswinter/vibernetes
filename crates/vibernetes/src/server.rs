@@ -629,8 +629,8 @@ fn on_first_ready() {
 
 /// Upstream's names for what is done, or runs, before this server listens. The store holds
 /// all state in memory from its opening on, which is what upstream's informers and watch
-/// caches wait for; a Service and its reservations are one transaction, so there are none
-/// to repair.
+/// caches wait for; a Service and its reservations are one transaction, so no write waits
+/// for their repair.
 const BEFORE_LISTENING: [&str; 13] = [
     "generic-apiserver-start-informers",
     "storage-readiness",

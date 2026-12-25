@@ -195,7 +195,11 @@ fn nothing_from_the_api_reaches_the_script_as_text() {
         "named ports are in use"
     );
     let allowed = |c: char| c.is_ascii_alphanumeric() || " \n{}.,:;@-_*".contains(c);
-    assert!(script.chars().all(allowed), "{script}");
+    // What the agent's own rules have beyond that.
+    let rest = script
+        .replace("(syn | ack) != syn", "")
+        .replace(" == 0", "");
+    assert!(rest.chars().all(allowed), "{script}");
     for line in script.lines() {
         let words = [
             "add table ",

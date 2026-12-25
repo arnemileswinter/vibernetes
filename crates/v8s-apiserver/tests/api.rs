@@ -756,6 +756,87 @@ async fn request_bodies_nested_beyond_the_limit_are_refused() {
 }
 
 #[tokio::test]
+async fn a_write_that_creates_needs_the_right_to_create() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    let mut pat = server.client(Some(("pat", "devs"))).await;
+    let rbac = "/apis/rbac.authorization.k8s.io/v1/namespaces/default";
+    let leases = "/apis/coordination.k8s.io/v1/namespaces/default/leases";
+    let rule = |verbs: Value| {
+        json!({
+            "apiGroups": ["", "coordination.k8s.io"],
+            "resources": ["configmaps", "leases"],
+            "verbs": verbs,
+        })
+    };
+    let role = json!({
+        "metadata": {"name": "changer"},
+        "rules": [rule(json!(["get", "patch", "update"]))],
+    });
+    assert_eq!(
+        admin.post(&format!("{rbac}/roles"), &role).await.status,
+        StatusCode::CREATED
+    );
+    let binding = json!({
+        "metadata": {"name": "pat-changes"},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "changer"},
+        "subjects": [{"kind": "User", "name": "pat"}],
+    });
+    let bound = admin.post(&format!("{rbac}/rolebindings"), &binding).await;
+    assert_eq!(bound.status, StatusCode::CREATED, "{:?}", bound.body);
+
+    let apply = [("content-type", "application/apply-patch+yaml")];
+    let manifest = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: made\ndata:\n  k: v\n";
+    let path = format!("{CONFIGMAPS}/made?fieldManager=pat");
+    let refused = pat.call(Method::PATCH, &path, &apply, manifest).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{:?}", refused.body);
+    assert!(
+        refused.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains(r#"cannot create resource "configmaps""#),
+        "{:?}",
+        refused.body
+    );
+    let lease = json!({
+        "apiVersion": "coordination.k8s.io/v1",
+        "kind": "Lease",
+        "metadata": {"name": "lock"},
+        "spec": {"holderIdentity": "pat"},
+    });
+    let refused = pat.put(&format!("{leases}/lock"), &lease).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{:?}", refused.body);
+    assert_eq!(
+        admin.get(&format!("{CONFIGMAPS}/made")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        admin.get(&format!("{leases}/lock")).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    // What exists is changed as before.
+    let existing = json!({"metadata": {"name": "old"}, "data": {"k": "v"}});
+    assert_eq!(
+        admin.post(CONFIGMAPS, &existing).await.status,
+        StatusCode::CREATED
+    );
+    let manifest = manifest.replace("name: made", "name: old");
+    let path = format!("{CONFIGMAPS}/old?fieldManager=pat&force=true");
+    let applied = pat.call(Method::PATCH, &path, &apply, manifest).await;
+    assert_eq!(applied.status, StatusCode::OK, "{:?}", applied.body);
+
+    let role = json!({
+        "metadata": {"name": "changer"},
+        "rules": [rule(json!(["get", "patch", "update", "create"]))],
+    });
+    let replaced = admin.put(&format!("{rbac}/roles/changer"), &role).await;
+    assert_eq!(replaced.status, StatusCode::OK, "{:?}", replaced.body);
+    let created = pat.put(&format!("{leases}/lock"), &lease).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+}
+
+#[tokio::test]
 async fn finalizers_gate_deletion() {
     let server = server().await;
     let mut client = server.admin().await;

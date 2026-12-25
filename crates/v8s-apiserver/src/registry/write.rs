@@ -22,6 +22,7 @@ use super::{
     parse_stored, store_error,
 };
 use crate::admission::{Operation, Options, Outcome, Request};
+use crate::authz::{Attributes, Authorizer, forbidden_message};
 
 /// Attempts to find a free generated name, as upstream, or to win a claim a strategy makes
 /// along with the object.
@@ -606,6 +607,37 @@ impl Registry {
         served(&*info.strategy, written).await
     }
 
+    /// A write that makes the object it names is a create, whatever verb asked for it,
+    /// and needs the right to create as well.
+    fn may_create(
+        &self,
+        info: &ResourceInfo,
+        user: &UserInfo,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<(), Status> {
+        let attributes = Attributes {
+            user,
+            verb: "create",
+            is_resource_request: true,
+            path: "",
+            namespace: namespace.unwrap_or_default(),
+            api_group: info.gvr.group.as_str(),
+            api_version: info.gvr.version.as_str(),
+            resource: info.gvr.resource.as_str(),
+            subresource: "",
+            name,
+            field_selector: "",
+            label_selector: "",
+        };
+        let authorization = self.authorizer().authorize(&attributes);
+        if authorization.is_allowed() {
+            return Ok(());
+        }
+        let message = forbidden_message(&attributes, &authorization.reason);
+        Err(Status::forbidden(&info.group_resource(), name, message))
+    }
+
     async fn write(
         &self,
         info: &ResourceInfo,
@@ -638,6 +670,7 @@ impl Registry {
                         if meta_str(&object, "name") != name {
                             return Err(name_mismatch(&object, name));
                         }
+                        self.may_create(info, user, namespace, name)?;
                         let decoded = Decoded {
                             object,
                             warnings: Vec::new(),
@@ -649,6 +682,7 @@ impl Registry {
                     }
                     // A patch that makes an object out of nothing is an apply.
                     Source::Transform(transform) if subresource.is_none() => {
+                        self.may_create(info, user, namespace, name)?;
                         let created = transform(None)?;
                         if meta_str(&created.object, "name") != name {
                             return Err(name_mismatch(&created.object, name));

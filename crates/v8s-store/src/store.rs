@@ -162,6 +162,8 @@ pub(crate) struct Shared {
     pub log: Option<LogSink>,
     /// Log position the backend is known to hold durably.
     pub position: AtomicU64,
+    /// Whether the backend refused the last thing asked of it.
+    pub backend_failing: AtomicBool,
     volatile_prefixes: Vec<Bytes>,
     sealer: Option<Arc<dyn Sealer>>,
     sealed_prefixes: Vec<Bytes>,
@@ -229,6 +231,7 @@ impl Store {
             max_batch_bytes: config.max_batch_bytes,
             log: config.log,
             position: AtomicU64::new(0),
+            backend_failing: AtomicBool::new(false),
             volatile_prefixes: config.volatile_prefixes,
             sealer: config.sealer,
             sealed_prefixes: config.sealed_prefixes,
@@ -493,6 +496,12 @@ impl Store {
 
     pub fn revision(&self) -> Revision {
         self.read().revision
+    }
+
+    /// Whether the backend refused the last write or sync: until one succeeds again,
+    /// what this store is asked to change is not kept.
+    pub fn backend_failing(&self) -> bool {
+        self.shared.backend_failing.load(Ordering::Acquire)
     }
 
     pub fn stats(&self) -> Stats {

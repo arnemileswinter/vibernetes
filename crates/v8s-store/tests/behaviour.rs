@@ -777,6 +777,7 @@ async fn backend_failure_is_an_error_and_leaves_no_trace() {
     backend.fail.store(true, Ordering::SeqCst);
     let failed = store.commit(vec![put("a", "2"), put("b", "2")]).await;
     assert!(matches!(failed, Err(TxnError::Backend(_))));
+    assert!(store.backend_failing());
     assert_eq!(store.revision(), first);
     assert_eq!(store.get(b"a").unwrap().bytes, b("1"));
     assert_eq!(store.get(b"b"), None);
@@ -785,6 +786,7 @@ async fn backend_failure_is_an_error_and_leaves_no_trace() {
     backend.fail.store(false, Ordering::SeqCst);
     let second = store.commit(vec![put("a", "3")]).await.unwrap();
     assert_eq!(second, first + 1);
+    assert!(!store.backend_failing());
     assert_eq!(watch.recv().await.unwrap().revision, second);
 }
 

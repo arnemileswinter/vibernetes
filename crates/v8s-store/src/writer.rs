@@ -282,6 +282,9 @@ impl Writer {
                 }
                 Some(Msg::Checkpoint(reply)) => {
                     let synced = self.backend.sync();
+                    self.shared
+                        .backend_failing
+                        .store(synced.is_err(), Ordering::Release);
                     let _ = reply.send(match synced {
                         Ok(()) => {
                             self.shared.position.store(self.position, Ordering::Release);
@@ -644,9 +647,7 @@ impl Writer {
             || !persist.deletes.is_empty()
             || persist.ceiling.is_some()
         {
-            self.backend
-                .apply(&persist)
-                .map_err(|e| TxnError::Backend(Arc::new(e)))?;
+            self.persist(&persist)?;
         }
         if let Some(ceiling) = persist.ceiling {
             self.ceiling = ceiling;
@@ -730,6 +731,15 @@ impl Writer {
         })
     }
 
+    /// Hands a batch to the backend and notes whether it took it.
+    fn persist(&mut self, batch: &Batch) -> Result<(), TxnError> {
+        let applied = self.backend.apply(batch);
+        self.shared
+            .backend_failing
+            .store(applied.is_err(), Ordering::Release);
+        applied.map_err(|e| TxnError::Backend(Arc::new(e)))
+    }
+
     /// Replaces all state with `dump`. Watches end, because the events
     /// between the old state and the new were never seen here.
     fn install(&mut self, dump: &Dump, position: u64) -> Result<(), TxnError> {
@@ -790,7 +800,7 @@ impl Writer {
                 .filter(|k| (logged || !shared.is_volatile(k)) && !index.contains_key(*k));
             persist.deletes.extend(gone.cloned());
         }
-        self.backend.apply(&persist).map_err(backend_failed)?;
+        self.persist(&persist)?;
         self.ceiling = ceiling;
         self.position = position;
         shared.position.store(position, Ordering::Release);
@@ -839,9 +849,7 @@ impl Writer {
                     }
                 }
             }
-            self.backend
-                .apply(&batch)
-                .map_err(|e| TxnError::Backend(Arc::new(e)))?;
+            self.persist(&batch)?;
             for key in &keys {
                 self.stale.remove(key);
             }

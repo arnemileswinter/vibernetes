@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use v8s_api::schema::{Correlated, Kind, OwnedSchema, Schema};
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
-use v8s_cel::{Activation, Budget, Env, EvalError, Program, RUNTIME_BUDGET, Type};
+use v8s_cel::{Activation, Budget, CompileError, Env, EvalError, Program, RUNTIME_BUDGET, Type};
 
 use super::validation::{RuleChecker, RuleInfo};
 use crate::limits;
@@ -43,6 +43,10 @@ fn env(schema: Schema<'_>, old_self: OldSelf) -> Env<'_> {
     }
 }
 
+fn refusal(error: &CompileError) -> String {
+    format!("compilation failed: {}", error.message)
+}
+
 /// Checks rules against the schema node they are written on.
 pub struct CelRules;
 
@@ -65,13 +69,14 @@ impl RuleChecker for CelRules {
         }
         match env(owned.root(), OldSelf::declared(optional_old_self)).compile(rule) {
             Ok(program) => Ok(info(&program, !is_message)),
-            Err(error) => Err(format!("compilation failed: {}", error.message)),
+            Err(error) => Err(refusal(&error)),
         }
     }
 }
 
 struct Rule {
-    program: Program,
+    /// Or why the rule does not compile: then nothing it applies to is written.
+    program: Result<Program, String>,
     text: String,
     message: String,
     /// The program and its source.
@@ -113,11 +118,18 @@ fn text(rule: &Value, key: &str) -> String {
 
 fn compile_rule(rule: &Value, schema: Schema<'_>) -> Option<Rule> {
     let source = text(rule, "rule");
+    if source.trim().is_empty() {
+        return None;
+    }
     let optional_old_self = rule.get("optionalOldSelf").and_then(Value::as_bool) == Some(true);
     let old_self = OldSelf::declared(optional_old_self);
     let (program, uses_old_self) = match env(schema, OldSelf::Undeclared).compile(&source) {
-        Ok(program) => (program, false),
-        Err(_) => (env(schema, old_self).compile(&source).ok()?, true),
+        Ok(program) => (Ok(program), false),
+        Err(_) => {
+            let program = env(schema, old_self).compile(&source);
+            let uses_old_self = program.is_ok();
+            (program.map_err(|e| refusal(&e)), uses_old_self)
+        }
     };
     let message_expression = Some(text(rule, "messageExpression"))
         .filter(|source| !source.is_empty())
@@ -274,6 +286,14 @@ impl Rule {
             return;
         }
         let kind = type_name(schema);
+        let program = match &self.program {
+            Ok(program) => program,
+            Err(problem) => {
+                let detail = format!("rule compile error: {problem}");
+                state.errors.push(Error::invalid(path, kind, detail));
+                return;
+            }
+        };
         let typed = |value: &Value| v8s_cel::Value::from_json_typed(value, schema);
         let own = typed(value);
         let old = old.map(typed);
@@ -288,10 +308,7 @@ impl Rule {
                 ),
             }
         };
-        let result = match self
-            .program
-            .eval(&activation(self.optional_old_self), &mut state.budget)
-        {
+        let result = match program.eval(&activation(self.optional_old_self), &mut state.budget) {
             Ok(result) => result,
             Err(EvalError::BudgetExhausted) => {
                 state.stopped = true;
@@ -479,5 +496,52 @@ impl Rules {
         self.root
             .check(schema, object, replaced, ratchet, &path, &mut state);
         errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_stored_rule_that_does_not_compile_refuses_every_write() {
+        let raw = json!({
+            "type": "object",
+            "properties": {
+                "spec": {
+                    "type": "object",
+                    "properties": {"size": {"type": "integer"}},
+                    "x-kubernetes-validations": [
+                        {"rule": "self.gone > 1", "message": "hides nothing"},
+                        {"rule": "self.size > 1"},
+                        {"rule": " "},
+                    ],
+                },
+            },
+        });
+        let schema = OwnedSchema::from_openapi(&raw).unwrap();
+        let rules = Rules::compile(&raw, schema.root()).unwrap();
+        let object = json!({"spec": {"size": 2}});
+        // Not even an update that changes nothing gets past it.
+        let same = Correlated::new(&object, &object, schema.root());
+        for old in [None, Some(&same)] {
+            let errors: Vec<String> = rules
+                .check(schema.root(), &object, old)
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(
+                errors[0].starts_with(
+                    "spec: Invalid value: \"object\": rule compile error: compilation failed: "
+                ),
+                "{errors:?}"
+            );
+        }
+        // The rule has nothing to say about an object without the value.
+        let absent = json!({});
+        assert!(rules.check(schema.root(), &absent, None).is_empty());
     }
 }

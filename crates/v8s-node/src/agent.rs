@@ -350,6 +350,7 @@ impl<R: Runtime> Agent<R> {
         let pods_cgroup = PodsCgroup::new(
             syncer.slices.clone(),
             directory.clone(),
+            events.clone(),
             &self.config,
             &self.machine,
         );

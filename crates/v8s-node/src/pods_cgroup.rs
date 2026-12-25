@@ -6,8 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use k8s_openapi::api::core::v1::ObjectReference;
+
 use crate::Config;
 use crate::cri::{ErrorKind, Runtime, v1};
+use crate::events::{EventRecorder, NORMAL, WARNING, node_reference};
 use crate::node::Machine;
 use crate::pod::directory::PodDirectory;
 use crate::pod::resources::{QosClass, cpu_request_millis, cpu_weight_of, qos_class};
@@ -123,6 +126,8 @@ pub(crate) async fn check_setup<R: Runtime>(
 pub(crate) struct PodsCgroup {
     slices: Arc<Slices>,
     pods: Arc<PodDirectory>,
+    events: EventRecorder,
+    node: ObjectReference,
     memory_max: u64,
     cpu_millis: i64,
     /// The process IDs the machine has less those reserved; `None` when the kernel
@@ -130,6 +135,8 @@ pub(crate) struct PodsCgroup {
     pids_max: Option<u64>,
     /// What systemd was last told, in the order of [`Self::wanted`].
     told: [Option<Limits>; 3],
+    /// The pods have been bounded once. From then on failures are only logged.
+    announced: bool,
 }
 
 /// The process IDs the kernel gives out.
@@ -142,6 +149,7 @@ impl PodsCgroup {
     pub(crate) fn new(
         slices: Arc<Slices>,
         pods: Arc<PodDirectory>,
+        events: EventRecorder,
         config: &Config,
         machine: &Machine,
     ) -> Self {
@@ -161,10 +169,13 @@ impl PodsCgroup {
         Self {
             slices,
             pods,
+            events,
+            node: node_reference(&config.node_name),
             memory_max: machine.memory_bytes.saturating_sub(reserved_memory),
             cpu_millis: i64::try_from(cpu_millis).unwrap_or(i64::MAX),
             pids_max: pid_capacity().map(|pids| pids.saturating_sub(reserved_pids)),
             told: [const { None }; 3],
+            announced: false,
         }
     }
 
@@ -205,6 +216,22 @@ impl PodsCgroup {
             }
             let applied = self.slices.apply(slice, &limits);
             let applied = crate::metrics::cgroup_operation("update", applied).await;
+            if path == PODS_CGROUP && !self.announced {
+                let (kind, reason, message) = match &applied {
+                    Ok(()) => (
+                        NORMAL,
+                        "NodeAllocatableEnforced",
+                        "Updated Node Allocatable limit across pods".to_owned(),
+                    ),
+                    Err(error) => (
+                        WARNING,
+                        "FailedNodeAllocatableEnforcement",
+                        format!("Failed to update Node Allocatable Limits [\"kubepods\"]: {error}"),
+                    ),
+                };
+                self.events.record(&self.node, kind, reason, message);
+                self.announced = applied.is_ok();
+            }
             *told = match applied {
                 Ok(()) => Some(limits),
                 Err(error) => {
@@ -227,11 +254,15 @@ impl PodsCgroup {
 mod tests {
     use std::net::IpAddr;
 
-    use k8s_openapi::api::core::v1::Pod;
+    use k8s_openapi::api::core::v1::{Event, Pod};
     use serde_json::json;
     use tokio::sync::Notify;
+    use v8s_api::client::fake::FakeClient;
+    use v8s_api::client::{Client, ListOptions};
+    use v8s_api::ident::ResourceScope;
 
     use super::*;
+    use crate::api::EVENTS;
     use crate::systemd::fake::FakeSystemd;
 
     #[tokio::test(start_paused = true)]
@@ -316,7 +347,10 @@ mod tests {
         }
         let systemd = FakeSystemd::new(root.clone());
         let slices = Arc::new(Slices::managed_by(root.clone(), systemd.clone()));
-        let mut cgroup = PodsCgroup::new(slices, pods.clone(), &config, &machine);
+        let client = Arc::new(FakeClient::new());
+        let clock = crate::Clock::starting_at(1_000);
+        let (events, write_events) = EventRecorder::new(client.clone(), clock, "n1");
+        let mut cgroup = PodsCgroup::new(slices, pods.clone(), events, &config, &machine);
 
         systemd.refuse(true);
         cgroup.enforce().await;
@@ -356,6 +390,25 @@ mod tests {
         cgroup.enforce().await;
         assert_eq!(read(BURSTABLE, "cpu.weight"), "10");
 
+        // The first success is told once, and the failures before it.
+        drop(cgroup);
+        write_events.await;
+        let scope = ResourceScope::namespaced(EVENTS, "default");
+        let written = client.list(&scope, &ListOptions::default()).await.unwrap();
+        let mut reasons: Vec<(String, String)> = written
+            .items
+            .iter()
+            .map(|object| object.decode::<Event>().unwrap())
+            .map(|event| (event.reason.unwrap(), event.message.unwrap()))
+            .collect();
+        reasons.sort();
+        let [(failed, why), (enforced, message)] = reasons.as_slice() else {
+            panic!("{reasons:?}");
+        };
+        assert_eq!(failed, "FailedNodeAllocatableEnforcement");
+        assert!(why.starts_with("Failed to update Node Allocatable Limits [\"kubepods\"]: "));
+        assert_eq!(enforced, "NodeAllocatableEnforced");
+        assert_eq!(message, "Updated Node Allocatable limit across pods");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

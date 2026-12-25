@@ -48,7 +48,8 @@ let
   token = pkgs.writeText "vibernetes-test-token" tokenText;
   # The agent's token file also names the cluster's certificate authority, which
   # exists only once the server has run; the test script writes it.
-  joinToken = "/run/vibernetes-join/token";
+  # On the disk, so that a machine that boots again joins again.
+  joinToken = "/var/lib/vibernetes-join/token";
   # What a server joins the control plane with; a member makes one for each.
   memberToken = "/run/vibernetes-join/member-token";
 
@@ -177,6 +178,11 @@ let
 
       virtualisation = {
         diskSize = 20480;
+        # An empty disk for nix/tests/csi-check, sparse on the host.
+        emptyDiskImages = lib.optional dev {
+          size = 6144;
+          driveConfig.deviceExtraOpts.serial = "csi-check";
+        };
         # Baselines only: x86-64 without SSE4.2 and AVX, like the target thin
         # client, and ARMv8.0 without its atomics, like the target boards.
         qemu.options = [
@@ -301,130 +307,136 @@ in
       };
     };
 
-  testScript = ''
-    start_all()
+  testScript =
+    lib.optionalString dev ''
+      # QEMU exits when a machine reboots unless it is told otherwise.
+      for m in [${machines}]:
+          m.start(allow_reboot=True)
+    ''
+    + ''
+      start_all()
 
-    with subtest("agent is told the certificate authority of the cluster"):
-        ca = "/var/lib/vibernetes/pki/server-ca.crt"
-        server.wait_for_file(ca)
-        pin = server.succeed(f"vibernetes token ca-hash --ca-file={ca}").strip()
-        agent.wait_for_unit("multi-user.target")
-        agent.succeed(
-            "install -d -m 0700 ${dirOf joinToken}",
-            f"(umask 077; echo '${tokenText} {pin}' > ${joinToken})",
-            "systemctl start vibernetes.service",
-        )
+      with subtest("agent is told the certificate authority of the cluster"):
+          ca = "/var/lib/vibernetes/pki/server-ca.crt"
+          server.wait_for_file(ca)
+          pin = server.succeed(f"vibernetes token ca-hash --ca-file={ca}").strip()
+          agent.wait_for_unit("multi-user.target")
+          agent.succeed(
+              "install -d -m 0700 ${dirOf joinToken}",
+              f"(umask 077; echo '${tokenText} {pin}' > ${joinToken})",
+              "systemctl start vibernetes.service",
+          )
 
-    machines = [${machines}]
-    emulated = [${lib.optionalString emulated "agent"}]
+      machines = [${machines}]
+      emulated = [${lib.optionalString emulated "agent"}]
 
-    for joining in machines[2:]:
-        with subtest(f"{joining.name} joins the control plane"):
-            made = "vibernetes member token --data-dir=/var/lib/vibernetes | base64 -w0"
-            member_token = server.wait_until_succeeds(made, timeout=300).strip()
-            joining.wait_for_unit("multi-user.target")
-            joining.succeed(
-                "install -d -m 0700 ${dirOf memberToken}",
-                f"(umask 077; echo {member_token} | base64 -d > ${memberToken})",
-                "systemctl start vibernetes.service",
-            )
-            voting = "journalctl -u vibernetes.service | grep -q 'joined the cluster as a voting member'"
-            joining.wait_until_succeeds(voting, timeout=600)
+      for joining in machines[2:]:
+          with subtest(f"{joining.name} joins the control plane"):
+              made = "vibernetes member token --data-dir=/var/lib/vibernetes | base64 -w0"
+              member_token = server.wait_until_succeeds(made, timeout=300).strip()
+              joining.wait_for_unit("multi-user.target")
+              joining.succeed(
+                  "install -d -m 0700 ${dirOf memberToken}",
+                  f"(umask 077; echo {member_token} | base64 -d > ${memberToken})",
+                  "systemctl start vibernetes.service",
+              )
+              voting = "journalctl -u vibernetes.service | grep -q 'joined the cluster as a voting member'"
+              joining.wait_until_succeeds(voting, timeout=600)
 
-    for m in machines:
-        m.wait_for_unit("containerd.service")
-        m.wait_for_unit("multi-user.target")
+      for m in machines:
+          m.wait_for_unit("containerd.service")
+          m.wait_for_unit("multi-user.target")
 
-        with subtest(f"{m.name}: baseline CPU"):
-            if m in emulated:
-                m.succeed("test $(uname -m) = ${lib.head (lib.splitString "-" (toString agentSystem))}")
-                m.fail("grep -m1 '^Features' /proc/cpuinfo | grep -w atomics")
-            else:
-                flags = m.succeed("grep -m1 '^flags' /proc/cpuinfo").split()
-                for flag in ("ssse3", "sse4_1", "sse4_2", "popcnt", "avx", "avx2"):
-                    assert flag not in flags, f"CPU flag {flag} is exposed"
-                m.succeed("test $(systemd-detect-virt) = kvm")
+          with subtest(f"{m.name}: baseline CPU"):
+              if m in emulated:
+                  m.succeed("test $(uname -m) = ${lib.head (lib.splitString "-" (toString agentSystem))}")
+                  m.fail("grep -m1 '^Features' /proc/cpuinfo | grep -w atomics")
+              else:
+                  flags = m.succeed("grep -m1 '^flags' /proc/cpuinfo").split()
+                  for flag in ("ssse3", "sse4_1", "sse4_2", "popcnt", "avx", "avx2"):
+                      assert flag not in flags, f"CPU flag {flag} is exposed"
+                  m.succeed("test $(systemd-detect-virt) = kvm")
 
-        with subtest(f"{m.name}: kernel prerequisites"):
-            m.succeed("test $(stat -fc %T /sys/fs/cgroup) = cgroup2fs")
-            for mod in ("overlay", "nf_tables", "nf_conntrack", "nf_nat", "wireguard", "veth"):
-                m.succeed(f"test -d /sys/module/{mod}")
-            m.succeed("test $(sysctl -n net.ipv4.ip_forward) = 1")
-            m.succeed("ip link add wg-probe type wireguard && ip link del wg-probe")
-            m.succeed("nft add table inet probe && nft list table inet probe && nft delete table inet probe")
+          with subtest(f"{m.name}: kernel prerequisites"):
+              m.succeed("test $(stat -fc %T /sys/fs/cgroup) = cgroup2fs")
+              for mod in ("overlay", "nf_tables", "nf_conntrack", "nf_nat", "wireguard", "veth"):
+                  m.succeed(f"test -d /sys/module/{mod}")
+              m.succeed("test $(sysctl -n net.ipv4.ip_forward) = 1")
+              m.succeed("ip link add wg-probe type wireguard && ip link del wg-probe")
+              m.succeed("nft add table inet probe && nft list table inet probe && nft delete table inet probe")
 
-        with subtest(f"{m.name}: containerd with crun and CNI"):
-            info = "crictl info"
-            m.wait_until_succeeds(info, timeout=600 if m in emulated else 60)
-            m.succeed(f"{info} | jq -e '.config.containerd.defaultRuntimeName == \"crun\"'")
-            m.succeed(f"{info} | jq -e '.config.containerd.runtimes.crun.options.SystemdCgroup'")
-            m.succeed(f"{info} | jq -e '.config.cni.confDir == \"/var/lib/vibernetes/cni/net.d\"'")
-            m.succeed("test -d /var/lib/vibernetes/cni/net.d")
-            for plugin in ("ptp", "host-local", "loopback", "bandwidth"):
-                m.succeed(f"test -x ${pkgs.cni-plugins}/bin/{plugin}")
+          with subtest(f"{m.name}: containerd with crun and CNI"):
+              info = "crictl info"
+              m.wait_until_succeeds(info, timeout=600 if m in emulated else 60)
+              m.succeed(f"{info} | jq -e '.config.containerd.defaultRuntimeName == \"crun\"'")
+              m.succeed(f"{info} | jq -e '.config.containerd.runtimes.crun.options.SystemdCgroup'")
+              m.succeed(f"{info} | jq -e '.config.cni.confDir == \"/var/lib/vibernetes/cni/net.d\"'")
+              m.succeed("test -d /var/lib/vibernetes/cni/net.d")
+              for plugin in ("ptp", "host-local", "loopback", "bandwidth"):
+                  m.succeed(f"test -x ${pkgs.cni-plugins}/bin/{plugin}")
 
-  ''
-  # The dev loop boots whatever cargo built, also a binary that cannot run a role yet.
-  + lib.optionalString (!dev) ''
+    ''
+    # The dev loop boots whatever cargo built, also a binary that cannot run a role yet.
+    + lib.optionalString (!dev) ''
 
-    for m in machines:
-        with subtest(f"{m.name}: vibernetes unit"):
-            m.succeed("test $(systemctl show -P Result vibernetes.service) = success")
-            m.succeed("test $(systemctl show -P ExecMainStatus vibernetes.service) = 0")
+      for m in machines:
+          with subtest(f"{m.name}: vibernetes unit"):
+              m.succeed("test $(systemctl show -P Result vibernetes.service) = success")
+              m.succeed("test $(systemctl show -P ExecMainStatus vibernetes.service) = 0")
 
-        with subtest(f"{m.name}: registries and images"):
-            m.wait_for_unit("vibernetes-registries.service")
-            m.wait_for_unit("vibernetes-images.service")
-            hosts = "/run/vibernetes-registries/hosts/mirrored.example.org/hosts.toml"
-            m.succeed(f"grep -q \"Basic $(printf %s ${registryPassword} | base64)\" {hosts}")
-            m.succeed("test $(stat -c %a /run/vibernetes-registries) = 700")
-            m.succeed("crictl images | grep -q localhost/probe")
+          with subtest(f"{m.name}: registries and images"):
+              m.wait_for_unit("vibernetes-registries.service")
+              m.wait_for_unit("vibernetes-images.service")
+              hosts = "/run/vibernetes-registries/hosts/mirrored.example.org/hosts.toml"
+              m.succeed(f"grep -q \"Basic $(printf %s ${registryPassword} | base64)\" {hosts}")
+              m.succeed("test $(stat -c %a /run/vibernetes-registries) = 700")
+              m.succeed("crictl images | grep -q localhost/probe")
 
-    kubectl = "kubectl --kubeconfig=/var/lib/vibernetes/admin.kubeconfig"
+      kubectl = "kubectl --kubeconfig=/var/lib/vibernetes/admin.kubeconfig"
 
-    with subtest("a pod runs on every node, with its volumes and its network"):
-        server.wait_until_succeeds(f"test $({kubectl} get nodes -o name | wc -l) = {len(machines)}", timeout=120)
-        server.succeed(f"{kubectl} apply -f ${probe}")
-        server.wait_until_succeeds(
-            f"test $({kubectl} get daemonset probe -o jsonpath={{.status.numberReady}}) = {len(machines)}",
-            timeout=180,
-        )
-        pods = server.succeed(f"{kubectl} get pods -l app=probe -o jsonpath='{{.items[*].metadata.name}}'").split()
-        addresses = server.succeed(f"{kubectl} get pods -l app=probe -o jsonpath='{{.items[*].status.podIP}}'").split()
-        for pod in pods:
-            for address in addresses:
-                server.succeed(f"{kubectl} exec {pod} -- wget -qO- http://{address}:8080/index.html | grep -q ok")
-            owner = server.succeed(f"{kubectl} exec {pod} -- stat -c %g:%a /disk").strip()
-            assert owner == "2000:2777", f"{pod}: /disk is {owner}"
+      with subtest("a pod runs on every node, with its volumes and its network"):
+          server.wait_until_succeeds(f"test $({kubectl} get nodes -o name | wc -l) = {len(machines)}", timeout=120)
+          server.succeed(f"{kubectl} apply -f ${probe}")
+          server.wait_until_succeeds(
+              f"test $({kubectl} get daemonset probe -o jsonpath={{.status.numberReady}}) = {len(machines)}",
+              timeout=180,
+          )
+          pods = server.succeed(f"{kubectl} get pods -l app=probe -o jsonpath='{{.items[*].metadata.name}}'").split()
+          addresses = server.succeed(f"{kubectl} get pods -l app=probe -o jsonpath='{{.items[*].status.podIP}}'").split()
+          for pod in pods:
+              for address in addresses:
+                  server.succeed(f"{kubectl} exec {pod} -- wget -qO- http://{address}:8080/index.html | grep -q ok")
+              owner = server.succeed(f"{kubectl} exec {pod} -- stat -c %g:%a /disk").strip()
+              assert owner == "2000:2777", f"{pod}: /disk is {owner}"
 
-    for m in machines:
-        with subtest(f"{m.name}: the unit is confined and misses nothing"):
-            pid = m.succeed("systemctl show -P MainPID vibernetes.service").strip()
-            # chown, dac_override, fowner, fsetid, net_bind_service, net_admin, sys_admin
-            held = sum(1 << number for number in (0, 1, 3, 4, 10, 12, 21))
-            bounding = m.succeed(f"grep CapBnd /proc/{pid}/status").split()[1]
-            assert int(bounding, 16) == held, f"CapBnd is {bounding}"
-            m.fail("journalctl -u vibernetes.service | grep -i 'operation not permitted'")
-  ''
-  + ''
+      for m in machines:
+          with subtest(f"{m.name}: the unit is confined and misses nothing"):
+              pid = m.succeed("systemctl show -P MainPID vibernetes.service").strip()
+              # chown, dac_override, fowner, fsetid, net_bind_service, net_admin, sys_admin
+              held = sum(1 << number for number in (0, 1, 3, 4, 10, 12, 21))
+              bounding = m.succeed(f"grep CapBnd /proc/{pid}/status").split()[1]
+              assert int(bounding, 16) == held, f"CapBnd is {bounding}"
+              m.fail("journalctl -u vibernetes.service | grep -i 'operation not permitted'")
+    ''
+    + ''
 
-    with subtest("nodes reach each other"):
-        server.succeed("ping -c1 agent")
-        agent.succeed("ping -c1 server")
-  ''
-  + lib.optionalString dev ''
+      with subtest("nodes reach each other"):
+          server.succeed("ping -c1 agent")
+          agent.succeed("ping -c1 server")
+    ''
+    + lib.optionalString dev ''
 
-    import os
-    import pathlib
-    import time
+      import os
+      import pathlib
+      import time
 
-    state = pathlib.Path(os.environ["V8S_STATE"])
-    for m in machines:
-        m.succeed("install -D -m 0600 /tmp/shared/authorized_keys /root/.ssh/authorized_keys")
-        m.wait_for_open_port(22)
-        (state / f"boot-{m.name}.txt").write_text(m.succeed("systemd-analyze; free -m"))
-    (state / "ready").touch()
-    while not (state / "stop").exists():
-        time.sleep(1)
-  '';
+      state = pathlib.Path(os.environ["V8S_STATE"])
+      for m in machines:
+          m.succeed("install -D -m 0600 /tmp/shared/authorized_keys /root/.ssh/authorized_keys")
+          m.wait_for_open_port(22)
+          (state / f"boot-{m.name}.txt").write_text(m.succeed("systemd-analyze; free -m"))
+      (state / "ready").touch()
+      while not (state / "stop").exists():
+          time.sleep(1)
+    '';
 }

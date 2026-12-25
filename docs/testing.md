@@ -187,6 +187,29 @@ through `crictl`:
   hairpin, affinity kept across a proxy restart, a policy on a pod behind a
   service, a host port and a node port with the same number.
 
+## Storage
+
+`nix/tests/csi-check` runs the CSI driver TopoLVM on a cluster of `vm up`: chart
+and image pinned by digest, one volume group `csi-check` on the empty second
+disk of each machine. It prints a row per step and ends at the first that fails:
+
+| Step | What it shows |
+| --- | --- |
+| `driver` | the driver registers on every node, and every node reports its capacity |
+| `wait-for-consumer` | a claim stays unbound until a pod uses it and is provisioned on that pod's node |
+| `write` | the volume belongs to the `fsGroup`; a user who is not root writes |
+| `pod-restart` | another pod finds the data; nothing of the first stays mounted |
+| `agent-restart` | the container keeps running with its volume |
+| `node-restart` | after a reboot of the machine the pod runs again on the same volume |
+| `expand` | a mounted volume grows from 1 to 2 GiB, the filesystem with it |
+| `statistics` | `kubelet_volume_stats_*` has the claim |
+| `too-large` | a pod whose claim no node has room for is unschedulable |
+| `delete` | with the claim go the volume and the logical volume |
+| `retain` | with `Retain` both stay and serve a new claim with the data in them |
+
+It pulls about 100 MB of images per machine and removes what it made; `--keep`
+leaves it. It has not been run yet.
+
 ## Memory
 
 `nix/tests/vm mem` prints, per machine, RSS and PSS from

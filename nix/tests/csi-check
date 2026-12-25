@@ -1,0 +1,295 @@
+#!/usr/bin/env -S python3 -B
+"""A real CSI driver, TopoLVM, on the machines of `nix/tests/vm up`.
+
+Volumes are logical volumes of the machines' empty second disk. Prints one row
+per step and exits non-zero at the first that fails. See docs/testing.md.
+"""
+
+from harness import Failed, Kubectl, main, nodes, test_manifests, vm, wait
+
+BUSYBOX = (
+    "registry.k8s.io/e2e-test-images/busybox:1.38.0-1"
+    "@sha256:302d6221f7d600725e0f926f9f04f8fbbb2a32678b4e991da760a5062d4dc7e1"
+)
+SYSTEM = "topolvm-system"
+NAMESPACE = "csi-check"
+GROUP = "csi-check"
+DISK = "/dev/disk/by-id/virtio-csi-check"
+NODE = "agent"
+WRITTEN = "written once"
+
+kubectl = Kubectl()
+
+
+def namespace(name):
+    # The driver is privileged, whatever the cluster's default level is.
+    labels = {"pod-security.kubernetes.io/enforce": "privileged" if name == SYSTEM else "baseline"}
+    return {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name, "labels": labels}}
+
+
+def claim(name, size, storage_class="csi-check"):
+    return {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {"name": name, "namespace": NAMESPACE},
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "storageClassName": storage_class,
+            "resources": {"requests": {"storage": size}},
+        },
+    }
+
+
+def pod(name, claim_name):
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": name, "namespace": NAMESPACE},
+        "spec": {
+            "nodeSelector": {"kubernetes.io/hostname": NODE},
+            "terminationGracePeriodSeconds": 1,
+            "securityContext": {"fsGroup": 2000},
+            "containers": [
+                {
+                    "name": "main",
+                    "image": BUSYBOX,
+                    "command": ["sleep", "infinity"],
+                    "securityContext": {"runAsUser": 1000},
+                    "volumeMounts": [{"name": "data", "mountPath": "/data"}],
+                }
+            ],
+            "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": claim_name}}],
+        },
+    }
+
+
+def in_pod(command, name="user"):
+    return kubectl("-n", NAMESPACE, "exec", name, "--", "sh", "-c", command)
+
+
+def ready(name="user", patience=240):
+    def condition():
+        conditions = kubectl.get("-n", NAMESPACE, "pod", name)["status"].get("conditions", [])
+        return any(c["type"] == "Ready" and c["status"] == "True" for c in conditions)
+
+    wait(f"pod {name} is ready", condition, patience)
+
+
+def delete_pod(name="user"):
+    kubectl("-n", NAMESPACE, "delete", "pod", name, "--wait=true", "--timeout=60s", timeout=90)
+
+
+def volume_of(claim_name):
+    return kubectl.get("-n", NAMESPACE, "pvc", claim_name)["spec"].get("volumeName")
+
+
+def logical_volumes(node=NODE):
+    return vm(node, f"lvs --noheadings -o lv_name {GROUP}").split()
+
+
+def handle(volume):
+    return kubectl.get("pv", volume)["spec"]["csi"]["volumeHandle"]
+
+
+def expect_kept():
+    found = in_pod("cat /data/file").strip()
+    if found != WRITTEN:
+        raise Failed(f"the file holds {found!r}")
+
+
+def driver():
+    """The driver registers on every node and reports what each has room for."""
+    for node in nodes():
+        vm(node, f"vgs {GROUP} >/dev/null 2>&1 || vgcreate {GROUP} {DISK}")
+    kubectl.apply(namespace(SYSTEM), namespace(NAMESPACE))
+    kubectl("apply", "--server-side", "-f", str(test_manifests("topolvm")))
+    kubectl("-n", SYSTEM, "rollout", "status", "daemonset/topolvm-node", "--timeout=300s", timeout=310)
+    kubectl("-n", SYSTEM, "rollout", "status", "deployment/topolvm-controller", "--timeout=300s", timeout=310)
+    for node in nodes():
+        wait(
+            f"topolvm.io on CSINode {node}",
+            lambda node=node: any(
+                d["name"] == "topolvm.io" for d in kubectl.get("csinode", node)["spec"].get("drivers") or []
+            ),
+        )
+
+    def capacities():
+        found = kubectl.get("csistoragecapacities", "-A")["items"]
+        found = [c for c in found if c["storageClassName"] == "csi-check" and c.get("capacity", "0") != "0"]
+        return len(found) >= len(nodes())
+
+    wait("a CSIStorageCapacity for every node", capacities)
+
+
+def wait_for_consumer():
+    """A claim stays unbound until a pod uses it, and is then provisioned where the pod is."""
+    kubectl.apply(claim("data", "1Gi"))
+
+    def told():
+        events = kubectl.get("-n", NAMESPACE, "events", "--field-selector=involvedObject.name=data")["items"]
+        return any(event["reason"] == "WaitForFirstConsumer" for event in events)
+
+    wait("the event WaitForFirstConsumer", told)
+    if volume_of("data"):
+        raise Failed("the claim is bound without a pod")
+    kubectl.apply(pod("user", "data"))
+    ready()
+    volume = kubectl.get("pv", volume_of("data"))
+    if NODE not in str(volume["spec"].get("nodeAffinity")):
+        raise Failed(f"the volume has no affinity to {NODE}")
+    if handle(volume_of("data")) not in logical_volumes():
+        raise Failed(f"{NODE} has no logical volume of that handle")
+
+
+def write():
+    """The volume belongs to the fsGroup, and a user who is not root writes to it."""
+    in_pod(f"echo '{WRITTEN}' >/data/file && sync")
+    owner = in_pod("stat -c %g /data").strip()
+    if owner != "2000":
+        raise Failed(f"/data belongs to group {owner}, not to the fsGroup")
+    expect_kept()
+
+
+def pod_restart():
+    """Another pod finds the data, and nothing of the first stays mounted."""
+    uid = kubectl.get("-n", NAMESPACE, "pod", "user")["metadata"]["uid"]
+    delete_pod()
+    wait("the volume of the deleted pod is unmounted", lambda: vm(NODE, f"grep -c {uid} /proc/mounts || true").strip() == "0")
+    kubectl.apply(pod("user", "data"))
+    ready()
+    expect_kept()
+
+
+def agent_restart():
+    """A restarted agent leaves the container and its volume alone."""
+    before = kubectl.get("-n", NAMESPACE, "pod", "user")["status"]["containerStatuses"][0]["containerID"]
+    vm(NODE, "systemctl restart vibernetes.service", timeout=300)
+    ready()
+    after = kubectl.get("-n", NAMESPACE, "pod", "user")["status"]["containerStatuses"][0]["containerID"]
+    if before != after:
+        raise Failed("the container was started anew")
+    in_pod("touch /data/after-restart")
+    expect_kept()
+
+
+def node_restart():
+    """After a reboot the pod runs again, on the same volume."""
+    boot = "cat /proc/sys/kernel/random/boot_id"
+    before = vm(NODE, boot)
+    restarts = kubectl.get("-n", NAMESPACE, "pod", "user")["status"]["containerStatuses"][0]["restartCount"]
+    # The connection ends with the machine.
+    vm(NODE, "systemd-run --on-active=1 systemctl reboot")
+    wait(f"{NODE} is up again", lambda: vm(NODE, boot, timeout=15) != before, patience=300)
+
+    def restarted():
+        status = kubectl.get("-n", NAMESPACE, "pod", "user")["status"]["containerStatuses"][0]
+        return status["restartCount"] > restarts and status["ready"]
+
+    wait("the container runs again", restarted, patience=300)
+    expect_kept()
+
+
+def expand():
+    """A volume in use grows, the filesystem with it."""
+    before = int(in_pod("df -k /data | tail -n 1 | awk '{print $2}'"))
+    kubectl(
+        "-n", NAMESPACE, "patch", "pvc", "data", "-p", '{"spec":{"resources":{"requests":{"storage":"2Gi"}}}}'
+    )
+    wait(
+        "the claim has 2Gi",
+        lambda: kubectl.get("-n", NAMESPACE, "pvc", "data")["status"]["capacity"]["storage"] == "2Gi",
+    )
+    after = int(in_pod("df -k /data | tail -n 1 | awk '{print $2}'"))
+    if after < before * 1.8:
+        raise Failed(f"the filesystem had {before} KiB and has {after}")
+    expect_kept()
+
+
+def statistics():
+    """The kubelet reports how full the volume is."""
+
+    def reported():
+        metrics = kubectl("get", "--raw", f"/api/v1/nodes/{NODE}/proxy/metrics")
+        lines = [line for line in metrics.splitlines() if line.startswith("kubelet_volume_stats_capacity_bytes{")]
+        return any('persistentvolumeclaim="data"' in line and float(line.split()[-1]) > 0 for line in lines)
+
+    wait("kubelet_volume_stats_capacity_bytes of the claim", reported)
+
+
+def too_large():
+    """The scheduler refuses a pod whose claim no node has room for."""
+    kubectl.apply(claim("huge", "100Gi"), pod("huge", "huge"))
+
+    def refused():
+        conditions = kubectl.get("-n", NAMESPACE, "pod", "huge")["status"].get("conditions", [])
+        return any("enough free storage" in c.get("message", "") for c in conditions)
+
+    wait("the pod is unschedulable for want of storage", refused, patience=60)
+    delete_pod("huge")
+    kubectl("-n", NAMESPACE, "delete", "pvc", "huge", "--timeout=60s")
+
+
+def delete():
+    """With the claim go the volume and the logical volume."""
+    volume = volume_of("data")
+    logical = handle(volume)
+    delete_pod()
+    kubectl("-n", NAMESPACE, "delete", "pvc", "data", "--timeout=60s")
+    wait("the volume is deleted", lambda: volume not in kubectl("get", "pv", "-o", "name"))
+    wait("the logical volume is deleted", lambda: logical not in logical_volumes())
+
+
+def retain():
+    """With Retain the volume outlives its claim, with the data in it."""
+    kubectl.apply(claim("kept", "1Gi", "csi-check-retain"), pod("user", "kept"))
+    ready()
+    in_pod(f"echo '{WRITTEN}' >/data/file && sync")
+    volume = volume_of("kept")
+    logical = handle(volume)
+    delete_pod()
+    kubectl("-n", NAMESPACE, "delete", "pvc", "kept", "--timeout=60s")
+    wait("the volume is Released", lambda: kubectl.get("pv", volume)["status"]["phase"] == "Released")
+    if logical not in logical_volumes():
+        raise Failed("the logical volume is gone")
+    # An administrator hands it to a new claim.
+    kubectl("patch", "pv", volume, "--type=json", "-p", '[{"op":"remove","path":"/spec/claimRef"}]')
+    again = claim("again", "1Gi", "csi-check-retain")
+    again["spec"]["volumeName"] = volume
+    kubectl.apply(again, pod("user", "again"))
+    ready()
+    expect_kept()
+
+
+def cleanup():
+    kubectl("delete", "namespace", NAMESPACE, "--ignore-not-found", "--timeout=120s", timeout=130)
+    for volume in kubectl.get("pv")["items"]:
+        if volume["spec"].get("storageClassName") == "csi-check-retain":
+            patch = '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}'
+            kubectl("patch", "pv", volume["metadata"]["name"], "-p", patch)
+    wait(
+        "no volume of the check is left",
+        lambda: not [v for v in kubectl.get("pv")["items"] if v["spec"].get("storageClassName", "").startswith("csi-check")],
+    )
+    kubectl("delete", "--ignore-not-found", "-f", str(test_manifests("topolvm")), "--timeout=120s", timeout=130)
+    kubectl("delete", "namespace", SYSTEM, "--ignore-not-found", "--timeout=120s", timeout=130)
+    for node in nodes():
+        vm(node, f"vgremove -y {GROUP} && pvremove -y {DISK}")
+
+
+main(
+    __doc__.splitlines()[0],
+    [
+        driver,
+        wait_for_consumer,
+        write,
+        pod_restart,
+        agent_restart,
+        node_restart,
+        expand,
+        statistics,
+        too_large,
+        delete,
+        retain,
+    ],
+    cleanup,
+)

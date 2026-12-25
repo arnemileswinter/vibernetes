@@ -110,7 +110,7 @@
               ''
                 cd ${rustSrc}
                 cargo fmt --all --check
-                nixfmt --check ${./flake.nix} ${./nix/module.nix} ${./nix/images.nix} ${./nix/conformance-tools.nix} ${./nix/tests/cluster.nix}
+                nixfmt --check ${./flake.nix} ${./nix/module.nix} ${./nix/images.nix} ${./nix/conformance-tools.nix} ${./nix/tests/cluster.nix} ${./nix/tests/server-only.nix} ${./nix/tests/manifests.nix}
                 touch $out
               '';
         }
@@ -152,6 +152,11 @@
               agentSystem = "aarch64-linux";
             }
           );
+
+      # For nix/tests/csi-check and nix/tests/monitoring-check.
+      legacyPackages.x86_64-linux.test-manifests =
+        nixpkgs.legacyPackages.x86_64-linux.callPackage ./nix/tests/manifests.nix
+          { };
 
       devShells = forAllSystems (
         pkgs:

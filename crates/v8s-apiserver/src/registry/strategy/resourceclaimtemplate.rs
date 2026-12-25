@@ -1,9 +1,11 @@
 use v8s_api::status::field::{ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::access::{at, existing_mut, field, string_map};
+use super::access::{at, existing_mut, field, semantic_eq, string_map};
 use super::apimachinery::{annotations, immutable, labels};
-use super::deviceclaim::{admin_request, authorize_admin_access, default_spec, validate_spec};
+use super::deviceclaim::{
+    admin_request, authorize_admin_access, default_spec, drop_disabled_fields, validate_spec,
+};
 use super::{Context, Generation, Strategy};
 
 pub struct ResourceClaimTemplate;
@@ -39,12 +41,14 @@ impl Strategy for ResourceClaimTemplate {
 
     fn prepare_for_create(&self, _ctx: &Context<'_>, object: &mut Value) {
         if let Some(spec) = claim_spec_mut(object) {
+            drop_disabled_fields(spec, None);
             default_spec(spec);
         }
     }
 
-    fn prepare_for_update(&self, _ctx: &Context<'_>, object: &mut Value, _old: &Value) {
+    fn prepare_for_update(&self, _ctx: &Context<'_>, object: &mut Value, old: &Value) {
         if let Some(spec) = claim_spec_mut(object) {
+            drop_disabled_fields(spec, at(old, "spec/spec"));
             default_spec(spec);
         }
     }
@@ -63,12 +67,12 @@ impl Strategy for ResourceClaimTemplate {
     }
 
     fn validate_update(&self, _ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
+        let (spec, old_spec) = (field(object, "spec"), field(old, "spec"));
+        if semantic_eq(spec, old_spec) {
+            return ErrorList::new();
+        }
         let mut errors = validate(object);
-        errors.append(immutable(
-            field(object, "spec"),
-            field(old, "spec"),
-            &Path::new("spec"),
-        ));
+        errors.append(immutable(spec, old_spec, &Path::new("spec")));
         errors
     }
 }

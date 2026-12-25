@@ -1,7 +1,7 @@
 //! The worst-case cost of an expression before it runs: what cel-go's checker estimates
 //! at cost model version 0 with the Kubernetes size and call estimators.
 //!
-//! Sizes come from the schema of `self`, found by the path an expression takes through
+//! Sizes come from the schema of `self` or `device`, found by the path an expression takes through
 //! it; a string, list or map without a declared bound is as large as a request allows.
 //! The estimate follows that estimator's rules to the letter, its oddities included,
 //! because the limits it is held to are part of the API. Where the type of a value is
@@ -27,8 +27,8 @@ const REGEX_LENGTH: f64 = 0.25;
 const MAX_FORMAT_REGEX: f64 = 128.0;
 const MAX_FORMAT_SIZE: u64 = 64;
 
-/// The variable whose schema sizes are read from.
-const ROOT: &str = "self";
+/// The variables whose schema sizes are read from; an environment declares one of them.
+const ROOTS: [&str; 2] = ["self", crate::device::DEVICE];
 /// The accumulator names of the comprehension macros; `cel.bind` uses its own.
 const ACCUMULATORS: [&str; 2] = ["__result__", "@result"];
 
@@ -502,7 +502,7 @@ impl<'e, 's> Estimator<'e, 's> {
         let root = variables
             .iter()
             .find_map(|(name, declared)| match declared {
-                Declared::Schema(schema) if name == ROOT => Some(*schema),
+                Declared::Schema(schema) if ROOTS.contains(&name.as_str()) => Some(*schema),
                 _ => None,
             });
         Self {

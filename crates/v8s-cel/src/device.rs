@@ -3,24 +3,68 @@
 //! the last two keyed by domain and then by name. A domain the device does not use
 //! reads as an empty map, so `device.attributes["other.example"].x` fails on `x`.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
+use serde_json::json;
 use v8s_api::quantity::Quantity;
+use v8s_api::schema::OwnedSchema;
 
 use crate::functions::semver::Semver;
 use crate::value::{Key, MapValue, Value};
-use crate::{Activation, Budget, Env, EvalError, Program, Type};
+use crate::{Activation, Budget, CompileError, Env, EvalError, Program, Type};
 
 /// What evaluating one selector against one device may cost.
 pub const SELECTOR_COST_LIMIT: u64 = 1_000_000;
 
-const DEVICE: &str = "device";
+/// Bytes a selector may have.
+pub const MAX_SELECTOR_LENGTH: usize = 10 * 1024;
+
+pub(crate) const DEVICE: &str = "device";
+
+/// A device as large as a ResourceSlice allows. String lengths count four bytes per
+/// character: 16 stands for the 63 bytes of a driver name.
+#[expect(clippy::expect_used, reason = "the schema is a constant")]
+static SCHEMA: LazyLock<OwnedSchema> = LazyLock::new(|| {
+    let anything = json!({"x-kubernetes-preserve-unknown-fields": true});
+    let by_domain = json!({
+        "type": "object",
+        "maxProperties": 32,
+        "additionalProperties": {
+            "type": "object",
+            "maxProperties": 32,
+            "additionalProperties": anything,
+        },
+    });
+    OwnedSchema::from_openapi(&json!({
+        "type": "object",
+        "properties": {
+            "driver": {"type": "string", "maxLength": 16},
+            "allowMultipleAllocations": {"type": "boolean"},
+            "attributes": by_domain,
+            "capacity": by_domain,
+        },
+    }))
+    .expect("the schema of a device is valid")
+});
 
 /// The environment selectors compile against.
 #[must_use]
 pub fn env() -> Env<'static> {
     Env::new().variable(DEVICE, Type::Dyn).bindings(true)
+}
+
+/// Compiles a selector that is about to be stored, with the fields a device has, and
+/// gives the most that evaluating it can cost.
+///
+/// # Errors
+/// The expression does not compile or names a field devices do not have.
+pub fn check(selector: &str) -> Result<u64, CompileError> {
+    Env::new()
+        .variable(DEVICE, Type::Schema(SCHEMA.root()))
+        .bindings(true)
+        .compile(selector)
+        .map(|program| program.max_cost())
 }
 
 /// Whether the text is a semantic version, the only form a version attribute may have.

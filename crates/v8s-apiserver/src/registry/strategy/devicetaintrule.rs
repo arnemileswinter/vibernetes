@@ -1,7 +1,7 @@
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::access::{at, existing_mut, field, list, opt_string, remove, set, string};
+use super::access::{at, boolean, existing_mut, field, list, opt_string, remove, set, string};
 use super::apimachinery::{dns1123_label, qualified_name};
 use super::csinode::driver_name;
 use super::deviceclaim::{EFFECTS, label_value, pool_name};
@@ -34,11 +34,24 @@ fn validate_selector(selector: &Value, path: &Path) -> ErrorList {
     if let Some(device) = opt_string(selector, "device") {
         errors.append(dns1123_label(device, &path.child("device")));
     }
+    let all = boolean(selector, "all");
+    if all == Some(false) {
+        let detail = "must not be equal to false";
+        errors.push(Error::invalid(&path.child("all"), false, detail));
+    }
+    if all.is_some() {
+        for key in ["driver", "pool", "device"] {
+            if field(selector, key).is_some() {
+                let detail = "may not be set when all is set";
+                errors.push(Error::forbidden(&path.child(key), detail));
+            }
+        }
+    }
     errors
 }
 
 /// `old_effect` is the stored effect, which stays acceptable as long as it is kept.
-fn validate_taint(taint: &Value, old_effect: Option<&str>, path: &Path) -> ErrorList {
+pub(super) fn validate_taint(taint: &Value, old_effect: Option<&str>, path: &Path) -> ErrorList {
     let mut errors = qualified_name(string(taint, "key"), &path.child("key"));
     let value = string(taint, "value");
     if !value.is_empty() {
@@ -124,6 +137,14 @@ mod tests {
         assert_eq!(validate_spec(&unknown, None).len(), 1);
         let missing = json!({"spec": {"taint": {"key": "testing"}}});
         assert_eq!(validate_spec(&missing, None).len(), 1);
+    }
+
+    #[test]
+    fn every_device_is_selected_alone_and_on_purpose() {
+        let errors = |selector: Value| validate_selector(&selector, &Path::new("s")).len();
+        assert_eq!(errors(json!({"all": true})), 0);
+        assert_eq!(errors(json!({"all": false})), 1);
+        assert_eq!(errors(json!({"all": true, "pool": "a"})), 1);
     }
 
     #[test]

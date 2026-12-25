@@ -36,13 +36,13 @@ pub(crate) use legacy_token::METRICS as LEGACY_TOKEN_METRICS;
 pub use legacy_token::TokenSecret;
 pub use oidc::{AuthenticationConfig, JwtAuthenticators, OidcFlags};
 pub use request_header::{RequestHeader, RequestHeaderConfig};
-pub(crate) use service_account::{METRICS as PROJECTED_TOKEN_METRICS, NODE_NAME_KEY};
 pub use service_account::{
     Binding, BoundKind, IssuedToken, JWKS_CONTENT_TYPE, JWKS_PATH, LiveObject,
     OPENID_CONFIGURATION_PATH, OPENID_MAX_AGE_SECONDS, ObjectRef, OpenIdMetadata,
     OpenIdMetadataError, ServiceAccountLookup, TokenError, TokenIssuer, TokenSpec, TokenVerifier,
     Verified,
 };
+pub(crate) use service_account::{METRICS as PROJECTED_TOKEN_METRICS, NODE_NAME_KEY};
 pub use webhook::{InvalidWebhook, WebhookTokenAuthenticator, WebhookTokenConfig};
 pub use x509::{NodeKeys, X509};
 

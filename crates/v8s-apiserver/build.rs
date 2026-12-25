@@ -1,5 +1,5 @@
 //! Embeds the OpenAPI documents of the served group versions: each vendored v3 document
-//! minified and gzipped, and the v2 document derived from them.
+//! with its enumerations, minified and gzipped, and the v2 document derived from them.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 mod gzip;
 
 const VENDORED: &str = "../../vendor/kubernetes/v1.38.0/openapi-v3";
+const ENUMS: &str = "../../vendor/kubernetes/v1.38.0/openapi-enums.json";
 const V3_REFS: &str = "#/components/schemas/";
 const V2_REFS: &str = "#/definitions/";
 const METHODS: [&str; 7] = ["get", "put", "post", "delete", "options", "head", "patch"];
@@ -33,6 +34,21 @@ fn served_path(file: &str) -> Option<String> {
         ["api", version] if stable(version) => Some(format!("api/{version}")),
         ["apis", group, version] if stable(version) => Some(format!("apis/{group}/{version}")),
         _ => None,
+    }
+}
+
+/// Adds to the schema of a property what [`ENUMS`] has on it.
+fn enumerate(schema: &mut Value, additions: &Value) {
+    let (Value::Object(schema), Value::Object(additions)) = (schema, additions) else {
+        return;
+    };
+    for (key, addition) in additions {
+        let present = schema.entry(key.clone()).or_insert(Value::Null);
+        match (&mut *present, addition) {
+            (Value::Object(_), _) => enumerate(present, addition),
+            (Value::String(text), Value::String(more)) => text.push_str(more),
+            _ => *present = addition.clone(),
+        }
     }
 }
 
@@ -184,6 +200,9 @@ fn main() -> Result<(), Error> {
     let out = PathBuf::from(env::var("OUT_DIR")?);
     let vendored = manifest.join(VENDORED);
     println!("cargo:rerun-if-changed={}", vendored.display());
+    let enums = manifest.join(ENUMS);
+    println!("cargo:rerun-if-changed={}", enums.display());
+    let enums: Map<String, Value> = serde_json::from_slice(&fs::read(enums)?)?;
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/gzip.rs");
 
@@ -191,7 +210,16 @@ fn main() -> Result<(), Error> {
     for entry in fs::read_dir(&vendored)? {
         let file = entry?.file_name().to_string_lossy().into_owned();
         if let Some(path) = served_path(&file) {
-            let document: Value = serde_json::from_slice(&fs::read(vendored.join(&file))?)?;
+            let mut document: Value = serde_json::from_slice(&fs::read(vendored.join(&file))?)?;
+            let schemas = document.pointer_mut("/components/schemas");
+            for (name, schema) in schemas.and_then(Value::as_object_mut).into_iter().flatten() {
+                let additions = enums.get(name).and_then(Value::as_object);
+                for (property, additions) in additions.into_iter().flatten() {
+                    if let Some(schema) = schema["properties"].get_mut(property) {
+                        enumerate(schema, additions);
+                    }
+                }
+            }
             documents.insert(path, document);
         }
     }

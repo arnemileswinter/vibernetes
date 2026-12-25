@@ -536,6 +536,44 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn enumerations_are_published() {
+        let openapi = OpenApi::new();
+        let headers = HeaderMap::new();
+        let v3 = json_of(
+            openapi
+                .respond("/openapi/v3/api/v1", None, &headers)
+                .unwrap()
+                .unwrap(),
+        )
+        .await;
+        let v2 = json_of(
+            openapi
+                .respond("/openapi/v2", None, &headers)
+                .unwrap()
+                .unwrap(),
+        )
+        .await;
+        for schemas in [&v3["components"]["schemas"], &v2["definitions"]] {
+            let properties =
+                |name: &str| &schemas[format!("io.k8s.api.core.v1.{name}")]["properties"];
+            let policy = &properties("Container")["imagePullPolicy"];
+            assert_eq!(policy["enum"], json!(["Always", "IfNotPresent", "Never"]));
+            let description = policy["description"].as_str().unwrap();
+            assert!(description.starts_with("imagePullPolicy is the image pull policy."));
+            assert!(description.contains("\n\nPossible enum values:\n - `\"Always\"` means"));
+            assert_eq!(
+                properties("PersistentVolumeClaimSpec")["accessModes"]["items"]["enum"],
+                json!([
+                    "ReadOnlyMany",
+                    "ReadWriteMany",
+                    "ReadWriteOnce",
+                    "ReadWriteOncePod"
+                ])
+            );
+        }
+    }
+
     fn members(value: Value) -> Map<String, Value> {
         match value {
             Value::Object(members) => members,

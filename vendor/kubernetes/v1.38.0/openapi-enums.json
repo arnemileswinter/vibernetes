@@ -1,0 +1,430 @@
+{
+  "io.k8s.api.admissionregistration.v1.MatchResources": {
+    "matchPolicy": {"enum": ["Equivalent", "Exact"], "description": "\n\nPossible enum values:\n - `\"Equivalent\"` means requests should be sent to the webhook if they modify a resource listed in rules via another API group or version.\n - `\"Exact\"` means requests should only be sent to the webhook if they exactly match a given rule."}
+  },
+  "io.k8s.api.admissionregistration.v1.MutatingAdmissionPolicySpec": {
+    "failurePolicy": {"enum": ["Fail", "Ignore"], "description": "\n\nPossible enum values:\n - `\"Fail\"` means that an error calling the webhook causes the admission to fail.\n - `\"Ignore\"` means that an error calling the webhook is ignored."},
+    "reinvocationPolicy": {"enum": ["IfNeeded", "Never"], "description": "\n\nPossible enum values:\n - `\"IfNeeded\"` indicates that the mutation may be called at least one additional time as part of the admission evaluation if the object being admitted is modified by other admission plugins after the initial mutation call.\n - `\"Never\"` indicates that the mutation must not be called more than once in a single admission evaluation."}
+  },
+  "io.k8s.api.admissionregistration.v1.MutatingWebhook": {
+    "failurePolicy": {"enum": ["Fail", "Ignore"], "description": "\n\nPossible enum values:\n - `\"Fail\"` means that an error calling the webhook causes the admission to fail.\n - `\"Ignore\"` means that an error calling the webhook is ignored."},
+    "matchPolicy": {"enum": ["Equivalent", "Exact"], "description": "\n\nPossible enum values:\n - `\"Equivalent\"` means requests should be sent to the webhook if they modify a resource listed in rules via another API group or version.\n - `\"Exact\"` means requests should only be sent to the webhook if they exactly match a given rule."},
+    "sideEffects": {"enum": ["None", "NoneOnDryRun", "Some", "Unknown"], "description": "\n\nPossible enum values:\n - `\"None\"` means that calling the webhook will have no side effects.\n - `\"NoneOnDryRun\"` means that calling the webhook will possibly have side effects, but if the request being reviewed has the dry-run attribute, the side effects will be suppressed.\n - `\"Some\"` means that calling the webhook will possibly have side effects. If a request with the dry-run attribute would trigger a call to this webhook, the request will instead fail.\n - `\"Unknown\"` means that no information is known about the side effects of calling the webhook. If a request with the dry-run attribute would trigger a call to this webhook, the request will instead fail."},
+    "reinvocationPolicy": {"enum": ["IfNeeded", "Never"], "description": "\n\nPossible enum values:\n - `\"IfNeeded\"` indicates that the mutation may be called at least one additional time as part of the admission evaluation if the object being admitted is modified by other admission plugins after the initial mutation call.\n - `\"Never\"` indicates that the mutation must not be called more than once in a single admission evaluation."}
+  },
+  "io.k8s.api.admissionregistration.v1.Mutation": {
+    "patchType": {"enum": ["ApplyConfiguration", "JSONPatch"], "description": "\n\n\nPossible enum values:\n - `\"ApplyConfiguration\"` ApplyConfiguration indicates that the mutation is using apply configuration to mutate the object.\n - `\"JSONPatch\"` JSONPatch indicates that the object is mutated through JSON Patch."}
+  },
+  "io.k8s.api.admissionregistration.v1.NamedRuleWithOperations": {
+    "operations": {"items": {"enum": ["*", "CONNECT", "CREATE", "DELETE", "UPDATE"]}},
+    "scope": {"enum": ["*", "Cluster", "Namespaced"], "description": "\n\n\nPossible enum values:\n - `\"*\"` means that all scopes are included.\n - `\"Cluster\"` means that scope is limited to cluster-scoped objects. Namespace objects are cluster-scoped.\n - `\"Namespaced\"` means that scope is limited to namespaced objects."}
+  },
+  "io.k8s.api.admissionregistration.v1.Rule": {
+    "scope": {"enum": ["*", "Cluster", "Namespaced"], "description": "\n\n\nPossible enum values:\n - `\"*\"` means that all scopes are included.\n - `\"Cluster\"` means that scope is limited to cluster-scoped objects. Namespace objects are cluster-scoped.\n - `\"Namespaced\"` means that scope is limited to namespaced objects."}
+  },
+  "io.k8s.api.admissionregistration.v1.RuleWithOperations": {
+    "operations": {"items": {"enum": ["*", "CONNECT", "CREATE", "DELETE", "UPDATE"]}},
+    "scope": {"enum": ["*", "Cluster", "Namespaced"], "description": "\n\n\nPossible enum values:\n - `\"*\"` means that all scopes are included.\n - `\"Cluster\"` means that scope is limited to cluster-scoped objects. Namespace objects are cluster-scoped.\n - `\"Namespaced\"` means that scope is limited to namespaced objects."}
+  },
+  "io.k8s.api.admissionregistration.v1.ValidatingAdmissionPolicyBindingSpec": {
+    "validationActions": {"items": {"enum": ["Audit", "Deny", "Warn"]}}
+  },
+  "io.k8s.api.admissionregistration.v1.ValidatingAdmissionPolicySpec": {
+    "failurePolicy": {"enum": ["Fail", "Ignore"], "description": "\n\nPossible enum values:\n - `\"Fail\"` means that an error calling the webhook causes the admission to fail.\n - `\"Ignore\"` means that an error calling the webhook is ignored."}
+  },
+  "io.k8s.api.admissionregistration.v1.ValidatingWebhook": {
+    "failurePolicy": {"enum": ["Fail", "Ignore"], "description": "\n\nPossible enum values:\n - `\"Fail\"` means that an error calling the webhook causes the admission to fail.\n - `\"Ignore\"` means that an error calling the webhook is ignored."},
+    "matchPolicy": {"enum": ["Equivalent", "Exact"], "description": "\n\nPossible enum values:\n - `\"Equivalent\"` means requests should be sent to the webhook if they modify a resource listed in rules via another API group or version.\n - `\"Exact\"` means requests should only be sent to the webhook if they exactly match a given rule."},
+    "sideEffects": {"enum": ["None", "NoneOnDryRun", "Some", "Unknown"], "description": "\n\nPossible enum values:\n - `\"None\"` means that calling the webhook will have no side effects.\n - `\"NoneOnDryRun\"` means that calling the webhook will possibly have side effects, but if the request being reviewed has the dry-run attribute, the side effects will be suppressed.\n - `\"Some\"` means that calling the webhook will possibly have side effects. If a request with the dry-run attribute would trigger a call to this webhook, the request will instead fail.\n - `\"Unknown\"` means that no information is known about the side effects of calling the webhook. If a request with the dry-run attribute would trigger a call to this webhook, the request will instead fail."}
+  },
+  "io.k8s.api.admissionregistration.v1alpha1.MatchResources": {
+    "matchPolicy": {"enum": ["Equivalent", "Exact"], "description": "\n\nPossible enum values:\n - `\"Equivalent\"` means requests should be sent to the admission webhook or admission policy if they modify a resource listed in rules via an equivalent API group or version. For example, `autoscaling/v1` and `autoscaling/v2` HorizontalPodAutoscalers are equivalent: the same set of resources appear via both APIs.\n - `\"Exact\"` means requests should only be sent to the admission webhook or admission policy if they exactly match a given rule."}
+  },
+  "io.k8s.api.admissionregistration.v1alpha1.MutatingAdmissionPolicySpec": {
+    "failurePolicy": {"enum": ["Fail", "Ignore"], "description": "\n\nPossible enum values:\n - `\"Fail\"` means that an error calling the admission webhook or admission policy causes resource admission to fail.\n - `\"Ignore\"` means that an error calling the admission webhook or admission policy is ignored."},
+    "reinvocationPolicy": {"enum": ["IfNeeded", "Never"], "description": "\n\nPossible enum values:\n - `\"IfNeeded\"` indicates that the mutation may be called at least one additional time as part of the admission evaluation if the object being admitted is modified by other admission plugins after the initial mutation call.\n - `\"Never\"` indicates that the mutation must not be called more than once in a single admission evaluation."}
+  },
+  "io.k8s.api.admissionregistration.v1alpha1.Mutation": {
+    "patchType": {"enum": ["ApplyConfiguration", "JSONPatch"], "description": "\n\n\nPossible enum values:\n - `\"ApplyConfiguration\"` ApplyConfiguration indicates that the mutation is using apply configuration to mutate the object.\n - `\"JSONPatch\"` JSONPatch indicates that the object is mutated through JSON Patch."}
+  },
+  "io.k8s.api.admissionregistration.v1alpha1.NamedRuleWithOperations": {
+    "operations": {"items": {"enum": ["*", "CONNECT", "CREATE", "DELETE", "UPDATE"]}},
+    "scope": {"enum": ["*", "Cluster", "Namespaced"], "description": "\n\n\nPossible enum values:\n - `\"*\"` means that all scopes are included.\n - `\"Cluster\"` means that scope is limited to cluster-scoped objects. Namespace objects are cluster-scoped.\n - `\"Namespaced\"` means that scope is limited to namespaced objects."}
+  },
+  "io.k8s.api.admissionregistration.v1alpha1.ParamRef": {
+    "parameterNotFoundAction": {"enum": ["Allow", "Deny"], "description": "\n\nPossible enum values:\n - `\"Allow\"` Ignore means that an error finding params for a binding is ignored\n - `\"Deny\"` Fail means that an error finding params for a binding is ignored"}
+  },
+  "io.k8s.api.admissionregistration.v1alpha1.ValidatingAdmissionPolicyBindingSpec": {
+    "validationActions": {"items": {"enum": ["Audit", "Deny", "Warn"]}}
+  },
+  "io.k8s.api.admissionregistration.v1alpha1.ValidatingAdmissionPolicySpec": {
+    "failurePolicy": {"enum": ["Fail", "Ignore"], "description": "\n\nPossible enum values:\n - `\"Fail\"` means that an error calling the admission webhook or admission policy causes resource admission to fail.\n - `\"Ignore\"` means that an error calling the admission webhook or admission policy is ignored."}
+  },
+  "io.k8s.api.admissionregistration.v1beta1.MutatingAdmissionPolicySpec": {
+    "reinvocationPolicy": {"enum": ["IfNeeded", "Never"], "description": "\n\nPossible enum values:\n - `\"IfNeeded\"` indicates that the mutation may be called at least one additional time as part of the admission evaluation if the object being admitted is modified by other admission plugins after the initial mutation call.\n - `\"Never\"` indicates that the mutation must not be called more than once in a single admission evaluation."}
+  },
+  "io.k8s.api.admissionregistration.v1beta1.MutatingWebhook": {
+    "reinvocationPolicy": {"enum": ["IfNeeded", "Never"], "description": "\n\nPossible enum values:\n - `\"IfNeeded\"` indicates that the mutation may be called at least one additional time as part of the admission evaluation if the object being admitted is modified by other admission plugins after the initial mutation call.\n - `\"Never\"` indicates that the mutation must not be called more than once in a single admission evaluation."}
+  },
+  "io.k8s.api.admissionregistration.v1beta1.Mutation": {
+    "patchType": {"enum": ["ApplyConfiguration", "JSONPatch"], "description": "\n\n\nPossible enum values:\n - `\"ApplyConfiguration\"` ApplyConfiguration indicates that the mutation is using apply configuration to mutate the object.\n - `\"JSONPatch\"` JSONPatch indicates that the object is mutated through JSON Patch."}
+  },
+  "io.k8s.api.admissionregistration.v1beta1.NamedRuleWithOperations": {
+    "operations": {"items": {"enum": ["*", "CONNECT", "CREATE", "DELETE", "UPDATE"]}},
+    "scope": {"enum": ["*", "Cluster", "Namespaced"], "description": "\n\n\nPossible enum values:\n - `\"*\"` means that all scopes are included.\n - `\"Cluster\"` means that scope is limited to cluster-scoped objects. Namespace objects are cluster-scoped.\n - `\"Namespaced\"` means that scope is limited to namespaced objects."}
+  },
+  "io.k8s.api.admissionregistration.v1beta1.ValidatingAdmissionPolicyBindingSpec": {
+    "validationActions": {"items": {"enum": ["Audit", "Deny", "Warn"]}}
+  },
+  "io.k8s.api.apps.v1.DaemonSetUpdateStrategy": {
+    "type": {"enum": ["OnDelete", "RollingUpdate"], "description": "\n\nPossible enum values:\n - `\"OnDelete\"` Replace the old daemons only when it's killed\n - `\"RollingUpdate\"` Replace the old daemons by new ones using rolling update i.e replace them on each node one after the other."}
+  },
+  "io.k8s.api.apps.v1.DeploymentStrategy": {
+    "type": {"enum": ["Recreate", "RollingUpdate"], "description": "\n\nPossible enum values:\n - `\"Recreate\"` Kill all existing pods before creating new ones.\n - `\"RollingUpdate\"` Replace the old ReplicaSets by new one using rolling update i.e gradually scale down the old ReplicaSets and scale up the new one."}
+  },
+  "io.k8s.api.apps.v1.StatefulSetSpec": {
+    "podManagementPolicy": {"enum": ["OrderedReady", "Parallel"], "description": "\n\nPossible enum values:\n - `\"OrderedReady\"` will create pods in strictly increasing order on scale up and strictly decreasing order on scale down, progressing only when the previous pod is ready or terminated. At most one pod will be changed at any time.\n - `\"Parallel\"` will create and delete pods as soon as the stateful set replica count is changed, and will not wait for pods to be ready or complete termination."}
+  },
+  "io.k8s.api.apps.v1.StatefulSetUpdateStrategy": {
+    "type": {"enum": ["OnDelete", "Recreate", "RollingUpdate"], "description": "\n\nPossible enum values:\n - `\"OnDelete\"` disables ordered rolling restarts. Version tracking is done on a best-effort basis - the controller will try to eventually converge StatefulSet's currentRevision with updateRevision. Pods are recreated from the StatefulSetSpec when they are manually deleted. When a scale operation is performed with this strategy, new Pods will be created from the specification version indicated by the StatefulSet's updateRevision.\n - `\"Recreate\"` indicates that all existing pods will be deleted and fully terminated before any new-revision pods are created. This ensures that old and new revision Pods never run at the same time. This is a beta type and requires enabling StatefulSetRecreateStrategy feature gate. Switching to the Recreate strategy is allowed when the feature gate is enabled, and switching away from it to a different update strategy is also allowed. +featureGate=StatefulSetRecreateStrategy\n - `\"RollingUpdate\"` indicates that update will be applied to all Pods in the StatefulSet with respect to the StatefulSet ordering constraints. When a scale operation is performed with this strategy, new Pods will be created from the specification version indicated by the StatefulSet's updateRevision."}
+  },
+  "io.k8s.api.authorization.v1.AuthorizationOptions": {
+    "handledDecisionTypes": {"items": {"enum": ["Allow", "ConditionsMap", "Deny", "NoOpinion", "Union"]}}
+  },
+  "io.k8s.api.authorization.v1.ConditionsAwareDecision": {
+    "type": {"enum": ["Allow", "ConditionsMap", "Deny", "NoOpinion", "Union"], "description": "\n\nPossible enum values:\n - `\"Allow\"` represents an unconditional Allow authorizer decision.\n - `\"ConditionsMap\"` represents an authorizer decision that is dependent on request data available later in the request chain, and thus at this stage conditional.\n - `\"Deny\"` represents an unconditional Deny authorizer decision.\n - `\"NoOpinion\"` represents an unconditional NoOpinion authorizer decision, which means that the authorizer does not have a specific opinion on whether the request should be allowed or denied, and thus can other authorizers later in the union have their say.\n - `\"Union\"` is a decision type whose final decision is computed by an ordered list of sub-authorizers, with their individual decisions. A decision can thus be represented as a tree, with Union decisions being internal nodes, and Deny/Allow/NoOpinion/ConditionsMap decisions being leaf nodes, which are visited in depth-first order."}
+  },
+  "io.k8s.api.autoscaling.v1.MetricSpec": {
+    "type": {"enum": ["ContainerResource", "External", "Object", "Pods", "Resource"], "description": "\n\nPossible enum values:\n - `\"ContainerResource\"` is a resource metric known to Kubernetes, as specified in requests and limits, describing a single container in each pod in the current scale target (e.g. CPU or memory). Such metrics are built in to Kubernetes, and have special scaling options on top of those available to normal per-pod metrics (the \"pods\" source).\n - `\"External\"` is a global metric that is not associated with any Kubernetes object. It allows autoscaling based on information coming from components running outside of cluster (for example length of queue in cloud messaging service, or QPS from loadbalancer running outside of cluster).\n - `\"Object\"` is a metric describing a kubernetes object (for example, hits-per-second on an Ingress object).\n - `\"Pods\"` is a metric describing each pod in the current scale target (for example, transactions-processed-per-second). The values will be averaged together before being compared to the target value.\n - `\"Resource\"` is a resource metric known to Kubernetes, as specified in requests and limits, describing each pod in the current scale target (e.g. CPU or memory). Such metrics are built in to Kubernetes, and have special scaling options on top of those available to normal per-pod metrics (the \"pods\" source)."}
+  },
+  "io.k8s.api.autoscaling.v1.MetricStatus": {
+    "type": {"enum": ["ContainerResource", "External", "Object", "Pods", "Resource"], "description": "\n\nPossible enum values:\n - `\"ContainerResource\"` is a resource metric known to Kubernetes, as specified in requests and limits, describing a single container in each pod in the current scale target (e.g. CPU or memory). Such metrics are built in to Kubernetes, and have special scaling options on top of those available to normal per-pod metrics (the \"pods\" source).\n - `\"External\"` is a global metric that is not associated with any Kubernetes object. It allows autoscaling based on information coming from components running outside of cluster (for example length of queue in cloud messaging service, or QPS from loadbalancer running outside of cluster).\n - `\"Object\"` is a metric describing a kubernetes object (for example, hits-per-second on an Ingress object).\n - `\"Pods\"` is a metric describing each pod in the current scale target (for example, transactions-processed-per-second). The values will be averaged together before being compared to the target value.\n - `\"Resource\"` is a resource metric known to Kubernetes, as specified in requests and limits, describing each pod in the current scale target (e.g. CPU or memory). Such metrics are built in to Kubernetes, and have special scaling options on top of those available to normal per-pod metrics (the \"pods\" source)."}
+  },
+  "io.k8s.api.batch.v1.CronJobSpec": {
+    "concurrencyPolicy": {"enum": ["Allow", "Forbid", "Replace"], "description": "\n\nPossible enum values:\n - `\"Allow\"` allows CronJobs to run concurrently.\n - `\"Forbid\"` forbids concurrent runs, skipping next run if previous hasn't finished yet.\n - `\"Replace\"` cancels currently running job and replaces it with a new one."}
+  },
+  "io.k8s.api.batch.v1.JobSpec": {
+    "completionMode": {"enum": ["Indexed", "NonIndexed"], "description": "\n\nPossible enum values:\n - `\"Indexed\"` is a Job completion mode. In this mode, the Pods of a Job get an associated completion index from 0 to (.spec.completions - 1). The Job is considered complete when a Pod completes for each completion index.\n - `\"NonIndexed\"` is a Job completion mode. In this mode, the Job is considered complete when there have been .spec.completions successfully completed Pods. Pod completions are homologous to each other."},
+    "podReplacementPolicy": {"enum": ["Failed", "TerminatingOrFailed"], "description": "\n\nPossible enum values:\n - `\"Failed\"` means to wait until a previously created Pod is fully terminated (has phase Failed or Succeeded) before creating a replacement Pod.\n - `\"TerminatingOrFailed\"` means that we recreate pods when they are terminating (has a metadata.deletionTimestamp) or failed."}
+  },
+  "io.k8s.api.batch.v1.PodFailurePolicyOnExitCodesRequirement": {
+    "operator": {"enum": ["In", "NotIn"], "description": "\n\nPossible enum values:\n - `\"In\"`\n - `\"NotIn\"`"}
+  },
+  "io.k8s.api.batch.v1.PodFailurePolicyRule": {
+    "action": {"enum": ["Count", "FailIndex", "FailJob", "Ignore"], "description": "\n\nPossible enum values:\n - `\"Count\"` This is an action which might be taken on a pod failure - the pod failure is handled in the default way - the counter towards .backoffLimit, represented by the job's .status.failed field, is incremented.\n - `\"FailIndex\"` This is an action which might be taken on a pod failure - mark the Job's index as failed to avoid restarts within this index. This action can only be used when backoffLimitPerIndex is set.\n - `\"FailJob\"` This is an action which might be taken on a pod failure - mark the pod's job as Failed and terminate all running pods.\n - `\"Ignore\"` This is an action which might be taken on a pod failure - the counter towards .backoffLimit, represented by the job's .status.failed field, is not incremented and a replacement pod is created."}
+  },
+  "io.k8s.api.certificates.v1.CertificateSigningRequestSpec": {
+    "usages": {"items": {"enum": ["any", "cert sign", "client auth", "code signing", "content commitment", "crl sign", "data encipherment", "decipher only", "digital signature", "email protection", "encipher only", "ipsec end system", "ipsec tunnel", "ipsec user", "key agreement", "key encipherment", "microsoft sgc", "netscape sgc", "ocsp signing", "s/mime", "server auth", "signing", "timestamping"]}}
+  },
+  "io.k8s.api.core.v1.AppArmorProfile": {
+    "type": {"enum": ["Localhost", "RuntimeDefault", "Unconfined"], "description": "\n\nPossible enum values:\n - `\"Localhost\"` indicates that a profile pre-loaded on the node should be used.\n - `\"RuntimeDefault\"` indicates that the container runtime's default AppArmor profile should be used.\n - `\"Unconfined\"` indicates that no AppArmor profile should be enforced."}
+  },
+  "io.k8s.api.core.v1.AzureDiskVolumeSource": {
+    "cachingMode": {"enum": ["None", "ReadOnly", "ReadWrite"], "description": "\n\nPossible enum values:\n - `\"None\"`\n - `\"ReadOnly\"`\n - `\"ReadWrite\"`"},
+    "kind": {"enum": ["Dedicated", "Managed", "Shared"], "description": "\n\nPossible enum values:\n - `\"Dedicated\"`\n - `\"Managed\"`\n - `\"Shared\"`"}
+  },
+  "io.k8s.api.core.v1.CgroupOptions": {
+    "mountMode": {"enum": ["ReadOnly", "ReadWrite"], "description": "\n\nPossible enum values:\n - `\"ReadOnly\"` mounts the cgroup filesystem read-only.\n - `\"ReadWrite\"` mounts the cgroup filesystem read-write."}
+  },
+  "io.k8s.api.core.v1.Container": {
+    "terminationMessagePolicy": {"enum": ["FallbackToLogsOnError", "File"], "description": "\n\nPossible enum values:\n - `\"FallbackToLogsOnError\"` will read the most recent contents of the container logs for the container status message when the container exits with an error and the terminationMessagePath has no contents.\n - `\"File\"` is the default behavior and will set the container status message to the contents of the container's terminationMessagePath when the container exits."},
+    "imagePullPolicy": {"enum": ["Always", "IfNotPresent", "Never"], "description": "\n\nPossible enum values:\n - `\"Always\"` means that kubelet always attempts to pull the latest image. Container will fail If the pull fails.\n - `\"IfNotPresent\"` means that kubelet pulls if the image isn't present on disk. Container will fail if the image isn't present and the pull fails.\n - `\"Never\"` means that kubelet never pulls an image, but only uses a local image. Container will fail if the image isn't present"}
+  },
+  "io.k8s.api.core.v1.ContainerPort": {
+    "protocol": {"enum": ["SCTP", "TCP", "UDP"], "description": "\n\nPossible enum values:\n - `\"SCTP\"` is the SCTP protocol.\n - `\"TCP\"` is the TCP protocol.\n - `\"UDP\"` is the UDP protocol."}
+  },
+  "io.k8s.api.core.v1.ContainerStatus": {
+    "stopSignal": {"enum": ["SIGABRT", "SIGALRM", "SIGBUS", "SIGCHLD", "SIGCLD", "SIGCONT", "SIGFPE", "SIGHUP", "SIGILL", "SIGINT", "SIGIO", "SIGIOT", "SIGKILL", "SIGPIPE", "SIGPOLL", "SIGPROF", "SIGPWR", "SIGQUIT", "SIGRTMAX", "SIGRTMAX-1", "SIGRTMAX-10", "SIGRTMAX-11", "SIGRTMAX-12", "SIGRTMAX-13", "SIGRTMAX-14", "SIGRTMAX-2", "SIGRTMAX-3", "SIGRTMAX-4", "SIGRTMAX-5", "SIGRTMAX-6", "SIGRTMAX-7", "SIGRTMAX-8", "SIGRTMAX-9", "SIGRTMIN", "SIGRTMIN+1", "SIGRTMIN+10", "SIGRTMIN+11", "SIGRTMIN+12", "SIGRTMIN+13", "SIGRTMIN+14", "SIGRTMIN+15", "SIGRTMIN+2", "SIGRTMIN+3", "SIGRTMIN+4", "SIGRTMIN+5", "SIGRTMIN+6", "SIGRTMIN+7", "SIGRTMIN+8", "SIGRTMIN+9", "SIGSEGV", "SIGSTKFLT", "SIGSTOP", "SIGSYS", "SIGTERM", "SIGTRAP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGUSR1", "SIGUSR2", "SIGVTALRM", "SIGWINCH", "SIGXCPU", "SIGXFSZ"], "description": "\n\nPossible enum values:\n - `\"SIGABRT\"`\n - `\"SIGALRM\"`\n - `\"SIGBUS\"`\n - `\"SIGCHLD\"`\n - `\"SIGCLD\"`\n - `\"SIGCONT\"`\n - `\"SIGFPE\"`\n - `\"SIGHUP\"`\n - `\"SIGILL\"`\n - `\"SIGINT\"`\n - `\"SIGIO\"`\n - `\"SIGIOT\"`\n - `\"SIGKILL\"`\n - `\"SIGPIPE\"`\n - `\"SIGPOLL\"`\n - `\"SIGPROF\"`\n - `\"SIGPWR\"`\n - `\"SIGQUIT\"`\n - `\"SIGRTMAX\"`\n - `\"SIGRTMAX-1\"`\n - `\"SIGRTMAX-10\"`\n - `\"SIGRTMAX-11\"`\n - `\"SIGRTMAX-12\"`\n - `\"SIGRTMAX-13\"`\n - `\"SIGRTMAX-14\"`\n - `\"SIGRTMAX-2\"`\n - `\"SIGRTMAX-3\"`\n - `\"SIGRTMAX-4\"`\n - `\"SIGRTMAX-5\"`\n - `\"SIGRTMAX-6\"`\n - `\"SIGRTMAX-7\"`\n - `\"SIGRTMAX-8\"`\n - `\"SIGRTMAX-9\"`\n - `\"SIGRTMIN\"`\n - `\"SIGRTMIN+1\"`\n - `\"SIGRTMIN+10\"`\n - `\"SIGRTMIN+11\"`\n - `\"SIGRTMIN+12\"`\n - `\"SIGRTMIN+13\"`\n - `\"SIGRTMIN+14\"`\n - `\"SIGRTMIN+15\"`\n - `\"SIGRTMIN+2\"`\n - `\"SIGRTMIN+3\"`\n - `\"SIGRTMIN+4\"`\n - `\"SIGRTMIN+5\"`\n - `\"SIGRTMIN+6\"`\n - `\"SIGRTMIN+7\"`\n - `\"SIGRTMIN+8\"`\n - `\"SIGRTMIN+9\"`\n - `\"SIGSEGV\"`\n - `\"SIGSTKFLT\"`\n - `\"SIGSTOP\"`\n - `\"SIGSYS\"`\n - `\"SIGTERM\"`\n - `\"SIGTRAP\"`\n - `\"SIGTSTP\"`\n - `\"SIGTTIN\"`\n - `\"SIGTTOU\"`\n - `\"SIGURG\"`\n - `\"SIGUSR1\"`\n - `\"SIGUSR2\"`\n - `\"SIGVTALRM\"`\n - `\"SIGWINCH\"`\n - `\"SIGXCPU\"`\n - `\"SIGXFSZ\"`"}
+  },
+  "io.k8s.api.core.v1.EndpointPort": {
+    "protocol": {"enum": ["SCTP", "TCP", "UDP"], "description": "\n\nPossible enum values:\n - `\"SCTP\"` is the SCTP protocol.\n - `\"TCP\"` is the TCP protocol.\n - `\"UDP\"` is the UDP protocol."}
+  },
+  "io.k8s.api.core.v1.EphemeralContainer": {
+    "terminationMessagePolicy": {"enum": ["FallbackToLogsOnError", "File"], "description": "\n\nPossible enum values:\n - `\"FallbackToLogsOnError\"` will read the most recent contents of the container logs for the container status message when the container exits with an error and the terminationMessagePath has no contents.\n - `\"File\"` is the default behavior and will set the container status message to the contents of the container's terminationMessagePath when the container exits."},
+    "imagePullPolicy": {"enum": ["Always", "IfNotPresent", "Never"], "description": "\n\nPossible enum values:\n - `\"Always\"` means that kubelet always attempts to pull the latest image. Container will fail If the pull fails.\n - `\"IfNotPresent\"` means that kubelet pulls if the image isn't present on disk. Container will fail if the image isn't present and the pull fails.\n - `\"Never\"` means that kubelet never pulls an image, but only uses a local image. Container will fail if the image isn't present"}
+  },
+  "io.k8s.api.core.v1.EphemeralContainerCommon": {
+    "terminationMessagePolicy": {"enum": ["FallbackToLogsOnError", "File"], "description": "\n\nPossible enum values:\n - `\"FallbackToLogsOnError\"` will read the most recent contents of the container logs for the container status message when the container exits with an error and the terminationMessagePath has no contents.\n - `\"File\"` is the default behavior and will set the container status message to the contents of the container's terminationMessagePath when the container exits."},
+    "imagePullPolicy": {"enum": ["Always", "IfNotPresent", "Never"], "description": "\n\nPossible enum values:\n - `\"Always\"` means that kubelet always attempts to pull the latest image. Container will fail If the pull fails.\n - `\"IfNotPresent\"` means that kubelet pulls if the image isn't present on disk. Container will fail if the image isn't present and the pull fails.\n - `\"Never\"` means that kubelet never pulls an image, but only uses a local image. Container will fail if the image isn't present"}
+  },
+  "io.k8s.api.core.v1.GRPCAction": {
+    "mode": {"enum": ["Plaintext", "TLS"], "description": "\n\nPossible enum values:\n - `\"Plaintext\"` indicates that the probe should use a plaintext (insecure) gRPC connection.\n - `\"TLS\"` indicates that the probe should connect using TLS without certificate verification."}
+  },
+  "io.k8s.api.core.v1.HTTPGetAction": {
+    "scheme": {"enum": ["HTTP", "HTTPS"], "description": "\n\nPossible enum values:\n - `\"HTTP\"` means that the scheme used will be http://\n - `\"HTTPS\"` means that the scheme used will be https://"},
+    "protocol": {"enum": ["HTTP1", "HTTP2"], "description": "\n\nPossible enum values:\n - `\"HTTP1\"` uses HTTP/1.1 (the existing default).\n - `\"HTTP2\"` uses HTTP/2. Currently, only cleartext with prior knowledge (h2c) is supported, and must be used with scheme HTTP."}
+  },
+  "io.k8s.api.core.v1.HostPathVolumeSource": {
+    "type": {"enum": ["", "BlockDevice", "CharDevice", "Directory", "DirectoryOrCreate", "File", "FileOrCreate", "Socket"], "description": "\n\nPossible enum values:\n - `\"\"` For backwards compatible, leave it empty if unset\n - `\"BlockDevice\"` A block device must exist at the given path\n - `\"CharDevice\"` A character device must exist at the given path\n - `\"Directory\"` A directory must exist at the given path\n - `\"DirectoryOrCreate\"` If nothing exists at the given path, an empty directory will be created there as needed with file mode 0755, having the same group and ownership with Kubelet.\n - `\"File\"` A file must exist at the given path\n - `\"FileOrCreate\"` If nothing exists at the given path, an empty file will be created there as needed with file mode 0644, having the same group and ownership with Kubelet.\n - `\"Socket\"` A UNIX socket must exist at the given path"}
+  },
+  "io.k8s.api.core.v1.ImageVolumeSource": {
+    "pullPolicy": {"enum": ["Always", "IfNotPresent", "Never"], "description": "\n\nPossible enum values:\n - `\"Always\"` means that kubelet always attempts to pull the latest image. Container will fail If the pull fails.\n - `\"IfNotPresent\"` means that kubelet pulls if the image isn't present on disk. Container will fail if the image isn't present and the pull fails.\n - `\"Never\"` means that kubelet never pulls an image, but only uses a local image. Container will fail if the image isn't present"}
+  },
+  "io.k8s.api.core.v1.Lifecycle": {
+    "stopSignal": {"enum": ["SIGABRT", "SIGALRM", "SIGBUS", "SIGCHLD", "SIGCLD", "SIGCONT", "SIGFPE", "SIGHUP", "SIGILL", "SIGINT", "SIGIO", "SIGIOT", "SIGKILL", "SIGPIPE", "SIGPOLL", "SIGPROF", "SIGPWR", "SIGQUIT", "SIGRTMAX", "SIGRTMAX-1", "SIGRTMAX-10", "SIGRTMAX-11", "SIGRTMAX-12", "SIGRTMAX-13", "SIGRTMAX-14", "SIGRTMAX-2", "SIGRTMAX-3", "SIGRTMAX-4", "SIGRTMAX-5", "SIGRTMAX-6", "SIGRTMAX-7", "SIGRTMAX-8", "SIGRTMAX-9", "SIGRTMIN", "SIGRTMIN+1", "SIGRTMIN+10", "SIGRTMIN+11", "SIGRTMIN+12", "SIGRTMIN+13", "SIGRTMIN+14", "SIGRTMIN+15", "SIGRTMIN+2", "SIGRTMIN+3", "SIGRTMIN+4", "SIGRTMIN+5", "SIGRTMIN+6", "SIGRTMIN+7", "SIGRTMIN+8", "SIGRTMIN+9", "SIGSEGV", "SIGSTKFLT", "SIGSTOP", "SIGSYS", "SIGTERM", "SIGTRAP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGUSR1", "SIGUSR2", "SIGVTALRM", "SIGWINCH", "SIGXCPU", "SIGXFSZ"], "description": "\n\nPossible enum values:\n - `\"SIGABRT\"`\n - `\"SIGALRM\"`\n - `\"SIGBUS\"`\n - `\"SIGCHLD\"`\n - `\"SIGCLD\"`\n - `\"SIGCONT\"`\n - `\"SIGFPE\"`\n - `\"SIGHUP\"`\n - `\"SIGILL\"`\n - `\"SIGINT\"`\n - `\"SIGIO\"`\n - `\"SIGIOT\"`\n - `\"SIGKILL\"`\n - `\"SIGPIPE\"`\n - `\"SIGPOLL\"`\n - `\"SIGPROF\"`\n - `\"SIGPWR\"`\n - `\"SIGQUIT\"`\n - `\"SIGRTMAX\"`\n - `\"SIGRTMAX-1\"`\n - `\"SIGRTMAX-10\"`\n - `\"SIGRTMAX-11\"`\n - `\"SIGRTMAX-12\"`\n - `\"SIGRTMAX-13\"`\n - `\"SIGRTMAX-14\"`\n - `\"SIGRTMAX-2\"`\n - `\"SIGRTMAX-3\"`\n - `\"SIGRTMAX-4\"`\n - `\"SIGRTMAX-5\"`\n - `\"SIGRTMAX-6\"`\n - `\"SIGRTMAX-7\"`\n - `\"SIGRTMAX-8\"`\n - `\"SIGRTMAX-9\"`\n - `\"SIGRTMIN\"`\n - `\"SIGRTMIN+1\"`\n - `\"SIGRTMIN+10\"`\n - `\"SIGRTMIN+11\"`\n - `\"SIGRTMIN+12\"`\n - `\"SIGRTMIN+13\"`\n - `\"SIGRTMIN+14\"`\n - `\"SIGRTMIN+15\"`\n - `\"SIGRTMIN+2\"`\n - `\"SIGRTMIN+3\"`\n - `\"SIGRTMIN+4\"`\n - `\"SIGRTMIN+5\"`\n - `\"SIGRTMIN+6\"`\n - `\"SIGRTMIN+7\"`\n - `\"SIGRTMIN+8\"`\n - `\"SIGRTMIN+9\"`\n - `\"SIGSEGV\"`\n - `\"SIGSTKFLT\"`\n - `\"SIGSTOP\"`\n - `\"SIGSYS\"`\n - `\"SIGTERM\"`\n - `\"SIGTRAP\"`\n - `\"SIGTSTP\"`\n - `\"SIGTTIN\"`\n - `\"SIGTTOU\"`\n - `\"SIGURG\"`\n - `\"SIGUSR1\"`\n - `\"SIGUSR2\"`\n - `\"SIGVTALRM\"`\n - `\"SIGWINCH\"`\n - `\"SIGXCPU\"`\n - `\"SIGXFSZ\"`"}
+  },
+  "io.k8s.api.core.v1.ModifyVolumeStatus": {
+    "status": {"enum": ["InProgress", "Infeasible", "Pending"], "description": "\n\nPossible enum values:\n - `\"InProgress\"` InProgress indicates that the volume is being modified\n - `\"Infeasible\"` Infeasible indicates that the request has been rejected as invalid by the CSI driver. To resolve the error, a valid VolumeAttributesClass needs to be specified\n - `\"Pending\"` Pending indicates that the PersistentVolumeClaim cannot be modified due to unmet requirements, such as the specified VolumeAttributesClass not existing"}
+  },
+  "io.k8s.api.core.v1.NamespaceStatus": {
+    "phase": {"enum": ["Active", "Terminating"], "description": "\n\nPossible enum values:\n - `\"Active\"` means the namespace is available for use in the system\n - `\"Terminating\"` means the namespace is undergoing graceful termination"}
+  },
+  "io.k8s.api.core.v1.NodeSelectorRequirement": {
+    "operator": {"enum": ["DoesNotExist", "Exists", "Gt", "In", "Lt", "NotIn"], "description": "\n\nPossible enum values:\n - `\"DoesNotExist\"`\n - `\"Exists\"`\n - `\"Gt\"`\n - `\"In\"`\n - `\"Lt\"`\n - `\"NotIn\"`"}
+  },
+  "io.k8s.api.core.v1.NodeStatus": {
+    "phase": {"enum": ["Pending", "Running", "Terminated"], "description": "\n\nPossible enum values:\n - `\"Pending\"` means the node has been created/added by the system, but not configured.\n - `\"Running\"` means the node has been configured and has Kubernetes components running.\n - `\"Terminated\"` means the node has been removed from the cluster."}
+  },
+  "io.k8s.api.core.v1.PersistentVolumeClaimSpec": {
+    "accessModes": {"items": {"enum": ["ReadOnlyMany", "ReadWriteMany", "ReadWriteOnce", "ReadWriteOncePod"]}},
+    "volumeMode": {"enum": ["Block", "Filesystem"], "description": "\n\nPossible enum values:\n - `\"Block\"` means the volume will not be formatted with a filesystem and will remain a raw block device.\n - `\"Filesystem\"` means the volume will be or is formatted with a filesystem."}
+  },
+  "io.k8s.api.core.v1.PersistentVolumeClaimStatus": {
+    "phase": {"enum": ["Bound", "Lost", "Pending"], "description": "\n\nPossible enum values:\n - `\"Bound\"` used for PersistentVolumeClaims that are bound\n - `\"Lost\"` used for PersistentVolumeClaims that lost their underlying PersistentVolume. The claim was bound to a PersistentVolume and this volume does not exist any longer and all data on it was lost.\n - `\"Pending\"` used for PersistentVolumeClaims that are not yet bound"},
+    "accessModes": {"items": {"enum": ["ReadOnlyMany", "ReadWriteMany", "ReadWriteOnce", "ReadWriteOncePod"]}},
+    "allocatedResourceStatuses": {"additionalProperties": {"enum": ["ControllerResizeInProgress", "ControllerResizeInfeasible", "NodeResizeInProgress", "NodeResizeInfeasible", "NodeResizePending"]}}
+  },
+  "io.k8s.api.core.v1.PersistentVolumeSpec": {
+    "accessModes": {"items": {"enum": ["ReadOnlyMany", "ReadWriteMany", "ReadWriteOnce", "ReadWriteOncePod"]}},
+    "persistentVolumeReclaimPolicy": {"enum": ["Delete", "Recycle", "Retain"], "description": "\n\nPossible enum values:\n - `\"Delete\"` means the volume will be deleted from Kubernetes on release from its claim. The volume plugin must support Deletion.\n - `\"Recycle\"` means the volume will be recycled back into the pool of unbound persistent volumes on release from its claim. The volume plugin must support Recycling.\n - `\"Retain\"` means the volume will be left in its current phase (Released) for manual reclamation by the administrator. The default policy is Retain."},
+    "volumeMode": {"enum": ["Block", "Filesystem"], "description": "\n\nPossible enum values:\n - `\"Block\"` means the volume will not be formatted with a filesystem and will remain a raw block device.\n - `\"Filesystem\"` means the volume will be or is formatted with a filesystem."}
+  },
+  "io.k8s.api.core.v1.PersistentVolumeStatus": {
+    "phase": {"enum": ["Available", "Bound", "Failed", "Pending", "Released"], "description": "\n\nPossible enum values:\n - `\"Available\"` used for PersistentVolumes that are not yet bound Available volumes are held by the binder and matched to PersistentVolumeClaims\n - `\"Bound\"` used for PersistentVolumes that are bound\n - `\"Failed\"` used for PersistentVolumes that failed to be correctly recycled or deleted after being released from a claim\n - `\"Pending\"` used for PersistentVolumes that are not available\n - `\"Released\"` used for PersistentVolumes where the bound PersistentVolumeClaim was deleted released volumes must be recycled before becoming available again this phase is used by the persistent volume claim binder to signal to another process to reclaim the resource"}
+  },
+  "io.k8s.api.core.v1.PodSecurityContext": {
+    "supplementalGroupsPolicy": {"enum": ["Merge", "Strict"], "description": "\n\nPossible enum values:\n - `\"Merge\"` means that the container's provided SupplementalGroups and FsGroup (specified in SecurityContext) will be merged with the primary user's groups as defined in the container image (in /etc/group).\n - `\"Strict\"` means that the container's provided SupplementalGroups and FsGroup (specified in SecurityContext) will be used instead of any groups defined in the container image."},
+    "fsGroupChangePolicy": {"enum": ["Always", "OnRootMismatch"], "description": "\n\nPossible enum values:\n - `\"Always\"` indicates that volume's ownership and permissions should always be changed whenever volume is mounted inside a Pod. This the default behavior.\n - `\"OnRootMismatch\"` indicates that volume's ownership and permissions will be changed only when permission and ownership of root directory does not match with expected permissions on the volume. This can help shorten the time it takes to change ownership and permissions of a volume."}
+  },
+  "io.k8s.api.core.v1.PodSpec": {
+    "restartPolicy": {"enum": ["Always", "Never", "OnFailure"], "description": "\n\nPossible enum values:\n - `\"Always\"`\n - `\"Never\"`\n - `\"OnFailure\"`"},
+    "dnsPolicy": {"enum": ["ClusterFirst", "ClusterFirstWithHostNet", "Default", "None"], "description": "\n\nPossible enum values:\n - `\"ClusterFirst\"` indicates that the pod should use cluster DNS first unless hostNetwork is true, if it is available, then fall back on the default (as determined by kubelet) DNS settings.\n - `\"ClusterFirstWithHostNet\"` indicates that the pod should use cluster DNS first, if it is available, then fall back on the default (as determined by kubelet) DNS settings.\n - `\"Default\"` indicates that the pod should use the default (as determined by kubelet) DNS settings.\n - `\"None\"` indicates that the pod should use empty DNS settings. DNS parameters such as nameservers and search paths should be defined via DNSConfig."},
+    "preemptionPolicy": {"enum": ["Never", "PreemptLowerPriority"], "description": "\n\nPossible enum values:\n - `\"Never\"` means that pod never preempts other pods with lower priority.\n - `\"PreemptLowerPriority\"` means that pod can preempt other pods with lower priority."},
+    "podNetwork": {"enum": ["Default", "Isolated"], "description": "\n\nPossible enum values:\n - `\"Default\"` attaches the pod to the pod network (the network that Kubernetes connects every pod to unless the pod opts out). The container runtime performs its configured network plumbing and the pod is assigned pod IPs. This is the historical behavior (for non-hostNetwork pods).\n - `\"Isolated\"` does not attach the pod to the pod network. The pod gets an isolated network namespace with only the loopback interface configured. The pod's podIPs are left unset and the pod is never selected into Services."}
+  },
+  "io.k8s.api.core.v1.PodStatus": {
+    "phase": {"enum": ["Failed", "Pending", "Running", "Succeeded", "Unknown"], "description": "\n\nPossible enum values:\n - `\"Failed\"` means that all containers in the pod have terminated, and at least one container has terminated in a failure (exited with a non-zero exit code or was stopped by the system).\n - `\"Pending\"` means the pod has been accepted by the system, but one or more of the containers has not been started. This includes time before being bound to a node, as well as time spent pulling images onto the host.\n - `\"Running\"` means the pod has been bound to a node and all of the containers have been started. At least one container is still running or is in the process of being restarted.\n - `\"Succeeded\"` means that all containers in the pod have voluntarily terminated with a container exit code of 0, and the system is not going to restart any of these containers.\n - `\"Unknown\"` means that for some reason the state of the pod could not be obtained, typically due to an error in communicating with the host of the pod. Deprecated: It isn't being set since 2015 (74da3b14b0c0f658b3bb8d2def5094686d0e9095)"},
+    "qosClass": {"enum": ["BestEffort", "Burstable", "Guaranteed"], "description": "\n\nPossible enum values:\n - `\"BestEffort\"` is the BestEffort qos class.\n - `\"Burstable\"` is the Burstable qos class.\n - `\"Guaranteed\"` is the Guaranteed qos class."}
+  },
+  "io.k8s.api.core.v1.PodVolumeStatus": {
+    "hostPhase": {"enum": ["HostMounted", "Pending", "Unmounting"], "description": "\n\nPossible enum values:\n - `\"HostMounted\"` indicates that VolumeManager has successfully prepared and mounted the volume on the node host (marked ready in ActualStateOfWorld).\n - `\"Pending\"` indicates that the volume has been added to pod.Spec.Volumes, and is waiting node allocation or host preparation/mounting by VolumeManager.\n - `\"Unmounting\"` indicates that volume removal has been admitted and allocated by Kubelet, and Kubelet is waiting for any removed containers referencing the volume to terminate and tearing down the host mount."}
+  },
+  "io.k8s.api.core.v1.PortStatus": {
+    "protocol": {"enum": ["SCTP", "TCP", "UDP"], "description": "\n\nPossible enum values:\n - `\"SCTP\"` is the SCTP protocol.\n - `\"TCP\"` is the TCP protocol.\n - `\"UDP\"` is the UDP protocol."}
+  },
+  "io.k8s.api.core.v1.ResourceQuotaSpec": {
+    "scopes": {"items": {"enum": ["BestEffort", "CrossNamespacePodAffinity", "NotBestEffort", "NotTerminating", "PriorityClass", "Terminating", "VolumeAttributesClass"]}}
+  },
+  "io.k8s.api.core.v1.ScopedResourceSelectorRequirement": {
+    "scopeName": {"enum": ["BestEffort", "CrossNamespacePodAffinity", "NotBestEffort", "NotTerminating", "PriorityClass", "Terminating", "VolumeAttributesClass"], "description": "\n\nPossible enum values:\n - `\"BestEffort\"` Match all pod objects that have best effort quality of service\n - `\"CrossNamespacePodAffinity\"` Match all pod objects that have cross-namespace pod (anti)affinity mentioned.\n - `\"NotBestEffort\"` Match all pod objects that do not have best effort quality of service\n - `\"NotTerminating\"` Match all pod objects where spec.activeDeadlineSeconds is nil\n - `\"PriorityClass\"` Match all pod objects that have priority class mentioned\n - `\"Terminating\"` Match all pod objects where spec.activeDeadlineSeconds >=0\n - `\"VolumeAttributesClass\"` Match all pvc objects that have volume attributes class mentioned."},
+    "operator": {"enum": ["DoesNotExist", "Exists", "In", "NotIn"], "description": "\n\nPossible enum values:\n - `\"DoesNotExist\"`\n - `\"Exists\"`\n - `\"In\"`\n - `\"NotIn\"`"}
+  },
+  "io.k8s.api.core.v1.SeccompProfile": {
+    "type": {"enum": ["Localhost", "OCI", "RuntimeDefault", "Unconfined"], "description": "\n\nPossible enum values:\n - `\"Localhost\"` indicates a profile defined in a file on the node should be used. The file's location relative to <kubelet-root-dir>/seccomp.\n - `\"OCI\"` indicates a profile pulled from an OCI registry should be used.\n - `\"RuntimeDefault\"` represents the default container runtime seccomp profile.\n - `\"Unconfined\"` indicates no seccomp profile is applied (A.K.A. unconfined)."}
+  },
+  "io.k8s.api.core.v1.SecurityContext": {
+    "procMount": {"enum": ["Default", "Unmasked"], "description": "\n\nPossible enum values:\n - `\"Default\"` uses the container runtime defaults for readonly and masked paths for /proc. Most container runtimes mask certain paths in /proc to avoid accidental security exposure of special devices or information.\n - `\"Unmasked\"` bypasses the default masking behavior of the container runtime and ensures the newly created /proc the container stays in tact with no modifications."}
+  },
+  "io.k8s.api.core.v1.SecurityProfileOCIBase": {
+    "type": {"enum": ["Localhost", "RuntimeDefault"], "description": "\n\nPossible enum values:\n - `\"Localhost\"` indicates a profile defined in a file on the node should be used. For seccomp, the file's location is relative to <kubelet-root-dir>/seccomp.\n - `\"RuntimeDefault\"` represents the default container runtime profile."}
+  },
+  "io.k8s.api.core.v1.ServicePort": {
+    "protocol": {"enum": ["SCTP", "TCP", "UDP"], "description": "\n\nPossible enum values:\n - `\"SCTP\"` is the SCTP protocol.\n - `\"TCP\"` is the TCP protocol.\n - `\"UDP\"` is the UDP protocol."}
+  },
+  "io.k8s.api.core.v1.ServiceSpec": {
+    "type": {"enum": ["ClusterIP", "ExternalName", "LoadBalancer", "NodePort"], "description": "\n\nPossible enum values:\n - `\"ClusterIP\"` means a service will only be accessible inside the cluster, via the cluster IP.\n - `\"ExternalName\"` means a service consists of only a reference to an external name that kubedns or equivalent will return as a CNAME record, with no exposing or proxying of any pods involved.\n - `\"LoadBalancer\"` means a service will be exposed via an external load balancer (if the cloud provider supports it), in addition to 'NodePort' type.\n - `\"NodePort\"` means a service will be exposed on one port of every node, in addition to 'ClusterIP' type."},
+    "sessionAffinity": {"enum": ["ClientIP", "None"], "description": "\n\nPossible enum values:\n - `\"ClientIP\"` is the Client IP based.\n - `\"None\"` - no session affinity."},
+    "externalTrafficPolicy": {"enum": ["Cluster", "Local"], "description": "\n\nPossible enum values:\n - `\"Cluster\"` routes traffic to all endpoints.\n - `\"Local\"` preserves the source IP of the traffic by routing only to endpoints on the same node as the traffic was received on (dropping the traffic if there are no local endpoints)."},
+    "ipFamilies": {"items": {"enum": ["", "IPv4", "IPv6"]}},
+    "ipFamilyPolicy": {"enum": ["PreferDualStack", "RequireDualStack", "SingleStack"], "description": "\n\nPossible enum values:\n - `\"PreferDualStack\"` indicates that this service prefers dual-stack when the cluster is configured for dual-stack. If the cluster is not configured for dual-stack the service will be assigned a single IPFamily. If the IPFamily is not set in service.spec.ipFamilies then the service will be assigned the default IPFamily configured on the cluster\n - `\"RequireDualStack\"` indicates that this service requires dual-stack. Using IPFamilyPolicyRequireDualStack on a single stack cluster will result in validation errors. The IPFamilies (and their order) assigned to this service is based on service.spec.ipFamilies. If service.spec.ipFamilies was not provided then it will be assigned according to how they are configured on the cluster. If service.spec.ipFamilies has only one entry then the alternative IPFamily will be added by apiserver\n - `\"SingleStack\"` indicates that this service is required to have a single IPFamily. The IPFamily assigned is based on the default IPFamily used by the cluster or as identified by service.spec.ipFamilies field"},
+    "internalTrafficPolicy": {"enum": ["Cluster", "Local"], "description": "\n\nPossible enum values:\n - `\"Cluster\"` routes traffic to all endpoints.\n - `\"Local\"` routes traffic only to endpoints on the same node as the client pod (dropping the traffic if there are no local endpoints)."}
+  },
+  "io.k8s.api.core.v1.Taint": {
+    "effect": {"enum": ["NoExecute", "NoSchedule", "PreferNoSchedule"], "description": "\n\nPossible enum values:\n - `\"NoExecute\"` Evict any already-running pods that do not tolerate the taint. Currently enforced by NodeController.\n - `\"NoSchedule\"` Do not allow new pods to schedule onto the node unless they tolerate the taint, but allow all pods submitted to Kubelet without going through the scheduler to start, and allow all already-running pods to continue running. Enforced by the scheduler.\n - `\"PreferNoSchedule\"` Like TaintEffectNoSchedule, but the scheduler tries not to schedule new pods onto the node, rather than prohibiting new pods from scheduling onto the node entirely. Enforced by the scheduler."}
+  },
+  "io.k8s.api.core.v1.Toleration": {
+    "operator": {"enum": ["Equal", "Exists", "Gt", "Lt"], "description": "\n\nPossible enum values:\n - `\"Equal\"`\n - `\"Exists\"`\n - `\"Gt\"`\n - `\"Lt\"`"},
+    "effect": {"enum": ["NoExecute", "NoSchedule", "PreferNoSchedule"], "description": "\n\nPossible enum values:\n - `\"NoExecute\"` Evict any already-running pods that do not tolerate the taint. Currently enforced by NodeController.\n - `\"NoSchedule\"` Do not allow new pods to schedule onto the node unless they tolerate the taint, but allow all pods submitted to Kubelet without going through the scheduler to start, and allow all already-running pods to continue running. Enforced by the scheduler.\n - `\"PreferNoSchedule\"` Like TaintEffectNoSchedule, but the scheduler tries not to schedule new pods onto the node, rather than prohibiting new pods from scheduling onto the node entirely. Enforced by the scheduler."}
+  },
+  "io.k8s.api.core.v1.TopologySpreadConstraint": {
+    "whenUnsatisfiable": {"enum": ["DoNotSchedule", "ScheduleAnyway"], "description": "\n\nPossible enum values:\n - `\"DoNotSchedule\"` instructs the scheduler not to schedule the pod when constraints are not satisfied.\n - `\"ScheduleAnyway\"` instructs the scheduler to schedule the pod even if constraints are not satisfied."},
+    "nodeAffinityPolicy": {"enum": ["Honor", "Ignore"], "description": "\n\nPossible enum values:\n - `\"Honor\"` means use this scheduling directive when calculating pod topology spread skew.\n - `\"Ignore\"` means ignore this scheduling directive when calculating pod topology spread skew."},
+    "nodeTaintsPolicy": {"enum": ["Honor", "Ignore"], "description": "\n\nPossible enum values:\n - `\"Honor\"` means use this scheduling directive when calculating pod topology spread skew.\n - `\"Ignore\"` means ignore this scheduling directive when calculating pod topology spread skew."}
+  },
+  "io.k8s.api.core.v1.VolumeHealthCondition": {
+    "status": {"enum": ["DataLoss", "Degraded", "Healthy", "Inaccessible", "Unknown"], "description": "\n\nPossible enum values:\n - `\"DataLoss\"` indicates data loss has been detected on the volume.\n - `\"Degraded\"` indicates the volume is functioning but with reduced capability.\n - `\"Healthy\"` indicates the volume is healthy and there are no issues with it.\n - `\"Inaccessible\"` indicates the volume cannot be accessed.\n - `\"Unknown\"` indicates that the driver reported an unknown health status, or a status Kubernetes does not recognize. The volume must not be considered healthy."}
+  },
+  "io.k8s.api.core.v1.VolumeMount": {
+    "mountPropagation": {"enum": ["Bidirectional", "HostToContainer", "None"], "description": "\n\nPossible enum values:\n - `\"Bidirectional\"` means that the volume in a container will receive new mounts from the host or other containers, and its own mounts will be propagated from the container to the host or other containers. Note that this mode is recursively applied to all mounts in the volume (\"rshared\" in Linux terminology).\n - `\"HostToContainer\"` means that the volume in a container will receive new mounts from the host or other containers, but filesystems mounted inside the container won't be propagated to the host or other containers. Note that this mode is recursively applied to all mounts in the volume (\"rslave\" in Linux terminology).\n - `\"None\"` means that the volume in a container will not receive new mounts from the host or other containers, and filesystems mounted inside the container won't be propagated to the host or other containers. Note that this mode corresponds to \"private\" in Linux terminology."}
+  },
+  "io.k8s.api.discovery.v1.EndpointPort": {
+    "protocol": {"enum": ["SCTP", "TCP", "UDP"], "description": "\n\nPossible enum values:\n - `\"SCTP\"` is the SCTP protocol.\n - `\"TCP\"` is the TCP protocol.\n - `\"UDP\"` is the UDP protocol."}
+  },
+  "io.k8s.api.discovery.v1.EndpointSlice": {
+    "addressType": {"enum": ["FQDN", "IPv4", "IPv6"], "description": "\n\nPossible enum values:\n - `\"FQDN\"` represents a FQDN.\n - `\"IPv4\"` represents an IPv4 Address.\n - `\"IPv6\"` represents an IPv6 Address."}
+  },
+  "io.k8s.api.discovery.v1beta1.EndpointPort": {
+    "protocol": {"enum": ["SCTP", "TCP", "UDP"], "description": "\n\nPossible enum values:\n - `\"SCTP\"` is the SCTP protocol.\n - `\"TCP\"` is the TCP protocol.\n - `\"UDP\"` is the UDP protocol."}
+  },
+  "io.k8s.api.discovery.v1beta1.EndpointSlice": {
+    "addressType": {"enum": ["FQDN", "IPv4", "IPv6"], "description": "\n\nPossible enum values:\n - `\"FQDN\"` represents a FQDN.\n - `\"IPv4\"` represents an IPv4 Address.\n - `\"IPv6\"` represents an IPv6 Address."}
+  },
+  "io.k8s.api.extensions.v1beta1.IngressPortStatus": {
+    "protocol": {"enum": ["SCTP", "TCP", "UDP"], "description": "\n\nPossible enum values:\n - `\"SCTP\"` is the SCTP protocol.\n - `\"TCP\"` is the TCP protocol.\n - `\"UDP\"` is the UDP protocol."}
+  },
+  "io.k8s.api.extensions.v1beta1.NetworkPolicyPort": {
+    "protocol": {"enum": ["SCTP", "TCP", "UDP"], "description": "\n\nPossible enum values:\n - `\"SCTP\"` is the SCTP protocol.\n - `\"TCP\"` is the TCP protocol.\n - `\"UDP\"` is the UDP protocol."}
+  },
+  "io.k8s.api.lifecycle.v1alpha1.EvictionRequestSpec": {
+    "intent": {"enum": ["Eviction", "Withdrawn"], "description": "\n\nPossible enum values:\n - `\"Eviction\"` means that the requester is interested in the eviction of the target.\n - `\"Withdrawn\"` means that the requester is no longer interested in the eviction of the target. If all requesters' intents are withdrawn for a common target, the eviction will be canceled. Cancellation consequences: - Inactive responders will never run. - Active responders are expected to cancel the eviction. - Completed or Interrupted responders should not take any action."}
+  },
+  "io.k8s.api.lifecycle.v1alpha1.Requester": {
+    "intent": {"enum": ["Eviction", "Withdrawn"], "description": "\n\nPossible enum values:\n - `\"Eviction\"` means that the requester is interested in the eviction of the target.\n - `\"Withdrawn\"` means that the requester is no longer interested in the eviction of the target. If all requesters' intents are withdrawn, the eviction will be canceled. Cancellation consequences: - Inactive responders will never run. - Active responders are expected to cancel the eviction. - Completed or Interrupted responders should not take any action."}
+  },
+  "io.k8s.api.lifecycle.v1alpha1.TargetResponder": {
+    "state": {"enum": ["Active", "Canceled", "Completed", "Inactive", "Interrupted"], "description": "\n\nPossible enum values:\n - `\"Active\"` means that the responder is either running or expected to start soon. Also, startTime has been set in the ResponderStatus by the evictionrequest-controller. An active responder should currently interact with the eviction process by updating .status.responders, where .name is the active responder name. ResponderStatus fields should be periodically updated to indicate the progress or completion of the eviction process. If .status.responders[].heartbeatTime field is not updated within the heartbeat deadline defined by the Eviction API (currently 20 minutes), the eviction is passed over to the next responder with a lower priority. Only one responder can be active at a time.\n - `\"Canceled\"` means that the responder has been canceled. In other words, there is no EvictionRequest with the same target and Eviction intent in .spec.intent.\n - `\"Completed\"` means that the responder has successfully completed and set completionTime in ResponderStatus.\n - `\"Inactive\"` means that the responder should not yet process this eviction request.\n - `\"Interrupted\"` means that the responder has failed to start or failed to update heartbeatTime in ResponderStatus in a timely manner."}
+  },
+  "io.k8s.api.networking.v1.HTTPIngressPath": {
+    "pathType": {"enum": ["Exact", "ImplementationSpecific", "Prefix"], "description": "\n\nPossible enum values:\n - `\"Exact\"` matches the URL path exactly and with case sensitivity.\n - `\"ImplementationSpecific\"` matching is up to the IngressClass. Implementations can treat this as a separate PathType or treat it identically to Prefix or Exact path types.\n - `\"Prefix\"` matches based on a URL path prefix split by '/'. Matching is case sensitive and done on a path element by element basis. A path element refers to the list of labels in the path split by the '/' separator. A request is a match for path p if every p is an element-wise prefix of p of the request path. Note that if the last element of the path is a substring of the last element in request path, it is not a match (e.g. /foo/bar matches /foo/bar/baz, but does not match /foo/barbaz). If multiple matching paths exist in an Ingress spec, the longest matching path is given priority. Examples: - /foo/bar does not match requests to /foo/barbaz - /foo/bar matches request to /foo/bar and /foo/bar/baz - /foo and /foo/ both match requests to /foo and /foo/. If both paths are present in an Ingress spec, the longest matching path (/foo/) is given priority."}
+  },
+  "io.k8s.api.networking.v1.IngressPortStatus": {
+    "protocol": {"enum": ["SCTP", "TCP", "UDP"], "description": "\n\nPossible enum values:\n - `\"SCTP\"` is the SCTP protocol.\n - `\"TCP\"` is the TCP protocol.\n - `\"UDP\"` is the UDP protocol."}
+  },
+  "io.k8s.api.networking.v1.NetworkPolicyPort": {
+    "protocol": {"enum": ["SCTP", "TCP", "UDP"], "description": "\n\nPossible enum values:\n - `\"SCTP\"` is the SCTP protocol.\n - `\"TCP\"` is the TCP protocol.\n - `\"UDP\"` is the UDP protocol."}
+  },
+  "io.k8s.api.networking.v1.NetworkPolicySpec": {
+    "policyTypes": {"items": {"enum": ["Egress", "Ingress"]}}
+  },
+  "io.k8s.api.networking.v1beta1.IngressPortStatus": {
+    "protocol": {"enum": ["SCTP", "TCP", "UDP"], "description": "\n\nPossible enum values:\n - `\"SCTP\"` is the SCTP protocol.\n - `\"TCP\"` is the TCP protocol.\n - `\"UDP\"` is the UDP protocol."}
+  },
+  "io.k8s.api.policy.v1.PodDisruptionBudgetSpec": {
+    "unhealthyPodEvictionPolicy": {"enum": ["AlwaysAllow", "IfHealthyBudget"], "description": "\n\nPossible enum values:\n - `\"AlwaysAllow\"` policy means that all running pods (status.phase=\"Running\"), but not yet healthy are considered disrupted and can be evicted regardless of whether the criteria in a PDB is met. This means perspective running pods of a disrupted application might not get a chance to become healthy. Healthy pods will be subject to the PDB for eviction.\n - `\"IfHealthyBudget\"` policy means that running pods (status.phase=\"Running\"), but not yet healthy can be evicted only if the guarded application is not disrupted (status.currentHealthy is at least equal to status.desiredHealthy). Healthy pods will be subject to the PDB for eviction."}
+  },
+  "io.k8s.api.policy.v1beta1.PodDisruptionBudgetSpec": {
+    "unhealthyPodEvictionPolicy": {"enum": ["AlwaysAllow", "IfHealthyBudget"], "description": "\n\nPossible enum values:\n - `\"AlwaysAllow\"` policy means that all running pods (status.phase=\"Running\"), but not yet healthy are considered disrupted and can be evicted regardless of whether the criteria in a PDB is met. This means perspective running pods of a disrupted application might not get a chance to become healthy. Healthy pods will be subject to the PDB for eviction.\n - `\"IfHealthyBudget\"` policy means that running pods (status.phase=\"Running\"), but not yet healthy can be evicted only if the guarded application is not disrupted (status.currentHealthy is at least equal to status.desiredHealthy). Healthy pods will be subject to the PDB for eviction."}
+  },
+  "io.k8s.api.resource.v1.DeviceAllocationConfiguration": {
+    "source": {"enum": ["FromClaim", "FromClass"], "description": "\n\n\nPossible enum values:\n - `\"FromClaim\"`\n - `\"FromClass\"`"}
+  },
+  "io.k8s.api.resource.v1.DeviceRequestAllocationResult": {
+    "skipNodeOperations": {"items": {"enum": ["*", "NodePrepareResources", "NodeUnprepareResources"]}}
+  },
+  "io.k8s.api.resource.v1.DeviceSubRequest": {
+    "allocationMode": {"enum": ["All", "ExactCount"], "description": "\n\n\nPossible enum values:\n - `\"All\"`\n - `\"ExactCount\"`"}
+  },
+  "io.k8s.api.resource.v1.DeviceTaint": {
+    "effect": {"enum": ["NoExecute", "NoSchedule", "None"], "description": "\n\n\nPossible enum values:\n - `\"NoExecute\"` Evict any already-running pods that do not tolerate the device taint.\n - `\"NoSchedule\"` Do not allow new pods to schedule which use a tainted device unless they tolerate the taint, but allow all pods submitted to Kubelet without going through the scheduler to start, and allow all already-running pods to continue running.\n - `\"None\"` No effect, the taint is purely informational."}
+  },
+  "io.k8s.api.resource.v1.DeviceToleration": {
+    "operator": {"enum": ["Equal", "Exists"], "description": "\n\n\nPossible enum values:\n - `\"Equal\"`\n - `\"Exists\"`"},
+    "effect": {"enum": ["NoExecute", "NoSchedule", "None"], "description": "\n\n\nPossible enum values:\n - `\"NoExecute\"` Evict any already-running pods that do not tolerate the device taint.\n - `\"NoSchedule\"` Do not allow new pods to schedule which use a tainted device unless they tolerate the taint, but allow all pods submitted to Kubelet without going through the scheduler to start, and allow all already-running pods to continue running.\n - `\"None\"` No effect, the taint is purely informational."}
+  },
+  "io.k8s.api.resource.v1.ExactDeviceRequest": {
+    "allocationMode": {"enum": ["All", "ExactCount"], "description": "\n\n\nPossible enum values:\n - `\"All\"`\n - `\"ExactCount\"`"}
+  },
+  "io.k8s.api.resource.v1.ResourceSliceSpec": {
+    "skipNodeOperations": {"items": {"enum": ["*", "NodePrepareResources", "NodeUnprepareResources"]}}
+  },
+  "io.k8s.api.resource.v1alpha3.DeviceTaint": {
+    "effect": {"enum": ["NoExecute", "NoSchedule", "None"], "description": "\n\n\nPossible enum values:\n - `\"NoExecute\"` Evict any already-running pods that do not tolerate the device taint.\n - `\"NoSchedule\"` Do not allow new pods to schedule which use a tainted device unless they tolerate the taint, but allow all pods submitted to Kubelet without going through the scheduler to start, and allow all already-running pods to continue running.\n - `\"None\"` No effect, the taint is purely informational."}
+  },
+  "io.k8s.api.resource.v1beta1.DeviceAllocationConfiguration": {
+    "source": {"enum": ["FromClaim", "FromClass"], "description": "\n\n\nPossible enum values:\n - `\"FromClaim\"`\n - `\"FromClass\"`"}
+  },
+  "io.k8s.api.resource.v1beta1.DeviceRequest": {
+    "allocationMode": {"enum": ["All", "ExactCount"], "description": "\n\n\nPossible enum values:\n - `\"All\"`\n - `\"ExactCount\"`"}
+  },
+  "io.k8s.api.resource.v1beta1.DeviceRequestAllocationResult": {
+    "skipNodeOperations": {"items": {"enum": ["*", "NodePrepareResources", "NodeUnprepareResources"]}}
+  },
+  "io.k8s.api.resource.v1beta1.DeviceSubRequest": {
+    "allocationMode": {"enum": ["All", "ExactCount"], "description": "\n\n\nPossible enum values:\n - `\"All\"`\n - `\"ExactCount\"`"}
+  },
+  "io.k8s.api.resource.v1beta1.DeviceTaint": {
+    "effect": {"enum": ["NoExecute", "NoSchedule", "None"], "description": "\n\n\nPossible enum values:\n - `\"NoExecute\"` Evict any already-running pods that do not tolerate the device taint.\n - `\"NoSchedule\"` Do not allow new pods to schedule which use a tainted device unless they tolerate the taint, but allow all pods submitted to Kubelet without going through the scheduler to start, and allow all already-running pods to continue running.\n - `\"None\"` No effect, the taint is purely informational."}
+  },
+  "io.k8s.api.resource.v1beta1.DeviceToleration": {
+    "operator": {"enum": ["Equal", "Exists"], "description": "\n\n\nPossible enum values:\n - `\"Equal\"`\n - `\"Exists\"`"},
+    "effect": {"enum": ["NoExecute", "NoSchedule", "None"], "description": "\n\n\nPossible enum values:\n - `\"NoExecute\"` Evict any already-running pods that do not tolerate the device taint.\n - `\"NoSchedule\"` Do not allow new pods to schedule which use a tainted device unless they tolerate the taint, but allow all pods submitted to Kubelet without going through the scheduler to start, and allow all already-running pods to continue running.\n - `\"None\"` No effect, the taint is purely informational."}
+  },
+  "io.k8s.api.resource.v1beta1.ResourceSliceSpec": {
+    "skipNodeOperations": {"items": {"enum": ["*", "NodePrepareResources", "NodeUnprepareResources"]}}
+  },
+  "io.k8s.api.resource.v1beta2.DeviceAllocationConfiguration": {
+    "source": {"enum": ["FromClaim", "FromClass"], "description": "\n\n\nPossible enum values:\n - `\"FromClaim\"`\n - `\"FromClass\"`"}
+  },
+  "io.k8s.api.resource.v1beta2.DeviceRequestAllocationResult": {
+    "skipNodeOperations": {"items": {"enum": ["*", "NodePrepareResources", "NodeUnprepareResources"]}}
+  },
+  "io.k8s.api.resource.v1beta2.DeviceSubRequest": {
+    "allocationMode": {"enum": ["All", "ExactCount"], "description": "\n\n\nPossible enum values:\n - `\"All\"`\n - `\"ExactCount\"`"}
+  },
+  "io.k8s.api.resource.v1beta2.DeviceTaint": {
+    "effect": {"enum": ["NoExecute", "NoSchedule", "None"], "description": "\n\n\nPossible enum values:\n - `\"NoExecute\"` Evict any already-running pods that do not tolerate the device taint.\n - `\"NoSchedule\"` Do not allow new pods to schedule which use a tainted device unless they tolerate the taint, but allow all pods submitted to Kubelet without going through the scheduler to start, and allow all already-running pods to continue running.\n - `\"None\"` No effect, the taint is purely informational."}
+  },
+  "io.k8s.api.resource.v1beta2.DeviceToleration": {
+    "operator": {"enum": ["Equal", "Exists"], "description": "\n\n\nPossible enum values:\n - `\"Equal\"`\n - `\"Exists\"`"},
+    "effect": {"enum": ["NoExecute", "NoSchedule", "None"], "description": "\n\n\nPossible enum values:\n - `\"NoExecute\"` Evict any already-running pods that do not tolerate the device taint.\n - `\"NoSchedule\"` Do not allow new pods to schedule which use a tainted device unless they tolerate the taint, but allow all pods submitted to Kubelet without going through the scheduler to start, and allow all already-running pods to continue running.\n - `\"None\"` No effect, the taint is purely informational."}
+  },
+  "io.k8s.api.resource.v1beta2.ExactDeviceRequest": {
+    "allocationMode": {"enum": ["All", "ExactCount"], "description": "\n\n\nPossible enum values:\n - `\"All\"`\n - `\"ExactCount\"`"}
+  },
+  "io.k8s.api.resource.v1beta2.ResourceSliceSpec": {
+    "skipNodeOperations": {"items": {"enum": ["*", "NodePrepareResources", "NodeUnprepareResources"]}}
+  },
+  "io.k8s.api.scheduling.v1.PriorityClass": {
+    "preemptionPolicy": {"enum": ["Never", "PreemptLowerPriority"], "description": "\n\nPossible enum values:\n - `\"Never\"` means that pod never preempts other pods with lower priority.\n - `\"PreemptLowerPriority\"` means that pod can preempt other pods with lower priority."}
+  },
+  "io.k8s.api.scheduling.v1alpha3.CompositePodGroupSpec": {
+    "preemptionPolicy": {"enum": ["Never", "PreemptLowerPriority"], "description": "\n\n\nPossible enum values:\n - `\"Never\"` means that pod never preempts other pods with lower priority.\n - `\"PreemptLowerPriority\"` means that pod can preempt other pods with lower priority."}
+  },
+  "io.k8s.api.scheduling.v1alpha3.CompositePodGroupTemplate": {
+    "preemptionPolicy": {"enum": ["Never", "PreemptLowerPriority"], "description": "\n\n\nPossible enum values:\n - `\"Never\"` means that pod never preempts other pods with lower priority.\n - `\"PreemptLowerPriority\"` means that pod can preempt other pods with lower priority."}
+  },
+  "io.k8s.api.scheduling.v1alpha3.PodGroupSpec": {
+    "preemptionPolicy": {"enum": ["Never", "PreemptLowerPriority"], "description": "\n\n\nPossible enum values:\n - `\"Never\"` means that pod never preempts other pods with lower priority.\n - `\"PreemptLowerPriority\"` means that pod can preempt other pods with lower priority."}
+  },
+  "io.k8s.api.scheduling.v1alpha3.PodGroupTemplate": {
+    "preemptionPolicy": {"enum": ["Never", "PreemptLowerPriority"], "description": "\n\n\nPossible enum values:\n - `\"Never\"` means that pod never preempts other pods with lower priority.\n - `\"PreemptLowerPriority\"` means that pod can preempt other pods with lower priority."}
+  },
+  "io.k8s.api.scheduling.v1beta1.CompositePodGroupSpec": {
+    "preemptionPolicy": {"enum": ["Never", "PreemptLowerPriority"], "description": "\n\n\nPossible enum values:\n - `\"Never\"` means that pod never preempts other pods with lower priority.\n - `\"PreemptLowerPriority\"` means that pod can preempt other pods with lower priority."}
+  },
+  "io.k8s.api.scheduling.v1beta1.CompositePodGroupTemplate": {
+    "preemptionPolicy": {"enum": ["Never", "PreemptLowerPriority"], "description": "\n\n\nPossible enum values:\n - `\"Never\"` means that pod never preempts other pods with lower priority.\n - `\"PreemptLowerPriority\"` means that pod can preempt other pods with lower priority."}
+  },
+  "io.k8s.api.scheduling.v1beta1.PodGroupSpec": {
+    "preemptionPolicy": {"enum": ["Never", "PreemptLowerPriority"], "description": "\n\n\nPossible enum values:\n - `\"Never\"` means that pod never preempts other pods with lower priority.\n - `\"PreemptLowerPriority\"` means that pod can preempt other pods with lower priority."}
+  },
+  "io.k8s.api.scheduling.v1beta1.PodGroupTemplate": {
+    "preemptionPolicy": {"enum": ["Never", "PreemptLowerPriority"], "description": "\n\n\nPossible enum values:\n - `\"Never\"` means that pod never preempts other pods with lower priority.\n - `\"PreemptLowerPriority\"` means that pod can preempt other pods with lower priority."}
+  },
+  "io.k8s.api.scheduling.v1beta1.PriorityClass": {
+    "preemptionPolicy": {"enum": ["Never", "PreemptLowerPriority"], "description": "\n\nPossible enum values:\n - `\"Never\"` means that pod never preempts other pods with lower priority.\n - `\"PreemptLowerPriority\"` means that pod can preempt other pods with lower priority."}
+  },
+  "io.k8s.api.storage.v1.StorageClass": {
+    "reclaimPolicy": {"enum": ["Delete", "Recycle", "Retain"], "description": "\n\nPossible enum values:\n - `\"Delete\"` means the volume will be deleted from Kubernetes on release from its claim. The volume plugin must support Deletion.\n - `\"Recycle\"` means the volume will be recycled back into the pool of unbound persistent volumes on release from its claim. The volume plugin must support Recycling.\n - `\"Retain\"` means the volume will be left in its current phase (Released) for manual reclamation by the administrator. The default policy is Retain."},
+    "volumeBindingMode": {"enum": ["Immediate", "WaitForFirstConsumer"], "description": "\n\nPossible enum values:\n - `\"Immediate\"` indicates that PersistentVolumeClaims should be immediately provisioned and bound. This is the default mode.\n - `\"WaitForFirstConsumer\"` indicates that PersistentVolumeClaims should not be provisioned and bound until the first Pod is created that references the PeristentVolumeClaim. The volume provisioning and binding will occur during Pod scheduing."}
+  },
+  "io.k8s.api.storage.v1.StorageHealthCondition": {
+    "status": {"enum": ["StorageDegraded", "StorageHealthUnknown", "StorageHealthy", "StorageUnreachable"], "description": "\n\nPossible enum values:\n - `\"StorageDegraded\"` indicates the storage backend is functioning with reduced capability.\n - `\"StorageHealthUnknown\"` indicates that the driver reported an unknown health status, or a status Kubernetes does not recognize. The storage subsystem should not be considered healthy.\n - `\"StorageHealthy\"` indicates that the storage backend is healthy as seen from this node.\n - `\"StorageUnreachable\"` indicates the storage backend is unreachable."},
+    "accessMode": {"enum": ["ReadOnlyMany", "ReadWriteMany", "ReadWriteOnce", "ReadWriteOncePod"], "description": "\n\nPossible enum values:\n - `\"ReadOnlyMany\"` can be mounted in read-only mode to many hosts\n - `\"ReadWriteMany\"` can be mounted in read/write mode to many hosts\n - `\"ReadWriteOnce\"` can be mounted in read/write mode to exactly 1 host\n - `\"ReadWriteOncePod\"` can be mounted in read/write mode to exactly 1 pod cannot be used in combination with other access modes"},
+    "volumeMode": {"enum": ["Block", "Filesystem"], "description": "\n\nPossible enum values:\n - `\"Block\"` means the volume will not be formatted with a filesystem and will remain a raw block device.\n - `\"Filesystem\"` means the volume will be or is formatted with a filesystem."}
+  },
+  "io.k8s.api.storage.v1beta1.StorageClass": {
+    "reclaimPolicy": {"enum": ["Delete", "Recycle", "Retain"], "description": "\n\nPossible enum values:\n - `\"Delete\"` means the volume will be deleted from Kubernetes on release from its claim. The volume plugin must support Deletion.\n - `\"Recycle\"` means the volume will be recycled back into the pool of unbound persistent volumes on release from its claim. The volume plugin must support Recycling.\n - `\"Retain\"` means the volume will be left in its current phase (Released) for manual reclamation by the administrator. The default policy is Retain."}
+  },
+  "io.k8s.api.storage.v1beta1.StorageHealthCondition": {
+    "status": {"enum": ["StorageDegraded", "StorageHealthUnknown", "StorageHealthy", "StorageUnreachable"], "description": "\n\nPossible enum values:\n - `\"StorageDegraded\"` indicates the storage backend is functioning with reduced capability.\n - `\"StorageHealthUnknown\"` indicates that the driver reported an unknown health status, or a status Kubernetes does not recognize. The storage subsystem should not be considered healthy.\n - `\"StorageHealthy\"` indicates that the storage backend is healthy as seen from this node.\n - `\"StorageUnreachable\"` indicates the storage backend is unreachable."},
+    "accessMode": {"enum": ["ReadOnlyMany", "ReadWriteMany", "ReadWriteOnce", "ReadWriteOncePod"], "description": "\n\nPossible enum values:\n - `\"ReadOnlyMany\"` can be mounted in read-only mode to many hosts\n - `\"ReadWriteMany\"` can be mounted in read/write mode to many hosts\n - `\"ReadWriteOnce\"` can be mounted in read/write mode to exactly 1 host\n - `\"ReadWriteOncePod\"` can be mounted in read/write mode to exactly 1 pod cannot be used in combination with other access modes"},
+    "volumeMode": {"enum": ["Block", "Filesystem"], "description": "\n\nPossible enum values:\n - `\"Block\"` means the volume will not be formatted with a filesystem and will remain a raw block device.\n - `\"Filesystem\"` means the volume will be or is formatted with a filesystem."}
+  },
+  "io.k8s.apiextensions-api.pkg.apis.apiextensions.v1.ValidationRule": {
+    "reason": {"enum": ["FieldValueDuplicate", "FieldValueForbidden", "FieldValueInvalid", "FieldValueRequired"], "description": "\n\nPossible enum values:\n - `\"FieldValueDuplicate\"` is used to report collisions of values that must be unique (e.g. unique IDs).\n - `\"FieldValueForbidden\"` is used to report valid (as per formatting rules) values which would be accepted under some conditions, but which are not permitted by the current conditions (such as security policy).\n - `\"FieldValueInvalid\"` is used to report malformed values (e.g. failed regex match, too long, out of bounds).\n - `\"FieldValueRequired\"` is used to report required values that are not provided (e.g. empty strings, null values, or empty arrays)."}
+  },
+  "io.k8s.apiextensions-api.pkg.apis.apiextensions.v1beta1.ValidationRule": {
+    "reason": {"enum": ["FieldValueDuplicate", "FieldValueForbidden", "FieldValueInvalid", "FieldValueRequired"], "description": "\n\nPossible enum values:\n - `\"FieldValueDuplicate\"` is used to report collisions of values that must be unique (e.g. unique IDs).\n - `\"FieldValueForbidden\"` is used to report valid (as per formatting rules) values which would be accepted under some conditions, but which are not permitted by the current conditions (such as security policy).\n - `\"FieldValueInvalid\"` is used to report malformed values (e.g. failed regex match, too long, out of bounds).\n - `\"FieldValueRequired\"` is used to report required values that are not provided (e.g. empty strings, null values, or empty arrays)."}
+  }
+}

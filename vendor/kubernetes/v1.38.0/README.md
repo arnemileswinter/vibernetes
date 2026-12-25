@@ -11,6 +11,7 @@ are generated from, and its test fixtures.
 | `discovery/` | `api/discovery/` | Discovery documents: resources, verbs, short names, categories |
 | `proto/` | `staging/src/` | `generated.proto` of `k8s.io/api`, `k8s.io/apimachinery`, `k8s.io/apiextensions-api`, `k8s.io/kube-aggregator`, under their import paths |
 | `proto-optional.txt` | derived from `staging/src/**/generated.pb.go` with [`../proto-optional.awk`](../proto-optional.awk) | Per protobuf message, the numbers of the fields the Go marshaller writes only when set |
+| `openapi-enums.json` | derived from `zz_generated.openapi.go` of `pkg/generated/openapi/` and `staging/src/k8s.io/apiextensions-apiserver/pkg/generated/openapi/` with [`../openapi-enums.awk`](../openapi-enums.awk) | The enumerations an API server publishes and the documents in `openapi-v3/` leave out |
 | `testdata/` | `staging/src/k8s.io/api/testdata/HEAD/`, `staging/src/k8s.io/apiextensions-apiserver/pkg/apis/testdata/HEAD/` | One serialised object per kind and version, as JSON and protobuf, for the kinds the OpenAPI documents describe |
 
 The OpenAPI v2 document (`api/openapi-spec/swagger.json`) is not vendored: the

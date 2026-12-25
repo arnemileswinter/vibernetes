@@ -33,6 +33,10 @@
           # crate carries, pinned by Cargo.lock, as cargo does outside nix; it
           # also links statically, which the musl variant needs.
           postConfigure = "export AWS_LC_SYS_USE_SYSTEM=0";
+          env = {
+            V8S_VERSION = version;
+            V8S_COMMIT = self.shortRev or self.dirtyShortRev or "unknown";
+          };
           # Tests run in checks.package, not on every install.
           doCheck = false;
           meta = {

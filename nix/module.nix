@@ -74,7 +74,7 @@ in
       '';
     };
 
-    server = lib.mkOption {
+    serverUrl = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
       example = "https://192.168.1.10:6443";
@@ -179,6 +179,30 @@ in
       description = "TCP port the servers of a control plane with several members reach each other on.";
     };
 
+    controlPlanePeers = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [
+        "192.168.1.11"
+        "192.168.1.12"
+      ];
+      description = ''
+        Addresses of the other servers of the control plane. With openFirewall,
+        clusterPort is open to these only; empty, it is open to every address
+        that does not come from a pod.
+      '';
+    };
+
+    podHostPorts = lib.mkOption {
+      type = lib.types.listOf lib.types.port;
+      default = [ ];
+      description = ''
+        TCP ports of services on this machine itself that pods may reach, next
+        to the Kubernetes API and the node ports. With openFirewall, pods reach
+        nothing else on the host.
+      '';
+    };
+
     openFirewall = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -186,14 +210,17 @@ in
         Open what a node needs in the NixOS firewall:
 
         - UDP wireguardPort (51820): the mesh between the nodes
-        - TCP 10250: the kubelet API
+        - TCP 10250: the kubelet API, not from pods
         - TCP and UDP nodePortRange (30000-32767): NodePort services and
           their health checks
         - on a server, TCP 6443: the Kubernetes API
         - on a server, TCP clusterPort (6444): the other servers of the
-          control plane
+          control plane, see controlPlanePeers; not from pods
 
-        and traffic from and to pods on the pod interfaces.
+        Pods are forwarded freely. On the host itself they reach the API, the
+        node ports and podHostPorts. A pod's packets to another node carry its
+        own node's address once they leave through the uplink, so the kubelet
+        and the control plane rely on their certificates, not on this filter.
       '';
     };
 
@@ -208,9 +235,10 @@ in
         from = 30000;
         to = 32767;
       };
+      readOnly = true;
       description = ''
         The ports the API server gives to NodePort services and to their
-        health checks. Opened with openFirewall.
+        health checks; fixed in the binary. Opened with openFirewall.
       '';
     };
 
@@ -233,8 +261,8 @@ in
         message = "services.vibernetes.join needs joinTokenFile.";
       }
       {
-        assertion = cfg.role != "agent" || (cfg.server != null && cfg.tokenFile != null);
-        message = "services.vibernetes: role agent needs server and tokenFile.";
+        assertion = cfg.role != "agent" || (cfg.serverUrl != null && cfg.tokenFile != null);
+        message = "services.vibernetes: role agent needs serverUrl and tokenFile.";
       }
       {
         assertion =
@@ -251,8 +279,8 @@ in
         message = "services.vibernetes: clusterInit, join, joinTokenFile, advertiseAddress, tlsSans, disableCoredns and corednsImage are for role server.";
       }
       {
-        assertion = cfg.role == "agent" || (cfg.server == null && cfg.caCertHash == null);
-        message = "services.vibernetes: server and caCertHash are for role agent.";
+        assertion = cfg.role == "agent" || (cfg.serverUrl == null && cfg.caCertHash == null);
+        message = "services.vibernetes: serverUrl and caCertHash are for role agent.";
       }
       {
         assertion = cfg.nodeIp == null || !(lib.hasPrefix "127." cfg.nodeIp || cfg.nodeIp == "::1");
@@ -263,6 +291,8 @@ in
         message = "services.vibernetes.wireguardPort: the server role has no flag for the mesh port yet and listens on 51820.";
       }
     ];
+
+    environment.systemPackages = [ cfg.package ];
 
     systemd.tmpfiles.rules = [
       "d ${cfg.dataDir} 0700 root root -"
@@ -285,30 +315,72 @@ in
       "vm.overcommit_memory" = 1;
     };
 
-    networking.firewall = lib.mkIf cfg.openFirewall {
-      allowedUDPPorts = [ cfg.wireguardPort ];
-      allowedTCPPorts = [
-        10250
-      ]
-      ++ lib.optionals (cfg.role == "server") [
-        6443
-        cfg.clusterPort
-      ];
-      # A node port with endpoints is forwarded and never meets the input rules;
-      # these admit the health check ports, which the agent itself listens on, and
-      # let a node port without endpoints be refused instead of dropped.
-      allowedTCPPortRanges = [ cfg.nodePortRange ];
-      allowedUDPPortRanges = [ cfg.nodePortRange ];
-      # Pods reach the node (DNS, the API, host ports) through their veth, and
-      # pods of other nodes through the mesh interface.
-      trustedInterfaces = podInterfaces;
-      # Only read when the firewall filters forwarded packets, which needs the
-      # nftables backend. Forwarded host ports are accepted there already.
-      extraForwardRules = ''
-        iifname { ${podInterfaceSet} } accept comment "from pods"
-        oifname { ${podInterfaceSet} } accept comment "to pods"
-      '';
-    };
+    networking.firewall = lib.mkIf cfg.openFirewall (
+      {
+        allowedUDPPorts = [ cfg.wireguardPort ];
+        allowedTCPPorts = lib.optional (cfg.role == "server") 6443;
+        # A node port with endpoints is forwarded and never meets the input rules;
+        # these admit the health check ports, which the agent itself listens on, and
+        # let a node port without endpoints be refused instead of dropped.
+        allowedTCPPortRanges = [ cfg.nodePortRange ];
+        allowedUDPPortRanges = [ cfg.nodePortRange ];
+        # Pods reach the node through their veth, pods of other nodes through
+        # the mesh interface.
+        interfaces = lib.genAttrs podInterfaces (_: {
+          allowedTCPPorts = cfg.podHostPorts;
+        });
+      }
+      // (
+        if config.networking.nftables.enable then
+          {
+            extraInputRules = ''
+              iifname != { ${podInterfaceSet} } tcp dport 10250 accept comment "kubelet"
+            ''
+            + lib.optionalString (cfg.role == "server") (
+              if cfg.controlPlanePeers == [ ] then
+                ''
+                  iifname != { ${podInterfaceSet} } tcp dport ${toString cfg.clusterPort} accept comment "control plane"
+                ''
+              else
+                lib.concatMapStrings (peer: ''
+                  iifname != { ${podInterfaceSet} } ${
+                    if lib.hasInfix ":" peer then "ip6" else "ip"
+                  } saddr ${peer} tcp dport ${toString cfg.clusterPort} accept comment "control plane"
+                '') cfg.controlPlanePeers
+            );
+          }
+        else
+          {
+            # Runs after the rules for the allowed ports and before the final refusal.
+            extraCommands = ''
+              ${lib.concatMapStrings (name: ''
+                ip46tables -A nixos-fw -i ${name} -p tcp -m multiport --dports 10250,${toString cfg.clusterPort} -j nixos-fw-refuse
+              '') podInterfaces}
+              ip46tables -A nixos-fw -p tcp --dport 10250 -j nixos-fw-accept
+            ''
+            + lib.optionalString (cfg.role == "server") (
+              if cfg.controlPlanePeers == [ ] then
+                ''
+                  ip46tables -A nixos-fw -p tcp --dport ${toString cfg.clusterPort} -j nixos-fw-accept
+                ''
+              else
+                lib.concatMapStrings (peer: ''
+                  ${
+                    if lib.hasInfix ":" peer then "ip6tables" else "iptables"
+                  } -A nixos-fw -s ${peer} -p tcp --dport ${toString cfg.clusterPort} -j nixos-fw-accept
+                '') cfg.controlPlanePeers
+            );
+          }
+      )
+      // {
+        # Only read when the firewall filters forwarded packets, which needs the
+        # nftables backend. Forwarded host ports are accepted there already.
+        extraForwardRules = ''
+          iifname { ${podInterfaceSet} } accept comment "from pods"
+          oifname { ${podInterfaceSet} } accept comment "to pods"
+        '';
+      }
+    );
 
     # Both roles run a node agent, which drives containerd over CRI. The agent
     # writes the CNI configuration into cniConfDir once it knows its pod CIDR.
@@ -356,6 +428,7 @@ in
             (lib.getExe cfg.package)
             cfg.role
           ]
+          ++ [ "--data-dir=${cfg.dataDir}" ]
           ++ flag "node-ip" cfg.nodeIp
           ++ flag "token-file" cfg.tokenFile
           ++ flag "cluster-dns" cfg.clusterDns
@@ -371,7 +444,7 @@ in
           )
           ++ lib.optionals (cfg.role == "agent") (
             [ "--wireguard-port=${toString cfg.wireguardPort}" ]
-            ++ flag "server" cfg.server
+            ++ flag "server" cfg.serverUrl
             ++ flag "ca-cert-hash" cfg.caCertHash
           )
           ++ cfg.extraFlags

@@ -61,10 +61,10 @@ let
         };
       };
 
-      networking.firewall.enable = false;
+      # The dev loop runs suites whose pods listen on arbitrary host ports.
+      networking.firewall.enable = !dev;
 
       environment.systemPackages = [
-        config.services.vibernetes.package
         pkgs.cri-tools
         pkgs.jq
         pkgs.nftables
@@ -109,7 +109,7 @@ in
       imports = [ node ];
       services.vibernetes = {
         role = "agent";
-        server = "https://server:6443";
+        serverUrl = "https://server:6443";
         nodeIp = config.networking.primaryIPAddress;
         tokenFile = joinToken;
       };

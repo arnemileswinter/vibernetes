@@ -27,6 +27,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use serde_json::Value;
 use v8s_api::client::DeleteOptions;
+use v8s_api::contain::contained;
 use v8s_api::ident::{GroupResource, GroupVersionKind, GroupVersionResource, ResourceScope};
 use v8s_api::schema::OwnedSchema;
 use v8s_api::status::Status;
@@ -250,6 +251,10 @@ impl CustomResources {
         self
     }
 
+    fn served(&self) -> MutexGuard<'_, HashMap<String, Served>> {
+        self.served.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn retries(&self) -> MutexGuard<'_, Retries> {
         self.retries.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -318,7 +323,8 @@ impl CustomResources {
         listed.items.iter().map(Loaded::parse).collect()
     }
 
-    /// A pass; returns the definitions that failed and why.
+    /// A pass; returns the definitions that failed and why. A definition whose handling
+    /// panics is one that failed: the others are served all the same.
     async fn pass(&self) -> Vec<(String, Status)> {
         let mut loaded = match self.load() {
             Ok(loaded) => loaded,
@@ -363,11 +369,17 @@ impl CustomResources {
                     .iter()
                     .any(|f| f == CLEANUP_FINALIZER)
             {
-                self.register(&item);
+                let registered = self.try_register(&item).await;
                 if waits {
                     continue;
                 }
-                let done = self.finalize(&mut item).await;
+                // Instances that no catalog entry leads to would stay behind.
+                let done = match registered {
+                    Ok(()) => contained(self.finalize(&mut item))
+                        .await
+                        .unwrap_or_else(|panicked| Err(Status::internal_error(panicked))),
+                    Err(status) => Err(status),
+                };
                 let revision = &item.crd.metadata.resource_version;
                 match done {
                     Ok(true) => self.retries().settled(&name),
@@ -379,15 +391,21 @@ impl CustomResources {
                 }
                 continue;
             }
-            if deleting {
-                self.retries().settled(&name);
-            } else if !waits {
+            let mut outcome = Ok(());
+            if !deleting && !waits {
                 let names = used.entry(item.crd.spec.group.clone()).or_default();
-                match self.update_status(&item, names).await {
-                    Ok(updated) => {
-                        self.retries().settled(&name);
-                        item = updated.unwrap_or(item);
-                    }
+                match contained(self.update_status(&item, names))
+                    .await
+                    .unwrap_or_else(|panicked| Err(Status::internal_error(panicked)))
+                {
+                    Ok(updated) => item = updated.unwrap_or(item),
+                    Err(status) => outcome = Err(status),
+                }
+            }
+            let outcome = outcome.and(self.try_register(&item).await);
+            if deleting || !waits {
+                match outcome {
+                    Ok(()) => self.retries().settled(&name),
                     Err(status) => {
                         self.retries()
                             .failed(&name, &item.crd.metadata.resource_version);
@@ -395,15 +413,20 @@ impl CustomResources {
                     }
                 }
             }
-            self.register(&item);
-            kept.push(item);
+            // What could not be registered is not announced either.
+            if self.served().contains_key(&item.crd.metadata.name) {
+                kept.push(item);
+            }
         }
         self.retain(&present);
         self.retries().retain(&present);
 
         let mut publisher = publish::Publisher::default();
         for item in kept.iter().filter(|item| publishes(&item.crd)) {
-            publisher.add(&item.crd);
+            if let Err(panicked) = contained(async { publisher.add(&item.crd) }).await {
+                let name = item.crd.metadata.name.clone();
+                failed.push((name, Status::internal_error(panicked)));
+            }
         }
         let published = publisher.finish();
         let mut current = self
@@ -604,10 +627,18 @@ impl CustomResources {
         })
     }
 
+    /// Registers what the definition defines. On an error what was registered for it
+    /// before is served on.
+    async fn try_register(&self, item: &Loaded) -> Result<(), Status> {
+        contained(async { self.register(item) })
+            .await
+            .map_err(Status::internal_error)
+    }
+
     fn register(&self, item: &Loaded) {
         let crd = &item.crd;
         let name = &crd.metadata.name;
-        let mut served = self.served.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut served = self.served();
         if served
             .get(name)
             .is_some_and(|s| s.resource_version == crd.metadata.resource_version)
@@ -646,7 +677,7 @@ impl CustomResources {
 
     /// Stops serving what no longer has a definition.
     fn retain(&self, present: &[String]) {
-        let mut served = self.served.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut served = self.served();
         served.retain(|name, entry| {
             let keep = present.contains(name);
             if !keep {

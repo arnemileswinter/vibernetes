@@ -1829,6 +1829,68 @@ async fn a_converter_translates_between_versions() {
     assert_eq!(renaming.calls.lock().unwrap().len(), calls + 1);
 }
 
+/// Breaks at the definition of gears for as long as it is told to.
+struct Breaking(Arc<AtomicBool>);
+
+impl Converters for Breaking {
+    fn converter(&self, definition: &str, _conversion: &Value) -> Arc<dyn Converter> {
+        let breaks = definition == "gears.example.com" && self.0.load(Ordering::Relaxed);
+        assert!(!breaks, "no converter for {definition}");
+        Arc::new(NoConverter)
+    }
+}
+
+#[tokio::test]
+async fn a_definition_that_panics_fails_alone_until_it_no_longer_does() {
+    let mut f = fixture().await;
+    let breaks = Arc::new(AtomicBool::new(true));
+    f.extensions = CustomResources::new(f.registry.clone())
+        .with_converters(Arc::new(Breaking(Arc::clone(&breaks))));
+    let webhook = json!({"strategy": "Webhook", "webhook": {
+        "clientConfig": {"url": "https://example.com/convert"},
+        "conversionReviewVersions": ["v1"],
+    }});
+    let scope = ResourceScope::all(definitions());
+    // First in the order of the pass, so that the other one comes after the panic.
+    f.create(&scope, &two_versions(&webhook)).await.unwrap();
+    let mut later = widgets_crd();
+    later["metadata"]["name"] = "widgets.example.org".into();
+    later["spec"]["group"] = "example.org".into();
+    f.create(&scope, &later).await.unwrap();
+
+    let failed = f.extensions.pass().await;
+    let [(name, status)] = failed.as_slice() else {
+        panic!("one definition fails: {failed:?}");
+    };
+    assert_eq!(name, "gears.example.com");
+    assert!(
+        status
+            .message
+            .contains("no converter for gears.example.com"),
+        "{status}"
+    );
+    let served = GroupVersionResource::new("example.org", "v1", "widgets");
+    assert!(f.registry.resource(&served).is_ok());
+    assert!(f.registry.resource(&gears("v1").gvr).is_err());
+    let published = f.extensions.published();
+    assert!(published.group("example.org").is_some());
+    assert!(published.group("example.com").is_none());
+    assert!(f.extensions.loaded().check().is_ok());
+
+    breaks.store(false, Ordering::Relaxed);
+    f.extensions.sync().await.unwrap();
+    assert!(f.registry.resource(&gears("v1").gvr).is_ok());
+
+    // A change that breaks it leaves what was served before.
+    breaks.store(true, Ordering::Relaxed);
+    let target = Fixture::definition("gears.example.com");
+    let mut changed = f.get(&target);
+    changed["spec"]["names"]["shortNames"] = json!(["gr"]);
+    f.update(&target, &changed).await.unwrap();
+    assert_eq!(f.extensions.pass().await.len(), 1);
+    assert!(f.registry.resource(&gears("v1").gvr).is_ok());
+}
+
 #[tokio::test]
 async fn fields_of_the_served_version_select_among_converted_objects() {
     let mut f = fixture().await;

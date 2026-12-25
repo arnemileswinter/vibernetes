@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::Config;
 use crate::cri::{GrpcRuntime, Runtime};
 use crate::network::NetworkConfig;
-use crate::pod::runtime_pod::is_pod_uid;
+use crate::pod::runtime_pod::{is_generated_uid, is_pod_uid};
 use crate::slices::Slices;
 use crate::sys::{self, Place};
 
@@ -66,10 +66,20 @@ async fn remove_pods<R: Runtime>(runtime: &R, report: &mut TeardownReport) {
     }
 }
 
+/// What tells the uid of a pod from other names in `dir`. What a link leads to may hold the
+/// files of others too, and there only a uid that was made as one counts.
+fn uids_in(dir: &Path) -> fn(&str) -> bool {
+    if std::fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_symlink()) {
+        is_generated_uid
+    } else {
+        is_pod_uid
+    }
+}
+
 /// Whether the entry of the log directory is what the node made for a pod.
-fn holds_pod_logs(name: &str) -> bool {
+fn holds_pod_logs(name: &str, is_uid: fn(&str) -> bool) -> bool {
     let parts: Vec<&str> = name.split('_').collect();
-    matches!(parts[..], [_, _, uid] if is_pod_uid(uid))
+    matches!(parts[..], [_, _, uid] if is_uid(uid))
 }
 
 /// Removes the logs of the pods, and their directory when nothing else is in it. A log
@@ -85,9 +95,13 @@ fn remove_pod_logs(logs_dir: &Path, report: &mut TeardownReport) {
         }
         Ok(entries) => entries,
     };
+    let is_uid = uids_in(logs_dir);
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if !name.to_str().is_some_and(holds_pod_logs) {
+        let is_pods = name
+            .to_str()
+            .is_some_and(|name| holds_pod_logs(name, is_uid));
+        if !is_pods {
             continue;
         }
         if let Err(error) = Place::new(logs_dir, &name).and_then(|logs| logs.remove_tree()) {
@@ -101,14 +115,16 @@ fn remove_pod_logs(logs_dir: &Path, report: &mut TeardownReport) {
 /// Unmounts the volumes of pods and plugins by the names the node gives them: the
 /// directories they are in may be links, and then not all that is there is the node's.
 fn unmount_volumes(root_dir: &Path) -> std::io::Result<()> {
-    let pods = match std::fs::read_dir(root_dir.join("pods")) {
+    let pods_dir = root_dir.join("pods");
+    let is_uid = uids_in(&pods_dir);
+    let pods = match std::fs::read_dir(&pods_dir) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         pods => Some(pods?),
     };
     for pod in pods.into_iter().flatten() {
         let pod = pod?;
         let name = pod.file_name();
-        if pod.file_type()?.is_dir() && name.to_str().is_some_and(is_pod_uid) {
+        if pod.file_type()?.is_dir() && name.to_str().is_some_and(is_uid) {
             let pod = Place::new(root_dir, "pods")?.join(name)?;
             for volumes in ["volume-subpaths", "volumes"] {
                 pod.join(volumes)?.unmount_below()?;
@@ -215,11 +231,17 @@ mod tests {
         let base = std::env::temp_dir().join(format!("v8s-teardown-logs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let elsewhere = base.join("elsewhere");
-        std::fs::create_dir_all(elsewhere.join("ns_web_uid-1/c")).unwrap();
+        let web = "ns_web_067798be-454e-4be4-9047-1aa06aea63f7";
+        std::fs::create_dir_all(elsewhere.join(web).join("c")).unwrap();
+        std::fs::create_dir_all(elsewhere.join("customer_db_backup")).unwrap();
         std::fs::create_dir_all(elsewhere.join("conf")).unwrap();
         std::fs::write(elsewhere.join("conf/file"), "x").unwrap();
         std::fs::write(elsewhere.join("some_file"), "x").unwrap();
-        std::os::unix::fs::symlink("conf", elsewhere.join("ns_web_uid-2")).unwrap();
+        std::os::unix::fs::symlink(
+            "conf",
+            elsewhere.join("ns_static_4cf8db2d06c07d701a51e59b25b2c16c"),
+        )
+        .unwrap();
         // What a container can put in the place of the directory.
         let logs = base.join("logs");
         std::os::unix::fs::symlink(&elsewhere, &logs).unwrap();
@@ -232,8 +254,15 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         left.sort();
-        assert_eq!(left, ["conf", "some_file"]);
+        assert_eq!(left, ["conf", "customer_db_backup", "some_file"]);
         assert!(elsewhere.join("conf/file").exists());
+
+        // The node's own directory: a manifest may give its pod another uid.
+        let own = base.join("own");
+        std::fs::create_dir_all(own.join("ns_static_fixed")).unwrap();
+        remove_pod_logs(&own, &mut report);
+        assert_eq!(report, TeardownReport::default());
+        assert!(!own.exists());
         std::fs::remove_dir_all(base).unwrap();
     }
 

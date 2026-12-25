@@ -360,6 +360,16 @@ pub(crate) fn is_pod_uid(uid: &str) -> bool {
         && uid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// Whether `uid` is one the API server or the node itself makes: a UUID, or the 32
+/// hexadecimal digits of a static pod. Where others keep files too, nothing less says that
+/// a name is a pod's.
+pub(crate) fn is_generated_uid(uid: &str) -> bool {
+    let is_hex = |part: &str| part.bytes().all(|b| b.is_ascii_hexdigit());
+    let parts: Vec<&str> = uid.split('-').collect();
+    let lengths: Vec<usize> = parts.iter().map(|part| part.len()).collect();
+    matches!(lengths[..], [32] | [8, 4, 4, 4, 12]) && parts.into_iter().all(is_hex)
+}
+
 pub(crate) fn name(pod: &Pod) -> &str {
     pod.metadata.name.as_deref().unwrap_or_default()
 }
@@ -376,6 +386,23 @@ pub(crate) fn describe(pod: &Pod) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uids_that_were_made_are_told_from_other_names() {
+        for (uid, generated) in [
+            ("067798be-454e-4be4-9047-1aa06aea63f7", true),
+            ("4cf8db2d06c07d701a51e59b25b2c16c", true),
+            ("nextcloud", false),
+            ("backup", false),
+            ("", false),
+            ("4cf8db2d06c07d701a51e59b25b2c16", false),
+            ("4cf8db2d06c07d701a51e59b25b2c16z", false),
+            ("067798be-454e-4be4-90471-aa06aea63f7", false),
+        ] {
+            assert_eq!(is_generated_uid(uid), generated, "{uid}");
+            assert!(!generated || is_pod_uid(uid));
+        }
+    }
 
     #[test]
     fn hash_covers_name_and_image_only() {

@@ -29,7 +29,9 @@ use super::preemption;
 use super::publish;
 use super::resize::{self, feasibility};
 use super::resources::{QosClass, qos_class};
-use super::runtime_pod::{self, POD_UID_LABEL, describe, is_pod_uid, name, namespace, uid};
+use super::runtime_pod::{
+    self, POD_UID_LABEL, describe, is_generated_uid, is_pod_uid, name, namespace, uid,
+};
 use super::security::wants_strict_groups;
 use super::static_pods::{self, Manifests, StaticPod};
 use super::sync::{ORPHAN_GRACE_SECONDS, Syncer};
@@ -1034,14 +1036,16 @@ impl<R: Runtime> PodManager<R> {
             }
         }
         let pods_dir = syncer.config.root_dir.join("pods");
+        // What a link leads to may hold the files of others too.
         let is_strange = sys::is_behind_link(&pods_dir);
+        let is_of_pod = |name: &str| is_generated_uid(name) && is_pod_dir(&pods_dir.join(name));
         let on_disk = std::fs::read_dir(&pods_dir)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|entry| entry.file_name().into_string().ok())
             .filter(|name| is_pod_uid(name))
-            .filter(|name| !is_strange || is_pod_dir(&pods_dir.join(name)));
+            .filter(|name| !is_strange || is_of_pod(name));
         for uid in on_disk {
             seen.entry(uid).or_default();
         }

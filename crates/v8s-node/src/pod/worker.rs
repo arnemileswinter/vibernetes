@@ -513,6 +513,13 @@ impl<R: Runtime> Worker<R> {
         let mut settled = false;
         match self.phase {
             Phase::Syncing => {
+                tokio::select! {
+                    biased;
+                    () = told_to_stop(self.updates.clone(), &shared.pods, pod_uid) => {
+                        return Next::Again;
+                    }
+                    () = std::future::ready(()) => {}
+                }
                 let mounted = Notify::new();
                 if may_be_abandoned(pod) {
                     mounted.notify_one();

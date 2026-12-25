@@ -15,7 +15,7 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use k8s_openapi::api::certificates::v1::PodCertificateRequest;
 use k8s_openapi::api::core::v1::{Pod, PodCertificateProjection};
-use serde_json::json;
+use serde_json::{Value, json};
 use v8s_api::client::{Client, WriteOptions};
 use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::status::Status;
@@ -150,6 +150,21 @@ fn key_type(name: &str) -> Result<RequestKeyType, PodCertificateError> {
 }
 
 /// The certificates of `chain` without headers or anything between them.
+/// The object without the fields that have no value: an optional field is left out,
+/// never sent as `null`.
+fn without_absent(value: Value) -> Value {
+    match value {
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .filter(|(_, value)| !value.is_null())
+                .map(|(name, value)| (name, without_absent(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 fn clean_chain(chain: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for certificate in pem::blocks(chain) {
@@ -253,6 +268,7 @@ impl PodCertificates {
                 "unverifiedUserAnnotations": source.user_annotations,
             },
         });
+        let body = without_absent(body);
         let created = self
             .client
             .create(

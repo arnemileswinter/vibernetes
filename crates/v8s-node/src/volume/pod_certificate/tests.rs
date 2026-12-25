@@ -415,3 +415,13 @@ fn every_key_type_of_the_api_is_known() {
         assert!(known.contains(key_type), "{key_type}");
     }
 }
+
+#[test]
+fn absent_optional_fields_are_left_out_of_requests() {
+    let body = json!({"spec": {"signerName": "s", "maxExpirationSeconds": null,
+        "unverifiedUserAnnotations": null, "podName": "p"}, "status": null});
+    assert_eq!(
+        without_absent(body),
+        json!({"spec": {"signerName": "s", "podName": "p"}})
+    );
+}

@@ -678,7 +678,8 @@ def rotate_after_removal(c, w):
     c.wait("the restored server", lambda: c.ready(1))
     took = time.time() - began
     c.join(2, 3)
-    for name in ("sealing.key", "pki/ca.key", "pki/sa.key", "peer/ca.key", "peer/server.key"):
+    for name in ("sealing.key", "pki/server-ca.key", "pki/client-ca.key", "pki/front-proxy-ca.key", "pki/sa.key",
+                 "peer/ca.key", "peer/server.key"):
         if (c.dir(1) / name).read_bytes() == (stolen / name).read_bytes():
             raise Failed(f"{name} is the one the removed server holds")
     held = {pin_of(c.root, c.dir(n) / "peer/server.key")[:16] for n in (1, 2, 3)}

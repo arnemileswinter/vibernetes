@@ -116,7 +116,6 @@ pub fn entries<S>(crd: &Definition<S>, version: &Version<S>) -> Entries {
     let names = &crd.status.accepted_names;
     let group = crd.spec.group.as_str();
     let namespaced = crd.spec.scope == "Namespaced";
-    let storage = crd.storage_version().map_or("", |v| v.name.as_str());
     let verbs = verbs(crd);
 
     let mut resource = json!({
@@ -125,8 +124,11 @@ pub fn entries<S>(crd: &Definition<S>, version: &Version<S>) -> Entries {
         "namespaced": namespaced,
         "kind": names.kind,
         "verbs": verbs,
-        "storageVersionHash": storage_version_hash(group, storage, &names.kind),
     });
+    if let Some(storage) = crd.storage_version().filter(|version| version.served) {
+        resource["storageVersionHash"] =
+            storage_version_hash(group, &storage.name, &crd.spec.names.kind).into();
+    }
     let mut aggregated = json!({
         "resource": names.plural,
         "responseKind": {"group": group, "version": version.name, "kind": names.kind},
@@ -428,16 +430,16 @@ fn convert(schema: &Value, flavor: Flavor) -> Value {
         };
         if nullable(source.get("additionalProperties")) {
             out.remove("required");
-        } else if let Some(Value::Array(required)) = out.get_mut("required") {
-            let properties = source.get("properties");
+        } else if let Some(Value::Array(mut required)) = out.remove("required") {
+            let properties = out.get("properties");
             required.retain(|name| {
                 !nullable(
                     name.as_str()
                         .and_then(|n| properties.and_then(|p| p.get(n))),
                 )
             });
-            if required.is_empty() {
-                out.remove("required");
+            if !required.is_empty() {
+                out.insert("required".to_owned(), required.into());
             }
         }
     }
@@ -1074,6 +1076,27 @@ mod tests {
     }
 
     #[test]
+    fn a_storage_version_that_is_not_served_has_no_hash() {
+        let names = json!({"plural": "widgets", "singular": "widget", "kind": "Widget",
+            "listKind": "WidgetList"});
+        let version = |name: &str, served: bool, storage: bool| json!({"name": name, "served": served, "storage": storage});
+        let hash = |storage_served: bool| {
+            let crd: Definition = serde_json::from_value(json!({
+                "metadata": {"name": "widgets.example.com"},
+                "spec": {"group": "example.com", "scope": "Namespaced", "names": names,
+                    "versions": [version("v1", true, false), version("v2", storage_served, true)]},
+                "status": {"acceptedNames": names, "storedVersions": ["v2"]},
+            }))
+            .unwrap();
+            let entries = entries(&crd, &crd.spec.versions[0]);
+            entries.legacy[0].get("storageVersionHash").cloned()
+        };
+        let expected = storage_version_hash("example.com", "v2", "Widget");
+        assert_eq!(hash(true), Some(expected.into()));
+        assert_eq!(hash(false), None);
+    }
+
+    #[test]
     fn schemas_are_reduced_to_what_v2_can_say() {
         let schema = json!({
             "type": "object",
@@ -1083,6 +1106,9 @@ mod tests {
                 "n": {"type": "object", "nullable": true, "properties": {"x": {"type": "string"}}},
                 "p": {"type": "object", "x-kubernetes-preserve-unknown-fields": true,
                     "properties": {"x": {"type": "string"}}},
+                "k": {"type": "object", "x-kubernetes-preserve-unknown-fields": true,
+                    "required": ["x"],
+                    "properties": {"x": {"type": "string", "nullable": true}}},
                 "l": {"type": "array", "items": {"type": "string", "nullable": true}},
                 "q": {"x-kubernetes-int-or-string": true},
                 "e": {"type": "object", "x-kubernetes-embedded-resource": true,
@@ -1100,6 +1126,7 @@ mod tests {
                     "a": {"type": "string"},
                     "n": {},
                     "p": {"x-kubernetes-preserve-unknown-fields": true},
+                    "k": {"x-kubernetes-preserve-unknown-fields": true, "required": ["x"]},
                     "l": {"type": "array", "items": {}},
                     "q": {"x-kubernetes-int-or-string": true},
                     "e": {"x-kubernetes-embedded-resource": true,

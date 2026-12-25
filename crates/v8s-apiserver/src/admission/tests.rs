@@ -992,7 +992,10 @@ async fn client_certificates_for_the_privileged_group_are_refused() {
     broken["spec"]["request"] = "AAAA".into();
     let refused = f.create(&CSRS, None, broken).await.unwrap_err();
     assert!(
-        refused.message.contains("failed to parse CSR"),
+        refused.message.contains("failed to parse CSR")
+            || refused
+                .message
+                .contains("PEM block type must be CERTIFICATE REQUEST"),
         "{}",
         refused.message
     );

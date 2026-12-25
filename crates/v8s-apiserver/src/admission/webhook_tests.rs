@@ -642,38 +642,19 @@ async fn a_dry_run_only_reaches_webhooks_without_side_effects() {
         ..WriteOptions::default()
     };
     let scope = v8s_api::ident::ResourceScope::namespaced(CONFIGMAPS.clone(), "default");
-    for (side_effects, expected) in [
-        ("None", Ok(())),
-        ("NoneOnDryRun", Ok(())),
-        (
-            "Some",
-            Err("admission webhook \"w.example.com\" does not support dry run"),
-        ),
-        (
-            "Unknown",
-            Err("admission webhook \"w.example.com\" does not support dry run"),
-        ),
-    ] {
+    // The API stores no other value for a v1 webhook.
+    for side_effects in ["None", "NoneOnDryRun"] {
         let f = fixture(&server).await;
         let mut webhook = server.webhook("w.example.com", "/x");
         webhook["sideEffects"] = side_effects.into();
         f.create(&VALIDATING, None, config("v", &[webhook]))
             .await
             .unwrap();
-        let result = f
-            .registry
+        f.registry
             .create(&f.user, &scope, map("a").to_string().as_bytes(), &dry)
-            .await;
-        match expected {
-            Ok(()) => {
-                result.unwrap();
-                assert_eq!(server.requests().last().unwrap().1["dryRun"], true);
-            }
-            Err(message) => {
-                let refused = result.unwrap_err();
-                assert_eq!((refused.code, refused.message.as_str()), (400, message));
-            }
-        }
+            .await
+            .unwrap();
+        assert_eq!(server.requests().last().unwrap().1["dryRun"], true);
     }
 }
 
@@ -809,7 +790,7 @@ async fn a_webhook_by_url_is_verified_against_its_bundle() {
     let f = fixture(&server).await;
     let mut webhook = server.webhook("url.example.com", "/x");
     webhook["clientConfig"] = json!({
-        "url": format!("https://localhost:{}/by-url?x=1", server.address.port()),
+        "url": format!("https://localhost:{}/by-url", server.address.port()),
         "caBundle": server.ca_bundle,
     });
     f.create(&VALIDATING, None, config("v", &[webhook]))

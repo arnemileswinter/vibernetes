@@ -22,7 +22,7 @@ impl QuotaEvaluator for Counting {
         Ok(ResourceList::from([
             (format!("count/{}", resource.resource), "1".parse().unwrap()),
             (
-                "size".to_owned(),
+                "requests.storage".to_owned(),
                 size.parse().map_err(|_| "bad size".to_owned())?,
             ),
         ]))
@@ -37,7 +37,7 @@ impl QuotaEvaluator for Counting {
         let count = format!("count/{}", resource.resource);
         names
             .iter()
-            .filter(|name| **name == count || *name == "size")
+            .filter(|name| **name == count || *name == "requests.storage")
             .cloned()
             .collect()
     }
@@ -48,7 +48,9 @@ impl QuotaEvaluator for Counting {
         required: &[String],
         object: &Value,
     ) -> Result<(), String> {
-        if required.iter().any(|name| name == "size") && object["data"]["size"].is_null() {
+        if required.iter().any(|name| name == "requests.storage")
+            && object["data"]["size"].is_null()
+        {
             return Err("must specify size".to_owned());
         }
         Ok(())
@@ -100,14 +102,21 @@ fn sized(name: &str, size: &str) -> Value {
 
 #[tokio::test]
 async fn quota_is_charged_in_the_store_and_enforced() {
-    let hard = json!({"count/configmaps": "3", "size": "10"});
+    let hard = json!({"count/configmaps": "3", "requests.storage": "10"});
     // The namespace already holds kube-root-ca.crt or not; usage starts from what the
     // status says, as the usage controller would have written it.
-    let f = quota_fixture(hard, Some(json!({"count/configmaps": "0", "size": "0"}))).await;
+    let f = quota_fixture(
+        hard,
+        Some(json!({"count/configmaps": "0", "requests.storage": "0"})),
+    )
+    .await;
     f.create(&CONFIGMAPS, Some("default"), sized("a", "4"))
         .await
         .unwrap();
-    assert_eq!(used(&f), json!({"count/configmaps": "1", "size": "4"}));
+    assert_eq!(
+        used(&f),
+        json!({"count/configmaps": "1", "requests.storage": "4"})
+    );
 
     let refused = f
         .create(&CONFIGMAPS, Some("default"), sized("b", "7"))
@@ -116,10 +125,13 @@ async fn quota_is_charged_in_the_store_and_enforced() {
     assert_eq!(refused.code, 403);
     assert_eq!(
         refused.message,
-        "configmaps \"b\" is forbidden: exceeded quota: q, requested: size=7, used: size=4, \
-         limited: size=10"
+        "configmaps \"b\" is forbidden: exceeded quota: q, requested: requests.storage=7, used: requests.storage=4, \
+         limited: requests.storage=10"
     );
-    assert_eq!(used(&f), json!({"count/configmaps": "1", "size": "4"}));
+    assert_eq!(
+        used(&f),
+        json!({"count/configmaps": "1", "requests.storage": "4"})
+    );
 
     let refused = f
         .create(
@@ -139,13 +151,19 @@ async fn quota_is_charged_in_the_store_and_enforced() {
         .update(&CONFIGMAPS, Some("default"), sized("a", "6"))
         .await
         .unwrap();
-    assert_eq!(used(&f), json!({"count/configmaps": "1", "size": "6"}));
+    assert_eq!(
+        used(&f),
+        json!({"count/configmaps": "1", "requests.storage": "6"})
+    );
     let mut shrunk = grown;
     shrunk["data"]["size"] = "1".into();
     f.update(&CONFIGMAPS, Some("default"), shrunk)
         .await
         .unwrap();
-    assert_eq!(used(&f), json!({"count/configmaps": "1", "size": "6"}));
+    assert_eq!(
+        used(&f),
+        json!({"count/configmaps": "1", "requests.storage": "6"})
+    );
 
     // A dry run is checked but not charged.
     let scope = ResourceScope::namespaced(CONFIGMAPS.clone(), "default");
@@ -162,7 +180,10 @@ async fn quota_is_charged_in_the_store_and_enforced() {
         )
         .await
         .unwrap();
-    assert_eq!(used(&f), json!({"count/configmaps": "1", "size": "6"}));
+    assert_eq!(
+        used(&f),
+        json!({"count/configmaps": "1", "requests.storage": "6"})
+    );
     let refused = f
         .registry
         .create(

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{Container, LifecycleHandler, Pod, PodSpec};
+use k8s_openapi::api::core::v1::{Container, LifecycleHandler, ObjectReference, Pod, PodSpec};
 use k8s_openapi::api::node::v1::RuntimeClass;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -203,6 +203,7 @@ impl<R: Runtime> Syncer<R> {
     }
 
     /// Runs a lifecycle handler of `container`. A zero `timeout` is no limit for commands.
+    /// Events about the run go to `object`.
     async fn run_handler(
         &self,
         handler: &LifecycleHandler,
@@ -210,6 +211,7 @@ impl<R: Runtime> Syncer<R> {
         container_id: &str,
         pod_ips: &[String],
         timeout: Duration,
+        object: Option<&ObjectReference>,
     ) -> Result<(), String> {
         if let Some(exec) = &handler.exec {
             let command = exec.command.clone().unwrap_or_default();
@@ -237,15 +239,19 @@ impl<R: Runtime> Syncer<R> {
             } else {
                 timeout
             };
-            let result = action::http_get(
-                http,
-                &host,
-                port,
-                "kube-lifecycle/1.38",
-                self.tls.as_ref(),
-                timeout,
-            )
-            .await;
+            let (result, fell_back) =
+                action::hook_http_get(http, &host, port, self.tls.as_ref(), timeout).await;
+            if let Some(object) = object.filter(|_| fell_back) {
+                self.events.record(
+                    object,
+                    WARNING,
+                    "LifecycleHTTPFallback",
+                    format!(
+                        "request to HTTPS lifecycle hook {} got HTTP response, retry with HTTP succeeded",
+                        action::join_host_port(&host, port)
+                    ),
+                );
+            }
             return if result.success {
                 Ok(())
             } else {
@@ -322,9 +328,17 @@ impl<R: Runtime> Syncer<R> {
         {
             let started = Instant::now();
             let limit = Duration::from_secs(grace.unsigned_abs());
+            let object = pod.map(|pod| pod_reference(pod, Some(kind.field_path(&record.name))));
             let outcome = tokio::time::timeout(
                 limit,
-                self.run_handler(handler, container, &record.id, pod_ips, limit),
+                self.run_handler(
+                    handler,
+                    container,
+                    &record.id,
+                    pod_ips,
+                    limit,
+                    object.as_ref(),
+                ),
             )
             .await;
             if let (Ok(Err(error)), Some(pod)) = (&outcome, pod) {
@@ -918,7 +932,14 @@ impl<R: Runtime> Syncer<R> {
             // The hook has as long as it takes: the container counts as started only
             // once it returned.
             let outcome = self
-                .run_handler(handler, container, &id, &sandbox.pod_ips, Duration::ZERO)
+                .run_handler(
+                    handler,
+                    container,
+                    &id,
+                    &sandbox.pod_ips,
+                    Duration::ZERO,
+                    Some(&object),
+                )
                 .await;
             if let Err(message) = outcome {
                 self.events.record(

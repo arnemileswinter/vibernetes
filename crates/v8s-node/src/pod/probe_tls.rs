@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{Error, InvalidMessage};
 
-use super::action::{TlsConnecting, TlsConnector, TlsStream};
+use super::action::{HTTP_RESPONSE_TO_HTTPS, TlsConnecting, TlsConnector, TlsStream};
 
 pub(crate) struct ProbeTls(tokio_rustls::TlsConnector);
 
@@ -26,7 +27,23 @@ impl TlsConnector for ProbeTls {
                 Ok(name) => name,
                 Err(_) => ServerName::IpAddress(stream.peer_addr()?.ip().into()),
             };
-            let stream = self.0.connect(name, stream).await?;
+            let stream = self.0.connect(name, stream).await.map_err(|error| {
+                // What comes back is no TLS record at all: the answer of an HTTP server.
+                let plain = error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<Error>())
+                    .is_some_and(|inner| {
+                        matches!(
+                            inner,
+                            Error::InvalidMessage(InvalidMessage::InvalidContentType)
+                        )
+                    });
+                if plain {
+                    io::Error::other(HTTP_RESPONSE_TO_HTTPS)
+                } else {
+                    error
+                }
+            })?;
             Ok(Box::new(stream) as Box<dyn TlsStream>)
         })
     }

@@ -107,7 +107,7 @@ pub(crate) fn resolve_port(port: &IntOrString, container: &Container) -> Result<
         .ok_or_else(|| format!("invalid port number: {number}"))
 }
 
-fn join_host_port(host: &str, port: u16) -> String {
+pub(crate) fn join_host_port(host: &str, port: u16) -> String {
     if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -265,6 +265,37 @@ impl HttpTarget {
 
 /// Redirects followed before a probe gives up.
 const MAX_REDIRECTS: usize = 10;
+
+/// What an HTTPS request fails with when the server answers in plain HTTP.
+pub(crate) const HTTP_RESPONSE_TO_HTTPS: &str = "server gave HTTP response to HTTPS client";
+
+/// Sends the GET request of a lifecycle hook. An HTTPS request that an HTTP server
+/// answers is sent again over HTTP, without credentials; the flag tells that this is
+/// how the hook succeeded.
+pub(crate) async fn hook_http_get(
+    action: &HTTPGetAction,
+    host: &str,
+    port: u16,
+    tls: Option<&Arc<dyn TlsConnector>>,
+    timeout: Duration,
+) -> (ActionResult, bool) {
+    const USER_AGENT: &str = "kube-lifecycle/1.38";
+    let result = http_get(action, host, port, USER_AGENT, tls, timeout).await;
+    if result.success || !result.output.contains(HTTP_RESPONSE_TO_HTTPS) {
+        return (result, false);
+    }
+    let mut plain = action.clone();
+    plain.scheme = Some("HTTP".to_owned());
+    if let Some(headers) = plain.http_headers.as_mut() {
+        headers.retain(|header| !header.name.eq_ignore_ascii_case("authorization"));
+    }
+    let retried = http_get(&plain, host, port, USER_AGENT, None, timeout).await;
+    if retried.success {
+        (retried, true)
+    } else {
+        (result, false)
+    }
+}
 
 /// Sends the GET request of `action` to `host` (the pod's address unless the action names
 /// one). Success is a status from 200 to 399. Redirects are followed while they stay on
@@ -799,6 +830,63 @@ mod tests {
         let resolver = tokio_rustls::rustls::sign::SingleCertAndKey::from(certified);
         let config = v8s_crypto::tls::server_config(&trust, Arc::new(resolver)).unwrap();
         tokio_rustls::TlsAcceptor::from(Arc::new(config))
+    }
+
+    #[tokio::test]
+    async fn https_hooks_fall_back_to_http_for_an_http_server() {
+        let tls: Arc<dyn TlsConnector> = Arc::new(crate::pod::probe_tls::ProbeTls::new().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (requests, mut received) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = [0_u8; 1024];
+                let read = stream.read(&mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let answer = if request.starts_with("GET /hook ") {
+                    DONE
+                } else {
+                    "HTTP/1.1 400 Bad Request\r\n\r\n"
+                };
+                let _ = requests.send(request).await;
+                let _ = stream.write_all(answer.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let action = |path: &str| HTTPGetAction {
+            path: Some(path.to_owned()),
+            scheme: Some("HTTPS".to_owned()),
+            http_headers: Some(vec![
+                HTTPHeader {
+                    name: "Authorization".to_owned(),
+                    value: "secret".to_owned(),
+                },
+                HTTPHeader {
+                    name: "X-Kept".to_owned(),
+                    value: "yes".to_owned(),
+                },
+            ]),
+            ..HTTPGetAction::default()
+        };
+
+        let (result, fell_back) =
+            hook_http_get(&action("/hook"), "127.0.0.1", port, Some(&tls), TIMEOUT).await;
+        assert!(result.success && fell_back, "{}", result.output);
+        let mut plain = String::new();
+        while let Ok(request) = received.try_recv() {
+            plain = request;
+        }
+        assert!(plain.starts_with("GET /hook "), "{plain}");
+        assert!(plain.contains("X-Kept: yes") && !plain.contains("secret"));
+
+        let (result, fell_back) =
+            hook_http_get(&action("/other"), "127.0.0.1", port, Some(&tls), TIMEOUT).await;
+        assert!(!result.success && !fell_back);
+        assert!(
+            result.output.ends_with(HTTP_RESPONSE_TO_HTTPS),
+            "{}",
+            result.output
+        );
     }
 
     #[tokio::test]

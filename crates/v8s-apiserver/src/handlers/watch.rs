@@ -168,8 +168,9 @@ pub(super) fn respond(
     } else {
         rendering.output.media_type
     };
-    let deadline = Instant::now() + timeout;
-    tokio::spawn(pump(watch, rendering, sender, deadline, connection));
+    let now = Instant::now();
+    let until = now.checked_add(timeout).unwrap_or(now);
+    tokio::spawn(pump(watch, rendering, sender, until, connection));
     let mut response = Response::new(body::stream(receiver));
     response
         .headers_mut()

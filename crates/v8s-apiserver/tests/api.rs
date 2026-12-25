@@ -591,6 +591,20 @@ async fn watch_delivers_changes_in_order() {
 }
 
 #[tokio::test]
+async fn a_watch_timeout_beyond_any_deadline_is_clamped() {
+    let server = server().await;
+    let mut client = server.admin().await;
+    let mut watcher = server.admin().await;
+    let path = format!("{CONFIGMAPS}?watch=1&timeoutSeconds=9223372036854775807");
+    let response = watcher.send(Method::GET, &path, &[], "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        client.call(Method::GET, CONFIGMAPS, &[], "").await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn finalizers_gate_deletion() {
     let server = server().await;
     let mut client = server.admin().await;

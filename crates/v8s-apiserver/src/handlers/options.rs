@@ -235,6 +235,10 @@ mod tests {
         assert_eq!(query.flag("watch"), Some(true));
         assert_eq!(query.timeout_seconds().unwrap(), Some(7));
         assert_eq!(Query("limit=x").list().unwrap_err().code, 400);
+        assert_eq!(
+            Query("timeoutSeconds=9223372036854775807").timeout_seconds().unwrap(),
+            Some(i64::MAX.unsigned_abs())
+        );
     }
 
     #[test]

@@ -54,6 +54,9 @@ const TEXT: &str = "text/plain; charset=utf-8";
 /// A watch without `timeoutSeconds` ends after this long, plus up to as much again so
 /// that the watches of one client do not all end together.
 const WATCH_TIMEOUT: Duration = Duration::from_secs(1800);
+/// No watch lasts longer, whatever `timeoutSeconds` asks for: clients re-watch anyway,
+/// and a deadline has to stay representable.
+const MAX_WATCH_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 static WARNING: HeaderName = HeaderName::from_static("warning");
 
 pub struct Api {
@@ -363,7 +366,7 @@ fn write_options(parts: &Parts, query: Query<'_>, kind: &str) -> Result<WriteOpt
 
 fn watch_timeout(requested: Option<u64>) -> Duration {
     match requested {
-        Some(seconds) => Duration::from_secs(seconds),
+        Some(seconds) => Duration::from_secs(seconds.min(MAX_WATCH_TIMEOUT.as_secs())),
         None => {
             let spread = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

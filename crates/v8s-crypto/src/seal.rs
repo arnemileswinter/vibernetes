@@ -212,6 +212,12 @@ pub fn wrapped_key(envelope: &[u8]) -> Result<&[u8], SealError> {
     parse_wrapped(envelope).map(|(_, wrapped, _)| wrapped)
 }
 
+/// The id of the key an envelope of a [`Keyring`] was sealed with.
+#[must_use]
+pub fn key_id(envelope: &[u8]) -> Option<&str> {
+    std::str::from_utf8(Envelope::parse(envelope).ok()?.key_id).ok()
+}
+
 /// The algorithm id, the wrapped key, and the nonce with what follows it.
 fn parse_wrapped(envelope: &[u8]) -> Result<(&[u8], &[u8], &[u8]), SealError> {
     let (version, rest) = envelope.split_first().ok_or(SealError::Malformed)?;
@@ -486,6 +492,8 @@ mod tests {
         let named = Keyring::new(key("k1", 1)).seal(b"p", b"x").unwrap();
         assert_eq!(Sealed::of(&named), Some(Sealed::Named));
         assert_eq!(wrapped_key(&named), Err(SealError::Version));
+        assert_eq!(key_id(&named), Some("k1"));
+        assert_eq!(key_id(b"{}"), None);
         for clear in [&b""[..], b"{}", b"k8s\0", b"7"] {
             assert_eq!(Sealed::of(clear), None);
         }

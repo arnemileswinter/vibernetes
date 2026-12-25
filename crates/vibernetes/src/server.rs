@@ -22,6 +22,7 @@ use v8s_apiserver::crd::CustomResources;
 use v8s_apiserver::crd::webhook::WebhookConverters;
 use v8s_apiserver::discovery::Discovery;
 use v8s_apiserver::egress::{Direct, EndpointResolver};
+use v8s_apiserver::encryption::Rules;
 use v8s_apiserver::handlers::{Api, Encodings};
 use v8s_apiserver::health::{self, HealthChecks};
 use v8s_apiserver::inprocess::InProcess;
@@ -33,7 +34,6 @@ use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, Pki, PkiConfig, published, supplied
 use v8s_apiserver::registry::strategy::admissionregistration::set_expression_check;
 use v8s_apiserver::registry::{Registry, ServiceNetwork, Tokens};
 use v8s_apiserver::resource_metrics::{Kubelets, ResourceMetrics};
-use v8s_apiserver::sealer::KeyringSealer;
 use v8s_apiserver::serve::{Limits, serve};
 use v8s_apiserver::streaming::{Streaming, renewable_kubelet_client};
 use v8s_apiserver::tls::Tls;
@@ -717,7 +717,7 @@ pub(crate) fn store_config(dir: &Path) -> Result<Config, Error> {
 
 pub(crate) fn store_config_with(keyring: Keyring) -> Config {
     Registry::store_config(Config {
-        sealer: Some(Arc::new(KeyringSealer(keyring))),
+        sealer: Some(Arc::new(Rules::builtin(Arc::new(keyring)))),
         ..Config::default()
     })
 }

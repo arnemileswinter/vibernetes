@@ -255,16 +255,16 @@ async fn a_member_restored_from_a_backup_leads_a_new_cluster_with_the_old_state(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restore_with_new_keys_leaves_nothing_for_the_old_key_to_open() {
-    use v8s_apiserver::sealer::KeyringSealer;
+    use v8s_apiserver::encryption::Rules;
+    use v8s_apiserver::registry::Registry;
     use v8s_crypto::alg::Aead;
     use v8s_crypto::seal::{Keyring, SealingKey};
 
     fn sealing(keys: Keyring) -> Config {
-        Config {
-            sealer: Some(std::sync::Arc::new(KeyringSealer(keys))),
-            sealed_prefixes: vec![Bytes::from_static(b"/sealed/")],
+        Registry::store_config(Config {
+            sealer: Some(std::sync::Arc::new(Rules::builtin(keys.into()))),
             ..Config::default()
-        }
+        })
     }
     fn key(file: &Path) -> Keyring {
         let secret = std::fs::read(file).unwrap();
@@ -281,7 +281,7 @@ async fn a_restore_with_new_keys_leaves_nothing_for_the_old_key_to_open() {
     );
     let old_key = from.0.join("sealing.key");
     let store = at(&from.0.join("store.redb"), key(&old_key)).unwrap();
-    for (name, value) in [("/sealed/a", "secret"), ("/plain/b", "open")] {
+    for (name, value) in [("/core/secrets/a", "secret"), ("/plain/b", "open")] {
         let put = Op::Put {
             key: Bytes::from_static(name.as_bytes()),
             value: Bytes::from_static(value.as_bytes()),
@@ -348,7 +348,7 @@ async fn a_restore_with_new_keys_leaves_nothing_for_the_old_key_to_open() {
             )
         );
     }
-    assert_eq!(restored.get(b"/sealed/a").unwrap().bytes, "secret");
+    assert_eq!(restored.get(b"/core/secrets/a").unwrap().bytes, "secret");
     assert_eq!(restored.get(b"/plain/b").unwrap().bytes, "open");
     restored.shutdown().await;
     assert!(at(&rekeyed, key(&old_key)).is_err(), "the old key opens it");

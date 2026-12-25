@@ -116,13 +116,14 @@ impl Registry {
         }
     }
 
-    /// Adds the durability classes and sealed prefixes of the built-in resources to a
-    /// store configuration. The store must be opened with the result.
+    /// Adds the durability classes of the built-in resources to a store configuration, and
+    /// has its sealer decide about every object: see [`crate::encryption`]. The store must
+    /// be opened with the result.
     #[must_use]
     pub fn store_config(mut config: Config) -> Config {
         let catalog = Catalog::builtin();
         config.volatile_prefixes = catalog.prefixes(StorageClass::Volatile);
-        config.sealed_prefixes = catalog.prefixes(StorageClass::Sealed);
+        config.sealed_prefixes = vec![Bytes::from_static(b"/")];
         config
     }
 

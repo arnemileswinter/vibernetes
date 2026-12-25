@@ -596,15 +596,14 @@ async fn namespaces_terminate_through_finalize() {
 
 #[tokio::test]
 async fn a_write_that_changes_nothing_replaces_a_stale_envelope_once() {
-    use crate::sealer::KeyringSealer;
+    use crate::encryption::Rules;
     use v8s_crypto::alg::Aead;
     use v8s_crypto::seal::{Keyring, SealingKey};
 
     let key = |id, fill| SealingKey::new(id, Aead::XChaCha20Poly1305, &[fill; 32]).unwrap();
+    let sealer = |ring| std::sync::Arc::new(Rules::builtin(std::sync::Arc::new(ring)));
     let f = fixture_with(Config {
-        sealer: Some(std::sync::Arc::new(KeyringSealer(Keyring::new(key(
-            "a", 1,
-        ))))),
+        sealer: Some(sealer(Keyring::new(key("a", 1)))),
         ..Config::default()
     })
     .await;
@@ -618,15 +617,13 @@ async fn a_write_that_changes_nothing_replaces_a_stale_envelope_once() {
 
     let rotated = Keyring::new(key("b", 2)).with_retired(key("a", 1)).unwrap();
     let store = &f.registry.inner.store;
-    let sealer = std::sync::Arc::new(KeyringSealer(rotated));
-    assert_eq!(store.use_sealer(sealer).await.unwrap(), 1);
+    store.use_sealer(sealer(rotated)).await.unwrap();
+    assert!(store.is_stale(b"/core/secrets/default/s"));
     let written = f.update(&at, &created).await.unwrap();
     assert_ne!(version(&written), version(&created));
     let again = f.update(&at, &written).await.unwrap();
     assert_eq!(version(&again), version(&written));
-    // Nothing needs the former key any more.
-    let alone = std::sync::Arc::new(KeyringSealer(Keyring::new(key("b", 2))));
-    assert_eq!(store.use_sealer(alone).await.unwrap(), 0);
+    assert!(!store.is_stale(b"/core/secrets/default/s"));
 }
 
 #[tokio::test]

@@ -16,6 +16,7 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true
 miniz_oxide.workspace = true
+prost.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
@@ -23,6 +24,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
 tracing.workspace = true
 v8s-api = { path = "../v8s-api" }
 v8s-cel = { path = "../v8s-cel" }

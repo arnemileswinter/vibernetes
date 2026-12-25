@@ -128,10 +128,16 @@ pub(crate) async fn tcp(host: &str, port: u16, timeout: Duration) -> ActionResul
     }
 }
 
+struct HttpResponse {
+    code: u16,
+    location: Option<String>,
+    body: Vec<u8>,
+}
+
 async fn http_exchange(
     stream: &mut (dyn TlsStream + '_),
     request: &[u8],
-) -> io::Result<(u16, Vec<u8>)> {
+) -> io::Result<HttpResponse> {
     stream.write_all(request).await?;
     let mut response = Vec::new();
     let mut buffer = [0_u8; 4096];
@@ -148,24 +154,121 @@ async fn http_exchange(
         }
         response.extend_from_slice(&buffer[..read]);
     };
-    let status_line = response.split(|b| *b == b'\r').next().unwrap_or_default();
-    let code = std::str::from_utf8(status_line)
-        .ok()
+    let mut body = response.split_off(head_end.min(response.len()));
+    let head = String::from_utf8_lossy(&response);
+    let mut lines = head.split("\r\n");
+    let code = lines
+        .next()
         .and_then(|line| line.split(' ').nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| io::Error::other("malformed HTTP response"))?;
-    let mut body = response.split_off(head_end.min(response.len()));
+    let location = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("location"))
+        .map(|(_, value)| value.trim().to_owned());
     while body.len() < MAX_OUTPUT_BYTES {
         match stream.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(read) => body.extend_from_slice(&buffer[..read]),
         }
     }
-    Ok((code, body))
+    Ok(HttpResponse {
+        code,
+        location,
+        body,
+    })
 }
 
+/// Where one request of a probe goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpTarget {
+    https: bool,
+    host: String,
+    port: u16,
+    /// Path and query.
+    path: String,
+    /// The `Host` header when it is not the target's own address.
+    host_header: Option<String>,
+}
+
+impl HttpTarget {
+    fn url(&self) -> String {
+        let scheme = if self.https { "https" } else { "http" };
+        format!(
+            "{scheme}://{}{}",
+            join_host_port(&self.host, self.port),
+            self.path
+        )
+    }
+
+    /// The target a `Location` header of a response from this target names. `None` when
+    /// the location is no HTTP URL.
+    fn redirected(&self, location: &str) -> Option<Self> {
+        let location = location.split('#').next().unwrap_or_default();
+        let (https, rest) = if let Some(rest) = location.strip_prefix("//") {
+            (self.https, rest)
+        } else if let Some((scheme, rest)) = location.split_once("://") {
+            match scheme.to_ascii_lowercase().as_str() {
+                "http" => (false, rest),
+                "https" => (true, rest),
+                _ => return None,
+            }
+        } else {
+            let path = if location.starts_with('/') {
+                location.to_owned()
+            } else {
+                let directory = self.path.split('?').next().unwrap_or_default();
+                let directory = directory.rsplit_once('/').map_or("", |(dir, _)| dir);
+                format!("{directory}/{location}")
+            };
+            return Some(Self {
+                path,
+                ..self.clone()
+            });
+        };
+        let (authority, path) = match rest.find(['/', '?']) {
+            Some(at) => rest.split_at(at),
+            None => (rest, ""),
+        };
+        let authority = authority.rsplit('@').next().unwrap_or_default();
+        let (host, port) = match authority.strip_prefix('[') {
+            Some(bracketed) => {
+                let (host, after) = bracketed.split_once(']')?;
+                (host, after.strip_prefix(':'))
+            }
+            None => match authority.rsplit_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            },
+        };
+        let port = match port {
+            Some(port) if !port.is_empty() => port.parse().ok()?,
+            _ if https => 443,
+            _ => 80,
+        };
+        if host.is_empty() {
+            return None;
+        }
+        Some(Self {
+            https,
+            host: host.to_owned(),
+            port,
+            path: if path.starts_with('/') {
+                path.to_owned()
+            } else {
+                format!("/{path}")
+            },
+            host_header: None,
+        })
+    }
+}
+
+/// Redirects followed before a probe gives up.
+const MAX_REDIRECTS: usize = 10;
+
 /// Sends the GET request of `action` to `host` (the pod's address unless the action names
-/// one). Success is a status from 200 to 399.
+/// one). Success is a status from 200 to 399. Redirects are followed while they stay on
+/// the host of the first request; one that leads elsewhere ends the probe as a success.
 pub(crate) async fn http_get(
     action: &HTTPGetAction,
     host: &str,
@@ -183,12 +286,18 @@ pub(crate) async fn http_get(
         .scheme
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("https"));
-    let mut host_header = join_host_port(host, port);
+    let mut target = HttpTarget {
+        https,
+        host: host.to_owned(),
+        port,
+        path,
+        host_header: None,
+    };
     let mut headers = String::new();
     let (mut has_agent, mut has_accept) = (false, false);
     for header in action.http_headers.iter().flatten() {
         if header.name.eq_ignore_ascii_case("host") {
-            host_header.clone_from(&header.value);
+            target.host_header = Some(header.value.clone());
             continue;
         }
         has_agent |= header.name.eq_ignore_ascii_case("user-agent");
@@ -206,29 +315,75 @@ pub(crate) async fn http_get(
     if !has_accept {
         headers.push_str("Accept: */*\r\n");
     }
-    let request =
-        format!("GET {path} HTTP/1.1\r\nHost: {host_header}\r\n{headers}Connection: close\r\n\r\n");
-    let exchange = async {
-        let tcp = TcpStream::connect((host, port)).await?;
-        if https {
+    let exchange = async |target: &HttpTarget| {
+        let host_header = target
+            .host_header
+            .clone()
+            .unwrap_or_else(|| join_host_port(&target.host, target.port));
+        let request = format!(
+            "GET {} HTTP/1.1\r\nHost: {host_header}\r\n{headers}Connection: close\r\n\r\n",
+            target.path
+        );
+        let tcp = TcpStream::connect((target.host.as_str(), target.port)).await?;
+        if target.https {
             let connector = tls.ok_or_else(|| {
                 io::Error::other("this agent has no TLS connector for HTTPS requests")
             })?;
-            let mut stream = connector.connect(tcp, host).await?;
+            let mut stream = connector.connect(tcp, &target.host).await?;
             http_exchange(&mut *stream, request.as_bytes()).await
         } else {
             let mut stream = tcp;
             http_exchange(&mut stream, request.as_bytes()).await
         }
     };
-    let scheme = if https { "https" } else { "http" };
-    let url = format!("{scheme}://{}{path}", join_host_port(host, port));
-    match tokio::time::timeout(timeout, exchange).await {
-        Ok(Ok((code, body))) if (200..400).contains(&code) => ActionResult::success(truncate(body)),
-        Ok(Ok((code, _))) => {
-            ActionResult::failure(format!("HTTP probe failed with statuscode: {code}"))
+    let first_host = target.host.clone();
+    let url = target.url();
+    let probe = async {
+        let mut redirects = 0;
+        loop {
+            let response = match exchange(&target).await {
+                Ok(response) => response,
+                Err(error) => {
+                    return ActionResult::failure(format!("Get {:?}: {error}", target.url()));
+                }
+            };
+            let next = response
+                .location
+                .as_deref()
+                .filter(|_| matches!(response.code, 301 | 302 | 303 | 307 | 308))
+                .and_then(|location| target.redirected(location))
+                .filter(|next| next.host == first_host);
+            match next {
+                Some(_) if redirects == MAX_REDIRECTS => {
+                    return ActionResult::failure(format!(
+                        "Get {:?}: stopped after {MAX_REDIRECTS} redirects",
+                        target.url()
+                    ));
+                }
+                Some(next) => {
+                    redirects += 1;
+                    target = next;
+                }
+                None if (200..300).contains(&response.code) => {
+                    return ActionResult::success(truncate(response.body));
+                }
+                None if (300..400).contains(&response.code) => {
+                    return ActionResult::success(format!(
+                        "Probe terminated redirects, Response body: {}",
+                        truncate(response.body)
+                    ));
+                }
+                None => {
+                    return ActionResult::failure(format!(
+                        "HTTP probe failed with statuscode: {}",
+                        response.code
+                    ));
+                }
+            }
         }
-        Ok(Err(error)) => ActionResult::failure(format!("Get {url:?}: {error}")),
+    };
+    match tokio::time::timeout(timeout, probe).await {
+        Ok(result) => result,
         Err(_) => ActionResult::failure(format!(
             "Get {url:?}: context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
         )),
@@ -332,7 +487,11 @@ mod tests {
     async fn http_status_decides() {
         let cases = [
             ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true, "ok"),
-            ("HTTP/1.1 302 Found\r\n\r\n", true, ""),
+            (
+                "HTTP/1.1 302 Found\r\n\r\n",
+                true,
+                "Probe terminated redirects, Response body: ",
+            ),
             (
                 "HTTP/1.1 500 Internal Server Error\r\n\r\nboom",
                 false,
@@ -417,6 +576,266 @@ mod tests {
         };
         let result = http_get(&https, "127.0.0.1", port, "x", None, TIMEOUT).await;
         assert!(!result.success);
+    }
+
+    type Respond = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+    async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
+        mut stream: S,
+        respond: Respond,
+        requests: tokio::sync::mpsc::Sender<String>,
+    ) {
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut buffer).await {
+                Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                _ => return,
+            }
+        }
+        let request = String::from_utf8_lossy(&request).into_owned();
+        let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+        let _ = requests.send(request).await;
+        let _ = stream.write_all(respond(&path).as_bytes()).await;
+        let _ = stream.shutdown().await;
+    }
+
+    /// Answers every request with what `respond` makes of its path, over TLS when given
+    /// an acceptor, and reports the requests.
+    async fn serve_paths(
+        respond: Respond,
+        tls: Option<tokio_rustls::TlsAcceptor>,
+    ) -> (u16, tokio::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (requests, received) = tokio::sync::mpsc::channel(32);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (respond, requests) = (respond.clone(), requests.clone());
+                match &tls {
+                    Some(acceptor) => {
+                        if let Ok(stream) = acceptor.accept(stream).await {
+                            answer(stream, respond, requests).await;
+                        }
+                    }
+                    None => answer(stream, respond, requests).await,
+                }
+            }
+        });
+        (port, received)
+    }
+
+    fn redirect(location: &str) -> String {
+        format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\n\r\nmoved")
+    }
+
+    const DONE: &str = "HTTP/1.1 200 OK\r\n\r\ndone";
+
+    async fn get(
+        port: u16,
+        action: &HTTPGetAction,
+        tls: Option<&Arc<dyn TlsConnector>>,
+    ) -> ActionResult {
+        http_get(action, "127.0.0.1", port, "kube-probe/1.38", tls, TIMEOUT).await
+    }
+
+    fn drain(requests: &mut tokio::sync::mpsc::Receiver<String>) -> Vec<String> {
+        let mut lines = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            lines.push(request.lines().take(2).collect::<Vec<_>>().join(" | "));
+        }
+        lines
+    }
+
+    #[tokio::test]
+    async fn redirects_on_the_same_host_are_followed() {
+        let (other_port, mut other_requests) =
+            serve_paths(Arc::new(|_| DONE.to_owned()), None).await;
+        let respond: Respond = Arc::new(move |path| match path {
+            "/" => redirect("/a/b?x=1"),
+            "/a/b?x=1" => redirect("c"),
+            "/a/c" => redirect(&format!("http://127.0.0.1:{other_port}/far#part")),
+            _ => "HTTP/1.1 404 Not Found\r\n\r\n".to_owned(),
+        });
+        let (port, mut requests) = serve_paths(respond, None).await;
+        let action = HTTPGetAction {
+            http_headers: Some(vec![HTTPHeader {
+                name: "Host".to_owned(),
+                value: "example.test".to_owned(),
+            }]),
+            ..HTTPGetAction::default()
+        };
+        let result = get(port, &action, None).await;
+        assert_eq!((result.success, result.output.as_str()), (true, "done"));
+        assert_eq!(
+            drain(&mut requests),
+            [
+                "GET / HTTP/1.1 | Host: example.test",
+                "GET /a/b?x=1 HTTP/1.1 | Host: example.test",
+                "GET /a/c HTTP/1.1 | Host: example.test",
+            ]
+        );
+        assert_eq!(
+            drain(&mut other_requests),
+            [format!("GET /far HTTP/1.1 | Host: 127.0.0.1:{other_port}")]
+        );
+    }
+
+    #[tokio::test]
+    async fn redirects_to_another_host_end_the_probe_as_a_success() {
+        let respond: Respond = Arc::new(|path| match path {
+            "/" => redirect("http://elsewhere.invalid/health"),
+            "/odd" => "HTTP/1.1 304 Not Modified\r\nLocation: /\r\n\r\n".to_owned(),
+            _ => redirect("https://other.invalid:8443/x"),
+        });
+        let (port, mut requests) = serve_paths(respond, None).await;
+        for path in ["/", "/odd", "/scheme"] {
+            let action = HTTPGetAction {
+                path: Some(path.to_owned()),
+                ..HTTPGetAction::default()
+            };
+            let result = get(port, &action, None).await;
+            assert!(result.success, "{path}");
+            assert!(
+                result
+                    .output
+                    .starts_with("Probe terminated redirects, Response body: "),
+                "{path}: {}",
+                result.output
+            );
+        }
+        assert_eq!(drain(&mut requests).len(), 3, "nothing was followed");
+    }
+
+    #[tokio::test]
+    async fn endless_redirects_fail() {
+        let (port, mut requests) = serve_paths(Arc::new(|_| redirect("/again")), None).await;
+        let result = get(port, &HTTPGetAction::default(), None).await;
+        assert!(!result.success);
+        assert_eq!(
+            result.output,
+            format!("Get \"http://127.0.0.1:{port}/again\": stopped after 10 redirects")
+        );
+        assert_eq!(drain(&mut requests).len(), 11);
+    }
+
+    #[test]
+    fn locations_resolve_against_the_request() {
+        let from = HttpTarget {
+            https: true,
+            host: "10.0.0.5".to_owned(),
+            port: 8443,
+            path: "/dir/page?q=1".to_owned(),
+            host_header: Some("app.test".to_owned()),
+        };
+        let to = |https, host: &str, port, path: &str, host_header: Option<&str>| {
+            Some(HttpTarget {
+                https,
+                host: host.to_owned(),
+                port,
+                path: path.to_owned(),
+                host_header: host_header.map(str::to_owned),
+            })
+        };
+        let cases = [
+            ("/x", to(true, "10.0.0.5", 8443, "/x", Some("app.test"))),
+            (
+                "x?y=2#frag",
+                to(true, "10.0.0.5", 8443, "/dir/x?y=2", Some("app.test")),
+            ),
+            ("http://10.0.0.5/", to(false, "10.0.0.5", 80, "/", None)),
+            ("https://10.0.0.5", to(true, "10.0.0.5", 443, "/", None)),
+            (
+                "HTTP://Other.test:8080/a",
+                to(false, "Other.test", 8080, "/a", None),
+            ),
+            ("//10.0.0.5:9/z", to(true, "10.0.0.5", 9, "/z", None)),
+            (
+                "http://[fd00::1]:81/v6",
+                to(false, "fd00::1", 81, "/v6", None),
+            ),
+            ("http://[fd00::1]", to(false, "fd00::1", 80, "/", None)),
+            (
+                "http://user@10.0.0.5?q",
+                to(false, "10.0.0.5", 80, "/?q", None),
+            ),
+            ("ftp://10.0.0.5/", None),
+            ("http://:80/", None),
+            ("http://10.0.0.5:http/", None),
+        ];
+        for (location, want) in cases {
+            assert_eq!(from.redirected(location), want, "{location}");
+        }
+    }
+
+    fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
+        use v8s_crypto::alg::KeyType;
+        use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
+        use v8s_crypto::key::PrivateKey;
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .cast_signed();
+        let validity = Validity {
+            not_before: now - 60,
+            not_after: now + 3600,
+        };
+        let (authority, _) =
+            CertificateAuthority::generate(KeyType::DEFAULT, "nobody trusts this", validity)
+                .unwrap();
+        let key = PrivateKey::generate(KeyType::DEFAULT).unwrap();
+        let spec = LeafSpec {
+            common_name: "some workload",
+            organization: None,
+            usage: Usage::Server,
+            dns_names: &[],
+            ip_addresses: &[],
+        };
+        let certificate = authority.issue(&spec, key.public_key(), validity).unwrap();
+        let certified = v8s_crypto::tls::certified_key(vec![certificate], &key).unwrap();
+        let trust = TrustBundle::new([authority.certificate().clone()]).unwrap();
+        let resolver = tokio_rustls::rustls::sign::SingleCertAndKey::from(certified);
+        let config = v8s_crypto::tls::server_config(&trust, Arc::new(resolver)).unwrap();
+        tokio_rustls::TlsAcceptor::from(Arc::new(config))
+    }
+
+    #[tokio::test]
+    async fn https_probes_accept_any_certificate() {
+        let tls: Arc<dyn TlsConnector> = Arc::new(crate::pod::probe_tls::ProbeTls::new().unwrap());
+        let (plain_port, mut plain_requests) =
+            serve_paths(Arc::new(|_| DONE.to_owned()), None).await;
+        let respond: Respond = Arc::new(move |path| match path {
+            "/healthz" => "HTTP/1.1 200 OK\r\n\r\nsecure".to_owned(),
+            "/down" => redirect(&format!("http://127.0.0.1:{plain_port}/plain")),
+            _ => "HTTP/1.1 503 Service Unavailable\r\n\r\n".to_owned(),
+        });
+        let (port, mut requests) = serve_paths(respond, Some(tls_acceptor())).await;
+        let action = |path: &str| HTTPGetAction {
+            path: Some(path.to_owned()),
+            scheme: Some("HTTPS".to_owned()),
+            ..HTTPGetAction::default()
+        };
+
+        let result = get(port, &action("/healthz"), Some(&tls)).await;
+        assert_eq!((result.success, result.output.as_str()), (true, "secure"));
+        let result = get(port, &action("/broken"), Some(&tls)).await;
+        assert_eq!(result.output, "HTTP probe failed with statuscode: 503");
+        // A redirect may change the scheme as long as it stays on the host.
+        let result = get(port, &action("/down"), Some(&tls)).await;
+        assert_eq!((result.success, result.output.as_str()), (true, "done"));
+        assert_eq!(drain(&mut requests).len(), 3);
+        assert_eq!(drain(&mut plain_requests).len(), 1);
+
+        // A server that does not speak TLS fails the probe.
+        let result = get(plain_port, &action("/healthz"), Some(&tls)).await;
+        assert!(!result.success);
+        assert!(
+            result
+                .output
+                .starts_with(&format!("Get \"https://127.0.0.1:{plain_port}/healthz\": "))
+        );
     }
 
     #[test]

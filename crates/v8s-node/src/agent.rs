@@ -8,6 +8,7 @@ use crate::node::{Allocatable, Machine, NodeLifecycle, RuntimeHealth};
 use crate::pod::action::TlsConnector;
 use crate::pod::manager::PodManager;
 use crate::pod::probe::ProbeManager;
+use crate::pod::probe_tls::ProbeTls;
 use crate::pod::security::validate_sysctl_patterns;
 use crate::pod::sync::Syncer;
 use crate::pod::worker::Shared;
@@ -21,7 +22,6 @@ pub struct Agent<R> {
     config: Arc<Config>,
     machine: Machine,
     clock: Clock,
-    tls: Option<Arc<dyn TlsConnector>>,
     sha256: Option<Sha256>,
 }
 
@@ -40,7 +40,6 @@ impl<R: Runtime> Agent<R> {
             config: Arc::new(config),
             machine,
             clock,
-            tls: None,
             sha256: None,
         }
     }
@@ -53,13 +52,6 @@ impl<R: Runtime> Agent<R> {
         self
     }
 
-    /// Enables HTTPS probes and lifecycle hooks.
-    #[must_use]
-    pub fn with_tls_connector(mut self, connector: Arc<dyn TlsConnector>) -> Self {
-        self.tls = Some(connector);
-        self
-    }
-
     /// Runs the agent until the returned future is dropped. Containers keep running when it
     /// stops and are adopted again by the next start.
     pub async fn run(self) {
@@ -69,6 +61,13 @@ impl<R: Runtime> Agent<R> {
         let health = Arc::new(RuntimeHealth::default());
         let (events, write_events) =
             EventRecorder::new(self.client.clone(), self.clock, &self.config.node_name);
+        let tls: Option<Arc<dyn TlsConnector>> = match ProbeTls::new() {
+            Ok(tls) => Some(Arc::new(tls)),
+            Err(error) => {
+                tracing::error!(%error, "HTTPS probes and lifecycle hooks are unavailable");
+                None
+            }
+        };
         let runtime_name = match self.runtime.version().await {
             Ok(version) => version.runtime_name,
             Err(error) => {
@@ -85,7 +84,7 @@ impl<R: Runtime> Agent<R> {
             Allocatable::of(&self.config, &self.machine),
             self.machine.memory_bytes,
             health.clone(),
-            self.tls.clone(),
+            tls.clone(),
             self.sha256,
         ));
         let csi = syncer.volumes.csi();
@@ -94,7 +93,7 @@ impl<R: Runtime> Agent<R> {
             self.runtime.clone(),
             events.clone(),
             self.clock,
-            self.tls,
+            tls,
         ));
         let pods = PodManager::new(
             Arc::new(Shared {

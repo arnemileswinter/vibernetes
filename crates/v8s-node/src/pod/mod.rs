@@ -13,6 +13,7 @@ pub(crate) mod hosts;
 pub(crate) mod image;
 pub(crate) mod manager;
 pub(crate) mod probe;
+pub(crate) mod probe_tls;
 pub(crate) mod publish;
 pub(crate) mod resources;
 pub(crate) mod runtime_pod;

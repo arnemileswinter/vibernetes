@@ -35,6 +35,8 @@ v8s-crypto = { path = "../v8s-crypto" }
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
+hyper.workspace = true
+hyper-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

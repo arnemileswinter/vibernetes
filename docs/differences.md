@@ -125,10 +125,11 @@ exception for objects already stored.
   `AuthorizationConditionsEnforcer` can be named and do nothing. Upstream they
   act only with the feature gates `GenericWorkload` and
   `ConditionalAuthorization`, which are off.
-- CEL (admission policies, CRD validation rules) is checked for unknown names,
-  functions and fields when the expression is stored. Types of values are
-  checked when it runs, not before: an expression upstream rejects as ill-typed
-  can be accepted here and fail at evaluation.
+- The CEL expressions of admission policies, webhooks and CRD validation rules
+  are checked with their types when they are stored, as upstream does. One that
+  an object already holds keeps being accepted when the object is updated, and the
+  type checker has no part in loading or running it. Messages leave out upstream's
+  guesses at a misspelt name, and `google.protobuf` messages cannot be constructed.
 - The estimated cost of a CRD validation rule is a lower bound where the schema
   gives a value no type (int-or-string, preserved unknown fields, results of
   functions without a declared result type): such a rule can be accepted here

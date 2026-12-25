@@ -24,3 +24,4 @@ pub mod serviceaccount_token;
 pub mod statefulset;
 pub mod tainteviction;
 pub mod ttlafterfinished;
+pub mod workloads;

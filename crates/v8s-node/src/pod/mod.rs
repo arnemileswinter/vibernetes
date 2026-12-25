@@ -24,6 +24,7 @@ pub(crate) mod runtime_pod;
 pub(crate) mod security;
 pub(crate) mod status;
 pub(crate) mod sync;
+pub(crate) mod userns;
 pub(crate) mod worker;
 
 #[cfg(test)]

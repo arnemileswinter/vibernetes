@@ -87,6 +87,7 @@ struct State {
     pull_auth: Vec<Option<v1::AuthConfig>>,
     image_fs: v1::ImageFsInfoResponse,
     sandbox_stats: Vec<v1::PodSandboxStats>,
+    runtime_handlers: Vec<v1::RuntimeHandler>,
 }
 
 pub struct FakeRuntime {
@@ -285,6 +286,11 @@ impl FakeRuntime {
         self.state().image_fs = info;
     }
 
+    /// What the runtime reports about its handlers; nothing until this is called.
+    pub fn set_runtime_handlers(&self, handlers: Vec<v1::RuntimeHandler>) {
+        self.state().runtime_handlers = handlers;
+    }
+
     pub fn set_sandbox_stats(&self, stats: Vec<v1::PodSandboxStats>) {
         self.state().sandbox_stats = stats;
     }
@@ -457,6 +463,10 @@ impl Runtime for FakeRuntime {
                 condition("NetworkReady", state.network_ready),
             ],
         })
+    }
+
+    async fn runtime_handlers(&self) -> Result<Vec<v1::RuntimeHandler>> {
+        Ok(self.state().runtime_handlers.clone())
     }
 
     async fn runtime_config(&self) -> Result<v1::RuntimeConfigResponse> {

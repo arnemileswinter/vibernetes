@@ -28,6 +28,7 @@ use super::resize;
 use super::resources::{pod_cgroup, pod_cgroup_path};
 use super::runtime_pod::{ContainerRecord, RuntimePod, State, describe, ephemeral_containers, uid};
 use super::status::StartFailure;
+use super::userns::{self, UserNamespaces};
 use crate::api::RUNTIME_CLASSES;
 use crate::cri::{Runtime, RuntimeError, v1};
 use crate::dra::Dra;
@@ -136,6 +137,7 @@ pub(crate) struct Syncer<R> {
     dns: DnsConfigurer,
     node_memory_bytes: i64,
     tls: Option<Arc<dyn TlsConnector>>,
+    user_namespaces: UserNamespaces,
 }
 
 fn find_spec<'a>(pod: &'a Pod, name: &str) -> Option<(&'a Container, Kind)> {
@@ -181,6 +183,7 @@ impl<R: Runtime> Syncer<R> {
         .with_node_ips(config.node_ips.clone());
         Self {
             allocations: Allocations::load(&config.root_dir),
+            user_namespaces: UserNamespaces::new(&config.root_dir, config.max_pods),
             images: ImageManager::new(runtime.clone(), client.clone(), events.clone()),
             dra: Dra::new(client.clone(), clock, &config.root_dir, &config.node_name),
             volumes: VolumeManager::new(
@@ -547,6 +550,36 @@ impl<R: Runtime> Syncer<R> {
             tracing::warn!(%error, pod = pod_uid, "removing the pod's directory failed");
         }
         self.allocations.remove(pod_uid);
+        self.user_namespaces.release(pod_uid);
+    }
+
+    /// The user namespace a pod with `hostUsers: false` runs in, `None` for a pod that
+    /// shares the node's users. Such a pod is never run without one: a runtime handler
+    /// that did not report support for user namespaces is an error.
+    async fn user_namespace(
+        &self,
+        pod: &Pod,
+        handler: &str,
+    ) -> Result<Option<v1::UserNamespace>, SyncError> {
+        if !userns::wanted(pod) {
+            return Ok(None);
+        }
+        let handlers = self.runtime.runtime_handlers().await?;
+        if !userns::supported(&handlers, handler) {
+            return Err(SyncError(if handler.is_empty() {
+                "can't set `spec.hostUsers: false`, runtime does not support user namespaces"
+                    .to_owned()
+            } else {
+                format!(
+                    "can't set `spec.hostUsers: false`, RuntimeClass handler {handler:?} does not \
+                     support user namespaces"
+                )
+            }));
+        }
+        self.user_namespaces
+            .mapping(uid(pod))
+            .map(Some)
+            .map_err(|error| SyncError(error.to_string()))
     }
 
     async fn runtime_handler(&self, pod: &Pod) -> Result<String, SyncError> {
@@ -619,8 +652,15 @@ impl<R: Runtime> Syncer<R> {
             );
             SyncError(message)
         };
-        let config = self.sandbox_config(pod, attempt).map_err(|e| failed(e.0))?;
+        let mut config = self.sandbox_config(pod, attempt).map_err(|e| failed(e.0))?;
         let handler = self.runtime_handler(pod).await.map_err(|e| failed(e.0))?;
+        let user_namespace = self
+            .user_namespace(pod, &handler)
+            .await
+            .map_err(|e| failed(e.0))?;
+        if let Some(user_namespace) = &user_namespace {
+            userns::apply_to_sandbox(&mut config, user_namespace);
+        }
         std::fs::create_dir_all(&config.log_directory).map_err(|e| failed(e.to_string()))?;
         let id = self
             .runtime
@@ -937,7 +977,7 @@ impl<R: Runtime> Syncer<R> {
             .dra
             .container_devices(pod, container)
             .map_err(|e| config_error(e.to_string()))?;
-        let config = generate::container_config(ContainerInputs {
+        let mut config = generate::container_config(ContainerInputs {
             pod,
             container,
             image: &image,
@@ -953,6 +993,13 @@ impl<R: Runtime> Syncer<R> {
             target_id,
         })
         .map_err(|e| config_error(e.to_string()))?;
+        if userns::wanted(pod) {
+            let user_namespace = self
+                .user_namespaces
+                .mapping(uid(pod))
+                .map_err(|e| config_error(e.to_string()))?;
+            userns::apply_to_container(&mut config, &user_namespace);
+        }
 
         let failed = |reason: &str, error: RuntimeError| {
             self.events.record(
@@ -1220,6 +1267,14 @@ impl<R: Runtime> Syncer<R> {
                 pod_ips: status.ips.clone(),
             }
         };
+        // The containers are told about the sandbox they join as it was created.
+        if !plan.create_sandbox && userns::wanted(pod) {
+            let user_namespace = self
+                .user_namespaces
+                .mapping(uid(pod))
+                .map_err(|error| SyncError(error.to_string()))?;
+            userns::apply_to_sandbox(&mut sandbox.config, &user_namespace);
+        }
         if is_host_network(pod) {
             sandbox.pod_ips = self.host_ips().iter().map(ToString::to_string).collect();
         }

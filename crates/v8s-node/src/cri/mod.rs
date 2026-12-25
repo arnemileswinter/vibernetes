@@ -76,6 +76,12 @@ pub trait Runtime: Send + Sync + 'static {
 
     fn runtime_config(&self) -> impl Future<Output = Result<v1::RuntimeConfigResponse>> + Send;
 
+    /// The runtime's handlers, each with what it supports. The handler with the empty
+    /// name is the default one.
+    fn runtime_handlers(&self) -> impl Future<Output = Result<Vec<v1::RuntimeHandler>>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
     /// Creates and starts a sandbox; returns its id.
     fn run_pod_sandbox(
         &self,

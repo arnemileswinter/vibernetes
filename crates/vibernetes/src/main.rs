@@ -1,5 +1,8 @@
 //! Vibernetes: a Kubernetes distribution in one binary.
 
+#[macro_use]
+mod output;
+
 mod access;
 mod address;
 mod admission;

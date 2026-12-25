@@ -102,6 +102,7 @@ impl Paths<'_> {
         self.make("", "namespaces", &json!({"metadata": {"name": NAMESPACE}}))
             .await;
         let heartbeat = self.nodes().await;
+        self.single_syncs().await;
         self.volumes().await;
         self.devices().await;
         self.custom_scale().await;
@@ -170,6 +171,230 @@ impl Paths<'_> {
         })
         .await;
         heartbeat
+    }
+
+    /// What the controllers do that no workload brings to act.
+    async fn single_syncs(&self) {
+        let policies = "admissionregistration.k8s.io";
+        self.make(
+            policies,
+            "validatingadmissionpolicies",
+            &json!({
+                "metadata": {"name": "checked"},
+                "spec": {
+                    "matchConstraints": {"resourceRules": [{
+                        "apiGroups": [""],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE"],
+                        "resources": ["configmaps"],
+                    }]},
+                    "validations": [{"expression": "object.metadata.name != 'refused'"}],
+                },
+            }),
+        )
+        .await;
+        let policy = v1(policies, "validatingadmissionpolicies", "", "checked");
+        self.until("the type check of a policy", &policy, |policy| {
+            policy["status"]["observedGeneration"] == 1
+        })
+        .await;
+
+        self.make(
+            "",
+            "secrets",
+            &json!({
+                "metadata": {
+                    "name": "bootstrap-token-expire",
+                    "namespace": ACCOUNT_NAMESPACE,
+                },
+                "type": "bootstrap.kubernetes.io/token",
+                "stringData": {
+                    "token-id": "expire",
+                    "token-secret": "0123456789abcdef",
+                    "expiration": "2020-01-01T00:00:00Z",
+                },
+            }),
+        )
+        .await;
+        let token = v1("", "secrets", ACCOUNT_NAMESPACE, "bootstrap-token-expire");
+        self.until("the end of an expired token", &token, Value::is_null)
+            .await;
+
+        self.make(
+            "",
+            "secrets",
+            &json!({
+                "metadata": {
+                    "name": "orphaned",
+                    "namespace": NAMESPACE,
+                    "annotations": {"kubernetes.io/service-account.name": "nobody"},
+                },
+                "type": "kubernetes.io/service-account-token",
+            }),
+        )
+        .await;
+        let orphaned = v1("", "secrets", NAMESPACE, "orphaned");
+        self.until(
+            "the end of a token of no account",
+            &orphaned,
+            Value::is_null,
+        )
+        .await;
+
+        let key = v8s_crypto::key::PrivateKey::generate(v8s_crypto::alg::KeyType::DEFAULT).unwrap();
+        let request = ("walk", NODE_CLIENT);
+        let issued = certified(self.registry, bootstrapper(), request, "walks", &key).await;
+        assert!(issued.is_ok(), "{issued:?}");
+
+        for (name, spec) in [
+            ("bare", json!({"ports": [{"port": 80}]})),
+            (
+                "selecting",
+                json!({"ports": [{"port": 80}], "selector": {"app": "loops"}}),
+            ),
+        ] {
+            let service = json!({
+                "metadata": {"name": name, "namespace": NAMESPACE},
+                "spec": spec,
+            });
+            self.make("", "services", &service).await;
+        }
+        self.make(
+            "",
+            "endpoints",
+            &json!({
+                "metadata": {"name": "bare", "namespace": NAMESPACE},
+                "subsets": [{"addresses": [{"ip": "192.0.2.7"}], "ports": [{"port": 80}]}],
+            }),
+        )
+        .await;
+        let slices = GroupVersionResource::new("discovery.k8s.io", "v1", "endpointslices");
+        let slices = ResourceScope::namespaced(slices, NAMESPACE);
+        eventually("the mirror of Endpoints", self.refusals, || async {
+            let names = self.names(&slices).await;
+            names.iter().any(|name| name.starts_with("bare-"))
+        })
+        .await;
+        let endpoints = v1("", "endpoints", NAMESPACE, "selecting");
+        self.until("the Endpoints of a Service", &endpoints, |endpoints| {
+            !endpoints.is_null()
+        })
+        .await;
+
+        self.make(
+            "",
+            "replicationcontrollers",
+            &json!({
+                "metadata": {"name": "replicated", "namespace": NAMESPACE},
+                "spec": {"replicas": 1, "selector": {"app": "loops"}, "template": template()},
+            }),
+        )
+        .await;
+        let replicated = v1("", "replicationcontrollers", NAMESPACE, "replicated");
+        self.until("the pod of a ReplicationController", &replicated, |found| {
+            found["status"]["replicas"] == 1
+        })
+        .await;
+
+        self.make(
+            "",
+            "configmaps",
+            &json!({"metadata": {
+                "name": "dependent",
+                "namespace": NAMESPACE,
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "Deployment",
+                    "name": "gone",
+                    "uid": "9d1c0f52-0000-4000-8000-000000000001",
+                }],
+            }}),
+        )
+        .await;
+        let dependent = v1("", "configmaps", NAMESPACE, "dependent");
+        self.until("the end of an ownerless object", &dependent, Value::is_null)
+            .await;
+
+        let rbac = "rbac.authorization.k8s.io";
+        let rule =
+            json!({"apiGroups": ["loops.example.com"], "resources": ["fleets"], "verbs": ["get"]});
+        self.make(
+            rbac,
+            "clusterroles",
+            &json!({
+                "metadata": {
+                    "name": "fleet-viewer",
+                    "labels": {"rbac.authorization.k8s.io/aggregate-to-view": "true"},
+                },
+                "rules": [rule],
+            }),
+        )
+        .await;
+        let view = v1(rbac, "clusterroles", "", "view");
+        self.until("the aggregation of a role", &view, |view| {
+            let rules = view["rules"].as_array();
+            rules.is_some_and(|rules| rules.contains(&rule))
+        })
+        .await;
+
+        let migrations = "storagemigration.k8s.io";
+        self.make(
+            migrations,
+            "storageversionmigrations",
+            &json!({
+                "metadata": {"name": "classes"},
+                "spec": {"resource": {
+                    "group": "scheduling.k8s.io",
+                    "resource": "priorityclasses",
+                }},
+            }),
+        )
+        .await;
+        let migration = v1(migrations, "storageversionmigrations", "", "classes");
+        self.until("a storage migration", &migration, |migration| {
+            condition(migration, "Succeeded") == "True"
+        })
+        .await;
+    }
+
+    /// Every service account the default policy has a role for made a request on this walk or
+    /// is asked about by [`slow_paths`]: a controller that acts as anybody else is found here.
+    pub(super) async fn assert_every_account_was_put_to_the_test(&self) {
+        // The policy names them, and none of them runs here.
+        const ABSENT: [&str; 4] = [
+            "kube-apiserver-serving-clustertrustbundle-publisher",
+            "route-controller",
+            "selinux-warning-controller",
+            "service-controller",
+        ];
+        let bindings =
+            GroupVersionResource::new("rbac.authorization.k8s.io", "v1", "clusterrolebindings");
+        let scope = ResourceScope::all(bindings);
+        let listed = self.admin.list(&scope, &ListOptions::default()).await;
+        let slow = slow_paths();
+        let mut accounts = 0;
+        let mut idle = BTreeSet::new();
+        for binding in &listed.unwrap().items {
+            let binding: Value = serde_json::from_slice(&binding.bytes).unwrap();
+            for subject in binding["subjects"].as_array().into_iter().flatten() {
+                if subject["kind"] != "ServiceAccount" || subject["namespace"] != ACCOUNT_NAMESPACE
+                {
+                    continue;
+                }
+                let account = subject["name"].as_str().unwrap();
+                accounts += 1;
+                let identity = format!("system:serviceaccount:{ACCOUNT_NAMESPACE}:{account}");
+                if !self.refusals.has_asked(&identity)
+                    && !slow.iter().any(|(name, ..)| *name == account)
+                    && !ABSENT.contains(&account)
+                    && account != "coredns"
+                {
+                    idle.insert(account.to_owned());
+                }
+            }
+        }
+        assert!(accounts > 30, "{accounts} accounts have a role");
+        assert_eq!(idle, BTreeSet::new(), "accounts no controller acted as");
     }
 
     /// A claim from its volume to its end, and one that is provisioned for a pod.
@@ -548,6 +773,12 @@ impl Paths<'_> {
         let pods = v1("", "pods", "", "");
         let slices = v1("resource.k8s.io", "resourceslices", "", "");
         let bundles = v1("certificates.k8s.io", "clustertrustbundles", "", "");
+        let requests = v1(
+            "certificates.k8s.io",
+            "certificatesigningrequests",
+            "",
+            "own",
+        );
         let mine = |resource| v1("", resource, NAMESPACE, "mine");
         let on = |node: &str| format!("spec.nodeName={node}");
         let (own, others) = (on(OWN_NODE), on(NODE));
@@ -609,6 +840,14 @@ impl Paths<'_> {
                 v1("authorization.k8s.io", "subjectaccessreviews", "", ""),
                 "",
             ),
+            (
+                "create",
+                v1("authentication.k8s.io", "tokenreviews", "", ""),
+                "",
+            ),
+            ("create", requests.clone(), ""),
+            ("get", requests.clone(), ""),
+            ("watch", requests, ""),
             (
                 "get",
                 v1("", "configmaps", ACCOUNT_NAMESPACE, "kubelet-config"),
@@ -787,15 +1026,41 @@ fn may(registry: &Registry, account: &str, verb: &str, target: &ResourceRef) -> 
     registry.authorizer().authorize(&attributes).is_allowed()
 }
 
-/// What the loops do only after a minute or more, asked of the policy instead.
-pub(super) fn assert_the_slow_paths_are_allowed(registry: &Registry) {
+/// What the loops do only after a minute or more, or for a volume that a driver has grown.
+fn slow_paths() -> Vec<(&'static str, &'static str, ResourceRef)> {
     let system = ACCOUNT_NAMESPACE;
     let pod = v1("", "pods", NAMESPACE, "pod");
     let job = v1("batch", "jobs", NAMESPACE, "job");
     let node = v1("", "nodes", "", NODE);
     let lease = v1("coordination.k8s.io", "leases", "kube-node-lease", NODE);
     let signing = |resource| v1("certificates.k8s.io", resource, "", "request");
-    for (account, verb, target) in [
+    let periodic = v1("batch", "cronjobs", NAMESPACE, "job");
+    let scaled = v1("apps", "deployments", NAMESPACE, "scaled").subresource("scale");
+    let scaler = v1(
+        "autoscaling",
+        "horizontalpodautoscalers",
+        NAMESPACE,
+        "scaler",
+    );
+    let volume = v1("", "persistentvolumes", "", "volume");
+    vec![
+        ("cronjob-controller", "get", periodic.clone()),
+        (
+            "cronjob-controller",
+            "update",
+            periodic.subresource("status"),
+        ),
+        ("cronjob-controller", "get", job.clone()),
+        ("cronjob-controller", "create", job.clone()),
+        ("cronjob-controller", "delete", job.clone()),
+        ("horizontal-pod-autoscaler", "get", scaled.clone()),
+        ("horizontal-pod-autoscaler", "update", scaled),
+        (
+            "horizontal-pod-autoscaler",
+            "update",
+            scaler.subresource("status"),
+        ),
+        ("expand-controller", "get", volume),
         ("node-controller", "get", lease),
         ("node-controller", "update", node.subresource("status")),
         ("pod-garbage-collector", "get", pod.clone()),
@@ -818,7 +1083,11 @@ pub(super) fn assert_the_slow_paths_are_allowed(registry: &Registry) {
             "delete",
             signing("podcertificaterequests"),
         ),
-    ] {
+    ]
+}
+
+pub(super) fn assert_the_slow_paths_are_allowed(registry: &Registry) {
+    for (account, verb, target) in slow_paths() {
         assert!(
             may(registry, account, verb, &target),
             "{account} {verb} {} {:?}",

@@ -1104,7 +1104,7 @@ async fn a_granted_eviction_counts_until_the_pod_goes_or_time_runs_out() {
         let mut pdb: PodDisruptionBudget = object.decode().unwrap();
         check_and_decrement(&mut pdb, pod, h.now(), false)?;
         update_status(
-            &*h.ctx.client,
+            &*h.ctx.manager_client(),
             &POD_DISRUPTION_BUDGETS,
             &object,
             &pdb.status,

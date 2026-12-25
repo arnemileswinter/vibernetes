@@ -559,7 +559,12 @@ struct Routed {
 /// written to do is a fault in the default policy, and it would otherwise only show as
 /// something that never happens.
 #[derive(Default)]
-struct Refusals(Mutex<BTreeSet<Refusal>>);
+struct Refusals {
+    seen: Mutex<BTreeSet<Refusal>>,
+    /// The identities that asked for anything.
+    #[cfg(test)]
+    askers: Mutex<BTreeSet<String>>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Refusal {
@@ -593,7 +598,7 @@ impl Refusals {
             resource: gvr.to_string(),
         };
         let new = self
-            .0
+            .seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(refusal);
@@ -604,8 +609,20 @@ impl Refusals {
 
     #[cfg(test)]
     fn seen(&self) -> Vec<Refusal> {
-        let seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         seen.iter().cloned().collect()
+    }
+
+    #[cfg(test)]
+    fn asked(&self, identity: &str) {
+        let mut askers = self.askers.lock().unwrap_or_else(PoisonError::into_inner);
+        askers.insert(identity.to_owned());
+    }
+
+    #[cfg(test)]
+    fn has_asked(&self, identity: &str) -> bool {
+        let askers = self.askers.lock().unwrap_or_else(PoisonError::into_inner);
+        askers.contains(identity)
     }
 }
 
@@ -629,6 +646,8 @@ impl Routed {
 macro_rules! routed {
     ($self:ident, $verb:literal, $gvr:expr, $client:ident => $call:expr) => {
         Box::pin(async move {
+            #[cfg(test)]
+            $self.refusals.asked(&$self.identity);
             let result = match $self.remote($gvr).await? {
                 Some($client) => $call.await,
                 None => {
@@ -1628,6 +1647,7 @@ mod tests {
             refusals: &refusals,
         };
         paths.walk().await;
+        paths.assert_every_account_was_put_to_the_test().await;
 
         eventually(
             "every controller the health checks name",

@@ -80,8 +80,7 @@ pub type Accounts = Arc<dyn Fn(&'static str, Purpose) -> Arc<dyn Client> + Send 
 /// What the controllers of one process share.
 pub struct Context {
     /// The client of the process itself, which feeds the informers and writes the events.
-    /// A controller acts through [`Context::client_for`].
-    pub client: Arc<dyn Client>,
+    client: Arc<dyn Client>,
     accounts: Option<Accounts>,
     pub informers: Arc<Informers>,
     pub clock: Arc<dyn Clock>,
@@ -115,6 +114,13 @@ impl Context {
             accounts: Some(accounts),
             ..Self::new(client, clock)
         }
+    }
+
+    /// The client of the process itself, for the controller that makes the tokens of the
+    /// accounts the others act as. Its role allows no other controller's writes.
+    #[must_use]
+    pub fn manager_client(&self) -> Arc<dyn Client> {
+        self.client.clone()
     }
 
     /// The client of the controller whose service account in `kube-system` is `account`.

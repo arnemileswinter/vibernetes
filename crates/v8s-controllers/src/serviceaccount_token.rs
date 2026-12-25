@@ -170,7 +170,7 @@ impl ServiceAccountTokenController {
         root_ca: watch::Receiver<Arc<str>>,
     ) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.manager_client(),
             service_accounts: ctx.informers.informer(&SERVICE_ACCOUNTS),
             informers: ctx.informers.clone(),
             secrets: Store::default(),

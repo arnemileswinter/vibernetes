@@ -42,7 +42,7 @@ impl ValidatingAdmissionPolicyStatusController {
     #[must_use]
     pub fn new(ctx: &Context, checker: Arc<dyn TypeChecker>) -> Arc<Self> {
         let controller = Arc::new(Self {
-            client: ctx.client.clone(),
+            client: ctx.client_for("validatingadmissionpolicy-status-controller"),
             policies: ctx.informers.informer(&POLICIES),
             checker,
             queue: WorkQueue::default(),

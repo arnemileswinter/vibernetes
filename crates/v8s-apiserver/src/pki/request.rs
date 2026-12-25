@@ -141,9 +141,10 @@ impl Authority {
 }
 
 impl Pki {
-    /// Signs a request with the authority of the role its usages name: the server
+    /// Signs a request with the authority of the role its usages name: the kubelet
     /// authority for `server auth`, the client authority for `client auth`. A request
-    /// for both, or for neither, would pass in both roles and is refused.
+    /// for both, or for neither, would pass in both roles and is refused. The server
+    /// authority signs no request at all, whoever approved it.
     pub fn sign_request(
         &self,
         request: &[u8],
@@ -153,7 +154,7 @@ impl Pki {
     ) -> Result<String, RequestError> {
         let wants = |usage: &str| usages_wanted.iter().any(|wanted| wanted == usage);
         let authority = match (wants("server auth"), wants("client auth")) {
-            (true, false) => self.server_ca(),
+            (true, false) => self.kubelet_ca(),
             (false, true) => self.client_ca(),
             _ => return Err(RequestError::Role),
         };
@@ -233,12 +234,15 @@ mod tests {
             .sign_request(&serving, &server, Duration::from_secs(3600), now)
             .unwrap();
         let certificate = [CertificateDer::from_pem_slice(pem.as_bytes()).unwrap()];
-        pki.server_ca()
+        pki.kubelet_ca()
             .trust()
             .verify(&certificate, Usage::Server, at)
             .unwrap();
         for usage in [Usage::Server, Usage::Client] {
             assert!(ca.trust().verify(&certificate, usage, at).is_err());
+            // Whatever names it holds, no client takes it for the API server's.
+            let server = pki.server_ca().trust();
+            assert!(server.verify(&certificate, usage, at).is_err());
         }
 
         // The usages choose the authority, and must choose one.

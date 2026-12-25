@@ -5,14 +5,16 @@
 //!
 //! Files in the PKI directory, all PEM:
 //!
-//! - `server-ca.key`, `client-ca.key`, `front-proxy-ca.key`: the PKCS#8 key of
-//!   the issuing authority. The server authority signs what is served: the API
-//!   server's and the nodes' serving certificates. The client authority signs
-//!   what is presented: every client certificate. Neither is trusted in the
-//!   other's role, so a serving certificate never passes as a client's.
-//! - `server-ca.crt`, `client-ca.crt`, `front-proxy-ca.crt`: every trusted
-//!   authority certificate. The one belonging to the key issues; the others are
-//!   still (or already) trusted while an authority is replaced.
+//! - `server-ca.key`, `kubelet-ca.key`, `client-ca.key`, `front-proxy-ca.key`:
+//!   the PKCS#8 key of the issuing authority. The server authority signs the API
+//!   server's serving certificate and nothing else. The kubelet authority signs
+//!   what the nodes serve; only who calls kubelets trusts it, so that no
+//!   certificate a node asks for passes for the API server's. The client
+//!   authority signs what is presented: every client certificate. None is
+//!   trusted in another's role.
+//! - `server-ca.crt`, `kubelet-ca.crt`, `client-ca.crt`, `front-proxy-ca.crt`:
+//!   every trusted authority certificate. The one belonging to the key issues;
+//!   the others are still (or already) trusted while an authority is replaced.
 //! - `sa.key`: PKCS#8 service-account keys. The first signs tokens; all verify.
 //! - `retired`: digests, not PEM; see [`retired`].
 //!
@@ -69,6 +71,7 @@ pub const LEAF_LIFETIME: Duration = Duration::from_secs(90 * 86400);
 const BACKDATE: i64 = 300;
 
 const SERVER_CA: (&str, &str) = ("server-ca", "vibernetes-server-ca");
+const KUBELET_CA: (&str, &str) = ("kubelet-ca", "vibernetes-kubelet-ca");
 const CLIENT_CA: (&str, &str) = ("client-ca", "vibernetes-client-ca");
 /// What a directory made before the authority was split in two holds.
 const SINGLE_AUTHORITY: [&str; 2] = ["ca.key", "ca.crt"];
@@ -134,7 +137,7 @@ static AUTHORITY_EXPIRY: GaugeVec<1> = GaugeVec::new(
     "vibernetes_certificate_authority_expiration_seconds",
     "Seconds until the certificate of a certificate authority of this server expires.",
     ["authority"],
-    3,
+    4,
     (),
 );
 
@@ -338,6 +341,7 @@ impl Authority {
 pub struct Pki {
     config: PkiConfig,
     server_ca: Authority,
+    kubelet_ca: Authority,
     client_ca: Authority,
     front_proxy_ca: Authority,
     service_account_keys: Vec<Arc<PrivateKey>>,
@@ -353,6 +357,7 @@ impl Pki {
                 return Err(PkiError::SingleAuthority(path));
             }
         }
+        let kubelet_ca = Authority::load_or_create(&config.dir, KUBELET_CA, config.key_type, now)?;
         let server_ca = Authority::load_or_create(&config.dir, SERVER_CA, config.key_type, now)?;
         let client_ca = Authority::load_or_create(&config.dir, CLIENT_CA, config.key_type, now)?;
         let front_proxy_ca =
@@ -378,16 +383,21 @@ impl Pki {
         Ok(Self {
             config,
             server_ca,
+            kubelet_ca,
             client_ca,
             front_proxy_ca,
             service_account_keys,
         })
     }
 
-    /// Signs the serving certificates of server and nodes; what clients verify a server
-    /// with.
+    /// Signs the serving certificate of the API server; what clients verify it with.
     pub fn server_ca(&self) -> &Authority {
         &self.server_ca
+    }
+
+    /// Signs the serving certificates of the nodes; what a kubelet is verified with.
+    pub fn kubelet_ca(&self) -> &Authority {
+        &self.kubelet_ca
     }
 
     /// Signs client certificates; what a server verifies a client with.
@@ -467,7 +477,7 @@ impl Pki {
         let user = format!("system:node:{node_name}");
         let dns_names = [node_name.to_owned()];
         let spec = node_serving(&user, &dns_names, ip_addresses);
-        self.server_ca
+        self.kubelet_ca
             .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
     }
 
@@ -477,6 +487,7 @@ impl Pki {
     pub fn observe_authorities(&self, now: SystemTime) -> (&'static str, Duration) {
         let authorities = [
             ("server", self.server_ca.remaining(now)),
+            ("kubelet", self.kubelet_ca.remaining(now)),
             ("client", self.client_ca.remaining(now)),
             ("front-proxy", self.front_proxy_ca.remaining(now)),
         ];
@@ -728,6 +739,8 @@ pub(crate) mod tests {
                 "client-ca.key",
                 "front-proxy-ca.crt",
                 "front-proxy-ca.key",
+                "kubelet-ca.crt",
+                "kubelet-ca.key",
                 "sa.key",
                 "server-ca.crt",
                 "server-ca.key"
@@ -742,6 +755,10 @@ pub(crate) mod tests {
             second.server_ca().certificate()
         );
         assert_eq!(
+            first.kubelet_ca().certificate(),
+            second.kubelet_ca().certificate()
+        );
+        assert_eq!(
             first.client_ca().certificate(),
             second.client_ca().certificate()
         );
@@ -754,10 +771,11 @@ pub(crate) mod tests {
             first.server_ca().certificate(),
             first.client_ca().certificate(),
             first.front_proxy_ca().certificate(),
+            first.kubelet_ca().certificate(),
         ];
-        assert_ne!(authorities[0], authorities[1]);
-        assert_ne!(authorities[0], authorities[2]);
-        assert_ne!(authorities[1], authorities[2]);
+        for (index, authority) in authorities.iter().enumerate() {
+            assert!(!authorities[index + 1..].contains(authority));
+        }
         assert_eq!(
             first.service_account_signing_key().key_type(),
             KeyType::DEFAULT
@@ -774,7 +792,7 @@ pub(crate) mod tests {
             .trust()
             .verify(&chain, Usage::Server, unix(now))
             .unwrap();
-        for other in [pki.client_ca(), pki.front_proxy_ca()] {
+        for other in [pki.kubelet_ca(), pki.client_ca(), pki.front_proxy_ca()] {
             for usage in [Usage::Server, Usage::Client] {
                 assert!(other.trust().verify(&chain, usage, unix(now)).is_err());
             }
@@ -939,11 +957,29 @@ pub(crate) mod tests {
             let dns = ["n1".to_owned()];
             let ips = ["192.0.2.10".parse().unwrap()];
             let spec = node_serving("system:node:n1", &dns, &ips);
-            let cert = pki.server_ca().issue(&spec, &public, HOUR, now).unwrap();
-            pki.server_ca()
+            let cert = pki.kubelet_ca().issue(&spec, &public, HOUR, now).unwrap();
+            pki.kubelet_ca()
                 .trust()
                 .verify(&[cert], Usage::Server, unix(now))
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn what_a_node_serves_with_does_not_pass_for_the_api_server() {
+        let dir = TempDir::new();
+        let pki = test_pki(&dir);
+        let now = SystemTime::now();
+        let ips = ["192.0.2.7".parse().unwrap()];
+        let own = [pki.issue_node_serving("n1", &ips, now).unwrap().certificate];
+        pki.kubelet_ca()
+            .trust()
+            .verify(&own, Usage::Server, unix(now))
+            .unwrap();
+        for other in [pki.server_ca(), pki.client_ca(), pki.front_proxy_ca()] {
+            for usage in [Usage::Server, Usage::Client] {
+                assert!(other.trust().verify(&own, usage, unix(now)).is_err());
+            }
         }
     }
 

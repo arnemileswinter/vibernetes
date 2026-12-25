@@ -123,7 +123,12 @@ mod tests {
         let dir = scratch("keys");
         directory(&dir.join("pki")).unwrap();
         keys_are_private(&dir).unwrap();
-        for file in ["sealing.key", "pki/server-ca.key", "pki/client-ca.key"] {
+        for file in [
+            "sealing.key",
+            "pki/server-ca.key",
+            "pki/kubelet-ca.key",
+            "pki/client-ca.key",
+        ] {
             let path = dir.join(file);
             fs::write(&path, b"x").unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();

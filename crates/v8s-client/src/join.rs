@@ -285,7 +285,7 @@ impl Join {
             ip_addresses: self.node_ips,
         };
         let token = self.token.map(|token| token.token);
-        let stored = identity::load(&self.dir, Kind::Client, &node, &trust)?
+        let stored = identity::load(&self.dir, Kind::Client, &node)?
             .filter(|stored| stored.is_valid_at(identity::now()));
         let credentials = match (&stored, &token) {
             (Some(stored), _) => stored.credentials(),
@@ -302,9 +302,7 @@ impl Join {
         let current = match stored {
             Some(stored) => stored,
             None => {
-                let issued =
-                    identity::request(&client, &self.dir, Kind::Client, &node, &client.trust())
-                        .await?;
+                let issued = identity::request(&client, &self.dir, Kind::Client, &node).await?;
                 client.set_credentials(issued.credentials());
                 tracing::info!(node = node.name, "joined the cluster");
                 issued
@@ -362,14 +360,12 @@ impl Join {
             }
         };
         // Asked for as the node: only a node is given the network identity of its name.
-        let stored = identity::load(&self.dir, Kind::Network, &node, &trust)?
+        let stored = identity::load(&self.dir, Kind::Network, &node)?
             .filter(|stored| stored.is_valid_at(identity::now()));
         let network_current = match stored {
             Some(stored) => stored,
             None => {
-                let issued =
-                    identity::request(&client, &self.dir, Kind::Network, &node, &client.trust())
-                        .await?;
+                let issued = identity::request(&client, &self.dir, Kind::Network, &node).await?;
                 // As with the node's own: one the cluster does not accept is not kept.
                 if let Err(error) =
                     client_trust.verify(&issued.chain[..], Usage::Client, identity::now())

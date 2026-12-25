@@ -127,7 +127,7 @@ Then make that directory the server's state directory and start the server.
 
 - `restore` refuses a directory that holds state, a file that does not match
   its digest, and a directory that lacks one of `sealing.key`, `pki/server-ca.crt`,
-  `pki/server-ca.key`, `pki/client-ca.crt`, `pki/client-ca.key`, `pki/front-proxy-ca.crt`, `pki/front-proxy-ca.key`,
+  `pki/server-ca.key`, `pki/kubelet-ca.crt`, `pki/kubelet-ca.key`, `pki/client-ca.crt`, `pki/client-ca.key`, `pki/front-proxy-ca.crt`, `pki/front-proxy-ca.key`,
   `pki/sa.key`; it names the missing file.
 - The key files must be mode 0600: the server does not start on keys that
   group or others can read.
@@ -264,7 +264,7 @@ Algorithms: ECDSA P-384, TLS 1.3 only.
 
 | Certificate | Lifetime | Renewed |
 | --- | --- | --- |
-| Server CA, client CA, front-proxy CA (`pki/`) | 10 years | never; replaced by hand, see [Replacing an authority](#replacing-an-authority) |
+| Server CA, kubelet CA, client CA, front-proxy CA (`pki/`) | 10 years | never; replaced by hand, see [Replacing an authority](#replacing-an-authority) |
 | Server-to-server CA (`peer/`) | 10 years | never |
 | API serving certificate | 90 days | at start, and every 72 days while the server runs |
 | API server's client certificate towards nodes | 90 days | the same |
@@ -299,7 +299,7 @@ commands does not exist for them.
 
 ### Replacing an authority
 
-`vibernetes certificate rotate-ca <step> --authority=<server|client|front-proxy>`
+`vibernetes certificate rotate-ca <step> --authority=<server|kubelet|client|front-proxy>`
 replaces one authority in three steps. No valid certificate is refused at any
 point: everyone trusts the successor before it signs, and the old authority
 stays trusted until its certificates are gone. Run each step on one server as
@@ -325,7 +325,7 @@ Before `finish`, make sure nothing of the old authority is still in use:
 
 - Every agent was restarted after `activate` and logged
   `client certificate renewed` (client authority) or
-  `serving certificate renewed` (server authority).
+  `serving certificate renewed` (kubelet authority).
 - Kubeconfigs with client certificates you handed out were issued again
   (client authority), and every kubeconfig and every `--ca-file` holds the
   new server authority (server authority): take a new copy of
@@ -333,9 +333,16 @@ Before `finish`, make sure nothing of the old authority is still in use:
 - Join tokens made before `activate` carry the hash of the old server
   authority. Make new ones after `activate`; `vibernetes token ca-hash
   --ca-file=<data-dir>/pki/server-ca.crt` prints the new hash.
+- Collectors that read kubelets without the API server between take the kubelet
+  authorities from the ClusterTrustBundle
+  `kubernetes.io:kubelet-serving:authorities` again (kubelet authority).
 - Extension API servers read the client and front-proxy authorities from
   `kube-system/extension-apiserver-authentication`; restart those that do not
   watch it.
+
+A replicated control plane whose servers have no `pki/kubelet-ca.crt` does not
+start and names the file: `prepare` with `--authority=kubelet` on one server
+makes the authority, and copying `pki/` gives it to the others.
 
 Pods are not restarted: `kube-root-ca.crt` follows the server authorities.
 A step can be repeated on another server only by copying the files; running
@@ -458,8 +465,8 @@ kubectl top nodes
 - API server metrics: `/metrics` and `/metrics/slis`.
 - `/statusz` and `/flagz` of the API server and of the node show the version, the
   uptime and the flags the process was given, for `system:monitoring`.
-  `vibernetes_certificate_authority_expiration_seconds{authority="cluster"}`
-  and `{authority="front-proxy"}` are the seconds until the certificate of
+  `vibernetes_certificate_authority_expiration_seconds{authority="server"}`,
+  `"kubelet"`, `"client"` and `"front-proxy"` are the seconds until the certificate of
   that authority ends, 0 once it has; a server sets them at start and every
   hour. Alert well before 0: the authorities are not renewed for you, see
   [Certificates](#certificates).

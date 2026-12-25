@@ -184,11 +184,13 @@ reports is covered. Requests for this signer from anyone else wait for
 
 ## Certificate authorities
 
-The server CA signs what is served: the API server's certificate and the
-nodes' serving certificates. The client CA signs every client certificate.
-Clients verify servers with the first, servers verify clients with the second,
-and neither is trusted in the other's role: a node's serving certificate, or
-the key behind it, never authenticates to the API server. A certificate counts
+The server CA signs the API server's certificate and nothing else: no request
+of the certificates API reaches it, whoever approves it. The kubelet CA signs
+what the nodes serve, the client CA every client certificate. Clients and nodes
+verify the API server with the first, the API server verifies kubelets with
+the second and clients with the third, and none is trusted in another's role:
+a node's serving certificate, whatever names it holds, is nothing a client
+takes for the API server, and never authenticates to it. A certificate counts
 only for a usage it names, so one without `client auth` is no client
 certificate even from the client CA, and the signers refuse a request that
 names both usages or neither.
@@ -197,7 +199,10 @@ A node pins the server CA when it joins. The client CA it learns from the API
 server, over that verified connection; both are published as
 ClusterTrustBundles (`kubernetes.io:kube-apiserver-serving:authorities`,
 `vibernetes.io:kube-apiserver-client:authorities`), and a node reads them once
-after every start; until a server answers it goes on with the copies it kept. Whoever may write those two objects (update on
+after every start; until a server answers it goes on with the copies it kept.
+The kubelet CA is published beside them
+(`kubernetes.io:kubelet-serving:authorities`) for collectors that read kubelets
+themselves. Whoever may write these objects (update on
 `clustertrustbundles` and `attest` on their signer) decides whom nodes trust.
 
 A data directory with a single `pki/ca.key` is from before the split and is
@@ -207,7 +212,7 @@ refused at start; the cluster is set up anew.
 
 Every key, certificate and sealed value names its algorithm and key, and verification accepts sets (see [architecture.md § Cryptography](architecture.md#cryptography)).
 
-- **Key or CA:** add the new one to the set, issue and seal with it, let old artefacts expire or be resealed on write, remove the old one. For the server, client and front-proxy CA this is `vibernetes certificate rotate-ca` ([operations.md § Replacing an authority](operations.md#replacing-an-authority)).
+- **Key or CA:** add the new one to the set, issue and seal with it, let old artefacts expire or be resealed on write, remove the old one. For the server, kubelet, client and front-proxy CA this is `vibernetes certificate rotate-ca` ([operations.md § Replacing an authority](operations.md#replacing-an-authority)).
 - **Keys of an EncryptionConfiguration:** the first provider of a resource seals, all of them open. A KMS v2 plugin wraps a data key for each key of its service; the wrapped key travels in the envelope, and the plugin sees neither names nor values. What was sealed before a key was exchanged is sealed anew when it is next written, or all of it by a StorageVersionMigration ([operations.md § Encryption at rest](operations.md#encryption-at-rest)).
 - **Algorithm:** add its identifier and implementation in `v8s-crypto`, then rotate as for a key. No other crate changes.
 - **Provider or library:** swap it inside `v8s-crypto` and adjust the wrappers in `deny.toml`.

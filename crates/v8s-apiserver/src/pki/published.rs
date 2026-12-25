@@ -10,8 +10,13 @@ use crate::registry::{Registry, WriteOptions, system_user};
 
 /// The signer of the bundle that verifies this server, as upstream names it.
 pub const SERVER_SIGNER: &str = "kubernetes.io/kube-apiserver-serving";
-/// The bundle of the authorities that sign what the API server and the nodes serve.
+/// The bundle of the authorities that sign what the API server serves.
 pub const SERVER_BUNDLE: &str = "kubernetes.io:kube-apiserver-serving:authorities";
+/// The signer of what the nodes serve, as upstream names it.
+pub const KUBELET_SIGNER: &str = "kubernetes.io/kubelet-serving";
+/// The bundle of the authorities that sign what the nodes serve: what someone who calls
+/// kubelets without the API server between verifies them with.
+pub const KUBELET_BUNDLE: &str = "kubernetes.io:kubelet-serving:authorities";
 pub const CLIENT_SIGNER: &str = "vibernetes.io/kube-apiserver-client";
 /// The bundle of the authorities that sign client certificates: what a node verifies
 /// the callers of its own endpoint with.
@@ -59,13 +64,15 @@ async fn publish(
         .map(drop)
 }
 
-/// Makes both bundles say what `pki` trusts, the issuing authority first.
+/// Makes the bundles say what `pki` trusts, the issuing authority first.
 ///
 /// # Errors
 /// When the store refuses the write.
 pub async fn reconcile(registry: &Registry, pki: &Pki) -> Result<(), Status> {
     let server = pki.server_ca().trust_pem();
+    let kubelet = pki.kubelet_ca().trust_pem();
     let client = pki.client_ca().trust_pem();
     publish(registry, SERVER_BUNDLE, SERVER_SIGNER, &server).await?;
+    publish(registry, KUBELET_BUNDLE, KUBELET_SIGNER, &kubelet).await?;
     publish(registry, CLIENT_BUNDLE, CLIENT_SIGNER, &client).await
 }

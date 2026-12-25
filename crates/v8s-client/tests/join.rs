@@ -117,6 +117,10 @@ impl Cluster {
                 pki.server_ca(),
             ),
             (
+                "kubernetes.io:kubelet-serving:authorities",
+                pki.kubelet_ca(),
+            ),
+            (
                 "vibernetes.io:kube-apiserver-client:authorities",
                 pki.client_ca(),
             ),

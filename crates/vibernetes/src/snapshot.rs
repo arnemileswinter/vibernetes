@@ -87,10 +87,12 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, Error> {
 /// What a restored store cannot be used without and a start would otherwise make anew:
 /// the key its secrets are sealed with, the authorities every certificate in it and on
 /// the nodes chains to, and the keys its service account tokens are signed with.
-const KEYS: [&str; 8] = [
+const KEYS: [&str; 10] = [
     "sealing.key",
     "pki/server-ca.crt",
     "pki/server-ca.key",
+    "pki/kubelet-ca.crt",
+    "pki/kubelet-ca.key",
     "pki/client-ca.crt",
     "pki/client-ca.key",
     "pki/front-proxy-ca.crt",

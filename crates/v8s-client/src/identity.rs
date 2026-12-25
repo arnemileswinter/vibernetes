@@ -3,16 +3,14 @@
 //!
 //! The private key is written down before the request is filed, and the request is named
 //! after the key, so a process that restarts while waiting finds both again. A certificate
-//! is used only if it certifies that key and names this node; the serving certificate
-//! must also verify under the cluster's server authority. The client certificate is for
-//! the server to verify: the node does not know the client authority before it is a
-//! client.
+//! is used only if it certifies that key and names this node. Whether its authority is
+//! trusted is for those to say who are shown it.
 //!
-//! The cluster has one authority for what is served and one for what clients present.
-//! Both are published, and a node keeps a copy of each: the server authorities to verify
-//! the API server with, the client authorities to verify the callers of its own endpoint
-//! with. A node that is a member starts with its copies and takes over what the cluster
-//! publishes once a server answers.
+//! The cluster has an authority for the API server, one for what nodes serve and one for
+//! what clients present. All are published. A node keeps a copy of two: the server
+//! authorities to verify the API server with, the client authorities to verify the
+//! callers of its own endpoint with. A node that is a member starts with its copies and
+//! takes over what the cluster publishes once a server answers.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -223,15 +221,12 @@ fn exists(path: &Path) -> Result<bool, Error> {
     })
 }
 
-/// Checks that a chain is what this node asked for: its key, its name and, for what
-/// it serves, the cluster's server authority.
+/// Checks that a chain is what this node asked for: its key and its name.
 fn accept(
     chain: Vec<CertificateDer<'static>>,
     key: Arc<PrivateKey>,
     kind: Kind,
     node: &Node,
-    trust: &TrustBundle,
-    at: i64,
 ) -> Result<Issued, String> {
     let leaf = chain.first().ok_or("no certificate")?;
     if !certifies(leaf, key.public_key()) {
@@ -240,14 +235,6 @@ fn accept(
     let info = inspect(leaf).map_err(|e| e.to_string())?;
     if info.common_name.as_deref() != Some(&node.subject(kind).0) {
         return Err("it is for another subject".to_owned());
-    }
-    // Checked where it starts to be valid: its use begins now, and whether it has ended
-    // is the caller's question.
-    let at = at.clamp(info.not_before, info.not_after.max(info.not_before));
-    if kind == Kind::Serving {
-        trust
-            .verify(&chain, kind.usage(), at)
-            .map_err(|e| e.to_string())?;
     }
     Ok(Issued {
         chain,
@@ -258,12 +245,7 @@ fn accept(
 }
 
 /// The certificate kept in `dir`, if there is one this node can use. It may have expired.
-pub(crate) fn load(
-    dir: &Path,
-    kind: Kind,
-    node: &Node,
-    trust: &TrustBundle,
-) -> Result<Option<Issued>, Error> {
+pub(crate) fn load(dir: &Path, kind: Kind, node: &Node) -> Result<Option<Issued>, Error> {
     let path = dir.join(kind.file());
     if !exists(&path)? {
         return Ok(None);
@@ -271,7 +253,7 @@ pub(crate) fn load(
     let contents = read(&path)?;
     let chain = certificates_from_pem(&contents, &path)?;
     let key = Arc::new(private_key_from_pem(&contents, &path)?);
-    match accept(chain, key, kind, node, trust, now()) {
+    match accept(chain, key, kind, node) {
         Ok(issued) => Ok(Some(issued)),
         Err(reason) => {
             tracing::warn!(path = %path.display(), reason, "ignoring stored certificate");
@@ -290,10 +272,10 @@ pub(crate) fn is_member(dir: &Path) -> bool {
     dir.join(Kind::Client.file()).is_file()
 }
 
-/// One of the two sets of authorities the cluster publishes.
+/// One of the sets of authorities the cluster publishes that a node keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Authorities {
-    /// Sign what the API server and the nodes serve.
+    /// Sign what the API server serves.
     Server,
     /// Sign what clients present.
     Client,
@@ -339,6 +321,29 @@ pub(crate) fn kept_authorities(
     Ok(Some(TrustBundle::new(kept).map_err(Error::from)?))
 }
 
+/// The published bundle of the authorities that sign what nodes serve.
+const KUBELET_BUNDLE: &str = "kubernetes.io:kubelet-serving:authorities";
+
+/// The authorities in a published bundle, and the PEM text of them.
+async fn bundle(client: &dyn Client, name: &str) -> Result<(TrustBundle, Vec<u8>), JoinError> {
+    let bundles = ResourceScope::all(GroupVersionResource::new(
+        "certificates.k8s.io",
+        "v1",
+        "clustertrustbundles",
+    ));
+    let object = client
+        .get(&bundles.object(name))
+        .await
+        .map_err(JoinError::Api)?;
+    let bundle = object
+        .decode::<Bundle>()
+        .map_err(|e| JoinError::Authorities(e.to_string()))?;
+    let pem = bundle.spec.trust_bundle.into_bytes();
+    let certificates = certificates_from_pem(&pem, Path::new(name))?;
+    let trust = TrustBundle::new(certificates).map_err(Error::from)?;
+    Ok((trust, pem))
+}
+
 /// The authorities as the cluster publishes them now, kept in `dir` for the next start.
 pub(crate) async fn authorities(
     client: &dyn Client,
@@ -346,21 +351,7 @@ pub(crate) async fn authorities(
     which: Authorities,
 ) -> Result<TrustBundle, JoinError> {
     let path = dir.join(which.file());
-    let bundles = ResourceScope::all(GroupVersionResource::new(
-        "certificates.k8s.io",
-        "v1",
-        "clustertrustbundles",
-    ));
-    let object = client
-        .get(&bundles.object(which.bundle()))
-        .await
-        .map_err(JoinError::Api)?;
-    let bundle = object
-        .decode::<Bundle>()
-        .map_err(|e| JoinError::Authorities(e.to_string()))?;
-    let pem = bundle.spec.trust_bundle.into_bytes();
-    let origin = Path::new(which.bundle());
-    let trust = TrustBundle::new(certificates_from_pem(&pem, origin)?).map_err(Error::from)?;
+    let (trust, pem) = bundle(client, which.bundle()).await?;
     if std::fs::read(&path).ok().as_deref() != Some(&pem[..]) {
         write_private(&path, &pem)?;
     }
@@ -513,7 +504,6 @@ pub(crate) async fn request(
     dir: &Path,
     kind: Kind,
     node: &Node,
-    trust: &TrustBundle,
 ) -> Result<Issued, JoinError> {
     let key = pending_key(dir, kind)?;
     let (user, group) = node.subject(kind);
@@ -575,7 +565,7 @@ pub(crate) async fn request(
     };
     let chain = certificates_from_pem(&certificate, Path::new("issued certificate"))
         .map_err(|e| abandon(JoinError::Issued(e.to_string())))?;
-    let issued = accept(chain, Arc::new(key), kind, node, trust, now())
+    let issued = accept(chain, Arc::new(key), kind, node)
         .map_err(|reason| abandon(JoinError::Issued(reason)))?;
     store(dir, kind, &issued)?;
     Ok(issued)
@@ -699,21 +689,29 @@ impl Rotation {
         self.published.send_replace(Some(published));
     }
 
+    async fn kubelet_authorities(&self) -> TrustBundle {
+        loop {
+            match bundle(&self.client, KUBELET_BUNDLE).await {
+                Ok((authorities, _)) => return authorities,
+                Err(error) => tracing::warn!(%error, "the kubelet authorities are not known"),
+            }
+            tokio::time::sleep(jitter(Duration::from_secs(60), Duration::from_secs(120))).await;
+        }
+    }
+
     /// Resolves when the cluster's authorities show that `issued` is of one that is
     /// being replaced, and never when it is not.
     async fn superseded(&self, kind: Kind, issued: &Issued) {
         let mut published = self.published.subscribe();
-        let current = match published.wait_for(Option::is_some).await {
-            Ok(published) => published.as_ref().is_none_or(|published| {
-                let authorities = match kind {
-                    Kind::Serving => published.server.as_ref(),
-                    Kind::Client | Kind::Network => Some(&published.client),
-                };
-                authorities.is_none_or(|authorities| issued.is_current(kind, authorities))
-            }),
-            Err(_) => true,
+        let clients = match published.wait_for(Option::is_some).await {
+            Ok(published) => published.as_ref().map(|published| published.client.clone()),
+            Err(_) => None,
         };
-        if current {
+        let authorities = match kind {
+            Kind::Client | Kind::Network => clients,
+            Kind::Serving => Some(self.kubelet_authorities().await),
+        };
+        if authorities.is_none_or(|authorities| issued.is_current(kind, &authorities)) {
             std::future::pending::<()>().await;
         }
     }
@@ -748,8 +746,7 @@ impl Rotation {
             {
                 self.client.set_credentials(Credentials::Token(token));
             }
-            let trust = self.client.trust();
-            match request(&self.client, &self.dir, kind, &self.node, &trust).await {
+            match request(&self.client, &self.dir, kind, &self.node).await {
                 Ok(issued) => return issued,
                 Err(error) => {
                     failures += 1;
@@ -785,7 +782,7 @@ impl Rotation {
     }
 
     async fn serving_certificate(&self) {
-        let stored = load(&self.dir, Kind::Serving, &self.node, &self.client.trust())
+        let stored = load(&self.dir, Kind::Serving, &self.node)
             .ok()
             .flatten()
             .filter(|stored| stored.is_valid_at(now()) && now() < stored.renewal());

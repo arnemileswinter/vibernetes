@@ -18,21 +18,23 @@ use v8s_crypto::cert::{CertificateAuthority, Validity};
 use v8s_crypto::key::PrivateKey;
 
 use super::{
-    BACKDATE, CA_LIFETIME, CLIENT_CA, FRONT_PROXY_CA, PkiError, SERVER_CA, expiry, io_error,
-    pem_encode, private_key_pem, read_keys, read_private, unix, write_private,
+    Authority, BACKDATE, CA_LIFETIME, CLIENT_CA, FRONT_PROXY_CA, KUBELET_CA, PkiError, SERVER_CA,
+    expiry, io_error, pem_encode, private_key_pem, read_keys, read_private, unix, write_private,
 };
 
 /// The authorities of a cluster that are replaced this way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Server,
+    Kubelet,
     Client,
     FrontProxy,
 }
 
 impl Role {
-    pub const ALL: [(&'static str, Self); 3] = [
+    pub const ALL: [(&'static str, Self); 4] = [
         ("server", Self::Server),
+        ("kubelet", Self::Kubelet),
         ("client", Self::Client),
         ("front-proxy", Self::FrontProxy),
     ];
@@ -40,6 +42,7 @@ impl Role {
     fn names(self) -> (&'static str, &'static str) {
         match self {
             Self::Server => SERVER_CA,
+            Self::Kubelet => KUBELET_CA,
             Self::Client => CLIENT_CA,
             Self::FrontProxy => FRONT_PROXY_CA,
         }
@@ -114,12 +117,26 @@ fn owns(certificate: &CertificateDer<'static>, key: &PrivateKey) -> Result<bool,
     }
 }
 
+/// The certificate of the kubelet authority when `dir` holds the cluster's other
+/// authorities and not this one. Servers that share their authorities must not each make
+/// one of their own: a node's certificate would then hold on one of them only.
+#[must_use]
+pub fn missing_kubelet_authority(dir: &Path) -> Option<PathBuf> {
+    let (kubelet, client) = (Files::of(dir, Role::Kubelet), Files::of(dir, Role::Client));
+    let missing = client.key.exists() && !kubelet.key.exists() && !kubelet.certificates.exists();
+    missing.then_some(kubelet.certificates)
+}
+
 /// Makes the successor of an authority: trusted from the next start of the servers,
-/// issuing nothing yet.
+/// issuing nothing yet. A kubelet authority the cluster does not have yet is made itself,
+/// and issues from that start.
 ///
 /// # Errors
 /// When the directory holds no such authority, or a successor already waits.
 pub fn prepare(dir: &Path, role: Role, key_type: KeyType, now: SystemTime) -> Result<(), PkiError> {
+    if role == Role::Kubelet && missing_kubelet_authority(dir).is_some() {
+        return Authority::load_or_create(dir, KUBELET_CA, key_type, now).map(drop);
+    }
     let files = Files::of(dir, role);
     let key = Files::key_at(&files.key)?.ok_or_else(|| PkiError::Incomplete(files.key.clone()))?;
     if files
@@ -219,6 +236,7 @@ mod tests {
             let authority = |pki: &super::super::Pki| {
                 let authority = match role {
                     Role::Server => pki.server_ca(),
+                    Role::Kubelet => pki.kubelet_ca(),
                     Role::Client => pki.client_ca(),
                     Role::FrontProxy => pki.front_proxy_ca(),
                 };
@@ -226,6 +244,10 @@ mod tests {
             };
             let leaf = |pki: &super::super::Pki| match role {
                 Role::Server => (pki.issue_serving(now).unwrap().certificate, Usage::Server),
+                Role::Kubelet => (
+                    pki.issue_node_serving("n1", &[], now).unwrap().certificate,
+                    Usage::Server,
+                ),
                 Role::Client => (
                     pki.issue_kubelet_client(now).unwrap().certificate,
                     Usage::Client,
@@ -294,6 +316,29 @@ mod tests {
             assert!(only.verify(&[old_leaf], usage, at).is_err());
             retire(&pki_dir, role).unwrap();
         }
+    }
+
+    #[test]
+    fn a_kubelet_authority_the_cluster_lacks_is_made_once() {
+        let dir = TempDir::new();
+        let pki_dir = dir.0.join("pki");
+        // A directory without a cluster gets none.
+        assert_eq!(missing_kubelet_authority(&pki_dir), None);
+        test_pki(&dir);
+        assert_eq!(missing_kubelet_authority(&pki_dir), None);
+        for file in ["kubelet-ca.crt", "kubelet-ca.key"] {
+            fs::remove_file(pki_dir.join(file)).unwrap();
+        }
+        assert_eq!(
+            missing_kubelet_authority(&pki_dir),
+            Some(pki_dir.join("kubelet-ca.crt"))
+        );
+        prepare(&pki_dir, Role::Kubelet, KeyType::DEFAULT, SystemTime::now()).unwrap();
+        assert_eq!(missing_kubelet_authority(&pki_dir), None);
+        assert!(!pki_dir.join("kubelet-ca-next.key").exists());
+        let made = fs::read(pki_dir.join("kubelet-ca.crt")).unwrap();
+        test_pki(&dir);
+        assert_eq!(fs::read(pki_dir.join("kubelet-ca.crt")).unwrap(), made);
     }
 
     #[test]

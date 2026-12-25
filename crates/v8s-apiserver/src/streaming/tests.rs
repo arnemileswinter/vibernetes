@@ -260,7 +260,7 @@ impl Backend {
         let addresses = [address.parse().unwrap()];
         let spec = node_serving("system:node:n1", &[], &addresses);
         let identity = issuer
-            .server_ca()
+            .kubelet_ca()
             .issue_with_key(&spec, KeyType::DEFAULT, LEAF_LIFETIME, SystemTime::now())
             .unwrap();
         let key = certified_key(vec![identity.certificate.clone()], &identity.private_key).unwrap();
@@ -350,7 +350,7 @@ async fn rig(pki: &Pki, objects: Fake, verbs: &'static [&'static str]) -> Rig {
         objects: Box::new(objects),
         transport: Transport {
             dialer: dialed.clone(),
-            kubelet: Arc::new(kubelet_client(pki.server_ca().trust(), &identity).unwrap()),
+            kubelet: Arc::new(kubelet_client(pki.kubelet_ca().trust(), &identity).unwrap()),
             unauthenticated: Arc::new(unauthenticated),
         },
         rotation: AtomicUsize::new(0),

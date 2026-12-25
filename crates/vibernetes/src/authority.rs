@@ -26,12 +26,13 @@ effect when the servers are started again; copy <dir>/pki to every other
 server before starting any of them. Run it as the user the server runs as.
 
 steps, in this order:
-  prepare    make the successor: it is trusted from then on and signs nothing
+  prepare    make the successor: it is trusted from then on and signs nothing. A
+             kubelet authority the cluster does not have yet is made by this alone
   activate   let the successor sign; the old key is deleted, what it signed
              stays trusted
   finish     stop trusting the old authority
 
-  --authority=<name>    server, client or front-proxy
+  --authority=<name>    server, kubelet, client or front-proxy
   --data-dir=<dir>      state directory (default /var/lib/vibernetes)";
 
 fn create_ca(args: impl Iterator<Item = String>) -> Result<(), Error> {
@@ -75,7 +76,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
         .ok_or_else(|| FlagError::Invalid {
             name: "authority".to_owned(),
             value: authority.clone(),
-            reason: "it is server, client or front-proxy".to_owned(),
+            reason: "it is server, kubelet, client or front-proxy".to_owned(),
         })?;
     let dir = data_dir.join("pki");
     let next = match step.as_str() {

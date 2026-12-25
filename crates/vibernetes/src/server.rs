@@ -30,7 +30,9 @@ use v8s_apiserver::limits::RequestLimits;
 use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
 use v8s_apiserver::openapi::OpenApi;
 use v8s_apiserver::pki::retired::{Retired, of_authority};
-use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, Pki, PkiConfig, published, supplied, write_private};
+use v8s_apiserver::pki::{
+    FRONT_PROXY_CLIENT, Pki, PkiConfig, published, replace, supplied, write_private,
+};
 use v8s_apiserver::registry::strategy::admissionregistration::set_expression_check;
 use v8s_apiserver::registry::{Registry, ServiceNetwork, Tokens};
 use v8s_apiserver::resource_metrics::{Kubelets, ResourceMetrics};
@@ -1001,6 +1003,16 @@ async fn run(mut options: Options) -> Result<(), Error> {
              were given the hash of that one do not join"
         );
     }
+    if membership.is_some()
+        && let Some(missing) = replace::missing_kubelet_authority(&dir.join("pki"))
+    {
+        return Err(exit::unusable(format!(
+            "{} is missing, and the servers of a replicated control plane share it: copy pki/ \
+             from another server that has it; where none has, make it on one server with \
+             `vibernetes certificate rotate-ca prepare --authority=kubelet` first",
+            missing.display()
+        )));
+    }
     let pki = Arc::new(Pki::load_or_create(
         PkiConfig {
             dir: dir.join("pki"),
@@ -1174,7 +1186,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         async move { custom.run().await }
     });
     let (kubelet, kubelet_identity) =
-        renewable_kubelet_client(pki.server_ca().trust(), &pki.issue_kubelet_client(now)?)?;
+        renewable_kubelet_client(pki.kubelet_ca().trust(), &pki.issue_kubelet_client(now)?)?;
     let resource_metrics = ResourceMetrics::new(registry.clone());
     let kubelets: Arc<dyn Kubelets> = Arc::new(Streaming::new(
         registry.clone(),

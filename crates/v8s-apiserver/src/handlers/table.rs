@@ -6,7 +6,7 @@ use v8s_api::status::Status;
 use v8s_api::time::Time;
 
 use crate::registry::ResourceInfo;
-use crate::registry::strategy::CustomColumn;
+use crate::registry::strategy::{CustomColumn, human_duration};
 
 /// How much of each object a table row carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,41 +52,6 @@ impl ListMeta {
             meta.insert("remainingItemCount".to_owned(), remaining.into());
         }
         meta.into()
-    }
-}
-
-/// A duration as kubectl shows ages: the two most significant units at most.
-pub(super) fn human_duration(seconds: i64) -> String {
-    let (minutes, hours) = (seconds / 60, seconds / 3600);
-    let pair = |major: i64, major_unit: &str, minor: i64, minor_unit: &str| {
-        if minor == 0 {
-            format!("{major}{major_unit}")
-        } else {
-            format!("{major}{major_unit}{minor}{minor_unit}")
-        }
-    };
-    if seconds < -1 {
-        "<invalid>".to_owned()
-    } else if seconds < 0 {
-        "0s".to_owned()
-    } else if seconds < 120 {
-        format!("{seconds}s")
-    } else if minutes < 10 {
-        pair(minutes, "m", seconds % 60, "s")
-    } else if minutes < 180 {
-        format!("{minutes}m")
-    } else if hours < 8 {
-        pair(hours, "h", minutes % 60, "m")
-    } else if hours < 48 {
-        format!("{hours}h")
-    } else if hours < 24 * 8 {
-        pair(hours / 24, "d", hours % 24, "h")
-    } else if hours < 24 * 365 * 2 {
-        format!("{}d", hours / 24)
-    } else if hours < 24 * 365 * 8 {
-        pair(hours / 24 / 365, "y", (hours / 24) % 365, "d")
-    } else {
-        format!("{}y", hours / 24 / 365)
     }
 }
 

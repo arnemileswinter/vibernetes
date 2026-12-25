@@ -21,6 +21,7 @@ mod networkpolicy;
 mod node;
 mod persistentvolume;
 mod persistentvolumeclaim;
+mod pod;
 mod podspec;
 mod priorityclass;
 mod resourcequota;
@@ -385,6 +386,7 @@ pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy
         ("", "nodes") => &node::Node,
         ("", "persistentvolumeclaims") => &persistentvolumeclaim::PersistentVolumeClaim,
         ("", "persistentvolumes") => &persistentvolume::PersistentVolume,
+        ("", "pods") => &pod::Pod,
         ("", "resourcequotas") => &resourcequota::ResourceQuota,
         ("", "secrets") => &secret::Secret,
         ("", "serviceaccounts") => &serviceaccount::ServiceAccount,

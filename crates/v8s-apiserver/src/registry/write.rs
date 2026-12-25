@@ -88,6 +88,9 @@ pub(super) struct Transformed {
 pub(super) type Transform<'a> =
     &'a (dyn Fn(Option<&Value>) -> Result<Transformed, Status> + Send + Sync);
 
+/// A function from a stored object to its replacement.
+pub(super) type Amendment<'a> = &'a (dyn Fn(&Value) -> Result<Value, Status> + Send + Sync);
+
 /// The field ownership of one write: which fields the endpoint cannot change, and the
 /// manager that tracks the rest.
 pub(super) struct Ownership {
@@ -142,6 +145,8 @@ fn timeless(object: &Value) -> Value {
 enum Source<'a> {
     Replace(Value),
     Transform(Transform<'a>),
+    /// A change the server itself makes to a stored object: the strategy is not asked.
+    Amend(Amendment<'a>),
 }
 
 pub(super) fn encode(object: &Value) -> Result<StoreEncoding, Status> {
@@ -313,6 +318,8 @@ impl Registry {
             now: now(),
         };
         set_namespace(info, &mut object, namespace)?;
+        // Strategies derive content from the uid, so it is there before they prepare.
+        set_meta(&mut object, "uid", Some(objectmeta::new_uid().into()));
         let prepare = |object: &mut Value| {
             for key in [
                 "deletionTimestamp",
@@ -355,6 +362,7 @@ impl Registry {
                 chain.validate(&request, &object, &mut outcome).await?;
             }
             result?;
+            set_meta(&mut object, "uid", None);
             warnings.append(&mut outcome.warnings);
             return Ok(Written {
                 object: to_canonical_bytes(&object),
@@ -363,7 +371,6 @@ impl Registry {
                 audit_annotations: outcome.audit_annotations,
             });
         }
-        set_meta(&mut object, "uid", Some(objectmeta::new_uid().into()));
         set_meta(
             &mut object,
             "creationTimestamp",
@@ -374,6 +381,8 @@ impl Registry {
         if generate {
             let name = objectmeta::generate_name(&base);
             set_meta(&mut object, "name", Some(name.into()));
+            // What a strategy derives from the name waits for the generated one.
+            strategy.prepare_for_create(&ctx, &mut object);
         }
 
         let mut errors = objectmeta::validate(&object, info.namespaced, strategy.name_validator());
@@ -454,6 +463,8 @@ impl Registry {
                 Err(TxnError::Conflict { .. }) if generate && attempt < GENERATE_NAME_ATTEMPTS => {
                     let name = objectmeta::generate_name(&base);
                     set_meta(&mut object, "name", Some(name.into()));
+                    strategy.prepare_for_create(&ctx, &mut object);
+                    strategy.canonicalize(&mut object);
                 }
                 Err(TxnError::Conflict { .. }) => return Err(exists()),
                 Err(error) => return Err(store_error(&error)),
@@ -576,6 +587,22 @@ impl Registry {
         foreign_view(&*info.strategy, target.subresource.as_deref(), written)
     }
 
+    /// Replaces the stored object with what `amendment` makes of it, past the strategy:
+    /// for changes a subresource handler has already checked itself (`binding`).
+    pub(super) async fn amend(
+        &self,
+        user: &UserInfo,
+        target: &ResourceRef,
+        amendment: Amendment<'_>,
+        options: &WriteOptions,
+    ) -> Result<Written, Status> {
+        let info = self.resource(&target.gvr)?;
+        let written = self
+            .write(&info, user, target, Source::Amend(amendment), options)
+            .await?;
+        served(&*info.strategy, written).await
+    }
+
     async fn write(
         &self,
         info: &ResourceInfo,
@@ -588,7 +615,8 @@ impl Registry {
         let resource = info.group_resource();
         let name = target.name.as_str();
         let namespace = target.namespace.as_deref();
-        let subresource = target.subresource.as_deref();
+        let amend = matches!(source, Source::Amend(_));
+        let subresource = target.subresource.as_deref().filter(|_| !amend);
         let key = info.key(namespace, name);
         let ctx = Context {
             registry: self,
@@ -648,6 +676,7 @@ impl Registry {
                         .ok_or_else(not_served)?;
                     (transform(Some(&view))?.object, false)
                 }
+                Source::Amend(amendment) => (amendment(&old)?, false),
                 Source::Transform(transform) => {
                     let patched = transform(Some(&old))?;
                     managed = patched.managed;
@@ -684,6 +713,7 @@ impl Registry {
 
             let prepare = |mut object: Value| -> Result<Value, Status> {
                 match subresource {
+                    None if amend => {}
                     None if info.has_status() => {
                         if let Some(top) = object.as_object_mut() {
                             match old.get("status") {
@@ -704,7 +734,9 @@ impl Registry {
                 }
 
                 copy_meta(&mut object, &old, "generation");
-                strategy.prepare_for_update(&ctx, &mut object, &old);
+                if !amend {
+                    strategy.prepare_for_update(&ctx, &mut object, &old);
+                }
                 if meta_str(&object, "uid").is_empty() {
                     copy_meta(&mut object, &old, "uid");
                 }
@@ -742,7 +774,8 @@ impl Registry {
                 }
             }
             if strategy.generation() == Generation::Spec
-                && subresource.is_none()
+                && !amend
+                && (subresource.is_none() || is_foreign(strategy, subresource))
                 && spec_differs(&object, &old)
             {
                 let generation = metadata(&old)
@@ -755,12 +788,16 @@ impl Registry {
             let mut errors =
                 objectmeta::validate(&object, info.namespaced, strategy.name_validator());
             errors.append(objectmeta::validate_update(&object, &old));
-            errors.append(strategy.validate_update(&ctx, &object, &old));
+            if !amend {
+                errors.append(strategy.validate_update(&ctx, &object, &old));
+            }
             if !errors.is_empty() {
                 return Err(Status::invalid(&info.group_kind(), name, &errors));
             }
-            strategy.admit(&ctx, &object, Some(&old))?;
-            strategy.canonicalize(&mut object);
+            if !amend {
+                strategy.admit(&ctx, &object, Some(&old))?;
+                strategy.canonicalize(&mut object);
+            }
             if let Some(chain) = self.admission() {
                 chain.validate(&request, &object, &mut outcome).await?;
             }

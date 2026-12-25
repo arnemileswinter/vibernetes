@@ -181,7 +181,7 @@ async fn default_toleration_seconds_table() {
         {"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300},
     ]);
     let custom = |key: &str, seconds: i64| json!({"key": key, "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": seconds});
-    let foo = json!({"key": "foo", "operator": "Equal", "value": "bar", "effect": "NoSchedule", "tolerationSeconds": 700});
+    let foo = json!({"key": "foo", "operator": "Equal", "value": "bar", "effect": "NoExecute", "tolerationSeconds": 700});
     let cases: Vec<(&str, Value, Value)> = vec![
         ("none", json!([]), both.clone()),
         ("unrelated", json!([foo]), json!([foo, both[0], both[1]])),
@@ -375,6 +375,7 @@ async fn service_account_limits_mirror_pods_and_mountable_secrets() {
     let mirror = |name: &str| {
         let mut body = pod(name);
         body["metadata"]["annotations"] = json!({"kubernetes.io/config.mirror": "x"});
+        body["spec"]["nodeName"] = "n".into();
         body
     };
     let created = f
@@ -710,8 +711,8 @@ async fn claims_get_the_default_class_the_finalizer_and_grow_only_when_allowed()
         .unwrap_err();
     assert_eq!(
         refused.message,
-        "persistentvolumeclaims \"b\" is forbidden: Only bound persistent volume claims can be \
-         expanded"
+        "PersistentVolumeClaim \"b\" is invalid: spec: Forbidden: spec is immutable after \
+         creation except resources.requests and volumeAttributesClassName for bound claims"
     );
     let mut same = defaulted.clone();
     same["metadata"]["labels"] = json!({"touched": "yes"});

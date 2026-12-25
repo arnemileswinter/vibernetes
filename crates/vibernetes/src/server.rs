@@ -91,7 +91,7 @@ usage: vibernetes server [flags]
   --advertise-address=<ip>          address clients are told to use (default: --node-ip)
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
   --token-file=<file>               file holding a token nodes can join with for a day
-                                    after each start: <id>.<secret>
+                                    after the first start that sees it: <id>.<secret>
   --service-cluster-ip-range=<cidr> addresses of Services (default 10.43.0.0/16)
   --cluster-cidr=<cidr>             addresses of Pods (default 10.42.0.0/16)
   --service-node-port-range=<a-b>   ports of NodePort Services (default 30000-32767)
@@ -476,7 +476,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
     if let Some(token) = &join_token {
         let system = InProcess::new(registry.clone(), "system:vibernetes-server");
         let description = "The token of the server's --token-file.";
-        token::provision(&system, token, Some(token::DEFAULT_TTL), description).await?;
+        if !token::provision_once(&system, token, token::DEFAULT_TTL, description).await? {
+            info!("the token of --token-file was made valid by an earlier start; its day is not extended");
+        }
     }
     let dns = cluster_dns::Settings {
         address: options

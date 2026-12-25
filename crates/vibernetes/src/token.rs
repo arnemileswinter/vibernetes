@@ -11,7 +11,7 @@ use bytes::Bytes;
 use k8s_openapi::jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::json;
-use v8s_api::client::{Client, DeleteOptions, ListOptions, WriteOptions};
+use v8s_api::client::{Client, DeleteOptions, ListOptions, Patch, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::status::Reason;
 use v8s_client::{HttpClient, JoinToken, certificates_from_pem, load_kubeconfig};
@@ -93,6 +93,57 @@ pub async fn provision(
         }
         Err(status) => Err(status.into()),
     }
+}
+
+/// Where the cluster remembers which tokens of a `--token-file` it has made valid.
+const SEEN: &str = "vibernetes-token-file";
+
+/// Makes the token of a server's `--token-file` valid for `ttl`, once: the time counts
+/// from the first start that sees the token, in whichever server of the cluster, and a
+/// later start does not extend it. Returns whether this call made it valid.
+///
+/// # Errors
+/// When the API refuses.
+pub async fn provision_once(
+    client: &dyn Client,
+    token: &JoinToken,
+    ttl: Duration,
+    description: &str,
+) -> Result<bool, Error> {
+    let (id, _) = token.parts();
+    let scope = ResourceScope::namespaced(
+        GroupVersionResource::new("", "v1", "configmaps"),
+        NAMESPACE,
+    );
+    let target = scope.object(SEEN);
+    let seen = match client.get(&target).await {
+        Ok(object) => Some(object.decode::<serde_json::Value>()?),
+        Err(status) if status.reason == Reason::NotFound => None,
+        Err(status) => return Err(status.into()),
+    };
+    if seen.as_ref().is_some_and(|map| map["data"].get(id).is_some()) {
+        return Ok(false);
+    }
+    provision(client, token, Some(ttl), description).await?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let options = WriteOptions::default();
+    if seen.is_some() {
+        let patch = json!({"data": {id: now.to_string()}}).to_string();
+        client
+            .patch(&target, Patch::merge(patch), &options)
+            .await?;
+    } else {
+        let body = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": SEEN, "namespace": NAMESPACE},
+            "data": {id: now.to_string()},
+        });
+        client
+            .create(&scope, Bytes::from(body.to_string()), &options)
+            .await?;
+    }
+    Ok(true)
 }
 
 /// A new token: 6 and 16 characters of `[a-z0-9]`, each drawn uniformly.
@@ -370,5 +421,25 @@ mod tests {
         let (_, stored) = read(client.get(&target).await.unwrap());
         assert_eq!(stored.text("token-secret"), "fedcba9876543210");
         assert_eq!(stored.text("expiration"), "");
+    }
+
+    #[tokio::test]
+    async fn a_token_file_token_is_made_valid_once() {
+        let client = FakeClient::new();
+        let token = JoinToken::parse("abcdef.0123456789abcdef").unwrap();
+        assert!(provision_once(&client, &token, DEFAULT_TTL, "").await.unwrap());
+        let target = secrets().object("bootstrap-token-abcdef");
+        let first = client.get(&target).await.unwrap().bytes;
+
+        // The next start leaves it as it is, and does not bring it back once it is gone.
+        assert!(!provision_once(&client, &token, DEFAULT_TTL, "").await.unwrap());
+        assert_eq!(client.get(&target).await.unwrap().bytes, first);
+        client.delete(&target, &DeleteOptions::default()).await.unwrap();
+        assert!(!provision_once(&client, &token, DEFAULT_TTL, "").await.unwrap());
+        assert!(client.get(&target).await.is_err());
+
+        // A new token in the file is another token.
+        let other = JoinToken::parse("ghijkl.0123456789abcdef").unwrap();
+        assert!(provision_once(&client, &other, DEFAULT_TTL, "").await.unwrap());
     }
 }

@@ -95,13 +95,28 @@ impl Options {
 
 /// Whether trying again can help: the cluster may not be up yet, or may not have decided.
 fn is_transient(error: &JoinError) -> bool {
-    matches!(
-        error,
-        JoinError::Pin { .. }
-            | JoinError::Api(_)
-            | JoinError::Refused { .. }
-            | JoinError::Issued(_)
-    )
+    match error {
+        // The server answered and said no: the token has expired or was withdrawn, or
+        // may not ask for this node's certificate. Asking again changes nothing.
+        JoinError::Api(status) => !matches!(status.code, 401 | 403),
+        JoinError::Pin { .. } | JoinError::Issued(_) => true,
+        _ => false,
+    }
+}
+
+/// What an operator does about a join that will not succeed by waiting.
+fn advice(error: &JoinError) -> &'static str {
+    match error {
+        JoinError::Api(_) => {
+            "the server refused the join token: it has expired or was withdrawn; make a new \
+             one with `vibernetes token create` on a server and put it in --token-file"
+        }
+        JoinError::Refused { .. } => {
+            "the cluster refused this node's certificate request; see the \
+             CertificateSigningRequest on the server"
+        }
+        _ => "",
+    }
 }
 
 async fn join(
@@ -132,7 +147,12 @@ async fn join(
                 warn!(%error, "not joined yet");
                 tokio::time::sleep(Duration::from_secs(u64::from(attempt.min(6)) * 5)).await;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                return Err(match advice(&error) {
+                    "" => error.into(),
+                    advice => format!("{error}: {advice}").into(),
+                });
+            }
         }
     }
 }

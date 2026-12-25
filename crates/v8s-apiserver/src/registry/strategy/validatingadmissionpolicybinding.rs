@@ -1,11 +1,13 @@
 use std::collections::BTreeSet;
 
+use v8s_api::ident::GroupVersionResource;
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::Value;
 
 use super::access::{existing_mut, field, list, string, strings};
+use super::admission_params::authorize_param_ref;
 use super::admissionregistration::{
-    default_match_resources, param_ref_cell, validate_match_resources, validate_param_ref,
+    GROUP, default_match_resources, param_ref_cell, validate_match_resources, validate_param_ref,
     validate_policy_name,
 };
 use super::{AGE_COLUMN, Column, Context, NAME_COLUMN, Strategy};
@@ -84,6 +86,9 @@ fn validate(object: &Value) -> ErrorList {
     errors
 }
 
+static POLICIES: GroupVersionResource =
+    GroupVersionResource::from_static(GROUP, "v1", "validatingadmissionpolicies");
+
 impl Strategy for ValidatingAdmissionPolicyBinding {
     fn columns(&self) -> &'static [Column] {
         &COLUMNS
@@ -101,12 +106,20 @@ impl Strategy for ValidatingAdmissionPolicyBinding {
         set_defaults(object);
     }
 
-    fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {
-        validate(object)
+    fn validate(&self, ctx: &Context<'_>, object: &Value) -> ErrorList {
+        let errors = validate(object);
+        if errors.is_empty() {
+            return authorize_param_ref(ctx, object, None, &POLICIES);
+        }
+        errors
     }
 
-    fn validate_update(&self, _ctx: &Context<'_>, object: &Value, _old: &Value) -> ErrorList {
-        validate(object)
+    fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
+        let errors = validate(object);
+        if errors.is_empty() {
+            return authorize_param_ref(ctx, object, Some(old), &POLICIES);
+        }
+        errors
     }
 }
 

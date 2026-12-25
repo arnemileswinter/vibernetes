@@ -6,6 +6,7 @@
 //! implements [`Strategy`], and one line for it in [`for_resource`].
 
 mod access;
+mod admission_params;
 pub mod admissionregistration;
 mod apimachinery;
 mod certificatesigningrequest;

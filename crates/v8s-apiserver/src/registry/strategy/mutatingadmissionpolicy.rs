@@ -2,6 +2,7 @@ use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
 
 use super::access::{default_to, existing_mut, field, list, string};
+use super::admission_params::authorize_param_kind;
 use super::admissionregistration::{
     ExpressionUse, Options, REINVOCATION_POLICIES, default_match_resources,
     installed_expression_check, param_kind_cell, policy_update_options, validate_policy_matching,
@@ -137,16 +138,24 @@ impl Strategy for MutatingAdmissionPolicy {
         set_defaults(object);
     }
 
-    fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {
+    fn validate(&self, ctx: &Context<'_>, object: &Value) -> ErrorList {
         let options = Options {
             check: installed_expression_check(),
             ..Options::default()
         };
-        validate(object, &options)
+        let errors = validate(object, &options);
+        if errors.is_empty() {
+            return authorize_param_kind(ctx, object, None);
+        }
+        errors
     }
 
-    fn validate_update(&self, _ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
-        validate(object, &policy_update_options(object, old))
+    fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
+        let errors = validate(object, &policy_update_options(object, old));
+        if errors.is_empty() {
+            return authorize_param_kind(ctx, object, Some(old));
+        }
+        errors
     }
 }
 

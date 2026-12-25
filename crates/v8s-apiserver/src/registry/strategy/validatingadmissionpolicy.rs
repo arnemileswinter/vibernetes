@@ -4,6 +4,7 @@ use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::Value;
 
 use super::access::{default_to, existing_mut, field, list, opt_string, remove, string};
+use super::admission_params::authorize_param_kind;
 use super::admissionregistration::{
     ExpressionUse, Options, default_match_resources, installed_expression_check, param_kind_cell,
     policy_update_options, validate_policy_matching, validate_variables,
@@ -223,18 +224,28 @@ impl Strategy for ValidatingAdmissionPolicy {
         set_defaults(object);
     }
 
-    fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {
+    fn validate(&self, ctx: &Context<'_>, object: &Value) -> ErrorList {
         let options = Options {
             check: installed_expression_check(),
             ..Options::default()
         };
-        validate(object, &options)
+        let errors = validate(object, &options);
+        if errors.is_empty() {
+            return authorize_param_kind(ctx, object, None);
+        }
+        errors
     }
 
     fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
         match ctx.subresource {
             Some("status") => validate_status(object),
-            _ => validate(object, &policy_update_options(object, old)),
+            _ => {
+                let errors = validate(object, &policy_update_options(object, old));
+                if errors.is_empty() {
+                    return authorize_param_kind(ctx, object, Some(old));
+                }
+                errors
+            }
         }
     }
 }

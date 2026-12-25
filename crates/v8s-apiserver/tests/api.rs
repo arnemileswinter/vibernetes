@@ -865,6 +865,151 @@ async fn an_aggregation_rule_needs_cluster_admin() {
 }
 
 #[tokio::test]
+async fn policy_authors_must_be_able_to_read_the_parameters() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    let mut eve = server.client(Some(("eve", "devs"))).await;
+    let rbac = "/apis/rbac.authorization.k8s.io/v1";
+    let admission = "/apis/admissionregistration.k8s.io/v1";
+    let policies = format!("{admission}/validatingadmissionpolicies");
+    let bindings = format!("{admission}/validatingadmissionpolicybindings");
+    let author = json!({
+        "metadata": {"name": "policy-author"},
+        "rules": [{
+            "apiGroups": ["admissionregistration.k8s.io"],
+            "resources": ["validatingadmissionpolicies", "validatingadmissionpolicybindings"],
+            "verbs": ["create", "update", "get"],
+        }],
+    });
+    let created = admin.post(&format!("{rbac}/clusterroles"), &author).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let subjects = json!([{"kind": "User", "name": "eve"}]);
+    let grant = json!({
+        "metadata": {"name": "eve-writes-policies"},
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "ClusterRole",
+            "name": "policy-author",
+        },
+        "subjects": subjects,
+    });
+    let created = admin
+        .post(&format!("{rbac}/clusterrolebindings"), &grant)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+
+    let policy = |name: &str, param_kind: Value| {
+        let mut policy = json!({
+            "metadata": {"name": name},
+            "spec": {
+                "failurePolicy": "Fail",
+                "matchConstraints": {"resourceRules": [{
+                    "operations": ["CREATE"], "apiGroups": ["example.com"],
+                    "apiVersions": ["v1"], "resources": ["widgets"],
+                }]},
+                "validations": [{"expression": "true"}],
+            },
+        });
+        if !param_kind.is_null() {
+            policy["spec"]["paramKind"] = param_kind;
+        }
+        policy
+    };
+    let refused = |reply: &Reply, cause: &str| {
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{:?}",
+            reply.body
+        );
+        let message = reply.json()["message"].as_str().unwrap().to_owned();
+        assert!(message.contains(cause), "{message}");
+    };
+
+    // A policy may take its parameters only from a kind its author may read all of.
+    let plain = eve.post(&policies, &policy("plain", Value::Null)).await;
+    assert_eq!(plain.status, StatusCode::CREATED, "{:?}", plain.body);
+    let secrets = json!({"apiVersion": "v1", "kind": "Secret"});
+    let reading = policy("reads-secrets", secrets.clone());
+    refused(
+        &eve.post(&policies, &reading).await,
+        "spec.paramKind: Forbidden: user eve must have \"get\" permission on all objects of \
+         the referenced paramKind (kind=Secret, apiVersion=v1)",
+    );
+    let mut turned = plain.json();
+    turned["spec"]["paramKind"] = secrets;
+    refused(
+        &eve.put(&format!("{policies}/plain"), &turned).await,
+        "must have \"get\" permission on all objects of the referenced paramKind",
+    );
+    let made = admin.post(&policies, &reading).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+
+    // A binding may name only parameters its author may read.
+    let binding = |name: &str, policy: &str, param_ref: Value| {
+        json!({
+            "metadata": {"name": name},
+            "spec": {
+                "policyName": policy,
+                "paramRef": param_ref,
+                "validationActions": ["Deny"],
+            },
+        })
+    };
+    let one = json!({
+        "name": "credentials", "namespace": "default", "parameterNotFoundAction": "Deny",
+    });
+    refused(
+        &eve.post(&bindings, &binding("one", "reads-secrets", one.clone()))
+            .await,
+        "spec.paramRef: Forbidden: user eve does not have \"get\" permission on the object \
+         referenced by paramRef",
+    );
+    let many = json!({
+        "selector": {}, "namespace": "default", "parameterNotFoundAction": "Deny",
+    });
+    refused(
+        &eve.post(&bindings, &binding("many", "reads-secrets", many))
+            .await,
+        "does not have \"list\" permission on the object referenced by paramRef",
+    );
+    refused(
+        &eve.post(&bindings, &binding("none", "missing", one.clone()))
+            .await,
+        "unable to get policy missing to determine minimum required permissions",
+    );
+
+    // With the right to get that one Secret the binding is hers to make.
+    let reader = json!({
+        "metadata": {"name": "credentials-reader"},
+        "rules": [{
+            "apiGroups": [""], "resources": ["secrets"],
+            "resourceNames": ["credentials"], "verbs": ["get"],
+        }],
+    });
+    let namespaced = format!("{rbac}/namespaces/default");
+    let created = admin.post(&format!("{namespaced}/roles"), &reader).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let grant = json!({
+        "metadata": {"name": "eve-reads-credentials"},
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "Role",
+            "name": "credentials-reader",
+        },
+        "subjects": subjects,
+    });
+    let created = admin
+        .post(&format!("{namespaced}/rolebindings"), &grant)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let bound = eve
+        .post(&bindings, &binding("one", "reads-secrets", one))
+        .await;
+    assert_eq!(bound.status, StatusCode::CREATED, "{:?}", bound.body);
+}
+
+#[tokio::test]
 async fn rbac_allows_and_denies() {
     let server = server().await;
     let mut admin = server.admin().await;

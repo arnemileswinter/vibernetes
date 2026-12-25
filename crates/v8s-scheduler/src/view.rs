@@ -320,10 +320,7 @@ pub struct Volume {
     pub persistent_volume_claim: Option<ClaimSource>,
     pub ephemeral: Option<IgnoredAny>,
     pub image: Option<ImageSource>,
-    pub gce_persistent_disk: Option<GceDisk>,
-    pub aws_elastic_block_store: Option<AwsDisk>,
     pub iscsi: Option<IscsiDisk>,
-    pub rbd: Option<RbdDisk>,
     pub projected: Option<Projected>,
 }
 
@@ -349,38 +346,9 @@ pub struct PodCertificate {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct GceDisk {
-    #[serde(deserialize_with = "nullable")]
-    pub pd_name: String,
-    #[serde(deserialize_with = "nullable")]
-    pub read_only: bool,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct AwsDisk {
-    #[serde(rename = "volumeID", deserialize_with = "nullable")]
-    pub volume_id: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
 pub struct IscsiDisk {
     #[serde(deserialize_with = "nullable")]
     pub iqn: String,
-    #[serde(deserialize_with = "nullable")]
-    pub read_only: bool,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RbdDisk {
-    #[serde(deserialize_with = "nullable")]
-    pub monitors: Vec<String>,
-    #[serde(deserialize_with = "nullable")]
-    pub pool: String,
-    #[serde(deserialize_with = "nullable")]
-    pub image: String,
     #[serde(deserialize_with = "nullable")]
     pub read_only: bool,
 }

@@ -189,93 +189,24 @@ pub struct PodClaim {
     pub ephemeral: bool,
 }
 
-/// A disk that only one pod of a node may write to.
+/// An iSCSI disk, which only one pod of a node may write to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Disk {
-    Gce {
-        name: Box<str>,
-        read_only: bool,
-    },
-    Aws {
-        id: Box<str>,
-    },
-    Iscsi {
-        iqn: Box<str>,
-        read_only: bool,
-    },
-    Rbd {
-        monitors: Box<[Box<str>]>,
-        pool: Box<str>,
-        image: Box<str>,
-        read_only: bool,
-    },
+pub struct Disk {
+    iqn: Box<str>,
+    read_only: bool,
 }
 
 impl Disk {
     fn new(volume: &view::Volume) -> Option<Self> {
-        if let Some(disk) = &volume.gce_persistent_disk {
-            Some(Self::Gce {
-                name: disk.pd_name.as_str().into(),
-                read_only: disk.read_only,
-            })
-        } else if let Some(disk) = &volume.aws_elastic_block_store {
-            Some(Self::Aws {
-                id: disk.volume_id.as_str().into(),
-            })
-        } else if let Some(disk) = &volume.iscsi {
-            Some(Self::Iscsi {
-                iqn: disk.iqn.as_str().into(),
-                read_only: disk.read_only,
-            })
-        } else {
-            volume.rbd.as_ref().map(|disk| Self::Rbd {
-                monitors: disk.monitors.iter().map(|m| m.as_str().into()).collect(),
-                pool: disk.pool.as_str().into(),
-                image: disk.image.as_str().into(),
-                read_only: disk.read_only,
-            })
-        }
+        volume.iscsi.as_ref().map(|disk| Self {
+            iqn: disk.iqn.as_str().into(),
+            read_only: disk.read_only,
+        })
     }
 
     #[must_use]
     pub fn conflicts_with(&self, other: &Self) -> bool {
-        match (self, other) {
-            (
-                Self::Gce { name, read_only },
-                Self::Gce {
-                    name: other,
-                    read_only: other_read_only,
-                },
-            ) => name == other && !(*read_only && *other_read_only),
-            (Self::Aws { id }, Self::Aws { id: other }) => id == other,
-            (
-                Self::Iscsi { iqn, read_only },
-                Self::Iscsi {
-                    iqn: other,
-                    read_only: other_read_only,
-                },
-            ) => iqn == other && !(*read_only && *other_read_only),
-            (
-                Self::Rbd {
-                    monitors,
-                    pool,
-                    image,
-                    read_only,
-                },
-                Self::Rbd {
-                    monitors: other_monitors,
-                    pool: other_pool,
-                    image: other_image,
-                    read_only: other_read_only,
-                },
-            ) => {
-                monitors.iter().any(|m| other_monitors.contains(m))
-                    && pool == other_pool
-                    && image == other_image
-                    && !(*read_only && *other_read_only)
-            }
-            _ => false,
-        }
+        self.iqn == other.iqn && !(self.read_only && other.read_only)
     }
 }
 

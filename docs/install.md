@@ -384,7 +384,10 @@ bootstrap token and the hash of the cluster's certificate authority.
    `<id>` is 6 and `<secret>` 16 characters of `[a-z0-9]`. The second word is
    the CA pin: the digest of the authority's public key.
    `vibernetes token ca-hash --ca-file=/var/lib/vibernetes/pki/server-ca.crt` prints
-   it. Copy the file to the agent and keep it readable by root only.
+   it. Copy the file to the agent and keep it readable by root only: an agent
+   and a server take a token from no file that group or others have access to,
+   that belongs to another user than root or their own, or that is in the Nix
+   store.
 
 3. On the agent:
 
@@ -453,7 +456,9 @@ vibernetes token generate --ca-file=server-ca.pem --out=agent-token
 ```
 
 Neither command talks to a cluster. Keep both files with the secrets of the
-hosts, mode 0600 or 0400:
+hosts, mode 0600 or 0400 and not in the Nix store. Only what these commands make
+is safe to use: they draw it at random. A server refuses a token somebody
+evidently made up, as `abcdef.0123456789abcdef`, but cannot recognise every one.
 
 - `server --server-ca-file=server-ca.pem` gives a new cluster that certificate
   authority, so its hash is known. A cluster that has an authority keeps it;
@@ -467,8 +472,8 @@ hosts, mode 0600 or 0400:
 A file that is named and missing, empty or malformed ends the start with a
 message that names it, and the unit stays failed until it is started again
 ([operations.md § Logs](operations.md#logs)). An agent whose token the servers
-do not have yet goes on asking. The server also refuses `--agent-token-file` and
-`--server-ca-file` when others than the owner can read them.
+do not have yet goes on asking. A file that others than the owner can read is
+refused the same way.
 
 To exchange the token, put a second line with a new token into the servers'
 file, give the agents a file with the new one alone, then remove the old line.
@@ -495,11 +500,11 @@ A join token lets one server in, once, within an hour of being made. Make one
 on a member, as the user the server runs as:
 
 ```sh
-vibernetes member token --data-dir=/var/lib/vibernetes > join-token   # on 192.0.2.10
+vibernetes member token --data-dir=/var/lib/vibernetes --out=join-token   # on 192.0.2.10
 ```
 
-The token is printed and kept nowhere on the server. Take the file to the
-second server, readable by root only, and start it:
+The token is kept nowhere on the server; without `--out` it is printed. Take the
+file to the second server, mode 0600 and owned by root, and start it:
 
 ```sh
 vibernetes server --data-dir=/var/lib/vibernetes --node-ip=192.0.2.20 \
@@ -513,7 +518,7 @@ standing token instead. Make it anywhere, keep it with the secrets of the
 hosts (mode 0600 or 0400), and start every server with the same file:
 
 ```sh
-vibernetes member standing-token > server-token
+vibernetes member standing-token --out=server-token              # mode 0600
 vibernetes server --node-ip=192.0.2.10 --cluster-init --join-token-file=server-token ...
 vibernetes server --node-ip=192.0.2.20 --join=192.0.2.10:6444 --join-token-file=server-token ...
 ```

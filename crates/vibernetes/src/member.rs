@@ -152,6 +152,12 @@ fn read(path: &Path) -> Result<Vec<u8>, Error> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
+/// The contents of a file that holds a secret, which is its owner's alone.
+fn secret_text(path: &Path) -> Result<String, Error> {
+    let contents = v8s_crypto::secret::read_file(path)?;
+    String::from_utf8(contents).map_err(|_| format!("{}: not text", path.display()).into())
+}
+
 /// A directory for keys: nobody but the owner enters it, also where it
 /// was there before with a wider mode.
 ///
@@ -373,13 +379,6 @@ impl Token {
         store.commit(ops).await?;
         Ok(token.text())
     }
-
-    fn load(path: &Path) -> Result<Self, Error> {
-        let text = String::from_utf8(read(path)?).ok();
-        text.as_deref()
-            .and_then(Self::parse)
-            .ok_or_else(|| format!("{}: not a join token", path.display()).into())
-    }
 }
 
 /// Why a server does not join, where trying again changes nothing.
@@ -400,11 +399,13 @@ enum Credential {
 
 impl Credential {
     fn load(path: &Path) -> Result<Self, Error> {
-        let standing = standing::PREFIX.as_bytes();
-        if read(path)?.trim_ascii_start().starts_with(standing) {
-            return Standing::load(path).map(Self::Standing);
+        let text = secret_text(path)?;
+        if text.trim_start().starts_with(standing::PREFIX) {
+            return Standing::read(&text, path).map(Self::Standing);
         }
-        Token::load(path).map(Self::Once)
+        Token::parse(&text)
+            .map(Self::Once)
+            .ok_or_else(|| format!("{}: not a join token", path.display()).into())
     }
 
     /// Asks the member at `seed` to let the server `node` with the key of pin `key` in.

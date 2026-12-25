@@ -103,6 +103,13 @@ let
       "-/run/systemd/private"
     ];
   };
+
+  secretFiles = lib.filter (file: file != null) [
+    cfg.tokenFile
+    cfg.agentTokenFile
+    cfg.serverCaFile
+    cfg.joinTokenFile
+  ];
 in
 {
   imports = [
@@ -772,6 +779,10 @@ in
         message = "services.vibernetes.join needs joinTokenFile.";
       }
       {
+        assertion = !lib.any (file: lib.hasPrefix builtins.storeDir (toString file)) secretFiles;
+        message = "services.vibernetes: a file with a secret is in the Nix store, where everybody can read it; name a path outside it, such as one of sops-nix or agenix.";
+      }
+      {
         assertion = cfg.role == "agent" || cfg.clusterDns != "none" || cfg.disableCoredns;
         message = "services.vibernetes.clusterDns = \"none\" needs disableCoredns.";
       }
@@ -969,14 +980,7 @@ in
       unitConfig = {
         RequiresMountsFor = [ cfg.dataDir ];
         # A file that is not there is a mistake in the configuration, not one that is late.
-        WantsMountsFor = map toString (
-          lib.filter (file: file != null) [
-            cfg.tokenFile
-            cfg.agentTokenFile
-            cfg.serverCaFile
-            cfg.joinTokenFile
-          ]
-        );
+        WantsMountsFor = map toString secretFiles;
       };
       # nft programs the pod network and Services; mount attaches volumes, and the rest
       # brings in and formats disks of a storage network.

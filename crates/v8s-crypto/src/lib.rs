@@ -16,5 +16,6 @@ pub mod mac;
 mod provider;
 pub mod random;
 pub mod seal;
+pub mod secret;
 pub mod tls;
 pub mod wireguard;

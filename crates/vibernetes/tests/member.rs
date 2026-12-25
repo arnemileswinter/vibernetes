@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
+use v8s_apiserver::pki::write_private;
 use v8s_store::{Config, Expect, Memory, Op, Store, TxnError};
 use vibernetes::member::{self, Member, Mode, Settings};
 
@@ -135,13 +136,14 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
         assert!(!String::from_utf8_lossy(part).contains(secret));
     }
     let genuine = one.0.join("handed-over");
-    std::fs::write(&genuine, &token).unwrap();
+    write_private(&genuine, token.as_bytes()).unwrap();
 
     // Without the secret of the token nobody is let in, and nothing is handed out.
     let (prefix, rest) = token.split_at(5);
     let flipped = if rest.starts_with('0') { "1" } else { "0" };
     let forged = three.0.join("forged");
-    std::fs::write(&forged, format!("{prefix}{flipped}{}", &rest[1..])).unwrap();
+    let guess = format!("{prefix}{flipped}{}", &rest[1..]);
+    write_private(&forged, guess.as_bytes()).unwrap();
     let stranger = settings(
         &three.0,
         Mode::Join {
@@ -178,7 +180,7 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
     // The token is spent: whoever comes with it again is not let in.
     assert!(leader.store.range(tokens()).unwrap().items.is_empty());
     let again = three.0.join("again");
-    std::fs::write(&again, &token).unwrap();
+    write_private(&again, token.as_bytes()).unwrap();
     let late = settings(
         &three.0,
         Mode::Join {
@@ -293,7 +295,7 @@ async fn servers_declared_with_one_standing_token_let_each_other_in() {
     let held = Dir::new("standing-token");
     let token = held.0.join("token");
     let put_token = |text: &str| {
-        v8s_apiserver::pki::write_private(&token, text.as_bytes()).unwrap();
+        write_private(&token, text.as_bytes()).unwrap();
     };
 
     // Without the token it is told to have, a server founds nothing.
@@ -325,7 +327,7 @@ async fn servers_declared_with_one_standing_token_let_each_other_in() {
 
     let other = held.0.join("other");
     let foreign = member::standing::generate().unwrap();
-    v8s_apiserver::pki::write_private(&other, foreign.as_bytes()).unwrap();
+    write_private(&other, foreign.as_bytes()).unwrap();
     let stranger = join(&three, &first, &other);
     assert!(member::prepare(&stranger, SystemTime::now()).await.is_err());
     assert!(!three.0.join("sealing.key").exists());
@@ -366,7 +368,7 @@ async fn a_server_whose_hour_is_over_is_let_in_again_with_a_new_token() {
     let new_token = async || {
         let asked = one.0.clone();
         let made = tokio::task::spawn_blocking(move || member::ask(&asked, "token"));
-        std::fs::write(&token, made.await.unwrap().unwrap()).unwrap();
+        write_private(&token, made.await.unwrap().unwrap().as_bytes()).unwrap();
     };
     new_token().await;
     let second = settings(

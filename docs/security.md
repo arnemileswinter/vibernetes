@@ -104,6 +104,11 @@ short-lived tokens unless hosts are declared before the cluster exists;
 otherwise set an end, exchange the token regularly and when a host is lost, and
 look at `kubectl get nodes` for names that are not yours.
 
+The strength of any token is that it was drawn at random. `vibernetes token
+generate` and `token create` do that. A server refuses to start with a token
+that is evidently made up (few different characters, a repeated part, a run such
+as `0123456789abcdef`); it cannot recognise every guessable one.
+
 The file of `--server-ca-file` holds the key of the server authority. Whoever
 has it can pass for the API server to every node and client.
 

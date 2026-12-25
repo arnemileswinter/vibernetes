@@ -40,6 +40,7 @@ use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CertError, CertificateAuthority, TrustBundle, Validity};
 use v8s_crypto::key::{KeyError, KeySet, PrivateKey, PublicKey};
 use v8s_crypto::random;
+use v8s_crypto::secret::{self, SecretFileError};
 use v8s_metrics::{GaugeVec, Group};
 
 pub use self::request::{RequestError, certificate_expiry, inspect_request};
@@ -75,8 +76,10 @@ const SERVICE_ACCOUNT_KEYS: &str = "sa.key";
 pub enum PkiError {
     #[error("{path}: {source}")]
     Io { path: PathBuf, source: io::Error },
-    #[error("{0} is accessible by group or others; keys must be owner-only")]
+    #[error("{0} is accessible by group or others; keys and secrets must be owner-only")]
     InsecurePermissions(PathBuf),
+    #[error(transparent)]
+    SecretFile(SecretFileError),
     #[error(
         "{0} exists but its counterpart is missing; refusing to replace a certificate authority"
     )]
@@ -604,20 +607,21 @@ fn ensure_private_dir(dir: &Path) -> Result<(), PkiError> {
     Ok(())
 }
 
-/// Reads an owner-only file; `None` when it does not exist.
+/// Reads an owner-only file of root or of the user this runs as; `None` when it does not
+/// exist.
 ///
 /// # Errors
-/// When it cannot be read, or group or others may read it too.
+/// When it cannot be read, or is not such a file.
 pub fn read_private(path: &Path) -> Result<Option<Vec<u8>>, PkiError> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io_error(path)(e)),
-    };
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err(PkiError::InsecurePermissions(path.into()));
+    match secret::read_file(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(SecretFileError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(SecretFileError::Io { path, source }) => Err(PkiError::Io { path, source }),
+        Err(SecretFileError::Open(path)) => Err(PkiError::InsecurePermissions(path)),
+        Err(error) => Err(PkiError::SecretFile(error)),
     }
-    fs::read(path).map(Some).map_err(io_error(path))
 }
 
 /// Writes `contents` to `path` with mode 0600, atomically and durably:

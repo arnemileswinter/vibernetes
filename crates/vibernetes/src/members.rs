@@ -6,13 +6,14 @@ use std::path::PathBuf;
 use vibernetes::member;
 
 use crate::flags::{self, FlagError};
+use crate::token::hand_out;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub const USAGE: &str = "\
 usage: vibernetes member list [--data-dir=<dir>]
-       vibernetes member token [--data-dir=<dir>]
-       vibernetes member standing-token
+       vibernetes member token [--out=<file>] [--data-dir=<dir>]
+       vibernetes member standing-token [--out=<file>]
        vibernetes member remove <id> [--data-dir=<dir>]
        vibernetes member reset [--confirm] [--data-dir=<dir>]
 
@@ -22,8 +23,8 @@ the key pin of every server.
 
 token prints a new join token; the servers keep only a digest of it. It lets
 one server in within an hour, through any server that is a member now
-(--join=<member>). Write it to a file only root reads and pass that file to
-the new server as --join-token-file.
+(--join=<member>). Take it to the new server in a file only root reads and
+name that file as --join-token-file.
 
 standing-token prints a token without asking or telling a server, for hosts
 that are declared before the control plane exists: all servers are started with
@@ -47,7 +48,10 @@ without --confirm. The other servers are not members any more, whatever they
 hold; they join anew from empty data directories. Never run it while a
 majority of the servers may still be running somewhere (docs/operations.md).
 
-  --data-dir=<dir>  state directory (default /var/lib/vibernetes)";
+  --data-dir=<dir>  state directory (default /var/lib/vibernetes)
+  --out=<file>      write the token to a new file with mode 0600 instead of
+                    printing it; a server takes a token from no file that
+                    others can read";
 
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     let command = flags::command(&mut args)?;
@@ -58,18 +62,26 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
             format!("remove {id}")
         }
         "standing-token" => {
-            flags::parse(args, |flag| Err(flag.unknown()))?;
-            println!("{}", member::standing::generate()?);
-            return Ok(());
+            let mut out = None::<PathBuf>;
+            flags::parse(args, |flag| {
+                match flag.name() {
+                    "out" => out = Some(flag.value()?.into()),
+                    _ => return Err(flag.unknown()),
+                }
+                Ok(())
+            })?;
+            let token = format!("{}\n", member::standing::generate()?);
+            return hand_out(out.as_deref(), &token);
         }
         _ => return Err(FlagError::Command(command).into()),
     };
     let mut dir = PathBuf::from(flags::DATA_DIR);
-    let mut confirmed = false;
+    let (mut confirmed, mut out) = (false, None::<PathBuf>);
     flags::parse(args, |flag| {
         match flag.name() {
             "data-dir" => dir = flag.value()?.into(),
             "confirm" if request == "reset" => confirmed = flag.switch()?,
+            "out" if request == "token" => out = Some(flag.value()?.into()),
             _ => return Err(flag.unknown()),
         }
         Ok(())
@@ -78,6 +90,5 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
         print!("{}", member::reset(&dir, confirmed)?);
         return Ok(());
     }
-    print!("{}", member::ask(&dir, &request)?);
-    Ok(())
+    hand_out(out.as_deref(), &member::ask(&dir, &request)?)
 }

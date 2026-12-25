@@ -54,7 +54,7 @@ use vibernetes::renewal;
 use vibernetes::supervise;
 
 use crate::address::PerFamily;
-use crate::agent_token::AgentTokenFile;
+use crate::agent_token::{AgentTokenFile, GUESSABLE};
 use crate::flags::{self, FlagError};
 use crate::snapshot_schedule::{self, Schedule};
 use crate::store_probe::Probe;
@@ -142,12 +142,15 @@ usage: vibernetes server [flags]
   --anonymous-health-checks         answer /healthz, /livez, /readyz and /version without
                                     credentials, for a load balancer
   --token-file=<file>               file holding a token nodes can join with for a day
-                                    after the first start that sees it: <id>.<secret>
+                                    after the first start that sees it: <id>.<secret>,
+                                    as `vibernetes token generate` prints it; only such a
+                                    random token is safe
   --agent-token-file=<file>         file holding standing tokens nodes can join with for
                                     as long as they are in it, each <id>.<secret>, as
-                                    `vibernetes token generate` prints it; read again when
-                                    it changes. The same on every server. A token of this
-                                    file lets nobody join as a server
+                                    `vibernetes token generate` prints it; only such a
+                                    random token is safe. Read again when it changes. The
+                                    same on every server. A token of this file lets nobody
+                                    join as a server
   --agent-token-expires=<time>      when these tokens end, as 2030-01-31T00:00:00Z
                                     (default: never)
   --server-ca-file=<file>           certificate and key of the certificate authority a
@@ -733,6 +736,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
         .map(JoinToken::read)
         .transpose()
         .map_err(|error| exit::unusable(format!("--token-file: {error}")))?;
+    if join_token.as_ref().is_some_and(JoinToken::is_guessable) {
+        return Err(exit::unusable(format!("--token-file: {GUESSABLE}")));
+    }
     let agent_tokens = options.agent_tokens().map_err(exit::unusable)?;
 
     // A joining server receives the authorities and the sealing key here,

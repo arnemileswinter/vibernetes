@@ -17,6 +17,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use v8s_api::status::Status;
 use v8s_crypto::cert::{CaPin, TrustBundle, Usage};
+use v8s_crypto::secret::{self, SecretFileError};
 use v8s_crypto::tls::{is_of_another_authority, pinned_client_config};
 
 use crate::config::{
@@ -35,6 +36,8 @@ pub enum JoinError {
     Config(#[from] Error),
     #[error("{}: {reason}", path.display())]
     TokenFile { path: PathBuf, reason: &'static str },
+    #[error(transparent)]
+    SecretFile(#[from] SecretFileError),
     #[error(
         "the server cannot be authenticated: give the hash of the cluster's certificate \
          authority (--ca-cert-hash, or after the token in the token file) or its certificate \
@@ -111,13 +114,21 @@ impl JoinToken {
         self.token.expose().split_once('.').unwrap_or_default()
     }
 
+    /// Whether somebody could guess the token. Whoever accepts tokens refuses such a one.
+    #[must_use]
+    pub fn is_guessable(&self) -> bool {
+        secret::is_guessable(self.parts().1)
+    }
+
     /// # Errors
-    /// When the file cannot be read or is not a token; the content is not repeated.
+    /// When the file cannot be read, is not its owner's alone or is not a token; the
+    /// content is not repeated.
     pub fn read(path: &Path) -> Result<Self, JoinError> {
-        let text = String::from_utf8(read(path)?).map_err(|_| JoinError::TokenFile {
-            path: path.into(),
-            reason: "not text",
-        })?;
+        let text =
+            String::from_utf8(secret::read_file(path)?).map_err(|_| JoinError::TokenFile {
+                path: path.into(),
+                reason: "not text",
+            })?;
         Self::parse(&text).map_err(|reason| JoinError::TokenFile {
             path: path.into(),
             reason,

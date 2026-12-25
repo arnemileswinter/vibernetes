@@ -31,8 +31,9 @@ usage: vibernetes token <command> [flags]
     --out=<file>             write the token file there instead of printing it
     --print-join-command     also print the command that joins a node
     --server=<url>           the API server as nodes reach it, for that command
-  generate   print a token without asking or telling a cluster: for the
-             --agent-token-file of the servers and the --token-file of the nodes
+  generate   print a random token without asking or telling a cluster: for the
+             --agent-token-file of the servers and the --token-file of the nodes.
+             One that somebody made up can be guessed, and is refused where that shows
     --ca-file=<file>         append the hash of this certificate authority
     --out=<file>             write it there instead of printing it
   list       show the tokens, without their secrets
@@ -224,6 +225,15 @@ fn admin(kubeconfig: Option<PathBuf>) -> Result<HttpClient, Error> {
     Ok(HttpClient::new(load_kubeconfig(&path, None)?)?)
 }
 
+/// Writes `contents` to a new file at `out` that only its owner reads, or prints them.
+pub fn hand_out(out: Option<&Path>, contents: &str) -> Result<(), Error> {
+    if let Some(path) = out {
+        return write_new_secret(path, contents);
+    }
+    print!("{contents}");
+    Ok(())
+}
+
 /// Writes a new file only its owner reads.
 pub fn write_new_secret(path: &Path, contents: &str) -> Result<(), Error> {
     use std::io::Write;
@@ -297,11 +307,7 @@ fn generate_file(args: impl Iterator<Item = String>) -> Result<(), Error> {
         contents.push_str(&format!(" {}", pin_of(file)?));
     }
     contents.push('\n');
-    match &out {
-        Some(path) => write_new_secret(path, &contents)?,
-        None => print!("{contents}"),
-    }
-    Ok(())
+    hand_out(out.as_deref(), &contents)
 }
 
 #[derive(Deserialize)]
@@ -421,7 +427,7 @@ mod tests {
     #[test]
     fn generated_tokens_are_bootstrap_tokens() {
         let first = generate().unwrap();
-        assert!(JoinToken::parse(&first).is_ok());
+        assert!(!JoinToken::parse(&first).unwrap().is_guessable());
         assert_ne!(first, generate().unwrap());
     }
 

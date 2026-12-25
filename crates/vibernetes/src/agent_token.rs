@@ -16,6 +16,9 @@ use crate::Error;
 
 /// How soon a change of the file holds.
 const CHECK: Duration = Duration::from_secs(10);
+/// Why a token is not taken from a file.
+pub const GUESSABLE: &str = "the secret of a token in it can be guessed: only a token that \
+                             `vibernetes token generate` made is safe";
 
 pub struct AgentTokenFile {
     path: PathBuf,
@@ -40,10 +43,14 @@ fn parse(text: &str) -> Result<Vec<JoinToken>, &'static str> {
     if entries.is_empty() {
         return Err("it is empty");
     }
-    entries
+    let tokens: Vec<_> = entries
         .iter()
         .map(|entry| JoinToken::parse(entry))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    if tokens.iter().any(JoinToken::is_guessable) {
+        return Err(GUESSABLE);
+    }
+    Ok(tokens)
 }
 
 fn read(path: &Path) -> Result<Vec<JoinToken>, Error> {
@@ -133,8 +140,8 @@ mod tests {
 
     use super::*;
 
-    const ONE: &str = "abcdef.0123456789abcdef";
-    const TWO: &str = "ghijkl.0123456789abcdef";
+    const ONE: &str = "abcdef.q7x2m9k4w8r5t1zp";
+    const TWO: &str = "ghijkl.zk0v3t8a5wq1y6ne";
 
     #[test]
     fn a_file_holds_one_token_or_several_and_nothing_else() {
@@ -149,9 +156,11 @@ mod tests {
             &pin,
             &format!("{ONE} x"),
             &format!("{ONE} {pin} {pin}"),
+            "abcdef.0123456789abcdef",
+            &format!("{ONE}\nabcdef.aaaaaaaaaaaaaaaa"),
         ] {
             let error = parse(bad).unwrap_err();
-            assert!(!error.contains("0123456789abcdef"), "{error}");
+            assert!(!error.contains("q7x2m9k4w8r5t1zp"), "{error}");
         }
     }
 

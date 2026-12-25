@@ -3,18 +3,16 @@
 //! and one that is prove to each other that they hold it. It is never sent, and what
 //! proves it on one connection proves nothing on another.
 
-use std::io::ErrorKind;
 use std::path::Path;
 use std::time::SystemTime;
 
-use v8s_apiserver::pki::read_private;
 use v8s_consensus::tls::Question;
 use v8s_consensus::{KeyPin, NodeId, net};
 use v8s_store::{Expect, Op, Range};
 
 use super::{
-    ADMITTED, Admission, Error, admitted, encode_welcome, expiry, hex, shared_files, turned_away,
-    unhex, unix,
+    ADMITTED, Admission, Error, admitted, encode_welcome, expiry, hex, secret_text, shared_files,
+    turned_away, unhex, unix,
 };
 
 pub(super) const PREFIX: &str = "v8s-standing.";
@@ -28,16 +26,22 @@ impl Standing {
     }
 
     pub(super) fn load(path: &Path) -> Result<Self, Error> {
-        let missing = || {
-            format!(
-                "{}: {}",
-                path.display(),
-                std::io::Error::from(ErrorKind::NotFound)
+        Self::read(&secret_text(path)?, path)
+    }
+
+    /// The token in `text`, the contents of the file at `path`.
+    pub(super) fn read(text: &str, path: &Path) -> Result<Self, Error> {
+        let token = Self::parse(text)
+            .ok_or_else(|| format!("{}: not a standing join token", path.display()))?;
+        if v8s_crypto::secret::is_guessable(&hex(&token.0)) {
+            return Err(format!(
+                "{}: its secret can be guessed: only a token that `vibernetes member \
+                 standing-token` made is safe",
+                path.display()
             )
-        };
-        let bytes = read_private(path)?.ok_or_else(missing)?;
-        let read = std::str::from_utf8(&bytes).ok().and_then(Self::parse);
-        read.ok_or_else(|| format!("{}: not a standing join token", path.display()).into())
+            .into());
+        }
+        Ok(token)
     }
 
     pub(super) fn secret(&self) -> &[u8] {
@@ -168,6 +172,10 @@ mod tests {
         );
         write_private(&path, made.as_bytes()).unwrap();
         assert!(Standing::load(&path).is_ok());
+        for chosen in ["00".repeat(32), "0123456789abcdef".repeat(4)] {
+            let file = format!("{PREFIX}{chosen}");
+            assert!(Standing::read(&file, &path).is_err(), "{chosen}");
+        }
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))
             .unwrap();
         assert!(Standing::load(&path).is_err());

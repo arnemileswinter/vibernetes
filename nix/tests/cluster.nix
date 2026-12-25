@@ -44,8 +44,7 @@ let
     guest.port = 6443;
   };
 
-  tokenText = "vmtest.0123456789abcdef";
-  token = pkgs.writeText "vibernetes-test-token" tokenText;
+  tokenText = "vmtest.q7x2m9k4w8r5t1zp";
   # The agent's token file also names the cluster's certificate authority, which
   # exists only once the server has run; the test script writes it.
   # On the disk, so that a machine that boots again joins again.
@@ -261,8 +260,13 @@ in
           "127.0.0.1"
           config.networking.hostName
         ];
-        tokenFile = token;
+        tokenFile = "/etc/vibernetes-token";
         clusterInit = replicated;
+      };
+      # With a mode of its own it is a file, not a link into the store.
+      environment.etc.vibernetes-token = {
+        text = tokenText;
+        mode = "0600";
       };
       # Four machines share the host: a replicated server gets half of what a
       # single one has.

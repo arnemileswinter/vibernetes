@@ -310,8 +310,9 @@ async fn a_device_that_fails_to_bind_sends_the_pod_back() {
         "running PreBind plugin \"DynamicResources\": device binding failed: claim=c, \
          reason=NoCable, message=\"unplugged\""
     );
-    // The failed devices are given up, so that the next attempt can take others.
-    let released = |claim: &Value| claim["status"]["allocation"].is_null();
+    // The failed devices are given up, so that the next attempt can take others. That one may
+    // follow at once and allocate again; what the driver said of the devices goes only with them.
+    let released = |claim: &Value| claim["status"]["devices"].is_null();
     cluster.eventually(CLAIMS, "c", released).await;
     assert!(cluster.get(PODS, "p").await["spec"]["nodeName"].is_null());
 }

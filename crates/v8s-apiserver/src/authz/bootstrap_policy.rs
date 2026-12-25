@@ -219,7 +219,7 @@ mod tests {
             .filter(|(namespace, _)| namespace.is_empty())
             .count();
         assert_eq!(cluster_roles, 32 + 41 + 1 + 6);
-        assert_eq!(policy.roles.len() - cluster_roles, 7 + 1 + 5);
+        assert_eq!(policy.roles.len() - cluster_roles, 7 + 2 + 5);
         assert_eq!(policy.cluster_role_bindings.len(), 13 + 41 + 2 + 3 + 1 + 6);
         assert_eq!(
             policy
@@ -227,7 +227,7 @@ mod tests {
                 .values()
                 .map(|bindings| bindings.len())
                 .sum::<usize>(),
-            7 + 1 + 5
+            7 + 2 + 5
         );
         // Every binding refers to a role of the policy.
         let bindings = policy

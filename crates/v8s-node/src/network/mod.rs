@@ -37,6 +37,7 @@ use v8s_api::client::{
     Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object, Patch, WriteOptions,
 };
 use v8s_api::ident::{ResourceRef, ResourceScope};
+use v8s_api::status::Reason;
 use v8s_crypto::wireguard::{PresharedKey, PrivateKey, PublicKey};
 
 pub use self::cidr::{Cidr, Family, ParseCidrError};
@@ -50,7 +51,7 @@ use self::policy::Policies;
 pub use self::secret::{ApiSecret, MeshSecret, PresharedSecret};
 pub use self::teardown::teardown;
 use self::wireguard::PeerConfig;
-use crate::api::{ENDPOINT_SLICES, NODES, PODS};
+use crate::api::{CONFIGMAPS, ENDPOINT_SLICES, NODES, PODS};
 use crate::cri::{self, Runtime, v1};
 
 /// The kernel is compared with the wanted state this often even when no Node changed.
@@ -191,6 +192,10 @@ struct Dataplane {
     loaded_udp: BTreeSet<(u16, SocketAddr)>,
 }
 
+const CONTROL_PORTS_NAMESPACE: &str = "kube-system";
+/// The ConfigMap in which every server names its consensus port under its addresses.
+const CONTROL_PORTS: &str = "vibernetes-control-ports";
+
 /// The addresses an EndpointSlice names, ready or not: a server that is leaving still
 /// listens.
 fn slice_addresses(object: &Object) -> Vec<IpAddr> {
@@ -227,6 +232,9 @@ pub struct PodNetwork {
     /// The addresses of the control plane's servers, by the EndpointSlice of the
     /// `kubernetes` Service that names them: a server need not be a node.
     servers: Mutex<BTreeMap<String, Vec<IpAddr>>>,
+    /// Address and consensus port of every server that names one; `None` until the
+    /// cluster was asked.
+    control_ports: Mutex<Option<BTreeSet<(IpAddr, u16)>>>,
     policies: Policies,
     /// Reads what is not the node's own, when the node's client may not.
     cluster: Option<Arc<dyn Client>>,
@@ -258,9 +266,12 @@ impl PodNetwork {
                 rekey_at: None,
             }),
             servers: Mutex::new(BTreeMap::new()),
+            control_ports: Mutex::new(None),
             dataplane: tokio::sync::Mutex::new(Dataplane {
                 pod_cidrs: Vec::new(),
                 node_addresses: BTreeSet::new(),
+                control_tcp: BTreeSet::new(),
+                control_udp: BTreeSet::new(),
                 host_ports: BTreeMap::new(),
                 host_ports_complete: false,
                 loaded: None,
@@ -388,6 +399,8 @@ impl PodNetwork {
                     cluster_cidrs: &self.config.cluster_cidrs,
                     node_addresses: &dataplane.node_addresses,
                     closed_to_pods: &self.config.closed_to_pods,
+                    control_tcp: &dataplane.control_tcp,
+                    control_udp: &dataplane.control_udp,
                     wireguard_port: self.config.wireguard_port,
                     host_ports: dataplane
                         .host_ports_complete
@@ -589,6 +602,8 @@ impl PodNetwork {
                 .chain(self.servers().values().flatten().copied())
                 .chain(self.config.api_servers.iter().copied())
                 .collect();
+            dataplane.control_udp = nodes.values().filter_map(NodeInfo::tunnel).collect();
+            dataplane.control_tcp = self.control_ports().clone().unwrap_or_default();
             self.load(&mut dataplane, true).await?;
         }
 
@@ -701,6 +716,51 @@ impl PodNetwork {
         status.not_ready.is_none()
     }
 
+    fn control_ports(&self) -> std::sync::MutexGuard<'_, Option<BTreeSet<(IpAddr, u16)>>> {
+        self.control_ports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Reads the ports the servers name; true when they are known and differ from before.
+    /// A cluster that names none has none beyond the defaults.
+    async fn read_control_ports(&self, client: &dyn Client) -> bool {
+        #[derive(serde::Deserialize, Default)]
+        struct ConfigMap {
+            #[serde(default)]
+            data: Option<BTreeMap<String, String>>,
+        }
+        let target = ResourceRef::namespaced(
+            CONFIGMAPS,
+            CONTROL_PORTS_NAMESPACE.to_owned(),
+            CONTROL_PORTS.to_owned(),
+        );
+        let named = match client.get(&target).await {
+            Ok(object) => object.decode::<ConfigMap>().unwrap_or_default(),
+            Err(status) if status.reason == Reason::NotFound => ConfigMap::default(),
+            Err(status) => {
+                tracing::warn!(%status, "the servers' control ports are not readable");
+                let mut known = self.status();
+                if self.control_ports().is_none() {
+                    known.not_ready = Some(format!(
+                        "the servers' control ports are not known: {status}"
+                    ));
+                }
+                return false;
+            }
+        };
+        let ports: BTreeSet<(IpAddr, u16)> = named
+            .data
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|(address, port)| Some((address.parse().ok()?, port.parse().ok()?)))
+            .collect();
+        let mut known = self.control_ports();
+        let changed = known.as_ref() != Some(&ports);
+        *known = Some(ports);
+        changed
+    }
+
     fn servers(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Vec<IpAddr>>> {
         self.servers.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -765,12 +825,12 @@ impl PodNetwork {
         };
         let mut nodes: BTreeMap<String, NodeInfo> = BTreeMap::new();
         let mut watch = ListWatch::new(
-            cluster,
+            cluster.clone(),
             ResourceScope::all(NODES),
             ListWatchOptions::default(),
         );
         let mut api_servers = ListWatch::new(
-            client.clone(),
+            cluster.clone(),
             ResourceScope::namespaced(ENDPOINT_SLICES, "default"),
             ListWatchOptions {
                 label_selector: Some("kubernetes.io/service-name=kubernetes".to_owned()),
@@ -860,11 +920,18 @@ impl PodNetwork {
                         false
                     }
                 },
-                _ = repair.tick() => listed,
+                _ = repair.tick() => {
+                    self.read_control_ports(&*cluster).await;
+                    listed
+                }
                 () = retry => true,
                 () = rekey => true,
             };
-            if changed && listed && servers_listed {
+            if self.control_ports().is_none() {
+                self.read_control_ports(&*cluster).await;
+            }
+            let ports_known = self.control_ports().is_some();
+            if changed && listed && servers_listed && ports_known {
                 ready = self.sync(&*client, &*runtime, &keys, &nodes).await;
             }
         }

@@ -28,6 +28,14 @@ Requests of the group `vibernetes:cluster-admins` are exempt from API Priority a
 
 ## What pods reach on nodes
 
+The consensus port of a server and the tunnel port of a node are closed to pods
+at the numbers those machines name, not only at the defaults: every server
+writes its consensus port under its addresses into the ConfigMap
+`kube-system/vibernetes-control-ports`, every node its tunnel endpoint into an
+annotation of its Node, and each node closes those address and port pairs. A
+node gives no pod a network before it has read them. Entries of servers that
+left stay until removed by hand; they close a port at an address nobody has.
+
 The node agent's own nftables rules decide this, on every node and for IPv4 and IPv6 alike, whatever the host firewall allows:
 
 - **Kubelet (10250), consensus port (6444) and WireGuard port (51820):** dropped from pods towards every node of the cluster — on the pod's own node where the packet arrives, towards other nodes where it leaves the pod, before it takes the node's address. A Service or EndpointSlice that points at such a port is caught too.

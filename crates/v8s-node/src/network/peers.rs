@@ -96,6 +96,12 @@ impl NodeInfo {
         }
     }
 
+    /// The address and port of the node's tunnel, as it names them.
+    pub(crate) fn tunnel(&self) -> Option<(IpAddr, u16)> {
+        let endpoint = self.endpoint.as_deref()?.parse::<SocketAddr>().ok()?;
+        Some((endpoint.ip(), endpoint.port()))
+    }
+
     /// Every address the node is reached at: those of its status and its tunnel endpoint.
     pub(crate) fn node_addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
         let endpoint = self

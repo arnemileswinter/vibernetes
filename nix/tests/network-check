@@ -439,6 +439,10 @@ mesh server "V8S_VM_OBJECTS=$work/objects.json" "V8S_VM_SERVERS=$ip_bare" | grep
 expect_probe "pod to a server without a node, consensus port" 0 on server $work/probe xa TCP 6444 $ip_bare
 expect_probe "pod to a server without a node, kubelet port" 0 on server $work/probe xa TCP 10250 $ip_bare
 expect_probe "pod to a server without a node, another port" 1 on server $work/probe xa TCP 18090 $ip_bare
+# A server that names another consensus port: closed at its address, open at others.
+mesh server "V8S_VM_OBJECTS=$work/objects.json" "V8S_VM_SERVERS=$ip_bare" "V8S_VM_CONTROL_PORTS=$ip_bare:18090" | grep -oE 'policies-loaded.*'
+expect_probe "pod to the consensus port a server names" 0 on server $work/probe xa TCP 18090 $ip_bare
+expect_probe "the same port at a node that names none" 1 on server $work/probe xa TCP 18090 $ip_agent
 mesh server "V8S_VM_OBJECTS=$work/objects.json" | grep -oE 'policies-loaded.*'
 on agent "ip addr del $ip_bare/24 dev eth1"
 for name in server agent; do on "$name" "pkill -f 'TCP-LISTEN:(10250|6444)'" || true; done

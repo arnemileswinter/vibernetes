@@ -41,6 +41,11 @@ pub(crate) struct Ruleset<'a> {
     pub host_ports: Option<&'a BTreeMap<String, SandboxPorts>>,
     /// TCP ports of this node that pods get no answer on.
     pub closed_to_pods: &'a [u16],
+    /// Address and TCP port of what servers speak to each other at, where the cluster
+    /// names it.
+    pub control_tcp: &'a BTreeSet<(IpAddr, u16)>,
+    /// Address and UDP port of every node's tunnel.
+    pub control_udp: &'a BTreeSet<(IpAddr, u16)>,
     pub wireguard_port: u16,
 }
 
@@ -161,6 +166,29 @@ impl Ruleset<'_> {
              {} drop",
             self.wireguard_port
         ));
+        // The same for the ports nodes and servers name themselves, which need not be this
+        // node's own numbers.
+        for (protocol, pairs) in [("tcp", self.control_tcp), ("udp", self.control_udp)] {
+            let pairs: Vec<String> = pairs
+                .iter()
+                .filter(|(address, _)| Family::of(address) == self.family)
+                .map(|(address, port)| format!("{address} . {port}"))
+                .collect();
+            line(format_args!(
+                "add set {table} control-{protocol} {{ type {address_type} . inet_service; }}"
+            ));
+            line(format_args!("flush set {table} control-{protocol}"));
+            if !pairs.is_empty() {
+                line(format_args!(
+                    "add element {table} control-{protocol} {{ {} }}",
+                    pairs.join(", ")
+                ));
+            }
+            line(format_args!(
+                "add rule {table} pod-forward iifname \"{POD_INTERFACES}\" {ip} daddr . {protocol} \
+                 dport @control-{protocol} drop"
+            ));
+        }
         if self.family == Family::V6 {
             // Link-local addresses are in no policy set; pods need them for neighbour
             // discovery only.
@@ -369,6 +397,16 @@ mod tests {
         }
     }
 
+    fn control_tcp() -> BTreeSet<(IpAddr, u16)> {
+        [("192.168.1.9", 7443), ("fd00::9", 7443)]
+            .map(|(address, port)| (address.parse().unwrap(), port))
+            .into()
+    }
+
+    fn control_udp() -> BTreeSet<(IpAddr, u16)> {
+        [("192.168.1.2".parse().unwrap(), 51821)].into()
+    }
+
     fn nodes() -> BTreeSet<IpAddr> {
         ["192.168.1.2", "192.168.1.3", "fd00::2"]
             .iter()
@@ -400,6 +438,14 @@ flush set ip v8s-node nodes
 add element ip v8s-node nodes { 192.168.1.2, 192.168.1.3 }
 add rule ip v8s-node pod-forward iifname "veth*" ip daddr @nodes tcp dport { 6444, 7000 } drop
 add rule ip v8s-node pod-forward iifname "veth*" ip daddr @nodes udp dport 51820 drop
+add set ip v8s-node control-tcp { type ipv4_addr . inet_service; }
+flush set ip v8s-node control-tcp
+add element ip v8s-node control-tcp { 192.168.1.9 . 7443 }
+add rule ip v8s-node pod-forward iifname "veth*" ip daddr . tcp dport @control-tcp drop
+add set ip v8s-node control-udp { type ipv4_addr . inet_service; }
+flush set ip v8s-node control-udp
+add element ip v8s-node control-udp { 192.168.1.2 . 51821 }
+add rule ip v8s-node pod-forward iifname "veth*" ip daddr . udp dport @control-udp drop
 add rule ip v8s-node prerouting fib daddr type local jump host-ports
 add rule ip v8s-node output fib daddr type local jump host-ports
 add rule ip v8s-node postrouting jump host-port-hairpin
@@ -419,6 +465,8 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
             host_ports: None,
             node_addresses: &nodes,
             closed_to_pods: &[6444, 7000],
+            control_tcp: &control_tcp(),
+            control_udp: &control_udp(),
             wireguard_port: 51820,
         };
         assert_eq!(ruleset.render(), BASE);
@@ -449,6 +497,12 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
             "add rule ip6 v8s-node pod-input iifname \"veth*\" ip6 saddr fe80::/10 meta l4proto \
              != ipv6-icmp drop\n"
         ));
+        assert!(v6.contains(
+            "add element ip6 v8s-node control-tcp { fd00::9 . 7443 }\n\
+             add rule ip6 v8s-node pod-forward iifname \"veth*\" ip6 daddr . tcp dport \
+             @control-tcp drop\n"
+        ));
+        assert!(!v6.contains("add element ip6 v8s-node control-udp"));
         assert!(!v6.contains("10.42"));
     }
 
@@ -492,6 +546,8 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
             host_ports: Some(&host_ports),
             node_addresses: &nodes,
             closed_to_pods: &[6444, 7000],
+            control_tcp: &control_tcp(),
+            control_udp: &control_udp(),
             wireguard_port: 51820,
         };
         let expected = format!(
@@ -549,6 +605,8 @@ add rule ip v8s-node host-ports tcp dport 8080 dnat to 10.42.3.5:80 comment "aaa
             host_ports: Some(&host_ports),
             node_addresses: &nodes,
             closed_to_pods: &[6444, 7000],
+            control_tcp: &control_tcp(),
+            control_udp: &control_udp(),
             wireguard_port: 51820,
         }
         .render();

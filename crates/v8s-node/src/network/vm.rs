@@ -153,6 +153,14 @@ async fn node() {
         let servers = servers.split(',').map(|ip| ip.parse().unwrap()).collect();
         network.note_servers("kubernetes", Some(servers));
     }
+    if let Ok(ports) = env::var("V8S_VM_CONTROL_PORTS") {
+        let ports = ports
+            .split(',')
+            .map(|pair| pair.parse::<SocketAddr>().unwrap())
+            .map(|pair| (pair.ip(), pair.port()))
+            .collect();
+        *network.control_ports() = Some(ports);
+    }
     let synced = network.sync(&*client, &*runtime, &keys, &infos).await;
     if let Ok(expected) = env::var("V8S_VM_EXPECT_NOT_READY") {
         let reason = network.not_ready().expect("the network is ready");

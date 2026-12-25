@@ -26,6 +26,9 @@ pub enum ConfigError {
     Decode(String),
     #[error("{0}")]
     Invalid(String),
+    /// All that is wrong is that files it names are not there.
+    #[error("{0}")]
+    Absent(String),
     #[error("{what}: {reason}")]
     Setup { what: String, reason: String },
 }

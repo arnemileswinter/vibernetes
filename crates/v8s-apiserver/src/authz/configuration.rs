@@ -132,7 +132,13 @@ fn conditions(
     compiled
 }
 
-fn check_connection(connection: &Connection, field: &Field, errors: &mut ErrorList) {
+/// A file that cannot be found goes to `absent`: it may come later.
+fn check_connection(
+    connection: &Connection,
+    field: &Field,
+    errors: &mut ErrorList,
+    absent: &mut ErrorList,
+) {
     let field = field.child("connectionInfo");
     let file = field.child("kubeConfigFile");
     let path = connection.kube_config_file.as_deref().unwrap_or_default();
@@ -147,11 +153,14 @@ fn check_connection(connection: &Connection, field: &Field, errors: &mut ErrorLi
                 match std::fs::metadata(path) {
                     Ok(metadata) if metadata.is_file() => {}
                     Ok(_) => errors.push(Error::invalid(&file, path, "must be a regular file")),
-                    Err(e) => errors.push(Error::invalid(
-                        &file,
-                        path,
-                        format!("error loading file: {e}"),
-                    )),
+                    Err(e) => {
+                        let list = match e.kind() {
+                            std::io::ErrorKind::NotFound => absent,
+                            _ => errors,
+                        };
+                        let detail = format!("error loading file: {e}");
+                        list.push(Error::invalid(&file, path, detail));
+                    }
                 }
             }
         }
@@ -169,7 +178,13 @@ fn check_connection(connection: &Connection, field: &Field, errors: &mut ErrorLi
 }
 
 /// The settings of a webhook. They are only complete if no error was found.
-fn settings(name: &str, fields: &WebhookFields, field: &Field, errors: &mut ErrorList) -> Settings {
+fn settings(
+    name: &str,
+    fields: &WebhookFields,
+    field: &Field,
+    errors: &mut ErrorList,
+    absent: &mut ErrorList,
+) -> Settings {
     let timeout = match fields.timeout.filter(|timeout| timeout.nanos() != 0) {
         None => {
             errors.push(Error::required(&field.child("timeout"), ""));
@@ -249,7 +264,7 @@ fn settings(name: &str, fields: &WebhookFields, field: &Field, errors: &mut Erro
             Decision::Deny
         }
     };
-    check_connection(&fields.connection_info, field, errors);
+    check_connection(&fields.connection_info, field, errors, absent);
     if fields.conditions_review.is_some() {
         errors.push(Error::forbidden(
             &field.child("conditionsReview"),
@@ -272,6 +287,7 @@ fn chain(text: &[u8]) -> Result<(Vec<Link>, BTreeSet<String>), ConfigError> {
     let configured = document.authorizers.unwrap_or_default();
     let root = Field::new("authorizers");
     let mut errors = ErrorList::new();
+    let mut absent = ErrorList::new();
     if configured.is_empty() {
         errors.push(Error::required(
             &root,
@@ -330,7 +346,7 @@ fn chain(text: &[u8]) -> Result<(Vec<Link>, BTreeSet<String>), ConfigError> {
         }
         match (kind.as_str(), webhook) {
             (WEBHOOK, Some(webhook)) => {
-                let settings = settings(name, webhook, &field, &mut errors);
+                let settings = settings(name, webhook, &field, &mut errors, &mut absent);
                 let file = webhook.connection_info.kube_config_file.clone();
                 webhooks.push((links.len(), settings, file.unwrap_or_default()));
             }
@@ -349,6 +365,9 @@ fn chain(text: &[u8]) -> Result<(Vec<Link>, BTreeSet<String>), ConfigError> {
         }
     }
     ConfigError::check(&errors)?;
+    if let Some(message) = absent.aggregate() {
+        return Err(ConfigError::Absent(message));
+    }
     // Each webhook goes where it was named, counting those already put in before it.
     for (before, (position, settings, file)) in webhooks.into_iter().enumerate() {
         let remote = kubeconfig::load(Path::new(&file))?;
@@ -392,7 +411,7 @@ impl AuthorizationConfig {
             let reloaded = reload(self.file.content(), &self.required);
             self.waiting = matches!(
                 reloaded,
-                Err(ConfigError::Read { .. } | ConfigError::Setup { .. })
+                Err(ConfigError::Read { .. } | ConfigError::Absent(_) | ConfigError::Setup { .. })
             );
             match reloaded {
                 Ok(links) => {

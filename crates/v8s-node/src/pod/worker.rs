@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use super::actions;
 use super::admission::Rejection;
-use super::directory::{PodDirectory, TERMINATION_BY_KUBELET, Termination};
+use super::directory::{PodDirectory, TERMINATION_BY_KUBELET, Termination, time_to_kill};
 use super::generate::pod_log_dir;
 use super::host::PodView;
 use super::probe::ProbeManager;
@@ -96,12 +96,6 @@ enum Next {
     Done,
     Again,
     Wait(Duration),
-}
-
-/// How long stopping a pod with this grace may take: the runtime needs time of its own.
-fn time_to_kill(grace_seconds: i64) -> Duration {
-    let grace = u64::try_from(grace_seconds).unwrap_or(0);
-    Duration::from_secs(grace.saturating_add(grace / 2).max(10))
 }
 
 fn is_terminal(phase: Option<&str>) -> bool {
@@ -402,6 +396,7 @@ impl<R: Runtime> Worker<R> {
         let restarting_all = self.phase == Phase::Syncing
             && actions::should_restart_all(pod, &runtime, &self.last_status);
         let mut wait = RESYNC;
+        let mut settled = false;
         match self.phase {
             Phase::Syncing => match syncer.volumes.set_up(pod).await {
                 Ok(volumes) => {
@@ -513,6 +508,8 @@ impl<R: Runtime> Worker<R> {
                 } else if let Err(error) = syncer.release_slice(pod_uid).await {
                     tracing::warn!(pod = %describe(pod), %error, "removing the pod's slice failed");
                     wait = RETRY;
+                } else {
+                    settled = true;
                 }
             }
         }
@@ -618,6 +615,9 @@ impl<R: Runtime> Worker<R> {
                     wait = wait.min(RETRY);
                 }
             }
+        }
+        if settled {
+            shared.pods.settle(pod_uid);
         }
         if self.phase == Phase::Syncing && is_terminal(self.last_status.phase.as_deref()) {
             return Next::Again;

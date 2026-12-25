@@ -90,7 +90,6 @@ fn fixture(name: &str, eviction: EvictionConfig) -> Fixture {
     let manager = EvictionManager::new(
         config.eviction.clone(),
         "n1",
-        runtime.clone(),
         stats,
         pods.clone(),
         alerts.clone(),
@@ -287,8 +286,21 @@ async fn soft_thresholds_wait_for_their_grace_period() {
     tokio::time::sleep(Duration::from_secs(59)).await;
     assert!(f.manager.synchronize().await.is_empty());
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(f.manager.synchronize().await, ["patient"]);
+    let evicted = f.manager.synchronize().await;
+    assert_eq!(evicted, ["patient"]);
     assert_eq!(f.pods.take_order("patient").unwrap().grace_seconds, 20);
+
+    // The next look waits for the pod: half as long again as its grace, and half a minute
+    // for what it leaves behind.
+    let began = Instant::now();
+    f.manager.wait_for_cleanup(&evicted).await;
+    assert_eq!(began.elapsed().as_secs(), 60);
+    let began = Instant::now();
+    tokio::join!(f.manager.wait_for_cleanup(&evicted), async {
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        f.pods.settle("patient");
+    });
+    assert_eq!(began.elapsed().as_secs(), 45);
 
     // 250Mi free again is above the threshold but not by the minimum to reclaim.
     f.node_memory(774 * MI);

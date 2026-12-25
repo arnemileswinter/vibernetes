@@ -371,7 +371,6 @@ impl<R: Runtime> Agent<R> {
         let eviction = EvictionManager::new(
             self.config.eviction.clone(),
             &self.config.node_name,
-            self.runtime.clone(),
             stats,
             directory.clone(),
             alerts.clone(),

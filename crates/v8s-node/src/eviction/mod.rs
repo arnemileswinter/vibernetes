@@ -26,12 +26,13 @@ use crate::events::{EventRecorder, WARNING, node_reference, pod_reference};
 use crate::image_gc::ImageGc;
 use crate::node::Alerts;
 use crate::pod::admission::{Obstacle, Rejection};
-use crate::pod::directory::{PodDirectory, Termination};
-use crate::pod::runtime_pod::{self, State, describe, uid};
+use crate::pod::directory::{PodDirectory, Termination, time_to_kill};
+use crate::pod::runtime_pod::{describe, uid};
 use crate::stats::{PodStats, StatsProvider};
 
 const MONITORING_INTERVAL: Duration = Duration::from_secs(10);
-/// How long the next eviction waits for the containers of the last evicted pod to stop.
+/// How long the next eviction waits for what the last evicted pod leaves behind to go, once
+/// its containers should have stopped.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 const CLEANUP_POLL: Duration = Duration::from_secs(1);
 /// What a pod evicted for a hard threshold gets to stop.
@@ -263,7 +264,6 @@ fn eviction_message(
 pub(crate) struct EvictionManager<R> {
     config: EvictionConfig,
     thresholds: Vec<Threshold>,
-    runtime: Arc<R>,
     stats: Arc<StatsProvider<R>>,
     pods: Arc<PodDirectory>,
     alerts: Arc<Alerts>,
@@ -287,7 +287,6 @@ impl<R: Runtime> EvictionManager<R> {
     pub(crate) fn new(
         config: EvictionConfig,
         node_name: &str,
-        runtime: Arc<R>,
         stats: Arc<StatsProvider<R>>,
         pods: Arc<PodDirectory>,
         alerts: Arc<Alerts>,
@@ -304,7 +303,6 @@ impl<R: Runtime> EvictionManager<R> {
         Self {
             thresholds: config.effective_thresholds(false),
             config,
-            runtime,
             stats,
             pods,
             alerts,
@@ -472,25 +470,24 @@ impl<R: Runtime> EvictionManager<R> {
         Vec::new()
     }
 
-    async fn has_stopped(&self, pod_uid: &str) -> bool {
-        match runtime_pod::fetch(&*self.runtime, pod_uid).await {
-            Ok(pod) => pod.containers.iter().all(|c| c.state == State::Exited),
-            Err(_) => false,
-        }
-    }
-
+    /// Waits until the evicted pods use nothing of the node any more, so that the next
+    /// look sees what evicting them brought.
     async fn wait_for_cleanup(&self, evicted: &[String]) {
-        let deadline = Instant::now() + CLEANUP_TIMEOUT;
-        'poll: while Instant::now() < deadline {
-            tokio::time::sleep(CLEANUP_POLL).await;
-            for pod_uid in evicted {
-                if !self.has_stopped(pod_uid).await {
-                    continue 'poll;
-                }
+        let pending = || {
+            evicted
+                .iter()
+                .filter_map(|uid| self.pods.stopping(uid))
+                .max()
+        };
+        let patience = time_to_kill(pending().unwrap_or(0)).saturating_add(CLEANUP_TIMEOUT);
+        let deadline = Instant::now().checked_add(patience);
+        while pending().is_some() {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                tracing::warn!(pods = ?evicted, "evicted pods have not stopped in time");
+                return;
             }
-            return;
+            tokio::time::sleep(CLEANUP_POLL).await;
         }
-        tracing::warn!(pods = ?evicted, "evicted pods have not stopped in time");
     }
 
     pub(crate) async fn run(mut self) {

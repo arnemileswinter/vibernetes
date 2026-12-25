@@ -88,14 +88,14 @@ The store persists **current state and one revision counter**. It keeps no histo
 - Writes are compare-and-swap on mod revision. A transaction is one or more such operations committed atomically.
 - Recent events live in a bounded in-memory ring. A watch from a revision inside the ring replays from it; a revision older than the ring, or from before a restart, gets "compacted" and the client relists. The API layer maps that to HTTP 410.
 - A paginated list reads from a copy-on-write snapshot pinned at the first page's revision; snapshots expire after a bound and expired continue tokens get 410 with a fresh token.
-- Durability classes per key prefix: `durable` (acknowledged after fsync; writers are group-committed by one dedicated thread) and `volatile` (RAM only, bounded, TTL). Events are volatile. Leases are volatile and re-established after restart.
+- Durability classes per key prefix: `durable` (acknowledged after fsync; writers are group-committed by one dedicated thread) and `volatile` (bounded, TTL; RAM only on a single server). Events are volatile. Leases are volatile and re-established after a restart that lost them.
 - Values under configured prefixes (Secrets by default) are sealed with XChaCha20-Poly1305 before they reach the backend.
 - A store error is returned to the caller. The process never exits because the disk was slow.
 - The write path is a log: the writer turns each transaction into one self-contained, deterministic batch (keys, values, the revision it takes) and applies batches strictly in order. A single server applies its own log; replicated servers agree on the log by consensus before applying it, and a follower that applies the same batches holds the same state and emits the same watch events. Nothing outside the store depends on which of the two is in use.
 
-The backend is one trait with two operations: load everything at start, and apply an atomic durable batch. The on-disk engine behind it is redb, one file, one fsync per commit. After a restart the store continues above every revision it handed out before, so clients relist rather than resume.
+The backend is one trait with two operations: load everything at start, and apply an atomic durable batch. The on-disk engine behind it is redb, one file, one fsync per commit. Without a log a commit is in two phases, so that a damaged file is refused at the next open instead of silently opened one commit short: that commit is all there is of an acknowledged write. Behind a log a commit is in one phase and without sync: a file that goes back one commit goes back with its log position, and the log is applied again from there. After a restart the store continues above every revision it handed out before, so clients relist rather than resume.
 
-Volatile keys take revisions from the same sequence and go through the same log; only the backend skips them. Replicated servers therefore hold them in memory on every server, and they survive a change of leader but not a restart of all servers. A server that joins installs a dump of all state at one revision and applies the log from there. Expiry is a delete written to the log by the leader, never a timer on each server.
+Volatile keys take revisions from the same sequence and go through the same log. A single server keeps them out of the backend, so they do not survive its restart. Replicated servers write them to the backend like every other key, so that every replica restarts with the same state. A server that joins installs a dump of all state at one revision and applies the log from there. Expiry is a delete written to the log by the leader, never a timer on each server.
 
 Backup and restore. `vibernetes snapshot save <file> --data-dir=<dir>` asks the running server for a consistent image of
 its state and writes it with a digest sealed with `sealing.key`; sealed values stay sealed, so `sealing.key` and `pki/` are
@@ -113,7 +113,9 @@ events and returns effects, a driver (`node`) that performs the effects, and a t
 - The core has no clock, no I/O and no randomness of its own, so a simulator drives it through any interleaving from a seed.
 - Elections use pre-vote and check-quorum: a server that cannot reach a majority neither raises the term nor keeps leading. The
   election timeout is randomised and grows with the slowest recent disk sync, so slow flash does not cause elections.
-- An entry is acknowledged once a majority holds it durably. One log sync per server covers every entry that arrived meanwhile;
+- An entry is acknowledged once a majority holds it durably. One log sync per server covers every entry that arrived meanwhile.
+  Every commit of the log file is in two phases: after a kill a damaged file is refused, never opened one commit short, which
+  would take back entries, a term or a vote that other servers rely on. Every record carries its own checksum;
   the state file is written without sync and checkpointed, and a restart replays the log from the last checkpoint.
 - A read that must be current passes a read barrier: the leader confirms its leadership with a majority and the server waits until
   it applied everything committed before. There are no leases; a server whose clock runs wrong cannot serve a stale read.

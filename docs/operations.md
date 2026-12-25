@@ -26,8 +26,8 @@ What a restart does:
   `stopping`), the agent stops its pods first, within 30 s.
 - A single server does not answer the API while it restarts. Watches opened
   before the restart get 410 and clients list again.
-- Events and Leases are kept in memory. They survive the restart of one
-  replicated server and are lost when all servers are down at once.
+- A single server keeps Events and Leases in memory and loses them at a
+  restart. Replicated servers keep them on disk.
 - A restart reissues every certificate the process holds, see
   [Certificates](#certificates).
 
@@ -91,6 +91,30 @@ Then make that directory the server's state directory and start the server.
   ([install.md § Three control-plane servers](install.md#three-control-plane-servers)).
 - The snapshot holds the API state only: no container images, no volume
   contents, no node state.
+
+Nothing schedules snapshots: neither the binary, the NixOS module nor
+`dist/vibernetes.service`. Run `snapshot save` from a systemd timer or cron
+job of the server's user, and move the file off the machine.
+
+## Damaged files
+
+A server checks its files when it starts and refuses to start on a damaged
+one. It does not repair and does not open a file short of its last commit.
+
+- **Replicated server, `consensus.redb`.** The start ends with `log storage:`
+  and `the log file is damaged`, the engine's own
+  `Primary is corrupted despite 2-phase commit`, or `log entry <n> is damaged`.
+  The other servers hold everything. On a healthy member run
+  `vibernetes member remove <id>` for the damaged server and
+  `vibernetes member token`; empty the damaged server's data directory and
+  join it as a new member
+  ([install.md § Three control-plane servers](install.md#three-control-plane-servers)).
+  This needs a majority of the other servers running.
+- **Single server, `store.redb`.** The start ends with
+  `the store file is damaged` or the engine's message. Restore the latest
+  snapshot into a new data directory ([Backup and restore](#backup-and-restore)).
+  Every write since that snapshot is lost; running pods keep running and are
+  reconciled against the restored state.
 
 ## Certificates
 

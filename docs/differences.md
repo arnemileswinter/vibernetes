@@ -24,8 +24,8 @@ meets that is not as in a kubeadm cluster:
 - The store keeps no history on disk. A watch from a resource version older
   than the in-memory window, or from before a restart of the server, gets 410
   and the client lists again.
-- Events and Leases are held in memory and lost when all servers are down at
-  once.
+- A single server holds Events and Leases in memory and loses them at a
+  restart; replicated servers keep them on disk.
 - Secrets are always encrypted at rest (XChaCha20-Poly1305, key in
   `sealing.key`). There is no EncryptionConfiguration.
 

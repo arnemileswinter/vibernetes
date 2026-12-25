@@ -52,11 +52,14 @@ stops for it:
 
 1. `vibernetes snapshot save <file>` on a remaining server; keep a copy of its `sealing.key`.
 2. Stop all servers. On the server to start from, empty the data directory.
-3. `vibernetes snapshot restore <file> --data-dir=<dir> --new-keys --sealing-key=<the copy> --cluster-init`. It checks the
+3. `vibernetes snapshot restore <file> --data-dir=<dir> --new-keys --sealing-key=<the copy> --cluster-init --node-ip=<ip>`
+   (a single server: without `--cluster-init` and `--node-ip`). The directory must hold no key, `pki/`, `peer/` or
+   `join-token`. It checks the
    snapshot against the old sealing key, makes a new sealing key, seals every sealed value with it, and founds a new control
    plane with a new peer authority and join token. The first start makes the cluster authorities and the service-account
    signing key anew. The old sealing key opens nothing in the restored state.
-4. Join the other servers anew from empty data directories, each with its own token.
+4. Start the server, then join the other servers anew from empty data directories, each with its own token
+   (`vibernetes member token`).
 
 What follows from new keys: every node joins again (its certificate and the authority it pinned are of the old cluster),
 kubeconfigs are issued again, and service account tokens signed with the old key are refused until pods have new ones.
@@ -66,7 +69,13 @@ credential stored there (bootstrap tokens, registry and application passwords, k
 changed by its owner. Objects that embed the old authority (kubeconfigs in Secrets, `caBundle` fields) keep it until
 rewritten. There is no replacement of these keys in a running control plane.
 
-## Repository settings
+## Damaged files
+
+A server refuses to start on a damaged log or state file rather than open it short of its last commit: a replicated
+server that came back one commit short would take back a vote or an entry the others rely on, a single server an
+acknowledged write. The operator's path is in [operations.md § Damaged files](operations.md#damaged-files): remove and
+rejoin a replicated server, restore a single one from a snapshot.
+
 
 The workflows depend on these and cannot set them:
 

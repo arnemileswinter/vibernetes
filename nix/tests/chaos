@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Deliberate failures against a three-server control plane on loopback.
+"""Deliberate failures against a replicated control plane on loopback.
 
-Starts three `vibernetes server --disable-agent` processes with data
+Starts three or five `vibernetes server --disable-agent` processes with data
 directories of their own, keeps writing and watching through all of them, and
 breaks things by scenario. Needs no root and no virtual machine. Prints one
 row per scenario and exits non-zero if one failed. See docs/testing.md.
@@ -42,6 +42,13 @@ def own_address():
         return probe.getsockname()[0]
 
 
+OWN_NETWORK = "CHAOS_OWN_NETWORK"
+if os.environ.get(OWN_NETWORK):
+    # The namespace is new and has a loopback interface that is down. An address and a route
+    # make it look like any host's network to the servers.
+    for command in ("link set lo up", "address add 192.0.2.10/32 dev lo", "route add default dev lo"):
+        subprocess.run(["ip", *command.split()], check=True)
+
 HOST = own_address()
 
 
@@ -50,12 +57,15 @@ class Failed(Exception):
 
 
 class Cluster:
-    def __init__(self, binary, root, base_port, next_binary=None):
+    def __init__(self, binary, root, base_port, next_binary=None, servers=3, clocks=None, faketime=None):
         self.binary, self.root = binary, pathlib.Path(root)
         self.next_binary = next_binary or binary
+        self.ids = tuple(range(1, servers + 1))
+        # What libfaketime makes of the clocks of a server: "<seconds off> x<speed>".
+        self.clocks, self.faketime = clocks or {}, faketime
         shutil.rmtree(self.root, ignore_errors=True)
         self.root.mkdir(parents=True)
-        self.ports = {n: (base_port + 10 * n, base_port + 10 * n + 1) for n in (1, 2, 3)}
+        self.ports = {n: (base_port + 10 * n, base_port + 10 * n + 1) for n in self.ids}
         self.procs, self.ctx = {}, {}
 
     def dir(self, n):
@@ -68,10 +78,13 @@ class Cluster:
         self.dir(n).mkdir(exist_ok=True)
         api, peer = self.ports[n]
         log = open(self.log(n), "ab")
+        env = dict(os.environ)
+        if n in self.clocks:
+            env |= {"LD_PRELOAD": self.faketime, "FAKETIME": self.clocks[n], "FAKETIME_DONT_RESET": "1"}
         self.procs[n] = subprocess.Popen(
             [self.binary, "server", "--disable-agent", f"--data-dir={self.dir(n)}",
              f"--bind-address={HOST}", f"--advertise-address={HOST}", f"--secure-port={api}", f"--cluster-port={peer}", *extra],
-            stdout=log, stderr=log)
+            stdout=log, stderr=log, env=env)
 
     def running(self, n):
         return n in self.procs and self.procs[n].poll() is None
@@ -160,15 +173,17 @@ class Cluster:
         return out
 
     def form(self):
+        if self.clocks and not (self.faketime and os.path.exists(self.faketime)):
+            raise Failed("this scenario sets the clocks of single servers and needs --faketime=<libfaketimeMT.so.1>")
         self.start(1, ["--cluster-init"])
         self.wait("server 1", lambda: (self.dir(1) / "admin.kubeconfig").exists())
         self.credentials(1)
         self.wait("server 1", lambda: self.ready(1))
-        self.join(2, 3)
+        self.join(*self.ids[1:])
 
     def join(self, *servers):
         for n in servers:
-            seed = next(m for m in (1, 2, 3) if m != n and self.running(m))
+            seed = next(m for m in self.ids if m != n and self.running(m))
             # A token lets one server in: each join asks its seed for a new one. The seed keeps
             # none of it but a digest; what it prints is the only copy.
             token = self.root / f"join-token-{n}"
@@ -252,14 +267,14 @@ class Workload:
     def __init__(self, cluster, rate):
         self.c, self.rate = cluster, rate
         self.lock = threading.Lock()
-        self.reachable = {1, 2, 3}
+        self.reachable = set(cluster.ids)
         self.acked, self.unacked, self.latency = {}, {}, []
         self.seen, self.resumes, self.relists = set(), 0, 0
         self.latest, self.stale, self.reads, self.disorder = None, [], 0, []
         self.watch_on = None
         self.done, self.closed = threading.Event(), threading.Event()
         # A writer per server: one that hangs holds up only its own.
-        self.writers = [threading.Thread(target=self.write, args=(n,), daemon=True) for n in (1, 2, 3)]
+        self.writers = [threading.Thread(target=self.write, args=(n,), daemon=True) for n in cluster.ids]
         self.watcher = threading.Thread(target=self.watch, daemon=True)
         self.reader = threading.Thread(target=self.read, daemon=True)
 
@@ -301,7 +316,7 @@ class Workload:
                     self.latest = name
                 else:
                     self.unacked[name] = (began, ended, n, status)
-            self.done.wait(max(0.0, 3 / self.rate - (ended - began)))
+            self.done.wait(max(0.0, len(self.c.ids) / self.rate - (ended - began)))
 
     def read(self):
         """Reads the write acknowledged last through every server in turn: a
@@ -369,6 +384,12 @@ class Workload:
         with self.lock:
             later = [ended for (began, ended, _) in self.acked.values() if began >= moment]
         return min(later) - moment if later else None
+
+    def longest_wait(self, since, until):
+        """The longest time between `since` and `until` in which no write was acknowledged."""
+        with self.lock:
+            ends = sorted(ended for (_, ended, _) in self.acked.values() if since <= ended <= until)
+        return max(later - earlier for earlier, later in zip([since] + ends, ends + [until]))
 
     def finish(self):
         """Stops, waits for the servers to agree, and returns (acked, lost, notes)."""
@@ -500,7 +521,7 @@ def rolling_restart(c, w):
     worst, notes = 0.0, []
     # With --next-binary this is a rolling upgrade: each server comes back as the new version.
     c.binary = c.next_binary
-    for n in (1, 2, 3):
+    for n in c.ids:
         w.exclude(n)
         stopped = time.time()
         c.signal(n, signal.SIGTERM)
@@ -601,16 +622,16 @@ def restore(c, w):
     follower = next(n for n in c.procs if n not in c.leaders())
     snapshot = c.root / "state.snap"
     c.run("snapshot", "save", snapshot, f"--data-dir={c.dir(follower)}")
-    for n in (1, 2, 3):
+    for n in c.ids:
         c.procs[n].send_signal(signal.SIGKILL)
-    for n in (1, 2, 3):
+    for n in c.ids:
         c.procs[n].wait()
     # Everything is lost but the snapshot and the keys kept with it.
     keys = c.root / "keys"
     keys.mkdir()
     shutil.copy2(c.dir(1) / "sealing.key", keys / "sealing.key")
     shutil.copytree(c.dir(1) / "pki", keys / "pki")
-    for n in (1, 2, 3):
+    for n in c.ids:
         shutil.rmtree(c.dir(n))
     c.procs.clear()
     began = time.time()
@@ -625,8 +646,8 @@ def restore(c, w):
     c.credentials(1)
     c.wait("the restored server", lambda: c.ready(1))
     took = time.time() - began
-    c.join(2, 3)
-    for n in (1, 2, 3):
+    c.join(*c.ids[1:])
+    for n in c.ids:
         missing = before - c.names(n)
         if missing:
             raise Failed(f"server {n} lacks {len(missing)} of the writes the snapshot held")
@@ -708,14 +729,14 @@ def rotate_after_removal(c, w):
     c.run("snapshot", "save", snapshot, f"--data-dir={c.dir(via)}")
     for n in (leader, via):
         c.procs[n].send_signal(signal.SIGKILL)
-    for n in (1, 2, 3):
+    for n in c.ids:
         c.procs[n].wait()
     # What the removed server still holds: its directory, and the credentials of an administrator.
     stolen = c.root / "stolen"
     shutil.copytree(c.dir(gone), stolen, ignore=shutil.ignore_patterns("control"))
     old_key = c.root / "old-sealing.key"
     shutil.copy2(c.dir(via) / "sealing.key", old_key)
-    for n in (1, 2, 3):
+    for n in c.ids:
         shutil.rmtree(c.dir(n))
     c.procs.clear()
     began = time.time()
@@ -731,15 +752,15 @@ def rotate_after_removal(c, w):
     for what, token in (("a token the removed server made", minted[-1]), ("a token the snapshot held", waiting)):
         secret = token.strip().split(".")[1]
         turned_away(c, 1, f"{kind}.{secret}.{authority}.{pins}\n", f"after the restore {what}")
-    c.join(2, 3)
+    c.join(*c.ids[1:])
     for name in ("sealing.key", "pki/server-ca.key", "pki/kubelet-ca.key", "pki/client-ca.key",
                  "pki/front-proxy-ca.key", "pki/sa.key", "peer/ca.key", "peer/server.key"):
         if (c.dir(1) / name).read_bytes() == (stolen / name).read_bytes():
             raise Failed(f"{name} is the one the removed server holds")
-    held = {pin_of(c.root, c.dir(n) / "peer/server.key")[:16] for n in (1, 2, 3)}
+    held = {pin_of(c.root, c.dir(n) / "peer/server.key")[:16] for n in c.ids}
     if set(c.pins(1).values()) != held or pin_of(c.root, stolen / "peer/server.key")[:16] in held:
         raise Failed(f"the members are pinned to {c.pins(1)}, their keys are {held}")
-    for n in (1, 2, 3):
+    for n in c.ids:
         missing = before - c.names(n)
         if missing:
             raise Failed(f"server {n} lacks {len(missing)} of the writes the snapshot held")
@@ -815,7 +836,7 @@ def member_replace(c, w):
     w.include(gone)
     members = c.members(gone)
     roles = sorted(role for _, role in members.values())
-    if roles != ["leader", "voter", "voter"] or members[address][0] == identity:
+    if roles != ["leader"] + ["voter"] * (len(c.ids) - 1) or members[address][0] == identity:
         raise Failed(f"after the replacement the control plane is {members}")
     # The replacement is another server: another id, and another key that every member pins.
     for n in c.procs:
@@ -1043,24 +1064,24 @@ def minority_survivor(c, w):
 def all_down(c, w):
     w.start(watch_on=1)
     time.sleep(5)
-    for n in (1, 2, 3):
+    for n in c.ids:
         w.exclude(n)
     w.stop_writing()
     # Nobody is left to watch: a watch does not outlive every server.
     w.closed.set()
     before = set(w.acked)
-    for n in (1, 2, 3):
+    for n in c.ids:
         c.procs[n].send_signal(signal.SIGKILL)
-    for n in (1, 2, 3):
+    for n in c.ids:
         c.procs[n].wait()
     began = time.time()
-    for n in (1, 2, 3):
+    for n in c.ids:
         c.start(n)
-    for n in (1, 2, 3):
+    for n in c.ids:
         c.wait(f"server {n} after the cold start", lambda: c.ready(n))
     took = time.time() - began
     c.wait("one leader", lambda: len(c.leaders()) == 1, 30)
-    for n in (1, 2, 3):
+    for n in c.ids:
         missing = before - c.names(n)
         if missing:
             raise Failed(f"server {n} lost {len(missing)} acknowledged writes in the cold start")
@@ -1070,6 +1091,116 @@ def all_down(c, w):
         raise Failed(f"no write after the cold start: {status}")
     w.seen |= before
     return took, ["all three killed at once; column is seconds until all serve again"]
+
+
+def kill_two_of_five(c, w):
+    """Five servers stand two losses at once. A third takes the majority, and with it every write."""
+    leader = c.leaders()[0]
+    gone = [leader, next(n for n in c.ids if n != leader)]
+    stays = next(n for n in c.ids if n not in gone)
+    w.start(watch_on=stays)
+    time.sleep(5)
+    for n in gone:
+        w.exclude(n)
+    killed = time.time()
+    for n in gone:
+        c.procs[n].send_signal(signal.SIGKILL)
+    for n in gone:
+        c.procs[n].wait()
+    c.wait("acknowledged write after the kills", lambda: w.first_ack_after(killed) is not None, 60)
+    failover = w.first_ack_after(killed)
+    c.wait("new leader", lambda: len(c.leaders()) == 1, 30)
+    loops = controllers_follow(c, "after-two-kills")
+    third = next(n for n in c.ids if n not in gone and n != stays)
+    w.exclude(third)
+    c.signal(third, signal.SIGKILL)
+    # What was committed before may still be on its way to the client.
+    time.sleep(1)
+    alone = time.time()
+    time.sleep(10)
+    if w.first_ack_after(alone) is not None:
+        raise Failed("two servers of five acknowledged a write")
+    c.start(third)
+    c.wait("acknowledged write with a majority back", lambda: w.first_ack_after(alone) is not None, 60)
+    c.wait(f"server {third}", lambda: c.ready(third))
+    w.include(third)
+    for n in gone:
+        c.restart(n)
+        w.include(n)
+    c.wait("one leader", lambda: len(c.leaders()) == 1, 30)
+    time.sleep(3)
+    if failover > FAILOVER_BOUND:
+        raise Failed(f"writes resumed after {failover:.1f} s, bound {FAILOVER_BOUND:.0f} s")
+    return failover, [f"control loops acted {loops:.1f} s after the namespace", "no write acknowledged by two of five"]
+
+
+def tc(*args):
+    done = subprocess.run(["tc", *map(str, args)], capture_output=True, text=True)
+    if done.returncode != 0:
+        raise Failed(f"tc {' '.join(map(str, args[:3]))}: {done.stderr.strip()[-200:]}")
+
+
+def lossy_link(c, w):
+    """Packets between the servers get lost, late and out of order; those of the clients do not."""
+    lossy = ("dev", "lo", "parent", "1:4", "handle", "40:")
+    tc("qdisc", "add", "dev", "lo", "root", "handle", "1:", "prio", "bands", 4, "priomap", *[0] * 16)
+    tc("qdisc", "add", *lossy, "netem", "delay", "0ms")
+    for _, peer in c.ports.values():
+        for end in ("sport", "dport"):
+            tc("filter", "add", "dev", "lo", "parent", "1:", "protocol", "ip", "u32", "match", "ip", end, peer, "0xffff",
+               "flowid", "1:4")
+    try:
+        w.start(watch_on=1)
+        time.sleep(3)
+        notes = []
+        for loss, delay in ((5, 20), (20, 40)):
+            tc("qdisc", "change", *lossy, "netem", "delay", f"{delay}ms", f"{delay // 2}ms", "loss", f"{loss}%")
+            began = time.time()
+            time.sleep(30)
+            waited = w.longest_wait(began, time.time())
+            with w.lock:
+                acked = sum(1 for (_, ended, _) in w.acked.values() if ended >= began)
+            notes.append(f"{loss} % lost at {delay} ms: {acked} writes in 30 s, longest wait {waited:.1f} s")
+            if acked == 0 or (loss == 5 and waited > FAILOVER_BOUND):
+                raise Failed(notes[-1])
+        tc("qdisc", "change", *lossy, "netem", "delay", "0ms", "loss", "0%")
+        mended = time.time()
+        c.wait("acknowledged write over the mended link", lambda: w.first_ack_after(mended) is not None, 60)
+        resumed = w.first_ack_after(mended)
+        c.wait("one leader", lambda: len(c.leaders()) == 1, 30)
+        controllers_follow(c, "after-loss")
+        time.sleep(3)
+    finally:
+        tc("qdisc", "del", "dev", "lo", "root")
+    if resumed > FAILOVER_BOUND:
+        raise Failed(f"writes resumed after {resumed:.1f} s, bound {FAILOVER_BOUND:.0f} s")
+    return resumed, notes
+
+
+def clock_skew(c, w):
+    """No two servers agree on the time or on how fast it goes, while leadership moves from one to the next."""
+    w.start(watch_on=1)
+    time.sleep(5)
+    led, worst = [c.leaders()[0]], 0.0
+    for n in range(4):
+        leader = led[-1]
+        w.exclude(leader)
+        killed = time.time()
+        c.signal(leader, signal.SIGKILL)
+        c.wait("acknowledged write after the kill", lambda: w.first_ack_after(killed) is not None, 60)
+        worst = max(worst, w.first_ack_after(killed))
+        c.wait("new leader", lambda: len(c.leaders()) == 1, 30)
+        led.append(c.leaders()[0])
+        controllers_follow(c, f"clock-skew-{n}")
+        c.restart(leader)
+        w.include(leader)
+        time.sleep(5)
+        if c.leaders() != led[-1:]:
+            raise Failed(f"leadership moved from server {led[-1]} to {c.leaders()} without a cause")
+    if worst > FAILOVER_BOUND:
+        raise Failed(f"writes resumed after {worst:.1f} s, bound {FAILOVER_BOUND:.0f} s")
+    clocks = ", ".join(f"s{n} {clock}" for n, clock in c.clocks.items())
+    return worst, [f"clocks {clocks}", "led by " + ", ".join(f"s{n}" for n in led)]
 
 
 SCENARIOS = {
@@ -1085,7 +1216,16 @@ SCENARIOS = {
     "rotate-after-removal": rotate_after_removal,
     "removed-member-with-ca-key": removed_member_with_ca_key,
     "minority-survivor": minority_survivor,
+    "kill-two-of-five": kill_two_of_five,
+    "clock-skew": clock_skew,
+    "lossy-link": lossy_link,
 }
+SERVERS = {"kill-two-of-five": 5}
+# No two servers may be five minutes apart: a certificate counts from that long before it was issued,
+# and a server whose clock is further behind refuses it.
+CLOCKS = {"clock-skew": {2: "+130 x1.15", 3: "-130 x0.85"}}
+# These disturb the network and get one of their own, with everything else that runs along with them.
+DISTURB_NETWORK = {"lossy-link"}
 
 
 def main():
@@ -1094,15 +1234,20 @@ def main():
     parser.add_argument("--binary", default=os.environ.get("VIBERNETES", "vibernetes"))
     parser.add_argument("--next-binary", help="the version servers come back as in rolling-restart")
     parser.add_argument("--out", default=os.path.join(os.environ.get("V8S_STATE", tempfile.gettempdir()), "chaos"))
+    parser.add_argument("--faketime", default=os.environ.get("LIBFAKETIME"), help="libfaketimeMT.so.1, for clock-skew")
     parser.add_argument("--rate", type=float, default=20.0, help="writes per second")
     parser.add_argument("--base-port", type=int, default=17000)
     args = parser.parse_args()
     unknown = [s for s in args.scenarios if s not in SCENARIOS]
     if unknown:
         parser.error(f"unknown scenario {unknown[0]}")
+    if DISTURB_NETWORK & set(args.scenarios or SCENARIOS) and not os.environ.get(OWN_NETWORK):
+        os.environ[OWN_NETWORK] = "1"
+        os.execvp("unshare", ["unshare", "--user", "--map-root-user", "--net", sys.executable, *sys.argv])
     rows, failed = [], False
     for name in args.scenarios or SCENARIOS:
-        cluster = Cluster(args.binary, os.path.join(args.out, name), args.base_port, args.next_binary)
+        cluster = Cluster(args.binary, os.path.join(args.out, name), args.base_port, args.next_binary,
+                          SERVERS.get(name, 3), CLOCKS.get(name), args.faketime)
         acked = lost = "-"
         failover, notes = None, []
         try:

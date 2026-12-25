@@ -589,8 +589,13 @@ again. A plain `cargo build` says `unknown`.
 
 - Behaviour on a full disk is not documented here: it has not been traced or
   tested.
-- Certificates are valid from 5 minutes before they are issued. Beyond that,
-  behaviour under clock skew between machines has not been traced or tested.
+- Certificates are valid from 5 minutes before they are issued, so keep the
+  clocks of all machines well within 5 minutes of each other. Control-plane
+  servers further apart refuse each other (`CertificateExpired` or
+  `certificate not valid yet` in the log) until the newer certificate is old
+  enough for the clock that is behind; meanwhile they do not count towards
+  each other's majority. Leadership, reads and writes do not depend on the
+  clocks agreeing.
 - Image garbage collection on a node starts above 85 % use of the image
   filesystem and frees down to 80 %.
 

@@ -791,8 +791,9 @@ impl Handler for Api {
                 } else {
                     // A write is several steps (admission with side effects, allocations,
                     // the commit, what follows it): dropping it between two of them would
-                    // leave them half done. It runs to its end; reading the body, waiting
-                    // for admission webhooks and committing each have their own deadline.
+                    // leave them half done. It runs to its end; reading the body and each
+                    // admission webhook have their own deadline, the commit waits for the
+                    // store.
                     work.await
                 }
             };

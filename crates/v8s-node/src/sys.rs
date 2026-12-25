@@ -290,23 +290,46 @@ pub(crate) fn open_beneath(root: &Path, sub_path: &Path, dir_mode: u32) -> io::R
 
 /// Gives everything in `dir` to the group `gid` and lets that group use it: read, and
 /// write unless `read_only`; directories keep new files in the group.
+///
+/// The walk holds a descriptor of everything it changes and names an entry only relative
+/// to the descriptor of its directory, so that a pod renaming things or planting
+/// symbolic links in the volume meanwhile cannot steer a change to a file outside of it.
+/// A symbolic link gets the group itself and is never followed.
 pub(crate) fn set_group_ownership(dir: &Path, gid: u32, read_only: bool) -> io::Result<()> {
-    let metadata = std::fs::symlink_metadata(dir)?;
-    lchown(dir, None, Some(gid))?;
-    if metadata.is_symlink() {
-        return Ok(());
+    let pinned = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let root = rustix::fs::open(dir, pinned, Mode::empty())?;
+    if file_type(&root)? == rustix::fs::FileType::Symlink {
+        return lchown(dir, None, Some(gid));
     }
-    let mode = metadata.permissions().mode() & 0o7777;
     let group = if read_only { 0o040 } else { 0o060 };
-    if metadata.is_dir() {
-        std::fs::set_permissions(dir, PermissionsExt::from_mode(mode | group | 0o2010))?;
-        for entry in std::fs::read_dir(dir)? {
-            set_group_ownership(&entry?.path(), gid, read_only)?;
+    let mut pending = vec![root];
+    while let Some(entry) = pending.pop() {
+        let status = rustix::fs::fstat(&entry)?;
+        let mode = status.st_mode & 0o7777;
+        let through = descriptor_path(&entry);
+        std::os::unix::fs::chown(&through, None, Some(gid))?;
+        if rustix::fs::FileType::from_raw_mode(status.st_mode) != rustix::fs::FileType::Directory {
+            std::fs::set_permissions(&through, PermissionsExt::from_mode(mode | group))?;
+            continue;
         }
-    } else {
-        std::fs::set_permissions(dir, PermissionsExt::from_mode(mode | group))?;
+        std::fs::set_permissions(&through, PermissionsExt::from_mode(mode | group | 0o2010))?;
+        for child in std::fs::read_dir(&through)? {
+            let name = child?.file_name();
+            let child = rustix::fs::openat(&entry, &name, pinned, Mode::empty())?;
+            if file_type(&child)? == rustix::fs::FileType::Symlink {
+                lchown(through.join(&name), None, Some(gid))?;
+            } else {
+                pending.push(child);
+            }
+        }
     }
     Ok(())
+}
+
+fn file_type(descriptor: &OwnedFd) -> io::Result<rustix::fs::FileType> {
+    Ok(rustix::fs::FileType::from_raw_mode(
+        rustix::fs::fstat(descriptor)?.st_mode,
+    ))
 }
 
 #[cfg(test)]
@@ -459,6 +482,24 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode(&dir.join("file")), 0o660);
         assert_eq!(mode(&dir) & 0o2070, 0o2070);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn group_ownership_does_not_follow_links_out_of_the_volume() {
+        let dir = temp("group-links");
+        std::fs::create_dir_all(dir.join("volume/sub")).unwrap();
+        std::fs::write(dir.join("volume/sub/file"), "x").unwrap();
+        std::fs::write(dir.join("outside"), "x").unwrap();
+        std::fs::set_permissions(dir.join("outside"), PermissionsExt::from_mode(0o600)).unwrap();
+        symlink("../outside", dir.join("volume/link")).unwrap();
+        symlink("../../outside", dir.join("volume/sub/link")).unwrap();
+        let gid = rustix::process::getegid().as_raw();
+        set_group_ownership(&dir.join("volume"), gid, false).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&dir.join("outside")), 0o600);
+        assert_eq!(mode(&dir.join("volume/sub/file")) & 0o060, 0o060);
+        assert_eq!(mode(&dir.join("volume/sub")) & 0o2070, 0o2070);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

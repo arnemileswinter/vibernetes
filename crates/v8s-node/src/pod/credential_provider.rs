@@ -428,7 +428,9 @@ impl crate::Config {
             return Ok(());
         };
         let Some(bin_dir) = &self.image_credential_provider_bin_dir else {
-            return Err("image credential providers need the directory of their programs".to_owned());
+            return Err(
+                "image credential providers need the directory of their programs".to_owned(),
+            );
         };
         load(path, bin_dir)
             .map(|_| ())
@@ -860,8 +862,16 @@ providers:
             ("registry.test", "registry.test/app", true),
             ("registry.test", "registry.test:5000/app", false),
             ("registry.test:5000", "registry.test:5000/app", true),
-            ("registry.test:5000/team", "registry.test:5000/team/app", true),
-            ("registry.test:5000/team", "registry.test:5000/other/app", false),
+            (
+                "registry.test:5000/team",
+                "registry.test:5000/team/app",
+                true,
+            ),
+            (
+                "registry.test:5000/team",
+                "registry.test:5000/other/app",
+                false,
+            ),
             ("*.registry.test", "a.registry.test/app", true),
             ("*.registry.test", "a.b.registry.test/app", false),
             ("*.registry.test", "registry.test/app", false),
@@ -900,18 +910,32 @@ providers:
                      cacheType: ServiceAccount\n    requireServiceAccount: true\n    \
                      requiredServiceAccountAnnotationKeys: [example.com/role]\n";
         let with_token = CONFIG.replace("  args: [--flag]\n", token);
-        let attributes = parse(with_token.as_bytes()).unwrap()[0].token.clone().unwrap();
+        let attributes = parse(with_token.as_bytes()).unwrap()[0]
+            .token
+            .clone()
+            .unwrap();
         assert_eq!(attributes.audience, "registry");
         assert_eq!(attributes.cache, TokenCache::ServiceAccount);
         assert_eq!(attributes.required_annotations, ["example.com/role"]);
         let on_beta = format!("{CONFIG}{token}");
-        assert!(parse(on_beta.as_bytes()).unwrap_err().contains("tokenAttributes"));
-        let optional = with_token.replace("requireServiceAccount: true", "requireServiceAccount: false");
-        assert!(parse(optional.as_bytes()).unwrap_err().contains("requireServiceAccount"));
+        assert!(
+            parse(on_beta.as_bytes())
+                .unwrap_err()
+                .contains("tokenAttributes")
+        );
+        let optional = with_token.replace(
+            "requireServiceAccount: true",
+            "requireServiceAccount: false",
+        );
+        assert!(
+            parse(optional.as_bytes())
+                .unwrap_err()
+                .contains("requireServiceAccount")
+        );
     }
 
     fn digest(data: &[u8]) -> [u8; 32] {
-        let mut out = [0; 32];
+        let mut out = [0u8; 32];
         for (index, byte) in data.iter().enumerate() {
             out[index % 32] = out[index % 32].wrapping_mul(31).wrapping_add(*byte);
         }
@@ -1004,7 +1028,10 @@ providers:
         assert_eq!(found[0].auth.password, "p1");
         assert_eq!(found[0].source, Source::Node);
         let asked = scratch.calls("first");
-        assert!(asked.contains(r#""image":"a.registry.test/app""#), "{asked}");
+        assert!(
+            asked.contains(r#""image":"a.registry.test/app""#),
+            "{asked}"
+        );
         assert!(asked.contains(r#""kind":"CredentialProviderRequest""#));
         assert!(asked.contains("north --flag"), "{asked}");
         assert!(scratch.calls("second").is_empty());
@@ -1029,7 +1056,12 @@ providers:
         providers.credentials("registry.test/other", &pod).await;
         assert_ne!(scratch.calls("second"), asked);
 
-        assert!(providers.credentials("elsewhere.test/app", &pod).await.is_empty());
+        assert!(
+            providers
+                .credentials("elsewhere.test/app", &pod)
+                .await
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -1037,14 +1069,29 @@ providers:
         let scratch = Scratch::new("fail");
         scratch.program(
             "first",
-            &response("v1beta1", "Registry", "", r#"{"x": {"username": "u", "password": "p"}}"#),
+            &response(
+                "v1beta1",
+                "Registry",
+                "",
+                r#"{"x": {"username": "u", "password": "p"}}"#,
+            ),
         );
         scratch.program("second", "no json");
         let providers = scratch.providers(CONFIG);
         let pod = Pod::default();
         // The first answers in another version than it was asked in.
-        assert!(providers.credentials("a.registry.test/app", &pod).await.is_empty());
-        assert!(providers.credentials("registry.test/app", &pod).await.is_empty());
+        assert!(
+            providers
+                .credentials("a.registry.test/app", &pod)
+                .await
+                .is_empty()
+        );
+        assert!(
+            providers
+                .credentials("registry.test/app", &pod)
+                .await
+                .is_empty()
+        );
 
         std::fs::remove_file(scratch.0.join("bin/second")).unwrap();
         let file = scratch.0.join("config.yaml");
@@ -1058,7 +1105,12 @@ providers:
         scratch.program("first", &response("v1", "Global", "", "{}"));
         scratch.program(
             "second",
-            &response("v1beta1", "Global", "", r#"{"registry.test": {"username": "u", "password": "p"}}"#),
+            &response(
+                "v1beta1",
+                "Global",
+                "",
+                r#"{"registry.test": {"username": "u", "password": "p"}}"#,
+            ),
         );
         let providers = scratch.providers(CONFIG);
         let pod = Pod::default();
@@ -1078,7 +1130,12 @@ providers:
         let providers = scratch.providers(&CONFIG.replace("  args: [--flag]\n", token));
         // A pod without a service account is not for this provider.
         let pod = Pod::default();
-        assert!(providers.credentials("a.registry.test/app", &pod).await.is_empty());
+        assert!(
+            providers
+                .credentials("a.registry.test/app", &pod)
+                .await
+                .is_empty()
+        );
         assert!(scratch.calls("first").is_empty());
     }
 }

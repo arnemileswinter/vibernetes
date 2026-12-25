@@ -483,7 +483,10 @@ async fn status_lists_images_runtime_handlers_and_huge_pages() {
     // The memory behind the pages is not offered a second time.
     let plain = Allocatable::of(&Config::new("n1", Vec::new()), &machine());
     let with_pages = Allocatable::of(&Config::new("n1", Vec::new()), &f.lifecycle.machine);
-    assert_eq!(plain.memory_bytes - with_pages.memory_bytes, 32 * 1024 * 1024);
+    assert_eq!(
+        plain.memory_bytes - with_pages.memory_bytes,
+        32 * 1024 * 1024
+    );
 }
 
 #[test]

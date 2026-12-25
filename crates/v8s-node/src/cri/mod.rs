@@ -83,9 +83,7 @@ pub trait Runtime: Send + Sync + 'static {
     }
 
     /// What the runtime supports as a whole, `None` when it does not tell.
-    fn runtime_features(
-        &self,
-    ) -> impl Future<Output = Result<Option<v1::RuntimeFeatures>>> + Send {
+    fn runtime_features(&self) -> impl Future<Output = Result<Option<v1::RuntimeFeatures>>> + Send {
         async { Ok(None) }
     }
 

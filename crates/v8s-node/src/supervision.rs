@@ -43,6 +43,7 @@ pub(crate) fn restarted(task: &str) {
 
 /// Counts and reports a task of the kind `task` that ended although it should not
 /// have. `detail` says which one it was and goes to the log only.
+#[expect(dead_code, reason = "no stream reports its end through it yet")]
 pub(crate) fn ended(task: &str, detail: &str) {
     restarted(task);
     tracing::error!(task, detail, "a task of the agent ended");
@@ -110,7 +111,11 @@ where
             times + 1
         };
         let pause = restart_delay(times);
-        tracing::error!(task = name, ?pause, "a task of the agent ended; it is started again");
+        tracing::error!(
+            task = name,
+            ?pause,
+            "a task of the agent ended; it is started again"
+        );
         tokio::time::sleep(pause).await;
     }
 }
@@ -172,7 +177,9 @@ mod tests {
 
     #[test]
     fn restarts_are_paused_longer_and_longer_up_to_a_minute() {
-        let pauses: Vec<u64> = [1, 2, 3, 7, 40].map(|n| restart_delay(n).as_secs()).to_vec();
+        let pauses: Vec<u64> = [1, 2, 3, 7, 40]
+            .map(|n| restart_delay(n).as_secs())
+            .to_vec();
         assert_eq!(pauses, [1, 2, 4, 60, 60]);
     }
 

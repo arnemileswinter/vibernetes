@@ -101,7 +101,14 @@ mod tests {
 
     #[test]
     fn resolvers_of_the_machine_itself_are_not_for_pods() {
-        for address in ["127.0.0.53", "::1", "0.0.0.0", "169.254.1.1", "fe80::1", "224.0.0.1"] {
+        for address in [
+            "127.0.0.53",
+            "::1",
+            "0.0.0.0",
+            "169.254.1.1",
+            "fe80::1",
+            "224.0.0.1",
+        ] {
             assert!(!reachable_from_pods(address.parse().unwrap()), "{address}");
         }
         for address in ["192.168.1.1", "10.0.0.2", "2001:db8::53", "fd00::53"] {

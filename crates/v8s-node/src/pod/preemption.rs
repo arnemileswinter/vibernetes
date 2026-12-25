@@ -15,7 +15,10 @@ const DISRUPTION: &str = "Pod was preempted by Kubelet to accommodate a critical
 const DEFAULT_GRACE_SECONDS: i64 = 30;
 
 fn priority(pod: &Pod) -> i32 {
-    pod.spec.as_ref().and_then(|spec| spec.priority).unwrap_or(0)
+    pod.spec
+        .as_ref()
+        .and_then(|spec| spec.priority)
+        .unwrap_or(0)
 }
 
 /// Whether `other` gives way to the critical pod `pod`.
@@ -167,7 +170,10 @@ mod tests {
             Some(vec!["burstable".to_owned()])
         );
         // Nothing is stopped for a pod that is not critical, or for one that fits.
-        assert_eq!(chosen(&pod("plain", 0, cpu("1")), &[&guaranteed, &burstable]), None);
+        assert_eq!(
+            chosen(&pod("plain", 0, cpu("1")), &[&guaranteed, &burstable]),
+            None
+        );
         assert_eq!(chosen(&critical, &[&small]), None);
         // Critical pods of the same priority do not give way; of a lower one they do.
         let peer = pod("peer", 2_000_000_000, cpu("1500m"));
@@ -175,7 +181,10 @@ mod tests {
         let higher = pod("higher", 2_000_001_000, cpu("1"));
         assert_eq!(chosen(&higher, &[&peer]), Some(vec!["peer".to_owned()]));
         // Room that no stopping makes is not made.
-        assert_eq!(chosen(&pod("huge", 2_000_000_000, cpu("3")), &[&burstable]), None);
+        assert_eq!(
+            chosen(&pod("huge", 2_000_000_000, cpu("3")), &[&burstable]),
+            None
+        );
     }
 
     #[test]
@@ -191,7 +200,10 @@ mod tests {
         let waiting = pod("waiting", 2_000_000_000, cpu("800m"));
         let lesser = pod("lesser", 0, cpu("400m"));
         // Next to what is reserved the pod fits only without the lesser pod.
-        assert_eq!(victims(&critical, &[&lesser], &[&waiting], &facts), Some(vec![0]));
+        assert_eq!(
+            victims(&critical, &[&lesser], &[&waiting], &facts),
+            Some(vec![0])
+        );
         assert_eq!(victims(&critical, &[&lesser], &[], &facts), None);
         assert!(!outranks(&critical, &waiting));
         assert!(outranks(&pod("higher", 2_000_001_000, cpu("1")), &waiting));
@@ -202,9 +214,16 @@ mod tests {
     fn a_preempted_pod_stops_within_its_own_grace_period() {
         let mut victim = pod("victim", 0, cpu("1"));
         assert_eq!(order(&victim).grace_seconds, 30);
-        victim.spec.as_mut().unwrap().termination_grace_period_seconds = Some(5);
+        victim
+            .spec
+            .as_mut()
+            .unwrap()
+            .termination_grace_period_seconds = Some(5);
         let order = order(&victim);
-        assert_eq!((order.reason.as_str(), order.grace_seconds), ("Preempting", 5));
+        assert_eq!(
+            (order.reason.as_str(), order.grace_seconds),
+            ("Preempting", 5)
+        );
         assert!(order.disruption.is_some());
     }
 }

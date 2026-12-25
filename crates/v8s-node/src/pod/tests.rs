@@ -2196,13 +2196,15 @@ async fn shutdown_stops_critical_pods_last_and_turns_new_ones_away() {
 #[tokio::test(start_paused = true)]
 async fn sandbox_without_the_user_namespace_of_its_pod_is_replaced() {
     let mut cluster = Cluster::start();
-    cluster.runtime.set_runtime_handlers(vec![v1::RuntimeHandler {
-        name: String::new(),
-        features: Some(v1::RuntimeHandlerFeatures {
-            user_namespaces: true,
-            ..Default::default()
-        }),
-    }]);
+    cluster
+        .runtime
+        .set_runtime_handlers(vec![v1::RuntimeHandler {
+            name: String::new(),
+            features: Some(v1::RuntimeHandlerFeatures {
+                user_namespaces: true,
+                ..Default::default()
+            }),
+        }]);
     let pod = cluster
         .create_pod(
             "mapped",
@@ -2224,7 +2226,15 @@ async fn sandbox_without_the_user_namespace_of_its_pod_is_replaced() {
     // As an agent that knew no user namespaces left it: a sandbox and no record.
     cluster.stop_agent().await;
     let uid = pod.metadata.uid.as_deref().unwrap();
-    std::fs::remove_file(cluster.config.root_dir.join("pods").join(uid).join("userns")).unwrap();
+    std::fs::remove_file(
+        cluster
+            .config
+            .root_dir
+            .join("pods")
+            .join(uid)
+            .join("userns"),
+    )
+    .unwrap();
     cluster.start_agent();
     cluster
         .wait_until("the sandbox is replaced", || {
@@ -2343,7 +2353,10 @@ async fn room_made_for_a_critical_pod_is_kept_for_it() {
     assert_eq!(rejected.status.unwrap().reason.as_deref(), Some("OutOfcpu"));
     cluster.wait_for_phase("critical", "Running").await;
     let stopped = cluster.pod("lesser").await.unwrap();
-    assert_eq!(stopped.status.unwrap().reason.as_deref(), Some("Preempting"));
+    assert_eq!(
+        stopped.status.unwrap().reason.as_deref(),
+        Some("Preempting")
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2376,7 +2389,10 @@ async fn static_pod_runs_from_its_manifest_and_is_mirrored() {
         .unwrap();
     let first = cluster.wait_for_phase("static-n1", "Running").await;
     assert_eq!(first.metadata.labels.as_ref().unwrap()["tier"], "node");
-    assert_eq!(first.spec.as_ref().unwrap().node_name.as_deref(), Some("n1"));
+    assert_eq!(
+        first.spec.as_ref().unwrap().node_name.as_deref(),
+        Some("n1")
+    );
     let owner = &first.metadata.owner_references.as_ref().unwrap()[0];
     assert_eq!((owner.kind.as_str(), owner.name.as_str()), ("Node", "n1"));
     assert_eq!(owner.uid, &*node.meta.uid);
@@ -2401,12 +2417,16 @@ async fn static_pod_runs_from_its_manifest_and_is_mirrored() {
         })
         .await;
     assert_eq!(
-        changed.spec.as_ref().unwrap().containers[0].image.as_deref(),
+        changed.spec.as_ref().unwrap().containers[0]
+            .image
+            .as_deref(),
         Some("busybox:2")
     );
 
     // An API pod of the node runs next to it as before.
-    cluster.create_pod("plain", json!({"containers": [{"name": "a"}]})).await;
+    cluster
+        .create_pod("plain", json!({"containers": [{"name": "a"}]}))
+        .await;
     cluster.wait_for_phase("plain", "Running").await;
 
     std::fs::remove_file(manifests.join("static.json")).unwrap();
@@ -2443,12 +2463,18 @@ async fn image_pulled_with_a_secret_is_open_only_to_pods_that_hold_it() {
         spec
     };
 
-    cluster.create_pod("holder", spec(true, "IfNotPresent")).await;
+    cluster
+        .create_pod("holder", spec(true, "IfNotPresent"))
+        .await;
     cluster.wait_for("holder", "ready", is_ready).await;
     assert_eq!(pulls(), 1);
     cluster.create_pod("same", spec(true, "IfNotPresent")).await;
     cluster.wait_for("same", "ready", is_ready).await;
-    assert_eq!(pulls(), 1, "the secret that pulled the image lets its pods in");
+    assert_eq!(
+        pulls(),
+        1,
+        "the secret that pulled the image lets its pods in"
+    );
 
     cluster.create_pod("never", spec(false, "Never")).await;
     cluster
@@ -2460,7 +2486,9 @@ async fn image_pulled_with_a_secret_is_open_only_to_pods_that_hold_it() {
 
     // Without the secret the pod has to pull for itself; the registry lets it, and
     // from then on the image is open to every pod of the node.
-    cluster.create_pod("stranger", spec(false, "IfNotPresent")).await;
+    cluster
+        .create_pod("stranger", spec(false, "IfNotPresent"))
+        .await;
     cluster.wait_for("stranger", "ready", is_ready).await;
     assert_eq!(pulls(), 2);
     assert_eq!(cluster.runtime.pull_auth().pop().unwrap(), None);

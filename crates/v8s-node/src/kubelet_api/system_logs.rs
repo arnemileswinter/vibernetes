@@ -109,10 +109,7 @@ async fn file(path: PathBuf) -> Response<Body> {
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            matches!(
-                extension,
-                "gz" | "xz" | "zst" | "bz2" | "tar" | "journal"
-            )
+            matches!(extension, "gz" | "xz" | "zst" | "bz2" | "tar" | "journal")
         });
     let (chunks, body) = mpsc::channel(CHUNKS);
     let detail = format!("file {}", path.display());

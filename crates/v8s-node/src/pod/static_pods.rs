@@ -221,12 +221,21 @@ fn static_pod(
         let mut hashed = canonical;
         hashed.extend_from_slice(format!("host:{node_name}file:{}", path.display()).as_bytes());
         let digest = v8s_crypto::digest::sha256(&hashed);
-        let hex: String = digest[..16].iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex: String = digest[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         pod.metadata.uid = Some(hex);
     }
     let pod_uid = uid(&pod).to_owned();
     pod.metadata.name = Some(format!("{given}-{node_name}"));
-    if pod.metadata.namespace.as_deref().unwrap_or_default().is_empty() {
+    if pod
+        .metadata
+        .namespace
+        .as_deref()
+        .unwrap_or_default()
+        .is_empty()
+    {
         pod.metadata.namespace = Some("default".to_owned());
     }
     let annotations = pod.metadata.annotations.get_or_insert_default();
@@ -395,7 +404,8 @@ impl Manifests {
             changed = true;
         }
         if changed {
-            let living: HashSet<String> = self.pods().iter().map(|pod| uid(pod).to_owned()).collect();
+            let living: HashSet<String> =
+                self.pods().iter().map(|pod| uid(pod).to_owned()).collect();
             self.seen.retain(|pod_uid, _| living.contains(pod_uid));
         }
         changed
@@ -434,9 +444,12 @@ impl Notices {
             | WatchFlags::MOVE_SELF
             | WatchFlags::ONLYDIR;
         inotify::add_watch(&watch, dir, changes).ok()?;
-        AsyncFd::with_interest(watch, Interest::READABLE)
-            .ok()
-            .map(Self)
+        #[allow(
+            deprecated,
+            reason = "its successor is unsafe; the descriptor is owned and stays open"
+        )]
+        let registered = AsyncFd::with_interest(watch, Interest::READABLE);
+        registered.ok().map(Self)
     }
 
     /// Resolves at the next change, taking every notice there is; `false` when the
@@ -541,7 +554,8 @@ pub(crate) mod fixture {
         if container.image_pull_policy.is_none() {
             let image = container.image.as_deref().unwrap_or_default();
             let last = image.rsplit('/').next().unwrap_or(image);
-            let latest = !image.contains('@') && (!last.contains(':') || image.ends_with(":latest"));
+            let latest =
+                !image.contains('@') && (!last.contains(':') || image.ends_with(":latest"));
             let policy = if latest { "Always" } else { "IfNotPresent" };
             container.image_pull_policy = Some(policy.to_owned());
         }
@@ -592,7 +606,11 @@ pub(crate) mod fixture {
         if spec.containers.is_empty() {
             return Some("spec.containers: Required value".to_owned());
         }
-        if spec.ephemeral_containers.as_ref().is_some_and(|c| !c.is_empty()) {
+        if spec
+            .ephemeral_containers
+            .as_ref()
+            .is_some_and(|c| !c.is_empty())
+        {
             return Some("spec.ephemeralContainers: Forbidden: cannot be set on create".to_owned());
         }
         let containers = spec
@@ -651,7 +669,7 @@ spec:
             "node-1",
             fixture::check,
         )
-            .map(|mut pods| pods.remove(0))
+        .map(|mut pods| pods.remove(0))
     }
 
     #[test]
@@ -696,7 +714,13 @@ spec:
         let path = Path::new("/etc/manifests/web.yaml");
         let elsewhere = decode(MANIFEST.as_bytes(), path, "node-2", fixture::check).unwrap();
         assert_ne!(uid(&elsewhere[0]), uid(&pod));
-        let other_file = decode(MANIFEST.as_bytes(), Path::new("/other.yaml"), "node-1", fixture::check).unwrap();
+        let other_file = decode(
+            MANIFEST.as_bytes(),
+            Path::new("/other.yaml"),
+            "node-1",
+            fixture::check,
+        )
+        .unwrap();
         assert_ne!(uid(&other_file[0]), uid(&pod));
         let given = MANIFEST.replace("name: web\n", "name: web\n  uid: fixed\n");
         assert_eq!(uid(&one(&given).unwrap()), "fixed");
@@ -719,7 +743,10 @@ spec:
         let volumes = [
             ("secret: {secretName: s}", "secrets"),
             ("configMap: {name: c}", "configmaps"),
-            ("persistentVolumeClaim: {claimName: c}", "persistentvolumeclaims"),
+            (
+                "persistentVolumeClaim: {claimName: c}",
+                "persistentvolumeclaims",
+            ),
             ("csi: {driver: d}", "csidrivers (via CSI volumes)"),
             (
                 "projected: {sources: [{serviceAccountToken: {path: token}}]}",
@@ -750,17 +777,23 @@ spec:
 
     #[test]
     fn manifests_that_are_no_pods_are_refused() {
-        assert_eq!(one("kind: Service\napiVersion: v1").unwrap_err(), "not a v1 Pod");
+        assert_eq!(
+            one("kind: Service\napiVersion: v1").unwrap_err(),
+            "not a v1 Pod"
+        );
         let nameless = MANIFEST.replace("  name: web\n", "");
         assert_eq!(
             one(&nameless).unwrap_err(),
             "invalid pod: name is needed for the pod"
         );
-        let ephemeral = format!("{MANIFEST}  ephemeralContainers: [{{name: debug, image: busybox}}]\n");
+        let ephemeral =
+            format!("{MANIFEST}  ephemeralContainers: [{{name: debug, image: busybox}}]\n");
         assert!(one(&ephemeral).unwrap_err().contains("ephemeralContainers"));
-        assert!(one("{kind: Pod, apiVersion: v1, metadata: {name: a}, spec: {containers: []}}")
-            .unwrap_err()
-            .contains("spec.containers"));
+        assert!(
+            one("{kind: Pod, apiVersion: v1, metadata: {name: a}, spec: {containers: []}}")
+                .unwrap_err()
+                .contains("spec.containers")
+        );
         assert!(one("a: [").is_err());
     }
 
@@ -770,7 +803,13 @@ spec:
             {"metadata": {"name": "a"}, "spec": {"containers": [{"name": "c", "image": "busybox"}]}},
             {"metadata": {"name": "b", "namespace": "kube-system"},
              "spec": {"containers": [{"name": "c", "image": "busybox"}]}}]}"#;
-        let pods = decode(list.as_bytes(), Path::new("/list.json"), "n", fixture::check).unwrap();
+        let pods = decode(
+            list.as_bytes(),
+            Path::new("/list.json"),
+            "n",
+            fixture::check,
+        )
+        .unwrap();
         assert_eq!(key(&pods[0]), ("default".to_owned(), "a-n".to_owned()));
         assert_eq!(key(&pods[1]), ("kube-system".to_owned(), "b-n".to_owned()));
         assert_ne!(uid(&pods[0]), uid(&pods[1]));
@@ -809,7 +848,8 @@ spec:
     }
 
     fn scratch(test: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("v8s-static-pods-{test}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("v8s-static-pods-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }

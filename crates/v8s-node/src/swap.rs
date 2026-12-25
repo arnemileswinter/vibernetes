@@ -134,6 +134,10 @@ mod tests {
 
     const GI: i64 = 1 << 30;
 
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "the JSON built here borrows it"
+    )]
     fn pod(spec: serde_json::Value) -> Pod {
         serde_json::from_value(json!({"metadata": {"name": "p", "uid": "u"}, "spec": spec}))
             .unwrap()
@@ -154,7 +158,9 @@ mod tests {
         let header = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n";
         assert!(!is_on(header));
         assert!(!is_on(""));
-        assert!(is_on(&format!("{header}/dev/sda2 partition 2097148 0 -2\n")));
+        assert!(is_on(&format!(
+            "{header}/dev/sda2 partition 2097148 0 -2\n"
+        )));
     }
 
     #[test]
@@ -165,7 +171,11 @@ mod tests {
         let mut config = Config::new("n1", Vec::new());
         config.fail_swap_on = true;
         assert_eq!(check(&config, &root), Ok(()));
-        std::fs::write(root.join("proc/swaps"), "Filename Type Size Used Priority\n").unwrap();
+        std::fs::write(
+            root.join("proc/swaps"),
+            "Filename Type Size Used Priority\n",
+        )
+        .unwrap();
         assert_eq!(check(&config, &root), Ok(()));
         std::fs::write(
             root.join("proc/swaps"),
@@ -191,8 +201,14 @@ mod tests {
     fn burstable_containers_get_swap_by_their_memory_request() {
         let swap = 4 * GI.unsigned_abs();
         // A quarter of the node's memory: a quarter of its swap.
-        assert_eq!(limit_bytes(&burstable(), GI, 2 * GI, 4 * GI, swap), GI.unsigned_abs());
-        assert_eq!(limit_bytes(&burstable(), GI, 0, 4 * GI, swap), GI.unsigned_abs());
+        assert_eq!(
+            limit_bytes(&burstable(), GI, 2 * GI, 4 * GI, swap),
+            GI.unsigned_abs()
+        );
+        assert_eq!(
+            limit_bytes(&burstable(), GI, 0, 4 * GI, swap),
+            GI.unsigned_abs()
+        );
         assert_eq!(limit_bytes(&burstable(), GI, 0, 4 * GI, 0), 0);
         // As much requested as allowed, or nothing requested: none.
         assert_eq!(limit_bytes(&burstable(), GI, GI, 4 * GI, swap), 0);

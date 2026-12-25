@@ -309,24 +309,27 @@ impl<R: Runtime> ImageManager<R> {
                     most.min(tokio::sync::Semaphore::MAX_PERMITS)
                 })
         };
-        let providers = config.image_credential_provider_config.as_ref().and_then(|path| {
-            let bin_dir = config
-                .image_credential_provider_bin_dir
-                .clone()
-                .unwrap_or_default();
-            match credential_provider::load(path, &bin_dir) {
-                Ok(providers) => Some(Providers::new(
-                    providers,
-                    bin_dir,
-                    client.clone(),
-                    v8s_crypto::digest::sha256,
-                )),
-                Err(error) => {
-                    tracing::error!(%error, "no image credential providers");
-                    None
+        let providers = config
+            .image_credential_provider_config
+            .as_ref()
+            .and_then(|path| {
+                let bin_dir = config
+                    .image_credential_provider_bin_dir
+                    .clone()
+                    .unwrap_or_default();
+                match credential_provider::load(path, &bin_dir) {
+                    Ok(providers) => Some(Providers::new(
+                        providers,
+                        bin_dir,
+                        client.clone(),
+                        v8s_crypto::digest::sha256,
+                    )),
+                    Err(error) => {
+                        tracing::error!(%error, "no image credential providers");
+                        None
+                    }
                 }
-            }
-        });
+            });
         Self {
             runtime,
             client,
@@ -661,13 +664,17 @@ mod tests {
         else {
             panic!("not from a secret: {source:?}");
         };
-        assert_eq!((namespace.as_str(), name.as_str(), uid.as_str()), ("ns", "regcred", "secret-uid"));
+        assert_eq!(
+            (namespace.as_str(), name.as_str(), uid.as_str()),
+            ("ns", "regcred", "secret-uid")
+        );
         assert_eq!(credential_hash.len(), 64);
     }
 
     #[test]
     fn provided_credentials_follow_those_of_pull_secrets() {
-        let mut keyring = keyring(r#"{"auths": {"registry.example.com": {"auth": "dXNlcjpwYXNz"}}}"#);
+        let mut keyring =
+            keyring(r#"{"auths": {"registry.example.com": {"auth": "dXNlcjpwYXNz"}}}"#);
         let provided = |pattern: &str, username: &str| credential_provider::Credential {
             pattern: pattern.to_owned(),
             auth: v1::AuthConfig {

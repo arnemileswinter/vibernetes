@@ -72,7 +72,9 @@ fn hugepages(dir: &Path) -> Vec<(u64, u64)> {
                 .strip_suffix("kB")?
                 .parse()
                 .ok()?;
-            let pages = read_trimmed(&entry.path().join("nr_hugepages")).parse().ok()?;
+            let pages = read_trimmed(&entry.path().join("nr_hugepages"))
+                .parse()
+                .ok()?;
             Some((kilobytes.checked_mul(1024)?, pages))
         })
         .collect();
@@ -140,10 +142,7 @@ mod tests {
             std::fs::write(dir.join(name).join("nr_hugepages"), pages).unwrap();
         }
         std::fs::create_dir_all(dir.join("other")).unwrap();
-        assert_eq!(
-            hugepages(&dir),
-            [(2048 * 1024, 16), (1_048_576 * 1024, 0)]
-        );
+        assert_eq!(hugepages(&dir), [(2048 * 1024, 16), (1_048_576 * 1024, 0)]);
         assert!(hugepages(&dir.join("absent")).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

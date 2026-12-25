@@ -149,7 +149,10 @@ impl TrustBundles {
         let mut synced = {
             let mut reader = self.reader.lock().unwrap_or_else(PoisonError::into_inner);
             // A reader that ended would leave the bundles as they were for ever.
-            if reader.as_ref().is_some_and(|reader| reader.task.is_finished()) {
+            if reader
+                .as_ref()
+                .is_some_and(|reader| reader.task.is_finished())
+            {
                 tracing::error!("the reader of ClusterTrustBundles ended; it is started again");
                 *reader = None;
             }

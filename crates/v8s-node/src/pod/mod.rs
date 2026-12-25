@@ -16,6 +16,7 @@ pub(crate) mod host;
 pub(crate) mod hosts;
 pub(crate) mod image;
 pub(crate) mod manager;
+pub(crate) mod preemption;
 pub(crate) mod probe;
 pub(crate) mod probe_tls;
 pub(crate) mod publish;
@@ -27,7 +28,6 @@ pub(crate) mod security;
 pub(crate) mod static_pods;
 pub(crate) mod status;
 pub(crate) mod sync;
-pub(crate) mod preemption;
 pub(crate) mod userns;
 pub(crate) mod worker;
 

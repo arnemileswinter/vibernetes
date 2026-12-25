@@ -81,9 +81,7 @@ fn shape(accept: Option<&str>, kind: &str) -> Option<Shape> {
 fn not_acceptable(kind: &str) -> Response<Body> {
     text(
         StatusCode::NOT_ACCEPTABLE,
-        format!(
-            "only text/plain and application/json;g={GROUP};v=v1beta1;as={kind} are served\n"
-        ),
+        format!("only text/plain and application/json;g={GROUP};v=v1beta1;as={kind} are served\n"),
     )
 }
 

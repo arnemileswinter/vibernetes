@@ -272,7 +272,10 @@ mod tests {
     /// Whether the process has ended, reaped or not.
     fn ended(pid: &str) -> bool {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => stat.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')),
+            Ok(stat) => stat
+                .rsplit(") ")
+                .next()
+                .is_some_and(|rest| rest.starts_with('Z')),
             Err(_) => true,
         }
     }
@@ -283,7 +286,9 @@ mod tests {
         // The shell reads the script as nft reads a transaction: `-f -`.
         let script = format!("echo $$ > {}; exec sleep 600\n", noted.display());
         let began = std::time::Instant::now();
-        let error = feed("sh", &script, Duration::from_secs(2)).await.unwrap_err();
+        let error = feed("sh", &script, Duration::from_secs(2))
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(began.elapsed() < Duration::from_secs(30));
         let pid = std::fs::read_to_string(&noted).unwrap();
@@ -303,7 +308,9 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "sh: broken");
-        feed("sh", "exit 0\n", Duration::from_secs(30)).await.unwrap();
+        feed("sh", "exit 0\n", Duration::from_secs(30))
+            .await
+            .unwrap();
     }
 
     fn cidrs(texts: &[&str]) -> Vec<Cidr> {

@@ -4,7 +4,6 @@ use bytes::Bytes;
 
 use v8s_api::client::{BoxFuture, Client};
 
-use crate::pod::static_pods::StaticPodCheck;
 use crate::container_gc::ContainerGc;
 use crate::cri::Runtime;
 use crate::events::EventRecorder;
@@ -21,13 +20,14 @@ use crate::pod::manager::PodManager;
 use crate::pod::probe::ProbeManager;
 use crate::pod::probe_tls::ProbeTls;
 use crate::pod::security::validate_sysctl_patterns;
+use crate::pod::static_pods::StaticPodCheck;
 use crate::pod::sync::Syncer;
 use crate::pod::worker::Shared;
 use crate::pods_cgroup::{self, CgroupSetupError, PodsCgroup};
-use crate::supervision;
-use crate::swap::{self, SwapError};
 use crate::shutdown::NodeShutdown;
 use crate::stats::StatsProvider;
+use crate::supervision;
+use crate::swap::{self, SwapError};
 use crate::volume::csi::{PluginHandler, Sha256};
 use crate::{Clock, Config};
 
@@ -312,8 +312,7 @@ impl<R: Runtime> Agent<R> {
         .with_volumes_in_use(volumes_in_use);
         let restartable = async {
             tokio::join!(
-                supervision::restarting("CSI plugin registration", || csi
-                    .run(&plugin_handlers)),
+                supervision::restarting("CSI plugin registration", || csi.run(&plugin_handlers)),
                 supervision::restarting("dynamic resources", || dra.run()),
                 supervision::restarting("image garbage collection", || image_gc.clone().run()),
                 supervision::restarting("container garbage collection", || {

@@ -1292,7 +1292,10 @@ impl PodHost for Host {
     }
 
     fn health(&self) -> Result<(), String> {
-        assert!(!self.faulty.load(Ordering::Relaxed), "a fault in the handler");
+        assert!(
+            !self.faulty.load(Ordering::Relaxed),
+            "a fault in the handler"
+        );
         Ok(())
     }
 }
@@ -1340,8 +1343,8 @@ impl StreamingRuntime for Runtime {
             .push(format!("run {container_id} {command:?}"));
         let failing = command.first().is_some_and(|program| program == "false");
         Ok(v1::ExecSyncResponse {
-            stdout: b"out".to_vec().into(),
-            stderr: b"err".to_vec().into(),
+            stdout: b"out".to_vec(),
+            stderr: b"err".to_vec(),
             exit_code: i32::from(failing),
         })
     }
@@ -1889,7 +1892,10 @@ async fn lists_the_running_pods_and_tells_what_it_is() {
     let (status, body) = fetch(&rig, "GET", "/flagz").await;
     assert_eq!(status, "HTTP/1.1 200 OK");
     assert!(body.starts_with("\nkubelet flagz\n"), "{body}");
-    assert!(body.ends_with("configuration.\nnode-name=node-a\n"), "{body}");
+    assert!(
+        body.ends_with("configuration.\nnode-name=node-a\n"),
+        "{body}"
+    );
     assert_eq!(
         fetch(&rig, "POST", "/flagz").await.0,
         "HTTP/1.1 405 Method Not Allowed"
@@ -1910,7 +1916,9 @@ async fn runs_a_command_in_a_container() {
     assert_eq!(status, "HTTP/1.1 500 Internal Server Error");
     assert_eq!(body, "command 'false' exited with 1: err");
     assert_eq!(
-        fetch(&rig, "POST", "/run/default/web/other-uid/app?cmd=true").await.0,
+        fetch(&rig, "POST", "/run/default/web/other-uid/app?cmd=true")
+            .await
+            .0,
         "HTTP/1.1 404 Not Found"
     );
     assert_eq!(
@@ -2027,10 +2035,7 @@ async fn handler_that_panics_costs_its_request_and_nothing_else() {
         };
         assert_eq!(status, expected);
     }
-    assert_eq!(
-        fetch(&rig, "GET", "/pods").await.0,
-        "HTTP/1.1 200 OK"
-    );
+    assert_eq!(fetch(&rig, "GET", "/pods").await.0, "HTTP/1.1 200 OK");
 }
 
 #[tokio::test]

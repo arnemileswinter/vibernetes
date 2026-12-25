@@ -189,8 +189,7 @@ mod tests {
         use crate::cri::RuntimeError;
         use crate::cri::fake::FakeRuntime;
 
-        let root =
-            std::env::temp_dir().join(format!("v8s-cgroup-setup-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("v8s-cgroup-setup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let runtime = FakeRuntime::new(crate::Clock::starting_at(1_000));

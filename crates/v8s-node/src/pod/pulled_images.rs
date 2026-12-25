@@ -333,7 +333,7 @@ mod tests {
     use super::*;
 
     fn digest(data: &[u8]) -> [u8; 32] {
-        let mut out = [0; 32];
+        let mut out = [0u8; 32];
         for (index, byte) in data.iter().enumerate() {
             out[index % 32] = out[index % 32].wrapping_mul(31).wrapping_add(*byte);
         }
@@ -437,7 +437,12 @@ mod tests {
         let source = secret("one", "u1", "h1");
         for (image, image_ref) in [("r.io/a:1", "sha256:a"), ("r.io/b:1", "sha256:b")] {
             images.begin(image);
-            images.pulled(image, image_ref, image.trim_end_matches(":1"), Some(&source));
+            images.pulled(
+                image,
+                image_ref,
+                image.trim_end_matches(":1"),
+                Some(&source),
+            );
         }
         let later = SystemTime::now() + std::time::Duration::from_secs(60);
         let earlier = SystemTime::UNIX_EPOCH;
@@ -449,14 +454,20 @@ mod tests {
             Verdict::Credentials
         );
         images.prune(&HashSet::from(["sha256:b"]), later);
-        assert_eq!(images.verdict("r.io/a:1", "sha256:a", "r.io/a"), Verdict::Open);
+        assert_eq!(
+            images.verdict("r.io/a:1", "sha256:a", "r.io/a"),
+            Verdict::Open
+        );
         assert_eq!(
             images.verdict("r.io/b:1", "sha256:b", "r.io/b"),
             Verdict::Credentials
         );
         images.forget("sha256:b");
         let again = PulledImages::new(dir.clone(), digest);
-        assert_eq!(again.verdict("r.io/b:1", "sha256:b", "r.io/b"), Verdict::Open);
+        assert_eq!(
+            again.verdict("r.io/b:1", "sha256:b", "r.io/b"),
+            Verdict::Open
+        );
         assert_eq!(std::fs::read_dir(dir.join("pulled")).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }

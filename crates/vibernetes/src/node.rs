@@ -189,7 +189,10 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     config.serialize_image_pulls = options
         .serialize_image_pulls
         .unwrap_or(options.max_parallel_image_pulls.is_none_or(|most| most < 2));
-    match (config.serialize_image_pulls, config.max_parallel_image_pulls) {
+    match (
+        config.serialize_image_pulls,
+        config.max_parallel_image_pulls,
+    ) {
         (_, Some(0)) => return Err("--max-parallel-image-pulls must be at least 1".into()),
         (true, Some(most)) if most > 1 => {
             return Err(

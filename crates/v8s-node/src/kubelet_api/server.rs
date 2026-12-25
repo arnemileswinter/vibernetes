@@ -721,7 +721,11 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
             .unwrap_or_default();
         let command: Vec<String> = command.split(' ').map(str::to_owned).collect();
         let limit = self.settings.stream_idle_timeout;
-        match self.runtime.run(&container_id, command.clone(), limit).await {
+        match self
+            .runtime
+            .run(&container_id, command.clone(), limit)
+            .await
+        {
             Ok(done) if done.exit_code == 0 => {
                 let mut output = done.stdout.to_vec();
                 output.extend_from_slice(&done.stderr);

@@ -388,10 +388,9 @@ mod tests {
     fn command_that_does_not_finish_is_killed_with_what_it_started() {
         let noted = std::env::temp_dir().join(format!("v8s-sys-pid-{}", std::process::id()));
         let mut command = std::process::Command::new("sh");
-        command.arg("-c").arg(format!(
-            "sleep 600 & echo $! > {}; wait",
-            noted.display()
-        ));
+        command
+            .arg("-c")
+            .arg(format!("sleep 600 & echo $! > {}; wait", noted.display()));
         let began = Instant::now();
         let error = finish_within(command, Duration::from_secs(2)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
@@ -400,7 +399,10 @@ mod tests {
         let pid = std::fs::read_to_string(&noted).unwrap();
         std::fs::remove_file(&noted).unwrap();
         let ended = || match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
-            Ok(stat) => stat.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')),
+            Ok(stat) => stat
+                .rsplit(") ")
+                .next()
+                .is_some_and(|rest| rest.starts_with('Z')),
             Err(_) => true,
         };
         for _ in 0..100 {
@@ -418,7 +420,10 @@ mod tests {
         command.arg("-c").arg("echo no such server >&2; exit 32");
         let error = finish_within(command, Duration::from_secs(30)).unwrap_err();
         let said = error.to_string();
-        assert!(said.starts_with("sh failed: ") && said.ends_with(": no such server"), "{said}");
+        assert!(
+            said.starts_with("sh failed: ") && said.ends_with(": no such server"),
+            "{said}"
+        );
     }
 
     fn temp(name: &str) -> PathBuf {

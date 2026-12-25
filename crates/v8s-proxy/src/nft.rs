@@ -161,7 +161,10 @@ mod tests {
         let pid = std::fs::read_to_string(&noted).unwrap();
         std::fs::remove_file(&noted).unwrap();
         let ended = || match std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
-            Ok(stat) => stat.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')),
+            Ok(stat) => stat
+                .rsplit(") ")
+                .next()
+                .is_some_and(|rest| rest.starts_with('Z')),
             Err(_) => true,
         };
         for _ in 0..100 {

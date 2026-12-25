@@ -107,8 +107,9 @@ fn answer(body: &[u8], api_version: &str, wanted: &[String], own: &[String]) -> 
         return Ok(None);
     }
     if !status.authenticated {
+        // What the webhook says about it can quote the token.
         return match status.error.filter(|error| !error.is_empty()) {
-            Some(error) => Err(error),
+            Some(_) => Err("the webhook refused the token with an error".to_owned()),
             None => Ok(None),
         };
     }
@@ -343,10 +344,8 @@ mod tests {
         );
         assert_eq!(decide(json!({"authenticated": false})), Ok(None));
         assert_eq!(decide(json!({"user": {"username": "a"}})), Ok(None));
-        assert_eq!(
-            decide(json!({"error": "expired"})),
-            Err("expired".to_owned())
-        );
+        let refusal = decide(json!({"error": "sec-ret is expired"})).unwrap_err();
+        assert!(!refusal.contains("sec-ret"), "{refusal}");
         assert!(decide(json!({"authenticated": true})).is_err());
         assert!(decide(json!({"authenticated": "true"})).is_err());
         assert!(decide(Value::Null).is_err());

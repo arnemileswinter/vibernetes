@@ -84,6 +84,7 @@ impl FakeSystemd {
         let weight = numbers.get("CPUWeight").copied().unwrap_or(100);
         for (file, value) in [
             ("memory.max", limit("MemoryMax")),
+            ("memory.swap.max", limit("MemorySwapMax")),
             ("pids.max", limit("TasksMax")),
             ("cpu.max", format!("{quota} {period}")),
             ("cpu.weight", weight.to_string()),

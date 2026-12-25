@@ -104,10 +104,11 @@ on "grep -qw hugetlb $root/cgroup.controllers" || fail "this kernel has no huget
 on "echo 8 >/proc/sys/vm/nr_hugepages; systemctl restart vibernetes.service"
 within 120 "the node does not offer 16Mi of huge pages" huge_pages_offered
 
-step "one pod of each QoS class, and one with huge pages"
+step "one pod of each QoS class, one with huge pages, one limited as a whole"
 kubectl create namespace "$namespace"
-# pod <name> <resources>
+# pod <name> <resources of its container> [<resources of the pod>]
 pod() {
+  whole=${3:-'{}'}
   cat <<YAML
 ---
 apiVersion: v1
@@ -116,6 +117,7 @@ metadata: { name: $1 }
 spec:
   nodeSelector: { kubernetes.io/hostname: $node }
   terminationGracePeriodSeconds: 1
+  resources: $whole
   containers:
     - name: main
       image: $busybox
@@ -128,6 +130,7 @@ YAML
   pod burstable '{ requests: { cpu: 100m, memory: 64Mi }, limits: { cpu: 250m, memory: 128Mi } }'
   pod besteffort '{}'
   pod hugepages '{ limits: { cpu: 100m, memory: 64Mi, hugepages-2Mi: 4Mi } }'
+  pod whole '{}' '{ requests: { cpu: 100m, memory: 64Mi }, limits: { cpu: 200m, memory: 128Mi } }'
 } | k apply -f -
 k wait pod --all --for=condition=Ready --timeout=180s
 
@@ -144,6 +147,10 @@ dir=$(slice_of besteffort)
 expect "$dir" cpu.weight 1
 expect "$dir" cpu.max "max 100000"
 expect "$dir" memory.max max
+expect "$dir" memory.swap.max max
+dir=$(slice_of whole)
+expect "$dir" memory.max $((128 * mib))
+expect "$dir" memory.swap.max 0
 expect "$root/kubepods.slice/kubepods-besteffort.slice" cpu.weight 1
 for unit in kubepods.slice $(basename "$(slice_of guaranteed)"); do
   value=$(on systemctl show --value -p MemoryMax "$unit")

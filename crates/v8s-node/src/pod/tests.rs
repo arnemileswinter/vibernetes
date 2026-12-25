@@ -1931,6 +1931,22 @@ async fn nothing_runs_in_a_pod_whose_limits_are_not_set() {
     assert_eq!(std::fs::read_to_string(&memory_max).unwrap(), "134217728");
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_swap_of_a_pod_is_bounded_when_it_asks_as_a_whole() {
+    let cluster = Cluster::start();
+    let sized = || sized("a", ("100m", "200m"), ("64Mi", "128Mi"));
+    let whole = json!({"resources": {"requests": {"memory": "64Mi"}}, "containers": [sized()]});
+    let whole = cluster.create_pod("whole", whole).await;
+    let parts = cluster
+        .create_pod("parts", json!({"containers": [sized()]}))
+        .await;
+    for (name, pod, swap_max) in [("whole", &whole, "0"), ("parts", &parts, "max")] {
+        cluster.wait_for(name, "ready", is_ready).await;
+        let file = cgroup_dir(&cluster, pod).join("memory.swap.max");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), swap_max);
+    }
+}
+
 /// Waits until the slice is there, or is not.
 async fn wait_for_slice(dir: &Path, there: bool) {
     for _ in 0..12_000 {

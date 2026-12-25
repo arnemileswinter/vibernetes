@@ -28,7 +28,7 @@ use super::generate::{self, ContainerInputs, SandboxInputs, pod_dir, pod_log_dir
 use super::hosts::{host_network_hosts, managed_hosts, pod_hostname_and_domain, sandbox_hostname};
 use super::image::{ImageManager, PresentImage};
 use super::resize;
-use super::resources::{PodCgroup, pod_cgroup, pod_cgroup_path};
+use super::resources::{PodCgroup, pod_cgroup, pod_cgroup_path, pod_swap_max};
 use super::runtime_pod::{ContainerRecord, RuntimePod, State, describe, ephemeral_containers, uid};
 use super::security::wants_strict_groups;
 use super::status::StartFailure;
@@ -747,10 +747,19 @@ impl<R: Runtime> Syncer<R> {
         Ok(())
     }
 
+    /// The limits the pod's slice is made with.
+    fn first_limits(&self, pod: &Pod) -> PodCgroup {
+        PodCgroup {
+            swap_max: pod_swap_max(pod, self.node_memory_bytes, self.shared_swap_bytes),
+            ..pod_cgroup(pod, self.config.pod_pids_limit)
+        }
+    }
+
     /// Gives a pod with a sandbox its limits back if they are not in force any more. The
-    /// CPU and memory are those set last: changing them is up to the resize.
+    /// CPU and memory are those set last: changing them is up to the resize. The swap
+    /// stays what it was when the slice was made.
     async fn keep_limits(&self, pod: &Pod) -> Result<(), SyncError> {
-        let mut cgroup = pod_cgroup(pod, self.config.pod_pids_limit);
+        let mut cgroup = self.first_limits(pod);
         if let Some(set) = self.allocations.cgroup(uid(pod)) {
             cgroup = PodCgroup {
                 pids_max: cgroup.pids_max,
@@ -820,8 +829,7 @@ impl<R: Runtime> Syncer<R> {
             .forget_cgroup(uid(pod))
             .map_err(|e| failed(format!("recording the pod's cgroup: {e}")))?;
         // Before the runtime makes the slice on its own, without limits.
-        self.limit_pod(pod, pod_cgroup(pod, self.config.pod_pids_limit))
-            .await?;
+        self.limit_pod(pod, self.first_limits(pod)).await?;
         let id = self
             .runtime
             .run_pod_sandbox(config.clone(), handler)

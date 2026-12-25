@@ -210,6 +210,8 @@ pub(crate) struct PodCgroup {
     /// `(quota_us, period_us)`; `None` is `max`.
     pub cpu_max: Option<(i64, u64)>,
     pub memory_max: Option<i64>,
+    /// `None` leaves the pod's swap to the limits of its containers.
+    pub swap_max: Option<u64>,
     pub pids_max: Option<i64>,
     /// The bytes of huge pages the pod asks for by their size in bytes. It may use none
     /// of the sizes of the node that are not here.
@@ -240,6 +242,7 @@ impl PodCgroup {
         Limits {
             cpu_weight: self.cpu_weight,
             memory_max: or_unlimited(self.memory_max),
+            swap_max: self.swap_max,
             pids_max: or_unlimited(self.pids_max),
             huge_pages: huge_pages.collect(),
             ..Limits::default()
@@ -290,6 +293,29 @@ pub(crate) const MIN_SHARES_MILLI: i64 = MIN_SHARES;
 /// CPU limits at or below this many millicores all run with the least quota.
 pub(crate) const MIN_LIMIT_MILLI: i64 = 10;
 
+/// How much swap all containers of the pod may use together: its share by what it requests
+/// of memory without its overhead, for a pod that asks for resources as a whole. Any other
+/// pod is not bounded.
+pub(crate) fn pod_swap_max(
+    pod: &Pod,
+    node_memory_capacity_bytes: i64,
+    shared_swap_bytes: u64,
+) -> Option<u64> {
+    let pod_level = pod.spec.as_ref()?.resources.as_ref();
+    let asked = [requests(pod_level), limits(pod_level)];
+    let mut names = asked.into_iter().flatten().flat_map(BTreeMap::keys);
+    names.any(|name| is_pod_level(name)).then(|| {
+        crate::swap::limit_bytes(
+            pod,
+            pod_requests(pod, false).memory.unwrap_or(0),
+            pod_limits(pod, false).memory.unwrap_or(0),
+            node_memory_capacity_bytes,
+            shared_swap_bytes,
+        )
+    })
+}
+
+/// The limits of the pod's cgroup, but for the swap.
 pub(crate) fn pod_cgroup(pod: &Pod, pod_pids_limit: Option<i64>) -> PodCgroup {
     let requested = pod_requests(pod, true);
     let limited = pod_limits(pod, true);
@@ -311,6 +337,7 @@ pub(crate) fn pod_cgroup(pod: &Pod, pod_pids_limit: Option<i64>) -> PodCgroup {
             )
         }),
         memory_max: (bounded && memory_limit != 0).then_some(memory_limit),
+        swap_max: None,
         pids_max: pod_pids_limit.filter(|limit| *limit > 0),
         huge_pages: huge_page_amounts(effective_pod_resources(pod).requests.as_ref()).collect(),
     }
@@ -973,6 +1000,45 @@ mod tests {
         assert_eq!(swap(&plain, 1, 4 << 30), GI.to_string());
     }
 
+    #[test]
+    fn a_pod_that_asks_as_a_whole_swaps_within_its_share() {
+        const GI: i64 = 1 << 30;
+        let swap = |pod_level: serde_json::Value, containers: serde_json::Value, shared: u64| {
+            let pod: Pod = serde_json::from_value(serde_json::json!({
+                "metadata": {"name": "p", "uid": "pod-swap"},
+                "spec": {"resources": pod_level, "containers": containers,
+                    "overhead": {"memory": "1Gi"}},
+            }))
+            .unwrap();
+            pod_swap_max(&pod, 8 * GI, shared)
+        };
+        let shared = 4u64 << 30;
+        let cpu = || serde_json::json!({"requests": {"cpu": "500m"}, "limits": {"cpu": "1"}});
+        let memory = |request: &str, limit: &str| {
+            let of = |bytes: &str| serde_json::json!({"memory": bytes});
+            serde_json::json!({"requests": of(request), "limits": of(limit)})
+        };
+        let bare = || serde_json::json!([{"name": "a"}]);
+        let sized = || serde_json::json!([{"name": "a", "resources": memory("2Gi", "2Gi")}]);
+        let half = || {
+            let sized = memory("2Gi", "2Gi");
+            serde_json::json!([{"name": "a", "resources": sized}, {"name": "b"}])
+        };
+
+        let empty = || serde_json::json!({});
+        assert_eq!(swap(empty(), half(), shared), None);
+        assert_eq!(swap(memory("2Gi", "4Gi"), bare(), shared), Some(1 << 30));
+        assert_eq!(swap(memory("4Gi", "6Gi"), half(), shared), Some(2 << 30));
+        // The containers' memory counts where the pod names none.
+        assert_eq!(swap(cpu(), half(), shared), Some(1 << 30));
+        assert_eq!(swap(cpu(), sized(), shared), Some(0));
+        assert_eq!(swap(cpu(), bare(), shared), Some(0));
+        // As much as the limit, more than the node has, and no swap to share.
+        assert_eq!(swap(memory("4Gi", "4Gi"), bare(), shared), Some(0));
+        assert_eq!(swap(memory("9Gi", "10Gi"), bare(), shared), Some(0));
+        assert_eq!(swap(memory("2Gi", "4Gi"), bare(), 0), Some(0));
+    }
+
     fn container_unified() -> HashMap<String, String> {
         unified(&[
             ("memory.oom.group", "1"),
@@ -1454,6 +1520,7 @@ mod tests {
             cpu_weight: Some(cpu_weight(shares)),
             cpu_max: quota.map(|q| (q, 100_000)),
             memory_max: memory,
+            swap_max: None,
             pids_max: None,
             huge_pages: BTreeMap::new(),
         }

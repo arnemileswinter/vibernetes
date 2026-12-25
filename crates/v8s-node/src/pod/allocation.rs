@@ -480,6 +480,7 @@ mod tests {
             cpu_weight: Some(4),
             cpu_max: Some((10_000, 100_000)),
             memory_max: None,
+            swap_max: Some(1 << 30),
             pids_max: None,
             huge_pages: BTreeMap::from([(2 << 20, 4 << 20)]),
         };

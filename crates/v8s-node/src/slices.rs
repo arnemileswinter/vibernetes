@@ -44,6 +44,8 @@ pub(crate) struct Limits {
     pub cpu_weight: Option<u64>,
     pub cpu_max: Option<CpuMax>,
     pub memory_max: Option<u64>,
+    /// Without effect on a kernel that does not account for swap.
+    pub swap_max: Option<u64>,
     pub pids_max: Option<u64>,
     /// Bytes by page size in bytes.
     pub huge_pages: BTreeMap<u64, u64>,
@@ -86,6 +88,7 @@ impl Limits {
             numbers.push(("CPUQuotaPerSecUSec", per_second));
         }
         numbers.extend(self.memory_max.map(|bytes| ("MemoryMax", bytes)));
+        numbers.extend(self.swap_max.map(|bytes| ("MemorySwapMax", bytes)));
         // systemd takes no zero here.
         numbers.extend(self.pids_max.map(|pids| ("TasksMax", pids.max(1))));
         numbers
@@ -132,6 +135,16 @@ impl Limits {
             let found = read("memory.max");
             if !number(found.as_deref()).is_some_and(|found| is_limit(found, bytes, LARGEST_PAGE)) {
                 return wrong("memory.max", bytes, found.as_deref());
+            }
+        }
+        if let Some(bytes) = self.swap_max {
+            let found = read("memory.swap.max");
+            let accounted = found.is_some() || !dir.join("memory.max").exists();
+            if accounted
+                && !number(found.as_deref())
+                    .is_some_and(|found| is_limit(found, bytes, LARGEST_PAGE))
+            {
+                return wrong("memory.swap.max", bytes, found.as_deref());
             }
         }
         if let Some(pids) = self.pids_max.map(|pids| pids.max(1)) {
@@ -529,6 +542,35 @@ mod tests {
                 format!("SetUnitProperties {unit}"),
             ]
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn swap_is_limited_where_the_kernel_accounts_for_it() {
+        let (root, systemd, slices) = slices("swap");
+        let path = pod_path("a");
+        let limits = Limits {
+            swap_max: Some(0),
+            ..some_limits()
+        };
+        slices.apply(&path, &limits).await.unwrap();
+        systemd.reload();
+        assert!(slices.has(&path, &limits));
+        let file = root.join(&path).join("memory.swap.max");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "0");
+        std::fs::write(&file, "max").unwrap();
+        assert!(!slices.has(&path, &limits));
+        assert!(slices.has(&path, &some_limits()));
+
+        std::fs::remove_file(&file).unwrap();
+        assert!(slices.has(&path, &limits));
+        // Without any memory limits the controller is what is missing.
+        std::fs::remove_file(root.join(&path).join("memory.max")).unwrap();
+        let swap_only = Limits {
+            swap_max: Some(0),
+            ..Limits::default()
+        };
+        assert!(!slices.has(&path, &swap_only));
         std::fs::remove_dir_all(root).unwrap();
     }
 

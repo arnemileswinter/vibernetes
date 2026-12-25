@@ -47,7 +47,7 @@ use vibernetes::panics::critical;
 
 use crate::flags::{self, FlagError};
 use crate::{
-    address, admission, cluster_dns, controllers, logging, node, renewal, token,
+    address, admission, cluster_dns, controllers, logging, node, private, renewal, token,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -358,7 +358,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
         address::peer(options.advertised(), "--advertise-address")?;
     }
     let dir = &options.data_dir;
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    private::directory(dir)?;
+    private::keys_are_private(dir)?;
     let join_token = options
         .token_file
         .as_deref()
@@ -456,6 +457,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         }
         _ => (None, Store::open(backend, config)?),
     };
+    private::databases(dir)?;
     let backups = backup::serve(dir, store.clone(), member.as_ref().map(|m| m.node.clone()))?;
     let registry = Registry::new(store.clone());
     registry.set_service_network(ServiceNetwork::new(

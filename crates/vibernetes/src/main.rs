@@ -10,6 +10,7 @@ mod flags;
 mod logging;
 mod members;
 mod node;
+mod private;
 mod renewal;
 mod server;
 mod snapshot;

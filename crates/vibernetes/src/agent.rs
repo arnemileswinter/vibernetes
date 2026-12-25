@@ -573,6 +573,21 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    use v8s_api::client::ListOptions;
+    use v8s_apiserver::authn::{
+        AgentToken, AgentTokens, BearerToken, Chain, JoinAttempts, OpenIdMetadata, X509,
+    };
+    use v8s_apiserver::discovery::Discovery;
+    use v8s_apiserver::handlers::{Api, Encodings};
+    use v8s_apiserver::health::HealthChecks;
+    use v8s_apiserver::inprocess::InProcess;
+    use v8s_apiserver::limits::RequestLimits;
+    use v8s_apiserver::openapi::OpenApi;
+    use v8s_apiserver::pki::{Pki, PkiConfig, write_private};
+    use v8s_apiserver::registry::Registry;
+    use v8s_apiserver::serve::{Limits, serve};
+    use v8s_apiserver::tls::Tls;
+
     use super::*;
 
     fn parse(args: &[&str]) -> Result<Options, FlagError> {
@@ -620,6 +635,149 @@ mod tests {
         assert!(said.contains("192.0.2.1:6443"), "{said}");
         assert!(said.contains("vibernetes token ca-hash"), "{said}");
         assert!(!is_transient(&JoinError::NoTrust));
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const TOKEN: &str = "abcdef.q7x2m9k4w8r5t1zp";
+
+    /// Serves the API with its default policy, and no control loops, to machines that come
+    /// with one of `tokens`; what a machine is to join it with.
+    async fn serving(dir: &Path, registry: &Registry, tokens: AgentTokens) -> JoinSettings {
+        let now = std::time::SystemTime::now();
+        let pki = Pki::load_or_create(
+            PkiConfig {
+                dir: dir.join("pki"),
+                key_type: v8s_crypto::alg::KeyType::DEFAULT,
+                cluster_domain: "cluster.local".into(),
+                service_ip: "10.43.0.1".parse().unwrap(),
+                dns_names: vec!["localhost".into()],
+                ip_addresses: Vec::new(),
+            },
+            now,
+        )
+        .unwrap();
+        let tls = Tls::new(
+            &pki.issue_serving(now).unwrap(),
+            pki.server_ca().trust(),
+            pki.client_ca().trust(),
+            pki.front_proxy_ca().trust(),
+        )
+        .unwrap();
+        registry.bootstrap().await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let issuer = "https://kubernetes.default.svc.cluster.local";
+        let keys = format!("https://{address}/openid/v1/jwks");
+        let api = Arc::new(Api {
+            registry: registry.clone(),
+            authenticator: Chain::new(vec![
+                Box::new(X509::new(registry.clone())),
+                Box::new(BearerToken::new(vec![Box::new(tokens)])),
+            ]),
+            join_attempts: JoinAttempts::default(),
+            authorizer: Box::new(registry.authorizer()),
+            audit: None,
+            discovery: Discovery::builtin(&address.to_string()),
+            openapi: OpenApi::new(),
+            health: HealthChecks::default(),
+            openid: OpenIdMetadata::new(issuer, &keys, &pki.service_account_keys()).unwrap(),
+            aggregator: None,
+            encodings: Encodings::default(),
+            streaming: None,
+            metrics: None,
+            resource_metrics: None,
+            limits: RequestLimits::default(),
+        });
+        tokio::spawn(async move {
+            let never = std::future::pending();
+            serve(listener, Arc::new(tls), Limits::default(), api, never).await
+        });
+        let token_file = dir.join("token");
+        write_private(&token_file, TOKEN.as_bytes()).unwrap();
+        JoinSettings {
+            servers: vec![format!("https://localhost:{}", address.port())],
+            node_ips: vec!["192.0.2.7".parse().unwrap()],
+            token_file: Some(token_file),
+            pin: None,
+            ca_file: Some(dir.join("pki/server-ca.crt")),
+        }
+    }
+
+    /// Denies every request for a certificate, as the approver does one for a name another
+    /// machine has.
+    async fn deny(registry: Registry) {
+        let admin = InProcess::new(registry, "system:test");
+        let requests = ResourceScope::all(GroupVersionResource::new(
+            "certificates.k8s.io",
+            "v1",
+            "certificatesigningrequests",
+        ));
+        loop {
+            let all = admin.list(&requests, &ListOptions::default()).await;
+            for asked in all.unwrap().items {
+                let mut request: serde_json::Value = serde_json::from_slice(&asked.bytes).unwrap();
+                if request["status"]["conditions"].is_array() {
+                    continue;
+                }
+                request["status"] = serde_json::json!({"conditions": [{
+                    "type": "Denied", "status": "True", "reason": "NodeKeyMismatch",
+                    "message": "another machine has joined as node \"n1\"",
+                }]});
+                let target = requests.object(&*asked.meta.name).subresource("approval");
+                let body = Bytes::from(request.to_string());
+                let denied = admin.update(&target, body, &WriteOptions::default()).await;
+                denied.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_the_cluster_turns_away_ends_with_a_code_of_its_own() {
+        let dir = std::env::temp_dir().join(format!("v8s-turned-away-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = Scratch(dir);
+        let config = Registry::store_config(v8s_store::Config::default());
+        let store = v8s_store::Store::open(Box::new(v8s_store::Memory::new()), config).unwrap();
+        let registry = Registry::new(store);
+        let tokens = AgentTokens::default();
+        let settings = serving(&scratch.0, &registry, tokens.clone()).await;
+        let turned_away = async || {
+            let joining = join(&settings, "n1", scratch.0.join("agent"));
+            let joined = tokio::time::timeout(Duration::from_secs(60), joining).await;
+            joined.unwrap().err().unwrap()
+        };
+
+        let unknown_token = turned_away().await;
+        assert_eq!(exit::code(&unknown_token), 3, "{unknown_token}");
+        let said = unknown_token.to_string();
+        assert!(said.contains("the server refused the join token"), "{said}");
+
+        let (id, secret) = TOKEN.split_once('.').unwrap();
+        let accepted = AgentToken {
+            id,
+            secret,
+            nodes: None,
+        };
+        tokens.accept(&[accepted], None);
+        let denying = tokio::spawn(deny(registry));
+        let denied = turned_away().await;
+        assert_eq!(exit::code(&denied), 3, "{denied}");
+        let said = denied.to_string();
+        assert!(
+            said.contains("another machine has joined as node \"n1\""),
+            "{said}"
+        );
+        assert!(!scratch.0.join("agent/client.pem").exists());
+        denying.abort();
     }
 
     #[tokio::test]

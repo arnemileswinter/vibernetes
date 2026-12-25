@@ -148,12 +148,15 @@ impl InProcess {
         let selectors = access.selectors;
         let field_selector = selectors.and_then(|options| options.field_selector.as_deref());
         let label_selector = selectors.and_then(|options| options.label_selector.as_deref());
+        // The registry disregards the namespace of what is in none.
+        let namespaced = self.registry.resource(access.gvr)?.namespaced;
+        let namespace = access.namespace.filter(|_| namespaced);
         let attributes = Attributes {
             user: &self.user,
             verb: access.verb,
             is_resource_request: true,
             path: "",
-            namespace: access.namespace.unwrap_or_default(),
+            namespace: namespace.unwrap_or_default(),
             api_group: &access.gvr.group,
             api_version: &access.gvr.version,
             resource: &access.gvr.resource,

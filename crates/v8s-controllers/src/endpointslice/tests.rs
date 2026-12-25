@@ -219,6 +219,7 @@ pub(crate) fn nothing_to_do(endpoints: usize, slices: usize) -> Plan {
         ..Measured::default()
     };
     measured.want(endpoints, 100);
+    measured.desired_slices = measured.desired_slices.max(1);
     Plan {
         measured: vec![measured],
         ..Plan::default()
@@ -514,6 +515,8 @@ fn a_service_without_endpoints_keeps_one_empty_slice() {
         (placeholder.endpoints.clone(), placeholder.ports.clone()),
         (Some(vec![]), Some(vec![]))
     );
+    assert_eq!(first.measured[0].slices, 1);
+    assert_eq!(first.measured[0].desired_slices, 1);
     let slices = applied(first, &[]);
     assert_eq!(plan(&service, &[], &slices), nothing_to_do(0, 1));
 

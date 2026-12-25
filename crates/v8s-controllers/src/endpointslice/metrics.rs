@@ -12,7 +12,8 @@ use super::SyncError;
 /// `PreferClose`, `PreferSameZone` and `PreferSameNode`.
 const DISTRIBUTIONS: usize = 3;
 
-const ENDPOINT_COUNTS: &[f64] = &[
+/// Buckets for numbers of endpoints.
+pub(crate) const ENDPOINT_COUNTS: &[f64] = &[
     2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0,
     32768.0,
 ];
@@ -84,6 +85,14 @@ static SERVICES_BY_DISTRIBUTION: GaugeVec<1> = GaugeVec::new(
     (),
 );
 
+pub(super) static FAMILIES: Families = Families {
+    added: &ENDPOINTS_ADDED,
+    removed: &ENDPOINTS_REMOVED,
+    endpoints: &ENDPOINTS_DESIRED,
+    slices: &SLICES,
+    desired_slices: &DESIRED_SLICES,
+};
+
 pub static METRICS: Group = Group(&[
     &ENDPOINTS_ADDED,
     &ENDPOINTS_REMOVED,
@@ -100,25 +109,26 @@ pub static METRICS: Group = Group(&[
     clippy::cast_precision_loss,
     reason = "counts of endpoints, slices and Services"
 )]
-fn number(count: usize) -> f64 {
+pub(crate) fn number(count: usize) -> f64 {
     count as f64
 }
 
-/// What a sync finds and does for one address type of a Service.
+/// What a sync finds and does for the slices of an object, or one address type of them.
 #[derive(Debug, Default, Clone, PartialEq)]
-pub(super) struct Measured {
-    pub(super) added: usize,
-    pub(super) removed: usize,
-    pub(super) endpoints: usize,
-    pub(super) slices: usize,
-    /// As few slices as hold the endpoints, none for no endpoints.
-    pub(super) desired_slices: usize,
-    pub(super) changed: usize,
+pub(crate) struct Measured {
+    pub(crate) added: usize,
+    pub(crate) removed: usize,
+    pub(crate) endpoints: usize,
+    pub(crate) slices: usize,
+    /// As few slices as hold the endpoints.
+    pub(crate) desired_slices: usize,
+    /// Slices written, which only the slices of Services report.
+    pub(crate) changed: usize,
 }
 
 impl Measured {
     /// Counts the endpoints wanted for one port set.
-    pub(super) fn want(&mut self, endpoints: usize, max_per_slice: usize) {
+    pub(crate) fn want(&mut self, endpoints: usize, max_per_slice: usize) {
         self.endpoints += endpoints;
         self.desired_slices += endpoints.div_ceil(max_per_slice);
     }
@@ -145,7 +155,17 @@ pub(super) fn applied(labels: &[&str; 2], measured: &[Measured]) {
     }
 }
 
-struct Service {
+/// The metrics that both the slices of Services and those mirrored from Endpoints have.
+pub(crate) struct Families {
+    pub(crate) added: &'static HistogramVec<0>,
+    pub(crate) removed: &'static HistogramVec<0>,
+    pub(crate) endpoints: &'static GaugeVec<0>,
+    pub(crate) slices: &'static GaugeVec<0>,
+    pub(crate) desired_slices: &'static GaugeVec<0>,
+}
+
+/// The part of one Service or Endpoints object in the sums.
+struct Part {
     endpoints: usize,
     slices: usize,
     desired_slices: usize,
@@ -153,13 +173,12 @@ struct Service {
     distribution: Box<str>,
 }
 
-impl Service {
+impl Part {
     fn new(distribution: &str, measured: &[Measured]) -> Self {
         Self {
-            endpoints: measured.iter().map(|part| part.endpoints).sum(),
-            slices: measured.iter().map(|part| part.slices).sum(),
-            // Without endpoints there still is one empty slice.
-            desired_slices: measured.iter().map(|part| part.desired_slices.max(1)).sum(),
+            endpoints: measured.iter().map(|m| m.endpoints).sum(),
+            slices: measured.iter().map(|m| m.slices).sum(),
+            desired_slices: measured.iter().map(|m| m.desired_slices).sum(),
             distribution: distribution.into(),
         }
     }
@@ -167,7 +186,7 @@ impl Service {
 
 #[derive(Default)]
 struct State {
-    services: HashMap<ObjectKey, Service>,
+    parts: HashMap<ObjectKey, Part>,
     endpoints: usize,
     slices: usize,
     desired_slices: usize,
@@ -177,7 +196,7 @@ struct State {
 
 impl State {
     fn remove(&mut self, key: &ObjectKey) {
-        let Some(old) = self.services.remove(key) else {
+        let Some(old) = self.parts.remove(key) else {
             return;
         };
         self.endpoints -= old.endpoints;
@@ -188,24 +207,27 @@ impl State {
         }
     }
 
-    fn insert(&mut self, key: &ObjectKey, service: Service) {
+    fn insert(&mut self, key: &ObjectKey, part: Part) {
         self.remove(key);
-        self.endpoints += service.endpoints;
-        self.slices += service.slices;
-        self.desired_slices += service.desired_slices;
-        if !service.distribution.is_empty() {
+        self.endpoints += part.endpoints;
+        self.slices += part.slices;
+        self.desired_slices += part.desired_slices;
+        if !part.distribution.is_empty() {
             *self
                 .distributions
-                .entry(service.distribution.clone())
+                .entry(part.distribution.clone())
                 .or_default() += 1;
         }
-        self.services.insert(key.clone(), service);
+        self.parts.insert(key.clone(), part);
     }
 
-    fn publish(&self) {
-        ENDPOINTS_DESIRED.get().set(number(self.endpoints));
-        SLICES.get().set(number(self.slices));
-        DESIRED_SLICES.get().set(number(self.desired_slices));
+    fn publish(&self, families: &Families) {
+        families.endpoints.get().set(number(self.endpoints));
+        families.slices.get().set(number(self.slices));
+        families
+            .desired_slices
+            .get()
+            .set(number(self.desired_slices));
         for (distribution, services) in &self.distributions {
             SERVICES_BY_DISTRIBUTION
                 .with(&[distribution])
@@ -214,31 +236,40 @@ impl State {
     }
 }
 
-/// The sums over all Services behind the gauges, which are zero again once a controller that
-/// no longer leads is dropped.
-#[derive(Default)]
-pub(super) struct Totals(Mutex<State>);
+/// The sums behind the gauges of a controller, which are zero again once a controller that no
+/// longer leads is dropped.
+pub(crate) struct Totals {
+    families: &'static Families,
+    state: Mutex<State>,
+}
 
 impl Totals {
-    /// Takes in what a sync of the Service `key` found.
-    pub(super) fn planned(&self, key: &ObjectKey, distribution: &str, measured: &[Measured]) {
-        for part in measured {
-            ENDPOINTS_ADDED.get().observe(number(part.added));
-            ENDPOINTS_REMOVED.get().observe(number(part.removed));
+    pub(crate) fn new(families: &'static Families) -> Self {
+        Self {
+            families,
+            state: Mutex::default(),
         }
-        let mut state = self.lock();
-        state.insert(key, Service::new(distribution, measured));
-        state.publish();
     }
 
-    pub(super) fn forget(&self, key: &ObjectKey) {
+    /// Takes in what a sync of the object `key` found.
+    pub(crate) fn planned(&self, key: &ObjectKey, distribution: &str, measured: &[Measured]) {
+        for part in measured {
+            self.families.added.get().observe(number(part.added));
+            self.families.removed.get().observe(number(part.removed));
+        }
+        let mut state = self.lock();
+        state.insert(key, Part::new(distribution, measured));
+        state.publish(self.families);
+    }
+
+    pub(crate) fn forget(&self, key: &ObjectKey) {
         let mut state = self.lock();
         state.remove(key);
-        state.publish();
+        state.publish(self.families);
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -250,7 +281,7 @@ impl Drop for Totals {
             distributions: seen.into_keys().map(|name| (name, 0)).collect(),
             ..State::default()
         };
-        state.publish();
+        state.publish(self.families);
     }
 }
 
@@ -282,13 +313,13 @@ mod tests {
         let mut state = State::default();
         let efficient = measured(&[(45, 1), (35, 1)]);
         let inefficient = measured(&[(12, 5), (18, 8)]);
-        state.insert(&key("svc1"), Service::new("", &inefficient));
+        state.insert(&key("svc1"), Part::new("", &inefficient));
         assert_eq!(sums(&state), (2, 13, 30));
-        state.insert(&key("svc2"), Service::new("", &efficient));
+        state.insert(&key("svc2"), Part::new("", &efficient));
         assert_eq!(sums(&state), (4, 15, 110));
-        state.insert(&key("svc3"), Service::new("", &inefficient));
+        state.insert(&key("svc3"), Part::new("", &inefficient));
         assert_eq!(sums(&state), (6, 28, 140));
-        state.insert(&key("svc1"), Service::new("", &efficient));
+        state.insert(&key("svc1"), Part::new("", &efficient));
         assert_eq!(sums(&state), (6, 17, 190));
         state.remove(&key("svc3"));
         assert_eq!(sums(&state), (4, 4, 160));
@@ -297,19 +328,15 @@ mod tests {
     }
 
     #[test]
-    fn a_service_without_endpoints_has_one_slice() {
-        let mut state = State::default();
-        let empty = measured(&[(0, 1), (0, 1)]);
-        state.insert(&key("svc1"), Service::new("", &empty));
-        assert_eq!(sums(&state), (1, 2, 0));
-    }
-
-    #[test]
     fn both_address_types_of_a_service_count() {
         let mut state = State::default();
         let [v4] = measured(&[(150, 2)]);
-        let [v6] = measured(&[(0, 1)]);
-        state.insert(&key("svc1"), Service::new("", &[v4, v6]));
+        let v6 = Measured {
+            slices: 1,
+            desired_slices: 1,
+            ..Measured::default()
+        };
+        state.insert(&key("svc1"), Part::new("", &[v4, v6]));
         assert_eq!(sums(&state), (3, 3, 150));
     }
 
@@ -371,7 +398,7 @@ mod tests {
         for (step, (service, distribution, expected)) in steps.into_iter().enumerate() {
             match distribution {
                 Some(distribution) => {
-                    state.insert(&key(service), Service::new(distribution, &[]));
+                    state.insert(&key(service), Part::new(distribution, &[]));
                 }
                 None => state.remove(&key(service)),
             }

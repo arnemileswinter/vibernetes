@@ -1,7 +1,9 @@
 //! Mirrors Endpoints that users maintain for Services without a selector into EndpointSlices,
 //! which is what the service proxy and DNS read.
 
-use std::collections::BTreeMap;
+pub mod metrics;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Weak};
 
@@ -9,6 +11,7 @@ use k8s_openapi::api::core::v1::{EndpointAddress, Endpoints};
 use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use serde::Deserialize;
+use tokio::time::Instant;
 use v8s_api::client::cache::{Change, ObjectKey};
 use v8s_api::client::queue::WorkQueue;
 use v8s_api::client::{BoxFuture, Client, DeleteOptions, Object, WriteOptions};
@@ -17,6 +20,7 @@ use v8s_api::meta;
 use v8s_api::status::Status;
 
 use crate::endpoints::{ENDPOINTS, LEADER_ANNOTATION, repack_subsets};
+use crate::endpointslice::metrics::{Measured, Totals};
 use crate::endpointslice::tracker::WriteTracker;
 use crate::endpointslice::{
     AddressType, ChangeHandler, ENDPOINT_SLICES, LABEL_MANAGED_BY, LABEL_SERVICE_NAME, SERVICES,
@@ -163,6 +167,31 @@ struct Plan {
     invalid: usize,
     /// Addresses not mirrored, invalid ones included.
     skipped: usize,
+    /// Endpoints that change within the slice they are in.
+    updated: usize,
+    measured: Measured,
+}
+
+impl Plan {
+    /// Counts the endpoints that come, change and go in the slice that gets the `desired`
+    /// ones.
+    fn count(&mut self, slice: Option<&EndpointSlice>, desired: &BTreeMap<EndpointKey, Endpoint>) {
+        let mut kept = 0;
+        for endpoint in slice
+            .and_then(|s| s.endpoints.as_ref())
+            .into_iter()
+            .flatten()
+        {
+            match desired.get(&endpoint_key(endpoint)) {
+                Some(wanted) => {
+                    kept += 1;
+                    self.updated += usize::from(!same_beyond_key(wanted, endpoint));
+                }
+                None => self.measured.removed += 1,
+            }
+        }
+        self.measured.added += desired.len().saturating_sub(kept);
+    }
 }
 
 /// Whether the slice already mirrors `desired` for `endpoints`.
@@ -202,6 +231,7 @@ fn mirror(endpoints: &Endpoints, existing: &[EndpointSlice], max_per_subset: usi
     let mut plan = Plan::default();
     let mut desired: BTreeMap<SliceKey, (Vec<EndpointPort>, BTreeMap<EndpointKey, Endpoint>)> =
         BTreeMap::new();
+    let mut port_sets = BTreeSet::new();
     for subset in repack_subsets(endpoints.subsets.as_deref().unwrap_or_default()) {
         let ports: Vec<EndpointPort> = subset
             .ports
@@ -214,6 +244,7 @@ fn mirror(endpoints: &Endpoints, existing: &[EndpointSlice], max_per_subset: usi
                 app_protocol: p.app_protocol.clone(),
             })
             .collect();
+        port_sets.insert(port_key(&ports));
         let ready = subset.addresses.iter().flatten().map(|a| (a, true));
         let not_ready = subset
             .not_ready_addresses
@@ -258,6 +289,10 @@ fn mirror(endpoints: &Endpoints, existing: &[EndpointSlice], max_per_subset: usi
     }
     for (key, slices) in &existing_by_key {
         if !desired.contains_key(key) {
+            if port_sets.contains(&key.1) {
+                let endpoints = slices.iter().flat_map(|s| s.endpoints.iter().flatten());
+                plan.measured.removed += endpoints.count();
+            }
             plan.delete.extend(slices.iter().map(|s| (*s).clone()));
         }
     }
@@ -266,6 +301,8 @@ fn mirror(endpoints: &Endpoints, existing: &[EndpointSlice], max_per_subset: usi
             .get(&key)
             .map(Vec::as_slice)
             .unwrap_or_default();
+        plan.measured.want(endpoints_wanted.len(), max_per_subset);
+        plan.count(slices.first().copied(), &endpoints_wanted);
         plan.delete
             .extend(slices.iter().skip(1).map(|s| (*s).clone()));
         if slices
@@ -288,6 +325,8 @@ fn mirror(endpoints: &Endpoints, existing: &[EndpointSlice], max_per_subset: usi
             plan.create.push(slice);
         }
     }
+
+    plan.measured.slices = existing.len() + plan.create.len() - plan.delete.len();
 
     // Reuse the names of slices that would be deleted for slices that would be created.
     let mut index = 0;
@@ -346,6 +385,7 @@ pub struct EndpointSliceMirroringController {
     slices: Arc<Informer>,
     queue: WorkQueue<ObjectKey>,
     tracker: WriteTracker,
+    totals: Totals,
 }
 
 impl EndpointSliceMirroringController {
@@ -359,6 +399,7 @@ impl EndpointSliceMirroringController {
             slices: ctx.informers.informer(&ENDPOINT_SLICES),
             queue: WorkQueue::default(),
             tracker: WriteTracker::default(),
+            totals: Totals::new(&metrics::FAMILIES),
         });
         let handlers: [(&Arc<Informer>, ChangeHandler<Self>); 3] = [
             (&controller.endpoints, Self::on_endpoints_change),
@@ -430,6 +471,7 @@ impl EndpointSliceMirroringController {
         let existing = self.mirrored(key);
         let Some(source) = self.source(key) else {
             self.tracker.forget(key);
+            self.totals.forget(key);
             let mut first_error = None;
             for slice in &existing {
                 match self
@@ -460,6 +502,9 @@ impl EndpointSliceMirroringController {
             .map(|slice| slice.decode().map_err(internal))
             .collect::<Result<_, _>>()?;
         let plan = mirror(&endpoints, &existing, MAX_ENDPOINTS_PER_SUBSET);
+        metrics::planned(plan.updated, plan.skipped);
+        self.totals
+            .planned(key, "", std::slice::from_ref(&plan.measured));
         let regarding = Owner {
             resource: &ENDPOINTS,
             api_version: "v1",
@@ -493,6 +538,7 @@ impl EndpointSliceMirroringController {
         for slice in &plan.create {
             match self.client.create(&scope, encode(slice)?, &options).await {
                 Ok(created) => {
+                    metrics::wrote("create");
                     self.tracker
                         .wrote(key, &created.meta.name, &created.meta.resource_version);
                 }
@@ -510,6 +556,7 @@ impl EndpointSliceMirroringController {
                     &options,
                 )
                 .await?;
+            metrics::wrote("update");
             self.tracker
                 .wrote(key, name, &updated.meta.resource_version);
         }
@@ -520,7 +567,10 @@ impl EndpointSliceMirroringController {
                 .delete(&scope.object(name), &DeleteOptions::default())
                 .await
             {
-                Ok(_) => self.tracker.deleted(key, name),
+                Ok(_) => {
+                    metrics::wrote("delete");
+                    self.tracker.deleted(key, name);
+                }
                 Err(status) if status.is_not_found() => {}
                 Err(status) => return Err(status),
             }
@@ -539,7 +589,12 @@ impl Reconciler for EndpointSliceMirroringController {
     }
 
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async move { Ok(self.sync_endpoints(key).await?) })
+        Box::pin(async move {
+            let started = Instant::now();
+            let result = self.sync_endpoints(key).await;
+            metrics::synced(started.elapsed());
+            Ok(result?)
+        })
     }
 }
 

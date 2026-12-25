@@ -588,6 +588,7 @@ fn reconcile_address_type(
             plan.create.push(placeholder);
         }
     }
+    measured.desired_slices = measured.desired_slices.max(1);
     measured.slices = existing.len() + plan.create.len() - plan.delete.len();
     hints::assign(topology, service, address_type, existing, &mut plan);
 
@@ -817,7 +818,7 @@ impl EndpointSliceController {
             address_types,
             selectors,
             topology: TopologyCache::default(),
-            totals: Totals::default(),
+            totals: Totals::new(&metrics::FAMILIES),
             queue: WorkQueue::default(),
             tracker: WriteTracker::default(),
             triggers: TriggerTimes::default(),

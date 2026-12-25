@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use v8s_metrics::{Format, Sample, parse, render};
 
 use super::*;
 use crate::endpoints::ENDPOINTS;
@@ -129,10 +130,27 @@ fn each_address_type_and_port_set_gets_a_slice() {
     assert_eq!(first.hostname.as_deref(), Some("one"));
     assert_eq!(first.node_name.as_deref(), Some("node-1"));
 
+    let unchanged = Measured {
+        endpoints: 4,
+        slices: 3,
+        desired_slices: 3,
+        ..Measured::default()
+    };
+    assert_eq!(
+        plan.measured,
+        Measured {
+            added: 4,
+            ..unchanged.clone()
+        }
+    );
+
     let slices = named(plan.create);
     assert_eq!(
         mirror(&endpoints, &slices, MAX_ENDPOINTS_PER_SUBSET),
-        Plan::default()
+        Plan {
+            measured: unchanged,
+            ..Plan::default()
+        }
     );
 }
 
@@ -157,6 +175,18 @@ fn changes_update_the_slice_in_place_and_stale_slices_go() {
         )]
     );
     assert_eq!(plan.delete.len(), 2);
+    // Endpoints of ports that are gone altogether do not count as removed.
+    assert_eq!(plan.updated, 1);
+    assert_eq!(
+        plan.measured,
+        Measured {
+            removed: 1,
+            endpoints: 2,
+            slices: 1,
+            desired_slices: 1,
+            ..Measured::default()
+        }
+    );
 
     // Changed ports reuse the name of the slice that would otherwise be deleted.
     let moved = typed(&custom(&json!([{
@@ -267,6 +297,49 @@ async fn custom_endpoints_of_a_selectorless_service_are_mirrored() {
     assert_eq!(drain(controller.queue()).await, ["ns/manual"]);
     controller.sync_endpoints(&key).await.unwrap();
     assert!(cluster.slices_of("manual").await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn mirroring_is_measured() {
+    let cluster = Cluster::new();
+    cluster
+        .create(SERVICES.clone(), service("manual", json!({})))
+        .await;
+    cluster
+        .create(ENDPOINTS, unowned(custom(&two_subsets())))
+        .await;
+    let controller = controller(&cluster);
+    cluster.refresh_all().await;
+    controller
+        .sync(&ObjectKey::new("ns", "manual"))
+        .await
+        .unwrap();
+
+    let text = render(Format::Text, &[&metrics::METRICS]);
+    let samples: Vec<Sample<'_>> = parse(&text).map(Result::unwrap).collect();
+    let value = |name: &str| {
+        let name = format!("endpoint_slice_mirroring_controller_{name}");
+        let sample = samples.iter().find(|sample| sample.name == name);
+        sample.map(|sample| sample.value)
+    };
+    for gauge in [
+        "endpoints_desired",
+        "num_endpoint_slices",
+        "desired_endpoint_slices",
+    ] {
+        assert!(value(gauge).is_some(), "{gauge}");
+    }
+    for counted in [
+        "endpoints_added_per_sync_count",
+        "endpoints_added_per_sync_sum",
+        "endpoints_updated_per_sync_count",
+        "endpoints_removed_per_sync_count",
+        "addresses_skipped_per_sync_count",
+        "endpoints_sync_duration_count",
+        "changes",
+    ] {
+        assert!(value(counted).is_some_and(|v| v >= 1.0), "{counted}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

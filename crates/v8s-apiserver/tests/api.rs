@@ -2167,6 +2167,25 @@ async fn rbac_allows_and_denies() {
             .iter()
             .any(|rule| rule["resources"] == json!(["configmaps"]))
     );
+    assert_eq!(rules["status"]["incomplete"], false);
+    assert!(rules["status"].get("evaluationError").is_none());
+
+    // A node's rights follow from what is bound to it; the list says it is not all.
+    let mut node = server
+        .client(Some(("system:node:n1", "system:nodes")))
+        .await;
+    let rules = node
+        .post(
+            "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
+            &json!({"spec": {"namespace": "default"}}),
+        )
+        .await
+        .json();
+    assert_eq!(rules["status"]["incomplete"], true);
+    assert_eq!(
+        rules["status"]["evaluationError"],
+        "node authorizer does not support user rule resolution"
+    );
 }
 
 #[tokio::test]

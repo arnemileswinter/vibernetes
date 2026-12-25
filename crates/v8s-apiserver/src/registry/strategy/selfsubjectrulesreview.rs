@@ -6,7 +6,12 @@ use v8s_api::value::Value;
 
 use super::{Context, Strategy};
 use crate::authz::PRIVILEGED_GROUP;
+use crate::authz::node::node_name;
 use crate::authz::rbac::rules_for;
+
+/// What the node authorizer answers for a node: its rights follow from the objects
+/// bound to the node and are not listed.
+const NODE_RULES: &str = "node authorizer does not support user rule resolution";
 
 pub struct SelfSubjectRulesReview;
 
@@ -47,14 +52,22 @@ impl Strategy for SelfSubjectRulesReview {
                 }));
             }
         }
+        // In the order of the authorizers: the node authorizer, then the roles.
+        let is_node = node_name(ctx.user).is_some();
+        let errors: Vec<String> = is_node
+            .then(|| NODE_RULES.to_owned())
+            .into_iter()
+            .chain(errors.iter().map(ToString::to_string))
+            .collect();
         let mut status = json!({
             "resourceRules": resource_rules,
             "nonResourceRules": non_resource_rules,
             "incomplete": !errors.is_empty(),
         });
-        if !errors.is_empty() {
-            let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
-            status["evaluationError"] = errors.join("; ").into();
+        match &errors[..] {
+            [] => {}
+            [one] => status["evaluationError"] = one.as_str().into(),
+            many => status["evaluationError"] = format!("[{}]", many.join(", ")).into(),
         }
         object["status"] = status;
         Some(Ok(()))

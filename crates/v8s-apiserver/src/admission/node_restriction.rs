@@ -469,11 +469,6 @@ impl Check<'_> {
                 "node {node:?} is not allowed to modify node {requested:?}"
             )));
         }
-        let config_source = |node: &Value| {
-            node.pointer("/spec/configSource")
-                .filter(|source| !source.is_null())
-                .cloned()
-        };
         // Stricter than upstream: the pod ranges of a node are what the mesh routes to
         // it, so only node IPAM assigns them.
         let pod_ranges = |node: &Value| {
@@ -496,11 +491,6 @@ impl Check<'_> {
         let join = |labels: BTreeSet<&str>| labels.into_iter().collect::<Vec<_>>().join(", ");
         match (self.request.operation, self.request.old_object) {
             (Operation::Create, _) => {
-                if config_source(object).is_some() {
-                    return Err(self.forbidden(format_args!(
-                        "node {node:?} is not allowed to create pods with a non-nil configSource"
-                    )));
-                }
                 let forbidden = forbidden_labels(object, None);
                 if !forbidden.is_empty() {
                     return Err(self.forbidden(format_args!(
@@ -510,13 +500,6 @@ impl Check<'_> {
                 }
             }
             (Operation::Update, Some(old)) => {
-                let source = config_source(object);
-                if source.is_some() && source != config_source(old) {
-                    return Err(self.forbidden(format_args!(
-                        "node {node:?} is not allowed to update configSource to a new non-nil \
-                         configSource"
-                    )));
-                }
                 if list(object, "/spec/taints") != list(old, "/spec/taints") {
                     return Err(self.forbidden(format_args!(
                         "node {node:?} is not allowed to modify taints"

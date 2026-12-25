@@ -1,20 +1,15 @@
 use std::collections::{BTreeSet, HashSet};
 use std::net::IpAddr;
 
-use v8s_api::meta::validation::{
-    DNS1123_SUBDOMAIN_MAX_LENGTH, is_dns1123_label, is_dns1123_subdomain, is_label_value,
-};
+use v8s_api::meta::validation::{DNS1123_SUBDOMAIN_MAX_LENGTH, is_label_value};
 use v8s_api::status::field::{BadValue, Error, ErrorList, ErrorType, Path};
 use v8s_api::value::Value;
 
 use super::access::{at, existing_mut, int, is_true, list, list_mut, map, remove, set, string};
 use super::apimachinery::{legacy_cidr, parse_cidr_sloppy, positive, qualified_name};
-use super::configmap::key_errors;
 use super::resources::{quantity, validate_quantity_value};
 use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy, field_at};
 
-const TAINTS_ANNOTATION: &str = "scheduler.alpha.kubernetes.io/taints";
-const PREFER_AVOID_PODS_ANNOTATION: &str = "scheduler.alpha.kubernetes.io/preferAvoidPods";
 const ROLE_LABEL_PREFIX: &str = "node-role.kubernetes.io/";
 const ROLE_LABEL: &str = "kubernetes.io/role";
 const TAINT_EFFECTS: [&str; 3] = ["NoSchedule", "PreferNoSchedule", "NoExecute"];
@@ -81,59 +76,6 @@ fn validate_taints(taints: &[Value], path: &Path) -> ErrorList {
                 ),
                 "taints must be unique by key and effect pair",
             ));
-        }
-    }
-    errors
-}
-
-fn validate_annotations(object: &Value) -> ErrorList {
-    let mut errors = ErrorList::new();
-    let path = Path::new("metadata").child("annotations");
-    let annotations = object
-        .get("metadata")
-        .map(|m| map(m, "annotations"))
-        .filter(|a| !a.is_empty());
-    let Some(annotations) = annotations else {
-        return errors;
-    };
-    let text = |key: &str| annotations.get(key).and_then(Value::as_str).unwrap_or("");
-    let taints = text(TAINTS_ANNOTATION);
-    if !taints.is_empty() {
-        match serde_json::from_str::<Vec<Value>>(taints) {
-            Ok(taints) => errors.append(validate_taints(&taints, &path.child(TAINTS_ANNOTATION))),
-            Err(e) => errors.push(Error::invalid(&path, TAINTS_ANNOTATION, e.to_string())),
-        }
-    }
-    let avoid = text(PREFER_AVOID_PODS_ANNOTATION);
-    if !avoid.is_empty() {
-        match serde_json::from_str::<Value>(avoid) {
-            Ok(avoid) if avoid.is_object() => {
-                let entries = path.child(PREFER_AVOID_PODS_ANNOTATION);
-                for (i, entry) in list(&avoid, "preferAvoidPods").iter().enumerate() {
-                    let signature = entries.index(i).child("PodSignature");
-                    match at(entry, "podSignature/podController") {
-                        None => errors.push(Error::required(&signature, "")),
-                        Some(controller) if !is_true(controller, "controller") => {
-                            errors.push(Error::invalid(
-                                &signature.child("PodController").child("Controller"),
-                                false,
-                                "must point to a controller",
-                            ));
-                        }
-                        Some(_) => {}
-                    }
-                }
-            }
-            Ok(_) => errors.push(Error::invalid(
-                &path.child("AvoidPods"),
-                PREFER_AVOID_PODS_ANNOTATION,
-                "json: cannot unmarshal into Go value of type v1.AvoidPods",
-            )),
-            Err(e) => errors.push(Error::invalid(
-                &path.child("AvoidPods"),
-                PREFER_AVOID_PODS_ANNOTATION,
-                e.to_string(),
-            )),
         }
     }
     errors
@@ -215,7 +157,7 @@ fn pod_cidrs(object: &Value) -> Vec<&str> {
 }
 
 fn validate_node(object: &Value) -> ErrorList {
-    let mut errors = validate_annotations(object);
+    let mut errors = removed_fields(object);
     let taints = list(spec(object), "taints");
     if !taints.is_empty() {
         errors.append(validate_taints(
@@ -292,57 +234,26 @@ fn validate_preemption_policy(object: &Value) -> ErrorList {
     errors
 }
 
-fn validate_config_map_source(source: &Value, path: &Path) -> ErrorList {
-    let mut errors = ErrorList::new();
-    type Check = fn(&str) -> Vec<String>;
-    let checks: [(&str, Check); 3] = [
-        ("namespace", is_dns1123_label),
-        ("name", is_dns1123_subdomain),
-        ("kubeletConfigKey", key_errors),
+/// Refuses the fields of features the kubelet no longer has.
+fn removed_fields(object: &Value) -> ErrorList {
+    const NO_DYNAMIC_CONFIG: &str = "kubelets are not configured through the API";
+    let removed = [
+        ("spec", "configSource", NO_DYNAMIC_CONFIG),
+        ("spec", "externalID", "use providerID"),
+        ("status", "config", NO_DYNAMIC_CONFIG),
     ];
-    for (field, check) in checks {
-        let value = string(source, field);
-        if value.is_empty() {
-            errors.push(Error::required(&path.child(field), ""));
-        }
-        for message in check(value).into_iter().filter(|_| !value.is_empty()) {
-            errors.push(Error::invalid(&path.child(field), value, message));
-        }
-    }
-    errors
-}
-
-/// A `NodeConfigSource`, in the spec or in one of the places of the status.
-fn validate_config_source(source: &Value, path: &Path, in_status: bool) -> ErrorList {
-    let mut errors = ErrorList::new();
-    match source.get("configMap").filter(|c| !c.is_null()) {
-        Some(config_map) => {
-            let path = path.child("configMap");
-            for field in ["uid", "resourceVersion"] {
-                let set = !string(config_map, field).is_empty();
-                if in_status && !set {
-                    errors.push(Error::required(&path.child(field), ""));
-                } else if !in_status && set {
-                    errors.push(Error::forbidden(
-                        &path.child(field),
-                        format!("{field} must not be set in spec"),
-                    ));
-                }
-            }
-            errors.append(validate_config_map_source(config_map, &path));
-        }
-        None => errors.push(Error::invalid(
-            path,
-            source,
-            "exactly one reference subfield must be non-nil",
-        )),
-    }
-    errors
+    removed
+        .into_iter()
+        .filter(|(part, name, _)| {
+            let value = object.get(*part).and_then(|part| part.get(*name));
+            value.is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+        })
+        .map(|(part, name, instead)| Error::forbidden(&Path::new(part).child(name), instead))
+        .collect()
 }
 
 fn validate_node_update(object: &Value, old: &Value) -> ErrorList {
-    let mut errors = validate_annotations(object);
-    errors.append(validate_resources(object));
+    let mut errors = validate_resources(object);
     errors.append(validate_declared_features(object));
 
     let mut seen = HashSet::new();
@@ -398,33 +309,11 @@ fn validate_node_update(object: &Value, old: &Value) -> ErrorList {
         ));
     }
 
-    if let Some(source) = at(object, "spec/configSource") {
-        errors.append(validate_config_source(
-            source,
-            &Path::new("spec").child("configSource"),
-            false,
-        ));
-    }
-    if let Some(config) = at(object, "status/config") {
-        let path = Path::new("status").child("config");
-        for place in ["assigned", "active", "lastKnownGood"] {
-            if let Some(source) = config.get(place).filter(|s| !s.is_null()) {
-                errors.append(validate_config_source(source, &path.child(place), true));
-            }
-        }
-    }
-
     let taints = list(spec(object), "taints");
     if !taints.is_empty() {
         errors.append(validate_taints(
             taints,
             &Path::new("metadata").child("taints"),
-        ));
-    }
-    if string(spec(object), "externalID") != string(spec(old), "externalID") {
-        errors.push(Error::forbidden(
-            &Path::new("spec").child("externalID"),
-            "may not be updated",
         ));
     }
     errors
@@ -600,28 +489,11 @@ impl Strategy for Node {
     }
 
     fn prepare_for_create(&self, _ctx: &Context<'_>, object: &mut Value) {
-        if let Some(spec) = existing_mut(object, "spec") {
-            remove(spec, "configSource");
-        }
-        if let Some(status) = existing_mut(object, "status") {
-            remove(status, "config");
-        }
         drop_cgroup_namespaces(object, None);
         set_defaults(object);
     }
 
-    fn prepare_for_update(&self, ctx: &Context<'_>, object: &mut Value, old: &Value) {
-        if ctx.subresource == Some("status") {
-            if at(old, "status/config").is_none()
-                && let Some(status) = existing_mut(object, "status")
-            {
-                remove(status, "config");
-            }
-        } else if at(old, "spec/configSource").is_none()
-            && let Some(spec) = existing_mut(object, "spec")
-        {
-            remove(spec, "configSource");
-        }
+    fn prepare_for_update(&self, _ctx: &Context<'_>, object: &mut Value, old: &Value) {
         drop_cgroup_namespaces(object, Some(old));
         set_defaults(object);
     }
@@ -631,10 +503,11 @@ impl Strategy for Node {
     }
 
     fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
-        let mut errors = ErrorList::new();
-        if ctx.subresource != Some("status") {
-            errors.append(validate_node(object));
-        }
+        let mut errors = if ctx.subresource == Some("status") {
+            removed_fields(object)
+        } else {
+            validate_node(object)
+        };
         errors.append(validate_node_update(object, old));
         errors
     }

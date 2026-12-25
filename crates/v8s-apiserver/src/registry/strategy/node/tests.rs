@@ -35,13 +35,6 @@ fn accepts_valid_nodes() {
             {"key": "dedicated", "value": "special-user-1", "effect": "NoSchedule"},
             {"key": "dedicated", "value": "special-user-2", "effect": "NoExecute"},
         ])),
-        json!({"metadata": {"name": "abc", "annotations": {
-            "scheduler.alpha.kubernetes.io/preferAvoidPods": r#"{"preferAvoidPods": [{
-                "podSignature": {"podController": {"apiVersion": "v1",
-                    "kind": "ReplicationController", "name": "foo", "uid": "abcdef123456",
-                    "controller": true}},
-                "reason": "some reason", "message": "some message"}]}"#,
-        }}}),
         node(json!({"podCIDRs": ["192.168.0.0/16"]}), json!({})),
     ];
     for case in cases {
@@ -110,44 +103,6 @@ fn rejects_bad_taints() {
             fields(&validate_node(&with_taints(taints))).join("; "),
             expected
         );
-    }
-}
-
-#[test]
-fn rejects_bad_annotations() {
-    let annotated = |key: &str, value: &str| json!({"metadata": {"name": "abc-123", "annotations": {key: value}}});
-    let avoid = "scheduler.alpha.kubernetes.io/preferAvoidPods";
-    let cases = [
-        (
-            annotated(
-                avoid,
-                r#"{"preferAvoidPods": [{"reason": "some reason", "message": "some message"}]}"#,
-            ),
-            "metadata.annotations.scheduler.alpha.kubernetes.io/preferAvoidPods[0].PodSignature: \
-             Required value",
-        ),
-        (
-            annotated(
-                avoid,
-                r#"{"preferAvoidPods": [{"podSignature": {"podController": {"apiVersion": "v1",
-                    "kind": "ReplicationController", "name": "foo", "uid": "abcdef123456",
-                    "controller": false}}}]}"#,
-            ),
-            "metadata.annotations.scheduler.alpha.kubernetes.io/preferAvoidPods[0].PodSignature.\
-             PodController.Controller: Invalid value: false: must point to a controller",
-        ),
-        (
-            annotated(
-                "scheduler.alpha.kubernetes.io/taints",
-                r#"[{"key": "a", "effect": "Never"}]"#,
-            ),
-            "metadata.annotations.scheduler.alpha.kubernetes.io/taints[0].effect: Unsupported \
-             value: \"Never\": supported values: \"NoSchedule\", \"PreferNoSchedule\", \
-             \"NoExecute\"",
-        ),
-    ];
-    for (object, expected) in cases {
-        assert_eq!(fields(&validate_node(&object)), [expected]);
     }
 }
 
@@ -308,11 +263,6 @@ fn update_rules() {
             vec!["spec.providerID: Invalid value: null: field cannot be cleared once set"],
         ),
         (
-            old(json!({"externalID": "a"})),
-            old(json!({"externalID": "b"})),
-            vec!["spec.externalID: Forbidden: may not be updated"],
-        ),
-        (
             old(json!({})),
             old(json!({"unschedulable": true, "taints": [{"key": "a", "effect": "NoExecute"}]})),
             vec![],
@@ -332,57 +282,24 @@ fn update_rules() {
                  \"Address\":\"1.1.1.1\"}",
             ],
         ),
-        (
-            old(json!({})),
-            old(json!({"configSource": {}})),
-            vec![
-                "spec.configSource: Invalid value: {}: exactly one reference subfield must be \
-                 non-nil",
-            ],
-        ),
-        (
-            old(json!({})),
-            old(json!({"configSource": {"configMap": {
-                "name": "baz", "namespace": "bar", "kubeletConfigKey": "kubelet",
-                "uid": "foo", "resourceVersion": "1",
-            }}})),
-            vec![
-                "spec.configSource.configMap.uid: Forbidden: uid must not be set in spec",
-                "spec.configSource.configMap.resourceVersion: Forbidden: resourceVersion must \
-                 not be set in spec",
-            ],
-        ),
-        (
-            old(json!({})),
-            old(json!({"configSource": {"configMap": {"name": "Baz", "kubeletConfigKey": ".."}}})),
-            vec![
-                "spec.configSource.configMap.namespace: Required value",
-                "spec.configSource.configMap.name: Invalid value: \"Baz\": a lowercase RFC 1123 \
-                 subdomain must consist of lower case alphanumeric characters, '-' or '.', and \
-                 must start and end with an alphanumeric character (e.g. 'example.com', regex \
-                 used for validation is \
-                 '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')",
-                "spec.configSource.configMap.kubeletConfigKey: Invalid value: \"..\": must not \
-                 be '..'",
-            ],
-        ),
-        (
-            old(json!({})),
-            node(
-                json!({}),
-                json!({"config": {"active": {"configMap": {
-                    "name": "baz", "namespace": "bar", "kubeletConfigKey": "kubelet",
-                }}}}),
-            ),
-            vec![
-                "status.config.active.configMap.uid: Required value",
-                "status.config.active.configMap.resourceVersion: Required value",
-            ],
-        ),
     ];
     for (old, new, expected) in cases {
         assert_eq!(fields(&validate_node_update(&new, &old)), expected, "{new}");
     }
+}
+
+#[test]
+fn removed_fields_are_refused() {
+    let object = node(
+        json!({"configSource": {"configMap": {}}, "externalID": "a"}),
+        json!({"config": {"error": "x"}}),
+    );
+    let expected = [
+        "spec.configSource: Forbidden: kubelets are not configured through the API",
+        "spec.externalID: Forbidden: use providerID",
+        "status.config: Forbidden: kubelets are not configured through the API",
+    ];
+    assert_eq!(fields(&validate_node(&object)), expected);
 }
 
 #[tokio::test]
@@ -391,8 +308,8 @@ async fn spec_and_status_are_written_separately() {
     let created = f
         .create(json!({
             "metadata": {"name": "n1"},
-            "spec": {"podCIDR": "10.0.0.0/24", "configSource": {"configMap": {}}},
-            "status": {"capacity": {"cpu": "2"}, "config": {}},
+            "spec": {"podCIDR": "10.0.0.0/24"},
+            "status": {"capacity": {"cpu": "2"}},
         }))
         .await
         .unwrap();
@@ -415,11 +332,17 @@ async fn spec_and_status_are_written_separately() {
     let mut changed = updated.clone();
     changed["spec"]["unschedulable"] = false.into();
     changed["status"]["capacity"]["cpu"] = "4".into();
-    changed["status"]["config"] = json!({"error": "x"});
     let updated = f.update(Some("status"), &changed).await.unwrap();
     assert_eq!(updated["spec"]["unschedulable"], true);
     assert_eq!(updated["status"]["capacity"]["cpu"], "4");
-    assert_eq!(updated["status"].get("config"), None);
+
+    let mut changed = updated.clone();
+    changed["status"]["config"] = json!({"error": "x"});
+    let refused = f.update(Some("status"), &changed).await.unwrap_err();
+    assert_eq!(
+        causes(&refused),
+        ["status.config: Forbidden: kubelets are not configured through the API"]
+    );
 
     let mut changed = updated.clone();
     changed["spec"]["podCIDRs"] = json!(["10.0.1.0/24"]);

@@ -38,6 +38,7 @@ use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_store::{Backend, Config, Memory, Redb, Store};
 
+use vibernetes::backup;
 use vibernetes::member::{self, Member};
 
 use crate::flags::{self, FlagError};
@@ -296,6 +297,16 @@ async fn own_node(
     })
 }
 
+/// How the store under `dir` is opened: what the registry keeps where, and
+/// the key its sealed values are sealed with.
+pub(crate) fn store_config(dir: &Path) -> Result<Config, Error> {
+    let keyring = Keyring::new(sealing_key(&dir.join("sealing.key"))?);
+    Ok(Registry::store_config(Config {
+        sealer: Some(Arc::new(KeyringSealer(keyring))),
+        ..Config::default()
+    }))
+}
+
 async fn run(options: Options) -> Result<(), Error> {
     let now = SystemTime::now();
     let dir = &options.data_dir;
@@ -388,11 +399,7 @@ async fn run(options: Options) -> Result<(), Error> {
     } else {
         Box::new(Redb::open(&dir.join("store.redb"))?)
     };
-    let keyring = Keyring::new(sealing_key(&dir.join("sealing.key"))?);
-    let config = Registry::store_config(Config {
-        sealer: Some(Arc::new(KeyringSealer(keyring))),
-        ..Config::default()
-    });
+    let config = store_config(dir)?;
     let (member, store) = match (prepared, &membership) {
         (Some(prepared), Some(settings)) => {
             let member = Member::start(prepared, settings, backend, config, now).await?;
@@ -401,6 +408,7 @@ async fn run(options: Options) -> Result<(), Error> {
         }
         _ => (None, Store::open(backend, config)?),
     };
+    let backups = backup::serve(dir, store.clone(), member.as_ref().map(|m| m.node.clone()))?;
     let registry = Registry::new(store.clone());
     registry.set_service_network(ServiceNetwork::new(
         &[&service_cidr.to_string()],
@@ -561,6 +569,7 @@ async fn run(options: Options) -> Result<(), Error> {
         this_node.await?;
     }
     scraping.abort();
+    backups.abort();
     drop(leadership);
     if let Some(member) = &member {
         // Ends the leadership signal the loops wait on.

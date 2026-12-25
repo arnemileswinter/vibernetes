@@ -1,0 +1,228 @@
+//! A backup taken from a running store, restored into an empty directory.
+
+#![allow(clippy::unwrap_used, reason = "test helpers")]
+
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use bytes::Bytes;
+use v8s_store::{Config, Dump, Expect, Op, Redb, Store};
+use vibernetes::backup;
+use vibernetes::member::{self, Member, Mode, Settings};
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("v8s-backup-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open(dir: &Path) -> Store {
+    let backend = Box::new(Redb::open(&dir.join("store.redb")).unwrap());
+    Store::open(backend, Config::default()).unwrap()
+}
+
+/// Creates, rewrites and deletes, so that revisions differ from key to key.
+async fn fill(store: &Store, objects: usize) {
+    let key = |i: usize| Bytes::from(format!("/registry/things/{i:04}"));
+    for i in 0..objects {
+        let put = Op::Put {
+            key: key(i),
+            value: Bytes::from(format!("first {i}")),
+            revision_at: None,
+            expect: Expect::Absent,
+            ttl: None,
+        };
+        store.commit(vec![put]).await.unwrap();
+    }
+    for i in (0..objects).step_by(3) {
+        let put = Op::Put {
+            key: key(i),
+            value: Bytes::from(format!("second {i}")),
+            revision_at: None,
+            expect: Expect::Any,
+            ttl: None,
+        };
+        store.commit(vec![put]).await.unwrap();
+    }
+    for i in (0..objects).step_by(7) {
+        let delete = Op::Delete {
+            key: key(i),
+            last: None,
+            revision_at: None,
+            expect: Expect::Any,
+        };
+        store.commit(vec![delete]).await.unwrap();
+    }
+}
+
+async fn save(dir: &Path, file: &Path) -> u64 {
+    let (dir, file) = (dir.to_owned(), file.to_owned());
+    tokio::task::spawn_blocking(move || backup::save(&dir, &file).unwrap())
+        .await
+        .unwrap()
+}
+
+fn same(restored: &Dump, original: &Dump) {
+    assert_eq!(restored.entries.len(), original.entries.len());
+    for (restored, original) in restored.entries.iter().zip(&original.entries) {
+        assert_eq!(restored, original);
+    }
+    assert!(restored.revision >= original.revision);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_store_holds_every_key_at_its_revisions() {
+    let (from, to, files) = (Dir::new("from"), Dir::new("to"), Dir::new("files"));
+    let store = open(&from.0);
+    fill(&store, 300).await;
+    let serving = backup::serve(&from.0, store.clone(), None).unwrap();
+    let file = files.0.join("state.snap");
+    let length = save(&from.0, &file).await;
+    assert_eq!(length, std::fs::metadata(&file).unwrap().len());
+    let original = store.dump().await.unwrap();
+    assert_eq!(original.entries.len(), 300 - 300usize.div_ceil(7));
+    let key = Bytes::from_static(b"/registry/things/0001");
+    let before = store.get(&key).unwrap();
+    // The server runs and writes on; the file holds the moment it was taken.
+    fill_more(&store).await;
+    serving.abort();
+    store.shutdown().await;
+
+    // The original is gone; the file is all there is.
+    drop(from);
+    let restored = open(&to.0);
+    backup::restore(&file, &restored).await.unwrap();
+    restored.shutdown().await;
+    let reopened = open(&to.0);
+    same(&reopened.dump().await.unwrap(), &original);
+    assert_eq!(reopened.get(&key).unwrap(), before);
+    // It takes writes again, at revisions after the ones it was restored with.
+    let put = Op::Put {
+        key,
+        value: Bytes::from_static(b"third"),
+        revision_at: None,
+        expect: Expect::ModRevision(before.mod_revision),
+        ttl: None,
+    };
+    assert!(reopened.commit(vec![put]).await.unwrap() > original.revision);
+    reopened.shutdown().await;
+
+    // A file that is not what was written is refused before anything is installed.
+    let bytes = std::fs::read(&file).unwrap();
+    for damage in [bytes.len() / 2, bytes.len() - 1, 3] {
+        let mut damaged = bytes.clone();
+        damaged[damage] ^= 1;
+        let bad = files.0.join("damaged.snap");
+        std::fs::write(&bad, &damaged).unwrap();
+        let empty = Dir::new("empty");
+        let target = open(&empty.0);
+        assert!(backup::restore(&bad, &target).await.is_err(), "{damage}");
+        assert!(target.dump().await.unwrap().entries.is_empty());
+        target.shutdown().await;
+    }
+    let cut = files.0.join("cut.snap");
+    std::fs::write(&cut, &bytes[..bytes.len() - 100]).unwrap();
+    let empty = Dir::new("empty");
+    let target = open(&empty.0);
+    assert!(backup::restore(&cut, &target).await.is_err());
+    target.shutdown().await;
+}
+
+async fn fill_more(store: &Store) {
+    let put = Op::Put {
+        key: Bytes::from_static(b"/registry/things/later"),
+        value: Bytes::from_static(b"after the snapshot"),
+        revision_at: None,
+        expect: Expect::Absent,
+        ttl: None,
+    };
+    store.commit(vec![put]).await.unwrap();
+}
+
+fn settings(dir: &Path, mode: Mode) -> Settings {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    Settings {
+        dir: dir.to_owned(),
+        listen: address,
+        advertise: address,
+        mode,
+    }
+}
+
+async fn start(settings: &Settings) -> Member {
+    let now = SystemTime::now();
+    let prepared = member::prepare(settings, now).await.unwrap();
+    let backend = Box::new(Redb::open(&settings.dir.join("store.redb")).unwrap());
+    let member = Member::start(prepared, settings, backend, Config::default(), now)
+        .await
+        .unwrap();
+    member.settled().await;
+    member
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_restored_from_a_backup_leads_a_new_cluster_with_the_old_state() {
+    let (from, to, files) = (
+        Dir::new("member-from"),
+        Dir::new("member-to"),
+        Dir::new("member-files"),
+    );
+    let first = settings(&from.0, Mode::Init);
+    let member = start(&first).await;
+    fill(&member.store, 100).await;
+    let serving = backup::serve(&from.0, member.store.clone(), Some(member.node.clone())).unwrap();
+    let file = files.0.join("state.snap");
+    save(&from.0, &file).await;
+    let original = member.store.dump().await.unwrap();
+    serving.abort();
+    member.shutdown().await;
+    drop(from);
+
+    let again = settings(&to.0, Mode::Init);
+    let backend = Box::new(Redb::open(&to.0.join("store.redb")).unwrap());
+    let mut input = backup::open(&file).unwrap();
+    member::restore(
+        &again,
+        &mut input,
+        backend,
+        Config::default(),
+        SystemTime::now(),
+    )
+    .await
+    .unwrap();
+    assert!(to.0.join(member::JOIN_TOKEN).exists());
+    // A directory that is a member already is not overwritten.
+    let backend = Box::new(v8s_store::Memory::new());
+    let mut input = backup::open(&file).unwrap();
+    let twice = member::restore(
+        &again,
+        &mut input,
+        backend,
+        Config::default(),
+        SystemTime::now(),
+    );
+    assert!(twice.await.is_err());
+
+    let resumed = start(&settings(&to.0, Mode::Resume)).await;
+    same(&resumed.store.dump().await.unwrap(), &original);
+    for _ in 0..500 {
+        if *resumed.leading.borrow() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    fill_more(&resumed.store).await;
+    resumed.shutdown().await;
+}

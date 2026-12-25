@@ -9,6 +9,7 @@
 //! every control-plane server must share and the log must never carry: the
 //! authorities with their keys and the key values are sealed with.
 
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -102,7 +103,7 @@ fn read(path: &Path) -> Result<Vec<u8>, Error> {
 }
 
 /// A directory for keys: nobody but the owner enters it.
-fn private_dir(path: &Path) -> Result<(), Error> {
+pub(crate) fn private_dir(path: &Path) -> Result<(), Error> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -139,6 +140,24 @@ impl Peers {
         let trust = TrustBundle::new([certificate.clone()])?;
         let authority = CertificateAuthority::new(certificate, &key)?;
         Ok(Self { authority, trust })
+    }
+
+    /// The authority of a new cluster and the token to join it with; what
+    /// the directory holds of them already is kept.
+    fn found(dir: &Path, now: SystemTime) -> Result<Self, Error> {
+        let peers = if dir.join(PEER_CA).exists() {
+            Self::load(dir)?
+        } else {
+            Self::create(dir, now)?
+        };
+        if !dir.join(JOIN_TOKEN).exists() {
+            let token = Token {
+                secret: v8s_crypto::random::bytes::<32>()?.to_vec(),
+                authority: peers.authority.certificate().to_vec(),
+            };
+            write_private(&dir.join(JOIN_TOKEN), token.text().as_bytes())?;
+        }
+        Ok(peers)
     }
 
     /// A fresh certificate for this server, to listen or to dial with.
@@ -302,18 +321,7 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
                 cluster: random_id()?,
                 node: random_id()?,
             };
-            let peers = if dir.join(PEER_CA).exists() {
-                Peers::load(dir)?
-            } else {
-                Peers::create(dir, now)?
-            };
-            if !dir.join(JOIN_TOKEN).exists() {
-                let token = Token {
-                    secret: v8s_crypto::random::bytes::<32>()?.to_vec(),
-                    authority: peers.authority.certificate().to_vec(),
-                };
-                write_private(&dir.join(JOIN_TOKEN), token.text().as_bytes())?;
-            }
+            let peers = Peers::found(dir, now)?;
             cluster::bootstrap(&mut log, identity, settings.advertise.to_string())?;
             info!(
                 cluster = identity.cluster,
@@ -356,6 +364,47 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
             })
         }
     }
+}
+
+/// Makes the data directory that of the only member of a new cluster whose
+/// state is the snapshot in `input`. The members the snapshot was taken
+/// from are not part of it: they join anew, with empty directories.
+pub async fn restore(
+    settings: &Settings,
+    input: &mut dyn Read,
+    backend: Box<dyn Backend>,
+    config: Config,
+    now: SystemTime,
+) -> Result<(), Error> {
+    let dir = &settings.dir;
+    let mut log = Redb::open(&dir.join(LOG))?;
+    if log.identity()?.is_some() {
+        return Err("this server is a member of a control plane already".into());
+    }
+    let identity = Identity {
+        cluster: random_id()?,
+        node: random_id()?,
+    };
+    Peers::found(dir, now)?;
+    let (sink, _proposals) = replica::sink();
+    let store = Store::open(
+        backend,
+        Config {
+            log: Some(sink),
+            ..config
+        },
+    )?;
+    let (mut machine, _) = replica::replica(store.clone());
+    let address = settings.advertise.to_string();
+    let restored = cluster::restore(&mut log, &mut machine, input, identity, address).await;
+    store.shutdown().await;
+    restored?;
+    info!(
+        cluster = identity.cluster,
+        node = identity.node,
+        "restored as the first server of a new cluster"
+    );
+    Ok(())
 }
 
 /// Answers servers that ask to be let in with the secret of the join token.

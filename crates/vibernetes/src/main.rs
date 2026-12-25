@@ -8,6 +8,7 @@ mod controllers;
 mod flags;
 mod node;
 mod server;
+mod snapshot;
 mod token;
 
 use std::process::ExitCode;
@@ -21,6 +22,7 @@ commands:
   server     run a control plane
   agent      run a worker node
   token      manage the tokens nodes join with
+  snapshot   back up a running server, or restore a backup
   version    print the version
 
 `vibernetes <command> --help` lists the flags of a command.";
@@ -31,6 +33,7 @@ fn main() -> ExitCode {
         Some("server") => server::main(args),
         Some("agent") => agent::main(args),
         Some("token") => token::main(args),
+        Some("snapshot") => snapshot::main(args),
         Some("version" | "--version") => {
             println!("vibernetes {}", env!("CARGO_PKG_VERSION"));
             Ok(())

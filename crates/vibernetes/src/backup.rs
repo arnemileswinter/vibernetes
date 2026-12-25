@@ -1,0 +1,201 @@
+//! Backups: the state of a running server as one file, and a data directory
+//! made from such a file.
+//!
+//! A running server hands its state to whoever may enter the `control`
+//! directory under its data directory, which is its owner. The file is the
+//! consensus snapshot format, closed by a digest over all of it; values the
+//! store keeps sealed are sealed in the file, so the sealing key and the
+//! authorities are backed up apart from it.
+
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+
+use bytes::Bytes;
+use tokio::net::UnixListener;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+use v8s_consensus::{
+    MachineError, Node, SnapshotMeta, SnapshotSink, SnapshotSource, StateMachine, snapshot,
+};
+use v8s_store::Store;
+
+use crate::member::private_dir;
+use crate::replica;
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+const SOCKET: &str = "control/snapshot.sock";
+const TRAILER: &[u8; 8] = b"v8s-sum1";
+const BLOCK: usize = 64 << 10;
+
+async fn image(
+    store: &Store,
+    node: Option<&Node>,
+) -> Result<(SnapshotMeta, Box<dyn SnapshotSource>), MachineError> {
+    match node {
+        Some(node) => {
+            let export = node.export().await?;
+            Ok((export.meta, export.source))
+        }
+        None => {
+            let (mut machine, _) = replica::replica(store.clone());
+            let (_, source) = machine.snapshot().await?;
+            Ok((SnapshotMeta::default(), Box::new(source)))
+        }
+    }
+}
+
+/// Hands the state to each connection on the socket under `dir`, one at a
+/// time, until the returned task is aborted. With `node`, the image is the
+/// one consensus would send a new member.
+pub fn serve(dir: &Path, store: Store, node: Option<Node>) -> Result<JoinHandle<()>, Error> {
+    let path = dir.join(SOCKET);
+    if let Some(parent) = path.parent() {
+        private_dir(parent)?;
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            };
+            let sent = async {
+                let (meta, mut source) = image(&store, node.as_ref()).await?;
+                let stream = stream.into_std()?;
+                stream.set_nonblocking(false)?;
+                let written = tokio::task::spawn_blocking(move || {
+                    snapshot::write(&mut BufWriter::new(stream), &meta, &mut *source)
+                });
+                Ok::<_, Error>(written.await??)
+            };
+            match sent.await {
+                Ok(bytes) => info!(bytes, "handed out a snapshot of the state"),
+                Err(error) => warn!(%error, "could not hand out a snapshot"),
+            }
+        }
+    }))
+}
+
+fn link(chain: [u8; 32], block: &[u8]) -> [u8; 32] {
+    let mut data = Vec::with_capacity(32 + block.len());
+    data.extend_from_slice(&chain);
+    data.extend_from_slice(block);
+    v8s_crypto::digest::sha256(&data)
+}
+
+/// Reads until `block` is full or the input ends.
+fn fill(input: &mut dyn Read, block: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < block.len() {
+        match input.read(&mut block[filled..])? {
+            0 => break,
+            n => filled += n,
+        }
+    }
+    Ok(filled)
+}
+
+/// The digest that closes a file with these contents: each block is hashed
+/// together with the digest of all before it.
+fn digest(
+    input: &mut dyn Read,
+    mut each: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<[u8; 32]> {
+    let mut chain = [0; 32];
+    let mut block = vec![0; BLOCK];
+    loop {
+        let filled = fill(input, &mut block)?;
+        if filled > 0 {
+            chain = link(chain, &block[..filled]);
+            each(&block[..filled])?;
+        }
+        if filled < BLOCK {
+            return Ok(chain);
+        }
+    }
+}
+
+struct Discard;
+
+impl SnapshotSink for Discard {
+    fn write(&mut self, _: Bytes) -> Result<(), MachineError> {
+        Ok(())
+    }
+}
+
+/// Opens a file [`save`] wrote, after checking all of it against its digest.
+fn verified(file: &Path) -> Result<impl Read, Error> {
+    let named = |e: std::io::Error| format!("{}: {e}", file.display());
+    let mut input = File::open(file).map_err(named)?;
+    let length = input.metadata().map_err(named)?.len();
+    let body = length
+        .checked_sub((TRAILER.len() + 32) as u64)
+        .ok_or_else(|| format!("{}: not a snapshot file", file.display()))?;
+    let found = digest(&mut BufReader::new(&mut input).take(body), |_| Ok(())).map_err(named)?;
+    let mut trailer = [0; 40];
+    input.seek(SeekFrom::Start(body)).map_err(named)?;
+    input.read_exact(&mut trailer).map_err(named)?;
+    if trailer[..8] != TRAILER[..] || trailer[8..] != found {
+        return Err(format!(
+            "{}: damaged: its contents do not match its digest",
+            file.display()
+        )
+        .into());
+    }
+    input.rewind().map_err(named)?;
+    Ok(BufReader::new(input).take(body))
+}
+
+/// Writes the state of the server that runs on the data directory `dir` to
+/// `file` and returns the file's length. The file appears under its name
+/// only once it is complete and checked.
+pub fn save(dir: &Path, file: &Path) -> Result<u64, Error> {
+    let socket = dir.join(SOCKET);
+    let mut stream = UnixStream::connect(&socket)
+        .map_err(|e| format!("no server to ask at {}: {e}", socket.display()))?;
+    let partial = file.with_extension("partial");
+    let named = |e: std::io::Error| format!("{}: {e}", partial.display());
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&partial)
+        .map_err(named)?;
+    let chain = digest(&mut stream, |block| out.write_all(block)).map_err(named)?;
+    out.write_all(TRAILER).map_err(named)?;
+    out.write_all(&chain).map_err(named)?;
+    out.sync_all().map_err(named)?;
+    let length = out.metadata().map_err(named)?.len();
+    drop(out);
+    // The server may have stopped half way: only a whole image is kept.
+    let whole =
+        verified(&partial).and_then(|mut input| Ok(snapshot::read(&mut input, &mut Discard)?));
+    if let Err(error) = whole {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!("the server did not send a whole snapshot: {error}").into());
+    }
+    std::fs::rename(&partial, file).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(length)
+}
+
+/// Replaces the state of `store`, which must be new, with the image in
+/// `file`: every key with the revisions it had.
+pub async fn restore(file: &Path, store: &Store) -> Result<(), Error> {
+    let mut input = verified(file)?;
+    let (mut machine, _) = replica::replica(store.clone());
+    let mut image = machine.sink()?;
+    let meta = snapshot::read(&mut input, &mut image)?;
+    machine.install(meta.index, image).await?;
+    Ok(())
+}
+
+/// [`restore`] for a replicated control plane: see [`crate::member::restore`].
+pub fn open(file: &Path) -> Result<impl Read, Error> {
+    verified(file)
+}

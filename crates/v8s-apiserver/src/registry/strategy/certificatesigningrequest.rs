@@ -1,11 +1,13 @@
 use std::collections::BTreeSet;
 
 use v8s_api::meta::validation::ValidateNameFn;
-use v8s_api::status::field::{Error, ErrorList, Path};
+use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::{Map, Value};
+use v8s_crypto::csr::CertificateRequest;
 
 use super::access::{at, child_mut, field, int, list, list_mut, set, string, strings};
 use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy, signername, x509};
+use crate::pki::{RequestError, request_der};
 
 const LEGACY_UNKNOWN_SIGNER: &str = "kubernetes.io/legacy-unknown";
 const APPROVED: &str = "Approved";
@@ -37,6 +39,20 @@ const USAGES: [&str; 23] = [
     "server auth",
     "signing",
     "timestamping",
+];
+
+const ML_DSA_REFUSED: [&str; 5] = [
+    "data encipherment",
+    "decipher only",
+    "encipher only",
+    "key agreement",
+    "key encipherment",
+];
+const ML_DSA_SIGNING: [&str; 4] = [
+    "cert sign",
+    "content commitment",
+    "crl sign",
+    "digital signature",
 ];
 
 pub struct CertificateSigningRequest;
@@ -92,19 +108,50 @@ fn has_duplicates<'a>(values: impl Iterator<Item = &'a str>) -> bool {
     values.into_iter().any(|value| !seen.insert(value))
 }
 
-/// Why the PEM request cannot be used. Only the envelope is judged here: the request
-/// inside and its signature are for `v8s-crypto` to read.
-fn request_error(request: &str) -> Option<String> {
+/// The PEM request, if the holder of its key made it, or why it cannot be used.
+fn request(encoded: &str) -> Result<CertificateRequest, String> {
     use base64::Engine;
     let pem = base64::engine::general_purpose::STANDARD
-        .decode(request)
+        .decode(encoded)
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .unwrap_or_default();
-    match x509::decode(&pem) {
-        Some((block, _)) if block.kind == x509::CERTIFICATE_REQUEST => None,
-        _ => Some("PEM block type must be CERTIFICATE REQUEST".to_owned()),
+    // Clients read the first block of a document, whatever its type; it has to be the
+    // request that is signed.
+    match (x509::decode(&pem), request_der(pem.as_bytes())) {
+        (Some((block, _)), Ok(der)) if block.der.as_slice() == &*der => {
+            CertificateRequest::from_der(&der).map_err(|error| error.to_string())
+        }
+        _ => Err(RequestError::NotPem.to_string()),
     }
+}
+
+/// An ML-DSA key signs and does nothing else (RFC 9881, section 5).
+fn validate_ml_dsa_usages(object: &Value, path: &Path) -> ErrorList {
+    let mut errors = ErrorList::new();
+    for (i, usage) in usages(object).enumerate() {
+        if ML_DSA_REFUSED.contains(&usage) {
+            errors.push(Error::invalid(
+                &path.index(i),
+                usage,
+                format!(
+                    "When using ML-DSA keys, the usages [{}] are not allowed",
+                    ML_DSA_REFUSED.join(" ")
+                ),
+            ));
+        }
+    }
+    if !usages(object).any(|usage| ML_DSA_SIGNING.contains(&usage)) {
+        errors.push(Error::invalid(
+            path,
+            BadValue::Json(usages(object).collect()),
+            format!(
+                "When using ML-DSA keys, at least one of [{}] usages are required",
+                ML_DSA_SIGNING.join(" ")
+            ),
+        ));
+    }
+    errors
 }
 
 /// Why the PEM certificate chain in `status.certificate` cannot be used.
@@ -189,9 +236,14 @@ fn validate_decision(object: &Value, old: Option<&Value>) -> ErrorList {
 fn validate(object: &Value, options: &Options) -> ErrorList {
     let path = Path::new("spec");
     let mut errors = ErrorList::new();
-    let request = spec_str(object, "request");
-    if let Some(error) = request_error(request) {
-        errors.push(Error::invalid(&path.child("request"), request, error));
+    let encoded = spec_str(object, "request");
+    let request = request(encoded);
+    if let Err(error) = &request {
+        errors.push(Error::invalid(
+            &path.child("request"),
+            encoded,
+            error.as_str(),
+        ));
     }
     let usages_path = path.child("usages");
     if usages(object).next().is_none() {
@@ -211,6 +263,9 @@ fn validate(object: &Value, options: &Options) -> ErrorList {
                 errors.push(Error::duplicate(&usages_path.index(i), usage));
             }
         }
+    }
+    if request.is_ok_and(|request| request.is_ml_dsa()) {
+        errors.append(validate_ml_dsa_usages(object, &usages_path));
     }
     let signer = spec_str(object, "signerName");
     let signer_path = path.child("signerName");
@@ -540,15 +595,26 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use serde_json::json;
     use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
+    use v8s_crypto::alg::RequestKeyType;
+    use v8s_crypto::csr::generate;
     use v8s_store::{Config, Memory, Store};
 
     use super::*;
     use crate::registry::{ListOptions, Registry, WriteOptions, system_user};
 
+    fn request_of(key_type: RequestKeyType) -> String {
+        encoded(&generate(key_type).unwrap().request)
+    }
+
+    fn encoded(der: &[u8]) -> String {
+        STANDARD.encode(format!(
+            "-----BEGIN CERTIFICATE REQUEST-----\n{}\n-----END CERTIFICATE REQUEST-----\n",
+            STANDARD.encode(der)
+        ))
+    }
+
     fn request() -> String {
-        STANDARD.encode(
-            "-----BEGIN CERTIFICATE REQUEST-----\nAQID\n-----END CERTIFICATE REQUEST-----\n",
-        )
+        request_of(RequestKeyType::Ed25519)
     }
 
     fn csr() -> Value {
@@ -746,6 +812,77 @@ mod tests {
         for (name, object, expected) in cases {
             assert_eq!(create_errors(&object), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn the_request_is_signed_by_a_key_of_a_known_type() {
+        for key_type in RequestKeyType::ALL {
+            let mut object = with("/spec/request", json!(request_of(*key_type)));
+            put(&mut object, "/spec/usages", json!(["digital signature"]));
+            assert_eq!(create_errors(&object), [""; 0], "{key_type}");
+        }
+        let mut forged = generate(RequestKeyType::EcdsaP521).unwrap().request;
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        for (der, reason) in [
+            (
+                &forged[..],
+                "certificate request is not signed by its own key",
+            ),
+            (&[1, 2, 3][..], "malformed certificate request"),
+        ] {
+            let request = encoded(der);
+            assert_eq!(
+                create_errors(&with("/spec/request", json!(request))),
+                [format!(
+                    "spec.request: Invalid value: {request:?}: {reason}"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn a_document_that_reads_as_two_requests_is_refused() {
+        let pem = |text: &str| {
+            let request = STANDARD.encode(text);
+            create_errors(&with("/spec/request", json!(request)))
+        };
+        let block = |text: &str| String::from_utf8(STANDARD.decode(text).unwrap()).unwrap();
+        let (one, other) = (block(&request()), block(&request()));
+        assert_eq!(pem(&format!("subject: jane\n{one}")), [""; 0]);
+        assert_eq!(pem(&format!("{one}{other}")), [""; 0]);
+        let certificate = "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n";
+        assert_eq!(pem(&format!("{certificate}{one}")).len(), 1);
+        // One reader takes a block without a proper end for the first one, another does not.
+        let open = one.replace("-----END CERTIFICATE REQUEST", "-----END REQUEST");
+        assert_eq!(pem(&format!("{open}{other}")).len(), 1);
+    }
+
+    #[test]
+    fn an_ml_dsa_key_is_only_certified_for_signing() {
+        let mut object = with("/spec/request", json!(request_of(RequestKeyType::MlDsa65)));
+        put(&mut object, "/spec/usages", json!(["client auth"]));
+        assert_eq!(
+            create_errors(&object),
+            [
+                "spec.usages: Invalid value: [\"client auth\"]: When using ML-DSA keys, at least \
+                 one of [cert sign content commitment crl sign digital signature] usages are \
+                 required"
+            ]
+        );
+        put(
+            &mut object,
+            "/spec/usages",
+            json!(["digital signature", "key encipherment"]),
+        );
+        assert_eq!(
+            create_errors(&object),
+            [
+                "spec.usages[1]: Invalid value: \"key encipherment\": When using ML-DSA keys, the \
+                 usages [data encipherment decipher only encipher only key agreement key \
+                 encipherment] are not allowed"
+            ]
+        );
     }
 
     fn certificate_pem() -> String {

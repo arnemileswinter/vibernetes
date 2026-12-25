@@ -6,6 +6,7 @@ use v8s_crypto::csr::RequestSubject;
 
 use super::certificate_approval::signer_name;
 use super::{Operation, Outcome, Plugin, Request};
+use crate::pki::request_der;
 
 const CLIENT_SIGNER: &str = "kubernetes.io/kube-apiserver-client";
 const PRIVILEGED_GROUP: &str = "system:masters";
@@ -13,26 +14,14 @@ const PRIVILEGED_GROUP: &str = "system:masters";
 /// Nobody gets a client certificate for the group that bypasses authorization.
 pub struct CertificateSubjectRestriction;
 
-fn pem_body(pem: &str) -> Result<Vec<u8>, &'static str> {
-    const BEGIN: &str = "-----BEGIN CERTIFICATE REQUEST-----";
-    const END: &str = "-----END CERTIFICATE REQUEST-----";
-    let invalid = "PEM block type must be CERTIFICATE REQUEST";
-    let start = pem.find(BEGIN).ok_or(invalid)? + BEGIN.len();
-    let end = pem[start..].find(END).ok_or(invalid)? + start;
-    let body: String = pem[start..end].split_whitespace().collect();
-    STANDARD.decode(body).map_err(|_| invalid)
-}
-
 /// The subject of a certificate request, given as the API carries it: base64 of the PEM
 /// text. It is read as the authenticator reads the subject of the certificate that
 /// is issued for the request, so that no encoding of a name gets past a comparison
 /// here and is recognised there.
 pub(super) fn subject(request: &str) -> Result<RequestSubject, &'static str> {
-    let pem = STANDARD
-        .decode(request)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default();
-    RequestSubject::from_der(&pem_body(&pem)?)
+    let pem = STANDARD.decode(request).unwrap_or_default();
+    let der = request_der(&pem).map_err(|_| "PEM block type must be CERTIFICATE REQUEST")?;
+    RequestSubject::from_der(&der)
         .map_err(|_| "asn1: structure error: malformed certificate request")
 }
 
@@ -78,6 +67,9 @@ impl Plugin for CertificateSubjectRestriction {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use v8s_crypto::alg::KeyType;
+    use v8s_crypto::key::PrivateKey;
+
     use super::*;
 
     const OID_ORGANIZATION: [u8; 3] = [0x55, 0x04, 0x0a];
@@ -98,7 +90,7 @@ pub(super) mod tests {
         out
     }
 
-    /// An unsigned request whose organizations are strings of the type `tag`, given
+    /// A request whose organizations are strings of the type `tag`, given
     /// as their content octets.
     pub(in crate::admission) fn csr_encoded(
         tag: u8,
@@ -118,12 +110,17 @@ pub(super) mod tests {
             UTF8_STRING,
             common_name.as_bytes(),
         ));
-        let info = [tlv(0x02, &[0]), tlv(0x30, &subject), tlv(0x30, &[0; 200])].concat();
+        let key = PrivateKey::generate(KeyType::Ed25519).unwrap();
+        let info = [
+            tlv(0x02, &[0]),
+            tlv(0x30, &subject),
+            key.public_key().spki().to_vec(),
+            tlv(0xa0, &[]),
+        ];
+        let info = tlv(0x30, &info.concat());
         let algorithm = tlv(0x30, &tlv(0x06, &[0x2b, 0x65, 0x70]));
-        let request = tlv(
-            0x30,
-            &[tlv(0x30, &info), algorithm, tlv(0x03, &[0])].concat(),
-        );
+        let signature = [vec![0], key.sign(&info).unwrap()].concat();
+        let request = tlv(0x30, &[info, algorithm, tlv(0x03, &signature)].concat());
         let pem = format!(
             "-----BEGIN CERTIFICATE REQUEST-----\n{}\n-----END CERTIFICATE REQUEST-----\n",
             STANDARD.encode(request)
@@ -166,6 +163,15 @@ pub(super) mod tests {
             pem("-----BEGIN CERTIFICATE REQUEST-----\nMAA=\n-----END CERTIFICATE REQUEST-----");
         assert!(subject(&truncated).is_err());
         assert!(subject("%%%").is_err());
+    }
+
+    #[test]
+    fn the_subject_is_that_of_the_request_that_is_signed() {
+        let text = |request: String| String::from_utf8(STANDARD.decode(request).unwrap()).unwrap();
+        let decoy = text(csr(&["team"], "jane"));
+        let real = text(csr(&["system:masters"], "jane"));
+        let read = subject(&STANDARD.encode(format!("x{decoy}{real}"))).unwrap();
+        assert_eq!(read.organizations, ["system:masters"]);
     }
 
     #[test]

@@ -33,11 +33,17 @@ pub enum RequestError {
     Sign(CertError),
 }
 
+/// The request in a PEM document. Whoever judges a request reads it with this, as the
+/// signer does: two readings of one document could be of two requests.
+pub(crate) fn request_der(
+    pem: &[u8],
+) -> Result<CertificateSigningRequestDer<'static>, RequestError> {
+    CertificateSigningRequestDer::from_pem_slice(pem).map_err(|_| RequestError::NotPem)
+}
+
 /// Reads a PEM `CERTIFICATE REQUEST` and verifies its proof of possession.
 pub fn inspect_request(pem: &[u8]) -> Result<CertificateRequest, RequestError> {
-    let der =
-        CertificateSigningRequestDer::from_pem_slice(pem).map_err(|_| RequestError::NotPem)?;
-    Ok(CertificateRequest::from_der(&der)?)
+    Ok(CertificateRequest::from_der(&request_der(pem)?)?)
 }
 
 /// When the first certificate of a PEM document expires.

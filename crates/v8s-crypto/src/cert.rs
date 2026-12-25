@@ -371,7 +371,7 @@ impl CertificateAuthority {
         window.extend(der::encode_time(not_after).map_err(|_| CertError::Malformed)?);
         tbs.extend(der::encode(der::SEQUENCE, &window));
         tbs.extend_from_slice(request.subject());
-        tbs.extend_from_slice(request.public_key().spki());
+        tbs.extend_from_slice(request.spki());
         tbs.extend(der::encode(0xa3, &der::encode(der::SEQUENCE, &extensions)));
         let tbs = der::encode(der::SEQUENCE, &tbs);
 

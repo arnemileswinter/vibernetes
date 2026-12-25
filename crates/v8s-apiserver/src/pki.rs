@@ -45,6 +45,7 @@ use v8s_crypto::random;
 use v8s_crypto::secret::{self, SecretFileError};
 use v8s_metrics::{GaugeVec, Group};
 
+pub(crate) use self::request::request_der;
 pub use self::request::{RequestError, certificate_expiry, inspect_request};
 pub use v8s_crypto::cert::{CaPin, LeafSpec, Usage};
 pub use v8s_crypto::csr::CertificateRequest;

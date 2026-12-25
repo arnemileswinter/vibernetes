@@ -6,7 +6,6 @@ use rustls_pki_types::CertificateDer;
 use v8s_crypto::cert::{CertificateInfo, inspect};
 
 pub(super) const CERTIFICATE: &str = "CERTIFICATE";
-pub(super) const CERTIFICATE_REQUEST: &str = "CERTIFICATE REQUEST";
 
 const BEGIN: &str = "-----BEGIN ";
 const END: &str = "-----END ";

@@ -116,6 +116,13 @@ algorithms!(
     }
 );
 
+impl RequestKeyType {
+    #[must_use]
+    pub const fn is_ml_dsa(self) -> bool {
+        matches!(self, Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87)
+    }
+}
+
 algorithms!(
     /// TLS key exchange groups, identified by their IANA name.
     KeyExchange, "key exchange", {

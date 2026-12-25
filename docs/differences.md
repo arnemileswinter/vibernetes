@@ -98,8 +98,8 @@ meets that is not as in a kubeadm cluster:
 - cgroup v2 with the `cpu`, `memory` and `pids` controllers and the systemd
   cgroup driver are required: on another setup the node does not start.
 - Scheduler: one profile, `default-scheduler`; no extenders, no configuration.
-- CertificateSigningRequests with a P-521 key are refused; P-256, P-384,
-  Ed25519 and RSA-2048 keys are read.
+- CertificateSigningRequests with a P-224 key or an RSA key below 2048 bits
+  are refused when they are created.
 - aarch64 is built and not tested in a cluster.
 
 ## Admission

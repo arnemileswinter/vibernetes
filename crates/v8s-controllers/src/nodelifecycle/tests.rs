@@ -1,6 +1,7 @@
 use v8s_api::client::DeleteOptions;
 use v8s_api::client::fake::FakeClient;
 use v8s_api::time::MicroTime as ApiMicroTime;
+use v8s_metrics::{Format, parse, render};
 
 use super::*;
 use v8s_api::ident::ResourceScope;
@@ -880,4 +881,63 @@ async fn registration_unreachability_and_removal_are_recorded() {
         .map(|(t, r, m)| (t.as_str(), r.as_str(), m.as_str()))
         .collect();
     assert_eq!(recorded, expected);
+}
+
+/// The value of a series, with the zone it is of if it has one.
+fn metric(name: &str, zone: Option<&str>) -> Option<f64> {
+    let text = render(Format::Text, &[&metrics::METRICS]);
+    let key = zone.map(|zone| format!(":\0:{zone}"));
+    parse(&text)
+        .map(Result::unwrap)
+        .find(|sample| sample.name == name && sample.label("zone") == key.as_deref())
+        .map(|sample| sample.value)
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_state_of_each_zone_and_its_evictions_are_measured() {
+    let mut cluster = Cluster::start();
+    for (name, zone) in [
+        ("n1", "m1"),
+        ("n2", "m1"),
+        ("n3", "m1"),
+        ("n4", "m1"),
+        ("gone", "m2"),
+    ] {
+        let labels = json!({"topology.kubernetes.io/zone": zone});
+        cluster.node_with_labels(name, &labels).await;
+    }
+    cluster.kubelets(&["n1", "n2", "n3", "n4", "gone"]);
+    let measured = |zone: &str| {
+        [
+            "node_collector_zone_size",
+            "node_collector_unhealthy_nodes_in_zone",
+            "node_collector_zone_health",
+            "node_collector_evictions_total",
+        ]
+        .map(|name| metric(name, Some(zone)))
+    };
+    sleep(12).await;
+    assert_eq!(measured("m1"), [4.0, 0.0, 100.0, 0.0].map(Some));
+    assert_eq!(measured("m2"), [1.0, 0.0, 100.0, 0.0].map(Some));
+
+    cluster.set_ready("n1", "False").await;
+    let target = ResourceRef::cluster(NODES.clone(), "gone");
+    let options = DeleteOptions::default();
+    cluster.api.delete(&target, &options).await.unwrap();
+    sleep(11).await;
+    assert_eq!(measured("m1"), [4.0, 1.0, 75.0, 1.0].map(Some));
+    assert_eq!(measured("m2"), [0.0, 0.0, 100.0, 0.0].map(Some));
+
+    // Swapping one taint for the other is no other eviction.
+    cluster.set_ready("n1", "Unknown").await;
+    sleep(11).await;
+    assert_eq!(measured("m1"), [4.0, 1.0, 75.0, 1.0].map(Some));
+
+    for histogram in ["update_node_health", "update_all_nodes_health"] {
+        let name = format!("node_collector_{histogram}_duration_seconds_count");
+        assert!(
+            metric(&name, None).is_some_and(|count| count > 0.0),
+            "{name}"
+        );
+    }
 }

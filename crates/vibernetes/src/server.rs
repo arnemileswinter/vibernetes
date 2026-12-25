@@ -872,6 +872,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let database = (!options.ephemeral_store).then(|| dir.join("store.redb"));
     let mut metrics = Endpoint::new(registry.clone(), database);
     metrics.add(v8s_controllers::framework::metrics::METRICS);
+    metrics.add(v8s_controllers::nodelifecycle::metrics::METRICS);
     metrics.add(v8s_scheduler::metrics::METRICS);
     metrics.add(v8s_apiserver::pki::METRICS);
     // Set when the server is asked to stop: it is not ready from then on.

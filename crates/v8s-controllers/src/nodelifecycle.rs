@@ -23,8 +23,10 @@ use v8s_api::time::Time;
 use crate::framework::resource::{NODES, PODS};
 use crate::framework::{Clock, Context, EventRecorder, EventType, Informer, Owner, Shutdown};
 
+pub mod metrics;
 mod zones;
 
+use self::metrics::Timer;
 use self::zones::{Verdict, Zones, zone_key};
 
 static LEASES: GroupVersionResource =
@@ -635,6 +637,7 @@ impl NodeLifecycleController {
     }
 
     async fn monitor(&self, state: &mut State) {
+        let _timer = Timer::all_nodes();
         let nodes = self.nodes.list();
         let present: HashSet<&str> = nodes.iter().map(|n| &*n.meta.name).collect();
         let removed: Vec<Box<str>> = state
@@ -670,6 +673,7 @@ impl NodeLifecycleController {
                 );
                 self.mark_reachable(&mut state.zones, node).await;
             }
+            let _timer = Timer::node();
             let Some((observed, current)) = self.update_health(state, node).await else {
                 continue;
             };
@@ -913,9 +917,12 @@ impl NodeLifecycleController {
         let swapped = self
             .swap_taints(&name, &[(wanted, NO_EXECUTE)], &[(other, NO_EXECUTE)])
             .await;
-        if let Err(error) = swapped {
-            tracing::warn!(node = &*name, %error, "tainting node");
-            zones.retry(name, now);
+        match swapped {
+            Ok(()) => metrics::evicted(&zone_key(&node.meta.labels)),
+            Err(error) => {
+                tracing::warn!(node = &*name, %error, "tainting node");
+                zones.retry(name, now);
+            }
         }
     }
 
@@ -925,6 +932,7 @@ impl NodeLifecycleController {
         nodes: &[Object],
         ready: &HashMap<Box<str>, Vec<bool>>,
     ) {
+        state.zones.report(ready);
         match state.zones.judge(ready, &self.config, Instant::now()) {
             Verdict::Steady => {}
             // Nothing answers: more likely this controller is cut off than every node down.

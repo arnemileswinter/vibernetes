@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use v8s_api::meta::StringMap;
 
-use super::NodeLifecycleConfig;
+use super::{NodeLifecycleConfig, metrics};
 
 const ZONE_LABELS: [&str; 2] = [
     "failure-domain.beta.kubernetes.io/zone",
@@ -183,6 +183,8 @@ pub(super) struct Zones {
     by_key: BTreeMap<Box<str>, Zone>,
     /// The zone of each node.
     of_node: HashMap<Box<str>, Box<str>>,
+    /// The zones the metrics were last told of.
+    reported: Vec<Box<str>>,
     stopped: bool,
 }
 
@@ -195,9 +197,12 @@ impl Zones {
         }
         let new = before.is_none();
         self.remove(node);
-        self.by_key.entry(key.clone()).or_insert_with(|| Zone {
-            state: Disruption::Initial,
-            tainter: Tainter::new(rate, now),
+        self.by_key.entry(key.clone()).or_insert_with(|| {
+            metrics::zone_added(&key);
+            Zone {
+                state: Disruption::Initial,
+                tainter: Tainter::new(rate, now),
+            }
         });
         self.of_node.insert(node.into(), key);
         new
@@ -243,6 +248,21 @@ impl Zones {
         if let Some(tainter) = self.tainter(&node) {
             tainter.retry(node, at);
         }
+    }
+
+    /// Puts the size and the health of every zone into the metrics; one that is gone has
+    /// neither nodes nor trouble. `ready` is as for [`Self::judge`].
+    pub(super) fn report(&mut self, ready: &HashMap<Box<str>, Vec<bool>>) {
+        for (key, nodes) in ready {
+            let unhealthy = nodes.iter().filter(|ready| !**ready).count();
+            metrics::zone_seen(key, nodes.len(), unhealthy);
+        }
+        for key in self.reported.iter().chain(self.by_key.keys()) {
+            if !ready.contains_key(key) {
+                metrics::zone_seen(key, 0, 0);
+            }
+        }
+        self.reported = self.by_key.keys().cloned().collect();
     }
 
     /// Sets the rate of every zone by how many of its nodes are ready. `ready` holds the

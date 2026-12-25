@@ -4,7 +4,6 @@
 //!   and may add digital signature and key encipherment.
 //! - `kubernetes.io/kube-apiserver-client-kubelet`, `kubernetes.io/kubelet-serving`: the
 //!   shape of a kubelet's request.
-//! - `kubernetes.io/legacy-unknown`: anything.
 //!
 //! A certificate that says its holder is a node, whichever signer it is asked of and
 //! whoever approved it, is issued only for a key the node name belongs to: the key is
@@ -27,7 +26,7 @@ use v8s_api::client::{BoxFuture, Client};
 
 use crate::certificates::{
     self, FAILED, KUBE_APISERVER_CLIENT, KUBE_APISERVER_CLIENT_KUBELET, KUBELET_SERVING,
-    LEGACY_UNKNOWN, NODE_NETWORK_CLIENT, NodeIdentities, Pki, Refusal, Request, Verdict,
+    NODE_NETWORK_CLIENT, NodeIdentities, Pki, Refusal, Request, Verdict,
 };
 use crate::framework::resource::CERTIFICATE_SIGNING_REQUESTS;
 use crate::framework::{Clock, Context, Error, Informer, Reconciler, update_status};
@@ -58,7 +57,6 @@ fn validate(signer_name: &str, request: &Request, usages: &[String]) -> Option<R
             Some(certificates::validate_kubelet_client(request, usages))
         }
         KUBELET_SERVING => Some(certificates::validate_kubelet_serving(request, usages)),
-        LEGACY_UNKNOWN => Some(Ok(())),
         NODE_NETWORK_CLIENT => Some(certificates::validate_node_network_client(request, usages)),
         _ => None,
     }

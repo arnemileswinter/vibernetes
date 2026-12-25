@@ -24,7 +24,6 @@ use crate::podcertificaterequest_cleaner::PodCertificateRequestCleaner;
 pub const KUBE_APISERVER_CLIENT: &str = "kubernetes.io/kube-apiserver-client";
 pub const KUBE_APISERVER_CLIENT_KUBELET: &str = "kubernetes.io/kube-apiserver-client-kubelet";
 pub const KUBELET_SERVING: &str = "kubernetes.io/kubelet-serving";
-pub const LEGACY_UNKNOWN: &str = "kubernetes.io/legacy-unknown";
 /// Signs the client certificate of a node's network identity, `system:node-network:<node>`
 /// in `system:node-networks`: what the service proxy and the pod network of that node
 /// read the cluster with.
@@ -39,11 +38,10 @@ pub const APPROVED_SIGNERS: [&str; 3] = [
 ];
 /// The signers the signing controller issues for. The role of the certificate controller
 /// must allow `sign` for each.
-pub const SIGNED_SIGNERS: [&str; 5] = [
+pub const SIGNED_SIGNERS: [&str; 4] = [
     KUBE_APISERVER_CLIENT,
     KUBE_APISERVER_CLIENT_KUBELET,
     KUBELET_SERVING,
-    LEGACY_UNKNOWN,
     NODE_NETWORK_CLIENT,
 ];
 

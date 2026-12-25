@@ -91,11 +91,6 @@ async fn approved_requests_of_built_in_signers_are_signed() {
     };
     let mut serving = node_request("n1");
     serving.dns_names = vec!["n1".to_owned()];
-    let anything = Request {
-        common_name: "whatever".to_owned(),
-        uris: vec!["spiffe://x".to_owned()],
-        ..Request::default()
-    };
     let network = Request {
         common_name: "system:node-network:n1".to_owned(),
         organizations: vec!["system:node-networks".to_owned()],
@@ -111,12 +106,6 @@ async fn approved_requests_of_built_in_signers_are_signed() {
             CLIENT_USAGES,
         ),
         ("kubelet-serving", KUBELET_SERVING, &serving, SERVING_USAGES),
-        (
-            "legacy",
-            LEGACY_UNKNOWN,
-            &anything,
-            &["code signing", "any"][..],
-        ),
     ];
     for (name, signer, request, usages) in cases {
         let request = approved(csr(name, signer, "admin", &[], request, usages));
@@ -265,6 +254,14 @@ async fn everything_else_is_left_alone() {
         &node,
         CLIENT_USAGES,
     ));
+    let unknown = approved(csr(
+        "unknown",
+        "kubernetes.io/legacy-unknown",
+        "u",
+        &[],
+        &node,
+        CLIENT_USAGES,
+    ));
     let mut issued = approved(csr(
         "issued",
         KUBE_APISERVER_CLIENT_KUBELET,
@@ -274,7 +271,7 @@ async fn everything_else_is_left_alone() {
         CLIENT_USAGES,
     ));
     issued["status"]["certificate"] = json!("e30=");
-    for request in [&pending, &denied, &failed, &foreign, &issued] {
+    for request in [&pending, &denied, &failed, &foreign, &unknown, &issued] {
         h.create(&CERTIFICATE_SIGNING_REQUESTS, "", request).await;
     }
     let before = h.client.revision();
@@ -306,7 +303,7 @@ async fn a_node_name_is_signed_only_for_a_key_it_belongs_to() {
         ..node_request(node)
     };
     type Asked<'a> = &'a dyn Fn(&str) -> Request;
-    let kinds: [(&str, &str, Asked<'_>, _); 5] = [
+    let kinds: [(&str, &str, Asked<'_>, _); 4] = [
         (
             "kubelet",
             KUBE_APISERVER_CLIENT_KUBELET,
@@ -322,7 +319,6 @@ async fn a_node_name_is_signed_only_for_a_key_it_belongs_to() {
             &node_request,
             CLIENT_USAGES,
         ),
-        ("legacy", LEGACY_UNKNOWN, &node_request, CLIENT_USAGES),
     ];
     for (kind, signer, request, usages) in kinds {
         for node in ["free", "taken", "unreadable"] {

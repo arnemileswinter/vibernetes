@@ -203,6 +203,7 @@ async fn the_webhook_decides_and_its_answers_are_kept() {
             let authorization = decide(&webhook, &resource(&user, "get", "", "pods")).await;
             assert_eq!(authorization.decision, decision, "{name}");
             assert_eq!(authorization.reason, reason, "{name}");
+            assert_eq!(authorization.error, "", "{name}");
         }
     }
     let received = server.received();
@@ -257,6 +258,12 @@ async fn failures_mean_what_the_policy_says() {
         for _ in 0..2 {
             let authorization = decide(&webhook, &path(&jane, "get", "/")).await;
             assert_eq!(authorization.decision, policy);
+            assert_eq!(authorization.reason, "");
+            let error = format!(
+                "authorizer {:?} could not decide",
+                webhook.shared.settings.name
+            );
+            assert_eq!(authorization.error, error, "nothing of the cause");
         }
         assert_eq!(server.received().len(), 2, "failures are not kept");
 
@@ -270,6 +277,22 @@ async fn failures_mean_what_the_policy_says() {
         assert_eq!(authorization.decision, policy);
         assert_eq!(server.received().len(), 2, "it was not asked");
     }
+}
+
+#[tokio::test]
+async fn an_answer_that_says_both_is_a_refusal_with_an_error() {
+    let status = json!({"allowed": true, "denied": true, "reason": "torn"});
+    let server = Server::start(move |_| (200, review(&status))).await;
+    let webhook = WebhookAuthorizer::new(settings(Decision::NoOpinion), server.remote("/"));
+    let jane = user("jane", &[]);
+    assert_eq!(
+        decide(&webhook, &path(&jane, "get", "/")).await,
+        Authorization {
+            decision: Decision::Deny,
+            reason: "torn".to_owned(),
+            error: "webhook subject access review returned both allow and deny response".to_owned(),
+        }
+    );
 }
 
 #[tokio::test]

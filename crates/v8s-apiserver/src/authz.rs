@@ -3,6 +3,8 @@
 //! Authorizers are asked in order. The first to allow or deny decides; when
 //! none has an opinion the request is denied.
 
+use std::borrow::Cow;
+
 use crate::authn::UserInfo;
 use crate::request_info::RequestInfo;
 
@@ -65,6 +67,9 @@ pub enum Decision {
 pub struct Authorization {
     pub decision: Decision,
     pub reason: String,
+    /// What went wrong on the way to the decision, in words that anybody may read; empty
+    /// if nothing did.
+    pub error: String,
 }
 
 impl Authorization {
@@ -72,6 +77,7 @@ impl Authorization {
         Self {
             decision: Decision::Allow,
             reason: reason.into(),
+            error: String::new(),
         }
     }
 
@@ -79,17 +85,57 @@ impl Authorization {
         Self {
             decision: Decision::NoOpinion,
             reason: reason.into(),
+            error: String::new(),
         }
     }
 
     pub fn is_allowed(&self) -> bool {
         self.decision == Decision::Allow
     }
+
+    /// The reason and what went wrong, for a refusal that has one text for both.
+    pub fn explanation(&self) -> Cow<'_, str> {
+        match (self.reason.as_str(), self.error.as_str()) {
+            (reason, "") => reason.into(),
+            ("", error) => error.into(),
+            (reason, error) => format!("{reason}: {error}").into(),
+        }
+    }
 }
 
 pub trait Authorizer: Send + Sync {
     /// An authorizer that cannot reach the state it decides on has no opinion.
     fn authorize(&self, attributes: &Attributes<'_>) -> Authorization;
+}
+
+/// What authorizers without an opinion had to say.
+#[derive(Debug, Default)]
+pub(crate) struct Undecided {
+    reasons: Vec<String>,
+    errors: Vec<String>,
+}
+
+impl Undecided {
+    pub fn add(&mut self, authorization: Authorization) {
+        let Authorization { reason, error, .. } = authorization;
+        if !reason.is_empty() {
+            self.reasons.push(reason);
+        }
+        if !error.is_empty() && !self.errors.contains(&error) {
+            self.errors.push(error);
+        }
+    }
+
+    pub fn into_authorization(self) -> Authorization {
+        Authorization {
+            error: match &self.errors[..] {
+                [one] => one.clone(),
+                [] => String::new(),
+                many => format!("[{}]", many.join(", ")),
+            },
+            ..Authorization::no_opinion(self.reasons.join("\n"))
+        }
+    }
 }
 
 /// Authorizers in order; the first that allows or denies decides.
@@ -105,17 +151,15 @@ impl Union {
 
 impl Authorizer for Union {
     fn authorize(&self, attributes: &Attributes<'_>) -> Authorization {
-        let mut reasons = Vec::new();
+        let mut undecided = Undecided::default();
         for authorizer in &self.authorizers {
             let authorization = authorizer.authorize(attributes);
             if authorization.decision != Decision::NoOpinion {
                 return authorization;
             }
-            if !authorization.reason.is_empty() {
-                reasons.push(authorization.reason);
-            }
+            undecided.add(authorization);
         }
-        Authorization::no_opinion(reasons.join("\n"))
+        undecided.into_authorization()
     }
 }
 
@@ -226,6 +270,7 @@ mod tests {
             Authorization {
                 decision: self.0,
                 reason: self.1.to_owned(),
+                error: String::new(),
             }
         }
     }
@@ -269,6 +314,45 @@ mod tests {
             ]),
             Authorization::no_opinion("a\nc")
         );
+    }
+
+    #[test]
+    fn errors_of_undecided_authorizers_are_told_once() {
+        let failed = |error: &str| Authorization {
+            error: error.to_owned(),
+            ..Authorization::no_opinion("")
+        };
+        for (errors, expected) in [
+            (&["", ""][..], ""),
+            (&["a", ""], "a"),
+            (&["a", "a"], "a"),
+            (&["a", "b"], "[a, b]"),
+        ] {
+            let mut undecided = Undecided::default();
+            undecided.add(Authorization::no_opinion("why"));
+            for error in errors {
+                undecided.add(failed(error));
+            }
+            let authorization = undecided.into_authorization();
+            assert_eq!(authorization.reason, "why");
+            assert_eq!(authorization.error, expected);
+        }
+    }
+
+    #[test]
+    fn an_explanation_has_reason_and_error() {
+        for (reason, error, expected) in [
+            ("", "", ""),
+            ("r", "", "r"),
+            ("", "e", "e"),
+            ("r", "e", "r: e"),
+        ] {
+            let authorization = Authorization {
+                error: error.to_owned(),
+                ..Authorization::no_opinion(reason)
+            };
+            assert_eq!(authorization.explanation(), expected);
+        }
     }
 
     #[test]

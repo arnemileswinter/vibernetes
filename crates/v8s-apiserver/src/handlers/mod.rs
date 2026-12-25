@@ -1014,7 +1014,7 @@ impl Api {
                 } else {
                     GroupResource::new("", "")
                 };
-                let message = forbidden_message(&attributes, &authorization.reason);
+                let message = forbidden_message(&attributes, &authorization.explanation());
                 Some(Status::forbidden(&resource, &info.name, message))
             }
             Err(status) => Some(status.clone()),

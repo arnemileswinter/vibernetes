@@ -325,6 +325,7 @@ impl Authorizer for Fixed {
         Authorization {
             decision: self.0,
             reason: String::new(),
+            error: String::new(),
         }
     }
 }

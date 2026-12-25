@@ -156,6 +156,9 @@ None of this is on unless configured
   allow what RBAC does not, and with `failurePolicy: NoOpinion` its failure
   passes the decision on to the next authorizer. That a webhook was not asked
   because too many calls are waiting is no such failure: the request is denied.
+  Whoever is refused, or asks with an access review (`evaluationError`), is told
+  which authorizer failed; why is in the server's log only, where upstream
+  passes the error on.
   `system:masters` stays ahead of every configured authorizer. Reloading cannot
   take `Node` or `RBAC` out.
 - Webhooks and issuers are reached over TLS 1.3 only, and redirects are not

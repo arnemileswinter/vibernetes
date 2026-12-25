@@ -70,19 +70,39 @@ fn label_term(key: &str, operator: &str, values: &[&str]) -> Option<String> {
     same.then_some(term)
 }
 
-/// A selector of the review as the raw string a request would carry. A requirement that no
-/// request can make is left out, as upstream: what is decided on is then the wider request.
+/// A selector as authorizers get it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Narrowing {
+    raw: String,
+    /// How much of the selector was left out, if any of it was.
+    ignored: Option<&'static str>,
+}
+
+/// A selector of the review as the raw string a request would carry. What no request can
+/// say is left out, as upstream: what is decided on is then the wider request.
 fn selector(
     attributes: &Value,
     name: &str,
     term: impl Fn(&str, &str, &[&str]) -> Option<String>,
-) -> String {
+    parses: impl Fn(&str) -> bool,
+) -> Narrowing {
     let Some(selector) = attributes.get(name) else {
-        return String::new();
+        return Narrowing::default();
     };
     let requirements = selector.get("requirements").and_then(Value::as_array);
     let Some(requirements) = requirements.filter(|all| !all.is_empty()) else {
-        return text(selector, "/rawSelector").to_owned();
+        let raw = text(selector, "/rawSelector");
+        return if raw.is_empty() || parses(raw) {
+            Narrowing {
+                raw: raw.to_owned(),
+                ignored: None,
+            }
+        } else {
+            Narrowing {
+                raw: String::new(),
+                ignored: Some("ignored"),
+            }
+        };
     };
     let terms: Vec<String> = requirements
         .iter()
@@ -98,7 +118,14 @@ fn selector(
             term(text(requirement, "/key"), operator, &values)
         })
         .collect();
-    terms.join(",")
+    Narrowing {
+        raw: terms.join(","),
+        ignored: match terms.len() {
+            0 => Some("ignored"),
+            kept if kept < requirements.len() => Some("partially ignored"),
+            _ => None,
+        },
+    }
 }
 
 /// Checks that the spec asks about exactly one of a resource and a path. The options that
@@ -139,9 +166,24 @@ pub(super) fn spec_errors(kind: &str, object: &mut Value) -> Result<(), Status> 
 pub(super) fn decide(authorizer: &dyn Authorizer, user: &UserInfo, object: &mut Value) {
     let spec = object.get("spec").cloned().unwrap_or_default();
     let (field_selector, label_selector);
+    let mut errors = Vec::new();
     let attributes = if let Some(resource) = spec.get("resourceAttributes") {
-        field_selector = selector(resource, "fieldSelector", field_term);
-        label_selector = selector(resource, "labelSelector", label_term);
+        field_selector = selector(resource, "fieldSelector", field_term, |raw| {
+            FieldSelector::parse(raw).is_ok()
+        });
+        label_selector = selector(resource, "labelSelector", label_term, |raw| {
+            Selector::parse(raw).is_ok()
+        });
+        for (name, narrowing) in [
+            ("fieldSelector", &field_selector),
+            ("labelSelector", &label_selector),
+        ] {
+            if let Some(ignored) = narrowing.ignored {
+                errors.push(format!(
+                    "spec.resourceAttributes.{name} {ignored} due to parse error"
+                ));
+            }
+        }
         Attributes {
             user,
             verb: text(resource, "/verb"),
@@ -153,8 +195,8 @@ pub(super) fn decide(authorizer: &dyn Authorizer, user: &UserInfo, object: &mut 
             resource: text(resource, "/resource"),
             subresource: text(resource, "/subresource"),
             name: text(resource, "/name"),
-            field_selector: &field_selector,
-            label_selector: &label_selector,
+            field_selector: &field_selector.raw,
+            label_selector: &label_selector.raw,
         }
     } else {
         Attributes {
@@ -179,6 +221,12 @@ pub(super) fn decide(authorizer: &dyn Authorizer, user: &UserInfo, object: &mut 
     }
     if !authorization.reason.is_empty() {
         status["reason"] = authorization.reason.into();
+    }
+    if !authorization.error.is_empty() {
+        errors.insert(0, authorization.error);
+    }
+    if !errors.is_empty() {
+        status["evaluationError"] = errors.join("; ").into();
     }
     object["status"] = status;
 }
@@ -249,6 +297,7 @@ impl Strategy for SubjectAccessReview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authz::Authorization;
 
     fn requirement(key: &str, operator: &str, values: &[&str]) -> Value {
         json!({"key": key, "operator": operator, "values": values})
@@ -258,7 +307,7 @@ mod tests {
     fn a_value_stays_a_value() {
         let fields = |requirements: &[Value]| {
             let attributes = json!({"fieldSelector": {"requirements": requirements}});
-            selector(&attributes, "fieldSelector", field_term)
+            selector(&attributes, "fieldSelector", field_term, |_| true).raw
         };
         let node = "n1,metadata.name=x";
         let raw = fields(&[
@@ -285,7 +334,7 @@ mod tests {
     fn a_label_requirement_is_one_term() {
         let labels = |requirements: &[Value]| {
             let attributes = json!({"labelSelector": {"requirements": requirements}});
-            selector(&attributes, "labelSelector", label_term)
+            selector(&attributes, "labelSelector", label_term, |_| true).raw
         };
         let raw = labels(&[
             requirement("a", "In", &["x", "y"]),
@@ -313,9 +362,104 @@ mod tests {
             "rawSelector": "",
             "requirements": [requirement("a", "In", &["b"])],
         }});
-        assert_eq!(selector(&attributes, "fieldSelector", field_term), "a=b");
+        assert_eq!(
+            selector(&attributes, "fieldSelector", field_term, |_| true).raw,
+            "a=b"
+        );
         let attributes = json!({"fieldSelector": {"rawSelector": "a!=b"}});
-        assert_eq!(selector(&attributes, "fieldSelector", field_term), "a!=b");
+        assert_eq!(
+            selector(&attributes, "fieldSelector", field_term, |_| true).raw,
+            "a!=b"
+        );
+    }
+
+    struct Answers(Decision, &'static str, &'static str);
+
+    impl Authorizer for Answers {
+        fn authorize(&self, _: &Attributes<'_>) -> Authorization {
+            Authorization {
+                decision: self.0,
+                reason: self.1.to_owned(),
+                error: self.2.to_owned(),
+            }
+        }
+    }
+
+    fn status(authorizer: &Answers, resource: &Value) -> Value {
+        let mut review = json!({"spec": {"user": "bob", "resourceAttributes": resource}});
+        decide(authorizer, &UserInfo::default(), &mut review);
+        review["status"].take()
+    }
+
+    #[test]
+    fn evaluation_errors_as_upstream() {
+        use Decision::{Allow, Deny, NoOpinion};
+        let fields = "spec.resourceAttributes.fieldSelector ignored due to parse error";
+        let labels = "spec.resourceAttributes.labelSelector ignored due to parse error";
+        let both = json!({
+            "fieldSelector": {"rawSelector": "key in value"},
+            "labelSelector": {"rawSelector": "&"},
+        });
+        assert_eq!(
+            status(&Answers(NoOpinion, "myreason", "myerror"), &json!({})),
+            json!({"allowed": false, "reason": "myreason", "evaluationError": "myerror"})
+        );
+        assert_eq!(
+            status(&Answers(Allow, "allowed", ""), &json!({})),
+            json!({"allowed": true, "reason": "allowed"})
+        );
+        assert_eq!(
+            status(
+                &Answers(Deny, "", ""),
+                &json!({
+                    "fieldSelector": {"rawSelector": "foo=bar"},
+                    "labelSelector": {"rawSelector": "key=value"},
+                })
+            ),
+            json!({"allowed": false, "denied": true})
+        );
+        assert_eq!(
+            status(&Answers(Deny, "", ""), &both),
+            json!({
+                "allowed": false,
+                "denied": true,
+                "evaluationError": format!("{fields}; {labels}"),
+            })
+        );
+        assert_eq!(
+            status(&Answers(NoOpinion, "", "myerror"), &both)["evaluationError"],
+            format!("myerror; {fields}; {labels}")
+        );
+    }
+
+    #[test]
+    fn a_selector_that_is_read_in_part_is_ignored_in_part() {
+        let (good, bad) = (
+            requirement("a", "In", &["b"]),
+            requirement("a", "Near", &["b"]),
+        );
+        for (requirements, expected) in [
+            (vec![&good], None),
+            (vec![&good, &bad], Some("partially ignored")),
+            (vec![&bad], Some("ignored")),
+        ] {
+            let resource = json!({
+                "fieldSelector": {"requirements": requirements},
+                "labelSelector": {"requirements": requirements},
+            });
+            let status = status(&Answers(Decision::Allow, "", ""), &resource);
+            let expected = expected.map(|ignored| {
+                let text = |name: &str| {
+                    format!("spec.resourceAttributes.{name} {ignored} due to parse error")
+                };
+                json!(format!(
+                    "{}; {}",
+                    text("fieldSelector"),
+                    text("labelSelector")
+                ))
+            });
+            assert_eq!(status.get("evaluationError"), expected.as_ref());
+        }
     }
 }
 

@@ -221,7 +221,7 @@ impl Check<'_> {
         if authorization.is_allowed() {
             Ok(())
         } else {
-            Err(refused(attributes, &authorization.reason))
+            Err(refused(attributes, &authorization.explanation()))
         }
     }
 

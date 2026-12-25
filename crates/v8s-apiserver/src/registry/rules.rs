@@ -17,7 +17,7 @@ use crate::authz::bootstrap_policy::Policy;
 use crate::authz::configuration::Link;
 use crate::authz::node::NodeAuthorizer;
 use crate::authz::rbac::{Binding, PolicyRule, Rbac, RoleRef, RuleSource, Subject};
-use crate::authz::{Attributes, Authorization, Authorizer, Decision, PrivilegedGroup};
+use crate::authz::{Attributes, Authorization, Authorizer, Decision, PrivilegedGroup, Undecided};
 
 const PREFIX: &str = "/rbac.authorization.k8s.io/";
 
@@ -206,7 +206,7 @@ impl Authorizer for RegistryAuthorizer {
             return privileged;
         }
         let chain = self.registry.authorizers();
-        let mut reasons = Vec::new();
+        let mut undecided = Undecided::default();
         for link in chain.iter() {
             let authorization = match link {
                 Link::Node => self.node.authorize(attributes),
@@ -217,10 +217,8 @@ impl Authorizer for RegistryAuthorizer {
             if authorization.decision != Decision::NoOpinion {
                 return authorization;
             }
-            if !authorization.reason.is_empty() {
-                reasons.push(authorization.reason);
-            }
+            undecided.add(authorization);
         }
-        Authorization::no_opinion(reasons.join("\n"))
+        undecided.into_authorization()
     }
 }

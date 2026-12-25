@@ -36,6 +36,7 @@ impl<F: Fn(&Attributes<'_>) -> bool + Send + Sync> Authorizer for Permissions<F>
                 Decision::NoOpinion
             },
             reason: "deny by default".to_owned(),
+            error: String::new(),
         }
     }
 }

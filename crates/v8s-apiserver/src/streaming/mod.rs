@@ -548,7 +548,7 @@ impl Streaming {
                         return Err(Status::forbidden(
                             &GroupResource::new("", "nodes"),
                             &info.name,
-                            forbidden_message(&attributes, &authorization.reason),
+                            forbidden_message(&attributes, &authorization.explanation()),
                         ));
                     }
                 }
@@ -570,7 +570,7 @@ impl Streaming {
                     return Err(Status::forbidden(
                         &GroupResource::new("", "pods"),
                         &info.name,
-                        forbidden_message(&attributes, &authorization.reason),
+                        forbidden_message(&attributes, &authorization.explanation()),
                     ));
                 }
                 self.session(info, query)?

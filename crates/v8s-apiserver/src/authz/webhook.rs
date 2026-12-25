@@ -267,6 +267,8 @@ fn wire_spec(spec: Value, version: ReviewVersion) -> Value {
 struct Answer {
     decision: Decision,
     reason: String,
+    /// What is wrong with an answer that decides nevertheless.
+    error: &'static str,
 }
 
 /// Reads the review a webhook returned. An answer that says two things at once is a
@@ -306,9 +308,15 @@ fn answer(body: &[u8], version: ReviewVersion) -> Result<Answer, String> {
         (false, false) => Decision::NoOpinion,
     };
     let reason = status.get("reason").and_then(Value::as_str).unwrap_or("");
+    let error = if allowed && denied {
+        "webhook subject access review returned both allow and deny response"
+    } else {
+        ""
+    };
     Ok(Answer {
         decision,
         reason: reason.to_owned(),
+        error,
     })
 }
 
@@ -383,6 +391,8 @@ impl WebhookAuthorizer {
         }
     }
 
+    /// The log gets the error. The caller is told only which authorizer failed: the error
+    /// can name hosts and quote what they answered.
     fn failed(&self, error: &str) -> Authorization {
         let Settings {
             name, on_failure, ..
@@ -390,7 +400,8 @@ impl WebhookAuthorizer {
         tracing::error!(authorizer = name, error, "an authorization webhook failed");
         Authorization {
             decision: *on_failure,
-            reason: format!("authorizer {name:?} could not decide"),
+            reason: String::new(),
+            error: format!("authorizer {name:?} could not decide"),
         }
     }
 }
@@ -412,7 +423,11 @@ impl Authorizer for WebhookAuthorizer {
             })
         });
         match answer {
-            Some(Ok(Answer { decision, reason })) => Authorization { decision, reason },
+            Some(Ok(answer)) => Authorization {
+                decision: answer.decision,
+                reason: answer.reason,
+                error: answer.error.to_owned(),
+            },
             Some(Err(Unanswered::Failed(error))) => self.failed(&error),
             // The policy is about failures of the webhook. This is none, and whoever
             // fills the queue must not get a decision without it.
@@ -424,13 +439,15 @@ impl Authorizer for WebhookAuthorizer {
                 );
                 Authorization {
                     decision: Decision::Deny,
-                    reason: format!("authorizer {name:?} is overloaded"),
+                    reason: String::new(),
+                    error: format!("authorizer {name:?} is overloaded"),
                 }
             }
             // Not an answer yet; see `settle`.
             None => Authorization {
                 decision: Decision::Deny,
-                reason: format!("authorizer {:?} was not asked", settings.name),
+                reason: String::new(),
+                error: format!("authorizer {:?} was not asked", settings.name),
             },
         }
     }

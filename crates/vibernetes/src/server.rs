@@ -27,6 +27,7 @@ use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
 use v8s_apiserver::openapi::OpenApi;
 use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, LEAF_LIFETIME, Pki, PkiConfig, write_private};
+use v8s_apiserver::registry::strategy::admissionregistration::set_expression_check;
 use v8s_apiserver::registry::{Registry, ServiceNetwork, Tokens};
 use v8s_apiserver::resource_metrics::{Kubelets, ResourceMetrics};
 use v8s_apiserver::sealer::KeyringSealer;
@@ -453,6 +454,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let image = (!options.disable_coredns).then_some(options.coredns_image.as_str());
     let addons = InProcess::new(registry.clone(), "system:vibernetes-server");
     cluster_dns::deploy(&addons, &dns, image).await?;
+    set_expression_check(v8s_apiserver::admission::check_expression);
     registry.set_admission(Arc::new(admission::chain(&registry)));
 
     let listener =

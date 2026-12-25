@@ -47,16 +47,8 @@ const PLUGIN_SERVICES: [Service; 2] = [
     },
 ];
 
-const HEALTH_SERVICES: [Service; 2] = [
-    Service {
-        announced: "v1.DRAResourceHealth",
-        grpc: "v1.DRAResourceHealth",
-    },
-    Service {
-        announced: "v1alpha1.DRAResourceHealth",
-        grpc: "v1alpha1.DRAResourceHealth",
-    },
-];
+/// Announced under its gRPC name.
+const HEALTH_SERVICE: &str = "v1.DRAResourceHealth";
 
 /// One socket of a driver.
 #[derive(Debug, Clone)]
@@ -239,10 +231,8 @@ fn choose_services(
                 "none of services supported by the plugin ({announced:?}) are supported by the kubelet ({ours:?})"
             ))
         })?;
-    let health = HEALTH_SERVICES
-        .iter()
-        .find(|s| announced.iter().any(|name| name == s.announced));
-    Ok((service.grpc, health.map(|s| s.grpc)))
+    let reports_health = announced.iter().any(|name| name == HEALTH_SERVICE);
+    Ok((service.grpc, reports_health.then_some(HEALTH_SERVICE)))
 }
 
 impl Plugins {
@@ -415,17 +405,12 @@ mod tests {
             Ok((v1beta1, None))
         );
         assert_eq!(
-            choose(&["v1.DRAPlugin", "v1alpha1.DRAResourceHealth"]),
-            Ok((v1, Some("v1alpha1.DRAResourceHealth")))
-        );
-        // The agent's order decides between the health services.
-        assert_eq!(
-            choose(&[
-                "v1alpha1.DRAResourceHealth",
-                "v1.DRAResourceHealth",
-                "v1.DRAPlugin"
-            ]),
+            choose(&["v1.DRAPlugin", "v1.DRAResourceHealth"]),
             Ok((v1, Some("v1.DRAResourceHealth")))
+        );
+        assert_eq!(
+            choose(&["v1.DRAPlugin", "v1alpha1.DRAResourceHealth"]),
+            Ok((v1, None))
         );
         assert_eq!(choose(&["unknown", "v1.DRAPlugin"]), Ok((v1, None)));
         let empty = choose(&[]).unwrap_err();

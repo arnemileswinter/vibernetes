@@ -65,11 +65,6 @@ mod proto {
         pub(crate) mod v1 {
             tonic::include_proto!("v1");
         }
-
-        #[cfg(test)]
-        pub(crate) mod v1alpha1 {
-            tonic::include_proto!("v1alpha1");
-        }
     }
 }
 

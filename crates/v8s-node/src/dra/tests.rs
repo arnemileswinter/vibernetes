@@ -20,9 +20,6 @@ use v8s_api::client::fake::FakeClient;
 use super::proto::health::v1::dra_resource_health_server::{
     DraResourceHealth, DraResourceHealthServer,
 };
-use super::proto::health::v1alpha1::dra_resource_health_server::{
-    DraResourceHealth as AlphaHealth, DraResourceHealthServer as AlphaHealthServer,
-};
 use super::proto::v1::dra_plugin_server::{DraPlugin, DraPluginServer};
 use super::proto::v1beta1::dra_plugin_server::{
     DraPlugin as BetaPlugin, DraPluginServer as BetaPluginServer,
@@ -56,18 +53,6 @@ impl Stream for HealthStream {
 
     fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.0.poll_recv(context).map(|report| report.map(Ok))
-    }
-}
-
-struct AlphaHealthStream(HealthStream);
-
-impl Stream for AlphaHealthStream {
-    type Item = Result<health_proto::v1alpha1::NodeWatchResourcesResponse, Status>;
-
-    fn poll_next(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.0)
-            .poll_next(context)
-            .map(|report| report.map(|report| report.map(|report| recode(&report))))
     }
 }
 
@@ -253,21 +238,6 @@ impl DraResourceHealth for FakePlugin {
 }
 
 #[tonic::async_trait]
-impl AlphaHealth for FakePlugin {
-    type NodeWatchResourcesStream = AlphaHealthStream;
-
-    async fn node_watch_resources(
-        &self,
-        _: Request<health_proto::v1alpha1::NodeWatchResourcesRequest>,
-    ) -> Answer<AlphaHealthStream> {
-        self.beta_calls.fetch_add(1, Ordering::Relaxed);
-        self.open_health_stream()
-            .map(AlphaHealthStream)
-            .map(Response::new)
-    }
-}
-
-#[tonic::async_trait]
 impl Registration for FakePlugin {
     async fn get_info(
         &self,
@@ -301,20 +271,18 @@ fn serve(socket: &Path, plugin: Arc<FakePlugin>) -> tokio::task::JoinHandle<()> 
         announced("v1.DRAPlugin"),
         announced("v1beta1.DRAPlugin"),
         announced("v1.DRAResourceHealth"),
-        announced("v1alpha1.DRAResourceHealth"),
     );
     let services = (
         DraPluginServer::from_arc(plugin.clone()),
         BetaPluginServer::from_arc(plugin.clone()),
         DraResourceHealthServer::from_arc(plugin.clone()),
-        AlphaHealthServer::from_arc(plugin.clone()),
         RegistrationServer::from_arc(plugin),
     );
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let services = services.clone();
             let service = hyper::service::service_fn(move |request: hyper::Request<Incoming>| {
-                let (mut v1, mut beta, mut health, mut alpha, mut registration) = services.clone();
+                let (mut v1, mut beta, mut health, mut registration) = services.clone();
                 async move {
                     let path = request.uri().path().to_owned();
                     let is = |service: &str| path.starts_with(&format!("/{service}/"));
@@ -324,8 +292,6 @@ fn serve(socket: &Path, plugin: Arc<FakePlugin>) -> tokio::task::JoinHandle<()> 
                         beta.call(request).await
                     } else if served.2 && is("v1.DRAResourceHealth") {
                         health.call(request).await
-                    } else if served.3 && is("v1alpha1.DRAResourceHealth") {
-                        alpha.call(request).await
                     } else {
                         // Answers every other service with "unimplemented".
                         registration.call(request).await
@@ -1231,11 +1197,12 @@ fn status_of(node: &Node, pod: &Pod) -> Value {
     statuses[0]["allocatedResourcesStatus"].clone()
 }
 
-async fn health_shows_in_the_status(versions: &[&str]) -> Arc<FakePlugin> {
+#[tokio::test]
+async fn device_health_shows_in_the_pod_status() {
     let mut node = Node::new();
     let (pokes, mut poked) = mpsc::channel(8);
     node.dra.poke_pods_through(pokes);
-    let plugin = FakePlugin::new(DRIVER, versions);
+    let plugin = FakePlugin::new(DRIVER, &["v1.DRAPlugin", "v1.DRAResourceHealth"]);
     let reports = plugin.health();
     let socket = node.root.join("plugins").join("health.sock");
     node.servers.push(serve(&socket, plugin.clone()));
@@ -1346,19 +1313,6 @@ async fn health_shows_in_the_status(versions: &[&str]) -> Arc<FakePlugin> {
         async || status_of(&node, &pod)[0]["resources"][1]["health"] == "Unknown",
     )
     .await;
-    plugin
-}
-
-#[tokio::test]
-async fn device_health_shows_in_the_pod_status() {
-    let plugin = health_shows_in_the_status(&["v1.DRAPlugin", "v1.DRAResourceHealth"]).await;
-    assert_eq!(plugin.beta_calls.load(Ordering::Relaxed), 0);
-}
-
-#[tokio::test]
-async fn device_health_is_read_from_the_older_service_too() {
-    let plugin = health_shows_in_the_status(&["v1.DRAPlugin", "v1alpha1.DRAResourceHealth"]).await;
-    assert!(plugin.beta_calls.load(Ordering::Relaxed) >= 1);
 }
 
 #[tokio::test]

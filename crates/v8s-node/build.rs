@@ -34,7 +34,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "dra/v1/api.proto",
         "dra/v1beta1/api.proto",
         "dra-health/v1/api.proto",
-        "dra-health/v1alpha1/api.proto",
     ]
     .map(|file| format!("{KUBELET}/{file}"));
     for file in &dra {

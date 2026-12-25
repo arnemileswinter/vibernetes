@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use v8s_api::quantity::Quantity;
 
-use super::{MAX_NODE_SCORE, Plugin, Rejection};
+use super::{MAX_CUSTOM_SCORE, Plugin, Rejection, shape_score};
 use crate::model::{NodeInfo, PodInfo};
 use crate::volumes::{Capacity, Claim, Settled, Volume, Volumes};
 

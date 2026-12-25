@@ -84,7 +84,7 @@ fn crash_child() {
     let mut log = Redb::open(&Path::new(&dir).join("log.redb")).unwrap();
     let (mut term, mut last) = verify(&mut log, None);
     let mut floor = log.load().unwrap().floor.index;
-    for generation in 1.. {
+    for generation in 1..=u64::MAX {
         let mut save = Save {
             generation,
             ..Save::default()
@@ -303,7 +303,7 @@ fn damage_is_reported_and_never_returned_as_data() {
                 }
             }
             Err(StorageError::Corrupt(_) | StorageError::Engine(_) | StorageError::Format) => {
-                detected += 1
+                detected += 1;
             }
         }
     }

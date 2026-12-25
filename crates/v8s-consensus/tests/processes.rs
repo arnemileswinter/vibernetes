@@ -183,7 +183,7 @@ fn server_process() {
             .unwrap();
         let _listening = net.listen(node.clone());
         let mut leadership = node.leadership();
-        for sequence in 0u64.. {
+        for sequence in 0..=u64::MAX {
             if leadership.wait_for(|l| l.is_leader).await.is_err() {
                 break;
             }

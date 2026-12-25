@@ -16,6 +16,7 @@ use super::legacy_token::{self, TokenSecret};
 use super::{
     AuthnError, CREDENTIAL_ID_KEY, LookupError, Reviewed, TokenAuthenticator, UserInfo, jwt,
 };
+use crate::remarks;
 
 pub const OPENID_CONFIGURATION_PATH: &str = "/.well-known/openid-configuration";
 pub const JWKS_PATH: &str = "/openid/v1/jwks";
@@ -416,6 +417,15 @@ impl<L: ServiceAccountLookup> TokenVerifier<L> {
         }
         let now = unix(now);
         let (user, stale_seconds) = self.validate(&claims, token, now)?;
+        if let Some(seconds) = stale_seconds {
+            remarks::annotate(
+                "authentication.k8s.io/stale-token",
+                &format!(
+                    "subject: {}, seconds after warning threshold: {seconds}",
+                    claims.sub
+                ),
+            );
+        }
         Ok(Some(Verified {
             user,
             audiences: matched,
@@ -1214,6 +1224,26 @@ mod tests {
         };
         assert_eq!(verify(NOW + 100), None);
         assert_eq!(verify(NOW + 130), Some(30));
+    }
+
+    #[tokio::test]
+    async fn use_of_a_stale_token_is_noted_for_the_audit_log() {
+        let fixture = Fixture::new();
+        let token = fixture.token(&Binding::None, &["api"], 100);
+        let verifier = fixture.verifier(account());
+        for (now, noted) in [(NOW + 100, None), (NOW + 130, Some(30))] {
+            let using = async {
+                let user = verifier.authenticate_token(&token, at(now)).unwrap();
+                (user.unwrap().name, remarks::annotations())
+            };
+            let ((subject, notes), _) = remarks::collect(using).await;
+            let expected = noted.map(|seconds| {
+                let text =
+                    format!("subject: {subject}, seconds after warning threshold: {seconds}");
+                ("authentication.k8s.io/stale-token".to_owned(), text)
+            });
+            assert_eq!(notes, expected.into_iter().collect());
+        }
     }
 
     #[test]

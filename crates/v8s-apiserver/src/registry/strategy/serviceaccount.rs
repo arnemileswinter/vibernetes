@@ -14,6 +14,7 @@ use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy, Subr
 use crate::authn::{Binding, BoundKind, ObjectRef, ServiceAccountLookup, TokenSpec};
 use crate::registry::WriteOptions;
 use crate::registry::objectmeta::meta_str;
+use crate::remarks;
 
 const DEFAULT_EXPIRATION_SECONDS: i64 = 3600;
 const MIN_EXPIRATION_SECONDS: i64 = 600;
@@ -307,6 +308,10 @@ fn issue(ctx: &Context<'_>, account: &Value, request: &mut Value) -> Result<(), 
         .issuer
         .issue(&spec, SystemTime::now())
         .map_err(Status::internal_error)?;
+    remarks::annotate(
+        "authentication.kubernetes.io/issued-credential-id",
+        &issued.credential_id,
+    );
     request["kind"] = "TokenRequest".into();
     request["apiVersion"] = "authentication.k8s.io/v1".into();
     request["metadata"] = json!({

@@ -594,7 +594,7 @@ impl Registry {
     }
 
     /// Creates a subresource of an existing object (`binding`, `eviction`) and returns
-    /// the response body.
+    /// what the subresource answers.
     ///
     /// # Errors
     /// The `Status` an HTTP client would receive.
@@ -604,7 +604,7 @@ impl Registry {
         target: &ResourceRef,
         body: &[u8],
         options: &WriteOptions,
-    ) -> Result<Bytes, Status> {
+    ) -> Result<Written, Status> {
         let info = self.resource(&target.gvr)?;
         let ctx = Context {
             registry: self,
@@ -616,6 +616,7 @@ impl Registry {
             now: now(),
         };
         let mut body = parse_foreign(body)?;
+        let mut outcome = Outcome::default();
         if let Some(chain) = self.admission() {
             // The body is a kind of its own (Binding, Eviction) and says which.
             let kind = match (
@@ -640,7 +641,6 @@ impl Registry {
                 options: options.admission(),
                 dry_run: options.dry_run,
             };
-            let mut outcome = Outcome::default();
             chain.admit(&request, &mut body, &mut outcome).await?;
             chain.validate(&request, &body, &mut outcome).await?;
         }
@@ -649,7 +649,12 @@ impl Registry {
             .create_subresource(&ctx, target, body, options)
             .ok_or_else(not_served)?
             .await?;
-        Ok(to_canonical_bytes(&created))
+        Ok(Written {
+            object: to_canonical_bytes(&created),
+            created: true,
+            warnings: outcome.warnings,
+            audit_annotations: outcome.audit_annotations,
+        })
     }
 
     /// Replaces the object with what `transform` makes of its current state, retrying

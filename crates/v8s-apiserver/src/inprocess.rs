@@ -316,9 +316,11 @@ impl Client for InProcess {
         Box::pin(async move {
             self.authorize(&Access::to("create", target)).await?;
             let options = self.write_options(options);
-            self.registry
+            let written = self
+                .registry
                 .create_subresource(&self.user, target, &body, &options)
-                .await
+                .await?;
+            Ok(written.object)
         })
     }
 

@@ -2573,6 +2573,16 @@ async fn service_account_tokens_are_issued_and_accepted() {
     let user = &whoami.json()["status"]["userInfo"];
     assert_eq!(user["username"], "system:serviceaccount:default:robot");
     assert_eq!(user["uid"], account.json()["metadata"]["uid"]);
+    let issued = "authentication.kubernetes.io/issued-credential-id";
+    let event = server
+        .audit_event(&format!("{accounts}/robot/token"), |event| {
+            event["annotations"][issued].is_string()
+        })
+        .await;
+    assert_eq!(
+        event["annotations"][issued],
+        user["extra"]["authentication.kubernetes.io/credential-id"][0]
+    );
     let forged = robot
         .call(
             Method::GET,

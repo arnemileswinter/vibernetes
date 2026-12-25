@@ -801,10 +801,10 @@ impl Api {
             "create" if addressed && !info.subresource.is_empty() => {
                 let options = write_options(parts, query, "CreateOptions")?;
                 let body = read_object(parts, body, kind).await?;
-                let answer = registry
+                let written = registry
                     .create_subresource(user, &target(), &body, &options)
                     .await?;
-                rendering.object(StatusCode::CREATED, answer)
+                rendering.written(written)
             }
             "update" if addressed && !info.name.is_empty() => {
                 let options = write_options(parts, query, "UpdateOptions")?;

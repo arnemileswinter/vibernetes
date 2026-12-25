@@ -78,7 +78,7 @@ impl Fixture {
                 &WriteOptions::default(),
             )
             .await
-            .map(|bytes| parse(&bytes))
+            .map(|written| parse(&written.object))
     }
 
     fn get(&self, name: &str) -> Result<Value, Status> {

@@ -150,6 +150,13 @@ Then make that directory the server's state directory and start the server.
   ([install.md § Three control-plane servers](install.md#three-control-plane-servers)).
 - The snapshot holds the API state only: no container images, no volume
   contents, no node state.
+- It holds which machine each node name belongs to, as of the time it was
+  taken. After a restore run `vibernetes node list`, and `vibernetes node
+  revoke <name>` again for every node that was revoked since. A node that
+  joined since asks for its name again by itself with the token in its
+  `--token-file`, if the token is still good. One that renewed its certificate
+  since is denied with `NodeKeyMismatch`: `vibernetes node allow <name>`, with
+  a good token on the node.
 
 Every server saves a snapshot by itself:
 
@@ -350,17 +357,48 @@ A step can be repeated on another server only by copying the files; running
 stolen, the three steps in a row with the restarts between them are the
 fastest way to end its use; until `finish` it still signs what everyone trusts.
 
+## Node names
+
+```sh
+vibernetes node list
+vibernetes node revoke <name>
+vibernetes node allow <name>
+```
+
+On any server, as the user the server runs as or root (`--data-dir=<dir>` when
+the state is elsewhere). `list` prints each name with its state:
+
+| State | Meaning |
+| --- | --- |
+| `bound` | a machine has joined under it; with the start of the SHA-384 of its keys |
+| `open` | the next machine that joins under it gets it |
+| `revoked` | nobody is this node |
+| `server` | the node of a control-plane server |
+
+- A node is lost or not trusted: `revoke`, then `kubectl delete node <name>`
+  ([security.md § When a node, a token or a server is stolen](security.md#when-a-node-a-token-or-a-server-is-stolen)).
+- A machine is set up anew, or another takes its place under the name:
+  switch the old one off, then `allow`. The machine whose name it was is not the
+  node any more, and the tokens of the pods that ran there end. Pods that stay
+  on a machine that gets its name back have refused tokens until the agent
+  renews them, which can take an hour: restart those that call the API.
+- A node is taken out for good: `kubectl delete node <name>` and `revoke`, so
+  that its keys are worth nothing. A server's name is freed with `allow` after
+  `vibernetes member remove`.
+- The clocks of the servers decide, in whole seconds, what was issued before a
+  change. Keep them synchronised.
+
 ## Tokens
 
 ```sh
 vibernetes token list
-vibernetes token create --ttl=1h --description="node c" --out=/root/c.token
+vibernetes token create --ttl=1h --node-name=node-c --out=/root/c.token
 vibernetes token delete <id>
 ```
 
 All three take `--kubeconfig=<file>` (default `$KUBECONFIG`, then
-`/var/lib/vibernetes/admin.kubeconfig`). `list` prints id, expiry and
-description, never the secret. `delete` takes the six characters before the
+`/var/lib/vibernetes/admin.kubeconfig`). `list` prints id, expiry, the nodes a
+token is for and description, never the secret. `delete` takes the six characters before the
 dot. A token is a Secret `bootstrap-token-<id>` of type
 `bootstrap.kubernetes.io/token` in `kube-system`. Joined nodes hold
 certificates and are not affected by deleting a token.
@@ -415,8 +453,8 @@ systems its token files are on; with `dist/vibernetes.service`, add
 `RequiresMountsFor=<file>` when a file is on a mount of its own.
 
 A machine that was turned away (3) goes on asking every 5 s, because what lets
-it in happens elsewhere: a server gets the token, or a Node of its name is
-deleted. Until then the unit is `activating (auto-restart)`, not failed.
+it in happens elsewhere: a server gets the token, or `vibernetes node allow` frees
+its name. Until then the unit is `activating (auto-restart)`, not failed.
 
 ## Health and metrics
 
@@ -615,15 +653,37 @@ list`). Tokens last 24 hours by default; a `server --token-file` token lasts
 
 **Agent ends with `certificate signing request … was …` and `the cluster
 refused this node's certificate request`.** See the CertificateSigningRequest
-on the server. Reason `NodeExists`: a Node of that name is registered and this
-machine does not hold its certificate; delete the Node to join under the name.
+on the server; the message says what helps. The reasons:
+
+- `NodeKeyMismatch`: another machine has joined under the name, or this one has
+  lost the keys it joined with. If it is the same machine, set up anew,
+  `vibernetes node allow <name>` on a server. If not, somebody else has the name:
+  [security.md § When a node, a token or a server is stolen](security.md#when-a-node-a-token-or-a-server-is-stolen).
+- `NodeRevoked`: `vibernetes node allow <name>` if it is trusted again.
+- `NodeIsServer`: the name is that of a server's machine. Give the agent another
+  `--node-name`.
+- `NodeNameNotAllowed`: the token is for other nodes.
+- `NodeExists`: a Node of the name is registered and no machine is recorded for
+  it: `vibernetes node allow <name>`.
+
+**An agent logs `the cluster does not take this node's certificate any more`.**
+The node is revoked, its name was given to another machine, or the cluster was
+restored from a snapshot older than the node. `vibernetes node list` says which.
+The agent asks for the name again with the token in its `--token-file`; put a
+good one there if that has ended.
+
+**A server warns that another machine has joined under its node name.** The
+control plane runs, the server is no node. Find out who joined
+(`kubectl get node <name> -o wide`): with a machine you know, change one of the
+names; otherwise replace the join tokens. `vibernetes node allow <name>` gives the
+name to the server, within 5 s.
 
 **Agent ends with `the server cannot be authenticated`.** No pin and no
 `--ca-file`: the token file lacks the `sha384:` word.
 
 **Agent ends with `no valid certificate in … and no bootstrap token to obtain
 one`.** Its certificate expired while it was off: give `--token-file` with a
-fresh token.
+fresh token. It gets its name back, since it still has its key.
 
 **A joining server ends with `<seed> did not let this server in`.** The seed
 takes connections and does not take the token. Its log says why, at
@@ -652,7 +712,7 @@ not reachable.
 - An agent started with a `--cluster-cidr` that differs from the server's: its
   log names both, and its node has the event `ClusterCIDRMismatch`.
 
-**`vibernetes snapshot save` or `member list` says `no server to ask at` /
-`no member to ask at`.** `--data-dir` is not the server's, the server does not
+**`vibernetes snapshot save`, `node list` or `member list` says
+`no server to ask at`.** `--data-dir` is not the server's, the server does not
 run, or the caller is not the server's user. `member` works only on a server
 of a replicated control plane.

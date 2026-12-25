@@ -560,16 +560,19 @@ bootstrap token and the hash of the cluster's certificate authority.
 
    `--out` writes the token file with mode 0600 and refuses to overwrite.
    Without `--out` the line is printed. `--ttl=<n>s|m|h|d` sets how long nodes
-   can join with it (default `24h`; `0` for no end). `--kubeconfig` defaults to
+   can join with it (default `24h`; `0` for no end). `--node-name=<name>`,
+   repeatable, limits it to these nodes; use it whenever you know the name.
+   `--kubeconfig` defaults to
    `$KUBECONFIG`, then `/var/lib/vibernetes/admin.kubeconfig`.
 
 2. The token file is one line:
 
    ```
-   <id>.<secret> sha384:<hex>
+   <id>.<secret> node=<name> sha384:<hex>
    ```
 
-   `<id>` is 6 and `<secret>` 16 characters of `[a-z0-9]`. The second word is
+   `<id>` is 6 and `<secret>` 16 characters of `[a-z0-9]`. `node=` is there
+   when the token is for certain nodes. The last word is
    the CA pin: the digest of the authority's public key.
    `vibernetes token ca-hash --ca-file=/var/lib/vibernetes/pki/server-ca.crt` prints
    it. Copy the file to the agent and keep it readable by root only: an agent
@@ -598,7 +601,9 @@ the agent does not join.
 The agent files a CertificateSigningRequest for a client and a serving
 certificate, which the server approves and signs, and keeps them under
 `<data-dir>/agent`. Once joined it needs `--server` and `--node-ip` but no
-token.
+token, unless its certificate expires while it is off. The node name belongs to
+the keys in that directory from then on
+([security.md § Node identity](security.md#node-identity)).
 
 Notes:
 
@@ -609,10 +614,14 @@ Notes:
   (`<id>.<secret>`, without a pin) once: it is valid for 24 hours from the
   first start of any server that sees it. Later starts neither extend it nor
   bring it back; put a new token in the file, or use `token create`.
-- A bootstrap token does not obtain the certificate of a Node that is
-  registered: the request is denied with reason `NodeExists`. To let another
-  machine, or a machine whose state directory was lost, join under that name,
-  delete the Node first.
+- **Setting a node up anew.** A machine whose state directory is gone, after
+  a new installation or `vibernetes uninstall --remove-data`, has other keys
+  and is denied its old name (`NodeKeyMismatch`), as is any other machine. Run
+  `vibernetes node allow <name>` on a server first; the agent, which asks again
+  every 5 s, joins then. Keep `<data-dir>/agent` to avoid that. Deleting the
+  Node does not free the name.
+- An agent on a machine that runs `vibernetes server --disable-agent` needs a
+  `--node-name` of its own: the machine's name is the server's.
 - An agent on a cluster with another `--cluster-cidr` needs the same
   `--cluster-cidr` (repeatable, one per address family). An agent that was
   given others than the cluster has keeps running, says so in its log every

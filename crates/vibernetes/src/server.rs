@@ -1465,8 +1465,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
             options.join_token_file.clone(),
         );
         let mut known: Vec<String> = join_token.iter().map(agent_token::digest).collect();
-        for authority in pki.server_ca().trust().certificates() {
-            known.push(of_authority(authority)?);
+        for authorities in [pki.server_ca().trust(), pki.kubelet_ca().trust()] {
+            for authority in authorities.certificates() {
+                known.push(of_authority(authority)?);
+            }
         }
         declared::remember(&store, move || {
             let (agent_tokens, join_token) = &files;

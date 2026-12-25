@@ -70,7 +70,7 @@ The control loops and the server's own parts call the API in process. Each call 
 | Join token of `--token-file` | user `vibernetes:join-token` | Role `vibernetes:join-token` in `kube-system` |
 | Cluster DNS addon and node settings | user `vibernetes:addons` | ClusterRole and Role `vibernetes:addons`: its workload objects by name, no RBAC objects |
 | Manifests of the server's directory | user `vibernetes:manifests` | ClusterRoleBinding `vibernetes:manifests` to `cluster-admin`, removed at start with `--disable-manifests` |
-| A server's own node agent | `system:node:<name>` | node authorizer, as any node |
+| A server's own node agent | `system:node:<name>`, once the name is the server's ([Node identity](#node-identity)) | node authorizer, as any node |
 | Service proxy and pod network of that node | `system:node-network:<name>` | ClusterRole `vibernetes:node-network`, Roles `vibernetes:mesh-secret` and `vibernetes:control-ports` in `kube-system` |
 
 - **Beyond upstream.** Where a controller here uses a verb upstream's role lacks, the rule is in a ClusterRole `vibernetes:controller:<name>`: approving kubelet serving certificates, `patch` on Deployments, `get` on Pods for the workload controllers and pod garbage collection, `patch` on PersistentVolumeClaims for StatefulSets.
@@ -172,23 +172,100 @@ None of this is on unless configured
 - Webhooks and issuers are reached over TLS 1.3 only, and redirects are not
   followed.
 
-## Node certificates
+## Node identity
 
-A node's name is bound to its client certificate. A machine that joins with a
-bootstrap token gets the certificate of `system:node:<name>` only while no Node
-of that name exists; from then on only the holder of that certificate renews
-it. A second machine that asks for the name of a registered node is denied
-(`NodeExists`) until an administrator deletes the Node.
+A node name belongs to the machine that joined under it first. The first client
+certificate issued for `system:node:<name>` records the SHA-384 of its key, and
+from then on:
+
+- The API server takes a certificate of `system:node:<name>` or
+  `system:node-network:<name>` only for a recorded key, and sends nothing to a
+  kubelet that serves with another one. A certificate alone, whoever signed
+  it, is not enough.
+- Only the node itself, with a certificate that is taken, adds a key: that is
+  its renewal. The same key may ask again through a join token, as a node does
+  whose certificate has expired.
+- Any other key is denied, with a join token or by hand: condition `Denied`
+  with reason `NodeKeyMismatch`, a Warning event on the
+  CertificateSigningRequest, a warning in the log of the leading server, and
+  exit code 3 with the reason at the machine that asked.
+
+Look into such a denial. It is a machine that was set up anew under its old name,
+or somebody with a join token.
+
+`vibernetes node list` prints the names, `node revoke <name>` takes one from its
+machine, `node allow <name>` gives it to the machine that joins next. The
+records are part of the replicated state and of a snapshot, and are no objects
+of the API: no role and no node reads or changes them. When a server cannot read
+a record it takes no certificate of that node.
+
+A server claims the name of its own machine at every start, before it serves the
+API, with everything it is reached under. No machine joins under the name
+(`NodeIsServer`), on whichever server, and no node gets a serving certificate
+for any of the names and addresses. If another machine has joined under the
+name before the server's first start, the control plane runs and the server is
+no node: it warns every five minutes until `vibernetes node allow <name>` gives
+it the name. Join a server before anybody has a token that is good for its
+name.
+
+The name of a node that has not joined yet is free. Whoever has a token that is
+good for it can take it first, and the real machine is then denied. A token
+limited to the node's own name leaves only the holder of that one token able to.
+
+Deleting a Node object takes nothing from a node: it registers again, as
+upstream.
+
+## Node serving certificates
 
 A node's serving certificate (`kubernetes.io/kubelet-serving`) is approved
 without an administrator when the node itself asks, for its own name and for
 the addresses on its Node object. Those addresses are the node's own report:
 nothing checks that the node is reachable at them. What is checked is that
-none of them is the name or an address of another Node or of the API server. A
+each is a plain host name in lower case or an IP address, never a wildcard, and
+that none is the name or an address of another Node, of the API server or of
+any server of the control plane. A
 compromised node can therefore obtain a certificate for an address no other
 node has reported, and for no other node's name. Every address family the node
 reports is covered. Requests for this signer from anyone else wait for
 `kubectl certificate approve`.
+
+## When a node, a token or a server is stolen
+
+**A node.** Its disk holds its keys, the certificates and the Secrets and
+ConfigMaps its pods mounted; the machine can act as `system:node:<name>` and as
+its pods, on any server: it reads the Secrets of pods bound to it and what
+[every node can read](#what-a-node-can-read). It cannot certify itself for
+another node, pass for the API server or read Secrets of other nodes' pods.
+
+1. `vibernetes node revoke <name>` on any server. Within seconds no server takes
+   the node's certificates or the tokens of its pods, its open watches and
+   streams end, no exec, log or proxy request goes to it, and it gets no
+   certificate with any token. This holds after restarts and on every server.
+2. `kubectl delete node <name>`: its pods are replaced elsewhere. What runs on
+   the machine goes on running there until it is switched off.
+3. Remove the join token that was on it (`vibernetes token delete <id>`, or its
+   line in the `--agent-token-file`) if it was good for other names.
+4. Replace what its pods had: the contents of their Secrets, and long-lived
+   token Secrets of their service accounts. Look at the audit log for what
+   `system:node:<name>` did.
+5. Every node holds the mesh's preshared key, and a revoked node is out of the
+   mesh once its Node object is deleted.
+
+A machine that comes back under the name joins after `vibernetes node allow
+<name>`. The keys the old one had stay worthless unless it asks first with a
+join token: remove its token before.
+
+**A join token.** Whoever has it can join under the names it is for that nobody
+has joined under. It takes no name from a node or a server and reads nothing. Withdraw
+it, then compare `vibernetes node list` with your machines: `node revoke` what
+is not yours, and `node allow` the name for the machine it belongs to. Requests
+that were denied show in `kubectl get events` and `kubectl get csr`.
+
+**A server.** Its disk holds the keys of every authority, so whoever has it can
+make an administrator's certificate; no record of node names helps against
+that. Follow [Removing a control-plane server](#removing-a-control-plane-server)
+to the end, new keys included. The names of the nodes are open again
+afterwards, those that were revoked stay revoked.
 
 ## Certificate authorities
 
@@ -266,12 +343,16 @@ stops for it:
    signing key anew. The old sealing key opens nothing in the restored state.
    The restored state holds no token a node could join with (`vibernetes token create`).
    It lists in `pki/retired` the digests of the server authorities and of the tokens from files that the old control plane
-   had in use. Every server of the new one has that list, refuses what is in it and names the file to replace. A file that
+   had in use, the kubelet authority among them. Every server of the new one has that list, refuses what is in it and names the file to replace. A file that
    was handed out and never used is not in the list, nor is anything in a snapshot of a version that kept no such digests.
 4. Start the server, then join the other servers anew from empty data directories, each with its own token
    (`vibernetes member token`).
 
-What follows from new keys: every node joins again (its certificate and the authority it pinned are of the old cluster),
+   The removed server's node name stays its own until `vibernetes node allow <name>` frees it, for a machine that takes its
+   place as an agent; a new server under the same name claims it by itself.
+
+What follows from new keys: every node joins again under its name (its certificate and the authority it pinned are of the old
+cluster; the restore opens the names, except those that were revoked), with an empty `<data-dir>/agent`,
 kubeconfigs are issued again, and service account tokens signed with the old key are refused until pods have new ones.
 
 What is not replaced: the contents of the state. The removed server held a copy of it and the key to its Secrets, so every
@@ -332,7 +413,7 @@ server's data directory run as root and leave files behind that it must read.
 
 ## Control sockets
 
-`vibernetes member` and `vibernetes snapshot save` reach the running server through Unix sockets under `control/` in the
+`vibernetes member`, `vibernetes node` and `vibernetes snapshot save` reach the running server through Unix sockets under `control/` in the
 data directory. The directory is 0700 and the sockets 0600, of the user the server runs as; the server does not start them
 on a directory that is another user's or open to others. On every connection it asks the kernel who connected and answers
 only that user and root.

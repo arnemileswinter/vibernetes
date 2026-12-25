@@ -175,8 +175,12 @@ ValidatingAdmissionWebhook, ResourceQuota.
 ## Flags that do not exist
 
 The complete flag lists are `vibernetes server --help` and
-`vibernetes agent --help`; `--config` reads the same flags from a file. In
-particular there is no equivalent of:
+`vibernetes agent --help`; `--config` reads the same flags from a file.
+Upstream's own configuration files are read by `--authentication-config` and
+`--authorization-config`
+([install.md § Users and permissions from other systems](install.md#users-and-permissions-from-other-systems)),
+`--encryption-provider-config` and `--audit-policy-file`. In particular there is
+no equivalent of:
 
 - `--feature-gates`, `--runtime-config`
 - `--enable-admission-plugins`, `--disable-admission-plugins`,
@@ -184,8 +188,7 @@ particular there is no equivalent of:
 - `--audit-webhook-*`, `--audit-log-mode`, `--audit-log-format` and the audit
   batching and truncation flags (the policy, path and rotation flags exist)
 - `--etcd-servers` and every other etcd flag
-- `--authorization-mode`, `--anonymous-auth`, OIDC and webhook authentication
-  flags
+- `--authorization-mode` (use `--authorization-config`), `--anonymous-auth`
 - `-v`, `--v`, `--logging-format` (the level is `--log-level`)
 - KubeletConfiguration files, and kubelet flags other than those for labels,
   taints, pod and process limits, eviction, image collection, container logs,

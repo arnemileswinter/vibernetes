@@ -118,6 +118,30 @@ not affected.
 The file of `--server-ca-file` holds the key of the server authority. Whoever
 has it can pass for the API server to every node and client.
 
+## Users and permissions from other systems
+
+None of this is on unless configured
+([install.md](install.md#users-and-permissions-from-other-systems)).
+
+- **Tokens of other issuers.** Issuer and audience are matched exactly. The
+  signature algorithm has to be an allowed one and fit the type of the
+  issuer's key; symmetric algorithms and `none` do not exist. `exp` gets no
+  leeway, `nbf` five minutes. A token whose user name or group starts with
+  `system:` or `vibernetes:` is refused as a whole, whether claims, prefixes or
+  expressions make it so; upstream leaves that to the validation rules.
+- **Withdrawn keys.** The keys of an issuer are fetched every ten minutes, and
+  earlier for a token none of them verifies. If the issuer cannot be reached,
+  the last ones stay good.
+- **A token webhook** is trusted like the client CA: it may name any user and
+  group, `system:masters` among them, as upstream. An answer holds for the
+  cache time, so a revoked token works that much longer.
+- **An authorization file** replaces the chain Node, RBAC. A webhook in it can
+  allow what RBAC does not, and with `failurePolicy: NoOpinion` its failure
+  passes the decision on to the next authorizer. `system:masters` stays ahead of
+  every configured authorizer. Reloading cannot take `Node` or `RBAC` out.
+- Webhooks and issuers are reached over TLS 1.3 only, and redirects are not
+  followed.
+
 ## Node certificates
 
 A node's name is bound to its client certificate. A machine that joins with a

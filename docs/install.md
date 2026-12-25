@@ -325,6 +325,42 @@ vibernetes server --ephemeral-store --disable-agent --data-dir=/tmp/v8s
 kubectl --kubeconfig=/tmp/v8s/admin.kubeconfig get namespaces
 ```
 
+### Users and permissions from other systems
+
+Every one of these flags is off unless given. With several control-plane
+servers, give each the same flags and files.
+
+| Flag | Meaning |
+| --- | --- |
+| `--authentication-config` | an `AuthenticationConfiguration` (`apiserver.config.k8s.io/v1`): the issuers whose JSON Web Tokens are accepted, with their claim mappings and rules |
+| `--oidc-issuer-url`, `--oidc-client-id` | one OpenID Connect issuer instead of that file; both together |
+| `--oidc-ca-file`, `--oidc-username-claim`, `--oidc-username-prefix`, `--oidc-groups-claim`, `--oidc-groups-prefix`, `--oidc-signing-algs`, `--oidc-required-claim` | details of that issuer, with upstream's defaults |
+| `--authentication-token-webhook-config-file` | a kubeconfig of a webhook that answers TokenReviews; `--authentication-token-webhook-version` (`v1beta1`) and `--authentication-token-webhook-cache-ttl` (`2m`) go with it |
+| `--authorization-config` | an `AuthorizationConfiguration` (`apiserver.config.k8s.io/v1`): the authorizers and their order; types `Node`, `RBAC`, `Webhook` and `AlwaysDeny` |
+
+```yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: AuthenticationConfiguration
+jwt:
+  - issuer:
+      url: https://login.example.com
+      audiences: [vibernetes]
+    claimMappings:
+      username: {claim: sub, prefix: "oidc:"}
+      groups: {claim: groups, prefix: "oidc:"}
+```
+
+- Both configuration files are read again when their content changes. Content
+  that is not valid is logged and changes nothing; new issuers take over once
+  all of them have been discovered, within a minute.
+- `anonymous.enabled: true` and `egressSelectorType` are refused in the
+  authentication file; for the former there is `--anonymous-health-checks`.
+- The kubeconfig of a webhook names an `https` server and a token, token file
+  or client certificate. `insecure-skip-tls-verify`, `proxy-url`, `exec` and
+  basic authentication are refused.
+- What tokens and webhooks can and cannot grant is in
+  [security.md](security.md#users-and-permissions-from-other-systems).
+
 ### IPv4 and IPv6
 
 A cluster has one IP family or both. `--service-cluster-ip-range`,

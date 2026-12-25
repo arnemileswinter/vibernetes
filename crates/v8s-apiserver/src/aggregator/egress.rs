@@ -1,0 +1,485 @@
+//! Calls of the API server into the cluster: resolving a Service to one of its endpoints
+//! and speaking HTTP over TLS to it. Aggregation uses it, and webhooks can.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use http::header::{CONNECTION, HOST, HeaderName, TE, TRANSFER_ENCODING, UPGRADE};
+use http::uri::{Authority, Scheme};
+use http::{HeaderMap, Request, Response, Uri, Version};
+use hyper::body::Incoming;
+use hyper::client::conn::{http1, http2};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use rustls::ClientConfig;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, ServerName};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use v8s_api::ident::{GroupVersionResource, ResourceScope};
+use v8s_crypto::cert::TrustBundle;
+use v8s_crypto::tls::{TlsError, client_config, client_config_without_server_verification};
+
+use crate::pki::Identity;
+use crate::registry::{ListOptions, Registry};
+use crate::serve::Body;
+
+/// How long connecting to an endpoint, TLS handshake included, may take.
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// HTTP/2 connections one [`Client`] keeps open, one per endpoint address.
+pub const MAX_POOLED_CONNECTIONS: usize = 8;
+
+static SERVICES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "services");
+static ENDPOINT_SLICES: GroupVersionResource =
+    GroupVersionResource::from_static("discovery.k8s.io", "v1", "endpointslices");
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ResolveError {
+    #[error("service {name:?} not found")]
+    ServiceNotFound { namespace: String, name: String },
+    #[error("unsupported service type {0:?}")]
+    UnsupportedType(String),
+    #[error("no service port {port} found for service {name:?}")]
+    NoServicePort { name: String, port: u16 },
+    #[error("no endpoints available for service {name:?}")]
+    NoEndpointSlices { name: String },
+    #[error("no endpoints available for service {name:?}")]
+    NoReadyEndpoint { name: String, port_name: String },
+    #[error("{0}")]
+    Lookup(String),
+}
+
+/// Picks the address a call to a Service port goes to.
+pub trait ServiceResolver: Send + Sync + 'static {
+    fn resolve(&self, namespace: &str, name: &str, port: u16) -> Result<SocketAddr, ResolveError>;
+}
+
+/// Resolves through the Service and its EndpointSlices to a ready endpoint chosen at
+/// random, so that calls work without a service proxy on the server's host.
+pub struct EndpointResolver {
+    registry: Arc<Registry>,
+}
+
+impl EndpointResolver {
+    #[must_use]
+    pub fn new(registry: Arc<Registry>) -> Self {
+        Self { registry }
+    }
+}
+
+impl ServiceResolver for EndpointResolver {
+    fn resolve(&self, namespace: &str, name: &str, port: u16) -> Result<SocketAddr, ResolveError> {
+        let target = ResourceScope::namespaced(SERVICES.clone(), namespace).object(name);
+        let service = self.registry.get(&target).map_err(|status| {
+            if status.code == 404 {
+                ResolveError::ServiceNotFound {
+                    namespace: namespace.to_owned(),
+                    name: name.to_owned(),
+                }
+            } else {
+                ResolveError::Lookup(status.message)
+            }
+        })?;
+        let service: Value =
+            serde_json::from_slice(&service).map_err(|e| ResolveError::Lookup(e.to_string()))?;
+        let options = ListOptions {
+            label_selector: Some(format!("kubernetes.io/service-name={name}")),
+            ..ListOptions::default()
+        };
+        let scope = ResourceScope::namespaced(ENDPOINT_SLICES.clone(), namespace);
+        let slices = self
+            .registry
+            .list(&scope, &options)
+            .map_err(|status| ResolveError::Lookup(status.message))?;
+        let slices: Vec<Value> = slices
+            .items
+            .iter()
+            .filter_map(|bytes| serde_json::from_slice(bytes).ok())
+            .collect();
+        pick_endpoint(name, &service, &slices, port, random_index)
+    }
+}
+
+fn random_index(len: usize) -> usize {
+    let mut bytes = [0u8; 8];
+    if len == 0 || v8s_crypto::random::fill(&mut bytes).is_err() {
+        return 0;
+    }
+    let len = u64::try_from(len).unwrap_or(u64::MAX);
+    usize::try_from(u64::from_le_bytes(bytes) % len).unwrap_or(0)
+}
+
+/// The endpoint a call to `port` of `service` goes to: slices of the Service's first IP
+/// family first, the first ready endpoint from an offset `offset(len)` into a slice.
+pub fn pick_endpoint(
+    name: &str,
+    service: &Value,
+    slices: &[Value],
+    port: u16,
+    offset: impl Fn(usize) -> usize,
+) -> Result<SocketAddr, ResolveError> {
+    let spec = &service["spec"];
+    let kind = spec["type"].as_str().unwrap_or("ClusterIP");
+    if !["ClusterIP", "LoadBalancer", "NodePort"].contains(&kind) {
+        return Err(ResolveError::UnsupportedType(kind.to_owned()));
+    }
+    let port_name = spec["ports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["port"].as_u64() == Some(u64::from(port)))
+        .map(|p| p["name"].as_str().unwrap_or_default())
+        .ok_or_else(|| ResolveError::NoServicePort {
+            name: name.to_owned(),
+            port,
+        })?;
+    if slices.is_empty() {
+        return Err(ResolveError::NoEndpointSlices {
+            name: name.to_owned(),
+        });
+    }
+    let preferred = spec["ipFamilies"][0].as_str().unwrap_or_default();
+    let start = offset(slices.len());
+    let rotated = || (0..slices.len()).map(|i| &slices[(i + start) % slices.len()]);
+    let ordered = rotated()
+        .filter(|s| s["addressType"] == preferred)
+        .chain(rotated().filter(|s| s["addressType"] != preferred));
+    for slice in ordered {
+        let Some(target) = slice["ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["name"].as_str() == Some(port_name))
+            .and_then(|p| p["port"].as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+        else {
+            continue;
+        };
+        let Some(endpoints) = slice["endpoints"].as_array().filter(|e| !e.is_empty()) else {
+            continue;
+        };
+        let start = offset(endpoints.len());
+        let address = (0..endpoints.len())
+            .map(|i| &endpoints[(i + start) % endpoints.len()])
+            .filter(|e| e["conditions"]["ready"].as_bool() != Some(false))
+            .find_map(|e| e["addresses"][0].as_str()?.parse::<IpAddr>().ok());
+        if let Some(address) = address {
+            return Ok(SocketAddr::new(address, target));
+        }
+    }
+    Err(ResolveError::NoReadyEndpoint {
+        name: name.to_owned(),
+        port_name: port_name.to_owned(),
+    })
+}
+
+/// Resolves the host of a URL target, for callees outside the cluster's Services.
+pub async fn lookup_host(host: &str, port: u16) -> Result<SocketAddr, ResolveError> {
+    tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| ResolveError::Lookup(format!("lookup {host}: {e}")))?
+        .next()
+        .ok_or_else(|| ResolveError::Lookup(format!("lookup {host}: no such host")))
+}
+
+#[derive(Debug, Error)]
+pub enum EgressError {
+    #[error("unable to load root certificates: CA bundle is not valid PEM")]
+    CaBundle,
+    #[error("invalid server name {0:?}")]
+    ServerName(String),
+    #[error(transparent)]
+    Tls(#[from] TlsError),
+    #[error("dial tcp {addr}: {source}")]
+    Dial { addr: SocketAddr, source: io::Error },
+    #[error("dial tcp {0}: i/o timeout")]
+    DialTimeout(SocketAddr),
+    #[error("tls: {0}")]
+    Handshake(io::Error),
+    #[error(transparent)]
+    Http(#[from] hyper::Error),
+}
+
+/// How the certificate of the callee is checked.
+#[derive(Debug, Clone)]
+pub enum ServerTrust {
+    Bundle(TrustBundle),
+    /// Not at all. Only for API fields that ask for it.
+    Unverified,
+}
+
+impl ServerTrust {
+    /// The authorities of a PEM bundle. An empty bundle trusts nothing.
+    pub fn from_pem(pem: &[u8]) -> Result<Self, EgressError> {
+        let certificates = CertificateDer::pem_slice_iter(pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| EgressError::CaBundle)?;
+        TrustBundle::new(certificates)
+            .map(Self::Bundle)
+            .map_err(|_| EgressError::CaBundle)
+    }
+}
+
+/// An HTTPS client for the endpoints of one callee: one trust decision, one server name,
+/// optionally one client certificate. TLS 1.3 only.
+pub struct Client {
+    negotiating: Arc<ClientConfig>,
+    http1_only: Arc<ClientConfig>,
+    server_name: ServerName<'static>,
+    pooled: Mutex<HashMap<SocketAddr, http2::SendRequest<Body>>>,
+}
+
+impl Client {
+    pub fn new(
+        trust: &ServerTrust,
+        identity: Option<&Identity>,
+        server_name: &str,
+    ) -> Result<Self, EgressError> {
+        let identity = identity.map(|i| (vec![i.certificate.clone()], &i.private_key));
+        let mut config = match trust {
+            ServerTrust::Bundle(bundle) => client_config(bundle, identity)?,
+            ServerTrust::Unverified => client_config_without_server_verification(identity)?,
+        };
+        let mut http1_only = config.clone();
+        http1_only.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let server_name = ServerName::try_from(server_name.to_owned())
+            .map_err(|_| EgressError::ServerName(server_name.to_owned()))?;
+        Ok(Self {
+            negotiating: Arc::new(config),
+            http1_only: Arc::new(http1_only),
+            server_name,
+            pooled: Mutex::new(HashMap::new()),
+        })
+    }
+
+    async fn dial(
+        &self,
+        addr: SocketAddr,
+        config: &Arc<ClientConfig>,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, EgressError> {
+        let connect = async {
+            let tcp = TcpStream::connect(addr)
+                .await
+                .map_err(|source| EgressError::Dial { addr, source })?;
+            TlsConnector::from(config.clone())
+                .connect(self.server_name.clone(), tcp)
+                .await
+                .map_err(EgressError::Handshake)
+        };
+        timeout(DIAL_TIMEOUT, connect)
+            .await
+            .map_err(|_| EgressError::DialTimeout(addr))?
+    }
+
+    fn pooled(&self, addr: SocketAddr) -> Option<http2::SendRequest<Body>> {
+        let mut pooled = self.pooled.lock().unwrap_or_else(PoisonError::into_inner);
+        pooled.retain(|_, sender| !sender.is_closed());
+        pooled.get(&addr).cloned()
+    }
+
+    fn pool(&self, addr: SocketAddr, sender: http2::SendRequest<Body>) {
+        let mut pooled = self.pooled.lock().unwrap_or_else(PoisonError::into_inner);
+        if pooled.len() >= MAX_POOLED_CONNECTIONS
+            && let Some(evicted) = pooled.keys().next().copied()
+        {
+            pooled.remove(&evicted);
+        }
+        pooled.insert(addr, sender);
+    }
+
+    /// Sends a request to `addr` and returns once the response head arrived; both bodies
+    /// stream. HTTP/2 connections are reused, an HTTP/1.1 connection serves one request.
+    pub async fn send(
+        &self,
+        addr: SocketAddr,
+        mut request: Request<Body>,
+    ) -> Result<Response<Incoming>, EgressError> {
+        strip_hop_by_hop(request.headers_mut());
+        if let Some(mut sender) = self.pooled(addr) {
+            address(&mut request, addr, Version::HTTP_2);
+            return Ok(sender.send_request(request).await?);
+        }
+        let stream = self.dial(addr, &self.negotiating).await?;
+        if stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+            let (mut sender, connection) =
+                http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await?;
+            tokio::spawn(connection);
+            self.pool(addr, sender.clone());
+            address(&mut request, addr, Version::HTTP_2);
+            Ok(sender.send_request(request).await?)
+        } else {
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+            tokio::spawn(connection);
+            address(&mut request, addr, Version::HTTP_11);
+            Ok(sender.send_request(request).await?)
+        }
+    }
+
+    /// Sends an HTTP/1.1 `Upgrade` request on a connection of its own, which the caller
+    /// takes over with `hyper::upgrade::on` if the answer is `101`.
+    pub async fn send_upgrade(
+        &self,
+        addr: SocketAddr,
+        mut request: Request<Body>,
+    ) -> Result<Response<Incoming>, EgressError> {
+        let stream = self.dial(addr, &self.http1_only).await?;
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(connection.with_upgrades());
+        address(&mut request, addr, Version::HTTP_11);
+        Ok(sender.send_request(request).await?)
+    }
+}
+
+fn address(request: &mut Request<Body>, addr: SocketAddr, version: Version) {
+    let authority = addr.to_string();
+    let path = request
+        .uri()
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str)
+        .to_owned();
+    *request.version_mut() = version;
+    request.headers_mut().remove(HOST);
+    if version == Version::HTTP_2 {
+        let uri = Authority::try_from(authority.as_str()).ok().and_then(|a| {
+            Uri::builder()
+                .scheme(Scheme::HTTPS)
+                .authority(a)
+                .path_and_query(path.as_str())
+                .build()
+                .ok()
+        });
+        if let Some(uri) = uri {
+            *request.uri_mut() = uri;
+        }
+    } else {
+        if let Ok(uri) = Uri::try_from(path) {
+            *request.uri_mut() = uri;
+        }
+        if let Ok(host) = authority.try_into() {
+            request.headers_mut().insert(HOST, host);
+        }
+    }
+}
+
+/// Removes the headers that describe one connection rather than the message.
+pub fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all(CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in [CONNECTION, TE, TRANSFER_ENCODING, UPGRADE] {
+        headers.remove(name);
+    }
+    headers.remove("keep-alive");
+    headers.remove("proxy-connection");
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn service() -> Value {
+        json!({"spec": {"ipFamilies": ["IPv4"], "ports": [
+            {"name": "https", "port": 443, "targetPort": 8443},
+            {"port": 80},
+        ]}})
+    }
+
+    fn slice(family: &str, port_name: &str, endpoints: &Value) -> Value {
+        json!({"addressType": family, "ports": [{"name": port_name, "port": 8443}],
+            "endpoints": endpoints})
+    }
+
+    #[test]
+    fn a_service_port_maps_to_a_ready_endpoint_of_the_preferred_family() {
+        let slices = [
+            slice("IPv6", "https", &json!([{"addresses": ["fd00::1"]}])),
+            slice(
+                "IPv4",
+                "https",
+                &json!([
+                    {"addresses": ["10.0.0.1"], "conditions": {"ready": false}},
+                    {"addresses": ["10.0.0.2"], "conditions": {"ready": true}},
+                ]),
+            ),
+        ];
+        for offset in 0..2 {
+            let addr = pick_endpoint("api", &service(), &slices, 443, |_| offset).unwrap();
+            assert_eq!(addr, "10.0.0.2:8443".parse().unwrap());
+        }
+        let v6 = pick_endpoint("api", &service(), &slices[..1], 443, |_| 0).unwrap();
+        assert_eq!(v6, "[fd00::1]:8443".parse().unwrap());
+    }
+
+    #[test]
+    fn resolution_failures_say_what_is_missing() {
+        let ready = [slice(
+            "IPv4",
+            "https",
+            &json!([{"addresses": ["10.0.0.1"]}]),
+        )];
+        let fail = |service: &Value, slices: &[Value], port| {
+            pick_endpoint("api", service, slices, port, |_| 0)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            fail(&service(), &ready, 8443),
+            "no service port 8443 found for service \"api\""
+        );
+        assert_eq!(
+            fail(&service(), &[], 443),
+            "no endpoints available for service \"api\""
+        );
+        assert_eq!(
+            fail(&service(), &ready, 80),
+            "no endpoints available for service \"api\""
+        );
+        let unready = [slice(
+            "IPv4",
+            "https",
+            &json!([{"addresses": ["10.0.0.1"], "conditions": {"ready": false}}]),
+        )];
+        assert!(matches!(
+            pick_endpoint("api", &service(), &unready, 443, |_| 0),
+            Err(ResolveError::NoReadyEndpoint { .. })
+        ));
+        let external = json!({"spec": {"type": "ExternalName"}});
+        assert_eq!(
+            fail(&external, &ready, 443),
+            "unsupported service type \"ExternalName\""
+        );
+    }
+
+    #[test]
+    fn connection_headers_do_not_travel() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("connection", "keep-alive, x-private"),
+            ("x-private", "1"),
+            ("keep-alive", "timeout=5"),
+            ("transfer-encoding", "chunked"),
+            ("accept", "application/json"),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        strip_hop_by_hop(&mut headers);
+        assert_eq!(headers.len(), 1);
+        assert!(headers.contains_key("accept"));
+    }
+}

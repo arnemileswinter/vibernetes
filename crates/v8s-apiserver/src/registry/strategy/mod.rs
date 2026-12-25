@@ -308,6 +308,9 @@ pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy
         ("", "resourcequotas") => &resourcequota::ResourceQuota,
         ("", "secrets") => &secret::Secret,
         ("", "serviceaccounts") => &serviceaccount::ServiceAccount,
+        ("apiregistration.k8s.io", "apiservices") => {
+            &crate::aggregator::apiservice::ApiServiceStrategy
+        }
         ("authentication.k8s.io", "selfsubjectreviews") => &selfsubjectreview::SelfSubjectReview,
         ("authentication.k8s.io", "tokenreviews") => &tokenreview::TokenReview,
         ("authorization.k8s.io", "localsubjectaccessreviews") => {

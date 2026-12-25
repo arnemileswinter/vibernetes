@@ -27,19 +27,27 @@ fn memory(out: &mut Encoder, name: &str, help: &str, series: &[(Labels<'_>, Opti
     }
 }
 
-fn swap(out: &mut Encoder, name: &str, help: &str, series: &[(Labels<'_>, Option<&Swap>)]) {
-    if series
-        .iter()
-        .all(|(_, swap)| swap.and_then(|swap| swap.swap_usage_bytes).is_none())
-    {
+fn swap(out: &mut Encoder, name: &str, help: &str, series: &[(Labels<'_>, Option<(i64, u64)>)]) {
+    if series.iter().all(|(_, swap)| swap.is_none()) {
         return;
     }
     out.family(name, help, Kind::Gauge);
     for (labels, swap) in series {
-        if let Some((swap, bytes)) = swap.and_then(|swap| Some((swap, swap.swap_usage_bytes?))) {
-            out.sample_at(labels, float(bytes), swap.time);
+        if let Some((time, bytes)) = *swap {
+            out.sample_at(labels, float(bytes), time);
         }
     }
+}
+
+fn swap_usage(swap: Option<&Swap>) -> Option<(i64, u64)> {
+    let swap = swap?;
+    Some((swap.time, swap.swap_usage_bytes?))
+}
+
+fn swap_limit(swap: Option<&Swap>) -> Option<(i64, u64)> {
+    let swap = swap?;
+    let limit = swap.swap_available_bytes? + swap.swap_usage_bytes.unwrap_or(0);
+    Some((swap.time, limit))
 }
 
 pub(super) fn write(summary: Option<&Summary>, out: &mut Encoder) {
@@ -94,7 +102,16 @@ pub(super) fn write(summary: Option<&Summary>, out: &mut Encoder) {
             "Current amount of the container swap usage in bytes. Reported only on non-windows systems",
             &rows
                 .iter()
-                .map(|(l, c)| (l.clone(), c.swap.as_ref()))
+                .map(|(l, c)| (l.clone(), swap_usage(c.swap.as_ref())))
+                .collect::<Vec<_>>(),
+        );
+        swap(
+            out,
+            "container_swap_limit_bytes",
+            "Current amount of the container swap limit in bytes. Reported only on non-windows systems",
+            &rows
+                .iter()
+                .map(|(l, c)| (l.clone(), swap_limit(c.swap.as_ref())))
                 .collect::<Vec<_>>(),
         );
         cpu(
@@ -113,7 +130,7 @@ pub(super) fn write(summary: Option<&Summary>, out: &mut Encoder) {
             out,
             "node_swap_usage_bytes",
             "Current swap usage of the node in bytes. Reported only on non-windows systems",
-            &[(Vec::new(), node.swap.as_ref())],
+            &[(Vec::new(), swap_usage(node.swap.as_ref()))],
         );
         cpu(
             out,
@@ -139,7 +156,7 @@ pub(super) fn write(summary: Option<&Summary>, out: &mut Encoder) {
             "Current amount of the pod swap usage in bytes. Reported only on non-windows systems",
             &pod_rows
                 .iter()
-                .map(|(l, p)| (l.clone(), p.swap.as_ref()))
+                .map(|(l, p)| (l.clone(), swap_usage(p.swap.as_ref())))
                 .collect::<Vec<_>>(),
         );
     }

@@ -327,3 +327,102 @@ async fn a_container_started_when_the_runtime_created_it() {
     let container = &summary.pod("u1").unwrap().containers[0];
     assert_eq!(container.start_time, Some(api::time_from_nanos(created)));
 }
+
+#[tokio::test(start_paused = true)]
+async fn swap_and_stalls_are_reported_at_every_level() {
+    let f = fixture("stalls");
+    let pod = pod(json!({
+        "metadata": {"name": "p", "namespace": "ns", "uid": "u1"},
+        "spec": {"containers": [{"name": "c", "image": "i"}]},
+    }));
+    let cgroup = f.root.join("cgroup");
+    let of_pod = cgroup.join(pod_cgroup_path(&pod));
+    let agent = "system.slice/agent.service";
+    let stall = "some avg10=1.50 avg60=0.25 avg300=0.00 total=2500\n\
+                 full avg10=0.00 avg60=0.00 avg300=0.00 total=40\n";
+    for dir in [
+        cgroup.clone(),
+        cgroup.join(agent),
+        cgroup.join(RUNTIME_CGROUP),
+        of_pod.clone(),
+        of_pod.join("cri-containerd-abc.scope"),
+    ] {
+        write(&dir.join("cpu.stat"), "usage_usec 5\n");
+        write(&dir.join("memory.stat"), "anon 5\n");
+        write(&dir.join("memory.swap.current"), "30\n");
+        write(&dir.join("memory.swap.max"), "max\n");
+        for resource in ["cpu", "memory", "io"] {
+            write(&dir.join(format!("{resource}.pressure")), stall);
+        }
+    }
+    let limit = of_pod.join("cri-containerd-abc.scope/memory.swap.max");
+    write(&limit, "100\n");
+    let proc = f.root.join("proc");
+    write(&proc.join("self/cgroup"), &format!("0::/{agent}\n"));
+    write(&proc.join("stat"), "cpu 1\nbtime 700\n");
+    write(&proc.join("meminfo"), "SwapTotal: 9 kB\nSwapFree: 5 kB\n");
+    write(
+        &proc.join("1/net/dev"),
+        "Inter-|\n face |\n lo: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n\
+         eth0: 10 2 1 3 0 0 0 0 20 4 5 6 0 0 0 0\n",
+    );
+    f.runtime.set_sandbox_stats(vec![v1::PodSandboxStats {
+        attributes: Some(v1::PodSandboxAttributes {
+            metadata: Some(v1::PodSandboxMetadata {
+                uid: "u1".to_owned(),
+                ..v1::PodSandboxMetadata::default()
+            }),
+            ..v1::PodSandboxAttributes::default()
+        }),
+        linux: Some(v1::LinuxPodSandboxStats {
+            containers: vec![v1::ContainerStats {
+                attributes: Some(v1::ContainerAttributes {
+                    id: "abc".to_owned(),
+                    metadata: Some(v1::ContainerMetadata {
+                        name: "c".to_owned(),
+                        attempt: 0,
+                    }),
+                    ..v1::ContainerAttributes::default()
+                }),
+                cpu: Some(v1::CpuUsage::default()),
+                memory: Some(v1::MemoryUsage::default()),
+                ..v1::ContainerStats::default()
+            }],
+            ..v1::LinuxPodSandboxStats::default()
+        }),
+        ..v1::PodSandboxStats::default()
+    }]);
+
+    let wire = serde_json::to_value(f.provider.summary(&[pod]).await).unwrap();
+    let expected = json!({
+        "full": {"total": 40, "avg10": 0.0, "avg60": 0.0, "avg300": 0.0},
+        "some": {"total": 2500, "avg10": 1.5, "avg60": 0.25, "avg300": 0.0},
+    });
+    let node = &wire["node"];
+    let stats = &wire["pods"][0];
+    let container = &stats["containers"][0];
+    for level in [node, stats, container] {
+        for resource in ["cpu", "memory", "io"] {
+            assert_eq!(level[resource]["psi"], expected, "{resource} of {level}");
+        }
+    }
+    assert_eq!(node["swap"]["swapUsageBytes"], 4096);
+    assert_eq!(node["startTime"], "1970-01-01T00:11:40Z");
+    assert_eq!(node["network"]["name"], "eth0");
+    assert_eq!(node["network"]["rxErrors"], 1);
+    assert_eq!(node["network"]["interfaces"][0]["txBytes"], 20);
+    assert_eq!(stats["swap"]["swapUsageBytes"], 30);
+    assert_eq!(stats["swap"]["swapAvailableBytes"], json!(null));
+    assert_eq!(container["swap"]["swapAvailableBytes"], 70);
+    let system: Vec<_> = node["systemContainers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(system, ["kubelet", "runtime", "pods"]);
+    assert_eq!(
+        node["systemContainers"][0]["startTime"],
+        "1970-01-01T00:16:40Z"
+    );
+}

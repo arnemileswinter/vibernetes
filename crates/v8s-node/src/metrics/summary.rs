@@ -80,6 +80,7 @@ pub(super) struct Memory {
 pub(super) struct Swap {
     #[serde(default, deserialize_with = "millis")]
     pub time: i64,
+    pub swap_available_bytes: Option<u64>,
     pub swap_usage_bytes: Option<u64>,
 }
 

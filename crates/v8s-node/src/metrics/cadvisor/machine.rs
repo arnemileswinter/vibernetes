@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::node::Machine;
+use crate::stats::host;
 
 /// A block device and its counters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,20 +48,6 @@ pub(super) fn disks(diskstats: &str) -> BTreeMap<(u32, u32), Disk> {
             Some((number, disk))
         })
         .collect()
-}
-
-fn kibibytes(meminfo: &str, name: &str) -> Option<u64> {
-    let line = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?;
-    line.split_whitespace().next()?.parse().ok()
-}
-
-/// Bytes of swap in use on the whole machine.
-pub(super) fn swap_used(meminfo: &str) -> Option<u64> {
-    let total = kibibytes(meminfo, "SwapTotal")?;
-    let free = kibibytes(meminfo, "SwapFree")?;
-    Some(total.saturating_sub(free) * 1024)
 }
 
 /// What does not change while the machine is up.
@@ -127,20 +114,13 @@ impl MachineFacts {
                 }
             }
         }
-        let booted = text(&root.join("proc/stat"))
-            .and_then(|stat| {
-                stat.lines()
-                    .find_map(|line| line.strip_prefix("btime "))
-                    .and_then(|time| time.trim().parse().ok())
-            })
-            .unwrap_or(0);
         Self {
             machine_id: machine.machine_id.clone(),
             system_uuid: machine.system_uuid.clone(),
             boot_id: machine.boot_id.clone(),
             kernel: machine.kernel_version.clone(),
             os: machine.os_image.clone(),
-            booted,
+            booted: host::booted(&root.join("proc")).unwrap_or(0),
             cores: machine.cpus,
             physical_cores: cores.len(),
             sockets,

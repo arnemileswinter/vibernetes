@@ -2,7 +2,6 @@
 //! runtime and everything below `kubepods`. They are read anew for every scrape.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -11,14 +10,10 @@ use crate::cri::{Runtime, v1};
 use crate::node::Machine;
 use crate::pod::runtime_pod::{CONTAINER_NAME_LABEL, POD_NAME_LABEL, POD_NAMESPACE_LABEL};
 use crate::stats::cgroup::{self, CpuTime, DeviceIo, Memory, Pressure};
-use crate::stats::{PODS_CGROUP, RUNTIME_CGROUP};
+use crate::stats::host::{self, Interface};
+use crate::stats::{CONTAINER_SCOPE, PODS_CGROUP, RUNTIME_CGROUP};
 use crate::{Clock, Config, sys};
 
-/// What containerd calls the cgroup of a container or sandbox, before its id.
-const SCOPE_PREFIX: &str = "cri-containerd-";
-/// Interfaces that are the host's end of a pod's, or carry nothing but the machine's
-/// own traffic.
-const IGNORED_INTERFACES: [&str; 4] = ["lo", "veth", "docker", "nerdctl"];
 const RUNTIME_STATE: &str = "/run/containerd/";
 
 /// Whose cgroup it is, as far as the runtime knows.
@@ -33,14 +28,6 @@ pub(super) struct Owner {
     pub id: String,
     pub created_nanos: i64,
     pub sandbox: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub(super) struct Interface {
-    pub name: String,
-    /// Bytes, packets, errors and dropped packets.
-    pub received: [u64; 4],
-    pub transmitted: [u64; 4],
 }
 
 /// A filesystem of the machine and the disk it is on.
@@ -140,33 +127,6 @@ fn cpu_spec(dir: &Path) -> CpuSpec {
     }
 }
 
-/// The interfaces in the network namespace of a process.
-fn interfaces(proc: &Path, pid: u32) -> Vec<Interface> {
-    read(&proc.join(format!("{pid}/net/dev")))
-        .lines()
-        .skip(2)
-        .filter_map(|line| {
-            let (name, figures) = line.split_once(':')?;
-            let name = name.trim();
-            if IGNORED_INTERFACES
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-            {
-                return None;
-            }
-            let figures: Vec<u64> = figures
-                .split_whitespace()
-                .map_while(|figure| figure.parse().ok())
-                .collect();
-            Some(Interface {
-                name: name.to_owned(),
-                received: figures.get(0..4)?.try_into().ok()?,
-                transmitted: figures.get(8..12)?.try_into().ok()?,
-            })
-        })
-        .collect()
-}
-
 /// Open file descriptors of a process and how many of them are sockets.
 fn descriptors(proc: &Path, pid: u32) -> (u64, u64) {
     let Ok(entries) = std::fs::read_dir(proc.join(format!("{pid}/fd"))) else {
@@ -190,16 +150,6 @@ fn open_files_limit(proc: &Path, pid: u32) -> Option<i64> {
     }
 }
 
-/// When a cgroup was made. Its directory changes with every child, `cgroup.events` only
-/// when it is made or empties.
-fn made(dir: &Path) -> i64 {
-    [dir.to_path_buf(), dir.join("cgroup.events")]
-        .iter()
-        .filter_map(|path| Some(std::fs::metadata(path).ok()?.mtime()))
-        .min()
-        .unwrap_or(0)
-}
-
 /// Undoes the octal escapes of `mountinfo`.
 fn unescaped(text: &str) -> String {
     ["\\040", "\\011", "\\012", "\\134"]
@@ -218,12 +168,11 @@ impl Files {
 
     /// The directories to report, each once.
     fn directories(&self) -> BTreeSet<PathBuf> {
-        let own = read(&self.proc.join("self/cgroup"));
-        let own = own
-            .lines()
-            .find_map(|line| line.strip_prefix("0::/"))
-            .filter(|path| !path.is_empty());
-        let roots = own.into_iter().chain([RUNTIME_CGROUP, PODS_CGROUP]);
+        let own = host::own_cgroup(&self.proc);
+        let roots = own
+            .as_deref()
+            .into_iter()
+            .chain([RUNTIME_CGROUP, PODS_CGROUP]);
         let mut found = BTreeSet::from([self.cgroup_root.clone()]);
         let mut left: Vec<PathBuf> = roots
             .map(|path| self.cgroup_root.join(path))
@@ -305,12 +254,12 @@ impl Files {
             .iter()
             .map(|pid| descriptors(&self.proc, *pid))
             .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
-        let started = made(dir).max(self.machine.booted);
+        let started = cgroup::made(dir).max(self.machine.booted);
         let mut memory = cgroup::memory(dir);
         if whole_machine && let Some(memory) = &mut memory {
             memory.limit = Some(self.machine.memory_bytes);
             memory.swap_limit = Some(self.machine.swap_bytes);
-            memory.swap = machine::swap_used(&read(&self.proc.join("meminfo")));
+            memory.swap = host::swap_used(&self.proc);
         }
         Row {
             id: self.id(dir),
@@ -337,7 +286,7 @@ impl Files {
             open_files_limit: first.and_then(|pid| open_files_limit(&self.proc, pid)),
             interfaces: first
                 .filter(|_| whole_machine || owner.sandbox)
-                .map(|pid| interfaces(&self.proc, pid))
+                .map(|pid| host::interfaces(&self.proc, pid))
                 .unwrap_or_default(),
             filesystems: Vec::new(),
             owner,
@@ -354,7 +303,7 @@ impl Files {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .and_then(|name| name.strip_suffix(".scope"))
-                .and_then(|name| name.strip_prefix(SCOPE_PREFIX));
+                .and_then(|name| name.strip_prefix(CONTAINER_SCOPE));
             let owner = match (scope, owners) {
                 (Some(_), None) => continue,
                 (Some(id), Some(owners)) => owners.get(id).cloned().unwrap_or_default(),

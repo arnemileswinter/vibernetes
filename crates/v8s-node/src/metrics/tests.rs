@@ -187,6 +187,38 @@ async fn resource_metrics_carry_usage_at_the_time_it_was_measured() {
 }
 
 #[tokio::test]
+async fn swap_is_reported_once_the_summary_has_it() {
+    let summary = r#"{"node": {"swap": {"swapUsageBytes": 9}}, "pods": [{
+      "podRef": {"name": "web", "namespace": "default"},
+      "swap": {"swapUsageBytes": 7},
+      "containers": [
+        {"name": "limited", "swap": {"swapUsageBytes": 3, "swapAvailableBytes": 4}},
+        {"name": "free", "swap": {"swapUsageBytes": 2}}
+      ]}]}"#;
+    let endpoints = Endpoints::new(
+        "node-a",
+        Arc::new(Fixed {
+            summary: Ok(summary),
+        }),
+    );
+    let text = text(&endpoints, "/metrics/resource").await;
+    let samples = samples(&text);
+    for (name, labels, value) in [
+        ("node_swap_usage_bytes", None, 9.0),
+        ("pod_swap_usage_bytes", None, 7.0),
+        ("container_swap_usage_bytes", Some("free"), 2.0),
+        ("container_swap_limit_bytes", Some("limited"), 7.0),
+    ] {
+        let labels: Vec<_> = labels.map(|name| ("container", name)).into_iter().collect();
+        assert_eq!(find(&samples, name, &labels).value, value, "{name}");
+    }
+    let limits = samples
+        .iter()
+        .filter(|s| s.name == "container_swap_limit_bytes");
+    assert_eq!(limits.count(), 1);
+}
+
+#[tokio::test]
 async fn a_missing_summary_is_a_scrape_error() {
     for summary in [Err("the runtime does not answer"), Ok("not json")] {
         let endpoints = Endpoints::new("node-a", Arc::new(Fixed { summary }));

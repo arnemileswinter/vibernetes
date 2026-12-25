@@ -1,6 +1,7 @@
 //! The figures of one cgroup, from the files the kernel keeps in its directory.
 
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// The lines of a `key value` file such as `memory.stat`.
@@ -226,6 +227,16 @@ pub(crate) fn io(dir: &Path) -> Vec<DeviceIo> {
 pub(crate) fn oom_kills(dir: &Path) -> u64 {
     let events = std::fs::read_to_string(dir.join("memory.events.local")).unwrap_or_default();
     keyed(&events).get("oom_kill").copied().unwrap_or(0)
+}
+
+/// When a cgroup was made, in seconds since the Unix epoch; 0 when it does not exist. Its
+/// directory changes with every child, `cgroup.events` only when it is made or empties.
+pub(crate) fn made(dir: &Path) -> i64 {
+    [dir.to_path_buf(), dir.join("cgroup.events")]
+        .iter()
+        .filter_map(|path| Some(std::fs::metadata(path).ok()?.mtime()))
+        .min()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

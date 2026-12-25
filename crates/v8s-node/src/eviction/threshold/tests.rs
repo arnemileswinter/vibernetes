@@ -71,6 +71,7 @@ fn memory(available: Option<u64>, working_set: u64) -> MemoryStats {
         rss_bytes: None,
         page_faults: None,
         major_page_faults: None,
+        psi: None,
     }
 }
 

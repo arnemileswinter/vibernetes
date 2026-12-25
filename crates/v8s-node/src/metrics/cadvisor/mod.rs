@@ -12,10 +12,11 @@ use v8s_metrics::{Encoder, Format, Kind};
 
 pub use self::scan::Cgroups;
 pub(crate) use self::scan::Scanner;
-use self::scan::{Interface, Mounted, Row};
+use self::scan::{Mounted, Row};
 use super::summary::{float, seconds};
 use crate::pod::resources::pod_cgroup_path;
 use crate::stats::cgroup::{CpuTime, DeviceIo, IoCost, Memory, Pressure};
+use crate::stats::host::Interface;
 
 const OPEN_METRICS_END: &str = "# EOF\n";
 

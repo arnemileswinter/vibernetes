@@ -4,9 +4,12 @@
 //! The cgroups the agent owns (the node's root, `kubepods`, one per pod) are read
 //! directly; what only the runtime knows (containers, their writable layers, pod network
 //! interfaces, the image filesystem) comes from CRI; directories are measured on disk.
+//! Swap and pressure stalls of a container are read from its cgroup.
 
 pub(crate) mod cgroup;
 mod disk;
+pub(crate) mod host;
+mod load;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,7 +21,9 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use serde::Serialize;
 use tokio::time::Instant;
 
+use self::cgroup::Memory;
 use self::disk::DirectoryUsage;
+use self::load::{IoStats, PsiStats, SwapStats};
 use crate::cri::{Runtime, v1};
 use crate::node::Machine;
 use crate::pod::generate::{pod_dir, pod_log_dir};
@@ -28,15 +33,21 @@ use crate::{Clock, Config, api, sys};
 
 /// The cgroup that holds every pod.
 pub(crate) const PODS_CGROUP: &str = "kubepods.slice";
+/// What containerd calls the cgroup of a container or sandbox, before its id.
+pub(crate) const CONTAINER_SCOPE: &str = "cri-containerd-";
 /// The unit of the container runtime, which the agent's own unit requires.
 pub(crate) const RUNTIME_CGROUP: &str = "system.slice/containerd.service";
 /// Name of the system container that reports the cgroup of all pods.
 pub(crate) const PODS_CONTAINER: &str = "pods";
+const AGENT_CONTAINER: &str = "kubelet";
+const RUNTIME_CONTAINER: &str = "runtime";
+/// The interface the kubelet takes for the default one of a machine.
+const DEFAULT_INTERFACE: &str = "eth0";
 /// Directory sizes are measured again once they are this old.
 const DISK_USAGE_MAX_AGE: Duration = Duration::from_secs(60);
 const EMPTY_DIR_PLUGIN: &str = "kubernetes.io~empty-dir";
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Summary {
     pub node: NodeStats,
@@ -49,16 +60,24 @@ impl Summary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct NodeStats {
     pub node_name: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub system_containers: Vec<ContainerStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<Time>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu: Option<CpuStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io: Option<IoStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap: Option<SwapStats>,
     /// The filesystem that holds the agent's state: volumes and logs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fs: Option<FsStats>,
@@ -99,7 +118,7 @@ pub(crate) struct PodReference {
     pub uid: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub(crate) struct PodStats {
     #[serde(rename = "podRef")]
     pub pod_ref: PodReference,
@@ -110,6 +129,10 @@ pub(crate) struct PodStats {
     pub cpu: Option<CpuStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io: Option<IoStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap: Option<SwapStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<NetworkStats>,
     #[serde(rename = "volume", skip_serializing_if = "Vec::is_empty")]
@@ -126,7 +149,7 @@ pub(crate) struct ProcessStats {
     pub process_count: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ContainerStats {
     pub name: String,
@@ -136,6 +159,10 @@ pub(crate) struct ContainerStats {
     pub cpu: Option<CpuStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io: Option<IoStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap: Option<SwapStats>,
     /// The container's writable layer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rootfs: Option<FsStats>,
@@ -143,7 +170,7 @@ pub(crate) struct ContainerStats {
     pub logs: Option<FsStats>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CpuStats {
     pub time: Time,
@@ -152,9 +179,11 @@ pub(crate) struct CpuStats {
     pub usage_nano_cores: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage_core_nano_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub psi: Option<PsiStats>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MemoryStats {
     pub time: Time,
@@ -172,6 +201,8 @@ pub(crate) struct MemoryStats {
     pub page_faults: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub major_page_faults: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub psi: Option<PsiStats>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -237,7 +268,7 @@ pub(crate) struct InterfaceStats {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct NetworkStats {
     pub time: Time,
-    /// The pod's default interface.
+    /// The pod's default interface, or the machine's `eth0`.
     #[serde(flatten)]
     pub default: InterfaceStats,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -273,6 +304,10 @@ fn rlimit(proc: &Path, time: Time) -> RlimitStats {
     }
 }
 
+fn psi(dir: &Path, resource: &str) -> Option<PsiStats> {
+    cgroup::pressure(dir, resource).map(PsiStats::from)
+}
+
 fn value(wrapped: Option<&v1::UInt64Value>) -> Option<u64> {
     wrapped.map(|w| w.value)
 }
@@ -287,6 +322,29 @@ fn interface(usage: &v1::NetworkInterfaceUsage) -> InterfaceStats {
     }
 }
 
+/// The machine's own interfaces: those of its first process.
+fn host_network(proc: &Path, time: Time) -> Option<NetworkStats> {
+    let interfaces: Vec<InterfaceStats> = host::interfaces(proc, 1)
+        .into_iter()
+        .map(|interface| InterfaceStats {
+            rx_bytes: Some(interface.received[0]),
+            rx_errors: Some(interface.received[2]),
+            tx_bytes: Some(interface.transmitted[0]),
+            tx_errors: Some(interface.transmitted[2]),
+            name: interface.name,
+        })
+        .collect();
+    (!interfaces.is_empty()).then(|| NetworkStats {
+        time,
+        default: interfaces
+            .iter()
+            .find(|interface| interface.name == DEFAULT_INTERFACE)
+            .cloned()
+            .unwrap_or_default(),
+        interfaces,
+    })
+}
+
 /// The filesystems behind the node's storage signals.
 #[derive(Debug, Clone, Default)]
 struct Filesystems {
@@ -299,12 +357,15 @@ pub(crate) struct StatsProvider<R> {
     clock: Clock,
     node_name: String,
     memory_capacity: u64,
+    swap_capacity: u64,
+    /// When this agent started.
+    started: Time,
     cgroup_root: PathBuf,
     root_dir: PathBuf,
     pod_logs_dir: PathBuf,
     proc: PathBuf,
     /// The last CPU reading per cgroup, to turn the counters into rates. Holds the node,
-    /// `kubepods` and the pods of the last summary.
+    /// its system containers and the pods of the last summary.
     cpu_samples: Mutex<HashMap<String, (u64, i64)>>,
     /// Measured directory sizes per pod, of the pods of the last summary.
     disk: Mutex<HashMap<String, (Instant, Arc<PodDisk>)>>,
@@ -326,6 +387,8 @@ impl<R: Runtime> StatsProvider<R> {
             clock,
             node_name: config.node_name.clone(),
             memory_capacity: machine.memory_bytes,
+            swap_capacity: machine.swap_bytes,
+            started: api::time_from_nanos(clock.unix_nanos()),
             cgroup_root: config.cgroup_root.clone(),
             root_dir: config.root_dir.clone(),
             pod_logs_dir: config.pod_logs_dir.clone(),
@@ -357,13 +420,13 @@ impl<R: Runtime> StatsProvider<R> {
             time: self.now(),
             usage_nano_cores: rate,
             usage_core_nano_seconds: Some(usage),
+            psi: psi(dir, "cpu"),
         })
     }
 
-    fn memory(&self, dir: &Path) -> Option<MemoryStats> {
-        let memory = cgroup::memory(dir)?;
+    fn memory(&self, dir: &Path, memory: &Memory) -> MemoryStats {
         let limit = memory.limit.unwrap_or(self.memory_capacity);
-        Some(MemoryStats {
+        MemoryStats {
             time: self.now(),
             available_bytes: Some(limit.saturating_sub(memory.working_set)),
             usage_bytes: Some(memory.usage),
@@ -371,6 +434,39 @@ impl<R: Runtime> StatsProvider<R> {
             rss_bytes: Some(memory.anon),
             page_faults: Some(memory.page_faults),
             major_page_faults: Some(memory.major_page_faults),
+            psi: psi(dir, "memory"),
+        }
+    }
+
+    fn io(&self, dir: &Path) -> Option<IoStats> {
+        let psi = psi(dir, "io")?;
+        Some(IoStats {
+            time: self.now(),
+            psi: Some(psi),
+        })
+    }
+
+    /// One of the summary's system containers; `None` when its cgroup does not exist.
+    fn system_container(
+        &self,
+        name: &str,
+        cgroup: &str,
+        start_time: Option<Time>,
+        keep: &mut Vec<String>,
+    ) -> Option<ContainerStats> {
+        let dir = self.cgroup_root.join(cgroup);
+        if !dir.is_dir() {
+            return None;
+        }
+        let memory = cgroup::memory(&dir);
+        Some(ContainerStats {
+            name: name.to_owned(),
+            start_time: start_time.or_else(|| Some(api::time(cgroup::made(&dir)))),
+            cpu: self.cpu(cgroup, &dir, keep),
+            memory: memory.as_ref().map(|memory| self.memory(&dir, memory)),
+            io: self.io(&dir),
+            swap: memory.and_then(|memory| SwapStats::of(&memory, self.now())),
+            ..ContainerStats::default()
         })
     }
 
@@ -480,15 +576,18 @@ impl<R: Runtime> StatsProvider<R> {
         stats: &v1::ContainerStats,
         filesystems: &Filesystems,
         disk: &PodDisk,
+        pod_cgroup: &Path,
         created: &HashMap<String, i64>,
     ) -> Option<ContainerStats> {
         let attributes = stats.attributes.as_ref()?;
         let name = attributes.metadata.as_ref()?.name.clone();
         let time = self.now();
+        let cgroup = pod_cgroup.join(format!("{CONTAINER_SCOPE}{}.scope", attributes.id));
         let cpu = stats.cpu.as_ref().map(|cpu| CpuStats {
             time: api::time_from_nanos(cpu.timestamp),
             usage_nano_cores: value(cpu.usage_nano_cores.as_ref()),
             usage_core_nano_seconds: value(cpu.usage_core_nano_seconds.as_ref()),
+            psi: psi(&cgroup, "cpu"),
         });
         let memory = stats.memory.as_ref().map(|memory| MemoryStats {
             time: api::time_from_nanos(memory.timestamp),
@@ -498,6 +597,7 @@ impl<R: Runtime> StatsProvider<R> {
             rss_bytes: value(memory.rss_bytes.as_ref()),
             page_faults: value(memory.page_faults.as_ref()),
             major_page_faults: value(memory.major_page_faults.as_ref()),
+            psi: psi(&cgroup, "memory"),
         });
         let rootfs = stats.writable_layer.as_ref().map(|layer| {
             let usage = DirectoryUsage {
@@ -517,6 +617,8 @@ impl<R: Runtime> StatsProvider<R> {
                 .map(|nanos| api::time_from_nanos(*nanos)),
             cpu,
             memory,
+            io: self.io(&cgroup),
+            swap: cgroup::memory(&cgroup).and_then(|memory| SwapStats::of(&memory, time)),
             rootfs,
             logs,
         })
@@ -537,7 +639,7 @@ impl<R: Runtime> StatsProvider<R> {
         let containers: Vec<ContainerStats> = sandbox
             .iter()
             .flat_map(|s| &s.containers)
-            .filter_map(|c| self.container(c, filesystems, &disk, created))
+            .filter_map(|c| self.container(c, filesystems, &disk, &cgroup, created))
             .collect();
         let volumes: Vec<VolumeStats> = disk
             .volumes
@@ -571,6 +673,7 @@ impl<R: Runtime> StatsProvider<R> {
             });
         let process_count = cgroup::number(&cgroup.join("pids.current"))
             .or_else(|| value(sandbox?.process.as_ref()?.process_count.as_ref()));
+        let memory = cgroup::memory(&cgroup);
         PodStats {
             pod_ref: PodReference {
                 name: name(pod).to_owned(),
@@ -580,7 +683,9 @@ impl<R: Runtime> StatsProvider<R> {
             start_time: pod.status.as_ref().and_then(|s| s.start_time.clone()),
             containers,
             cpu: self.cpu(pod_uid, &cgroup, keep),
-            memory: self.memory(&cgroup),
+            memory: memory.as_ref().map(|memory| self.memory(&cgroup, memory)),
+            io: self.io(&cgroup),
+            swap: memory.and_then(|memory| SwapStats::of(&memory, time.clone())),
             network,
             volumes,
             ephemeral_storage: Some(FsStats::of_usage(
@@ -595,7 +700,7 @@ impl<R: Runtime> StatsProvider<R> {
     /// The usage of the node and of each of `pods` as of now.
     pub(crate) async fn summary(&self, pods: &[Arc<Pod>]) -> Summary {
         let time = self.now();
-        let mut keep = Vec::with_capacity(pods.len() + 2);
+        let mut keep = Vec::with_capacity(pods.len() + 4);
         let (filesystems, image_usage) = self.filesystems().await;
         let sandboxes = match self.runtime.list_pod_sandbox_stats().await {
             Ok(stats) => stats,
@@ -627,18 +732,34 @@ impl<R: Runtime> StatsProvider<R> {
                 .and_then(|s| s.linux.as_ref())
         };
 
-        let all_pods = self.cgroup_root.join(PODS_CGROUP);
+        let mut root_memory = cgroup::memory(&self.cgroup_root);
+        if let Some(memory) = &mut root_memory {
+            memory.swap = host::swap_used(&self.proc);
+            memory.swap_limit = Some(self.swap_capacity);
+        }
+        let own = host::own_cgroup(&self.proc);
+        let system_containers = [
+            (AGENT_CONTAINER, own.as_deref(), Some(self.started.clone())),
+            (RUNTIME_CONTAINER, Some(RUNTIME_CGROUP), None),
+            (PODS_CONTAINER, Some(PODS_CGROUP), None),
+        ]
+        .into_iter()
+        .filter_map(|(name, cgroup, started)| {
+            self.system_container(name, cgroup?, started, &mut keep)
+        })
+        .collect();
         let image_fs = self.image_fs_stats(&filesystems, image_usage.as_ref());
         let node = NodeStats {
             node_name: self.node_name.clone(),
-            system_containers: vec![ContainerStats {
-                name: PODS_CONTAINER.to_owned(),
-                cpu: self.cpu(PODS_CGROUP, &all_pods, &mut keep),
-                memory: self.memory(&all_pods),
-                ..ContainerStats::default()
-            }],
+            system_containers,
+            start_time: host::booted(&self.proc).map(api::time),
             cpu: self.cpu("", &self.cgroup_root, &mut keep),
-            memory: self.memory(&self.cgroup_root),
+            memory: root_memory
+                .as_ref()
+                .map(|memory| self.memory(&self.cgroup_root, memory)),
+            io: self.io(&self.cgroup_root),
+            network: host_network(&self.proc, time.clone()),
+            swap: root_memory.and_then(|memory| SwapStats::of(&memory, time.clone())),
             fs: filesystems
                 .node
                 .as_ref()

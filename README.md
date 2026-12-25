@@ -6,10 +6,22 @@ node agent (CRI to containerd), the pod network and the service proxy.
 
 ## Status
 
-Pre-1.0. The binary runs single-server and replicated clusters. The upstream
-v1.38 conformance suite is being run against it; no result is claimed. File
-formats and flags may change between commits. The NixOS module is the only
-install path that is tested; the plain-Linux path below is not.
+Pre-1.0. File formats and flags may change between commits. What is measured:
+
+- Conformance: 467 of 467 `[Conformance]` tests of Kubernetes v1.38.0 pass,
+  over protobuf, on two nodes (one server, one agent, x86-64 virtual machines),
+  with a debug build of commit db4cead. Harness: `nix/tests/rung full`
+  ([docs/testing.md](docs/testing.md)).
+- Replicated control plane: `nix/tests/chaos` runs three servers as processes
+  and kills, partitions, restarts, damages and restores them while it checks
+  every acknowledged write, read and watch.
+- Consensus: the simulator in `crates/v8s-consensus` (`sim::scenarios`) drives
+  the Raft core through loss, reordering, partitions, crashes and membership
+  changes and checks linearizability.
+
+Not measured: aarch64 (built, never run in a cluster test) and the
+plain-Linux install path below; the NixOS module is the tested install. What is
+missing against upstream is in [docs/differences.md](docs/differences.md).
 
 ## Quick start
 

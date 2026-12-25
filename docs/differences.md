@@ -44,7 +44,10 @@ meets that is not as in a kubeadm cluster:
   `lifecycle.k8s.io`) are absent.
 - `metrics.k8s.io/v1beta1` is served by the API server itself; `kubectl top`
   works without metrics-server.
-- CustomResourceDefinitions and aggregated APIServices work as upstream.
+- CustomResourceDefinitions work as upstream.
+- Aggregated APIServices are served and proxied. The controllers do not see
+  their resources: namespace deletion, garbage collection and quota skip
+  objects that an extension API server holds.
 
 ## Not implemented
 
@@ -52,8 +55,6 @@ meets that is not as in a kubeadm cluster:
   Custom, object and external metrics are read from `custom.metrics.k8s.io`
   and `external.metrics.k8s.io` when an extension API server is registered for
   them; none is shipped.
-- HorizontalPodAutoscaler scale-up stabilisation has a known defect
-  (`crates/v8s-controllers/src/hpa/tests.rs`, the ignored test).
 - Admission plugins absent from the chain: `NodeDeclaredFeatureValidator`,
   `PodResizeValidator`, `PodGroupProtection`.
 - CEL (admission policies, CRD validation rules) is checked for unknown names,
@@ -61,6 +62,27 @@ meets that is not as in a kubeadm cluster:
   checked when it runs, not before: an expression upstream rejects as ill-typed
   can be accepted here and fail at evaluation.
 - Feature gates: none can be set.
+- Dual-stack: a cluster has one Service range and one pod range, of one
+  address family. A Service with `ipFamilyPolicy: RequireDualStack` is refused.
+- API Priority and Fairness: FlowSchemas and PriorityLevelConfigurations are
+  stored and validated, and nothing enforces them. Load is bounded by
+  `--max-requests-inflight` and `--max-mutating-requests-inflight` alone.
+- Node agent: no device plugins, no CPU, memory or topology manager, no
+  pod-resources API, no static pods, no image credential providers.
+- `hostUsers: false` is accepted and the node does not apply it: the pod runs
+  in the host's user namespace. Pod Security still relaxes its checks for such
+  a pod as upstream does.
+- cgroup v2 with the systemd cgroup driver is required and not checked: on
+  another setup resource limits of pods are silently not applied.
+- Scheduler: one profile, `default-scheduler`; no extenders, no configuration.
+- CronJob `spec.timeZone` reads the zone from the server's host
+  (`$TZDIR`, `$ZONEINFO`, `/usr/share/zoneinfo`); without tzdata there, named
+  zones fail.
+- CertificateSigningRequests with a P-521 key are refused; P-256, P-384,
+  Ed25519 and RSA-2048 keys are read.
+- A webhook (admission, CRD conversion) with an empty `caBundle` is not
+  called; there is no fallback to the host's trust store.
+- aarch64 is built and not tested in a cluster.
 
 ## Admission
 

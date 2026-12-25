@@ -47,9 +47,14 @@ struct Case {
     invocations: u64,
 }
 
-// Messages that end in the words of the CEL implementation or the class store.
+// Messages that end in the words of the CEL implementation or the class store, or in two
+// names in the order upstream's map iteration happened to give them.
 fn comparable(message: &str) -> &str {
-    for marker in ["CEL compile error", "could not retrieve device class"] {
+    for marker in [
+        "CEL compile error",
+        "could not retrieve device class",
+        "requested both as",
+    ] {
         if let Some(at) = message.find(marker) {
             return &message[..at + marker.len()];
         }

@@ -383,7 +383,7 @@ pub struct NodeStatus {
     pub allocatable: ResourceList,
     #[serde(deserialize_with = "nullable")]
     pub images: Vec<ContainerImage>,
-    #[serde(deserialize_with = "nullable")]
+    #[serde(rename = "declaredFeatures", deserialize_with = "nullable")]
     pub declared_features: Vec<Box<str>>,
 }
 

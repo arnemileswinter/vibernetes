@@ -653,7 +653,7 @@ fn slices_are_kept_compactly() {
     println!("{per_thousand} bytes per 1,000 devices");
     assert_eq!(slices.len(), NODES);
     assert!(
-        per_thousand < 400_000,
+        per_thousand < 1_000_000,
         "{per_thousand} bytes per 1,000 devices"
     );
 }

@@ -195,7 +195,7 @@ Cluster DNS is CoreDNS, deployed by the server as an ordinary addon behind the `
 - API server, `/metrics` and `/metrics/slis`, authorized as those non-resource URLs: `apiserver_*`, authentication, authorization and admission, `vibernetes_store_*`, `process_*`, `kubernetes_build_info`, and from the control loops of the same process `workqueue_*`, `scheduler_*` and `leader_election_master_status`.
 - Kubelet API, authorized as `nodes/metrics` and `nodes/stats`: `/metrics` (`kubelet_*`, `kubeproxy_*`), `/metrics/resource`, `/metrics/cadvisor`, `/metrics/probes` and `/stats/summary`.
 - `metrics.k8s.io/v1beta1` is served by the API server itself, so `kubectl top` and the HorizontalPodAutoscaler need no metrics-server. Every server reads each kubelet's `/metrics/resource` every 15 s, keeps the last two readings of each container and states rates as metrics-server does. Servers scrape independently: the readings are small, any server answers, and a new leader's autoscaler has rates at once.
-- The HorizontalPodAutoscaler controller reads resource metrics from that store in the process, and custom and external metrics are not wired to the aggregation layer yet.
+- The HorizontalPodAutoscaler controller reads resource metrics from that store in the process, and custom and external metrics through the aggregated APIs when they are registered.
 
 ## External interfaces
 

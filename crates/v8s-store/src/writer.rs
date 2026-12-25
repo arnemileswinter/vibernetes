@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
@@ -86,9 +87,14 @@ pub enum TxnError {
     Overloaded,
     #[error("store is closed")]
     Closed,
-    /// The store applies a replicated log and does not take transactions.
+    /// The store applies a log that another server orders and does not take
+    /// transactions now. Nothing of the transaction happened.
     #[error("store follows a log")]
     Following,
+    /// The log did not say what became of the transaction's batch; it may or
+    /// may not take effect.
+    #[error("outcome unknown")]
+    Unknown,
     /// A replayed batch or installed dump does not continue from the current revision.
     #[error("log does not continue from revision {current}")]
     OutOfOrder { current: Revision },
@@ -117,11 +123,16 @@ pub(crate) enum Msg {
     },
     Replay {
         batch: LogBatch,
+        position: u64,
         reply: Reply<()>,
     },
+    Lead(bool),
+    Settle(Result<(), TxnError>),
+    Checkpoint(Reply<u64>),
     Dump(Reply<Dump>),
     Install {
         dump: Dump,
+        position: u64,
         reply: Reply<()>,
     },
     Reseal {
@@ -151,9 +162,18 @@ pub(crate) struct Writer {
     pub deadline_of: HashMap<Bytes, Instant>,
     /// Expiry is not retried before this instant after the backend failed.
     pub retry_at: Instant,
-    /// Set once a batch was replayed or a dump installed: the log is ordered elsewhere.
-    pub following: bool,
+    /// Whether this store originates batches. A store with a log sink does
+    /// so only while told to lead; one without stops when it is given
+    /// somebody else's batch or dump.
+    pub leading: bool,
+    /// The answers for the batch handed to the log sink and not yet settled.
+    /// Nothing else is evaluated meanwhile: the next batch builds on it.
+    pub inflight: Option<Vec<Answer>>,
+    /// Log position of the last replayed batch or installed dump.
+    pub position: u64,
 }
+
+type Answer = (Option<Reply<Revision>>, Result<Revision, TxnError>);
 
 /// State as it will be once the batch under evaluation is applied.
 struct Pending {
@@ -168,8 +188,13 @@ type Txn = (Vec<Op>, Option<Reply<Revision>>);
 impl Writer {
     pub fn run(mut self) {
         let mut closing = None;
+        // Transactions that wait for the batch in flight to settle.
+        let mut txns: Vec<Txn> = Vec::new();
         loop {
-            let first = match self.deadlines.first().filter(|_| !self.following) {
+            let originates = self.leading && self.inflight.is_none();
+            let first = match self.deadlines.first().filter(|_| originates) {
+                // What waited for the batch in flight goes next, without waiting for more.
+                _ if self.inflight.is_none() && !txns.is_empty() => self.queue.try_recv().ok(),
                 Some((deadline, _)) => {
                     let wake = (*deadline).max(self.retry_at);
                     let wait = wake.saturating_duration_since(Instant::now());
@@ -186,37 +211,71 @@ impl Writer {
             };
 
             // Group commit: everything that queued up while the previous batch
-            // was being made durable goes into this one.
-            let mut txns = Vec::new();
+            // was being made durable, or agreed on, goes into this one.
             let mut other = None;
             let mut next = first;
             while let Some(msg) = next {
                 match msg {
-                    Msg::Txn { ops, reply } => txns.push((ops, Some(reply))),
+                    Msg::Txn { ops, reply } if txns.len() < self.shared.commit_queue => {
+                        txns.push((ops, Some(reply)));
+                    }
+                    Msg::Txn { reply, .. } => {
+                        let _ = reply.send(Err(TxnError::Overloaded));
+                    }
                     msg => {
                         other = Some(msg);
                         break;
                     }
                 }
-                if txns.len() >= self.shared.commit_queue {
+                if self.inflight.is_none() && txns.len() >= self.shared.commit_queue {
                     break;
                 }
                 next = self.queue.try_recv().ok();
             }
-            self.commit(txns);
+            if self.inflight.is_none() {
+                self.commit(std::mem::take(&mut txns));
+            }
 
             // A receiver that gave up waiting needs no reply.
             match other {
-                Some(Msg::Replay { batch, reply }) => {
-                    self.following = true;
-                    let _ = reply.send(self.apply(&batch));
+                Some(Msg::Replay {
+                    batch,
+                    position,
+                    reply,
+                }) => {
+                    self.leading &= self.shared.log.is_some();
+                    let _ = reply.send(self.apply(&batch, Some(position)));
+                }
+                Some(Msg::Lead(leading)) => self.leading = leading,
+                Some(Msg::Settle(outcome)) => {
+                    for (reply, result) in self.inflight.take().into_iter().flatten() {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(
+                                result.and_then(|revision| outcome.clone().map(|()| revision)),
+                            );
+                        }
+                    }
+                }
+                Some(Msg::Checkpoint(reply)) => {
+                    let synced = self.backend.sync();
+                    let _ = reply.send(match synced {
+                        Ok(()) => {
+                            self.shared.position.store(self.position, Ordering::Release);
+                            Ok(self.position)
+                        }
+                        Err(e) => Err(TxnError::Backend(Arc::new(e))),
+                    });
                 }
                 Some(Msg::Dump(reply)) => {
-                    let _ = reply.send(Ok(self.dump()));
+                    let _ = reply.send(self.dump());
                 }
-                Some(Msg::Install { dump, reply }) => {
-                    self.following = true;
-                    let _ = reply.send(self.install(&dump));
+                Some(Msg::Install {
+                    dump,
+                    position,
+                    reply,
+                }) => {
+                    self.leading &= self.shared.log.is_some();
+                    let _ = reply.send(self.install(&dump, position));
                 }
                 Some(Msg::Reseal { prefix, reply }) => {
                     let _ = reply.send(self.reseal(&prefix));
@@ -229,6 +288,11 @@ impl Writer {
             }
         }
 
+        let waiting = txns.into_iter().map(|(_, reply)| reply);
+        let unsettled = self.inflight.take().into_iter().flatten();
+        for reply in waiting.chain(unsettled.map(|(reply, _)| reply)).flatten() {
+            let _ = reply.send(Err(TxnError::Closed));
+        }
         let mut state = self
             .shared
             .state
@@ -246,7 +310,7 @@ impl Writer {
     /// Evaluates the transactions and what has expired into one batch, applies
     /// it and answers the callers.
     fn commit(&mut self, mut txns: Vec<Txn>) {
-        if self.following {
+        if !self.leading {
             for (_, reply) in txns {
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(TxnError::Following));
@@ -274,13 +338,20 @@ impl Writer {
         }
 
         let (batch, mut results) = self.evaluate(txns);
+        if let Some(log) = self
+            .shared
+            .log
+            .as_ref()
+            .filter(|_| !batch.changes.is_empty())
+        {
+            // The batch takes effect when the log hands it back.
+            log(&batch);
+            self.inflight = Some(results);
+            return;
+        }
         if !batch.changes.is_empty() {
-            match self.apply(&batch) {
-                Ok(()) => {
-                    if let Some(log) = &self.shared.log {
-                        log(&batch);
-                    }
-                }
+            match self.apply(&batch, None) {
+                Ok(()) => {}
                 Err(error) => {
                     self.retry_at = now + BACKEND_RETRY;
                     for (_, result) in &mut results {
@@ -299,14 +370,7 @@ impl Writer {
 
     /// First half of the write path: transactions in, one batch and the
     /// answer for each transaction out. Answers hold once the batch is applied.
-    #[expect(clippy::type_complexity, reason = "one local use")]
-    fn evaluate(
-        &self,
-        txns: Vec<Txn>,
-    ) -> (
-        LogBatch,
-        Vec<(Option<Reply<Revision>>, Result<Revision, TxnError>)>,
-    ) {
+    fn evaluate(&self, txns: Vec<Txn>) -> (LogBatch, Vec<Answer>) {
         let state = self
             .shared
             .state
@@ -451,8 +515,14 @@ impl Writer {
 
     /// Second half of the write path: makes `batch` durable, then visible.
     /// Deterministic in the batch and the state before it.
-    fn apply(&mut self, batch: &LogBatch) -> Result<(), TxnError> {
+    ///
+    /// A store with a log sink keeps every key, the exact revision and the
+    /// log position in the backend without waiting for the disk: the log is
+    /// what is durable, and after a crash the backend holds the state of some
+    /// earlier position from which the log is replayed.
+    fn apply(&mut self, batch: &LogBatch, position: Option<u64>) -> Result<(), TxnError> {
         let shared = Arc::clone(&self.shared);
+        let logged = shared.log.is_some();
         let state = shared.state.read().unwrap_or_else(PoisonError::into_inner);
         let mut revision = state.revision;
         let mut view: HashMap<&Bytes, Option<Value>> = HashMap::new();
@@ -490,7 +560,7 @@ impl Writer {
                 }),
                 None => None,
             };
-            if !shared.is_volatile(key) {
+            if logged || !shared.is_volatile(key) {
                 let record = current
                     .as_ref()
                     .zip(change.value.as_ref())
@@ -499,6 +569,7 @@ impl Writer {
                         value: stored.clone(),
                         create_revision: value.create_revision,
                         mod_revision: revision,
+                        ttl: change.ttl,
                     });
                 durable.insert(key, record);
             }
@@ -522,23 +593,36 @@ impl Writer {
             return Ok(());
         }
 
-        let mut persist = Batch::default();
+        let mut persist = Batch {
+            position,
+            relaxed: logged,
+            ..Batch::default()
+        };
         for (key, record) in durable {
             match record {
                 Some(record) => persist.puts.push(record),
                 None => persist.deletes.push(key.clone()),
             }
         }
-        if revision > self.ceiling {
+        if logged {
+            persist.ceiling = Some(revision);
+        } else if revision > self.ceiling {
             persist.ceiling = Some(revision + CEILING_STEP);
         }
-        if !persist.puts.is_empty() || !persist.deletes.is_empty() || persist.ceiling.is_some() {
+        if logged
+            || !persist.puts.is_empty()
+            || !persist.deletes.is_empty()
+            || persist.ceiling.is_some()
+        {
             self.backend
                 .apply(&persist)
                 .map_err(|e| TxnError::Backend(Arc::new(e)))?;
         }
         if let Some(ceiling) = persist.ceiling {
             self.ceiling = ceiling;
+        }
+        if let Some(position) = position {
+            self.position = position;
         }
 
         let now = Instant::now();
@@ -580,11 +664,12 @@ impl Writer {
             value: bytes,
             create_revision: value.create_revision,
             mod_revision: value.mod_revision,
+            ttl: None,
         })
     }
 
     /// Everything a store needs to continue from the current revision.
-    fn dump(&self) -> Dump {
+    fn dump(&self) -> Result<Dump, TxnError> {
         let state = self
             .shared
             .state
@@ -594,39 +679,73 @@ impl Writer {
         let entries = state
             .index
             .iter()
-            .map(|(key, value)| DumpEntry {
-                key: key.clone(),
-                value: value.clone(),
-                ttl: self
-                    .deadline_of
-                    .get(key)
-                    .map(|d| d.saturating_duration_since(now)),
+            .map(|(key, value)| {
+                let record = self.record(key, value)?;
+                Ok(DumpEntry {
+                    key: record.key,
+                    value: record.value,
+                    create_revision: record.create_revision,
+                    mod_revision: record.mod_revision,
+                    ttl: self
+                        .deadline_of
+                        .get(key)
+                        .map(|d| d.saturating_duration_since(now)),
+                })
             })
-            .collect();
-        Dump {
+            .collect::<Result<_, BackendError>>()
+            .map_err(|e| TxnError::Backend(Arc::new(e)))?;
+        Ok(Dump {
             revision: state.revision,
             entries,
-        }
+        })
     }
 
     /// Replaces all state with `dump`. Watches end, because the events
     /// between the old state and the new were never seen here.
-    fn install(&mut self, dump: &Dump) -> Result<(), TxnError> {
+    fn install(&mut self, dump: &Dump, position: u64) -> Result<(), TxnError> {
         let shared = Arc::clone(&self.shared);
+        let logged = shared.log.is_some();
         let backend_failed = |e| TxnError::Backend(Arc::new(e));
+        let ceiling = if logged {
+            dump.revision
+        } else {
+            dump.revision + CEILING_STEP
+        };
         let mut persist = Batch {
-            ceiling: Some(dump.revision + CEILING_STEP),
+            ceiling: Some(ceiling),
+            position: Some(position),
             ..Batch::default()
         };
         let mut index = BTreeMap::new();
+        let mut stale = BTreeSet::new();
         for entry in &dump.entries {
-            if !shared.is_volatile(&entry.key) {
-                persist.puts.push(
-                    self.record(&entry.key, &entry.value)
-                        .map_err(backend_failed)?,
-                );
+            let bytes = match shared.sealer_for(&entry.key) {
+                Some(sealer) => {
+                    if sealer.needs_reseal(&entry.value) {
+                        stale.insert(entry.key.clone());
+                    }
+                    let opened = sealer.open(&entry.key, &entry.value);
+                    opened
+                        .map_err(|e| backend_failed(BackendError::new(e)))?
+                        .into()
+                }
+                None => entry.value.clone(),
+            };
+            if logged || !shared.is_volatile(&entry.key) {
+                persist.puts.push(Record {
+                    key: entry.key.clone(),
+                    value: entry.value.clone(),
+                    create_revision: entry.create_revision,
+                    mod_revision: entry.mod_revision,
+                    ttl: entry.ttl,
+                });
             }
-            index.insert(entry.key.clone(), entry.value.clone());
+            let value = Value {
+                bytes,
+                create_revision: entry.create_revision,
+                mod_revision: entry.mod_revision,
+            };
+            index.insert(entry.key.clone(), value);
         }
         {
             let state = shared.state.read().unwrap_or_else(PoisonError::into_inner);
@@ -638,20 +757,22 @@ impl Writer {
             let gone = state
                 .index
                 .keys()
-                .filter(|k| !shared.is_volatile(k) && !index.contains_key(*k));
+                .filter(|k| (logged || !shared.is_volatile(k)) && !index.contains_key(*k));
             persist.deletes.extend(gone.cloned());
         }
         self.backend.apply(&persist).map_err(backend_failed)?;
-        self.ceiling = dump.revision + CEILING_STEP;
+        self.ceiling = ceiling;
+        self.position = position;
+        shared.position.store(position, Ordering::Release);
 
         let now = Instant::now();
-        self.stale.clear();
+        self.stale = stale;
         self.deadlines.clear();
         self.deadline_of.clear();
         self.volatile_bytes = 0;
         for entry in &dump.entries {
             if shared.is_volatile(&entry.key) {
-                self.volatile_bytes += entry.key.len() + entry.value.bytes.len();
+                self.volatile_bytes += entry.key.len() + index[&entry.key].bytes.len();
                 self.set_deadline(&entry.key, entry.ttl.map(|ttl| now + ttl));
             }
         }

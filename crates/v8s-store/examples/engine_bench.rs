@@ -62,6 +62,14 @@ impl Backend for Counted {
         self.applies.fetch_add(1, Ordering::Relaxed);
         self.inner.apply(batch)
     }
+
+    fn position(&mut self) -> Result<u64, BackendError> {
+        self.inner.position()
+    }
+
+    fn sync(&mut self) -> Result<(), BackendError> {
+        self.inner.sync()
+    }
 }
 
 fn open(engine: &str, dir: &Path) -> Box<dyn Backend> {

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -39,8 +39,12 @@ pub struct Config {
     pub snapshot_ttl: Duration,
     /// Transactions that may wait for the writer; also the largest group commit.
     pub commit_queue: usize,
-    /// Called on the writer thread with every batch this store originated,
-    /// after it was applied.
+    /// Makes the store one replica of a log that several servers agree on.
+    /// It then originates batches only while it is told to
+    /// [`lead`](Store::lead), hands each to the sink instead of applying it,
+    /// and applies what comes back through [`Store::replay`]. Keys of the
+    /// volatile class are kept on disk too, so that every replica restarts
+    /// with the same state; what makes a commit durable is the log.
     pub log: Option<LogSink>,
 }
 
@@ -111,6 +115,8 @@ pub(crate) struct Shared {
     pub volatile_max_bytes: usize,
     pub commit_queue: usize,
     pub log: Option<LogSink>,
+    /// Log position the backend is known to hold durably.
+    pub position: AtomicU64,
     volatile_prefixes: Vec<Bytes>,
     sealer: Option<Arc<dyn Sealer>>,
     sealed_prefixes: Vec<Bytes>,
@@ -155,6 +161,7 @@ impl Store {
             volatile_max_bytes: config.volatile_max_bytes,
             commit_queue: config.commit_queue.max(1),
             log: config.log,
+            position: AtomicU64::new(0),
             volatile_prefixes: config.volatile_prefixes,
             sealer: config.sealer,
             sealed_prefixes: config.sealed_prefixes,
@@ -165,10 +172,24 @@ impl Store {
         let mut index = BTreeMap::new();
         let mut stale = BTreeSet::new();
         let mut failed = None;
+        let logged = shared.log.is_some();
+        let mut volatile_bytes = 0;
+        let mut deadlines = BTreeSet::new();
+        let mut deadline_of = HashMap::new();
+        let now = Instant::now();
         let ceiling = backend.load(&mut |record| {
-            // Keys that became volatile since they were written are dropped.
-            if failed.is_some() || shared.is_volatile(&record.key) {
+            // Without a log, keys that became volatile since they were written are dropped.
+            let volatile = shared.is_volatile(&record.key);
+            if failed.is_some() || (volatile && !logged) {
                 return;
+            }
+            if volatile {
+                volatile_bytes += record.key.len() + record.value.len();
+                // Counted anew: later than the writer meant, never earlier.
+                if let Some(ttl) = record.ttl {
+                    deadlines.insert((now + ttl, record.key.clone()));
+                    deadline_of.insert(record.key.clone(), now + ttl);
+                }
             }
             let bytes = match shared.sealer_for(&record.key) {
                 Some(sealer) => match sealer.open(&record.key, &record.value) {
@@ -201,7 +222,12 @@ impl Store {
         // Starting above every revision handed out before the restart makes
         // older revisions unwatchable, so clients relist instead of missing
         // changes that were never persisted.
-        shared.state = RwLock::new(State::new(index, ceiling + 1));
+        // A replica continues exactly where the backend stands: the log
+        // brings back what the backend had not been given yet.
+        let revision = if logged { ceiling } else { ceiling + 1 };
+        shared.state = RwLock::new(State::new(index, revision));
+        let position = backend.position()?;
+        shared.position = AtomicU64::new(position);
 
         let shared = Arc::new(shared);
         let (queue, receiver) = sync_channel(shared.commit_queue);
@@ -211,11 +237,13 @@ impl Store {
             queue: receiver,
             ceiling,
             stale,
-            volatile_bytes: 0,
-            deadlines: BTreeSet::new(),
-            deadline_of: HashMap::new(),
+            volatile_bytes,
+            deadlines,
+            deadline_of,
             retry_at: Instant::now(),
-            following: false,
+            leading: !logged,
+            inflight: None,
+            position,
         };
         std::thread::Builder::new()
             .name("store-writer".into())
@@ -232,13 +260,44 @@ impl Store {
         result.await.unwrap_or(Err(TxnError::Closed))
     }
 
-    /// Applies a batch that another store originated. From the first call on
-    /// this store follows that log: it takes no transactions of its own and
-    /// leaves expiry to the batches it is given.
-    pub async fn replay(&self, batch: LogBatch) -> Result<(), TxnError> {
+    /// Applies the batch at `position` of the log. A store without a log
+    /// sink follows from the first call on: it takes no transactions of its
+    /// own and leaves expiry to the batches it is given.
+    pub async fn replay(&self, batch: LogBatch, position: u64) -> Result<(), TxnError> {
         let (reply, result) = oneshot::channel();
-        self.send(Msg::Replay { batch, reply })?;
+        self.control(Msg::Replay {
+            batch,
+            position,
+            reply,
+        })?;
         result.await.unwrap_or(Err(TxnError::Closed))
+    }
+
+    /// Starts or stops originating batches. Lead only once everything the
+    /// log agreed on before was replayed: transactions are evaluated against
+    /// the state as it is.
+    pub fn lead(&self, leading: bool) -> Result<(), TxnError> {
+        self.control(Msg::Lead(leading))
+    }
+
+    /// Reports what became of the batch last handed to the log sink: `Ok`
+    /// after it was replayed, [`TxnError::Following`] if it never will be,
+    /// [`TxnError::Unknown`] if that cannot be told. The transactions in it
+    /// are answered accordingly.
+    pub fn settle(&self, outcome: Result<(), TxnError>) -> Result<(), TxnError> {
+        self.control(Msg::Settle(outcome))
+    }
+
+    /// Makes everything replayed so far durable and returns its log position.
+    pub async fn checkpoint(&self) -> Result<u64, TxnError> {
+        let (reply, result) = oneshot::channel();
+        self.control(Msg::Checkpoint(reply))?;
+        result.await.unwrap_or(Err(TxnError::Closed))
+    }
+
+    /// The log position the backend holds durably: replay continues after it.
+    pub fn durable_position(&self) -> u64 {
+        self.shared.position.load(Ordering::Acquire)
     }
 
     /// All state at the current revision, consistent with the log: the next
@@ -249,12 +308,17 @@ impl Store {
         result.await.unwrap_or(Err(TxnError::Closed))
     }
 
-    /// Replaces all state, in memory and in the backend, with `dump`. Its
-    /// revision must not be older than the current one. Open watches end, and
-    /// the store follows the log the dump came from, as after [`Store::replay`].
-    pub async fn install(&self, dump: Dump) -> Result<(), TxnError> {
+    /// Replaces all state, in memory and durably in the backend, with `dump`,
+    /// which stands for the log up to `position`. Its revision must not be
+    /// older than the current one. Open watches end, and the store follows
+    /// the log the dump came from, as after [`Store::replay`].
+    pub async fn install(&self, dump: Dump, position: u64) -> Result<(), TxnError> {
         let (reply, result) = oneshot::channel();
-        self.send(Msg::Install { dump, reply })?;
+        self.control(Msg::Install {
+            dump,
+            position,
+            reply,
+        })?;
         result.await.unwrap_or(Err(TxnError::Closed))
     }
 
@@ -273,6 +337,12 @@ impl Store {
         if self.queue.send(Msg::Shutdown(done)).is_ok() {
             let _ = stopped.await;
         }
+    }
+
+    /// For what the log's side sends: it waits for room rather than fail,
+    /// because the log cannot be told to come back later.
+    fn control(&self, msg: Msg) -> Result<(), TxnError> {
+        self.queue.send(msg).map_err(|_| TxnError::Closed)
     }
 
     fn send(&self, msg: Msg) -> Result<(), TxnError> {

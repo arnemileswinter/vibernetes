@@ -32,6 +32,7 @@ fn record(key: &str, value: &[u8], create: u64, modified: u64) -> Record {
         value: Bytes::copy_from_slice(value),
         create_revision: create,
         mod_revision: modified,
+        ttl: None,
     }
 }
 
@@ -57,12 +58,13 @@ fn batches_persist_across_reopen() {
         ],
         deletes: vec![Bytes::from("missing")],
         ceiling: Some(5000),
+        ..Batch::default()
     };
     backend.apply(&first).unwrap();
     let second = Batch {
         puts: vec![record("a", b"2", 2, u64::MAX - 1)],
         deletes: vec![Bytes::from("c")],
-        ceiling: None,
+        ..Batch::default()
     };
     backend.apply(&second).unwrap();
     drop(backend);

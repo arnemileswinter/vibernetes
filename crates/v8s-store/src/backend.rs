@@ -2,6 +2,7 @@ mod redb;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use bytes::Bytes;
 
@@ -16,6 +17,9 @@ pub struct Record {
     pub value: Bytes,
     pub create_revision: Revision,
     pub mod_revision: Revision,
+    /// Time to live the key was written with, for a store that keeps keys
+    /// with one on disk.
+    pub ttl: Option<Duration>,
 }
 
 /// Changes that become durable together or not at all.
@@ -25,6 +29,13 @@ pub struct Batch {
     pub deletes: Vec<Bytes>,
     /// New revision ceiling: after a restart the store continues above it.
     pub ceiling: Option<Revision>,
+    /// Position in the replicated log that the state corresponds to after
+    /// this batch.
+    pub position: Option<u64>,
+    /// The batch need not survive power loss by itself: a log elsewhere
+    /// holds it. It still applies atomically, and a later durable batch or
+    /// [`Backend::sync`] makes it durable together with all before it.
+    pub relaxed: bool,
 }
 
 /// Persistence for current state. Called only from the store's writer thread.
@@ -32,10 +43,16 @@ pub trait Backend: Send + 'static {
     /// Feeds every stored record to `sink` and returns the revision ceiling.
     fn load(&mut self, sink: &mut dyn FnMut(Record)) -> Result<Revision, BackendError>;
 
-    /// Applies `batch` atomically and returns once it is durable. On error
-    /// nothing of the batch is visible after a restart. Deleting a missing key
-    /// is not an error.
+    /// Applies `batch` atomically and returns once it is durable, unless it
+    /// is relaxed. On error nothing of the batch is visible after a restart.
+    /// Deleting a missing key is not an error.
     fn apply(&mut self, batch: &Batch) -> Result<(), BackendError>;
+
+    /// The log position stored with the last batch that carried one.
+    fn position(&mut self) -> Result<u64, BackendError>;
+
+    /// Makes every relaxed batch applied so far durable.
+    fn sync(&mut self) -> Result<(), BackendError>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -57,6 +74,7 @@ pub struct Memory(Arc<Mutex<MemoryState>>);
 struct MemoryState {
     records: BTreeMap<Bytes, Record>,
     ceiling: Revision,
+    position: u64,
 }
 
 impl Memory {
@@ -83,6 +101,21 @@ impl Backend for Memory {
         if let Some(ceiling) = batch.ceiling {
             state.ceiling = ceiling;
         }
+        if let Some(position) = batch.position {
+            state.position = position;
+        }
+        Ok(())
+    }
+
+    fn position(&mut self) -> Result<u64, BackendError> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .position)
+    }
+
+    fn sync(&mut self) -> Result<(), BackendError> {
         Ok(())
     }
 }

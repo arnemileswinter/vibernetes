@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::{Revision, Value};
+use crate::Revision;
 
 /// One step of the write log: every change of the transactions that were
 /// committed together, in order. Applying the same batches in the same order
@@ -38,10 +38,18 @@ pub struct Dump {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DumpEntry {
     pub key: Bytes,
-    pub value: Value,
+    /// The value in the form it is persisted in, sealed where the key is
+    /// under a sealed prefix: a dump can be stored and sent as it is.
+    pub value: Bytes,
+    pub create_revision: Revision,
+    pub mod_revision: Revision,
     /// Remaining time to live.
     pub ttl: Option<Duration>,
 }
 
-/// Receives every batch a store originated, on its writer thread.
+/// Orders the batches a store originates among the servers that replicate
+/// it. Called on the writer thread and must not block. Whatever becomes of
+/// the batch, [`Store::settle`](crate::Store::settle) must be called once
+/// for it, after the batch came back through
+/// [`Store::replay`](crate::Store::replay) if it was agreed on.
 pub type LogSink = Arc<dyn Fn(&LogBatch) + Send + Sync>;

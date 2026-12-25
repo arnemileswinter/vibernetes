@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use bytes::Bytes;
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
@@ -6,11 +7,13 @@ use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinitio
 use super::{Backend, BackendError, Batch, Record};
 use crate::Revision;
 
-/// Key to create revision, mod revision (both little endian) and value.
+/// Key to create revision, mod revision, time to live in milliseconds (all
+/// little endian; `u64::MAX` for no time to live) and value.
 const KEYS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("keys");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const CEILING: &str = "ceiling";
-const HEADER: usize = 16;
+const POSITION: &str = "position";
+const HEADER: usize = 24;
 /// redb caches pages in process memory, a gigabyte unless told otherwise.
 const CACHE_BYTES: usize = 4 << 20;
 
@@ -58,6 +61,9 @@ impl Backend for Redb {
                 value: Bytes::copy_from_slice(value),
                 create_revision: revision(0),
                 mod_revision: revision(8),
+                ttl: Some(revision(16))
+                    .filter(|ms| *ms != u64::MAX)
+                    .map(Duration::from_millis),
             });
         }
         let meta = txn.open_table(META).map_err(error)?;
@@ -66,7 +72,12 @@ impl Backend for Redb {
 
     fn apply(&mut self, batch: &Batch) -> Result<(), BackendError> {
         let mut txn = self.db.begin_write().map_err(error)?;
-        txn.set_durability(Durability::Immediate).map_err(error)?;
+        let durability = if batch.relaxed {
+            Durability::None
+        } else {
+            Durability::Immediate
+        };
+        txn.set_durability(durability).map_err(error)?;
         {
             let mut keys = txn.open_table(KEYS).map_err(error)?;
             let mut meta = txn.open_table(META).map_err(error)?;
@@ -75,6 +86,10 @@ impl Backend for Redb {
                 buffer.clear();
                 buffer.extend_from_slice(&record.create_revision.to_le_bytes());
                 buffer.extend_from_slice(&record.mod_revision.to_le_bytes());
+                let ttl = record.ttl.map_or(u64::MAX, |ttl| {
+                    u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX - 1)
+                });
+                buffer.extend_from_slice(&ttl.to_le_bytes());
                 buffer.extend_from_slice(&record.value);
                 keys.insert(&record.key[..], &buffer[..]).map_err(error)?;
             }
@@ -84,7 +99,25 @@ impl Backend for Redb {
             if let Some(ceiling) = batch.ceiling {
                 meta.insert(CEILING, ceiling).map_err(error)?;
             }
+            if let Some(position) = batch.position {
+                meta.insert(POSITION, position).map_err(error)?;
+            }
         }
+        txn.commit().map_err(error)
+    }
+
+    fn position(&mut self) -> Result<u64, BackendError> {
+        let txn = self.db.begin_read().map_err(error)?;
+        match txn.open_table(META) {
+            Ok(meta) => Ok(meta.get(POSITION).map_err(error)?.map_or(0, |v| v.value())),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+            Err(e) => Err(error(e)),
+        }
+    }
+
+    fn sync(&mut self) -> Result<(), BackendError> {
+        let mut txn = self.db.begin_write().map_err(error)?;
+        txn.set_durability(Durability::Immediate).map_err(error)?;
         txn.commit().map_err(error)
     }
 }

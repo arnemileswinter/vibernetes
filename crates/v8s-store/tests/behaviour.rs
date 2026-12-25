@@ -84,6 +84,14 @@ impl Backend for Faulty {
         }
         self.inner.apply(batch)
     }
+
+    fn position(&mut self) -> Result<u64, BackendError> {
+        self.inner.position()
+    }
+
+    fn sync(&mut self) -> Result<(), BackendError> {
+        self.inner.sync()
+    }
 }
 
 #[tokio::test]

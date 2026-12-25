@@ -320,17 +320,19 @@ impl v8s_store::Backend for Slow {
         std::thread::sleep(Duration::from_micros(300));
         self.0.apply(batch)
     }
+
+    fn position(&mut self) -> Result<u64, v8s_store::BackendError> {
+        self.0.position()
+    }
+
+    fn sync(&mut self) -> Result<(), v8s_store::BackendError> {
+        self.0.sync()
+    }
 }
 
 type Log = Arc<Mutex<Vec<v8s_store::LogBatch>>>;
 
-fn replicated(log: Option<&Log>) -> Config {
-    let sink = log.map(|log| {
-        let log = Arc::clone(log);
-        let sink: v8s_store::LogSink =
-            Arc::new(move |batch| log.lock().unwrap().push(batch.clone()));
-        sink
-    });
+fn replicated(sink: Option<v8s_store::LogSink>) -> Config {
     Config {
         volatile_prefixes: vec![Bytes::from("v/")],
         sealer: Some(Arc::new(Xor(std::sync::atomic::AtomicU8::new(1)))),
@@ -338,6 +340,35 @@ fn replicated(log: Option<&Log>) -> Config {
         log: sink,
         ..Config::default()
     }
+}
+
+/// A store that leads a log of one member: every batch it proposes is
+/// agreed on at once, handed back for replay, recorded in `log` and settled.
+fn leading(backend: Box<dyn v8s_store::Backend>, log: &Log) -> Store {
+    let (proposed, agreed) = std::sync::mpsc::channel::<v8s_store::LogBatch>();
+    let proposed = Mutex::new(proposed);
+    let sink: v8s_store::LogSink = Arc::new(move |batch| {
+        proposed.lock().unwrap().send(batch.clone()).unwrap();
+    });
+    let store = Store::open(backend, replicated(Some(sink))).unwrap();
+    store.lead(true).unwrap();
+    let (replica, log) = (store.clone(), Arc::clone(log));
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (position, batch) in agreed.iter().enumerate() {
+            let replayed = replica.replay(batch.clone(), position as u64 + 1);
+            if runtime.block_on(replayed).is_err() {
+                break;
+            }
+            log.lock().unwrap().push(batch);
+            if replica.settle(Ok(())).is_err() {
+                break;
+            }
+        }
+    });
+    store
 }
 
 async fn drain(watch: &mut v8s_store::Watch) -> Vec<Arc<Event>> {
@@ -355,7 +386,7 @@ async fn replaying_the_log_reproduces_state_revisions_and_events() {
         let log = Log::default();
         let leader_disk = Memory::new();
         let slow = Slow(leader_disk.clone());
-        let leader = Store::open(Box::new(slow), replicated(Some(&log))).unwrap();
+        let leader = leading(Box::new(slow), &log);
         let mut leader_watch = leader.watch(Bytes::new(), leader.revision()).unwrap();
         let mut model = Model {
             revision: leader.revision(),
@@ -416,10 +447,13 @@ async fn replaying_the_log_reproduces_state_revisions_and_events() {
         );
 
         let follower_disk = Memory::new();
-        let follower = Store::open(Box::new(follower_disk.clone()), replicated(None)).unwrap();
+        let ignored: v8s_store::LogSink = Arc::new(|_| {});
+        let follower =
+            Store::open(Box::new(follower_disk.clone()), replicated(Some(ignored))).unwrap();
         let mut follower_watch = follower.watch(Bytes::new(), follower.revision()).unwrap();
-        for batch in &log {
-            follower.replay(batch.clone()).await.unwrap();
+        for (position, batch) in log.iter().enumerate() {
+            let position = position as u64 + 1;
+            follower.replay(batch.clone(), position).await.unwrap();
         }
         let got_state = follower.range(Range::default()).unwrap();
         assert_eq!(got_state.items, want_state.items, "seed {seed}");
@@ -438,7 +472,7 @@ async fn replaying_the_log_reproduces_state_revisions_and_events() {
             follower.commit(vec![own]).await,
             Err(TxnError::Following)
         ));
-        let again = follower.replay(log[0].clone()).await;
+        let again = follower.replay(log[0].clone(), 1).await;
         assert!(
             matches!(again, Err(TxnError::OutOfOrder { current }) if current == got_state.revision)
         );
@@ -460,7 +494,7 @@ async fn replaying_the_log_reproduces_state_revisions_and_events() {
 #[tokio::test]
 async fn a_dump_installs_the_state_a_log_continues_from() {
     let log = Log::default();
-    let leader = Store::open(Box::new(Memory::new()), replicated(Some(&log))).unwrap();
+    let leader = leading(Box::new(Memory::new()), &log);
     let put = |key: &str, value: &str, ttl| Op::Put {
         key: Bytes::copy_from_slice(key.as_bytes()),
         value: Bytes::copy_from_slice(value.as_bytes()),
@@ -504,7 +538,7 @@ async fn a_dump_installs_the_state_a_log_continues_from() {
             ..Range::default()
         })
         .unwrap();
-    joiner.install(dump.clone()).await.unwrap();
+    joiner.install(dump.clone(), 42).await.unwrap();
 
     assert_eq!(
         watch.recv().await.unwrap_err(),
@@ -525,7 +559,7 @@ async fn a_dump_installs_the_state_a_log_continues_from() {
         entries: Vec::new(),
     };
     assert!(matches!(
-        joiner.install(older).await,
+        joiner.install(older, 43).await,
         Err(TxnError::OutOfOrder { .. })
     ));
 
@@ -538,8 +572,8 @@ async fn a_dump_installs_the_state_a_log_continues_from() {
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(joiner.get(b"v/event").unwrap().bytes, "soon gone");
     let batches = std::mem::take(&mut *log.lock().unwrap());
-    for batch in batches {
-        joiner.replay(batch).await.unwrap();
+    for (position, batch) in batches.into_iter().enumerate() {
+        joiner.replay(batch, 43 + position as u64).await.unwrap();
     }
     assert_eq!(watch.recv().await.unwrap().key, "a/new");
     assert_eq!(watch.recv().await.unwrap().key, "v/event");
@@ -561,4 +595,154 @@ async fn a_dump_installs_the_state_a_log_continues_from() {
             .iter()
             .all(|r| !r.value.windows(6).any(|w| w == b"sealed"))
     );
+}
+
+fn put(key: &str, value: &str, ttl: Option<Duration>) -> Op {
+    Op::Put {
+        key: Bytes::copy_from_slice(key.as_bytes()),
+        value: Bytes::copy_from_slice(value.as_bytes()),
+        revision_at: None,
+        expect: Expect::Any,
+        ttl,
+    }
+}
+
+/// A sink that only records what was proposed; the test plays the log.
+fn recording() -> (v8s_store::LogSink, Log) {
+    let log = Log::default();
+    let proposed = Arc::clone(&log);
+    let sink: v8s_store::LogSink =
+        Arc::new(move |batch| proposed.lock().unwrap().push(batch.clone()));
+    (sink, log)
+}
+
+async fn proposed(log: &Log) -> v8s_store::LogBatch {
+    loop {
+        if let Some(batch) = log.lock().unwrap().pop() {
+            return batch;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_visible_or_acknowledged_before_the_log_agreed() {
+    let (sink, log) = recording();
+    let store = Store::open(Box::new(Memory::new()), replicated(Some(sink))).unwrap();
+    // A replica does not originate until it is told to lead.
+    let refused = store.commit(vec![put("a/1", "x", None)]).await;
+    assert!(matches!(refused, Err(TxnError::Following)));
+    store.lead(true).unwrap();
+
+    let mut watch = store.watch(Bytes::new(), store.revision()).unwrap();
+    let first = tokio::spawn({
+        let store = store.clone();
+        async move { store.commit(vec![put("a/1", "x", None)]).await }
+    });
+    let batch = proposed(&log).await;
+    // Transactions behind the batch in flight wait; they build on it.
+    let second = tokio::spawn({
+        let store = store.clone();
+        async move { store.commit(vec![put("a/2", "y", None)]).await }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(store.get(b"a/1").is_none() && !first.is_finished());
+    assert!(log.lock().unwrap().is_empty());
+    assert!(watch.progress().is_some(), "no event before agreement");
+
+    store.replay(batch, 7).await.unwrap();
+    assert_eq!(store.get(b"a/1").unwrap().bytes, "x");
+    assert!(
+        !first.is_finished(),
+        "applied, but its fate is not reported yet"
+    );
+    store.settle(Ok(())).unwrap();
+    assert_eq!(first.await.unwrap().unwrap(), 1);
+    assert_eq!(watch.recv().await.unwrap().key, "a/1");
+
+    // The log lost the second batch: nothing happened, and the caller hears it.
+    proposed(&log).await;
+    store.settle(Err(TxnError::Following)).unwrap();
+    assert!(matches!(second.await.unwrap(), Err(TxnError::Following)));
+    assert!(store.get(b"a/2").is_none());
+    assert_eq!(store.revision(), 1);
+
+    // Demoted, it follows; promoted again, it originates on top of what it replayed.
+    store.lead(false).unwrap();
+    let refused = store.commit(vec![put("a/3", "z", None)]).await;
+    assert!(matches!(refused, Err(TxnError::Following)));
+    let other = v8s_store::LogBatch {
+        changes: vec![v8s_store::Change {
+            revision: 2,
+            key: Bytes::from("a/other"),
+            value: Some(Bytes::from("from the next leader")),
+            last: None,
+            ttl: None,
+        }],
+    };
+    store.replay(other, 9).await.unwrap();
+    store.lead(true).unwrap();
+    let third = tokio::spawn({
+        let store = store.clone();
+        async move { store.commit(vec![put("a/3", "z", None)]).await }
+    });
+    let batch = proposed(&log).await;
+    assert_eq!(batch.changes[0].revision, 3);
+    store.replay(batch, 10).await.unwrap();
+    store.settle(Ok(())).unwrap();
+    assert_eq!(third.await.unwrap().unwrap(), 3);
+}
+
+#[tokio::test]
+async fn a_replica_restarts_at_its_checkpoint_with_every_key_and_the_exact_revision() {
+    let disk = Memory::new();
+    let (sink, log) = recording();
+    let store = Store::open(Box::new(disk.clone()), replicated(Some(sink))).unwrap();
+    store.lead(true).unwrap();
+    assert_eq!(store.durable_position(), 0);
+    let ttl = Some(Duration::from_millis(150));
+    for (position, ops) in [
+        vec![put("a/1", "plain", None)],
+        vec![put("b/1", "sealed", None)],
+        vec![
+            put("v/lease", "held", None),
+            put("v/event", "soon gone", ttl),
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let commit = tokio::spawn({
+            let store = store.clone();
+            async move { store.commit(ops).await }
+        });
+        let batch = proposed(&log).await;
+        store.replay(batch, position as u64 + 11).await.unwrap();
+        store.settle(Ok(())).unwrap();
+        commit.await.unwrap().unwrap();
+    }
+    assert_eq!(store.checkpoint().await.unwrap(), 13);
+    assert_eq!(store.durable_position(), 13);
+    let before = store.range(Range::default()).unwrap();
+    // What a dump carries is what is on disk: sealed stays sealed.
+    let dump = store.dump().await.unwrap();
+    let sealed = dump.entries.iter().find(|e| e.key == "b/1").unwrap();
+    assert_ne!(sealed.value, "sealed");
+    assert_eq!((sealed.create_revision, sealed.mod_revision), (2, 2));
+    store.shutdown().await;
+
+    let (sink, log) = recording();
+    let store = Store::open(Box::new(disk), replicated(Some(sink))).unwrap();
+    assert_eq!(store.durable_position(), 13);
+    let after = store.range(Range::default()).unwrap();
+    assert_eq!((after.items, after.revision), (before.items, 3));
+    // The time to live came back with the key: leading again, the store expires it.
+    store.lead(true).unwrap();
+    let expiry = proposed(&log).await;
+    assert_eq!(expiry.changes.len(), 1);
+    assert_eq!(
+        (expiry.changes[0].revision, &expiry.changes[0].key[..]),
+        (4, &b"v/event"[..])
+    );
+    assert!(expiry.changes[0].value.is_none());
 }

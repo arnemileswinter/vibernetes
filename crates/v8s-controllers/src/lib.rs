@@ -15,6 +15,7 @@ pub mod framework;
 pub mod garbagecollector;
 pub mod kubernetes_service;
 pub mod namespace;
+pub mod nodeipam;
 pub mod nodelifecycle;
 pub mod podgc;
 pub mod replicaset;

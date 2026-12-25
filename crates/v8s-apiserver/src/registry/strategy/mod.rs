@@ -62,6 +62,7 @@ mod serviceaccount;
 mod servicecidr;
 mod signername;
 mod statefulset;
+mod storageversionmigration;
 mod subjectaccessreview;
 mod tokenreview;
 mod validatingadmissionpolicy;
@@ -472,6 +473,9 @@ fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy {
         ("flowcontrol.apiserver.k8s.io", "flowschemas") => &flowschema::FlowSchema,
         ("flowcontrol.apiserver.k8s.io", "prioritylevelconfigurations") => {
             &prioritylevelconfiguration::PriorityLevelConfiguration
+        }
+        ("storagemigration.k8s.io", "storageversionmigrations") => {
+            &storageversionmigration::StorageVersionMigration
         }
         ("", "endpoints") => &endpoints::Endpoints,
         ("", "events") => &event::Event,

@@ -138,6 +138,8 @@ async fn registers_with_labels_capacity_and_conditions() {
     assert_eq!(info.container_runtime_version, "fake://1.2.3");
     assert_eq!(info.kubelet_version, "v1.38.0");
     assert_eq!(info.kernel_version, "6.12.1");
+    let in_user_namespace = machine::in_user_namespace(Path::new("/proc"));
+    assert_eq!(info.running_in_user_namespace, Some(in_user_namespace));
     assert_eq!(
         status
             .daemon_endpoints

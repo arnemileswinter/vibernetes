@@ -3,6 +3,7 @@
 mod machine;
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -600,7 +601,7 @@ impl<R: Runtime> NodeLifecycle<R> {
                 swap: (self.machine.swap_bytes > 0).then(|| NodeSwapStatus {
                     capacity: Some(i64::try_from(self.machine.swap_bytes).unwrap_or(i64::MAX)),
                 }),
-                ..NodeSystemInfo::default()
+                running_in_user_namespace: Some(machine::in_user_namespace(Path::new("/proc"))),
             }),
             ..NodeStatus::default()
         }

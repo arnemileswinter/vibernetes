@@ -1,6 +1,7 @@
 //! Facts about the machine the agent runs on, read once at start.
 
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::sys;
@@ -36,6 +37,41 @@ fn read_trimmed(path: &Path) -> String {
     std::fs::read_to_string(path)
         .map(|s| s.trim().to_owned())
         .unwrap_or_default()
+}
+
+/// The inode the kernel gives the user namespace it starts with.
+const INITIAL_USER_NAMESPACE: u64 = 0xEFFF_FFFD;
+
+/// Whether this process runs in a user namespace other than the machine's first.
+/// `proc` is where the proc filesystem is mounted.
+pub(super) fn in_user_namespace(proc: &Path) -> bool {
+    let by_map =
+        || std::fs::read_to_string(proc.join("self/uid_map")).is_ok_and(|map| maps_users(&map));
+    match std::fs::metadata(proc.join("self/ns/user")) {
+        Ok(namespace) if namespace.ino() == INITIAL_USER_NAMESPACE => false,
+        // OpenVZ gives its containers inodes of its own, and `bc` only to the machine.
+        Ok(_) if proc.join("vz").exists() && !proc.join("bc").exists() => by_map(),
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => by_map(),
+        Err(_) => false,
+    }
+}
+
+/// Whether this `uid_map` is another than that of the first user namespace. A new
+/// namespace starts with an empty one.
+fn maps_users(map: &str) -> bool {
+    let first: Result<Vec<i64>, _> = map
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::parse)
+        .collect();
+    match first.as_deref() {
+        Ok([]) => true,
+        Ok([inside, outside, count]) => (*inside, *outside, *count) != (0, 0, 4_294_967_295),
+        _ => false,
+    }
 }
 
 /// Counts the CPUs in a kernel list such as `0-3,8`.
@@ -153,6 +189,39 @@ mod tests {
         assert_eq!(hugepages(&dir), [(2048 * 1024, 16), (1_048_576 * 1024, 0)]);
         assert!(hugepages(&dir.join("absent")).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn user_id_maps_tell_the_first_user_namespace_from_others() {
+        assert!(!maps_users("         0          0 4294967295\n"));
+        assert!(maps_users("         0          0          1\n"));
+        assert!(maps_users(
+            "         0       1000          1\n         1     100000      65536\n"
+        ));
+        assert!(maps_users(""));
+        assert!(!maps_users("something else"));
+    }
+
+    #[test]
+    fn the_user_namespace_is_told_by_its_inode_or_else_by_its_map() {
+        let proc = std::env::temp_dir().join(format!("v8s-userns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proc);
+        assert!(!in_user_namespace(&proc));
+        std::fs::create_dir_all(proc.join("self")).unwrap();
+        std::fs::write(proc.join("self/uid_map"), "0 0 4294967295\n").unwrap();
+        assert!(!in_user_namespace(&proc));
+        std::fs::write(proc.join("self/uid_map"), "0 1000 1\n").unwrap();
+        assert!(in_user_namespace(&proc));
+
+        std::fs::create_dir_all(proc.join("self/ns")).unwrap();
+        std::fs::write(proc.join("self/ns/user"), "").unwrap();
+        std::fs::write(proc.join("self/uid_map"), "0 0 4294967295\n").unwrap();
+        assert!(in_user_namespace(&proc));
+        std::fs::write(proc.join("vz"), "").unwrap();
+        assert!(!in_user_namespace(&proc));
+        std::fs::write(proc.join("bc"), "").unwrap();
+        assert!(in_user_namespace(&proc));
+        std::fs::remove_dir_all(proc).unwrap();
     }
 
     #[test]

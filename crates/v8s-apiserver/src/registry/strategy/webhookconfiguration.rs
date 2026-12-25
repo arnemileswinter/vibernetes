@@ -14,7 +14,9 @@ use super::admissionregistration::{
 use super::apimachinery::{is_valid_port_num, label_selector, parse_label_selector};
 use super::{AGE_COLUMN, Column, NAME_COLUMN};
 
-const REVIEW_VERSIONS: [&str; 2] = ["v1", "v1beta1"];
+/// The version of AdmissionReview that webhooks are sent.
+const REVIEW_VERSION: &str = "v1";
+const REVIEW_VERSION_REQUIRED: &str = "must include v1, the only version webhooks are called with";
 const SIDE_EFFECTS: [&str; 4] = ["None", "NoneOnDryRun", "Some", "Unknown"];
 const NO_SIDE_EFFECTS: [&str; 2] = ["None", "NoneOnDryRun"];
 const URL_FORM: &str = "; desired format: https://host[/path]";
@@ -52,7 +54,7 @@ fn selectors_are_valid(webhook: &Value) -> bool {
 }
 
 fn has_recognized_version(webhook: &Value) -> bool {
-    strings(webhook, "admissionReviewVersions").any(|version| REVIEW_VERSIONS.contains(&version))
+    strings(webhook, "admissionReviewVersions").any(|version| version == REVIEW_VERSION)
 }
 
 impl<'a> Rules<'a> {
@@ -227,10 +229,9 @@ fn validate_service(service: &Value, path: &Path) -> ErrorList {
 }
 
 fn validate_review_versions(webhook: &Value, require_recognized: bool, path: &Path) -> ErrorList {
-    let accepted = REVIEW_VERSIONS.join(", ");
     let versions: Vec<&str> = strings(webhook, "admissionReviewVersions").collect();
     if versions.is_empty() {
-        return Error::required(path, format!("must specify one of {accepted}")).into();
+        return Error::required(path, REVIEW_VERSION_REQUIRED).into();
     }
     let mut errors = ErrorList::new();
     let mut seen = BTreeSet::new();
@@ -251,8 +252,7 @@ fn validate_review_versions(webhook: &Value, require_recognized: bool, path: &Pa
         let shown = BadValue::Json(Value::Array(
             list(webhook, "admissionReviewVersions").to_vec(),
         ));
-        let detail = format!("must include at least one of {accepted}");
-        errors.push(Error::invalid(path, shown, detail));
+        errors.push(Error::invalid(path, shown, REVIEW_VERSION_REQUIRED));
     }
     errors
 }
@@ -433,16 +433,29 @@ mod tests {
                 "no review versions",
                 with("admissionReviewVersions", json!([])),
                 vec![format!(
-                    "{HOOK}.admissionReviewVersions: Required value: must specify one of v1, v1beta1"
+                    "{HOOK}.admissionReviewVersions: Required value: {REVIEW_VERSION_REQUIRED}"
                 )],
             ),
             (
                 "unrecognized review version",
                 with("admissionReviewVersions", json!(["invalid-v1"])),
                 vec![format!(
-                    "{HOOK}.admissionReviewVersions: Invalid value: [\"invalid-v1\"]: must \
-                     include at least one of v1, v1beta1"
+                    "{HOOK}.admissionReviewVersions: Invalid value: [\"invalid-v1\"]: \
+                     {REVIEW_VERSION_REQUIRED}"
                 )],
+            ),
+            (
+                "only an old review version",
+                with("admissionReviewVersions", json!(["v1beta1"])),
+                vec![format!(
+                    "{HOOK}.admissionReviewVersions: Invalid value: [\"v1beta1\"]: \
+                     {REVIEW_VERSION_REQUIRED}"
+                )],
+            ),
+            (
+                "an old review version beside v1",
+                with("admissionReviewVersions", json!(["v1beta1", "v1"])),
+                vec![],
             ),
             (
                 "duplicate review version",

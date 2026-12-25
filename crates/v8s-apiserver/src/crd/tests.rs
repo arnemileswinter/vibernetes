@@ -160,6 +160,17 @@ fn conversion_webhook_configuration() {
         &webhook(|c| c["webhook"]["conversionReviewVersions"] = json!(["invalid-version", "v1"])),
         vec![],
     );
+    let old = webhook(|c| c["webhook"]["conversionReviewVersions"] = json!(["v1beta1"]));
+    expect(
+        &old,
+        vec![(Invalid, "spec.conversion.conversionReviewVersions")],
+    );
+    assert!(update_errors(&old, &old).is_empty());
+    assert_eq!(update_errors(&old, &webhook(|_| ())).len(), 1);
+    expect(
+        &webhook(|c| c["webhook"]["conversionReviewVersions"] = json!(["v1beta1", "v1"])),
+        vec![],
+    );
     expect(
         &webhook(|c| c["webhook"]["conversionReviewVersions"] = json!(["v1", "v1"])),
         vec![(Invalid, "spec.conversion.conversionReviewVersions[1]")],

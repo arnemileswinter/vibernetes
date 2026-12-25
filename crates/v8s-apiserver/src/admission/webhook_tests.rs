@@ -523,12 +523,6 @@ async fn the_failure_policy_decides_about_a_webhook_that_cannot_be_asked() {
             Box::new(|webhook| webhook["clientConfig"]["service"]["path"] = "/garbage".into()),
             "failed calling webhook \"w.example.com\": failed to call webhook: expected ",
         ),
-        (
-            "only an old review version",
-            Box::new(|webhook| webhook["admissionReviewVersions"] = json!(["v1beta1"])),
-            "failed calling webhook \"w.example.com\": could not create admission objects: \
-             webhook does not accept known AdmissionReview versions (v1)",
-        ),
     ];
     for (case, change, expected) in cases {
         for (policy, kind) in [
@@ -578,6 +572,30 @@ async fn the_failure_policy_decides_about_a_webhook_that_cannot_be_asked() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn webhooks_have_to_accept_v1_and_are_called_with_it() {
+    let server = Server::start(Duration::ZERO, allow()).await;
+    for kind in [&MUTATING, &VALIDATING] {
+        let f = fixture(&server).await;
+        let mut webhook = server.webhook("w.example.com", "/x");
+        webhook["admissionReviewVersions"] = json!(["v1beta1"]);
+        let refused = f
+            .create(kind, None, config("c", &[webhook.clone()]))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 422);
+        assert!(
+            refused.message.contains("must include v1"),
+            "{}",
+            refused.message
+        );
+        webhook["admissionReviewVersions"] = json!(["v1beta1", "v1"]);
+        f.create(kind, None, config("c", &[webhook])).await.unwrap();
+        create_map(&f, "a").await.unwrap();
+    }
+    assert_eq!(server.requests().len(), 2);
 }
 
 /// A CA bundle of an authority that signed nothing.
@@ -1326,7 +1344,7 @@ async fn webhooks_in_files_are_called_in_the_configured_order() {
     // Unlike webhooks of the API, those in files see writes of webhook configurations.
     let group = "admissionregistration.k8s.io";
     let resource = "validatingwebhookconfigurations";
-    files.write("a.json", &manifest(by_url, resource, group));
+    files.write("a.json", &manifest(by_url.clone(), resource, group));
     let settings = settings("StaticFirst").unwrap();
     let f = fixture_from(&server, &settings, WebhookUsers::default)
         .await
@@ -1334,6 +1352,17 @@ async fn webhooks_in_files_are_called_in_the_configured_order() {
     let before = server.requests().len();
     f.create(&VALIDATING, None, config("v", &[])).await.unwrap();
     assert_eq!(server.requests().len(), before + 1);
+
+    let old = manifest(by_url, "configmaps", "").replace(
+        r#""admissionReviewVersions":["v1"]"#,
+        r#""admissionReviewVersions":["v1beta1"]"#,
+    );
+    files.write("a.json", &old);
+    let refused = fixture_from(&server, &settings, WebhookUsers::default)
+        .await
+        .err()
+        .unwrap();
+    assert!(refused.contains("must include v1"), "{refused}");
 
     let service = json!({"service": {"namespace": "default", "name": "hook"}});
     files.write("a.json", &manifest(service, "configmaps", ""));

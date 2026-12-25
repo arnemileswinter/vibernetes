@@ -46,7 +46,9 @@ const RULE_REASONS: [&str; 4] = [
     "FieldValueInvalid",
     "FieldValueRequired",
 ];
-const REVIEW_VERSIONS: [&str; 2] = ["v1", "v1beta1"];
+/// The version of ConversionReview that webhooks are sent.
+const REVIEW_VERSION: &str = "v1";
+const REVIEW_VERSION_REQUIRED: &str = "must include v1, the only version webhooks are called with";
 const META_FIELDS: [&str; 3] = ["metadata", "kind", "apiVersion"];
 /// The fields a root schema may set when the status subresource is enabled, by their
 /// upstream names, which the error message lists.
@@ -104,6 +106,7 @@ fn over_budget(what: &str, cost: u64, limit: u64) -> String {
 struct Options<'a> {
     rules: Option<&'a dyn RuleChecker>,
     allow_invalid_ca_bundle: bool,
+    require_review_version: bool,
     /// Versions whose schema an update leaves as it was: their rules are not held to
     /// the limit for one rule again.
     unchanged: Vec<&'a str>,
@@ -150,6 +153,7 @@ pub fn validate_create(
     let options = Options {
         rules,
         allow_invalid_ca_bundle: true,
+        require_review_version: true,
         unchanged: Vec::new(),
     };
     let mut errors = validate_name(crd);
@@ -174,6 +178,7 @@ pub fn validate_update(
     let options = Options {
         rules,
         allow_invalid_ca_bundle: allow_invalid_ca_bundle(old),
+        require_review_version: !lacks_review_version(old),
         unchanged: unchanged.map(|version| version.name.as_str()).collect(),
     };
     let spec = Path::new("spec");
@@ -883,6 +888,19 @@ fn allow_invalid_ca_bundle(old: &Definition) -> bool {
     !old.condition_is_true("Established") || has_invalid_ca_bundle(old)
 }
 
+/// Whether the webhook of a stored definition accepts only versions that are not spoken.
+fn lacks_review_version(old: &Definition) -> bool {
+    let conversion = old.spec.conversion.as_ref();
+    conversion
+        .and_then(|c| c.webhook.as_ref())
+        .map(|w| &w.conversion_review_versions)
+        .is_some_and(|versions| !versions.is_empty() && !has_review_version(versions))
+}
+
+fn has_review_version(versions: &[String]) -> bool {
+    versions.iter().any(|version| version == REVIEW_VERSION)
+}
+
 struct Url<'a> {
     scheme: &'a str,
     host: &'a str,
@@ -1078,7 +1096,7 @@ fn validate_conversion(
         }
     }
     if versions.is_empty() {
-        errors.push(Error::required(&versions_path, ""));
+        errors.push(Error::required(&versions_path, REVIEW_VERSION_REQUIRED));
         return errors;
     }
     let mut seen = HashSet::new();
@@ -1092,17 +1110,11 @@ fn validate_conversion(
             errors.push(Error::invalid(&path, version.as_str(), problem));
         }
     }
-    if !versions
-        .iter()
-        .any(|v| REVIEW_VERSIONS.contains(&v.as_str()))
-    {
+    if options.require_review_version && !has_review_version(versions) {
         errors.push(Error::invalid(
             &versions_path,
             BadValue::Json(serde_json::json!(versions)),
-            format!(
-                "must include at least one of {}",
-                REVIEW_VERSIONS.join(", ")
-            ),
+            REVIEW_VERSION_REQUIRED,
         ));
     }
     errors

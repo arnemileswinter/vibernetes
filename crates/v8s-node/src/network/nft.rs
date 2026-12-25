@@ -51,8 +51,6 @@ pub(crate) struct Ruleset<'a> {
     pub wireguard_port: u16,
     /// Where the container runtime serves streams, once it is known.
     pub runtime_streams: Option<SocketAddr>,
-    /// The TCP ports the node answers health checks of Services on.
-    pub health_checks: &'a BTreeSet<u16>,
 }
 
 /// The table of `family` as nft names it.
@@ -243,21 +241,7 @@ impl Ruleset<'_> {
                 stay_at(listener)
             ));
         }
-        line(format_args!(
-            "add set {table} health-checks {{ type inet_service; }}"
-        ));
-        line(format_args!("flush set {table} health-checks"));
-        if !self.health_checks.is_empty() {
-            let ports: Vec<String> = self.health_checks.iter().map(u16::to_string).collect();
-            line(format_args!(
-                "add element {table} health-checks {{ {} }}",
-                ports.join(", ")
-            ));
-        }
         for chain in ["prerouting", "output"] {
-            line(format_args!(
-                "add rule {table} {chain} tcp dport @health-checks return"
-            ));
             line(format_args!(
                 "add rule {table} {chain} fib daddr type local jump host-ports"
             ));
@@ -550,10 +534,6 @@ mod tests {
         [("192.168.1.2".parse().unwrap(), 51821)].into()
     }
 
-    fn health_checks() -> BTreeSet<u16> {
-        [30100, 30101].into()
-    }
-
     fn nodes() -> BTreeSet<IpAddr> {
         ["192.168.1.2", "192.168.1.3", "fd00::2"]
             .iter()
@@ -593,12 +573,7 @@ add set ip v8s-node control-udp { type ipv4_addr . inet_service; }
 flush set ip v8s-node control-udp
 add element ip v8s-node control-udp { 192.168.1.2 . 51821 }
 add rule ip v8s-node pod-forward iifgroup 30264 ip daddr . udp dport @control-udp drop
-add set ip v8s-node health-checks { type inet_service; }
-flush set ip v8s-node health-checks
-add element ip v8s-node health-checks { 30100, 30101 }
-add rule ip v8s-node prerouting tcp dport @health-checks return
 add rule ip v8s-node prerouting fib daddr type local jump host-ports
-add rule ip v8s-node output tcp dport @health-checks return
 add rule ip v8s-node output fib daddr type local jump host-ports
 add rule ip v8s-node postrouting jump host-port-hairpin
 add rule ip v8s-node postrouting ip saddr 127.0.0.0/8 oifname != "lo" masquerade
@@ -621,7 +596,6 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
             control_udp: &control_udp(),
             wireguard_port: 51820,
             runtime_streams: None,
-            health_checks: &health_checks(),
         };
         assert_eq!(ruleset.render(), BASE);
         let v6 = Ruleset {
@@ -704,7 +678,6 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
             control_udp: &control_udp(),
             wireguard_port: 51820,
             runtime_streams: None,
-            health_checks: &health_checks(),
         };
         let expected = format!(
             "{BASE}{}",
@@ -754,7 +727,6 @@ add rule ip v8s-node host-ports tcp dport 8080 dnat to 10.42.3.5:80 comment "aaa
                 control_udp: &control_udp(),
                 wireguard_port: 51820,
                 runtime_streams: Some(listener.parse().unwrap()),
-                health_checks: &BTreeSet::new(),
             }
             .render()
         };
@@ -771,17 +743,13 @@ add rule ip v8s-node host-ports tcp dport 8080 dnat to 10.42.3.5:80 comment "aaa
             in_chain(&script, "output"),
             [
                 "ip daddr 127.0.0.1 tcp dport 40001 dnat to 127.0.0.1:40001",
-                "tcp dport @health-checks return",
                 "fib daddr type local jump host-ports",
             ]
         );
         // From elsewhere the pod has the port, as it asked.
         assert_eq!(
             in_chain(&script, "prerouting"),
-            [
-                "tcp dport @health-checks return",
-                "fib daddr type local jump host-ports",
-            ]
+            ["fib daddr type local jump host-ports"]
         );
         assert!(script.contains("host-ports tcp dport 40001 dnat to 10.42.3.5:80"));
         assert!(!rules(Family::V6, "127.0.0.1:40001").contains("40001"));
@@ -822,7 +790,6 @@ add rule ip v8s-node host-ports tcp dport 8080 dnat to 10.42.3.5:80 comment "aaa
             control_udp: &control_udp(),
             wireguard_port: 51820,
             runtime_streams: None,
-            health_checks: &health_checks(),
         }
         .render();
         assert!(!script.contains("flush ruleset"));

@@ -697,73 +697,29 @@ async fn no_rule_leads_from_a_port_of_the_node_itself_to_a_pod() {
     assert_eq!(to_pods(&f.last_script()), before);
 }
 
-#[tokio::test(start_paused = true)]
-async fn health_checks_of_services_win_over_host_ports() {
-    let f = fixture("health-checks", |_| {});
+#[tokio::test]
+async fn the_proxy_is_told_which_tcp_ports_lead_to_pods() {
+    let f = fixture("host-ports-told", |_| {});
     f.node("n1", Some("10.42.0.0/24"), None).await;
-    let (_, ip) = f
+    let (old, ip) = f
         .pod_with_sandbox("old", json!([{"containerPort": 80, "hostPort": 30100}]))
         .await;
-    let network = f.network.clone();
-    let client: Arc<dyn Client> = f.client.clone();
-    let runtime = f.runtime.clone();
-    let task = tokio::spawn(async move { network.run(client, runtime).await });
-    let settle = || tokio::time::sleep(Duration::from_secs(2));
-    // The policies are written beside this table.
-    let node_script = || {
-        let scripts = f.nft.scripts.lock().unwrap();
-        let of_node = |script: &&String| script.starts_with("add table ip v8s-node\n");
-        scripts.iter().rev().find(of_node).cloned().unwrap()
-    };
-    settle().await;
-    let forwarded = format!("host-ports tcp dport 30100 dnat to {ip}:80 ");
-    let script = node_script();
-    assert!(script.contains(&forwarded), "{script}");
-    assert!(!script.contains("add element ip v8s-node health-checks"));
+    let told = f.network.listeners().host_ports();
+    assert!(told.borrow().is_empty());
+    assert!(f.sync().await, "{:?}", f.network.not_ready());
+    assert_eq!(*told.borrow(), BTreeSet::from([30100]));
 
-    // The Service comes after the pod: its port is let past the pod's rule.
-    let listeners = f.network.listeners();
-    listeners.set_health_checks([30100, 30101].into());
-    settle().await;
-    let script = node_script();
-    assert!(
-        script.contains("add element ip v8s-node health-checks { 30100, 30101 }\n"),
-        "{script}"
-    );
-    let at = |rule: &str| script.find(rule).unwrap();
-    for chain in ["prerouting", "output"] {
-        assert!(
-            at(&format!("{chain} tcp dport @health-checks return\n"))
-                < at(&format!("{chain} fib daddr type local jump host-ports\n"))
-        );
-    }
-
-    // The pod comes after the Service.
     let port = |protocol, host_port| HostPort {
         protocol,
-        host_ip: Some("192.168.1.1".parse().unwrap()),
+        host_ip: None,
         host_port,
         container_port: 80,
     };
-    let refused = f
-        .network
-        .set_host_ports("new", &[ip], vec![port(Protocol::Tcp, 30101)])
-        .await;
-    assert!(
-        matches!(refused, Err(NetworkError::HealthCheckPort(30101))),
-        "{refused:?}"
-    );
-    f.network
-        .set_host_ports("new", &[ip], vec![port(Protocol::Udp, 30101)])
-        .await
-        .unwrap();
-
-    listeners.set_health_checks(BTreeSet::new());
-    settle().await;
-    let script = node_script();
-    assert!(!script.contains("add element ip v8s-node health-checks"));
-    assert!(script.contains(&forwarded), "{script}");
-    task.abort();
+    let both = vec![port(Protocol::Tcp, 30101), port(Protocol::Udp, 30102)];
+    f.network.set_host_ports("new", &[ip], both).await.unwrap();
+    assert_eq!(*told.borrow(), BTreeSet::from([30100, 30101]));
+    f.network.remove_host_ports(&old).await.unwrap();
+    assert_eq!(*told.borrow(), BTreeSet::from([30101]));
 }
 
 #[tokio::test]

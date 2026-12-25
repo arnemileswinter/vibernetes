@@ -144,6 +144,17 @@ impl Harness {
         }
     }
 
+    async fn events(&self) -> Vec<Value> {
+        let events = GroupVersionResource::new("events.k8s.io", "v1", "events");
+        let events = self
+            .client
+            .list(&ResourceScope::all(events), &ListOptions::default())
+            .await
+            .unwrap();
+        let parse = |event: &Object| serde_json::from_slice(&event.bytes).unwrap();
+        events.items.iter().map(parse).collect()
+    }
+
     /// What `nft flush ruleset` does to the kernel and has the kernel report.
     fn flush_ruleset(&self) {
         self.kernel.lock().unwrap().flush();
@@ -558,7 +569,7 @@ async fn the_port_of_the_runtime_is_given_free_when_it_becomes_known() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_ports_of_open_health_checks_are_told() {
+async fn a_health_check_on_the_host_port_of_a_pod_is_reported_once() {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .unwrap()
@@ -568,13 +579,28 @@ async fn the_ports_of_open_health_checks_are_told() {
         "externalTrafficPolicy": "Local",
         "healthCheckNodePort": port,
     }));
-    let harness = Harness::start(std::slice::from_ref(&checked)).await;
-    let mut told = harness.listeners.health_checks();
+    let harness = Harness::start(&[checked]).await;
     settle().await;
-    assert_eq!(*told.borrow_and_update(), BTreeSet::from([port]));
-    harness.delete(&checked).await;
+    harness.listeners.set_host_ports([1].into());
     settle().await;
-    assert!(told.borrow_and_update().is_empty());
+    assert!(harness.events().await.is_empty());
+    for host_ports in [vec![port], vec![port, 1]] {
+        harness
+            .listeners
+            .set_host_ports(BTreeSet::from_iter(host_ports));
+        settle().await;
+        let events = harness.events().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["reason"], "HealthCheckPortTaken");
+        assert_eq!(events[0]["regarding"]["name"], "svc1");
+        assert_eq!(
+            events[0]["note"],
+            format!(
+                "health check node port {port} is not answered on node test-node: \
+                 it is the host port of a pod there"
+            )
+        );
+    }
     harness.stop().await;
 }
 
@@ -590,18 +616,11 @@ async fn a_node_port_the_node_itself_has_is_refused_once() {
     ]);
     harness.update(&eps(&["10.180.0.2"])).await;
     settle().await;
-    let events = GroupVersionResource::new("events.k8s.io", "v1", "events");
-    let events = harness
-        .client
-        .list(&ResourceScope::all(events), &ListOptions::default())
-        .await
-        .unwrap()
-        .items;
+    let events = harness.events().await;
     assert_eq!(events.len(), 1);
-    let event: Value = serde_json::from_slice(&events[0].bytes).unwrap();
-    assert_eq!(event["reason"], "NodePortRefused");
+    assert_eq!(events[0]["reason"], "NodePortRefused");
     assert_eq!(
-        event["note"],
+        events[0]["note"],
         "node port 3001 is not served on node test-node: it belongs to the node itself"
     );
     harness.stop().await;

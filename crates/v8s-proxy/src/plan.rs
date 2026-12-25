@@ -65,6 +65,8 @@ pub enum Wanted {
     Address(IpAddr),
     /// A node port, that of the health checks included.
     NodePort(u16),
+    /// The node port of the health checks, where it is a pod's.
+    HealthCheck(u16),
 }
 
 const NODE_ADDRESS: &str = "is an address of a node";

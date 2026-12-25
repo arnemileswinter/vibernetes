@@ -184,10 +184,6 @@ async fn node() {
             set => set.unwrap(),
         }
     }
-    if let Ok(ports) = env::var("V8S_VM_HEALTH_CHECKS") {
-        let ports = ports.split(',').map(|port| port.parse().unwrap()).collect();
-        network.listeners().set_health_checks(ports);
-    }
     if let Ok(address) = env::var("V8S_VM_RUNTIME_STREAMS") {
         network.keep(address.parse().unwrap()).await.unwrap();
     }

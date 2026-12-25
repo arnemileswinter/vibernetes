@@ -750,13 +750,14 @@ start_proxy agent 0.0.0.0:10256
 expect_probe "from the other node once it listens for it" 200 health server host $ip_agent /healthz
 expect_probe "and on loopback" 200 health agent host 127.0.0.1 /healthz
 
-step "services: a health check wins over a host port"
+step "services: a host port wins over a health check"
 expect_probe "the node with an endpoint" 200 health server host $ip_agent /healthz 30099
 expect_probe "the node without one" 503 health agent host $ip_server /healthz 30099
-mesh server "V8S_VM_OBJECTS=$work/objects.json" "V8S_VM_HOST_PORTS='$pod_server,$pod_ip_server,tcp,,30099,8080'" "V8S_VM_HEALTH_CHECKS=30099" | grep -o 'test result.*'
-expect_probe "with a pod that has the port already" 503 health agent host $ip_server /healthz 30099
-expect_probe "the same on loopback" 503 health server host 127.0.0.1 /healthz 30099
+mesh server "V8S_VM_OBJECTS=$work/objects.json" "V8S_VM_HOST_PORTS='$pod_server,$pod_ip_server,tcp,,30099,8080'" | grep -o 'test result.*'
+expect_probe "a pod on the same port" hello-from-server on agent $work/fetch $ip_server 30099
+expect_probe "the same on loopback" hello-from-server on server $work/fetch 127.0.0.1 30099
 mesh server "V8S_VM_OBJECTS=$work/objects.json" | grep -o 'test result.*'
+expect_probe "the health check once the pod is gone" 503 health agent host $ip_server /healthz 30099
 
 step "host ports: a pod at the port of containerd's streams"
 # containerd takes another port each time it starts. crictl opens its streams from the

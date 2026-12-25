@@ -1,9 +1,10 @@
 #!/usr/bin/env -S python3 -B
 """Host ports that equal a port of the node's own, on the machines of `nix/tests/vm up`.
 
-Streams of `kubectl exec`, `attach` and `port-forward` must reach their container and
-health checks of Services the node, whatever pod has the port as host port. Prints one
-row per step and exits non-zero at the first that fails. See docs/testing.md.
+Streams of `kubectl exec`, `attach` and `port-forward` must reach their container whatever
+pod has the port as host port, and no Service may take a host port from a pod through its
+health checks. Prints one row per step and exits non-zero at the first that fails. See
+docs/testing.md.
 """
 
 import json
@@ -173,18 +174,24 @@ def answers_check(name, port):
         return False
 
 
+def told(service):
+    """Waits for the Service to be told that a pod has its health-check port."""
+
+    def event():
+        events = kubectl.get("-n", NAMESPACE, "events", f"--field-selector=involvedObject.name={service}")["items"]
+        return any(e["reason"] == "HealthCheckPortTaken" for e in events)
+
+    wait(f"the event HealthCheckPortTaken on {service}", event, patience=60)
+
+
 def health_check_first():
     port = checked("early")
     wait(f"the health check on {port}", lambda: answers_check("early", port))
     start("late-pod", port)
-
-    def refused():
-        events = kubectl.get("-n", NAMESPACE, "events", "--field-selector=involvedObject.name=late-pod")["items"]
-        return any(e["reason"] == "FailedHostPorts" and str(port) in e["message"] for e in events)
-
-    wait("the event FailedHostPorts", refused, patience=60)
-    if not answers_check("early", port):
-        raise Failed(f"port {port} answers {fetch(port)!r}")
+    wait(f"the host port {port}", lambda: fetch(port) == "late-pod", patience=30)
+    told("early")
+    kubectl("-n", NAMESPACE, "delete", "pod", "late-pod", "--timeout=60s", timeout=70)
+    wait(f"the health check on {port} without the pod", lambda: answers_check("early", port), patience=60)
     return f"port {port}"
 
 
@@ -196,11 +203,12 @@ def host_port_first():
     start("early-pod", port)
     wait(f"the host port {port}", lambda: fetch(port) == "early-pod", patience=30)
     checked("late", port)
-    wait(f"the health check on {port}", lambda: answers_check("late", port), patience=60)
+    told("late")
     # It stays so when the table is written again.
     time.sleep(35)
-    if not answers_check("late", port):
-        raise Failed(f"port {port} answers {fetch(port)!r}")
+    said = fetch(port)
+    if said != "early-pod":
+        raise Failed(f"host port {port} reached {said!r}")
     return f"port {port}"
 
 

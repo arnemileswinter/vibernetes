@@ -261,10 +261,10 @@ Service that names one. A node on which a flag moved a port leaves out a node po
 of that number and reports it once as Event `NodePortRefused` on the Service.
 
 Health-check node ports are taken from the node port range, one per Service
-that has one. They win over host ports: a pod that asks for one in use runs
-without its host ports and gets `FailedHostPorts`, and a pod that has the number
-already is not reached there once the Service exists. An ordinary node port gives
-way to a host port. Metrics and health of the API server are paths on 6443, of a node
+that has one. A host port wins over a node port, that of health checks included:
+the pod keeps it, whichever came first, and the health check is not answered on
+that node, which the Event `HealthCheckPortTaken` on the Service says. Give one of
+the two another number. Metrics and health of the API server are paths on 6443, of a node
 on 10250. `--kubelet-healthz-port` adds a plaintext port: `/healthz` of the node
 agent on 127.0.0.1, which says that the process answers.
 

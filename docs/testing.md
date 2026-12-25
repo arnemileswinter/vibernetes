@@ -243,8 +243,8 @@ through `crictl`:
 | --- | --- |
 | `streams` | `kubectl exec`, `attach` or `port-forward` does not reach its container while another pod of the node has containerd's streaming port as host port, or that host port does not reach its pod from another machine |
 | `containerd-restart` | the same after containerd took another port |
-| `health-check-first` | a pod whose host port is a health-check node port in use gets it, or no event `FailedHostPorts` |
-| `host-port-first` | a pod keeps its host port against a Service that comes later and has the number as health-check node port |
+| `health-check-first` | a pod whose host port is a health-check node port in use does not get it, the Service gets no Event `HealthCheckPortTaken`, or the health check does not answer again without the pod |
+| `host-port-first` | a Service that comes later and names the number as health-check node port takes the host port from the pod |
 
 ## Storage
 

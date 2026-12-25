@@ -257,8 +257,8 @@ struct Proxy {
     health_checks: HealthChecks,
     status: Arc<Status>,
     owner: Owner,
-    listeners: Arc<Listeners>,
     runtime_streams: watch::Receiver<Option<SocketAddr>>,
+    host_ports: watch::Receiver<BTreeSet<u16>>,
     client: Arc<dyn Client>,
     node_name: String,
     /// Refusals that already have their Event.
@@ -492,6 +492,16 @@ impl Proxy {
                 .await;
             }
         }
+        let host_ports = self.host_ports.borrow_and_update().clone();
+        for (service, check) in &health_checks {
+            if host_ports.contains(&check.port) {
+                rejected.insert(plan::Rejected {
+                    service: service.clone(),
+                    wanted: Wanted::HealthCheck(check.port),
+                    reason: "is the host port of a pod there",
+                });
+            }
+        }
         let elapsed = start.elapsed().as_secs_f64();
         let programmed = if ok {
             self.waiting.finish(unix_seconds())
@@ -515,9 +525,7 @@ impl Proxy {
             }
         });
         if ok {
-            let failures = self.health_checks.sync(&health_checks).await;
-            self.listeners.set_health_checks(self.health_checks.ports());
-            for (service, port, error) in failures {
+            for (service, port, error) in self.health_checks.sync(&health_checks).await {
                 let node = &self.node_name;
                 let note =
                     format!("node {node} failed to start the health check on port {port}: {error}");
@@ -535,6 +543,12 @@ impl Proxy {
                     Wanted::NodePort(port) => (
                         "NodePortRefused",
                         format!("node port {port} is not served on node {node}: it {why}"),
+                    ),
+                    Wanted::HealthCheck(port) => (
+                        "HealthCheckPortTaken",
+                        format!(
+                            "health check node port {port} is not answered on node {node}: it {why}"
+                        ),
                     ),
                 };
                 let service = &refusal.service;
@@ -660,7 +674,7 @@ pub(crate) async fn run_with(
         status,
         owner: config.tables.owner(Stage::Services),
         runtime_streams: config.listeners.runtime_streams(),
-        listeners: config.listeners,
+        host_ports: config.listeners.host_ports(),
         client: Arc::clone(&client),
         node_name: config.node_name.clone(),
         reported: BTreeSet::new(),
@@ -729,6 +743,10 @@ pub(crate) async fn run_with(
                 }
             }
             Ok(()) = proxy.runtime_streams.changed(), if initialized && !pending => {
+                proxy.status.queued();
+                pending = true;
+            }
+            Ok(()) = proxy.host_ports.changed(), if initialized && !pending => {
                 proxy.status.queued();
                 pending = true;
             }

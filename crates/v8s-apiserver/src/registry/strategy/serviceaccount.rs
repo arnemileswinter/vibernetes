@@ -3,7 +3,10 @@
 use std::time::SystemTime;
 
 use serde_json::json;
-use v8s_api::ident::{GroupKind, GroupResource, GroupVersionKind, ResourceRef, parse_api_version};
+use v8s_api::ident::{
+    GroupKind, GroupResource, GroupVersionKind, GroupVersionResource, ResourceRef, ResourceScope,
+    parse_api_version,
+};
 use v8s_api::meta::validation::is_dns1123_subdomain;
 use v8s_api::status::Status;
 use v8s_api::status::field::{Error, ErrorList, Path};
@@ -12,11 +15,16 @@ use v8s_api::value::Value;
 
 use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy, SubresourceFuture};
 use crate::authn::{Binding, BoundKind, ObjectRef, ServiceAccountLookup, TokenSpec};
-use crate::registry::WriteOptions;
 use crate::registry::objectmeta::meta_str;
+use crate::registry::{ListOptions, Registry, WriteOptions};
 use crate::remarks;
 
+static ACCOUNTS: GroupVersionResource =
+    GroupVersionResource::from_static("", "v1", "serviceaccounts");
+
 const ENFORCE_MOUNTABLE_SECRETS: &str = "kubernetes.io/enforce-mountable-secrets";
+/// Accounts one line of the log names.
+const MAX_NAMED: usize = 50;
 const DEFAULT_EXPIRATION_SECONDS: i64 = 3600;
 const MIN_EXPIRATION_SECONDS: i64 = 600;
 const MAX_EXPIRATION_SECONDS: i64 = 1 << 32;
@@ -194,10 +202,59 @@ fn binding(
     })
 }
 
+fn expects_enforcement(account: &Value) -> bool {
+    let annotations = account.pointer("/metadata/annotations");
+    annotations.is_some_and(|all| all.get(ENFORCE_MOUNTABLE_SECRETS).is_some())
+}
+
+/// Says in the log which stored accounts expect a restriction that is not enforced:
+/// their pods may mount every secret of the namespace. Accounts that cannot be read keep
+/// no server from starting: they are repaired through its API.
+pub(in crate::registry) fn warn_of_unenforced(registry: &Registry) {
+    let (count, names) = match unenforced(registry) {
+        Ok(found) => found,
+        Err(status) => {
+            tracing::warn!(
+                %status,
+                "the ServiceAccounts were not searched for the annotation \
+                 {ENFORCE_MOUNTABLE_SECRETS}, which is not supported"
+            );
+            return;
+        }
+    };
+    if count > 0 {
+        tracing::warn!(
+            count,
+            accounts = names.join(", "),
+            "these ServiceAccounts carry the annotation {ENFORCE_MOUNTABLE_SECRETS}, which is \
+             not supported: their pods may mount any secret of their namespace; separate \
+             secrets by namespace and remove the annotation"
+        );
+    }
+}
+
+/// How many accounts there are, and the names of the first.
+fn unenforced(registry: &Registry) -> Result<(usize, Vec<String>), Status> {
+    let accounts = ResourceScope::all(ACCOUNTS.clone());
+    let mut count = 0;
+    let mut names = Vec::new();
+    for stored in registry.list(&accounts, &ListOptions::default())?.items {
+        let account: Value = serde_json::from_slice(&stored).map_err(Status::internal_error)?;
+        if !expects_enforcement(&account) {
+            continue;
+        }
+        count += 1;
+        if names.len() < MAX_NAMED {
+            let (namespace, name) = (meta_str(&account, "namespace"), meta_str(&account, "name"));
+            names.push(format!("{namespace}/{name}"));
+        }
+    }
+    Ok((count, names))
+}
+
 /// The annotation asks for a restriction, so it is not left without effect.
 fn validate_annotations(account: &Value) -> ErrorList {
-    let annotations = account.pointer("/metadata/annotations");
-    if annotations.is_none_or(|all| all.get(ENFORCE_MOUNTABLE_SECRETS).is_none()) {
+    if !expects_enforcement(account) {
         return ErrorList::new();
     }
     let path = Path::new("metadata").child("annotations");
@@ -365,8 +422,11 @@ fn issue(ctx: &Context<'_>, account: &Value, request: &mut Value) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    use v8s_store::{Expect, Op};
+
     use super::super::fixture::{Fixture, causes};
     use super::*;
+    use crate::registry::write::encode;
 
     #[tokio::test]
     async fn enforcing_mountable_secrets_is_refused() {
@@ -384,6 +444,30 @@ mod tests {
         assert_eq!(causes(&f.create(account).await.unwrap_err()), expected);
         let refused = f.update(None, &created).await.unwrap_err();
         assert_eq!(causes(&refused), expected);
+        assert_eq!(unenforced(&f.registry).unwrap(), (0, Vec::new()));
+
+        // One that is stored all the same is told of.
+        let stored = encode(&created).unwrap();
+        let info = f.registry.resource(&ACCOUNTS).unwrap();
+        let put = Op::Put {
+            key: info.key(Some("default"), "a"),
+            value: stored.bytes.clone(),
+            revision_at: Some(stored.rv_offset),
+            expect: Expect::Any,
+            ttl: None,
+        };
+        f.registry.commit(vec![put]).await.unwrap();
+        let found = unenforced(&f.registry).unwrap();
+        assert_eq!(found, (1, vec!["default/a".to_owned()]));
+        created["metadata"]["labels"] = json!({"b": "c"});
+        let meta = created["metadata"].as_object_mut().unwrap();
+        meta.remove("resourceVersion");
+        let refused = f.update(None, &created).await.unwrap_err();
+        assert_eq!(causes(&refused), expected);
+        f.update(None, &json!({"metadata": {"name": "a"}}))
+            .await
+            .unwrap();
+        assert_eq!(unenforced(&f.registry).unwrap().0, 0);
     }
 
     fn webhook(kind: &str) -> Value {

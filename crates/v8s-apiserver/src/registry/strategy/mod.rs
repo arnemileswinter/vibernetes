@@ -445,6 +445,11 @@ pub(super) fn bootstrap_objects(registry: &Registry) -> Vec<BootstrapObject> {
     objects
 }
 
+/// Says in the log what stored objects ask for in vain.
+pub(super) fn warn_of_unenforced(registry: &Registry) {
+    serviceaccount::warn_of_unenforced(registry);
+}
+
 /// Whether a stored FlowSchema or PriorityLevelConfiguration no longer says what the
 /// bootstrap object `wanted` says.
 pub(super) fn flow_spec_differs(live: &Value, wanted: &Value) -> bool {

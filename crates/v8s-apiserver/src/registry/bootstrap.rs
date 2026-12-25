@@ -188,7 +188,9 @@ impl Registry {
             .map_err(|status| BootstrapError {
                 what: format!("secret {MESH_SECRET}"),
                 status,
-            })
+            })?;
+        strategy::warn_of_unenforced(self);
+        Ok(())
     }
 
     /// Makes the policy follow whether this server deploys the cluster DNS addon: what

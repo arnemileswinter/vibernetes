@@ -16,6 +16,8 @@ pub struct Machine {
     pub boot_id: String,
     pub kernel_version: String,
     pub os_image: String,
+    /// Each huge page size of the machine in bytes with the number of pages reserved.
+    pub hugepages: Vec<(u64, u64)>,
 }
 
 /// The architecture name Kubernetes uses for the one this binary was built for.
@@ -51,6 +53,29 @@ fn mem_total_bytes(meminfo: &str) -> Option<u64> {
     let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kib * 1024)
+}
+
+/// The huge page sizes below `dir` (`/sys/kernel/mm/hugepages`) with their page counts.
+fn hugepages(dir: &Path) -> Vec<(u64, u64)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut sizes: Vec<(u64, u64)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let kilobytes: u64 = name
+                .to_str()?
+                .strip_prefix("hugepages-")?
+                .strip_suffix("kB")?
+                .parse()
+                .ok()?;
+            let pages = read_trimmed(&entry.path().join("nr_hugepages")).parse().ok()?;
+            Some((kilobytes.checked_mul(1024)?, pages))
+        })
+        .collect();
+    sizes.sort_unstable();
+    sizes
 }
 
 fn pretty_name(os_release: &str) -> Option<String> {
@@ -94,6 +119,7 @@ impl Machine {
             kernel_version: read_trimmed(&host_root.join("proc/sys/kernel/osrelease")),
             os_image: pretty_name(&read_trimmed(&host_root.join("etc/os-release")))
                 .unwrap_or_default(),
+            hugepages: hugepages(&host_root.join("sys/kernel/mm/hugepages")),
         })
     }
 }
@@ -101,6 +127,23 @@ impl Machine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_page_sizes_come_with_their_page_counts() {
+        let dir = std::env::temp_dir().join(format!("v8s-hugepages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, pages) in [("hugepages-1048576kB", "0\n"), ("hugepages-2048kB", "16\n")] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join("nr_hugepages"), pages).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        assert_eq!(
+            hugepages(&dir),
+            [(2048 * 1024, 16), (1_048_576 * 1024, 0)]
+        );
+        assert!(hugepages(&dir.join("absent")).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn cpu_lists() {

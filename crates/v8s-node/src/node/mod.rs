@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::api::core::v1::{
-    DaemonEndpoint, Node, NodeAddress, NodeCondition, NodeDaemonEndpoints, NodeSpec, NodeStatus,
-    NodeSystemInfo, ObjectReference, Taint,
+    ContainerImage, DaemonEndpoint, Node, NodeAddress, NodeCondition, NodeDaemonEndpoints,
+    NodeRuntimeHandler, NodeRuntimeHandlerFeatures, NodeSpec, NodeStatus, NodeSystemInfo,
+    ObjectReference, Taint,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
@@ -107,6 +108,31 @@ impl RuntimeHealth {
     }
 }
 
+/// How many images a node status lists, and how many names of each.
+const MAX_REPORTED_IMAGES: usize = 50;
+const MAX_IMAGE_NAMES: usize = 5;
+
+/// The images of the node as its status lists them: the largest ones, each under its
+/// digests and tags.
+fn reported_images(mut images: Vec<v1::Image>) -> Vec<ContainerImage> {
+    images.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.id.cmp(&b.id)));
+    images
+        .into_iter()
+        .take(MAX_REPORTED_IMAGES)
+        .map(|image| ContainerImage {
+            names: Some(
+                image
+                    .repo_digests
+                    .into_iter()
+                    .chain(image.repo_tags)
+                    .take(MAX_IMAGE_NAMES)
+                    .collect(),
+            ),
+            size_bytes: i64::try_from(image.size).ok(),
+        })
+        .collect()
+}
+
 fn binary_quantity(bytes: u64) -> Quantity {
     const SUFFIXES: [&str; 6] = ["Ki", "Mi", "Gi", "Ti", "Pi", "Ei"];
     let mut value = bytes;
@@ -142,9 +168,16 @@ impl Allocatable {
     pub(crate) fn of(config: &Config, machine: &Machine) -> Self {
         let cpu = config.system_reserved.cpu_millis + config.kube_reserved.cpu_millis;
         let eviction = |signal, capacity| config.eviction.hard_reservation(signal, capacity);
+        // Memory set aside as huge pages is offered as those pages and not as memory.
+        let hugepages: u64 = machine
+            .hugepages
+            .iter()
+            .map(|(size, pages)| size.saturating_mul(*pages))
+            .fold(0, u64::saturating_add);
         let memory = config.system_reserved.memory_bytes
             + config.kube_reserved.memory_bytes
-            + eviction(Signal::MemoryAvailable, machine.memory_bytes);
+            + eviction(Signal::MemoryAvailable, machine.memory_bytes)
+            + hugepages;
         let storage = config.system_reserved.ephemeral_storage_bytes
             + config.kube_reserved.ephemeral_storage_bytes
             + eviction(Signal::NodeFsAvailable, machine.ephemeral_storage_bytes);
@@ -265,6 +298,9 @@ pub struct NodeLifecycle<R> {
     alerts: Arc<Alerts>,
     events: EventRecorder,
     runtime_version: String,
+    /// What the runtime last reported: its images, largest first, and its handlers.
+    images: Vec<ContainerImage>,
+    runtime_handlers: Vec<NodeRuntimeHandler>,
     node_uid: String,
     last_report: Option<Instant>,
     volumes_in_use: Option<Arc<VolumesInUse>>,
@@ -295,6 +331,8 @@ impl<R: Runtime> NodeLifecycle<R> {
             alerts,
             events,
             runtime_version: String::new(),
+            images: Vec::new(),
+            runtime_handlers: Vec::new(),
             node_uid: String::new(),
             last_report: None,
             volumes_in_use: None,
@@ -404,6 +442,14 @@ impl<R: Runtime> NodeLifecycle<R> {
                     Quantity(self.config.max_pods.to_string()),
                 ),
             ])
+            .into_iter()
+            .chain(self.machine.hugepages.iter().map(|(size, pages)| {
+                (
+                    format!("hugepages-{}", binary_quantity(*size).0),
+                    binary_quantity(size.saturating_mul(*pages)),
+                )
+            }))
+            .collect::<BTreeMap<String, Quantity>>()
         };
         let mut addresses: Vec<NodeAddress> = self
             .config
@@ -430,6 +476,9 @@ impl<R: Runtime> NodeLifecycle<R> {
                 allocatable.memory_bytes,
                 allocatable.ephemeral_storage_bytes,
             )),
+            images: (!self.images.is_empty()).then(|| self.images.clone()),
+            runtime_handlers: (!self.runtime_handlers.is_empty())
+                .then(|| self.runtime_handlers.clone()),
             conditions: Some(self.conditions(previous)),
             daemon_endpoints: Some(NodeDaemonEndpoints {
                 kubelet_endpoint: Some(DaemonEndpoint {
@@ -463,6 +512,30 @@ impl<R: Runtime> NodeLifecycle<R> {
                 }
                 Err(error) => tracing::warn!(%error, "container runtime version unavailable"),
             }
+        }
+        match self.runtime.list_images().await {
+            Ok(images) => self.images = reported_images(images),
+            Err(error) => tracing::debug!(%error, "images of the node not listed"),
+        }
+        match self.runtime.runtime_handlers().await {
+            Ok(handlers) => {
+                self.runtime_handlers = handlers
+                    .into_iter()
+                    .map(|handler| {
+                        let features = handler.features.unwrap_or_default();
+                        NodeRuntimeHandler {
+                            name: Some(handler.name),
+                            features: Some(NodeRuntimeHandlerFeatures {
+                                recursive_read_only_mounts: Some(
+                                    features.recursive_read_only_mounts,
+                                ),
+                                user_namespaces: Some(features.user_namespaces),
+                            }),
+                        }
+                    })
+                    .collect();
+            }
+            Err(error) => tracing::debug!(%error, "runtime handlers not listed"),
         }
     }
 

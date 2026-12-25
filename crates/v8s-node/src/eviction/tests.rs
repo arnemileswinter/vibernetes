@@ -59,6 +59,7 @@ fn fixture(name: &str, eviction: EvictionConfig) -> Fixture {
         boot_id: String::new(),
         kernel_version: String::new(),
         os_image: String::new(),
+        hugepages: Vec::new(),
     };
     let client = Arc::new(FakeClient::new());
     let dyn_client: Arc<dyn Client> = client.clone();

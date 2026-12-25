@@ -29,6 +29,7 @@ fn fixture(configure: impl FnOnce(&mut Config)) -> Fixture {
         boot_id: String::new(),
         kernel_version: String::new(),
         os_image: String::new(),
+        hugepages: Vec::new(),
     };
     let client: Arc<dyn Client> = Arc::new(FakeClient::new());
     let (events, task) = EventRecorder::new(client, clock, "n1");

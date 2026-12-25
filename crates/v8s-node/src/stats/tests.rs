@@ -29,6 +29,7 @@ fn machine() -> Machine {
         boot_id: String::new(),
         kernel_version: String::new(),
         os_image: String::new(),
+        hugepages: Vec::new(),
     }
 }
 

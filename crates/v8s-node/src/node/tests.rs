@@ -17,6 +17,7 @@ fn machine() -> Machine {
         boot_id: "boot".to_owned(),
         kernel_version: "6.12.1".to_owned(),
         os_image: "NixOS".to_owned(),
+        hugepages: Vec::new(),
     }
 }
 
@@ -412,4 +413,77 @@ async fn pressures_and_shutdown_show_in_the_conditions() {
     let ready = condition(&leaving, "Ready");
     assert_eq!(ready.status, "False");
     assert_eq!(ready.message.as_deref(), Some("node is shutting down"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_lists_images_runtime_handlers_and_huge_pages() {
+    let mut f = fixture(|_| {});
+    f.lifecycle.machine.hugepages = vec![(2 * 1024 * 1024, 16), (1024 * 1024 * 1024, 0)];
+    let image = |id: &str, size: u64| v1::Image {
+        id: id.to_owned(),
+        repo_tags: vec![format!("registry.example/{id}:1")],
+        repo_digests: vec![format!("registry.example/{id}@sha256:aa")],
+        size,
+        ..v1::Image::default()
+    };
+    f.runtime.set_image("small", image("small", 10));
+    f.runtime.set_image("large", image("large", 2000));
+    f.runtime.set_runtime_handlers(vec![v1::RuntimeHandler {
+        name: String::new(),
+        features: Some(v1::RuntimeHandlerFeatures {
+            recursive_read_only_mounts: true,
+            user_namespaces: true,
+            ..Default::default()
+        }),
+    }]);
+    f.lifecycle.register().await.unwrap();
+    f.lifecycle.check_runtime().await;
+    f.lifecycle.sync_status().await.unwrap();
+    let status = node(&f.client).await.status.unwrap();
+
+    let images = status.images.unwrap();
+    assert_eq!(
+        images[0].names.as_deref().unwrap(),
+        [
+            "registry.example/large@sha256:aa".to_owned(),
+            "registry.example/large:1".to_owned()
+        ]
+    );
+    assert_eq!(
+        images.iter().map(|i| i.size_bytes).collect::<Vec<_>>(),
+        [Some(2000), Some(10)]
+    );
+
+    let handlers = status.runtime_handlers.unwrap();
+    assert_eq!(handlers[0].name.as_deref(), Some(""));
+    let features = handlers[0].features.as_ref().unwrap();
+    assert_eq!(features.user_namespaces, Some(true));
+    assert_eq!(features.recursive_read_only_mounts, Some(true));
+
+    let (capacity, allocatable) = (status.capacity.unwrap(), status.allocatable.unwrap());
+    for list in [&capacity, &allocatable] {
+        assert_eq!(list["hugepages-2Mi"].0, "32Mi");
+        assert_eq!(list["hugepages-1Gi"].0, "0");
+    }
+    // The memory behind the pages is not offered a second time.
+    let plain = Allocatable::of(&Config::new("n1", Vec::new()), &machine());
+    let with_pages = Allocatable::of(&Config::new("n1", Vec::new()), &f.lifecycle.machine);
+    assert_eq!(plain.memory_bytes - with_pages.memory_bytes, 32 * 1024 * 1024);
+}
+
+#[test]
+fn only_the_largest_images_are_reported_with_few_names() {
+    let images = (0..60u64)
+        .map(|n| v1::Image {
+            id: format!("i{n}"),
+            repo_tags: (0..7).map(|t| format!("r/i{n}:{t}")).collect(),
+            size: n,
+            ..v1::Image::default()
+        })
+        .collect();
+    let reported = reported_images(images);
+    assert_eq!(reported.len(), 50);
+    assert_eq!(reported[0].size_bytes, Some(59));
+    assert_eq!(reported[49].size_bytes, Some(10));
+    assert_eq!(reported[0].names.as_ref().unwrap().len(), 5);
 }

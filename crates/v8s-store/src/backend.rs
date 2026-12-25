@@ -1,9 +1,13 @@
+mod redb;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 
 use crate::Revision;
+
+pub use self::redb::Redb;
 
 /// A key as it is stored on disk. `value` is already sealed where sealing applies.
 #[derive(Clone, Debug, PartialEq, Eq)]

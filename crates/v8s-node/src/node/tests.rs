@@ -283,9 +283,13 @@ async fn extended_resources_of_other_writers_survive() {
     let mut value: Value = f.client.get(&target).await.unwrap().decode().unwrap();
     value["status"]["capacity"]["example.com/device"] = "5".into();
     value["status"]["allocatable"]["example.com/device"] = "5".into();
-    api::update(&*f.lifecycle.client, &target.subresource("status"), &value)
-        .await
-        .unwrap();
+    api::update(
+        &*f.lifecycle.client,
+        &target.clone().subresource("status"),
+        &value,
+    )
+    .await
+    .unwrap();
     f.lifecycle.sync_status().await.unwrap();
     let status = node(&f.client).await.status.unwrap();
     for list in [status.capacity.unwrap(), status.allocatable.unwrap()] {

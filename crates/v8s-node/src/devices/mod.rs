@@ -15,6 +15,7 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -174,6 +175,9 @@ pub(crate) struct DeviceManager {
     state: Mutex<State>,
     /// One pod is admitted at a time: its devices are picked, then asked for.
     admitting: tokio::sync::Mutex<()>,
+    /// Whether the sockets an earlier agent left were removed: those there later are
+    /// of plugins that serve.
+    swept: AtomicBool,
 }
 
 /// The plugin resources a container asks for, in whole devices.
@@ -245,6 +249,7 @@ impl DeviceManager {
                 allocations: content.allocations,
             }),
             admitting: tokio::sync::Mutex::new(()),
+            swept: AtomicBool::new(false),
         })
     }
 
@@ -264,7 +269,9 @@ impl DeviceManager {
     pub(crate) async fn run(self: &Arc<Self>) {
         let socket = self.dir.join(SOCKET);
         let listener = loop {
-            self.remove_stale_sockets();
+            if !self.swept.swap(true, Ordering::Relaxed) {
+                self.remove_stale_sockets();
+            }
             match bind(&socket) {
                 Ok(listener) => break listener,
                 Err(error) => {

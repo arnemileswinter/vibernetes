@@ -6,18 +6,16 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 use v8s_api::client::{BoxFuture, Client};
 use v8s_api::selector::labels::Selector;
 use v8s_api::status::Status;
-use v8s_apiserver::aggregator::Aggregator;
 use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::pki::Pki;
 use v8s_apiserver::registry::Registry;
-use v8s_apiserver::resource_metrics::{ExtensionApis, ResourceMetrics};
+use v8s_apiserver::resource_metrics::ResourceMetrics;
 use v8s_controllers::cidr::Cidr;
 use v8s_controllers::clusterroleaggregation::ClusterRoleAggregationController;
 use v8s_controllers::devicetainteviction::DeviceTaintEvictionController;
@@ -29,7 +27,7 @@ use v8s_controllers::endpointslice_mirroring::EndpointSliceMirroringController;
 use v8s_controllers::framework::{Context, Reconciler, Shutdown, SystemClock, run_workers};
 use v8s_controllers::garbagecollector::GarbageCollector;
 use v8s_controllers::hpa::{
-    self, AggregatedApi, ContainerMetrics, HorizontalPodAutoscalerController, HpaConfig,
+    self, ContainerMetrics, HorizontalPodAutoscalerController, HpaConfig, NoAggregatedApi,
 };
 use v8s_controllers::kubernetes_service::{KubernetesService, KubernetesServiceConfig};
 use v8s_controllers::namespace::NamespaceController;
@@ -57,13 +55,10 @@ const WORKERS: usize = 5;
 const NODE_MASK_IPV4: u8 = 24;
 const NODE_MASK_IPV6: u8 = 64;
 const SERVICE_PORT: u16 = 443;
-/// The identity the autoscaler reads custom and external metrics as, as upstream.
-const HPA_USER: &str = "system:serviceaccount:kube-system:horizontal-pod-autoscaler";
 
 pub struct Settings {
     pub registry: Registry,
     pub resource_metrics: ResourceMetrics,
-    pub aggregator: Arc<Aggregator>,
     pub advertise_address: IpAddr,
     pub secure_port: u16,
     pub service_cidr: Cidr,
@@ -130,15 +125,6 @@ impl hpa::ResourceMetrics for Scraped {
     }
 }
 
-/// The custom and external metrics APIs, where extension API servers serve them.
-struct Extensions(ExtensionApis);
-
-impl AggregatedApi for Extensions {
-    fn get<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<Bytes, Status>> {
-        self.0.get(path)
-    }
-}
-
 struct SecretTokens(Registry);
 
 impl TokenSigner for SecretTokens {
@@ -195,10 +181,7 @@ fn start(
             &ctx,
             discovery.clone(),
             Arc::new(Scraped(settings.resource_metrics.clone())),
-            Arc::new(Extensions(ExtensionApis::new(
-                settings.aggregator.clone(),
-                HPA_USER,
-            ))),
+            Arc::new(NoAggregatedApi),
             HpaConfig::default(),
         ),
         EndpointSliceController::new(&ctx, selectors.clone(), vec![address_type]),

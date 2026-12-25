@@ -9,7 +9,6 @@
 //! has rates from its first sync.
 
 mod decode;
-mod extension;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -34,7 +33,6 @@ use v8s_api::time::{Duration as GoDuration, Time};
 use v8s_metrics::CounterVec;
 
 use self::decode::decode;
-pub use self::extension::ExtensionApis;
 use self::store::{Batch, Samples};
 pub use self::store::{PodUsage, Usage};
 use crate::query;

@@ -493,7 +493,6 @@ async fn run(options: Options) -> Result<(), Error> {
     let settings = controllers::Settings {
         registry,
         resource_metrics,
-        aggregator: aggregator.clone(),
         advertise_address: options.advertised(),
         secure_port: options.secure_port,
         service_cidr,

@@ -1466,10 +1466,11 @@ fn the_standard_chain_runs_in_upstream_order() {
         authorizer: authorizer(|_, _| true),
         quota: Arc::new(resource_quota::tests::Counting),
         dialer: Arc::new(NoNetwork),
-        pod_security: PodSecurityConfiguration::default(),
+        configuration: AdmissionConfiguration::default(),
         allow_service_external_ips: false,
         default_tolerations: DefaultTolerationSeconds::default(),
-    });
+    })
+    .unwrap();
     assert_eq!(
         chain.names().collect::<Vec<_>>(),
         [

@@ -2,6 +2,7 @@
 //! shares with the usage controller, and connections to admission webhooks.
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,24 +11,31 @@ use v8s_api::ident::{GroupResource, GroupVersionResource, ResourceScope};
 use v8s_api::time::Time;
 use v8s_api::value::{Value, to_canonical_bytes};
 use v8s_apiserver::admission::{
-    BoxFuture, Chain, Charge, Connection, DefaultTolerationSeconds, Dependencies, Dialer,
-    Operation, PodSecurityConfiguration, QuotaEvaluator, ResourceList, Target,
+    AdmissionConfiguration, BoxFuture, Chain, Charge, ConfigurationError, Connection,
+    DefaultTolerationSeconds, Dependencies, Dialer, Operation, QuotaEvaluator, ResourceList,
+    Target,
 };
 use v8s_apiserver::egress::{EndpointResolver, ServiceResolver};
 use v8s_apiserver::registry::{ListOptions, Registry};
 use v8s_controllers::resourcequota::evaluator::{ClaimLookup, Evaluator, LookupError, Quota};
 
-/// The chain of built-in plugins for `registry`.
+/// The chain of built-in plugins for `registry`, with what the `AdmissionConfiguration`
+/// file at `configuration` sets for them.
 pub fn chain(
     registry: &Registry,
+    configuration: Option<&Path>,
     allow_service_external_ips: bool,
     default_tolerations: DefaultTolerationSeconds,
-) -> Chain {
+) -> Result<Chain, ConfigurationError> {
+    let configuration = configuration
+        .map(AdmissionConfiguration::load)
+        .transpose()?
+        .unwrap_or_default();
     Chain::standard(Dependencies {
         authorizer: Arc::new(registry.authorizer()),
         quota: Arc::new(Quotas(Arc::new(Stored(registry.clone())))),
         dialer: Arc::new(Endpoints(EndpointResolver::new(Arc::new(registry.clone())))),
-        pod_security: PodSecurityConfiguration::default(),
+        configuration,
         allow_service_external_ips,
         default_tolerations,
     })

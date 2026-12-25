@@ -29,7 +29,7 @@ impl Level {
         }
     }
 
-    fn parse(level: &str) -> Result<Self, &'static str> {
+    pub(super) fn parse(level: &str) -> Result<Self, &'static str> {
         match level {
             "privileged" => Ok(Self::Privileged),
             "baseline" => Ok(Self::Baseline),
@@ -49,7 +49,7 @@ pub enum Version {
 }
 
 impl Version {
-    fn parse(version: &str) -> Result<Self, &'static str> {
+    pub(super) fn parse(version: &str) -> Result<Self, &'static str> {
         const INVALID: &str = "must be \"latest\" or \"v1.x\"";
         if version == "latest" {
             return Ok(Self::Latest);

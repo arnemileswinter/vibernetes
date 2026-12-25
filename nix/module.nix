@@ -505,6 +505,16 @@ in
       description = "Image of the CoreDNS addon, instead of the one the binary names.";
     };
 
+    admissionControlConfigFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        AdmissionConfiguration file of a server: what admission plugins are
+        told, such as PodSecurity the levels of namespaces without labels.
+        The same on every server.
+      '';
+    };
+
     wireguardPort = lib.mkOption {
       type = lib.types.port;
       default = 51820;
@@ -1055,6 +1065,7 @@ in
             ++ flag "join-token-file" cfg.joinTokenFile
             ++ lib.optional cfg.disableAgent "--disable-agent"
             ++ lib.optional cfg.disableCoredns "--disable-coredns"
+            ++ flag "admission-control-config-file" cfg.admissionControlConfigFile
             ++ (
               if cfg.snapshots.enable then
                 flag "snapshot-schedule" cfg.snapshots.schedule

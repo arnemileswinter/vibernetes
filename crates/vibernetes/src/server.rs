@@ -182,6 +182,9 @@ usage: vibernetes server [flags]
                                     when they are gone; root's alone to write; repeatable
                                     (default <data-dir>/server/manifests)
   --disable-manifests               apply no manifests
+  --admission-control-config-file=<file>
+                                    AdmissionConfiguration file: what admission plugins
+                                    are told, such as PodSecurity its cluster defaults
   --allow-service-external-ips      let Services claim spec.externalIPs (default: refused)
   --default-not-ready-toleration-seconds=<n>
                                     how long a pod that does not say so itself stays
@@ -266,6 +269,7 @@ struct Options {
     disable_manifests: bool,
     anonymous_health_checks: bool,
     access: Access,
+    admission_control_config_file: Option<PathBuf>,
     allow_service_external_ips: bool,
     default_tolerations: DefaultTolerationSeconds,
     allow_pods_to_kubelet: bool,
@@ -331,6 +335,7 @@ impl Options {
             disable_manifests: false,
             anonymous_health_checks: false,
             access: Access::default(),
+            admission_control_config_file: None,
             allow_service_external_ips: false,
             default_tolerations: DefaultTolerationSeconds::default(),
             allow_pods_to_kubelet: false,
@@ -414,6 +419,9 @@ impl Options {
                 "allow-pods-to-kubelet" => options.allow_pods_to_kubelet = flag.switch()?,
                 "wireguard-port" => options.wireguard_port = Some(flag.parse()?),
                 "mtu" => options.mtu = Some(flag.parse()?),
+                "admission-control-config-file" => {
+                    options.admission_control_config_file = Some(flag.value()?.into());
+                }
                 "allow-service-external-ips" => {
                     options.allow_service_external_ips = flag.switch()?;
                 }
@@ -1061,9 +1069,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
     set_expression_check(v8s_apiserver::admission::check_expression);
     registry.set_admission(Arc::new(admission::chain(
         &registry,
+        options.admission_control_config_file.as_deref(),
         options.allow_service_external_ips,
         options.default_tolerations,
-    )));
+    )?));
 
     let listen = SocketAddr::new(options.bind_address, options.secure_port);
     let listener = v8s_proxy::listen(listen)
@@ -1533,6 +1542,12 @@ mod tests {
         let file = Path::new("/etc/encryption.yaml");
         assert_eq!(encrypted.encryption_provider_config.as_deref(), Some(file));
         assert!(encrypted.encryption_provider_config_automatic_reload);
+        assert_eq!(defaults.admission_control_config_file, None);
+        let configured = parse(&["--admission-control-config-file=/etc/v8s/admission.yaml"]);
+        assert_eq!(
+            configured.unwrap().admission_control_config_file,
+            Some("/etc/v8s/admission.yaml".into())
+        );
         assert!(!defaults.anonymous_health_checks);
         let open = parse(&["--anonymous-health-checks"]).unwrap();
         assert!(open.anonymous_health_checks);

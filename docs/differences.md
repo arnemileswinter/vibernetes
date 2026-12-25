@@ -129,6 +129,9 @@ PodTopologyLabels, NodeDeclaredFeatureValidator, PodResizeValidator,
 MutatingAdmissionPolicy, MutatingAdmissionWebhook, ValidatingAdmissionPolicy,
 ValidatingAdmissionWebhook, ResourceQuota.
 
+An `AdmissionConfiguration` file is read strictly for every plugin: an unknown
+or repeated field stops the server.
+
 ## Not included
 
 - No load-balancer implementation: a Service of type LoadBalancer gets a node
@@ -193,12 +196,12 @@ The complete flag lists are `vibernetes server --help` and
 Upstream's own configuration files are read by `--authentication-config` and
 `--authorization-config`
 ([install.md § Users and permissions from other systems](install.md#users-and-permissions-from-other-systems)),
-`--encryption-provider-config`, `--audit-policy-file`, `--scheduler-config` and
+`--admission-control-config-file`, `--encryption-provider-config`,
+`--audit-policy-file`, `--scheduler-config` and
 `--image-credential-provider-config`. In particular there is no equivalent of:
 
 - `--feature-gates`, `--runtime-config`
-- `--enable-admission-plugins`, `--disable-admission-plugins`,
-  `--admission-control-config-file`
+- `--enable-admission-plugins`, `--disable-admission-plugins`
 - `--audit-webhook-*`, `--audit-log-mode`, `--audit-log-format` and the audit
   batching and truncation flags (the policy, path and rotation flags exist)
 - `--etcd-servers` and every other etcd flag

@@ -93,6 +93,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `clusterInit`, `join`, `joinTokenFile` | server | `--cluster-init`, `--join`, `--join-token-file`; `join` needs `joinTokenFile` and excludes `clusterInit` |
 | `clusterPort` | server | `--cluster-port`, default 6444 |
 | `disableCoredns`, `corednsImage` | server | `--disable-coredns`, `--coredns-image` |
+| `admissionControlConfigFile` | server | `--admission-control-config-file` |
 | `nodePortRange` | both | `--service-node-port-range` on a server; firewall |
 | `openFirewall`, `controlPlanePeers`, `podHostPorts` | both | firewall, below |
 | `resolvConf` | both | `--resolv-conf`; default: the first of `/etc/resolv.conf` and `/run/systemd/resolve/resolv.conf` that names no resolver on the machine itself; none found is a warning in the log and in the node's Ready condition, and no public resolver is put in its place |
@@ -306,6 +307,7 @@ turns its options into flags, which therefore count instead of a file named in
 | `--scheduler-config` | none | a KubeSchedulerConfiguration (`kubescheduler.config.k8s.io/v1`), read at the start; every server of a control plane needs the same one ([differences](differences.md)) |
 | `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |
 | `--log-level` | `$V8S_LOG`, else `info` | `error`, `warn`, `info`, `debug` or `trace`; per target as `<target>=<level>`, parts separated by commas |
+| `--admission-control-config-file` | none | configuration of admission plugins, see [Admission plugins](#admission-plugins) |
 | `--allow-service-external-ips` | off | let Services set `spec.externalIPs`; refused otherwise |
 | `--manifests-dir` | `<data-dir>/server/manifests` | directory of manifests the server applies, repeatable; see [Manifests](#manifests) |
 | `--disable-manifests` | off | apply no manifests |
@@ -370,6 +372,31 @@ jwt:
   that are not known are refused.
 - What tokens and webhooks can and cannot grant is in
   [security.md](security.md#users-and-permissions-from-other-systems).
+
+### Admission plugins
+
+`--admission-control-config-file` names an `AdmissionConfiguration`, as for
+kube-apiserver. A plugin's configuration stands in it, or in a file named by
+`path`, looked for from the directory of the first file. Give every server of a
+replicated control plane the same. The files are read at start only.
+
+`PodSecurity` takes the levels of namespaces without `pod-security.kubernetes.io`
+labels, and who is exempt:
+
+```yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: AdmissionConfiguration
+plugins:
+- name: PodSecurity
+  configuration:
+    apiVersion: pod-security.admission.config.k8s.io/v1
+    kind: PodSecurityConfiguration
+    defaults:
+      enforce: baseline
+      warn: restricted
+    exemptions:
+      namespaces: [kube-system]
+```
 
 ### IPv4 and IPv6
 

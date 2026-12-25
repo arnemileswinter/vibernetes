@@ -27,6 +27,7 @@ mod node_declared_feature_validator;
 mod node_restriction;
 mod owner_references_permission_enforcement;
 mod persistent_volume_claim_resize;
+mod plugin_configuration;
 mod pod_resize_validator;
 mod pod_security;
 mod pod_topology_labels;
@@ -53,6 +54,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use tracing::warn;
 use v8s_api::client::DeleteOptions;
 use v8s_api::ident::{
     GroupResource, GroupVersionKind, GroupVersionResource, ResourceRef, ResourceScope,
@@ -79,6 +81,7 @@ pub use self::node_declared_feature_validator::NodeDeclaredFeatureValidator;
 pub use self::node_restriction::NodeRestriction;
 pub use self::owner_references_permission_enforcement::OwnerReferencesPermissionEnforcement;
 pub use self::persistent_volume_claim_resize::PersistentVolumeClaimResize;
+pub use self::plugin_configuration::{AdmissionConfiguration, ConfigurationError};
 pub use self::pod_resize_validator::PodResizeValidator;
 pub use self::pod_security::{
     Level, LevelVersion, PodSecurity, PodSecurityConfiguration, Policy, Version,
@@ -461,7 +464,8 @@ pub struct Dependencies {
     pub quota: Arc<dyn QuotaEvaluator>,
     /// Connects to admission webhooks.
     pub dialer: Arc<dyn Dialer>,
-    pub pod_security: PodSecurityConfiguration,
+    /// What the operator set for single plugins.
+    pub configuration: AdmissionConfiguration,
     /// Whether Services may gain `spec.externalIPs`.
     pub allow_service_external_ips: bool,
     pub default_tolerations: DefaultTolerationSeconds,
@@ -479,16 +483,27 @@ impl Chain {
 
     /// The built-in plugins in the order upstream runs them. The mutating phase and
     /// the validating phase both walk this order.
-    #[must_use]
-    pub fn standard(dependencies: Dependencies) -> Self {
+    ///
+    /// # Errors
+    /// When a plugin cannot be made from what the configuration holds for it.
+    pub fn standard(dependencies: Dependencies) -> Result<Self, ConfigurationError> {
         let Dependencies {
             authorizer,
             quota,
             dialer,
-            pod_security,
+            mut configuration,
             allow_service_external_ips,
             default_tolerations,
         } = dependencies;
+        let pod_security = configuration
+            .take("PodSecurity", PodSecurityConfiguration::from_value)?
+            .unwrap_or_default();
+        for plugin in configuration.remaining() {
+            warn!(
+                plugin,
+                "the configuration of this admission plugin has no effect"
+            );
+        }
         let webhooks = Arc::new(webhook_client::Client::new(dialer));
         let mut steps = vec![
             Step::sync(NamespaceLifecycle),
@@ -527,7 +542,7 @@ impl Chain {
         if allow_service_external_ips {
             steps.retain(|step| step.name() != DenyServiceExternalIPs.name());
         }
-        Self::new(steps)
+        Ok(Self::new(steps))
     }
 
     /// The names of the plugins in the order they run.

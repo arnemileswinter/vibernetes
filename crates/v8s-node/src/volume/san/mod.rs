@@ -67,6 +67,13 @@ pub(crate) enum SanError {
     },
     #[error("this agent was started without SHA-256 and cannot use disks of a storage network")]
     NoDigest,
+    #[error(
+        "the device policy of the agent's systemd unit keeps it from disk {}: disks of a \
+         storage network need DeviceAllow=block-sd rw and DeviceAllow=block-device-mapper rw \
+         in the unit",
+        .0.display()
+    )]
+    DevicePolicy(PathBuf),
     /// Why a disk with another filesystem than its volume names was not mounted.
     #[error("{0}")]
     OtherFilesystem(#[source] Box<SanError>),

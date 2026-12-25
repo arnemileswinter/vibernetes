@@ -6,6 +6,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use k8s_openapi::api::core::v1::{Pod, PodSecurityContext};
+use rustix::io::Errno;
 
 use super::host::{Host, PROGRAM_TIMEOUT};
 use super::{SanError, create_dirs, io_error};
@@ -37,6 +38,25 @@ async fn blocking<T: Send + 'static>(
         .await
         .unwrap_or_else(|error| Err(std::io::Error::other(error)))
         .map_err(io_error(context))
+}
+
+fn not_opened(device: &Path, error: std::io::Error) -> SanError {
+    // Root is refused this way by the device filter of a cgroup only; file modes and
+    // security modules answer with EACCES.
+    if Errno::from_io_error(&error) == Some(Errno::PERM) {
+        SanError::DevicePolicy(device.to_owned())
+    } else {
+        io_error(format!("opening disk {}", device.display()))(error)
+    }
+}
+
+/// Fails if this process may not read the disk. `blkid` calls such a disk blank.
+async fn check_access(device: &Path) -> Result<(), SanError> {
+    let disk = device.to_owned();
+    tokio::task::spawn_blocking(move || std::fs::File::open(disk).map(drop))
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+        .map_err(|error| not_opened(device, error))
 }
 
 /// Unmounts `path`, and fails while something still uses it.
@@ -125,6 +145,7 @@ impl Filesystem {
     pub(super) async fn prepare(&self, host: &Host, device: &Path) -> Result<bool, SanError> {
         let read_only = self.options.iter().any(|option| option == "ro");
         let path = device.to_string_lossy();
+        check_access(device).await?;
         match content(host, &path).await? {
             Some(content) => {
                 let expected = content == self.type_;
@@ -238,4 +259,18 @@ async fn content(host: &Host, device: &str) -> Result<Option<String>, SanError> 
             "blkid does not say what it found on {device}: {text}"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disk_the_unit_may_not_open_says_what_the_unit_needs() {
+        let disk = Path::new("/dev/sdb");
+        let said = not_opened(disk, Errno::PERM.into()).to_string();
+        assert!(said.contains("/dev/sdb") && said.contains("DeviceAllow=block-sd rw"));
+        let said = not_opened(disk, Errno::ACCESS.into()).to_string();
+        assert!(said.starts_with("opening disk /dev/sdb: "), "{said}");
+    }
 }

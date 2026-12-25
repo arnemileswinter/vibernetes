@@ -15,6 +15,12 @@
 //! - every name asked for is the node's name or an address recorded on its Node object;
 //! - no name asked for is the name or an address of another Node or one of the API
 //!   server's own names, whatever the node's object claims.
+//!
+//! The client certificate of a node's network identity (`vibernetes.io/node-network-client`)
+//! is approved only for the node itself: the requester is user `system:node:<name>` in
+//! group `system:nodes` and asks for `system:node-network:<name>` with that same name, in
+//! `system:node-networks`, with no other name and for client authentication. A bootstrap
+//! token, another node or any other user is never given one.
 
 use std::net::IpAddr;
 use std::sync::{Arc, Weak};
@@ -29,8 +35,8 @@ use v8s_api::client::{BoxFuture, Client, Object, WriteOptions};
 use v8s_api::ident::{ResourceRef, ResourceScope};
 
 use crate::certificates::{
-    self, APPROVED, DENIED, KUBE_APISERVER_CLIENT_KUBELET, KUBELET_SERVING, NODE_USER_PREFIX, Pki,
-    Request,
+    self, APPROVED, DENIED, KUBE_APISERVER_CLIENT_KUBELET, KUBELET_SERVING,
+    NODE_NETWORK_CLIENT, NODE_NETWORK_USER_PREFIX, NODE_USER_PREFIX, Pki, Request,
 };
 use crate::framework::resource::{CERTIFICATE_SIGNING_REQUESTS, NODES, SUBJECT_ACCESS_REVIEWS};
 use crate::framework::{Context, Error, Informer, Reconciler};
@@ -141,6 +147,25 @@ fn serving_names_are_the_nodes(
         }
     }
     Ok(())
+}
+
+/// Whether the requester is a node asking for the network identity of its own name.
+fn asks_for_its_own_network_identity(csr: &CertificateSigningRequest, request: &Request) -> bool {
+    let node = csr
+        .spec
+        .username
+        .as_deref()
+        .and_then(|user| user.strip_prefix(NODE_USER_PREFIX))
+        .filter(|node| !node.is_empty());
+    let in_group = csr
+        .spec
+        .groups
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .any(|group| group == NODES_GROUP);
+    let asked = request.common_name.strip_prefix(NODE_NETWORK_USER_PREFIX);
+    in_group && node.is_some() && node == asked
 }
 
 /// The node a serving request is for, if the requester is that node asking for itself.
@@ -333,6 +358,15 @@ impl CsrApprovingController {
             return Err(Error::Invalid(format!(
                 "recognized csr {name:?} as {tried:?} but subject access review was not approved"
             )));
+        }
+
+        if csr.spec.signer_name == NODE_NETWORK_CLIENT
+            && certificates::validate_node_network_client(&request, usages).is_ok()
+            && asks_for_its_own_network_identity(&csr, &request)
+        {
+            let message = "Auto approving the network client certificate requested by the \
+                           node for its own name.";
+            return self.approve(&cached, message).await;
         }
 
         if csr.spec.signer_name == KUBELET_SERVING

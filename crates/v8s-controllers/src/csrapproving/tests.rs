@@ -498,3 +498,128 @@ async fn a_node_gets_a_serving_certificate_for_its_own_names_only() {
     assert!(approval(&h, "unregistered").await.is_some());
     h.stop().await;
 }
+
+fn network_request(node: &str) -> Request {
+    Request {
+        common_name: format!("system:node-network:{node}"),
+        organizations: vec!["system:node-networks".to_owned()],
+        ..Request::default()
+    }
+}
+
+#[tokio::test]
+async fn a_node_gets_the_network_identity_of_its_own_name_only() {
+    let h = start();
+    let asked = grant(&h, &[]);
+    let own = network_request("n1");
+    let cases = [
+        ("own", "system:node:n1", NODES, own.clone(), CLIENT_USAGES, true),
+        (
+            "of-another-node",
+            "system:node:n2",
+            NODES,
+            own.clone(),
+            CLIENT_USAGES,
+            false,
+        ),
+        (
+            "bootstrapper",
+            BOOTSTRAPPER,
+            BOOTSTRAPPERS,
+            own.clone(),
+            CLIENT_USAGES,
+            false,
+        ),
+        (
+            "network-identity-itself",
+            "system:node-network:n1",
+            &["system:node-networks", "system:authenticated"][..],
+            own.clone(),
+            CLIENT_USAGES,
+            false,
+        ),
+        (
+            "no-group",
+            "system:node:n1",
+            &["system:authenticated"][..],
+            own.clone(),
+            CLIENT_USAGES,
+            false,
+        ),
+        (
+            "nameless",
+            "system:node:",
+            NODES,
+            network_request(""),
+            CLIENT_USAGES,
+            false,
+        ),
+        (
+            "other-group",
+            "system:node:n1",
+            NODES,
+            Request {
+                organizations: vec!["system:masters".to_owned()],
+                ..own.clone()
+            },
+            CLIENT_USAGES,
+            false,
+        ),
+        (
+            "second-group",
+            "system:node:n1",
+            NODES,
+            Request {
+                organizations: vec![
+                    "system:node-networks".to_owned(),
+                    "system:nodes".to_owned(),
+                ],
+                ..own.clone()
+            },
+            CLIENT_USAGES,
+            false,
+        ),
+        (
+            "with-a-name",
+            "system:node:n1",
+            NODES,
+            Request {
+                dns_names: vec!["n1".to_owned()],
+                ..own.clone()
+            },
+            CLIENT_USAGES,
+            false,
+        ),
+        (
+            "serving-usages",
+            "system:node:n1",
+            NODES,
+            own.clone(),
+            SERVING_USAGES,
+            false,
+        ),
+    ];
+    for (name, user, groups, request, usages, _) in &cases {
+        let request = csr(name, NODE_NETWORK_CLIENT, user, groups, request, usages);
+        h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    }
+    // The node's own certificate is not to be had under the network signer's rule.
+    let node_subject = csr(
+        "node-subject",
+        NODE_NETWORK_CLIENT,
+        "system:node:n1",
+        NODES,
+        &node_request("n1"),
+        CLIENT_USAGES,
+    );
+    h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &node_subject)
+        .await;
+    h.settle().await;
+    for (name, .., approved) in &cases {
+        let message = approval(&h, name).await;
+        assert_eq!(message.is_some(), *approved, "{name}: {message:?}");
+    }
+    assert!(approval(&h, "node-subject").await.is_none());
+    assert!(asked.lock().unwrap().is_empty());
+    h.stop().await;
+}

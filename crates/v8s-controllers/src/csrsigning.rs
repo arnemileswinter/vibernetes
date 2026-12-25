@@ -23,7 +23,7 @@ use v8s_api::client::{BoxFuture, Client};
 
 use crate::certificates::{
     self, FAILED, KUBE_APISERVER_CLIENT, KUBE_APISERVER_CLIENT_KUBELET, KUBELET_SERVING,
-    LEGACY_UNKNOWN, Pki, Request,
+    LEGACY_UNKNOWN, NODE_NETWORK_CLIENT, Pki, Request,
 };
 use crate::framework::resource::CERTIFICATE_SIGNING_REQUESTS;
 use crate::framework::{Clock, Context, Error, Informer, Reconciler, update_status};
@@ -55,6 +55,9 @@ fn validate(signer_name: &str, request: &Request, usages: &[String]) -> Option<R
         }
         KUBELET_SERVING => Some(certificates::validate_kubelet_serving(request, usages)),
         LEGACY_UNKNOWN => Some(Ok(())),
+        NODE_NETWORK_CLIENT => Some(certificates::validate_node_network_client(
+            request, usages,
+        )),
         _ => None,
     }
 }
@@ -116,6 +119,7 @@ impl CsrSigningController {
             KUBE_APISERVER_CLIENT_KUBELET,
             KUBELET_SERVING,
             LEGACY_UNKNOWN,
+            NODE_NETWORK_CLIENT,
         ]
         .contains(&signer_name)
         {

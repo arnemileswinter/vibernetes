@@ -22,6 +22,10 @@ pub const KUBE_APISERVER_CLIENT: &str = "kubernetes.io/kube-apiserver-client";
 pub const KUBE_APISERVER_CLIENT_KUBELET: &str = "kubernetes.io/kube-apiserver-client-kubelet";
 pub const KUBELET_SERVING: &str = "kubernetes.io/kubelet-serving";
 pub const LEGACY_UNKNOWN: &str = "kubernetes.io/legacy-unknown";
+/// Signs the client certificate of a node's network identity, `system:node-network:<node>`
+/// in `system:node-networks`: what the service proxy and the pod network of that node
+/// read the cluster with.
+pub const NODE_NETWORK_CLIENT: &str = "vibernetes.io/node-network-client";
 
 pub(crate) const APPROVED: &str = "Approved";
 pub(crate) const DENIED: &str = "Denied";
@@ -29,6 +33,8 @@ pub(crate) const FAILED: &str = "Failed";
 
 const NODE_ORGANIZATION: &str = "system:nodes";
 pub(crate) const NODE_USER_PREFIX: &str = "system:node:";
+const NODE_NETWORK_ORGANIZATION: &str = "system:node-networks";
+pub(crate) const NODE_NETWORK_USER_PREFIX: &str = "system:node-network:";
 
 /// The content of a PKCS#10 certification request.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -176,6 +182,40 @@ pub(crate) fn validate_kubelet_client(request: &Request, usages: &[String]) -> R
         return Err("URI subjectAltNames are not allowed".to_owned());
     }
     has_node_common_name(request)?;
+    usages_are(
+        usages,
+        &["digital signature", "key encipherment", "client auth"],
+        &["digital signature", "client auth"],
+    )
+}
+
+/// The shape of a request for the client certificate of a node's network identity:
+/// exactly that subject, no other name, client authentication.
+pub(crate) fn validate_node_network_client(
+    request: &Request,
+    usages: &[String],
+) -> Result<(), String> {
+    if request.organizations != [NODE_NETWORK_ORGANIZATION] {
+        return Err(format!(
+            "subject organization is not {NODE_NETWORK_ORGANIZATION}"
+        ));
+    }
+    let node = request
+        .common_name
+        .strip_prefix(NODE_NETWORK_USER_PREFIX)
+        .unwrap_or_default();
+    if node.is_empty() {
+        return Err(format!(
+            "subject common name does not begin with {NODE_NETWORK_USER_PREFIX}"
+        ));
+    }
+    let names = request.dns_names.len()
+        + request.ip_addresses.len()
+        + request.email_addresses.len()
+        + request.uris.len();
+    if names != 0 {
+        return Err("subjectAltNames are not allowed".to_owned());
+    }
     usages_are(
         usages,
         &["digital signature", "key encipherment", "client auth"],

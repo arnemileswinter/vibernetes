@@ -88,8 +88,14 @@ async fn approved_requests_of_built_in_signers_are_signed() {
         uris: vec!["spiffe://x".to_owned()],
         ..Request::default()
     };
+    let network = Request {
+        common_name: "system:node-network:n1".to_owned(),
+        organizations: vec!["system:node-networks".to_owned()],
+        ..Request::default()
+    };
     let cases = [
         ("client", KUBE_APISERVER_CLIENT, &user, CLIENT_USAGES),
+        ("node-network", NODE_NETWORK_CLIENT, &network, CLIENT_USAGES),
         (
             "kubelet-client",
             KUBE_APISERVER_CLIENT_KUBELET,

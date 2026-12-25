@@ -1,0 +1,424 @@
+#!/usr/bin/env -S python3 -B
+"""Prometheus with the rules and dashboard queries of kube-prometheus, on the machines of `nix/tests/vm up`.
+
+Nodes are scraped through the API server's node proxy, so no pod needs to reach
+a kubelet. Prints one row per step and exits non-zero at the first that fails.
+See docs/testing.md.
+"""
+
+import json
+import re
+import urllib.parse
+
+from harness import Failed, Kubectl, main, nodes, test_manifests, wait
+
+PROMETHEUS = (
+    "quay.io/prometheus/prometheus:v3.14.0@sha256:5ce7540c3c00ef4ab0c9d2c995c6a5b9c421f44b4a115d97a2c7af3b1c21cbb0"
+)
+STATE_METRICS = (
+    "registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.20.0"
+    "@sha256:42cfe3723a5f058171c627537fb57a3ea0f26e4380fa18555a95cb1a1b4cfc5b"
+)
+BUSYBOX = (
+    "registry.k8s.io/e2e-test-images/busybox:1.38.0-1"
+    "@sha256:302d6221f7d600725e0f926f9f04f8fbbb2a32678b4e991da760a5062d4dc7e1"
+)
+MONITORING = "monitoring"
+WORKLOAD = "monitoring-check"
+ACCOUNT = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+# Queries without data that say nothing about Vibernetes, by what is in them.
+# Every other empty answer is a failure; do not add one without its reason.
+EXPECTED_EMPTY = {
+    r"node_(cpu|memory|netstat)|cluster:node_cpu": "node-exporter is not deployed here",
+    r"go_goroutines": "the process has no goroutines",
+    r"kubelet_node_config_error|storage_operation_errors_total|scheduler_volume_scheduling_duration_seconds": (
+        "upstream has no such metric any more"
+    ),
+    r"kubelet_volume_stats_": "no volume of a CSI driver here; csi-check covers it",
+    r'code=~"[45]\.\.|kubelet_\w+_errors_total': "nothing failed",
+}
+
+kubectl = Kubectl()
+monitoring = None
+
+
+def metadata(name, namespace=None, **more):
+    return {"name": name, **({"namespace": namespace} if namespace else {}), **more}
+
+
+def account(name, rules):
+    return [
+        {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": metadata(name, MONITORING)},
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": metadata(f"{WORKLOAD}-{name}"),
+            "rules": rules,
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": metadata(f"{WORKLOAD}-{name}"),
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": f"{WORKLOAD}-{name}"},
+            "subjects": [{"kind": "ServiceAccount", "name": name, "namespace": MONITORING}],
+        },
+    ]
+
+
+def through_api_server(job, path, keep=None):
+    """Scrapes `path` of every kubelet by way of the API server, labelled as kube-prometheus does."""
+    config = {
+        "job_name": f"{job}{path}",
+        "scheme": "https",
+        "honor_labels": True,
+        "authorization": {"credentials_file": f"{ACCOUNT}/token"},
+        "tls_config": {"ca_file": f"{ACCOUNT}/ca.crt"},
+        "kubernetes_sd_configs": [{"role": "node"}],
+        "relabel_configs": [
+            {"target_label": "job", "replacement": job},
+            {"target_label": "metrics_path", "replacement": path},
+            {"source_labels": ["__address__"], "target_label": "instance"},
+            {"source_labels": ["__meta_kubernetes_node_name"], "target_label": "node"},
+            {
+                "source_labels": ["__meta_kubernetes_node_name"],
+                "target_label": "__metrics_path__",
+                "replacement": f"/api/v1/nodes/$1/proxy{path}",
+            },
+            {"target_label": "__address__", "replacement": "kubernetes.default.svc:443"},
+        ],
+    }
+    if keep:
+        config["metric_relabel_configs"] = [{"source_labels": ["__name__"], "action": "keep", "regex": keep}]
+    return config
+
+
+def api_server(job, keep=None):
+    config = {
+        "job_name": job,
+        "scheme": "https",
+        "authorization": {"credentials_file": f"{ACCOUNT}/token"},
+        "tls_config": {"ca_file": f"{ACCOUNT}/ca.crt", "server_name": "kubernetes.default.svc"},
+        "kubernetes_sd_configs": [{"role": "endpointslice", "namespaces": {"names": ["default"]}}],
+        "relabel_configs": [
+            {
+                "source_labels": ["__meta_kubernetes_service_name", "__meta_kubernetes_endpointslice_port_name"],
+                "action": "keep",
+                "regex": "kubernetes;https",
+            }
+        ],
+    }
+    if keep:
+        config["metric_relabel_configs"] = [{"source_labels": ["__name__"], "action": "keep", "regex": keep}]
+    return config
+
+
+def configuration():
+    process = "process_.+|rest_client_.+|workqueue_.+"
+    return {
+        "global": {"scrape_interval": "15s", "evaluation_interval": "15s"},
+        "rule_files": ["/etc/prometheus/rules.json"],
+        "scrape_configs": [
+            through_api_server("kubelet", "/metrics"),
+            through_api_server("kubelet", "/metrics/cadvisor"),
+            through_api_server("kubelet", "/metrics/probes"),
+            through_api_server("kubelet", "/metrics/resource"),
+            api_server("apiserver"),
+            # One process is all of these; the dashboards ask for each by its job.
+            api_server("kube-scheduler", f"scheduler_.+|{process}"),
+            api_server("kube-controller-manager", process),
+            through_api_server("kube-proxy", "/metrics", f"kubeproxy_.+|{process}"),
+            {
+                "job_name": "kube-state-metrics",
+                "honor_labels": True,
+                "static_configs": [{"targets": [f"kube-state-metrics.{MONITORING}.svc:8080"]}],
+            },
+        ],
+    }
+
+
+def rules():
+    """The rules of kube-prometheus, evaluated often enough for a short run."""
+    groups = json.loads((monitoring / "rules.json").read_text())["groups"]
+    return {"groups": [{**group, "interval": "15s"} for group in groups]}
+
+
+def deployment(name, namespace, spec, replicas=1):
+    labels = {"app": name}
+    return {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": metadata(name, namespace),
+        "spec": {
+            "replicas": replicas,
+            "selector": {"matchLabels": labels},
+            "template": {"metadata": {"labels": labels}, "spec": spec},
+        },
+    }
+
+
+def service(name, namespace, port):
+    return {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": metadata(name, namespace),
+        "spec": {"selector": {"app": name}, "ports": [{"port": port}]},
+    }
+
+
+def confined(uid):
+    return {
+        "runAsNonRoot": True,
+        "runAsUser": uid,
+        "runAsGroup": uid,
+        "fsGroup": uid,
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
+
+
+NO_PRIVILEGES = {"allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}}
+
+
+def workload():
+    """Pods with requests, limits and a quota that serve and call each other, and are throttled."""
+    script = (
+        "mkdir /tmp/www && echo ok >/tmp/www/index.html && httpd -p 8080 -h /tmp/www && "
+        "while :; do wget -qO /dev/null -T 5 http://web:8080/ || sleep 1; done"
+    )
+    amounts = {"cpu": "50m", "memory": "32Mi"}
+    spec = {
+        "securityContext": confined(1000),
+        "topologySpreadConstraints": [
+            {
+                "maxSkew": 1,
+                "topologyKey": "kubernetes.io/hostname",
+                "whenUnsatisfiable": "ScheduleAnyway",
+                "labelSelector": {"matchLabels": {"app": "web"}},
+            }
+        ],
+        "terminationGracePeriodSeconds": 1,
+        "containers": [
+            {
+                "name": "web",
+                "image": BUSYBOX,
+                "command": ["sh", "-c", script],
+                "securityContext": NO_PRIVILEGES,
+                "resources": {"requests": amounts, "limits": amounts},
+                "readinessProbe": {"httpGet": {"path": "/", "port": 8080}},
+                "livenessProbe": {"httpGet": {"path": "/", "port": 8080}, "timeoutSeconds": 10},
+            }
+        ],
+    }
+    quota = {"requests.cpu": "1", "requests.memory": "256Mi", "limits.cpu": "1", "limits.memory": "256Mi", "pods": "10"}
+    return [
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": metadata(WORKLOAD)},
+        {
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": metadata("quota", WORKLOAD),
+            "spec": {"hard": quota},
+        },
+        service("web", WORKLOAD, 8080),
+        deployment("web", WORKLOAD, spec, replicas=2),
+    ]
+
+
+def deploy():
+    """Prometheus, kube-state-metrics and a workload run."""
+    global monitoring
+    monitoring = test_manifests("monitoring")
+    role = json.loads((monitoring / "kube-state-metrics.json").read_text())
+    state_metrics = {
+        "serviceAccountName": "kube-state-metrics",
+        "securityContext": confined(65534),
+        "containers": [
+            {
+                "name": "kube-state-metrics",
+                "image": STATE_METRICS,
+                "args": ["--port=8080"],
+                "securityContext": {**NO_PRIVILEGES, "readOnlyRootFilesystem": True},
+                "readinessProbe": {"httpGet": {"path": "/healthz", "port": 8080}},
+            }
+        ],
+    }
+    prometheus = {
+        "serviceAccountName": "prometheus",
+        "nodeSelector": {"kubernetes.io/hostname": "server"},
+        "securityContext": confined(65534),
+        "containers": [
+            {
+                "name": "prometheus",
+                "image": PROMETHEUS,
+                "args": [
+                    "--config.file=/etc/prometheus/prometheus.json",
+                    "--storage.tsdb.path=/data",
+                    "--storage.tsdb.retention.time=6h",
+                ],
+                "securityContext": {**NO_PRIVILEGES, "readOnlyRootFilesystem": True},
+                "readinessProbe": {"httpGet": {"path": "/-/ready", "port": 9090}},
+                "volumeMounts": [
+                    {"name": "config", "mountPath": "/etc/prometheus"},
+                    {"name": "data", "mountPath": "/data"},
+                ],
+            }
+        ],
+        "volumes": [{"name": "config", "configMap": {"name": "prometheus"}}, {"name": "data", "emptyDir": {}}],
+    }
+    reads = ["get", "list", "watch"]
+    kubectl.apply(
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": metadata(MONITORING)},
+        *account("kube-state-metrics", role["rules"]),
+        *account(
+            "prometheus",
+            [
+                {"apiGroups": [""], "resources": ["nodes"], "verbs": reads},
+                {"apiGroups": [""], "resources": ["nodes/proxy", "nodes/metrics"], "verbs": ["get"]},
+                {"apiGroups": ["discovery.k8s.io"], "resources": ["endpointslices"], "verbs": reads},
+                {"apiGroups": [""], "resources": ["services", "pods"], "verbs": reads},
+                {"nonResourceURLs": ["/metrics"], "verbs": ["get"]},
+            ],
+        ),
+        {
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": metadata("prometheus", MONITORING),
+            "data": {"prometheus.json": json.dumps(configuration()), "rules.json": json.dumps(rules())},
+        },
+        service("kube-state-metrics", MONITORING, 8080),
+        deployment("kube-state-metrics", MONITORING, state_metrics),
+        deployment("prometheus", MONITORING, prometheus),
+        *workload(),
+    )
+    for namespace, name in ((MONITORING, "kube-state-metrics"), (MONITORING, "prometheus"), (WORKLOAD, "web")):
+        kubectl("-n", namespace, "rollout", "status", f"deployment/{name}", "--timeout=300s", timeout=310)
+
+
+def pod_of(app, namespace):
+    return kubectl.get("-n", namespace, "pods", "-l", f"app={app}")["items"][0]["metadata"]["name"]
+
+
+def ask(path, **parameters):
+    """Asks Prometheus by way of the API server's pod proxy."""
+    query = urllib.parse.urlencode(parameters)
+    pod = pod_of("prometheus", MONITORING)
+    answer = json.loads(kubectl("get", "--raw", f"/api/v1/namespaces/{MONITORING}/pods/{pod}:9090/proxy/api/v1/{path}?{query}"))
+    if answer["status"] != "success":
+        raise Failed(f"{path}: {answer.get('error')}")
+    return answer["data"]
+
+
+def targets():
+    """Every target is there and answers."""
+    count = len(nodes())
+    servers = sum(1 for node in nodes() if node.startswith("server"))
+    expected = {
+        "kubelet": 4 * count,
+        "kube-proxy": count,
+        "apiserver": servers,
+        "kube-scheduler": servers,
+        "kube-controller-manager": servers,
+        "kube-state-metrics": 1,
+    }
+
+    def all_up():
+        active = ask("targets", state="active")["activeTargets"]
+        down = [f"{t['scrapeUrl']}: {t['lastError'] or t['health']}" for t in active if t["health"] != "up"]
+        if down:
+            raise Failed(f"{len(down)} not up: {down[0]}")
+        found = {}
+        for target in active:
+            found[target["labels"]["job"]] = found.get(target["labels"]["job"], 0) + 1
+        if found != expected:
+            raise Failed(f"there are {found}, not {expected}")
+        return True
+
+    wait("every target is up", all_up)
+    return f"{sum(expected.values())} targets"
+
+
+def rule_evaluation():
+    """Every rule can be evaluated."""
+
+    def evaluated():
+        found = [rule for group in ask("rules")["groups"] for rule in group["rules"]]
+        failing = [rule for rule in found if rule["health"] == "err"]
+        if failing:
+            raise Failed(f"{failing[0]['name']}: {failing[0]['lastError']}")
+        return found and all(rule["health"] == "ok" for rule in found)
+
+    wait("every rule is evaluated", evaluated)
+
+
+def filled_in(expression, pod):
+    """The expression of a panel with a choice for each of the dashboard's variables."""
+    choices = {
+        "cluster": "",
+        "namespace": WORKLOAD,
+        "pod": pod,
+        "node": "agent",
+        "instance": ".+",
+        "type": "deployment",
+        "workload": "web",
+        "volume": "data",
+        "__rate_interval": "1m",
+    }
+
+    def choice(match):
+        name = match.group(1) or match.group(2)
+        if name not in choices:
+            raise Failed(f"no choice for the variable {name} in {expression}")
+        return choices[name]
+
+    return re.sub(r"\$(?:\{(\w+)(?::\w+)?\}|(\w+))", choice, expression)
+
+
+def dashboards():
+    """The queries of the Kubernetes dashboards return data."""
+    pod = pod_of("web", WORKLOAD)
+    queries = [
+        query
+        for query in json.loads((monitoring / "queries.json").read_text())
+        if query["dashboard"].startswith("Kubernetes /") and "Windows" not in query["dashboard"]
+    ]
+    waiting = {}
+    for query in queries:
+        place = f"{query['dashboard'].removeprefix('Kubernetes / ')} | {query['panel']}"
+        waiting.setdefault(filled_in(query["expr"], pod), place)
+    total = len(waiting)
+
+    def answered():
+        for expression in list(waiting):
+            if ask("query", query=expression)["result"]:
+                del waiting[expression]
+        return not [e for e in waiting if not any(re.search(known, e) for known in EXPECTED_EMPTY)]
+
+    try:
+        wait("every query has data", answered, patience=420, pause=20)
+    except Failed:
+        unexpected = [
+            f"  {place}: {' '.join(expression.split())}"
+            for expression, place in waiting.items()
+            if not any(re.search(known, expression) for known in EXPECTED_EMPTY)
+        ]
+        if not unexpected:
+            raise
+        raise Failed(f"{len(unexpected)} of {total} queries have no data:\n" + "\n".join(unexpected)) from None
+    return f"{total - len(waiting)} of {total} queries have data, {len(waiting)} are known to have none"
+
+
+def alerts():
+    """No alert says that a component is gone."""
+    gone = sorted({a["labels"]["alertname"] for a in ask("alerts")["alerts"] if a["labels"]["alertname"].endswith("Down")})
+    if gone:
+        raise Failed(", ".join(gone))
+    others = sorted({a["labels"]["alertname"] for a in ask("alerts")["alerts"]})
+    return f"others pending or firing: {', '.join(others) or 'none'}"
+
+
+def cleanup():
+    kubectl("delete", "namespace", WORKLOAD, MONITORING, "--ignore-not-found", "--timeout=180s", timeout=190)
+    for name in ("prometheus", "kube-state-metrics"):
+        kubectl("delete", "clusterrolebinding,clusterrole", f"{WORKLOAD}-{name}", "--ignore-not-found")
+
+
+main(__doc__.splitlines()[0], [deploy, targets, rule_evaluation, dashboards, alerts], cleanup)

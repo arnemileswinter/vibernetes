@@ -207,8 +207,31 @@ disk of each machine. It prints a row per step and ends at the first that fails:
 | `delete` | with the claim go the volume and the logical volume |
 | `retain` | with `Retain` both stay and serve a new claim with the data in them |
 
-It pulls about 100 MB of images per machine and removes what it made; `--keep`
+It pulls about 230 MB of images per machine and removes what it made; `--keep`
 leaves it. It has not been run yet.
+
+## Monitoring
+
+`nix/tests/monitoring-check` runs Prometheus and kube-state-metrics on a cluster
+of `vm up`, with the recording rules, the alerts and the dashboard queries of
+kube-prometheus, pinned by hash. Kubelets are scraped at
+`/api/v1/nodes/<node>/proxy/metrics` of the API server and its siblings, so the
+kubelet port stays closed to pods; Prometheus needs `get` on `nodes/proxy` for
+it. The API server's `/metrics` serves the scheduler and the controllers too and
+is scraped once more under each of the jobs `kube-scheduler` and
+`kube-controller-manager`, which is what the dashboards ask for.
+
+| Step | Fails when |
+| --- | --- |
+| `deploy` | Prometheus, kube-state-metrics or a workload with limits and a quota does not run |
+| `targets` | a target is missing or does not answer |
+| `rule-evaluation` | a rule cannot be evaluated |
+| `dashboards` | one of the about 400 queries of the dashboards "Kubernetes / …" returns nothing, unless `EXPECTED_EMPTY` in the script has the reason |
+| `alerts` | an alert says that the API server, a kubelet, the scheduler, the controllers or the proxy is gone |
+
+`EXPECTED_EMPTY` holds only what follows from the setup or from upstream. It has
+not been run yet: queries that return nothing on the first run are gaps to look
+into, not entries to add.
 
 ## Memory
 

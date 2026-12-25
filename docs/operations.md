@@ -358,6 +358,13 @@ kubectl top nodes
   `--kubelet-token-auth`, authorized as `nodes/metrics`,
   `nodes/stats`, `nodes/healthz`): `/healthz`, `/metrics`, `/metrics/resource`,
   `/metrics/cadvisor`, `/metrics/probes`, `/stats/summary`.
+- A Prometheus in a pod reads both without the kubelet port open to pods: nodes
+  through the API server at `/api/v1/nodes/<node>/proxy/metrics` and its
+  siblings, with `get` on `nodes/proxy`. Treat that permission as root on every
+  node: it opens the whole kubelet API to `GET`, and a WebSocket that runs a
+  command in a container starts as one. Give it to no other account.
+  `nix/tests/monitoring-check` has a configuration with the job names the common
+  dashboards expect.
 - `metrics.k8s.io/v1beta1` is served by the API server; no metrics-server is
   needed.
 - CoreDNS: port 9153 of its pods.

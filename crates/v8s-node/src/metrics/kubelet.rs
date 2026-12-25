@@ -164,10 +164,10 @@ pub(crate) async fn pod_worker<T>(operation: &str, sync: impl Future<Output = T>
     result
 }
 
-/// Measures a change of a pod's cgroup: `create` or `update`.
-pub(crate) fn cgroup_operation<T>(operation: &str, change: impl FnOnce() -> T) -> T {
+/// Measures a change of a pod's cgroup: `create`, `update` or `destroy`.
+pub(crate) async fn cgroup_operation<T>(operation: &str, change: impl Future<Output = T>) -> T {
     let started = Instant::now();
-    let result = change();
+    let result = change.await;
     CGROUP_MANAGER_DURATION
         .with(&[operation])
         .observe(started.elapsed().as_secs_f64());

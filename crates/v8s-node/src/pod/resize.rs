@@ -411,12 +411,11 @@ impl<R: Runtime> Actuation<'_, R> {
                 ));
             }
         }
-        let written = crate::metrics::cgroup_operation("update", || match part {
-            Part::MemoryLimit => merged.write_memory_max(&self.cgroup),
-            Part::CpuLimit => merged.write_cpu_max(&self.cgroup),
-            Part::CpuRequest => merged.write_cpu_weight(&self.cgroup),
-        });
-        written.map_err(|error| format!("failed to set the pod cgroup's {resource}: {error}"))?;
+        let limits = merged.slice_limits(&self.syncer.huge_page_sizes);
+        let slice = pod_cgroup_path(self.pod);
+        let applied = self.syncer.slices.apply(&slice, &limits);
+        let applied = crate::metrics::cgroup_operation("update", applied).await;
+        applied.map_err(|error| format!("failed to set the pod cgroup's {resource}: {error}"))?;
         self.current = merged;
         self.syncer
             .allocations

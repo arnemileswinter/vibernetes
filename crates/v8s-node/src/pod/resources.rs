@@ -1,8 +1,7 @@
 //! QoS class, cgroup v2 values and cgroup placement of a pod and its containers.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use k8s_openapi::api::core::v1::{Container, Pod, PodSpec, ResourceRequirements};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity as QuantityText;
@@ -10,6 +9,7 @@ use v8s_api::quantity::Quantity;
 
 use super::extra_resources;
 use crate::cri::v1;
+use crate::slices::{self, Limits, UNLIMITED};
 
 const CPU: &str = "cpu";
 const MEMORY: &str = "memory";
@@ -225,40 +225,26 @@ impl PodCgroup {
             && self.memory_max == other.memory_max
     }
 
-    /// Writes the limits into the pod's cgroup directory.
-    pub(crate) fn apply(&self, cgroup: &Path) -> io::Result<()> {
-        self.write_cpu_weight(cgroup)?;
-        self.write_cpu_max(cgroup)?;
-        self.write_memory_max(cgroup)?;
-        let pids = self
-            .pids_max
-            .map_or_else(|| "max".to_owned(), |v| v.to_string());
-        std::fs::write(cgroup.join("pids.max"), pids)
-    }
-
-    pub(crate) fn write_cpu_weight(&self, cgroup: &Path) -> io::Result<()> {
-        match self.cpu_weight {
-            Some(weight) => std::fs::write(cgroup.join("cpu.weight"), weight.to_string()),
-            None => Ok(()),
+    /// The limits of the pod's slice on a node with these huge page sizes.
+    pub(crate) fn slice_limits(&self, huge_page_sizes: &[u64]) -> Limits {
+        let or_unlimited =
+            |limit: Option<i64>| Some(limit.map_or(UNLIMITED, |limit| limit.max(0).unsigned_abs()));
+        let (quota, period) = self.cpu_max.map_or(
+            (UNLIMITED, QUOTA_PERIOD_US.unsigned_abs()),
+            |(quota, period)| (quota.max(0).unsigned_abs(), period),
+        );
+        let huge_pages = huge_page_sizes.iter().map(|size| {
+            let bytes = self.huge_pages.get(size).copied().unwrap_or(0);
+            (*size, bytes)
+        });
+        Limits {
+            cpu_weight: self.cpu_weight,
+            memory_max: or_unlimited(self.memory_max),
+            pids_max: or_unlimited(self.pids_max),
+            huge_pages: huge_pages.collect(),
+            ..Limits::default()
         }
-    }
-
-    pub(crate) fn write_cpu_max(&self, cgroup: &Path) -> io::Result<()> {
-        let file = cgroup.join("cpu.max");
-        let cpu_max = match self.cpu_max {
-            Some((quota, period)) => format!("{quota} {period}"),
-            // A kernel without CPU bandwidth control has nothing to lift.
-            None if cgroup.is_dir() && !file.exists() => return Ok(()),
-            None => "max".to_owned(),
-        };
-        std::fs::write(file, cpu_max)
-    }
-
-    pub(crate) fn write_memory_max(&self, cgroup: &Path) -> io::Result<()> {
-        let memory = self
-            .memory_max
-            .map_or_else(|| "max".to_owned(), |v| v.to_string());
-        std::fs::write(cgroup.join("memory.max"), memory)
+        .with_cpu_max(quota, period)
     }
 
     /// The CPU request in millicores the weight stands for, unless it is the weight of
@@ -719,7 +705,7 @@ fn linux_resources(
 }
 
 /// `2MB`, `1GB`: the size as the runtime names its hugetlb controllers.
-fn hugepage_size_name(mut size: u64) -> Option<String> {
+pub(crate) fn hugepage_size_name(mut size: u64) -> Option<String> {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut unit = 0;
     while size % 1024 == 0 && unit < UNITS.len() - 1 {
@@ -862,7 +848,7 @@ fn systemd_slice_path(name: &[String]) -> String {
     let mut path = String::new();
     let mut prefix = String::new();
     for component in name {
-        prefix.push_str(&component.replace('-', "_"));
+        prefix.push_str(&slices::spelled(component));
         path.push('/');
         path.push_str(&prefix);
         path.push_str(".slice");
@@ -1385,6 +1371,16 @@ mod tests {
             })
             .is_empty()
         );
+        // The slice has a limit for each size of the node, and for no other.
+        let pod = pod(PodSpec {
+            containers: vec![container("a", pages("4Mi"))],
+            ..Default::default()
+        });
+        let limits = |sizes: &[u64]| pod_cgroup(&pod, None).slice_limits(sizes).huge_pages;
+        let sizes = [2 * mib, 1024 * mib];
+        let expected = BTreeMap::from([(2 * mib, 4 * mib), (1024 * mib, 0)]);
+        assert_eq!(limits(&sizes), expected);
+        assert_eq!(limits(&sizes[1..]), BTreeMap::from([(1024 * mib, 0)]));
     }
 
     #[test]

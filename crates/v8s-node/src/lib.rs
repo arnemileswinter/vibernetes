@@ -26,6 +26,7 @@ mod pods_cgroup;
 pub mod resolv_conf;
 mod resource_managers;
 mod shutdown;
+mod slices;
 mod spdy;
 mod stats;
 mod supervision;

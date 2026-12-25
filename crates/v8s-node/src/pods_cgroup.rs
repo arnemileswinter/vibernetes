@@ -1,8 +1,7 @@
-//! The cgroup all pods live under and its children for burstable and best-effort pods:
+//! The slice all pods live under and its children for burstable and best-effort pods:
 //! what is reserved for the system stays out of the pods' reach, and CPU is shared among
 //! the classes by what their pods request.
 
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,11 +11,10 @@ use crate::cri::{ErrorKind, Runtime, v1};
 use crate::node::Machine;
 use crate::pod::directory::PodDirectory;
 use crate::pod::resources::{QosClass, cpu_request_millis, cpu_weight_of, qos_class};
+use crate::slices::{BEST_EFFORT, BURSTABLE, Limits, Slices};
 use crate::stats::PODS_CGROUP;
 
 pub(crate) const PERIOD: Duration = Duration::from_secs(60);
-const BURSTABLE: &str = "kubepods-burstable.slice";
-const BEST_EFFORT: &str = "kubepods-besteffort.slice";
 
 /// How long apart the runtime is asked for its cgroup driver while it cannot be reached.
 const DRIVER_RETRY: Duration = Duration::from_secs(2);
@@ -123,13 +121,15 @@ pub(crate) async fn check_setup<R: Runtime>(
 }
 
 pub(crate) struct PodsCgroup {
-    root: PathBuf,
+    slices: Arc<Slices>,
     pods: Arc<PodDirectory>,
     memory_max: u64,
     cpu_millis: i64,
     /// The process IDs the machine has less those reserved; `None` when the kernel
     /// does not tell how many it has.
     pids_max: Option<u64>,
+    /// What systemd was last told, in the order of [`Self::wanted`].
+    told: [Option<Limits>; 3],
 }
 
 /// The process IDs the kernel gives out.
@@ -138,17 +138,13 @@ pub(crate) fn pid_capacity() -> Option<u64> {
     text.trim().parse().ok()
 }
 
-/// Writes a value into a cgroup that exists; the runtime creates them with the first pod
-/// of each class.
-fn write(cgroup: &Path, file: &str, value: u64) -> io::Result<()> {
-    if !cgroup.is_dir() {
-        return Ok(());
-    }
-    std::fs::write(cgroup.join(file), value.to_string())
-}
-
 impl PodsCgroup {
-    pub(crate) fn new(pods: Arc<PodDirectory>, config: &Config, machine: &Machine) -> Self {
+    pub(crate) fn new(
+        slices: Arc<Slices>,
+        pods: Arc<PodDirectory>,
+        config: &Config,
+        machine: &Machine,
+    ) -> Self {
         let reserved_memory = config
             .system_reserved
             .memory_bytes
@@ -163,22 +159,18 @@ impl PodsCgroup {
             .pids
             .saturating_add(config.kube_reserved.pids);
         Self {
-            root: config.cgroup_root.join(PODS_CGROUP),
+            slices,
             pods,
             memory_max: machine.memory_bytes.saturating_sub(reserved_memory),
             cpu_millis: i64::try_from(cpu_millis).unwrap_or(i64::MAX),
             pids_max: pid_capacity().map(|pids| pids.saturating_sub(reserved_pids)),
+            told: [const { None }; 3],
         }
     }
 
     /// Bounds all pods together by the machine less the reservations. What eviction
     /// keeps free is not part of the bound: there the agent acts before the kernel does.
-    pub(crate) fn enforce(&self) -> io::Result<()> {
-        write(&self.root, "memory.max", self.memory_max)?;
-        if let Some(pids) = self.pids_max {
-            write(&self.root, "pids.max", pids)?;
-        }
-        write(&self.root, "cpu.weight", cpu_weight_of(self.cpu_millis))?;
+    fn wanted(&self) -> [(&'static str, Limits); 3] {
         let burstable: i64 = self
             .pods
             .active()
@@ -186,20 +178,46 @@ impl PodsCgroup {
             .filter(|pod| qos_class(pod) == QosClass::Burstable)
             .map(|pod| cpu_request_millis(pod))
             .sum();
-        write(
-            &self.root.join(BURSTABLE),
-            "cpu.weight",
-            cpu_weight_of(burstable),
-        )?;
-        write(&self.root.join(BEST_EFFORT), "cpu.weight", cpu_weight_of(0))
+        let shared = |milli_cpu: i64| Limits {
+            cpu_weight: Some(cpu_weight_of(milli_cpu)),
+            ..Limits::default()
+        };
+        let all = Limits {
+            memory_max: Some(self.memory_max),
+            pids_max: self.pids_max,
+            ..shared(self.cpu_millis)
+        };
+        [
+            (PODS_CGROUP, all),
+            (BURSTABLE, shared(burstable)),
+            (BEST_EFFORT, shared(0)),
+        ]
     }
 
-    pub(crate) async fn run(self) {
-        loop {
-            let enforced = crate::metrics::cgroup_operation("update", || self.enforce());
-            if let Err(error) = enforced {
-                tracing::warn!(%error, "limits of the pods cgroup not applied");
+    /// Brings each slice that is not as wanted to its limits. One that cannot be does
+    /// not keep the others from theirs.
+    async fn enforce(&mut self) {
+        let wanted = self.wanted();
+        for (told, (path, limits)) in self.told.iter_mut().zip(wanted) {
+            let slice = Path::new(path);
+            if told.as_ref() == Some(&limits) && self.slices.has(slice, &limits) {
+                continue;
             }
+            let applied = self.slices.apply(slice, &limits);
+            let applied = crate::metrics::cgroup_operation("update", applied).await;
+            *told = match applied {
+                Ok(()) => Some(limits),
+                Err(error) => {
+                    tracing::warn!(slice = path, %error, "limits not applied");
+                    None
+                }
+            };
+        }
+    }
+
+    pub(crate) async fn run(mut self) {
+        loop {
+            self.enforce().await;
             tokio::time::sleep(PERIOD).await;
         }
     }
@@ -214,6 +232,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
+    use crate::systemd::fake::FakeSystemd;
 
     #[tokio::test(start_paused = true)]
     async fn an_unsupported_cgroup_setup_is_refused() {
@@ -263,13 +282,12 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn pods_are_bounded_by_the_machine_less_the_reservations() {
+    #[tokio::test(start_paused = true)]
+    async fn pods_are_bounded_by_the_machine_less_the_reservations() {
         let root = std::env::temp_dir().join(format!("v8s-pods-cgroup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let ip: IpAddr = "192.168.1.7".parse().unwrap();
         let mut config = Config::new("n1", vec![ip]);
-        config.cgroup_root.clone_from(&root);
         config.system_reserved.memory_bytes = 100 << 20;
         config.kube_reserved.memory_bytes = 50 << 20;
         config.system_reserved.cpu_millis = 500;
@@ -296,31 +314,48 @@ mod tests {
             .unwrap();
             pods.put(name, Arc::new(pod), &Arc::new(Notify::new()));
         }
-        let cgroup = PodsCgroup::new(pods, &config, &machine);
+        let systemd = FakeSystemd::new(root.clone());
+        let slices = Arc::new(Slices::managed_by(root.clone(), systemd.clone()));
+        let mut cgroup = PodsCgroup::new(slices, pods.clone(), &config, &machine);
 
-        cgroup.enforce().unwrap();
-        assert!(!root.exists(), "the runtime creates the cgroups");
+        systemd.refuse(true);
+        cgroup.enforce().await;
+        assert!(!root.join(PODS_CGROUP).exists());
+        systemd.refuse(false);
+        cgroup.enforce().await;
+        let read =
+            |slice: &str, file: &str| std::fs::read_to_string(root.join(slice).join(file)).unwrap();
+        let as_wanted = || {
+            assert_eq!(
+                read(PODS_CGROUP, "memory.max"),
+                ((1u64 << 30) - (150 << 20)).to_string()
+            );
+            assert_eq!(
+                read(PODS_CGROUP, "pids.max"),
+                (pid_capacity().unwrap() - 1000).to_string()
+            );
+            // 1500 millicores are 1536 shares, a full core of requests 1024.
+            assert_eq!(read(PODS_CGROUP, "cpu.weight"), "59");
+            assert_eq!(read(BURSTABLE, "cpu.weight"), "39");
+            assert_eq!(read(BEST_EFFORT, "cpu.weight"), "1");
+        };
+        as_wanted();
+        systemd.reload();
+        as_wanted();
 
-        let pods_dir = root.join("kubepods.slice");
-        std::fs::create_dir_all(pods_dir.join(BURSTABLE)).unwrap();
-        cgroup.enforce().unwrap();
-        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
-        assert_eq!(
-            read(pods_dir.join("memory.max")),
-            ((1u64 << 30) - (150 << 20)).to_string()
-        );
-        assert_eq!(
-            read(pods_dir.join("pids.max")),
-            (pid_capacity().unwrap() - 1000).to_string()
-        );
-        // 1500 millicores are 1536 shares, a full core of requests 1024.
-        assert_eq!(read(pods_dir.join("cpu.weight")), "59");
-        assert_eq!(read(pods_dir.join(BURSTABLE).join("cpu.weight")), "39");
-        assert!(!pods_dir.join(BEST_EFFORT).exists());
+        // Nothing is said twice, and what somebody else changed is set again.
+        systemd.refuse(true);
+        let said = systemd.calls().len();
+        cgroup.enforce().await;
+        assert_eq!(systemd.calls().len(), said);
+        systemd.refuse(false);
+        std::fs::write(root.join(PODS_CGROUP).join("memory.max"), "max").unwrap();
+        cgroup.enforce().await;
+        as_wanted();
+        pods.remove("b");
+        cgroup.enforce().await;
+        assert_eq!(read(BURSTABLE, "cpu.weight"), "10");
 
-        std::fs::create_dir_all(pods_dir.join(BEST_EFFORT)).unwrap();
-        cgroup.enforce().unwrap();
-        assert_eq!(read(pods_dir.join(BEST_EFFORT).join("cpu.weight")), "1");
-        let _ = std::fs::remove_dir_all(&root);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

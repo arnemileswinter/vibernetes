@@ -1,0 +1,687 @@
+//! The systemd slices the pods run in, one per pod below one per QoS class below
+//! `kubepods.slice`: made with their limits, kept at them, and stopped when the pod is
+//! gone. The limits are properties of the units, because systemd writes the cgroup files
+//! of its units anew whenever it reloads, and enables only the controllers its units use.
+//! Huge pages are the exception: systemd knows neither the limits nor the controller and
+//! never touches either, so both are written to the cgroup files.
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::time::Instant;
+
+use crate::pod::resources::hugepage_size_name;
+use crate::stats::PODS_CGROUP;
+use crate::systemd::{Property, ServiceManager, Systemd, SystemdError, Value};
+
+pub(crate) const BURSTABLE: &str = "kubepods.slice/kubepods-burstable.slice";
+pub(crate) const BEST_EFFORT: &str = "kubepods.slice/kubepods-besteffort.slice";
+const POD: &str = "pod";
+const SLICE: &str = ".slice";
+const ROOT_SLICE: &str = "-.slice";
+const HUGETLB: &str = "hugetlb";
+
+/// The value of a limit that is none, to systemd.
+pub(crate) const UNLIMITED: u64 = u64::MAX;
+/// systemd keeps CPU quotas in whole percents of a CPU: in µs per second, multiples of
+/// this.
+const QUOTA_STEP: u64 = 10_000;
+const MICROS_PER_SECOND: u64 = 1_000_000;
+/// The largest base page of a kernel, which rounds memory limits down to whole pages.
+const LARGEST_PAGE: u64 = 64 << 10;
+
+/// systemd answers before the cgroup files are written.
+const IN_FORCE_WITHIN: Duration = Duration::from_secs(10);
+const GONE_WITHIN: Duration = Duration::from_secs(10);
+const LONGEST_POLL: Duration = Duration::from_millis(100);
+
+/// What a slice is limited to. What is `None` stays as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct Limits {
+    pub cpu_weight: Option<u64>,
+    pub cpu_max: Option<CpuMax>,
+    pub memory_max: Option<u64>,
+    pub pids_max: Option<u64>,
+    /// Bytes by page size in bytes.
+    pub huge_pages: BTreeMap<u64, u64>,
+}
+
+/// CPU time in µs per period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CpuMax {
+    quota: u64,
+    period: u64,
+}
+
+impl Limits {
+    /// Allows `quota` µs of CPU time in every `period`, rounded up to what systemd keeps.
+    pub(crate) fn with_cpu_max(self, quota: u64, period: u64) -> Self {
+        let mut cpu_max = CpuMax {
+            quota,
+            period: period.max(1),
+        };
+        if quota != UNLIMITED {
+            let step = QUOTA_STEP.saturating_mul(cpu_max.period) / MICROS_PER_SECOND;
+            cpu_max.quota = quota.div_ceil(step.max(1)).saturating_mul(step.max(1));
+        }
+        Self {
+            cpu_max: Some(cpu_max),
+            ..self
+        }
+    }
+
+    fn properties(&self) -> Vec<Property<'static>> {
+        let mut numbers = Vec::new();
+        numbers.extend(self.cpu_weight.map(|weight| ("CPUWeight", weight)));
+        if let Some(CpuMax { quota, period }) = self.cpu_max {
+            let per_second = if quota == UNLIMITED {
+                UNLIMITED
+            } else {
+                quota.saturating_mul(MICROS_PER_SECOND) / period
+            };
+            numbers.push(("CPUQuotaPeriodUSec", period));
+            numbers.push(("CPUQuotaPerSecUSec", per_second));
+        }
+        numbers.extend(self.memory_max.map(|bytes| ("MemoryMax", bytes)));
+        // systemd takes no zero here.
+        numbers.extend(self.pids_max.map(|pids| ("TasksMax", pids.max(1))));
+        numbers
+            .into_iter()
+            .map(|(name, number)| (name, Value::Number(number)))
+            .collect()
+    }
+
+    /// What is wrong with the first limit of systemd's the cgroup at `dir` does not have.
+    fn missing_in(&self, dir: &Path) -> Option<String> {
+        if !dir.is_dir() {
+            return Some("there is no such cgroup".to_owned());
+        }
+        let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
+        // Without its file a resource is not limited.
+        let number = |found: Option<&str>| found.map_or(Some(UNLIMITED), as_limit);
+        let wrong = |file: &str, wanted: u64, found: Option<&str>| {
+            let wanted = if wanted == UNLIMITED {
+                "max".to_owned()
+            } else {
+                wanted.to_string()
+            };
+            Some(match found {
+                Some(found) => format!("{file} is {:?} and not {wanted}", found.trim()),
+                None => format!("there is no {file} to set to {wanted}"),
+            })
+        };
+        if let Some(weight) = self.cpu_weight {
+            let found = read("cpu.weight");
+            if number(found.as_deref()) != Some(weight) {
+                return wrong("cpu.weight", weight, found.as_deref());
+            }
+        }
+        if let Some(CpuMax { quota, period }) = self.cpu_max {
+            let found = read("cpu.max");
+            let mut words = found.as_deref().unwrap_or_default().split_whitespace();
+            let (found_quota, found_period) = (number(words.next()), words.next());
+            let same_period = found_period.and_then(|p| p.parse().ok()) == Some(period);
+            if found_quota != Some(quota) || (quota != UNLIMITED && !same_period) {
+                return wrong("cpu.max", quota, found.as_deref());
+            }
+        }
+        if let Some(bytes) = self.memory_max {
+            let found = read("memory.max");
+            if !number(found.as_deref()).is_some_and(|found| is_limit(found, bytes, LARGEST_PAGE)) {
+                return wrong("memory.max", bytes, found.as_deref());
+            }
+        }
+        if let Some(pids) = self.pids_max.map(|pids| pids.max(1)) {
+            let found = read("pids.max");
+            if number(found.as_deref()) != Some(pids) {
+                return wrong("pids.max", pids, found.as_deref());
+            }
+        }
+        None
+    }
+
+    /// The files that limit huge pages, each with the size of the pages and the bytes
+    /// allowed: for the pages in use, and for those reserved, which old kernels lack.
+    fn huge_page_files(&self) -> impl Iterator<Item = ([String; 2], u64, u64)> {
+        self.huge_pages.iter().filter_map(|(size, bytes)| {
+            let name = hugepage_size_name(*size)?;
+            let files = ["max", "rsvd.max"].map(|limit| format!("{HUGETLB}.{name}.{limit}"));
+            Some((files, *size, *bytes))
+        })
+    }
+}
+
+/// The number in a cgroup file that holds a limit.
+fn as_limit(text: &str) -> Option<u64> {
+    match text.trim() {
+        "max" => Some(UNLIMITED),
+        number => number.parse().ok(),
+    }
+}
+
+/// Whether the kernel shows `found` for a limit of `wanted` bytes in pages of at most
+/// `page` bytes. It takes a limit beyond what it can count for none.
+fn is_limit(found: u64, wanted: u64, page: u64) -> bool {
+    let countable = i64::MAX.unsigned_abs() - LARGEST_PAGE;
+    found == wanted
+        || (found < wanted && wanted - found < page)
+        || (found == UNLIMITED && wanted > countable)
+}
+
+/// Whether a list of controllers names the one for huge pages.
+fn lists_hugetlb(controllers: &Path) -> bool {
+    std::fs::read_to_string(controllers)
+        .is_ok_and(|list| list.split_whitespace().any(|name| name == HUGETLB))
+}
+
+/// Writes into a cgroup file. Creating one is refused in other words than its absence.
+fn write(file: &Path, value: &str) -> io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(file)?
+        .write_all(value.as_bytes())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SliceError {
+    #[error(transparent)]
+    Systemd(#[from] SystemdError),
+    #[error("the limits did not take effect: {0}")]
+    NotInForce(String),
+    #[error("limiting huge pages with {}: {error}", .file.display())]
+    HugePages { file: PathBuf, error: io::Error },
+    #[error("killing what still runs in it: {0}")]
+    Kill(io::Error),
+    #[error("processes still run in it although they were killed")]
+    Populated,
+    #[error("the cgroup outlasts its slice")]
+    NotRemoved,
+}
+
+/// The slice of a pod found on the machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PodSlice {
+    /// The pod's uid as [`spelled`].
+    pub uid: String,
+    /// Below the root of the cgroup hierarchy.
+    pub path: PathBuf,
+}
+
+/// A part of a slice's name: `-` separates the parts and becomes `_` within one.
+pub(crate) fn spelled(part: &str) -> String {
+    part.replace('-', "_")
+}
+
+fn unit_of(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(ROOT_SLICE)
+}
+
+/// Polls ever more slowly until `done` returns something or the time is up.
+async fn poll<T>(within: Duration, mut done: impl FnMut() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + within;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        let result = done();
+        if result.is_some() || Instant::now() >= deadline {
+            return result;
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(LONGEST_POLL);
+    }
+}
+
+fn is_populated(cgroup: &Path) -> bool {
+    std::fs::read_to_string(cgroup.join("cgroup.events"))
+        .is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
+}
+
+/// Removes the cgroups below `dir` and itself, as far as no process is in them.
+fn remove_cgroups(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            remove_cgroups(&entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// The slices below the cgroup hierarchy at `root`. Paths are relative to it.
+pub(crate) struct Slices {
+    root: PathBuf,
+    systemd: Arc<dyn ServiceManager>,
+}
+
+impl Slices {
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self::managed_by(root, Arc::new(Systemd::new()))
+    }
+
+    pub(crate) fn managed_by(root: PathBuf, systemd: Arc<dyn ServiceManager>) -> Self {
+        Self { root, systemd }
+    }
+
+    pub(crate) fn has(&self, path: &Path, limits: &Limits) -> bool {
+        let dir = self.root.join(path);
+        limits.missing_in(&dir).is_none() && self.has_huge_pages(&dir, limits)
+    }
+
+    /// Whether the kernel can limit huge pages by cgroup.
+    fn counts_huge_pages(&self) -> bool {
+        lists_hugetlb(&self.root.join("cgroup.controllers"))
+    }
+
+    fn has_huge_pages(&self, dir: &Path, limits: &Limits) -> bool {
+        let read = |file: &String| std::fs::read_to_string(dir.join(file)).ok();
+        limits.huge_pages.is_empty()
+            || !self.counts_huge_pages()
+            || limits
+                .huge_page_files()
+                .all(|([used, reserved], size, bytes)| {
+                    let as_wanted = |text: String| {
+                        as_limit(&text).is_some_and(|found| is_limit(found, bytes, size))
+                    };
+                    read(&used).is_some_and(as_wanted) && read(&reserved).is_none_or(as_wanted)
+                })
+    }
+
+    fn limit_huge_pages(&self, path: &Path, limits: &Limits) -> Result<(), SliceError> {
+        if limits.huge_pages.is_empty() || !self.counts_huge_pages() {
+            return Ok(());
+        }
+        // A cgroup has the files of the controllers its parent passes on.
+        let mut dir = self.root.clone();
+        for slice in path {
+            let passed_on = dir.join("cgroup.subtree_control");
+            if !lists_hugetlb(&passed_on)
+                && let Err(error) = write(&passed_on, "+hugetlb")
+            {
+                return Err(SliceError::HugePages {
+                    file: passed_on,
+                    error,
+                });
+            }
+            dir.push(slice);
+        }
+        for ([used, reserved], _, bytes) in limits.huge_page_files() {
+            let (used, reserved) = (dir.join(used), dir.join(reserved));
+            let bytes = bytes.to_string();
+            if let Err(error) = write(&used, &bytes) {
+                return Err(SliceError::HugePages { file: used, error });
+            }
+            match write(&reserved, &bytes) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(SliceError::HugePages {
+                        file: reserved,
+                        error,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes sure the slice exists with these limits. Returns once they are in force.
+    pub(crate) async fn apply(&self, path: &Path, limits: &Limits) -> Result<(), SliceError> {
+        let unit = unit_of(path);
+        let parent = path.parent().map_or(ROOT_SLICE, unit_of);
+        let limiting = limits.properties();
+        let parents = [parent];
+        let mut properties = vec![
+            ("Description", Value::Text("Kubernetes pods")),
+            ("Wants", Value::List(&parents)),
+            ("DefaultDependencies", Value::Flag(false)),
+            // For the statistics of what is not limited.
+            ("MemoryAccounting", Value::Flag(true)),
+            ("IOAccounting", Value::Flag(true)),
+            ("TasksAccounting", Value::Flag(true)),
+        ];
+        properties.extend(limiting.iter().copied());
+        // This takes over a slice the runtime had systemd make on the fly, too.
+        match self.systemd.start_transient_unit(unit, &properties).await {
+            Err(error) if error.is_unit_exists() => {
+                self.systemd.set_unit_properties(unit, &limiting).await?;
+            }
+            started => started?,
+        }
+        let dir = self.root.join(path);
+        let in_force = || limits.missing_in(&dir).is_none().then_some(());
+        if poll(IN_FORCE_WITHIN, in_force).await.is_none()
+            && let Some(missing) = limits.missing_in(&dir)
+        {
+            return Err(SliceError::NotInForce(missing));
+        }
+        self.limit_huge_pages(path, limits)
+    }
+
+    /// Kills what is left in the slice, stops it and returns once its cgroup is gone.
+    pub(crate) async fn remove(&self, path: &Path) -> Result<(), SliceError> {
+        let dir = self.root.join(path);
+        if !dir.is_dir() {
+            return Ok(());
+        }
+        // A kernel without this file leaves the killing to systemd.
+        let kill = dir.join("cgroup.kill");
+        if is_populated(&dir) && kill.exists() {
+            write(&kill, "1").map_err(SliceError::Kill)?;
+            poll(GONE_WITHIN, || (!is_populated(&dir)).then_some(()))
+                .await
+                .ok_or(SliceError::Populated)?;
+        }
+        match self.systemd.stop_unit(unit_of(path)).await {
+            Err(error) if !error.is_no_such_unit() => return Err(error.into()),
+            _ => {}
+        }
+        poll(GONE_WITHIN, || {
+            remove_cgroups(&dir);
+            (!dir.exists()).then_some(())
+        })
+        .await
+        .ok_or(SliceError::NotRemoved)
+    }
+
+    /// The slices of pods there are, whether or not anybody knows the pods.
+    pub(crate) fn of_pods(&self) -> Vec<PodSlice> {
+        let mut slices = Vec::new();
+        for class in [PODS_CGROUP, BURSTABLE, BEST_EFFORT] {
+            let class = Path::new(class);
+            let of_class = unit_of(class).trim_end_matches(SLICE);
+            let entries = std::fs::read_dir(self.root.join(class));
+            for entry in entries.into_iter().flatten().flatten() {
+                let name = entry.file_name();
+                let uid = name.to_str().and_then(|name| {
+                    name.strip_prefix(of_class)?
+                        .strip_prefix('-')?
+                        .strip_prefix(POD)?
+                        .strip_suffix(SLICE)
+                });
+                if let Some(uid) = uid.filter(|uid| !uid.is_empty()) {
+                    slices.push(PodSlice {
+                        uid: uid.to_owned(),
+                        path: class.join(&name),
+                    });
+                }
+            }
+        }
+        slices
+    }
+
+    /// Removes the slice of the pod with this uid, whatever its QoS class.
+    pub(crate) async fn remove_pod(&self, pod_uid: &str) -> Result<(), SliceError> {
+        let uid = spelled(pod_uid);
+        for slice in self.of_pods() {
+            if slice.uid == uid {
+                let removed = self.remove(&slice.path);
+                crate::metrics::cgroup_operation("destroy", removed).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the slices of all pods and those above them; returns what went wrong.
+    pub(crate) async fn remove_all(&self) -> Vec<String> {
+        let mut failures = Vec::new();
+        let pods = self.of_pods().into_iter().map(|slice| slice.path);
+        let classes = [BURSTABLE, BEST_EFFORT, PODS_CGROUP].map(PathBuf::from);
+        for path in pods.chain(classes) {
+            if let Err(error) = self.remove(&path).await {
+                failures.push(format!("removing the slice {}: {error}", path.display()));
+            }
+        }
+        failures
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::systemd::fake::FakeSystemd;
+
+    fn slices(name: &str) -> (PathBuf, Arc<FakeSystemd>, Slices) {
+        let root = std::env::temp_dir().join(format!("v8s-slices-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let systemd = FakeSystemd::new(root.clone());
+        let slices = Slices::managed_by(root.clone(), systemd.clone());
+        (root, systemd, slices)
+    }
+
+    fn pod_path(uid: &str) -> PathBuf {
+        PathBuf::from(format!("{BURSTABLE}/kubepods-burstable-pod{uid}.slice"))
+    }
+
+    fn some_limits() -> Limits {
+        Limits {
+            cpu_weight: Some(4),
+            memory_max: Some(178_257_920),
+            pids_max: Some(1024),
+            ..Limits::default()
+        }
+        .with_cpu_max(20_000, 100_000)
+    }
+
+    #[test]
+    fn quotas_are_whole_percents() {
+        for (quota, rounded) in [
+            (1_000, 1_000),
+            (1_001, 2_000),
+            (1_500, 2_000),
+            (20_000, 20_000),
+            (250_000, 250_000),
+        ] {
+            let limits = Limits::default().with_cpu_max(quota, 100_000);
+            assert_eq!(limits.cpu_max.unwrap().quota, rounded);
+            let properties = [
+                ("CPUQuotaPeriodUSec", Value::Number(100_000)),
+                ("CPUQuotaPerSecUSec", Value::Number(rounded * 10)),
+            ];
+            assert_eq!(limits.properties(), properties);
+        }
+        let unlimited = Limits::default().with_cpu_max(UNLIMITED, 100_000);
+        assert_eq!(unlimited.properties()[1].1, Value::Number(UNLIMITED));
+    }
+
+    #[test]
+    fn a_memory_limit_is_whole_pages() {
+        let is_limit = |found: u64, wanted: u64| is_limit(found, wanted, LARGEST_PAGE);
+        assert!(is_limit(134_217_728, 134_217_728));
+        assert!(is_limit(12_345_344, 12_345_678));
+        assert!(!is_limit(12_345_678, 12_345_344), "more than allowed");
+        assert!(!is_limit(UNLIMITED, 12_345_678));
+        assert!(!is_limit(134_217_728, 268_435_456));
+        assert!(is_limit(UNLIMITED, i64::MAX.unsigned_abs()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn limits_survive_a_reload_of_systemd() {
+        let (root, systemd, slices) = slices("reload");
+        let (path, limits) = (pod_path("a_b"), some_limits());
+        slices.apply(&path, &limits).await.unwrap();
+        let read = |file: &str| std::fs::read_to_string(root.join(&path).join(file)).unwrap();
+        assert_eq!(read("cpu.weight"), "4");
+        assert_eq!(read("cpu.max"), "20000 100000");
+        assert_eq!(read("memory.max"), "178257920");
+        assert_eq!(read("pids.max"), "1024");
+        systemd.reload();
+        assert!(slices.has(&path, &limits));
+
+        // What is not named stays, what is lifted is lifted.
+        let lifted = Limits {
+            memory_max: Some(UNLIMITED),
+            ..Limits::default()
+        };
+        slices.apply(&path, &lifted).await.unwrap();
+        systemd.reload();
+        assert_eq!(read("memory.max"), "max");
+        assert_eq!(read("pids.max"), "1024");
+        assert!(!slices.has(&path, &limits));
+        let unit = "kubepods-burstable-poda_b.slice";
+        assert_eq!(
+            systemd.calls(),
+            [
+                format!("StartTransientUnit {unit}"),
+                format!("StartTransientUnit {unit}"),
+                format!("SetUnitProperties {unit}"),
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn huge_pages_are_limited_where_the_kernel_can() {
+        const MIB: u64 = 1 << 20;
+        let (root, systemd, slices) = slices("hugetlb");
+        let path = pod_path("a");
+        let limits = Limits {
+            huge_pages: BTreeMap::from([(2 * MIB, 4 * MIB), (1024 * MIB, 0)]),
+            ..some_limits()
+        };
+        let controllers = root.join("cgroup.controllers");
+        std::fs::write(&controllers, "cpu memory pids\n").unwrap();
+        slices.apply(&path, &limits).await.unwrap();
+        assert!(slices.has(&path, &limits));
+
+        std::fs::write(&controllers, "cpu memory hugetlb pids\n").unwrap();
+        assert!(!slices.has(&path, &limits));
+        let parents = [root.clone(), root.join(PODS_CGROUP), root.join(BURSTABLE)]
+            .map(|dir| dir.join("cgroup.subtree_control"));
+        for parent in &parents {
+            std::fs::write(parent, "").unwrap();
+        }
+        let dir = root.join(&path);
+        let error = slices.apply(&path, &limits).await.unwrap_err();
+        assert!(matches!(error, SliceError::HugePages { .. }), "{error}");
+        for parent in &parents {
+            assert_eq!(std::fs::read_to_string(parent).unwrap(), "+hugetlb");
+        }
+        // The larger pages are of a kernel that does not limit reservations.
+        for file in ["2MB.max", "2MB.rsvd.max", "1GB.max"] {
+            std::fs::write(dir.join(format!("hugetlb.{file}")), "").unwrap();
+        }
+        slices.apply(&path, &limits).await.unwrap();
+        systemd.reload();
+        assert!(slices.has(&path, &limits));
+        let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+        assert_eq!(read("hugetlb.2MB.max"), "4194304");
+        assert_eq!(read("hugetlb.2MB.rsvd.max"), "4194304");
+        assert_eq!(read("hugetlb.1GB.max"), "0");
+        assert!(!dir.join("hugetlb.1GB.rsvd.max").exists());
+        std::fs::write(dir.join("hugetlb.1GB.max"), "max").unwrap();
+        assert!(!slices.has(&path, &limits));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A systemd that answers and does nothing.
+    struct Idle;
+
+    impl ServiceManager for Idle {
+        fn start_transient_unit<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [Property<'a>],
+        ) -> v8s_api::client::BoxFuture<'a, Result<(), SystemdError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_unit_properties<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [Property<'a>],
+        ) -> v8s_api::client::BoxFuture<'a, Result<(), SystemdError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stop_unit<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> v8s_api::client::BoxFuture<'a, Result<(), SystemdError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_may_come_late_but_not_never() {
+        let (root, _, _) = slices("late");
+        let slices = Slices::managed_by(root.clone(), Arc::new(Idle));
+        let path = pod_path("a");
+        let dir = root.join(&path);
+        let limits = Limits {
+            cpu_weight: Some(4),
+            memory_max: Some(UNLIMITED),
+            ..Limits::default()
+        };
+        let error = slices.apply(&path, &limits).await.unwrap_err();
+        assert!(error.to_string().contains("no such cgroup"), "{error}");
+        // A resource without its controller is not limited, but has no weight either.
+        std::fs::create_dir_all(&dir).unwrap();
+        let error = slices.apply(&path, &limits).await.unwrap_err();
+        assert!(error.to_string().contains("no cpu.weight to set to 4"));
+        let (applied, ()) = tokio::join!(slices.apply(&path, &limits), async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            std::fs::write(dir.join("cpu.weight"), "4\n").unwrap();
+        });
+        applied.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slice_goes_with_what_runs_in_it() {
+        let (root, systemd, slices) = slices("remove");
+        let path = pod_path("a");
+        slices.apply(&path, &some_limits()).await.unwrap();
+        let dir = root.join(&path);
+        std::fs::write(dir.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        std::fs::write(dir.join("cgroup.kill"), "").unwrap();
+        // Nothing dies: the slice stays for a later attempt.
+        let error = slices.remove(&path).await.unwrap_err();
+        assert!(matches!(error, SliceError::Populated));
+        assert!(dir.exists());
+        assert!(!systemd.calls().iter().any(|call| call.starts_with("Stop")));
+
+        let (removed, ()) = tokio::join!(slices.remove(&path), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(
+                std::fs::read_to_string(dir.join("cgroup.kill")).unwrap(),
+                "1"
+            );
+            std::fs::write(dir.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        });
+        removed.unwrap();
+        assert!(!dir.exists());
+        slices.remove(&path).await.unwrap();
+
+        // A cgroup systemd knows nothing of goes as well.
+        let slices = Slices::managed_by(root.clone(), Arc::new(Idle));
+        std::fs::create_dir_all(dir.join("cri-containerd-1.scope")).unwrap();
+        slices.remove(&path).await.unwrap();
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pods_are_found_by_their_slices() {
+        let (root, _, slices) = slices("list");
+        let uid = "6c1a4e95-6bb6-11e6-bc26-28d2444e470d";
+        for path in [
+            format!("{PODS_CGROUP}/kubepods-pod{}.slice", spelled(uid)),
+            format!("{BEST_EFFORT}/kubepods-besteffort-podb.slice"),
+            format!("{BURSTABLE}/kubepods-burstable-podc.slice"),
+            format!("{BURSTABLE}/kubepods-burstable-pod.slice"),
+            format!("{BURSTABLE}/kubepods-burstable-other.slice"),
+            format!("{BURSTABLE}/cri-containerd-podd.scope"),
+        ] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        let uids = || -> Vec<String> { slices.of_pods().into_iter().map(|s| s.uid).collect() };
+        assert_eq!(uids(), [spelled(uid).as_str(), "c", "b"]);
+        slices.remove_pod(uid).await.unwrap();
+        slices.remove_pod("unknown").await.unwrap();
+        assert_eq!(uids(), ["c", "b"]);
+        assert_eq!(slices.remove_all().await, Vec::<String>::new());
+        assert!(!root.join(PODS_CGROUP).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

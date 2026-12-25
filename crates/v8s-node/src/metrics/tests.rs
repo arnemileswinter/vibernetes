@@ -133,7 +133,7 @@ async fn observe_everything() {
     relist(async {}).await;
     relist(async {}).await;
     pod_worker("sync", async {}).await;
-    cgroup_operation("create", || ());
+    cgroup_operation("create", async {}).await;
     evicted("memory.available", Some(Duration::from_secs(2)));
     let volume = pod().spec.unwrap().volumes.unwrap().remove(0);
     Mount::start(&pod(), &volume).end(true);

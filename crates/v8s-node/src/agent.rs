@@ -347,7 +347,12 @@ impl<R: Runtime> Agent<R> {
             &self.config,
         ));
         let log_rotator = LogRotator::new(self.runtime.clone(), self.clock, &self.config);
-        let pods_cgroup = PodsCgroup::new(directory.clone(), &self.config, &self.machine);
+        let pods_cgroup = PodsCgroup::new(
+            syncer.slices.clone(),
+            directory.clone(),
+            &self.config,
+            &self.machine,
+        );
         let eviction = EvictionManager::new(
             self.config.eviction.clone(),
             &self.config.node_name,

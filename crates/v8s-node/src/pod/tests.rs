@@ -32,6 +32,8 @@ use crate::cri::fake::{EXIT_SIGKILL, EXIT_SIGTERM, ExecResult, FakeRuntime};
 use crate::cri::{ErrorKind, Runtime, RuntimeError, v1};
 use crate::events::EventRecorder;
 use crate::node::{Alerts, Allocatable, RuntimeHealth};
+use crate::slices::Slices;
+use crate::systemd::fake::FakeSystemd;
 use crate::{Clock, Config};
 
 /// The in-memory API plus what it lacks for pods: token requests, and the grace period
@@ -165,6 +167,7 @@ static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 struct Cluster {
     api: Arc<Api>,
     runtime: Arc<FakeRuntime>,
+    systemd: Arc<FakeSystemd>,
     clock: Clock,
     root: PathBuf,
     config: Config,
@@ -207,10 +210,10 @@ impl Cluster {
         let runtime = FakeRuntime::new(clock);
         runtime.add_local_image("busybox:1");
         runtime.add_local_image("busybox:2");
-        runtime.set_cgroup_root(Some(config.cgroup_root.clone()));
         let mut cluster = Self {
             api: Arc::new(Api::new(clock)),
             runtime,
+            systemd: FakeSystemd::new(config.cgroup_root.clone()),
             clock,
             root,
             config,
@@ -252,6 +255,10 @@ impl Cluster {
         );
         syncer.shared_swap_bytes = self.swap_bytes;
         syncer.static_pod_check = Some(crate::pod::static_pods::fixture::check);
+        syncer.slices = Arc::new(Slices::managed_by(
+            self.config.cgroup_root.clone(),
+            self.systemd.clone(),
+        ));
         let syncer = Arc::new(syncer);
         let probes = Arc::new(ProbeManager::new(
             self.runtime.clone(),
@@ -1869,14 +1876,14 @@ fn resources_of(pod: &Pod, name: &str) -> Value {
     serde_json::to_value(container(pod, name).and_then(|c| c.resources.clone())).unwrap()
 }
 
-/// Creates the pod's cgroup directory the way the runtime would, with `usage` bytes of
-/// memory in use.
+fn cgroup_dir(cluster: &Cluster, pod: &Pod) -> PathBuf {
+    let slice = super::resources::pod_cgroup_path(pod);
+    cluster.config.cgroup_root.join(slice)
+}
+
+/// The pod's cgroup directory, from now on with `usage` bytes of memory in use.
 fn pod_cgroup_dir(cluster: &Cluster, pod: &Pod, usage: u64) -> PathBuf {
-    let dir = cluster
-        .config
-        .cgroup_root
-        .join(super::resources::pod_cgroup_path(pod));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = cgroup_dir(cluster, pod);
     std::fs::write(dir.join("memory.current"), usage.to_string()).unwrap();
     dir
 }
@@ -1890,17 +1897,11 @@ fn sized(name: &str, cpu: (&str, &str), memory: (&str, &str)) -> Value {
 #[tokio::test(start_paused = true)]
 async fn nothing_runs_in_a_pod_whose_limits_are_not_set() {
     let cluster = Cluster::start();
-    cluster.runtime.set_cgroup_root(None);
-    // The sandbox outlives the attempt to stop it: the limits still come first.
-    cluster.runtime.fail_next(
-        "StopPodSandbox",
-        RuntimeError::new(ErrorKind::Unavailable, "not now"),
-    );
+    cluster.systemd.refuse(true);
     let limited = json!({"containers": [sized("a", ("100m", "200m"), ("64Mi", "128Mi"))]});
     let created = cluster.create_pod("web", limited).await;
     tokio::time::sleep(Duration::from_secs(60)).await;
-    assert_eq!(cluster.calls_of("RunPodSandbox").len(), 1);
-    assert_eq!(cluster.calls_of("StopPodSandbox").len(), 1);
+    assert!(cluster.calls_of("RunPodSandbox").is_empty());
     assert!(cluster.calls_of("CreateContainer").is_empty());
     let events = cluster.events().await;
     assert!(
@@ -1911,10 +1912,23 @@ async fn nothing_runs_in_a_pod_whose_limits_are_not_set() {
         "{events:?}"
     );
 
-    let cgroup = pod_cgroup_dir(&cluster, &created, 0);
+    cluster.systemd.refuse(false);
     cluster.wait_for("web", "ready", is_ready).await;
-    let memory = std::fs::read_to_string(cgroup.join("memory.max")).unwrap();
-    assert_eq!(memory, "134217728");
+    let memory_max = cgroup_dir(&cluster, &created).join("memory.max");
+    assert_eq!(std::fs::read_to_string(&memory_max).unwrap(), "134217728");
+
+    // Limits that get lost are set again, and nothing new runs before they are.
+    cluster.systemd.refuse(true);
+    std::fs::write(&memory_max, "max").unwrap();
+    cluster.runtime.clear_calls();
+    cluster.runtime.exit_container("a", 1);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(cluster.calls_of("CreateContainer").is_empty());
+    cluster.systemd.refuse(false);
+    cluster
+        .wait_for("web", "restarted", |p| restarts(p, "a") == 1 && is_ready(p))
+        .await;
+    assert_eq!(std::fs::read_to_string(&memory_max).unwrap(), "134217728");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1980,6 +1994,10 @@ async fn resources_change_in_place() {
     assert!(cluster.calls_of("CreateContainer").is_empty());
     assert_eq!(restarts(&pod, "a"), 0);
     let read = |file: &str| std::fs::read_to_string(cgroup.join(file)).unwrap();
+    assert_eq!(read("memory.max"), "268435456");
+    assert_eq!(read("cpu.max"), "40000 100000");
+    assert_eq!(read("cpu.weight"), "8");
+    cluster.systemd.reload();
     assert_eq!(read("memory.max"), "268435456");
     assert_eq!(read("cpu.max"), "40000 100000");
     assert_eq!(read("cpu.weight"), "8");

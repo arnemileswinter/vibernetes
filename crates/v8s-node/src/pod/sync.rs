@@ -26,7 +26,7 @@ use super::generate::{self, ContainerInputs, SandboxInputs, pod_dir, pod_log_dir
 use super::hosts::{host_network_hosts, managed_hosts, pod_hostname_and_domain, sandbox_hostname};
 use super::image::{ImageManager, PresentImage};
 use super::resize;
-use super::resources::{pod_cgroup, pod_cgroup_path};
+use super::resources::{PodCgroup, pod_cgroup, pod_cgroup_path};
 use super::runtime_pod::{ContainerRecord, RuntimePod, State, describe, ephemeral_containers, uid};
 use super::security::wants_strict_groups;
 use super::status::StartFailure;
@@ -40,6 +40,7 @@ use crate::eviction::Signal;
 use crate::network::{NetworkError, PodNetwork};
 use crate::node::{Allocatable, RuntimeHealth};
 use crate::resource_managers::{NodeReserved, ResourceManagers};
+use crate::slices::Slices;
 use crate::volume::csi::Sha256;
 use crate::volume::{PodVolumes, VolumeManager, recursive_read_only};
 use crate::{Clock, Config};
@@ -144,6 +145,7 @@ pub(crate) struct Syncer<R> {
     pub allocatable: Allocatable,
     pub volumes: VolumeManager,
     pub allocations: Allocations,
+    pub(crate) slices: Arc<Slices>,
     /// Told about every sandbox that comes and goes, for the pod's host ports.
     pub pod_network: Option<Arc<PodNetwork>>,
     /// The defaults and checks of the API for static pods; none, no static pods.
@@ -228,6 +230,7 @@ impl<R: Runtime> Syncer<R> {
         ));
         Self {
             allocations: Allocations::load(&config.root_dir),
+            slices: Arc::new(Slices::new(config.cgroup_root.clone())),
             user_namespaces: UserNamespaces::new(&config.root_dir, config.max_pods),
             images: ImageManager::new(runtime.clone(), client.clone(), events.clone(), &config),
             dra: Dra::new(client.clone(), clock, &config.root_dir, &config.node_name),
@@ -703,19 +706,20 @@ impl<R: Runtime> Syncer<R> {
         .map_err(|e| SyncError(e.to_string()))
     }
 
-    /// Puts the pod's limits on its cgroup, which the runtime made with the sandbox.
-    /// Nothing may be started in a pod for which this fails.
-    fn limit_pod(&self, pod: &Pod) -> Result<(), SyncError> {
-        let cgroup = self.config.cgroup_root.join(pod_cgroup_path(pod));
-        let limits = pod_cgroup(pod, self.config.pod_pids_limit);
+    /// Makes sure the pod has its slice, with its limits. Nothing may be started in a pod
+    /// for which this fails.
+    async fn limit_pod(&self, pod: &Pod, cgroup: PodCgroup) -> Result<(), SyncError> {
+        let slice = pod_cgroup_path(pod);
+        let limits = cgroup.slice_limits(&self.huge_page_sizes);
         let operation = if self.allocations.cgroup(uid(pod)).is_none() {
             "create"
         } else {
             "update"
         };
-        let applied = crate::metrics::cgroup_operation(operation, || limits.apply(&cgroup));
+        let applied = self.slices.apply(&slice, &limits);
+        let applied = crate::metrics::cgroup_operation(operation, applied).await;
         applied.map_err(|error| {
-            let reason = format!("setting the limits of {}: {error}", cgroup.display());
+            let reason = format!("setting the limits of {}: {error}", slice.display());
             self.events.record(
                 &pod_reference(pod, None),
                 WARNING,
@@ -727,10 +731,28 @@ impl<R: Runtime> Syncer<R> {
                 uid(pod)
             ))
         })?;
-        if let Err(error) = self.allocations.set_cgroup(uid(pod), limits) {
+        if let Err(error) = self.allocations.set_cgroup(uid(pod), cgroup) {
             tracing::warn!(pod = %describe(pod), %error, "pod cgroup limits not recorded");
         }
         Ok(())
+    }
+
+    /// Gives a pod with a sandbox its limits back if they are not in force any more. The
+    /// CPU and memory are those set last: changing them is up to the resize.
+    async fn keep_limits(&self, pod: &Pod) -> Result<(), SyncError> {
+        let mut cgroup = pod_cgroup(pod, self.config.pod_pids_limit);
+        if let Some(set) = self.allocations.cgroup(uid(pod)) {
+            cgroup = PodCgroup {
+                pids_max: cgroup.pids_max,
+                huge_pages: cgroup.huge_pages,
+                ..set
+            };
+            let limits = cgroup.slice_limits(&self.huge_page_sizes);
+            if self.slices.has(&pod_cgroup_path(pod), &limits) {
+                return Ok(());
+            }
+        }
+        self.limit_pod(pod, cgroup).await
     }
 
     async fn create_sandbox(&self, pod: &Pod, attempt: u32) -> Result<Sandbox, SyncError> {
@@ -772,17 +794,14 @@ impl<R: Runtime> Syncer<R> {
         self.allocations
             .forget_cgroup(uid(pod))
             .map_err(|e| failed(format!("recording the pod's cgroup: {e}")))?;
+        // Before the runtime makes the slice on its own, without limits.
+        self.limit_pod(pod, pod_cgroup(pod, self.config.pod_pids_limit))
+            .await?;
         let id = self
             .runtime
             .run_pod_sandbox(config.clone(), handler)
             .await
             .map_err(|e| failed(e.message))?;
-        if let Err(error) = self.limit_pod(pod) {
-            if let Err(error) = self.runtime.stop_pod_sandbox(&id).await {
-                tracing::warn!(sandbox = %id, error = %error.message, "sandbox not stopped");
-            }
-            return Err(error);
-        }
         let status = self
             .runtime
             .pod_sandbox_status(&id)
@@ -1423,6 +1442,9 @@ impl<R: Runtime> Syncer<R> {
             return Ok(Some(Duration::ZERO));
         }
         self.collect_garbage(pod, status).await;
+        if !plan.kill_pod && !plan.create_sandbox {
+            self.keep_limits(pod).await?;
+        }
 
         let mut retry: Option<Duration> = None;
         if let Some(resize) = resize.filter(resize::Plan::has_updates) {
@@ -1449,10 +1471,6 @@ impl<R: Runtime> Syncer<R> {
         let mut sandbox = if plan.create_sandbox {
             crate::metrics::pod_started(self.create_sandbox(pod, plan.attempt)).await?
         } else {
-            // The agent went down, or failed to stop the sandbox, before its limits were set.
-            if self.allocations.cgroup(uid(pod)).is_none() {
-                self.limit_pod(pod)?;
-            }
             Sandbox {
                 id: plan.sandbox_id.clone(),
                 config: self.sandbox_config(pod, plan.attempt)?,

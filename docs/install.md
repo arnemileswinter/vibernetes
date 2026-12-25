@@ -220,6 +220,12 @@ without its host ports and gets the event `FailedHostPorts` with the port named.
 The two `/healthz` ports are kept although they listen on loopback: a host port
 without an address, or on 127.0.0.1, catches what the node sends to itself too.
 
+containerd serves `kubectl exec`, `attach` and `port-forward` on a port of
+127.0.0.1 that it picks when it starts. A pod may have the same number as host
+port: from the first such session on, connections of the node to 127.0.0.1 at
+that port go to containerd, all others to the pod. A session whose rule cannot be
+written fails instead of reaching the pod.
+
 Health-check node ports are taken from the node port range, one per Service
 that has one. Metrics and health of the API server are paths on 6443, of a node
 on 10250. `--kubelet-healthz-port` adds a plaintext port: `/healthz` of the node

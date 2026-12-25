@@ -1,9 +1,9 @@
 //! The kubelet API: the node's HTTPS endpoint the API server calls for container logs,
 //! exec, attach, port forwarding and the node's pod list.
 //!
-//! Public surface: [`KubeletApi`] with [`KubeletApi::serve`], its [`Tls`] setup, the two
-//! seams it reads the node through, [`PodHost`] and [`StreamingRuntime`], and
-//! [`serve_healthz`], a listener of its own.
+//! Public surface: [`KubeletApi`] with [`KubeletApi::serve`], its [`Tls`] setup, the three
+//! seams it reaches the node through, [`PodHost`], [`StreamingRuntime`] and
+//! [`RuntimeRoute`], and [`serve_healthz`], a listener of its own.
 //!
 //! Every caller presents a client certificate of the cluster CA or, where the node is told
 //! to take them, a bearer token the API server vouches for, and is authorized by the API
@@ -29,10 +29,12 @@ mod websocket;
 mod zpages;
 
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use bytes::Bytes;
+use v8s_api::client::BoxFuture;
 
 pub use healthz::serve_healthz;
 pub use server::{KubeletApi, Settings};
@@ -114,4 +116,12 @@ pub trait StreamingRuntime: Send + Sync + 'static {
 
     /// Whether the container still runs; a runtime that cannot be asked counts as yes.
     fn container_running(&self, container_id: &str) -> impl Future<Output = bool> + Send;
+}
+
+/// Keeps the node's own packet rules from leading a stream into a pod.
+pub trait RuntimeRoute: Send + Sync + 'static {
+    /// Has the node's connections to `address`, where the runtime serves streams, arrive
+    /// there from now on. After an error they may not, and none must be made: commands and
+    /// their output would go to whoever answers instead.
+    fn keep(&self, address: SocketAddr) -> BoxFuture<'_, Result<(), String>>;
 }

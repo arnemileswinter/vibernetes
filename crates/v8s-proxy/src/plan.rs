@@ -23,6 +23,8 @@ pub struct Dataplane {
     /// Local addresses that accept node ports; `None` for all, though IPv4 loopback addresses
     /// only for the node itself and the IPv6 one not at all.
     pub node_port_addresses: Option<Vec<Cidr>>,
+    /// The port the container runtime serves streams on, once it is known.
+    pub runtime_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -678,7 +680,11 @@ impl Builder<'_> {
                     None,
                 );
             }
-            if let Some(verdict) = &external_verdict {
+            // Refusing the port would refuse the node's own connections to the runtime,
+            // which the pod network keeps out of the node port's way otherwise.
+            if let Some(verdict) = &external_verdict
+                && self.dataplane.runtime_port != Some(port.node_port)
+            {
                 self.map(
                     &no_endpoint_nodeports(),
                     key,

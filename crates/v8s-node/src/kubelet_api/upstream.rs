@@ -1,6 +1,7 @@
 //! Requests to the runtime's streaming server: one HTTP/1.1 request per connection that
 //! asks for an upgrade, to the one-shot URL a CRI call returned.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,6 +14,8 @@ use hyper_util::rt::TokioIo;
 use thiserror::Error;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+
+use super::RuntimeRoute;
 
 pub(crate) const SPDY_31: &str = "SPDY/3.1";
 pub(crate) const STREAM_PROTOCOL: &str = "x-stream-protocol-version";
@@ -28,6 +31,8 @@ pub(crate) enum Error {
     Url(String),
     #[error("connecting to the runtime's streaming server: {0}")]
     Connect(std::io::Error),
+    #[error("connections to the runtime's streaming server are not safe from host ports: {0}")]
+    Route(String),
     #[error("runtime's streaming server: {0}")]
     Http(#[from] hyper::Error),
     #[error("runtime's streaming server did not answer in time")]
@@ -47,24 +52,49 @@ pub(crate) enum Answer {
 /// Sends `method` with `headers` to `url` and takes the connection over when the server
 /// switches protocols.
 pub(crate) async fn request(
+    route: &dyn RuntimeRoute,
     url: &str,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Answer, Error> {
-    timeout(DIAL_TIMEOUT, dial(url, method, headers))
+    timeout(DIAL_TIMEOUT, dial(route, url, method, headers))
         .await
         .unwrap_or(Err(Error::Timeout))
 }
 
-async fn dial(url: &str, method: Method, mut headers: HeaderMap) -> Result<Answer, Error> {
+/// Where the runtime listens when its configuration says `host`: a name stands for one of
+/// its addresses, an IPv4 one where there is one, and the wildcard includes loopback.
+async fn listener(host: &str, port: u16) -> std::io::Result<SocketAddr> {
+    let found: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    let mut address = *found
+        .iter()
+        .find(|address| address.is_ipv4())
+        .or_else(|| found.first())
+        .ok_or(std::io::ErrorKind::AddrNotAvailable)?;
+    if address.ip().is_unspecified() {
+        address.set_ip(match address.ip() {
+            IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    Ok(address)
+}
+
+async fn dial(
+    route: &dyn RuntimeRoute,
+    url: &str,
+    method: Method,
+    mut headers: HeaderMap,
+) -> Result<Answer, Error> {
     let uri: Uri = url.parse().map_err(|_| Error::Url(url.to_owned()))?;
     let (Some("http"), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
         return Err(Error::Url(url.to_owned()));
     };
-    let address = (
-        authority.host().trim_matches(['[', ']']),
-        authority.port_u16().unwrap_or(80),
-    );
+    let host = authority.host().trim_matches(['[', ']']);
+    let address = listener(host, authority.port_u16().unwrap_or(80))
+        .await
+        .map_err(Error::Connect)?;
+    route.keep(address).await.map_err(Error::Route)?;
     let tcp = TcpStream::connect(address).await.map_err(Error::Connect)?;
     let _ = tcp.set_nodelay(true);
     let (mut sender, connection) = http1::handshake(TokioIo::new(tcp)).await?;
@@ -113,8 +143,12 @@ pub(crate) fn spdy_headers(protocols: &[&str]) -> HeaderMap {
 }
 
 /// Opens a SPDY connection that speaks `protocol`.
-pub(crate) async fn spdy(url: &str, protocol: &str) -> Result<Stream, Error> {
-    match request(url, Method::POST, spdy_headers(&[protocol])).await? {
+pub(crate) async fn spdy(
+    route: &dyn RuntimeRoute,
+    url: &str,
+    protocol: &str,
+) -> Result<Stream, Error> {
+    match request(route, url, Method::POST, spdy_headers(&[protocol])).await? {
         Answer::Upgraded(headers, stream) => {
             let chosen = headers.get(STREAM_PROTOCOL).map(HeaderValue::as_bytes);
             if chosen != Some(protocol.as_bytes()) {

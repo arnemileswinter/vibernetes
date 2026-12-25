@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
@@ -49,6 +49,8 @@ pub(crate) struct Ruleset<'a> {
     /// Address and UDP port of every node's tunnel.
     pub control_udp: &'a BTreeSet<(IpAddr, u16)>,
     pub wireguard_port: u16,
+    /// Where the container runtime serves streams, once it is known.
+    pub runtime_streams: Option<SocketAddr>,
 }
 
 /// The table of `family` as nft names it.
@@ -59,6 +61,28 @@ pub(crate) fn table(family: Family) -> String {
 /// The transaction that leaves no `table`, whether there was one or not.
 pub(crate) fn delete_table(table: &str) -> String {
     format!("add table {table}\ndelete table {table}\n")
+}
+
+/// Leaves connections to `listener` where they go. The first address translation of a
+/// connection is its last: one to the address it has already keeps every later one off,
+/// the service proxy's included, where a mere `return` ends this chain alone.
+fn stay_at(listener: SocketAddr) -> String {
+    let (ip, _, _) = family_name(Family::of(&listener.ip()));
+    let (address, port) = (listener.ip(), listener.port());
+    let to = endpoint(address, port);
+    format!("{ip} daddr {address} tcp dport {port} dnat to {to}")
+}
+
+/// The transaction that keeps the runtime's streams while the table is still the one an
+/// earlier agent left; the first [`Ruleset`] takes its place.
+pub(crate) fn keep_runtime_streams(listener: SocketAddr) -> String {
+    let table = table(Family::of(&listener.ip()));
+    format!(
+        "add table {table}\n\
+         add chain {table} output {{ type nat hook output priority {HOST_PORT_PRIORITY}; }}\n\
+         insert rule {table} output {}\n",
+        stay_at(listener)
+    )
 }
 
 const fn family_name(family: Family) -> (&'static str, &'static str, &'static str) {
@@ -207,6 +231,14 @@ impl Ruleset<'_> {
             line(format_args!(
                 "add rule {table} pod-input iifgroup {POD_LINKS} ip6 saddr fe80::/10 \
                  meta l4proto != ipv6-icmp drop"
+            ));
+        }
+        if let Some(listener) = self.runtime_streams
+            && Family::of(&listener.ip()) == self.family
+        {
+            line(format_args!(
+                "add rule {table} output {}",
+                stay_at(listener)
             ));
         }
         for chain in ["prerouting", "output"] {
@@ -561,6 +593,7 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
             control_tcp: &control_tcp(),
             control_udp: &control_udp(),
             wireguard_port: 51820,
+            runtime_streams: None,
         };
         assert_eq!(ruleset.render(), BASE);
         let v6 = Ruleset {
@@ -642,6 +675,7 @@ add rule ip v8s-node postrouting ip saddr 10.42.3.0/24 ip daddr != { 224.0.0.0/4
             control_tcp: &control_tcp(),
             control_udp: &control_udp(),
             wireguard_port: 51820,
+            runtime_streams: None,
         };
         let expected = format!(
             "{BASE}{}",
@@ -667,6 +701,58 @@ add rule ip v8s-node host-ports tcp dport 8080 dnat to 10.42.3.5:80 comment "aaa
         ));
         assert!(v6.contains(
             "add rule ip6 v8s-node host-ports tcp dport 1 dnat to [fd00:42:0:3::7]:1 comment \"ccc3\"\n"
+        ));
+    }
+
+    #[test]
+    fn connections_to_the_runtime_are_settled_before_any_host_port() {
+        let (nodes, host_ports) = (
+            nodes(),
+            BTreeMap::from([(
+                "aaa1".to_owned(),
+                sandbox(&["10.42.3.5"], &[(Protocol::Tcp, None, 40001, 80)]),
+            )]),
+        );
+        let rules = |family, listener: &str| {
+            Ruleset {
+                family,
+                pod_cidrs: &[],
+                cluster_cidrs: &[],
+                host_ports: Some(&host_ports),
+                node_addresses: &nodes,
+                closed_to_pods: &[],
+                control_tcp: &control_tcp(),
+                control_udp: &control_udp(),
+                wireguard_port: 51820,
+                runtime_streams: Some(listener.parse().unwrap()),
+            }
+            .render()
+        };
+        let in_chain = |script: &str, chain: &str| -> Vec<String> {
+            script
+                .lines()
+                .filter_map(|line| line.split_once(&format!("v8s-node {chain} ")))
+                .map(|(_, rule)| rule.to_owned())
+                .filter(|rule| !rule.starts_with('{'))
+                .collect()
+        };
+        let script = rules(Family::V4, "127.0.0.1:40001");
+        assert_eq!(
+            in_chain(&script, "output"),
+            [
+                "ip daddr 127.0.0.1 tcp dport 40001 dnat to 127.0.0.1:40001",
+                "fib daddr type local jump host-ports",
+            ]
+        );
+        // From elsewhere the pod has the port, as it asked.
+        assert_eq!(
+            in_chain(&script, "prerouting"),
+            ["fib daddr type local jump host-ports"]
+        );
+        assert!(script.contains("host-ports tcp dport 40001 dnat to 10.42.3.5:80"));
+        assert!(!rules(Family::V6, "127.0.0.1:40001").contains("40001"));
+        assert!(rules(Family::V6, "[::1]:40001").contains(
+            "add rule ip6 v8s-node output ip6 daddr ::1 tcp dport 40001 dnat to [::1]:40001\n"
         ));
     }
 
@@ -701,6 +787,7 @@ add rule ip v8s-node host-ports tcp dport 8080 dnat to 10.42.3.5:80 comment "aaa
             control_tcp: &control_tcp(),
             control_udp: &control_udp(),
             wireguard_port: 51820,
+            runtime_streams: None,
         }
         .render();
         assert!(!script.contains("flush ruleset"));

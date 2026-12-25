@@ -35,8 +35,8 @@ use super::token::{self, Authenticator};
 use super::upstream::{self, Answer};
 use super::websocket::has_token;
 use super::{
-    ContainerInstances, LookupError, PodHost, StreamingRuntime, logs, system_logs, tunnel,
-    websocket, zpages,
+    ContainerInstances, LookupError, PodHost, RuntimeRoute, StreamingRuntime, logs, system_logs,
+    tunnel, websocket, zpages,
 };
 use crate::SharedClusterDns;
 use crate::cri::v1;
@@ -518,6 +518,7 @@ fn pod_list(pods: &[Bytes]) -> Response<Body> {
 pub struct KubeletApi<H, R> {
     host: Arc<H>,
     runtime: Arc<R>,
+    runtime_route: Arc<dyn RuntimeRoute>,
     authenticator: Option<Authenticator>,
     authorizer: Authorizer,
     settings: Settings,
@@ -530,12 +531,14 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
     pub fn new(
         host: Arc<H>,
         runtime: Arc<R>,
+        runtime_route: Arc<dyn RuntimeRoute>,
         client: Arc<dyn Client>,
         settings: Settings,
     ) -> Arc<Self> {
         Arc::new(Self {
             host,
             runtime,
+            runtime_route,
             authenticator: settings
                 .token_auth
                 .then(|| Authenticator::new(client.clone())),
@@ -1085,12 +1088,13 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         let route = request.uri().path().to_owned();
         let client = hyper::upgrade::on(&mut request);
         let idle = self.settings.stream_idle_timeout;
+        let runtime_route = Arc::clone(&self.runtime_route);
         // The connection to the runtime belongs to the task and closes with it.
         supervision::spawn_watched(STREAM_TASK, route, async move {
             let Ok(client) = client.await else {
                 return;
             };
-            let runtime = upstream::spdy(&url, exec::SPDY_PROTOCOL_V4);
+            let runtime = upstream::spdy(&*runtime_route, &url, exec::SPDY_PROTOCOL_V4);
             exec::translate(TokioIo::new(client), runtime, streams, idle).await;
         });
         websocket_accept(&key, Some(exec::PROTOCOL_V5))
@@ -1102,7 +1106,8 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         let mut headers = request.headers().clone();
         headers.remove(CONTENT_LENGTH);
         headers.remove(TRANSFER_ENCODING);
-        match upstream::request(url, request.method().clone(), headers).await {
+        match upstream::request(&*self.runtime_route, url, request.method().clone(), headers).await
+        {
             Ok(Answer::Upgraded(headers, runtime)) => {
                 let route = request.uri().path().to_owned();
                 let client = hyper::upgrade::on(&mut request);
@@ -1172,7 +1177,7 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         };
         let offered: Vec<&str> = tunnelled.iter().map(String::as_str).collect();
         let ask = upstream::spdy_headers(&offered);
-        match upstream::request(&url, Method::POST, ask).await {
+        match upstream::request(&*self.runtime_route, &url, Method::POST, ask).await {
             Ok(Answer::Upgraded(answer, runtime)) => {
                 if !websocket::is_upgrade(&answer, upstream::SPDY_31) {
                     return text(

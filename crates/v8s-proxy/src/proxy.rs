@@ -18,6 +18,7 @@ use crate::cache::{ServiceName, State};
 use crate::conntrack::{self, Conntrack, Frontends, Netlink};
 use crate::healthcheck::HealthChecks;
 use crate::latency::Waiting;
+use crate::listeners::Listeners;
 use crate::nft::{Nft, NftCommand, NftError};
 use crate::plan::{self, Dataplane, Plan};
 use crate::proxy_health;
@@ -84,6 +85,8 @@ pub struct ProxyConfig {
     /// Tells the proxy when to look whether its tables are still there. The caller keeps a
     /// clone and has it [followed](Tables::follow).
     pub tables: Arc<Tables>,
+    /// What the node itself answers on, shared with the pod network.
+    pub listeners: Arc<Listeners>,
 }
 
 impl ProxyConfig {
@@ -99,6 +102,7 @@ impl ProxyConfig {
             healthz_address: None,
             status: Arc::new(Status::new()),
             tables: Arc::new(Tables::default()),
+            listeners: Arc::new(Listeners::default()),
         }
     }
 }
@@ -167,6 +171,7 @@ fn dataplanes(config: &ProxyConfig) -> Result<Vec<Dataplane>, ConfigError> {
             mark: 1 << config.masquerade_bit,
             node_ip: Some(*ip),
             node_port_addresses: node_port_addresses.clone(),
+            runtime_port: None,
         })
         .collect())
 }
@@ -251,6 +256,7 @@ struct Proxy {
     health_checks: HealthChecks,
     status: Arc<Status>,
     owner: Owner,
+    runtime_streams: watch::Receiver<Option<SocketAddr>>,
     client: Arc<dyn Client>,
     node_name: String,
     /// Refused addresses that already have their Event.
@@ -430,7 +436,12 @@ impl Proxy {
         let mut health_checks = BTreeMap::new();
         let (mut internal, mut external) = (0, 0);
         let mut rejected = BTreeSet::new();
+        let runtime_port = self
+            .runtime_streams
+            .borrow_and_update()
+            .map(|address| address.port());
         for family in &mut self.families {
+            family.dataplane.runtime_port = runtime_port;
             let plan = plan::plan(&family.dataplane, &self.state);
             match Self::sync_family(&mut *self.nft, &self.status, family, &plan).await {
                 Ok(full) => {
@@ -637,6 +648,7 @@ pub(crate) async fn run_with(
         health_checks: HealthChecks::new(bind, Arc::clone(&status)),
         status,
         owner: config.tables.owner(Stage::Services),
+        runtime_streams: config.listeners.runtime_streams(),
         client: Arc::clone(&client),
         node_name: config.node_name.clone(),
         reported: BTreeSet::new(),
@@ -703,6 +715,10 @@ pub(crate) async fn run_with(
                     }
                     pending = true;
                 }
+            }
+            Ok(()) = proxy.runtime_streams.changed(), if initialized && !pending => {
+                proxy.status.queued();
+                pending = true;
             }
             () = proxy.owner.due(), if initialized && !pending => {
                 let look = proxy.owner.look();

@@ -429,7 +429,7 @@ pub async fn run(
     )));
     let network =
         Arc::new(PodNetwork::new(network)?.reading_the_cluster_with(network_client.clone()));
-    let tables = network.tables();
+    let (tables, listeners) = (network.tables(), network.listeners());
 
     let mut config = Config::new(&options.node_name, options.node_ips.clone());
     config.resource_managers = options.resource_managers;
@@ -501,17 +501,18 @@ pub async fn run(
         machine,
         Clock::system(),
     )
-    .with_pod_network(network)
+    .with_pod_network(network.clone())
     .with_sha256(v8s_crypto::digest::sha256)
     .with_static_pod_check(v8s_apiserver::registry::strategy::default_and_validate_pod);
     if let Some(identity) = options.identity {
         agent = agent.with_identity(identity);
     }
     let mut metrics = Endpoints::new(&options.node_name, agent.metrics_source());
-    let kubelet_api = KubeletApi::new(agent.pod_view(), runtime, client.clone(), settings);
+    let kubelet_api = KubeletApi::new(agent.pod_view(), runtime, network, client.clone(), settings);
 
     let mut proxy = ProxyConfig::new(options.node_name, options.node_ips);
     proxy.tables = tables;
+    proxy.listeners = listeners;
     proxy.healthz_address = Some(proxy_healthz);
     metrics.add_shared(proxy.status.clone());
     metrics.add(v8s_client::collect_metrics);

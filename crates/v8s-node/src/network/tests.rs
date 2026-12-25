@@ -698,6 +698,51 @@ async fn no_rule_leads_from_a_port_of_the_node_itself_to_a_pod() {
 }
 
 #[tokio::test]
+async fn streams_reach_the_runtime_on_a_port_a_pod_has_as_host_port() {
+    let f = fixture("runtime-streams", |_| {});
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    let (_, ip) = f
+        .pod_with_sandbox("web", json!([{"containerPort": 80, "hostPort": 40001}]))
+        .await;
+    let rule = |port: u16| format!("tcp dport {port} dnat to 127.0.0.1:{port}\n");
+    let keep = async |port: u16| {
+        f.network
+            .keep(SocketAddr::new("127.0.0.1".parse().unwrap(), port))
+            .await
+    };
+
+    // What an earlier agent forwarded is still in force before the first pass.
+    keep(40001).await.unwrap();
+    keep(40001).await.unwrap();
+    let scripts = f.nft.take();
+    assert_eq!(scripts.len(), 1, "{scripts:?}");
+    assert!(scripts[0].contains("\ninsert rule ip v8s-node output ip daddr 127.0.0.1 tcp"));
+    assert!(!scripts[0].contains("flush"));
+
+    assert!(f.sync().await, "{:?}", f.network.not_ready());
+    let script = f.last_script();
+    let forwarded = format!("host-ports tcp dport 40001 dnat to {ip}:80 ");
+    assert!(script.contains(&forwarded), "{script}");
+    assert!(script.contains(&rule(40001)), "{script}");
+    let loads = f.nft.scripts.lock().unwrap().len();
+    keep(40001).await.unwrap();
+    assert_eq!(f.nft.scripts.lock().unwrap().len(), loads);
+
+    // A runtime that started again listens elsewhere; a stream waits for its rule.
+    f.nft.fail.store(true, Ordering::Relaxed);
+    assert!(keep(40002).await.is_err());
+    f.nft.fail.store(false, Ordering::Relaxed);
+    let mut told = f.network.listeners().runtime_streams();
+    assert_eq!(told.borrow_and_update().unwrap().port(), 40001);
+    keep(40002).await.unwrap();
+    assert_eq!(told.borrow_and_update().unwrap().port(), 40002);
+    let script = f.last_script();
+    assert!(script.contains(&rule(40002)), "{script}");
+    assert!(!script.contains(&rule(40001)), "{script}");
+    assert!(script.contains(&forwarded), "{script}");
+}
+
+#[tokio::test]
 async fn nodes_and_servers_without_a_node_are_closed_to_pods_alike() {
     let f = fixture("node-set", |_| {});
     f.node("n1", Some("10.42.0.0/24"), None).await;

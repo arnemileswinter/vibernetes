@@ -26,7 +26,9 @@ use super::server::{
 use super::tls::Tls;
 use super::token::Authenticator;
 use super::websocket::{self, Incoming};
-use super::{ContainerInstances, LookupError, PodHost, StreamingRuntime, logs, tunnel};
+use super::{
+    ContainerInstances, LookupError, PodHost, RuntimeRoute, StreamingRuntime, logs, tunnel,
+};
 use crate::cri::{self, v1};
 use crate::spdy::tests::{Event, Server as SpdyServer};
 
@@ -1394,10 +1396,32 @@ impl StreamingRuntime for Runtime {
     }
 }
 
+/// Notes the addresses that are to be kept, and refuses when told to.
+#[derive(Default)]
+struct Route {
+    kept: Mutex<Vec<std::net::SocketAddr>>,
+    refuses: AtomicBool,
+}
+
+impl RuntimeRoute for Route {
+    fn keep(&self, address: std::net::SocketAddr) -> BoxFuture<'_, Result<(), String>> {
+        self.kept.lock().unwrap().push(address);
+        let refused = self.refuses.load(Ordering::Relaxed);
+        Box::pin(async move {
+            if refused {
+                Err("no rule".to_owned())
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
 struct Rig {
     address: std::net::SocketAddr,
     streaming: TcpListener,
     runtime: Arc<Runtime>,
+    route: Arc<Route>,
     host: Arc<Host>,
     reviews: Arc<Reviews>,
     _logs: TempDir,
@@ -1465,7 +1489,14 @@ async fn rig_with(caller: Option<&'static str>, tls: Option<Tls>) -> Rig {
         faulty: AtomicBool::new(false),
     });
     settings.token_auth = caller.is_none();
-    let api = KubeletApi::new(host.clone(), runtime.clone(), reviews.clone(), settings);
+    let route = Arc::new(Route::default());
+    let api = KubeletApi::new(
+        host.clone(),
+        runtime.clone(),
+        route.clone(),
+        reviews.clone(),
+        settings,
+    );
     let source = Arc::new(crate::metrics::tests::Fixed::default());
     api.serve_metrics(Arc::new(crate::metrics::Endpoints::new("node-a", source)));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1490,6 +1521,7 @@ async fn rig_with(caller: Option<&'static str>, tls: Option<Tls>) -> Rig {
         address,
         streaming,
         runtime,
+        route,
         host,
         reviews,
         _logs: logs,
@@ -1908,6 +1940,23 @@ async fn what_the_runtime_speaks_itself_passes_through() {
     assert_eq!(rest, b"world");
     served.await.unwrap();
     assert_eq!(rig.runtime.calls.lock().unwrap()[..], ["attach app-1"]);
+}
+
+#[tokio::test]
+async fn no_stream_is_opened_while_a_pod_could_catch_it() {
+    let rig = rig("apiserver").await;
+    rig.route.refuses.store(true, Ordering::Relaxed);
+    let mut stream = TcpStream::connect(rig.address).await.unwrap();
+    stream
+        .write_all(b"POST /exec/default/web/app?output=1&command=ls HTTP/1.1\r\nHost: node\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\r\n")
+        .await
+        .unwrap();
+    let (status, _) = read_head(&mut stream).await;
+    assert!(status.starts_with("HTTP/1.1 5"), "{status}");
+    let listener = rig.streaming.local_addr().unwrap();
+    assert_eq!(rig.route.kept.lock().unwrap()[..], [listener]);
+    let opened = tokio::time::timeout(Duration::from_millis(100), rig.streaming.accept());
+    assert!(opened.await.is_err());
 }
 
 #[tokio::test]

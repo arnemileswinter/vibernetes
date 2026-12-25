@@ -152,6 +152,7 @@ impl Fixture {
                 mark: MARK,
                 node_ip: Some(node_ip),
                 node_port_addresses: Some(vec![Cidr::host(node_ip)]),
+                runtime_port: None,
             },
         }
     }

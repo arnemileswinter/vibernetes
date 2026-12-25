@@ -35,12 +35,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use k8s_openapi::api::core::v1::Pod;
 use v8s_api::client::{
-    Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object, Patch, WriteOptions,
+    BoxFuture, Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object, Patch,
+    WriteOptions,
 };
 use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::status::Reason;
 use v8s_crypto::wireguard::{PresharedKey, PrivateKey, PublicKey};
-use v8s_proxy::{Owner, Stage, TableId, Tables};
+use v8s_proxy::{Listeners, Owner, Stage, TableId, Tables};
 
 pub use self::cidr::{Cidr, Family, ParseCidrError};
 use self::conflist::Conflist;
@@ -55,6 +56,7 @@ pub use self::teardown::teardown;
 use self::wireguard::PeerConfig;
 use crate::api::{CONFIGMAPS, ENDPOINT_SLICES, NODES, PODS};
 use crate::cri::{self, Runtime, v1};
+use crate::kubelet_api::RuntimeRoute;
 
 /// The kernel is compared with the wanted state this often even when no Node changed.
 const REPAIR_PERIOD: Duration = Duration::from_secs(30);
@@ -199,11 +201,20 @@ struct Dataplane {
     /// Whether `host_ports` holds every sandbox's ports. Until the sandboxes that outlived
     /// the last agent are accounted for, the host port rules in the kernel stay as found.
     host_ports_complete: bool,
+    /// Where the container runtime serves streams, once a stream was asked for.
+    runtime_streams: Option<SocketAddr>,
     loaded: Option<String>,
     /// The tables `loaded` went into, by the name nft has for them.
     written: BTreeMap<String, TableId>,
     /// The UDP host ports in the kernel, each with the pod address it leads to.
     loaded_udp: BTreeSet<(u16, SocketAddr)>,
+}
+
+impl Dataplane {
+    /// Whether the first pass, which knows what goes into the table, is still to come.
+    fn is_unloaded(&self) -> bool {
+        self.loaded.is_none() && self.pod_cidrs.is_empty()
+    }
 }
 
 const CONTROL_PORTS_NAMESPACE: &str = "kube-system";
@@ -251,9 +262,20 @@ pub struct PodNetwork {
     control_ports: Mutex<Option<BTreeSet<(IpAddr, u16)>>>,
     policies: Policies,
     tables: Arc<Tables>,
+    listeners: Arc<Listeners>,
     owner: Owner,
     /// Reads what is not the node's own, when the node's client may not.
     cluster: Option<Arc<dyn Client>>,
+}
+
+impl RuntimeRoute for PodNetwork {
+    fn keep(&self, address: SocketAddr) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.keep_runtime_streams(address)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
 }
 
 impl PodNetwork {
@@ -275,6 +297,7 @@ impl PodNetwork {
             policies: Policies::new(&config.node_name, families, tables.owner(Stage::Policy)),
             owner: tables.owner(Stage::Node),
             tables,
+            listeners: Arc::new(Listeners::default()),
             config,
             nft,
             kernel: Mutex::new(kernel),
@@ -293,6 +316,7 @@ impl PodNetwork {
                 control_udp: BTreeSet::new(),
                 host_ports: BTreeMap::new(),
                 host_ports_complete: false,
+                runtime_streams: None,
                 loaded: None,
                 written: BTreeMap::new(),
                 loaded_udp: BTreeSet::new(),
@@ -310,6 +334,12 @@ impl PodNetwork {
     #[must_use]
     pub fn tables(&self) -> Arc<Tables> {
         self.tables.clone()
+    }
+
+    /// What the node itself answers on, for the service proxy.
+    #[must_use]
+    pub fn listeners(&self) -> Arc<Listeners> {
+        self.listeners.clone()
     }
 
     /// Why pods cannot be networked on this node right now; `None` when they can. Goes
@@ -427,6 +457,34 @@ impl PodNetwork {
         result
     }
 
+    /// Has the node's connections to the runtime's streaming server arrive there, whatever
+    /// port the runtime picked and whichever pod or Service asks for the same one.
+    async fn keep_runtime_streams(&self, address: SocketAddr) -> Result<(), NetworkError> {
+        let mut dataplane = self.dataplane.lock().await;
+        if dataplane.is_unloaded() {
+            // Host ports an earlier agent forwarded are in force until the first pass.
+            let family = Family::of(&address.ip());
+            let forwards = self
+                .config
+                .cluster_cidrs
+                .iter()
+                .any(|cidr| cidr.family() == family);
+            if forwards && dataplane.runtime_streams != Some(address) {
+                let script = nft::keep_runtime_streams(address);
+                self.nft.apply(&script).await.map_err(NetworkError::Nft)?;
+            }
+            dataplane.runtime_streams = Some(address);
+        } else {
+            let previous = dataplane.runtime_streams.replace(address);
+            if let Err(error) = self.load(&mut dataplane, false).await {
+                dataplane.runtime_streams = previous;
+                return Err(error);
+            }
+        }
+        self.listeners.set_runtime_streams(address);
+        Ok(())
+    }
+
     async fn remove_host_ports(&self, sandbox_id: &str) -> Result<(), NetworkError> {
         let mut dataplane = self.dataplane.lock().await;
         if dataplane.host_ports.remove(sandbox_id).is_none() {
@@ -485,6 +543,7 @@ impl PodNetwork {
                     control_tcp: &dataplane.control_tcp,
                     control_udp: &dataplane.control_udp,
                     wireguard_port: self.config.wireguard_port,
+                    runtime_streams: dataplane.runtime_streams,
                     host_ports: dataplane
                         .host_ports_complete
                         .then_some(&dataplane.host_ports),
@@ -496,7 +555,7 @@ impl PodNetwork {
             return Ok(());
         }
         // Before the first pass there is no table to change; the pass loads what was set.
-        if dataplane.loaded.is_none() && dataplane.pod_cidrs.is_empty() {
+        if dataplane.is_unloaded() {
             return Ok(());
         }
         let applied = if lost.is_empty() {

@@ -500,6 +500,21 @@ fn node_ports_on_loopback_go_by_cluster_policy_and_refuse_without_endpoints() {
     ]);
 }
 
+#[test]
+fn a_node_port_without_endpoints_does_not_refuse_the_runtime_its_port() {
+    let (services, slices) = node_port_service();
+    let mut fixture = Fixture::new().with(&services, &[]);
+    fixture.dataplane.node_port_addresses = None;
+    fixture.dataplane.runtime_port = Some(3001);
+    fixture.flows(&[
+        ("loopback", "127.0.0.1", "127.0.0.1", 3001, "", false),
+        ("from outside", EXTERNAL_CLIENT, NODE_IP, 3001, "", false),
+    ]);
+    let served = fixture.with(&services, &slices);
+    let both = "10.180.0.1:80, 10.180.2.1:80";
+    served.flows(&[("from outside", EXTERNAL_CLIENT, NODE_IP, 3001, both, true)]);
+}
+
 fn external_policy(policy: &str) -> Fixture {
     Fixture::new().with(
         &[service(

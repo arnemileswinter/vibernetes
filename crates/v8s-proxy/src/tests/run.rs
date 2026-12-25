@@ -14,6 +14,7 @@ use super::*;
 use crate::conntrack::fake::FakeConntrack;
 use crate::conntrack::{Flow, Tuple};
 use crate::kernel::{FakeNft, Kernel};
+use crate::listeners::Listeners;
 use crate::proxy::{ConfigError, NodePortAddresses, ProxyConfig, run_with};
 use crate::status::Status;
 use crate::tables::{Stage, Tables};
@@ -24,6 +25,7 @@ struct Harness {
     conntrack: Arc<FakeConntrack>,
     status: Arc<Status>,
     tables: Arc<Tables>,
+    listeners: Arc<Listeners>,
     stop: watch::Sender<bool>,
     task: JoinHandle<Result<(), ConfigError>>,
 }
@@ -59,6 +61,7 @@ impl Harness {
         config.node_port_addresses = vec![NodePortAddresses::Primary];
         let status = Arc::clone(&config.status);
         let tables = Arc::clone(&config.tables);
+        let listeners = Arc::clone(&config.listeners);
         let (stop, shutdown) = watch::channel(false);
         let harness_client = Arc::clone(&client);
         for object in objects {
@@ -84,6 +87,7 @@ impl Harness {
             conntrack,
             status,
             tables,
+            listeners,
             stop,
             task,
         }
@@ -532,6 +536,19 @@ async fn a_table_that_something_else_deleted_is_back_at_once() {
     assert!((4..=6).contains(&writes), "{writes} writes in five seconds");
     settle().await;
     harness.flows(&[("cluster IP", POD, "172.30.0.41", 80, "10.180.0.1:80", false)]);
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_port_of_the_runtime_is_given_free_when_it_becomes_known() {
+    let harness = Harness::start(&[svc(json!({}))]).await;
+    settle().await;
+    harness.flows(&[("before", EXTERNAL_CLIENT, NODE_IP, 3001, "REJECT", false)]);
+    harness
+        .listeners
+        .set_runtime_streams("127.0.0.1:3001".parse().unwrap());
+    settle().await;
+    harness.flows(&[("after", EXTERNAL_CLIENT, NODE_IP, 3001, "", false)]);
     harness.stop().await;
 }
 

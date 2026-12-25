@@ -11,6 +11,7 @@ mod node_affinity;
 mod node_ports;
 mod node_resources;
 mod placement_property;
+mod preemption;
 mod scoring;
 mod support;
 mod taint_toleration;

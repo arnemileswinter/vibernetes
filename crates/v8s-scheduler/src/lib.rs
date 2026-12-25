@@ -3,10 +3,11 @@
 //!
 //! The decision is pure and public for testing and fuzzing: [`framework::place`] takes a
 //! pod and a [`model::Snapshot`] of the cluster and returns a node or the reason there is
-//! none.
+//! none; [`preemption::preempt`] finds pods to evict.
 
 pub mod framework;
 pub mod model;
 pub mod plugins;
+pub mod preemption;
 pub mod resources;
 mod view;

@@ -21,8 +21,11 @@ pub(crate) trait Kernel: Send {
     fn link_addresses(&mut self, link: u32) -> io::Result<Vec<IpAddr>>;
     fn link_routes(&mut self, link: u32) -> io::Result<Vec<Route>>;
     /// Puts the links the host routes inside `cidrs` lead to into the group
-    /// [`POD_LINKS`], and returns where those routes lead.
-    fn mark_pod_links(&mut self, cidrs: &[Cidr]) -> io::Result<Vec<IpAddr>>;
+    /// [`POD_LINKS`], and returns where those routes lead and over which link.
+    fn mark_pod_links(&mut self, cidrs: &[Cidr]) -> io::Result<Vec<(IpAddr, u32)>>;
+    /// Whether the node has a link of that index. Fails unless the kernel says so or denies
+    /// it.
+    fn has_link(&mut self, link: u32) -> io::Result<bool>;
     fn add_wireguard_link(&mut self, name: &str) -> io::Result<()>;
     fn set_link_up(&mut self, link: u32, mtu: u32) -> io::Result<()>;
     fn add_address(&mut self, link: u32, address: &IpAddr) -> io::Result<()>;
@@ -179,6 +182,15 @@ fn pod_links<'a>(routes: &[Route], links: &'a [Link], cidrs: &[Cidr]) -> Vec<(Ip
         .collect()
 }
 
+fn is_there(answer: io::Result<Option<Link>>, link: u32) -> io::Result<bool> {
+    match answer {
+        Ok(Some(found)) if found.index == link => Ok(true),
+        Ok(_) => Err(io::Error::other("the kernel says nothing about the link")),
+        Err(error) if error.raw_os_error() == Some(ENODEV) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// The running kernel, over netlink and `/proc/sys`.
 pub(crate) struct LinuxKernel {
     routes: RouteSocket,
@@ -277,7 +289,11 @@ impl Kernel for LinuxKernel {
         Ok(routes)
     }
 
-    fn mark_pod_links(&mut self, cidrs: &[Cidr]) -> io::Result<Vec<IpAddr>> {
+    fn has_link(&mut self, link: u32) -> io::Result<bool> {
+        is_there(self.routes.link_at(link), link)
+    }
+
+    fn mark_pod_links(&mut self, cidrs: &[Cidr]) -> io::Result<Vec<(IpAddr, u32)>> {
         let mut routes = self.routes.routes(Family::V4)?;
         routes.extend(self.routes.routes(Family::V6)?);
         let links = self.routes.links()?;
@@ -293,7 +309,10 @@ impl Kernel for LinuxKernel {
                 Err(error) => return Err(error),
             }
         }
-        Ok(pods.into_iter().map(|(address, _)| address).collect())
+        Ok(pods
+            .into_iter()
+            .map(|(address, link)| (address, link.index))
+            .collect())
     }
 
     fn add_wireguard_link(&mut self, name: &str) -> io::Result<()> {
@@ -351,6 +370,9 @@ pub(crate) mod fake {
         pub underlay_mtu: u32,
         /// Whether pods have no link the node knows of.
         pub pods_unrouted: bool,
+        /// Whether the links of the pods were deleted, or the kernel does not tell.
+        pub pod_links_deleted: bool,
+        pub links_unanswered: bool,
         /// What was asked to be marked, call by call.
         pub marked: Vec<Vec<Cidr>>,
         /// Calls that changed something.
@@ -391,13 +413,21 @@ pub(crate) mod fake {
             Ok(self.state().routes.clone())
         }
 
-        fn mark_pod_links(&mut self, cidrs: &[Cidr]) -> io::Result<Vec<IpAddr>> {
+        fn has_link(&mut self, _: u32) -> io::Result<bool> {
+            let state = self.state();
+            if state.links_unanswered {
+                return Err(io::Error::other("no answer"));
+            }
+            Ok(!state.pod_links_deleted)
+        }
+
+        fn mark_pod_links(&mut self, cidrs: &[Cidr]) -> io::Result<Vec<(IpAddr, u32)>> {
             let mut state = self.state();
             state.marked.push(cidrs.to_vec());
             Ok(cidrs
                 .iter()
                 .filter(|cidr| !state.pods_unrouted && cidr.prefix() == cidr.family().bits())
-                .map(Cidr::address)
+                .map(|cidr| (cidr.address(), 9))
                 .collect())
         }
 
@@ -518,6 +548,23 @@ mod tests {
             keepalive_seconds: 0,
             allowed_ips: allowed.iter().map(|ip| ip.parse().unwrap()).collect(),
         }
+    }
+
+    #[test]
+    fn a_link_is_missing_only_when_the_kernel_says_so() {
+        let link = |index| Link {
+            index,
+            name: "vethpod".to_owned(),
+            mtu: 1500,
+            up: true,
+            group: 0,
+        };
+        assert!(is_there(Ok(Some(link(9))), 9).unwrap());
+        assert!(!is_there(Err(io::Error::from_raw_os_error(ENODEV)), 9).unwrap());
+        assert!(is_there(Ok(None), 9).is_err());
+        assert!(is_there(Ok(Some(link(8))), 9).is_err());
+        let busy = io::Error::from_raw_os_error(16);
+        assert!(is_there(Err(busy), 9).is_err());
     }
 
     #[test]

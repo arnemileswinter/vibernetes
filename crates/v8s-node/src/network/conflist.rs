@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -70,6 +71,14 @@ impl Conflist<'_> {
         text.push('\n');
         text
     }
+}
+
+/// Whether `host-local` gave `address` to the sandbox for this network: then the node's own
+/// configuration made the sandbox's link.
+pub(crate) fn is_leased_to(ipam_dir: &Path, address: &IpAddr, sandbox_id: &str) -> bool {
+    let lease = ipam_dir.join(NETWORK_NAME).join(address.to_string());
+    // The sandbox, and on the next line the interface in it.
+    fs::read_to_string(lease).is_ok_and(|lease| lease.lines().next() == Some(sandbox_id))
 }
 
 /// Puts `content` at `dir/FILE_NAME` unless it is there already. The runtime sees either

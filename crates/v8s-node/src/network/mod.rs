@@ -27,13 +27,14 @@ mod tests;
 mod vm;
 mod wireguard;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use k8s_openapi::api::core::v1::Pod;
+use tokio::time::Instant;
 use v8s_api::client::{
     BoxFuture, Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object, Patch,
     WriteOptions,
@@ -61,6 +62,10 @@ use crate::kubelet_api::RuntimeRoute;
 /// The kernel is compared with the wanted state this often even when no Node changed.
 const REPAIR_PERIOD: Duration = Duration::from_secs(30);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How long the link of a pod has to be missing before the pod counts as cut off.
+const LINK_LOST_AFTER: Duration = Duration::from_secs(30);
+/// How long a missing link is remembered of a sandbox nobody asks about any more.
+const LOST_LINK_KEPT: Duration = Duration::from_secs(3600);
 /// The UDP port of a node's tunnel unless the node is told another.
 pub const WIREGUARD_PORT: u16 = 51820;
 const SANDBOX_READY: i32 = 0;
@@ -190,6 +195,12 @@ struct Status {
     rekey_at: Option<i64>,
 }
 
+/// The node's end of a sandbox's link, as this agent has seen it.
+struct PodLink {
+    index: u32,
+    missing_since: Option<Instant>,
+}
+
 /// The agent's nftables table as last loaded, and what goes into it.
 struct Dataplane {
     pod_cidrs: Vec<Cidr>,
@@ -262,6 +273,8 @@ pub struct PodNetwork {
     /// Address and consensus port of every server that names one; `None` until the
     /// cluster was asked.
     control_ports: Mutex<Option<BTreeSet<(IpAddr, u16)>>>,
+    /// By sandbox.
+    pod_links: Mutex<HashMap<String, PodLink>>,
     policies: Policies,
     tables: Arc<Tables>,
     listeners: Arc<Listeners>,
@@ -317,6 +330,7 @@ impl PodNetwork {
             }),
             servers: Mutex::new(BTreeMap::new()),
             control_ports: Mutex::new(None),
+            pod_links: Mutex::default(),
             dataplane: tokio::sync::Mutex::new(Dataplane {
                 pod_cidrs: Vec::new(),
                 node_addresses: BTreeSet::new(),
@@ -405,12 +419,55 @@ impl PodNetwork {
             .map_err(|error| {
                 NetworkError::Policy(format!("the pod's link cannot be marked: {error}"))
             })?;
-        match pod_ips.iter().find(|ip| !marked.contains(ip)) {
+        let is_marked = |ip: &IpAddr| marked.iter().any(|(marked, _)| marked == ip);
+        match pod_ips.iter().find(|ip| !is_marked(ip)) {
             None => Ok(()),
             Some(ip) => Err(NetworkError::Policy(format!(
                 "no link of the node leads to the pod address {ip}"
             ))),
         }
+    }
+
+    /// Whether something deleted the link this node made for a running sandbox, which leaves
+    /// the pod without a network for good. Two looks [`LINK_LOST_AFTER`] apart have to find
+    /// the link missing that an earlier one saw, and nothing in doubt between them.
+    pub(crate) fn has_lost_link(&self, sandbox_id: &str, pod: &Pod, pod_ips: &[IpAddr]) -> bool {
+        let spec = pod.spec.as_ref();
+        if spec.is_some_and(|spec| spec.host_network == Some(true)) {
+            return false;
+        }
+        let is_leased = |ip| conflist::is_leased_to(&self.config.ipam_dir, ip, sandbox_id);
+        let is_judged =
+            self.not_ready().is_none() && !pod_ips.is_empty() && pod_ips.iter().all(is_leased);
+        let mut links = self
+            .pod_links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut kernel = self.kernel.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(link) = links.get_mut(sandbox_id) {
+            if !is_judged || !matches!(kernel.has_link(link.index), Ok(false)) {
+                link.missing_since = None;
+                return false;
+            }
+            let since = *link.missing_since.get_or_insert_with(Instant::now);
+            return since.elapsed() >= LINK_LOST_AFTER;
+        }
+        if is_judged {
+            let hosts: Vec<Cidr> = pod_ips.iter().copied().map(Cidr::host).collect();
+            let seen = kernel.mark_pod_links(&hosts).unwrap_or_default();
+            if let Some((_, index)) = seen.first() {
+                links.retain(|_, link| {
+                    link.missing_since
+                        .is_none_or(|since| since.elapsed() < LOST_LINK_KEPT)
+                });
+                let link = PodLink {
+                    index: *index,
+                    missing_since: None,
+                };
+                links.insert(sandbox_id.to_owned(), link);
+            }
+        }
+        false
     }
 
     /// The first of `ports` that would take a port of the node's own services, on
@@ -428,6 +485,11 @@ impl PodNetwork {
     /// When the kernel refuses the change; the sandbox is forgotten regardless and leaves
     /// the kernel with the next change.
     pub async fn release_sandbox(&self, sandbox_id: &str) -> Result<(), NetworkError> {
+        // One without its link is still to be stopped when stopping it fails now.
+        self.pod_links
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|id, link| id != sandbox_id || link.missing_since.is_some());
         self.policies.withdraw(sandbox_id).await;
         self.remove_host_ports(sandbox_id).await
     }

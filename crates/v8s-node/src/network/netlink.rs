@@ -405,6 +405,13 @@ impl RouteSocket {
         self.dump(RTM_GETLINK, &link_header(0, 0, 0), parse_link)
     }
 
+    /// The link of that index; the kernel answers `ENODEV` when there is none.
+    pub(crate) fn link_at(&mut self, index: u32) -> io::Result<Option<Link>> {
+        let request = Request::new(RTM_GETLINK, NLM_F_ACK, &link_header(index, 0, 0));
+        let answers = self.0.request(request)?;
+        Ok(answers.iter().find_map(|answer| parse_link(answer)))
+    }
+
     pub(crate) fn addresses(&mut self) -> io::Result<Vec<Address>> {
         self.dump(RTM_GETADDR, &[0; 8], parse_address)
     }

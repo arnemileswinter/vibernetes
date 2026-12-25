@@ -52,7 +52,7 @@ const RETRY_AFTER_ERROR: Duration = Duration::from_secs(10);
 /// A sync that changed resources is followed by one that finds them in force.
 const RECHECK_AFTER_RESIZE: Duration = Duration::from_secs(1);
 /// How soon a pod is synced again after its sandbox was stopped to be made anew.
-const USERNS_RECREATE_DELAY: Duration = Duration::from_secs(1);
+const SANDBOX_RECREATE_DELAY: Duration = Duration::from_secs(1);
 /// No container is given less time than this to stop.
 const MINIMUM_GRACE_SECONDS: i64 = 2;
 /// Grace given to the containers of a pod that no longer exists.
@@ -1367,6 +1367,16 @@ impl<R: Runtime> Syncer<R> {
         resize
     }
 
+    fn has_lost_link(&self, pod: &Pod, status: &RuntimePod) -> bool {
+        // There are none unless the newest sandbox is ready.
+        let ips: Vec<IpAddr> = status.ips.iter().filter_map(|ip| ip.parse().ok()).collect();
+        let newest = status.sandboxes.first();
+        self.pod_network
+            .as_ref()
+            .zip(newest)
+            .is_some_and(|(network, sandbox)| network.has_lost_link(&sandbox.id, pod, &ips))
+    }
+
     /// Brings the runtime to what the pod asks for, or with `restart_all` to nothing but
     /// its sandbox. Returns when to sync again if this sync left something undone.
     pub(crate) async fn sync(
@@ -1396,7 +1406,19 @@ impl<R: Runtime> Syncer<R> {
                  be killed and re-created.",
             );
             self.kill_pod(Some(pod), status, None).await?;
-            return Ok(Some(USERNS_RECREATE_DELAY));
+            return Ok(Some(SANDBOX_RECREATE_DELAY));
+        }
+        // The runtime goes on reporting the address of a pod that has lost its link.
+        if self.has_lost_link(pod, status) {
+            self.events.record(
+                &pod_reference(pod, None),
+                WARNING,
+                "SandboxChanged",
+                "The network link of the pod was deleted, its sandbox will be killed and \
+                 re-created.",
+            );
+            self.kill_pod(Some(pod), status, None).await?;
+            return Ok(Some(SANDBOX_RECREATE_DELAY));
         }
         let mut plan = if restart_all {
             actions::reset(pod, status)

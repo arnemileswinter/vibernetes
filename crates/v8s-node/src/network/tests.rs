@@ -55,6 +55,7 @@ fn fixture(name: &str, configure: impl FnOnce(&mut NetworkConfig)) -> Fixture {
         vec!["10.42.0.0/16".parse().unwrap()],
     );
     config.cni_conf_dir = dir.join("cni/net.d");
+    config.ipam_dir = dir.join("ipam");
     config.key_file = dir.join("network/wireguard.key");
     config.udp_flows = None;
     configure(&mut config);
@@ -537,6 +538,108 @@ async fn a_pod_is_admitted_once_the_rules_apply_to_its_link() {
     pod.spec.as_mut().unwrap().host_network = Some(true);
     admit(&pod, "192.168.1.1".parse().unwrap()).await.unwrap();
     task.abort();
+}
+
+const LINKED: &str = "10.42.0.5";
+
+/// A node whose network is ready, with a lease of [`LINKED`] for `sandbox`.
+async fn node_with_a_lease(name: &str) -> Fixture {
+    let f = fixture(name, |_| {});
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    assert!(f.sync().await);
+    let leases = f.dir.join("ipam/vibernetes");
+    std::fs::create_dir_all(&leases).unwrap();
+    std::fs::write(leases.join(LINKED), "sandbox\r\neth0").unwrap();
+    f
+}
+
+/// Whether the pod counts as cut off now.
+fn is_lost(f: &Fixture, sandbox: &str, host_network: bool) -> bool {
+    let pod: Pod = serde_json::from_value(json!({
+        "metadata": {"namespace": "ns", "name": "web"},
+        "spec": {"containers": [], "hostNetwork": host_network},
+    }))
+    .unwrap();
+    let ip = LINKED.parse().unwrap();
+    f.network.has_lost_link(sandbox, &pod, &[ip])
+}
+
+/// Whether the pod counts as cut off at any of many looks from now on.
+async fn is_ever_lost(f: &Fixture, sandbox: &str, host_network: bool) -> bool {
+    for _ in 0..10 {
+        if is_lost(f, sandbox, host_network) {
+            return true;
+        }
+        tokio::time::sleep(LINK_LOST_AFTER).await;
+    }
+    false
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_is_lost_after_two_looks_apart() {
+    let f = node_with_a_lease("lost").await;
+    assert!(!is_ever_lost(&f, "sandbox", false).await);
+    f.kernel.state().pod_links_deleted = true;
+    assert!(!is_lost(&f, "sandbox", false));
+    assert!(!is_lost(&f, "sandbox", false), "looks right after another");
+    tokio::time::sleep(LINK_LOST_AFTER).await;
+    assert!(is_lost(&f, "sandbox", false));
+    // It stays lost when stopping the sandbox failed.
+    f.network.release_sandbox("sandbox").await.unwrap();
+    assert!(is_lost(&f, "sandbox", false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_look_in_doubt_starts_the_wait_for_a_lost_link_again() {
+    let f = node_with_a_lease("doubt").await;
+    let doubts: [(&str, fn(&Fixture, bool)); 3] = [
+        ("the link is there", |f, doubt| {
+            f.kernel.state().pod_links_deleted = !doubt;
+        }),
+        ("the kernel does not answer", |f, doubt| {
+            f.kernel.state().links_unanswered = doubt;
+        }),
+        ("the network is being set up", |f, doubt| {
+            f.network.status().not_ready = doubt.then(|| "not yet".to_owned());
+        }),
+    ];
+    for (name, doubt) in doubts {
+        f.kernel.state().pod_links_deleted = false;
+        assert!(!is_lost(&f, "sandbox", false), "{name}");
+        f.kernel.state().pod_links_deleted = true;
+        assert!(!is_lost(&f, "sandbox", false), "{name}");
+        tokio::time::sleep(LINK_LOST_AFTER).await;
+        doubt(&f, true);
+        assert!(!is_ever_lost(&f, "sandbox", false).await, "{name}");
+        doubt(&f, false);
+        assert!(!is_lost(&f, "sandbox", false), "{name}");
+        tokio::time::sleep(LINK_LOST_AFTER).await;
+        assert!(is_lost(&f, "sandbox", false), "{name}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_links_this_node_made_and_this_agent_saw_are_lost() {
+    let f = node_with_a_lease("foreign").await;
+    for (sandbox, host_network) in [("other", false), ("sandbox", true)] {
+        assert!(!is_lost(&f, sandbox, host_network));
+        f.kernel.state().pod_links_deleted = true;
+        assert!(!is_ever_lost(&f, sandbox, host_network).await, "{sandbox}");
+        f.kernel.state().pod_links_deleted = false;
+    }
+
+    // An agent that has just started finds neither the link nor a route to the pod.
+    f.kernel.state().pod_links_deleted = true;
+    f.kernel.state().pods_unrouted = true;
+    assert!(!is_ever_lost(&f, "sandbox", false).await);
+
+    // The lease went after the link was seen.
+    f.kernel.state().pod_links_deleted = false;
+    f.kernel.state().pods_unrouted = false;
+    assert!(!is_lost(&f, "sandbox", false));
+    f.kernel.state().pod_links_deleted = true;
+    std::fs::remove_dir_all(f.dir.join("ipam")).unwrap();
+    assert!(!is_ever_lost(&f, "sandbox", false).await);
 }
 
 #[tokio::test(start_paused = true)]

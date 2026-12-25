@@ -400,7 +400,7 @@ async fn servers_that_share_a_secret_need_nothing_else_and_never_show_it() {
         let tls = Tls::new(listener, serving, dialling, &peers.trust, Some(enroller));
         (tls.unwrap(), address, key)
     };
-    let (_member, address, member) = listen(Arc::new(|question: Question| {
+    let (_member, address, member) = listen(Arc::new(move |question: Question| {
         Box::pin(async move {
             assert!(question.is_sharing());
             let asked = question.asked_with(secret)?;

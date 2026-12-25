@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1529,7 +1529,7 @@ async fn tokens_for_the_pods_of_a_node_are_issued_only_when_they_count() {
         admin.post(&path, &request).await.status,
         StatusCode::CONFLICT
     );
-    nodes.allow("n1").await.unwrap();
+    nodes.allow("n1", &BTreeSet::new()).await.unwrap();
     let issued = timeout(Duration::from_secs(10), async {
         loop {
             let issued = admin.post(&path, &request).await;

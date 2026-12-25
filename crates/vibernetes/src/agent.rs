@@ -591,6 +591,8 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use v8s_api::client::ListOptions;
     use v8s_apiserver::authn::{
         AgentToken, AgentTokens, BearerToken, Chain, JoinAttempts, OpenIdMetadata, X509,
@@ -605,6 +607,7 @@ mod tests {
     use v8s_apiserver::registry::Registry;
     use v8s_apiserver::serve::{Limits, serve};
     use v8s_apiserver::tls::Tls;
+    use v8s_apiserver::zpages::Process;
 
     use super::*;
 
@@ -715,6 +718,10 @@ mod tests {
             streaming: None,
             metrics: None,
             resource_metrics: None,
+            process: Process {
+                started: now,
+                flags: BTreeMap::new(),
+            },
             limits: RequestLimits::default(),
         });
         tokio::spawn(async move {

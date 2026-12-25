@@ -121,28 +121,21 @@ impl Stream for Graceful {
 
 impl Client for Api {
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
-        Box::pin(async move { self.inner.get(target).await.map(with_grace) })
+        self.inner.get(target)
     }
     fn list<'a>(
         &'a self,
         scope: &'a ResourceScope,
         options: &'a ListOptions,
     ) -> BoxFuture<'a, Result<ObjectList>> {
-        Box::pin(async move {
-            let mut list = self.inner.list(scope, options).await?;
-            list.items = list.items.into_iter().map(with_grace).collect();
-            Ok(list)
-        })
+        self.inner.list(scope, options)
     }
     fn watch<'a>(
         &'a self,
         scope: &'a ResourceScope,
         options: &'a WatchOptions,
     ) -> BoxFuture<'a, Result<WatchStream>> {
-        Box::pin(async move {
-            let stream = self.inner.watch(scope, options).await?;
-            Ok(Box::pin(Graceful(stream)) as WatchStream)
-        })
+        self.inner.watch(scope, options)
     }
     fn create<'a>(
         &'a self,
@@ -1672,6 +1665,7 @@ async fn mount_of_an_unknown_volume_is_a_config_error() {
         Some("cannot find volume \"nope\" to mount into container \"a\"")
     );
 }
+
 #[tokio::test(start_paused = true)]
 async fn containers_without_a_seccomp_profile_get_the_runtime_default() {
     use v1::security_profile::ProfileType;
@@ -1703,5 +1697,257 @@ async fn containers_without_a_seccomp_profile_get_the_runtime_default() {
         .await;
     cluster.wait_for_phase("free", "Running").await;
     assert_eq!(seccomp(&cluster, "c"), i32::from(ProfileType::Unconfined));
+}
+
+fn resources_of(pod: &Pod, name: &str) -> Value {
+    serde_json::to_value(container(pod, name).and_then(|c| c.resources.clone())).unwrap()
+}
+
+/// Creates the pod's cgroup directory the way the runtime would, with `usage` bytes of
+/// memory in use.
+fn pod_cgroup_dir(cluster: &Cluster, pod: &Pod, usage: u64) -> PathBuf {
+    let dir = cluster
+        .config
+        .cgroup_root
+        .join(super::resources::pod_cgroup_path(pod));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("memory.current"), usage.to_string()).unwrap();
+    dir
+}
+
+fn sized(name: &str, cpu: (&str, &str), memory: (&str, &str)) -> Value {
+    json!({"name": name, "image": "busybox:1", "resources": {
+        "requests": {"cpu": cpu.0, "memory": memory.0},
+        "limits": {"cpu": cpu.1, "memory": memory.1}}})
+}
+
+#[tokio::test(start_paused = true)]
+async fn resources_change_in_place() {
+    let cluster = Cluster::start();
+    let created = cluster
+        .create_pod(
+            "web",
+            json!({"containers": [sized("a", ("100m", "200m"), ("64Mi", "128Mi"))]}),
+        )
+        .await;
+    let pod = cluster.wait_for("web", "ready", is_ready).await;
+    let cgroup = pod_cgroup_dir(&cluster, &created, 1000);
+    assert_eq!(
+        resources_of(&pod, "a"),
+        json!({"requests": {"cpu": "100m", "memory": "64Mi"},
+            "limits": {"cpu": "200m", "memory": "128Mi"}})
+    );
+    let status = serde_json::to_value(pod.status.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        status["allocatedResources"],
+        json!({"cpu": "100m", "memory": "64Mi"})
+    );
+    assert_eq!(
+        status["resources"]["limits"],
+        json!({"cpu": "200m", "memory": "128Mi"})
+    );
+    assert_eq!(
+        status["containerStatuses"][0]["allocatedResources"],
+        json!({"cpu": "100m", "memory": "64Mi"})
+    );
+
+    cluster.runtime.clear_calls();
+    cluster
+        .patch_pod(
+            "web",
+            json!({"spec": {"containers": [sized("a", ("200m", "400m"), ("64Mi", "256Mi"))]}}),
+        )
+        .await;
+    let pod = cluster
+        .wait_for("web", "resized", |p| {
+            p.status.as_ref().unwrap().observed_generation == Some(2)
+                && condition(p, "PodResizeInProgress").is_none()
+                && resources_of(p, "a")["limits"]["cpu"] == "400m"
+        })
+        .await;
+    assert_eq!(
+        resources_of(&pod, "a"),
+        json!({"requests": {"cpu": "200m", "memory": "64Mi"},
+            "limits": {"cpu": "400m", "memory": "256Mi"}})
+    );
+    let id = container(&pod, "a").unwrap().container_id.clone().unwrap();
+    let id = id.trim_start_matches("fake://");
+    // Memory first, with the CPU the container still has; then CPU.
+    assert_eq!(
+        cluster.calls_of("UpdateContainerResources"),
+        [
+            format!("UpdateContainerResources {id} shares=102 quota=20000 memory=268435456"),
+            format!("UpdateContainerResources {id} shares=204 quota=40000 memory=268435456"),
+        ]
+    );
+    assert!(!cluster.calls_of("UpdatePodSandboxResources").is_empty());
+    assert!(cluster.calls_of("CreateContainer").is_empty());
+    assert_eq!(restarts(&pod, "a"), 0);
+    let read = |file: &str| std::fs::read_to_string(cgroup.join(file)).unwrap();
+    assert_eq!(read("memory.max"), "268435456");
+    assert_eq!(read("cpu.max"), "40000 100000");
+    assert_eq!(read("cpu.weight"), "8");
+    let status = serde_json::to_value(pod.status.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        status["resources"],
+        json!({"requests": {"cpu": "200m", "memory": "64Mi"},
+            "limits": {"cpu": "400m", "memory": "256Mi"}})
+    );
+    assert_eq!(
+        status["allocatedResources"],
+        json!({"cpu": "200m", "memory": "64Mi"})
+    );
+    cluster
+        .wait_for_event(
+            "ResizeStarted",
+            r#"Pod resize started: {"containers":[{"name":"a","resources":{"limits":{"cpu":"400m","memory":"256Mi"},"requests":{"cpu":"200m","memory":"64Mi"}}}],"generation":2}"#,
+        )
+        .await;
+    cluster
+        .wait_for_event("ResizeCompleted", "Pod resize completed: {")
+        .await;
+
+    // A limit below what is in use is not set; the resize waits for the usage to drop.
+    std::fs::write(cgroup.join("memory.current"), "209715200").unwrap();
+    cluster
+        .patch_pod(
+            "web",
+            json!({"spec": {"containers": [sized("a", ("200m", "400m"), ("64Mi", "128Mi"))]}}),
+        )
+        .await;
+    let message = "cannot decrease memory limits: attempting to set pod memory limit (134217728) below current usage (209715200)";
+    let pod = cluster
+        .wait_for("web", "resize error", |p| {
+            condition(p, "PodResizeInProgress")
+                .is_some_and(|c| c.reason.as_deref() == Some("Error"))
+        })
+        .await;
+    let in_progress = condition(&pod, "PodResizeInProgress").unwrap();
+    assert_eq!(in_progress.message.as_deref(), Some(message));
+    assert_eq!(in_progress.observed_generation, Some(3));
+    assert_eq!(resources_of(&pod, "a")["limits"]["memory"], "256Mi");
+    assert_eq!(read("memory.max"), "268435456");
+    cluster.wait_for_event("ResizeError", message).await;
+    std::fs::write(cgroup.join("memory.current"), "1000").unwrap();
+    let pod = cluster
+        .wait_for("web", "shrunk", |p| {
+            condition(p, "PodResizeInProgress").is_none()
+                && resources_of(p, "a")["limits"]["memory"] == "128Mi"
+        })
+        .await;
+    assert_eq!(read("memory.max"), "134217728");
+    assert_eq!(restarts(&pod, "a"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn resize_without_room_waits_for_it() {
+    let mut cluster = Cluster::start();
+    let one = |cpu: &str| json!({"name": "a", "image": "busybox:1", "resources": {"requests": {"cpu": cpu}}});
+    let created = cluster
+        .create_pod("grower", json!({"containers": [one("1")]}))
+        .await;
+    cluster
+        .create_pod("other", json!({"containers": [one("2")]}))
+        .await;
+    cluster.wait_for("grower", "ready", is_ready).await;
+    cluster.wait_for("other", "ready", is_ready).await;
+    pod_cgroup_dir(&cluster, &created, 1000);
+    cluster.runtime.clear_calls();
+
+    cluster
+        .patch_pod("grower", json!({"spec": {"containers": [one("3")]}}))
+        .await;
+    let message =
+        "Node didn't have enough resource: cpu, requested: 3000, used: 2000, capacity: 4000";
+    let pending = |p: &Pod| {
+        condition(p, "PodResizePending").is_some_and(|c| {
+            c.reason.as_deref() == Some("Deferred") && c.observed_generation == Some(2)
+        })
+    };
+    let pod = cluster.wait_for("grower", "deferred", pending).await;
+    assert_eq!(
+        condition(&pod, "PodResizePending")
+            .unwrap()
+            .message
+            .as_deref(),
+        Some(message)
+    );
+    assert!(condition(&pod, "PodResizeInProgress").is_none());
+    assert_eq!(resources_of(&pod, "a"), json!({"requests": {"cpu": "1"}}));
+    cluster
+        .wait_for_event("ResizeDeferred", "Pod resize OutOfcpu: {\"containers\"")
+        .await;
+    assert!(cluster.has_event("ResizeDeferred", message).await);
+
+    // The grant, not the request, is what a restarted agent runs the pod with.
+    cluster.stop_agent().await;
+    cluster.start_agent();
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let pod = cluster.wait_for("grower", "still deferred", pending).await;
+    assert_eq!(restarts(&pod, "a"), 0);
+    assert!(cluster.calls_of("UpdateContainerResources").is_empty());
+    assert!(cluster.calls_of("CreateContainer").is_empty());
+
+    cluster.delete_pod("other", Some(0)).await;
+    let pod = cluster
+        .wait_for("grower", "grown", |p| {
+            condition(p, "PodResizePending").is_none()
+                && condition(p, "PodResizeInProgress").is_none()
+                && resources_of(p, "a")["requests"]["cpu"] == "3"
+        })
+        .await;
+    assert_eq!(restarts(&pod, "a"), 0);
+    let updates = cluster.calls_of("UpdateContainerResources");
+    assert_eq!(updates.len(), 1);
+    assert!(updates[0].ends_with("shares=3072 quota=0 memory=0"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn resize_policy_restarts_the_container() {
+    let cluster = Cluster::start();
+    let with_policy = |cpu: &str, memory: &str| {
+        let mut a = sized("a", (cpu, cpu), (memory, memory));
+        a["resizePolicy"] =
+            json!([{"resourceName": "memory", "restartPolicy": "RestartContainer"}]);
+        json!({"spec": {"containers": [a, {"name": "b", "image": "busybox:1"}]}})
+    };
+    let created = cluster
+        .create_pod("policy", with_policy("100m", "64Mi")["spec"].clone())
+        .await;
+    cluster.wait_for("policy", "ready", is_ready).await;
+    pod_cgroup_dir(&cluster, &created, 1000);
+    cluster.runtime.clear_calls();
+
+    cluster
+        .patch_pod("policy", with_policy("100m", "128Mi"))
+        .await;
+    let pod = cluster
+        .wait_for("policy", "restarted with more memory", |p| {
+            restarts(p, "a") == 1 && is_ready(p) && condition(p, "PodResizeInProgress").is_none()
+        })
+        .await;
+    assert_eq!(restarts(&pod, "b"), 0);
+    assert_eq!(resources_of(&pod, "a")["limits"]["memory"], "128Mi");
+    assert!(cluster.calls_of("UpdateContainerResources").is_empty());
+    assert!(
+        cluster
+            .has_event("Killing", "Container a resize requires restart")
+            .await
+    );
+    let config = cluster.runtime.container_config("a").unwrap();
+    let limits = config.linux.unwrap().resources.unwrap();
+    assert_eq!(limits.memory_limit_in_bytes, 128 << 20);
+
+    cluster
+        .patch_pod("policy", with_policy("200m", "128Mi"))
+        .await;
+    let pod = cluster
+        .wait_for("policy", "more cpu without a restart", |p| {
+            resources_of(p, "a")["limits"]["cpu"] == "200m"
+                && condition(p, "PodResizeInProgress").is_none()
+        })
+        .await;
+    assert_eq!(restarts(&pod, "a"), 1);
+    assert_eq!(cluster.calls_of("UpdateContainerResources").len(), 1);
 }
 

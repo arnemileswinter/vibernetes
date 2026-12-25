@@ -166,6 +166,14 @@ impl State {
             labels: container.config.labels.clone(),
             annotations: container.config.annotations.clone(),
             mounts: container.config.mounts.clone(),
+            resources: Some(v1::ContainerResources {
+                linux: container
+                    .config
+                    .linux
+                    .as_ref()
+                    .and_then(|linux| linux.resources.clone()),
+                windows: None,
+            }),
             log_path: self
                 .sandboxes
                 .get(&container.sandbox_id)
@@ -721,6 +729,40 @@ impl Runtime for FakeRuntime {
         state
             .container_status(container_id)
             .ok_or_else(|| not_found("container", container_id))
+    }
+
+    async fn update_container_resources(
+        &self,
+        container_id: &str,
+        resources: v1::LinuxContainerResources,
+    ) -> Result<()> {
+        let mut state = self.state();
+        state.enter(
+            "UpdateContainerResources",
+            &format!(
+                "{container_id} shares={} quota={} memory={}",
+                resources.cpu_shares, resources.cpu_quota, resources.memory_limit_in_bytes
+            ),
+        )?;
+        let container = state
+            .containers
+            .get_mut(container_id)
+            .ok_or_else(|| not_found("container", container_id))?;
+        container
+            .config
+            .linux
+            .get_or_insert_with(Default::default)
+            .resources = Some(resources);
+        Ok(())
+    }
+
+    async fn update_pod_sandbox_resources(
+        &self,
+        sandbox_id: &str,
+        _overhead: Option<v1::LinuxContainerResources>,
+        _resources: Option<v1::LinuxContainerResources>,
+    ) -> Result<()> {
+        self.state().enter("UpdatePodSandboxResources", sandbox_id)
     }
 
     async fn exec_sync(

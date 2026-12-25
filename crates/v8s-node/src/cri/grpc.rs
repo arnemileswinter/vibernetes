@@ -272,6 +272,43 @@ impl Runtime for GrpcRuntime {
             .ok_or_else(|| RuntimeError::new(ErrorKind::Other, "container status is not set"))
     }
 
+    async fn update_container_resources(
+        &self,
+        container_id: &str,
+        resources: v1::LinuxContainerResources,
+    ) -> Result<()> {
+        let mut client = self.runtime.clone();
+        let request = v1::UpdateContainerResourcesRequest {
+            container_id: container_id.to_owned(),
+            linux: Some(resources),
+            ..v1::UpdateContainerResourcesRequest::default()
+        };
+        call(request, REQUEST_TIMEOUT, async |r| {
+            client.update_container_resources(r).await
+        })
+        .await
+        .map(drop)
+    }
+
+    async fn update_pod_sandbox_resources(
+        &self,
+        sandbox_id: &str,
+        overhead: Option<v1::LinuxContainerResources>,
+        resources: Option<v1::LinuxContainerResources>,
+    ) -> Result<()> {
+        let mut client = self.runtime.clone();
+        let request = v1::UpdatePodSandboxResourcesRequest {
+            pod_sandbox_id: sandbox_id.to_owned(),
+            overhead,
+            resources,
+        };
+        call(request, REQUEST_TIMEOUT, async |r| {
+            client.update_pod_sandbox_resources(r).await
+        })
+        .await
+        .map(drop)
+    }
+
     async fn exec_sync(
         &self,
         container_id: &str,

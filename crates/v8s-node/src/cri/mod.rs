@@ -129,6 +129,22 @@ pub trait Runtime: Send + Sync + 'static {
         container_id: &str,
     ) -> impl Future<Output = Result<v1::ContainerStatus>> + Send;
 
+    /// Changes the resources of a running container.
+    fn update_container_resources(
+        &self,
+        container_id: &str,
+        resources: v1::LinuxContainerResources,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Tells the runtime what the sandbox's pod is now limited to. Runtimes need not
+    /// implement it.
+    fn update_pod_sandbox_resources(
+        &self,
+        sandbox_id: &str,
+        overhead: Option<v1::LinuxContainerResources>,
+        resources: Option<v1::LinuxContainerResources>,
+    ) -> impl Future<Output = Result<()>> + Send;
+
     /// Runs a command in the container and waits for it. A zero `timeout` means none; an
     /// expired one fails with [`ErrorKind::DeadlineExceeded`].
     fn exec_sync(

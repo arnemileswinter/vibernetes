@@ -7,20 +7,26 @@ use std::net::IpAddr;
 use k8s_openapi::api::core::v1::{
     Container, ContainerState, ContainerStateRunning, ContainerStateTerminated,
     ContainerStateWaiting, ContainerStatus, HostIP, Pod, PodCondition, PodIP, PodSpec, PodStatus,
+    ResourceRequirements,
 };
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity as QuantityText;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+use v8s_api::quantity::{Format, Quantity};
 
 use super::actions::{
     ProbeOutcome, ProbeView, has_any_active_regular_container_started,
     has_any_regular_container_created, is_restartable_init, restarts_after_exit, sandbox_changed,
     should_container_be_restarted,
 };
-use super::resources::qos_class;
-use super::runtime_pod::{ContainerRecord, RuntimePod, State};
+use super::allocation::Allocations;
+use super::resources::{MIN_LIMIT_MILLI, MIN_SHARES_MILLI, effective_pod_resources, qos_class};
+use super::runtime_pod::{ContainerRecord, RuntimePod, State, uid};
 use crate::api;
 
 /// Longest pod status message kept.
 const MAX_MESSAGE_BYTES: usize = 12 * 1024;
+
+    "The container is removed because RestartAllContainers in place";
 
 /// Condition types whose value the agent computes; all others belong to their writers.
 const OWNED_CONDITIONS: [&str; 7] = [
@@ -58,6 +64,8 @@ pub(crate) struct Inputs<'a> {
     pub runtime_name: &'a str,
     /// Set when the agent itself failed the pod: reason and message.
     pub failed: Option<(&'a str, &'a str)>,
+    /// What the pod is granted and runs with; `pod` carries the granted resources.
+    pub allocations: Option<&'a Allocations>,
 }
 
 fn waiting(reason: &str, message: &str) -> ContainerState {
@@ -131,6 +139,174 @@ fn convert(
     status
 }
 
+fn milli(list: Option<&std::collections::BTreeMap<String, QuantityText>>, name: &str) -> i64 {
+    list.and_then(|list| list.get(name))
+        .and_then(|text| text.0.parse::<Quantity>().ok())
+        .map_or(0, |q| q.milli_value())
+}
+
+fn milli_text(milli: i64) -> QuantityText {
+    QuantityText(Quantity::new_milli(milli, Format::DecimalSI).to_string())
+}
+
+fn bytes_text(bytes: i64) -> QuantityText {
+    QuantityText(Quantity::new(bytes, Format::BinarySI).to_string())
+}
+
+/// The resources a container's status shows: what it is granted, and for a running
+/// container what it runs with wherever that is known.
+fn container_resources(
+    inputs: &Inputs<'_>,
+    container: &Container,
+    record: &ContainerRecord,
+    status: &ContainerStatus,
+    old: Option<&ContainerStatus>,
+) -> Option<ResourceRequirements> {
+    let mut resources = container.resources.clone().unwrap_or_default();
+    if record.state != State::Running {
+        return Some(resources);
+    }
+    // Where the runtime tells nothing, a container that keeps running keeps what its
+    // status showed before.
+    let old = old
+        .filter(|old| state_of(old).running.is_some() && old.container_id == status.container_id)
+        .and_then(|old| old.resources.as_ref());
+    let old_requests = old.and_then(|old| old.requests.as_ref());
+    let old_limits = old.and_then(|old| old.limits.as_ref());
+    let reported = record.resources.unwrap_or_default();
+    let actuated = inputs
+        .allocations
+        .and_then(|a| a.actuated(uid(inputs.pod), &container.name));
+    if let Some(requests) = resources.requests.as_mut() {
+        if reported.cpu_request > 0 {
+            if reported.cpu_request > MIN_SHARES_MILLI
+                || milli(Some(requests), "cpu") > MIN_SHARES_MILLI
+            {
+                requests.insert("cpu".to_owned(), milli_text(reported.cpu_request));
+            }
+        } else if let Some(kept) = old_requests.and_then(|old| old.get("cpu")) {
+            requests.insert("cpu".to_owned(), kept.clone());
+        }
+        match actuated
+            .map(|a| a.memory_request)
+            .filter(|bytes| *bytes != 0)
+        {
+            Some(bytes) => {
+                requests.insert("memory".to_owned(), bytes_text(bytes));
+            }
+            None => {
+                if let Some(kept) = old_requests.and_then(|old| old.get("memory")) {
+                    requests.insert("memory".to_owned(), kept.clone());
+                }
+            }
+        }
+    }
+    if let Some(limits) = resources.limits.as_mut() {
+        if reported.cpu_limit > 0 {
+            if reported.cpu_limit > MIN_LIMIT_MILLI || milli(Some(limits), "cpu") > MIN_LIMIT_MILLI
+            {
+                limits.insert("cpu".to_owned(), milli_text(reported.cpu_limit));
+            }
+        } else if let Some(kept) = old_limits.and_then(|old| old.get("cpu")) {
+            limits.insert("cpu".to_owned(), kept.clone());
+        }
+        if reported.memory_limit > 0 {
+            limits.insert("memory".to_owned(), bytes_text(reported.memory_limit));
+        } else if let Some(kept) = old_limits.and_then(|old| old.get("memory")) {
+            limits.insert("memory".to_owned(), kept.clone());
+        }
+    }
+    Some(resources)
+}
+
+/// The resources the pod's status shows for the pod as a whole: what it is granted, and
+/// for a running pod what its cgroup is set to.
+fn pod_resources(inputs: &Inputs<'_>, phase: &str) -> ResourceRequirements {
+    let mut resources = effective_pod_resources(inputs.pod);
+    let cgroup = inputs
+        .allocations
+        .filter(|_| phase == "Running")
+        .and_then(|a| a.cgroup(uid(inputs.pod)));
+    let Some(cgroup) = cgroup else {
+        return resources;
+    };
+    let old = inputs
+        .old
+        .resources
+        .as_ref()
+        .filter(|_| inputs.old.phase.as_deref() == Some("Running"));
+    let requests = resources.requests.get_or_insert_with(Default::default);
+    let allocated = milli(Some(requests), "cpu");
+    match cgroup
+        .cpu_request_milli(allocated)
+        .filter(|milli| *milli > 0)
+    {
+        Some(set) => {
+            if set > MIN_SHARES_MILLI || allocated > MIN_SHARES_MILLI {
+                requests.insert("cpu".to_owned(), milli_text(set));
+            }
+        }
+        None => {
+            if let Some(kept) = old.and_then(|o| o.requests.as_ref()?.get("cpu")) {
+                requests.insert("cpu".to_owned(), kept.clone());
+            }
+        }
+    }
+    let limits = resources.limits.get_or_insert_with(Default::default);
+    match cgroup.cpu_limit_milli() {
+        Some(set) => {
+            if set > MIN_LIMIT_MILLI || milli(Some(limits), "cpu") > MIN_LIMIT_MILLI {
+                limits.insert("cpu".to_owned(), milli_text(set));
+            }
+        }
+        None => {
+            if let Some(kept) = old.and_then(|o| o.limits.as_ref()?.get("cpu")) {
+                limits.insert("cpu".to_owned(), kept.clone());
+            }
+        }
+    }
+    match cgroup.memory_max.filter(|bytes| *bytes > 0) {
+        Some(bytes) => {
+            limits.insert("memory".to_owned(), bytes_text(bytes));
+        }
+        None => {
+            if let Some(kept) = old.and_then(|o| o.limits.as_ref()?.get("memory")) {
+                limits.insert("memory".to_owned(), kept.clone());
+            }
+        }
+    }
+    resources
+}
+
+/// The conditions that tell of a change of the pod's resources that is not granted or
+/// not in force yet.
+fn resize_conditions(inputs: &Inputs<'_>) -> Vec<PodCondition> {
+    let Some(allocations) = inputs.allocations else {
+        return Vec::new();
+    };
+    let pod_uid = uid(inputs.pod);
+    let mut conditions = Vec::new();
+    if let Some(pending) = allocations.pending(pod_uid) {
+        conditions.push(condition(
+            "PodResizePending",
+            true,
+            pending.reason,
+            pending.message,
+            Some(pending.generation),
+        ));
+    }
+    if let Some(error) = allocations.in_progress(pod_uid) {
+        conditions.push(condition(
+            "PodResizeInProgress",
+            true,
+            if error.is_empty() { "" } else { "Error" },
+            error,
+            allocations.generation(inputs.pod),
+        ));
+    }
+    conditions
+}
+
 fn state_of(status: &ContainerStatus) -> ContainerState {
     status.state.clone().unwrap_or_default()
 }
@@ -179,6 +355,14 @@ fn container_statuses(
         let Some(old) = old.get(container.name.as_str()) else {
             continue;
         };
+            if let Some(status) = statuses.get_mut(container.name.as_str()) {
+                status.last_state = Some(ContainerState {
+                    ..ContainerState::default()
+                });
+                status.restart_count = old.restart_count + 1;
+            }
+            continue;
+        }
         if state_of(old).running.is_none() {
             continue;
         }
@@ -224,7 +408,7 @@ fn container_statuses(
             status.started = previous.started;
         }
         if let Some(container) = containers.iter().find(|c| c.name == record.name) {
-            status.resources.clone_from(&container.resources);
+            status.resources = container_resources(inputs, container, record, &status, previous);
             status.allocated_resources = container
                 .resources
                 .as_ref()
@@ -771,6 +955,8 @@ pub(crate) fn generate(inputs: &Inputs<'_>) -> PodStatus {
         status.message = Some(message.to_owned());
     }
     status.phase = Some(phase.to_owned());
+    status.allocated_resources = effective_pod_resources(pod).requests;
+    status.resources = Some(pod_resources(inputs, phase));
 
     let mut conditions: Vec<PodCondition> = api_status
         .conditions
@@ -807,6 +993,23 @@ pub(crate) fn generate(inputs: &Inputs<'_>) -> PodStatus {
         String::new(),
         generation,
     ));
+        let (restarting, reason, message) = match phase {
+            "Succeeded" => (false, "PodCompleted", ""),
+            "Failed" => (false, "PodFailed", ""),
+                true,
+                "RestartAllContainersStarted",
+                "container exited with restart policy rule",
+            ),
+            _ => (false, "", ""),
+        };
+        conditions.push(condition(
+            restarting,
+            reason,
+            message.to_owned(),
+            None,
+        ));
+    }
+    conditions.extend(resize_conditions(inputs));
     status.conditions = Some(conditions);
 
     if let Some(first) = inputs.host_ips.first() {
@@ -846,8 +1049,13 @@ pub(crate) fn finalize(
             .iter()
             .flatten()
             .find(|c| c.type_ == condition.type_);
+        let resize = condition.type_.starts_with("PodResize");
         condition.last_transition_time = match previous {
-            Some(p) if p.status == condition.status && p.last_transition_time.is_some() => {
+            Some(p)
+                if p.status == condition.status
+                    && p.last_transition_time.is_some()
+                    && (!resize || p.reason == condition.reason) =>
+            {
                 p.last_transition_time.clone()
             }
             _ => Some(now.clone()),

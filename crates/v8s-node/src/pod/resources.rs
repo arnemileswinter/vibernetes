@@ -121,7 +121,7 @@ pub(crate) fn sandbox_resources(
     (Some(overhead), Some(resources))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PodCgroup {
     pub cpu_weight: Option<u64>,
     /// `(quota_us, period_us)`; `None` is `max`.
@@ -133,19 +133,79 @@ pub(crate) struct PodCgroup {
 impl PodCgroup {
     /// Writes the limits into the pod's cgroup directory.
     pub(crate) fn apply(&self, cgroup: &Path) -> io::Result<()> {
-        let or_max = |value: Option<i64>| value.map_or_else(|| "max".to_owned(), |v| v.to_string());
-        if let Some(weight) = self.cpu_weight {
-            std::fs::write(cgroup.join("cpu.weight"), weight.to_string())?;
+        self.write_cpu_weight(cgroup)?;
+        self.write_cpu_max(cgroup)?;
+        self.write_memory_max(cgroup)?;
+        let pids = self
+            .pids_max
+            .map_or_else(|| "max".to_owned(), |v| v.to_string());
+        std::fs::write(cgroup.join("pids.max"), pids)
+    }
+
+    pub(crate) fn write_cpu_weight(&self, cgroup: &Path) -> io::Result<()> {
+        match self.cpu_weight {
+            Some(weight) => std::fs::write(cgroup.join("cpu.weight"), weight.to_string()),
+            None => Ok(()),
         }
+    }
+
+    pub(crate) fn write_cpu_max(&self, cgroup: &Path) -> io::Result<()> {
         let cpu_max = match self.cpu_max {
             Some((quota, period)) => format!("{quota} {period}"),
             None => "max".to_owned(),
         };
-        std::fs::write(cgroup.join("cpu.max"), cpu_max)?;
-        std::fs::write(cgroup.join("memory.max"), or_max(self.memory_max))?;
-        std::fs::write(cgroup.join("pids.max"), or_max(self.pids_max))
+        std::fs::write(cgroup.join("cpu.max"), cpu_max)
+    }
+
+    pub(crate) fn write_memory_max(&self, cgroup: &Path) -> io::Result<()> {
+        let memory = self
+            .memory_max
+            .map_or_else(|| "max".to_owned(), |v| v.to_string());
+        std::fs::write(cgroup.join("memory.max"), memory)
+    }
+
+    /// The CPU request in millicores the weight stands for, unless it is the weight of
+    /// `allocated_milli`: the weight is coarser than the request it was made from.
+    pub(crate) fn cpu_request_milli(&self, allocated_milli: i64) -> Option<i64> {
+        let weight = self.cpu_weight?;
+        if cpu_weight(milli_cpu_to_shares(allocated_milli)) == weight {
+            return Some(allocated_milli);
+        }
+        let shares = 2 + ((weight.saturating_sub(1)) * 262_142) / 9999;
+        Some(shares_to_milli_cpu(
+            i64::try_from(shares).unwrap_or(MAX_SHARES),
+        ))
+    }
+
+    /// The CPU limit in millicores; `None` without one.
+    pub(crate) fn cpu_limit_milli(&self) -> Option<i64> {
+        let (quota, period) = self.cpu_max?;
+        let period = i64::try_from(period).ok().filter(|p| *p > 0)?;
+        Some(quota.saturating_mul(MILLI_CPU_PER_CPU) / period).filter(|milli| *milli > 0)
     }
 }
+
+/// The CPU request in millicores that `shares` stand for.
+pub(crate) fn shares_to_milli_cpu(shares: i64) -> i64 {
+    if shares < MIN_SHARES {
+        return 0;
+    }
+    let scaled = shares.saturating_mul(MILLI_CPU_PER_CPU);
+    scaled / SHARES_PER_CPU + i64::from(scaled % SHARES_PER_CPU != 0)
+}
+
+/// The CPU limit in millicores that a quota per period stands for; zero without a quota.
+pub(crate) fn quota_to_milli_cpu(quota: i64, period: i64) -> i64 {
+    if quota <= 0 || period <= 0 {
+        return 0;
+    }
+    quota.saturating_mul(MILLI_CPU_PER_CPU) / period
+}
+
+/// CPU requests at or below this many millicores all run with the least shares.
+pub(crate) const MIN_SHARES_MILLI: i64 = MIN_SHARES;
+/// CPU limits at or below this many millicores all run with the least quota.
+pub(crate) const MIN_LIMIT_MILLI: i64 = 10;
 
 pub(crate) fn pod_cgroup(pod: &Pod, pod_pids_limit: Option<i64>) -> PodCgroup {
     let requested = pod_requests(pod, true);
@@ -360,6 +420,137 @@ fn pod_limits(pod: &Pod, with_overhead: bool) -> Compute {
         total.memory = raise(total.memory, overhead.memory);
     }
     total
+}
+
+fn is_pod_level(name: &str) -> bool {
+    name == CPU || name == MEMORY || name.starts_with(HUGEPAGES_PREFIX)
+}
+
+fn is_limit_only(name: &str) -> bool {
+    name == "swap" || name == "pid"
+}
+
+fn quantity(text: &QuantityText) -> Quantity {
+    text.0.parse().unwrap_or_default()
+}
+
+fn add_list(total: &mut BTreeMap<String, Quantity>, list: &BTreeMap<String, Quantity>) {
+    for (name, amount) in list {
+        if is_limit_only(name) {
+            continue;
+        }
+        match total.get_mut(name) {
+            Some(sum) => sum.add(amount),
+            None => {
+                total.insert(name.clone(), amount.clone());
+            }
+        }
+    }
+}
+
+fn raise_list(total: &mut BTreeMap<String, Quantity>, list: &BTreeMap<String, Quantity>) {
+    for (name, amount) in list {
+        if is_limit_only(name) {
+            continue;
+        }
+        if total.get(name).is_none_or(|have| amount > have) {
+            total.insert(name.clone(), amount.clone());
+        }
+    }
+}
+
+/// Every resource the pod's containers name, at their peak: all regular containers and
+/// sidecars together, or one init container next to the sidecars started before it.
+fn aggregate_all(
+    spec: &PodSpec,
+    list: fn(&Container) -> Option<&ResourceList>,
+) -> BTreeMap<String, Quantity> {
+    let parsed = |container: &Container| -> BTreeMap<String, Quantity> {
+        list(container)
+            .into_iter()
+            .flatten()
+            .map(|(name, text)| (name.clone(), quantity(text)))
+            .collect()
+    };
+    let mut total = BTreeMap::new();
+    for container in &spec.containers {
+        add_list(&mut total, &parsed(container));
+    }
+    let mut sidecars = BTreeMap::new();
+    let mut init_peak = BTreeMap::new();
+    for container in spec.init_containers.iter().flatten() {
+        let own = parsed(container);
+        if is_sidecar(container) {
+            add_list(&mut total, &own);
+            add_list(&mut sidecars, &own);
+            raise_list(&mut init_peak, &sidecars);
+        } else {
+            let mut combined = BTreeMap::new();
+            add_list(&mut combined, &own);
+            add_list(&mut combined, &sidecars);
+            raise_list(&mut init_peak, &combined);
+        }
+    }
+    raise_list(&mut total, &init_peak);
+    total
+}
+
+/// What the pod as a whole requests and is limited to, overhead included: the sums over
+/// its containers, replaced by what the pod itself declares.
+pub(crate) fn effective_pod_resources(pod: &Pod) -> ResourceRequirements {
+    let default_spec = PodSpec::default();
+    let spec = pod.spec.as_ref().unwrap_or(&default_spec);
+    let pod_level = spec.resources.as_ref();
+    let declared = |list: Option<&ResourceList>| {
+        list.into_iter()
+            .flatten()
+            .filter(|(name, _)| is_pod_level(name))
+            .map(|(name, text)| (name.clone(), quantity(text)))
+            .collect::<Vec<_>>()
+    };
+
+    let mut requested = aggregate_all(spec, container_requests);
+    requested.extend(declared(requests(pod_level)));
+    for (name, text) in spec.overhead.iter().flatten() {
+        add_list(
+            &mut requested,
+            &BTreeMap::from([(name.clone(), quantity(text))]),
+        );
+    }
+
+    let mut limited = aggregate_all(spec, container_limits);
+    for name in [CPU, MEMORY] {
+        let partly = spec
+            .init_containers
+            .iter()
+            .flatten()
+            .chain(&spec.containers)
+            .any(|c| amount(container_limits(c), name).is_none_or(|q| q.is_zero()));
+        if partly {
+            limited.remove(name);
+        }
+    }
+    let any_declared =
+        !declared(requests(pod_level)).is_empty() || !declared(limits(pod_level)).is_empty();
+    if any_declared {
+        limited.extend(declared(limits(pod_level)));
+    }
+    for (name, text) in spec.overhead.iter().flatten() {
+        if let Some(limit) = limited.get_mut(name).filter(|limit| !limit.is_zero()) {
+            limit.add(&quantity(text));
+        }
+    }
+
+    let text = |list: BTreeMap<String, Quantity>| -> ResourceList {
+        list.into_iter()
+            .map(|(name, amount)| (name, QuantityText(amount.to_string())))
+            .collect()
+    };
+    ResourceRequirements {
+        requests: Some(text(requested)),
+        limits: Some(text(limited)),
+        claims: None,
+    }
 }
 
 fn milli_cpu_to_shares(milli_cpu: i64) -> i64 {

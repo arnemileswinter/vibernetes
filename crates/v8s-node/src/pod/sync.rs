@@ -1,7 +1,7 @@
 //! Carries out a pod sync against the runtime: creates the sandbox, starts and kills
 //! containers, runs their lifecycle hooks, and removes what a pod leaves behind.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -16,13 +16,15 @@ use v8s_api::client::Client;
 use v8s_api::ident::ResourceRef;
 
 use super::action::{self, TlsConnector};
-use super::actions::{self, KillReason, ProbeView, is_restartable_init};
+use super::actions::{self, Kill, KillReason, PodActions, ProbeView, is_restartable_init};
+use super::allocation::Allocations;
 use super::backoff::Backoff;
 use super::dns::DnsConfigurer;
 use super::env::{self, EnvContext};
 use super::generate::{self, ContainerInputs, SandboxInputs, pod_dir, pod_log_dir};
 use super::hosts::{host_network_hosts, managed_hosts, pod_hostname_and_domain, sandbox_hostname};
 use super::image::{ImageManager, PresentImage};
+use super::resize;
 use super::resources::{pod_cgroup, pod_cgroup_path};
 use super::runtime_pod::{ContainerRecord, RuntimePod, State, describe, ephemeral_containers, uid};
 use super::status::StartFailure;
@@ -38,6 +40,8 @@ const BACKOFF_INITIAL: Duration = Duration::from_secs(10);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// A sync that failed is tried again after this long.
 const RETRY_AFTER_ERROR: Duration = Duration::from_secs(10);
+/// A sync that changed resources is followed by one that finds them in force.
+const RECHECK_AFTER_RESIZE: Duration = Duration::from_secs(1);
 /// No container is given less time than this to stop.
 const MINIMUM_GRACE_SECONDS: i64 = 2;
 /// Grace given to the containers of a pod that no longer exists.
@@ -56,7 +60,7 @@ impl From<RuntimeError> for SyncError {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Init,
     Regular,
@@ -114,6 +118,7 @@ pub(crate) struct Syncer<R> {
     pub clock: Clock,
     pub allocatable: Allocatable,
     pub volumes: VolumeManager,
+    pub allocations: Allocations,
     health: Arc<RuntimeHealth>,
     images: ImageManager<R>,
     backoff: Backoff,
@@ -164,6 +169,7 @@ impl<R: Runtime> Syncer<R> {
         )
         .with_node_ips(config.node_ips.clone());
         Self {
+            allocations: Allocations::load(&config.root_dir),
             images: ImageManager::new(runtime.clone(), client.clone(), events.clone()),
             volumes: VolumeManager::new(
                 client.clone(),
@@ -190,6 +196,10 @@ impl<R: Runtime> Syncer<R> {
 
     pub(crate) fn host_ips(&self) -> &[IpAddr] {
         &self.config.node_ips
+    }
+
+    pub(crate) fn node_memory_bytes(&self) -> i64 {
+        self.node_memory_bytes
     }
 
     /// Runs a lifecycle handler of `container`. A zero `timeout` is no limit for commands.
@@ -499,6 +509,7 @@ impl<R: Runtime> Syncer<R> {
         if let Err(error) = self.volumes.tear_down(pod_uid).await {
             tracing::warn!(%error, pod = pod_uid, "removing the pod's directory failed");
         }
+        self.allocations.remove(pod_uid);
     }
 
     async fn runtime_handler(&self, pod: &Pod) -> Result<String, SyncError> {
@@ -575,8 +586,12 @@ impl<R: Runtime> Syncer<R> {
             .await
             .map_err(|e| failed(e.message))?;
         let cgroup = self.config.cgroup_root.join(pod_cgroup_path(pod));
-        if let Err(error) = pod_cgroup(pod, self.config.pod_pids_limit).apply(&cgroup) {
+        let limits = pod_cgroup(pod, self.config.pod_pids_limit);
+        if let Err(error) = limits.apply(&cgroup) {
             tracing::debug!(pod = %describe(pod), %error, "pod cgroup limits not applied");
+        }
+        if let Err(error) = self.allocations.set_cgroup(uid(pod), limits) {
+            tracing::warn!(pod = %describe(pod), %error, "pod cgroup limits not recorded");
         }
         let status = self
             .runtime
@@ -821,6 +836,15 @@ impl<R: Runtime> Syncer<R> {
             .map_err(|e| failed("CreateContainerError", e))?;
         self.events
             .record(&object, NORMAL, "Created", "Container created");
+        if kind != Kind::Ephemeral
+            && let Err(error) = self.allocations.set_actuated(
+                uid(pod),
+                &container.name,
+                resize::desired_amounts(pod, container),
+            )
+        {
+            tracing::warn!(pod = %describe(pod), %error, "container resources not recorded");
+        }
         self.runtime
             .start_container(&id)
             .await
@@ -860,6 +884,7 @@ impl<R: Runtime> Syncer<R> {
                     message: String::new(),
                     hash: 0,
                     restart_count: 0,
+                    resources: None,
                 };
                 let killed = self
                     .kill_container(
@@ -935,11 +960,27 @@ impl<R: Runtime> Syncer<R> {
         }
         self.collect_garbage(pod, status).await;
 
+        let mut retry: Option<Duration> = None;
+        if let Some(resize) = resize.filter(resize::Plan::has_updates) {
+            retry = Some(RECHECK_AFTER_RESIZE);
+            if let Err(message) = resize::actuate(self, pod, &plan.sandbox_id, &resize).await
+                && self.allocations.fail(uid(pod), &message)
+            {
+                let generation = self.allocations.generation(pod).unwrap_or(0);
+                self.events.record(
+                    &pod_reference(pod, None),
+                    WARNING,
+                    "ResizeError",
+                    resize::event_message("Pod resize error", pod, generation, &message),
+                );
+            }
+        }
+
         let nothing_to_start = plan.init_containers_to_start.is_empty()
             && plan.containers_to_start.is_empty()
             && plan.ephemeral_containers_to_start.is_empty();
         if nothing_to_start && !plan.create_sandbox {
-            return Ok(None);
+            return Ok(retry);
         }
         let mut sandbox = if plan.create_sandbox {
             self.create_sandbox(pod, plan.attempt).await?
@@ -954,7 +995,6 @@ impl<R: Runtime> Syncer<R> {
             sandbox.pod_ips = self.host_ips().iter().map(ToString::to_string).collect();
         }
 
-        let mut retry: Option<Duration> = None;
         let mut note = |failures: &mut HashMap<String, StartFailure>,
                         name: &str,
                         outcome: Result<(), StartError>| {

@@ -3,6 +3,7 @@
 pub(crate) mod action;
 pub(crate) mod actions;
 pub(crate) mod admission;
+pub(crate) mod allocation;
 pub(crate) mod backoff;
 pub(crate) mod dns;
 pub(crate) mod downward;
@@ -15,6 +16,7 @@ pub(crate) mod manager;
 pub(crate) mod probe;
 pub(crate) mod probe_tls;
 pub(crate) mod publish;
+pub(crate) mod resize;
 pub(crate) mod resources;
 pub(crate) mod runtime_pod;
 pub(crate) mod security;

@@ -17,13 +17,16 @@ use tokio::task::JoinSet;
 use v8s_api::client::{ListWatch, ListWatchEvent, ListWatchOptions, Object};
 use v8s_api::ident::{ResourceRef, ResourceScope};
 
-use super::admission::{NodeFacts, Rejection, admit};
+use super::admission::{NodeFacts, Rejection, admit, asks_for_more};
+use super::allocation::Pending;
+use super::resize;
+use super::resources::{QosClass, qos_class};
 use super::runtime_pod::{self, POD_UID_LABEL, uid};
 use super::sync::{ORPHAN_GRACE_SECONDS, Syncer};
 use super::worker::{PodUpdate, Shared, Worker};
 use crate::api::{NODES, PODS};
 use crate::cri::Runtime;
-use crate::events::{WARNING, pod_reference};
+use crate::events::{NORMAL, WARNING, pod_reference};
 
 /// How often the runtime's containers are compared with what the workers know, while
 /// the runtime's event stream is connected and while it is not.
@@ -33,6 +36,8 @@ const EVENT_RETRY: Duration = Duration::from_secs(10);
 /// Pod changes waiting to be dispatched; the reader of the API stops reading beyond.
 const UPDATE_QUEUE: usize = 64;
 const LIST_RETRY: Duration = Duration::from_secs(1);
+/// How often resource changes that found no room are tried again without another cause.
+const PENDING_RETRY: Duration = Duration::from_secs(180);
 
 struct Handle {
     updates: watch::Sender<PodUpdate>,
@@ -140,6 +145,7 @@ impl<R: Runtime> PodManager<R> {
             changed,
             connected.clone(),
         ));
+        let mut pending_retry = tokio::time::interval(PENDING_RETRY);
         loop {
             let relist = if connected.load(Ordering::Relaxed) {
                 RELIST_WITH_EVENTS
@@ -148,13 +154,21 @@ impl<R: Runtime> PodManager<R> {
             };
             tokio::select! {
                 update = updates.recv() => match update {
-                    Some(ListWatchEvent::Replace(objects)) => self.replace(&objects).await,
-                    Some(ListWatchEvent::Apply(object)) => self.apply(&object).await,
+                    Some(ListWatchEvent::Replace(objects)) => {
+                        self.replace(&objects).await;
+                        self.retry_pending().await;
+                    }
+                    Some(ListWatchEvent::Apply(object)) => {
+                        self.apply(&object).await;
+                        self.retry_pending().await;
+                    }
                     Some(ListWatchEvent::Delete(object)) => {
                         self.remove(&object.meta.uid);
+                        self.retry_pending().await;
                     }
                     None => return,
                 },
+                _ = pending_retry.tick() => self.retry_pending().await,
                 Some(uid) = events.recv() => {
                     if let Some(handle) = self.workers.get(&uid) {
                         handle.poke.notify_one();
@@ -164,6 +178,7 @@ impl<R: Runtime> PodManager<R> {
                     Ok(Finished::Worker(uid)) => {
                         self.workers.remove(&uid);
                         self.fingerprints.remove(&uid);
+                        self.retry_pending().await;
                     }
                     Ok(Finished::Cleanup(uid)) => {
                         self.cleaning.remove(&uid);
@@ -196,8 +211,18 @@ impl<R: Runtime> PodManager<R> {
         for uid in gone {
             self.remove(&uid);
         }
-        for pod in pods {
-            self.dispatch(pod).await;
+        self.shared
+            .syncer
+            .allocations
+            .retain(|uid| listed.contains(uid) || self.workers.contains_key(uid));
+        for pod in &pods {
+            self.dispatch(pod.clone()).await;
+        }
+        // Whether a pod may have more is decided with all pods of the node in view.
+        if !self.synced {
+            for pod in &pods {
+                self.allocate(pod).await;
+            }
         }
         self.synced = true;
     }
@@ -224,12 +249,15 @@ impl<R: Runtime> PodManager<R> {
             // Without the node object only what the agent knows itself is checked.
             _ => Node::default(),
         };
+        // The others count with what they are granted, not with what they ask for.
         let current: Vec<Arc<Pod>> = self
             .workers
             .values()
             .filter(|h| !h.rejected)
             .filter_map(|h| match &*h.updates.borrow() {
-                PodUpdate::Present(pod) if !is_terminal(pod) => Some(pod.clone()),
+                PodUpdate::Present(other) if !is_terminal(other) && uid(other) != uid(pod) => {
+                    Some(syncer.allocations.allocated_pod(other))
+                }
                 _ => None,
             })
             .collect();
@@ -243,16 +271,112 @@ impl<R: Runtime> PodManager<R> {
         admit(pod, &others, &facts).err()
     }
 
+    /// Grants the pod the resources it asks for if they differ from those it holds and
+    /// the node has room for them; says so in the pod's conditions if it has not.
+    async fn allocate(&self, pod: &Arc<Pod>) {
+        let syncer = &self.shared.syncer;
+        let allocations = &syncer.allocations;
+        let pod_uid = uid(pod);
+        if !allocations.has(pod_uid) || is_terminal(pod) {
+            return;
+        }
+        if Arc::ptr_eq(&allocations.allocated_pod(pod), pod) {
+            allocations.set_pending(pod_uid, None);
+            return;
+        }
+        let generation = pod.metadata.generation.unwrap_or(0);
+        let object = pod_reference(pod, None);
+        match self.admit(pod).await {
+            None => {
+                if let Err(error) = allocations.grant(pod) {
+                    tracing::warn!(pod = pod_uid, %error, "granted resources not recorded");
+                    return;
+                }
+                allocations.set_pending(pod_uid, None);
+                if let Some(handle) = self.workers.get(pod_uid) {
+                    handle.poke.notify_one();
+                }
+                if allocations.start(pod_uid) {
+                    syncer.events.record(
+                        &object,
+                        NORMAL,
+                        "ResizeStarted",
+                        resize::event_message("Pod resize started", pod, generation, ""),
+                    );
+                }
+            }
+            Some(rejection) => {
+                let pending = Pending {
+                    reason: "Deferred",
+                    message: rejection.message.clone(),
+                    generation,
+                    since: syncer.clock.unix_nanos(),
+                };
+                if allocations.set_pending(pod_uid, Some(pending)) {
+                    let prefix = format!("Pod resize {}", rejection.reason);
+                    syncer.events.record(
+                        &object,
+                        WARNING,
+                        "ResizeDeferred",
+                        resize::event_message(&prefix, pod, generation, &rejection.message),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Tries the resource changes that found no room again: first those that ask for no
+    /// more than before, then by priority, guaranteed pods first, the longest wait first.
+    async fn retry_pending(&self) {
+        let allocations = &self.shared.syncer.allocations;
+        let mut waiting: Vec<(Arc<Pod>, i64)> = allocations
+            .pending_pods()
+            .into_iter()
+            .filter_map(|pod_uid| {
+                let since = allocations.pending(&pod_uid)?.since;
+                match &*self.workers.get(&pod_uid)?.updates.borrow() {
+                    PodUpdate::Present(pod) => Some((pod.clone(), since)),
+                    PodUpdate::Removed(_) => None,
+                }
+            })
+            .collect();
+        waiting.sort_by_key(|(pod, since)| {
+            let priority = pod.spec.as_ref().and_then(|s| s.priority).unwrap_or(0);
+            (
+                asks_for_more(pod, &allocations.allocated_pod(pod)),
+                std::cmp::Reverse(priority),
+                qos_class(pod) != QosClass::Guaranteed,
+                *since,
+            )
+        });
+        for (pod, _) in waiting {
+            self.allocate(&pod).await;
+        }
+    }
+
     async fn dispatch(&mut self, pod: Arc<Pod>) {
         let pod_uid = uid(&pod).to_owned();
         if let Some(handle) = self.workers.get(&pod_uid) {
-            handle.updates.send_replace(PodUpdate::Present(pod));
+            if !handle.rejected {
+                self.allocate(&pod).await;
+            }
+            if let Some(handle) = self.workers.get(&pod_uid) {
+                handle.updates.send_replace(PodUpdate::Present(pod));
+            }
             return;
         }
+        let allocations = &self.shared.syncer.allocations;
         let rejection = if is_terminal(&pod) {
             None
         } else {
-            self.admit(&pod).await
+            // A pod met again after a restart is admitted with what it was granted.
+            let rejection = self.admit(&allocations.allocated_pod(&pod)).await;
+            if rejection.is_none()
+                && let Err(error) = allocations.grant_admitted(&pod)
+            {
+                tracing::warn!(pod = %pod_uid, %error, "granted resources not recorded");
+            }
+            rejection
         };
         if let Some(rejection) = &rejection {
             self.shared.syncer.events.record(

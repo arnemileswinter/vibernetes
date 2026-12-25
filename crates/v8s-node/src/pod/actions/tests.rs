@@ -99,6 +99,7 @@ fn record(name: &str, state: State, exit_code: i32) -> ContainerRecord {
         message: String::new(),
         hash: container_hash(&container(name)),
         restart_count: 0,
+        resources: None,
     }
 }
 

@@ -14,7 +14,7 @@ use crate::api::PODS;
 const CONFLICT_RETRIES: usize = 3;
 
 /// The status fields the agent decides; everything else in a pod's status is left as found.
-const OWNED_FIELDS: [&str; 14] = [
+const OWNED_FIELDS: [&str; 16] = [
     "phase",
     "conditions",
     "message",
@@ -29,6 +29,8 @@ const OWNED_FIELDS: [&str; 14] = [
     "ephemeralContainerStatuses",
     "qosClass",
     "observedGeneration",
+    "resources",
+    "allocatedResources",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

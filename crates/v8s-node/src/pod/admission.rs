@@ -110,6 +110,12 @@ fn pod_requests(pod: &Pod) -> Requests {
     steady.plus(Requests::of(spec.overhead.as_ref()))
 }
 
+/// Whether `pod` requests more CPU or memory than `granted`, the same pod as it runs.
+pub(crate) fn asks_for_more(pod: &Pod, granted: &Pod) -> bool {
+    let (wanted, held) = (pod_requests(pod), pod_requests(granted));
+    wanted.cpu > held.cpu || wanted.memory > held.memory
+}
+
 fn out_of(resource: &str, requested: i64, used: i64, capacity: i64) -> Rejection {
     Rejection {
         reason: format!("OutOf{resource}"),

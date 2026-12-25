@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use k8s_openapi::api::core::v1::{Container, Pod};
 
+use super::resources::{quota_to_milli_cpu, shares_to_milli_cpu};
 use crate::cri::v1::{ContainerState, PodSandboxState};
 use crate::cri::{self, Runtime, v1};
 
@@ -52,6 +53,17 @@ pub(crate) struct ContainerRecord {
     pub message: String,
     pub hash: u64,
     pub restart_count: i32,
+    /// What the runtime says the container runs with.
+    pub resources: Option<Reported>,
+}
+
+/// CPU in millicores and memory in bytes as the runtime enforces them; zero where it
+/// enforces nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Reported {
+    pub cpu_request: i64,
+    pub cpu_limit: i64,
+    pub memory_limit: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -203,7 +215,17 @@ fn record(status: v1::ContainerStatus, sandbox_id: String) -> ContainerRecord {
             message.push_str(&left);
         }
     }
+    let resources = status
+        .resources
+        .as_ref()
+        .and_then(|r| r.linux.as_ref())
+        .map(|linux| Reported {
+            cpu_request: shares_to_milli_cpu(linux.cpu_shares),
+            cpu_limit: quota_to_milli_cpu(linux.cpu_quota, linux.cpu_period),
+            memory_limit: linux.memory_limit_in_bytes.max(0),
+        });
     ContainerRecord {
+        resources,
         name: status
             .labels
             .get(CONTAINER_NAME_LABEL)

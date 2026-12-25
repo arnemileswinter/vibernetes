@@ -8,6 +8,7 @@ use std::time::Duration;
 use k8s_openapi::api::core::v1::{Pod, PodStatus};
 use tokio::sync::{Notify, watch};
 
+use super::actions;
 use super::admission::Rejection;
 use super::generate::pod_log_dir;
 use super::probe::ProbeManager;
@@ -215,7 +216,8 @@ impl<R: Runtime> Worker<R> {
     async fn step(&mut self, update: &PodUpdate) -> Next {
         let shared = self.shared.clone();
         let syncer = &shared.syncer;
-        let pod = update.pod();
+        // The pod runs with what it is granted, whatever it asks for meanwhile.
+        let pod = &syncer.allocations.allocated_pod(update.pod());
         let pod_uid = uid(pod);
         let Ok(mut runtime) = runtime_pod::fetch(&*syncer.runtime, pod_uid).await else {
             return Next::Wait(RETRY);
@@ -354,6 +356,7 @@ impl<R: Runtime> Worker<R> {
                 .failed
                 .as_ref()
                 .map(|(reason, message)| (reason.as_str(), message.as_str())),
+            allocations: Some(&syncer.allocations),
         });
         status::finalize(
             &mut status,

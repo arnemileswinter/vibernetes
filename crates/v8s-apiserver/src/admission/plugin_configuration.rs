@@ -228,7 +228,7 @@ plugins:
         let missing = read.take("EventRateLimit", Ok).unwrap_err().to_string();
         assert!(missing.contains("/etc/v8s/limits.yaml"), "{missing}");
         let missing = read.take("ResourceQuota", Ok).unwrap_err().to_string();
-        assert!(missing.contains("\"/abs/quota.yaml\""), "{missing}");
+        assert!(missing.contains("from /abs/quota.yaml: "), "{missing}");
         assert_eq!(read.take("Priority", Ok).unwrap(), None);
         assert_eq!(read.remaining().collect::<Vec<_>>(), ["PodSecurity"]);
         let refused = read

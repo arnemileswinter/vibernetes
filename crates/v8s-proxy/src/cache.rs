@@ -5,9 +5,11 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use serde::Deserialize;
 use v8s_api::client::Object;
+use v8s_api::contain::Panicked;
 
 use crate::ruleset::{Cidr, Family, Protocol};
 
@@ -106,7 +108,7 @@ pub struct Node {
     pub addresses: Box<[IpAddr]>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct State {
     pub services: BTreeMap<ServiceName, Service>,
     /// Keyed by the slice's own namespace and name.
@@ -345,6 +347,17 @@ fn cluster_ips(spec: &RawServiceSpec<'_>) -> Box<[IpAddr]> {
     out.into()
 }
 
+/// What `read` makes of `object`. One that panics it is as good as undecodable, and the
+/// others are read.
+fn readable<T>(object: &Object, read: impl FnOnce() -> Option<T>) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(read)).unwrap_or_else(|panic| {
+        let error = Panicked::from(panic);
+        let (kind, namespace) = (&*object.meta.kind, &*object.meta.namespace);
+        tracing::error!(kind, namespace, name = &*object.meta.name, %error, "not readable");
+        None
+    })
+}
+
 /// `None` for services without a dataplane: headless, ExternalName, or undecodable.
 fn service(object: &Object) -> Option<Service> {
     let raw: RawService<'_> = serde_json::from_slice(&object.bytes).ok()?;
@@ -510,6 +523,10 @@ fn upsert<K: Ord, V: PartialEq>(map: &mut BTreeMap<K, V>, key: K, value: Option<
 }
 
 fn node(object: &Object) -> Node {
+    readable(object, || Some(decoded_node(object))).unwrap_or_default()
+}
+
+fn decoded_node(object: &Object) -> Node {
     let raw: RawNode<'_> = serde_json::from_slice(&object.bytes).unwrap_or_default();
     let spec = raw.spec.unwrap_or_default();
     let mut pod_cidrs = cidrs(spec.pod_cidrs);
@@ -566,21 +583,21 @@ impl State {
     }
 
     fn slice(&self, object: &Object) -> Option<Slice> {
-        slice(object, &self.node_name, |family| {
-            self.families.contains(&family)
-        })
+        let served = |family| self.families.contains(&family);
+        readable(object, || slice(object, &self.node_name, served))
     }
 
     pub fn replace_services(&mut self, objects: &[Object]) -> bool {
         let items = objects
             .iter()
-            .filter_map(|object| Some((object_name(object), service(object)?)))
+            .filter_map(|object| Some((object_name(object), readable(object, || service(object))?)))
             .collect();
         replace(&mut self.services, items)
     }
 
     pub fn apply_service(&mut self, object: &Object) -> bool {
-        upsert(&mut self.services, object_name(object), service(object))
+        let service = readable(object, || service(object));
+        upsert(&mut self.services, object_name(object), service)
     }
 
     pub fn delete_service(&mut self, object: &Object) -> bool {
@@ -667,5 +684,22 @@ impl State {
 
     pub fn delete_service_cidr(&mut self, object: &Object) -> bool {
         self.service_cidrs.remove(&object.meta.name).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{NODE, node};
+
+    #[test]
+    fn an_object_that_panics_its_reader_counts_as_undecodable() {
+        let object = node(&[], None);
+        assert_eq!(readable(&object, || Some(1)), Some(1));
+        let read = readable(&object, || {
+            assert_ne!(&*object.meta.name, NODE, "it breaks its reader");
+            Some(1)
+        });
+        assert_eq!(read, None);
     }
 }

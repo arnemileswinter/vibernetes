@@ -18,6 +18,8 @@ pub struct Kernel {
     pub scripts: Vec<String>,
     /// Transactions to refuse before accepting again.
     pub failures: usize,
+    /// The next transaction is accepted and then panics who sent it.
+    pub panics: bool,
     /// The number of each table: none is used twice.
     pub handles: BTreeMap<Family, u64>,
     pub last_handle: u64,
@@ -283,7 +285,11 @@ impl Nft for FakeNft {
         mark: u32,
         ops: &'a [Op<'a>],
     ) -> BoxFuture<'a, Result<(), NftError>> {
-        let result = self.0.lock().unwrap().run(family, mark, ops);
+        let mut kernel = self.0.lock().unwrap();
+        let result = kernel.run(family, mark, ops);
+        let panics = std::mem::take(&mut kernel.panics);
+        drop(kernel);
+        assert!(!panics, "it breaks its sender");
         Box::pin(async move { result.map_err(NftError::Rejected) })
     }
 }

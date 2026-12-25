@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use v8s_api::client::{Client, ListWatch, ListWatchEvent, ListWatchOptions, Object, WriteOptions};
+use v8s_api::contain::contained;
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::time::MicroTime;
 
@@ -431,6 +432,16 @@ impl Proxy {
         ok
     }
 
+    /// After a sync that broke off anywhere: nobody knows what the tables hold, so they
+    /// are read and rewritten in place next.
+    fn start_over(&mut self) {
+        for family in &mut self.families {
+            family.applied = None;
+            family.adopt = true;
+            self.status.failed(family.dataplane.family);
+        }
+    }
+
     async fn write(&mut self) -> bool {
         let start = Instant::now();
         let mut ok = true;
@@ -772,7 +783,11 @@ pub(crate) async fn run_with(
             }
             () = tokio::time::sleep_until(due), if initialized => {
                 pending = false;
-                let ok = proxy.sync().await;
+                let ok = contained(proxy.sync()).await.unwrap_or_else(|error| {
+                    tracing::error!(%error, "sync failed");
+                    proxy.start_over();
+                    false
+                });
                 let finished = Instant::now();
                 not_before = finished + config.min_sync_period;
                 if ok {

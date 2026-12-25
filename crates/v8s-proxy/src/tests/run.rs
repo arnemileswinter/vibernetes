@@ -509,6 +509,26 @@ async fn failures_escalate_from_differences_to_rewrite_to_replacement() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_sync_that_panics_is_followed_by_a_rewrite_in_place() {
+    let harness = Harness::start(&[svc(json!({})), eps(&["10.180.0.1"])]).await;
+    settle().await;
+
+    harness.kernel.lock().unwrap().panics = true;
+    harness.update(&eps(&["10.180.0.2"])).await;
+    settle().await;
+    let broken_off = harness.scripts().len();
+    harness.update(&eps(&["10.180.0.3"])).await;
+    settle().await;
+    let scripts = harness.scripts();
+    assert!(scripts.len() > broken_off);
+    let rewritten = scripts[broken_off].as_str();
+    assert!(rewritten.starts_with("add table ip v8s-proxy\nadd chain"));
+    harness.flows(&[("current", POD, "172.30.0.41", 80, "10.180.0.3:80", false)]);
+    assert!(harness.status.health().healthy);
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_flushed_chain_is_back_after_five_minutes() {
     let harness = Harness::start(&[svc(json!({})), eps(&["10.180.0.1"])]).await;
     settle().await;

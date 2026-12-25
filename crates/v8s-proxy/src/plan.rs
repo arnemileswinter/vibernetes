@@ -1,8 +1,12 @@
 //! From cached API state to the desired table of one address family. Pure: the same state
 //! always gives the same plan.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use v8s_api::contain::Panicked;
 
 use crate::cache::{Service, ServiceName, ServicePort, Slice, State};
 use crate::conntrack::Frontends;
@@ -818,6 +822,33 @@ impl Builder<'_> {
 /// The table `dataplane.family` should have for `state`.
 #[must_use]
 pub fn plan(dataplane: &Dataplane, state: &State) -> Plan {
+    plan_by(add_service, dataplane, state)
+}
+
+/// Adds what one service needs to the table being planned.
+type AddService = fn(&mut Builder<'_>, &ServiceName, &Service, &[&Slice]);
+
+/// As [`plan`], with each service added by `add`. A service that panics it is left out as
+/// if there were none of its name, and the others are planned afresh: it may have left
+/// half of its rules behind.
+fn plan_by(add: AddService, dataplane: &Dataplane, state: &State) -> Plan {
+    let mut state = Cow::Borrowed(state);
+    loop {
+        let (name, error) = match try_plan(add, dataplane, &state) {
+            Ok(plan) => return plan,
+            Err(broken) => broken,
+        };
+        let (namespace, service) = (&*name.namespace, &*name.name);
+        tracing::error!(namespace, service, %error, "the service is not programmed");
+        state.to_mut().services.remove(&name);
+    }
+}
+
+fn try_plan(
+    add: AddService,
+    dataplane: &Dataplane,
+    state: &State,
+) -> Result<Plan, (ServiceName, Panicked)> {
     let family = dataplane.family;
     let local = state
         .node
@@ -854,41 +885,95 @@ pub fn plan(dataplane: &Dataplane, state: &State) -> Plan {
     }
 
     for (name, service) in &state.services {
-        let Some(cluster_ip) = service.cluster_ip(family) else {
+        let slices = slices.get(name).map(Vec::as_slice).unwrap_or_default();
+        let adding = AssertUnwindSafe(|| add(&mut builder, name, service, slices));
+        catch_unwind(adding).map_err(|panic| (name.clone(), Panicked::from(panic)))?;
+    }
+    Ok(builder.plan)
+}
+
+fn add_service(
+    builder: &mut Builder<'_>,
+    name: &ServiceName,
+    service: &Service,
+    slices: &[&Slice],
+) {
+    let Some(cluster_ip) = service.cluster_ip(builder.dataplane.family) else {
+        return;
+    };
+    let health_check_port = builder.unless_own(name, service.health_check_node_port);
+    if health_check_port != 0 {
+        let local_ready: BTreeSet<IpAddr> = slices
+            .iter()
+            .flat_map(|slice| slice.endpoints.iter())
+            .filter(|endpoint| endpoint.ready && endpoint.local)
+            .map(|endpoint| endpoint.ip)
+            .collect();
+        builder.plan.health_checks.insert(
+            name.clone(),
+            HealthCheck {
+                port: health_check_port,
+                local_endpoints: local_ready.len(),
+            },
+        );
+    }
+    for port in &service.ports {
+        let Some(names) = PortNames::new(name, port) else {
+            tracing::warn!(
+                namespace = &*name.namespace,
+                service = &*name.name,
+                port = &*port.name,
+                "service port has a name the dataplane cannot carry; not programmed"
+            );
             continue;
         };
-        let service_slices = slices.get(name).map(Vec::as_slice).unwrap_or_default();
-        let health_check_port = builder.unless_own(name, service.health_check_node_port);
-        if health_check_port != 0 {
-            let local_ready: BTreeSet<IpAddr> = service_slices
-                .iter()
-                .flat_map(|slice| slice.endpoints.iter())
-                .filter(|endpoint| endpoint.ready && endpoint.local)
-                .map(|endpoint| endpoint.ip)
-                .collect();
-            builder.plan.health_checks.insert(
-                name.clone(),
-                HealthCheck {
-                    port: health_check_port,
-                    local_endpoints: local_ready.len(),
-                },
-            );
-        }
-        for port in &service.ports {
-            let Some(names) = PortNames::new(name, port) else {
-                tracing::warn!(
-                    namespace = &*name.namespace,
-                    service = &*name.name,
-                    port = &*port.name,
-                    "service port has a name the dataplane cannot carry; not programmed"
-                );
-                continue;
-            };
-            let endpoints = endpoints::of_port(service_slices, &port.name, port.protocol);
-            builder.plan.service_ports += 1;
-            builder.plan.endpoints += endpoints.len();
-            builder.service_port(name, &names, service, port, cluster_ip, &endpoints);
-        }
+        let endpoints = endpoints::of_port(slices, &port.name, port.protocol);
+        builder.plan.service_ports += 1;
+        builder.plan.endpoints += endpoints.len();
+        builder.service_port(name, &names, service, port, cluster_ip, &endpoints);
     }
-    builder.plan
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::tests::{Fixture, endpoint, service, slice, tcp};
+
+    fn breaking(
+        builder: &mut Builder<'_>,
+        name: &ServiceName,
+        service: &Service,
+        slices: &[&Slice],
+    ) {
+        add_service(builder, name, service, slices);
+        assert!(!name.name.starts_with("broken"), "it breaks its planning");
+    }
+
+    #[test]
+    fn a_service_that_panics_its_planning_is_left_out_whole_and_alone() {
+        let mut fixture = Fixture::new();
+        let mut expected = None;
+        for (name, ip) in [
+            ("a", "172.30.0.1"),
+            ("z", "172.30.0.4"),
+            ("broken-1", "172.30.0.2"),
+            ("broken-2", "172.30.0.3"),
+        ] {
+            if name == "broken-1" {
+                expected = Some(plan(&fixture.dataplane, &fixture.state));
+            }
+            let spec = json!({"type": "ClusterIP", "clusterIP": ip, "ports": [tcp("p", 80, 0)]});
+            let endpoints = json!([endpoint("10.180.0.1", "other")]);
+            let state = &mut fixture.state;
+            assert!(state.apply_service(&service("ns", name, spec, &[])));
+            assert!(state.apply_slice(&slice("ns", name, "p", 80, endpoints)));
+        }
+        let planned = plan_by(breaking, &fixture.dataplane, &fixture.state);
+        let expected = expected.unwrap();
+        assert_eq!(planned.service_ports, 2);
+        assert_eq!(planned.endpoints, 2);
+        assert_eq!(planned.ruleset, expected.ruleset);
+    }
 }

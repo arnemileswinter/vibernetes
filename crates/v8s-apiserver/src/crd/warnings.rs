@@ -75,6 +75,16 @@ fn doubts(definition: &Value) -> BTreeSet<String> {
             visit(schema, &mut see);
         }
     }
+    let reviews = definition
+        .pointer("/spec/conversion/webhook/conversionReviewVersions")
+        .and_then(Value::as_array);
+    if reviews.is_some_and(|versions| !versions.iter().any(|version| version == "v1")) {
+        found.insert(
+            "spec.conversion.webhook.conversionReviewVersions: does not include v1, the only \
+             version webhooks are called with"
+                .to_owned(),
+        );
+    }
     found
 }
 
@@ -174,6 +184,19 @@ mod tests {
         ] {
             assert_eq!(of_definition(&definition(properties), None), warnings);
         }
+    }
+
+    #[test]
+    fn a_conversion_webhook_should_list_v1() {
+        let listing = |versions: Value| {
+            json!({"spec": {"conversion": {"strategy": "Webhook", "webhook": {
+                "conversionReviewVersions": versions}}}})
+        };
+        let old = listing(json!(["v1beta1"]));
+        let warnings = of_definition(&old, None);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("does not include v1"));
+        assert!(of_definition(&listing(json!(["v1beta1", "v1"])), None).is_empty());
     }
 
     /// The cases of upstream's `TestWarningsOnUpdate` (v1.38).

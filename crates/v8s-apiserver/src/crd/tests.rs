@@ -147,28 +147,19 @@ fn conversion_webhook_configuration() {
         ],
     );
     expect(
-        &webhook(|c| c["webhook"]["conversionReviewVersions"] = json!(["invalid-version"])),
-        vec![(Invalid, "spec.conversion.conversionReviewVersions")],
+        &webhook(|c| c["webhook"]["conversionReviewVersions"] = json!([])),
+        vec![(Required, "spec.conversion.conversionReviewVersions")],
     );
     expect(
         &webhook(|c| c["webhook"]["conversionReviewVersions"] = json!(["0v"])),
-        vec![
-            (Invalid, "spec.conversion.conversionReviewVersions[0]"),
-            (Invalid, "spec.conversion.conversionReviewVersions"),
-        ],
+        vec![(Invalid, "spec.conversion.conversionReviewVersions[0]")],
     );
     expect(
         &webhook(|c| c["webhook"]["conversionReviewVersions"] = json!(["invalid-version", "v1"])),
         vec![],
     );
-    let old = webhook(|c| c["webhook"]["conversionReviewVersions"] = json!(["v1beta1"]));
     expect(
-        &old,
-        vec![(Invalid, "spec.conversion.conversionReviewVersions")],
-    );
-    assert_eq!(update_errors(&old, &old).len(), 1);
-    expect(
-        &webhook(|c| c["webhook"]["conversionReviewVersions"] = json!(["v1beta1", "v1"])),
+        &webhook(|c| c["webhook"]["conversionReviewVersions"] = json!(["v1beta1", "v1beta2"])),
         vec![],
     );
     expect(

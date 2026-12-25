@@ -75,9 +75,6 @@ fn build(
     let conversion: types::Conversion =
         serde_json::from_value(conversion.clone()).map_err(|e| e.to_string())?;
     let webhook = conversion.webhook.unwrap_or_default();
-    if !webhook.conversion_review_versions.iter().any(|v| v == "v1") {
-        return Err("the webhook accepts no ConversionReview version this server sends: v1".into());
-    }
     let config = webhook.client_config.unwrap_or_default();
     let bundle = STANDARD
         .decode(config.ca_bundle.as_deref().unwrap_or_default())
@@ -194,13 +191,13 @@ impl Webhook {
             return Err(format!("the server answered {status}"));
         }
         let review: Value = serde_json::from_slice(&body)
-            .map_err(|e| format!("the response is not a ConversionReview: {e}"))?;
+            .map_err(|e| format!("the response is not a ConversionReview, v1 is required: {e}"))?;
         let named = |field: &str| review[field].as_str().unwrap_or_default();
         let (api_version, kind) = (named("apiVersion"), named("kind"));
         if api_version != REVIEW_API_VERSION || kind != REVIEW_KIND {
             return Err(format!(
-                "expected webhook response of {REVIEW_API_VERSION}, Kind={REVIEW_KIND}, got \
-                 {api_version}, Kind={kind}"
+                "v1 is required: expected webhook response of {REVIEW_API_VERSION}, \
+                 Kind={REVIEW_KIND}, got {api_version}, Kind={kind}"
             ));
         }
         let Some(response) = review.get("response").filter(|r| r.is_object()) else {
@@ -520,10 +517,26 @@ mod tests {
             assert_eq!(refused.code, 500);
             assert!(refused.message.contains(problem), "{}", refused.message);
         }
+    }
 
-        let mut old = by_url(addr, "/convert", &bundle);
-        old["webhook"]["conversionReviewVersions"] = json!(["v1beta1"]);
-        let refused = convert(&old, nowhere()).await.unwrap_err();
-        assert!(refused.message.contains("v1"), "{}", refused.message);
+    #[tokio::test]
+    async fn a_webhook_that_does_not_list_v1_is_called_with_it() {
+        let (issuer, bundle) = authority();
+        let (addr, reviews) = serve(&issuer, "hook.gears.svc").await;
+        let listing = |path: &str| {
+            let mut conversion = by_url(addr, path, &bundle);
+            conversion["webhook"]["conversionReviewVersions"] = json!(["v1beta1", "v1beta2"]);
+            conversion
+        };
+        let converted = convert(&listing("/convert"), nowhere()).await.unwrap();
+        assert_eq!(converted.len(), 2);
+        assert_eq!(reviews.lock().unwrap()[0]["apiVersion"], REVIEW_API_VERSION);
+
+        let refused = convert(&listing("/other-version"), nowhere()).await;
+        let message = refused.unwrap_err().message;
+        assert!(
+            message.contains("conversion webhook for gears.example.com failed: v1 is required"),
+            "{message}"
+        );
     }
 }

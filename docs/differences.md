@@ -56,8 +56,9 @@ meets that is not as in a kubeadm cluster:
   on. Groups that have only such versions (`internal.apiserver.k8s.io`,
   `lifecycle.k8s.io`) are absent.
 - `componentstatuses` (`kubectl get cs`), deprecated upstream, is not served.
-- Admission and conversion webhooks are called with `v1` reviews only:
-  `admissionReviewVersions` and `conversionReviewVersions` have to include `v1`.
+- Admission and conversion webhooks are called with `v1` reviews only.
+  `admissionReviewVersions` has to include `v1`; a CustomResourceDefinition whose
+  `conversionReviewVersions` lack it gets a warning, and its webhook a `v1` review.
 - Authentication and authorization webhooks are asked in `v1` only: there is no
   `--authentication-token-webhook-version` (upstream's default is `v1beta1`),
   and `subjectAccessReviewVersion` has to be `v1`.

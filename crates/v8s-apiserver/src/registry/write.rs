@@ -251,22 +251,24 @@ fn spec_differs(a: &Value, b: &Value) -> bool {
 const STATUS_KEPT_META: [&str; 4] = ["labels", "annotations", "finalizers", "ownerReferences"];
 
 /// The built-in kinds whose status is written by another party than their spec, as
-/// group and resource.
-const STATUS_KEEPS_META: [(&str, &str); 7] = [
+/// group and resource. ServiceCIDR is one more; its strategy sees to it.
+const STATUS_KEEPS_META: [(&str, &str); 10] = [
     ("admissionregistration.k8s.io", "validatingadmissionpolicies"),
+    ("apiregistration.k8s.io", "apiservices"),
     ("certificates.k8s.io", "podcertificaterequests"),
-    ("networking.k8s.io", "servicecidrs"),
+    ("flowcontrol.apiserver.k8s.io", "flowschemas"),
+    ("flowcontrol.apiserver.k8s.io", "prioritylevelconfigurations"),
     ("resource.k8s.io", "devicetaintrules"),
     ("resource.k8s.io", "resourceclaims"),
+    ("storage.k8s.io", "csinodes"),
     ("storage.k8s.io", "volumeattachments"),
     ("storagemigration.k8s.io", "storageversionmigrations"),
 ];
 
 /// Whether a write of the status leaves labels, annotations, finalizers and owners
 /// as they are: for every custom resource and the built-in kinds upstream does so for.
-fn status_keeps_meta(info: &ResourceInfo) -> bool {
-    let (group, resource) = (info.gvr.group.as_str(), info.gvr.resource.as_str());
-    info.is_custom() || STATUS_KEEPS_META.contains(&(group, resource))
+fn status_keeps_meta(custom: bool, group: &str, resource: &str) -> bool {
+    custom || STATUS_KEEPS_META.contains(&(group, resource))
 }
 
 fn keep_only(object: &mut Value, old: &Value, writable: &[&str]) {
@@ -785,7 +787,9 @@ impl Registry {
                     None => {}
                     Some("status") if info.has_status() => {
                         keep_only(&mut object, &old, &["metadata", "status"]);
-                        if status_keeps_meta(info) {
+                        let gvr = &info.gvr;
+                        let custom = info.is_custom();
+                        if status_keeps_meta(custom, gvr.group.as_str(), gvr.resource.as_str()) {
                             for field in STATUS_KEPT_META {
                                 copy_meta(&mut object, &old, field);
                             }
@@ -948,5 +952,44 @@ impl Registry {
             }
         }
         Err(conflict(&resource, name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use v8s_api::schema::Tables;
+
+    use super::*;
+
+    #[test]
+    fn a_status_write_keeps_the_metadata_of_the_kinds_upstream_keeps_it_for() {
+        for (group, resource) in STATUS_KEEPS_META {
+            assert!(status_keeps_meta(false, group, resource));
+            let status = format!("{resource}/status");
+            let mut has_status = false;
+            for served in Tables::builtin().groups() {
+                if served.name() != group {
+                    continue;
+                }
+                for version in served.versions() {
+                    for found in version.resources() {
+                        if found.name() == resource {
+                            has_status |= found.subresources().any(|sub| sub.name() == status);
+                        }
+                    }
+                }
+            }
+            assert!(has_status, "{group}/{resource} has no status to write");
+        }
+        assert!(status_keeps_meta(true, "example.com", "widgets"));
+        for (group, resource) in [
+            ("", "pods"),
+            ("", "nodes"),
+            ("apps", "deployments"),
+            ("batch", "jobs"),
+            ("apiextensions.k8s.io", "customresourcedefinitions"),
+        ] {
+            assert!(!status_keeps_meta(false, group, resource), "{resource}");
+        }
     }
 }

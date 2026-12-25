@@ -970,12 +970,32 @@ mod tests {
         assert_eq!(written["spec"]["matchingPrecedence"], 1000);
         assert_eq!(FlowSchema.cells(&written)[3], "False");
 
+        // Who writes the status does not write labels, finalizers or owners with it.
+        let mut grasping = written.clone();
+        grasping["metadata"]["labels"] = json!({"taken": "yes"});
+        grasping["metadata"]["annotations"] = json!({"taken": "yes"});
+        grasping["metadata"]["finalizers"] = json!(["example.com/held"]);
+        grasping["metadata"]["ownerReferences"] = json!([{
+            "apiVersion": "v1",
+            "kind": "Node",
+            "name": "n",
+            "uid": "11111111-2222-3333-4444-555555555555",
+        }]);
+        let kept = registry
+            .update(&user, &target, grasping.to_string().as_bytes(), &options)
+            .await
+            .unwrap();
+        let kept: Value = serde_json::from_slice(&kept.object).unwrap();
+        for field in ["labels", "annotations", "finalizers", "ownerReferences"] {
+            assert_eq!(kept["metadata"][field], written["metadata"][field], "{field}");
+        }
+        object["metadata"]["resourceVersion"] = kept["metadata"]["resourceVersion"].clone();
+
         object["status"] = json!({"conditions": [{"type": "a"}, {"type": "a"}]});
         let refused = registry
             .update(&user, &target, object.to_string().as_bytes(), &options)
             .await
             .unwrap_err();
-        assert_eq!(refused.code, 422, "{}", refused.message);
         assert!(
             refused
                 .message

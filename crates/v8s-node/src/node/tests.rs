@@ -128,7 +128,7 @@ async fn registers_with_labels_capacity_and_conditions() {
     // 1014532Ki - 50Mi reserved - 100Mi eviction threshold.
     assert_eq!(allocatable["memory"].0, "860932Ki");
     // 16Gi - 1Gi reserved - the tenth the eviction threshold keeps free.
-    assert_eq!(allocatable["ephemeral-storage"].0, "14388140442");
+    assert_eq!(allocatable["ephemeral-storage"].0, "15247133901");
     let addresses = status.addresses.as_ref().unwrap();
     assert_eq!(addresses[0].type_, "InternalIP");
     assert_eq!(addresses[0].address, "192.168.1.7");

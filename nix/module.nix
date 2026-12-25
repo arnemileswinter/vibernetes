@@ -241,6 +241,16 @@ in
       '';
     };
 
+    resolvConf = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        The resolver configuration pods inherit. By default the first of
+        /etc/resolv.conf and /run/systemd/resolve/resolv.conf that names no
+        resolver on the machine itself.
+      '';
+    };
+
     failSwapOn = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -527,6 +537,7 @@ in
             ++ flag "server" cfg.serverUrl
             ++ flag "ca-cert-hash" cfg.caCertHash
           )
+          ++ flag "resolv-conf" cfg.resolvConf
           ++ lib.optional cfg.failSwapOn "--fail-swap-on=true"
           ++ lib.optional (cfg.swapBehavior != "NoSwap") "--swap-behavior=${cfg.swapBehavior}"
           ++ cfg.extraFlags

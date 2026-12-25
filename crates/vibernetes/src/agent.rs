@@ -48,6 +48,9 @@ usage: vibernetes agent [flags]
                              repeatable, one per address family
   --wireguard-port=<port>    UDP port of the node-to-node mesh (default 51820)
   --mtu=<bytes>              MTU of the pod network (default: derived from the uplink)
+  --resolv-conf=<file>       resolver configuration pods inherit (default: the first
+                             of /etc/resolv.conf and /run/systemd/resolve/resolv.conf
+                             that names no resolver on the machine itself)
   --fail-swap-on=<bool>      do not start on a machine with swap on (default false:
                              start, and warn)
   --swap-behavior=<name>     what pods get of the machine's swap: NoSwap (default) or
@@ -82,6 +85,7 @@ struct Options {
     cluster_cidrs: Vec<Cidr>,
     wireguard_port: Option<u16>,
     mtu: Option<u32>,
+    resolv_conf: Option<PathBuf>,
     fail_swap_on: Option<bool>,
     swap_behavior: Option<v8s_node::SwapBehavior>,
     log_level: Option<String>,
@@ -123,6 +127,7 @@ impl Options {
                 "cluster-cidr" => options.cluster_cidrs.push(flag.parse()?),
                 "wireguard-port" => options.wireguard_port = Some(flag.parse()?),
                 "mtu" => options.mtu = Some(flag.parse()?),
+                "resolv-conf" => options.resolv_conf = Some(flag.value()?.into()),
                 "fail-swap-on" => options.fail_swap_on = Some(flag.parse()?),
                 "swap-behavior" => options.swap_behavior = Some(flag.parse()?),
                 "log-level" => options.log_level = Some(flag.value()?),
@@ -261,6 +266,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             mtu: options.mtu,
             fail_swap_on: options.fail_swap_on.unwrap_or(false),
             swap_behavior: options.swap_behavior.unwrap_or_default(),
+            resolv_conf: options.resolv_conf,
             cluster_dns: options.cluster_dns.map(|address| cluster_dns::Settings {
                 address,
                 domain: options

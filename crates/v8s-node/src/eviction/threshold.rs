@@ -176,9 +176,17 @@ impl Default for EvictionConfig {
         Self {
             thresholds: vec![
                 Threshold::hard(Signal::MemoryAvailable, Amount::Absolute(100 * 1024 * 1024)),
-                Threshold::hard(Signal::NodeFsAvailable, Amount::percent(10)),
+                // Small disks: little is held back, and once evicting, enough is freed
+                // not to be back at once.
+                Threshold {
+                    min_reclaim: Some(Amount::percent(10)),
+                    ..Threshold::hard(Signal::NodeFsAvailable, Amount::percent(5))
+                },
                 Threshold::hard(Signal::NodeFsInodesFree, Amount::percent(5)),
-                Threshold::hard(Signal::ImageFsAvailable, Amount::percent(15)),
+                Threshold {
+                    min_reclaim: Some(Amount::percent(10)),
+                    ..Threshold::hard(Signal::ImageFsAvailable, Amount::percent(5))
+                },
                 Threshold::hard(Signal::ImageFsInodesFree, Amount::percent(5)),
             ],
             pressure_transition_period: Duration::from_secs(300),

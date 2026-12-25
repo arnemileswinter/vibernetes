@@ -81,6 +81,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `disableCoredns`, `corednsImage` | server | `--disable-coredns`, `--coredns-image` |
 | `nodePortRange` | both | `--service-node-port-range` on a server; firewall |
 | `openFirewall`, `controlPlanePeers`, `podHostPorts` | both | firewall, below |
+| `resolvConf` | both | `--resolv-conf`; default: the first of `/etc/resolv.conf` and `/run/systemd/resolve/resolv.conf` that names no resolver on the machine itself; none found is a warning in the log and in the node's Ready condition, and no public resolver is put in its place |
 | `failSwapOn` | both | `--fail-swap-on`; refuse to start on a machine with swap on (default: start and warn) |
 | `swapBehavior` | both | `--swap-behavior`; `NoSwap` (default) keeps the machine's swap from pods, `LimitedSwap` shares it among burstable pods |
 | `extraFlags` | both | further flags, appended; `extraArgs` is its former name and still accepted |

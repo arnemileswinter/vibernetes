@@ -434,7 +434,7 @@ fn defaults_and_what_they_reserve() {
         config.hard_reservation(Signal::MemoryAvailable, GI),
         100 * MI
     );
-    assert_eq!(config.hard_reservation(Signal::NodeFsAvailable, 1000), 100);
+    assert_eq!(config.hard_reservation(Signal::NodeFsAvailable, 1000), 50);
     assert_eq!(config.hard_reservation(Signal::PidAvailable, 1000), 0);
     let effective = config.effective_thresholds();
     assert_eq!(effective.len(), 6);

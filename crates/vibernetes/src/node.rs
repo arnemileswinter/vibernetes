@@ -61,6 +61,9 @@ pub struct Options {
     pub max_parallel_image_pulls: Option<u32>,
     /// Whether the kubelet API serves the files of `/var/log`.
     pub enable_system_log_handler: bool,
+    /// The resolver configuration pods inherit; without it the node looks for one
+    /// that names resolvers pods can reach.
+    pub resolv_conf: Option<PathBuf>,
 }
 
 /// The identity of the node's own API.
@@ -155,6 +158,22 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
             config.cluster_domain = dns.domain;
         }
         None => warn!("the cluster publishes no DNS settings; pods resolve as the node does"),
+    }
+    match options
+        .resolv_conf
+        .or_else(|| v8s_node::resolv_conf::locate(std::path::Path::new("/")))
+    {
+        Some(path) => config.resolv_conf = path,
+        None => {
+            let warning = "No resolver configuration with resolvers that pods can reach was \
+                           found on this machine (/etc/resolv.conf, \
+                           /run/systemd/resolve/resolv.conf): pods with the Default DNS \
+                           policy, cluster DNS among them, cannot resolve outside names. \
+                           Name one with --resolv-conf.";
+            tracing::error!("{warning}");
+            config.resolv_conf = PathBuf::new();
+            config.resolver_warning = Some(warning.to_owned());
+        }
     }
     config.fail_swap_on = options.fail_swap_on;
     config.swap_behavior = options.swap_behavior;

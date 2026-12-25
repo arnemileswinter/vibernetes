@@ -88,6 +88,10 @@ usage: vibernetes server [flags]
   --node-name=<name>                name of the node this machine is (default: the host
                                     name)
   --cri-socket=<path>               socket of the container runtime
+  --resolv-conf=<file>              resolver configuration pods inherit (default: the
+                                    first of /etc/resolv.conf and
+                                    /run/systemd/resolve/resolv.conf that names no
+                                    resolver on the machine itself)
   --fail-swap-on=<bool>             as a node, do not start on a machine with swap on
                                     (default false: start, and warn)
   --swap-behavior=<name>            what pods get of the machine's swap: NoSwap
@@ -157,6 +161,7 @@ struct Options {
     enable_system_log_handler: bool,
     serialize_image_pulls: Option<bool>,
     max_parallel_image_pulls: Option<u32>,
+    resolv_conf: Option<PathBuf>,
     disable_agent: bool,
     service_cidr: Option<Cidr>,
     cluster_cidr: Option<Cidr>,
@@ -197,6 +202,7 @@ impl Options {
             enable_system_log_handler: false,
             serialize_image_pulls: None,
             max_parallel_image_pulls: None,
+            resolv_conf: None,
             disable_agent: false,
             service_cidr: None,
             cluster_cidr: None,
@@ -227,6 +233,7 @@ impl Options {
                 "token-file" => options.token_file = Some(flag.value()?.into()),
                 "node-name" => options.node_name = Some(flag.value()?),
                 "cri-socket" => options.cri_socket = flag.value()?.into(),
+                "resolv-conf" => options.resolv_conf = Some(flag.value()?.into()),
                 "fail-swap-on" => options.fail_swap_on = flag.parse()?,
                 "swap-behavior" => options.swap_behavior = flag.parse()?,
                 "pod-manifest-path" => options.pod_manifest_path = Some(flag.value()?.into()),
@@ -434,6 +441,7 @@ async fn own_node(
             mtu: None,
             fail_swap_on: options.fail_swap_on,
             swap_behavior: options.swap_behavior,
+            resolv_conf: options.resolv_conf.clone(),
             cluster_dns: Some(dns),
             kubelet_serving: Some(node::KubeletServing {
                 certificate: file.clone(),

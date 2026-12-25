@@ -15,6 +15,7 @@ mod log_rotation;
 pub mod metrics;
 pub mod network;
 pub mod node;
+pub mod resolv_conf;
 mod pod;
 mod pods_cgroup;
 mod shutdown;

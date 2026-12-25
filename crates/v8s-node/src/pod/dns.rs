@@ -198,7 +198,7 @@ fn usable_in_pod(nameserver: &str) -> bool {
     nameserver.parse::<IpAddr>().is_ok()
 }
 
-fn parse_resolv_conf(bytes: &[u8]) -> Result<DnsConfig, ResolvConfError> {
+pub(crate) fn parse_resolv_conf(bytes: &[u8]) -> Result<DnsConfig, ResolvConfError> {
     if bytes.len() > MAX_RESOLV_CONF_LENGTH {
         return Err(ResolvConfError::TooLarge);
     }

@@ -14,14 +14,9 @@ use crate::request_info::RequestInfo;
 
 /// The kubelet's port when the Node object names none.
 const KUBELET_PORT: u16 = 10250;
-/// Node address types in the order they are tried.
-const ADDRESS_TYPES: [&str; 5] = [
-    "InternalIP",
-    "Hostname",
-    "InternalDNS",
-    "ExternalIP",
-    "ExternalDNS",
-];
+/// Node address types in the order they are tried. Addresses come before names, and
+/// DNS names are left out: reaching a kubelet must not hang on a resolver.
+const ADDRESS_TYPES: [&str; 3] = ["InternalIP", "ExternalIP", "Hostname"];
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The stored objects locations are derived from.

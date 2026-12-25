@@ -415,7 +415,10 @@ impl<R: Runtime> NodeLifecycle<R> {
                 type_: "Ready".to_owned(),
                 status: "True".to_owned(),
                 reason: Some("KubeletReady".to_owned()),
-                message: Some("kubelet is posting ready status".to_owned()),
+                message: Some(match &self.config.resolver_warning {
+                    None => "kubelet is posting ready status".to_owned(),
+                    Some(warning) => format!("kubelet is posting ready status. {warning}"),
+                }),
                 ..NodeCondition::default()
             }
         } else {

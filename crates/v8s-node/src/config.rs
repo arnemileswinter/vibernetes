@@ -42,6 +42,9 @@ pub struct Config {
     pub cluster_domain: String,
     /// The node's resolver configuration, inherited by pods with the `Default` DNS policy.
     pub resolv_conf: PathBuf,
+    /// What is wrong with the node's resolver configuration, if anything; said in the
+    /// node's Ready condition.
+    pub resolver_warning: Option<String>,
     pub max_pods: u32,
     pub system_reserved: Reserved,
     pub kube_reserved: Reserved,
@@ -114,6 +117,7 @@ impl Config {
             cluster_dns: Vec::new(),
             cluster_domain: "cluster.local".to_owned(),
             resolv_conf: PathBuf::from("/etc/resolv.conf"),
+            resolver_warning: None,
             max_pods: 110,
             system_reserved: Reserved::default(),
             kube_reserved: Reserved::default(),

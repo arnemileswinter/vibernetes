@@ -70,6 +70,7 @@ DefaultTolerationSeconds, DefaultStorageClass, StorageObjectInUseProtection,
 OwnerReferencesPermissionEnforcement, PersistentVolumeClaimResize,
 RuntimeClass, CertificateApproval, CertificateSigning,
 ClusterTrustBundleAttest, CertificateSubjectRestriction, DefaultIngressClass,
+DenyServiceExternalIPs (unless `--allow-service-external-ips`),
 PodTopologyLabels, MutatingAdmissionPolicy, MutatingAdmissionWebhook,
 ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, ResourceQuota.
 
@@ -77,10 +78,23 @@ ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, ResourceQuota.
 
 - No load-balancer implementation: a Service of type LoadBalancer gets a node
   port and no external address.
+- A load-balancer implementation that reports node addresses as ingress
+  addresses does not work, see [Service addresses](#service-addresses).
 - No StorageClass and no volume provisioner. CSI drivers can be installed.
 - No ingress controller.
 - No directory of manifests or Helm charts applied at start. The only addon is
   CoreDNS.
+
+## Service addresses
+
+- `spec.externalIPs` is refused on create, and on an update that adds one,
+  unless the server runs with `--allow-service-external-ips`. Upstream allows
+  it by default.
+- The service proxy never answers for an external IP or a load-balancer
+  ingress address that lies in a Service range or a pod range, or is the
+  cluster IP of a Service, an address of a node or an address of the API
+  server. Of two Services that ask for the same address, protocol and port the
+  older keeps it. Each refusal is an Event `AddressRefused` on the Service.
 
 ## Defaults that differ
 
@@ -100,6 +114,8 @@ ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, ResourceQuota.
 | Node join | bootstrap token plus CA pin; the pin is `sha384:` of the authority's public key, not kubeadm's `sha256:` |
 | Server certificates | 90 days, renewed by the server itself; `admin.kubeconfig` is rewritten with them ([operations.md](operations.md#certificates)) |
 | Health checks | `ping`, `log`, `etcd` (the store), and on `/readyz` `leader` and `shutdown`; none per controller or start hook |
+| Request limits | `--max-requests-inflight`, `--max-mutating-requests-inflight`; 60 s request timeout, fixed |
+| Host ports | 6443, 10250, the WireGuard port and the server-to-server port cannot be host ports of pods |
 | Logs | plain text, level by `--log-level` or `V8S_LOG` |
 
 ## Flags that do not exist

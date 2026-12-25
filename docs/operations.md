@@ -50,9 +50,13 @@ cp -a /var/lib/vibernetes/sealing.key /var/lib/vibernetes/pki /backup/keys/
   the user the server runs as. Without a server it fails with
   `no server to ask at …/control/snapshot.sock`.
 - works on any member of a replicated control plane.
-- writes the file with mode 0600 under a temporary name (the extension replaced
-  by `partial`), checks it, and renames it. The file ends in a digest over all
-  of it.
+- writes the file with mode 0600 under a temporary name
+  (`<file>.<random>.partial`), checks it, and renames it.
+- closes the file with a digest over all of it, sealed with `sealing.key`.
+  Only a data directory with the same `sealing.key` accepts the file; any other
+  refuses it as `damaged, or not written by a server of this cluster`.
+- A snapshot file written by a build before the sealed digest is refused as
+  `not a snapshot file`. Take a new snapshot after upgrading.
 
 Restore into a data directory that has no `store.redb` and no
 `consensus.redb`:
@@ -143,8 +147,9 @@ To rotate: create a new token, delete the old one. A token given to the server
 with `--token-file` is made valid once, for 24 hours from the first start that
 sees it; deleting it retires it for good.
 
-The join token of control-plane servers (`<data-dir>/join-token`) has no
-rotation.
+The join token of control-plane servers is single-use and good for an hour;
+`vibernetes member token` writes a new one
+([install.md § Three control-plane servers](install.md#three-control-plane-servers)).
 
 ## Logs
 
@@ -178,7 +183,8 @@ kubectl top nodes
   and `etcd`; `etcd` is the name upstream tools know and reads from the store.
   `/readyz` also checks `leader` on a replicated server (a leader is known)
   and `shutdown` (the server was not asked to stop). A server asked to stop
-  leaves the `kubernetes` Service before it stops accepting connections.
+  Every server keeps itself in the endpoints of the `kubernetes` Service while
+  it is ready, and leaves them before it stops accepting connections.
 - API server metrics: `/metrics` and `/metrics/slis`.
 - Node (port 10250, client certificate, authorized as `nodes/metrics`,
   `nodes/stats`, `nodes/healthz`): `/healthz`, `/metrics`, `/metrics/resource`,
@@ -186,6 +192,17 @@ kubectl top nodes
 - `metrics.k8s.io/v1beta1` is served by the API server; no metrics-server is
   needed.
 - CoreDNS: port 9153 of its pods.
+
+## Load limits
+
+- Reading requests in flight are bounded by `--max-requests-inflight` (400),
+  writing ones by `--max-mutating-requests-inflight` (200). Beyond that the
+  server answers 429 with `Retry-After: 1`. Watches and other long-running
+  requests are not counted; members of `system:masters` are never refused.
+- A request that is not long-running ends after 60 s.
+- The server holds 512 connections, 128 per client address.
+- `v8s_panics_total` on `/metrics` counts panics; one in a request ends that
+  request only.
 
 ## Version
 
@@ -268,9 +285,15 @@ machine does not hold its certificate; delete the Node to join under the name.
 one`.** Its certificate expired while it was off: give `--token-file` with a
 fresh token.
 
-**A joining server ends with `<seed> did not let this server in`.** Wrong
-join-token file, or TCP 6444 of the seed is not reachable. The seed logs
-`a server asked to join with a wrong token` in the first case.
+**A joining server ends with `<seed> did not let this server in`.** The seed's
+log says which:
+
+- `a server asked to join, and there is no join token that is still good`: the
+  token was used already or is older than an hour. Run
+  `vibernetes member token` on the seed and copy the new file.
+- `a server asked to join with a wrong token`: the file is not the seed's
+  current token; `--join` must name the server that issued it.
+- nothing: TCP 6444 of the seed is not reachable.
 
 **No DNS in pods.**
 

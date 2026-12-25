@@ -79,7 +79,8 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `clusterInit`, `join`, `joinTokenFile` | server | `--cluster-init`, `--join`, `--join-token-file`; `join` needs `joinTokenFile` and excludes `clusterInit` |
 | `clusterPort` | server | `--cluster-port`, default 6444 |
 | `disableCoredns`, `corednsImage` | server | `--disable-coredns`, `--coredns-image` |
-| `openFirewall`, `controlPlanePeers`, `podHostPorts`, `nodePortRange` | both | firewall, below |
+| `nodePortRange` | both | `--service-node-port-range` on a server; firewall |
+| `openFirewall`, `controlPlanePeers`, `podHostPorts` | both | firewall, below |
 | `extraFlags` | both | further flags, appended; `extraArgs` is its former name and still accepted |
 
 `openFirewall` opens:
@@ -94,11 +95,9 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 Pods are forwarded freely. On the host itself they reach the API, the node
 ports and the TCP ports in `podHostPorts`, nothing else.
 
-- `nodePortRange` is read-only at 30000-32767. A server given another
-  `--service-node-port-range` through `extraFlags` needs its firewall ports
-  opened by hand.
-- The description of `tokenFile` says a server's token is valid for a day
-  after each start; the binary counts from the first start that sees the token.
+- `nodePortRange` (`from`, `to`; default 30000-32767) is passed to a server as
+  `--service-node-port-range` and opened in the firewall. Set it the same on
+  every machine.
 - `kubectl` is not installed by the module.
 - `dataDir` does not hold everything, see [Data directories](#data-directories).
 - Whether the NixOS reverse-path filter passes pod and mesh traffic with the
@@ -182,6 +181,9 @@ kubeconfig for another address or another user.
 | `--token-file` | none | see [Adding an agent](#adding-an-agent) |
 | `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |
 | `--log-level` | `$V8S_LOG`, else `info` | `error`, `warn`, `info`, `debug` or `trace` |
+| `--allow-service-external-ips` | off | let Services set `spec.externalIPs`; refused otherwise |
+| `--max-requests-inflight` | 400 | reading requests served at once; more get 429; `0` lifts the bound |
+| `--max-mutating-requests-inflight` | 200 | the same for writing requests |
 | `--ephemeral-store` | off | all state in memory, lost on exit; excludes `--cluster-init` and `--join` |
 
 The cheapest cluster for a look at the API, without root or containerd:
@@ -271,21 +273,32 @@ First server, on an empty data directory:
 vibernetes server --data-dir=/var/lib/vibernetes --node-ip=192.0.2.10 --cluster-init
 ```
 
-It writes `<data-dir>/join-token`. Copy that file to each further server,
-readable by root only, and start them one after the other:
+It writes `<data-dir>/join-token`. A join token lets one server in, once,
+within an hour of being written, through the server that wrote it. Copy the
+file to the second server, readable by root only, and start it:
 
 ```sh
 vibernetes server --data-dir=/var/lib/vibernetes --node-ip=192.0.2.20 \
   --join=192.0.2.10:6444 --join-token-file=/root/join-token
 ```
 
-- `--join` names the cluster port (default 6444, `--cluster-port`) of any
-  member. TCP 6444 must be open between the servers; the NixOS module's
-  `openFirewall` opens it.
+For every further server, and when the hour has passed, make a new token on a
+member and join through that member:
+
+```sh
+vibernetes member token --data-dir=/var/lib/vibernetes   # on 192.0.2.10
+```
+
+It prints the token and writes it to `<data-dir>/join-token`, replacing any
+token that server issued before.
+
+- `--join` names the cluster port (default 6444, `--cluster-port`) of the
+  member that issued the token. TCP 6444 must be open between the servers; the
+  NixOS module's `openFirewall` opens it. The port answers members only, and a
+  server with a good token.
 - The join token holds a secret and the certificate of the authority that
   signs control-plane servers. A joining server receives `sealing.key`, `pki/`
-  and `peer/` over that connection. The token does not expire and no command
-  replaces it.
+  and `peer/` over that connection. The token is spent by that join.
 - A server that has joined is a member by its data directory: later starts
   need neither `--cluster-init` nor `--join`, and repeating them does no harm.
 - A joining server that is not a voting member within an hour logs
@@ -307,13 +320,16 @@ Run these on a member, as the user the server runs as:
 
 ```sh
 vibernetes member list --data-dir=/var/lib/vibernetes
+vibernetes member token --data-dir=/var/lib/vibernetes
 vibernetes member remove <id> --data-dir=/var/lib/vibernetes
 ```
 
 `list` prints id (16 hex digits), role (`leader`, `voter`, `learner`) and
 address of every server. `remove` takes a server out for good, so that it no
 longer counts for the majority. The removed server's data directory must not be
-started again; a replacement joins with an empty one.
+started again; a replacement joins with an empty one. Its disk still holds the
+keys every server has; what to do when that disk is not in trusted hands is in
+[security.md § Removing a control-plane server](security.md#removing-a-control-plane-server).
 
 ### Quorum loss
 
@@ -356,6 +372,16 @@ pull the image.
 table `v8s-policy`; nothing is installed or enabled. Traffic that another node
 forwards to a pod through a node port arrives from that node's mesh address and
 matches no pod or namespace selector; only an `ipBlock` rule admits it.
+
+Every node also keeps pods away from its own services, in the table
+`v8s-node`, whatever the policies say:
+
+- a packet from a pod's link whose source address is not routed to that link is dropped;
+- pods get no answer on the server-to-server port and the WireGuard port of a
+  node; 6443 and 10250 stay reachable and authenticate;
+- a pod that asks for host port 6443, 10250, the WireGuard port or the
+  server-to-server port runs without its host ports and gets the event
+  `FailedHostPorts`.
 
 Traffic between pods on different nodes travels the WireGuard mesh `v8s-wg` and
 is always encrypted. There is no flag to turn the built-in pod network off or

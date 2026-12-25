@@ -104,7 +104,7 @@ impl Filesystem {
                 "mounting needs privileges this agent does not have".to_owned(),
             ));
         }
-        self.prepare(host, device).await?;
+        let expected = self.prepare(host, device).await?;
         let (type_, options) = (self.type_.clone(), self.options.clone());
         let device = device.to_string_lossy().into_owned();
         let target = target.to_owned();
@@ -112,23 +112,32 @@ impl Filesystem {
             sys::mount_with_helper(&type_, &device, &target, &options)
         })
         .await
+        .map_err(|error| {
+            if expected {
+                error
+            } else {
+                SanError::OtherFilesystem(Box::new(error))
+            }
+        })
     }
 
-    pub(super) async fn prepare(&self, host: &Host, device: &Path) -> Result<(), SanError> {
+    /// Checks or formats the disk. Returns whether it holds the wanted filesystem.
+    pub(super) async fn prepare(&self, host: &Host, device: &Path) -> Result<bool, SanError> {
         let read_only = self.options.iter().any(|option| option == "ro");
         let path = device.to_string_lossy();
         match content(host, &path).await? {
             Some(content) => {
-                if content != self.type_ {
+                let expected = content == self.type_;
+                if !expected {
                     tracing::warn!(
                         device = %path, wanted = %self.type_, %content,
                         "the disk does not hold the filesystem its volume names"
                     );
                 }
-                if read_only {
-                    return Ok(());
+                if !read_only {
+                    self.check(host, &path).await?;
                 }
-                self.check(host, &path).await
+                Ok(expected)
             }
             None if read_only => Err(SanError::Invalid(format!(
                 "cannot mount unformatted disk {path} read-only"
@@ -140,7 +149,8 @@ impl Filesystem {
                     std::fs::File::open(probed)?.read_exact(&mut vec![0; PROBE_BYTES])
                 })
                 .await?;
-                self.format(host, &path).await
+                self.format(host, &path).await?;
+                Ok(true)
             }
         }
     }

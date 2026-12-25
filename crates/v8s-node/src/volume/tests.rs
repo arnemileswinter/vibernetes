@@ -657,6 +657,26 @@ fn the_event_names_what_failed() {
     }
 }
 
+#[test]
+fn a_volume_with_another_filesystem_is_to_blame_itself() {
+    let volume = ObjectReference {
+        kind: Some("PersistentVolume".to_owned()),
+        name: Some("pv-1".to_owned()),
+        ..ObjectReference::default()
+    };
+    let error = VolumeError::OtherFilesystem {
+        volume: Box::new(volume.clone()),
+        source: Box::new(san::SanError::Invalid("wrong fs type".to_owned())),
+    };
+    let message = "MountVolume failed for volume \"pv-1\" wrong fs type";
+    assert_eq!(
+        error.filesystem_mismatch(),
+        Some((&volume, message.to_owned()))
+    );
+    assert_eq!(error.event("data", false).0, "FailedMount");
+    assert_eq!(VolumeError::Unsupported.filesystem_mismatch(), None);
+}
+
 impl Node {
     /// A claim named `name` bound to a volume of the same name with this source.
     async fn bound_claim(&self, name: &str, volume_spec: Value) {

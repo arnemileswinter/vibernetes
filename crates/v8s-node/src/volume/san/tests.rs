@@ -441,39 +441,40 @@ async fn only_a_blank_disk_is_formatted() {
     let sda = machine.dir.join("dev/sda");
     let blkid = "blkid -p -s TYPE -s PTTYPE -o export /dev/sda";
     let formatted = "echo DEVNAME=/dev/sda; echo TYPE=ext4";
-    // (what blkid does, wanted type, read-only, what else runs, whether it works)
+    // (what blkid does, wanted type, read-only, what else runs, whether it works and the
+    // disk then holds the wanted filesystem)
     for (found, type_, read_only, runs, works) in [
         (
             "exit 2",
             None,
             false,
             Some("mkfs.ext4 -F -m0 /dev/sda"),
-            true,
+            Some(true),
         ),
         (
             "exit 2",
             Some("xfs"),
             false,
             Some("mkfs.xfs -f /dev/sda"),
-            true,
+            Some(true),
         ),
-        ("exit 2", None, true, None, false),
-        (formatted, None, false, Some("fsck -a /dev/sda"), true),
+        ("exit 2", None, true, None, None),
+        (formatted, None, false, Some("fsck -a /dev/sda"), Some(true)),
         (
             formatted,
             Some("xfs"),
             false,
             Some("fsck -a /dev/sda"),
-            true,
+            Some(false),
         ),
-        (formatted, None, true, None, true),
-        ("echo PTTYPE=gpt", None, true, None, true),
-        ("exit 4", None, false, None, false),
-        ("echo LABEL=x", None, false, None, false),
+        (formatted, None, true, None, Some(true)),
+        ("echo PTTYPE=gpt", None, true, None, Some(false)),
+        ("exit 4", None, false, None, None),
+        ("echo LABEL=x", None, false, None, None),
     ] {
         machine.program("blkid", found);
         let prepared = wants(type_, read_only).prepare(&host, &sda).await;
-        assert_eq!(prepared.is_ok(), works, "{found}: {prepared:?}");
+        assert_eq!(prepared.ok(), works, "{found}");
         let ran = machine.ran();
         assert_eq!(ran[0], blkid);
         assert_eq!(ran.get(1).map(String::as_str), runs, "{found}");

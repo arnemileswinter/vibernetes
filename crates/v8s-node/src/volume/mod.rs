@@ -136,6 +136,12 @@ pub(crate) enum VolumeError {
     RecursiveReadOnly(#[from] recursive_read_only::RecursiveReadOnlyError),
     #[error("mounting sub paths needs privileges this agent does not have")]
     SubPathUnprivileged,
+    /// Why a persistent volume that holds another filesystem than it names was not mounted.
+    #[error("{source}")]
+    OtherFilesystem {
+        volume: Box<ObjectReference>,
+        source: Box<san::SanError>,
+    },
     /// What kept a volume from being handed on as a block device.
     #[error("{0}")]
     Device(#[source] Box<VolumeError>),
@@ -157,6 +163,17 @@ impl VolumeError {
             Self::Device(error) => error.is_expansion(),
             _ => false,
         }
+    }
+
+    /// The persistent volume that is itself to blame, with the message of the event about
+    /// it.
+    pub(crate) fn filesystem_mismatch(&self) -> Option<(&ObjectReference, String)> {
+        let Self::OtherFilesystem { volume, source } = self else {
+            return None;
+        };
+        let name = volume.name.as_deref().unwrap_or_default();
+        let message = format!("MountVolume failed for volume {name:?} {source}");
+        Some((volume.as_ref(), message))
     }
 
     /// Reason and message of the event about a volume that is not ready. `in_use` says

@@ -67,6 +67,9 @@ pub(crate) enum SanError {
     },
     #[error("this agent was started without SHA-256 and cannot use disks of a storage network")]
     NoDigest,
+    /// Why a disk with another filesystem than its volume names was not mounted.
+    #[error("{0}")]
+    OtherFilesystem(#[source] Box<SanError>),
 }
 
 fn io_error(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> SanError {

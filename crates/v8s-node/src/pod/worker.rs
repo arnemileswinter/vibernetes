@@ -425,6 +425,10 @@ impl<R: Runtime> Worker<R> {
                     }
                 }
                 Err((volume, error)) => {
+                    if let Some((volume, message)) = error.filesystem_mismatch() {
+                        let reason = "FailedMountOnFilesystemMismatch";
+                        syncer.events.record(volume, WARNING, reason, message);
+                    }
                     let (reason, message) = error.event(&volume, false);
                     syncer
                         .events

@@ -11,6 +11,7 @@ use k8s_openapi::api::core::v1::{
 use v8s_api::ident::{ResourceRef, ResourceScope};
 
 use super::csi::Growth;
+use super::san::SanError;
 use super::usage::Meter;
 use super::{
     MountedVolume, Notice, PodVolumes, VolumeError, VolumeManager, check_host_path, local, nfs,
@@ -92,6 +93,17 @@ fn claim_reference(claim: &PersistentVolumeClaim) -> ObjectReference {
         uid: claim.metadata.uid.clone(),
         resource_version: claim.metadata.resource_version.clone(),
         field_path: None,
+    }
+}
+
+fn volume_reference(volume: &PersistentVolume) -> ObjectReference {
+    ObjectReference {
+        api_version: Some("v1".to_owned()),
+        kind: Some("PersistentVolume".to_owned()),
+        name: volume.metadata.name.clone(),
+        uid: volume.metadata.uid.clone(),
+        resource_version: volume.metadata.resource_version.clone(),
+        ..ObjectReference::default()
     }
 }
 
@@ -334,7 +346,14 @@ impl VolumeManager {
         }
         let disk = self
             .set_up_persistent_disk(pod, &volume, read_only, selinux_label)
-            .await?;
+            .await
+            .map_err(|error| match error {
+                VolumeError::San(SanError::OtherFilesystem(source)) => {
+                    let volume = Box::new(volume_reference(&volume));
+                    VolumeError::OtherFilesystem { volume, source }
+                }
+                error => error,
+            })?;
         if let Some(mounted) = disk {
             let meter = if block {
                 Meter::Device(mounted.path.clone())

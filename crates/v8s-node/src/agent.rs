@@ -13,6 +13,7 @@ use crate::log_rotation::LogRotator;
 use crate::metrics::{Cgroups, RuntimeCounts, Scanner, Source};
 use crate::network::PodNetwork;
 use crate::node::{Alerts, Allocatable, Machine, NodeLifecycle, RuntimeHealth};
+use crate::oom;
 use crate::pod::action::TlsConnector;
 use crate::pod::apparmor;
 use crate::pod::directory::PodDirectory;
@@ -308,6 +309,7 @@ impl<R: Runtime> Agent<R> {
         let (feed, fed_pods) = (self.pod_view.feed().clone(), directory.clone());
         let pods_api = || PodsApi::new(feed.clone(), fed_pods.clone());
         let root_dir = self.config.root_dir.clone();
+        let (oom_events, oom_node) = (events.clone(), self.config.node_name.clone());
         let alerts = self.alerts;
         let stats = Arc::new(StatsProvider::new(
             self.runtime.clone(),
@@ -383,6 +385,7 @@ impl<R: Runtime> Agent<R> {
                 supervision::restarting("container garbage collection", || {
                     container_gc.clone().run()
                 }),
+                supervision::restarting("system OOM watch", || oom::run(&oom_events, &oom_node)),
                 network,
             );
         };

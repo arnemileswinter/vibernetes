@@ -7,6 +7,7 @@ use v8s_store::{Config, Memory, Store};
 use super::types::Definition;
 use super::*;
 use crate::registry::{Registry, WriteOptions};
+use crate::{deprecation, remarks};
 
 fn crd(mutate: impl FnOnce(&mut Value)) -> Value {
     let mut object = json!({
@@ -1544,6 +1545,55 @@ fn two_versions(conversion: &Value) -> Value {
             "conversion": conversion,
         },
     })
+}
+
+#[tokio::test]
+async fn requests_to_a_deprecated_version_are_warned_of_and_counted() {
+    let f = fixture().await;
+    let mut definition = two_versions(&json!({"strategy": "None"}));
+    for version in definition["spec"]["versions"].as_array_mut().unwrap() {
+        version["deprecated"] = true.into();
+        version["subresources"] = json!({"status": {}});
+    }
+    definition["spec"]["versions"][1]["deprecationWarning"] = "gears are out of use".into();
+    f.define(&definition).await;
+    let warnings = async |version: &str, subresource: &str| {
+        let info = f.registry.resource(&gears(version).gvr).unwrap();
+        let remarks = remarks::collect(async { deprecation::remark(&info, subresource) });
+        remarks.await.1
+    };
+    let series = || deprecation::tests::series(f.registry.catalog());
+    assert!(series().is_empty());
+    assert_eq!(
+        warnings("v1", "").await,
+        ["example.com/v1 Gear is deprecated"]
+    );
+    assert_eq!(warnings("v2", "status").await, ["gears are out of use"]);
+    assert_eq!(warnings("v2", "scale").await, [""; 0]);
+    assert_eq!(series(), ["gears/v1/", "gears/v2/status"]);
+
+    let target = Fixture::definition("gears.example.com");
+    let mut current = f.get(&target);
+    let version = current["spec"]["versions"][1].as_object_mut().unwrap();
+    version.remove("deprecated");
+    version.remove("deprecationWarning");
+    f.update(&target, &current).await.unwrap();
+    f.extensions.sync().await.unwrap();
+    assert_eq!(series(), ["gears/v1/"]);
+    assert_eq!(
+        warnings("v1", "").await,
+        ["example.com/v1 Gear is deprecated; use example.com/v2 Gear"]
+    );
+    assert_eq!(warnings("v2", "").await, [""; 0]);
+
+    f.registry
+        .delete(&f.user, &target, &DeleteOptions::default())
+        .await
+        .unwrap();
+    f.extensions.sync().await.unwrap();
+    f.extensions.sync().await.unwrap();
+    assert!(f.registry.resource(&gears("v1").gvr).is_err());
+    assert!(series().is_empty());
 }
 
 #[tokio::test]

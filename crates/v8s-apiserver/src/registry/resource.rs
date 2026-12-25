@@ -9,6 +9,7 @@ use v8s_api::ident::{GroupKind, GroupResource, GroupVersionKind, GroupVersionRes
 use v8s_api::schema::{OwnedSchema, Schema, Tables};
 
 use super::strategy::{self, Strategy};
+use crate::deprecation::Deprecation;
 
 /// How the store treats the objects of a resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +60,7 @@ pub struct ResourceInfo {
     pub verbs: Box<[&'static str]>,
     prefix: Box<str>,
     list_kind: Option<Box<str>>,
+    pub(crate) deprecation: Option<Deprecation>,
 }
 
 impl ResourceInfo {
@@ -85,6 +87,7 @@ impl ResourceInfo {
             verbs: verbs.into(),
             prefix,
             list_kind: None,
+            deprecation: None,
         }
     }
 
@@ -126,6 +129,12 @@ impl ResourceInfo {
     #[must_use]
     pub fn with_list_kind(mut self, kind: &str) -> Self {
         self.list_kind = Some(kind.into());
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_deprecation(mut self, deprecation: Option<Deprecation>) -> Self {
+        self.deprecation = deprecation;
         self
     }
 
@@ -213,12 +222,11 @@ impl Catalog {
                 .filter(|(_, r)| !r.is_subresource())
             {
                 let (kind_group, kind_version, kind) = resource.kind();
+                let gvr =
+                    GroupVersionResource::new(group.name(), version.version(), resource.name());
                 let info = ResourceInfo {
-                    gvr: GroupVersionResource::new(
-                        group.name(),
-                        version.version(),
-                        resource.name(),
-                    ),
+                    deprecation: Deprecation::of_built_in(&gvr, kind),
+                    gvr,
                     gvk: GroupVersionKind::new(kind_group, kind_version, kind),
                     namespaced: resource.namespaced(),
                     schema: SchemaSource::Builtin(resource.schema()),
@@ -328,9 +336,18 @@ impl Catalog {
         let mut dynamic = self.dynamic.write().unwrap_or_else(PoisonError::into_inner);
         if versions.is_empty() {
             dynamic.remove(resource);
-        } else {
-            dynamic.insert(resource.clone(), versions);
+            return true;
         }
+        for old in dynamic.get(resource).into_iter().flatten() {
+            let new = versions.iter().find(|new| new.gvr == old.gvr);
+            if let (Some(old), Some(new)) = (
+                &old.deprecation,
+                new.and_then(|new| new.deprecation.as_ref()),
+            ) {
+                new.succeed(old);
+            }
+        }
+        dynamic.insert(resource.clone(), versions);
         true
     }
 

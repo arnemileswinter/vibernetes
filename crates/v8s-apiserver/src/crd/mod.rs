@@ -43,7 +43,8 @@ pub use self::validation::{RuleChecker, RuleInfo};
 use self::conditions::NamesInUse;
 use self::resource::{CustomResource, Versions};
 use self::retry::{ALL, Retries};
-use self::types::{CLEANUP_FINALIZER, Condition, Definition, GROUP, Outline};
+use self::types::{CLEANUP_FINALIZER, Condition, Definition, GROUP, Outline, Skipped, Version};
+use crate::deprecation::Deprecation;
 use crate::health::StartHook;
 use crate::registry::{
     ConvertFuture, ListOptions, Registry, ResourceInfo, UserInfo, WatchEvent, WriteOptions, now,
@@ -659,6 +660,33 @@ impl CustomResources {
     }
 }
 
+/// The deprecation of a version. Unless the definition words the warning, it names the
+/// best version that ranks above this one and is not deprecated itself.
+fn deprecation_of(crd: &Outline, version: &Version<Skipped>) -> Option<Deprecation> {
+    if !version.deprecated {
+        return None;
+    }
+    if let Some(warning) = &version.deprecation_warning {
+        return Some(Deprecation::new(warning.clone()));
+    }
+    let (group, kind) = (&crd.spec.group, &crd.spec.names.kind);
+    let current = crd
+        .spec
+        .versions
+        .iter()
+        .filter(|v| v.served && !v.deprecated);
+    let instead = current
+        .map(|v| v.name.as_str())
+        .filter(|name| publish::by_priority(name, &version.name).is_lt())
+        .min_by(|a, b| publish::by_priority(a, b))
+        .map(|name| format!("; use {group}/{name} {kind}"));
+    Some(Deprecation::new(format!(
+        "{group}/{} {kind} is deprecated{}",
+        version.name,
+        instead.unwrap_or_default()
+    )))
+}
+
 /// The catalog entries for the served versions of an established definition.
 fn versions(
     crd: &Outline,
@@ -747,7 +775,10 @@ fn versions(
             &subresources,
             verbs,
         );
-        infos.push(Arc::new(info.with_list_kind(&names.list_kind)));
+        let info = info
+            .with_list_kind(&names.list_kind)
+            .with_deprecation(deprecation_of(crd, version));
+        infos.push(Arc::new(info));
     }
     infos
 }

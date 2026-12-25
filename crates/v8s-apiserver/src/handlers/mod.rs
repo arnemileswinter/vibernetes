@@ -686,8 +686,8 @@ impl Api {
         };
         let addressed = resource.namespaced == namespace.is_some();
         let verb = info.verb.as_str();
-        if info.subresource.is_empty() && resource.has_verb(verb) {
-            deprecation::remark(&resource);
+        if resource.has_verb(verb) {
+            deprecation::remark(&resource, &info.subresource);
         }
         let method_not_supported = || Status::method_not_supported(&gvr.group_resource(), verb);
         let api_version = resource.gvk.api_version();

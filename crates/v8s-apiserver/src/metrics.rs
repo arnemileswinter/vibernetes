@@ -248,7 +248,6 @@ static FAMILIES: Group = Group(&[
     &AUDIT_ERRORS,
     &AUDIT_LEVELS,
     &crate::flowcontrol::METRICS,
-    &crate::deprecation::REQUESTED,
     &crate::authn::LEGACY_TOKEN_METRICS,
     &crate::authn::PROJECTED_TOKEN_METRICS,
     &request::REQUEST_TOTAL,
@@ -443,6 +442,7 @@ impl Endpoint {
             "/metrics" => {
                 out.collect(&FAMILIES);
                 self.storage(&mut out);
+                crate::deprecation::collect(self.registry.catalog(), &mut out);
                 build_info(&mut out);
                 out.collect(&Process);
                 for collector in &self.collectors {

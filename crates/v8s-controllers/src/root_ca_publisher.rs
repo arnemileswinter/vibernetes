@@ -65,6 +65,9 @@ pub struct RootCaPublisher {
     root_ca: watch::Receiver<Arc<str>>,
     /// Keys of namespaces.
     queue: WorkQueue<ObjectKey>,
+    /// True once [`RootCaPublisher::run`] was told to stop: nothing fills the ConfigMaps
+    /// from then on, and a worker must not wait for them.
+    stopped: watch::Sender<bool>,
 }
 
 impl RootCaPublisher {
@@ -77,6 +80,7 @@ impl RootCaPublisher {
             config_maps: Store::default(),
             root_ca,
             queue: WorkQueue::default(),
+            stopped: watch::Sender::new(false),
         });
         let weak: Weak<Self> = Arc::downgrade(&publisher);
         publisher.namespaces.on_change(move |change| {
@@ -128,11 +132,16 @@ impl RootCaPublisher {
             _ = async { tokio::join!(reflecting, enqueueing, republishing) } => {}
             _ = shutdown.wait_for(|stop| *stop) => {}
         }
+        self.stopped.send_replace(true);
     }
 
     /// Creates or corrects the ConfigMap of `namespace`.
     async fn publish(&self, namespace: &str) -> Result<(), Status> {
-        self.config_maps.wait_synced().await;
+        let mut stopped = self.stopped.subscribe();
+        tokio::select! {
+            () = self.config_maps.wait_synced() => {}
+            _ = stopped.wait_for(|stop| *stop) => return Ok(()),
+        }
         let root_ca = self.root_ca.borrow().clone();
         let scope = ResourceScope::namespaced(CONFIG_MAPS, namespace);
         let Some(current) = self

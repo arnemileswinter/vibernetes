@@ -147,3 +147,32 @@ async fn the_running_publisher_follows_namespaces_tampering_and_rotation() {
     running.await.unwrap();
     h.stop().await;
 }
+
+#[tokio::test]
+async fn a_worker_does_not_outwait_the_stop_for_config_maps_that_were_never_listed() {
+    let client = Arc::new(FakeClient::new());
+    let (_root_ca, receiver) = watch::channel(Arc::from("CA 1"));
+    let publisher = RootCaPublisher::new(&context(&client), receiver);
+    let working = tokio::spawn({
+        let publisher = publisher.clone();
+        async move { publisher.publish("n").await }
+    });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!working.is_finished());
+
+    publisher.stopped.send_replace(true);
+    working.await.unwrap().unwrap();
+    assert!(list(&client, CONFIG_MAPS).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_end_of_the_run_is_told_to_the_workers() {
+    let client = Arc::new(FakeClient::new());
+    let (_root_ca, receiver) = watch::channel(Arc::from("CA 1"));
+    let publisher = RootCaPublisher::new(&context(&client), receiver);
+    let (_stop, stopped) = watch::channel(true);
+    publisher.clone().run(stopped).await;
+    assert!(*publisher.stopped.borrow());
+}

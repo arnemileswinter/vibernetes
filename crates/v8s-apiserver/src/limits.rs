@@ -1,20 +1,23 @@
-//! Bounds on what authenticated requests make the server hold: how many are in
-//! flight, how long one may take, and how much request body is buffered. Which of the
-//! requests in flight run and which wait is the dispatcher's, see [`crate::flowcontrol`].
+//! Bounds on what authenticated requests make the server hold: how many are in flight, how
+//! long one may take, and how much memory their bodies take as they come and once they are
+//! decoded. Which of the requests in flight run and which wait is the dispatcher's, see
+//! [`crate::flowcontrol`].
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::ready;
 use std::time::{Duration, Instant};
 
 use http::Method;
 use http::header::{CONTENT_LENGTH, HeaderMap};
 use tokio::runtime::{Handle, RuntimeFlavor};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::time::error::Elapsed;
 use tokio::time::timeout;
 use v8s_api::status::Status;
 
 use crate::authn::UserInfo;
+use crate::budget::{Budget, Reserved};
 use crate::flowcontrol::{Classification, Configuration, FlowControl, Seat, Work};
 use crate::request_info::RequestInfo;
 use crate::serve::MAX_REQUEST_BODY;
@@ -42,23 +45,6 @@ pub async fn within<F: Future>(limit: Duration, work: F) -> Result<F::Output, El
 /// Runs the work of one request to its end, with `limit` from now as its [`deadline`].
 pub async fn due_in<F: Future>(limit: Duration, work: F) -> F::Output {
     DEADLINE.scope(Instant::now() + limit, work).await
-}
-
-/// Runs the work of one request to its end. If it is `heavy`, the other tasks of the worker
-/// that runs it move to another thread each time it is run, so that they do not wait while
-/// a large object is read, validated and written.
-pub async fn apart<F: Future>(heavy: bool, mut work: Pin<&mut F>) -> F::Output {
-    std::future::poll_fn(|cx| {
-        let others = heavy
-            && Handle::try_current()
-                .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
-        if others {
-            tokio::task::block_in_place(|| work.as_mut().poll(cx))
-        } else {
-            work.as_mut().poll(cx)
-        }
-    })
-    .await
 }
 
 /// When the request this task serves has to be answered. Evaluations that cannot be
@@ -101,6 +87,8 @@ pub struct Config {
     pub request_timeout: Duration,
     /// Request body bytes all requests together may hold in memory.
     pub max_buffered_body_bytes: usize,
+    /// Memory the objects of all writes together may take, decoded.
+    pub max_decoded_bytes: usize,
 }
 
 impl Default for Config {
@@ -109,7 +97,8 @@ impl Default for Config {
             max_requests_inflight: 400,
             max_mutating_requests_inflight: 200,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
-            max_buffered_body_bytes: 64 * 1024 * 1024,
+            max_buffered_body_bytes: 64 * MIB,
+            max_decoded_bytes: 512 * MIB,
         }
     }
 }
@@ -118,27 +107,22 @@ impl Default for Config {
 pub struct RequestLimits {
     request_timeout: Duration,
     flow: FlowControl,
-    bodies: Arc<Semaphore>,
+    bodies: Budget,
+    decoded: Budget,
+    /// Polls of heavy work that may run at a time.
+    turns: Arc<Semaphore>,
 }
 
-/// Memory set aside for one request body until this is dropped.
-#[derive(Debug)]
-pub struct BodyBudget {
-    permit: Option<OwnedSemaphorePermit>,
-}
-
-/// From this size on, the work on a body takes a worker for long.
+const MIB: usize = 1024 * 1024;
 const LARGE_BODY: usize = 64 * 1024;
-
-impl BodyBudget {
-    /// Whether the body may be one to work on [`apart`].
-    #[must_use]
-    pub fn is_large(&self) -> bool {
-        self.permit
-            .as_ref()
-            .is_some_and(|permit| permit.num_permits() >= LARGE_BODY)
-    }
-}
+/// Objects that take as much memory are large, and there is always this much for them.
+const LARGE_DECODED: usize = 4 * MIB;
+const LEAST_FOR_LARGE: usize = 128 * MIB;
+/// Work on objects that take as much memory takes a worker for long.
+const HEAVY: usize = MIB;
+/// A request waits for memory for one part in so many of its time, and is then told to come
+/// back while there is time to tell it.
+const PATIENCE: u32 = 4;
 
 impl Default for RequestLimits {
     fn default() -> Self {
@@ -164,9 +148,7 @@ fn too_busy() -> Status {
 impl RequestLimits {
     #[must_use]
     pub fn new(config: &Config) -> Self {
-        let budget = u32::try_from(config.max_buffered_body_bytes)
-            .unwrap_or(u32::MAX)
-            .max(body_limit());
+        let workers = Handle::try_current().map_or(1, |runtime| runtime.metrics().num_workers());
         Self {
             request_timeout: config.request_timeout,
             flow: FlowControl::new(
@@ -175,7 +157,9 @@ impl RequestLimits {
                     .saturating_add(config.max_mutating_requests_inflight),
                 config.request_timeout,
             ),
-            bodies: Arc::new(Semaphore::new(budget as usize)),
+            bodies: Budget::new(config.max_buffered_body_bytes, LARGE_BODY, MAX_REQUEST_BODY),
+            decoded: Budget::new(config.max_decoded_bytes, LARGE_DECODED, LEAST_FOR_LARGE),
+            turns: Arc::new(Semaphore::new(workers.saturating_sub(1).max(1))),
         }
     }
 
@@ -206,46 +190,90 @@ impl RequestLimits {
     }
 
     /// Sets memory aside for the body of a request before it is read: its declared
-    /// length, or the largest body allowed when none is declared. Waits for room at
-    /// most as long as a request may take.
+    /// length, or the largest body allowed when none is declared.
+    ///
+    /// # Errors
+    /// 429 when there is no room for it for long.
     pub async fn reserve_body(
         &self,
+        user: &UserInfo,
         method: &Method,
         headers: &HeaderMap,
-    ) -> Result<BodyBudget, Status> {
-        let bytes = body_bytes(method, headers);
-        if bytes == 0 {
-            return Ok(BodyBudget { permit: None });
+    ) -> Result<Option<Reserved>, Status> {
+        match body_bytes(method, headers) {
+            0 => Ok(None),
+            bytes => self.reserve(&self.bodies, user, bytes).await.map(Some),
         }
-        let waiting = self.bodies.clone().acquire_many_owned(bytes);
-        match timeout(self.request_timeout, waiting).await {
-            Ok(Ok(permit)) => Ok(BodyBudget {
-                permit: Some(permit),
-            }),
-            _ => Err(too_busy()),
-        }
+    }
+
+    /// Does the work of a write whose objects take `bytes` once they are decoded, when
+    /// there is memory for them.
+    ///
+    /// # Errors
+    /// Those of the work, or 429 when there is no memory for it for long.
+    pub async fn with_memory<T>(
+        &self,
+        user: &UserInfo,
+        bytes: usize,
+        work: impl Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
+        let _memory = self.reserve(&self.decoded, user, bytes).await?;
+        self.apart(bytes >= HEAVY, std::pin::pin!(work)).await
+    }
+
+    async fn reserve(
+        &self,
+        budget: &Budget,
+        user: &UserInfo,
+        bytes: usize,
+    ) -> Result<Reserved, Status> {
+        budget
+            .reserve(&user.name, bytes, self.request_timeout / PATIENCE)
+            .await
+            .ok_or_else(too_busy)
+    }
+
+    /// Runs the work of one request to its end. If it is `heavy`, the other tasks of the
+    /// worker that runs it move to another thread each time it is run, so that they do not
+    /// wait while a large object is read, validated and written. At least one worker is
+    /// left to them: heavy work waits for its turn before each run and never keeps it
+    /// while it waits for something, which may be a webhook that has a write of its own.
+    pub async fn apart<F: Future>(&self, heavy: bool, mut work: Pin<&mut F>) -> F::Output {
+        let mut turn = None;
+        std::future::poll_fn(|cx| {
+            let others = heavy
+                && Handle::try_current()
+                    .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
+            if !others {
+                return work.as_mut().poll(cx);
+            }
+            let waiting =
+                turn.get_or_insert_with(|| Box::pin(Arc::clone(&self.turns).acquire_owned()));
+            let _turn = ready!(waiting.as_mut().poll(cx));
+            turn = None;
+            tokio::task::block_in_place(|| work.as_mut().poll(cx))
+        })
+        .await
     }
 }
 
-fn body_limit() -> u32 {
-    u32::try_from(MAX_REQUEST_BODY).unwrap_or(u32::MAX)
-}
-
 /// The memory to set aside for the body of a request.
-fn body_bytes(method: &Method, headers: &HeaderMap) -> u32 {
+fn body_bytes(method: &Method, headers: &HeaderMap) -> usize {
     let declared = headers
         .get(CONTENT_LENGTH)
         .and_then(|length| length.to_str().ok())
-        .and_then(|length| length.parse::<u64>().ok());
+        .and_then(|length| length.parse::<usize>().ok());
     match declared {
-        Some(length) => u32::try_from(length).unwrap_or(u32::MAX).min(body_limit()),
+        Some(length) => length.min(MAX_REQUEST_BODY),
         None if method == Method::GET || method == Method::HEAD => 0,
-        None => body_limit(),
+        None => MAX_REQUEST_BODY,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use http::HeaderValue;
 
     use super::*;
@@ -260,6 +288,7 @@ mod tests {
             max_mutating_requests_inflight: mutating,
             request_timeout: Duration::from_millis(50),
             max_buffered_body_bytes: 0,
+            max_decoded_bytes: 0,
         })
     }
 
@@ -389,11 +418,11 @@ mod tests {
     fn the_memory_for_a_body_follows_its_declared_length() {
         let mut headers = HeaderMap::new();
         assert_eq!(body_bytes(&Method::GET, &headers), 0);
-        assert_eq!(body_bytes(&Method::POST, &headers), body_limit());
+        assert_eq!(body_bytes(&Method::POST, &headers), MAX_REQUEST_BODY);
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("10"));
         assert_eq!(body_bytes(&Method::POST, &headers), 10);
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("99999999999"));
-        assert_eq!(body_bytes(&Method::PUT, &headers), body_limit());
+        assert_eq!(body_bytes(&Method::PUT, &headers), MAX_REQUEST_BODY);
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
         assert_eq!(body_bytes(&Method::DELETE, &headers), 0);
     }
@@ -409,23 +438,64 @@ mod tests {
                 std::pin::pin!(
                     async move { waiting.recv_timeout(Duration::from_secs(30)).is_ok() }
                 );
-            assert!(apart(true, work).await);
+            assert!(RequestLimits::default().apart(true, work).await);
         })
         .await
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn large_bodies_are_told_from_small_ones() {
-        let limits = limits(0, 0);
-        let mut headers = HeaderMap::new();
-        for (length, large) in [("65535", false), ("65536", true)] {
-            headers.insert(CONTENT_LENGTH, HeaderValue::from_static(length));
-            let budget = limits.reserve_body(&Method::PUT, &headers).await.unwrap();
-            assert_eq!(budget.is_large(), large);
-            let work = std::pin::pin!(async { 1 });
-            assert_eq!(apart(budget.is_large(), work).await, 1);
+    /// Work that waits, as for a webhook that has a heavy write of its own, leaves its turn
+    /// to others.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heavy_work_takes_turns_and_keeps_none_while_it_waits() {
+        let limits = Arc::new(limits(0, 0));
+        assert_eq!(limits.turns.available_permits(), 1);
+        let running = Arc::new(AtomicUsize::new(0));
+        let inner = {
+            let (limits, running) = (Arc::clone(&limits), Arc::clone(&running));
+            move || async move {
+                let work = async {
+                    for _ in 0..20 {
+                        assert_eq!(running.fetch_add(1, Ordering::SeqCst), 0);
+                        std::thread::sleep(Duration::from_millis(1));
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        tokio::task::yield_now().await;
+                    }
+                };
+                limits.apart(true, std::pin::pin!(work)).await;
+            }
+        };
+        let webhooks = (0..4).map(|_| {
+            let (limits, inner) = (Arc::clone(&limits), inner.clone());
+            tokio::spawn(async move {
+                let work = async { tokio::spawn(inner()).await.unwrap() };
+                limits.apart(true, std::pin::pin!(work)).await;
+            })
+        });
+        for webhook in webhooks.collect::<Vec<_>>() {
+            timeout(Duration::from_secs(30), webhook)
+                .await
+                .unwrap()
+                .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn work_waits_for_memory_and_is_then_refused() {
+        let limits = limits(0, 0);
+        let (jane, joe) = (user(&[]), UserInfo::default());
+        let small = async || limits.with_memory(&joe, 1000, async { Ok(1) }).await;
+        let large = async || limits.with_memory(&joe, 8 * MIB, async { Ok(1) }).await;
+        let giant = limits.with_memory(&jane, usize::MAX, async {
+            // A lease is renewed while a giant is written, another large object waits.
+            assert_eq!(small().await.unwrap(), 1);
+            let refused = large().await.unwrap_err();
+            assert_eq!(refused.code, 429);
+            assert_eq!(refused.retry_after_seconds(), Some(1));
+            Ok(2)
+        });
+        assert_eq!(giant.await.unwrap(), 2);
+        assert_eq!(large().await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -433,11 +503,12 @@ mod tests {
         // The budget is never smaller than one body of the largest size.
         let limits = limits(0, 0);
         let headers = HeaderMap::new();
-        let first = limits.reserve_body(&Method::POST, &headers).await.unwrap();
-        let refused = limits.reserve_body(&Method::POST, &headers).await;
-        assert_eq!(refused.unwrap_err().code, 429);
-        assert!(limits.reserve_body(&Method::GET, &headers).await.is_ok());
+        let jane = user(&[]);
+        let reserve = async |method: Method| limits.reserve_body(&jane, &method, &headers).await;
+        let first = reserve(Method::POST).await.unwrap();
+        assert_eq!(reserve(Method::POST).await.unwrap_err().code, 429);
+        assert!(reserve(Method::GET).await.unwrap().is_none());
         drop(first);
-        assert!(limits.reserve_body(&Method::POST, &headers).await.is_ok());
+        assert!(reserve(Method::POST).await.is_ok());
     }
 }

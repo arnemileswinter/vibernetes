@@ -41,6 +41,7 @@ pub use self::convert::{Conversion, ConvertFuture, Target};
 pub use self::delete::Deleted;
 pub use self::list::{Cursor, List, ListOptions, inconsistent_continue};
 pub(crate) use self::objectmeta::{generate_name, new_uid};
+pub(crate) use self::patch::MAX_COPY_BYTES;
 pub use self::resource::{Catalog, ResourceInfo, StorageClass, StrategyRef};
 pub use self::rules::RegistryAuthorizer;
 pub use self::strategy::{ClaimFinding, ClaimFindings, InvalidServiceNetwork, ServiceNetwork};
@@ -210,6 +211,19 @@ impl Registry {
             }
             _ => Ok(convert::view(&*info.strategy, value.bytes)),
         }
+    }
+
+    /// The object `target` names as the store has it, whatever version that is; nothing if
+    /// there is none.
+    pub(crate) fn stored_bytes(&self, target: &ResourceRef) -> Bytes {
+        if let Some(alias) = self.aliased(&target.gvr) {
+            return self.stored_bytes(&alias.target(target));
+        }
+        let stored = self.resource(&target.gvr).ok().and_then(|info| {
+            let key = info.key(target.namespace.as_deref(), &target.name);
+            self.store().get(&key)
+        });
+        stored.map(|value| value.bytes).unwrap_or_default()
     }
 
     fn store(&self) -> &Store {

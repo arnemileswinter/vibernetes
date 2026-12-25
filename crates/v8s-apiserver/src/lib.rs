@@ -5,6 +5,7 @@ pub mod aggregator;
 pub mod audit;
 pub mod authn;
 pub mod authz;
+mod budget;
 mod compress;
 mod config_file;
 pub mod crd;

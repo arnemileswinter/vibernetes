@@ -563,6 +563,12 @@ kubectl top nodes
 
 ## Load limits
 
+- The objects of all writes together, decoded, may take a quarter of the memory
+  of the server process, that of the machine or its cgroup limit. A write waits
+  for memory for up to 15 s and is then answered 429 with `Retry-After: 1`; one
+  that needs more than there is runs without another large one beside it.
+  Writes that need less than 4 MiB have an eighth of it to themselves, at least
+  64 MiB, and one user has at most half.
 - Requests in flight are bounded by the sum of `--max-requests-inflight` (400)
   and `--max-mutating-requests-inflight` (200). The FlowSchemas and
   PriorityLevelConfigurations divide these seats: a request waits in a queue

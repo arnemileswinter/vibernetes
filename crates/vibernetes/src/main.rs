@@ -22,6 +22,7 @@ mod late_client;
 mod logging;
 mod manifests;
 mod members;
+mod memory;
 mod node;
 mod nodes;
 mod notify;

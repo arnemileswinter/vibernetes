@@ -10,7 +10,7 @@ use super::write::{Ownership, Transformed};
 use super::{FieldValidation, Registry, UserInfo, WriteOptions, Written, now};
 
 /// Bytes the `copy` operations of one JSON patch may duplicate.
-const MAX_COPY_BYTES: usize = MAX_REQUEST_BODY;
+pub(crate) const MAX_COPY_BYTES: usize = MAX_REQUEST_BODY;
 
 impl Registry {
     /// Patches the object, or the part of it the subresource in `target` owns, with a body

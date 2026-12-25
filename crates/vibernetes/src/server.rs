@@ -72,7 +72,7 @@ use crate::snapshot_schedule::{self, Schedule};
 use crate::store_probe::Probe;
 use crate::{
     address, admission, audit_log, children, cluster_cidr, cluster_dns, config_file, controllers,
-    exit, logging, manifests, node, private, scheduling, server_label, token,
+    exit, logging, manifests, memory, node, private, scheduling, server_label, token,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -664,6 +664,9 @@ const READYZ: health::Endpoint = health::Endpoint::Readyz;
 const HEALTHZ: health::Endpoint = health::Endpoint::Healthz;
 /// How often a starting server looks whether it is ready.
 const READINESS_POLL: Duration = Duration::from_millis(200);
+
+/// The objects of writes may take one part in so many of the memory.
+const MEMORY_PART_OF_WRITES: usize = 4;
 
 /// Runs once, when `/readyz` passes for the first time since the start.
 fn on_first_ready() {
@@ -1348,6 +1351,14 @@ async fn run(mut options: Options) -> Result<(), Error> {
             &StartHook::finished(),
         );
     }
+    let mut limits = v8s_apiserver::limits::Config {
+        max_requests_inflight: options.max_requests_inflight,
+        max_mutating_requests_inflight: options.max_mutating_requests_inflight,
+        ..v8s_apiserver::limits::Config::default()
+    };
+    if let Some(bytes) = memory::usable() {
+        limits.max_decoded_bytes = bytes / MEMORY_PART_OF_WRITES;
+    }
     let api = Api {
         authenticator: Chain::new(vec![
             Box::new(RequestHeader::new(front_proxy.clone())),
@@ -1367,11 +1378,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             started: SystemTime::now(),
             flags: crate::flags::given(),
         },
-        limits: RequestLimits::new(&v8s_apiserver::limits::Config {
-            max_requests_inflight: options.max_requests_inflight,
-            max_mutating_requests_inflight: options.max_mutating_requests_inflight,
-            ..v8s_apiserver::limits::Config::default()
-        }),
+        limits: RequestLimits::new(&limits),
         openid,
         streaming: Some(Streaming::new(registry.clone(), kubelet, Arc::new(Direct))?),
         metrics: Some(metrics),

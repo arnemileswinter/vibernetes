@@ -3,6 +3,7 @@
 
 mod body;
 mod impersonate;
+mod memory;
 mod negotiate;
 mod options;
 mod pod_network_view;
@@ -31,6 +32,7 @@ use v8s_api::schema::Tables;
 use v8s_api::status::Status;
 use v8s_api::time::Time;
 
+use self::memory::with_memory;
 use self::negotiate::{JSON, Output, PROTOBUF, Transform, YAML};
 use self::options::Query;
 pub use self::protobuf::Encodings;
@@ -506,27 +508,27 @@ async fn read(body: Incoming) -> Result<Bytes, Status> {
         })
 }
 
-/// The request body as JSON. `default` is the type, as `apiVersion` and `kind`, of a
-/// protobuf body that does not name its own.
-async fn read_object(
-    parts: &Parts,
-    body: Incoming,
-    default: (&str, &str),
-) -> Result<Bytes, Status> {
+/// The request body in one of the forms objects have.
+async fn read_object(parts: &Parts, body: Incoming) -> Result<Bytes, Status> {
     let content_type = negotiate::content_type(&parts.headers);
     if !negotiate::BODIES.contains(&content_type) {
         return Err(Status::unsupported_media_type(&negotiate::BODIES));
     }
-    let body = read(body).await?;
-    let object = match content_type {
-        PROTOBUF => protobuf::to_json(&body, default)?,
+    read(body).await
+}
+
+/// The object of a request as JSON. `default` is the type, as `apiVersion` and `kind`, of a
+/// protobuf body that does not name its own.
+fn json_object(parts: &Parts, body: &Bytes, default: (&str, &str)) -> Result<Bytes, Status> {
+    let object = match negotiate::content_type(&parts.headers) {
+        PROTOBUF => protobuf::to_json(body, default)?,
         YAML => {
-            let object = yaml::to_value(&body).map_err(|e| Status::bad_request(e.to_string()))?;
+            let object = yaml::to_value(body).map_err(|e| Status::bad_request(e.to_string()))?;
             serde_json::to_vec(&object)
                 .map(Bytes::from)
                 .map_err(Status::internal_error)?
         }
-        _ => body,
+        _ => body.clone(),
     };
     audit::request_object(&parts.extensions, &object);
     Ok(object)
@@ -686,6 +688,8 @@ impl Api {
             name: info.name.as_str().into(),
             subresource: (!info.subresource.is_empty()).then(|| info.subresource.as_str().into()),
         };
+        let limits = &self.limits;
+        let stored = || registry.stored_bytes(&target());
         let verb = info.verb.as_str();
         if resource.has_verb(verb) {
             deprecation::remark(&resource, &info.subresource);
@@ -809,21 +813,33 @@ impl Api {
             }
             Operation::Create => {
                 let options = write_options(parts, query, "CreateOptions")?;
-                let body = read_object(parts, body, kind).await?;
-                rendering.written(registry.create(user, &scope, &body, &options).await?)
+                let body = read_object(parts, body).await?;
+                with_memory(limits, user, parts, &body, &[], async {
+                    let body = json_object(parts, &body, kind)?;
+                    rendering.written(registry.create(user, &scope, &body, &options).await?)
+                })
+                .await
             }
             Operation::CreateSubresource => {
                 let options = write_options(parts, query, "CreateOptions")?;
-                let body = read_object(parts, body, kind).await?;
-                let written = registry
-                    .create_subresource(user, &target(), &body, &options)
-                    .await?;
-                rendering.written(written)
+                let body = read_object(parts, body).await?;
+                with_memory(limits, user, parts, &body, &stored(), async {
+                    let body = json_object(parts, &body, kind)?;
+                    let written = registry
+                        .create_subresource(user, &target(), &body, &options)
+                        .await?;
+                    rendering.written(written)
+                })
+                .await
             }
             Operation::Update => {
                 let options = write_options(parts, query, "UpdateOptions")?;
-                let body = read_object(parts, body, kind).await?;
-                rendering.written(registry.update(user, &target(), &body, &options).await?)
+                let body = read_object(parts, body).await?;
+                with_memory(limits, user, parts, &body, &stored(), async {
+                    let body = json_object(parts, &body, kind)?;
+                    rendering.written(registry.update(user, &target(), &body, &options).await?)
+                })
+                .await
             }
             Operation::Patch => {
                 let options = write_options(parts, query, "PatchOptions")?;
@@ -831,37 +847,48 @@ impl Api {
                 let force = query.flag("force");
                 let body = read(body).await?;
                 audit::request_patch(&parts.extensions, &body);
-                let written = registry
-                    .patch(user, &target(), content_type, &body, force, &options)
-                    .await?;
-                rendering.written(written)
+                with_memory(limits, user, parts, &body, &stored(), async {
+                    let written = registry
+                        .patch(user, &target(), content_type, &body, force, &options)
+                        .await?;
+                    rendering.written(written)
+                })
+                .await
             }
             Operation::Delete => {
-                let body = read_object(parts, body, delete_options).await?;
-                let options = query.delete(&body)?;
-                let deleted = if query.ignores_read_errors(&body)? {
-                    self.allow_unread_delete(info, user)?;
-                    let target = target();
-                    registry.delete_unreadable(&target, options.dry_run).await?
-                } else {
-                    registry.delete(user, &target(), &options).await?
-                };
-                rendering.deleted(deleted, query.keeps_no_orphans(&body))
+                let body = read_object(parts, body).await?;
+                with_memory(limits, user, parts, &body, &stored(), async {
+                    let body = json_object(parts, &body, delete_options)?;
+                    let options = query.delete(&body)?;
+                    let deleted = if query.ignores_read_errors(&body)? {
+                        self.allow_unread_delete(info, user)?;
+                        let target = target();
+                        registry.delete_unreadable(&target, options.dry_run).await?
+                    } else {
+                        registry.delete(user, &target(), &options).await?
+                    };
+                    rendering.deleted(deleted, query.keeps_no_orphans(&body))
+                })
+                .await
             }
             Operation::DeleteCollection => {
                 let selection = query.list()?;
                 let shard = selection.shard()?;
-                let body = read_object(parts, body, delete_options).await?;
-                let options = query.delete_collection(&body)?;
-                let items = registry
-                    .delete_collection(user, &scope, &selection, &options)
-                    .await?;
-                let meta = ListMeta {
-                    resource_version: registry.revision().to_string(),
-                    shard: shard.map(|shard| shard.to_string()),
-                    ..ListMeta::default()
-                };
-                rendering.list(items, &meta)
+                let body = read_object(parts, body).await?;
+                with_memory(limits, user, parts, &body, &[], async {
+                    let body = json_object(parts, &body, delete_options)?;
+                    let options = query.delete_collection(&body)?;
+                    let items = registry
+                        .delete_collection(user, &scope, &selection, &options)
+                        .await?;
+                    let meta = ListMeta {
+                        resource_version: registry.revision().to_string(),
+                        shard: shard.map(|shard| shard.to_string()),
+                        ..ListMeta::default()
+                    };
+                    rendering.list(items, &meta)
+                })
+                .await
             }
         }
     }
@@ -1077,12 +1104,11 @@ impl Api {
                 self.local(&parts, body, &info, &user, &connection).await
             } else {
                 let work = async {
-                    let budget = self
+                    let _memory = self
                         .limits
-                        .reserve_body(&parts.method, &parts.headers)
+                        .reserve_body(&user, &parts.method, &parts.headers)
                         .await?;
-                    let work = std::pin::pin!(self.local(&parts, body, &info, &user, &connection));
-                    limits::apart(budget.is_large(), work).await
+                    self.local(&parts, body, &info, &user, &connection).await
                 };
                 if is_read(&parts) {
                     limits::within(self.limits.request_timeout(), work)

@@ -43,7 +43,7 @@ use crate::authn::{
     OpenIdMetadata, UserInfo, is_join,
 };
 use crate::authz::{Attributes, Authorizer, forbidden_message};
-use crate::compress::compressed;
+use crate::compress::{compressed, compressed_stream};
 use crate::discovery::Discovery;
 use crate::flowcontrol;
 use crate::health::HealthChecks;
@@ -775,12 +775,11 @@ impl Api {
                     output: rendering.output,
                     include: rendering.include,
                 };
-                Ok(watch::respond(
-                    watch,
-                    rendering,
-                    timeout,
-                    connection.clone(),
-                ))
+                let response = watch::respond(watch, rendering, timeout, connection.clone());
+                if options.allow_watch_bookmarks && options.send_initial_events == Some(true) {
+                    return Ok(compressed_stream(&parts.headers, response));
+                }
+                Ok(response)
             }
             "create" if addressed && info.name.is_empty() => {
                 let options = write_options(parts, query, "CreateOptions")?;

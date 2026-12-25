@@ -166,6 +166,96 @@ impl hyper::body::Body for Gzipped {
     }
 }
 
+/// Events that wait together go out as one gzip member of about this size.
+const BATCH: usize = 64 * 1024;
+/// Shorter batches are not worth setting up a compressor for.
+const STORED: usize = 4 * 1024;
+
+/// `data` as a gzip member of its own.
+fn member(data: &[u8]) -> Result<Bytes, BoxError> {
+    if data.len() > STORED {
+        let mut gzip = Gzipper::new();
+        let mut out = Vec::with_capacity(data.len() / 4);
+        gzip.push(data, &mut out)?;
+        gzip.finish(&mut out)?;
+        return Ok(out.into());
+    }
+    // One stored block, the last of its stream.
+    let len = u16::try_from(data.len())?;
+    let mut out = Vec::with_capacity(data.len() + 23);
+    out.extend_from_slice(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 1]);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(data);
+    out.extend_from_slice(&(!crc32_step(!0, data)).to_le_bytes());
+    out.extend_from_slice(&u32::from(len).to_le_bytes());
+    Ok(out.into())
+}
+
+/// A stream of events, compressed without keeping any of them back: what is there is
+/// sent as a gzip member that is whole, and between events no compressor is held.
+struct Flushed {
+    inner: Body,
+    held: Vec<u8>,
+    failed: Option<BoxError>,
+    ended: bool,
+}
+
+impl hyper::body::Body for Flushed {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let this = &mut *self;
+        while this.held.len() < BATCH && !this.ended {
+            match Pin::new(&mut this.inner).poll_frame(cx) {
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data() {
+                        this.held.extend_from_slice(&data);
+                    }
+                }
+                Poll::Ready(Some(Err(error))) => {
+                    this.failed = Some(error);
+                    this.ended = true;
+                }
+                Poll::Ready(None) => this.ended = true,
+                Poll::Pending if this.held.is_empty() => return Poll::Pending,
+                Poll::Pending => break,
+            }
+        }
+        if this.held.is_empty() {
+            return Poll::Ready(this.failed.take().map(Err));
+        }
+        let held = std::mem::take(&mut this.held);
+        Poll::Ready(Some(member(&held).map(Frame::data)))
+    }
+}
+
+/// `response`, a stream of events, as gzip if the client that sent `headers` takes that.
+pub(crate) fn compressed_stream(headers: &HeaderMap, response: Response<Body>) -> Response<Body> {
+    if !accepts_gzip(headers) {
+        return response;
+    }
+    let (mut parts, inner) = response.into_parts();
+    declare_gzip(&mut parts.headers);
+    let body = Flushed {
+        inner,
+        held: Vec::new(),
+        failed: None,
+        ended: false,
+    };
+    Response::from_parts(parts, body.boxed())
+}
+
+fn declare_gzip(headers: &mut HeaderMap) {
+    headers.remove(CONTENT_LENGTH);
+    headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    headers.append(VARY, HeaderValue::from_static("Accept-Encoding"));
+}
+
 /// `response` as gzip if the client that sent `headers` takes that and the answer is
 /// long enough to gain from it; otherwise as it is. A body of unknown length is
 /// awaited up to the threshold to find out.
@@ -202,13 +292,7 @@ pub(crate) async fn compressed(headers: &HeaderMap, response: Response<Body>) ->
     if size < THRESHOLD {
         return Response::from_parts(parts, inner.boxed());
     }
-    parts.headers.remove(CONTENT_LENGTH);
-    parts
-        .headers
-        .insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-    parts
-        .headers
-        .append(VARY, HeaderValue::from_static("Accept-Encoding"));
+    declare_gzip(&mut parts.headers);
     let gzip = Some(Gzipper::new());
     Response::from_parts(parts, Gzipped { inner, gzip }.boxed())
 }
@@ -271,6 +355,48 @@ mod tests {
         let plain = compressed(&HeaderMap::new(), Response::new(full(text.clone()))).await;
         assert!(plain.headers().get(CONTENT_ENCODING).is_none());
         assert_eq!(body_of(plain).await, text);
+    }
+
+    struct Events(tokio::sync::mpsc::Receiver<Bytes>);
+
+    impl hyper::body::Body for Events {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+            let part = self.0.poll_recv(cx);
+            part.map(|part| part.map(|part| Ok(Frame::data(part))))
+        }
+    }
+
+    async fn next(body: &mut Body) -> Option<Vec<u8>> {
+        let frame = body.frame().await?.unwrap();
+        Some(gunzip(&frame.into_data().unwrap()))
+    }
+
+    #[tokio::test]
+    async fn events_are_sent_when_they_are_there_each_time_as_a_whole_member() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(64);
+        let response = Response::new(Events(receiver).boxed());
+        let response = compressed_stream(&taking_gzip(), response);
+        assert_eq!(response.headers()[CONTENT_ENCODING], "gzip");
+        let mut body = response.into_body();
+
+        let event = Bytes::from_static(b"{\"type\":\"ADDED\"}\n");
+        sender.send(event.clone()).await.unwrap();
+        assert_eq!(next(&mut body).await.unwrap(), event);
+        for _ in 0..3 {
+            sender.send(event.clone()).await.unwrap();
+        }
+        assert_eq!(next(&mut body).await.unwrap(), event.repeat(3));
+        let large: Vec<u8> = (0..BATCH * 2).map(|i| b"abcdefg, "[i % 9]).collect();
+        sender.send(large.clone().into()).await.unwrap();
+        assert_eq!(next(&mut body).await.unwrap(), large);
+        drop(sender);
+        assert!(next(&mut body).await.is_none());
     }
 
     #[tokio::test]

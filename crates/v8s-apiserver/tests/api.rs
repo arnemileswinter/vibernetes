@@ -789,6 +789,25 @@ async fn an_object_that_cannot_be_read_is_deleted_by_who_may() {
 }
 
 #[tokio::test]
+async fn only_a_watch_list_is_compressed() {
+    let server = server().await;
+    let gzip = [("accept-encoding", "gzip")];
+    let watch = format!("{CONFIGMAPS}?watch=1&timeoutSeconds=1&allowWatchBookmarks=true");
+    let list = format!("{watch}&sendInitialEvents=true&resourceVersionMatch=NotOlderThan");
+    for (path, headers, encoding) in [
+        (&list, &gzip[..], Some("gzip")),
+        (&list, &[], None),
+        (&watch, &gzip, None),
+    ] {
+        let mut client = server.admin().await;
+        let reply = client.call(Method::GET, path, headers, "").await;
+        assert_eq!(reply.status, StatusCode::OK);
+        let found = reply.headers.get("content-encoding");
+        assert_eq!(found.map(|v| v.to_str().unwrap()), encoding, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn a_list_says_which_share_of_the_collection_it_is() {
     let server = server().await;
     let mut client = server.admin().await;

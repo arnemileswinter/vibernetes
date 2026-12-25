@@ -1,17 +1,19 @@
 //! Cluster DNS: CoreDNS as an addon the server applies at every start, and the settings
 //! every node resolves pods' names with, published where nodes read them.
 
+use std::convert::Infallible;
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::Duration;
 
 use bytes::Bytes;
 use serde_json::{Value, json};
-use tracing::warn;
+use tracing::{info, warn};
 use v8s_api::client::{Client, Patch, PatchType, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceRef};
 use v8s_api::status::Reason;
 use v8s_controllers::cidr::Cidr;
+use v8s_node::{ClusterDns, SharedClusterDns};
 
 use crate::Error;
 
@@ -22,6 +24,10 @@ const NAMESPACE: &str = "kube-system";
 const NODE_SETTINGS: &str = "kubelet-config";
 const NODE_SETTINGS_KEY: &str = "kubelet";
 const READ_ATTEMPTS: u32 = 5;
+/// How often a running node asks for the settings, and how soon again when the cluster
+/// did not answer.
+const FOLLOW: Duration = Duration::from_secs(60);
+const FOLLOW_RETRY: Duration = Duration::from_secs(10);
 
 /// What pods are told about name resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,11 +308,11 @@ fn parse(config_map: &Value) -> Option<Settings> {
 
 /// The cluster cannot be asked now.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Unanswered;
+struct Unanswered;
 
 /// The settings the cluster publishes for its nodes, asked once; `Ok(None)` when it
 /// publishes none.
-pub async fn asked(client: &dyn Client) -> Result<Option<Settings>, Unanswered> {
+async fn asked(client: &dyn Client) -> Result<Option<Settings>, Unanswered> {
     let target = in_namespace(core("configmaps"), NODE_SETTINGS);
     match client.get(&target).await {
         Ok(object) => Ok(object.decode::<Value>().ok().and_then(|map| parse(&map))),
@@ -318,17 +324,53 @@ pub async fn asked(client: &dyn Client) -> Result<Option<Settings>, Unanswered> 
     }
 }
 
-/// [`asked`], a few times over some seconds.
-pub async fn published(client: &dyn Client) -> Result<Option<Settings>, Unanswered> {
+/// What a node starts with that the cluster has never told: what it tells now, kept in
+/// `file`. After some seconds without an answer the node starts without settings.
+///
+/// # Errors
+/// When the file cannot be written.
+pub async fn first_told(client: &dyn Client, file: &Path) -> std::io::Result<Option<Settings>> {
     for attempt in 1..=READ_ATTEMPTS {
         if let Ok(told) = asked(client).await {
+            remember(file, told.as_ref())?;
             return Ok(told);
         }
         if attempt < READ_ATTEMPTS {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
-    Err(Unanswered)
+    Ok(None)
+}
+
+/// What pods are made with when the cluster told `settings`.
+#[must_use]
+pub fn for_pods(settings: Option<&Settings>) -> ClusterDns {
+    settings.map_or_else(ClusterDns::default, |settings| ClusterDns {
+        servers: vec![settings.address],
+        domain: settings.domain.clone(),
+    })
+}
+
+/// Keeps what new pods are made with, `used`, at what the cluster tells, and in `file`
+/// for the next start. Pods that are there keep theirs.
+pub async fn follow(client: &dyn Client, file: &Path, used: &SharedClusterDns) -> Infallible {
+    loop {
+        let Ok(told) = asked(client).await else {
+            tokio::time::sleep(FOLLOW_RETRY).await;
+            continue;
+        };
+        let current = for_pods(told.as_ref());
+        if used.get() != current {
+            info!(settings = ?told, "the cluster's DNS settings changed; new pods get them");
+            used.set(current);
+        }
+        if remembered(file).as_ref() != Some(&told)
+            && let Err(error) = remember(file, told.as_ref())
+        {
+            warn!(%error, "the cluster's DNS settings are not kept for the next start");
+        }
+        tokio::time::sleep(FOLLOW).await;
+    }
 }
 
 /// What the cluster last told this node, kept in `file` for a start without the
@@ -362,6 +404,9 @@ pub fn remember(file: &Path, told: Option<&Settings>) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use v8s_api::client::DeleteOptions;
+    use v8s_api::client::fake::FakeClient;
+    use v8s_api::ident::ResourceScope;
     use v8s_apiserver::inprocess::InProcess;
     use v8s_apiserver::registry::{Registry, ServiceNetwork};
     use v8s_store::{Config, Memory, Store};
@@ -384,6 +429,40 @@ mod tests {
         assert_eq!(remembered(&file), Some(Some(settings())));
         remember(&file, None).unwrap();
         assert_eq!(remembered(&file), Some(None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_node_follows_the_settings_of_the_cluster() {
+        let dir = std::env::temp_dir().join(format!("v8s-follow-dns-{}", std::process::id()));
+        let file = dir.join("agent/cluster-dns.json");
+        let client = FakeClient::new();
+        assert_eq!(first_told(&client, &file).await.unwrap(), None);
+        let used = SharedClusterDns::from(for_pods(None));
+        let config_maps = ResourceScope::namespaced(core("configmaps"), NAMESPACE);
+        let steps = async {
+            for address in ["10.43.0.10", "10.43.0.11"] {
+                let mut told = settings();
+                told.address = address.parse().unwrap();
+                let (target, object) = node_settings(&told).remove(0);
+                let _ = client.delete(&target, &DeleteOptions::default()).await;
+                client
+                    .create(
+                        &config_maps,
+                        Bytes::from(object.to_string()),
+                        &WriteOptions::default(),
+                    )
+                    .await
+                    .unwrap();
+                tokio::time::sleep(FOLLOW * 2).await;
+                assert_eq!(used.get(), for_pods(Some(&told)));
+                assert_eq!(remembered(&file), Some(Some(told)));
+            }
+        };
+        tokio::select! {
+            never = follow(&client, &file, &used) => match never {},
+            () = steps => {}
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

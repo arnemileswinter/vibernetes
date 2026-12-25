@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use v8s_api::quantity::Quantity;
 
+use crate::cluster_dns::SharedClusterDns;
 use crate::eviction::{EvictionConfig, Signal};
 use crate::node::Machine;
 use crate::pods_cgroup::pid_capacity;
@@ -82,8 +83,8 @@ pub struct Config {
     pub root_dir: PathBuf,
     /// Where the runtime writes container logs, one directory per pod.
     pub pod_logs_dir: PathBuf,
-    pub cluster_dns: Vec<IpAddr>,
-    pub cluster_domain: String,
+    /// May be set anew while the node runs, through a clone kept outside.
+    pub cluster_dns: SharedClusterDns,
     /// The node's resolver configuration, inherited by pods with the `Default` DNS policy.
     pub resolv_conf: PathBuf,
     /// What is wrong with the node's resolver configuration, if anything; said in the
@@ -216,8 +217,7 @@ impl Config {
             node_external_ips: Vec::new(),
             root_dir: PathBuf::from("/var/lib/kubelet"),
             pod_logs_dir: PathBuf::from("/var/log/pods"),
-            cluster_dns: Vec::new(),
-            cluster_domain: "cluster.local".to_owned(),
+            cluster_dns: SharedClusterDns::default(),
             resolv_conf: PathBuf::from("/etc/resolv.conf"),
             resolver_warning: None,
             max_pods: 110,

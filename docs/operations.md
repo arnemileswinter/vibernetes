@@ -511,9 +511,9 @@ log says which:
 
 - `kubectl -n kube-system get deploy coredns` and its pods: the image must be
   pullable from the node; `--disable-coredns` deploys none.
-- The agent logged `the cluster publishes no DNS settings; pods resolve as the
-  node does`: it could not read `kube-system/kubelet-config` at start. Restart
-  the agent once the server is up.
+- The agent logged `no DNS settings of the cluster; pods resolve as the node
+  does`: it could not read `kube-system/kubelet-config` at start. It asks again
+  by itself; pods made before it had an answer are to be deleted once.
 - Pods on another node than CoreDNS need the mesh: UDP 51820 open between the
   nodes, the `wireguard` module loaded.
 - An agent started with a `--cluster-cidr` that differs from the server's.

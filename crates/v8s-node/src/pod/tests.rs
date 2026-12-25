@@ -192,7 +192,10 @@ impl Cluster {
         config.pod_logs_dir = root.join("logs");
         config.cgroup_root = root.join("cgroup");
         config.resolv_conf = PathBuf::new();
-        config.cluster_dns = vec!["10.96.0.10".parse().unwrap()];
+        config.cluster_dns.set(crate::ClusterDns {
+            servers: vec!["10.96.0.10".parse().unwrap()],
+            ..crate::ClusterDns::default()
+        });
         config.pod_manifest_path = Some(root.join("manifests"));
         let runtime = FakeRuntime::new(clock);
         runtime.add_local_image("busybox:1");

@@ -5,6 +5,7 @@ mod admission;
 mod agent;
 mod authority;
 mod certificates;
+mod children;
 mod cluster_dns;
 mod controllers;
 mod flags;

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use k8s_openapi::api::core::v1::{Pod, PodDNSConfig, PodDNSConfigOption};
 use v8s_api::meta::validation::DNS1123_SUBDOMAIN_MAX_LENGTH;
 
+use crate::SharedClusterDns;
 use crate::cri::v1::DnsConfig;
 
 const MAX_NAMESERVERS: usize = 3;
@@ -15,8 +16,7 @@ const MAX_SEARCH_LIST_CHARS: usize = 2048;
 const MAX_RESOLV_CONF_LENGTH: usize = 10 << 20;
 
 pub(crate) struct DnsConfigurer {
-    cluster_dns: Vec<IpAddr>,
-    cluster_domain: String,
+    cluster: SharedClusterDns,
     /// Empty: pods that inherit the node's resolver get a loopback nameserver instead.
     resolv_conf: PathBuf,
     node_ips: Vec<IpAddr>,
@@ -60,14 +60,9 @@ enum PodDnsType {
 }
 
 impl DnsConfigurer {
-    pub(crate) fn new(
-        cluster_dns: Vec<IpAddr>,
-        cluster_domain: String,
-        resolv_conf: PathBuf,
-    ) -> Self {
+    pub(crate) fn new(cluster: SharedClusterDns, resolv_conf: PathBuf) -> Self {
         Self {
-            cluster_dns,
-            cluster_domain,
+            cluster,
             resolv_conf,
             node_ips: Vec::new(),
             no_host_resolver: None,
@@ -90,6 +85,7 @@ impl DnsConfigurer {
     pub(crate) fn pod_dns(&self, pod: &Pod) -> Result<PodDns, DnsError> {
         let mut warnings = Vec::new();
         let mut config = self.host_dns()?;
+        let cluster = self.cluster.get();
 
         let spec = pod.spec.as_ref();
         let host_network = spec.and_then(|s| s.host_network).unwrap_or(false);
@@ -100,7 +96,7 @@ impl DnsConfigurer {
             tracing::error!(policy, "invalid dnsPolicy, using ClusterFirst");
             PodDnsType::Cluster
         });
-        if dns_type == PodDnsType::Cluster && self.cluster_dns.is_empty() {
+        if dns_type == PodDnsType::Cluster && cluster.servers.is_empty() {
             let meta = &pod.metadata;
             warnings.push((
                 "MissingClusterDNS",
@@ -119,13 +115,14 @@ impl DnsConfigurer {
         match dns_type {
             PodDnsType::None => config = DnsConfig::default(),
             PodDnsType::Cluster => {
-                config.servers = self
-                    .cluster_dns
+                config.servers = cluster
+                    .servers
                     .iter()
                     .map(|ip| ip.to_canonical().to_string())
                     .collect();
                 let namespace = pod.metadata.namespace.as_deref().unwrap_or_default();
-                config.searches = self.cluster_first_searches(config.searches, namespace);
+                config.searches =
+                    cluster_first_searches(&cluster.domain, config.searches, namespace);
                 config.options = vec!["ndots:5".to_owned()];
             }
             PodDnsType::Host => {
@@ -168,21 +165,6 @@ impl DnsConfigurer {
         Ok(parse_resolv_conf(&bytes)?)
     }
 
-    fn cluster_first_searches(&self, host_searches: Vec<String>, namespace: &str) -> Vec<String> {
-        if self.cluster_domain.is_empty() {
-            return host_searches;
-        }
-        let domain = &self.cluster_domain;
-        let mut searches = vec![
-            format!("{namespace}.svc.{domain}"),
-            format!("svc.{domain}"),
-            domain.clone(),
-        ];
-        searches.extend(host_searches);
-        omit_duplicates(&mut searches);
-        searches
-    }
-
     fn loopback_nameservers(&self) -> Vec<String> {
         if self.node_ips.is_empty() {
             return vec!["127.0.0.1".to_owned()];
@@ -195,6 +177,24 @@ impl DnsConfigurer {
             })
             .collect()
     }
+}
+
+fn cluster_first_searches(
+    domain: &str,
+    host_searches: Vec<String>,
+    namespace: &str,
+) -> Vec<String> {
+    if domain.is_empty() {
+        return host_searches;
+    }
+    let mut searches = vec![
+        format!("{namespace}.svc.{domain}"),
+        format!("svc.{domain}"),
+        domain.to_owned(),
+    ];
+    searches.extend(host_searches);
+    omit_duplicates(&mut searches);
+    searches
 }
 
 /// None for a policy the API does not know.
@@ -368,6 +368,7 @@ mod tests {
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
     use super::*;
+    use crate::ClusterDns;
 
     const HOST_NAMESERVER: &str = "8.8.8.8";
     const HOST_DOMAIN: &str = "host.domain";
@@ -414,8 +415,11 @@ mod tests {
 
     fn configurer(cluster_dns: &[&str], cluster_domain: &str, resolv_conf: &Path) -> DnsConfigurer {
         DnsConfigurer::new(
-            cluster_dns.iter().map(|s| ip(s)).collect(),
-            cluster_domain.to_owned(),
+            ClusterDns {
+                servers: cluster_dns.iter().map(|s| ip(s)).collect(),
+                domain: cluster_domain.to_owned(),
+            }
+            .into(),
             resolv_conf.to_owned(),
         )
     }
@@ -1168,9 +1172,8 @@ mod tests {
     #[test]
     fn cluster_first_searches_put_the_cluster_domains_first() {
         let host = strings(&["host.domain", "TEST", "other.domain"]);
-        let with_domain = configurer(&[], "TEST", Path::new(""));
         assert_eq!(
-            with_domain.cluster_first_searches(host.clone(), "testNS"),
+            cluster_first_searches("TEST", host.clone(), "testNS"),
             strings(&[
                 "testNS.svc.TEST",
                 "svc.TEST",
@@ -1179,11 +1182,32 @@ mod tests {
                 "other.domain"
             ])
         );
-        let without_domain = configurer(&[], "", Path::new(""));
-        assert_eq!(
-            without_domain.cluster_first_searches(host.clone(), "testNS"),
-            host
+        assert_eq!(cluster_first_searches("", host.clone(), "testNS"), host);
+    }
+
+    #[test]
+    fn what_the_cluster_tells_later_holds_for_the_next_pod() {
+        let settings = SharedClusterDns::default();
+        let configurer = DnsConfigurer::new(settings.clone(), PathBuf::new());
+        let pod = pod("testNS", "ClusterFirst", false, None);
+        let before = configurer.pod_dns(&pod).unwrap();
+        assert_eq!(before.warnings[0].0, "MissingClusterDNS");
+        settings.set(ClusterDns {
+            servers: vec![ip("10.0.0.10")],
+            domain: "example.internal".to_owned(),
+        });
+        let after = configurer.pod_dns(&pod).unwrap();
+        assert_config(
+            &after.config,
+            &["10.0.0.10"],
+            &[
+                "testNS.svc.example.internal",
+                "svc.example.internal",
+                "example.internal",
+            ],
+            &["ndots:5"],
         );
+        assert!(after.warnings.is_empty());
     }
 
     #[test]

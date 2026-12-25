@@ -3,6 +3,7 @@
 mod agent;
 mod api;
 mod clock;
+mod cluster_dns;
 mod config;
 mod container_gc;
 pub mod cri;
@@ -34,6 +35,7 @@ mod volume;
 
 pub use agent::{Agent, AgentStopped};
 pub use clock::Clock;
+pub use cluster_dns::{ClusterDns, SharedClusterDns};
 pub use config::{Config, KUBERNETES_VERSION, Reserved, Taint};
 pub use eviction::{Amount, EvictionConfig, Signal, Threshold};
 pub use flags::NodeFlags;

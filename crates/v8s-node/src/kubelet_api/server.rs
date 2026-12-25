@@ -38,6 +38,7 @@ use super::{
     ContainerInstances, LookupError, PodHost, StreamingRuntime, logs, system_logs, tunnel,
     websocket, zpages,
 };
+use crate::SharedClusterDns;
 use crate::cri::v1;
 use crate::metrics::Endpoints;
 use crate::supervision;
@@ -115,8 +116,7 @@ pub struct Settings {
     /// A streaming session without traffic for this long is closed.
     pub stream_idle_timeout: Duration,
     pub port: u16,
-    pub cluster_domain: String,
-    pub cluster_dns: Vec<IpAddr>,
+    pub cluster_dns: SharedClusterDns,
     pub max_pods: u32,
     /// Checkpoints of containers are written into this directory.
     pub checkpoints_dir: PathBuf,
@@ -138,7 +138,6 @@ impl Settings {
             pod_logs_dir: config.pod_logs_dir.clone(),
             stream_idle_timeout: Duration::from_secs(4 * 60 * 60),
             port: u16::try_from(config.kubelet_port).unwrap_or(10250),
-            cluster_domain: config.cluster_domain.clone(),
             cluster_dns: config.cluster_dns.clone(),
             max_pods: config.max_pods,
             checkpoints_dir: config.root_dir.join("checkpoints"),
@@ -885,6 +884,7 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
 
     fn configz(&self) -> Response<Body> {
         let settings = &self.settings;
+        let cluster_dns = settings.cluster_dns.get();
         let config = json!({"kubeletconfig": {
             "port": settings.port,
             "readOnlyPort": 0,
@@ -893,8 +893,8 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
                 "webhook": {"enabled": settings.token_auth},
             },
             "authorization": {"mode": "Webhook"},
-            "clusterDomain": settings.cluster_domain,
-            "clusterDNS": settings.cluster_dns,
+            "clusterDomain": cluster_dns.domain,
+            "clusterDNS": cluster_dns.servers,
             "maxPods": settings.max_pods,
             "streamingConnectionIdleTimeout":
                 format!("{}s", settings.stream_idle_timeout.as_secs()),

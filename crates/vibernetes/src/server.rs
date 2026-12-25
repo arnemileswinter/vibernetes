@@ -58,7 +58,8 @@ use crate::flags::{self, FlagError};
 use crate::snapshot_schedule::{self, Schedule};
 use crate::store_probe::Probe;
 use crate::{
-    address, admission, cluster_dns, controllers, logging, manifests, node, private, renewal, token,
+    address, admission, children, cluster_dns, controllers, logging, manifests, node, private,
+    renewal, token,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -619,6 +620,7 @@ async fn own_node(
             fail_swap_on: options.fail_swap_on,
             swap_behavior: options.swap_behavior,
             resolv_conf: options.resolv_conf.clone(),
+            joined: Box::pin(std::future::ready(())),
             cluster_dns: Some(dns),
             kubelet_serving: Some(Box::pin(std::future::ready(node::KubeletServing {
                 certificate: file.clone(),
@@ -1157,12 +1159,12 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
     let workers = std::thread::available_parallelism()
         .map_or(MIN_WORKERS, std::num::NonZero::get)
         .clamp(MIN_WORKERS, MAX_WORKERS);
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
         .max_blocking_threads(MAX_BLOCKING_THREADS)
         .enable_all()
-        .build()?
-        .block_on(run(options))
+        .build()?;
+    children::run(runtime, run(options))
 }
 
 #[cfg(test)]

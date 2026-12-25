@@ -195,13 +195,9 @@ impl<R: Runtime> Syncer<R> {
         tls: Option<Arc<dyn TlsConnector>>,
         sha256: Option<Sha256>,
     ) -> Self {
-        let dns = DnsConfigurer::new(
-            config.cluster_dns.clone(),
-            config.cluster_domain.clone(),
-            config.resolv_conf.clone(),
-        )
-        .with_node_ips(config.node_ips.clone())
-        .without_host_resolver(config.resolver_warning.clone());
+        let dns = DnsConfigurer::new(config.cluster_dns.clone(), config.resolv_conf.clone())
+            .with_node_ips(config.node_ips.clone())
+            .without_host_resolver(config.resolver_warning.clone());
         let devices = DeviceManager::new(&config.root_dir);
         let kept = |system: u64, kube: u64| system.saturating_add(kube);
         let evicted_below = config
@@ -664,8 +660,9 @@ impl<R: Runtime> Syncer<R> {
             self.events
                 .record(&pod_reference(pod, None), WARNING, reason, message);
         }
-        let (hostname, domain) = pod_hostname_and_domain(pod, &self.config.cluster_domain)
-            .map_err(|e| SyncError(e.to_string()))?;
+        let (hostname, domain) =
+            pod_hostname_and_domain(pod, &self.config.cluster_dns.get().domain)
+                .map_err(|e| SyncError(e.to_string()))?;
         // A sandbox in the host's network keeps the host's name: it has no UTS namespace
         // of its own to set one in.
         let hostname = if is_host_network(pod) {
@@ -828,8 +825,9 @@ impl<R: Runtime> Syncer<R> {
             let node_hosts = std::fs::read(NODE_HOSTS).unwrap_or_default();
             host_network_hosts(&node_hosts, aliases)
         } else {
-            let (hostname, domain) = pod_hostname_and_domain(pod, &self.config.cluster_domain)
-                .map_err(|e| e.to_string())?;
+            let (hostname, domain) =
+                pod_hostname_and_domain(pod, &self.config.cluster_dns.get().domain)
+                    .map_err(|e| e.to_string())?;
             managed_hosts(pod_ips, &hostname, &domain, aliases)
         };
         let dir = pod_dir(&self.config.root_dir, uid(pod));

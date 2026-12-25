@@ -20,7 +20,7 @@ use v8s_node::{NodeFlags, Policies, Reserved};
 use crate::address::PerFamily;
 use crate::flags::{self, FlagError};
 use crate::late_client::Late;
-use crate::{Error, address, cluster_dns, logging, node};
+use crate::{Error, address, children, cluster_dns, logging, node};
 
 const PLACEMENT: &str = node::RESOURCE_MANAGER_USAGE;
 
@@ -354,6 +354,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let client = Arc::new(Late::<HttpClient>::default());
     let network_client = Arc::new(Late::<HttpClient>::default());
     let (serving, kubelet_serving) = tokio::sync::oneshot::channel::<node::KubeletServing>();
+    let (has_joined, joined) = tokio::sync::oneshot::channel::<()>();
     let mut told_apart = None;
     let (joining, kubelet_serving): (Joining, _) = match &options.kubeconfig {
         Some(path) => {
@@ -370,6 +371,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             told_apart = Some((given.clone(), given_network.clone()));
             client.fill(given);
             network_client.fill(given_network);
+            let _ = has_joined.send(());
             (Box::pin(std::future::pending()), None)
         }
         None if options.network_kubeconfig.is_some() => {
@@ -408,6 +410,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 // The very clients of the join: the rotation renews their certificates.
                 client.fill(joined.client);
                 network_client.fill(joined.network_client);
+                let _ = has_joined.send(());
                 joined.rotation.run().await;
                 Ok(())
             };
@@ -472,6 +475,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
             fail_swap_on: options.fail_swap_on.unwrap_or(false),
             swap_behavior: options.swap_behavior.unwrap_or_default(),
             resolv_conf: options.resolv_conf,
+            joined: Box::pin(async move {
+                let _ = joined.await;
+            }),
             cluster_dns: options.cluster_dns.map(|address| cluster_dns::Settings {
                 address,
                 domain: options
@@ -512,10 +518,10 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
     }
     logging::init(options.log_level.as_deref())?;
     vibernetes::panics::install();
-    tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?
-        .block_on(run(options))
+        .build()?;
+    children::run(runtime, run(options))
 }
 
 #[cfg(test)]

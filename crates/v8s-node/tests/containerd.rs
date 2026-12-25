@@ -128,7 +128,10 @@ async fn pod_runs_in_a_real_runtime() {
     let mut config = Config::new("trial", vec!["127.0.0.1".parse().unwrap()]);
     config.root_dir = root.join("state");
     config.pod_logs_dir = root.join("logs");
-    config.cluster_dns = vec!["10.96.0.10".parse().unwrap()];
+    config.cluster_dns.set(v8s_node::ClusterDns {
+        servers: vec!["10.96.0.10".parse().unwrap()],
+        ..v8s_node::ClusterDns::default()
+    });
     std::fs::create_dir_all(&config.root_dir).unwrap();
     let machine = Machine::read(Path::new("/"), &config.root_dir).unwrap();
     let logs = config.pod_logs_dir.clone();

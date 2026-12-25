@@ -393,6 +393,7 @@ async fn idle_connections_are_closed() {
 async fn upgrade_hands_over_the_byte_stream_and_keeps_the_connection_counted() {
     let limits = Limits {
         max_connections: 1,
+        reserved_connections: 0,
         ..Limits::default()
     };
     let server = start(limits).await;
@@ -411,23 +412,25 @@ async fn upgrade_hands_over_the_byte_stream_and_keeps_the_connection_counted() {
     assert!(head.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n"));
 
     // The upgraded stream still occupies the only connection slot.
-    let waiting = connect(server.addr, config);
-    tokio::pin!(waiting);
-    assert!(
-        timeout(Duration::from_millis(300), &mut waiting)
-            .await
-            .is_err()
-    );
+    let refused = timeout(Duration::from_secs(5), connect(server.addr, config.clone()))
+        .await
+        .unwrap();
+    assert!(refused.is_err());
 
     stream.write_all(b"abcd").await.unwrap();
     let mut reply = [0u8; 4];
     stream.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"dcba");
     drop(stream);
-    timeout(Duration::from_secs(5), waiting)
-        .await
-        .unwrap()
-        .unwrap();
+    let mut next = None;
+    for _ in 0..50 {
+        if let Ok(stream) = connect(server.addr, config.clone()).await {
+            next = Some(stream);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(next.is_some());
 }
 
 #[tokio::test]

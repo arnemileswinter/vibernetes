@@ -309,7 +309,23 @@ async fn a_restore_with_new_keys_leaves_nothing_for_the_old_key_to_open() {
     assert_ne!(std::fs::read(&new_key).unwrap(), [7; 32]);
     let rekeyed = to.0.join(backup::REKEYING).join(backup::REKEYED_STORE);
     let restored = at(&rekeyed, key(&new_key)).unwrap();
-    same(&restored.dump().await.unwrap(), &original);
+    // What is sealed reads differently under the new key; the keys and revisions stay.
+    let dump = restored.dump().await.unwrap();
+    assert_eq!(dump.entries.len(), original.entries.len());
+    for (restored, original) in dump.entries.iter().zip(&original.entries) {
+        assert_eq!(
+            (
+                &restored.key,
+                restored.create_revision,
+                restored.mod_revision
+            ),
+            (
+                &original.key,
+                original.create_revision,
+                original.mod_revision
+            )
+        );
+    }
     assert_eq!(restored.get(b"/sealed/a").unwrap().bytes, "secret");
     assert_eq!(restored.get(b"/plain/b").unwrap().bytes, "open");
     restored.shutdown().await;

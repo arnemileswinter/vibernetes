@@ -71,6 +71,12 @@ fn the_whole_table_in_one_transaction() {
 #[test]
 fn one_family_has_no_trace_of_the_other() {
     let script = compile(&small_world().seen_from(0), &[Family::V4]).script();
+    // The one rule every node has: a pod's link-local address is no way around its rules.
+    let script: String = script
+        .lines()
+        .filter(|line| !line.contains("ip6 saddr fe80::"))
+        .flat_map(|line| [line, "\n"])
+        .collect();
     assert!(!script.contains("ip6") && !script.contains("v6") && !script.contains("fd00"));
     assert!(script.contains("add element inet v8s-policy set-5-v4 { 10.42.1.2 }\n"));
     assert!(script.contains("ingress-1 ip saddr @set-5-v4 meta l4proto udp accept\n"));

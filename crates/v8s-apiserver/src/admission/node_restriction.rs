@@ -44,18 +44,6 @@ const KUBELET_LABELS: [&str; 11] = [
 ];
 const KUBELET_LABEL_NAMESPACES: [&str; 2] = ["kubelet.kubernetes.io", "node.kubernetes.io"];
 
-/// In-tree volume sources served by a CSI driver, as fields of a pod volume or of a
-/// PersistentVolume spec.
-const MIGRATED_VOLUMES: [(&str, &str); 7] = [
-    ("gcePersistentDisk", "pd.csi.storage.gke.io"),
-    ("awsElasticBlockStore", "ebs.csi.aws.com"),
-    ("cinder", "cinder.csi.openstack.org"),
-    ("azureDisk", "disk.csi.azure.com"),
-    ("azureFile", "file.csi.azure.com"),
-    ("vsphereVolume", "csi.vsphere.vmware.com"),
-    ("portworxVolume", "pxd.portworx.com"),
-];
-
 /// Confines a kubelet to its own Node, the pods bound to it and what those pods use.
 /// The node authorizer decides which objects a node may touch; this decides what it may
 /// do to them.
@@ -156,22 +144,10 @@ fn api_object_reference(pod: &Value) -> Result<Option<&'static str>, String> {
     let sources = |volume: &'_ Value| list(volume, "/projected/sources").to_vec();
     let references_secret = !list(pod, "/spec/imagePullSecrets").is_empty()
         || volumes.iter().any(|volume| {
-            ["secret", "azureFile"].iter().any(|f| present(volume, f))
-                || [
-                    "cephfs",
-                    "cinder",
-                    "flexVolume",
-                    "rbd",
-                    "scaleIO",
-                    "iscsi",
-                    "storageos",
-                ]
-                .iter()
-                .any(|f| {
-                    volume
-                        .get(f)
-                        .is_some_and(|source| present(source, "secretRef"))
-                })
+            present(volume, "secret")
+                || volume
+                    .get("iscsi")
+                    .is_some_and(|iscsi| present(iscsi, "secretRef"))
                 || volume
                     .get("csi")
                     .is_some_and(|csi| present(csi, "nodePublishSecretRef"))
@@ -204,41 +180,24 @@ fn api_object_reference(pod: &Value) -> Result<Option<&'static str>, String> {
     if !list(pod, "/spec/resourceClaims").is_empty() {
         return Ok(Some("resourceclaims"));
     }
-    const LOCAL: [&str; 22] = [
-        "awsElasticBlockStore",
-        "azureDisk",
-        "cephfs",
-        "cinder",
+    const LOCAL: [&str; 7] = [
         "downwardAPI",
         "emptyDir",
         "fc",
-        "flexVolume",
-        "flocker",
-        "gcePersistentDisk",
-        "gitRepo",
         "hostPath",
         "image",
         "iscsi",
         "nfs",
-        "photonPersistentDisk",
-        "portworxVolume",
-        "quobyte",
-        "rbd",
-        "scaleIO",
-        "storageos",
-        "vsphereVolume",
     ];
-    const REMOTE: [(&str, &str); 7] = [
+    const REMOTE: [(&str, &str); 5] = [
         ("configMap", "configmaps (via configmap volumes)"),
         ("secret", "secrets (via secret volumes)"),
         ("csi", "csidrivers (via CSI volumes)"),
-        ("glusterfs", "endpoints (via glusterFS volumes)"),
         ("persistentVolumeClaim", "persistentvolumeclaims"),
         (
             "ephemeral",
             "persistentvolumeclaims (via ephemeral volumes)",
         ),
-        ("azureFile", "secrets (via azureFile volumes)"),
     ];
     const PROJECTED: [(&str, &str); 5] = [
         ("configMap", "configmaps (via projected volumes)"),
@@ -277,13 +236,6 @@ fn api_object_reference(pod: &Value) -> Result<Option<&'static str>, String> {
         }
     }
     Ok(None)
-}
-
-fn migrated_driver(source: &Value) -> Option<&'static str> {
-    MIGRATED_VOLUMES
-        .iter()
-        .find(|(field, _)| present(source, field))
-        .map(|(_, driver)| *driver)
 }
 
 struct Check<'a> {
@@ -619,10 +571,7 @@ impl Check<'_> {
             "persistentvolume",
         )?;
         let spec = volume.get("spec").unwrap_or(&Value::Null);
-        Ok(match text(spec, "/csi/driver") {
-            "" => migrated_driver(spec).unwrap_or_default().to_owned(),
-            driver => driver.to_owned(),
-        })
+        Ok(text(spec, "/csi/driver").to_owned())
     }
 
     /// Whether the pod itself asks for a token with this audience: through a projected
@@ -646,10 +595,8 @@ impl Check<'_> {
                     namespace,
                     text(volume, "/persistentVolumeClaim/claimName"),
                 )
-            } else if present(volume, "csi") {
-                Ok(text(volume, "/csi/driver").to_owned())
             } else {
-                Ok(migrated_driver(volume).unwrap_or_default().to_owned())
+                Ok(text(volume, "/csi/driver").to_owned())
             };
             let driver = match driver {
                 Ok(driver) if driver.is_empty() => continue,

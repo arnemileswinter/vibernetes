@@ -3,9 +3,7 @@
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::Value;
 
-use super::access::{
-    at, child_mut, default_to, existing_mut, field, list, list_mut, map, remove, set, string,
-};
+use super::access::{at, child_mut, default_to, field, list, map, remove, set, string};
 use super::apimachinery::{NOT_POSITIVE, dns1123_label, dns1123_subdomain, immutable};
 use super::features::MUTABLE_PV_NODE_AFFINITY;
 use super::persistentvolumeclaim::{
@@ -22,115 +20,23 @@ const MOUNT_OPTION_ANNOTATION: &str = "volume.beta.kubernetes.io/mount-options";
 const RECLAIM_POLICIES: [&str; 2] = ["Delete", "Retain"];
 const ONE_TYPE: &str = "may not specify more than 1 volume type";
 /// The sources whose plugins honour the mount option annotation.
-const MOUNT_OPTION_SOURCES: [&str; 13] = [
-    "gcePersistentDisk",
-    "awsElasticBlockStore",
-    "glusterfs",
-    "nfs",
-    "quobyte",
-    "iscsi",
-    "cinder",
-    "rbd",
-    "cephfs",
-    "azureFile",
-    "vsphereVolume",
-    "azureDisk",
-    "photonPersistentDisk",
-];
-/// Node label keys that may be replaced by their successor in the node affinity.
-const BETA_TO_GA_LABELS: [(&str, &str); 5] = [
-    (
-        "failure-domain.beta.kubernetes.io/zone",
-        "topology.kubernetes.io/zone",
-    ),
-    (
-        "failure-domain.beta.kubernetes.io/region",
-        "topology.kubernetes.io/region",
-    ),
-    ("beta.kubernetes.io/os", "kubernetes.io/os"),
-    ("beta.kubernetes.io/arch", "kubernetes.io/arch"),
-    (
-        "beta.kubernetes.io/instance-type",
-        "node.kubernetes.io/instance-type",
-    ),
-];
+const MOUNT_OPTION_SOURCES: [&str; 2] = ["iscsi", "nfs"];
 
 type SourceValidator = fn(&Value, &Path, &str) -> ErrorList;
 
 /// The sources in the order they are checked: the JSON field, the path segment an excess
 /// source is reported at, the one its own errors are reported under, and its validation,
 /// which also gets the name of the volume.
-const SOURCES: [(&str, &str, &str, SourceValidator); 22] = [
+const SOURCES: [(&str, &str, &str, SourceValidator); 6] = [
     ("hostPath", "hostPath", "hostPath", |s, p, _| {
         volumes::host_path(s, p)
     }),
-    (
-        "gcePersistentDisk",
-        "gcePersistentDisk",
-        "persistentDisk",
-        |s, p, _| volumes::gce_persistent_disk(s, p),
-    ),
-    (
-        "awsElasticBlockStore",
-        "awsElasticBlockStore",
-        "awsElasticBlockStore",
-        |s, p, _| volumes::aws_elastic_block_store(s, p),
-    ),
-    ("glusterfs", "glusterfs", "glusterfs", |s, p, _| {
-        volumes::glusterfs(s, p, true)
-    }),
-    ("flocker", "flocker", "flocker", |s, p, _| {
-        volumes::flocker(s, p)
-    }),
     ("nfs", "nfs", "nfs", |s, p, _| volumes::nfs(s, p)),
-    ("rbd", "rbd", "rbd", |s, p, _| volumes::rbd(s, p)),
-    ("quobyte", "quobyte", "quobyte", |s, p, _| {
-        volumes::quobyte(s, p)
-    }),
-    ("cephfs", "cephFS", "cephfs", |s, p, _| {
-        volumes::cephfs(s, p)
-    }),
     ("iscsi", "iscsi", "iscsi", |s, p, name| {
         volumes::iscsi(s, p, Some(name))
     }),
-    ("cinder", "cinder", "cinder", |s, p, _| {
-        volumes::cinder(s, p, true)
-    }),
     ("fc", "fc", "fc", |s, p, _| volumes::fc(s, p)),
-    ("flexVolume", "flexVolume", "flexVolume", |s, p, _| {
-        volumes::flex_volume(s, p)
-    }),
-    ("azureFile", "azureFile", "azureFile", |s, p, _| {
-        volumes::azure_file(s, p, true)
-    }),
-    (
-        "vsphereVolume",
-        "vsphereVolume",
-        "vsphereVolume",
-        |s, p, _| required(s, p, "volumePath"),
-    ),
-    (
-        "photonPersistentDisk",
-        "photonPersistentDisk",
-        "photonPersistentDisk",
-        |s, p, _| required(s, p, "pdID"),
-    ),
-    (
-        "portworxVolume",
-        "portworxVolume",
-        "portworxVolume",
-        |s, p, _| required(s, p, "volumeID"),
-    ),
-    ("azureDisk", "azureDisk", "azureDisk", |s, p, _| {
-        volumes::azure_disk(s, p)
-    }),
-    ("scaleIO", "scaleIO", "scaleIO", |s, p, _| {
-        volumes::scale_io(s, p)
-    }),
     ("local", "local", "local", |s, p, _| local(s, p)),
-    ("storageos", "storageos", "storageos", |s, p, _| {
-        volumes::storage_os(s, p, true)
-    }),
     ("csi", "csi", "csi", |s, p, _| csi(s, p)),
 ];
 
@@ -240,13 +146,14 @@ fn validate_spec(
             )),
         }
     }
-    let mut count = 0;
+    let (removed, found) = volumes::removed_sources(spec, path);
+    errors.append(removed);
+    let mut count = usize::from(found);
     for (key, excess, under, validator) in SOURCES {
         let Some(source) = field(spec, key) else {
             continue;
         };
-        // A flex volume is checked even next to another source.
-        if count > 0 && key != "flexVolume" {
+        if count > 0 {
             errors.push(Error::forbidden(&path.child(excess), ONE_TYPE));
             continue;
         }
@@ -316,41 +223,6 @@ fn validate_volume(volume: &Value, old: Option<&Value>) -> ErrorList {
     errors
 }
 
-/// The old node affinity with each label key replaced by its successor where the new
-/// affinity uses that successor in the same place.
-fn with_graduated_keys(old: &Value, new: &Value) -> Value {
-    let mut masked = old.clone();
-    let terms = |affinity: &Value| -> Vec<Value> {
-        at(affinity, "required/nodeSelectorTerms")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
-    let new_terms = terms(new);
-    let Some(required) = existing_mut(&mut masked, "required") else {
-        return masked;
-    };
-    for (term, new_term) in list_mut(required, "nodeSelectorTerms")
-        .iter_mut()
-        .zip(&new_terms)
-    {
-        for group in ["matchExpressions", "matchFields"] {
-            for (requirement, new_requirement) in
-                list_mut(term, group).iter_mut().zip(list(new_term, group))
-            {
-                let new_key = string(new_requirement, "key");
-                let graduated = BETA_TO_GA_LABELS
-                    .iter()
-                    .any(|(beta, ga)| *beta == string(requirement, "key") && *ga == new_key);
-                if graduated {
-                    set(requirement, "key", new_key);
-                }
-            }
-        }
-    }
-    masked
-}
-
 fn validate_update(volume: &Value, old: &Value) -> ErrorList {
     let mut errors = validate_volume(volume, Some(old));
     let empty = Value::Null;
@@ -381,11 +253,11 @@ fn validate_update(volume: &Value, old: &Value) -> ErrorList {
     ));
     if !MUTABLE_PV_NODE_AFFINITY && let Some(old_affinity) = field(old_spec, "nodeAffinity") {
         let new_affinity = field(spec, "nodeAffinity");
-        if new_affinity.is_none_or(|new| with_graduated_keys(old_affinity, new) != *new) {
+        if new_affinity != Some(old_affinity) {
             errors.push(Error::invalid(
                 &Path::new("nodeAffinity"),
                 new_affinity.map_or(BadValue::Json(Value::Null), BadValue::from),
-                "field is immutable, except for updating from beta label to GA",
+                "field is immutable",
             ));
         }
     }
@@ -747,12 +619,11 @@ mod tests {
             (
                 "too-many-sources",
                 tweaked(|s| s["gcePersistentDisk"] = json!({"pdName": "foo", "fsType": "ext4"})),
-                &["spec.gcePersistentDisk: Forbidden: may not specify more than 1 volume type"],
-            ),
-            (
-                "flex-next-to-another-source-is-still-checked",
-                tweaked(|s| s["flexVolume"] = json!({})),
-                &["spec.flexVolume.driver: Required value"],
+                &[
+                    "spec.gcePersistentDisk: Forbidden: in-tree volume plugins are not \
+                     supported; use a CSI driver",
+                    "spec.hostPath: Forbidden: may not specify more than 1 volume type",
+                ],
             ),
             (
                 "recycle reclaim policy",
@@ -834,14 +705,14 @@ mod tests {
                 ],
             ),
             (
-                "persistent-source-rules",
+                "in-tree plugin",
                 tweaked(|s| {
                     s.as_object_mut().unwrap().remove("hostPath");
-                    s["glusterfs"] =
-                        json!({"endpoints": "e", "path": "p", "endpointsNamespace": ""});
+                    s["glusterfs"] = json!({"endpoints": "e", "path": "p"});
                 }),
                 &[
-                    "spec.glusterfs.endpointsNamespace: Invalid value: \"\": if the endpointnamespace is set, it must be a valid namespace name",
+                    "spec.glusterfs: Forbidden: in-tree volume plugins are not supported; use a \
+                     CSI driver",
                 ],
             ),
             (
@@ -989,7 +860,7 @@ mod tests {
         assert_eq!(update(&mode(None), &mode(Some("Block"))), immutable("null"));
         assert_eq!(update(&mode(None), &mode(None)), [""; 0]);
 
-        // Node affinity: fixed once set, except for a label key that graduated.
+        // Node affinity: fixed once set.
         let with_affinity = |affinity: Option<Value>| {
             volume(
                 "foo",
@@ -1001,7 +872,7 @@ mod tests {
             )
         };
         let zone = |key: &str, value: &str| Some(affinity(key, json!([value])));
-        let fixed = "field is immutable, except for updating from beta label to GA";
+        let fixed = "field is immutable";
         assert_eq!(
             update(&with_affinity(zone("a", "b")), &with_affinity(None)),
             [""; 0]
@@ -1012,42 +883,6 @@ mod tests {
                 &with_affinity(zone("a", "b"))
             ),
             [""; 0]
-        );
-        for (beta, ga) in BETA_TO_GA_LABELS {
-            assert_eq!(
-                update(
-                    &with_affinity(zone(ga, "b")),
-                    &with_affinity(zone(beta, "b"))
-                ),
-                [""; 0],
-                "{beta}"
-            );
-            assert_eq!(
-                update(
-                    &with_affinity(zone(beta, "b")),
-                    &with_affinity(zone(ga, "b"))
-                )
-                .len(),
-                1,
-                "{ga}"
-            );
-            assert_eq!(
-                update(
-                    &with_affinity(zone(ga, "c")),
-                    &with_affinity(zone(beta, "b"))
-                )
-                .len(),
-                1,
-                "{beta}"
-            );
-        }
-        assert_eq!(
-            update(
-                &with_affinity(zone("topology.kubernetes.io/region", "b")),
-                &with_affinity(zone("failure-domain.beta.kubernetes.io/zone", "b"))
-            )
-            .len(),
-            1
         );
         let changed = update(
             &with_affinity(zone("a", "c")),

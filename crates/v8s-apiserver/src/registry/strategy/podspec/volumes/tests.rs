@@ -92,7 +92,7 @@ fn names_and_source_count() {
 }
 
 #[test]
-fn host_path_disks_and_git_repo() {
+fn host_path_and_removed_sources() {
     let host = |path: &str, kind: &str| {
         source("hostpath", "hostPath", json!({"path": path, "type": kind}))
     };
@@ -108,72 +108,20 @@ fn host_path_disks_and_git_repo() {
         &host("/mnt/path/..", "Directory"),
         &[("I", "path", "must not contain '..'")],
     );
+    for key in REMOVED_SOURCES {
+        check(
+            key,
+            &source("v", key, json!({})),
+            &[("F", key, "not supported")],
+        );
+    }
     check(
-        "valid GcePersistentDisk",
-        &source(
-            "gce-pd",
-            "gcePersistentDisk",
-            json!({"pdName": "my-PD", "fsType": "ext4", "partition": 1}),
-        ),
-        &[],
-    );
-    check(
-        "GcePersistentDisk without name and with a bad partition",
-        &source("gce-pd", "gcePersistentDisk", json!({"partition": 256})),
+        "a removed source next to another",
+        &json!({"name": "v", "rbd": {}, "hostPath": {"path": "/mnt", "type": ""}}),
         &[
-            ("R", "persistentDisk.pdName", ""),
-            ("I", "persistentDisk.partition", "between 1 and 255"),
+            ("F", "rbd", "use a CSI driver"),
+            ("F", "hostPath", "may not specify more than 1 volume"),
         ],
-    );
-    check(
-        "valid AWSElasticBlockStore",
-        &source(
-            "aws-ebs",
-            "awsElasticBlockStore",
-            json!({"volumeID": "my-PD", "fsType": "ext4", "partition": 1}),
-        ),
-        &[],
-    );
-    let git = |name: &str, repository: &str, directory: &str| {
-        source(
-            name,
-            "gitRepo",
-            json!({"repository": repository, "directory": directory}),
-        )
-    };
-    check(
-        "valid GitRepo",
-        &source(
-            "git-repo",
-            "gitRepo",
-            json!({"repository": "my-repo", "revision": "hashstring", "directory": "target"}),
-        ),
-        &[],
-    );
-    check(
-        "valid GitRepo in .",
-        &git("git-repo-dot", "my-repo", "."),
-        &[],
-    );
-    check(
-        "valid GitRepo with .. in name",
-        &git("git-repo-dot-dot-foo", "my-repo", "..foo"),
-        &[],
-    );
-    check(
-        "GitRepo starts with ../",
-        &git("gitrepo", "foo", "../dots/bar"),
-        &[("I", "gitRepo.directory", "must not contain '..'")],
-    );
-    check(
-        "GitRepo contains ..",
-        &git("gitrepo", "foo", "dots/../bar"),
-        &[("I", "gitRepo.directory", "must not contain '..'")],
-    );
-    check(
-        "GitRepo absolute target",
-        &git("gitrepo", "foo", "/abstarget"),
-        &[("I", "gitRepo.directory", "")],
     );
 }
 
@@ -375,26 +323,8 @@ fn secrets_and_config_maps() {
 }
 
 #[test]
-fn network_and_cloud_sources() {
+fn network_sources() {
     let table: Vec<(&str, &str, Value, Expected<'static>)> = vec![
-        (
-            "valid Glusterfs",
-            "glusterfs",
-            json!({"endpoints": "host1", "path": "path"}),
-            &[],
-        ),
-        (
-            "empty hosts",
-            "glusterfs",
-            json!({"endpoints": "", "path": "path"}),
-            &[("R", "glusterfs.endpoints", "")],
-        ),
-        (
-            "empty path",
-            "glusterfs",
-            json!({"endpoints": "host", "path": ""}),
-            &[("R", "glusterfs.path", "")],
-        ),
         (
             "valid NFS",
             "nfs",
@@ -421,80 +351,6 @@ fn network_and_cloud_sources() {
             "nfs",
             json!({"server": "my-server", "path": "tmp"}),
             &[("I", "nfs.path", "must be an absolute path")],
-        ),
-        (
-            "valid Flocker -- datasetUUID",
-            "flocker",
-            json!({"datasetUUID": "d846b09d-223d-43df-ab5b-d6db2206a0e4"}),
-            &[],
-        ),
-        (
-            "valid Flocker -- datasetName",
-            "flocker",
-            json!({"datasetName": "datasetName"}),
-            &[],
-        ),
-        (
-            "both empty",
-            "flocker",
-            json!({"datasetName": ""}),
-            &[(
-                "R",
-                "flocker",
-                "one of datasetName and datasetUUID is required",
-            )],
-        ),
-        (
-            "both specified",
-            "flocker",
-            json!({"datasetName": "datasetName", "datasetUUID": "d846b09d-223d-43df-ab5b-d6db2206a0e4"}),
-            &[("I", "flocker", "can not be specified simultaneously")],
-        ),
-        (
-            "slash in flocker datasetName",
-            "flocker",
-            json!({"datasetName": "foo/bar"}),
-            &[("I", "flocker.datasetName", "must not contain '/'")],
-        ),
-        (
-            "valid RBD",
-            "rbd",
-            json!({"monitors": ["foo"], "image": "bar", "fsType": "ext4"}),
-            &[],
-        ),
-        (
-            "empty rbd monitors",
-            "rbd",
-            json!({"monitors": [], "image": "bar"}),
-            &[("R", "rbd.monitors", "")],
-        ),
-        (
-            "empty image",
-            "rbd",
-            json!({"monitors": ["foo"], "image": ""}),
-            &[("R", "rbd.image", "")],
-        ),
-        (
-            "valid Cinder",
-            "cinder",
-            json!({"volumeID": "29ea5088-4f60-4757-962e-dba678767887", "fsType": "ext4"}),
-            &[],
-        ),
-        (
-            "Cinder without id and secret name",
-            "cinder",
-            json!({"secretRef": {}}),
-            &[
-                ("R", "cinder.volumeID", ""),
-                ("R", "cinder.secretRef.name", ""),
-            ],
-        ),
-        ("valid CephFS", "cephfs", json!({"monitors": ["foo"]}), &[]),
-        (
-            "empty cephfs monitors",
-            "cephfs",
-            json!({"monitors": []}),
-            &[("R", "cephfs.monitors", "")],
         ),
         (
             "FC valid targetWWNs and lun",
@@ -539,164 +395,6 @@ fn network_and_cloud_sources() {
             "fc",
             json!({"targetWWNs": ["wwn"], "lun": 256}),
             &[("I", "fc.lun", "must be between 0 and 255, inclusive")],
-        ),
-        (
-            "valid FlexVolume",
-            "flexVolume",
-            json!({"driver": "kubernetes.io/blue", "fsType": "ext4"}),
-            &[],
-        ),
-        (
-            "FlexVolume without driver and with a reserved option",
-            "flexVolume",
-            json!({"options": {"kubernetes.io/x": "y", "ok": "y"}}),
-            &[
-                ("R", "flexVolume.driver", ""),
-                (
-                    "I",
-                    "flexVolume.options[kubernetes.io/x]",
-                    "namespaces are reserved",
-                ),
-            ],
-        ),
-        (
-            "valid AzureFile",
-            "azureFile",
-            json!({"secretName": "key", "shareName": "share"}),
-            &[],
-        ),
-        (
-            "AzureFile empty secret",
-            "azureFile",
-            json!({"secretName": "", "shareName": "share"}),
-            &[("R", "azureFile.secretName", "")],
-        ),
-        (
-            "AzureFile empty share",
-            "azureFile",
-            json!({"secretName": "name", "shareName": ""}),
-            &[("R", "azureFile.shareName", "")],
-        ),
-        (
-            "valid Quobyte",
-            "quobyte",
-            json!({"registry": "registry:7861", "volume": "volume", "user": "root", "group": "root", "tenant": "ThisIsSomeTenantUUID"}),
-            &[],
-        ),
-        (
-            "empty registry quobyte",
-            "quobyte",
-            json!({"volume": "/test", "tenant": "ThisIsSomeTenantUUID"}),
-            &[("R", "quobyte.registry", "")],
-        ),
-        (
-            "wrong format registry quobyte",
-            "quobyte",
-            json!({"registry": "registry7861", "volume": "/test"}),
-            &[("I", "quobyte.registry", "")],
-        ),
-        (
-            "wrong format multiple registries quobyte",
-            "quobyte",
-            json!({"registry": "registry:7861,reg2", "volume": "/test"}),
-            &[("I", "quobyte.registry", "")],
-        ),
-        (
-            "empty volume quobyte",
-            "quobyte",
-            json!({"registry": "registry:7861", "tenant": "ThisIsSomeTenantUUID"}),
-            &[("R", "quobyte.volume", "")],
-        ),
-        (
-            "empty tenant quobyte",
-            "quobyte",
-            json!({"registry": "registry:7861", "volume": "/test", "tenant": ""}),
-            &[],
-        ),
-        (
-            "too long tenant quobyte",
-            "quobyte",
-            json!({"registry": "registry:7861", "volume": "/test", "tenant": "this is too long to be a valid uuid so this test has to fail on the maximum length validation of the tenant."}),
-            &[("R", "quobyte.tenant", "")],
-        ),
-        (
-            "valid AzureDisk",
-            "azureDisk",
-            json!({"diskName": "foo", "diskURI": "https://blob/vhds/bar.vhd"}),
-            &[],
-        ),
-        (
-            "AzureDisk empty disk name",
-            "azureDisk",
-            json!({"diskName": "", "diskURI": "https://blob/vhds/bar.vhd"}),
-            &[("R", "azureDisk.diskName", "")],
-        ),
-        (
-            "AzureDisk empty disk uri",
-            "azureDisk",
-            json!({"diskName": "foo", "diskURI": ""}),
-            &[("R", "azureDisk.diskURI", "")],
-        ),
-        (
-            "AzureDisk managed with a blob uri",
-            "azureDisk",
-            json!({"diskName": "foo", "diskURI": "https://blob/vhds/bar.vhd", "kind": "Managed", "cachingMode": "Sometimes"}),
-            &[
-                ("N", "azureDisk.cachingMode", ""),
-                ("N", "azureDisk.diskURI", "/subscriptions/"),
-            ],
-        ),
-        (
-            "valid scaleio volume",
-            "scaleIO",
-            json!({"gateway": "http://abcd/efg", "system": "test-system", "volumeName": "test-vol-1"}),
-            &[],
-        ),
-        (
-            "ScaleIO with empty name",
-            "scaleIO",
-            json!({"gateway": "http://abcd/efg", "system": "test-system", "volumeName": ""}),
-            &[("R", "scaleIO.volumeName", "")],
-        ),
-        (
-            "ScaleIO with empty gateway",
-            "scaleIO",
-            json!({"gateway": "", "system": "test-system", "volumeName": "test-vol-1"}),
-            &[("R", "scaleIO.gateway", "")],
-        ),
-        (
-            "ScaleIO with empty system",
-            "scaleIO",
-            json!({"gateway": "http://agc/efg/gateway", "system": "", "volumeName": "test-vol-1"}),
-            &[("R", "scaleIO.system", "")],
-        ),
-        (
-            "valid vsphere, photon and portworx are named",
-            "vsphereVolume",
-            json!({}),
-            &[("R", "vsphereVolume.volumePath", "")],
-        ),
-        (
-            "photon without id",
-            "photonPersistentDisk",
-            json!({}),
-            &[("R", "photonPersistentDisk.pdID", "")],
-        ),
-        (
-            "portworx without id",
-            "portworxVolume",
-            json!({}),
-            &[("R", "portworxVolume.volumeID", "")],
-        ),
-        (
-            "storageos names",
-            "storageos",
-            json!({"volumeName": "Bad_Name", "volumeNamespace": "also bad", "secretRef": {}}),
-            &[
-                ("I", "storageos.volumeName", ""),
-                ("I", "storageos.volumeNamespace", ""),
-                ("R", "storageos.secretRef.name", ""),
-            ],
         ),
         (
             "claim without name",
@@ -1569,18 +1267,6 @@ fn defaults() {
     assert_eq!(
         defaulted(json!({"name": "v", "iscsi": {}}))["iscsi"]["iscsiInterface"],
         "default"
-    );
-    assert_eq!(
-        defaulted(json!({"name": "v", "rbd": {}}))["rbd"],
-        json!({"pool": "rbd", "user": "admin", "keyring": "/etc/ceph/keyring"})
-    );
-    assert_eq!(
-        defaulted(json!({"name": "v", "azureDisk": {}}))["azureDisk"],
-        json!({"cachingMode": "ReadWrite", "fsType": "ext4", "readOnly": false, "kind": "Shared"})
-    );
-    assert_eq!(
-        defaulted(json!({"name": "v", "scaleIO": {}}))["scaleIO"],
-        json!({"storageMode": "ThinProvisioned", "fsType": "xfs"})
     );
     assert_eq!(
         defaulted(

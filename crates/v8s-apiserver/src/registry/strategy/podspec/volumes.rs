@@ -8,8 +8,7 @@ use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::{Map, Value};
 
 use super::super::access::{
-    child_mut, default_to, existing_mut, field, int, is_true, list, list_mut, map, opt_string,
-    string,
+    child_mut, default_to, existing_mut, field, int, is_true, list, list_mut, opt_string, string,
 };
 use super::super::apimachinery::{
     dns1123_label, dns1123_subdomain, inclusive_range_error, label_selector,
@@ -111,84 +110,71 @@ pub(crate) fn validate<'a>(
     (valid, errors)
 }
 
+/// The sources whose volume plugins left Kubernetes for CSI drivers.
+const REMOVED_SOURCES: [&str; 17] = [
+    "awsElasticBlockStore",
+    "azureDisk",
+    "azureFile",
+    "cephfs",
+    "cinder",
+    "flexVolume",
+    "flocker",
+    "gcePersistentDisk",
+    "gitRepo",
+    "glusterfs",
+    "photonPersistentDisk",
+    "portworxVolume",
+    "quobyte",
+    "rbd",
+    "scaleIO",
+    "storageos",
+    "vsphereVolume",
+];
+
+/// Refuses the sources of `holder`, a pod volume or the spec of a PersistentVolume, that
+/// no node can mount. The second value tells whether there is one.
+pub(crate) fn removed_sources(holder: &Value, path: &Path) -> (ErrorList, bool) {
+    let mut errors = ErrorList::new();
+    for key in REMOVED_SOURCES {
+        if field(holder, key).is_some() {
+            let instead = if key == "gitRepo" {
+                "not supported; clone into an emptyDir from an init container"
+            } else {
+                "in-tree volume plugins are not supported; use a CSI driver"
+            };
+            errors.push(Error::forbidden(&path.child(key), instead));
+        }
+    }
+    let found = !errors.is_empty();
+    (errors, found)
+}
+
 type SourceValidator = fn(&Value, &Path, &Options) -> ErrorList;
 
 /// The sources after `emptyDir`, in the order they are checked: the JSON field, the path
 /// segment an excess source is reported at, the one its own errors are reported under, and
 /// its validation.
-const SOURCES: [(&str, &str, &str, SourceValidator); 29] = [
+const SOURCES: [(&str, &str, &str, SourceValidator); 12] = [
     ("hostPath", "hostPath", "hostPath", |s, p, _| {
         host_path(s, p)
     }),
-    ("gitRepo", "gitRepo", "gitRepo", |s, p, _| git_repo(s, p)),
-    (
-        "gcePersistentDisk",
-        "gcePersistentDisk",
-        "persistentDisk",
-        |s, p, _| gce_persistent_disk(s, p),
-    ),
-    (
-        "awsElasticBlockStore",
-        "awsElasticBlockStore",
-        "awsElasticBlockStore",
-        |s, p, _| aws_elastic_block_store(s, p),
-    ),
     ("secret", "secret", "secret", |s, p, _| secret(s, p)),
     ("nfs", "nfs", "nfs", |s, p, _| nfs(s, p)),
     ("iscsi", "iscsi", "iscsi", |s, p, _| iscsi(s, p, None)),
-    ("glusterfs", "glusterfs", "glusterfs", |s, p, _| {
-        glusterfs(s, p, false)
-    }),
-    ("flocker", "flocker", "flocker", |s, p, _| flocker(s, p)),
     (
         "persistentVolumeClaim",
         "persistentVolumeClaim",
         "persistentVolumeClaim",
         |s, p, _| required_strings(s, p, &["claimName"]),
     ),
-    ("rbd", "rbd", "rbd", |s, p, _| rbd(s, p)),
-    ("cinder", "cinder", "cinder", |s, p, _| cinder(s, p, false)),
-    ("cephfs", "cephFS", "cephfs", |s, p, _| cephfs(s, p)),
-    ("quobyte", "quobyte", "quobyte", |s, p, _| quobyte(s, p)),
     ("downwardAPI", "downwarAPI", "downwardAPI", |s, p, _| {
         downward_api(s, p)
     }),
     ("fc", "fc", "fc", |s, p, _| fc(s, p)),
-    ("flexVolume", "flexVolume", "flexVolume", |s, p, _| {
-        flex_volume(s, p)
-    }),
     ("configMap", "configMap", "configMap", |s, p, _| {
         config_map(s, p)
     }),
-    ("azureFile", "azureFile", "azureFile", |s, p, _| {
-        azure_file(s, p, false)
-    }),
-    (
-        "vsphereVolume",
-        "vsphereVolume",
-        "vsphereVolume",
-        |s, p, _| required_strings(s, p, &["volumePath"]),
-    ),
-    (
-        "photonPersistentDisk",
-        "photonPersistentDisk",
-        "photonPersistentDisk",
-        |s, p, _| required_strings(s, p, &["pdID"]),
-    ),
-    (
-        "portworxVolume",
-        "portworxVolume",
-        "portworxVolume",
-        |s, p, _| required_strings(s, p, &["volumeID"]),
-    ),
-    ("azureDisk", "azureDisk", "azureDisk", |s, p, _| {
-        azure_disk(s, p)
-    }),
-    ("storageos", "storageos", "storageos", |s, p, _| {
-        storage_os(s, p, false)
-    }),
     ("projected", "projected", "projected", projected),
-    ("scaleIO", "scaleIO", "scaleIO", |s, p, _| scale_io(s, p)),
     ("csi", "csi", "csi", |s, p, _| csi(s, p)),
     ("ephemeral", "ephemeral", "ephemeral", |s, p, _| {
         ephemeral(s, p)
@@ -203,8 +189,8 @@ fn validate_source(
     pod_name: &str,
     options: &Options,
 ) -> ErrorList {
-    let mut errors = ErrorList::new();
-    let mut count = 0;
+    let (mut errors, removed) = removed_sources(volume, path);
+    let mut count = usize::from(removed);
     if let Some(empty_dir) = field(volume, "emptyDir") {
         count += 1;
         let at = path.child("emptyDir");
@@ -324,15 +310,6 @@ pub(crate) fn host_path(source: &Value, path: &Path) -> ErrorList {
             &HOST_PATH_TYPES,
         ));
     }
-    errors
-}
-
-fn git_repo(source: &Value, path: &Path) -> ErrorList {
-    let mut errors = required_strings(source, path, &["repository"]);
-    errors.append(local_descending_path(
-        string(source, "directory"),
-        &path.child("directory"),
-    ));
     errors
 }
 
@@ -475,31 +452,6 @@ pub(crate) fn fc(source: &Value, path: &Path) -> ErrorList {
     errors
 }
 
-fn partition(source: &Value, path: &Path) -> ErrorList {
-    let partition = int(source, "partition").unwrap_or(0);
-    if (0..=255).contains(&partition) {
-        return ErrorList::new();
-    }
-    Error::invalid(
-        &path.child("partition"),
-        partition,
-        inclusive_range_error(1, 255),
-    )
-    .into()
-}
-
-pub(crate) fn gce_persistent_disk(source: &Value, path: &Path) -> ErrorList {
-    let mut errors = required_strings(source, path, &["pdName"]);
-    errors.append(partition(source, path));
-    errors
-}
-
-pub(crate) fn aws_elastic_block_store(source: &Value, path: &Path) -> ErrorList {
-    let mut errors = required_strings(source, path, &["volumeID"]);
-    errors.append(partition(source, path));
-    errors
-}
-
 fn key_to_path(item: &Value, path: &Path) -> ErrorList {
     let mut errors = required_strings(item, path, &["key", "path"]);
     errors.append(local_non_reserved_path(
@@ -538,84 +490,6 @@ pub(crate) fn nfs(source: &Value, path: &Path) -> ErrorList {
             &path.child("path"),
             target,
             "must be an absolute path",
-        ));
-    }
-    errors
-}
-
-/// Whether `pair` is a host and a port the way Go splits them.
-fn is_host_port(pair: &str) -> bool {
-    let Some((host, port)) = pair.rsplit_once(':') else {
-        return false;
-    };
-    let host_ok = match host.strip_prefix('[') {
-        Some(rest) => rest
-            .strip_suffix(']')
-            .is_some_and(|h| !h.contains(['[', ']'])),
-        None => !host.contains([':', '[', ']']),
-    };
-    host_ok && !port.contains(['[', ']'])
-}
-
-pub(crate) fn quobyte(source: &Value, path: &Path) -> ErrorList {
-    const PAIRS: &str = "must be a host:port pair or multiple pairs separated by commas";
-    let mut errors = ErrorList::new();
-    let registry = string(source, "registry");
-    if registry.is_empty() {
-        errors.push(Error::required(&path.child("registry"), PAIRS));
-    } else if string(source, "tenant").len() >= 65 {
-        errors.push(Error::required(
-            &path.child("tenant"),
-            "must be a UUID and may not exceed a length of 64 characters",
-        ));
-    } else {
-        for _ in registry.split(',').filter(|pair| !is_host_port(pair)) {
-            errors.push(Error::invalid(&path.child("registry"), registry, PAIRS));
-        }
-    }
-    errors.append(required_strings(source, path, &["volume"]));
-    errors
-}
-
-/// A Glusterfs source; that of a PersistentVolume may name the namespace of its endpoints.
-pub(crate) fn glusterfs(source: &Value, path: &Path, persistent: bool) -> ErrorList {
-    let mut errors = required_strings(source, path, &["endpoints", "path"]);
-    if let (true, Some(namespace)) = (persistent, opt_string(source, "endpointsNamespace")) {
-        let at = path.child("endpointsNamespace");
-        if namespace.is_empty() {
-            errors.push(Error::invalid(
-                &at,
-                namespace,
-                "if the endpointnamespace is set, it must be a valid namespace name",
-            ));
-        } else {
-            errors.append(dns1123_label(namespace, &at));
-        }
-    }
-    errors
-}
-
-pub(crate) fn flocker(source: &Value, path: &Path) -> ErrorList {
-    let mut errors = ErrorList::new();
-    let (name, uuid) = (string(source, "datasetName"), string(source, "datasetUUID"));
-    if name.is_empty() && uuid.is_empty() {
-        errors.push(Error::required(
-            path,
-            "one of datasetName and datasetUUID is required",
-        ));
-    }
-    if !name.is_empty() && !uuid.is_empty() {
-        errors.push(Error::invalid(
-            path,
-            "resource",
-            "datasetName and datasetUUID can not be specified simultaneously",
-        ));
-    }
-    if name.contains('/') {
-        errors.push(Error::invalid(
-            &path.child("datasetName"),
-            name,
-            "must not contain '/'",
         ));
     }
     errors
@@ -934,127 +808,6 @@ fn projected(source: &Value, path: &Path, options: &Options) -> ErrorList {
     errors
 }
 
-pub(crate) fn rbd(source: &Value, path: &Path) -> ErrorList {
-    let mut errors = ErrorList::new();
-    if list(source, "monitors").is_empty() {
-        errors.push(Error::required(&path.child("monitors"), ""));
-    }
-    errors.append(required_strings(source, path, &["image"]));
-    errors
-}
-
-/// A reference to a secret; that of a PersistentVolume also names the namespace.
-fn secret_reference(source: &Value, path: &Path, persistent: bool) -> ErrorList {
-    let Some(secret) = field(source, "secretRef") else {
-        return ErrorList::new();
-    };
-    let keys: &[&str] = if persistent {
-        &["name", "namespace"]
-    } else {
-        &["name"]
-    };
-    required_strings(secret, &path.child("secretRef"), keys)
-}
-
-pub(crate) fn cinder(source: &Value, path: &Path, persistent: bool) -> ErrorList {
-    let mut errors = required_strings(source, path, &["volumeID"]);
-    errors.append(secret_reference(source, path, persistent));
-    errors
-}
-
-pub(crate) fn cephfs(source: &Value, path: &Path) -> ErrorList {
-    if list(source, "monitors").is_empty() {
-        return Error::required(&path.child("monitors"), "").into();
-    }
-    ErrorList::new()
-}
-
-pub(crate) fn flex_volume(source: &Value, path: &Path) -> ErrorList {
-    let mut errors = required_strings(source, path, &["driver"]);
-    for key in map(source, "options").keys() {
-        let namespace = key.split_once('/').map_or(key.as_str(), |(ns, _)| ns);
-        let normalized = format!(".{}", namespace.to_lowercase());
-        if normalized.ends_with(".kubernetes.io") || normalized.ends_with(".k8s.io") {
-            errors.push(Error::invalid(
-                &path.child("options").key(key),
-                key.as_str(),
-                "kubernetes.io and k8s.io namespaces are reserved",
-            ));
-        }
-    }
-    errors
-}
-
-pub(crate) fn azure_file(source: &Value, path: &Path, persistent: bool) -> ErrorList {
-    let mut errors = required_strings(source, path, &["secretName", "shareName"]);
-    if persistent && opt_string(source, "secretNamespace") == Some("") {
-        errors.push(Error::required(&path.child("secretNamespace"), ""));
-    }
-    errors
-}
-
-pub(crate) fn azure_disk(source: &Value, path: &Path) -> ErrorList {
-    let mut errors = required_strings(source, path, &["diskName", "diskURI"]);
-    let uri = string(source, "diskURI");
-    if let Some(caching) = opt_string(source, "cachingMode")
-        && !["None", "ReadOnly", "ReadWrite"].contains(&caching)
-    {
-        errors.push(Error::not_supported(
-            &path.child("cachingMode"),
-            caching,
-            &["None", "ReadOnly", "ReadWrite"],
-        ));
-    }
-    let Some(kind) = opt_string(source, "kind") else {
-        return errors;
-    };
-    if !["Dedicated", "Managed", "Shared"].contains(&kind) {
-        errors.push(Error::not_supported(
-            &path.child("kind"),
-            kind,
-            &["Dedicated", "Managed", "Shared"],
-        ));
-    }
-    if kind == "Managed" && !uri.starts_with("/subscriptions/") {
-        errors.push(Error::not_supported(
-            &path.child("diskURI"),
-            uri,
-            &[
-                "/subscriptions/{sub-id}/resourcegroups/{group-name}/providers/microsoft.compute/\
-               disks/{disk-id}",
-            ],
-        ));
-    }
-    if kind != "Managed" && !uri.starts_with("https://") {
-        errors.push(Error::not_supported(
-            &path.child("diskURI"),
-            uri,
-            &["https://{account-name}.blob.core.windows.net/{container-name}/{disk-name}.vhd"],
-        ));
-    }
-    errors
-}
-
-pub(crate) fn scale_io(source: &Value, path: &Path) -> ErrorList {
-    required_strings(source, path, &["gateway", "system", "volumeName"])
-}
-
-pub(crate) fn storage_os(source: &Value, path: &Path, persistent: bool) -> ErrorList {
-    let mut errors = ErrorList::new();
-    let name = string(source, "volumeName");
-    if name.is_empty() {
-        errors.push(Error::required(&path.child("volumeName"), ""));
-    } else {
-        errors.append(dns1123_label(name, &path.child("volumeName")));
-    }
-    let namespace = string(source, "volumeNamespace");
-    if !namespace.is_empty() {
-        errors.append(dns1123_label(namespace, &path.child("volumeNamespace")));
-    }
-    errors.append(secret_reference(source, path, persistent));
-    errors
-}
-
 /// The name of a CSI driver: a DNS subdomain of up to 63 characters, in any case.
 pub(crate) fn csi_driver_name(name: &str, path: &Path) -> ErrorList {
     if name.is_empty() {
@@ -1182,27 +935,6 @@ pub(crate) fn set_shared_source_defaults(holder: &mut Value) {
     }
     if let Some(iscsi) = existing_mut(holder, "iscsi") {
         default_to(iscsi, "iscsiInterface", "default");
-    }
-    if let Some(rbd) = existing_mut(holder, "rbd") {
-        default_to(rbd, "pool", "rbd");
-        default_to(rbd, "user", "admin");
-        default_to(rbd, "keyring", "/etc/ceph/keyring");
-    }
-    if let Some(disk) = existing_mut(holder, "azureDisk") {
-        for (key, value) in [
-            ("cachingMode", Value::from("ReadWrite")),
-            ("fsType", Value::from("ext4")),
-            ("readOnly", Value::from(false)),
-            ("kind", Value::from("Shared")),
-        ] {
-            if field(disk, key).is_none() {
-                default_to(disk, key, value);
-            }
-        }
-    }
-    if let Some(scale_io) = existing_mut(holder, "scaleIO") {
-        default_to(scale_io, "storageMode", "ThinProvisioned");
-        default_to(scale_io, "fsType", "xfs");
     }
 }
 

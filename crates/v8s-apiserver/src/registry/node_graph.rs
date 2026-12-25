@@ -70,7 +70,6 @@ fn pod_uses(pod: &Value, kind: NodeObject, name: &str) -> bool {
                 if secret {
                     projected
                         || named(volume, "/secret/secretName")
-                        || named(volume, "/azureFile/secretName")
                         || references_secret(volume, name)
                 } else {
                     projected || named(volume, "/configMap/name")
@@ -105,26 +104,17 @@ fn or<'a>(text: &'a str, fallback: &'a str) -> &'a str {
 /// among them. A reference without a namespace of its own means the claim's.
 fn volume_secrets(volume: &Value) -> Vec<(&str, &str)> {
     let claim_namespace = text(volume, "/spec/claimRef/namespace");
-    let or_claims = |namespace| or(namespace, claim_namespace);
     let Some(spec) = volume.get("spec") else {
         return Vec::new();
     };
-    let mut secrets = vec![(
-        or_claims(text(spec, "/azureFile/secretNamespace")),
-        text(spec, "/azureFile/secretName"),
-    )];
-    for source in ["cephfs", "flexVolume", "rbd", "scaleIO", "iscsi"] {
-        let reference = format!("/{source}/secretRef");
-        if let Some(reference) = spec.pointer(&reference) {
-            secrets.push((
-                or_claims(text(reference, "/namespace")),
-                text(reference, "/name"),
-            ));
-        }
+    let mut secrets = Vec::new();
+    if let Some(reference) = spec.pointer("/iscsi/secretRef") {
+        secrets.push((
+            or(text(reference, "/namespace"), claim_namespace),
+            text(reference, "/name"),
+        ));
     }
     for reference in [
-        "/cinder/secretRef",
-        "/storageos/secretRef",
         "/csi/nodePublishSecretRef",
         "/csi/nodeStageSecretRef",
         "/csi/nodeExpandSecretRef",
@@ -298,13 +288,11 @@ mod tests {
             spec["claimRef"] = json!({"namespace": "apps", "name": "claim"});
             json!({"spec": spec})
         };
-        let rbd = source(json!({"rbd": {"secretRef": {"name": "ceph"}}}));
-        assert_eq!(volume_secrets(&rbd), [("apps", "ceph")]);
+        let iscsi = source(json!({"iscsi": {"secretRef": {"name": "chap"}}}));
+        assert_eq!(volume_secrets(&iscsi), [("apps", "chap")]);
         let elsewhere =
-            source(json!({"cephfs": {"secretRef": {"name": "ceph", "namespace": "storage"}}}));
-        assert_eq!(volume_secrets(&elsewhere), [("storage", "ceph")]);
-        let azure = source(json!({"azureFile": {"secretName": "account", "shareName": "s"}}));
-        assert_eq!(volume_secrets(&azure), [("apps", "account")]);
+            source(json!({"iscsi": {"secretRef": {"name": "chap", "namespace": "storage"}}}));
+        assert_eq!(volume_secrets(&elsewhere), [("storage", "chap")]);
         let local = source(json!({"hostPath": {"path": "/data"}}));
         assert!(volume_secrets(&local).is_empty());
     }

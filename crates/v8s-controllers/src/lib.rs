@@ -1,5 +1,6 @@
 //! Built-in controllers.
 
+pub mod attachdetach;
 pub mod cidr;
 pub mod clusterroleaggregation;
 pub mod cronjob;

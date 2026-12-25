@@ -28,3 +28,7 @@ pub static POD_DISRUPTION_BUDGETS: GroupVersionResource =
     GroupVersionResource::from_static("policy", "v1", "poddisruptionbudgets");
 pub static STORAGE_CLASSES: GroupVersionResource =
     GroupVersionResource::from_static("storage.k8s.io", "v1", "storageclasses");
+pub static CSI_DRIVERS: GroupVersionResource =
+    GroupVersionResource::from_static("storage.k8s.io", "v1", "csidrivers");
+pub static VOLUME_ATTACHMENTS: GroupVersionResource =
+    GroupVersionResource::from_static("storage.k8s.io", "v1", "volumeattachments");

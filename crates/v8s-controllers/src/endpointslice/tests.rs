@@ -1,38 +1,30 @@
 use serde_json::{Value, json};
-use v8s_api::client::ListOptions;
 use v8s_api::client::fake::FakeClient;
 use v8s_api::client::queue::WorkQueue;
+use v8s_api::client::{ListOptions, ListWatchEvent};
 use v8s_api::ident::GroupVersionResource;
 
 use super::pod::project;
 use super::*;
+use crate::framework::testing::{FakeClock, Harness};
 
-pub(crate) const SERVICES: GroupVersionResource =
-    GroupVersionResource::from_static("", "v1", "services");
-pub(crate) const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
-const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
-
-/// The fake API and caches of it that tests bring up to date by hand.
+/// The fake API and informers of it that tests bring up to date by hand; their handlers run
+/// as they would under a reflector.
 pub(crate) struct Cluster {
     pub(crate) client: Arc<FakeClient>,
-    pub(crate) services: Arc<Store<ObjectKey>>,
-    pub(crate) pods: Arc<Store<ObjectKey>>,
-    pub(crate) nodes: Arc<Store<ObjectKey>>,
-    pub(crate) slices: Arc<Store<ObjectKey>>,
-    pub(crate) endpoints: Arc<Store<ObjectKey>>,
+    pub(crate) ctx: Context,
     pub(crate) selectors: Arc<ServiceSelectors>,
 }
 
 impl Cluster {
     pub(crate) fn new() -> Self {
+        let client = Arc::new(FakeClient::new());
+        let ctx = Context::new(client.clone(), Arc::new(FakeClock::new()));
+        let selectors = ServiceSelectors::new(&ctx);
         Self {
-            client: Arc::new(FakeClient::new()),
-            services: Arc::default(),
-            pods: Arc::default(),
-            nodes: Arc::default(),
-            slices: Arc::default(),
-            endpoints: Arc::default(),
-            selectors: Arc::default(),
+            client,
+            ctx,
+            selectors,
         }
     }
 
@@ -80,51 +72,43 @@ impl Cluster {
             .unwrap();
     }
 
-    /// Brings one cache up to date and returns what changed.
-    pub(crate) async fn refresh(
-        &self,
-        gvr: GroupVersionResource,
-        store: &Store<ObjectKey>,
-    ) -> Vec<Change<ObjectKey>> {
+    /// Brings one informer up to date.
+    pub(crate) async fn refresh(&self, gvr: GroupVersionResource) {
         let list = self
             .client
-            .list(&ResourceScope::all(gvr), &ListOptions::default())
+            .list(&ResourceScope::all(gvr.clone()), &ListOptions::default())
             .await
             .unwrap();
-        store.replace(list.items)
+        self.ctx
+            .informers
+            .informer(&gvr)
+            .apply(ListWatchEvent::Replace(list.items));
     }
 
-    /// Brings every cache up to date, feeding the selector index.
-    pub(crate) async fn refresh_all(&self) -> Changes {
-        let services = self.refresh(SERVICES, &self.services).await;
-        for change in &services {
-            self.selectors.on_service_change(change);
-        }
-        self.refresh(NODES, &self.nodes).await;
-        self.refresh(crate::endpoints::ENDPOINTS, &self.endpoints)
-            .await;
-        Changes {
-            services,
-            pods: self.refresh(PODS, &self.pods).await,
-            slices: self.refresh(ENDPOINT_SLICES, &self.slices).await,
+    /// Brings every informer up to date.
+    pub(crate) async fn refresh_all(&self) {
+        for gvr in [
+            SERVICES.clone(),
+            NODES.clone(),
+            crate::endpoints::ENDPOINTS,
+            PODS.clone(),
+            ENDPOINT_SLICES,
+        ] {
+            self.refresh(gvr).await;
         }
     }
 
     pub(crate) async fn slices_of(&self, service: &str) -> Vec<EndpointSlice> {
-        self.refresh(ENDPOINT_SLICES, &self.slices).await;
-        self.slices
+        self.refresh(ENDPOINT_SLICES).await;
+        self.ctx
+            .informers
+            .informer(&ENDPOINT_SLICES)
             .list()
             .iter()
             .filter(|s| s.meta.labels.get(LABEL_SERVICE_NAME) == Some(service))
             .map(|s| s.decode().unwrap())
             .collect()
     }
-}
-
-pub(crate) struct Changes {
-    pub(crate) services: Vec<Change<ObjectKey>>,
-    pub(crate) pods: Vec<Change<ObjectKey>>,
-    pub(crate) slices: Vec<Change<ObjectKey>>,
 }
 
 /// The keys due in a queue, in order.
@@ -691,15 +675,11 @@ fn the_selector_index_finds_the_services_a_pod_change_touches() {
     assert!(index.affected_by(&change_of(None, Some(&blue))).is_empty());
 }
 
-fn controller(cluster: &Cluster) -> EndpointSliceController {
+fn controller(cluster: &Cluster) -> Arc<EndpointSliceController> {
     EndpointSliceController::new(
-        cluster.client.clone(),
-        cluster.services.clone(),
-        cluster.pods.clone(),
-        cluster.nodes.clone(),
-        cluster.slices.clone(),
-        vec![AddressType::IPv4],
+        &cluster.ctx,
         cluster.selectors.clone(),
+        vec![AddressType::IPv4],
     )
 }
 
@@ -707,18 +687,22 @@ async fn web_cluster() -> Cluster {
     let cluster = Cluster::new();
     cluster
         .create(
-            NODES,
+            NODES.clone(),
             json!({"metadata": {"name": "node-1", "labels": {LABEL_ZONE: "zone-a"}}}),
         )
         .await;
     cluster
         .create(
-            SERVICES,
+            SERVICES.clone(),
             service("web", json!({"selector": {"app": "web"}, "ports": [{"name": "http", "port": 80, "targetPort": "http"}]})),
         )
         .await;
-    cluster.create(PODS, pod("a", "10.1.0.1", true)).await;
-    cluster.create(PODS, pod("b", "10.1.0.2", false)).await;
+    cluster
+        .create(PODS.clone(), pod("a", "10.1.0.1", true))
+        .await;
+    cluster
+        .create(PODS.clone(), pod("b", "10.1.0.2", false))
+        .await;
     cluster
 }
 
@@ -726,26 +710,16 @@ async fn web_cluster() -> Cluster {
 async fn the_controller_writes_slices_and_recognises_its_own_writes() {
     let cluster = web_cluster().await;
     let controller = controller(&cluster);
-    let changes = cluster.refresh_all().await;
-    for change in &changes.services {
-        controller.on_service_change(change);
-    }
-    for change in &changes.pods {
-        controller.on_pod_change(change);
-    }
+    cluster.refresh_all().await;
     assert_eq!(drain(controller.queue()).await, ["ns/web"]);
 
     let key = ObjectKey::new("ns", "web");
-    controller.sync(&key).await.unwrap();
+    controller.sync_service(&key).await.unwrap();
     // Until the cache shows the new slice the controller refuses to decide again.
-    let error = controller.sync(&key).await.unwrap_err();
+    let error = controller.sync_service(&key).await.unwrap_err();
     assert!(error.message.contains("out of date"));
 
-    let changes = cluster.refresh_all().await;
-    assert_eq!(changes.slices.len(), 1);
-    for change in &changes.slices {
-        controller.on_slice_change(change);
-    }
+    cluster.refresh_all().await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(
         drain(controller.queue()).await.is_empty(),
@@ -753,7 +727,7 @@ async fn the_controller_writes_slices_and_recognises_its_own_writes() {
     );
 
     let revision = cluster.client.revision();
-    controller.sync(&key).await.unwrap();
+    controller.sync_service(&key).await.unwrap();
     assert_eq!(cluster.client.revision(), revision);
 
     let slices = cluster.slices_of("web").await;
@@ -767,39 +741,32 @@ async fn foreign_changes_to_a_slice_are_put_right() {
     let cluster = web_cluster().await;
     let controller = controller(&cluster);
     cluster.refresh_all().await;
+    drain(controller.queue()).await;
     let key = ObjectKey::new("ns", "web");
-    controller.sync(&key).await.unwrap();
-    for change in &cluster.refresh_all().await.slices {
-        controller.on_slice_change(change);
-    }
+    controller.sync_service(&key).await.unwrap();
+    cluster.refresh_all().await;
     let name = name_of(&cluster.slices_of("web").await[0]).to_owned();
 
     cluster
         .patch(ENDPOINT_SLICES, "ns", &name, json!({"endpoints": []}))
         .await;
-    for change in &cluster.refresh_all().await.slices {
-        controller.on_slice_change(change);
-    }
+    cluster.refresh_all().await;
     assert!(
         drain(controller.queue()).await.is_empty(),
         "foreign changes are batched for a second"
     );
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(drain(controller.queue()).await, ["ns/web"]);
-    controller.sync(&key).await.unwrap();
+    controller.sync_service(&key).await.unwrap();
     assert_eq!(endpoints_of(&cluster.slices_of("web").await[0]).len(), 2);
 
     // A deleted slice comes back.
-    for change in &cluster.refresh_all().await.slices {
-        controller.on_slice_change(change);
-    }
+    cluster.refresh_all().await;
     cluster.delete(ENDPOINT_SLICES, "ns", &name).await;
-    for change in &cluster.refresh_all().await.slices {
-        controller.on_slice_change(change);
-    }
+    cluster.refresh_all().await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(drain(controller.queue()).await, ["ns/web"]);
-    controller.sync(&key).await.unwrap();
+    controller.sync_service(&key).await.unwrap();
     assert_eq!(cluster.slices_of("web").await.len(), 1);
 }
 
@@ -809,10 +776,10 @@ async fn a_cache_that_never_shows_a_write_is_trusted_again_after_a_while() {
     let controller = controller(&cluster);
     cluster.refresh_all().await;
     let key = ObjectKey::new("ns", "web");
-    controller.sync(&key).await.unwrap();
-    assert!(controller.sync(&key).await.is_err());
+    controller.sync_service(&key).await.unwrap();
+    assert!(controller.sync_service(&key).await.is_err());
     tokio::time::sleep(Duration::from_secs(11)).await;
-    controller.sync(&key).await.unwrap();
+    controller.sync_service(&key).await.unwrap();
 }
 
 #[tokio::test]
@@ -820,25 +787,82 @@ async fn services_without_selector_or_of_type_external_name_get_no_slices() {
     let cluster = Cluster::new();
     cluster
         .create(
-            SERVICES,
+            SERVICES.clone(),
             service("manual", json!({"ports": [{"port": 80}]})),
         )
         .await;
     cluster
         .create(
-            SERVICES,
+            SERVICES.clone(),
             service(
                 "external",
                 json!({"type": "ExternalName", "selector": {"app": "web"}}),
             ),
         )
         .await;
-    cluster.create(PODS, pod("a", "10.1.0.1", true)).await;
+    cluster
+        .create(PODS.clone(), pod("a", "10.1.0.1", true))
+        .await;
     let controller = controller(&cluster);
     cluster.refresh_all().await;
     let revision = cluster.client.revision();
     for name in ["manual", "external", "missing"] {
-        controller.sync(&ObjectKey::new("ns", name)).await.unwrap();
+        controller
+            .sync_service(&ObjectKey::new("ns", name))
+            .await
+            .unwrap();
     }
     assert_eq!(cluster.client.revision(), revision);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_running_controller_follows_pods_and_reports_what_it_cannot_do() {
+    let mut h = Harness::new();
+    let selectors = ServiceSelectors::new(&h.ctx);
+    h.start(EndpointSliceController::new(
+        &h.ctx,
+        selectors,
+        vec![AddressType::IPv4],
+    ));
+    let web = service(
+        "web",
+        json!({"selector": {"app": "web"}, "ports": [{"port": 80, "targetPort": 8080}]}),
+    );
+    h.create(&SERVICES, "ns", &web).await;
+    h.create(&NODES, "", &json!({"metadata": {"name": "node-1"}}))
+        .await;
+    h.settle().await;
+    h.create(&PODS, "ns", &pod("a", "10.1.0.1", true)).await;
+    h.advance(Duration::from_secs(2)).await;
+    let addresses = |slices: Vec<EndpointSlice>| -> Vec<String> {
+        slices
+            .iter()
+            .flat_map(|s| endpoints_of(s).iter().map(|e| e.addresses[0].clone()))
+            .collect()
+    };
+    assert_eq!(
+        addresses(h.list_as(&ENDPOINT_SLICES, "ns").await),
+        ["10.1.0.1"]
+    );
+    assert!(h.events().await.is_empty());
+
+    let mut stranded = pod("b", "10.1.0.2", true);
+    stranded["spec"]["nodeName"] = json!("node-2");
+    h.create(&PODS, "ns", &stranded).await;
+    h.advance(Duration::from_secs(2)).await;
+    assert_eq!(
+        addresses(h.list_as(&ENDPOINT_SLICES, "ns").await),
+        ["10.1.0.1"]
+    );
+    let events = h.events().await;
+    assert_eq!(
+        events[0],
+        (
+            "FailedToUpdateEndpointSlices".to_owned(),
+            "Error updating Endpoint Slices for Service ns/web: Internal error occurred: \
+             skipping Pod b for Service ns/web: Node node-2 Not Found"
+                .to_owned()
+        )
+    );
+    h.stop().await;
 }

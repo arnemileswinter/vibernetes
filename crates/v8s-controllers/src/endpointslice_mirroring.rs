@@ -3,25 +3,26 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use k8s_openapi::api::core::v1::{EndpointAddress, Endpoints};
 use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
 use serde::Deserialize;
-use v8s_api::client::cache::{Change, ObjectKey, Store};
+use v8s_api::client::cache::{Change, ObjectKey};
 use v8s_api::client::queue::WorkQueue;
-use v8s_api::client::{Client, DeleteOptions, Object, WriteOptions};
+use v8s_api::client::{BoxFuture, Client, DeleteOptions, Object, WriteOptions};
 use v8s_api::ident::ResourceScope;
 use v8s_api::meta;
 use v8s_api::status::Status;
 
-use crate::endpoints::{LEADER_ANNOTATION, repack_subsets};
+use crate::endpoints::{ENDPOINTS, LEADER_ANNOTATION, repack_subsets};
 use crate::endpointslice::tracker::WriteTracker;
 use crate::endpointslice::{
-    AddressType, ENDPOINT_SLICES, LABEL_MANAGED_BY, LABEL_SERVICE_NAME, encode, in_namespace,
-    internal, old_and_new, owners_to_sync,
+    AddressType, ChangeHandler, ENDPOINT_SLICES, LABEL_MANAGED_BY, LABEL_SERVICE_NAME, SERVICES,
+    encode, internal, old_and_new, owners_to_sync,
 };
+use crate::framework::{Context, Error, EventRecorder, EventType, Informer, Owner, Reconciler};
 use crate::serviceaccount::namespace_is_terminating;
 
 const CONTROLLER_NAME: &str = "endpointslicemirroring-controller.k8s.io";
@@ -339,38 +340,43 @@ fn has_selector(service: &Object) -> bool {
 
 pub struct EndpointSliceMirroringController {
     client: Arc<dyn Client>,
-    endpoints: Arc<Store<ObjectKey>>,
-    services: Arc<Store<ObjectKey>>,
-    slices: Arc<Store<ObjectKey>>,
+    recorder: EventRecorder,
+    endpoints: Arc<Informer>,
+    services: Arc<Informer>,
+    slices: Arc<Informer>,
     queue: WorkQueue<ObjectKey>,
     tracker: WriteTracker,
 }
 
 impl EndpointSliceMirroringController {
     #[must_use]
-    pub fn new(
-        client: Arc<dyn Client>,
-        endpoints: Arc<Store<ObjectKey>>,
-        services: Arc<Store<ObjectKey>>,
-        slices: Arc<Store<ObjectKey>>,
-    ) -> Self {
-        Self {
-            client,
-            endpoints,
-            services,
-            slices,
+    pub fn new(ctx: &Context) -> Arc<Self> {
+        let controller = Arc::new(Self {
+            client: ctx.client.clone(),
+            recorder: ctx.recorder("endpoint-slice-mirroring-controller"),
+            endpoints: ctx.informers.informer(&ENDPOINTS),
+            services: ctx.informers.informer(&SERVICES),
+            slices: ctx.informers.informer(&ENDPOINT_SLICES),
             queue: WorkQueue::default(),
             tracker: WriteTracker::default(),
+        });
+        let handlers: [(&Arc<Informer>, ChangeHandler<Self>); 3] = [
+            (&controller.endpoints, Self::on_endpoints_change),
+            (&controller.services, Self::on_service_change),
+            (&controller.slices, Self::on_slice_change),
+        ];
+        for (informer, handler) in handlers {
+            let weak: Weak<Self> = Arc::downgrade(&controller);
+            informer.on_change(move |change| {
+                if let Some(controller) = weak.upgrade() {
+                    handler(&controller, change);
+                }
+            });
         }
+        controller
     }
 
-    /// Keys of Endpoints objects to sync.
-    #[must_use]
-    pub fn queue(&self) -> &WorkQueue<ObjectKey> {
-        &self.queue
-    }
-
-    pub fn on_endpoints_change(&self, change: &Change<ObjectKey>) {
+    fn on_endpoints_change(&self, change: &Change<ObjectKey>) {
         let (old, new) = old_and_new(change);
         if old.is_some_and(should_mirror) || new.is_some_and(should_mirror) {
             self.queue.add(change.key().clone());
@@ -379,7 +385,7 @@ impl EndpointSliceMirroringController {
 
     /// A Service gaining or losing its selector, or coming or going without one, decides
     /// whether its Endpoints are mirrored.
-    pub fn on_service_change(&self, change: &Change<ObjectKey>) {
+    fn on_service_change(&self, change: &Change<ObjectKey>) {
         let (old, new) = old_and_new(change);
         let relevant = match (old, new) {
             (Some(old), Some(new)) => has_selector(old) != has_selector(new),
@@ -391,7 +397,7 @@ impl EndpointSliceMirroringController {
         }
     }
 
-    pub fn on_slice_change(&self, change: &Change<ObjectKey>) {
+    fn on_slice_change(&self, change: &Change<ObjectKey>) {
         let (old, new) = old_and_new(change);
         for endpoints in owners_to_sync(&self.tracker, CONTROLLER_NAME, old, new) {
             self.queue.add(endpoints);
@@ -399,7 +405,8 @@ impl EndpointSliceMirroringController {
     }
 
     fn mirrored(&self, key: &ObjectKey) -> Vec<Object> {
-        in_namespace(&self.slices, &key.namespace)
+        self.slices
+            .in_namespace(&key.namespace)
             .into_iter()
             .filter(|slice| {
                 slice.meta.labels.get(LABEL_SERVICE_NAME) == Some(&*key.name)
@@ -410,28 +417,18 @@ impl EndpointSliceMirroringController {
 
     /// Whether the Endpoints object under `key` is to be mirrored: it and its Service exist
     /// and the Service has no selector.
-    fn source(&self, key: &ObjectKey) -> Result<Option<Endpoints>, Status> {
-        let Some(endpoints) = self.endpoints.get(key).filter(should_mirror) else {
-            return Ok(None);
-        };
-        let Some(service) = self.services.get(key) else {
-            return Ok(None);
-        };
-        if has_selector(&service) {
-            return Ok(None);
-        }
-        endpoints.decode().map(Some).map_err(internal)
+    fn source(&self, key: &ObjectKey) -> Option<Object> {
+        let endpoints = self.endpoints.get_key(key).filter(should_mirror)?;
+        let service = self.services.get_key(key)?;
+        (!has_selector(&service)).then_some(endpoints)
     }
 
     /// Mirrors the Endpoints object under `key`, or removes its mirror when it is not to be
-    /// mirrored.
-    ///
-    /// # Errors
-    /// When the cache is behind this controller's writes or a write fails.
-    pub async fn sync(&self, key: &ObjectKey) -> Result<(), Status> {
+    /// mirrored. Fails when the cache is behind this controller's writes or a write fails.
+    async fn sync_endpoints(&self, key: &ObjectKey) -> Result<(), Status> {
         let scope = ResourceScope::namespaced(ENDPOINT_SLICES, &*key.namespace);
         let existing = self.mirrored(key);
-        let Some(endpoints) = self.source(key)? else {
+        let Some(source) = self.source(key) else {
             self.tracker.forget(key);
             let mut first_error = None;
             for slice in &existing {
@@ -447,9 +444,10 @@ impl EndpointSliceMirroringController {
             }
             return first_error.map_or(Ok(()), Err);
         };
+        let endpoints: Endpoints = source.decode().map_err(internal)?;
         let cached = |name: &str| {
             self.slices
-                .get(&ObjectKey::new(&key.namespace, name))
+                .get(&key.namespace, name)
                 .map(|slice| slice.meta.resource_version.clone())
         };
         if self.tracker.is_behind(key, cached) {
@@ -462,8 +460,34 @@ impl EndpointSliceMirroringController {
             .map(|slice| slice.decode().map_err(internal))
             .collect::<Result<_, _>>()?;
         let plan = mirror(&endpoints, &existing, MAX_ENDPOINTS_PER_SUBSET);
+        let regarding = Owner {
+            resource: &ENDPOINTS,
+            api_version: "v1",
+            kind: "Endpoints",
+            meta: &source.meta,
+        };
         if plan.invalid > 0 {
-            tracing::warn!(endpoints = %key, skipped = plan.invalid, "invalid IP addresses not mirrored");
+            self.recorder.event(
+                &regarding,
+                EventType::Warning,
+                "InvalidIPAddress",
+                format!(
+                    "Skipped {} invalid IP addresses when mirroring to EndpointSlices",
+                    plan.invalid
+                ),
+            );
+        }
+        if plan.skipped > plan.invalid {
+            self.recorder.event(
+                &regarding,
+                EventType::Warning,
+                "TooManyAddressesToMirror",
+                format!(
+                    "A max of {MAX_ENDPOINTS_PER_SUBSET} addresses can be mirrored to \
+                     EndpointSlices per Endpoints subset. {} addresses were skipped",
+                    plan.skipped
+                ),
+            );
         }
         let options = WriteOptions::default();
         for slice in &plan.create {
@@ -498,6 +522,20 @@ impl EndpointSliceMirroringController {
             }
         }
         Ok(())
+    }
+}
+
+impl Reconciler for EndpointSliceMirroringController {
+    fn name(&self) -> &'static str {
+        "endpointslicemirroring-controller"
+    }
+
+    fn queue(&self) -> &WorkQueue<ObjectKey> {
+        &self.queue
+    }
+
+    fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move { Ok(self.sync_endpoints(key).await?) })
     }
 }
 

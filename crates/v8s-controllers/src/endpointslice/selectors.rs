@@ -2,14 +2,16 @@
 //! Service of the namespace.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde::Deserialize;
 use v8s_api::client::Object;
 use v8s_api::client::cache::{Change, ObjectKey};
 use v8s_api::meta::StringMap;
 
+use super::SERVICES;
 use super::pod::{EndpointPod, project};
+use crate::framework::Context;
 
 type Pair = (Box<str>, Box<str>);
 /// Service names by label value by label key.
@@ -73,8 +75,21 @@ pub struct ServiceSelectors {
 }
 
 impl ServiceSelectors {
-    /// Keeps the index current; to be called for every Service change.
-    pub fn on_service_change(&self, change: &Change<ObjectKey>) {
+    /// The index of the Services in the context's cache. Build it once, before the
+    /// controllers that share it, so that it has seen a Service change when they hear of it.
+    #[must_use]
+    pub fn new(ctx: &Context) -> Arc<Self> {
+        let index = Arc::new(Self::default());
+        let weak = Arc::downgrade(&index);
+        ctx.informers.informer(&SERVICES).on_change(move |change| {
+            if let Some(index) = weak.upgrade() {
+                index.on_service_change(change);
+            }
+        });
+        index
+    }
+
+    pub(crate) fn on_service_change(&self, change: &Change<ObjectKey>) {
         match change {
             Change::Added { key, new } | Change::Updated { key, new, .. } => {
                 self.set(key, selector_of(new).as_ref());
@@ -84,8 +99,7 @@ impl ServiceSelectors {
     }
 
     /// The Services whose endpoints a pod change alters.
-    #[must_use]
-    pub fn affected_by(&self, change: &Change<ObjectKey>) -> Vec<ObjectKey> {
+    pub(crate) fn affected_by(&self, change: &Change<ObjectKey>) -> Vec<ObjectKey> {
         let (old, new) = match change {
             Change::Added { new, .. } => (None, Some(new)),
             Change::Updated { old, new, .. } => (Some(old), Some(new)),

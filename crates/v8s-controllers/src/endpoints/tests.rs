@@ -1,9 +1,8 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::endpointslice::tests::{
-    Cluster, PODS, SERVICES, drain, endpoint_pod, pod, service, view,
-};
+use crate::endpointslice::tests::{Cluster, drain, endpoint_pod, pod, service, view};
+use crate::framework::testing::Harness;
 
 fn subset(ready: &[&str], not_ready: &[&str], ports: &[(&str, i32)]) -> EndpointSubset {
     let addresses = |ips: &[&str]| {
@@ -370,87 +369,77 @@ fn over_capacity_is_marked_and_the_mark_removed_again() {
     assert_eq!(back.metadata.annotations, None);
 }
 
-fn controller(cluster: &Cluster) -> EndpointsController {
-    EndpointsController::new(
-        cluster.client.clone(),
-        cluster.services.clone(),
-        cluster.pods.clone(),
-        cluster.endpoints.clone(),
-        cluster.selectors.clone(),
-    )
+fn controller(cluster: &Cluster) -> Arc<EndpointsController> {
+    EndpointsController::new(&cluster.ctx, cluster.selectors.clone())
 }
 
 async fn stored(cluster: &Cluster, name: &str) -> Option<Endpoints> {
-    cluster.refresh(ENDPOINTS, &cluster.endpoints).await;
+    cluster.refresh(ENDPOINTS).await;
     cluster
-        .endpoints
-        .get(&ObjectKey::new("ns", name))
+        .ctx
+        .informers
+        .informer(&ENDPOINTS)
+        .get("ns", name)
         .map(|e| e.decode().unwrap())
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_controller_follows_services_and_pods() {
     let cluster = Cluster::new();
-    cluster.create(SERVICES, web()).await;
-    cluster.create(PODS, pod("a", "10.1.0.1", true)).await;
+    cluster.create(SERVICES.clone(), web()).await;
+    cluster
+        .create(PODS.clone(), pod("a", "10.1.0.1", true))
+        .await;
     let controller = controller(&cluster);
-    let changes = cluster.refresh_all().await;
-    for change in &changes.services {
-        controller.on_service_change(change);
-    }
-    for change in &changes.pods {
-        controller.on_pod_change(change);
-    }
+    cluster.refresh_all().await;
     assert_eq!(drain(controller.queue()).await, ["ns/web"]);
 
     let key = ObjectKey::new("ns", "web");
-    controller.sync(&key).await.unwrap();
+    controller.sync_service(&key).await.unwrap();
     let endpoints = stored(&cluster, "web").await.unwrap();
     assert_eq!(
         shape(endpoints.subsets.as_deref().unwrap()),
         [(strings(&["10.1.0.1"]), vec![], vec![8080, 9100])]
     );
     let revision = cluster.client.revision();
-    controller.sync(&key).await.unwrap();
+    controller.sync_service(&key).await.unwrap();
     assert_eq!(cluster.client.revision(), revision);
 
     // A pod turning not ready moves its address.
     cluster
         .patch(
-            PODS,
+            PODS.clone(),
             "ns",
             "a",
             json!({"status": {"conditions": [{"type": "Ready", "status": "False"}]}}),
         )
         .await;
-    for change in &cluster.refresh_all().await.pods {
-        controller.on_pod_change(change);
-    }
+    cluster.refresh_all().await;
     assert_eq!(drain(controller.queue()).await, ["ns/web"]);
-    controller.sync(&key).await.unwrap();
+    controller.sync_service(&key).await.unwrap();
     // The cache has not seen that write yet.
-    assert!(controller.sync(&key).await.is_err());
+    assert!(controller.sync_service(&key).await.is_err());
     let endpoints = stored(&cluster, "web").await.unwrap();
     assert_eq!(
         shape(endpoints.subsets.as_deref().unwrap()),
         [(vec![], strings(&["10.1.0.1"]), vec![8080, 9100])]
     );
-    controller.sync(&key).await.unwrap();
+    controller.sync_service(&key).await.unwrap();
 
     // Deleting the Service deletes its Endpoints.
-    cluster.delete(SERVICES, "ns", "web").await;
-    for change in &cluster.refresh_all().await.services {
-        controller.on_service_change(change);
-    }
+    cluster.delete(SERVICES.clone(), "ns", "web").await;
+    cluster.refresh_all().await;
     assert_eq!(drain(controller.queue()).await, ["ns/web"]);
-    controller.sync(&key).await.unwrap();
+    controller.sync_service(&key).await.unwrap();
     assert!(stored(&cluster, "web").await.is_none());
 }
 
 #[tokio::test(start_paused = true)]
 async fn leftovers_without_a_service_are_removed_at_start() {
     let cluster = Cluster::new();
-    cluster.create(SERVICES, service("manual", json!({}))).await;
+    cluster
+        .create(SERVICES.clone(), service("manual", json!({})))
+        .await;
     for (name, annotations) in [
         ("manual", json!({})),
         ("orphan", json!({})),
@@ -469,7 +458,10 @@ async fn leftovers_without_a_service_are_removed_at_start() {
     let queued = drain(controller.queue()).await;
     assert_eq!(queued, ["ns/manual", "ns/orphan"]);
     for name in ["manual", "orphan"] {
-        controller.sync(&ObjectKey::new("ns", name)).await.unwrap();
+        controller
+            .sync_service(&ObjectKey::new("ns", name))
+            .await
+            .unwrap();
     }
     assert!(
         stored(&cluster, "manual").await.is_some(),
@@ -482,17 +474,55 @@ async fn leftovers_without_a_service_are_removed_at_start() {
 #[tokio::test(start_paused = true)]
 async fn deleted_endpoints_of_a_service_come_back() {
     let cluster = Cluster::new();
-    cluster.create(SERVICES, web()).await;
+    cluster.create(SERVICES.clone(), web()).await;
     let controller = controller(&cluster);
     cluster.refresh_all().await;
     let key = ObjectKey::new("ns", "web");
-    controller.sync(&key).await.unwrap();
+    controller.sync_service(&key).await.unwrap();
     cluster.refresh_all().await;
+    drain(controller.queue()).await;
     cluster.delete(ENDPOINTS, "ns", "web").await;
-    for change in cluster.refresh(ENDPOINTS, &cluster.endpoints).await {
-        controller.on_endpoints_change(&change);
-    }
+    cluster.refresh(ENDPOINTS).await;
     assert_eq!(drain(controller.queue()).await, ["ns/web"]);
-    controller.sync(&key).await.unwrap();
+    controller.sync_service(&key).await.unwrap();
     assert!(stored(&cluster, "web").await.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_running_controller_clears_leftovers_and_reports_failed_writes() {
+    let h = Harness::new();
+    let leftover = json!({"metadata": {"name": "gone"}});
+    h.create(&ENDPOINTS, "ns", &leftover).await;
+    let selectors = ServiceSelectors::new(&h.ctx);
+    let controller = EndpointsController::new(&h.ctx, selectors);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn(controller.run(h.ctx.informers.clone(), 1, stopped));
+    h.settle().await;
+    assert!(h.try_get(&ENDPOINTS, "ns", "gone").await.is_none());
+
+    // Created by hand while its Service does not exist yet, an Endpoints object stays.
+    h.create(&ENDPOINTS, "ns", &json!({"metadata": {"name": "early"}}))
+        .await;
+    h.settle().await;
+    assert!(h.try_get(&ENDPOINTS, "ns", "early").await.is_some());
+
+    h.fail_creates(Some((&ENDPOINTS, Status::internal_error("disk full"))));
+    h.create(&SERVICES, "ns", &web()).await;
+    h.settle().await;
+    h.fail_creates(None);
+    let events = h.events().await;
+    assert_eq!(
+        events[0],
+        (
+            "FailedToCreateEndpoint".to_owned(),
+            "Failed to create endpoint for service ns/web: Internal error occurred: disk full"
+                .to_owned()
+        )
+    );
+    h.advance(std::time::Duration::from_secs(1)).await;
+    assert!(h.try_get(&ENDPOINTS, "ns", "web").await.is_some());
+
+    stop.send_replace(true);
+    running.await.unwrap();
+    h.stop().await;
 }

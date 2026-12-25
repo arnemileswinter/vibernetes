@@ -1,21 +1,26 @@
 //! Legacy `v1` Endpoints for Services with a selector.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use k8s_openapi::api::core::v1::{EndpointAddress, EndpointPort, EndpointSubset, Endpoints};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use v8s_api::client::cache::{Change, ObjectKey, Store};
+use v8s_api::client::cache::{Change, ObjectKey};
 use v8s_api::client::queue::WorkQueue;
-use v8s_api::client::{Client, DeleteOptions, WriteOptions};
+use v8s_api::client::{BoxFuture, Client, DeleteOptions, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::status::Status;
 
 use crate::endpointslice::pod::EndpointPod;
-
 use crate::endpointslice::tracker::WriteTracker;
 use crate::endpointslice::{
-    LABEL_HEADLESS, ServiceSelectors, ServiceView, encode, internal, pod_reference, selected_pods,
+    ChangeHandler, LABEL_HEADLESS, SERVICES, ServiceSelectors, ServiceView, encode, internal,
+    pod_reference, selected_pods,
+};
+use crate::framework::resource::PODS;
+use crate::framework::{
+    Context, Error, EventRecorder, EventType, Informer, Informers, Owner, Reconciler, Shutdown,
+    run_workers,
 };
 use crate::serviceaccount::namespace_is_terminating;
 
@@ -310,9 +315,10 @@ fn next_endpoints(
 
 pub struct EndpointsController {
     client: Arc<dyn Client>,
-    services: Arc<Store<ObjectKey>>,
-    pods: Arc<Store<ObjectKey>>,
-    endpoints: Arc<Store<ObjectKey>>,
+    recorder: EventRecorder,
+    services: Arc<Informer>,
+    pods: Arc<Informer>,
+    endpoints: Arc<Informer>,
     selectors: Arc<ServiceSelectors>,
     queue: WorkQueue<ObjectKey>,
     tracker: WriteTracker,
@@ -320,41 +326,60 @@ pub struct EndpointsController {
 
 impl EndpointsController {
     #[must_use]
-    pub fn new(
-        client: Arc<dyn Client>,
-        services: Arc<Store<ObjectKey>>,
-        pods: Arc<Store<ObjectKey>>,
-        endpoints: Arc<Store<ObjectKey>>,
-        selectors: Arc<ServiceSelectors>,
-    ) -> Self {
-        Self {
-            client,
-            services,
-            pods,
-            endpoints,
+    pub fn new(ctx: &Context, selectors: Arc<ServiceSelectors>) -> Arc<Self> {
+        let controller = Arc::new(Self {
+            client: ctx.client.clone(),
+            recorder: ctx.recorder("endpoint-controller"),
+            services: ctx.informers.informer(&SERVICES),
+            pods: ctx.informers.informer(&PODS),
+            endpoints: ctx.informers.informer(&ENDPOINTS),
             selectors,
             queue: WorkQueue::default(),
             tracker: WriteTracker::default(),
+        });
+        let handlers: [(&Arc<Informer>, ChangeHandler<Self>); 3] = [
+            (&controller.services, Self::on_service_change),
+            (&controller.pods, Self::on_pod_change),
+            (&controller.endpoints, Self::on_endpoints_change),
+        ];
+        for (informer, handler) in handlers {
+            let weak: Weak<Self> = Arc::downgrade(&controller);
+            informer.on_change(move |change| {
+                if let Some(controller) = weak.upgrade() {
+                    handler(&controller, change);
+                }
+            });
         }
+        controller
     }
 
-    /// Keys of Services to sync.
-    #[must_use]
-    pub fn queue(&self) -> &WorkQueue<ObjectKey> {
-        &self.queue
+    /// Runs the workers until shutdown, after looking once for Endpoints left behind by
+    /// Services deleted while nothing was watching.
+    pub async fn run(
+        self: Arc<Self>,
+        informers: Arc<Informers>,
+        workers: usize,
+        mut shutdown: Shutdown,
+    ) {
+        tokio::select! {
+            () = informers.wait_synced() => {}
+            _ = shutdown.wait_for(|stop| *stop) => return,
+        }
+        self.queue_leftovers();
+        run_workers(informers, self, workers, shutdown).await;
     }
 
-    pub fn on_service_change(&self, change: &Change<ObjectKey>) {
+    fn on_service_change(&self, change: &Change<ObjectKey>) {
         self.queue.add(change.key().clone());
     }
 
-    pub fn on_pod_change(&self, change: &Change<ObjectKey>) {
+    fn on_pod_change(&self, change: &Change<ObjectKey>) {
         for service in self.selectors.affected_by(change) {
             self.queue.add(service);
         }
     }
 
-    pub fn on_endpoints_change(&self, change: &Change<ObjectKey>) {
+    fn on_endpoints_change(&self, change: &Change<ObjectKey>) {
         if let Change::Deleted { key, .. } = change {
             self.tracker.observe(key, &key.name, None);
             self.queue.add(key.clone());
@@ -362,8 +387,8 @@ impl EndpointsController {
     }
 
     /// Queues every Endpoints object but leader-election records, so that those whose
-    /// Service is gone are removed. To be called once, when the caches are filled.
-    pub fn queue_leftovers(&self) {
+    /// Service is gone are removed.
+    fn queue_leftovers(&self) {
         for endpoints in self.endpoints.list() {
             let is_leader_record = v8s_api::meta::annotations(&endpoints.bytes)
                 .is_ok_and(|a| a.contains_key(LEADER_ANNOTATION));
@@ -374,14 +399,12 @@ impl EndpointsController {
     }
 
     /// Brings the Endpoints object of the Service under `key` in line with its pods, or
-    /// deletes it when the Service is gone.
-    ///
-    /// # Errors
-    /// When the cache is behind this controller's writes or a write fails.
-    pub async fn sync(&self, key: &ObjectKey) -> Result<(), Status> {
+    /// deletes it when the Service is gone. Fails when the cache is behind this controller's
+    /// writes or a write fails.
+    async fn sync_service(&self, key: &ObjectKey) -> Result<(), Status> {
         let scope = ResourceScope::namespaced(ENDPOINTS, &*key.namespace);
         let target = scope.object(&*key.name);
-        let Some(service) = self.services.get(key) else {
+        let Some(service) = self.services.get_key(key) else {
             self.tracker.forget(key);
             return match self.client.delete(&target, &DeleteOptions::default()).await {
                 Ok(_) => Ok(()),
@@ -397,7 +420,7 @@ impl EndpointsController {
         let ipv6 = service.primary_family_is_ipv6(&pods);
         let subsets = desired_subsets(&service, &pods, ipv6);
 
-        let cached = self.endpoints.get(key);
+        let cached = self.endpoints.get_key(key);
         let shown = |_: &str| cached.as_ref().map(|e| e.meta.resource_version.clone());
         if self.tracker.is_behind(key, shown) {
             return Err(Status::internal_error(format_args!(
@@ -415,15 +438,62 @@ impl EndpointsController {
         let written = if current.is_some() {
             self.client.update(&target, encode(&new)?, &options).await
         } else {
-            match self.client.create(&scope, encode(&new)?, &options).await {
-                Err(status) if namespace_is_terminating(&status) => return Ok(()),
-                other => other,
-            }
+            self.client.create(&scope, encode(&new)?, &options).await
         };
-        let written = written?;
-        self.tracker
-            .wrote(key, &key.name, &written.meta.resource_version);
-        Ok(())
+        match written {
+            Ok(written) => {
+                self.tracker
+                    .wrote(key, &key.name, &written.meta.resource_version);
+                Ok(())
+            }
+            // The namespace is going away, and the Endpoints with it.
+            Err(status) if current.is_none() && namespace_is_terminating(&status) => Ok(()),
+            Err(status) => {
+                let (reason, message) = if current.is_some() {
+                    (
+                        "FailedToUpdateEndpoint",
+                        format!("Failed to update endpoint {key}: {status}"),
+                    )
+                } else {
+                    (
+                        "FailedToCreateEndpoint",
+                        format!("Failed to create endpoint for service {key}: {status}"),
+                    )
+                };
+                let regarding = v8s_api::meta::ObjectMeta {
+                    namespace: key.namespace.clone(),
+                    name: key.name.clone(),
+                    uid: cached
+                        .as_ref()
+                        .map(|e| e.meta.uid.clone())
+                        .unwrap_or_default(),
+                    ..v8s_api::meta::ObjectMeta::default()
+                };
+                let regarding = Owner {
+                    resource: &ENDPOINTS,
+                    api_version: "v1",
+                    kind: "Endpoints",
+                    meta: &regarding,
+                };
+                self.recorder
+                    .event(&regarding, EventType::Warning, reason, message);
+                Err(status)
+            }
+        }
+    }
+}
+
+impl Reconciler for EndpointsController {
+    fn name(&self) -> &'static str {
+        "endpoint-controller"
+    }
+
+    fn queue(&self) -> &WorkQueue<ObjectKey> {
+        &self.queue
+    }
+
+    fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move { Ok(self.sync_service(key).await?) })
     }
 }
 

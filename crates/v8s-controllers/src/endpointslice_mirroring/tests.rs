@@ -2,7 +2,8 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::endpoints::ENDPOINTS;
-use crate::endpointslice::tests::{Cluster, SERVICES, drain, service};
+use crate::endpointslice::tests::{Cluster, drain, service};
+use crate::framework::testing::Harness;
 
 fn custom(subsets: &Value) -> Value {
     json!({
@@ -214,13 +215,8 @@ fn invalid_and_surplus_addresses_are_counted_not_mirrored() {
     );
 }
 
-fn controller(cluster: &Cluster) -> EndpointSliceMirroringController {
-    EndpointSliceMirroringController::new(
-        cluster.client.clone(),
-        cluster.endpoints.clone(),
-        cluster.services.clone(),
-        cluster.slices.clone(),
-    )
+fn controller(cluster: &Cluster) -> Arc<EndpointSliceMirroringController> {
+    EndpointSliceMirroringController::new(&cluster.ctx)
 }
 
 fn unowned(mut body: Value) -> Value {
@@ -233,7 +229,7 @@ async fn custom_endpoints_of_a_selectorless_service_are_mirrored() {
     let cluster = Cluster::new();
     cluster
         .create(
-            SERVICES,
+            SERVICES.clone(),
             service("manual", json!({"ports": [{"port": 80}]})),
         )
         .await;
@@ -241,22 +237,20 @@ async fn custom_endpoints_of_a_selectorless_service_are_mirrored() {
         .create(ENDPOINTS, unowned(custom(&two_subsets())))
         .await;
     let controller = controller(&cluster);
-    let changes = cluster.refresh_all().await;
-    for change in &changes.services {
-        controller.on_service_change(change);
-    }
+    cluster.refresh_all().await;
     assert_eq!(drain(controller.queue()).await, ["ns/manual"]);
 
     let key = ObjectKey::new("ns", "manual");
-    controller.sync(&key).await.unwrap();
-    assert!(controller.sync(&key).await.is_err(), "the cache is behind");
+    controller.sync_endpoints(&key).await.unwrap();
+    assert!(
+        controller.sync_endpoints(&key).await.is_err(),
+        "the cache is behind"
+    );
     let slices = cluster.slices_of("manual").await;
     assert_eq!(slices.len(), 3);
-    for change in &cluster.refresh_all().await.slices {
-        controller.on_slice_change(change);
-    }
+    cluster.refresh_all().await;
     let revision = cluster.client.revision();
-    controller.sync(&key).await.unwrap();
+    controller.sync_endpoints(&key).await.unwrap();
     assert_eq!(cluster.client.revision(), revision);
     assert!(drain(controller.queue()).await.is_empty());
 
@@ -269,11 +263,9 @@ async fn custom_endpoints_of_a_selectorless_service_are_mirrored() {
             json!({"metadata": {"labels": {LABEL_SKIP_MIRROR: "true"}}}),
         )
         .await;
-    for change in cluster.refresh(ENDPOINTS, &cluster.endpoints).await {
-        controller.on_endpoints_change(&change);
-    }
+    cluster.refresh(ENDPOINTS).await;
     assert_eq!(drain(controller.queue()).await, ["ns/manual"]);
-    controller.sync(&key).await.unwrap();
+    controller.sync_endpoints(&key).await.unwrap();
     assert!(cluster.slices_of("manual").await.is_empty());
 }
 
@@ -286,29 +278,30 @@ async fn nothing_is_mirrored_without_a_service_or_for_one_with_a_selector() {
     let controller = controller(&cluster);
     cluster.refresh_all().await;
     let key = ObjectKey::new("ns", "manual");
-    controller.sync(&key).await.unwrap();
+    controller.sync_endpoints(&key).await.unwrap();
     assert!(cluster.slices_of("manual").await.is_empty());
 
-    cluster.create(SERVICES, service("manual", json!({}))).await;
+    cluster
+        .create(SERVICES.clone(), service("manual", json!({})))
+        .await;
     cluster.refresh_all().await;
-    controller.sync(&key).await.unwrap();
+    controller.sync_endpoints(&key).await.unwrap();
     assert_eq!(cluster.slices_of("manual").await.len(), 3);
+    cluster.refresh_all().await;
+    drain(controller.queue()).await;
 
     // The Service gaining a selector hands its endpoints to the other controllers.
     cluster
         .patch(
-            SERVICES,
+            SERVICES.clone(),
             "ns",
             "manual",
             json!({"spec": {"selector": {"app": "web"}}}),
         )
         .await;
-    let changes = cluster.refresh_all().await;
-    for change in &changes.services {
-        controller.on_service_change(change);
-    }
+    cluster.refresh_all().await;
     assert_eq!(drain(controller.queue()).await, ["ns/manual"]);
-    controller.sync(&key).await.unwrap();
+    controller.sync_endpoints(&key).await.unwrap();
     assert!(cluster.slices_of("manual").await.is_empty());
 }
 
@@ -323,8 +316,36 @@ async fn leader_election_records_and_opted_out_endpoints_are_ignored() {
     skipped["metadata"]["labels"][LABEL_SKIP_MIRROR] = json!("true");
     cluster.create(ENDPOINTS, lock).await;
     cluster.create(ENDPOINTS, skipped).await;
-    for change in cluster.refresh(ENDPOINTS, &cluster.endpoints).await {
-        controller.on_endpoints_change(&change);
-    }
+    cluster.refresh(ENDPOINTS).await;
     assert!(controller.queue().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_running_controller_mirrors_and_reports_what_it_skips() {
+    let mut h = Harness::new();
+    h.start(EndpointSliceMirroringController::new(&h.ctx));
+    h.create(&SERVICES, "ns", &service("manual", json!({})))
+        .await;
+    let endpoints = unowned(custom(&json!([{
+        "addresses": [{"ip": "10.9.0.1"}, {"ip": "not-an-ip"}],
+        "ports": [{"port": 80}],
+    }])));
+    h.create(&ENDPOINTS, "ns", &endpoints).await;
+    h.settle().await;
+    let slices: Vec<EndpointSlice> = h.list_as(&ENDPOINT_SLICES, "ns").await;
+    assert_eq!(summary(&slices).len(), 1);
+    assert_eq!(slices[0].endpoints.as_ref().unwrap().len(), 1);
+    let events = h.events().await;
+    assert_eq!(
+        events[0],
+        (
+            "InvalidIPAddress".to_owned(),
+            "Skipped 1 invalid IP addresses when mirroring to EndpointSlices".to_owned()
+        )
+    );
+
+    h.delete(&SERVICES, "ns", "manual").await;
+    h.settle().await;
+    assert!(h.list(&ENDPOINT_SLICES, "ns").await.is_empty());
+    h.stop().await;
 }

@@ -7,24 +7,28 @@ mod selectors;
 pub(crate) mod tracker;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
 use k8s_openapi::api::core::v1::{ObjectReference, Service};
 use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
-use v8s_api::client::cache::{Change, ObjectKey, Store};
+use v8s_api::client::cache::{Change, ObjectKey};
 use v8s_api::client::queue::WorkQueue;
-use v8s_api::client::{Client, DeleteOptions, Object, WriteOptions};
+use v8s_api::client::{BoxFuture, Client, DeleteOptions, Object, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::status::Status;
 
 use self::pod::EndpointPod;
 pub use self::selectors::ServiceSelectors;
 use self::tracker::WriteTracker;
+use crate::framework::resource::{NODES, PODS};
+use crate::framework::{Context, Error, EventRecorder, EventType, Informer, Owner, Reconciler};
 use crate::serviceaccount::namespace_is_terminating;
 
+pub(crate) static SERVICES: GroupVersionResource =
+    GroupVersionResource::from_static("", "v1", "services");
 pub(crate) const ENDPOINT_SLICES: GroupVersionResource =
     GroupVersionResource::from_static("discovery.k8s.io", "v1", "endpointslices");
 
@@ -654,18 +658,13 @@ pub(crate) fn owners_to_sync(
     owner(subject).into_iter().collect()
 }
 
-pub(crate) fn in_namespace(store: &Store<ObjectKey>, namespace: &str) -> Vec<Object> {
-    let end = format!("{namespace}\0");
-    store.range(ObjectKey::new(namespace, "")..ObjectKey::new(&end, ""))
-}
-
 /// The pods of the Service's namespace its selector matches.
 pub(crate) fn selected_pods(
-    pods: &Store<ObjectKey>,
+    pods: &Informer,
     namespace: &str,
     selector: &BTreeMap<String, String>,
 ) -> Result<Vec<EndpointPod>, Status> {
-    in_namespace(pods, namespace)
+    pods.in_namespace(namespace)
         .iter()
         .filter(|pod| {
             selector
@@ -686,12 +685,23 @@ pub(crate) fn encode<T: serde::Serialize>(object: &T) -> Result<Bytes, Status> {
         .map_err(internal)
 }
 
+/// The Service as the object events are about.
+pub(crate) fn service_owner(meta: &v8s_api::meta::ObjectMeta) -> Owner<'_> {
+    Owner {
+        resource: &SERVICES,
+        api_version: "v1",
+        kind: "Service",
+        meta,
+    }
+}
+
 pub struct EndpointSliceController {
     client: Arc<dyn Client>,
-    services: Arc<Store<ObjectKey>>,
-    pods: Arc<Store<ObjectKey>>,
-    nodes: Arc<Store<ObjectKey>>,
-    slices: Arc<Store<ObjectKey>>,
+    recorder: EventRecorder,
+    services: Arc<Informer>,
+    pods: Arc<Informer>,
+    nodes: Arc<Informer>,
+    slices: Arc<Informer>,
     address_types: Vec<AddressType>,
     selectors: Arc<ServiceSelectors>,
     queue: WorkQueue<ObjectKey>,
@@ -701,6 +711,9 @@ pub struct EndpointSliceController {
 /// Changes to a Service's slices by others are picked up no sooner than this, so that a burst
 /// of them costs one sync.
 const SLICE_CHANGE_DELAY: Duration = Duration::from_secs(1);
+
+/// A method of controller `C` that takes in a change from an informer.
+pub(crate) type ChangeHandler<C> = fn(&C, &Change<ObjectKey>);
 
 pub(crate) fn old_and_new(change: &Change<ObjectKey>) -> (Option<&Object>, Option<&Object>) {
     match change {
@@ -714,69 +727,72 @@ impl EndpointSliceController {
     /// `address_types` are the IP families of the cluster, the primary one first.
     #[must_use]
     pub fn new(
-        client: Arc<dyn Client>,
-        services: Arc<Store<ObjectKey>>,
-        pods: Arc<Store<ObjectKey>>,
-        nodes: Arc<Store<ObjectKey>>,
-        slices: Arc<Store<ObjectKey>>,
-        address_types: Vec<AddressType>,
+        ctx: &Context,
         selectors: Arc<ServiceSelectors>,
-    ) -> Self {
-        Self {
-            client,
-            services,
-            pods,
-            nodes,
-            slices,
+        address_types: Vec<AddressType>,
+    ) -> Arc<Self> {
+        let controller = Arc::new(Self {
+            client: ctx.client.clone(),
+            recorder: ctx.recorder("endpoint-slice-controller"),
+            services: ctx.informers.informer(&SERVICES),
+            pods: ctx.informers.informer(&PODS),
+            nodes: ctx.informers.informer(&NODES),
+            slices: ctx.informers.informer(&ENDPOINT_SLICES),
             address_types,
             selectors,
             queue: WorkQueue::default(),
             tracker: WriteTracker::default(),
+        });
+        let handlers: [(&Arc<Informer>, ChangeHandler<Self>); 3] = [
+            (&controller.services, Self::on_service_change),
+            (&controller.pods, Self::on_pod_change),
+            (&controller.slices, Self::on_slice_change),
+        ];
+        for (informer, handler) in handlers {
+            let weak: Weak<Self> = Arc::downgrade(&controller);
+            informer.on_change(move |change| {
+                if let Some(controller) = weak.upgrade() {
+                    handler(&controller, change);
+                }
+            });
         }
+        controller
     }
 
-    /// Keys of Services to sync.
-    #[must_use]
-    pub fn queue(&self) -> &WorkQueue<ObjectKey> {
-        &self.queue
-    }
-
-    pub fn on_service_change(&self, change: &Change<ObjectKey>) {
+    fn on_service_change(&self, change: &Change<ObjectKey>) {
         self.queue.add(change.key().clone());
     }
 
-    pub fn on_pod_change(&self, change: &Change<ObjectKey>) {
+    fn on_pod_change(&self, change: &Change<ObjectKey>) {
         for service in self.selectors.affected_by(change) {
             self.queue.add(service);
         }
     }
 
-    pub fn on_slice_change(&self, change: &Change<ObjectKey>) {
+    fn on_slice_change(&self, change: &Change<ObjectKey>) {
         let (old, new) = old_and_new(change);
         for service in owners_to_sync(&self.tracker, CONTROLLER_NAME, old, new) {
             self.queue.add_after(service, SLICE_CHANGE_DELAY);
         }
     }
 
-    /// Brings the slices of the Service under `key` in line with its pods.
-    ///
-    /// # Errors
-    /// When the cache is behind this controller's writes, a pod cannot be represented, or a
-    /// write fails; all are worth retrying.
-    pub async fn sync(&self, key: &ObjectKey) -> Result<(), Status> {
-        let Some(service) = self.services.get(key) else {
+    /// Brings the slices of the Service under `key` in line with its pods. Fails when the
+    /// cache is behind this controller's writes, a pod cannot be represented, or a write
+    /// fails; all are worth retrying.
+    async fn sync_service(&self, key: &ObjectKey) -> Result<(), Status> {
+        let Some(cached_service) = self.services.get_key(key) else {
             // The slices go with their owner.
             self.tracker.forget(key);
             return Ok(());
         };
-        let service = ServiceView::new(service.decode().map_err(internal)?);
+        let service = ServiceView::new(cached_service.decode().map_err(internal)?);
         let Some(selector) = service.selector() else {
             return Ok(());
         };
         let pods = selected_pods(&self.pods, &key.namespace, selector)?;
         let cached = |name: &str| {
             self.slices
-                .get(&ObjectKey::new(&key.namespace, name))
+                .get(&key.namespace, name)
                 .map(|slice| slice.meta.resource_version.clone())
         };
         if self.tracker.is_behind(key, cached) {
@@ -784,7 +800,9 @@ impl EndpointSliceController {
                 "EndpointSlice informer cache is out of date",
             ));
         }
-        let existing: Vec<EndpointSlice> = in_namespace(&self.slices, &key.namespace)
+        let existing: Vec<EndpointSlice> = self
+            .slices
+            .in_namespace(&key.namespace)
             .iter()
             .filter(|slice| {
                 slice.meta.labels.get(LABEL_SERVICE_NAME) == Some(&*key.name)
@@ -794,7 +812,7 @@ impl EndpointSliceController {
             .map(|slice| slice.decode().map_err(internal))
             .collect::<Result<_, _>>()?;
         let zone_of = |node: &str| {
-            self.nodes.get(&ObjectKey::new("", node)).map(|node| {
+            self.nodes.get("", node).map(|node| {
                 node.meta
                     .labels
                     .get(LABEL_ZONE)
@@ -810,12 +828,19 @@ impl EndpointSliceController {
             &self.address_types,
             MAX_ENDPOINTS_PER_SLICE,
         );
-        self.apply(key, &plan).await?;
-        if plan.errors.is_empty() {
-            Ok(())
-        } else {
-            Err(Status::internal_error(plan.errors.join(", ")))
+        let mut result = self.apply(key, &plan).await;
+        if result.is_ok() && !plan.errors.is_empty() {
+            result = Err(Status::internal_error(plan.errors.join(", ")));
         }
+        if let Err(error) = &result {
+            self.recorder.event(
+                &service_owner(&cached_service.meta),
+                EventType::Warning,
+                "FailedToUpdateEndpointSlices",
+                format!("Error updating Endpoint Slices for Service {key}: {error}"),
+            );
+        }
+        result
     }
 
     async fn apply(&self, service: &ObjectKey, plan: &Plan) -> Result<(), Status> {
@@ -869,6 +894,20 @@ impl EndpointSliceController {
             }
         }
         Ok(())
+    }
+}
+
+impl Reconciler for EndpointSliceController {
+    fn name(&self) -> &'static str {
+        "endpointslice-controller"
+    }
+
+    fn queue(&self) -> &WorkQueue<ObjectKey> {
+        &self.queue
+    }
+
+    fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move { Ok(self.sync_service(key).await?) })
     }
 }
 

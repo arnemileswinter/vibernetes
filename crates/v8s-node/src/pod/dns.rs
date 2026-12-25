@@ -20,6 +20,9 @@ pub(crate) struct DnsConfigurer {
     /// Empty: pods that inherit the node's resolver get a loopback nameserver instead.
     resolv_conf: PathBuf,
     node_ips: Vec<IpAddr>,
+    /// Why the node has no resolver configuration its pods could inherit, when it has
+    /// looked for one and found none.
+    no_host_resolver: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -31,6 +34,8 @@ pub(crate) enum DnsError {
     },
     #[error("Encountered error while parsing resolv conf file. Error: {0}")]
     Parse(#[from] ResolvConfError),
+    #[error("the pod is to resolve names as its node does, and the node cannot tell it how. {0}")]
+    NoHostResolver(String),
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -65,7 +70,15 @@ impl DnsConfigurer {
             cluster_domain,
             resolv_conf,
             node_ips: Vec::new(),
+            no_host_resolver: None,
         }
+    }
+
+    /// Pods that would inherit the node's resolvers outside the host network are not
+    /// set up: there is nothing for them to inherit, for the reason given.
+    pub(crate) fn without_host_resolver(mut self, reason: Option<String>) -> Self {
+        self.no_host_resolver = reason;
+        self
     }
 
     /// The node's addresses decide the family of the loopback nameserver a pod falls back to.
@@ -116,6 +129,9 @@ impl DnsConfigurer {
                 config.options = vec!["ndots:5".to_owned()];
             }
             PodDnsType::Host => {
+                if !host_network && let Some(reason) = &self.no_host_resolver {
+                    return Err(DnsError::NoHostResolver(reason.clone()));
+                }
                 if self.resolv_conf.as_os_str().is_empty() {
                     config.servers = self.loopback_nameservers();
                     config.searches = vec![".".to_owned()];
@@ -835,6 +851,31 @@ mod tests {
             ("Default", true),
         ];
         policies.map(|(policy, host_network)| pod("", policy, host_network, None))
+    }
+
+    #[test]
+    fn pod_that_inherits_resolvers_the_node_lacks_is_refused() {
+        let pod = |spec: serde_json::Value| -> Pod {
+            serde_json::from_value(serde_json::json!({
+                "metadata": {"name": "p", "namespace": "ns", "uid": "u"},
+                "spec": spec,
+            }))
+            .unwrap()
+        };
+        let configurer = configurer(&["203.0.113.1"], "kubernetes.io", Path::new(""))
+            .without_host_resolver(Some("Name one with --resolv-conf.".to_owned()));
+        let error = configurer
+            .pod_dns(&pod(serde_json::json!({"dnsPolicy": "Default", "containers": []})))
+            .err()
+            .unwrap();
+        assert!(error.to_string().ends_with("Name one with --resolv-conf."));
+        // Cluster DNS and the host network do not depend on it.
+        for spec in [
+            serde_json::json!({"dnsPolicy": "ClusterFirst", "containers": []}),
+            serde_json::json!({"dnsPolicy": "Default", "hostNetwork": true, "containers": []}),
+        ] {
+            assert!(configurer.pod_dns(&pod(spec)).is_ok());
+        }
     }
 
     #[test]

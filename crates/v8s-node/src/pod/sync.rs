@@ -186,7 +186,8 @@ impl<R: Runtime> Syncer<R> {
             config.cluster_domain.clone(),
             config.resolv_conf.clone(),
         )
-        .with_node_ips(config.node_ips.clone());
+        .with_node_ips(config.node_ips.clone())
+        .without_host_resolver(config.resolver_warning.clone());
         Self {
             allocations: Allocations::load(&config.root_dir),
             user_namespaces: UserNamespaces::new(&config.root_dir, config.max_pods),

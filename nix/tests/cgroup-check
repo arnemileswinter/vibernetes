@@ -1,0 +1,234 @@
+#!/bin/sh
+# The slices of pods on a real kernel with a real systemd: their limits hold
+# through `systemctl daemon-reload`, and they go with their pods. Runs against
+# the cluster of `nix/tests/vm up`, on its agent or the node in V8S_NODE, and
+# needs kubectl (`nix develop`).
+#
+#   cgroup-check
+#
+# It restarts the node agent and sets huge pages aside on that machine. It
+# removes what it made when it ends.
+set -eu
+
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+vm=$repo/nix/tests/vm
+[ $# -eq 0 ] || { sed -n '2,10p' "$0" >&2; exit 2; }
+
+node=${V8S_NODE:-agent}
+namespace=cgroup-check
+busybox=registry.k8s.io/e2e-test-images/busybox:1.38.0-1
+root=/sys/fs/cgroup
+mib=1048576
+work=$(mktemp -d)
+KUBECONFIG=$("$vm" kubeconfig)
+export KUBECONFIG
+
+on() { "$vm" ssh "$node" "$@"; }
+k() { kubectl --namespace "$namespace" "$@"; }
+step() { printf '\n== %s\n' "$*"; }
+fail() { printf 'FAILED: %s\n' "$*" >&2; exit 1; }
+
+# within <seconds> <what> <command...>: waits until the command succeeds.
+within() {
+  end=$(($(date +%s) + $1))
+  what=$2
+  shift 2
+  until "$@" >/dev/null 2>&1; do
+    [ "$(date +%s)" -lt "$end" ] || fail "$what"
+    sleep 1
+  done
+}
+
+cleanup() {
+  kubectl delete namespace "$namespace" --ignore-not-found --timeout=120s || true
+  on sh -s <<SH || true
+systemctl stop cgroup-check-orphan.service 2>/dev/null
+echo 0 >/proc/sys/vm/nr_hugepages
+systemctl restart vibernetes.service
+SH
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+# The slices of pods, as directories and as units of systemd.
+slices() {
+  on "find $root/kubepods.slice -type d -name 'kubepods*-pod*.slice' | sed 's|.*/||' | sort"
+}
+units() {
+  on "systemctl list-units --all --plain --no-legend 'kubepods*-pod*.slice' | awk '{ print \$1 }' | sort"
+}
+
+# Every limit of every slice and container below kubepods.slice, one per line.
+limits() {
+  on sh -s <<SH
+cd $root
+find kubepods.slice -type f \( -name cpu.weight -o -name cpu.max -o -name memory.max \
+  -o -name memory.swap.max -o -name pids.max -o -name 'hugetlb.*.max' \) | sort |
+  while read -r file; do echo "\$file \$(cat "\$file")"; done
+SH
+}
+
+# slice_of <pod>: its directory on the node.
+slice_of() {
+  uid=$(k get pod "$1" -o 'jsonpath={.metadata.uid}' | tr - _)
+  on "find $root/kubepods.slice -type d -name '*-pod$uid.slice'" | grep . || fail "$1 has no slice"
+}
+
+# expect <directory> <file> <value>
+expect() {
+  found=$(on cat "$1/$2")
+  [ "$found" = "$3" ] || fail "$2 of $1 is '$found', not '$3'"
+  echo "$2 = $3"
+}
+
+# With the agent stopped nobody but systemd can have kept a limit.
+limits_survive_a_reload() {
+  on systemctl stop vibernetes.service
+  limits >"$work/before"
+  on "systemctl daemon-reload; sleep 2"
+  limits >"$work/after"
+  on systemctl start vibernetes.service
+  [ -s "$work/before" ] || fail "no limits found"
+  diff -u "$work/before" "$work/after" || fail "daemon-reload changed limits"
+  echo "$(wc -l <"$work/after") values unchanged"
+}
+
+huge_pages_offered() {
+  offered=$(kubectl get node "$node" -o 'jsonpath={.status.allocatable.hugepages-2Mi}')
+  [ "$offered" = 16Mi ]
+}
+
+step "the runtime limits huge pages"
+on "crictl info | jq -e '.config.disableHugetlbController == false'"
+on "grep -qw hugetlb $root/cgroup.controllers" || fail "this kernel has no hugetlb controller"
+on "echo 8 >/proc/sys/vm/nr_hugepages; systemctl restart vibernetes.service"
+within 120 "the node does not offer 16Mi of huge pages" huge_pages_offered
+
+step "one pod of each QoS class, and one with huge pages"
+kubectl create namespace "$namespace"
+# pod <name> <resources>
+pod() {
+  cat <<YAML
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: $1 }
+spec:
+  nodeSelector: { kubernetes.io/hostname: $node }
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: main
+      image: $busybox
+      command: [sleep, infinity]
+      resources: $2
+YAML
+}
+{
+  pod guaranteed '{ limits: { cpu: 200m, memory: 128Mi } }'
+  pod burstable '{ requests: { cpu: 100m, memory: 64Mi }, limits: { cpu: 250m, memory: 128Mi } }'
+  pod besteffort '{}'
+  pod hugepages '{ limits: { cpu: 100m, memory: 64Mi, hugepages-2Mi: 4Mi } }'
+} | k apply -f -
+k wait pod --all --for=condition=Ready --timeout=180s
+
+step "their limits"
+dir=$(slice_of guaranteed)
+expect "$dir" cpu.weight 8
+expect "$dir" cpu.max "20000 100000"
+expect "$dir" memory.max $((128 * mib))
+dir=$(slice_of burstable)
+expect "$dir" cpu.weight 4
+expect "$dir" cpu.max "25000 100000"
+expect "$dir" memory.max $((128 * mib))
+dir=$(slice_of besteffort)
+expect "$dir" cpu.weight 1
+expect "$dir" cpu.max "max 100000"
+expect "$dir" memory.max max
+expect "$root/kubepods.slice/kubepods-besteffort.slice" cpu.weight 1
+for unit in kubepods.slice $(basename "$(slice_of guaranteed)"); do
+  value=$(on systemctl show --value -p MemoryMax "$unit")
+  [ "$value" != infinity ] || fail "systemd knows no memory limit of $unit"
+  echo "$unit: MemoryMax=$value"
+done
+
+step "huge pages, of the pod and of its container"
+for case in "hugepages $((4 * mib))" "guaranteed 0" "besteffort 0"; do
+  name=${case% *}
+  bytes=${case#* }
+  dir=$(slice_of "$name")
+  id=$(k get pod "$name" -o 'jsonpath={.status.containerStatuses[0].containerID}')
+  for cgroup in "$dir" "$dir/cri-containerd-${id#containerd://}.scope"; do
+    expect "$cgroup" hugetlb.2MB.max "$bytes"
+    expect "$cgroup" hugetlb.2MB.rsvd.max "$bytes"
+  done
+done
+
+step "daemon-reload"
+limits_survive_a_reload
+
+step "a resize, and daemon-reload"
+within 120 "the node is not ready again" kubectl wait node "$node" --for=condition=Ready --timeout=1s
+dir=$(slice_of guaranteed)
+k patch pod guaranteed --subresource resize --patch '{"spec": {"containers": [{"name": "main",
+  "resources": {"requests": {"cpu": "300m", "memory": "192Mi"},
+                "limits": {"cpu": "300m", "memory": "192Mi"}}}]}}'
+within 60 "the pod is not resized" on "grep -qx '30000 100000' $dir/cpu.max"
+within 60 "the pod is not resized" on "grep -qx $((192 * mib)) $dir/memory.max"
+limits_survive_a_reload
+expect "$dir" cpu.max "30000 100000"
+expect "$dir" memory.max $((192 * mib))
+
+step "50 pods come and go, 25 at a time"
+within 120 "the node is not ready again" kubectl wait node "$node" --for=condition=Ready --timeout=1s
+slices >"$work/kept"
+only_kept() {
+  slices >"$work/slices" && units >"$work/units" &&
+    diff "$work/kept" "$work/slices" && diff "$work/kept" "$work/units"
+}
+many() {
+  cat <<YAML
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: many }
+spec:
+  replicas: 25
+  selector: { matchLabels: { app: many } }
+  template:
+    metadata: { labels: { app: many } }
+    spec:
+      nodeSelector: { kubernetes.io/hostname: $node }
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: main
+          image: $busybox
+          command: [sleep, infinity]
+          resources: { requests: { cpu: 1m, memory: 1Mi } }
+YAML
+}
+for _ in 1 2; do
+  many | k apply -f -
+  k rollout status deployment/many --timeout=600s
+  [ "$(slices | wc -l)" -eq $(($(wc -l <"$work/kept") + 25)) ] || fail "25 pods have not 25 slices"
+  k delete deployment many --cascade=foreground --timeout=300s
+  within 60 "slices are left of pods that are gone" only_kept
+done
+echo "$(wc -l <"$work/kept") slices, as before"
+
+step "slices left while the agent was away"
+on sh -s <<SH
+set -eu
+systemctl stop vibernetes.service
+systemctl start kubepods-podorphan_1.slice
+systemd-run --quiet --unit=cgroup-check-orphan \
+  --slice=kubepods-burstable-podorphan_2.slice sleep infinity
+SH
+[ "$(slices | grep -c orphan)" -eq 2 ] || fail "the slices were not made"
+on systemctl start vibernetes.service
+within 60 "slices without a pod stay" only_kept
+on "! pgrep -xf 'sleep infinity' | xargs -r -I{} grep -l orphan /proc/{}/cgroup | grep ." ||
+  fail "what ran in a slice without a pod still runs"
+restarts=$(k get pods -o 'jsonpath={.items[*].status.containerStatuses[*].restartCount}')
+[ "$restarts" = "0 0 0 0" ] || fail "containers of the pods were restarted"
+echo "both are gone; the pods still run"
+
+printf '\nall steps passed\n'

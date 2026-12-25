@@ -173,6 +173,15 @@ What the rig expects of the binary:
 directory, runs a pod through CRI on each machine and checks that crun started
 it and that the pod reaches the internet.
 
+## Cgroups
+
+`nix/tests/cgroup-check` (in `nix develop`) runs on the cluster of `vm up`, on
+the agent or the node in `V8S_NODE`. It compares every limit of pods and
+containers of each QoS class, huge pages included, before and after
+`systemctl daemon-reload` with the agent stopped, does so again after a resize,
+and checks that no slice stays of 50 deleted pods or of pods that went while no
+agent ran.
+
 ## Network
 
 `nix/tests/vm network-check` proves the agent's network on the kernels of the

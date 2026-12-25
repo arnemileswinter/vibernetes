@@ -113,8 +113,9 @@ fn node_settings(settings: &Settings) -> Vec<(ResourceRef, Value)> {
     )]
 }
 
-/// CoreDNS as kubeadm deploys it. The number of replicas is left to whoever scales the
-/// Deployment.
+/// CoreDNS as kubeadm deploys it, but no two replicas on one node and the replicas even
+/// over the zones where that is possible. The number of replicas is left to whoever
+/// scales the Deployment.
 fn coredns(settings: &Settings, image: &str) -> Vec<(ResourceRef, Value)> {
     let labels = json!({"k8s-app": "kube-dns"});
     let deployment = json!({
@@ -129,19 +130,20 @@ fn coredns(settings: &Settings, image: &str) -> Vec<(ResourceRef, Value)> {
                 "spec": {
                     "priorityClassName": "system-cluster-critical",
                     "serviceAccountName": "coredns",
-                    "affinity": {"podAntiAffinity": {
-                        "preferredDuringSchedulingIgnoredDuringExecution": [{
-                            "weight": 100,
-                            "podAffinityTerm": {
-                                "labelSelector": {"matchExpressions": [{
-                                    "key": "k8s-app",
-                                    "operator": "In",
-                                    "values": ["kube-dns"],
-                                }]},
-                                "topologyKey": "kubernetes.io/hostname",
-                            },
-                        }],
-                    }},
+                    "topologySpreadConstraints": [
+                        {
+                            "maxSkew": 1,
+                            "topologyKey": "kubernetes.io/hostname",
+                            "whenUnsatisfiable": "DoNotSchedule",
+                            "labelSelector": {"matchLabels": labels},
+                        },
+                        {
+                            "maxSkew": 1,
+                            "topologyKey": "topology.kubernetes.io/zone",
+                            "whenUnsatisfiable": "ScheduleAnyway",
+                            "labelSelector": {"matchLabels": labels},
+                        },
+                    ],
                     "tolerations": [
                         {"key": "CriticalAddonsOnly", "operator": "Exists"},
                         {"key": "node-role.kubernetes.io/control-plane", "effect": "NoSchedule"},
@@ -441,6 +443,20 @@ mod tests {
         let pod = &deployment["spec"]["template"]["spec"];
         assert_eq!(pod["priorityClassName"], "system-cluster-critical");
         assert_eq!(pod["dnsPolicy"], "Default");
+        let spread = |key: &str| {
+            let constraints = pod["topologySpreadConstraints"].as_array().unwrap();
+            let found = constraints
+                .iter()
+                .find(|c| c["topologyKey"] == key)
+                .unwrap();
+            assert_eq!(
+                found["labelSelector"]["matchLabels"],
+                deployment["spec"]["template"]["metadata"]["labels"]
+            );
+            found["whenUnsatisfiable"].clone()
+        };
+        assert_eq!(spread("kubernetes.io/hostname"), "DoNotSchedule");
+        assert_eq!(spread("topology.kubernetes.io/zone"), "ScheduleAnyway");
         let container = &pod["containers"][0];
         assert_eq!(container["image"], "registry.example/coredns:v9");
         assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);

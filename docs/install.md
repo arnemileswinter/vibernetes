@@ -451,8 +451,10 @@ running pods keep running.
 ## Cluster DNS
 
 The server applies CoreDNS at every start: Deployment `coredns`, Service
-`kube-dns`, ConfigMap `coredns`, ServiceAccount and RBAC in `kube-system`. The
-number of replicas is left to whoever scales the Deployment. Fields the server
+`kube-dns`, ConfigMap `coredns`, ServiceAccount and RBAC in `kube-system`. It
+starts with one replica; `kubectl -n kube-system scale deployment coredns
+--replicas=<n>` stays in force across restarts. Replicas run on different nodes,
+and one that finds no node of its own stays Pending. Fields the server
 applies are reset at the next start; fields set beside them stay.
 
 | Flag (`server`) | Default | Meaning |
@@ -461,6 +463,11 @@ applies are reset at the next start; fields set beside them stay.
 | `--cluster-domain=<domain>` | `cluster.local` | DNS domain |
 | `--coredns-image=<image>` | `registry.k8s.io/coredns/coredns:v1.15.0` | image of the addon |
 | `--disable-coredns` | off | deploy no DNS; run your own at `--cluster-dns` |
+
+To run your own DNS, start every server with `--disable-coredns` and give your
+DNS Service the address of `--cluster-dns` as its `clusterIP`. The server
+removes CoreDNS's RBAC then; a Deployment and Service an earlier start applied
+are yours to delete.
 
 The server publishes address and domain in the ConfigMap
 `kube-system/kubelet-config`; agents read it at start. `agent --cluster-dns`

@@ -14,6 +14,7 @@ use crate::{cluster_dns, token};
 
 const NAMESPACE: &str = "paths";
 const NODE: &str = "well";
+const OWN_NODE: &str = "own";
 const CSI_DRIVER: &str = "csi.example.com";
 const DEVICE_DRIVER: &str = "dra.example.com";
 
@@ -106,6 +107,8 @@ impl Paths<'_> {
         self.custom_scale().await;
         heartbeat.abort();
         self.parts_outside_the_loops().await;
+        self.own_node().await;
+        self.own_node_network().await;
     }
 
     /// One node that is well and stays so, and one that is not and loses its pod.
@@ -495,6 +498,269 @@ impl Paths<'_> {
         service.leave().await;
         assert!(!named(&self.read(&endpoints).await));
     }
+
+    /// The agent of a server that is a node itself: what it asks for its node and for a
+    /// pod on it, and what it is refused.
+    async fn own_node(&self) {
+        let agent = InProcess::node(self.registry.clone(), OWN_NODE);
+        let node = json!({
+            "metadata": {"name": OWN_NODE},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        });
+        made(&agent, "", "v1", "nodes", &node).await;
+        let lease = json!({
+            "metadata": {"name": OWN_NODE, "namespace": "kube-node-lease"},
+            "spec": {"holderIdentity": OWN_NODE, "leaseDurationSeconds": 40},
+        });
+        made(&agent, "coordination.k8s.io", "v1", "leases", &lease).await;
+
+        let mut pod = template();
+        pod["metadata"] = json!({"name": "mine", "namespace": NAMESPACE});
+        pod["spec"]["nodeName"] = OWN_NODE.into();
+        pod["spec"]["serviceAccountName"] = "mine".into();
+        pod["spec"]["resourceClaims"] = json!([{"name": "device", "resourceClaimName": "mine"}]);
+        pod["spec"]["volumes"] = json!([
+            {"name": "secret", "secret": {"secretName": "mine"}},
+            {"name": "config", "configMap": {"name": "mine"}},
+            {"name": "claim", "persistentVolumeClaim": {"claimName": "mine"}},
+        ]);
+        self.make("", "pods", &pod).await;
+        self.make(
+            "",
+            "persistentvolumes",
+            &json!({
+                "metadata": {"name": "mine"},
+                "spec": {
+                    "capacity": {"storage": "1Gi"},
+                    "accessModes": ["ReadWriteOnce"],
+                    "storageClassName": "manual",
+                    "claimRef": {"namespace": NAMESPACE, "name": "mine"},
+                    "csi": {"driver": CSI_DRIVER, "volumeHandle": "disk-2"},
+                },
+            }),
+        )
+        .await;
+
+        let node = v1("", "nodes", "", OWN_NODE);
+        let lease = v1("coordination.k8s.io", "leases", "kube-node-lease", OWN_NODE);
+        let csi_node = v1("storage.k8s.io", "csinodes", "", OWN_NODE);
+        let pod = v1("", "pods", NAMESPACE, "mine");
+        let pods = v1("", "pods", "", "");
+        let slices = v1("resource.k8s.io", "resourceslices", "", "");
+        let bundles = v1("certificates.k8s.io", "clustertrustbundles", "", "");
+        let mine = |resource| v1("", resource, NAMESPACE, "mine");
+        let on = |node: &str| format!("spec.nodeName={node}");
+        let (own, others) = (on(OWN_NODE), on(NODE));
+        let (own, others) = (own.as_str(), others.as_str());
+        for (verb, target, selector) in [
+            ("get", node.clone(), ""),
+            ("update", node.clone(), ""),
+            ("patch", node.clone(), ""),
+            ("update", node.clone().subresource("status"), ""),
+            ("get", lease.clone(), ""),
+            ("update", lease, ""),
+            ("get", csi_node.clone(), ""),
+            ("create", v1("storage.k8s.io", "csinodes", "", ""), ""),
+            ("update", csi_node.clone(), ""),
+            ("delete", csi_node, ""),
+            ("list", pods.clone(), own),
+            ("watch", pods.clone(), own),
+            ("get", pod.clone(), ""),
+            ("create", v1("", "pods", NAMESPACE, ""), ""),
+            ("update", pod.clone().subresource("status"), ""),
+            ("delete", pod, ""),
+            ("get", mine("secrets"), ""),
+            ("get", mine("configmaps"), ""),
+            ("get", mine("serviceaccounts"), ""),
+            ("create", mine("serviceaccounts").subresource("token"), ""),
+            ("get", mine("persistentvolumeclaims"), ""),
+            (
+                "patch",
+                mine("persistentvolumeclaims").subresource("status"),
+                "",
+            ),
+            ("get", v1("", "persistentvolumes", "", "mine"), ""),
+            (
+                "get",
+                v1("resource.k8s.io", "resourceclaims", NAMESPACE, "mine"),
+                "",
+            ),
+            ("deletecollection", slices.clone(), own),
+            (
+                "create",
+                v1(
+                    "certificates.k8s.io",
+                    "podcertificaterequests",
+                    NAMESPACE,
+                    "",
+                ),
+                "",
+            ),
+            ("list", bundles.clone(), ""),
+            ("watch", bundles, ""),
+            ("get", v1("node.k8s.io", "runtimeclasses", "", "any"), ""),
+            ("get", v1("storage.k8s.io", "csidrivers", "", "any"), ""),
+            ("get", v1("", "services", "default", "kubernetes"), ""),
+            ("list", v1("", "services", NAMESPACE, ""), ""),
+            ("create", v1("", "events", NAMESPACE, ""), ""),
+            ("patch", v1("", "events", NAMESPACE, "any"), ""),
+            (
+                "create",
+                v1("authorization.k8s.io", "subjectaccessreviews", "", ""),
+                "",
+            ),
+            (
+                "get",
+                v1("", "configmaps", ACCOUNT_NAMESPACE, "kubelet-config"),
+                "",
+            ),
+        ] {
+            assert!(
+                asks(&agent, verb, &target, selector).await,
+                "{verb} {target:?}"
+            );
+        }
+
+        for (verb, target, selector) in [
+            ("get", v1("", "nodes", "", NODE), ""),
+            ("list", v1("", "nodes", "", ""), ""),
+            ("delete", node, ""),
+            (
+                "update",
+                v1("coordination.k8s.io", "leases", "kube-node-lease", NODE),
+                "",
+            ),
+            ("delete", v1("storage.k8s.io", "csinodes", "", NODE), ""),
+            ("list", pods.clone(), ""),
+            ("list", pods, others),
+            ("get", v1("", "pods", NAMESPACE, "scratch"), ""),
+            ("get", v1("", "secrets", NAMESPACE, "other"), ""),
+            ("list", v1("", "secrets", NAMESPACE, ""), ""),
+            (
+                "get",
+                v1("", "secrets", ACCOUNT_NAMESPACE, "vibernetes-mesh"),
+                "",
+            ),
+            (
+                "create",
+                v1("", "serviceaccounts", ACCOUNT_NAMESPACE, "node-controller")
+                    .subresource("token"),
+                "",
+            ),
+            ("deletecollection", slices, others),
+        ] {
+            assert!(
+                !asks(&agent, verb, &target, selector).await,
+                "{verb} {target:?}"
+            );
+        }
+    }
+
+    /// The service proxy and the pod network of such a server.
+    async fn own_node_network(&self) {
+        let network = InProcess::node_network(self.registry.clone(), OWN_NODE);
+        let everywhere = |group, resource| v1(group, resource, "", "");
+        for target in [
+            everywhere("", "nodes"),
+            everywhere("", "pods"),
+            everywhere("", "namespaces"),
+            everywhere("", "services"),
+            everywhere("discovery.k8s.io", "endpointslices"),
+            v1("discovery.k8s.io", "endpointslices", "default", ""),
+            everywhere("networking.k8s.io", "networkpolicies"),
+            everywhere("networking.k8s.io", "servicecidrs"),
+        ] {
+            for verb in ["list", "watch"] {
+                assert!(asks(&network, verb, &target, "").await, "{verb} {target:?}");
+            }
+            assert!(
+                !asks(&network, "create", &target, "").await,
+                "create {target:?}"
+            );
+        }
+        let system = |resource, name| v1("", resource, ACCOUNT_NAMESPACE, name);
+        for (verb, target) in [
+            ("get", system("secrets", "vibernetes-mesh")),
+            ("get", system("configmaps", "vibernetes-control-ports")),
+            ("create", v1("events.k8s.io", "events", NAMESPACE, "")),
+        ] {
+            assert!(asks(&network, verb, &target, "").await, "{verb} {target:?}");
+        }
+        for (verb, target) in [
+            ("list", system("secrets", "")),
+            ("get", system("secrets", "other")),
+            ("update", system("secrets", "vibernetes-mesh")),
+            ("get", system("configmaps", "kubelet-config")),
+            ("update", system("configmaps", "vibernetes-control-ports")),
+            ("get", v1("", "secrets", NAMESPACE, "mine")),
+            ("patch", v1("", "nodes", "", OWN_NODE)),
+            (
+                "update",
+                v1("", "pods", NAMESPACE, "mine").subresource("status"),
+            ),
+            (
+                "create",
+                v1("", "serviceaccounts", NAMESPACE, "mine").subresource("token"),
+            ),
+        ] {
+            assert!(
+                !asks(&network, verb, &target, "").await,
+                "{verb} {target:?}"
+            );
+        }
+    }
+}
+
+/// Makes a request that changes nothing and says whether the policy let it through,
+/// whatever became of it after that.
+async fn asks(client: &InProcess, verb: &str, target: &ResourceRef, selector: &str) -> bool {
+    let scope = ResourceScope {
+        gvr: target.gvr.clone(),
+        namespace: target.namespace.clone(),
+    };
+    let field_selector = (!selector.is_empty()).then(|| selector.to_owned());
+    let selection = ListOptions {
+        field_selector: field_selector.clone(),
+        ..ListOptions::default()
+    };
+    let nothing = Bytes::from_static(b"{}");
+    let dry = WriteOptions {
+        dry_run: true,
+        ..WriteOptions::default()
+    };
+    let dry_delete = DeleteOptions {
+        dry_run: true,
+        ..DeleteOptions::default()
+    };
+    let asked = match verb {
+        "get" => client.get(target).await.map(drop),
+        "list" => client.list(&scope, &selection).await.map(drop),
+        "watch" => {
+            let options = WatchOptions {
+                field_selector,
+                ..WatchOptions::default()
+            };
+            client.watch(&scope, &options).await.map(drop)
+        }
+        "create" if target.subresource.is_some() => client
+            .create_subresource(target, nothing, &dry)
+            .await
+            .map(drop),
+        "create" => client.create(&scope, nothing, &dry).await.map(drop),
+        "update" => client.update(target, nothing, &dry).await.map(drop),
+        "patch" => {
+            let patch = Patch::merge("{}");
+            client.patch(target, patch, &dry).await.map(drop)
+        }
+        "delete" => client.delete(target, &dry_delete).await.map(drop),
+        "deletecollection" => {
+            client
+                .delete_collection(&scope, &selection, &dry_delete)
+                .await
+        }
+        _ => panic!("no request for {verb}"),
+    };
+    !asked.is_err_and(|status| status.is_forbidden() && status.message.contains(" cannot "))
 }
 
 /// Whether the default policy allows a controller `verb` on `target`.

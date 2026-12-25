@@ -69,6 +69,7 @@ pub(crate) enum PolicyError {
     Panicked,
 }
 
+type BlockRanges = fn(&Cidr, &[Cidr]) -> Vec<(IpAddr, IpAddr)>;
 type ReadPod = fn(&StringMap, &[u8], &str, &[IpAddr]) -> Option<PodInfo>;
 
 /// The steps that look at what somebody wrote into a policy or a pod. A panic in one is
@@ -78,7 +79,7 @@ pub(crate) struct Steps {
     read: fn(&[u8]) -> (Policy, Vec<String>),
     pod: ReadPod,
     /// The addresses of a block without its exceptions.
-    ranges: fn(&Cidr, &[Cidr]) -> Vec<(IpAddr, IpAddr)>,
+    ranges: BlockRanges,
     selects: fn(&Selector, &StringMap) -> bool,
 }
 

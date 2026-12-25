@@ -1,0 +1,211 @@
+#!/usr/bin/env -S python3 -B
+"""Host ports that equal a port of the node's own, on the machines of `nix/tests/vm up`.
+
+Streams of `kubectl exec`, `attach` and `port-forward` must reach their container and
+health checks of Services the node, whatever pod has the port as host port. Prints one
+row per step and exits non-zero at the first that fails. See docs/testing.md.
+"""
+
+import json
+import re
+import selectors
+import subprocess
+import time
+import urllib.request
+
+from harness import Failed, Kubectl, main, vm, wait
+
+BUSYBOX = (
+    "registry.k8s.io/e2e-test-images/busybox:1.38.0-1"
+    "@sha256:302d6221f7d600725e0f926f9f04f8fbbb2a32678b4e991da760a5062d4dc7e1"
+)
+NAMESPACE = "stream-check"
+NODE = "agent"
+OTHER = "server"
+TARGET = "target"
+
+kubectl = Kubectl()
+
+
+def pod(name, host_port=None):
+    """Says its name on standard output every second and over HTTP on 8080."""
+    port = {"containerPort": 8080}
+    if host_port:
+        port["hostPort"] = host_port
+    command = f"echo {name} >/tmp/index.html; httpd -p 8080 -h /tmp; while echo {name}; do sleep 1; done"
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": name, "namespace": NAMESPACE, "labels": {"pod": name}},
+        "spec": {
+            "nodeSelector": {"kubernetes.io/hostname": NODE},
+            "terminationGracePeriodSeconds": 1,
+            "containers": [
+                {"name": "main", "image": BUSYBOX, "command": ["sh", "-c", command], "ports": [port]}
+            ],
+        },
+    }
+
+
+def start(name, host_port=None):
+    kubectl.apply(pod(name, host_port))
+
+    def ready():
+        conditions = kubectl.get("-n", NAMESPACE, "pod", name)["status"].get("conditions", [])
+        return any(c["type"] == "Ready" and c["status"] == "True" for c in conditions)
+
+    wait(f"pod {name} is ready", ready)
+
+
+def node_address():
+    addresses = kubectl.get("node", NODE)["status"]["addresses"]
+    return next(a["address"] for a in addresses if a["type"] == "InternalIP")
+
+
+def fetch(port, path="index.html"):
+    """What answers at the node's address, asked from the other machine."""
+    return vm(OTHER, f"curl -s -m 5 http://{node_address()}:{port}/{path} || true").strip()
+
+
+def streaming_port():
+    listeners = vm(NODE, "ss -Hltnp 'src 127.0.0.1'")
+    found = re.search(r' 127\.0\.0\.1:(\d+) .*"containerd"', listeners)
+    if not found:
+        raise Failed(f"containerd serves streams nowhere on 127.0.0.1: {listeners!r}")
+    return int(found[1])
+
+
+class Session:
+    """A kubectl command that runs until it is left."""
+
+    def __init__(self, *args):
+        argv = [kubectl.program, f"--kubeconfig={kubectl.config}", "-n", NAMESPACE, *args]
+        self.name = args[0]
+        self.process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.process.kill()
+        self.process.communicate()
+
+    def line(self, patience=20):
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.process.stdout, selectors.EVENT_READ)
+            if not selector.select(patience):
+                raise Failed(f"kubectl {self.name} said nothing within {patience} s")
+        return self.process.stdout.readline().strip()
+
+
+def expect_streams():
+    said = kubectl("-n", NAMESPACE, "exec", TARGET, "--", "cat", "/tmp/index.html").strip()
+    if said != TARGET:
+        raise Failed(f"kubectl exec reached {said!r}")
+    with Session("attach", TARGET) as attached:
+        said = attached.line()
+        if said != TARGET:
+            raise Failed(f"kubectl attach reached {said!r}")
+    with Session("port-forward", f"pod/{TARGET}", ":8080") as forwarded:
+        said = forwarded.line()
+        found = re.search(r"127\.0\.0\.1:(\d+) ", said)
+        if not found:
+            raise Failed(f"kubectl port-forward: {said}")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{found[1]}/index.html", timeout=10) as answer:
+                said = answer.read().decode().strip()
+        except OSError as error:
+            raise Failed(f"through kubectl port-forward: {error}") from error
+        if said != TARGET:
+            raise Failed(f"kubectl port-forward reached {said!r}")
+
+
+def beside(name):
+    """The streams, while the pod `name` has containerd's port as host port."""
+    port = streaming_port()
+    start(name, port)
+    expect_streams()
+    said = fetch(port)
+    if said != name:
+        raise Failed(f"host port {port} from {OTHER} reached {said!r}")
+    return f"port {port}"
+
+
+def streams():
+    labels = {"pod-security.kubernetes.io/enforce": "privileged"}
+    kubectl.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE, "labels": labels}})
+    start(TARGET)
+    return beside("catcher")
+
+
+def containerd_restart():
+    before = streaming_port()
+    vm(NODE, "systemctl restart containerd.service", timeout=120)
+    wait("containerd serves streams again", streaming_port)
+    if streaming_port() == before:
+        raise Failed(f"containerd took port {before} again: run the check once more")
+    wait("the node is ready", lambda: "True" in kubectl(
+        "get", "node", NODE, "-o", 'jsonpath={.status.conditions[?(@.type=="Ready")].status}'
+    ))
+    return beside("catcher-again")
+
+
+def checked(name, port=None):
+    """A Service with health checks and without a pod, on `port` or one it is given."""
+    spec = {
+        "type": "LoadBalancer",
+        "externalTrafficPolicy": "Local",
+        "selector": {"pod": name},
+        "ports": [{"port": 80, "targetPort": 8080}],
+    }
+    if port:
+        spec["healthCheckNodePort"] = port
+    kubectl.apply(
+        {"apiVersion": "v1", "kind": "Service", "metadata": {"name": name, "namespace": NAMESPACE}, "spec": spec}
+    )
+    return kubectl.get("-n", NAMESPACE, "service", name)["spec"]["healthCheckNodePort"]
+
+
+def answers_check(name, port):
+    try:
+        return json.loads(fetch(port, "healthz"))["service"]["name"] == name
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def health_check_first():
+    port = checked("early")
+    wait(f"the health check on {port}", lambda: answers_check("early", port))
+    start("late-pod", port)
+
+    def refused():
+        events = kubectl.get("-n", NAMESPACE, "events", "--field-selector=involvedObject.name=late-pod")["items"]
+        return any(e["reason"] == "FailedHostPorts" and str(port) in e["message"] for e in events)
+
+    wait("the event FailedHostPorts", refused, patience=60)
+    if not answers_check("early", port):
+        raise Failed(f"port {port} answers {fetch(port)!r}")
+    return f"port {port}"
+
+
+def host_port_first():
+    # A number that was free a moment ago.
+    port = checked("probe")
+    kubectl("-n", NAMESPACE, "delete", "service", "probe")
+    wait(f"nothing answers on {port}", lambda: not fetch(port))
+    start("early-pod", port)
+    wait(f"the host port {port}", lambda: fetch(port) == "early-pod", patience=30)
+    checked("late", port)
+    wait(f"the health check on {port}", lambda: answers_check("late", port), patience=60)
+    # It stays so when the table is written again.
+    time.sleep(35)
+    if not answers_check("late", port):
+        raise Failed(f"port {port} answers {fetch(port)!r}")
+    return f"port {port}"
+
+
+def cleanup():
+    kubectl("delete", "namespace", NAMESPACE, "--ignore-not-found", "--timeout=120s", timeout=130)
+
+
+main(__doc__.splitlines()[0], [streams, containerd_restart, health_check_first, host_port_first], cleanup)

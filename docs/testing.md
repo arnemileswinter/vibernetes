@@ -214,7 +214,19 @@ through `crictl`:
   agent restarts;
 - both tables together: cluster IP and node port to a pod on the other node,
   hairpin, affinity kept across a proxy restart, a policy on a pod behind a
-  service, a host port and a node port with the same number.
+  service, a host port and a node port with the same number;
+- the node's own listeners beside a pod or a Service that asks for the same port:
+  the proxy's health endpoint, a health-check node port, containerd's streams.
+
+`nix/tests/stream-check` checks health-check node ports and containerd's streams with
+`vibernetes` itself, on a cluster of `vm up`:
+
+| Step | Fails when |
+| --- | --- |
+| `streams` | `kubectl exec`, `attach` or `port-forward` does not reach its container while another pod of the node has containerd's streaming port as host port, or that host port does not reach its pod from another machine |
+| `containerd-restart` | the same after containerd took another port |
+| `health-check-first` | a pod whose host port is a health-check node port in use gets it, or no event `FailedHostPorts` |
+| `host-port-first` | a pod keeps its host port against a Service that comes later and has the number as health-check node port |
 
 ## Storage
 

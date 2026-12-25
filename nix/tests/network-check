@@ -630,6 +630,10 @@ services() {
   slice self xa
   service sticky '{"clusterIP":"10.96.0.12","sessionAffinity":"ClientIP","ports":[{"protocol":"TCP","port":80}]}'
   slice sticky xb ya
+  service greedy '{"type":"NodePort","clusterIP":"10.96.0.13","ports":[{"protocol":"TCP","port":80,"nodePort":10256}]}'
+  slice greedy xb
+  service checked '{"type":"LoadBalancer","externalTrafficPolicy":"Local","healthCheckNodePort":30099,"clusterIP":"10.96.0.14","ports":[{"protocol":"TCP","port":80,"nodePort":30081}]}'
+  slice checked xb
 }
 # node_object <machine> [<taint key>]
 node_object() {
@@ -706,11 +710,12 @@ mesh agent "V8S_VM_OBJECTS=$work/objects.json" | grep -o 'test result.*'
 expect_probe "the node port once the host port is gone" "ok xb $gateway_agent" ask host $ip_agent 30080 server
 
 step "services: the proxy's health endpoint"
-# health <machine> <pod|host> <address> <path>: the status it answers with, if anything.
+# The Service "greedy" asks for its port as node port on every machine.
+# health <machine> <pod|host> <address> <path> [port]: the status it answers with, if anything.
 health() {
   enter=
   [ "$2" = host ] || enter="nsenter --net=\$(cat $work/$2.netns)"
-  on "$1" "printf 'GET $4 HTTP/1.1\\r\\nHost: check\\r\\n\\r\\n' | $enter timeout 4 $socat -t2 - TCP:$3:10256,connect-timeout=1 2>/dev/null | sed -n '1s/^HTTP[^ ]* \\([0-9]*\\).*/\\1/p'"
+  on "$1" "printf 'GET $4 HTTP/1.1\\r\\nHost: check\\r\\n\\r\\n' | $enter timeout 4 $socat -t2 - TCP:$3:${5:-10256},connect-timeout=1 2>/dev/null | sed -n '1s/^HTTP[^ ]* \\([0-9]*\\).*/\\1/p'"
 }
 # expect_health <what> <healthz> <livez>: what both nodes tell themselves.
 expect_health() {
@@ -720,6 +725,7 @@ expect_health() {
   done
 }
 expect_health "on loopback" 200 200
+expect_probe "the Service that asks for the port, on its cluster IP" "ok xb $ip_xa" ask xa 10.96.0.13 80
 expect_probe "from the other node" "" health server host $ip_agent /healthz
 expect_probe "from a pod on the other node" "" health server xa $ip_agent /healthz
 expect_probe "from a pod on the node" "" health server xa $ip_server /healthz
@@ -743,6 +749,29 @@ stop_proxy agent
 start_proxy agent 0.0.0.0:10256
 expect_probe "from the other node once it listens for it" 200 health server host $ip_agent /healthz
 expect_probe "and on loopback" 200 health agent host 127.0.0.1 /healthz
+
+step "services: a health check wins over a host port"
+expect_probe "the node with an endpoint" 200 health server host $ip_agent /healthz 30099
+expect_probe "the node without one" 503 health agent host $ip_server /healthz 30099
+mesh server "V8S_VM_OBJECTS=$work/objects.json" "V8S_VM_HOST_PORTS='$pod_server,$pod_ip_server,tcp,,30099,8080'" "V8S_VM_HEALTH_CHECKS=30099" | grep -o 'test result.*'
+expect_probe "with a pod that has the port already" 503 health agent host $ip_server /healthz 30099
+expect_probe "the same on loopback" 503 health server host 127.0.0.1 /healthz 30099
+mesh server "V8S_VM_OBJECTS=$work/objects.json" | grep -o 'test result.*'
+
+step "host ports: a pod at the port of containerd's streams"
+# containerd takes another port each time it starts. crictl opens its streams from the
+# node, as the agent does.
+stream=$(on agent "ss -Hltnp 'src 127.0.0.1'" | sed -n 's/.* 127\.0\.0\.1:\([0-9]*\) .*"containerd".*/\1/p' | head -n 1)
+[ -n "$stream" ] || { echo "containerd serves streams nowhere on 127.0.0.1" >&2; exit 1; }
+exec_on_agent() { on agent timeout 10 crictl exec "$(on agent cat $work/container)" echo reached 2>/dev/null || true; }
+taken="V8S_VM_HOST_PORTS='$pod_agent,$pod_ip_agent,tcp,,$stream,8080'"
+expect_probe "exec without such a pod" reached exec_on_agent
+mesh agent "V8S_VM_OBJECTS=$work/objects.json" "$taken" | grep -o 'test result.*'
+expect_probe "exec before the node knows the port of the streams" "" exec_on_agent
+mesh agent "V8S_VM_OBJECTS=$work/objects.json" "$taken" "V8S_VM_RUNTIME_STREAMS=127.0.0.1:$stream" | grep -o 'test result.*'
+expect_probe "exec once it does" reached exec_on_agent
+expect "the host port from the other node" on server $work/fetch $ip_agent "$stream"
+mesh agent "V8S_VM_OBJECTS=$work/objects.json" | grep -o 'test result.*'
 for name in server agent; do stop_proxy $name; on $name "nft delete table ip v8s-proxy; nft delete table ip6 v8s-proxy 2>/dev/null || true"; done
 
 step "peer leaves"

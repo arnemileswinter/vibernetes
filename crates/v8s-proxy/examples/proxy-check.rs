@@ -10,7 +10,8 @@
 //! - `wait`: blocks until the proxy has synced what was sent, then prints
 //!   `synced <syncs> <seconds they took>`. The first one starts the proxy.
 //!
-//! Its health endpoint is where the node's is by default, unless `--healthz` moves it.
+//! Its health endpoint is where the node's is by default, unless `--healthz` moves it, and
+//! is the one port the node has for itself.
 //!
 //! `proxy-check pod <name>` stands in for a pod: it answers HTTP on port 8080 with
 //! `<name> <client address>` and UDP datagrams on port 5353 with `<name>`.
@@ -27,7 +28,7 @@ use tokio::sync::watch;
 use v8s_api::client::fake::FakeClient;
 use v8s_api::client::{Client, DeleteOptions, Object, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
-use v8s_proxy::{Metrics, ProxyConfig, Status};
+use v8s_proxy::{Listeners, Metrics, ProxyConfig, Status};
 
 fn scope(object: &Object) -> Result<ResourceScope, String> {
     let (group, resource) = match &*object.meta.kind {
@@ -128,7 +129,9 @@ async fn proxy(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Err
     let node_ips: Vec<IpAddr> = args.map(|ip| ip.parse()).collect::<Result<_, _>>()?;
     let primary = *node_ips.first().ok_or("no node address")?;
     let mut config = ProxyConfig::new(node_name, node_ips);
-    config.healthz_address = Some(healthz.unwrap_or(v8s_proxy::local_healthz(primary)));
+    let healthz = healthz.unwrap_or(v8s_proxy::local_healthz(primary));
+    config.healthz_address = Some(healthz);
+    config.listeners = Arc::new(Listeners::new([healthz.port()].into()));
     config.min_sync_period = Duration::ZERO;
     let status = Arc::clone(&config.status);
     let tables = Arc::clone(&config.tables);

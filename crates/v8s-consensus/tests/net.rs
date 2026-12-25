@@ -432,6 +432,10 @@ async fn a_removed_member_is_nobody_with_the_key_it_had() {
     .await
     .unwrap();
     assert!(second.net.call("s1:6444", 1, Bytes::new()).await.is_ok());
+    // Whoever had the second server may have had a third let in.
+    let third = server(&wire, 3, false).await;
+    first.net.admit(3, pin(3));
+    assert!(third.net.fetch_bundle("s1:6444").await.is_ok());
     first.node.remove(2).await.unwrap();
     let members = first.node.status().await.unwrap().membership;
     assert!(!members.members.contains_key(&2));
@@ -440,6 +444,7 @@ async fn a_removed_member_is_nobody_with_the_key_it_had() {
     let ask = Change::Promote { id: 2 };
     assert!(second.net.request("s1:6444", ask).await.is_err());
     assert!(second.net.fetch_bundle("s1:6444").await.is_err());
+    assert!(third.net.fetch_bundle("s1:6444").await.is_err());
 }
 
 #[tokio::test(start_paused = true)]

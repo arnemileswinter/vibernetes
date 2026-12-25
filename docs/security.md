@@ -94,7 +94,7 @@ as a server, read an object or take over the name of a registered node.
 |---|---|---|
 | Made by | `vibernetes token create`, or `--token-file` for a day | the operator, outside the cluster |
 | Good for | 24 hours unless told otherwise | as long as the servers' file holds it, or until `--agent-token-expires` |
-| Kept | as a Secret in `kube-system`, as upstream | nowhere in the cluster; a server holds a SHA-384 digest in memory |
+| Kept | as a Secret in `kube-system`, as upstream | as a SHA-384 digest, in the state for good and in the memory of a server |
 | Withdrawn by | `vibernetes token delete`, or its end | removing it from the file on every server |
 
 Whoever obtains a standing token can add machines under new names at any later
@@ -162,7 +162,12 @@ Every key, certificate and sealed value names its algorithm and key, and verific
 ## Removing a control-plane server
 
 `vibernetes member remove <id>` ends the server's part in the control plane: the other servers close its connections and
-refuse its certificate, because its id is no longer in the configuration. Ids are random and never reused.
+refuse its certificate, because its id is no longer in the configuration. Ids are random and never reused. Every server
+that a join token let in and that is not a member yet loses that at the same time, because the removed one may have had
+it let in; it has to ask again.
+
+Where the servers have a standing join token, replace its file on the servers that stay, and only then remove the member:
+with the old file it is let in again as a new one.
 
 Every control-plane server has one key of its own for the other servers (`peer/server.key`), made on that server when it
 founds or joins the cluster and sent nowhere. The agreed configuration holds, for each member, the SHA-384 of that key's
@@ -179,14 +184,23 @@ Wipe the disk when the server is taken out in trusted hands.
 When the disk is not in trusted hands (theft, compromise), every one of those keys is replaced together. The control plane
 stops for it:
 
+0. Make every credential anew that the servers were given in files: the standing `--join-token-file`, the
+   `--agent-token-file` and `--token-file`, and the `--server-ca-file`, or leave that flag out. The lost server has the old
+   ones: with the server authority in `--server-ca-file` it would still pass for the API server, and with a token join the
+   new control plane. Put the new files on the hosts only when all servers are stopped (step 2): a server that runs takes
+   them into use, and they are then retired with the old ones. Agents that join get the new token and the new hash.
 1. `vibernetes snapshot save <file>` on a remaining server; keep a copy of its `sealing.key`.
-2. Stop all servers. On the server to start from, empty the data directory.
+2. Stop all servers and put the new files of step 0 in place on every host. On the server to start from, empty the data
+   directory.
 3. `vibernetes snapshot restore <file> --data-dir=<dir> --new-keys --sealing-key=<the copy> --cluster-init --node-ip=<ip>`
    (a single server: without `--cluster-init` and `--node-ip`). The directory must hold no key, `pki/` or `peer/`.
    It checks the
    snapshot against the old sealing key, makes a new sealing key, seals every sealed value with it, and founds a new control
    plane with a new peer authority and a new key of this server. The first start makes the cluster authorities and the service-account
    signing key anew. The old sealing key opens nothing in the restored state.
+   It lists in `pki/retired` the digests of the server authorities and of the tokens from files that the old control plane
+   had in use. Every server of the new one has that list, refuses what is in it and names the file to replace. A file that
+   was handed out and never used is not in the list, nor is anything in a snapshot of a version that kept no such digests.
 4. Start the server, then join the other servers anew from empty data directories, each with its own token
    (`vibernetes member token`).
 
@@ -218,9 +232,9 @@ authority. Two clusters never share a standing token: each would take the other'
 |---|---|---|
 | Lets in | one server, within an hour | any number, for as long as a member's file holds it |
 | Lies | in one file until it is used | on every server, for good |
-| Kept in the cluster | as a digest | not at all |
+| Kept in the cluster | as a digest | as a digest, for good, to refuse it after a loss |
 | Whoever obtains it | has nothing once it is spent | can make a server of the control plane of any machine that reaches port 6444, and receives every authority's key and the sealing key |
-| After `member remove` | nothing to do | the removed server still has it: replace the file on the others at once |
+| Before `member remove` | nothing to do | replace the file on the servers that stay: the removed one has it |
 
 A standing server token and a standing node token are separate credentials: neither is accepted for the other, and they do
 not belong in the same place.

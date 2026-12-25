@@ -413,10 +413,11 @@ enum Credential {
 }
 
 impl Credential {
-    fn load(path: &Path) -> Result<Self, Error> {
+    /// The token in the file at `path`, for the server of the data directory `dir`.
+    fn load(path: &Path, dir: &Path) -> Result<Self, Error> {
         let text = secret_text(path)?;
         if text.trim_start().starts_with(standing::PREFIX) {
-            return Standing::read(&text, path).map(Self::Standing);
+            return Standing::read(&text, path, dir).map(Self::Standing);
         }
         Token::parse(&text)
             .map(Self::Once)
@@ -560,8 +561,11 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
         let known = std::fs::read(dir.join(KNOWN)).ok();
         let known = known.and_then(|known| Membership::from_bytes(&known));
         if let (Some(file), Mode::Init | Mode::Resume) = (&settings.standing_token, &settings.mode)
-            && let Err(error) = Standing::load(file)
+            && let Err(error) = Standing::load(file, dir)
         {
+            if matches!(error.downcast_ref::<PkiError>(), Some(PkiError::Retired(_))) {
+                return Err(JoinFailure::Token(error).into());
+            }
             warn!(%error, "no server can join with a standing token (--join-token-file)");
         }
         return Ok(Prepared {
@@ -576,7 +580,7 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
         Mode::Resume => Err("this server is not a member of a replicated control plane".into()),
         Mode::Init => {
             if let Some(file) = &settings.standing_token {
-                Standing::load(file).map_err(JoinFailure::Token)?;
+                Standing::load(file, dir).map_err(JoinFailure::Token)?;
             }
             let identity = Identity {
                 cluster: random_id()?,
@@ -603,7 +607,7 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
             token,
             authority,
         } => {
-            let credential = Credential::load(token).map_err(JoinFailure::Token)?;
+            let credential = Credential::load(token, dir).map_err(JoinFailure::Token)?;
             let expected = authority
                 .as_deref()
                 .map(|file| supplied::read(file, now).map(|(authority, _)| (file, authority)))
@@ -915,6 +919,32 @@ fn readmit(net: &Net<Tls>, store: &Store) {
     }
 }
 
+/// Takes back every word that lets a server which is no member yet ask to become one.
+async fn end_admissions(store: &Store) -> Result<(), Error> {
+    let kept = store
+        .range(Range {
+            prefix: ADMITTED,
+            after: None,
+            revision: None,
+            limit: 0,
+        })
+        .map_err(|error| error.to_string())?;
+    let forgotten: Vec<Op> = kept
+        .items
+        .into_iter()
+        .map(|item| Op::Delete {
+            key: item.key,
+            last: None,
+            revision_at: None,
+            expect: Expect::Any,
+        })
+        .collect();
+    if !forgotten.is_empty() {
+        store.commit(forgotten).await?;
+    }
+    Ok(())
+}
+
 async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result<String, String> {
     if request == "token" {
         let token = Token::issue(node, store, dir).await;
@@ -946,23 +976,20 @@ async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result
         .strip_prefix("remove ")
         .and_then(|id| u64::from_str_radix(id.trim(), 16).ok())
         .ok_or("unknown request")?;
-    // What let the server in ends with its membership: no server that starts
-    // after this lets it ask to be added again.
-    let mut admission = ADMITTED.to_vec();
-    admission.extend_from_slice(format!("{id:016x}").as_bytes());
-    let forgotten = Op::Delete {
-        key: admission.into(),
-        last: None,
-        revision_at: None,
-        expect: Expect::Any,
-    };
-    if let Err(error) = store.commit(vec![forgotten]).await {
-        return Err(format!(
-            "the server's admission could not be ended: {error}"
-        ));
+    // Whoever has the removed server may have had others let in with a token it held: no
+    // server that starts after this lets one of them ask to be added. The running ones
+    // forget them with the change of the configuration.
+    if let Err(error) = end_admissions(store).await {
+        return Err(format!("the admissions could not be ended: {error}"));
     }
     match node.remove(id).await {
-        Ok(()) => Ok(format!("removed {id:016x}\n")),
+        Ok(()) => {
+            // Those that were let in meanwhile.
+            if let Err(error) = end_admissions(store).await {
+                warn!(%error, "servers that were let in during the removal stay admitted");
+            }
+            Ok(format!("removed {id:016x}\n"))
+        }
         Err(ChangeError::NotLeader { .. }) => {
             Err("leadership is moving to another server; ask again".to_owned())
         }

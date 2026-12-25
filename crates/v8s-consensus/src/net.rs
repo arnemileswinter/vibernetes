@@ -708,7 +708,7 @@ impl<C: Channel> Net<C> {
 
     /// Lets the server `node`, which proved here that it holds a join
     /// token and named `key` as the pin of its key, ask to become a member
-    /// with that key for the next hour. Without this, a certificate of the
+    /// with that key for the next hour, or until a member is removed. Without this, a certificate of the
     /// cluster's authority alone opens nothing to a server that is not in
     /// the configuration.
     pub fn admit(&self, node: NodeId, key: KeyPin) {
@@ -1060,12 +1060,14 @@ impl<C: Channel> Transport for Net<C> {
             pins.clone(),
         );
         // A token's word lets a server in once: it ends when the server is a
-        // member, and does not let it back in when it is one no longer.
+        // member. It ends for all when one is removed, which may have had the
+        // tokens of the others.
+        let removed = before.keys().any(|id| !pins.contains_key(id));
         self.shared
             .admitted
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|id, _| !pins.contains_key(id) && !before.contains_key(id));
+            .retain(|id, _| !removed && !pins.contains_key(id));
         let mut links = self.links.lock().unwrap_or_else(PoisonError::into_inner);
         links.retain(|id, link| {
             let stays = membership

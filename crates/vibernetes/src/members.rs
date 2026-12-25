@@ -38,7 +38,9 @@ started again; a replacement joins with an empty one. The removed server
 is no longer listened to under any id, but its disk still holds the keys
 every server of the control plane shares: if that disk is not in trusted
 hands, those keys are replaced with `vibernetes snapshot restore --new-keys`
-(docs/security.md).
+(docs/security.md). Where the servers have a standing token, replace the
+file on the ones that stay first: with it the removed one is let in anew.
+Servers that were let in and are no members yet have to ask again.
 
 reset is for when most servers are gone for good and the rest cannot agree on
 anything any more. It runs on the data directory of a surviving server that

@@ -3,11 +3,13 @@
 #![allow(clippy::unwrap_used, reason = "test helpers")]
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
+use v8s_apiserver::pki::retired::{self, Retired};
 use v8s_store::{Config, Dump, Expect, Op, Redb, Store};
 use vibernetes::backup;
+use vibernetes::declared;
 use vibernetes::member::{self, Member, Mode, Settings};
 
 struct Dir(PathBuf);
@@ -289,6 +291,10 @@ async fn a_restore_with_new_keys_leaves_nothing_for_the_old_key_to_open() {
         };
         store.commit(vec![put]).await.unwrap();
     }
+    // A token operators handed to the servers in a file, as they remember it.
+    let handed_out = retired::of_secret(b"a token");
+    let remembering = declared::remember(&store, || vec![handed_out.clone()]);
+    let _ = tokio::time::timeout(Duration::from_secs(1), remembering).await;
     let original = store.dump().await.unwrap();
     let serving = backup::serve(&from.0, store.clone(), None).unwrap();
     let file = files.0.join("state.snap");
@@ -304,9 +310,12 @@ async fn a_restore_with_new_keys_leaves_nothing_for_the_old_key_to_open() {
     assert!(refused.is_err());
     assert!(!to.0.join("sealing.key").exists());
 
-    backup::restore_with_new_keys(&file, &old_key, &to.0, &sealing, false)
+    let count = backup::restore_with_new_keys(&file, &old_key, &to.0, &sealing, false)
         .await
         .unwrap();
+    assert_eq!(count, 1);
+    let refused = Retired::read(&to.0.join("pki")).unwrap();
+    assert!(refused.check(&handed_out, Path::new("token")).is_err());
     let new_key = to.0.join("sealing.key");
     assert_ne!(std::fs::read(&new_key).unwrap(), [7; 32]);
     let rekeyed = to.0.join(backup::REKEYING).join(backup::REKEYED_STORE);

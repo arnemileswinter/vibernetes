@@ -9,6 +9,7 @@ use tracing::{info, warn};
 use v8s_api::time::Time;
 use v8s_apiserver::authn::AgentTokens;
 use v8s_apiserver::pki::read_private;
+use v8s_apiserver::pki::retired::{Retired, of_secret};
 use v8s_client::JoinToken;
 use v8s_crypto::cert::{CaPin, TrustBundle};
 
@@ -24,6 +25,7 @@ pub struct AgentTokenFile {
     path: PathBuf,
     until: Option<Time>,
     tokens: Vec<JoinToken>,
+    retired: Retired,
     accepted: AgentTokens,
 }
 
@@ -60,6 +62,17 @@ fn read(path: &Path) -> Result<Vec<JoinToken>, Error> {
     Ok(parse(text).map_err(named)?)
 }
 
+/// What the cluster remembers of a token that was in use.
+pub fn digest(token: &JoinToken) -> String {
+    of_secret(token.parts().1.as_bytes())
+}
+
+/// The digests of the tokens in the file at `path`; none while it cannot be read.
+pub fn digests(path: &Path) -> Vec<String> {
+    let tokens = read(path).unwrap_or_default();
+    tokens.iter().map(digest).collect()
+}
+
 impl AgentTokenFile {
     /// Takes the tokens of the file at `path` as valid until `until`, without an end when
     /// there is none.
@@ -72,10 +85,29 @@ impl AgentTokenFile {
             path,
             until,
             tokens,
+            retired: Retired::default(),
             accepted: AgentTokens::default(),
         };
         file.accept();
         Ok(file)
+    }
+
+    /// Takes nothing that `retired` lists, now or when the file changes.
+    ///
+    /// # Errors
+    /// When the file holds such a token.
+    pub fn without(mut self, retired: Retired) -> Result<Self, Error> {
+        self.retired = retired;
+        self.read()?;
+        Ok(self)
+    }
+
+    fn read(&self) -> Result<Vec<JoinToken>, Error> {
+        let tokens = read(&self.path)?;
+        for token in &tokens {
+            self.retired.check(&digest(token), &self.path)?;
+        }
+        Ok(tokens)
     }
 
     pub fn accepted(&self) -> AgentTokens {
@@ -108,7 +140,7 @@ impl AgentTokenFile {
         let mut readable = true;
         loop {
             tokio::time::sleep(CHECK).await;
-            match read(&self.path) {
+            match self.read() {
                 Ok(tokens) if readable && tokens == self.tokens => continue,
                 Ok(tokens) => {
                     self.tokens = tokens;
@@ -178,6 +210,13 @@ mod tests {
         put(ONE, 0o644);
         assert!(AgentTokenFile::open(path.clone(), None).is_err());
         put(ONE, 0o600);
+        let pki = path.with_extension("pki");
+        Retired::write(&pki, digests(&path)).unwrap();
+        let retired = Retired::read(&pki).unwrap();
+        std::fs::remove_dir_all(&pki).unwrap();
+        let file = AgentTokenFile::open(path.clone(), None).unwrap();
+        let refused = file.without(retired).err().unwrap().to_string();
+        assert!(refused.contains(&path.display().to_string()), "{refused}");
         let file = AgentTokenFile::open(path.clone(), None).unwrap();
         let accepted = file.accepted();
         let accepts = |token: &str| {

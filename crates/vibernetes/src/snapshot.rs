@@ -29,7 +29,9 @@ and holds the sealing.key and pki/ of the cluster the backup is from. Start
   --new-keys            after a server's disk left trusted hands: restore into
                         a directory without keys and make every key anew.
                         Nodes join again, kubeconfigs are issued again, and
-                        service account tokens are no longer accepted
+                        service account tokens are no longer accepted. The token
+                        files and the --server-ca-file of the servers have to be
+                        made anew as well: those of before are refused
   --sealing-key=<file>  with --new-keys: the sealing.key the snapshot was
                         written with; it opens nothing afterwards
   --cluster-init        restore as the first server of a replicated control
@@ -158,7 +160,8 @@ async fn restore_with_new_keys(file: &Path, options: &Options) -> Result<(), Err
     }
     member::private_dir(dir)?;
     let cluster = options.cluster_init;
-    backup::restore_with_new_keys(file, old_key, dir, &store_config_with, cluster).await?;
+    let retired =
+        backup::restore_with_new_keys(file, old_key, dir, &store_config_with, cluster).await?;
     let work = dir.join(backup::REKEYING);
     if cluster {
         let address = SocketAddr::new(options.node_ip, options.cluster_port);
@@ -178,7 +181,21 @@ async fn restore_with_new_keys(file: &Path, options: &Options) -> Result<(), Err
     } else {
         std::fs::rename(work.join(backup::REKEYED_STORE), dir.join("store.redb"))?;
     }
-    Ok(std::fs::remove_dir_all(&work)?)
+    std::fs::remove_dir_all(&work)?;
+    println!("{}", before_the_start(retired));
+    Ok(())
+}
+
+/// What is to be done before a server starts with new keys.
+fn before_the_start(retired: usize) -> String {
+    format!(
+        "Before you start a server, on every host: whoever has the lost server also has the \
+         files it was given.\n\
+         - Make a new --agent-token-file, --token-file and standing --join-token-file.\n\
+         - Make a new --server-ca-file, or leave the flag out.\n\
+         The new control plane refuses {retired} tokens and authorities the snapshot remembers \
+         by their digests; what was handed out and never used is not among them."
+    )
 }
 
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
@@ -208,6 +225,19 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restore_with_new_keys_names_every_file_to_replace() {
+        let said = before_the_start(3);
+        for flag in [
+            "--agent-token-file",
+            "--token-file",
+            "--join-token-file",
+            "--server-ca-file",
+        ] {
+            assert!(said.contains(flag), "{flag}");
+        }
+    }
 
     #[test]
     fn the_restored_directory_is_for_its_owner_alone() {

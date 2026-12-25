@@ -6,13 +6,14 @@
 use std::path::Path;
 use std::time::SystemTime;
 
+use v8s_apiserver::pki::retired::{Retired, of_secret};
 use v8s_consensus::tls::Question;
 use v8s_consensus::{KeyPin, NodeId, net};
 use v8s_store::{Expect, Op, Range};
 
 use super::{
-    ADMITTED, Admission, Error, admitted, encode_welcome, expiry, hex, secret_text, shared_files,
-    turned_away, unhex, unix,
+    ADMITTED, Admission, Error, PKI, admitted, encode_welcome, expiry, hex, secret_text,
+    shared_files, turned_away, unhex, unix,
 };
 
 pub(super) const PREFIX: &str = "v8s-standing.";
@@ -25,12 +26,14 @@ impl Standing {
         Some(Self(secret.try_into().ok()?))
     }
 
-    pub(super) fn load(path: &Path) -> Result<Self, Error> {
-        Self::read(&secret_text(path)?, path)
+    /// The token in the file at `path`, unless the server of the data directory `dir`
+    /// retired it.
+    pub(super) fn load(path: &Path, dir: &Path) -> Result<Self, Error> {
+        Self::read(&secret_text(path)?, path, dir)
     }
 
-    /// The token in `text`, the contents of the file at `path`.
-    pub(super) fn read(text: &str, path: &Path) -> Result<Self, Error> {
+    /// As [`Standing::load`], of a file with the contents `text`.
+    pub(super) fn read(text: &str, path: &Path, dir: &Path) -> Result<Self, Error> {
         let token = Self::parse(text)
             .ok_or_else(|| format!("{}: not a standing join token", path.display()))?;
         if v8s_crypto::secret::is_guessable(&hex(&token.0)) {
@@ -41,12 +44,20 @@ impl Standing {
             )
             .into());
         }
+        Retired::read(&dir.join(PKI))?.check(&of_secret(&token.0), path)?;
         Ok(token)
     }
 
     pub(super) fn secret(&self) -> &[u8] {
         &self.0
     }
+}
+
+/// The digest of the standing join token in the file at `path`, when it holds one.
+#[must_use]
+pub fn digest(path: &Path) -> Option<String> {
+    let token = Standing::parse(&secret_text(path).ok()?)?;
+    Some(of_secret(&token.0))
 }
 
 /// Makes a standing join token, for no control plane in particular.
@@ -74,8 +85,8 @@ pub(super) async fn admit(
         turned_away("it has a standing join token and this server has none");
         return None;
     };
-    let Ok(held) = Standing::load(file) else {
-        turned_away("this server's --join-token-file holds no standing join token");
+    let Ok(held) = Standing::load(file, dir) else {
+        turned_away("this server's --join-token-file holds no standing join token it may take");
         return None;
     };
     let Some(asked) = question.asked_with(held.secret()) else {
@@ -144,7 +155,7 @@ pub(super) async fn admit(
 
 #[cfg(test)]
 mod tests {
-    use v8s_apiserver::pki::write_private;
+    use v8s_apiserver::pki::{PkiError, write_private};
 
     use super::*;
 
@@ -165,20 +176,29 @@ mod tests {
         }
 
         let path = std::env::temp_dir().join(format!("v8s-standing-{}", std::process::id()));
-        let missing = Standing::load(&path).err().unwrap().to_string();
+        let dir = Path::new("/nonexistent");
+        let missing = Standing::load(&path, dir).err().unwrap().to_string();
         assert!(
             missing.starts_with(&path.display().to_string()),
             "{missing}"
         );
         write_private(&path, made.as_bytes()).unwrap();
-        assert!(Standing::load(&path).is_ok());
+        assert!(Standing::load(&path, dir).is_ok());
+        let retired = std::env::temp_dir().join(format!("v8s-retired-{}", std::process::id()));
+        Retired::write(&retired.join(PKI), digest(&path)).unwrap();
+        let refused = Standing::load(&path, &retired).err().unwrap();
+        assert!(matches!(
+            refused.downcast_ref::<PkiError>(),
+            Some(PkiError::Retired(file)) if *file == path
+        ));
+        std::fs::remove_dir_all(&retired).unwrap();
         for chosen in ["00".repeat(32), "0123456789abcdef".repeat(4)] {
             let file = format!("{PREFIX}{chosen}");
-            assert!(Standing::read(&file, &path).is_err(), "{chosen}");
+            assert!(Standing::read(&file, &path, dir).is_err(), "{chosen}");
         }
         std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))
             .unwrap();
-        assert!(Standing::load(&path).is_err());
+        assert!(Standing::load(&path, dir).is_err());
         std::fs::remove_file(&path).unwrap();
     }
 }

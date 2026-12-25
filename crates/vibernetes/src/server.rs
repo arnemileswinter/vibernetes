@@ -29,6 +29,7 @@ use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::limits::RequestLimits;
 use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
 use v8s_apiserver::openapi::OpenApi;
+use v8s_apiserver::pki::retired::{Retired, of_authority};
 use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, Pki, PkiConfig, published, supplied, write_private};
 use v8s_apiserver::registry::strategy::admissionregistration::set_expression_check;
 use v8s_apiserver::registry::{Registry, ServiceNetwork, Tokens};
@@ -48,13 +49,14 @@ use v8s_node::{NodeFlags, Policies, Reserved};
 use v8s_store::{Backend, Config, Memory, Redb, Store};
 
 use vibernetes::backup;
+use vibernetes::declared;
 use vibernetes::member::{self, Member};
 use vibernetes::panics::critical;
 use vibernetes::renewal;
 use vibernetes::supervise;
 
 use crate::address::PerFamily;
-use crate::agent_token::{AgentTokenFile, GUESSABLE};
+use crate::agent_token::{self, AgentTokenFile, GUESSABLE};
 use crate::flags::{self, FlagError};
 use crate::snapshot_schedule::{self, Schedule};
 use crate::store_probe::Probe;
@@ -749,6 +751,17 @@ async fn run(mut options: Options) -> Result<(), Error> {
         Some(settings) => Some(member::prepare(settings, now).await?),
         None => None,
     };
+    // A server that has just joined learns here what the control plane no longer takes.
+    let retired = Retired::read(&dir.join("pki"))?;
+    if let (Some(token), Some(file)) = (&join_token, &options.token_file) {
+        retired
+            .check(&agent_token::digest(token), file)
+            .map_err(|error| exit::unusable(format!("--token-file: {error}")))?;
+    }
+    let agent_tokens = agent_tokens
+        .map(|file| file.without(retired))
+        .transpose()
+        .map_err(|error| exit::unusable(format!("--agent-token-file: {error}")))?;
 
     if !options.node_ips.is_empty() {
         let is_ipv6: Vec<bool> = options.node_ips.iter().map(IpAddr::is_ipv6).collect();
@@ -1173,6 +1186,27 @@ async fn run(mut options: Options) -> Result<(), Error> {
             None => std::future::pending().await,
         }
     };
+    let remembering = {
+        let files = (
+            options.agent_token_file.clone(),
+            options.join_token_file.clone(),
+        );
+        let mut known: Vec<String> = join_token.iter().map(agent_token::digest).collect();
+        for authority in pki.server_ca().trust().certificates() {
+            known.push(of_authority(authority)?);
+        }
+        declared::remember(&store, move || {
+            let (agent_tokens, join_token) = &files;
+            let mut in_use = known.clone();
+            in_use.extend(
+                agent_tokens
+                    .iter()
+                    .flat_map(|file| agent_token::digests(file)),
+            );
+            in_use.extend(join_token.as_deref().and_then(member::standing::digest));
+            in_use
+        })
+    };
     let mut this_node = std::pin::pin!(this_node);
     let mut node_ended = false;
     tokio::select! {
@@ -1190,6 +1224,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         () = renewal => {}
         () = authorities => {}
         () = following_agent_tokens => {}
+        never = remembering => match never {},
         () = store_probe.run() => {}
         ended = &mut loops => {
             ended??;

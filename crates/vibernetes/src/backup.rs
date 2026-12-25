@@ -18,6 +18,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
+use v8s_apiserver::pki::retired::Retired;
 use v8s_consensus::{
     MachineError, Node, SnapshotMeta, SnapshotSink, SnapshotSource, StateMachine, snapshot,
 };
@@ -25,6 +26,7 @@ use v8s_crypto::alg::Aead;
 use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_store::{Config, Redb, Store};
 
+use crate::declared;
 use crate::member::{ControlSocket, private_dir};
 use crate::replica;
 use crate::supervise;
@@ -256,13 +258,16 @@ fn sealing_key(path: &Path, id: &str) -> Result<SealingKey, Error> {
 /// nothing afterwards. `config` is the store's configuration for a
 /// keyring. With `image`, the state is also written out as the image a
 /// replicated control plane is restored from.
+///
+/// Every credential the snapshot remembers from a file ([`declared`]) goes into the list
+/// of what the new control plane never takes again; returns how many there are.
 pub async fn restore_with_new_keys(
     file: &Path,
     old_key: &Path,
     dir: &Path,
     config: &(dyn Fn(Keyring) -> Config + Sync),
     image: bool,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     let old = Keyring::new(sealing_key(old_key, KEY)?);
     let mut input = verified(file, &old)?;
     let new_key = dir.join(SEALING_KEY);
@@ -313,9 +318,12 @@ pub async fn restore_with_new_keys(
         store.shutdown().await;
         resealed?;
     }
-    if image {
-        let store = open(Keyring::new(sealing_key(&new_key, KEY)?))?;
-        let written = async {
+    let store = open(Keyring::new(sealing_key(&new_key, KEY)?))?;
+    let finished = async {
+        let retired = declared::remembered(&store)?;
+        let count = retired.len();
+        Retired::write(&dir.join("pki"), retired)?;
+        if image {
             let (meta, mut source) = self::image(&work, &store, None).await?;
             let out = File::create_new(work.join(REKEYED_IMAGE))?;
             let written = tokio::task::spawn_blocking(move || {
@@ -324,13 +332,13 @@ pub async fn restore_with_new_keys(
                 out.flush()?;
                 Ok::<_, Error>(())
             });
-            written.await?
+            written.await??;
         }
-        .await;
-        store.shutdown().await;
-        written?;
+        Ok::<_, Error>(count)
     }
-    Ok(())
+    .await;
+    store.shutdown().await;
+    finished
 }
 
 /// [`restore`] for a replicated control plane: see [`crate::member::restore`].

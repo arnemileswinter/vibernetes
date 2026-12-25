@@ -14,6 +14,7 @@
 //!   authority certificate. The one belonging to the key issues; the others are
 //!   still (or already) trusted while an authority is replaced.
 //! - `sa.key`: PKCS#8 service-account keys. The first signs tokens; all verify.
+//! - `retired`: digests, not PEM; see [`retired`].
 //!
 //! PKCS#8 names the algorithm of each key, so the files stay readable when
 //! the configured key type changes.
@@ -21,6 +22,7 @@
 pub mod published;
 pub mod replace;
 mod request;
+pub mod retired;
 pub mod supplied;
 
 use std::fs;
@@ -80,6 +82,12 @@ pub enum PkiError {
     InsecurePermissions(PathBuf),
     #[error(transparent)]
     SecretFile(SecretFileError),
+    #[error(
+        "{0}: what it holds was retired when the keys of this control plane were made anew, \
+         and whoever has a server from before has it too: replace the file, here and on every \
+         other host that has it"
+    )]
+    Retired(PathBuf),
     #[error(
         "{0} exists but its counterpart is missing; refusing to replace a certificate authority"
     )]

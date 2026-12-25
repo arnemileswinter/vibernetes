@@ -8,6 +8,7 @@ use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CaPin, CertificateAuthority, Validity};
 use v8s_crypto::key::PrivateKey;
 
+use super::retired::{Retired, of_authority};
 use super::{
     Authority, BACKDATE, CA_LIFETIME, PkiError, SERVER_CA, ensure_private_dir, expiry, io_error,
     pem_encode, private_key_pem, read_private, unix, write_private,
@@ -65,9 +66,10 @@ pub fn is_issuer(
 /// cluster trusts it, and replacing it is [`super::replace`].
 ///
 /// # Errors
-/// When the file is missing, open to others or holds no usable authority.
+/// When the file is missing, open to others, or holds no usable authority or a retired one.
 pub fn install(dir: &Path, file: &Path, now: SystemTime) -> Result<bool, PkiError> {
     let (supplied, key) = read(file, now)?;
+    Retired::read(dir)?.check(&of_authority(supplied.certificate())?, file)?;
     let (stem, _) = SERVER_CA;
     let key_path = dir.join(format!("{stem}.key"));
     let cert_path = dir.join(format!("{stem}.crt"));
@@ -96,6 +98,10 @@ mod tests {
     use super::super::{Pki, write_private};
     use super::*;
 
+    fn supplied(file: &Path, now: SystemTime) -> Authority {
+        read(file, now).unwrap().0
+    }
+
     #[test]
     fn a_supplied_authority_becomes_the_clusters_and_keeps_the_hash_told_before() {
         let dir = TempDir::new();
@@ -120,6 +126,15 @@ mod tests {
         // The other authorities are the cluster's own.
         assert!(!pin.matches(pki.client_ca().certificate()));
 
+        // One the cluster has retired is not taken, not even by an empty directory.
+        for pki in [dir.0.join("anew"), config.dir.clone()] {
+            let retired = of_authority(supplied(&file, now).certificate()).unwrap();
+            Retired::write(&pki, [retired]).unwrap();
+            let refused = install(&pki, &file, now);
+            assert!(matches!(refused, Err(PkiError::Retired(path)) if path == file));
+            Retired::write(&pki, []).unwrap();
+        }
+
         // Later starts change nothing, whatever the file holds by then.
         assert!(install(&config.dir, &file, now).unwrap());
         let (other, _) = create(KeyType::DEFAULT, now).unwrap();
@@ -136,7 +151,7 @@ mod tests {
         let made = [(); 2].map(|()| create(KeyType::DEFAULT, now).unwrap().0);
         let file = dir.0.join("supplied.pem");
         write_private(&file, made[0].as_bytes()).unwrap();
-        let (supplied, _) = read(&file, now).unwrap();
+        let supplied = supplied(&file, now);
         let answers = |certificates: String, key: &str| {
             let received = |name: &str| match name {
                 "server-ca.crt" => certificates.clone().into_bytes(),

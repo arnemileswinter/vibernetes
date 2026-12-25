@@ -822,7 +822,7 @@ Server, under `--data-dir`:
 | --- | --- |
 | `store.redb` | cluster state |
 | `sealing.key` | key Secrets are sealed with at rest |
-| `pki/` | `server-ca.crt`, `server-ca.key`, `client-ca.crt`, `client-ca.key`, `front-proxy-ca.crt`, `front-proxy-ca.key`, `sa.key`; directory 0700, files 0600, looser modes are refused |
+| `pki/` | `server-ca.crt`, `server-ca.key`, `client-ca.crt`, `client-ca.key`, `front-proxy-ca.crt`, `front-proxy-ca.key`, `sa.key`, and after a restore with new keys `retired`; directory 0700, files 0600, looser modes are refused |
 | `admin.kubeconfig` | cluster-admin identity, rewritten at every start |
 | `server/manifests/` | manifests the server applies, see [Manifests](#manifests) |
 | `server/manifests.json` | which objects this server created from them |

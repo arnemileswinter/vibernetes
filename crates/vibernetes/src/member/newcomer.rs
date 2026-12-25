@@ -66,7 +66,7 @@ impl Newcomer {
             .token
             .as_deref()
             .ok_or("it was started without --join-token-file")?;
-        let answer = Credential::load(token)?
+        let answer = Credential::load(token, &self.dir)?
             .ask(&self.seed, self.identity.node, self.key)
             .await?;
         let (cluster, members, _) =
@@ -86,18 +86,31 @@ impl Newcomer {
         Ok(())
     }
 
+    /// Whether the token is one that lets this server in as often as it asks.
+    fn may_ask_again(&self) -> bool {
+        let token = self.token.as_deref();
+        token.is_some_and(|token| {
+            matches!(
+                Credential::load(token, &self.dir),
+                Ok(Credential::Standing(_))
+            )
+        })
+    }
+
     /// Returns once this server votes.
     pub(super) async fn become_voter(&self) {
         let seeds = [self.seed.clone()];
+        let mut failed = false;
         loop {
-            if !self.is_let_in()
+            // The removal of a member ends the word of every token before its hour is over.
+            if (!self.is_let_in() || (failed && self.may_ask_again()))
                 && self.role().await == Role::Unknown
                 && let Err(error) = self.ask_again().await
             {
                 warn!(
                     %error,
-                    "this server was let in over an hour ago, did not become a member since and \
-                     is not let in again; put a new join token (`vibernetes member token` on a \
+                    "this server was let in, did not become a member in time and is not let in \
+                     again; put a new join token (`vibernetes member token` on a \
                      member) into the file of --join-token-file, which is read again"
                 );
             }
@@ -108,6 +121,7 @@ impl Newcomer {
                 break;
             }
             warn!(%error, "not a voting member yet; trying again");
+            failed = true;
         }
         for done in [JOINING, KNOWN] {
             let _ = std::fs::remove_file(self.dir.join(done));

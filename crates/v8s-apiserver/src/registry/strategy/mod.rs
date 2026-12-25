@@ -10,9 +10,12 @@ mod apimachinery;
 mod configmap;
 mod event;
 mod features;
+mod ingress;
+mod ingressclass;
 mod lease;
 mod limitrange;
 mod namespace;
+mod networkpolicy;
 mod node;
 mod priorityclass;
 mod resourcequota;
@@ -320,6 +323,9 @@ pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy
             &subjectaccessreview::SubjectAccessReview { local: false }
         }
         ("coordination.k8s.io", "leases") => &lease::Lease,
+        ("networking.k8s.io", "ingressclasses") => &ingressclass::IngressClass,
+        ("networking.k8s.io", "ingresses") => &ingress::Ingress,
+        ("networking.k8s.io", "networkpolicies") => &networkpolicy::NetworkPolicy,
         ("node.k8s.io", "runtimeclasses") => &runtimeclass::RuntimeClass,
         ("rbac.authorization.k8s.io", "clusterrolebindings") => {
             &rolebinding::RoleBinding { cluster: true }

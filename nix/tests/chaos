@@ -13,6 +13,7 @@ import http.client
 import json
 import os
 import pathlib
+import random
 import re
 import shutil
 import signal
@@ -36,8 +37,9 @@ class Failed(Exception):
 
 
 class Cluster:
-    def __init__(self, binary, root, base_port):
+    def __init__(self, binary, root, base_port, next_binary=None):
         self.binary, self.root = binary, pathlib.Path(root)
+        self.next_binary = next_binary or binary
         shutil.rmtree(self.root, ignore_errors=True)
         self.root.mkdir(parents=True)
         self.ports = {n: (base_port + 10 * n, base_port + 10 * n + 1) for n in (1, 2, 3)}
@@ -105,9 +107,14 @@ class Cluster:
 
     def wait(self, what, check, patience=120.0):
         start = time.time()
+        expected = [n for n in self.procs if self.running(n)]
         while time.time() - start < patience:
             if check():
                 return time.time() - start
+            for n in expected:
+                if not self.running(n):
+                    said = self.log(n).read_text(errors="replace").strip().splitlines()[-1:]
+                    raise Failed(f"server {n} exited while waiting for {what}: {' '.join(said)[-200:]}")
             time.sleep(0.1)
         raise Failed(f"no {what} within {patience:.0f} s")
 
@@ -115,7 +122,7 @@ class Cluster:
         """The last match of `pattern` in the log of server `n` since its last start."""
         found = None
         for line in open(self.log(n), errors="replace"):
-            if "serving the Kubernetes API" in line:
+            if "serving the other control-plane servers" in line:
                 found = None
             match = re.search(pattern, line)
             if match:
@@ -144,13 +151,21 @@ class Cluster:
         self.wait("join token", lambda: (self.dir(1) / "join-token").exists() and (self.dir(1) / "admin.kubeconfig").exists())
         self.credentials(1)
         self.wait("server 1", lambda: self.ready(1))
-        for n in (2, 3):
+        self.join(2, 3)
+
+    def join(self, *servers):
+        for n in servers:
             self.start(n, [f"--join=127.0.0.1:{self.ports[1][1]}", f"--join-token-file={self.dir(1) / 'join-token'}"])
             self.wait(f"server {n}", lambda: (self.dir(n) / "admin.kubeconfig").exists())
             self.credentials(n)
             self.wait(f"server {n}", lambda: self.ready(n))
-            self.wait(f"server {n} to vote", lambda: "joined the cluster as a voting member" in open(self.log(n), errors="replace").read())
+            self.wait(f"server {n} to vote", lambda: self.last(n, "joined the cluster as a voting member") is not None)
         self.wait("one leader", lambda: len(self.leaders()) == 1)
+
+    def run(self, *args):
+        done = subprocess.run([self.binary, *map(str, args)], capture_output=True, text=True)
+        if done.returncode != 0:
+            raise Failed(f"vibernetes {' '.join(map(str, args[:2]))}: {done.stderr.strip()[-200:]}")
 
     def restart(self, n):
         self.start(n)
@@ -367,6 +382,8 @@ def rolling_restart(c, w):
     w.start(watch_on=1)
     time.sleep(3)
     worst, notes = 0.0, []
+    # With --next-binary this is a rolling upgrade: each server comes back as the new version.
+    c.binary = c.next_binary
     for n in (1, 2, 3):
         w.exclude(n)
         stopped = time.time()
@@ -382,32 +399,112 @@ def rolling_restart(c, w):
     return worst, notes
 
 
-def corrupt_tail(c, w):
+def damage(c, w, break_files):
+    """Kills a follower, damages its files, and expects it to repair itself or to refuse."""
     leader = c.leaders()[0]
     victim = next(n for n in c.procs if n != leader)
     w.start(watch_on=leader)
     time.sleep(5)
     w.exclude(victim)
     c.signal(victim, signal.SIGKILL)
-    log = c.dir(victim) / "consensus.redb"
-    size = log.stat().st_size
-    with open(log, "r+b") as f:
-        f.seek(max(0, size - 8192))
-        f.write(os.urandom(min(size, 8192)))
+    notes = break_files(c.dir(victim))
     c.start(victim)
-    try:
-        c.wait("the damaged server to serve or to give up", lambda: c.ready(victim) or not c.running(victim), 60)
-    except Failed:
-        raise Failed("the damaged server neither serves nor gives up")
+    patience = time.time() + 60
+    while not c.ready(victim) and c.running(victim):
+        if time.time() > patience:
+            raise Failed("the damaged server neither serves nor gives up")
+        time.sleep(0.1)
     if c.running(victim):
-        # It serves: then it must hold exactly what the others hold, which finish() checks.
+        # It serves: then it must come to hold exactly what the others hold, which finish() checks.
         w.include(victim)
         time.sleep(3)
-        return None, ["damaged server repaired itself from the others and serves"]
+        return None, notes + ["damaged server serves again and agrees with the others"]
+    said = c.last(victim, "(?i)(error|vibernetes:).*")
     del c.procs[victim]
     time.sleep(2)
-    said = c.last(victim, "(?i)error.*")
-    return None, ["damaged server refuses to start" + (f": {said.group(0)[:80]}" if said else "")]
+    return None, notes + ["damaged server refuses to start" + (f": {said.group(0)[:100]}" if said else "")]
+
+
+def corrupt_tail(c, w):
+    def overwrite(directory):
+        log = directory / "consensus.redb"
+        size = log.stat().st_size
+        with open(log, "r+b") as f:
+            f.seek(max(0, size - 8192))
+            f.write(os.urandom(min(size, 8192)))
+        return ["last 8 KiB of the log overwritten"]
+
+    return damage(c, w, overwrite)
+
+
+def torn_write(c, w):
+    seed = int(os.environ.get("CHAOS_SEED", time.time()))
+    rng = random.Random(seed)
+
+    def tear(directory):
+        notes = [f"seed {seed}"]
+        for name in ("consensus.redb", "store.redb"):
+            path = directory / name
+            size = path.stat().st_size
+            offset = rng.randrange(size // 2, size)
+            if rng.random() < 0.5:
+                os.truncate(path, offset)
+                notes.append(f"{name} cut at {offset} of {size}")
+            else:
+                with open(path, "r+b") as f:
+                    f.seek(offset)
+                    f.write(rng.randbytes(min(4096, size - offset)))
+                notes.append(f"{name} garbage at {offset} of {size}")
+        return notes
+
+    return damage(c, w, tear)
+
+
+def restore(c, w):
+    w.start(watch_on=1)
+    time.sleep(5)
+    w.done.set()
+    w.threads[0].join()
+    before = set(w.acked)
+    time.sleep(1)
+    follower = next(n for n in c.procs if n not in c.leaders())
+    snapshot = c.root / "state.snap"
+    c.run("snapshot", "save", snapshot, f"--data-dir={c.dir(follower)}")
+    for n in (1, 2, 3):
+        c.procs[n].send_signal(signal.SIGKILL)
+    for n in (1, 2, 3):
+        c.procs[n].wait()
+    # Everything is lost but the snapshot and the keys kept with it.
+    keys = c.root / "keys"
+    keys.mkdir()
+    shutil.copy2(c.dir(1) / "sealing.key", keys / "sealing.key")
+    shutil.copytree(c.dir(1) / "pki", keys / "pki")
+    for n in (1, 2, 3):
+        shutil.rmtree(c.dir(n))
+    c.procs.clear()
+    began = time.time()
+    c.dir(1).mkdir()
+    shutil.copy2(keys / "sealing.key", c.dir(1) / "sealing.key")
+    shutil.copytree(keys / "pki", c.dir(1) / "pki")
+    os.chmod(c.dir(1) / "pki", 0o700)
+    c.run("snapshot", "restore", snapshot, f"--data-dir={c.dir(1)}", "--cluster-init",
+          "--node-ip=127.0.0.1", f"--cluster-port={c.ports[1][1]}")
+    c.start(1)
+    c.wait("the restored server", lambda: (c.dir(1) / "admin.kubeconfig").exists())
+    c.credentials(1)
+    c.wait("the restored server", lambda: c.ready(1))
+    took = time.time() - began
+    c.join(2, 3)
+    for n in (1, 2, 3):
+        missing = before - c.names(n)
+        if missing:
+            raise Failed(f"server {n} lacks {len(missing)} of the writes the snapshot held")
+    status, _ = c.call(3, "POST", "/api/v1/namespaces/default/configmaps",
+                       {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "after-restore"}})
+    if status != 201:
+        raise Failed(f"no write after the restore: {status}")
+    w.seen |= before
+    return took, [f"snapshot of {snapshot.stat().st_size} bytes from a follower; column is seconds until the restored server serves"]
 
 
 def all_down(c, w):
@@ -447,7 +544,9 @@ SCENARIOS = {
     "partition": partition,
     "rolling-restart": rolling_restart,
     "corrupt-tail": corrupt_tail,
+    "torn-write": torn_write,
     "all-down": all_down,
+    "restore": restore,
 }
 
 
@@ -455,6 +554,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("scenarios", nargs="*", metavar="scenario", help=f"default: all of {', '.join(SCENARIOS)}")
     parser.add_argument("--binary", default=os.environ.get("VIBERNETES", "vibernetes"))
+    parser.add_argument("--next-binary", help="the version servers come back as in rolling-restart")
     parser.add_argument("--out", default=os.path.join(os.environ.get("V8S_STATE", tempfile.gettempdir()), "chaos"))
     parser.add_argument("--rate", type=float, default=20.0, help="writes per second")
     parser.add_argument("--base-port", type=int, default=17000)
@@ -464,7 +564,7 @@ def main():
         parser.error(f"unknown scenario {unknown[0]}")
     rows, failed = [], False
     for name in args.scenarios or SCENARIOS:
-        cluster = Cluster(args.binary, os.path.join(args.out, name), args.base_port)
+        cluster = Cluster(args.binary, os.path.join(args.out, name), args.base_port, args.next_binary)
         acked = lost = "-"
         failover, notes = None, []
         try:

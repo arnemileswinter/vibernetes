@@ -160,7 +160,8 @@ garbage collection.
 `nix/tests/chaos [scenario…] --binary <vibernetes>` runs three control-plane
 servers as local processes on loopback ports (no root, no virtual machine),
 writes and watches through all of them, and breaks one thing per scenario:
-`leader-kill`, `follower-kill`, `partition`, `rolling-restart`, `corrupt-tail`,
-`all-down`. It prints one row per scenario (result, seconds until writes
-resumed, writes acknowledged and lost) and fails if an acknowledged write is
-gone, the servers disagree, a watch missed an event or two servers lead.
+`leader-kill`, `follower-kill`, `partition`, `rolling-restart` (an upgrade
+with `--next-binary`), `corrupt-tail`, `torn-write`, `all-down`, `restore`.
+It prints one row per scenario (result, seconds until writes resumed, writes
+acknowledged and lost) and fails if an acknowledged write is gone, the servers
+disagree, a watch missed an event or two servers lead.

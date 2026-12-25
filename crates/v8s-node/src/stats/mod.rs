@@ -537,8 +537,10 @@ impl<R: Runtime> StatsProvider<R> {
         stats: &v1::ContainerStats,
         filesystems: &Filesystems,
         disk: &PodDisk,
+        created: &HashMap<String, i64>,
     ) -> Option<ContainerStats> {
-        let name = stats.attributes.as_ref()?.metadata.as_ref()?.name.clone();
+        let attributes = stats.attributes.as_ref()?;
+        let name = attributes.metadata.as_ref()?.name.clone();
         let time = self.now();
         let cpu = stats.cpu.as_ref().map(|cpu| CpuStats {
             time: api::time_from_nanos(cpu.timestamp),
@@ -567,7 +569,9 @@ impl<R: Runtime> StatsProvider<R> {
             .map(|usage| FsStats::of_usage(*usage, filesystems.node.as_ref(), time.clone()));
         Some(ContainerStats {
             name,
-            start_time: None,
+            start_time: created
+                .get(&attributes.id)
+                .map(|nanos| api::time_from_nanos(*nanos)),
             cpu,
             memory,
             rootfs,
@@ -580,6 +584,7 @@ impl<R: Runtime> StatsProvider<R> {
         pod: &Arc<Pod>,
         sandbox: Option<&v1::LinuxPodSandboxStats>,
         filesystems: &Filesystems,
+        created: &HashMap<String, i64>,
         keep: &mut Vec<String>,
     ) -> PodStats {
         let pod_uid = uid(pod);
@@ -589,7 +594,7 @@ impl<R: Runtime> StatsProvider<R> {
         let containers: Vec<ContainerStats> = sandbox
             .iter()
             .flat_map(|s| &s.containers)
-            .filter_map(|c| self.container(c, filesystems, &disk))
+            .filter_map(|c| self.container(c, filesystems, &disk, created))
             .collect();
         let volumes: Vec<VolumeStats> = disk
             .volumes
@@ -657,6 +662,17 @@ impl<R: Runtime> StatsProvider<R> {
                 Vec::new()
             }
         };
+        // When each container was created, which the summary calls its start.
+        let created: HashMap<String, i64> = match self.runtime.list_containers(None).await {
+            Ok(containers) => containers
+                .into_iter()
+                .map(|container| (container.id, container.created_at))
+                .collect(),
+            Err(error) => {
+                tracing::debug!(%error, "start times of containers unknown");
+                HashMap::new()
+            }
+        };
         let sandbox_of = |pod_uid: &str| {
             sandboxes
                 .iter()
@@ -696,7 +712,7 @@ impl<R: Runtime> StatsProvider<R> {
         let mut stats = Vec::with_capacity(pods.len());
         for pod in pods {
             stats.push(
-                self.pod(pod, sandbox_of(uid(pod)), &filesystems, &mut keep)
+                self.pod(pod, sandbox_of(uid(pod)), &filesystems, &created, &mut keep)
                     .await,
             );
         }

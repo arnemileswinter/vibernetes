@@ -266,3 +266,64 @@ async fn image_filesystem_is_the_one_the_runtime_names() {
     assert!(stats.capacity_bytes.unwrap() > 0);
     assert_eq!(f.provider.has_dedicated_image_fs().await, Some(false));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_container_started_when_the_runtime_created_it() {
+    let f = fixture("start-time");
+    let pod = pod(json!({
+        "metadata": {"name": "p", "namespace": "ns", "uid": "u1"},
+        "spec": {"containers": [{"name": "c", "image": "i"}]},
+    }));
+    let metadata = |name: &str| {
+        Some(v1::ContainerMetadata {
+            name: name.to_owned(),
+            attempt: 0,
+        })
+    };
+    f.runtime.add_local_image("i");
+    let sandbox = v1::PodSandboxConfig::default();
+    let sandbox_id = f
+        .runtime
+        .run_pod_sandbox(sandbox.clone(), String::new())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let config = v1::ContainerConfig {
+        metadata: metadata("c"),
+        image: Some(v1::ImageSpec {
+            image: "i".to_owned(),
+            ..v1::ImageSpec::default()
+        }),
+        ..v1::ContainerConfig::default()
+    };
+    let id = f
+        .runtime
+        .create_container(&sandbox_id, config, sandbox)
+        .await
+        .unwrap();
+    f.runtime.set_sandbox_stats(vec![v1::PodSandboxStats {
+        attributes: Some(v1::PodSandboxAttributes {
+            metadata: Some(v1::PodSandboxMetadata {
+                uid: "u1".to_owned(),
+                ..v1::PodSandboxMetadata::default()
+            }),
+            ..v1::PodSandboxAttributes::default()
+        }),
+        linux: Some(v1::LinuxPodSandboxStats {
+            containers: vec![v1::ContainerStats {
+                attributes: Some(v1::ContainerAttributes {
+                    id: id.clone(),
+                    metadata: metadata("c"),
+                    ..v1::ContainerAttributes::default()
+                }),
+                ..v1::ContainerStats::default()
+            }],
+            ..v1::LinuxPodSandboxStats::default()
+        }),
+        ..v1::PodSandboxStats::default()
+    }]);
+    let created = f.runtime.list_containers(None).await.unwrap()[0].created_at;
+    let summary = f.provider.summary(&[pod]).await;
+    let container = &summary.pod("u1").unwrap().containers[0];
+    assert_eq!(container.start_time, Some(api::time_from_nanos(created)));
+}

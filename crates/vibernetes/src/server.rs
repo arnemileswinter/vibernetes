@@ -61,6 +61,7 @@ use vibernetes::identity;
 use vibernetes::member::{self, Member};
 use vibernetes::panics::critical;
 use vibernetes::renewal;
+use vibernetes::replica;
 use vibernetes::supervise;
 
 use crate::access::{self, Access};
@@ -970,6 +971,15 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let dir = &options.data_dir;
     private::directory(dir)?;
     private::keys_are_private(dir)?;
+    let snapshots = options
+        .snapshot_dir
+        .clone()
+        .unwrap_or_else(|| dir.join(snapshot_schedule::DIRECTORY));
+    // Before anything is written: on a full disk they are what keeps the server from starting.
+    replica::discard_staged(dir);
+    if let Err(error) = backup::remove_abandoned(&snapshots) {
+        warn!(dir = %snapshots.display(), %error, "cannot remove abandoned snapshot files");
+    }
     let join_token = options
         .token_file
         .as_deref()
@@ -1115,10 +1125,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let backups = backup::serve(dir, store.clone(), member.as_ref().map(|m| m.node.clone()))?;
     // Every server saves its own snapshots; they are asked of the socket above.
     let scheduled_snapshots = (!options.disable_snapshots).then(|| {
-        let directory = options.snapshot_dir.clone();
         let settings = Arc::new(snapshot_schedule::Settings {
             data_dir: dir.clone(),
-            dir: directory.unwrap_or_else(|| dir.join(snapshot_schedule::DIRECTORY)),
+            dir: snapshots,
             schedule: options.snapshot_schedule.clone(),
             retention: options.snapshot_retention,
         });

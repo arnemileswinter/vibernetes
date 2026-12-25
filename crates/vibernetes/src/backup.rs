@@ -8,12 +8,13 @@
 //! that key is refused. Values the store keeps sealed are sealed in the
 //! file, so the sealing key and the authorities are backed up apart from it.
 
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::fs::{File, TryLockError};
+use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::task::JoinHandle;
@@ -42,6 +43,11 @@ const SEALING_KEY: &str = "sealing.key";
 /// What the digest is sealed as, so that nothing else sealed with the key passes for it.
 const SEALED_AS: &[u8] = b"vibernetes/snapshot-digest";
 const MAX_SEAL: u64 = 4096;
+const STORE: &str = "store.redb";
+/// What a snapshot leaves free on a disk, for the store and the log to grow.
+const RESERVE: u64 = 256 << 20;
+/// Where files cannot be locked, how long nothing was written to one nobody writes any more.
+const ABANDONED_AFTER: Duration = Duration::from_secs(3600);
 
 /// The key of the cluster whose data directory `dir` is.
 fn keyring(dir: &Path) -> Result<Keyring, Error> {
@@ -181,51 +187,156 @@ fn verified(file: &Path, keys: &Keyring) -> Result<impl Read + use<>, Error> {
     Ok(BufReader::new(input).take(body))
 }
 
+/// A file on its way to its name. It goes when this does, whatever kept it from the name.
+struct Partial {
+    path: PathBuf,
+    /// Locked for as long as it is written, which tells it from one that was abandoned.
+    file: File,
+}
+
+const PARTIAL: &str = ".partial";
+
+impl Partial {
+    /// Under a name nobody can have prepared, and never through a link that waits there:
+    /// the file is made new or not at all.
+    fn create(file: &Path) -> Result<Self, Error> {
+        let suffix: String = v8s_crypto::random::bytes::<8>()?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let mut name = file
+            .file_name()
+            .ok_or_else(|| format!("{}: not a file name", file.display()))?
+            .to_owned();
+        name.push(format!(".{suffix}{PARTIAL}"));
+        let path = file.with_file_name(name);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        // Without locks on this filesystem, the age tells.
+        let _ = file.try_lock();
+        Ok(Self { path, file })
+    }
+
+    /// Whether [`Partial::create`] made this name.
+    fn is_name(name: &str) -> bool {
+        let suffix = name
+            .strip_suffix(PARTIAL)
+            .and_then(|name| name.rsplit_once('.'));
+        suffix.is_some_and(|(_, suffix)| {
+            suffix.len() == 16
+                && suffix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    }
+
+    fn is_abandoned(path: &Path) -> std::io::Result<bool> {
+        let file = File::open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(true),
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(TryLockError::Error(_)) => {
+                let age = file.metadata()?.modified()?.elapsed().unwrap_or_default();
+                Ok(age > ABANDONED_AFTER)
+            }
+        }
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        // Not there any more once it has its name.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Removes what a [`save`] into `dir` left that was killed. Returns how many files went.
+///
+/// # Errors
+/// When the directory cannot be read or a file not be removed.
+pub fn remove_abandoned(dir: &Path) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        let ours = entry.file_name().to_str().is_some_and(Partial::is_name);
+        if ours && entry.file_type()?.is_file() && Partial::is_abandoned(&entry.path())? {
+            std::fs::remove_file(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Checks that a snapshot of the server on the data directory `dir` fits into `target` and
+/// leaves its store room to grow: a store that cannot grow ends the server. What was
+/// abandoned there goes first.
+///
+/// # Errors
+/// When there is less room.
+pub fn make_room(dir: &Path, target: &Path) -> Result<(), Error> {
+    let named = |e: std::io::Error| format!("{}: {e}", target.display());
+    remove_abandoned(target).map_err(named)?;
+    let store = std::fs::metadata(dir.join(STORE)).map_or(0, |store| store.len());
+    let disk = rustix::fs::statvfs(target).map_err(|e| named(e.into()))?;
+    let free = disk.f_bavail.saturating_mul(disk.f_frsize);
+    if fits(free, store) {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: {free} bytes are free, and a snapshot takes up to {store} beside the {RESERVE} that \
+         are left to the server; free some space or save to another disk",
+        target.display()
+    )
+    .into())
+}
+
+fn fits(free: u64, store: u64) -> bool {
+    free >= store.saturating_add(RESERVE)
+}
+
+/// Writes what `input` holds to `out`, closed by its digest.
+fn record(input: &mut dyn Read, out: &mut dyn Write, keys: &Keyring) -> Result<(), Error> {
+    let chain = digest(input, |block| out.write_all(block))?;
+    let sealed = keys.seal(SEALED_AS, &chain)?;
+    out.write_all(&sealed)?;
+    out.write_all(&u32::try_from(sealed.len())?.to_le_bytes())?;
+    out.write_all(TRAILER)?;
+    Ok(())
+}
+
+fn write_new(input: &mut dyn Read, file: &Path, keys: &Keyring) -> Result<u64, Error> {
+    let mut partial = Partial::create(file)?;
+    let path = partial.path.clone();
+    let named = |e: Error| format!("{}: {e}", path.display());
+    record(input, &mut partial.file, keys).map_err(named)?;
+    partial.file.sync_all().map_err(|e| named(e.into()))?;
+    let length = partial.file.metadata().map_err(|e| named(e.into()))?.len();
+    // The server may have stopped half way: only a whole image is kept.
+    verified(&partial.path, keys)
+        .and_then(|mut input| Ok(snapshot::read(&mut input, &mut Discard)?))
+        .map_err(|error| format!("the server did not send a whole snapshot: {error}"))?;
+    std::fs::rename(&partial.path, file).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(length)
+}
+
 /// Writes the state of the server that runs on the data directory `dir` to
 /// `file` and returns the file's length. The file appears under its name
-/// only once it is complete and checked.
+/// only once it is complete and checked, and nothing is left of one that fails.
 pub fn save(dir: &Path, file: &Path) -> Result<u64, Error> {
     let keys = keyring(dir)?;
     let socket = dir.join(SOCKET);
     let mut stream = UnixStream::connect(&socket)
         .map_err(|e| format!("no server to ask at {}: {e}", socket.display()))?;
-    // Under a name nobody can have prepared, and never through a link
-    // that waits there: the file is made new or not at all.
-    let suffix: String = v8s_crypto::random::bytes::<8>()?
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let mut name = file
-        .file_name()
-        .ok_or_else(|| format!("{}: not a file name", file.display()))?
-        .to_owned();
-    name.push(format!(".{suffix}.partial"));
-    let partial = file.with_file_name(name);
-    let named = |e: std::io::Error| format!("{}: {e}", partial.display());
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&partial)
-        .map_err(named)?;
-    let chain = digest(&mut stream, |block| out.write_all(block)).map_err(named)?;
-    let sealed = keys.seal(SEALED_AS, &chain)?;
-    let sealed_len = u32::try_from(sealed.len())?;
-    out.write_all(&sealed).map_err(named)?;
-    out.write_all(&sealed_len.to_le_bytes()).map_err(named)?;
-    out.write_all(TRAILER).map_err(named)?;
-    out.sync_all().map_err(named)?;
-    let length = out.metadata().map_err(named)?.len();
-    drop(out);
-    // The server may have stopped half way: only a whole image is kept.
-    let whole = verified(&partial, &keys)
-        .and_then(|mut input| Ok(snapshot::read(&mut input, &mut Discard)?));
-    if let Err(error) = whole {
-        let _ = std::fs::remove_file(&partial);
-        return Err(format!("the server did not send a whole snapshot: {error}").into());
-    }
-    std::fs::rename(&partial, file).map_err(|e| format!("{}: {e}", file.display()))?;
-    Ok(length)
+    write_new(&mut stream, file, &keys)
 }
 
 /// Replaces the state of `store`, which must be new, with the image in
@@ -360,4 +471,96 @@ pub async fn restore_with_new_keys(
 /// [`restore`] for a replicated control plane: see [`crate::member::restore`].
 pub fn open(dir: &Path, file: &Path) -> Result<impl Read, Error> {
     verified(file, &keyring(dir)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Full;
+
+    impl Read for Full {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::StorageFull.into())
+        }
+    }
+
+    impl Write for Full {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::StorageFull.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("v8s-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(dir).unwrap().flatten();
+        let mut names: Vec<_> = entries
+            .map(|entry| entry.file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_nothing() {
+        let dir = scratch("save-fails");
+        let file = dir.join("a.snap");
+        let key = SealingKey::new("1", Aead::XChaCha20Poly1305, &[7; 32]).unwrap();
+        let keys = Keyring::new(key);
+        // The disk is full after the first block.
+        let state = vec![1u8; BLOCK];
+        let mut cut_off = state.as_slice().chain(Full);
+        let error = write_new(&mut cut_off, &file, &keys).unwrap_err();
+        assert!(error.to_string().contains(PARTIAL), "{error}");
+        assert_eq!(names(&dir), Vec::<String>::new());
+        assert!(record(&mut &b"state"[..], &mut Full, &keys).is_err());
+        // Not a whole image.
+        assert!(write_new(&mut &b"state"[..], &file, &keys).is_err());
+        assert_eq!(names(&dir), Vec::<String>::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_what_nobody_writes_any_more_is_abandoned() {
+        let dir = scratch("save-abandoned");
+        let writing = Partial::create(&dir.join("a.snap")).unwrap();
+        for name in [
+            "a.snap.0011223344556677.partial",
+            "a.snap",
+            "a.snap.partial",
+            "a.snap.001122334455667G.partial",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        assert_eq!(remove_abandoned(&dir).unwrap(), 1);
+        assert!(writing.path.exists());
+        drop(writing);
+        assert_eq!(
+            names(&dir),
+            [
+                "a.snap",
+                "a.snap.001122334455667G.partial",
+                "a.snap.partial"
+            ]
+        );
+        assert_eq!(remove_abandoned(&dir.join("none")).unwrap(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_store_keeps_room_to_grow() {
+        assert!(fits(RESERVE + 10, 10));
+        assert!(!fits(RESERVE + 9, 10));
+        assert!(!fits(u64::MAX - 1, u64::MAX));
+    }
 }

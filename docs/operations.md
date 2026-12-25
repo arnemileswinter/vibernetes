@@ -167,18 +167,26 @@ Every server saves a snapshot by itself:
   is five cron fields, minute hour day-of-month month day-of-week, in UTC,
   each `*`, a number, `a-b`, a list with commas, or one of these with `/step`;
   names of months or days and `@daily` are not read. A time that passes while
-  the server is down is not made up for.
+  the server is down is not made up for. Each server waits a random time after
+  it, less than 10 minutes and than a tenth of the time to the next one, so that
+  not all save at once.
 - into `<data-dir>/snapshots` (`--snapshot-dir`), as
   `<YYYYMMDD>T<HHMMSS>Z.snap`, the same file `snapshot save` writes.
 - keeping the newest 5 (`--snapshot-retention`); older ones go only after a
   new one is kept. Files with other names in the directory stay.
+- only if the disk has room for a file as large as `store.redb` and 256 MiB
+  beside it: on a full disk the store cannot grow and the server ends. A
+  finished snapshot is never removed to make that room. `snapshot save` to the
+  disk of the data directory is held to the same. A save that fails leaves
+  nothing; what a killed one left (`*.<16 hex digits>.partial`) goes before the
+  next save and at the next start.
 - on every server of a replicated control plane, each into its own directory.
 - `--disable-snapshots` turns this off.
 
 `v8s_snapshot_last_success_timestamp_seconds` on `/metrics` is the time of the
 last scheduled snapshot of that server (0 before the first),
-`v8s_snapshot_failures_total` counts those it could not save; a failure is
-logged as `could not save a scheduled snapshot`.
+`v8s_snapshot_failures_total` counts those it could not save, also for want of
+room; a failure is logged as `could not save a scheduled snapshot`.
 
 The snapshots lie on the disk of the data directory and are lost with it: copy
 them off the machine, or point `--snapshot-dir` at another disk.

@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tracing::{info, warn};
 use v8s_apiserver::metrics;
+use v8s_crypto::random;
 use vibernetes::backup;
 
 use crate::{Error, private};
@@ -25,8 +26,8 @@ pub const DEFAULT_RETENTION: NonZeroUsize = match NonZeroUsize::new(5) {
 };
 /// Where the snapshots go under the data directory unless a flag names another place.
 pub const DIRECTORY: &str = "snapshots";
-/// A file a save was cut off at is removed once it is this old.
-const ABANDONED_AFTER: Duration = Duration::from_secs(3600);
+/// The longest a server waits after a scheduled time, in seconds.
+const SPREAD: u64 = 600;
 /// How far ahead the next time of a schedule is looked for, in minutes: a date that
 /// exists only in leap years comes within eight years.
 const HORIZON: u64 = 9 * 366 * 1440;
@@ -182,6 +183,14 @@ impl Schedule {
         }
         None
     }
+
+    /// How long to wait after the time `due`, at random: the servers of a control plane
+    /// have one schedule, and their disks are not all to fill at once.
+    fn spread(&self, due: u64) -> u64 {
+        let gap = self.next(due).map_or(0, |next| next - due);
+        let drawn = random::bytes().map_or(0, u16::from_le_bytes);
+        u64::from(drawn) % (gap / 10).clamp(1, SPREAD)
+    }
 }
 
 /// The name of the snapshot saved at `at` seconds since 1970. The names sort by time.
@@ -204,9 +213,9 @@ fn is_scheduled(name: &str) -> bool {
         })
 }
 
-/// Removes all but the newest `keep` scheduled snapshots of `dir`, and what a save that
-/// was cut off long ago left. Other files stay. Returns how many snapshots went.
-fn prune(dir: &Path, keep: usize, now: SystemTime) -> std::io::Result<usize> {
+/// Removes all but the newest `keep` scheduled snapshots of `dir`. Other files stay. Returns
+/// how many went.
+fn prune(dir: &Path, keep: usize) -> std::io::Result<usize> {
     let mut snapshots = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -215,11 +224,6 @@ fn prune(dir: &Path, keep: usize, now: SystemTime) -> std::io::Result<usize> {
         };
         if is_scheduled(&name) {
             snapshots.push(name);
-        } else if name.ends_with(".partial") {
-            let written = entry.metadata()?.modified()?;
-            if now.duration_since(written).unwrap_or_default() > ABANDONED_AFTER {
-                std::fs::remove_file(entry.path())?;
-            }
         }
     }
     snapshots.sort_unstable_by(|a, b| b.cmp(a));
@@ -237,13 +241,16 @@ fn seconds(time: SystemTime) -> u64 {
 }
 
 /// Saves one snapshot of the server on `settings.data_dir` and returns its file, its
-/// length and how many older ones went. Old snapshots go only after a new one is kept.
+/// length and how many older ones went. As many as are to be kept stay until a new one is
+/// there, also when that finds no room.
 fn save(settings: &Settings, now: SystemTime) -> Result<(PathBuf, u64, usize), Error> {
     private::directory(&settings.dir)?;
     let file = settings.dir.join(name(seconds(now)));
+    let excess = prune(&settings.dir, settings.retention.get())?;
+    backup::make_room(&settings.data_dir, &settings.dir)?;
     let bytes = backup::save(&settings.data_dir, &file)?;
-    let removed = prune(&settings.dir, settings.retention.get(), now)?;
-    Ok((file, bytes, removed))
+    let removed = prune(&settings.dir, settings.retention.get())?;
+    Ok((file, bytes, excess + removed))
 }
 
 /// Saves a snapshot at every time of the schedule, for as long as it is polled.
@@ -252,6 +259,7 @@ pub async fn run(settings: Arc<Settings>) {
         let Some(due) = settings.schedule.next(seconds(SystemTime::now())) else {
             return;
         };
+        let due = due + settings.schedule.spread(due);
         // The clock may be set while this waits: it is read again every minute.
         loop {
             let now = seconds(SystemTime::now());
@@ -322,6 +330,14 @@ mod tests {
     }
 
     #[test]
+    fn the_wait_after_a_time_ends_long_before_the_next() {
+        for (text, longest) in [(DEFAULT_SCHEDULE, SPREAD), ("* * * * *", 6)] {
+            let schedule = schedule(text);
+            assert!((0..1000).all(|_| schedule.spread(MARCH_2024) < longest));
+        }
+    }
+
+    #[test]
     fn fields_are_numbers_ranges_lists_and_steps() {
         let at = |text: &str, after: u64| schedule(text).next(after).unwrap() - MARCH_2024;
         assert_eq!(at("*/15 * * * *", MARCH_2024 + 60), 15 * 60);
@@ -388,18 +404,14 @@ mod tests {
         }
         assert!(is_scheduled(names[0]) && !is_scheduled(names[4]) && !is_scheduled(names[5]));
 
-        let now = SystemTime::now();
-        assert_eq!(prune(&dir, 2, now).unwrap(), 2);
+        assert_eq!(prune(&dir, 2).unwrap(), 2);
         let mut left: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
         assert_eq!(left, [names[1], names[2], names[5], names[4]]);
-        assert_eq!(prune(&dir, 2, now).unwrap(), 0);
-        // What a save left behind long ago goes too.
-        assert_eq!(prune(&dir, 5, now + ABANDONED_AFTER * 2).unwrap(), 0);
-        assert!(!dir.join(names[5]).exists());
+        assert_eq!(prune(&dir, 2).unwrap(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

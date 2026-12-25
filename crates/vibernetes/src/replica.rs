@@ -456,6 +456,15 @@ pub fn sink() -> (LogSink, Proposals) {
     (sink, Proposals(proposals))
 }
 
+/// Removes the images that a server which was stopped half way left in `staging`.
+pub fn discard_staged(staging: &Path) {
+    for entry in std::fs::read_dir(staging).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(STAGED) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Opened with the sink from [`sink`] in its configuration, `store` becomes
 /// the state machine to start the node with, and the handle [`drive`] needs.
 /// `staging` is a directory of the server's own, on a disk that has room
@@ -463,12 +472,7 @@ pub fn sink() -> (LogSink, Proposals) {
 pub fn replica(store: Store, staging: &Path) -> (Replica, Driver) {
     let voided = Arc::new(AtomicU64::new(0));
     let applied = store.durable_position();
-    // What a server that was stopped half way left behind.
-    for entry in std::fs::read_dir(staging).into_iter().flatten().flatten() {
-        if entry.file_name().to_string_lossy().starts_with(STAGED) {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+    discard_staged(staging);
     (
         Replica {
             store: store.clone(),

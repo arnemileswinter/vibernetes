@@ -2,6 +2,7 @@
 //! data directory from a backup.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -163,6 +164,15 @@ async fn restore(file: &Path, options: &Options) -> Result<(), Error> {
 /// them: the sealing key is made here, the authorities and the signing key by the
 /// first start, the authority of the control-plane servers with the new cluster.
 async fn restore_with_new_keys(file: &Path, options: &Options) -> Result<(), Error> {
+    let work = options.data_dir.join(backup::REKEYING);
+    let restored = restore_through(&work, file, options).await;
+    if restored.is_err() {
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    restored
+}
+
+async fn restore_through(work: &Path, file: &Path, options: &Options) -> Result<(), Error> {
     let dir = &options.data_dir;
     let old_key = options.sealing_key.as_deref().ok_or(FlagError::Incomplete(
         "--new-keys needs --sealing-key=<file>: the key the snapshot was written with",
@@ -183,7 +193,6 @@ async fn restore_with_new_keys(file: &Path, options: &Options) -> Result<(), Err
     let providers = options.encryption_provider_config.as_deref();
     let config = |keys| -> Result<_, Error> { Ok(store_config_with(keys, providers)?.0) };
     let retired = backup::restore_with_new_keys(file, old_key, dir, &config, cluster).await?;
-    let work = dir.join(backup::REKEYING);
     if cluster {
         let address = SocketAddr::new(options.node_ip, options.cluster_port);
         let settings = member::Settings {
@@ -202,7 +211,7 @@ async fn restore_with_new_keys(file: &Path, options: &Options) -> Result<(), Err
     } else {
         std::fs::rename(work.join(backup::REKEYED_STORE), dir.join("store.redb"))?;
     }
-    std::fs::remove_dir_all(&work)?;
+    std::fs::remove_dir_all(work)?;
     println!("{}", before_the_start(retired));
     Ok(())
 }
@@ -227,6 +236,15 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     let file = PathBuf::from(flags::argument(&mut args, "name the snapshot file")?);
     let options = parse(args)?;
     if command == "save" {
+        let parent = file.parent().filter(|dir| !dir.as_os_str().is_empty());
+        let target = parent.unwrap_or(Path::new("."));
+        let device = |dir: &Path| std::fs::metadata(dir).map(|dir| dir.dev()).ok();
+        // Another disk is not the server's: whoever saves to it decides how full it gets.
+        if device(target) == device(&options.data_dir) {
+            backup::make_room(&options.data_dir, target)?;
+        } else {
+            backup::remove_abandoned(target)?;
+        }
         let bytes = backup::save(&options.data_dir, &file)?;
         println!("{}: {bytes} bytes", file.display());
         return Ok(());

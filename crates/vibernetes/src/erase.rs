@@ -7,9 +7,10 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 /// The keys of one transaction, in bytes: well below what the store and its log take.
 const BATCH: usize = 1 << 20;
 
-/// Deletes the keys under `prefix`: those that are there now, and none that is added while
-/// this runs.
+/// Deletes the keys under `prefix`: every one whose write was acknowledged, on whichever
+/// server, before this was called, and none that is added while it runs.
 pub(crate) async fn erase(store: &Store, prefix: &[u8]) -> Result<(), Error> {
+    store.linearize().await?;
     let kept = store
         .range(Range {
             prefix,
@@ -38,6 +39,8 @@ pub(crate) async fn erase(store: &Store, prefix: &[u8]) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use bytes::Bytes;
     use v8s_store::{Config, Memory};
 
@@ -65,6 +68,29 @@ mod tests {
         let left = store.range(Range::default()).unwrap().items;
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].key, "b/1");
+        store.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn what_this_server_has_not_heard_of_yet_is_erased_too() {
+        let store = Store::open(Box::new(Memory::new()), Config::default()).unwrap();
+        // Another server's write arrives only when somebody waits for it.
+        let behind = store.clone();
+        store.barrier(Arc::new(move || {
+            let store = behind.clone();
+            Box::pin(async move {
+                let late = Op::Put {
+                    key: Bytes::from_static(b"a/late"),
+                    value: Bytes::from_static(b"1"),
+                    revision_at: None,
+                    expect: Expect::Any,
+                    ttl: None,
+                };
+                store.commit(vec![late]).await.map(drop)
+            })
+        }));
+        erase(&store, b"a/").await.unwrap();
+        assert!(store.range(Range::default()).unwrap().items.is_empty());
         store.shutdown().await;
     }
 }

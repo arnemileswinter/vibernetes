@@ -330,6 +330,10 @@ refuse its certificate, because its id is no longer in the configuration. Ids ar
 that a join token let in and that is not a member yet loses that at the same time, and every one-time token that waits to
 be used ends, because the removed one may have made it: make a new one for a server that is to join.
 
+A server that was compromised could also add a member itself for as long as it was one. After the removal compare
+`vibernetes member list` with your servers, address and key, and remove what is not yours: a member that stays holds
+every key.
+
 Where the servers have a standing join token, replace its file on the servers that stay, and only then remove the member:
 with the old file it is let in again as a new one.
 

@@ -123,6 +123,11 @@ pub type Bundle = Arc<dyn Fn() -> Option<Bytes> + Send + Sync>;
 /// question and answer are opaque here.
 pub type Calls = Arc<dyn Fn(Bytes) -> Pin<Box<dyn Future<Output = Bytes> + Send>> + Send + Sync>;
 
+/// Says whether the word a token gave for a server, let in over the pin of its key, still
+/// stands in the whole cluster.
+pub type Admissions =
+    Arc<dyn Fn(NodeId, KeyPin) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
     /// The question did not leave: nothing happened at the other server.
@@ -137,6 +142,16 @@ pub enum CallError {
 struct Services {
     bundle: Option<Bundle>,
     calls: Option<Calls>,
+    admissions: Option<Admissions>,
+}
+
+impl Services {
+    async fn stands_by(&self, peer: Peer) -> bool {
+        match &self.admissions {
+            Some(admissions) => admissions(peer.node, peer.key).await,
+            None => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -691,6 +706,12 @@ impl<C: Channel> Net<C> {
         self.services().calls = Some(calls);
     }
 
+    /// Sets who is asked, each time a server that [`Net::admit`] let in wants something,
+    /// whether it still may. Takes effect with [`Net::listen`].
+    pub fn provide_admissions(&self, admissions: Admissions) {
+        self.services().admissions = Some(admissions);
+    }
+
     /// Tells a server that has no configuration yet who the members are,
     /// as the server that let it in said: until its log says otherwise it
     /// speaks and listens to them and to whom they vouch for, nobody else.
@@ -911,7 +932,8 @@ async fn serve<C: Channel>(
                     Change::Promote { id } => *id == peer.node,
                     Change::Remove { .. } => false,
                 };
-                let allowed = member || (standing == Standing::Admitted && own);
+                let allowed = member
+                    || (own && standing == Standing::Admitted && services.stands_by(peer).await);
                 if !allowed {
                     return Err(stranger());
                 }
@@ -961,7 +983,16 @@ async fn serve<C: Channel>(
                 .map_err(timed_out)?
         }
         Kind::Bundle => {
-            if !matches!(standing, Standing::Member | Standing::Admitted) {
+            let allowed = match standing {
+                Standing::Member => true,
+                Standing::Admitted => {
+                    tokio::time::timeout(limits.request, services.stands_by(peer))
+                        .await
+                        .map_err(timed_out)?
+                }
+                Standing::Stranger | Standing::Impostor => false,
+            };
+            if !allowed {
                 return Err(stranger());
             }
             let secret = services

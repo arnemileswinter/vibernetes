@@ -484,6 +484,59 @@ async fn tokens_a_removed_server_made_let_nobody_in() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_was_let_in_joins_only_while_the_record_of_it_stands() {
+    let (one, two) = (Dir::new("record-one"), Dir::new("record-two"));
+    std::fs::create_dir_all(one.0.join("pki")).unwrap();
+    std::fs::write(one.0.join("sealing.key"), [7; 32]).unwrap();
+    let first = settings(&one.0, Mode::Init);
+    let founder = start(&first).await;
+    founder.settled().await;
+    let token = one.0.join("handed-over");
+    let asked = one.0.clone();
+    let made = tokio::task::spawn_blocking(move || member::ask(&asked, "token"));
+    write_private(&token, made.await.unwrap().unwrap().as_bytes()).unwrap();
+    let second = settings(
+        &two.0,
+        Mode::Join {
+            seed: first.advertise.to_string(),
+            token,
+            authority: None,
+        },
+    );
+    drop(member::prepare(&second, SystemTime::now()).await.unwrap());
+
+    // The founder remembers whom it let in; the record goes as a removal takes it.
+    let admitted = v8s_store::Range {
+        prefix: b"vibernetes/join/admitted/",
+        ..tokens()
+    };
+    let record = founder.store.range(admitted).unwrap().items.remove(0);
+    let forget = Op::Delete {
+        key: record.key.clone(),
+        last: None,
+        revision_at: None,
+        expect: Expect::Any,
+    };
+    founder.store.commit(vec![forget]).await.unwrap();
+    let joining = start(&second).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let members = founder.node.status().await.unwrap().membership.members;
+    assert_eq!(members.len(), 1, "{members:?}");
+
+    let again = Op::Put {
+        key: record.key,
+        value: record.value.bytes,
+        revision_at: None,
+        expect: Expect::Any,
+        ttl: None,
+    };
+    founder.store.commit(vec![again]).await.unwrap();
+    votes(&joining).await;
+    joining.shutdown().await;
+    founder.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_whose_hour_is_over_is_let_in_again_with_a_new_token() {
     let (one, two) = (Dir::new("hour-one"), Dir::new("hour-two"));
     std::fs::create_dir_all(one.0.join("pki")).unwrap();

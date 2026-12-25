@@ -934,6 +934,20 @@ fn readmit(net: &Net<Tls>, store: &Store) {
     }
 }
 
+/// Whether the control plane still says that the server `node` with the key of pin `key`
+/// was let in: a removal, seen by whichever server, ends that.
+async fn is_admitted(store: &Store, node: NodeId, key: KeyPin) -> bool {
+    if let Err(error) = store.linearize().await {
+        warn!(node, %error, "cannot tell whether a server that joins is still let in");
+        return false;
+    }
+    let record = store.get(&admitted(node));
+    record.is_some_and(|record| {
+        let pin = record.bytes.split(|byte| *byte == b' ').nth(1);
+        pin == Some(hex(&key.0).as_bytes()) && counts(&record.bytes, unix(SystemTime::now()))
+    })
+}
+
 /// Takes back every word that lets a server which is no member yet ask to become one, and
 /// every token that would let in another.
 pub(crate) async fn end_admissions(store: &Store) -> Result<(), Error> {
@@ -972,9 +986,8 @@ async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result
         .and_then(|id| u64::from_str_radix(id.trim(), 16).ok())
         .ok_or("unknown request")?;
     // Whoever has the removed server may have made tokens on it and had others let in: no
-    // token made before this lets a server in, and no server that starts after this lets
-    // one that was let in ask to be added. The running ones forget those with the change of
-    // the configuration.
+    // token made before this lets a server in, and no server, whatever it remembers, lets
+    // one that was let in ask to be added.
     if let Err(error) = end_admissions(store).await {
         return Err(format!("the admissions could not be ended: {error}"));
     }
@@ -1231,6 +1244,11 @@ impl Member {
             store: store.clone(),
         });
         net.provide_calls(forward::serve(store.clone()));
+        let records = store.clone();
+        net.provide_admissions(Arc::new(move |node, key| {
+            let records = records.clone();
+            Box::pin(async move { is_admitted(&records, node, key).await })
+        }));
         let forward = forward::forward(store.clone(), node.clone(), net.clone());
         store.forward(forward.clone());
         store.barrier(forward::barrier(node.clone()));

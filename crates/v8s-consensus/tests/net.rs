@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -146,6 +147,8 @@ struct Server {
     node: Node,
     net: Arc<Net<Port>>,
     kv: Kv,
+    /// Whether whom it let in is still let in.
+    stands: Arc<AtomicBool>,
 }
 
 /// What a server that joins is told of the cluster: its first member.
@@ -191,13 +194,24 @@ async fn server_at(
     }));
     // Whoever may ask is answered, so that silence means refusal.
     net.provide_calls(Arc::new(|question| Box::pin(async move { question })));
+    let stands = Arc::new(AtomicBool::new(true));
+    let still = stands.clone();
+    net.provide_admissions(Arc::new(move |_, _| {
+        let stands = still.load(Ordering::Relaxed);
+        Box::pin(async move { stands })
+    }));
     let kv = Kv::default();
     let options = Options::new(Config::new(id, id));
     let node = Node::start(options, Box::new(log), kv.clone(), net.clone())
         .await
         .unwrap();
     std::mem::forget(net.listen(node.clone()));
-    Server { node, net, kv }
+    Server {
+        node,
+        net,
+        kv,
+        stands,
+    }
 }
 
 async fn leader(node: &Node) {
@@ -324,8 +338,14 @@ async fn only_the_certified_member_of_this_cluster_is_heard() {
     first.net.admit(5, pin(6));
     assert!(net.request("s1:6444", ask.clone()).await.is_err());
     first.net.admit(5, pin(5));
-    let answer = net.request("s1:6444", ask).await.unwrap();
+    let answer = net.request("s1:6444", ask.clone()).await.unwrap();
     assert!(matches!(answer, Reply::Refused(_)), "{answer:?}");
+    // What this server remembers counts no longer than the cluster's word for it.
+    first.stands.store(false, Ordering::Relaxed);
+    assert!(net.request("s1:6444", ask.clone()).await.is_err());
+    assert!(net.fetch_bundle("s1:6444").await.is_err());
+    first.stands.store(true, Ordering::Relaxed);
+    assert!(net.request("s1:6444", ask).await.is_ok());
     // Let in, it asks for itself and for nothing else.
     let other = Change::Remove { id: 1 };
     assert!(net.request("s1:6444", other).await.is_err());

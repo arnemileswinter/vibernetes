@@ -1,5 +1,5 @@
-//! The API as a client sees its answers, on a machine made of files: four CPUs and
-//! 4 GiB that are one NUMA node.
+//! The API as a client sees its answers, on a machine made of files: four CPUs in two
+//! cores, 0-1 and 2-3, and 4 GiB that are one NUMA node.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -82,6 +82,8 @@ fn guaranteed(name: &str, cpu: &str) -> Value {
     json!({"name": name, "resources": {"requests": amounts, "limits": amounts}})
 }
 
+/// The system's CPU 0 leaves one core whole, and whole cores are given first: a request
+/// for two CPUs gets 2 and 3.
 fn pinning() -> Policies {
     Policies {
         cpu: CpuPolicy::Static,
@@ -121,14 +123,7 @@ async fn a_pods_containers_are_listed_with_what_is_their_own() {
     // The init container that ends is not among them.
     assert_eq!(names, ["sidecar", "main"]);
     assert!(containers[0].cpu_ids.is_empty());
-    // Which two is the CPU manager's matter; the system's CPU is not among them.
-    assert_eq!(containers[1].cpu_ids.len(), 2);
-    assert!(
-        containers[1]
-            .cpu_ids
-            .iter()
-            .all(|cpu| (1..=3).contains(cpu))
-    );
+    assert_eq!(containers[1].cpu_ids, [2, 3]);
     assert_eq!(containers[1].memory.len(), 1);
     assert_eq!(containers[1].memory[0].memory_type, "memory");
     assert_eq!(containers[1].memory[0].size, 1 << 30);

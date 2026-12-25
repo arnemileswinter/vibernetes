@@ -19,8 +19,14 @@ pub(crate) const BIT_STRING: u8 = 0x03;
 pub(crate) const OCTET_STRING: u8 = 0x04;
 pub(crate) const SEQUENCE: u8 = 0x30;
 const SET: u8 = 0x31;
-const OID: u8 = 0x06;
+pub(crate) const OID: u8 = 0x06;
+pub(crate) const BOOLEAN: u8 = 0x01;
 const CONTEXT_0: u8 = 0xa0;
+const CONTEXT_3: u8 = 0xa3;
+
+const OID_EXTENSION_REQUEST: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
+pub(crate) const OID_SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
+pub(crate) const OID_AUTHORITY_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1d, 0x23];
 
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 const OID_ORGANIZATION: &[u8] = &[0x55, 0x04, 0x0a];
@@ -48,6 +54,21 @@ impl<'a> Reader<'a> {
             Ok(value)
         } else {
             Err(DerError::Malformed)
+        }
+    }
+
+    /// Reads one element and returns its tag, its value and the whole encoding.
+    pub(crate) fn element(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), DerError> {
+        let before = self.0;
+        let (tag, value) = self.tlv()?;
+        Ok((tag, value, &before[..before.len() - self.0.len()]))
+    }
+
+    /// Reads an element of the given tag and returns its whole encoding.
+    pub(crate) fn whole(&mut self, tag: u8) -> Result<&'a [u8], DerError> {
+        match self.element()? {
+            (found, _, whole) if found == tag => Ok(whole),
+            _ => Err(DerError::Malformed),
         }
     }
 
@@ -99,6 +120,13 @@ pub(crate) struct CertFields<'a> {
     pub(crate) not_after: i64,
     /// The `subjectPublicKey` bit string content, without the unused-bits octet.
     pub(crate) key_bits: &'a [u8],
+    /// The encodings of the signature algorithm, the issuer name and the
+    /// `SubjectPublicKeyInfo`, each complete.
+    pub(crate) signature_algorithm: &'a [u8],
+    pub(crate) issuer: &'a [u8],
+    pub(crate) spki: &'a [u8],
+    /// The complete authority key identifier extension, if present.
+    pub(crate) authority_key_identifier: Option<&'a [u8]>,
 }
 
 pub(crate) fn parse_certificate(der: &[u8]) -> Result<CertFields<'_>, DerError> {
@@ -112,20 +140,151 @@ pub(crate) fn parse_certificate(der: &[u8]) -> Result<CertFields<'_>, DerError> 
         tbs.any()?;
     }
     tbs.any()?; // serial
-    tbs.expect(SEQUENCE)?; // signature algorithm
-    tbs.expect(SEQUENCE)?; // issuer
+    let signature_algorithm = tbs.whole(SEQUENCE)?;
+    let issuer = tbs.whole(SEQUENCE)?;
     let mut validity = Reader::new(tbs.expect(SEQUENCE)?);
     let not_before = parse_time(validity.any()?)?;
     let not_after = parse_time(validity.any()?)?;
     let subject = parse_name(tbs.expect(SEQUENCE)?)?;
-    let (_, key_bits) = parse_spki(tbs.expect(SEQUENCE)?)?;
+    let (_, spki_body, spki) = tbs.element()?;
+    let (_, key_bits) = parse_spki(spki_body)?;
+    let mut authority_key_identifier = None;
+    while !tbs.is_empty() {
+        let (tag, value) = tbs.any()?;
+        if tag == CONTEXT_3 {
+            let mut extensions = Reader::new(Reader::new(value).expect(SEQUENCE)?);
+            while !extensions.is_empty() {
+                let (_, body, whole) = extensions.element()?;
+                if Reader::new(body).expect(OID)? == OID_AUTHORITY_KEY_IDENTIFIER {
+                    authority_key_identifier = Some(whole);
+                }
+            }
+        }
+    }
     Ok(CertFields {
+        signature_algorithm,
+        issuer,
+        spki,
+        authority_key_identifier,
         common_name: subject.common_name,
         organizations: subject.organizations,
         uids: subject.uids,
         not_before,
         not_after,
         key_bits,
+    })
+}
+
+/// The names of a `GeneralNames` value this tree acts on. Other kinds are skipped.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct GeneralNames {
+    pub(crate) dns_names: Vec<String>,
+    pub(crate) email_addresses: Vec<String>,
+    pub(crate) uris: Vec<String>,
+    pub(crate) ip_addresses: Vec<std::net::IpAddr>,
+}
+
+fn parse_general_names(value: &[u8]) -> Result<GeneralNames, DerError> {
+    let mut outer = Reader::new(value);
+    let mut names = Reader::new(outer.expect(SEQUENCE)?);
+    if !outer.is_empty() {
+        return Err(DerError::Malformed);
+    }
+    let mut out = GeneralNames::default();
+    let text = |value: &[u8]| {
+        if !value.is_ascii() {
+            return Err(DerError::UnsupportedString);
+        }
+        Ok(String::from_utf8_lossy(value).into_owned())
+    };
+    while !names.is_empty() {
+        match names.any()? {
+            (0x81, value) => out.email_addresses.push(text(value)?),
+            (0x82, value) => out.dns_names.push(text(value)?),
+            (0x86, value) => out.uris.push(text(value)?),
+            (0x87, value) => out
+                .ip_addresses
+                .push(if let Ok(v4) = <[u8; 4]>::try_from(value) {
+                    v4.into()
+                } else if let Ok(v6) = <[u8; 16]>::try_from(value) {
+                    v6.into()
+                } else {
+                    return Err(DerError::Malformed);
+                }),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// The fields of a PKCS#10 `CertificationRequest`.
+pub(crate) struct RequestFields<'a> {
+    /// The complete `CertificationRequestInfo`, which the signature covers.
+    pub(crate) info: &'a [u8],
+    /// The complete subject `Name`.
+    pub(crate) subject: &'a [u8],
+    pub(crate) common_name: Option<String>,
+    pub(crate) organizations: Vec<String>,
+    /// The complete `SubjectPublicKeyInfo`.
+    pub(crate) spki: &'a [u8],
+    pub(crate) names: GeneralNames,
+    pub(crate) signature_algorithm: &'a [u8],
+    pub(crate) signature: &'a [u8],
+}
+
+pub(crate) fn parse_request(der: &[u8]) -> Result<RequestFields<'_>, DerError> {
+    let mut outer = Reader::new(der);
+    let mut request = Reader::new(outer.expect(SEQUENCE)?);
+    if !outer.is_empty() {
+        return Err(DerError::Malformed);
+    }
+    let (tag, info_body, info) = request.element()?;
+    if tag != SEQUENCE {
+        return Err(DerError::Malformed);
+    }
+    let signature_algorithm = Reader::new(request.expect(SEQUENCE)?).expect(OID)?;
+    let signature = match request.expect(BIT_STRING)?.split_first() {
+        Some((0, signature)) if request.is_empty() => signature,
+        _ => return Err(DerError::Malformed),
+    };
+
+    let mut info_reader = Reader::new(info_body);
+    info_reader.expect(INTEGER)?;
+    let (_, subject_body, subject) = info_reader.element()?;
+    let parsed = parse_name(subject_body)?;
+    let spki = info_reader.whole(SEQUENCE)?;
+    let mut names = GeneralNames::default();
+    if !info_reader.is_empty() {
+        let mut attributes = Reader::new(info_reader.expect(CONTEXT_0)?);
+        while !attributes.is_empty() {
+            let mut attribute = Reader::new(attributes.expect(SEQUENCE)?);
+            if attribute.expect(OID)? != OID_EXTENSION_REQUEST {
+                continue;
+            }
+            let mut values = Reader::new(attribute.expect(SET)?);
+            let mut extensions = Reader::new(values.expect(SEQUENCE)?);
+            while !extensions.is_empty() {
+                let mut extension = Reader::new(extensions.expect(SEQUENCE)?);
+                let oid = extension.expect(OID)?;
+                if extension.peek_tag() == Some(BOOLEAN) {
+                    extension.any()?;
+                }
+                let value = extension.expect(OCTET_STRING)?;
+                if oid == OID_SUBJECT_ALT_NAME {
+                    names = parse_general_names(value)?;
+                }
+            }
+        }
+    }
+    Ok(RequestFields {
+        info,
+        subject,
+        common_name: parsed.common_name,
+        organizations: parsed.organizations,
+        spki,
+        names,
+        signature_algorithm,
+        signature,
     })
 }
 
@@ -267,6 +426,46 @@ fn parse_time(element: (u8, &[u8])) -> Result<i64, DerError> {
         return Err(DerError::InvalidTime);
     }
     Ok(days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+/// Encodes a time as X.509 does: `UTCTime` through 2049, `GeneralizedTime` after.
+pub(crate) fn encode_time(seconds: i64) -> Result<Vec<u8>, DerError> {
+    let days = seconds.div_euclid(86400);
+    let second_of_day = seconds.rem_euclid(86400);
+    let (year, month, day) = civil_from_days(days);
+    if !(1950..=9999).contains(&year) {
+        return Err(DerError::InvalidTime);
+    }
+    let clock = format!(
+        "{month:02}{day:02}{:02}{:02}{:02}Z",
+        second_of_day / 3600,
+        second_of_day % 3600 / 60,
+        second_of_day % 60
+    );
+    Ok(if year < 2050 {
+        encode(0x17, format!("{:02}{clock}", year % 100).as_bytes())
+    } else {
+        encode(0x18, format!("{year:04}{clock}").as_bytes())
+    })
+}
+
+/// The inverse of [`days_from_civil`].
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
 }
 
 /// Days since 1970-01-01 in the proleptic Gregorian calendar.

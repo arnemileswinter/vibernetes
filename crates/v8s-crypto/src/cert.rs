@@ -7,13 +7,14 @@ use std::net::IpAddr;
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, PublicKeyData, SanType, SerialNumber,
+    Issuer, KeyPair, KeyUsagePurpose, PublicKeyData, SanType, SerialNumber, SigningKey,
 };
 use rustls_pki_types::{CertificateDer, UnixTime};
 use time::OffsetDateTime;
 use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
 
 use crate::alg::KeyType;
+use crate::csr::{CertificateRequest, ExtendedKeyUsage, KeyUsage as KeyUsageBit};
 use crate::key::{KeyError, PrivateKey, PublicKey};
 use crate::{der, random};
 
@@ -95,6 +96,11 @@ pub struct CertificateAuthority {
     key: KeyPair,
     common_name: String,
     not_after: i64,
+    /// How this authority appears in what it issues: the encodings of its
+    /// signature algorithm, its name as issuer and the extension naming its key.
+    signature_algorithm: Vec<u8>,
+    issuer: Vec<u8>,
+    authority_key_identifier: Option<Vec<u8>>,
 }
 
 impl CertificateAuthority {
@@ -112,13 +118,40 @@ impl CertificateAuthority {
         params.not_before = timestamp(validity.not_before)?;
         params.not_after = timestamp(validity.not_after)?;
         let certificate = params.self_signed(&key)?.der().clone();
-        let authority = Self {
+        let mut authority = Self {
             certificate,
             key,
             common_name: common_name.to_owned(),
             not_after: validity.not_after,
+            signature_algorithm: Vec::new(),
+            issuer: Vec::new(),
+            authority_key_identifier: None,
         };
+        authority.probe(private_key.public_key(), validity)?;
         Ok((authority, private_key))
+    }
+
+    /// Issues once through the certificate library and keeps how the
+    /// authority is encoded there, so that certificates assembled here for
+    /// certification requests name it identically.
+    fn probe(
+        &mut self,
+        public_key: &PublicKey,
+        validity: Validity,
+    ) -> Result<CertificateDer<'static>, CertError> {
+        let spec = LeafSpec {
+            common_name: "self-test",
+            organization: None,
+            usage: Usage::Client,
+            dns_names: &[],
+            ip_addresses: &[],
+        };
+        let probe = self.issue(&spec, public_key, validity)?;
+        let fields = der::parse_certificate(&probe).map_err(|_| CertError::Malformed)?;
+        self.signature_algorithm = fields.signature_algorithm.to_vec();
+        self.issuer = fields.issuer.to_vec();
+        self.authority_key_identifier = fields.authority_key_identifier.map(<[u8]>::to_vec);
+        Ok(probe)
     }
 
     /// Restores an authority from its certificate and key.
@@ -129,26 +162,21 @@ impl CertificateAuthority {
         }
         let common_name = fields.common_name.ok_or(CertError::UnusableAuthority)?;
         let (not_before, not_after) = (fields.not_before, fields.not_after);
-        let authority = Self {
+        let mut authority = Self {
             key: KeyPair::try_from(key.pkcs8())?,
             certificate,
             common_name,
             not_after,
+            signature_algorithm: Vec::new(),
+            issuer: Vec::new(),
+            authority_key_identifier: None,
         };
 
-        // Issue once and verify the result, so that a certificate whose
-        // subject or constraints this code cannot reproduce fails here and
-        // not at the first client.
-        let spec = LeafSpec {
-            common_name: "self-test",
-            organization: None,
-            usage: Usage::Client,
-            dns_names: &[],
-            ip_addresses: &[],
-        };
+        // Verify the probe, so that a certificate whose subject or
+        // constraints this code cannot reproduce fails here and not at the
+        // first client.
         let at = not_after.saturating_sub(1).max(not_before);
-        let probe = authority.issue(
-            &spec,
+        let probe = authority.probe(
             key.public_key(),
             Validity {
                 not_before,
@@ -232,6 +260,205 @@ impl CertificateAuthority {
             .signed_by(&SubjectKey::new(public_key)?, &issuer)?
             .der()
             .clone())
+    }
+}
+
+impl CertificateAuthority {
+    /// Issues a certificate for a certification request: its subject, public
+    /// key and names exactly as requested, the usages as given. The validity
+    /// is cut to the authority's own.
+    pub fn issue_for_request(
+        &self,
+        request: &CertificateRequest,
+        key_usages: &[KeyUsageBit],
+        extended_key_usages: &[ExtendedKeyUsage],
+        validity: Validity,
+    ) -> Result<CertificateDer<'static>, CertError> {
+        let not_after = validity.not_after.min(self.not_after);
+        if validity.not_before >= not_after {
+            return Err(CertError::AuthorityExpired);
+        }
+        let serial: [u8; 16] = random::bytes().map_err(|_| CertError::Random)?;
+        let mut serial = serial;
+        serial[0] = (serial[0] & 0x7f) | 0x40;
+
+        let mut extensions = Vec::new();
+        if !key_usages.is_empty() {
+            let bits = key_usages
+                .iter()
+                .fold(0u16, |bits, usage| bits | (0x8000 >> (*usage as u16)));
+            let [first, second] = bits.to_be_bytes();
+            let value = if second == 0 {
+                vec![first.trailing_zeros().min(7) as u8, first]
+            } else {
+                vec![second.trailing_zeros().min(7) as u8, first, second]
+            };
+            extensions.extend(extension(
+                OID_KEY_USAGE,
+                true,
+                &der::encode(der::BIT_STRING, &value),
+            ));
+        }
+        if !extended_key_usages.is_empty() {
+            let purposes: Vec<u8> = extended_key_usages
+                .iter()
+                .flat_map(|usage| der::encode(der::OID, usage.oid()))
+                .collect();
+            extensions.extend(extension(
+                OID_EXTENDED_KEY_USAGE,
+                false,
+                &der::encode(der::SEQUENCE, &purposes),
+            ));
+        }
+        // Not an authority.
+        extensions.extend(extension(
+            OID_BASIC_CONSTRAINTS,
+            true,
+            &der::encode(der::SEQUENCE, &[]),
+        ));
+        if let Some(identifier) = &self.authority_key_identifier {
+            extensions.extend_from_slice(identifier);
+        }
+        let mut names = Vec::new();
+        for (tag, values) in [
+            (0x81, &request.email_addresses),
+            (0x82, &request.dns_names),
+            (0x86, &request.uris),
+        ] {
+            for value in values {
+                names.extend(der::encode(tag, value.as_bytes()));
+            }
+        }
+        for address in &request.ip_addresses {
+            names.extend(match address {
+                IpAddr::V4(v4) => der::encode(0x87, &v4.octets()),
+                IpAddr::V6(v6) => der::encode(0x87, &v6.octets()),
+            });
+        }
+        if !names.is_empty() {
+            extensions.extend(extension(
+                der::OID_SUBJECT_ALT_NAME,
+                false,
+                &der::encode(der::SEQUENCE, &names),
+            ));
+        }
+
+        let mut tbs = der::encode(0xa0, &der::encode(der::INTEGER, &[2]));
+        tbs.extend(der::encode(der::INTEGER, &serial));
+        tbs.extend_from_slice(&self.signature_algorithm);
+        tbs.extend_from_slice(&self.issuer);
+        let mut window = der::encode_time(validity.not_before).map_err(|_| CertError::Malformed)?;
+        window.extend(der::encode_time(not_after).map_err(|_| CertError::Malformed)?);
+        tbs.extend(der::encode(der::SEQUENCE, &window));
+        tbs.extend_from_slice(request.subject());
+        tbs.extend_from_slice(request.public_key().spki());
+        tbs.extend(der::encode(0xa3, &der::encode(der::SEQUENCE, &extensions)));
+        let tbs = der::encode(der::SEQUENCE, &tbs);
+
+        let mut signature = vec![0];
+        signature.extend(self.key.sign(&tbs)?);
+        let mut certificate = tbs;
+        certificate.extend_from_slice(&self.signature_algorithm);
+        certificate.extend(der::encode(der::BIT_STRING, &signature));
+        Ok(der::encode(der::SEQUENCE, &certificate).into())
+    }
+}
+
+const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+const OID_EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
+
+fn extension(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
+    let mut body = der::encode(der::OID, oid);
+    if critical {
+        body.extend(der::encode(der::BOOLEAN, &[0xff]));
+    }
+    body.extend(der::encode(der::OCTET_STRING, value));
+    der::encode(der::SEQUENCE, &body)
+}
+
+/// The digest a pin is made with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinDigest {
+    Sha256,
+    Sha384,
+}
+
+/// Whether the certificate certifies exactly this public key.
+#[must_use]
+pub fn certifies(certificate: &CertificateDer<'_>, key: &crate::key::PublicKey) -> bool {
+    der::parse_certificate(certificate).is_ok_and(|fields| fields.spki == key.spki())
+}
+
+/// The pin of a certificate authority: a digest of its public key, written
+/// `sha384:<hex>`. It identifies the authority to someone who does not have
+/// its certificate yet. `sha256:` pins are understood as well.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaPin {
+    digest: PinDigest,
+    value: Vec<u8>,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("a pin is sha384:<96 hex digits> or sha256:<64 hex digits>")]
+pub struct InvalidPin;
+
+impl CaPin {
+    fn digest(digest: PinDigest, certificate: &CertificateDer<'_>) -> Result<Vec<u8>, CertError> {
+        let fields = der::parse_certificate(certificate).map_err(|_| CertError::Malformed)?;
+        Ok(match digest {
+            PinDigest::Sha256 => crate::provider::sha256(fields.spki).to_vec(),
+            PinDigest::Sha384 => crate::provider::sha384(fields.spki).to_vec(),
+        })
+    }
+
+    /// The pin of the authority with this certificate.
+    pub fn of(certificate: &CertificateDer<'_>) -> Result<Self, CertError> {
+        Ok(Self {
+            digest: PinDigest::Sha384,
+            value: Self::digest(PinDigest::Sha384, certificate)?,
+        })
+    }
+
+    /// Whether the certificate carries the pinned public key.
+    pub fn matches(&self, certificate: &CertificateDer<'_>) -> bool {
+        Self::digest(self.digest, certificate).is_ok_and(|value| crate::ct::eq(&value, &self.value))
+    }
+}
+
+impl std::str::FromStr for CaPin {
+    type Err = InvalidPin;
+
+    fn from_str(text: &str) -> Result<Self, InvalidPin> {
+        let (digest, hex) = match text.split_once(':') {
+            Some(("sha384", hex)) if hex.len() == 96 => (PinDigest::Sha384, hex),
+            Some(("sha256", hex)) if hex.len() == 64 => (PinDigest::Sha256, hex),
+            _ => return Err(InvalidPin),
+        };
+        let nibble = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        };
+        let value = hex
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| Some(nibble(pair[0])? << 4 | nibble(pair[1])?))
+            .collect::<Option<Vec<u8>>>()
+            .ok_or(InvalidPin)?;
+        Ok(Self { digest, value })
+    }
+}
+
+impl std::fmt::Display for CaPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.digest {
+            PinDigest::Sha256 => "sha256:",
+            PinDigest::Sha384 => "sha384:",
+        })?;
+        self.value
+            .iter()
+            .try_for_each(|byte| write!(f, "{byte:02x}"))
     }
 }
 
@@ -369,6 +596,158 @@ mod tests {
         not_before: NOW - 300,
         not_after: NOW + 86400,
     };
+
+    fn request(key: &PrivateKey, dns: &[String], ips: &[IpAddr]) -> CertificateRequest {
+        let spec = LeafSpec {
+            common_name: "system:node:n1",
+            organization: Some("system:nodes"),
+            usage: Usage::Server,
+            dns_names: dns,
+            ip_addresses: ips,
+        };
+        CertificateRequest::from_der(&crate::csr::create(&spec, key).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_request_is_issued_as_requested_and_verifies() {
+        let window = Validity {
+            not_before: NOW - 300,
+            not_after: NOW + 3600,
+        };
+        let dns = ["n1".to_owned()];
+        let ips: [IpAddr; 2] = ["10.0.0.7".parse().unwrap(), "fd00::7".parse().unwrap()];
+        for ca_type in [
+            KeyType::EcdsaP384,
+            KeyType::EcdsaP256,
+            KeyType::Ed25519,
+            KeyType::Rsa2048,
+        ] {
+            let (ca, ca_key) = authority(ca_type, "cluster");
+            // Restored authorities issue the same way.
+            let restored = CertificateAuthority::new(ca.certificate().clone(), &ca_key).unwrap();
+            let trust = TrustBundle::new([ca.certificate().clone()]).unwrap();
+            for issuer in [&ca, &restored] {
+                let key = PrivateKey::generate(KeyType::EcdsaP256).unwrap();
+                let serving = issuer
+                    .issue_for_request(
+                        &request(&key, &dns, &ips),
+                        &[KeyUsageBit::DigitalSignature, KeyUsageBit::KeyEncipherment],
+                        &[ExtendedKeyUsage::ServerAuth],
+                        window,
+                    )
+                    .unwrap();
+                trust
+                    .verify(std::slice::from_ref(&serving), Usage::Server, NOW)
+                    .unwrap();
+                assert!(
+                    trust
+                        .verify(std::slice::from_ref(&serving), Usage::Client, NOW)
+                        .is_err()
+                );
+                assert!(
+                    trust
+                        .verify(std::slice::from_ref(&serving), Usage::Server, NOW + 3601)
+                        .is_err()
+                );
+                let info = inspect(&serving).unwrap();
+                assert_eq!(info.common_name.as_deref(), Some("system:node:n1"));
+                assert_eq!(info.organizations, ["system:nodes"]);
+                assert_eq!((info.not_before, info.not_after), (NOW - 300, NOW + 3600));
+                let end_entity = EndEntityCert::try_from(&serving).unwrap();
+                for name in ["n1", "10.0.0.7", "fd00::7"] {
+                    let name = ServerName::try_from(name).unwrap();
+                    end_entity.verify_is_valid_for_subject_name(&name).unwrap();
+                }
+                let other = ServerName::try_from("n2").unwrap();
+                assert!(end_entity.verify_is_valid_for_subject_name(&other).is_err());
+
+                let client = issuer
+                    .issue_for_request(
+                        &request(&key, &[], &[]),
+                        &[KeyUsageBit::DigitalSignature],
+                        &[ExtendedKeyUsage::ClientAuth],
+                        window,
+                    )
+                    .unwrap();
+                trust
+                    .verify(std::slice::from_ref(&client), Usage::Client, NOW)
+                    .unwrap();
+                assert!(trust.verify(&[client], Usage::Server, NOW).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_is_not_issued_beyond_the_authority() {
+        let (ca, _) = authority(KeyType::DEFAULT, "cluster");
+        let key = PrivateKey::generate(KeyType::DEFAULT).unwrap();
+        let request = request(&key, &[], &[]);
+        let issue = |not_before, not_after| {
+            ca.issue_for_request(
+                &request,
+                &[KeyUsageBit::DigitalSignature],
+                &[ExtendedKeyUsage::ClientAuth],
+                Validity {
+                    not_before,
+                    not_after,
+                },
+            )
+        };
+        let long = issue(NOW, ca.not_after() + YEAR).unwrap();
+        assert_eq!(inspect(&long).unwrap().not_after, ca.not_after());
+        assert!(matches!(
+            issue(ca.not_after(), ca.not_after() + 1),
+            Err(CertError::AuthorityExpired)
+        ));
+    }
+
+    #[test]
+    fn times_are_encoded_as_x509_wants_them() {
+        for (seconds, expected) in [
+            (0, "\x17\x0d700101000000Z"),
+            (951_782_400, "\x17\x0d000229000000Z"),
+            (1_800_000_000, "\x17\x0d270115080000Z"),
+            (2_524_607_999, "\x17\x0d491231235959Z"),
+            (2_524_608_000, "\x18\x0f20500101000000Z"),
+        ] {
+            assert_eq!(
+                der::encode_time(seconds).unwrap(),
+                expected.as_bytes(),
+                "{seconds}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pin_names_the_public_key_of_an_authority() {
+        let (ca, _) = authority(KeyType::DEFAULT, "cluster");
+        let (other, _) = authority(KeyType::DEFAULT, "cluster");
+        let pin = CaPin::of(ca.certificate()).unwrap();
+        let text = pin.to_string();
+        assert!(text.starts_with("sha384:") && text.len() == 7 + 96);
+        assert_eq!(text.parse::<CaPin>().unwrap(), pin);
+        assert!(pin.matches(ca.certificate()));
+        assert!(!pin.matches(other.certificate()));
+
+        let sha256: String =
+            crate::provider::sha256(der::parse_certificate(ca.certificate()).unwrap().spki)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+        let short: CaPin = format!("sha256:{sha256}").parse().unwrap();
+        assert!(short.matches(ca.certificate()) && !short.matches(other.certificate()));
+
+        for bad in [
+            "",
+            "sha384:",
+            "sha512:00",
+            "sha256:zz",
+            &text[..50],
+            &text.to_uppercase(),
+        ] {
+            assert_eq!(bad.parse::<CaPin>(), Err(InvalidPin), "{bad}");
+        }
+    }
 
     #[test]
     fn every_ca_key_type_issues_for_every_subject_key_type() {

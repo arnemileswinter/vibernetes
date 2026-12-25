@@ -8,12 +8,14 @@ use std::sync::Arc;
 use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der, PublicKeyX509Der};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use aws_lc_rs::signature::{
-    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING,
-    ECDSA_P384_SHA384_ASN1_SIGNING, ECDSA_P384_SHA384_FIXED, ECDSA_P384_SHA384_FIXED_SIGNING,
-    ECDSA_P521_SHA512_ASN1_SIGNING, ED25519, EcdsaKeyPair, EcdsaSigningAlgorithm, Ed25519KeyPair,
-    KeyPair as _, ML_DSA_44_SIGNING, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair,
-    PqdsaSigningAlgorithm, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256, RsaKeyPair,
-    UnparsedPublicKey,
+    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED,
+    ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P256_SHA384_ASN1, ECDSA_P384_SHA256_ASN1,
+    ECDSA_P384_SHA384_ASN1, ECDSA_P384_SHA384_ASN1_SIGNING, ECDSA_P384_SHA384_FIXED,
+    ECDSA_P384_SHA384_FIXED_SIGNING, ECDSA_P521_SHA512_ASN1_SIGNING, ED25519, EcdsaKeyPair,
+    EcdsaSigningAlgorithm, Ed25519KeyPair, KeyPair as _, ML_DSA_44_SIGNING, ML_DSA_65_SIGNING,
+    ML_DSA_87_SIGNING, PqdsaKeyPair, PqdsaSigningAlgorithm, RSA_PKCS1_2048_8192_SHA256,
+    RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512, RSA_PKCS1_SHA256, RsaKeyPair,
+    UnparsedPublicKey, VerificationAlgorithm,
 };
 use aws_lc_rs::{agreement, digest, hkdf, rsa};
 use rustls::crypto::CryptoProvider;
@@ -31,6 +33,12 @@ pub(crate) fn random(buf: &mut [u8]) -> Result<(), Failed> {
 pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
     let mut out = [0; 20];
     out.copy_from_slice(digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, data).as_ref());
+    out
+}
+
+pub(crate) fn sha384(data: &[u8]) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    out.copy_from_slice(digest::digest(&digest::SHA384, data).as_ref());
     out
 }
 
@@ -242,6 +250,38 @@ pub(crate) fn verify_request_key(
         RequestKeyType::MlDsa87 => &ML_DSA_87,
     };
     UnparsedPublicKey::new(algorithm, spki)
+        .verify(message, signature)
+        .is_ok()
+}
+
+const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+const OID_ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
+const OID_RSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+const OID_RSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
+const OID_RSA_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+
+/// Verifies a signature as X.509 structures carry it: the algorithm named
+/// by its object identifier, ECDSA signatures in their ASN.1 form.
+pub(crate) fn verify_x509(
+    key_type: KeyType,
+    bits: &[u8],
+    algorithm: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    let algorithm: &dyn VerificationAlgorithm = match (key_type, algorithm) {
+        (KeyType::EcdsaP256, OID_ECDSA_SHA256) => &ECDSA_P256_SHA256_ASN1,
+        (KeyType::EcdsaP256, OID_ECDSA_SHA384) => &ECDSA_P256_SHA384_ASN1,
+        (KeyType::EcdsaP384, OID_ECDSA_SHA256) => &ECDSA_P384_SHA256_ASN1,
+        (KeyType::EcdsaP384, OID_ECDSA_SHA384) => &ECDSA_P384_SHA384_ASN1,
+        (KeyType::Ed25519, OID_ED25519) => &ED25519,
+        (KeyType::Rsa2048, OID_RSA_SHA256) => &RSA_PKCS1_2048_8192_SHA256,
+        (KeyType::Rsa2048, OID_RSA_SHA384) => &RSA_PKCS1_2048_8192_SHA384,
+        (KeyType::Rsa2048, OID_RSA_SHA512) => &RSA_PKCS1_2048_8192_SHA512,
+        _ => return false,
+    };
+    UnparsedPublicKey::new(algorithm, bits)
         .verify(message, signature)
         .is_ok()
 }

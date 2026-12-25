@@ -6,9 +6,10 @@
 //! offer, so recorded traffic stays confidential against a later quantum
 //! adversary. No resumption: no ticket keys to guard and no session cache to bound.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{Resumption, WebPkiServerVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::server::{NoServerSessionStorage, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
@@ -16,7 +17,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, S
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 
 use crate::alg::KeyExchange;
-use crate::cert::TrustBundle;
+use crate::cert::{CaPin, TrustBundle};
 use crate::key::PrivateKey;
 
 #[derive(Debug, thiserror::Error)]
@@ -94,12 +95,122 @@ pub fn client_config(
     let builder = ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots(server_trust)?);
-    Ok(match identity {
+    let mut config = match identity {
         Some((chain, key)) => {
             builder.with_client_auth_cert(chain, PrivateKeyDer::Pkcs8(key.pkcs8().clone_key()))?
         }
         None => builder.with_no_client_auth(),
-    })
+    };
+    config.resumption = Resumption::disabled();
+    Ok(config)
+}
+
+/// The authority a pinned handshake found.
+#[derive(Debug, Clone, Default)]
+pub struct PinnedAuthority(Arc<Mutex<Option<CertificateDer<'static>>>>);
+
+impl PinnedAuthority {
+    /// The certificate of the pinned authority, once a handshake has succeeded.
+    pub fn certificate(&self) -> Option<CertificateDer<'static>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Accepts a server whose chain includes a certificate with the pinned public
+/// key and whose own certificate verifies under exactly that one: for the
+/// name asked for, at the time of the handshake.
+#[derive(Debug)]
+struct PinVerifier {
+    pin: CaPin,
+    provider: Arc<CryptoProvider>,
+    found: PinnedAuthority,
+}
+
+impl ServerCertVerifier for PinVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let authority = intermediates
+            .iter()
+            .find(|certificate| self.pin.matches(certificate))
+            .ok_or(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ))?
+            .clone()
+            .into_owned();
+        let mut roots = RootCertStore::empty();
+        roots.add(authority.clone())?;
+        let verified =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), self.provider.clone())
+                .build()
+                .map_err(|error| rustls::Error::General(error.to_string()))?
+                .verify_server_cert(end_entity, &[], server_name, ocsp_response, now)?;
+        *self.found.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(authority);
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// A client configuration for the first contact with a server of which only
+/// the pin of its authority is known. A handshake succeeds only with a
+/// server certified by the pinned authority, and then yields the authority's
+/// certificate, which the server must send along with its own.
+pub fn pinned_client_config(pin: &CaPin) -> Result<(ClientConfig, PinnedAuthority), TlsError> {
+    let provider = provider();
+    let found = PinnedAuthority::default();
+    let verifier = PinVerifier {
+        pin: pin.clone(),
+        provider: provider.clone(),
+        found: found.clone(),
+    };
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    config.resumption = Resumption::disabled();
+    Ok((config, found))
 }
 
 /// Accepts every server certificate; only the handshake signature is checked.
@@ -195,6 +306,107 @@ pub fn certified_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alg::KeyType;
+    use crate::cert::{CertificateAuthority, LeafSpec, Usage, Validity};
+
+    #[test]
+    fn a_pinned_handshake_needs_the_authority_and_a_certificate_it_issued() {
+        const NOW: i64 = 1_800_000_000;
+        let validity = Validity {
+            not_before: NOW - 60,
+            not_after: NOW + 3600,
+        };
+        let authority =
+            || CertificateAuthority::generate(KeyType::DEFAULT, "ca", validity).unwrap();
+        let (ca, _) = authority();
+        let (rogue, _) = authority();
+        let leaf = |issuer: &CertificateAuthority| {
+            let key = PrivateKey::generate(KeyType::DEFAULT).unwrap();
+            let names = ["server".to_owned()];
+            let spec = LeafSpec {
+                common_name: "kube-apiserver",
+                organization: None,
+                usage: Usage::Server,
+                dns_names: &names,
+                ip_addresses: &[],
+            };
+            issuer.issue(&spec, key.public_key(), validity).unwrap()
+        };
+        let verify = |end_entity: &CertificateDer<'static>,
+                      chain: &[&CertificateDer<'static>],
+                      name: &str,
+                      at: i64| {
+            let found = PinnedAuthority::default();
+            let verifier = PinVerifier {
+                pin: CaPin::of(ca.certificate()).unwrap(),
+                provider: provider(),
+                found: found.clone(),
+            };
+            let chain: Vec<_> = chain.iter().map(|c| (*c).clone()).collect();
+            let result = verifier.verify_server_cert(
+                end_entity,
+                &chain,
+                &ServerName::try_from(name).unwrap(),
+                &[],
+                UnixTime::since_unix_epoch(std::time::Duration::from_secs(at as u64)),
+            );
+            (result.is_ok(), found.certificate())
+        };
+        let genuine = leaf(&ca);
+        let forged = leaf(&rogue);
+
+        let (ok, found) = verify(
+            &genuine,
+            &[rogue.certificate(), ca.certificate()],
+            "server",
+            NOW,
+        );
+        assert!(ok);
+        assert_eq!(found.as_ref(), Some(ca.certificate()));
+
+        for (what, end_entity, chain, name, at) in [
+            ("authority not presented", &genuine, vec![], "server", NOW),
+            (
+                "another authority",
+                &forged,
+                vec![rogue.certificate()],
+                "server",
+                NOW,
+            ),
+            (
+                "genuine authority, foreign leaf",
+                &forged,
+                vec![ca.certificate(), rogue.certificate()],
+                "server",
+                NOW,
+            ),
+            (
+                "another name",
+                &genuine,
+                vec![ca.certificate()],
+                "elsewhere",
+                NOW,
+            ),
+            (
+                "expired",
+                &genuine,
+                vec![ca.certificate()],
+                "server",
+                NOW + 7200,
+            ),
+            (
+                "the authority as the server",
+                ca.certificate(),
+                vec![ca.certificate()],
+                "server",
+                NOW,
+            ),
+        ] {
+            let (ok, found) = verify(end_entity, &chain, name, at);
+            assert!(!ok, "{what}");
+            assert_eq!(found, None, "{what}");
+        }
+    }
 
     #[test]
     fn chacha20_and_the_hybrid_key_exchange_lead() {

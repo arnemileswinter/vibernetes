@@ -3,31 +3,8 @@
 //! and a reserved word stands between two pairs of underscores.
 
 use crate::ast::{Expr, Node};
+use crate::reserved::RESERVED;
 use crate::value::Value;
-
-const RESERVED: [&str; 21] = [
-    "true",
-    "false",
-    "null",
-    "in",
-    "as",
-    "break",
-    "const",
-    "continue",
-    "else",
-    "for",
-    "function",
-    "if",
-    "import",
-    "let",
-    "loop",
-    "package",
-    "namespace",
-    "return",
-    "var",
-    "void",
-    "while",
-];
 
 /// The name `escaped` stands for; `None` when it holds something that looks like an
 /// escape and is none.

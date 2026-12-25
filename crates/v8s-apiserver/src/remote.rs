@@ -17,8 +17,9 @@ use crate::serve::{empty, full};
 
 const MAX_RESPONSE_BYTES: usize = 3 * 1024 * 1024;
 const DEFAULT_PORT: u16 = 443;
-/// Calls of one URL in flight; further ones wait.
+/// Calls of one URL in flight; further ones wait, but only for so long.
 const MAX_CONCURRENT_CALLS: usize = 128;
+const MAX_WAIT: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 10_000 });
 
 /// Calls of a webhook before its failure counts, and the pauses between them.
 const ATTEMPTS: u32 = 5;
@@ -63,6 +64,9 @@ pub(crate) enum CallError {
     Token { path: PathBuf, reason: String },
     #[error("the request cannot be built")]
     Request,
+    /// Says nothing about the server: it was not called.
+    #[error("too many calls are in flight")]
+    Busy,
 }
 
 impl CallError {
@@ -149,7 +153,6 @@ impl Remote {
     }
 
     async fn exchange(&self, body: Option<Bytes>) -> Result<Bytes, CallError> {
-        let _permit = self.calls.acquire().await.map_err(|_| CallError::Request)?;
         let method = if body.is_some() {
             Method::POST
         } else {
@@ -186,6 +189,9 @@ impl Remote {
     }
 
     async fn call(&self, body: Option<Bytes>, timeout: Duration) -> Result<Bytes, CallError> {
+        let Ok(Ok(_permit)) = tokio::time::timeout(MAX_WAIT, self.calls.acquire()).await else {
+            return Err(CallError::Busy);
+        };
         let exchanged = tokio::time::timeout(timeout, self.exchange(body)).await;
         exchanged.unwrap_or_else(|_| {
             // Nothing says that the connection is still alive.
@@ -200,7 +206,7 @@ impl Remote {
     }
 
     /// The answer to a review. A failure that may pass is tried again with growing
-    /// pauses; `timeout` is for each attempt.
+    /// pauses; `timeout` is for each attempt, once it is made.
     pub async fn post(&self, body: Bytes, timeout: Duration) -> Result<Bytes, CallError> {
         let mut pause = FIRST_PAUSE;
         for _ in 1..ATTEMPTS {
@@ -257,6 +263,27 @@ mod tests {
             assert_eq!(result.is_ok(), status == 200, "{status}");
             assert_eq!(server.received().len(), attempts, "{status}");
         }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_other_calls_is_no_failure_of_the_server() {
+        let server = testing::Server::start(|_| (200, serde_json::json!({}))).await;
+        let body = Bytes::from_static(b"{}");
+        let result = server.busy("/").post(body, Duration::from_millis(1)).await;
+        assert!(matches!(result, Err(CallError::Busy)));
+        assert!(server.received().is_empty());
+
+        // The time a call has does not run while it waits.
+        let remote = server.remote("/");
+        let others = remote.calls.acquire_many(128).await.unwrap();
+        let body = Bytes::from_static(b"{}");
+        let waiting = remote.call(Some(body), Duration::from_millis(1));
+        let free = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(others);
+        };
+        let (result, ()) = tokio::join!(waiting, free);
+        assert!(!matches!(result, Err(CallError::Busy)));
     }
 
     #[test]
@@ -389,6 +416,13 @@ pub(crate) mod testing {
                 trust,
                 received,
             }
+        }
+
+        /// As [`Self::remote`], with so many calls in flight already that no other is made.
+        pub fn busy(&self, path: &str) -> Remote {
+            let mut remote = self.remote(path);
+            remote.calls = tokio::sync::Semaphore::new(0);
+            remote
         }
 
         pub fn remote(&self, path: &str) -> Remote {

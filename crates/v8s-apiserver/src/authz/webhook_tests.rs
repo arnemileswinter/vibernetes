@@ -266,6 +266,18 @@ async fn failures_mean_what_the_policy_says() {
 }
 
 #[tokio::test]
+async fn a_full_queue_refuses_whatever_the_policy() {
+    let server = Server::start(|_| (200, review(&json!({"allowed": true})))).await;
+    let jane = user("jane", &[]);
+    for policy in [Decision::Deny, Decision::NoOpinion] {
+        let webhook = WebhookAuthorizer::new(settings(policy), server.busy("/"));
+        let authorization = decide(&webhook, &path(&jane, "get", "/")).await;
+        assert_eq!(authorization.decision, Decision::Deny);
+    }
+    assert!(server.received().is_empty());
+}
+
+#[tokio::test]
 async fn a_condition_that_is_false_keeps_the_webhook_out() {
     let server = Server::start(|_| (200, review(&json!({"denied": true})))).await;
     let settings = Settings {

@@ -11,7 +11,7 @@ use v8s_cel::{Activation, Budget, Env, MATCH_CONDITIONS_BUDGET, Program, Type};
 
 use super::{Attributes, Authorization, Authorizer, Decision};
 use crate::expiring::Expiring;
-use crate::remote::Remote;
+use crate::remote::{CallError, Remote};
 use crate::settle::Asker;
 
 const MAX_CACHED_ANSWERS: usize = 8192;
@@ -338,6 +338,14 @@ pub(crate) struct Settings {
     pub conditions: Vec<MatchCondition>,
 }
 
+/// Why there is no answer.
+#[derive(Debug, Clone)]
+enum Unanswered {
+    /// The webhook was not asked, because too many wait for it already.
+    Busy,
+    Failed(String),
+}
+
 struct Shared {
     settings: Settings,
     remote: Remote,
@@ -345,7 +353,7 @@ struct Shared {
 }
 
 impl Shared {
-    async fn ask(&self, key: String, cacheable: bool) -> Result<Answer, String> {
+    async fn ask(&self, key: String, cacheable: bool) -> Result<Answer, Unanswered> {
         let version = self.settings.version;
         let body = format!(
             r#"{{"apiVersion":"{}","kind":"SubjectAccessReview","metadata":{{}},"spec":{key},"status":{{"allowed":false}}}}"#,
@@ -355,8 +363,11 @@ impl Shared {
             .remote
             .post(body.into(), self.settings.timeout)
             .await
-            .map_err(|e| e.to_string())?;
-        let answer = answer(&body, version)?;
+            .map_err(|error| match error {
+                CallError::Busy => Unanswered::Busy,
+                error => Unanswered::Failed(error.to_string()),
+            })?;
+        let answer = answer(&body, version).map_err(Unanswered::Failed)?;
         if cacheable {
             let ttl = match answer.decision {
                 Decision::Allow => self.settings.authorized_ttl,
@@ -416,7 +427,20 @@ impl Authorizer for WebhookAuthorizer {
         });
         match answer {
             Some(Ok(Answer { decision, reason })) => Authorization { decision, reason },
-            Some(Err(error)) => self.failed(&error),
+            Some(Err(Unanswered::Failed(error))) => self.failed(&error),
+            // The policy is about failures of the webhook. This is none, and whoever
+            // fills the queue must not get a decision without it.
+            Some(Err(Unanswered::Busy)) => {
+                let name = &settings.name;
+                tracing::error!(
+                    authorizer = name,
+                    "too many calls of a webhook are in flight"
+                );
+                Authorization {
+                    decision: Decision::Deny,
+                    reason: format!("authorizer {name:?} is overloaded"),
+                }
+            }
             // Not an answer yet; see `settle`.
             None => Authorization {
                 decision: Decision::Deny,

@@ -10,6 +10,7 @@ use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_json::Value;
+use v8s_api::kubeconfig::holds_secret;
 use v8s_api::patch::yaml;
 use v8s_crypto::cert::TrustBundle;
 use v8s_crypto::key::PrivateKey;
@@ -250,7 +251,7 @@ fn remote(text: &[u8], directory: &Path) -> Result<Remote, String> {
 
 /// The server the file's current context names.
 pub(crate) fn load(path: &Path) -> Result<Remote, ConfigError> {
-    let text = read_secret(path)?;
+    let text = secret::read_judged(path, holds_secret)?;
     let directory = path.parent().map_or_else(PathBuf::new, Path::to_owned);
     remote(&text, &directory).map_err(|reason| ConfigError::Setup {
         what: format!("kubeconfig {}", path.display()),
@@ -266,16 +267,20 @@ mod tests {
 
     use super::*;
 
-    fn load(cluster: &Value, user: &Value) -> Result<Remote, String> {
-        let file = json!({
+    fn file(cluster: &Value, user: &Value) -> String {
+        json!({
             "apiVersion": "v1",
             "kind": "Config",
             "current-context": "webhook",
             "contexts": [{"name": "webhook", "context": {"cluster": "it", "user": "me"}}],
             "clusters": [{"name": "it", "cluster": cluster}],
             "users": [{"name": "me", "user": user}],
-        });
-        remote(file.to_string().as_bytes(), Path::new("/nowhere"))
+        })
+        .to_string()
+    }
+
+    fn load(cluster: &Value, user: &Value) -> Result<Remote, String> {
+        remote(file(cluster, user).as_bytes(), Path::new("/nowhere"))
     }
 
     fn authority() -> String {
@@ -317,10 +322,29 @@ mod tests {
         std::fs::set_permissions(&token, PermissionsExt::from_mode(0o644)).unwrap();
         let error = load(&cluster, &user).err().unwrap();
         assert!(error.contains("chmod 600"), "{error}");
-        // The same for the kubeconfig as a whole.
-        let error = super::load(&token).err().unwrap().to_string();
-        assert!(error.contains("chmod 600"), "{error}");
         std::fs::remove_file(token).unwrap();
+
+        // The kubeconfig as a whole goes by what is in it.
+        for (user, mode, remedy) in [
+            (json!({"token": "secret"}), 0o600, None),
+            (json!({"token": "secret"}), 0o644, Some("chmod 600")),
+            (json!({"tokenFile": "/not/there"}), 0o444, None),
+            (
+                json!({"tokenFile": "/not/there"}),
+                0o664,
+                Some("chmod go-w"),
+            ),
+        ] {
+            let path = crate::remote::testing::temporary(&file(&cluster, &user));
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+            let refused = super::load(&path).err().map(|error| error.to_string());
+            match (refused, remedy) {
+                (None, None) => {}
+                (Some(refused), Some(remedy)) => assert!(refused.contains(remedy), "{refused}"),
+                (refused, _) => panic!("{user} {mode:o}: {refused:?}"),
+            }
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

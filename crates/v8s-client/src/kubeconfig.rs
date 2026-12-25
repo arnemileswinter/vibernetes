@@ -10,7 +10,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use serde_json::Value;
+use v8s_api::kubeconfig::holds_secret;
 use v8s_crypto::cert::TrustBundle;
+use v8s_crypto::secret;
 
 use crate::config::{
     Config, Credentials, Error, Server, Token, certificates_from_pem, private_key_from_pem, read,
@@ -274,9 +276,11 @@ pub fn load_users(path: &Path) -> Result<Users, Error> {
 
 /// The text of a file and the directory its relative paths start from.
 fn open(path: &Path) -> Result<(String, &Path), Error> {
-    let text = String::from_utf8(read_secret(path)?).map_err(|_| Error::Invalid {
-        path: path.into(),
-        reason: "not text".to_owned(),
+    let text = String::from_utf8(secret::read_judged(path, holds_secret)?).map_err(|_| {
+        Error::Invalid {
+            path: path.into(),
+            reason: "not text".to_owned(),
+        }
     })?;
     Ok((text, path.parent().unwrap_or(Path::new("."))))
 }
@@ -428,6 +432,35 @@ flag: true
 
         let loaded = config(&kubeconfig(""), dir, None).unwrap();
         assert!(matches!(loaded.credentials, Credentials::Anonymous));
+    }
+
+    #[test]
+    fn a_file_is_judged_by_what_is_in_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = std::env::temp_dir().join(format!("v8s-kubeconfig-{}", std::process::id()));
+        for (user, mode, remedy) in [
+            ("    token: secret\n", 0o600, None),
+            ("    token: secret\n", 0o644, Some("chmod 600")),
+            ("    tokenFile: /not/there\n", 0o444, None),
+            ("    tokenFile: /not/there\n", 0o664, Some("chmod go-w")),
+        ] {
+            std::fs::write(&path, kubeconfig(user)).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+            for refused in [
+                load(&path, None).err().map(|error| error.to_string()),
+                load_users(&path).err().map(|error| error.to_string()),
+            ] {
+                match (refused, remedy) {
+                    (None, None) => {}
+                    (Some(refused), Some(remedy)) => {
+                        assert!(refused.contains(remedy), "{refused}");
+                    }
+                    (refused, _) => panic!("{user} {mode:o}: {refused:?}"),
+                }
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]

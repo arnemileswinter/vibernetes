@@ -35,6 +35,11 @@ pub enum SecretFileError {
         .0.display()
     )]
     NixStore(PathBuf),
+    #[error(
+        "{path}: group or others can change it, and with it whom this trusts: chmod go-w {path}",
+        path = .0.display()
+    )]
+    Writable(PathBuf),
 }
 
 fn named(path: &Path) -> impl Fn(io::Error) -> SecretFileError {
@@ -91,6 +96,27 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, SecretFileError> {
     judge_file(path, &file.metadata().map_err(named(path))?)?;
     let mut contents = Vec::new();
     file.read_to_end(&mut contents).map_err(named(path))?;
+    Ok(contents)
+}
+
+/// Reads a file that has to be as [`read_file`] wants it if `holds_secret` says so of its
+/// contents. Otherwise all may read it, and neither group nor others may change it.
+///
+/// # Errors
+/// When it is not such a file or cannot be read.
+pub fn read_judged(
+    path: &Path,
+    holds_secret: impl FnOnce(&[u8]) -> bool,
+) -> Result<Vec<u8>, SecretFileError> {
+    let mut file = File::open(path).map_err(named(path))?;
+    let metadata = file.metadata().map_err(named(path))?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents).map_err(named(path))?;
+    if holds_secret(&contents) {
+        judge_file(path, &metadata)?;
+    } else if metadata.mode() & 0o022 != 0 {
+        return Err(SecretFileError::Writable(path.into()));
+    }
     Ok(contents)
 }
 

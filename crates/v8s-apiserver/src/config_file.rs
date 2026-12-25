@@ -1,9 +1,7 @@
 //! Configuration files in the format of an `apiserver.config.k8s.io` kind: decoded
 //! strictly, and watched for new content.
 
-use std::fs::File;
-use std::io::{self, Read};
-use std::os::unix::fs::MetadataExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,13 +21,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 20 } else 
 pub enum ConfigError {
     #[error("failed to read {}: {source}", .path.display())]
     Read { path: PathBuf, source: io::Error },
-    #[error(
-        "{path}: group or others can change it, and with it who may do what: chmod go-w {path}",
-        path = .0.display()
-    )]
-    Writable(PathBuf),
+    /// Others can do more with the file than what is in it allows.
     #[error(transparent)]
-    Secret(#[from] SecretFileError),
+    Exposed(SecretFileError),
     #[error("the configuration file is empty")]
     Empty,
     #[error("{0}")]
@@ -41,6 +35,15 @@ pub enum ConfigError {
     Absent(String),
     #[error("{what}: {reason}")]
     Setup { what: String, reason: String },
+}
+
+impl From<SecretFileError> for ConfigError {
+    fn from(error: SecretFileError) -> Self {
+        match error {
+            SecretFileError::Io { path, source } => Self::Read { path, source },
+            error => Self::Exposed(error),
+        }
+    }
 }
 
 impl ConfigError {
@@ -55,17 +58,7 @@ impl ConfigError {
 /// Reads a file that holds no secret, which others may read and only its owner may change.
 /// What is judged is the file a link leads to.
 pub(crate) fn read(path: &Path) -> Result<Vec<u8>, ConfigError> {
-    let failed = |source| ConfigError::Read {
-        path: path.to_owned(),
-        source,
-    };
-    let mut file = File::open(path).map_err(failed)?;
-    if file.metadata().map_err(failed)?.mode() & 0o022 != 0 {
-        return Err(ConfigError::Writable(path.to_owned()));
-    }
-    let mut content = Vec::new();
-    file.read_to_end(&mut content).map_err(failed)?;
-    Ok(content)
+    Ok(secret::read_judged(path, |_| false)?)
 }
 
 /// Reads a file that holds a secret.

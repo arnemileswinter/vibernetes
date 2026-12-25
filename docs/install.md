@@ -453,11 +453,12 @@ jwt:
   or client certificate. `insecure-skip-tls-verify`, `proxy-url`, `exec`,
   basic authentication, impersonation (`as` and what goes with it) and fields
   that are not known are refused.
-- A kubeconfig of a webhook, also of an admission plugin, and the key and token
-  files it names are secret: mode 0600 or 0400, of root or of the user the
-  server runs as, and not in the Nix store. The authentication and the
-  authorization file and the certificates they name may be read by all; the
-  server refuses one that group or others can write. For a link, as secret
+- A kubeconfig of a webhook, also of an admission plugin, is secret if it holds
+  a token, a password or a key itself, and so are the key and token files it
+  names: mode 0600 or 0400, of root or of the user the server runs as, and not
+  in the Nix store. A kubeconfig that only names files, the authentication and
+  the authorization file may be read by all; the server refuses one that group
+  or others can write. For a link, as secret
   managers make them, the file it leads to counts.
 - What tokens and webhooks can and cannot grant is in
   [security.md](security.md#users-and-permissions-from-other-systems).
@@ -727,9 +728,10 @@ Notes:
   found out while the node runs: the agent asks the cluster who each is (a
   SelfSubjectReview, again every 5 s until it answers) and exits with the same
   message then. It does not wait for that answer to run its pods, so a node
-  starts while the API server is down. Both files, and the key and token files
-  they name, are secret: mode 0600 or 0400, of root or of the user the agent
-  runs as.
+  starts while the API server is down. Key and token files, and a kubeconfig
+  that holds a key or token itself, are secret: mode 0600 or 0400, of root or of
+  the user the agent runs as. Another kubeconfig may be read by all and written
+  by its owner alone.
 
 ### Machines declared before the cluster exists
 

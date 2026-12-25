@@ -412,8 +412,7 @@ impl AuthorizationConfig {
             self.waiting = matches!(
                 reloaded,
                 Err(ConfigError::Read { .. }
-                    | ConfigError::Writable(_)
-                    | ConfigError::Secret(_)
+                    | ConfigError::Exposed(_)
                     | ConfigError::Absent(_)
                     | ConfigError::Setup { .. })
             );

@@ -15,16 +15,25 @@ use crate::cri::v1::security_profile::ProfileType;
 /// Where `Localhost` seccomp profiles are resolved.
 pub(crate) const SECCOMP_PROFILE_ROOT: &str = "/var/lib/kubelet/seccomp";
 
-pub(super) const APPARMOR_ANNOTATION_PREFIX: &str =
-    "container.apparmor.security.beta.kubernetes.io/";
+/// Annotations that asked for an AppArmor or a seccomp profile before pods had fields for
+/// them.
+const PROFILE_ANNOTATION_PREFIXES: [&str; 3] = [
+    "container.apparmor.security.beta.kubernetes.io/",
+    "container.seccomp.security.alpha.kubernetes.io/",
+    "seccomp.security.alpha.kubernetes.io/",
+];
 const APPARMOR_RUNTIME_DEFAULT: &str = "runtime/default";
-pub(super) const APPARMOR_UNCONFINED: &str = "unconfined";
+const APPARMOR_UNCONFINED: &str = "unconfined";
 const APPARMOR_LOCALHOST_PREFIX: &str = "localhost/";
 
 const SYSCTL_MAX_LENGTH: usize = 253;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SecurityError {
+    #[error(
+        "annotation {0} is not supported: name the profile in securityContext.appArmorProfile or securityContext.seccompProfile"
+    )]
+    ProfileAnnotation(String),
     #[error("container's runAsUser breaks non-root policy (pod: {pod:?}, container: {container})")]
     RunAsUserIsRoot { pod: String, container: String },
     #[error(
@@ -169,6 +178,17 @@ pub(crate) fn validate_sysctl_patterns(patterns: &[String]) -> Result<(), Securi
         .try_for_each(|p| parse_sysctl_pattern(p).map(|_| ()))
 }
 
+/// Turns away a pod that asks for a profile in an annotation: it would run without it.
+pub(super) fn refuse_profile_annotations(pod: &Pod) -> Result<(), SecurityError> {
+    for (key, _) in pod.metadata.annotations.iter().flatten() {
+        let mut prefixes = PROFILE_ANNOTATION_PREFIXES.iter();
+        if prefixes.any(|prefix| key.starts_with(prefix)) {
+            return Err(SecurityError::ProfileAnnotation(key.clone()));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn container_security_context(
     pod: &Pod,
     container: &Container,
@@ -177,6 +197,7 @@ pub(crate) fn container_security_context(
     target_id: Option<&str>,
     seccomp_default: bool,
 ) -> Result<v1::LinuxContainerSecurityContext, SecurityError> {
+    refuse_profile_annotations(pod)?;
     let effective = effective_security_context(pod, container);
     verify_run_as_non_root(pod, container, &effective, image_uid, image_username)?;
     let pod_sc = pod_security_context(pod);
@@ -512,39 +533,14 @@ fn field_seccomp_profile(
     }
 }
 
-/// The container's field, then its legacy annotation, then the pod's field.
-pub(super) fn selected_apparmor_profile(
-    pod: &Pod,
-    container: &Container,
-) -> Option<AppArmorProfile> {
-    if let Some(profile) = container
-        .security_context
-        .as_ref()
-        .and_then(|sc| sc.app_armor_profile.as_ref())
-    {
-        return Some(profile.clone());
-    }
-    let annotation = pod
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(&format!("{APPARMOR_ANNOTATION_PREFIX}{}", container.name)));
-    if let Some(value) = annotation {
-        let profile = |type_: &str, localhost_profile| AppArmorProfile {
-            type_: type_.to_owned(),
-            localhost_profile,
-        };
-        if value == APPARMOR_RUNTIME_DEFAULT {
-            return Some(profile("RuntimeDefault", None));
-        }
-        if value == APPARMOR_UNCONFINED {
-            return Some(profile("Unconfined", None));
-        }
-        if let Some(name) = value.strip_prefix(APPARMOR_LOCALHOST_PREFIX) {
-            return Some(profile("Localhost", Some(name.to_owned())));
-        }
-    }
-    pod_security_context(pod)?.app_armor_profile.clone()
+/// The container's profile, or else the pod's.
+pub(super) fn selected_apparmor_profile<'a>(
+    pod: &'a Pod,
+    container: &'a Container,
+) -> Option<&'a AppArmorProfile> {
+    let own = container.security_context.as_ref();
+    own.and_then(|sc| sc.app_armor_profile.as_ref())
+        .or_else(|| pod_security_context(pod)?.app_armor_profile.as_ref())
 }
 
 /// The profile and its spelling in the legacy string field older runtimes read.
@@ -567,6 +563,7 @@ fn apparmor_profile(
         "Localhost" => {
             let name = profile
                 .localhost_profile
+                .as_ref()
                 .ok_or(SecurityError::AppArmorLocalhostProfileMissing)?;
             Ok((
                 Some(v1::SecurityProfile {
@@ -1317,22 +1314,15 @@ mod tests {
 
     #[test]
     fn apparmor_profile_precedence() {
-        let mut pod = pod_of(
+        let pod = pod_of(
             Some(PodSecurityContext {
                 app_armor_profile: Some(apparmor("Unconfined", None)),
                 ..Default::default()
             }),
             None,
         );
-        pod.metadata.annotations = Some(
-            [(
-                format!("{APPARMOR_ANNOTATION_PREFIX}foo"),
-                "localhost/annotated".to_owned(),
-            )]
-            .into(),
-        );
         let (_, legacy) = apparmor_profile(&pod, first(&pod)).unwrap();
-        assert_eq!(legacy, "localhost/annotated");
+        assert_eq!(legacy, "unconfined");
 
         let own = container(Some(SecurityContext {
             app_armor_profile: Some(apparmor("RuntimeDefault", None)),
@@ -1340,16 +1330,36 @@ mod tests {
         }));
         let (_, legacy) = apparmor_profile(&pod, &own).unwrap();
         assert_eq!(legacy, "runtime/default");
+    }
 
-        pod.metadata.annotations = Some(
-            [(
-                format!("{APPARMOR_ANNOTATION_PREFIX}foo"),
-                "bogus".to_owned(),
-            )]
-            .into(),
-        );
-        let (_, legacy) = apparmor_profile(&pod, first(&pod)).unwrap();
-        assert_eq!(legacy, "unconfined");
+    #[test]
+    fn a_container_of_a_pod_with_a_profile_annotation_is_not_made() {
+        for (key, value) in [
+            (
+                "container.apparmor.security.beta.kubernetes.io/foo",
+                "localhost/strict",
+            ),
+            (
+                "container.apparmor.security.beta.kubernetes.io/other",
+                "unconfined",
+            ),
+            (
+                "container.seccomp.security.alpha.kubernetes.io/foo",
+                "runtime/default",
+            ),
+            (
+                "seccomp.security.alpha.kubernetes.io/pod",
+                "runtime/default",
+            ),
+        ] {
+            let mut pod = pod_of(None, None);
+            pod.metadata.annotations = Some([(key.to_owned(), value.to_owned())].into());
+            let made = container_security_context(&pod, first(&pod), None, "", None, true);
+            assert!(
+                matches!(made, Err(SecurityError::ProfileAnnotation(named)) if named == key),
+                "{key}"
+            );
+        }
     }
 
     #[test]

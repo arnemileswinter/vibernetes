@@ -4,7 +4,7 @@ use std::path::Path;
 
 use k8s_openapi::api::core::v1::{AppArmorProfile, Pod};
 
-use super::security::{APPARMOR_ANNOTATION_PREFIX, APPARMOR_UNCONFINED, selected_apparmor_profile};
+use super::security::selected_apparmor_profile;
 
 /// Whether the kernel enforces AppArmor profiles. `root` is `/` outside tests.
 pub(crate) fn is_enabled(root: &Path) -> bool {
@@ -14,7 +14,7 @@ pub(crate) fn is_enabled(root: &Path) -> bool {
 }
 
 /// The profiles of the pod's containers, and that of the pod itself.
-fn profiles(pod: &Pod) -> Vec<AppArmorProfile> {
+fn profiles(pod: &Pod) -> Vec<&AppArmorProfile> {
     let Some(spec) = pod.spec.as_ref() else {
         return Vec::new();
     };
@@ -25,19 +25,12 @@ fn profiles(pod: &Pod) -> Vec<AppArmorProfile> {
         .flatten()
         .chain(&spec.containers)
         .filter_map(|container| selected_apparmor_profile(pod, container))
-        .chain(own.filter_map(|context| context.app_armor_profile.clone()))
+        .chain(own.filter_map(|context| context.app_armor_profile.as_ref()))
         .chain(ephemeral.filter_map(|container| {
             let context = container.security_context.as_ref()?;
-            context.app_armor_profile.clone()
+            context.app_armor_profile.as_ref()
         }))
         .collect()
-}
-
-fn names_a_profile(pod: &Pod) -> bool {
-    let mut annotations = pod.metadata.annotations.iter().flatten();
-    annotations.any(|(key, value)| {
-        key.starts_with(APPARMOR_ANNOTATION_PREFIX) && value != APPARMOR_UNCONFINED
-    })
 }
 
 /// Turns away a pod whose profiles would not be enforced. A pod that already runs is
@@ -48,13 +41,13 @@ pub(crate) fn admit(pod: &Pod, enabled: bool) -> Result<(), String> {
         return Ok(());
     }
     let profiles = profiles(pod);
-    if !names_a_profile(pod) && profiles.iter().all(|p| p.type_ == "Unconfined") {
+    if profiles.iter().all(|p| p.type_ == "Unconfined") {
         return Ok(());
     }
     if !enabled {
         return Err("Cannot enforce AppArmor: AppArmor is not enabled on the host".to_owned());
     }
-    let nameless = |profile: &AppArmorProfile| {
+    let nameless = |profile: &&AppArmorProfile| {
         let name = profile.localhost_profile.as_deref().unwrap_or_default();
         profile.type_ == "Localhost" && name.trim().is_empty()
     };
@@ -70,35 +63,16 @@ mod tests {
 
     use super::*;
 
-    fn annotated(profile: &str) -> Pod {
-        let key = format!("{APPARMOR_ANNOTATION_PREFIX}test");
-        let annotations = if profile.is_empty() {
-            json!({"foo": "bar"})
-        } else {
-            json!({key: profile})
-        };
-        serde_json::from_value(json!({
-            "metadata": {"annotations": annotations},
-            "spec": {"containers": [{"name": "test"}]},
-        }))
-        .unwrap()
-    }
-
     fn pod(spec: &Value, phase: Option<&str>) -> Pod {
         serde_json::from_value(json!({"spec": spec, "status": {"phase": phase}})).unwrap()
     }
 
     #[test]
     fn a_host_without_apparmor_takes_no_pod_with_a_profile() {
-        assert_eq!(admit(&annotated(""), false), Ok(()));
-        assert_eq!(admit(&annotated("unconfined"), false), Ok(()));
+        let plain = json!({"containers": [{"name": "a"}]});
+        assert_eq!(admit(&pod(&plain, None), false), Ok(()));
         let refused =
             Err("Cannot enforce AppArmor: AppArmor is not enabled on the host".to_owned());
-        assert_eq!(admit(&annotated("runtime/default"), false), refused);
-        assert_eq!(
-            admit(&annotated("localhost/docker-default"), false),
-            refused
-        );
 
         let context = |type_: &str| json!({"appArmorProfile": {"type": type_}});
         for (type_, expected) in [("Unconfined", Ok(())), ("RuntimeDefault", refused)] {
@@ -121,17 +95,19 @@ mod tests {
 
     #[test]
     fn a_host_with_apparmor_takes_profiles_that_have_a_name() {
-        for profile in [
-            "",
-            "runtime/default",
-            "localhost/docker-default",
-            "localhost/foo-container",
-            "localhost//usr/sbin/ntpd",
-        ] {
-            assert_eq!(admit(&annotated(profile), true), Ok(()), "{profile}");
+        let localhost = |name: Option<&str>| {
+            let profile = json!({"type": "Localhost", "localhostProfile": name});
+            pod(
+                &json!({"containers": [
+                    {"name": "a", "securityContext": {"appArmorProfile": profile}}]}),
+                None,
+            )
+        };
+        for name in ["docker-default", "foo-container", "/usr/sbin/ntpd"] {
+            assert_eq!(admit(&localhost(Some(name)), true), Ok(()), "{name}");
         }
-        for profile in ["localhost/", "localhost/ "] {
-            assert!(admit(&annotated(profile), true).is_err(), "{profile}");
+        for name in [None, Some(""), Some(" ")] {
+            assert!(admit(&localhost(name), true).is_err(), "{name:?}");
         }
     }
 

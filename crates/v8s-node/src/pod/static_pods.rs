@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 use v8s_api::schema::{Tables, prune, prune_nulls};
 
 use super::runtime_pod::{is_pod_uid, name, namespace, uid};
+use super::security::refuse_profile_annotations;
 use crate::Clock;
 use crate::events::{EventRecorder, WARNING, pod_reference};
 
@@ -244,6 +245,7 @@ fn static_pod(
     if given.is_empty() {
         return Err("invalid pod: name is needed for the pod".to_owned());
     }
+    refuse_profile_annotations(&pod).map_err(|error| format!("invalid pod: {error}"))?;
     let mut pod_uid = uid(&pod).to_owned();
     if pod_uid.is_empty() {
         let mut hashed = canonical;
@@ -846,6 +848,20 @@ spec:
             "projected: {sources: [{downwardAPI: {items: []}}]}",
         );
         assert!(one(&downward).is_ok());
+    }
+
+    #[test]
+    fn profiles_in_annotations_are_refused() {
+        for key in [
+            "container.apparmor.security.beta.kubernetes.io/main",
+            "container.seccomp.security.alpha.kubernetes.io/main",
+            "seccomp.security.alpha.kubernetes.io/pod",
+        ] {
+            let annotations = format!("name: web\n  annotations: {{{key}: runtime/default}}\n");
+            let text = MANIFEST.replace("name: web\n", &annotations);
+            let error = one(&text).unwrap_err();
+            assert!(error.contains(key), "{error}");
+        }
     }
 
     #[test]

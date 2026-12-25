@@ -5,12 +5,31 @@
 //! calls both for every create, update and delete; handlers call them for connect
 //! requests. One plugin lives in one file named after it.
 
+mod certificate_approval;
+mod certificate_signing;
+mod certificate_subject_restriction;
+mod cluster_trust_bundle_attest;
+mod default_ingress_class;
+mod default_storage_class;
+mod default_toleration_seconds;
+mod limit_ranger;
 mod namespace_lifecycle;
+mod node_restriction;
+mod owner_references_permission_enforcement;
+mod persistent_volume_claim_resize;
+mod pod_topology_labels;
+mod priority;
+mod resource_quota;
+mod runtime_class;
+mod service_account;
+mod storage_object_in_use_protection;
+mod taint_nodes_by_condition;
 #[cfg(test)]
 mod tests;
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use v8s_api::client::DeleteOptions;
 use v8s_api::ident::{
@@ -19,7 +38,26 @@ use v8s_api::ident::{
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
+pub use self::certificate_approval::CertificateApproval;
+pub use self::certificate_signing::CertificateSigning;
+pub use self::certificate_subject_restriction::CertificateSubjectRestriction;
+pub use self::cluster_trust_bundle_attest::ClusterTrustBundleAttest;
+pub use self::default_ingress_class::DefaultIngressClass;
+pub use self::default_storage_class::DefaultStorageClass;
+pub use self::default_toleration_seconds::DefaultTolerationSeconds;
+pub use self::limit_ranger::LimitRanger;
 pub use self::namespace_lifecycle::NamespaceLifecycle;
+pub use self::node_restriction::NodeRestriction;
+pub use self::owner_references_permission_enforcement::OwnerReferencesPermissionEnforcement;
+pub use self::persistent_volume_claim_resize::PersistentVolumeClaimResize;
+pub use self::pod_topology_labels::PodTopologyLabels;
+pub use self::priority::Priority;
+pub use self::resource_quota::{Charge, QuotaEvaluator, ResourceList, ResourceQuota};
+pub use self::runtime_class::RuntimeClass;
+pub use self::service_account::ServiceAccount;
+pub use self::storage_object_in_use_protection::StorageObjectInUseProtection;
+pub use self::taint_nodes_by_condition::TaintNodesByCondition;
+use crate::authz::{Attributes, Authorization, Authorizer};
 use crate::registry::{ListOptions, Registry, UserInfo};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -188,12 +226,65 @@ impl Request<'_> {
     }
 }
 
+/// An access to a resource that a plugin asks the authorizer about.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Access<'a> {
+    pub verb: &'a str,
+    pub group: &'a str,
+    pub version: &'a str,
+    pub resource: &'a str,
+    pub subresource: &'a str,
+    pub namespace: &'a str,
+    pub name: &'a str,
+}
+
+impl Access<'_> {
+    pub(super) fn authorize(&self, authorizer: &dyn Authorizer, user: &UserInfo) -> Authorization {
+        authorizer.authorize(&Attributes {
+            user,
+            verb: self.verb,
+            is_resource_request: true,
+            path: "",
+            namespace: self.namespace,
+            api_group: self.group,
+            api_version: self.version,
+            resource: self.resource,
+            subresource: self.subresource,
+            name: self.name,
+            field_selector: "",
+            label_selector: "",
+        })
+    }
+}
+
+/// Whether the user holds `verb` on the signer, by its name or by its whole domain.
+pub(super) fn allowed_for_signer(
+    authorizer: &dyn Authorizer,
+    user: &UserInfo,
+    verb: &str,
+    signer: &str,
+) -> bool {
+    let domain = format!("{}/*", signer.split('/').next().unwrap_or_default());
+    [signer, &domain].into_iter().any(|name| {
+        Access {
+            verb,
+            group: "certificates.k8s.io",
+            version: "*",
+            resource: "signers",
+            subresource: "",
+            namespace: "",
+            name,
+        }
+        .authorize(authorizer, user)
+        .is_allowed()
+    })
+}
+
 #[derive(Debug, Default)]
 pub struct Outcome {
     /// One entry per `Warning` header.
     pub warnings: Vec<String>,
     pub audit_annotations: Vec<(String, String)>,
-    /// A webhook or policy changed the object: it must be defaulted again, and the
     /// built-in plugins see it once more.
     pub mutated_externally: bool,
     /// Set while the mutating plugins run a second time.
@@ -277,6 +368,12 @@ impl Step {
     }
 }
 
+/// What the built-in plugins need from the rest of the server.
+pub struct Dependencies {
+    pub authorizer: Arc<dyn Authorizer>,
+    pub quota: Arc<dyn QuotaEvaluator>,
+}
+
 pub struct Chain {
     steps: Vec<Step>,
 }
@@ -285,6 +382,36 @@ impl Chain {
     #[must_use]
     pub fn new(steps: Vec<Step>) -> Self {
         Self { steps }
+    }
+
+    /// The built-in plugins in the order upstream runs them. The mutating phase and
+    /// the validating phase both walk this order.
+    #[must_use]
+    pub fn standard(dependencies: Dependencies) -> Self {
+        let Dependencies { authorizer, quota } = dependencies;
+        Self::new(vec![
+            Step::sync(NamespaceLifecycle),
+            Step::sync(LimitRanger),
+            Step::sync(ServiceAccount),
+            Step::sync(NodeRestriction::new(Arc::clone(&authorizer))),
+            Step::sync(TaintNodesByCondition),
+            Step::sync(Priority),
+            Step::sync(DefaultTolerationSeconds),
+            Step::sync(DefaultStorageClass),
+            Step::sync(StorageObjectInUseProtection),
+            Step::sync(OwnerReferencesPermissionEnforcement::new(Arc::clone(
+                &authorizer,
+            ))),
+            Step::sync(PersistentVolumeClaimResize),
+            Step::sync(RuntimeClass),
+            Step::sync(CertificateApproval::new(Arc::clone(&authorizer))),
+            Step::sync(CertificateSigning::new(Arc::clone(&authorizer))),
+            Step::sync(ClusterTrustBundleAttest::new(Arc::clone(&authorizer))),
+            Step::sync(CertificateSubjectRestriction),
+            Step::sync(DefaultIngressClass),
+            Step::sync(PodTopologyLabels),
+            Step::asynchronous(ResourceQuota::new(quota)),
+        ])
     }
 
     /// The names of the plugins in the order they run.
@@ -307,7 +434,6 @@ impl Chain {
         Ok(())
     }
 
-    /// Runs the mutating phase. When a webhook or policy changed the object, every
     /// plugin runs once more so that none decides on an object it has not seen.
     ///
     /// # Errors

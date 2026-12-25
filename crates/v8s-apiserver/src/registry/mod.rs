@@ -36,6 +36,7 @@ pub use self::bootstrap::BootstrapError;
 pub use self::convert::{Conversion, ConvertFuture, Target};
 pub use self::delete::Deleted;
 pub use self::list::{List, ListOptions, inconsistent_continue};
+pub(crate) use self::objectmeta::generate_name;
 pub use self::resource::{Catalog, ResourceInfo, StorageClass, StrategyRef};
 pub use self::rules::RegistryAuthorizer;
 pub use self::watch::{Watch, WatchEvent};

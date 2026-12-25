@@ -11,7 +11,9 @@ pub(crate) const FILE_NAME: &str = "10-vibernetes.conflist";
 const NETWORK_NAME: &str = "vibernetes";
 
 /// The CNI network of this node: every pod gets a routed point-to-point link and an address
-/// from the node's pod CIDR. The runtime adds the loopback interface itself.
+/// from the node's pod CIDR. The runtime adds the loopback interface itself, and hands the
+/// limits of the `kubernetes.io/ingress-bandwidth` and `egress-bandwidth` annotations to the
+/// `bandwidth` plugin.
 pub(crate) struct Conflist<'a> {
     pub pod_cidrs: &'a [Cidr],
     pub cluster_cidrs: &'a [Cidr],
@@ -54,6 +56,9 @@ impl Conflist<'_> {
                     "ranges": ranges,
                     "routes": routes,
                 },
+            }, {
+                "type": "bandwidth",
+                "capabilities": { "bandwidth": true },
             }],
         });
         let mut text = serde_json::to_string_pretty(&document).unwrap_or_default();
@@ -134,6 +139,12 @@ mod tests {
       },
       "mtu": 1440,
       "type": "ptp"
+    },
+    {
+      "capabilities": {
+        "bandwidth": true
+      },
+      "type": "bandwidth"
     }
   ]
 }

@@ -230,7 +230,7 @@ in
             m.succeed(f"{info} | jq -e '.config.containerd.runtimes.crun.options.SystemdCgroup'")
             m.succeed(f"{info} | jq -e '.config.cni.confDir == \"/var/lib/vibernetes/cni/net.d\"'")
             m.succeed("test -d /var/lib/vibernetes/cni/net.d")
-            for plugin in ("ptp", "host-local", "loopback", "portmap"):
+            for plugin in ("ptp", "host-local", "loopback", "bandwidth"):
                 m.succeed(f"test -x ${pkgs.cni-plugins}/bin/{plugin}")
 
   ''

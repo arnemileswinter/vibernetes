@@ -239,6 +239,21 @@ on server "ip link set v8s-wg down; ip link set v8s-wg up"
 mesh server | grep -o 'test result.*'
 in_pod server ping -c 2 -W 2 "$pod_ip_agent" | tail -n 2 | head -n 1
 
+step "bandwidth annotations"
+on agent sh -s <<SH
+set -eu
+jq '.metadata.name = "limited" | .metadata.uid = "limited-agent"
+  | .annotations = { "kubernetes.io/ingress-bandwidth": "10M", "kubernetes.io/egress-bandwidth": "20M" }' \
+  $work/pod.json >$work/limited.json
+pod=\$(crictl -t 60s runp $work/limited.json)
+tc qdisc show | grep -q 'tbf .*rate 10Mbit' || { echo "traffic to the pod is not limited" >&2; exit 1; }
+tc qdisc show | grep -q 'dev bwp.* rate 20Mbit' || { echo "traffic from the pod is not limited" >&2; exit 1; }
+crictl stopp "\$pod" >/dev/null
+crictl rmp "\$pod" >/dev/null
+! ip -o link show | grep -q ': bwp' || { echo "the pod left its shaping device behind" >&2; exit 1; }
+SH
+echo "both directions are limited"
+
 step "node to pod on the other node"
 on server "ping -c 2 -W 2 $pod_ip_agent" | tail -n 2
 on server "ip route get $pod_ip_agent" | grep -q "dev v8s-wg src 10.142.2.1"

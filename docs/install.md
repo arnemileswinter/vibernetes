@@ -19,10 +19,10 @@ Every machine, server or agent, runs a node unless the server has
 | Architecture | x86-64 (baseline, no x86-64-v2) or aarch64 |
 | Service manager | systemd. The unit needs `Delegate=true` and `KillMode=process`; the agent calls `systemctl is-system-running` when it stops |
 | cgroups | cgroup v2 at `/sys/fs/cgroup`, systemd cgroup driver in the runtime (`SystemdCgroup = true`) |
-| Kernel modules | `overlay`, `nf_tables`, `nf_conntrack`, `nf_nat`, `wireguard`, `veth` |
+| Kernel modules | `overlay`, `nf_tables`, `nf_conntrack`, `nf_nat`, `wireguard`, `veth`; for pods with bandwidth annotations also `ifb`, `sch_tbf`, `sch_ingress`, `cls_u32` and `act_mirred`, which the kernel loads on demand |
 | sysctl | `net.ipv4.ip_forward=1`, `vm.overcommit_memory=1` |
 | Container runtime | containerd serving CRI `runtime.v1` on `/run/containerd/containerd.sock` (`--cri-socket` names another path), with crun as the OCI runtime |
-| CNI plugins | `ptp` and `host-local` (the configuration the agent writes, CNI spec 1.0.0) and `loopback` (containerd), in the directory containerd's `bin_dirs` names |
+| CNI plugins | `ptp`, `host-local` and `bandwidth` (the configuration the agent writes, CNI spec 1.0.0) and `loopback` (containerd), in the directory containerd's `bin_dirs` names |
 | On `PATH` of the unit | `nft` (nftables), `mount` (util-linux), `systemctl` |
 | User | root |
 

@@ -557,8 +557,6 @@ fn revisions() {
         rs("d", 0, 0),
     ];
     assert_eq!(max_revision(&sets), 7);
-    assert_eq!(last_revision(&sets), 3);
-    assert_eq!(last_revision(&sets[..1]), 0);
     assert_eq!(max_revision(&[]), 0);
     assert_eq!(sets[2].revision(), None);
     assert_eq!(sets[3].revision(), Some(0));
@@ -580,7 +578,6 @@ fn new_replica_set_annotations() {
         ("team", "blue"),
         ("kubectl.kubernetes.io/last-applied-configuration", "{}"),
         (REVISION_ANNOTATION, "5"),
-        (ROLLBACK_TO_ANNOTATION, "2"),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value.to_owned()))
@@ -643,26 +640,6 @@ fn revision_history_is_cut_from_the_front() {
             "{history} + {current} in {limit}"
         );
     }
-}
-
-#[test]
-fn rollback_takes_the_sets_annotations_but_keeps_rollout_state() {
-    let pairs = |pairs: &[(&str, &str)]| -> Annotations {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect()
-    };
-    let d = pairs(&[("team", "blue"), ("gone", "x"), (REVISION_ANNOTATION, "5")]);
-    let set = pairs(&[
-        ("team", "red"),
-        (REVISION_ANNOTATION, "2"),
-        (DESIRED_REPLICAS_ANNOTATION, "3"),
-    ]);
-    assert_eq!(
-        rollback_annotations(&d, &set),
-        pairs(&[("team", "red"), (REVISION_ANNOTATION, "5")])
-    );
 }
 
 #[test]
@@ -1363,60 +1340,6 @@ async fn going_back_to_an_old_template_reuses_its_replica_set() {
     assert_eq!(reused.annotations[REVISION_HISTORY_ANNOTATION], "1");
     assert_eq!(reused.spec.replicas, 1);
     assert_eq!(view(&h).await.annotations[REVISION_ANNOTATION], "3");
-    h.stop().await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_rollback_annotation_restores_a_revision() {
-    let h = start();
-    h.create(&DEPLOYMENTS, "ns", &web(1)).await;
-    h.run_until("ns", || complete(&h)).await;
-    h.patch(&DEPLOYMENTS, "ns", "web", &image("2")).await;
-    h.settle().await;
-    h.run_until("ns", || complete(&h)).await;
-
-    let rollback = |to: &str| json!({"metadata": {"annotations": {ROLLBACK_TO_ANNOTATION: to}}});
-    h.patch(&DEPLOYMENTS, "ns", "web", &rollback("0")).await;
-    h.settle().await;
-    h.run_until("ns", || complete(&h)).await;
-    let d = view(&h).await;
-    assert_eq!(
-        d.spec.template["spec"]["containers"][0]["image"],
-        "registry.example/app:1"
-    );
-    assert!(
-        d.spec.template["metadata"]["labels"]
-            .get(POD_TEMPLATE_HASH_LABEL)
-            .is_none()
-    );
-    assert!(!d.annotations.contains_key(ROLLBACK_TO_ANNOTATION));
-    assert_eq!(d.annotations[REVISION_ANNOTATION], "3");
-    assert_eq!(d.annotations["team"], "blue");
-
-    h.patch(&DEPLOYMENTS, "ns", "web", &rollback("7")).await;
-    h.settle().await;
-    h.patch(&DEPLOYMENTS, "ns", "web", &rollback("3")).await;
-    h.settle().await;
-    let d = view(&h).await;
-    assert!(!d.annotations.contains_key(ROLLBACK_TO_ANNOTATION));
-    let events = h.events().await;
-    let reasons: Vec<&str> = events
-        .iter()
-        .map(|(reason, _)| reason.as_str())
-        .filter(|reason| reason.starts_with("DeploymentRollback"))
-        .collect();
-    assert_eq!(
-        reasons,
-        [
-            "DeploymentRollback",
-            "DeploymentRollbackRevisionNotFound",
-            "DeploymentRollbackTemplateUnchanged"
-        ]
-    );
-    assert!(events.contains(&(
-        "DeploymentRollback".into(),
-        "Rolled back deployment \"web\" to revision 1".into()
-    )));
     h.stop().await;
 }
 

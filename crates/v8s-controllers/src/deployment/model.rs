@@ -17,20 +17,18 @@ pub(super) const REVISION_ANNOTATION: &str = "deployment.kubernetes.io/revision"
 pub(super) const REVISION_HISTORY_ANNOTATION: &str = "deployment.kubernetes.io/revision-history";
 pub(super) const DESIRED_REPLICAS_ANNOTATION: &str = "deployment.kubernetes.io/desired-replicas";
 pub(super) const MAX_REPLICAS_ANNOTATION: &str = "deployment.kubernetes.io/max-replicas";
-pub(super) const ROLLBACK_TO_ANNOTATION: &str = "deprecated.deployment.rollback.to";
 pub(super) const POD_TEMPLATE_HASH_LABEL: &str = "pod-template-hash";
 /// The most characters the revision history annotation of a ReplicaSet may hold.
 pub(super) const REVISION_HISTORY_LIMIT_CHARS: usize = 2000;
 
 /// Annotations that describe one object's rollout state and are never copied between a
 /// Deployment and its ReplicaSets.
-const ANNOTATIONS_NOT_COPIED: [&str; 9] = [
+const ANNOTATIONS_NOT_COPIED: [&str; 8] = [
     "kubectl.kubernetes.io/last-applied-configuration",
     REVISION_ANNOTATION,
     REVISION_HISTORY_ANNOTATION,
     DESIRED_REPLICAS_ANNOTATION,
     MAX_REPLICAS_ANNOTATION,
-    ROLLBACK_TO_ANNOTATION,
     "scheduling.kubernetes.io/workload-name",
     "scheduling.kubernetes.io/group-template-name",
     "scheduling.kubernetes.io/parent-composite-pod-group",
@@ -206,15 +204,6 @@ impl Deployment {
         self.spec
             .revision_history_limit
             .filter(|limit| *limit != i32::MAX)
-    }
-
-    /// The revision a rollback was asked for through the legacy annotation; 0 means the
-    /// previous one.
-    pub(super) fn rollback_to(&self) -> Option<i64> {
-        self.annotations
-            .get(ROLLBACK_TO_ANNOTATION)
-            .filter(|revision| !revision.is_empty())
-            .and_then(|revision| revision.parse().ok())
     }
 
     fn fenceposts(&self) -> (i32, i32) {
@@ -464,20 +453,6 @@ pub(super) fn max_revision(sets: &[ReplicaSet]) -> i64 {
         .max(0)
 }
 
-/// The second highest revision: the one before the current.
-pub(super) fn last_revision<'a>(sets: impl IntoIterator<Item = &'a ReplicaSet>) -> i64 {
-    let (mut max, mut second) = (0, 0);
-    for revision in sets.into_iter().filter_map(ReplicaSet::revision) {
-        if revision >= max {
-            second = max;
-            max = revision;
-        } else if revision > second {
-            second = revision;
-        }
-    }
-    second
-}
-
 pub(super) fn spec_replicas<'a>(sets: impl IntoIterator<Item = &'a ReplicaSet>) -> i32 {
     sets.into_iter()
         .map(|set| set.spec.replicas)
@@ -596,18 +571,6 @@ pub(super) fn set_new_replica_set_annotations(
         changed = true;
     }
     changed
-}
-
-/// The Deployment's annotations after a rollback to `set`: its own rollout annotations
-/// kept, everything else taken from the ReplicaSet.
-pub(super) fn rollback_annotations(deployment: &Annotations, set: &Annotations) -> Annotations {
-    let skipped = |key: &String| ANNOTATIONS_NOT_COPIED.contains(&key.as_str());
-    deployment
-        .iter()
-        .filter(|(key, _)| skipped(key))
-        .chain(set.iter().filter(|(key, _)| !skipped(key)))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect()
 }
 
 /// The one ReplicaSet to scale when the Deployment is not in the middle of a rollout: the

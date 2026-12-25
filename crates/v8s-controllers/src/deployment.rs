@@ -17,10 +17,9 @@ use v8s_api::meta::ObjectMeta;
 
 use self::model::{
     Deployment, POD_TEMPLATE_HASH_LABEL, REVISION_ANNOTATION, REVISION_HISTORY_LIMIT_CHARS,
-    ROLLBACK_TO_ANNOTATION, ReplicaSet, actual_replicas, available_replicas, by_revision,
-    cleanup_unhealthy_replicas, equal_ignore_hash, find_new_replica_set, find_old_replica_sets,
-    is_scaling_event, last_revision, max_revision, max_scale_down, new_set_new_replicas,
-    replica_set_name, replicas_annotations_need_update, rollback_annotations,
+    ReplicaSet, actual_replicas, available_replicas, by_revision, cleanup_unhealthy_replicas,
+    equal_ignore_hash, find_new_replica_set, find_old_replica_sets, is_scaling_event, max_revision,
+    max_scale_down, new_set_new_replicas, replica_set_name, replicas_annotations_need_update,
     scale_down_old_replica_sets, scale_plan, set_new_replica_set_annotations,
     set_replicas_annotations, spec_replicas,
 };
@@ -278,9 +277,6 @@ impl Sync<'_> {
         self.check_paused_conditions().await?;
         if self.d.spec.paused {
             return self.sync_scale(&sets).await;
-        }
-        if self.d.rollback_to().is_some() {
-            return self.rollback(&sets).await;
         }
         let (new, old) = self.all_replica_sets(&sets, false).await?;
         let all: Vec<&ReplicaSet> = old.iter().chain(&new).collect();
@@ -564,7 +560,7 @@ impl Sync<'_> {
     async fn sync_scale(&mut self, sets: &[ReplicaSet]) -> Result<(), Error> {
         let (new, old) = self.all_replica_sets(sets, false).await?;
         self.scale(new.as_ref(), &old).await?;
-        if self.d.spec.paused && self.d.rollback_to().is_none() {
+        if self.d.spec.paused {
             self.cleanup(&old).await?;
         }
         self.sync_deployment_status(&old, new.as_ref()).await
@@ -807,78 +803,6 @@ impl Sync<'_> {
             new_condition(PROGRESSING, "Unknown", reason, message, now),
         );
         self.write_status().await
-    }
-
-    /// The legacy rollback: put the template of the wanted revision back into the
-    /// Deployment and let the rollout do the rest.
-    async fn rollback(&mut self, sets: &[ReplicaSet]) -> Result<(), Error> {
-        let (new, old) = self.all_replica_sets(sets, true).await?;
-        let all: Vec<&ReplicaSet> = old.iter().chain(&new).collect();
-        let mut revision = self.d.rollback_to().unwrap_or(0);
-        if revision == 0 {
-            revision = last_revision(all.iter().copied());
-            if revision == 0 {
-                self.event(
-                    EventType::Warning,
-                    "DeploymentRollbackRevisionNotFound",
-                    "Unable to find last revision.",
-                );
-                return self.update_and_clear_rollback(None).await;
-            }
-        }
-        let Some(target) = all.iter().find(|set| set.revision() == Some(revision)) else {
-            self.event(
-                EventType::Warning,
-                "DeploymentRollbackRevisionNotFound",
-                "Unable to find the revision to rollback to.",
-            );
-            return self.update_and_clear_rollback(None).await;
-        };
-        if equal_ignore_hash(&self.d.spec.template, &target.spec.template) {
-            self.event(
-                EventType::Warning,
-                "DeploymentRollbackTemplateUnchanged",
-                format!(
-                    "The rollback revision contains the same template as current deployment \"{}\"",
-                    self.d.name
-                ),
-            );
-            return self.update_and_clear_rollback(None).await;
-        }
-        self.update_and_clear_rollback(Some(target)).await?;
-        self.event(
-            EventType::Normal,
-            "DeploymentRollback",
-            format!(
-                "Rolled back deployment \"{}\" to revision {revision}",
-                self.d.name
-            ),
-        );
-        Ok(())
-    }
-
-    async fn update_and_clear_rollback(&mut self, to: Option<&ReplicaSet>) -> Result<(), Error> {
-        let mut body: Value = self.object.decode()?;
-        let mut annotations = self.d.annotations.clone();
-        if let Some(set) = to {
-            let mut template = set.spec.template.clone();
-            if let Some(Value::Object(labels)) = template.pointer_mut("/metadata/labels") {
-                labels.remove(POD_TEMPLATE_HASH_LABEL);
-            }
-            body["spec"]["template"] = template;
-            annotations = rollback_annotations(&annotations, &set.annotations);
-        }
-        annotations.remove(ROLLBACK_TO_ANNOTATION);
-        body["metadata"]["annotations"] = json!(annotations);
-        self.object = self
-            .client()
-            .update(
-                &owner(&self.object.meta).target(),
-                Bytes::from(body.to_string()),
-                &WriteOptions::default(),
-            )
-            .await?;
-        Ok(())
     }
 }
 

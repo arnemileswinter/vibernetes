@@ -26,8 +26,10 @@ const MAX_UNDECIDED: usize = 256;
 /// seconds, and that must not hold up the others with its token: a new request takes the
 /// place of the oldest denied one.
 const MAX_REQUESTS: usize = 8192;
-/// Denied requests deleted at most with one new one.
+/// Denied requests deleted at most with one new one, and the bytes after which no other
+/// one is added: all of them have to fit into the transaction of the new one.
 const DELETED_AT_ONCE: usize = 64;
+const DELETED_BYTES: usize = 512 << 10;
 const LEGACY_UNKNOWN_SIGNER: &str = "kubernetes.io/legacy-unknown";
 const APPROVED: &str = "Approved";
 const DENIED: &str = "Denied";
@@ -466,7 +468,8 @@ struct FiledCondition<'a> {
 struct Requests {
     all: usize,
     undecided: usize,
-    /// Those that were denied and that nobody waits for: when each was made, and its key.
+    /// Those that were denied and that no finalizer holds: the revision each was made at,
+    /// and its key.
     denied: Vec<(u64, Bytes)>,
 }
 
@@ -686,11 +689,16 @@ impl Strategy for CertificateSigningRequest {
         if object.is_none() || old.is_some() {
             return Ok(effects);
         }
+        let mut bytes = 0;
         for key in Requests::of_requester(ctx)?.superseded() {
+            if bytes > DELETED_BYTES {
+                break;
+            }
             let Some(current) = ctx.registry.store().get(&key) else {
                 continue;
             };
             let last = encode(&parse_stored(&current.bytes)?)?;
+            bytes += last.bytes.len();
             effects.ops.push(Op::Delete {
                 key,
                 last: Some(last.bytes),

@@ -88,12 +88,21 @@ pub(super) async fn admit(
         turned_away("the id it chose is a member's");
         return None;
     }
+    let now = unix(SystemTime::now());
+    let record = admitted(node);
+    let pin = hex(&key.0);
+    if let Some(held) = admitting.store.get(&record)
+        && expiry(&held.bytes) > now
+        && held.bytes.split(|byte| *byte == b' ').nth(1) != Some(pin.as_bytes())
+    {
+        turned_away("the id it chose is that of another server that is joining");
+        return None;
+    }
     let from = dir.to_owned();
     let Ok(Ok(files)) = tokio::task::spawn_blocking(move || shared_files(&from)).await else {
         tracing::warn!("cannot read what a joining server needs");
         return None;
     };
-    let now = unix(SystemTime::now());
     let until = now + i64::try_from(net::ADMISSION.as_secs()).unwrap_or(i64::MAX);
     let earlier = admitting.store.range(Range {
         prefix: ADMITTED,
@@ -101,7 +110,6 @@ pub(super) async fn admit(
         revision: None,
         limit: 0,
     });
-    let record = admitted(node);
     let mut ops: Vec<Op> = earlier
         .ok()?
         .items
@@ -116,7 +124,7 @@ pub(super) async fn admit(
         .collect();
     ops.push(Op::Put {
         key: record,
-        value: format!("{until} {} {cluster:016x}", hex(&key.0)).into(),
+        value: format!("{until} {pin} {cluster:016x}").into(),
         revision_at: None,
         expect: Expect::Any,
         ttl: None,

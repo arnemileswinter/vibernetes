@@ -353,3 +353,62 @@ async fn servers_declared_with_one_standing_token_let_each_other_in() {
         member.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_whose_hour_is_over_is_let_in_again_with_a_new_token() {
+    let (one, two) = (Dir::new("hour-one"), Dir::new("hour-two"));
+    std::fs::create_dir_all(one.0.join("pki")).unwrap();
+    std::fs::write(one.0.join("sealing.key"), [7; 32]).unwrap();
+    let first = settings(&one.0, Mode::Init);
+    let founder = start(&first).await;
+    founder.settled().await;
+    let token = two.0.join("token");
+    let new_token = async || {
+        let asked = one.0.clone();
+        let made = tokio::task::spawn_blocking(move || member::ask(&asked, "token"));
+        std::fs::write(&token, made.await.unwrap().unwrap()).unwrap();
+    };
+    new_token().await;
+    let second = settings(
+        &two.0,
+        Mode::Join {
+            seed: first.advertise.to_string(),
+            token: token.clone(),
+        },
+    );
+    drop(member::prepare(&second, SystemTime::now()).await.unwrap());
+
+    // It stops there, and comes back when what let it in has ended.
+    let admitted = v8s_store::Range {
+        prefix: b"vibernetes/join/admitted/",
+        ..tokens()
+    };
+    let let_in = founder.store.range(admitted).unwrap().items;
+    assert_eq!(let_in.len(), 1);
+    let record = let_in[0].key.clone();
+    let ended = Op::Put {
+        key: record.clone(),
+        value: Bytes::from_static(b"1 00"),
+        revision_at: None,
+        expect: Expect::Any,
+        ttl: None,
+    };
+    founder.store.commit(vec![ended]).await.unwrap();
+    let joining = std::fs::File::options()
+        .write(true)
+        .open(two.0.join("joining"))
+        .unwrap();
+    let long_ago = SystemTime::now() - Duration::from_secs(2 * 3600);
+    joining.set_modified(long_ago).unwrap();
+    new_token().await;
+    assert_eq!(founder.store.range(tokens()).unwrap().items.len(), 1);
+
+    // As the server it was, with the new token.
+    let joined = start(&second).await;
+    votes(&joined).await;
+    let id = format!("{:016x}", joined.node.status().await.unwrap().id);
+    assert!(record.ends_with(id.as_bytes()));
+    assert!(founder.store.range(tokens()).unwrap().items.is_empty());
+    joined.shutdown().await;
+    founder.shutdown().await;
+}

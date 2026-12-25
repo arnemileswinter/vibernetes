@@ -512,9 +512,12 @@ key of the cluster:
   it anew from an empty data directory.
 - A server that has joined is a member by its data directory: later starts
   need neither `--cluster-init` nor `--join`, and repeating them does no harm.
-- A joining server that is not a voting member within an hour logs
-  `not a voting member yet; trying again` with the last answer it got, and goes
-  on trying.
+- A joining server that is not a voting member yet logs
+  `not a voting member yet; trying again` with the reason every five minutes
+  and goes on. A token lets it ask for an hour. After that it reads
+  `--join-token-file` again and asks to be let in anew under the id it has: a
+  standing token suffices, a one-time token has to be replaced in the file with
+  a new one, which the log says. No restart is needed.
 - Each server needs its own `--node-ip`; the address is recorded in the member
   list.
 - Starting `--cluster-init` on the data directory of a running single server is

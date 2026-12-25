@@ -54,7 +54,9 @@ use crate::panics::critical;
 use crate::supervise;
 use crate::{forward, replica};
 
+mod newcomer;
 pub mod standing;
+use newcomer::Newcomer;
 use standing::Standing;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -81,8 +83,6 @@ const AUTHORITY_YEARS: i64 = 10;
 const CERTIFICATE_DAYS: i64 = 365;
 const CONTROL: &str = "control/members.sock";
 const CONTROL_REQUEST: u64 = 64;
-const JOIN_PATIENCE: Duration = Duration::from_secs(3600);
-const JOIN_PAUSE: Duration = Duration::from_secs(10);
 /// How long a join token lets a server in; it does so once.
 const TOKEN_LIFE: Duration = Duration::from_secs(3600);
 
@@ -767,6 +767,18 @@ async fn admit(dir: &Path, cluster: u64, admitting: &Admission, request: &[u8]) 
         turned_away("the id it chose is a member's");
         return None;
     }
+    // What let the same server in earlier and has ended does not stand in its way.
+    if let Some(ended) = admitting.store.get(&admitted(node))
+        && expiry(&ended.bytes) <= now
+    {
+        let forget = Op::Delete {
+            key: admitted(node),
+            last: None,
+            revision_at: None,
+            expect: Expect::ModRevision(ended.mod_revision),
+        };
+        admitting.store.commit(vec![forget]).await.ok()?;
+    }
     let from = dir.to_owned();
     let Ok(Ok(files)) = tokio::task::spawn_blocking(move || shared_files(&from)).await else {
         warn!("cannot read what a joining server needs");
@@ -1196,23 +1208,23 @@ impl Member {
             }
         })));
         if let Some(seed) = seed {
-            let id = identity.node;
-            let joining = settings.dir.join(JOINING);
-            let told = settings.dir.join(KNOWN);
-            let joining = Arc::new((net.clone(), advertise, [seed], joining, told));
+            let newcomer = Arc::new(Newcomer {
+                dir: settings.dir.clone(),
+                identity,
+                key: own,
+                advertise,
+                seed,
+                token: match &settings.mode {
+                    Mode::Join { token, .. } => Some(token.clone()),
+                    Mode::Init | Mode::Resume => settings.standing_token.clone(),
+                },
+                node: node.clone(),
+                net: net.clone(),
+            });
             tasks.push(supervise::restartable("join", move || {
-                let joining = joining.clone();
+                let newcomer = newcomer.clone();
                 async move {
-                    let (net, advertise, seeds, joining, told) = &*joining;
-                    while let Err(error) =
-                        cluster::join(&**net, id, advertise, own, seeds, JOIN_PATIENCE).await
-                    {
-                        warn!(%error, "not a voting member yet; trying again");
-                        tokio::time::sleep(JOIN_PAUSE).await;
-                    }
-                    let _ = std::fs::remove_file(joining);
-                    let _ = std::fs::remove_file(told);
-                    info!("joined the cluster as a voting member");
+                    newcomer.become_voter().await;
                     std::future::pending::<()>().await;
                 }
             }));

@@ -100,6 +100,7 @@ async fn server_with(config: Config) -> Server {
         discovery: Discovery::builtin(&address.to_string()),
         openapi: OpenApi::new(),
         health: HealthChecks::default(),
+        aggregator: None,
         encodings: Encodings::default(),
         openid: OpenIdMetadata::new(
             &issuer,

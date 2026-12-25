@@ -30,6 +30,8 @@ use self::negotiate::{JSON, Output, PROTOBUF, Transform, YAML};
 use self::options::Query;
 pub use self::protobuf::Encodings;
 use self::table::{IncludeObject, ListMeta};
+use crate::aggregator::Aggregator;
+use crate::aggregator::proxy::{Backend, Requester, Route};
 use crate::audit::{self, AuditLog, Stage};
 use crate::authn::{
     Chain, Credentials, JWKS_CONTENT_TYPE, JWKS_PATH, OPENID_CONFIGURATION_PATH, OpenIdMetadata,
@@ -63,6 +65,8 @@ pub struct Api {
     pub health: HealthChecks,
     /// The issuer documents of service account tokens.
     pub openid: OpenIdMetadata,
+    /// Routes the group versions of extension API servers to them.
+    pub aggregator: Option<Arc<Aggregator>>,
     /// The protobuf encodings shared between responses.
     pub encodings: Encodings,
     /// Connections into the cluster; without it logs, exec, attach, port forwarding
@@ -399,7 +403,10 @@ impl Api {
             };
             return Ok(response(code, TEXT, full(health.body)));
         }
-        if let Some(found) = self.discovery.respond(path, &parts.headers) {
+        if let Some(found) =
+            self.discovery
+                .respond(path, &parts.headers, self.aggregator.as_deref())
+        {
             return Ok(found);
         }
         if let Some(found) = self.openapi.respond(path, query, &parts.headers) {
@@ -610,31 +617,30 @@ impl Handler for Api {
 
         let attributes = Attributes::new(&user, &info);
         let authorization = self.authorizer.authorize(&attributes);
-        let result = if authorization.is_allowed() {
-            if info.is_resource_request {
-                match &self.streaming {
-                    Some(streaming) if Streaming::serves(&info) => {
-                        let connection = connection.clone();
-                        streaming
-                            .connect(&parts, body, &info, &user, &*self.authorizer, connection)
-                            .await
-                    }
-                    _ => self.resource(&parts, body, &info, &user).await,
-                }
-            } else {
-                self.non_resource(&parts)
-            }
-        } else {
+        let remote = self.remote(parts.uri.path());
+        let (parts, result) = if !authorization.is_allowed() {
             let resource = if info.is_resource_request {
                 GroupResource::new(info.api_group.as_str(), info.resource.as_str())
             } else {
                 GroupResource::new("", "")
             };
-            Err(Status::forbidden(
-                &resource,
-                &info.name,
-                forbidden_message(&attributes, &authorization.reason),
-            ))
+            let message = forbidden_message(&attributes, &authorization.reason);
+            let refused = Status::forbidden(&resource, &info.name, message);
+            (parts, Err(refused))
+        } else if let Some((aggregator, backend)) = remote {
+            // The request goes on as it came; what the audit record needs stays here.
+            let (mut kept, ()) = Request::new(()).into_parts();
+            kept.method = parts.method.clone();
+            kept.uri = parts.uri.clone();
+            kept.headers = parts.headers.clone();
+            let request = Request::from_parts(parts, body);
+            let requester = Requester::from(&user);
+            let proxy = aggregator.proxy();
+            let response = proxy.proxy(request, requester, &backend, connection.clone());
+            (kept, Ok(response.await))
+        } else {
+            let result = self.local(&parts, body, &info, &user, &connection).await;
+            (parts, result)
         };
         let response = result.unwrap_or_else(|status| error(&status));
         self.record(
@@ -646,5 +652,41 @@ impl Handler for Api {
             response.status(),
         );
         response
+    }
+}
+
+impl Api {
+    /// The extension API server that serves `path`, if one does.
+    fn remote(&self, path: &str) -> Option<(&Aggregator, Arc<Backend>)> {
+        let aggregator = self.aggregator.as_deref()?;
+        let mut segments = path.strip_prefix("/apis/")?.split('/');
+        let (group, version) = (segments.next()?, segments.next()?);
+        match aggregator.proxy().route(group, version)? {
+            Route::Remote(backend) => Some((aggregator, backend)),
+            Route::Local => None,
+        }
+    }
+
+    /// Answers a request this server serves itself.
+    async fn local(
+        &self,
+        parts: &Parts,
+        body: Incoming,
+        info: &RequestInfo,
+        user: &UserInfo,
+        connection: &Arc<ConnectionInfo>,
+    ) -> Result<Response<Body>, Status> {
+        if !info.is_resource_request {
+            return self.non_resource(parts);
+        }
+        match &self.streaming {
+            Some(streaming) if Streaming::serves(info) => {
+                let connection = connection.clone();
+                streaming
+                    .connect(parts, body, info, user, &*self.authorizer, connection)
+                    .await
+            }
+            _ => self.resource(parts, body, info, user).await,
+        }
     }
 }

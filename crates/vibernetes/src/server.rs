@@ -10,6 +10,9 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tracing::{info, warn};
+use v8s_apiserver::aggregator::Aggregator;
+use v8s_apiserver::aggregator::authentication::{self, AuthenticationInfo};
+use v8s_apiserver::aggregator::egress::EndpointResolver;
 use v8s_apiserver::audit::{AuditConfig, AuditLog};
 use v8s_apiserver::authn::{
     BearerToken, BootstrapTokenAuthenticator, Chain, JWKS_PATH, OpenIdMetadata, RequestHeader,
@@ -236,9 +239,20 @@ async fn run(options: Options) -> Result<(), Error> {
         issuer: TokenIssuer::new(issuer.clone(), pki.service_account_signing_key()),
     });
     let front_proxy = RequestHeaderConfig::new(vec![FRONT_PROXY_CLIENT.to_owned()]);
+    let shared = Arc::new(registry.clone());
+    let aggregator = Arc::new(Aggregator::new(
+        shared.clone(),
+        Arc::new(EndpointResolver::new(shared)),
+        pki.issue_front_proxy_client(now)?,
+    ));
+    authentication::reconcile(
+        &registry,
+        &AuthenticationInfo::new(&pki, front_proxy.clone()),
+    )
+    .await?;
     let api = Arc::new(Api {
         authenticator: Chain::new(vec![
-            Box::new(RequestHeader::new(front_proxy)),
+            Box::new(RequestHeader::new(front_proxy.clone())),
             Box::new(X509),
             Box::new(BearerToken::new(token_authenticators())),
         ]),
@@ -247,6 +261,7 @@ async fn run(options: Options) -> Result<(), Error> {
         discovery: Discovery::builtin(&address.to_string()),
         openapi: OpenApi::new(),
         health: HealthChecks::default(),
+        aggregator: Some(aggregator.clone()),
         encodings: Encodings::default(),
         openid,
         streaming: Some(Streaming::new(
@@ -277,6 +292,8 @@ async fn run(options: Options) -> Result<(), Error> {
     let mut loops = tokio::spawn(controllers::run(settings, leading));
     tokio::select! {
         served = serve(listener, tls, Limits::default(), api, terminated()) => served?,
+        // Every server routes to extension API servers, so every server follows them.
+        () = aggregator.run() => {}
         ended = &mut loops => {
             ended??;
             return Err("the control loops ended while the server runs".into());

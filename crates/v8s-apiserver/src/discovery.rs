@@ -2,12 +2,14 @@
 //! documents and the aggregated form.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use http::{HeaderMap, Response};
 use serde_json::{Value, json};
 use v8s_api::ident::api_version;
 use v8s_api::schema::{Group, GroupVersion, Resource, Tables};
 
+use crate::aggregator::Aggregator;
 use crate::document::Document;
 use crate::serve::Body;
 
@@ -20,6 +22,9 @@ pub struct Discovery {
     legacy: HashMap<String, Document>,
     aggregated_core: Document,
     aggregated_groups: Document,
+    /// Documents with the groups of extension API servers merged in, by the generation
+    /// of the aggregator they were made at.
+    merged: Mutex<HashMap<&'static str, (u64, Arc<Document>)>>,
 }
 
 /// Whether a version is served: stable versions only, as upstream does by default.
@@ -225,13 +230,39 @@ impl Discovery {
             legacy,
             aggregated_core: aggregated_list(&aggregated_core),
             aggregated_groups: aggregated_list(&aggregated_groups),
+            merged: Mutex::default(),
         }
     }
 
+    /// The document `make` builds, built again only when the aggregator has changed.
+    fn merged(
+        &self,
+        key: &'static str,
+        aggregator: &Aggregator,
+        make: impl FnOnce() -> Value,
+    ) -> Arc<Document> {
+        let generation = aggregator.generation();
+        let lock = || self.merged.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((made_at, found)) = lock().get(key)
+            && *made_at == generation
+        {
+            return found.clone();
+        }
+        let made = Arc::new(document(&make()));
+        lock().insert(key, (generation, made.clone()));
+        made
+    }
+
     /// The answer to a GET of a discovery path, or `None` if `path` is not one. `/api` and
-    /// `/apis` answer in the aggregated form when `accept` prefers it.
+    /// `/apis` answer in the aggregated form when `accept` prefers it. With an
+    /// `aggregator`, `/apis` also lists what extension API servers serve.
     #[must_use]
-    pub fn respond(&self, path: &str, request: &HeaderMap) -> Option<Response<Body>> {
+    pub fn respond(
+        &self,
+        path: &str,
+        request: &HeaderMap,
+        aggregator: Option<&Aggregator>,
+    ) -> Option<Response<Body>> {
         let path = path
             .strip_suffix('/')
             .filter(|p| !p.is_empty())
@@ -241,12 +272,34 @@ impl Discovery {
             "/apis" => Some(&self.aggregated_groups),
             _ => None,
         };
+        let aggregator = aggregator.filter(|_| path == "/apis");
         if let Some(aggregated) = aggregated
             && wants_aggregated(request)
         {
-            return Some(aggregated.respond(request, AGGREGATED));
+            let Some(aggregator) = aggregator else {
+                return Some(aggregated.respond(request, AGGREGATED));
+            };
+            let merged = self.merged("aggregated", aggregator, || {
+                let local = serde_json::from_slice(&aggregated.plain()).unwrap_or_default();
+                aggregator.discovery(&local)
+            });
+            return Some(merged.respond(request, AGGREGATED));
         }
-        Some(self.legacy.get(path)?.respond(request, JSON))
+        let local = self.legacy.get(path)?;
+        let Some(aggregator) = aggregator else {
+            return Some(local.respond(request, JSON));
+        };
+        let merged = self.merged("groups", aggregator, || {
+            let groups = aggregator.api_group_list();
+            let registered = groups.get("groups").and_then(Value::as_array);
+            // Until the server's own groups are registered, its own list is the better one.
+            if registered.is_some_and(|groups| !groups.is_empty()) {
+                groups
+            } else {
+                serde_json::from_slice(&local.plain()).unwrap_or_default()
+            }
+        });
+        Some(merged.respond(request, JSON))
     }
 }
 
@@ -291,7 +344,7 @@ mod tests {
         if let Some(accept) = accept {
             request.insert(ACCEPT, HeaderValue::from_static(accept));
         }
-        let response = discovery.respond(path, &request).unwrap();
+        let response = discovery.respond(path, &request, None).unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
@@ -358,10 +411,14 @@ mod tests {
             &body(&discovery, "/apis/autoscaling/v1", None).await,
             &vendored("apis__autoscaling__v1"),
         );
-        assert!(discovery.respond("/apis/nope", &HeaderMap::new()).is_none());
         assert!(
             discovery
-                .respond("/apis/certificates.k8s.io/v1beta1", &HeaderMap::new())
+                .respond("/apis/nope", &HeaderMap::new(), None)
+                .is_none()
+        );
+        assert!(
+            discovery
+                .respond("/apis/certificates.k8s.io/v1beta1", &HeaderMap::new(), None)
                 .is_none()
         );
     }

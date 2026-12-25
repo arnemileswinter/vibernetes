@@ -335,7 +335,7 @@ pub(crate) fn validate_node_selector(
         .iter()
         .enumerate()
         .flat_map(|(i, term)| {
-            validate_node_selector_term(term, allow_invalid_label_values, &at.index(i)).0
+            validate_node_selector_term(term, allow_invalid_label_values, &at.index(i))
         })
         .collect()
 }
@@ -386,7 +386,7 @@ fn validate_label_keys(path: &Path, keys: &[Value], selector: Option<&Value>) ->
     }
     keys.iter()
         .enumerate()
-        .flat_map(|(i, key)| qualified_name(key.as_str().unwrap_or_default(), &path.index(i)).0)
+        .flat_map(|(i, key)| qualified_name(key.as_str().unwrap_or_default(), &path.index(i)))
         .collect()
 }
 

@@ -1316,9 +1316,7 @@ fn seccomp_type_error(kind: &str, path: &Path, allow_oci: bool) -> Option<Error>
 pub(crate) fn validate_seccomp_profile(profile: &Value, path: &Path, allow_oci: bool) -> ErrorList {
     let mut errors = ErrorList::new();
     let kind = string(profile, "type");
-    errors
-        .0
-        .extend(seccomp_type_error(kind, &path.child("type"), allow_oci));
+    errors.extend(seccomp_type_error(kind, &path.child("type"), allow_oci));
     let localhost_path = path.child("localhostProfile");
     match (kind, field(profile, "localhostProfile")) {
         ("Localhost", None) => errors.push(Error::required(

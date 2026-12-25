@@ -214,7 +214,7 @@ pub fn validate_update(
     errors
 }
 
-pub fn validate_status_update(crd: &Definition) -> ErrorList {
+pub fn validate_status_update<S>(crd: &Definition<S>) -> ErrorList {
     validate_status(crd)
 }
 
@@ -231,7 +231,7 @@ fn validate_name(crd: &Definition) -> ErrorList {
     errors
 }
 
-fn validate_status(crd: &Definition) -> ErrorList {
+fn validate_status<S>(crd: &Definition<S>) -> ErrorList {
     validate_names(
         &crd.status.accepted_names,
         &Path::new("status").child("acceptedNames"),
@@ -335,7 +335,7 @@ fn gofmt_quote(text: &str) -> String {
     BadValue::String(text.to_owned()).to_string()
 }
 
-fn validate_api_approval(crd: &Definition, old: Option<&Definition>) -> ErrorList {
+pub fn validate_api_approval<S>(crd: &Definition<S>, old: Option<&Definition<S>>) -> ErrorList {
     let mut errors = ErrorList::new();
     if !is_protected_group(&crd.spec.group) {
         return errors;

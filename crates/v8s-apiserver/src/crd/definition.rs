@@ -1,12 +1,13 @@
 //! The CustomResourceDefinition resource itself: defaults, validation, and the mark a
 //! delete leaves for the cleanup of the definition's instances.
 
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use v8s_api::status::Status;
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 
 use super::rules::CelRules;
-use super::types::{CLEANUP_FINALIZER, Definition};
+use super::types::{CLEANUP_FINALIZER, Definition, Skipped, drop_unreadable_schemas};
 use super::{conditions, validation, warnings};
 use crate::registry::strategy::{Context, Strategy};
 
@@ -80,7 +81,10 @@ fn track_stored_version(object: &mut Value) {
     }
 }
 
-fn parse(object: &Value) -> Result<Definition, ErrorList> {
+fn parse<S>(object: &Value) -> Result<Definition<S>, ErrorList>
+where
+    Definition<S>: DeserializeOwned,
+{
     serde_json::from_value(object.clone()).map_err(|e| {
         ErrorList::from(Error::invalid(
             &Path::new(""),
@@ -114,15 +118,25 @@ impl Strategy for CustomResourceDefinition {
     }
 
     fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
-        let rules = CelRules::replacing(old);
-        let (crd, old) = match (parse(object), parse(old)) {
-            (Ok(crd), Ok(old)) => (crd, old),
-            (Err(errors), _) | (_, Err(errors)) => return errors,
-        };
         if ctx.subresource == Some("status") {
-            validation::validate_status_update(&crd)
-        } else {
-            validation::validate_update(&crd, object, &old, Some(&rules))
+            return match parse::<Skipped>(object) {
+                Ok(crd) => validation::validate_status_update(&crd),
+                Err(errors) => errors,
+            };
+        }
+        // One stored with schemas that nest too deep can still be changed around them, or
+        // it could not be deleted.
+        let mut readable = old.clone();
+        if drop_unreadable_schemas(&mut readable) && object.get("spec") == old.get("spec") {
+            return match (parse::<Skipped>(object), parse::<Skipped>(old)) {
+                (Ok(crd), Ok(old)) => validation::validate_api_approval(&crd, Some(&old)),
+                (Err(errors), _) | (_, Err(errors)) => errors,
+            };
+        }
+        let rules = CelRules::replacing(old);
+        match (parse(object), parse(&readable)) {
+            (Ok(crd), Ok(old)) => validation::validate_update(&crd, object, &old, Some(&rules)),
+            (Err(errors), _) | (_, Err(errors)) => errors,
         }
     }
 

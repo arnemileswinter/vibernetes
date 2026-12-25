@@ -1,8 +1,9 @@
 use serde_json::{Value, json};
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_api::meta::StoreEncoding;
 use v8s_api::status::Status;
 use v8s_api::status::field::ErrorType;
-use v8s_store::{Config, Memory, Store};
+use v8s_store::{Config, Expect, Memory, Op, Store};
 
 use super::types::Definition;
 use super::*;
@@ -831,18 +832,23 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with_store().await.0
+}
+
+async fn fixture_with_store() -> (Fixture, Store) {
     let store = Store::open(
         Box::new(Memory::new()),
         Registry::store_config(Config::default()),
     )
     .unwrap();
-    let registry = Registry::new(store);
+    let registry = Registry::new(store.clone());
     registry.bootstrap().await.unwrap();
-    Fixture {
+    let fixture = Fixture {
         extensions: CustomResources::new(registry.clone()),
         registry,
         user: system_user("test"),
-    }
+    };
+    (fixture, store)
 }
 
 fn parse(bytes: &[u8]) -> Value {
@@ -1026,6 +1032,59 @@ async fn the_schemas_of_a_definition_nest_only_so_deep() {
         assert!(result.is_ok() || name == "negations");
         f.extensions.sync().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_stored_definition_that_nests_too_deep_can_be_changed_and_deleted() {
+    let (f, store) = fixture_with_store().await;
+    let mut defined = f.define(&widgets_crd()).await;
+    let schema = "/spec/versions/0/schema/openAPIV3Schema/properties/deep";
+    let deep = |levels: usize| {
+        nested(
+            levels,
+            json!({"type": "string"}),
+            |inner| json!({"type": "array", "items": inner}),
+        )
+    };
+    let root = "/spec/versions/0/schema/openAPIV3Schema/properties";
+    defined.pointer_mut(root).unwrap()["deep"] = deep(90);
+    let target = Fixture::definition("widgets.example.com");
+    let info = f.registry.resource(&target.gvr).unwrap();
+    let put = async |definition: &Value| {
+        let stored = StoreEncoding::new(definition).unwrap();
+        let put = Op::Put {
+            key: info.key(None, "widgets.example.com"),
+            value: stored.bytes,
+            revision_at: Some(stored.rv_offset),
+            expect: Expect::Any,
+            ttl: None,
+        };
+        store.commit(vec![put]).await.unwrap();
+    };
+    put(&defined).await;
+
+    let mut labelled = f.get(&target);
+    labelled["metadata"]["labels"] = json!({"a": "b"});
+    f.update(&target, &labelled).await.unwrap();
+    let mut changed = f.get(&target);
+    changed["spec"]["names"]["shortNames"] = json!(["w"]);
+    let refused = f.update(&target, &changed).await.unwrap_err();
+    assert!(refused.message.contains("deeper than 64 levels"));
+    *changed.pointer_mut(schema).unwrap() = deep(10);
+    f.update(&target, &changed).await.unwrap();
+
+    let mut again = f.get(&target);
+    *again.pointer_mut(schema).unwrap() = deep(90);
+    let refused = f.update(&target, &again).await.unwrap_err();
+    assert!(refused.message.contains("deeper than 64 levels"));
+
+    put(&labelled).await;
+    f.registry
+        .delete(&f.user, &target, &DeleteOptions::default())
+        .await
+        .unwrap();
+    f.extensions.sync().await.unwrap();
+    assert_eq!(f.registry.get(&target).unwrap_err().code, 404);
 }
 
 #[tokio::test]

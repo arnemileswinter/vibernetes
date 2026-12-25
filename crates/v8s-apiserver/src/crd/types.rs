@@ -116,6 +116,21 @@ fn bounded<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Props>, 
     serde_json::from_value(schema).map_err(serde::de::Error::custom)
 }
 
+/// Takes the schemas that nest too deep to be read out of a definition. Returns whether
+/// there were any.
+pub fn drop_unreadable_schemas(definition: &mut Value) -> bool {
+    let mut dropped = false;
+    let versions = definition.pointer_mut("/spec/versions");
+    for version in versions.and_then(Value::as_array_mut).into_iter().flatten() {
+        let schema = version.pointer("/schema/openAPIV3Schema");
+        if schema.is_some_and(|schema| !levels_fit(schema, MAX_SCHEMA_LEVELS)) {
+            version["schema"] = Value::Null;
+            dropped = true;
+        }
+    }
+    dropped
+}
+
 /// Whether no more than `levels` schemas are within each other, `schema` included.
 fn levels_fit(schema: &Value, levels: usize) -> bool {
     let Some(fields) = schema.as_object() else {

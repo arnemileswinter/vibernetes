@@ -41,6 +41,9 @@ hands, those keys are replaced with `vibernetes snapshot restore --new-keys`
 (docs/security.md). Where the servers have a standing token, replace the
 file on the ones that stay first: with it the removed one is let in anew.
 Servers that were let in and are no members yet have to ask again.
+It prints `removed <id>`. If <id> was no member it prints `nothing removed:`
+and the members, and ends with 0 all the same, so that it can be repeated
+after an error.
 
 reset is for when most servers are gone for good and the rest cannot agree on
 anything any more. It runs on the data directory of a surviving server that

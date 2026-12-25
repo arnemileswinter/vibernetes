@@ -887,9 +887,13 @@ vibernetes member remove <id> --data-dir=/var/lib/vibernetes
 
 `list` prints id (16 hex digits), role (`leader`, `voter`, `learner`) and
 address of every server. `remove` takes a server out for good, so that it no
-longer counts for the majority. The removed server's data directory must not be
-started again; a replacement joins with an empty one. Its disk still holds the
-keys every server has; what to do when that disk is not in trusted hands is in
+longer counts for the majority, and prints `removed <id>`. After an error it can
+be repeated. If the id was no member, because it was removed before or is
+mistyped, the answer begins with `nothing removed:` and lists the members; the
+exit code is 0 then too, so scripts look at the answer. The removed server's
+data directory must not be started again; a replacement joins with an empty one.
+Its disk still holds the keys every server has; what to do when that disk is not
+in trusted hands is in
 [security.md § Removing a control-plane server](security.md#removing-a-control-plane-server).
 
 ### Quorum loss

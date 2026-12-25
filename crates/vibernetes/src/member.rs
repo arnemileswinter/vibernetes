@@ -1004,32 +1004,37 @@ async fn end_admissions_after_removal(store: &Store) -> Result<(), Error> {
     end_admissions(store).await
 }
 
+/// The members, one in a line.
+async fn list(node: &Node) -> Result<String, String> {
+    let status = node.status().await.ok_or("consensus is shut down")?;
+    let mut out = String::new();
+    for (id, member) in &status.membership.members {
+        let role = match (status.leader == Some(*id), member.voter) {
+            (true, _) => "leader",
+            (false, true) => "voter",
+            (false, false) => "learner",
+        };
+        let own = if *id == status.id {
+            "  (this server)"
+        } else {
+            ""
+        };
+        let key = hex(&member.key.0[..8]);
+        out.push_str(&format!(
+            "{id:016x}  {role:7}  {}  key sha384:{key}…{own}\n",
+            member.address
+        ));
+    }
+    Ok(out)
+}
+
 async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result<String, String> {
     if request == "token" {
         let token = Token::issue(node, store, dir).await;
         return token.map_err(|error| error.to_string());
     }
     if request == "list" {
-        let status = node.status().await.ok_or("consensus is shut down")?;
-        let mut out = String::new();
-        for (id, member) in &status.membership.members {
-            let role = match (status.leader == Some(*id), member.voter) {
-                (true, _) => "leader",
-                (false, true) => "voter",
-                (false, false) => "learner",
-            };
-            let own = if *id == status.id {
-                "  (this server)"
-            } else {
-                ""
-            };
-            let key = hex(&member.key.0[..8]);
-            out.push_str(&format!(
-                "{id:016x}  {role:7}  {}  key sha384:{key}…{own}\n",
-                member.address
-            ));
-        }
-        return Ok(out);
+        return list(node).await;
     }
     let id = request
         .strip_prefix("remove ")
@@ -1050,10 +1055,20 @@ async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result
                  for up to an hour: {error}; run the same command again to end them"
             )),
         },
-        // Removed before, by a command that could not end the tokens: they have ended now.
-        Err(ChangeError::Rejected(Rejected::UnknownMember)) => Ok(format!(
-            "{id:016x} is not a member; the join tokens made until now have ended\n"
-        )),
+        // Removed before, by a command that could not end the tokens, or mistyped.
+        Err(ChangeError::Rejected(Rejected::UnknownMember)) => {
+            match end_admissions_after_removal(store).await {
+                Ok(()) => Ok(format!(
+                    "nothing removed: {id:016x} was no member. If it was not removed before, the \
+                     id is mistyped. The join tokens made until now have ended. The members are:\n{}",
+                    list(node).await?
+                )),
+                Err(error) => Err(format!(
+                    "{id:016x} was no member, and the join tokens could not be ended: {error}; \
+                     run the same command again to end them"
+                )),
+            }
+        }
         Err(ChangeError::NotLeader { .. }) => {
             Err("leadership is moving to another server; ask again".to_owned())
         }

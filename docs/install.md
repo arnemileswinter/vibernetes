@@ -226,6 +226,11 @@ port: from the first such session on, connections of the node to 127.0.0.1 at
 that port go to containerd, all others to the pod. A session whose rule cannot be
 written fails instead of reaching the pod.
 
+A node port range may cover ports of the cluster itself. The API server gives
+none of its own to a Service, nor the defaults of the other nodes, and refuses a
+Service that names one. A node on which a flag moved a port leaves out a node port
+of that number and reports it once as Event `NodePortRefused` on the Service.
+
 Health-check node ports are taken from the node port range, one per Service
 that has one. They win over host ports: a pod that asks for one in use runs
 without its host ports and gets `FailedHostPorts`, and a pod that has the number
@@ -335,7 +340,7 @@ turns its options into flags, which therefore count instead of a file named in
 | `--token-file` | none | see [Adding an agent](#adding-an-agent) |
 | `--agent-token-file`, `--agent-token-expires`, `--server-ca-file` | none | see [Machines declared before the cluster exists](#machines-declared-before-the-cluster-exists) |
 | `--scheduler-config` | none | a KubeSchedulerConfiguration (`kubescheduler.config.k8s.io/v1`), read at the start; every server of a control plane needs the same one ([differences](differences.md)) |
-| `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |
+| `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>`; those the cluster itself uses are left out, see [Ports](#ports) |
 | `--log-level` | `$V8S_LOG`, else `info` | `error`, `warn`, `info`, `debug` or `trace`; per target as `<target>=<level>`, parts separated by commas |
 | `--admission-control-config-file` | none | configuration of admission plugins, see [Admission plugins](#admission-plugins) |
 | `--enable-admission-plugins`, `--disable-admission-plugins` | none | plugins to add to or take from the default chain, by name and separated by commas; repeatable |

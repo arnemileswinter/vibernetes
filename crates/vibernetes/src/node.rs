@@ -37,9 +37,22 @@ const KUBELET_ROOT_MODE: u32 = 0o750;
 
 const KUBELET_PORT: u16 = 10250;
 
+/// The ports of a node's own services that no flag moved.
+pub const DEFAULT_PORTS: [u16; 3] = [
+    KUBELET_PORT,
+    v8s_proxy::HEALTHZ_PORT,
+    v8s_node::network::WIREGUARD_PORT,
+];
+
 /// Where the service proxy tells load balancers whether to send this node connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxyHealthz(SocketAddr);
+
+impl ProxyHealthz {
+    pub const fn port(self) -> u16 {
+        self.0.port()
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyHealthzError {

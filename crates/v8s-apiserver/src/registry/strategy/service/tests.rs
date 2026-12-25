@@ -1612,6 +1612,59 @@ async fn the_node_port_range_fills_up() {
 }
 
 #[tokio::test]
+async fn ports_of_the_cluster_itself_are_no_node_ports() {
+    let network = ServiceNetwork::new(&["10.0.0.0/24"], 10250..=10257)
+        .unwrap()
+        .with_own_ports([6443, 10250, 10256].into());
+    let f = fixture_with(network).await;
+    for own in [10250, 10256] {
+        let ports = json!([{"port": 80, "nodePort": own}]);
+        let refused = f
+            .create(service("own", json!({"type": "NodePort", "ports": ports})))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, 422);
+        assert!(
+            refused.message.contains("belongs to the servers or nodes"),
+            "{}",
+            refused.message
+        );
+    }
+    let checked = service(
+        "checked",
+        json!({
+            "type": "LoadBalancer",
+            "externalTrafficPolicy": "Local",
+            "healthCheckNodePort": 10256,
+            "ports": one_port(),
+        }),
+    );
+    assert!(f.create(checked).await.is_err());
+
+    let mut given = Vec::new();
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        let created = f
+            .create(service(
+                name,
+                json!({"type": "NodePort", "ports": one_port()}),
+            ))
+            .await
+            .unwrap();
+        given.push(created["spec"]["ports"][0]["nodePort"].as_i64().unwrap());
+    }
+    given.sort_unstable();
+    assert_eq!(given, [10251, 10252, 10253, 10254, 10255, 10257]);
+    let full = f
+        .create(service(
+            "g",
+            json!({"type": "NodePort", "ports": one_port()}),
+        ))
+        .await
+        .unwrap_err();
+    assert!(full.message.contains("range is full"), "{}", full.message);
+}
+
+#[tokio::test]
 async fn type_changes_allocate_and_release() {
     let f = fixture().await;
     let created = f

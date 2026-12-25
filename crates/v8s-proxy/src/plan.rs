@@ -25,6 +25,8 @@ pub struct Dataplane {
     pub node_port_addresses: Option<Vec<Cidr>>,
     /// The port the container runtime serves streams on, once it is known.
     pub runtime_port: Option<u16>,
+    /// The ports of the node's own services.
+    pub own_ports: BTreeSet<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,16 +47,24 @@ pub struct Plan {
     pub no_local_endpoints_external: u64,
     pub service_ports: usize,
     pub endpoints: usize,
-    /// External and load balancer addresses the table does not answer for.
+    /// Addresses and node ports the table does not answer for.
     pub rejected: BTreeSet<Rejected>,
 }
 
-/// An address a service asks for and does not get.
+/// What a service asks for and does not get.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Rejected {
     pub service: ServiceName,
-    pub address: IpAddr,
+    pub wanted: Wanted,
     pub reason: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Wanted {
+    /// An external or load balancer address.
+    Address(IpAddr),
+    /// A node port, that of the health checks included.
+    NodePort(u16),
 }
 
 const NODE_ADDRESS: &str = "is an address of a node";
@@ -116,7 +126,7 @@ fn owners(family: Family, state: &State) -> (BTreeMap<Frontend, &ServiceName>, B
                 }
                 rejected.insert(Rejected {
                     service: name.clone(),
-                    address,
+                    wanted: Wanted::Address(address),
                     reason,
                 });
                 continue;
@@ -128,7 +138,7 @@ fn owners(family: Family, state: &State) -> (BTreeMap<Frontend, &ServiceName>, B
                 if owner != name {
                     rejected.insert(Rejected {
                         service: name.clone(),
-                        address,
+                        wanted: Wanted::Address(address),
                         reason: "is taken for the same port by an older Service",
                     });
                 }
@@ -500,6 +510,19 @@ fn endpoint_rules(
 }
 
 impl Builder<'_> {
+    /// `port`, or 0 for none when the node itself answers on it.
+    fn unless_own(&mut self, service: &ServiceName, port: u16) -> u16 {
+        if !self.dataplane.own_ports.contains(&port) {
+            return port;
+        }
+        self.plan.rejected.insert(Rejected {
+            service: service.clone(),
+            wanted: Wanted::NodePort(port),
+            reason: "belongs to the node itself",
+        });
+        0
+    }
+
     fn map(&mut self, map: &Name, key: Key, verdict: Verdict, comment: Option<&Comment>) {
         if let Some(map) = self.plan.ruleset.maps.get_mut(map) {
             map.elements.insert(
@@ -534,6 +557,7 @@ impl Builder<'_> {
     ) {
         let family = self.dataplane.family;
         let protocol = port.protocol;
+        let node_port = self.unless_own(name, port.node_port);
         let owners = &self.owners;
         let of_family = |ips: &[IpAddr]| -> Vec<IpAddr> {
             ips.iter()
@@ -545,7 +569,7 @@ impl Builder<'_> {
         let external_ips = of_family(&service.external_ips);
         let load_balancer_ips = of_family(&service.load_balancer_ips);
         let externally_accessible =
-            port.node_port != 0 || !load_balancer_ips.is_empty() || !external_ips.is_empty();
+            node_port != 0 || !load_balancer_ips.is_empty() || !external_ips.is_empty();
         let external_policy_local = service.external_policy_local;
         let internal_policy_local = service.internal_policy_local;
         let uses_cluster_endpoints = !internal_policy_local || externally_accessible;
@@ -669,9 +693,9 @@ impl Builder<'_> {
                 );
             }
         }
-        if port.node_port != 0 {
+        if node_port != 0 {
             // Node ports are not subject to the load balancer's source ranges.
-            let key = Key::Port(protocol, port.node_port);
+            let key = Key::Port(protocol, node_port);
             if has_endpoints {
                 self.map(
                     &service_nodeports(),
@@ -683,7 +707,7 @@ impl Builder<'_> {
             // Refusing the port would refuse the node's own connections to the runtime,
             // which the pod network keeps out of the node port's way otherwise.
             if let Some(verdict) = &external_verdict
-                && self.dataplane.runtime_port != Some(port.node_port)
+                && self.dataplane.runtime_port != Some(node_port)
             {
                 self.map(
                     &no_endpoint_nodeports(),
@@ -791,8 +815,8 @@ impl Builder<'_> {
             {
                 addresses.insert(SocketAddr::new(*ip, port.port), serving.clone());
             }
-            if port.node_port != 0 {
-                node_ports.insert(port.node_port, serving);
+            if node_port != 0 {
+                node_ports.insert(node_port, serving);
             }
         }
     }
@@ -841,7 +865,8 @@ pub fn plan(dataplane: &Dataplane, state: &State) -> Plan {
             continue;
         };
         let service_slices = slices.get(name).map(Vec::as_slice).unwrap_or_default();
-        if service.health_check_node_port != 0 {
+        let health_check_port = builder.unless_own(name, service.health_check_node_port);
+        if health_check_port != 0 {
             let local_ready: BTreeSet<IpAddr> = service_slices
                 .iter()
                 .flat_map(|slice| slice.endpoints.iter())
@@ -851,7 +876,7 @@ pub fn plan(dataplane: &Dataplane, state: &State) -> Plan {
             builder.plan.health_checks.insert(
                 name.clone(),
                 HealthCheck {
-                    port: service.health_check_node_port,
+                    port: health_check_port,
                     local_endpoints: local_ready.len(),
                 },
             );

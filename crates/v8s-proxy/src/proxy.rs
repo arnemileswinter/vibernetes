@@ -20,7 +20,7 @@ use crate::healthcheck::HealthChecks;
 use crate::latency::Waiting;
 use crate::listeners::Listeners;
 use crate::nft::{Nft, NftCommand, NftError};
-use crate::plan::{self, Dataplane, Plan};
+use crate::plan::{self, Dataplane, Plan, Wanted};
 use crate::proxy_health;
 use crate::ruleset::{self, Cidr, Family, Name, Op, Ruleset};
 use crate::status::{Status, unix_seconds};
@@ -172,6 +172,7 @@ fn dataplanes(config: &ProxyConfig) -> Result<Vec<Dataplane>, ConfigError> {
             node_ip: Some(*ip),
             node_port_addresses: node_port_addresses.clone(),
             runtime_port: None,
+            own_ports: config.listeners.own().clone(),
         })
         .collect())
 }
@@ -260,7 +261,7 @@ struct Proxy {
     runtime_streams: watch::Receiver<Option<SocketAddr>>,
     client: Arc<dyn Client>,
     node_name: String,
-    /// Refused addresses that already have their Event.
+    /// Refusals that already have their Event.
     reported: BTreeSet<plan::Rejected>,
     waiting: Waiting,
 }
@@ -524,13 +525,20 @@ impl Proxy {
                 Self::report(&*self.client, node, &service, reason, "Listen", note).await;
             }
             for refusal in rejected.difference(&self.reported) {
-                let note = format!(
-                    "address {} is not served: it {}",
-                    refusal.address, refusal.reason
-                );
                 let node = &self.node_name;
+                let why = refusal.reason;
+                let (reason, note) = match refusal.wanted {
+                    Wanted::Address(address) => (
+                        "AddressRefused",
+                        format!("address {address} is not served: it {why}"),
+                    ),
+                    Wanted::NodePort(port) => (
+                        "NodePortRefused",
+                        format!("node port {port} is not served on node {node}: it {why}"),
+                    ),
+                };
                 let service = &refusal.service;
-                Self::report(&*self.client, node, service, "AddressRefused", "Sync", note).await;
+                Self::report(&*self.client, node, service, reason, "Sync", note).await;
             }
             self.reported = rejected;
         }

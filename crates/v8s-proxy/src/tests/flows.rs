@@ -501,6 +501,28 @@ fn node_ports_on_loopback_go_by_cluster_policy_and_refuse_without_endpoints() {
 }
 
 #[test]
+fn a_port_of_the_node_itself_is_no_node_port() {
+    let (services, slices) = node_port_service();
+    for slices in [&slices[..], &[]] {
+        let mut fixture = Fixture::new().with(&services, slices);
+        fixture.dataplane.node_port_addresses = None;
+        fixture.dataplane.own_ports = [3001].into();
+        fixture.flows(&[
+            ("from outside", EXTERNAL_CLIENT, NODE_IP, 3001, "", false),
+            ("loopback", "127.0.0.1", "127.0.0.1", 3001, "", false),
+        ]);
+        let refused = fixture.plan().rejected;
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused.first().unwrap().wanted, Wanted::NodePort(3001));
+    }
+    let mut checked = external_policy("Local");
+    assert_eq!(checked.plan().health_checks.len(), 1);
+    checked.dataplane.own_ports = [30000].into();
+    assert!(checked.plan().health_checks.is_empty());
+    assert_eq!(checked.plan().rejected.len(), 1);
+}
+
+#[test]
 fn a_node_port_without_endpoints_does_not_refuse_the_runtime_its_port() {
     let (services, slices) = node_port_service();
     let mut fixture = Fixture::new().with(&services, &[]);

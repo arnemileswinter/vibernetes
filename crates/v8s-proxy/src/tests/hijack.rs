@@ -46,7 +46,12 @@ fn programmed(plan: &Plan, address: &str, port: u16) -> bool {
 fn refusals(plan: &Plan) -> Vec<(String, String, &'static str)> {
     plan.rejected
         .iter()
-        .map(|r| (r.service.name.to_string(), r.address.to_string(), r.reason))
+        .map(|r| {
+            let Wanted::Address(address) = r.wanted else {
+                panic!("{r:?}");
+            };
+            (r.service.name.to_string(), address.to_string(), r.reason)
+        })
         .collect()
 }
 

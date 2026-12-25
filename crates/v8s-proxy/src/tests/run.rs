@@ -1,6 +1,5 @@
 //! The loop end to end: a fake API on one side, a model kernel on the other.
 
-use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -8,7 +7,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use v8s_api::client::fake::FakeClient;
-use v8s_api::client::{Client, DeleteOptions, WriteOptions};
+use v8s_api::client::{Client, DeleteOptions, ListOptions, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 
 use super::*;
@@ -55,6 +54,10 @@ impl Harness {
     }
 
     async fn start_without_node(objects: &[Object]) -> Self {
+        Self::start_with(objects, Listeners::default()).await
+    }
+
+    async fn start_with(objects: &[Object], listeners: Listeners) -> Self {
         let client = Arc::new(FakeClient::new());
         let kernel = Arc::new(Mutex::new(Kernel::default()));
         let conntrack = Arc::new(FakeConntrack::default());
@@ -62,6 +65,7 @@ impl Harness {
         config.node_port_addresses = vec![NodePortAddresses::Primary];
         let status = Arc::clone(&config.status);
         let tables = Arc::clone(&config.tables);
+        config.listeners = Arc::new(listeners);
         let listeners = Arc::clone(&config.listeners);
         let (stop, shutdown) = watch::channel(false);
         let harness_client = Arc::clone(&client);
@@ -571,6 +575,35 @@ async fn the_ports_of_open_health_checks_are_told() {
     harness.delete(&checked).await;
     settle().await;
     assert!(told.borrow_and_update().is_empty());
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_port_the_node_itself_has_is_refused_once() {
+    let own = Listeners::new([3001].into());
+    let harness = Harness::start_with(&[svc(json!({})), eps(&["10.180.0.1"])], own).await;
+    harness.create(&node(&["10.0.0.0/8"], None)).await;
+    settle().await;
+    harness.flows(&[
+        ("node port", EXTERNAL_CLIENT, NODE_IP, 3001, "", false),
+        ("cluster IP", POD, "172.30.0.41", 80, "10.180.0.1:80", false),
+    ]);
+    harness.update(&eps(&["10.180.0.2"])).await;
+    settle().await;
+    let events = GroupVersionResource::new("events.k8s.io", "v1", "events");
+    let events = harness
+        .client
+        .list(&ResourceScope::all(events), &ListOptions::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(events.len(), 1);
+    let event: Value = serde_json::from_slice(&events[0].bytes).unwrap();
+    assert_eq!(event["reason"], "NodePortRefused");
+    assert_eq!(
+        event["note"],
+        "node port 3001 is not served on node test-node: it belongs to the node itself"
+    );
     harness.stop().await;
 }
 

@@ -8,6 +8,7 @@
 
 pub(super) mod repair;
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
 
@@ -57,6 +58,8 @@ pub struct ServiceNetwork {
     /// One range per IP family; the first is the cluster's primary family.
     cluster_ip_ranges: Vec<Cidr>,
     node_ports: RangeInclusive<u16>,
+    /// Inside the range or not, none of these becomes a node port.
+    own_ports: BTreeSet<u16>,
     cluster_dns: Option<IpAddr>,
 }
 
@@ -65,6 +68,7 @@ impl Default for ServiceNetwork {
         Self {
             cluster_ip_ranges: vec![Cidr::containing(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 24)],
             node_ports: 30000..=32767,
+            own_ports: BTreeSet::new(),
             cluster_dns: None,
         }
     }
@@ -112,6 +116,7 @@ impl ServiceNetwork {
         Ok(Self {
             cluster_ip_ranges: ranges,
             node_ports,
+            own_ports: BTreeSet::new(),
             cluster_dns: None,
         })
     }
@@ -121,6 +126,13 @@ impl ServiceNetwork {
     #[must_use]
     pub fn with_cluster_dns(mut self, address: Option<IpAddr>) -> Self {
         self.cluster_dns = address;
+        self
+    }
+
+    /// Keeps `ports`, on which servers and nodes answer themselves, from being node ports.
+    #[must_use]
+    pub fn with_own_ports(mut self, ports: BTreeSet<u16>) -> Self {
+        self.own_ports = ports;
         self
     }
 
@@ -497,6 +509,7 @@ fn set_node_port(service: &mut Value, index: usize, port: i64) {
 
 enum PortError {
     NotInRange,
+    Own,
     Allocated,
     Full,
 }
@@ -699,8 +712,13 @@ impl Plan<'_> {
         Bytes::from(format!("{NODE_PORT_PREFIX}{port}"))
     }
 
+    fn port_is_own(&self, port: i64) -> bool {
+        u16::try_from(port).is_ok_and(|port| self.network().own_ports.contains(&port))
+    }
+
     fn port_is_free(&self, port: i64) -> bool {
-        !self.claimed_ports.contains(&port)
+        !self.port_is_own(port)
+            && !self.claimed_ports.contains(&port)
             && self
                 .ctx
                 .registry
@@ -713,6 +731,9 @@ impl Plan<'_> {
         let range = self.network().node_ports.clone();
         if !u16::try_from(port).is_ok_and(|port| range.contains(&port)) {
             return Err(PortError::NotInRange);
+        }
+        if self.port_is_own(port) {
+            return Err(PortError::Own);
         }
         if !self.port_is_free(port) {
             return Err(PortError::Allocated);
@@ -743,6 +764,9 @@ impl Plan<'_> {
                     range.start(),
                     range.end()
                 )
+            }
+            PortError::Own => {
+                "provided port belongs to the servers or nodes of the cluster themselves".to_owned()
             }
             PortError::Allocated => "provided port is already allocated".to_owned(),
             PortError::Full => "range is full".to_owned(),

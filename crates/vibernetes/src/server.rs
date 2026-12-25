@@ -1,6 +1,7 @@
 //! `vibernetes server`: one control plane. Store, registry, API endpoint and, while this
 //! server leads, the control loops.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -556,6 +557,22 @@ impl Options {
         }
     }
 
+    /// The ports servers and nodes answer on themselves, as far as this server knows: a
+    /// node that was told others keeps those from being node ports itself.
+    fn own_ports(&self) -> BTreeSet<u16> {
+        [
+            self.secure_port,
+            self.cluster_port,
+            v8s_consensus::net::DEFAULT_PORT,
+        ]
+        .into_iter()
+        .chain(node::DEFAULT_PORTS)
+        .chain(self.wireguard_port)
+        .chain(self.kubelet_healthz_port)
+        .chain(self.proxy_healthz.map(node::ProxyHealthz::port))
+        .collect()
+    }
+
     /// The machine's first address: the one of the cluster's primary IP family.
     fn node_ip(&self) -> Option<IpAddr> {
         self.node_ips.first().copied()
@@ -1098,7 +1115,11 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let service_ranges: Vec<String> = service_cidrs.iter().map(ToString::to_string).collect();
     let service_ranges: Vec<&str> = service_ranges.iter().map(String::as_str).collect();
     let service_network = ServiceNetwork::new(&service_ranges, options.node_ports.0.clone())?;
-    registry.set_service_network(service_network.with_cluster_dns(dns.address));
+    registry.set_service_network(
+        service_network
+            .with_cluster_dns(dns.address)
+            .with_own_ports(options.own_ports()),
+    );
     let (leadership, leading) = match &member {
         Some(member) => (None, member.leading.clone()),
         None => {
@@ -1608,6 +1629,22 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Options, FlagError> {
         Options::parse(args.iter().map(ToString::to_string))
+    }
+
+    #[test]
+    fn own_ports_are_those_of_the_flags_and_the_defaults_of_other_nodes() {
+        let ports = |args: &[&str]| Vec::from_iter(parse(args).unwrap().own_ports());
+        assert_eq!(ports(&[]), [6443, 6444, 10250, 10256, 51820]);
+        assert_eq!(
+            ports(&[
+                "--secure-port=7443",
+                "--cluster-port=7444",
+                "--kubelet-healthz-port=10248",
+                "--proxy-healthz-bind-address=[::]:9000",
+                "--wireguard-port=51821",
+            ]),
+            [6444, 7443, 7444, 9000, 10248, 10250, 10256, 51820, 51821]
+        );
     }
 
     #[test]

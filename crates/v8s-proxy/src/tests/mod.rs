@@ -8,6 +8,7 @@ mod names;
 mod run;
 mod sync;
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use bytes::Bytes;
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 use v8s_api::client::Object;
 
 use crate::cache::State;
-use crate::plan::{Dataplane, Plan, plan};
+use crate::plan::{Dataplane, Plan, Wanted, plan};
 use crate::ruleset::{Cidr, Family, Protocol};
 use crate::trace::trace;
 
@@ -153,6 +154,7 @@ impl Fixture {
                 node_ip: Some(node_ip),
                 node_port_addresses: Some(vec![Cidr::host(node_ip)]),
                 runtime_port: None,
+                own_ports: BTreeSet::new(),
             },
         }
     }

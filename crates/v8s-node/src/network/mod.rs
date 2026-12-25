@@ -61,6 +61,8 @@ use crate::kubelet_api::RuntimeRoute;
 /// The kernel is compared with the wanted state this often even when no Node changed.
 const REPAIR_PERIOD: Duration = Duration::from_secs(30);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// The UDP port of a node's tunnel unless the node is told another.
+pub const WIREGUARD_PORT: u16 = 51820;
 const SANDBOX_READY: i32 = 0;
 
 fn unix_now() -> i64 {
@@ -103,8 +105,8 @@ pub struct NetworkConfig {
     /// pods get no answer on them from any node, and no host port may take them.
     pub closed_to_pods: Vec<u16>,
     /// Ports the node's own services listen on, on whatever address, which no host port
-    /// may take. A loopback listener needs it as well: what the node sends to its own
-    /// loopback addresses is forwarded to a pod like the rest.
+    /// and no node port may take. A loopback listener needs it as well: what the node sends
+    /// to its own loopback addresses is forwarded to a pod like the rest.
     pub reserved_host_ports: Vec<u16>,
 }
 
@@ -118,7 +120,7 @@ impl NetworkConfig {
             cni_conf_dir: PathBuf::from("/var/lib/vibernetes/cni/net.d"),
             ipam_dir: PathBuf::from("/run/vibernetes/cni/networks"),
             key_file: PathBuf::from("/var/lib/vibernetes/network/wireguard.key"),
-            wireguard_port: 51820,
+            wireguard_port: WIREGUARD_PORT,
             persistent_keepalive_seconds: 0,
             mtu: None,
             preshared_secret: None,
@@ -301,12 +303,18 @@ impl PodNetwork {
     fn with(config: NetworkConfig, kernel: Box<dyn Kernel>, nft: Box<dyn Nft>) -> Self {
         let families = config.cluster_cidrs.iter().map(Cidr::family).collect();
         let tables = Arc::new(Tables::default());
+        let own_ports = [&config.reserved_host_ports, &config.closed_to_pods]
+            .into_iter()
+            .flatten()
+            .copied()
+            .chain([config.wireguard_port])
+            .collect();
         Self {
             cluster: None,
             policies: Policies::new(&config.node_name, families, tables.owner(Stage::Policy)),
             owner: tables.owner(Stage::Node),
             tables,
-            listeners: Arc::new(Listeners::default()),
+            listeners: Arc::new(Listeners::new(own_ports)),
             config,
             nft,
             kernel: Mutex::new(kernel),
@@ -417,12 +425,10 @@ impl PodNetwork {
     /// The first of `ports` that would take a port of the node's own services, on
     /// whatever address and protocol.
     fn reserved_host_port(&self, ports: &[HostPort]) -> Option<u16> {
-        let config = &self.config;
-        ports.iter().map(|port| port.host_port).find(|port| {
-            *port == config.wireguard_port
-                || config.closed_to_pods.contains(port)
-                || config.reserved_host_ports.contains(port)
-        })
+        ports
+            .iter()
+            .map(|port| port.host_port)
+            .find(|port| self.listeners.own().contains(port))
     }
 
     /// Forgets a sandbox that is going away.

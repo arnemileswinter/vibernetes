@@ -182,12 +182,6 @@ in
         assertion = lib.all (object: object.kind or "" != "Secret") (objects (lib.attrValues given));
         message = "services.vibernetes.manifests: a Secret would be readable by every user in the Nix store; put its file in ${cfg.dataDir}/server/manifests instead.";
       }
-      {
-        assertion =
-          cfg.tokenWebhook.configFile == null
-          || !(lib.hasPrefix builtins.storeDir (toString cfg.tokenWebhook.configFile));
-        message = "services.vibernetes.tokenWebhook.configFile must not be in the Nix store, which every user can read.";
-      }
     ];
 
     services.vibernetes.extraFlags = lib.mkBefore flags;

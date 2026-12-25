@@ -109,6 +109,7 @@ let
     cfg.agentTokenFile
     cfg.serverCaFile
     cfg.joinTokenFile
+    cfg.tokenWebhook.configFile
   ];
 in
 {

@@ -1,12 +1,12 @@
 use super::*;
-use crate::cronjob::zone::tests::fixture_zones;
+use crate::cronjob::zone::tests::utc_zones;
 
 fn at(time: &str) -> Timestamp {
     time.parse().unwrap()
 }
 
 fn parse(spec: &str) -> Result<Schedule, String> {
-    Schedule::parse(spec, &fixture_zones())
+    Schedule::parse(spec, &utc_zones())
 }
 
 fn fields(schedule: Schedule) -> Fields {
@@ -97,7 +97,7 @@ fn names_of_months_and_weekdays() {
 
 #[test]
 fn standard_specs() {
-    let utc = fixture_zones().local();
+    let utc = utc_zones().local();
     assert_eq!(
         parse("5 * * * *"),
         Ok(Schedule::Fields(Fields {
@@ -123,7 +123,7 @@ fn standard_specs() {
     assert_eq!(parse("TZ=UTC  5 * * * *"), parse("5 * * * *"));
     assert_eq!(
         fields(parse("CRON_TZ=America/New_York 5 * * * *").unwrap()).zone,
-        fixture_zones().load("America/New_York").unwrap()
+        utc_zones().load("America/New_York").unwrap()
     );
 }
 

@@ -4,7 +4,7 @@ use serde_json::json;
 use v8s_api::ident::GroupResource;
 use v8s_api::status::{Status as ApiStatus, StatusCause, StatusDetails};
 
-use super::zone::tests::fixture_zones;
+use super::zone::tests::utc_zones;
 use super::*;
 use crate::framework::testing::Harness;
 
@@ -127,7 +127,7 @@ fn scheduled(
 }
 
 fn parse(schedule: &str) -> Schedule {
-    Schedule::parse(schedule, &fixture_zones()).unwrap()
+    Schedule::parse(schedule, &utc_zones()).unwrap()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1268,7 +1268,7 @@ fn sync_cases() -> Vec<Case> {
 
 #[tokio::test]
 async fn sync_cron_job_table() {
-    let zones = fixture_zones();
+    let zones = utc_zones();
     for case in sync_cases() {
         let name = case.name;
         let mut value = cron_job_json();
@@ -1383,7 +1383,7 @@ async fn sync_cron_job_table() {
 
 #[test]
 fn update_wakes_at_the_new_schedule() {
-    let zones = fixture_zones();
+    let zones = utc_zones();
     let now = at("2016-05-19T09:59:59Z");
     let make = |schedule: &str, time_zone: Option<&str>, last: Option<Timestamp>| {
         let mut value = cron_job_json();
@@ -1444,7 +1444,7 @@ fn update_wakes_at_the_new_schedule() {
 
 #[tokio::test]
 async fn finished_jobs_beyond_the_history_limit_are_deleted() {
-    let zones = fixture_zones();
+    let zones = utc_zones();
     let finished = |name: &str, started: Timestamp| {
         job_of(&json!({
             "metadata": {"namespace": "foo-ns", "name": name, "uid": name},
@@ -1498,7 +1498,7 @@ async fn finished_jobs_beyond_the_history_limit_are_deleted() {
 
 #[tokio::test]
 async fn failed_jobs_have_their_own_limit() {
-    let zones = fixture_zones();
+    let zones = utc_zones();
     let job = |name: &str, kind: &str, started: Option<Timestamp>| {
         job_of(&json!({
             "metadata": {"namespace": "snazzycats", "name": name, "uid": name},
@@ -1549,7 +1549,7 @@ async fn failed_jobs_have_their_own_limit() {
 
 /// A job of this schedule time exists already: its creation was not recorded in the status.
 async fn already_exists(owned: bool) -> (CronJob, bool, FakeControl) {
-    let zones = fixture_zones();
+    let zones = utc_zones();
     let mut value = cron_job_json();
     value["spec"]["concurrencyPolicy"] = json!("Forbid");
     value["spec"]["schedule"] = json!(EVERY_HOUR);
@@ -1596,7 +1596,7 @@ async fn existing_job_of_another_owner_is_left_alone() {
 
 #[test]
 fn job_from_template_copies_metadata_and_stamps_the_scheduled_time() {
-    let zones = fixture_zones();
+    let zones = utc_zones();
     let cases = [
         (Some("UTC"), json!({"x": "y"}), "2016-05-19T10:00:00Z", 2),
         (None, json!({"x": "y"}), "2016-05-19T10:00:00Z", 2),
@@ -1957,7 +1957,7 @@ fn every_minute(name: &str, spec: &Value) -> Value {
 }
 
 fn start(h: &mut Harness) {
-    h.start(CronJobController::with_zones(&h.ctx, fixture_zones()));
+    h.start(CronJobController::with_zones(&h.ctx, utc_zones()));
 }
 
 async fn job_names(h: &Harness) -> Vec<String> {

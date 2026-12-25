@@ -4,8 +4,6 @@
 //! then either suffices. Times are civil times of the schedule's zone: an hour the zone skips
 //! does not run, an hour it repeats runs twice.
 
-use std::sync::Arc;
-
 use k8s_openapi::jiff::Timestamp;
 
 use super::zone::{Civil, Zone, Zones};
@@ -57,7 +55,7 @@ pub(super) struct Fields {
     day_of_month: u64,
     month: u64,
     day_of_week: u64,
-    zone: Arc<Zone>,
+    zone: Zone,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,7 +215,7 @@ fn duration(text: &str) -> Result<i128, String> {
     Ok(if negative { -nanos } else { nanos })
 }
 
-fn descriptor(descriptor: &str, zone: Arc<Zone>) -> Result<Schedule, String> {
+fn descriptor(descriptor: &str, zone: Zone) -> Result<Schedule, String> {
     let first = |bounds: &Bounds| 1 << bounds.min;
     let (hour, day_of_month, month, day_of_week) = match descriptor {
         "@yearly" | "@annually" => (
@@ -348,7 +346,7 @@ impl Fields {
     /// Walks forward from the second after `after`, one field at a time from the month down,
     /// starting over whenever a field wraps into the next larger unit.
     fn next(&self, after: i64) -> Option<i64> {
-        let zone = &*self.zone;
+        let zone = &self.zone;
         let mut t = after + 1;
         // Lower fields are zeroed the first time any field is advanced.
         let mut advanced = false;

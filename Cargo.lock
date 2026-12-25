@@ -1867,6 +1867,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "futures-core",
+ "jiff",
  "regex-lite",
  "saphyr-parser",
  "serde",

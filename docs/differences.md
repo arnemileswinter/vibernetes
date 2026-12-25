@@ -82,9 +82,6 @@ meets that is not as in a kubeadm cluster:
 - cgroup v2 with the `cpu`, `memory` and `pids` controllers and the systemd
   cgroup driver are required: on another setup the node does not start.
 - Scheduler: one profile, `default-scheduler`; no extenders, no configuration.
-- CronJob `spec.timeZone` reads the zone from the server's host
-  (`$TZDIR`, `$ZONEINFO`, `/usr/share/zoneinfo`); without tzdata there, named
-  zones fail.
 - CertificateSigningRequests with a P-521 key are refused; P-256, P-384,
   Ed25519 and RSA-2048 keys are read.
 - A webhook (admission, CRD conversion) with an empty `caBundle` is not

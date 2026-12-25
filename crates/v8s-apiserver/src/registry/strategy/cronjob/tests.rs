@@ -327,26 +327,19 @@ fn schedules() {
 
 #[test]
 fn zones_come_from_the_zone_database() {
-    let directory = std::env::temp_dir().join(format!("v8s-zones-{}", std::process::id()));
-    std::fs::create_dir_all(directory.join("Europe")).unwrap();
-    std::fs::write(directory.join("Europe/Rome"), b"TZif2....").unwrap();
-    std::fs::write(directory.join("Europe/Text"), b"not a zone").unwrap();
-    let load = |name: &str| schedule::load_location_from(name, std::iter::once(directory.clone()));
-    assert_eq!(load("Europe/Rome"), Ok(()));
-    assert_eq!(load("UTC"), Ok(()));
+    for known in ["Europe/Rome", "UTC", "Local"] {
+        assert_eq!(schedule::check_time_zone(known), Ok(()), "{known}");
+    }
+    for unknown in ["Europe/Nowhere", "Europe", "europe/rome"] {
+        assert_eq!(
+            schedule::check_time_zone(unknown),
+            Err(format!("unknown time zone {unknown}"))
+        );
+    }
     assert_eq!(
-        load("Europe/Text"),
-        Err("unknown time zone Europe/Text".to_owned())
-    );
-    assert_eq!(
-        load("Europe/Nowhere"),
-        Err("unknown time zone Europe/Nowhere".to_owned())
-    );
-    assert_eq!(
-        load("../etc/passwd"),
+        schedule::check_time_zone("../etc/passwd"),
         Err("time: invalid location name".to_owned())
     );
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

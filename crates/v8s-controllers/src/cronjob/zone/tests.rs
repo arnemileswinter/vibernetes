@@ -1,40 +1,21 @@
 use super::*;
 
-const NEW_YORK: &[u8] = include_bytes!("../fixtures/America/New_York");
-
-/// The zones of the fixture directory: `America/New_York` and `America/Sao_Paulo`.
-pub(crate) fn fixture_zones() -> Zones {
-    Zones::new(vec![PathBuf::from(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src/cronjob/fixtures"
-    ))])
+/// Zones of a machine that runs on UTC.
+pub(crate) fn utc_zones() -> Zones {
+    Zones::with_local(TimeZone::UTC)
 }
 
-/// A version 2 file without transitions: one local type and the rule in the footer.
-fn footer_only(offset: i32, rule: &str) -> Vec<u8> {
-    let header = |version: u8, types: u32, characters: u32| {
-        let mut bytes = b"TZif".to_vec();
-        bytes.push(version);
-        bytes.extend([0; 15]);
-        for count in [0, 0, 0, 0, types, characters] {
-            bytes.extend(count.to_be_bytes());
-        }
-        bytes
-    };
-    let mut bytes = header(b'2', 0, 0);
-    bytes.extend(header(b'2', 1, 4));
-    bytes.extend(offset.to_be_bytes());
-    bytes.extend([0, 0]);
-    bytes.extend(b"STD\0");
-    bytes.push(b'\n');
-    bytes.extend(rule.as_bytes());
-    bytes.push(b'\n');
-    bytes
+fn utc() -> Zone {
+    Zone(TimeZone::UTC)
+}
+
+fn zone(name: &str) -> Zone {
+    Zone(timezone::load(name).unwrap())
 }
 
 #[test]
 fn utc_has_no_offset() {
-    let utc = Zone::utc();
+    let utc = self::utc();
     assert_eq!(utc.offset(0), 0);
     assert_eq!(utc.offset(i64::MAX / 2), 0);
     assert_eq!(utc.rfc3339(1_463_652_060), "2016-05-19T10:01:00Z");
@@ -42,7 +23,7 @@ fn utc_has_no_offset() {
 
 #[test]
 fn offsets_follow_the_listed_transitions() {
-    let zone = Zone::from_tzif(NEW_YORK).unwrap();
+    let zone = self::zone("America/New_York");
     // 2012-03-11T07:00:00Z, the start of daylight saving time.
     assert_eq!(zone.offset(1_331_449_199), -18_000);
     assert_eq!(zone.offset(1_331_449_200), -14_400);
@@ -50,7 +31,7 @@ fn offsets_follow_the_listed_transitions() {
     // Local mean time before the first transition.
     assert_eq!(zone.offset(-5_000_000_000), -17_762);
 
-    let zone = fixture_zones().load("America/Sao_Paulo").unwrap();
+    let zone = self::zone("America/Sao_Paulo");
     assert_eq!(zone.offset(1_541_300_000), -10_800);
     assert_eq!(zone.offset(1_541_300_400), -7_200);
     assert_eq!(zone.offset(1_900_000_000), -10_800);
@@ -58,94 +39,49 @@ fn offsets_follow_the_listed_transitions() {
 
 #[test]
 fn the_footer_rule_covers_the_time_after_the_last_transition() {
-    let zone = Zone::from_tzif(NEW_YORK).unwrap();
+    let zone = self::zone("America/New_York");
     // 2100-07-20 and 2100-12-25.
     assert_eq!(zone.offset(4_119_724_800), -14_400);
     assert_eq!(zone.offset(4_133_376_000), -18_000);
-
-    let zone = Zone::from_tzif(&footer_only(-18_000, "EST5EDT,M3.2.0,M11.1.0")).unwrap();
-    assert_eq!(zone.offset(1_331_449_199), -18_000);
-    assert_eq!(zone.offset(1_331_449_200), -14_400);
-    // 2012-11-04T06:00:00Z, back to standard time.
-    assert_eq!(zone.offset(1_352_008_799), -14_400);
-    assert_eq!(zone.offset(1_352_008_800), -18_000);
 }
 
 #[test]
-fn rules_parse_and_apply() {
-    let offset = |rule: &str, instant: i64| Rule::parse(rule.as_bytes()).unwrap().offset(instant);
-    // 2024-01-15T00:00:00Z and 2024-07-15T00:00:00Z.
-    let (january, july) = (1_705_276_800, 1_721_001_600);
-    assert_eq!(offset("<+03>-3", january), 10_800);
-    assert_eq!(offset("CET-1CEST,M3.5.0,M10.5.0/3", january), 3_600);
-    assert_eq!(offset("CET-1CEST,M3.5.0,M10.5.0/3", july), 7_200);
-    assert_eq!(offset("CET-1CEST", july), 7_200);
-    // Summer spans the turn of the year.
-    assert_eq!(offset("AEST-10AEDT,M10.1.0,M4.1.0/3", january), 39_600);
-    assert_eq!(offset("AEST-10AEDT,M10.1.0,M4.1.0/3", july), 36_000);
-    assert_eq!(offset("NST3:30NDT,M3.2.0,M11.1.0", july), -9_000);
-    // Day 60 is March 1 in every year; day 59 counted from zero is February 29 in a leap one.
-    assert_eq!(offset("XXX0YYY,J60/0,J300", 1_709_251_199), 0);
-    assert_eq!(offset("XXX0YYY,J60/0,J300", 1_709_251_200), 3_600);
-    assert_eq!(offset("XXX0YYY,59/0,J300", 1_709_164_800), 3_600);
-    // The last Sunday of March 2024 is the 31st, at 01:00 UTC.
-    assert_eq!(offset("CET-1CEST,M3.5.0,M10.5.0/3", 1_711_846_799), 3_600);
-    assert_eq!(offset("CET-1CEST,M3.5.0,M10.5.0/3", 1_711_846_800), 7_200);
-
-    for bad in [
-        "",
-        "AB3",
-        "EST5EDT,M13.1.0,M11.1.0",
-        "EST5EDT,M3.2.0",
-        "EST5EDT,M3.2.0,M11.1.0x",
-        "EST",
-        "EST5EDT,J0,J5",
-    ] {
-        assert_eq!(Rule::parse(bad.as_bytes()), None, "{bad}");
-    }
+fn an_instant_no_timestamp_reaches_has_the_offset_of_the_last_that_does() {
+    let zone = self::zone("Asia/Kolkata");
+    assert_eq!(zone.offset(i64::MAX), 19_800);
+    assert_eq!(self::zone("America/New_York").offset(i64::MIN), -17_762);
 }
 
 #[test]
-fn malformed_files_are_refused() {
-    assert_eq!(Zone::from_tzif(b""), Err(ZoneError::Malformed));
-    assert_eq!(Zone::from_tzif(b"TZis2"), Err(ZoneError::Malformed));
-    assert_eq!(Zone::from_tzif(&NEW_YORK[..200]), Err(ZoneError::Malformed));
-    let mut no_types = footer_only(0, "UTC0");
-    no_types[44 + 39] = 0;
-    assert_eq!(Zone::from_tzif(&no_types), Err(ZoneError::Malformed));
-    // A broken footer leaves the listed data in force.
-    let zone = Zone::from_tzif(&footer_only(3_600, "nonsense")).unwrap();
-    assert_eq!(zone.offset(0), 3_600);
-}
-
-#[test]
-fn zones_load_by_name() {
-    let zones = fixture_zones();
-    assert_eq!(*zones.load("").unwrap(), Zone::utc());
-    assert_eq!(*zones.load("UTC").unwrap(), Zone::utc());
-    assert_eq!(*zones.load("Local").unwrap(), Zone::utc());
-    assert_eq!(zones.load("America/New_York").unwrap().offset(0), -18_000);
+fn schedules_without_a_zone_run_on_the_local_one() {
+    let rome = timezone::load("Europe/Rome").unwrap();
+    let zones = Zones::with_local(rome.clone());
+    assert_eq!(zones.local(), Zone(rome.clone()));
+    assert_eq!(zones.load("Local"), Ok(Zone(rome)));
+    assert_eq!(zones.load(""), Ok(utc()));
+    assert_eq!(zones.load("UTC"), Ok(utc()));
     assert_eq!(
-        zones.load("bad timezone").unwrap_err().to_string(),
-        "unknown time zone bad timezone"
+        zones.load("local"),
+        Err(TimeZoneError::Unknown("local".to_owned()))
     );
-    for name in [
-        "../America/New_York",
-        "/etc/localtime",
-        "America/../America/New_York",
-        "\\x",
-    ] {
-        assert_eq!(zones.load(name), Err(ZoneError::InvalidName), "{name}");
-    }
-    assert_eq!(
-        Zones::new(Vec::new()).load("America/New_York"),
-        Err(ZoneError::Unknown("America/New_York".into()))
-    );
+}
+
+#[test]
+fn the_variable_names_a_zone_or_a_file() {
+    let rome = timezone::load("Europe/Rome").ok();
+    assert_eq!(from_variable("Europe/Rome"), rome);
+    assert_eq!(from_variable(":Europe/Rome"), rome);
+    assert_eq!(from_variable(""), Some(TimeZone::UTC));
+    assert_eq!(from_variable("Nowhere"), None);
+    assert_eq!(from_variable("/no/such/file"), None);
+    // The tests run in the directory of the crate; its manifest is no zone file.
+    let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    assert_eq!(from_variable(manifest), None);
 }
 
 #[test]
 fn civil_time_round_trips_and_carries() {
-    let utc = Zone::utc();
+    let utc = self::utc();
     let c = utc.civil(1_463_652_061);
     assert_eq!(
         (
@@ -175,7 +111,7 @@ fn civil_time_round_trips_and_carries() {
 
 #[test]
 fn skipped_and_repeated_civil_times_resolve() {
-    let zone = Zone::from_tzif(NEW_YORK).unwrap();
+    let zone = self::zone("America/New_York");
     // 02:30 does not exist on 2012-03-11; it resolves to 01:30 standard time.
     assert_eq!(zone.instant(2012, 3, 11, (2, 30, 0)), 1_331_447_400);
     assert_eq!(zone.instant(2012, 3, 11, (3, 0, 0)), 1_331_449_200);

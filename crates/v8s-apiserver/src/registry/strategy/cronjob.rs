@@ -162,7 +162,7 @@ fn validate_time_zone(time_zone: &str, path: &Path) -> ErrorList {
              https://www.iana.org/time-zones",
         ));
     }
-    if let Err(error) = schedule::load_location(time_zone) {
+    if let Err(error) = schedule::check_time_zone(time_zone) {
         errors.push(Error::invalid(path, time_zone, error));
     }
     errors

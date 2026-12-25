@@ -804,8 +804,7 @@ fn non_negative(duration: SignedDuration) -> Duration {
 }
 
 impl CronJobController {
-    /// Schedules without `spec.timeZone` run on this machine's local time, and named zones
-    /// come from its zoneinfo directory.
+    /// Schedules without `spec.timeZone` run on this machine's local time.
     #[must_use]
     pub fn new(ctx: &Context) -> Arc<Self> {
         Self::with_zones(ctx, Zones::system())

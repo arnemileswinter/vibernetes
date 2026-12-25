@@ -1,8 +1,6 @@
 //! Whether a cron schedule is one the CronJob controller can run: five fields or a
 //! descriptor, optionally led by a time zone.
 
-use std::path::PathBuf;
-
 struct Bounds {
     min: u64,
     max: u64,
@@ -52,40 +50,16 @@ const DESCRIPTORS: [&str; 7] = [
     "@midnight",
     "@hourly",
 ];
-const ZONE_DIRECTORIES: [&str; 4] = [
-    "/usr/share/zoneinfo",
-    "/usr/share/lib/zoneinfo",
-    "/usr/lib/locale/TZ",
-    "/etc/zoneinfo",
-];
 
-/// Accepts the name of a time zone the host's zone database holds.
-pub(super) fn load_location(name: &str) -> Result<(), String> {
-    let configured = std::env::var_os("ZONEINFO").map(PathBuf::from);
-    let directories = configured
-        .into_iter()
-        .chain(ZONE_DIRECTORIES.iter().map(PathBuf::from));
-    load_location_from(name, directories)
-}
-
-pub(super) fn load_location_from(
-    name: &str,
-    mut directories: impl Iterator<Item = PathBuf>,
-) -> Result<(), String> {
-    if name.is_empty() || name == "UTC" || name == "Local" {
+/// Whether a schedule can run on the time zone of that name.
+pub(super) fn check_time_zone(name: &str) -> Result<(), String> {
+    // The zone of the machine the controller runs on is always there.
+    if name == "Local" {
         return Ok(());
     }
-    if name.contains("..") || name.starts_with('/') || name.starts_with('\\') {
-        return Err("time: invalid location name".to_owned());
-    }
-    let known = directories.any(|directory| {
-        std::fs::read(directory.join(name)).is_ok_and(|bytes| bytes.starts_with(b"TZif"))
-    });
-    if known {
-        Ok(())
-    } else {
-        Err(format!("unknown time zone {name}"))
-    }
+    v8s_api::timezone::load(name)
+        .map(drop)
+        .map_err(|error| error.to_string())
 }
 
 fn parse_number(text: &str, expression: &str) -> Result<u64, String> {
@@ -223,7 +197,7 @@ pub(super) fn parse(schedule: &str) -> Result<(), String> {
             ));
         };
         let zone = &spec[equals..space];
-        load_location(zone).map_err(|error| format!("provided bad location {zone}: {error}"))?;
+        check_time_zone(zone).map_err(|error| format!("provided bad location {zone}: {error}"))?;
         spec = spec[space..].trim();
     }
     if spec.starts_with('@') {

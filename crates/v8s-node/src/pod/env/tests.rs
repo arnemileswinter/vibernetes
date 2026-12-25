@@ -222,12 +222,30 @@ async fn resource_references_may_name_another_container() {
     let client = cluster().await;
     let mut with_other = pod(Some(false));
     let other = json!({"name": "other", "resources": {"limits": {"cpu": "3"}}});
-    with_other.spec.as_mut().unwrap().containers = vec![serde_json::from_value(other).unwrap()];
+    let spec = with_other.spec.as_mut().unwrap();
+    spec.containers = vec![
+        serde_json::from_value(other).unwrap(),
+        serde_json::from_value(json!({"name": "unlimited"})).unwrap(),
+    ];
+    let init = json!([
+        {"name": "init"},
+        {"name": "sidecar", "restartPolicy": "Always"},
+        {"name": "limited-init", "resources": {"limits": {"cpu": "4"}}},
+    ]);
+    spec.init_containers = Some(serde_json::from_value(init).unwrap());
     let container = |name: &str| {
         json!({"name": "c", "env": [{"name": "CPU", "valueFrom":
             {"resourceFieldRef": {"containerName": name, "resource": "limits.cpu"}}}]})
     };
-    for (name, cpus) in [("other", "3"), ("", "2")] {
+    let cases = [
+        ("other", "3"),
+        ("unlimited", "2"),
+        ("", "2"),
+        ("init", "0"),
+        ("sidecar", "0"),
+        ("limited-init", "4"),
+    ];
+    for (name, cpus) in cases {
         let env = run(&client, &with_other, container(name)).await.unwrap();
         assert_eq!(env["CPU"], cpus, "{name:?}");
     }

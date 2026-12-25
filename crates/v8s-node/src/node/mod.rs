@@ -212,7 +212,7 @@ fn cpu_quantity(millis: u64) -> Quantity {
 }
 
 /// What the node offers to pods, in the units the agent computes with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Allocatable {
     pub cpu_millis: u64,
     pub memory_bytes: u64,

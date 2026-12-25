@@ -61,6 +61,11 @@ pub(crate) struct EnvContext<'a> {
     pub volumes: &'a PodVolumes,
 }
 
+fn is_init_container(pod: &Pod, name: &str) -> bool {
+    let init = pod.spec.as_ref().and_then(|s| s.init_containers.as_ref());
+    init.into_iter().flatten().any(|c| c.name == name)
+}
+
 fn env_name(name: &str) -> String {
     name.replace('-', "_").to_uppercase()
 }
@@ -288,9 +293,14 @@ pub(crate) async fn resolve(
             if let Some(field) = &from.field_ref {
                 value = field_value(&field.field_path, &fields)?;
             } else if let Some(resource) = &from.resource_field_ref {
-                let of = match resource.container_name.as_deref() {
-                    None | Some("") => container,
-                    Some(name) => container_named(pod, name)?,
+                let (of, defaults) = match resource.container_name.as_deref() {
+                    None | Some("") => (container, defaults),
+                    // As in Kubernetes, a limit an init container named here does not
+                    // set is zero.
+                    Some(name) if is_init_container(pod, name) => {
+                        (container_named(pod, name)?, Allocatable::default())
+                    }
+                    Some(name) => (container_named(pod, name)?, defaults),
                 };
                 value = resource_value(resource, of, &defaults)?;
             } else if let Some(reference) = &from.config_map_key_ref {

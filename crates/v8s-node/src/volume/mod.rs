@@ -11,7 +11,9 @@ pub(crate) mod csi;
 pub(crate) mod in_use;
 mod local;
 mod nfs;
+mod pem;
 mod persistent;
+mod trust_bundle;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
@@ -22,8 +24,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use k8s_openapi::api::core::v1::{
-    ConfigMap, Container, DownwardAPIVolumeFile, KeyToPath, PersistentVolumeSpec, Pod, Secret,
-    ServiceAccountTokenProjection, Volume,
+    ConfigMap, Container, DownwardAPIVolumeFile, KeyToPath, PersistentVolumeSpec, Pod,
+    ProjectedVolumeSource, Secret, ServiceAccountTokenProjection, Volume,
 };
 use serde_json::{Value, json};
 use v8s_api::client::{Client, WriteOptions};
@@ -33,6 +35,7 @@ use v8s_api::quantity::Quantity;
 use self::atomic_writer::{AtomicWriter, FileProjection};
 use self::csi::Csi;
 use self::in_use::VolumesInUse;
+use self::trust_bundle::TrustBundles;
 use crate::api::{CONFIGMAPS, SECRETS, SERVICE_ACCOUNTS};
 use crate::cri::v1;
 use crate::node::Allocatable;
@@ -60,6 +63,8 @@ pub(crate) enum VolumeError {
     Downward(#[from] crate::pod::downward::DownwardError),
     #[error("{0}")]
     Write(#[from] atomic_writer::AtomicWriteError),
+    #[error("{0}")]
+    TrustBundle(#[from] trust_bundle::TrustBundleError),
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -134,12 +139,60 @@ pub(crate) struct VolumeManager {
     in_use: Arc<VolumesInUse>,
     /// By pod uid, service account, audience and requested lifetime.
     tokens: Mutex<HashMap<(String, String, String, i64), Token>>,
+    trust_bundles: TrustBundles,
 }
 
 fn mode_of(mode: Option<i32>, default: Option<i32>) -> u32 {
     mode.or(default)
         .and_then(|m| u32::try_from(m).ok())
         .unwrap_or(DEFAULT_MODE)
+}
+
+/// The user every container of the pod runs as, if they agree on one.
+fn common_run_as_user(pod: &Pod) -> Option<i64> {
+    let spec = pod.spec.as_ref()?;
+    let pod_user = spec.security_context.as_ref().and_then(|c| c.run_as_user);
+    let of = |context: Option<&k8s_openapi::api::core::v1::SecurityContext>| {
+        context.and_then(|c| c.run_as_user).or(pod_user)
+    };
+    let mut users = spec
+        .init_containers
+        .iter()
+        .flatten()
+        .chain(&spec.containers)
+        .map(|c| of(c.security_context.as_ref()))
+        .chain(
+            spec.ephemeral_containers
+                .iter()
+                .flatten()
+                .map(|c| of(c.security_context.as_ref())),
+        );
+    let first = users.next()??;
+    users.all(|user| user == Some(first)).then_some(first)
+}
+
+/// The owner and mode of a credential file in a projected volume. A file with an owner
+/// is readable by that owner alone; with an `fsGroup`, by the group as well once the
+/// volume's ownership has been set.
+fn credential_owner_and_mode(
+    pod: &Pod,
+    projected: &ProjectedVolumeSource,
+    user: Option<i64>,
+) -> (Option<u32>, u32) {
+    let fs_group = pod
+        .spec
+        .as_ref()
+        .and_then(|s| s.security_context.as_ref())
+        .and_then(|c| c.fs_group);
+    let owner = user
+        .or(projected.default_user)
+        .or_else(|| common_run_as_user(pod));
+    let mode = if owner.is_some() || fs_group.is_some() {
+        0o600
+    } else {
+        mode_of(None, projected.default_mode)
+    };
+    (owner.and_then(|o| u32::try_from(o).ok()), mode)
 }
 
 /// The files a config map or secret contributes: all of its keys, or the chosen `items`.
@@ -201,6 +254,7 @@ impl VolumeManager {
                 in_use.clone(),
             )),
             in_use,
+            trust_bundles: TrustBundles::new(client.clone()),
             client,
             clock,
             root_dir,
@@ -503,6 +557,17 @@ impl VolumeManager {
                         data: token.into_bytes(),
                         mode: mode_of(None, default_mode),
                         fs_user: None,
+                    },
+                );
+            } else if let Some(source) = &source.cluster_trust_bundle {
+                let data = self.trust_bundles.anchors(source).await?;
+                let (fs_user, mode) = credential_owner_and_mode(pod, projected, source.user);
+                payload.insert(
+                    source.path.clone(),
+                    FileProjection {
+                        data,
+                        mode,
+                        fs_user,
                     },
                 );
             } else {

@@ -78,8 +78,12 @@ impl Node {
 
     /// A pod as the API would hold it, with the given volumes and one container.
     async fn pod(&self, volumes: Value) -> Pod {
+        self.pod_named("p", volumes).await
+    }
+
+    async fn pod_named(&self, name: &str, volumes: Value) -> Pod {
         let body = json!({"apiVersion": "v1", "kind": "Pod",
-            "metadata": {"name": "p", "namespace": "default", "labels": {"app": "web"}},
+            "metadata": {"name": name, "namespace": "default", "labels": {"app": "web"}},
             "spec": {"nodeName": "n1", "serviceAccountName": "builder", "volumes": volumes,
                 "containers": [{"name": "a", "image": "busybox:1",
                     "resources": {"limits": {"cpu": "500m", "memory": "64Mi"}}}]}});
@@ -701,4 +705,172 @@ async fn devices_are_block_volumes_and_mounts_are_not() {
             .container_mounts(&Pod::default(), &mounting, &[], &volumes),
         Err(VolumeError::MountOfDevice { .. })
     ));
+}
+
+async fn trust_bundle(node: &Node, name: &str, signer: Option<&str>, labels: Value, der: &[u8]) {
+    let mut bundle = Vec::new();
+    pem::encode("CERTIFICATE", der, &mut bundle);
+    let mut spec = json!({"trustBundle": String::from_utf8(bundle).unwrap()});
+    if let Some(signer) = signer {
+        spec["signerName"] = json!(signer);
+    }
+    node.api
+        .create(
+            &ResourceScope::all(crate::api::CLUSTER_TRUST_BUNDLES),
+            Bytes::from(
+                json!({"apiVersion": "certificates.k8s.io/v1", "kind": "ClusterTrustBundle",
+                    "metadata": {"name": name, "labels": labels}, "spec": spec})
+                .to_string(),
+            ),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn projected_trust_bundles_are_written_and_follow_the_api() {
+    let node = Node::new();
+    trust_bundle(&node, "root", None, json!({}), b"first anchor").await;
+    trust_bundle(
+        &node,
+        "s:a",
+        Some("example.com/s"),
+        json!({"use": "yes"}),
+        b"second anchor",
+    )
+    .await;
+    let pod = node
+        .pod(
+            json!([{"name": "trust", "projected": {"defaultMode": 0o440, "sources": [
+                {"clusterTrustBundle": {"name": "root", "path": "root.pem"}},
+                {"clusterTrustBundle": {"signerName": "example.com/s", "path": "signer/all.pem",
+                    "labelSelector": {"matchLabels": {"use": "yes"}}}},
+                {"clusterTrustBundle": {"name": "absent", "optional": true, "path": "none.pem"}},
+            ]}}]),
+        )
+        .await;
+    let volumes = node.volumes.set_up(&pod).await.unwrap();
+    let trust = &volumes.by_name["trust"];
+    assert!(
+        trust
+            .path
+            .ends_with("volumes/kubernetes.io~projected/trust")
+    );
+    assert_eq!(pem::blocks(&read(trust, "root.pem")), [b"first anchor"]);
+    assert_eq!(
+        pem::blocks(&read(trust, "signer/all.pem")),
+        [b"second anchor"]
+    );
+    assert_eq!(read(trust, "none.pem"), "");
+    assert_eq!(mode(trust, "root.pem"), 0o440);
+
+    trust_bundle(
+        &node,
+        "s:b",
+        Some("example.com/s"),
+        json!({"use": "yes"}),
+        b"third anchor",
+    )
+    .await;
+    let mut updated = false;
+    for _ in 0..200 {
+        let volumes = node.volumes.set_up(&pod).await.unwrap();
+        if pem::blocks(&read(&volumes.by_name["trust"], "signer/all.pem")).len() == 2 {
+            updated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(updated, "a new bundle of the signer reaches the volume");
+
+    let blocked = node
+        .pod_named(
+            "blocked",
+            json!([{"name": "trust", "projected": {"sources": [
+                {"clusterTrustBundle": {"name": "absent", "path": "ca.pem"}}]}}]),
+        )
+        .await;
+    let (volume, error) = node.volumes.set_up(&blocked).await.unwrap_err();
+    assert_eq!(volume, "trust");
+    assert!(
+        error.to_string().contains("\"absent\" not found"),
+        "{error}"
+    );
+}
+
+#[test]
+fn credential_files_belong_to_the_user_that_reads_them() {
+    let pod = |security: Value, containers: Value| -> Pod {
+        serde_json::from_value(
+            json!({"spec": {"securityContext": security, "containers": containers}}),
+        )
+        .unwrap()
+    };
+    let projected =
+        |value: Value| -> ProjectedVolumeSource { serde_json::from_value(value).unwrap() };
+    let plain = json!([{"name": "a"}, {"name": "b"}]);
+    let cases = [
+        (
+            pod(json!({}), plain.clone()),
+            json!({"defaultMode": 0o444}),
+            None,
+            (None, 0o444),
+        ),
+        (
+            pod(json!({}), plain.clone()),
+            json!({}),
+            None,
+            (None, 0o644),
+        ),
+        (
+            pod(json!({"fsGroup": 7}), plain.clone()),
+            json!({"defaultMode": 0o444}),
+            None,
+            (None, 0o600),
+        ),
+        (
+            pod(json!({"runAsUser": 1000}), plain.clone()),
+            json!({}),
+            None,
+            (Some(1000), 0o600),
+        ),
+        (
+            pod(
+                json!({"runAsUser": 1000}),
+                json!([{"name": "a"}, {"name": "b", "securityContext": {"runAsUser": 2000}}]),
+            ),
+            json!({}),
+            None,
+            (None, 0o644),
+        ),
+        (
+            pod(
+                json!({}),
+                json!([{"name": "a", "securityContext": {"runAsUser": 5}}, {"name": "b"}]),
+            ),
+            json!({}),
+            None,
+            (None, 0o644),
+        ),
+        (
+            pod(json!({"runAsUser": 1000}), plain.clone()),
+            json!({"defaultUser": 3000}),
+            None,
+            (Some(3000), 0o600),
+        ),
+        (
+            pod(json!({}), plain),
+            json!({"defaultUser": 3000}),
+            Some(4000),
+            (Some(4000), 0o600),
+        ),
+    ];
+    for (pod, source, user, want) in cases {
+        assert_eq!(
+            credential_owner_and_mode(&pod, &projected(source.clone()), user),
+            want,
+            "{source}"
+        );
+    }
 }

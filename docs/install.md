@@ -1143,7 +1143,9 @@ matches no pod or namespace selector; only an `ipBlock` rule admits it.
 What a node cannot read of a policy, such as a field of a later API server,
 allows nothing: the policy still isolates the pods it selects, or all of its
 namespace when the selector is what cannot be read, and gets the event
-`UnreadableNetworkPolicy`.
+`UnreadableNetworkPolicy`. A policy that a node can read but fails to apply
+gets the same event, and the node isolates all pods of its namespace in both
+directions.
 
 Every node also keeps pods away from its own services, in the table
 `v8s-node`, whatever the policies say:

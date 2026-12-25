@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use v8s_api::client::fake::FakeClient;
 use v8s_api::client::{Client, DeleteOptions, ListOptions, WriteOptions};
 use v8s_api::ident::{ResourceRef, ResourceScope};
+use v8s_api::selector::Selector;
 use v8s_proxy::{Stage, Tables};
 
 use super::super::super::nft::fake::Recorded;
@@ -32,14 +33,17 @@ fn pod_object(namespace: &str, name: &str, app: &str, node: &str, ip: Option<&st
 
 impl Fixture {
     fn new() -> Self {
+        Self::with(Steps::default())
+    }
+
+    fn with(steps: Steps) -> Self {
+        let owner = Arc::new(Tables::default()).owner(Stage::Policy);
+        let mut policies = Policies::new("n1", vec![Family::V4], owner);
+        policies.steps = steps;
         Self {
             client: Arc::new(FakeClient::new()),
             nft: Arc::new(Recorded::default()),
-            policies: Arc::new(Policies::new(
-                "n1",
-                vec![Family::V4],
-                Arc::new(Tables::default()).owner(Stage::Policy),
-            )),
+            policies: Arc::new(policies),
         }
     }
 
@@ -75,6 +79,13 @@ impl Fixture {
         let object = json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
             "metadata": {"namespace": namespace, "name": name}, "spec": spec});
         self.create(&NETWORK_POLICIES, &object).await;
+    }
+
+    async fn events(&self, namespace: &str) -> Vec<Event> {
+        let scope = ResourceScope::namespaced(crate::api::EVENTS, namespace);
+        let list = self.client.list(&scope, &ListOptions::default()).await;
+        let items = list.unwrap().items;
+        items.iter().map(|event| event.decode().unwrap()).collect()
     }
 
     async fn settle(&self) {
@@ -351,17 +362,6 @@ async fn an_unreadable_policy_isolates_its_pods_and_is_reported_once() {
     assert!(!scripts[0].contains("add rule inet v8s-policy ingress-0 "));
 
     let policy = ResourceRef::namespaced(NETWORK_POLICIES, "shop".to_owned(), "web".to_owned());
-    let events = async || {
-        let scope = ResourceScope::namespaced(crate::api::EVENTS, "shop");
-        let list = fixture.client.list(&scope, &ListOptions::default()).await;
-        let events: Vec<Event> = list
-            .unwrap()
-            .items
-            .iter()
-            .map(|event| event.decode().unwrap())
-            .collect();
-        events
-    };
     // A change elsewhere in the policy is no news.
     fixture
         .client
@@ -373,7 +373,7 @@ async fn an_unreadable_policy_isolates_its_pods_and_is_reported_once() {
         .await
         .unwrap();
     fixture.settle().await;
-    let told = events().await;
+    let told = fixture.events("shop").await;
     assert_eq!(told.len(), 1, "{told:?}");
     assert_eq!(told[0].reason.as_deref(), Some("UnreadableNetworkPolicy"));
     assert_eq!(told[0].count, Some(1));
@@ -390,6 +390,162 @@ async fn an_unreadable_policy_isolates_its_pods_and_is_reported_once() {
             .ends_with("spec.ingress[0].schedule: unknown field"),
         "{told:?}"
     );
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_policy_that_panics_is_closed_and_the_others_are_enforced() {
+    fn read(bytes: &[u8]) -> (Policy, Vec<String>) {
+        let panics = String::from_utf8_lossy(bytes).contains("broken");
+        assert!(!panics, "boom");
+        Policy::read(bytes)
+    }
+    let fixture = Fixture::with(Steps {
+        read,
+        ..Steps::default()
+    });
+    for namespace in ["ops", "shop"] {
+        fixture.namespace(namespace).await;
+    }
+    for (namespace, app, ip) in [
+        ("shop", "web", "10.42.0.7"),
+        ("shop", "db", "10.42.0.8"),
+        ("shop", "late", "10.42.0.9"),
+        ("ops", "probe", "10.42.0.10"),
+    ] {
+        let pod = pod_object(namespace, app, app, "n1", Some(ip));
+        fixture.create(&PODS, &pod).await;
+    }
+    let of_db = json!({"podSelector": {"matchLabels": {"app": "db"}},
+        "policyTypes": ["Ingress"], "ingress": [{}]});
+    fixture.policy("shop", "broken", &of_db).await;
+    let of_unknown = json!({"podSelector": ["probe"], "ingress": [{}]});
+    fixture.policy("ops", "broken", &of_unknown).await;
+    fixture.policy("shop", "web", &allow_from("client")).await;
+    let running = fixture.start();
+    fixture.settle().await;
+    let scripts = fixture.nft.take();
+    assert_eq!(scripts.len(), 1, "{scripts:?}");
+    for line in [
+        "add element inet v8s-policy set-0-v4 { 10.42.0.7, 10.42.0.8, 10.42.0.10 }\n",
+        "add element inet v8s-policy set-1-v4 { 10.42.0.8, 10.42.0.10 }\n",
+        "add rule inet v8s-policy ingress-2 ip saddr @set-5-v4 goto ingress-passed\n",
+    ] {
+        assert!(scripts[0].contains(line), "{line}: {scripts:?}");
+    }
+    for chain in ["ingress-0", "ingress-1", "egress-0", "egress-1"] {
+        let rule = format!("add rule inet v8s-policy {chain} ");
+        assert!(!scripts[0].contains(&rule), "{rule}: {scripts:?}");
+    }
+    for namespace in ["ops", "shop"] {
+        let told = fixture.events(namespace).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].reason.as_deref(), Some("UnreadableNetworkPolicy"));
+        assert_eq!(told[0].involved_object.name.as_deref(), Some("broken"));
+        let message = told[0].message.as_deref().unwrap();
+        assert!(message.ends_with("reading it panicked"), "{message}");
+    }
+
+    let of_late = json!({"podSelector": {"matchLabels": {"app": "late"}}});
+    fixture.policy("shop", "late", &of_late).await;
+    fixture.settle().await;
+    let scripts = fixture.nft.take();
+    assert_eq!(scripts.len(), 1, "{scripts:?}");
+    assert!(scripts[0].contains("10.42.0.9"), "{scripts:?}");
+    assert!(!running.is_finished());
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_policy_that_panics_when_applied_closes_its_namespace_and_is_reported_once() {
+    fn selects(selector: &Selector, labels: &StringMap) -> bool {
+        assert!(selector.to_string() != "app=db", "boom");
+        selector.matches(labels)
+    }
+    let fixture = Fixture::with(Steps {
+        selects,
+        ..Steps::default()
+    });
+    for (namespace, app, ip) in [
+        ("shop", "web", "10.42.0.7"),
+        ("shop", "db", "10.42.0.8"),
+        ("ops", "web", "10.42.0.10"),
+        ("ops", "probe", "10.42.0.11"),
+    ] {
+        let pod = pod_object(namespace, app, app, "n1", Some(ip));
+        fixture.create(&PODS, &pod).await;
+    }
+    for namespace in ["ops", "shop"] {
+        fixture.namespace(namespace).await;
+        let web = allow_from("client");
+        fixture.policy(namespace, "web", &web).await;
+    }
+    let of_db = json!({"podSelector": {"matchLabels": {"app": "db"}}, "ingress": [{}]});
+    fixture.policy("shop", "broken", &of_db).await;
+    let running = fixture.start();
+    fixture.settle().await;
+    let scripts = fixture.nft.take();
+    assert_eq!(scripts.len(), 1, "{scripts:?}");
+    for line in [
+        "add element inet v8s-policy set-0-v4 { 10.42.0.7, 10.42.0.8, 10.42.0.10 }\n",
+        "add element inet v8s-policy set-1-v4 { 10.42.0.7, 10.42.0.8 }\n",
+    ] {
+        assert!(scripts[0].contains(line), "{line}: {scripts:?}");
+    }
+
+    // A new pod of the namespace is closed as well before it starts.
+    let late = typed(&pod_object("shop", "late", "late", "n1", None));
+    let ips: [IpAddr; 1] = ["10.42.0.9".parse().unwrap()];
+    fixture
+        .policies
+        .announce(&*fixture.nft, "sandbox-1", &late, &ips)
+        .await
+        .unwrap();
+    let scripts = fixture.nft.take();
+    assert_eq!(scripts.len(), 1, "{scripts:?}");
+    for set in [0, 1] {
+        let line = format!("add element inet v8s-policy set-{set}-v4 {{ 10.42.0.9 }}\n");
+        assert!(scripts[0].contains(&line), "{line}: {scripts:?}");
+    }
+
+    tokio::time::sleep(REPAIR).await;
+    let told = fixture.events("shop").await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].count, Some(1));
+    assert_eq!(told[0].reason.as_deref(), Some("UnreadableNetworkPolicy"));
+    let about = &told[0].involved_object;
+    assert_eq!(about.name.as_deref(), Some("broken"));
+    assert!(about.uid.as_deref().is_some_and(|uid| !uid.is_empty()));
+    assert!(fixture.events("ops").await.is_empty());
+    assert!(!running.is_finished());
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_that_panics_stays_under_its_policies() {
+    fn pod(labels: &StringMap, pod: &[u8], node: &str, ips: &[IpAddr]) -> Option<PodInfo> {
+        assert!(labels.get("app") != Some("db"), "boom");
+        PodInfo::of(labels, pod, node, ips)
+    }
+    let fixture = Fixture::with(Steps {
+        pod,
+        ..Steps::default()
+    });
+    fixture.namespace("shop").await;
+    fixture
+        .policy("shop", "deny", &json!({"podSelector": {}}))
+        .await;
+    for (app, ip) in [("web", "10.42.0.7"), ("db", "10.42.0.8")] {
+        let pod = pod_object("shop", app, app, "n1", Some(ip));
+        fixture.create(&PODS, &pod).await;
+    }
+    let running = fixture.start();
+    fixture.settle().await;
+    let scripts = fixture.nft.take();
+    assert_eq!(scripts.len(), 1, "{scripts:?}");
+    let isolated = "add element inet v8s-policy set-0-v4 { 10.42.0.7, 10.42.0.8 }\n";
+    assert!(scripts[0].contains(isolated), "{scripts:?}");
+    assert!(!running.is_finished());
     running.abort();
 }
 

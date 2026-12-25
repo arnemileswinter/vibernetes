@@ -11,8 +11,10 @@ use v8s_api::selector::Selector;
 
 use super::super::cidr::{self, Cidr, Family};
 use super::super::hostport::Protocol;
-use super::cluster::{Cluster, PodView};
+use super::cluster::{Cluster, Key, PodView};
 use super::spec::{Labels, Peer, Policy, PortRef, Rule};
+use super::{Steps, TASK};
+use crate::supervision::caught;
 
 /// The set of this node's pods that at least one policy applies to for traffic they
 /// receive, and the same for traffic they send.
@@ -140,6 +142,7 @@ struct Builder {
     defs: Vec<SetDef>,
     index: BTreeMap<SetDef, usize>,
     selectors: BTreeMap<String, Selector>,
+    steps: Steps,
 }
 
 impl Builder {
@@ -182,7 +185,7 @@ impl Builder {
                         matches.push(set);
                     }
                 }
-                Peer::Block { cidr, except } => ranges.extend(block_ranges(cidr, except)),
+                Peer::Block { cidr, except } => ranges.extend((self.steps.ranges)(cidr, except)),
                 Peer::Nobody => {}
             }
         }
@@ -265,7 +268,7 @@ impl Builder {
         let selects = |key: &String, labels| {
             self.selectors
                 .get(key)
-                .is_some_and(|selector| selector.matches(labels))
+                .is_some_and(|selector| (self.steps.selects)(selector, labels))
         };
         let in_scope = match scope {
             Scope::Namespace(namespace) => **namespace == *pod.namespace,
@@ -276,6 +279,38 @@ impl Builder {
         };
         in_scope && pods.as_ref().is_none_or(|key| selects(key, pod.labels))
     }
+
+    /// What the pod adds to the set.
+    fn elements(
+        &self,
+        def: &SetDef,
+        pod: &PodView<'_>,
+        cluster: &Cluster,
+        families: &[Family],
+    ) -> Vec<Element> {
+        let ips = addresses(pod, families);
+        match def {
+            SetDef::Pods { .. } if self.has(def, pod, cluster) => {
+                ips.map(|ip| Element::Address(*ip)).collect()
+            }
+            SetDef::Isolated | SetDef::Pods { .. } => Vec::new(),
+            SetDef::NamedPort(name, protocol) => pod
+                .ports
+                .iter()
+                .filter(|port| *port.name == **name && port.protocol == *protocol)
+                .flat_map(|port| ips.clone().map(move |ip| Element::Port(*ip, port.port)))
+                .collect(),
+        }
+    }
+}
+
+fn addresses<'a>(
+    pod: &'a PodView<'_>,
+    families: &'a [Family],
+) -> impl Iterator<Item = &'a IpAddr> + Clone {
+    pod.ips
+        .iter()
+        .filter(move |ip| families.contains(&Family::of(ip)))
 }
 
 trait Step: Copy + Ord {
@@ -322,7 +357,7 @@ fn merged<T: Step>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
 }
 
 /// The addresses of a block without its exceptions.
-fn block_ranges(cidr: &Cidr, except: &[Cidr]) -> Vec<(IpAddr, IpAddr)> {
+pub(crate) fn block_ranges(cidr: &Cidr, except: &[Cidr]) -> Vec<(IpAddr, IpAddr)> {
     let family = cidr.family();
     let holes = merged(
         except
@@ -350,47 +385,56 @@ fn block_ranges(cidr: &Cidr, except: &[Cidr]) -> Vec<(IpAddr, IpAddr)> {
     ranges
 }
 
-/// The ruleset for the cluster as this node knows it.
-pub(crate) fn compile(cluster: &Cluster, families: &[Family]) -> Ruleset {
+pub(crate) struct Compiled {
+    pub ruleset: Ruleset,
+    /// The policies that panicked, for which every pod of their namespace is isolated.
+    pub panicked: BTreeSet<Key>,
+}
+
+/// The ruleset for the cluster as this node knows it. Where it cannot be told whom a policy
+/// applies to or what it allows, because that panics, this node's pods of its namespace are
+/// all isolated in both directions; the other policies of the namespace still allow what
+/// they allow. A pod that panics as somebody's peer is not let in.
+pub(crate) fn compile(cluster: &Cluster, families: &[Family], steps: Steps) -> Compiled {
     // The two sets of isolated pods come first; see `ISOLATED_INGRESS`.
     let mut builder = Builder {
         defs: vec![SetDef::Isolated, SetDef::Isolated],
+        steps,
         ..Builder::default()
     };
     let mut ingress = Vec::new();
     let mut egress = Vec::new();
-    for ((namespace, _), policy) in &cluster.policies {
-        if let Some(rules) = &policy.ingress {
-            ingress.push(builder.chain(namespace, policy, rules));
-        }
-        if let Some(rules) = &policy.egress {
-            egress.push(builder.chain(namespace, policy, rules));
-        }
+    let mut panicked = BTreeSet::new();
+    let mut subjects = Vec::new();
+    for (key, policy) in &cluster.policies {
+        let (namespace, name) = key;
+        let chains = caught(TASK, &format!("{namespace}/{name}"), || {
+            let mut chain = |rules: &[Rule]| builder.chain(namespace, policy, rules);
+            let ingress = policy.ingress.as_deref().map(&mut chain);
+            (ingress, policy.egress.as_deref().map(chain))
+        });
+        let Some((into, out)) = chains else {
+            panicked.insert(key.clone());
+            continue;
+        };
+        subjects.extend(into.iter().chain(&out).map(|chain| (chain.subjects, key)));
+        ingress.extend(into);
+        egress.extend(out);
     }
 
     let mut elements = vec![BTreeSet::new(); builder.defs.len()];
-    for pod in cluster.pod_views() {
-        let ips = || {
-            pod.ips
-                .iter()
-                .filter(|ip| families.contains(&Family::of(ip)))
-        };
+    let pods = cluster.pod_views();
+    for pod in &pods {
         for (set, def) in builder.defs.iter().enumerate() {
-            match def {
-                SetDef::Isolated => {}
-                SetDef::Pods { .. } => {
-                    if builder.has(def, &pod, cluster) {
-                        elements[set].extend(ips().map(|ip| Element::Address(*ip)));
-                    }
-                }
-                SetDef::NamedPort(name, protocol) => {
-                    for port in pod.ports {
-                        if *port.name == **name && port.protocol == *protocol {
-                            elements[set].extend(ips().map(|ip| Element::Port(*ip, port.port)));
-                        }
-                    }
-                }
+            let found = caught(TASK, pod.namespace, || {
+                builder.elements(def, pod, cluster, families)
+            });
+            if let Some(found) = found {
+                elements[set].extend(found);
+                continue;
             }
+            let concerned = subjects.iter().filter(|(subjects, _)| *subjects == set);
+            panicked.extend(concerned.map(|(_, policy)| (*policy).clone()));
         }
     }
     for (isolated, chains) in [(ISOLATED_INGRESS, &ingress), (ISOLATED_EGRESS, &egress)] {
@@ -399,6 +443,15 @@ pub(crate) fn compile(cluster: &Cluster, families: &[Family]) -> Ruleset {
             .flat_map(|chain| elements[chain.subjects].iter().cloned())
             .collect();
         elements[isolated] = all;
+    }
+    let closed: BTreeSet<&str> = panicked.iter().map(|(namespace, _)| &**namespace).collect();
+    for pod in &pods {
+        if pod.local && closed.contains(pod.namespace) {
+            for isolated in [ISOLATED_INGRESS, ISOLATED_EGRESS] {
+                let ips = addresses(pod, families);
+                elements[isolated].extend(ips.map(|ip| Element::Address(*ip)));
+            }
+        }
     }
 
     let sets = builder
@@ -409,13 +462,17 @@ pub(crate) fn compile(cluster: &Cluster, families: &[Family]) -> Ruleset {
             SetDef::Isolated | SetDef::Pods { .. } => SetKind::Addresses,
         })
         .collect();
-    Ruleset {
-        structure: Structure {
-            families: families.to_vec(),
-            sets,
-            ingress,
-            egress,
+    let structure = Structure {
+        families: families.to_vec(),
+        sets,
+        ingress,
+        egress,
+    };
+    Compiled {
+        ruleset: Ruleset {
+            structure,
+            elements,
         },
-        elements,
+        panicked,
     }
 }

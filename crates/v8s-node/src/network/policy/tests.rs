@@ -1,4 +1,5 @@
 mod agent;
+mod contain;
 mod random;
 mod script;
 mod truth;
@@ -11,12 +12,19 @@ use v8s_api::meta::StringMap;
 
 use super::super::cidr::Family;
 use super::super::hostport::Protocol;
+use super::Steps;
 use super::cluster::{Cluster, Key, NamedPort, PodInfo};
 use super::model::{End, Packet, allowed};
-use super::ruleset::{Ruleset, compile};
+use super::ruleset::{self, Compiled, Ruleset};
 use super::spec::Policy;
 
 const FAMILIES: [Family; 2] = [Family::V4, Family::V6];
+
+fn compile(cluster: &Cluster, families: &[Family]) -> Ruleset {
+    let Compiled { ruleset, panicked } = ruleset::compile(cluster, families, Steps::default());
+    assert!(panicked.is_empty(), "{panicked:?}");
+    ruleset
+}
 
 fn key(namespace: &str, name: &str) -> Key {
     (namespace.into(), name.into())

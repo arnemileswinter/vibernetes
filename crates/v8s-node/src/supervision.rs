@@ -3,10 +3,12 @@
 //! cannot do without it, ends the agent for the service manager to start afresh.
 
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
+use v8s_api::contain::Panicked;
 use v8s_metrics::{CounterVec, Encoder};
 
 // The same families as the server's, so that one query covers both.
@@ -63,12 +65,19 @@ pub(crate) async fn contained<T>(
     work: impl Future<Output = T>,
 ) -> Option<T> {
     let ended = v8s_api::contain::contained(work).await;
-    ended
-        .map_err(|error| {
-            PANICS.with(&[task]).inc();
-            tracing::error!(task, detail, %error, "a task of the agent crashed");
-        })
+    ended.map_err(|error| panicked(task, detail, &error)).ok()
+}
+
+/// As [`contained`], for work that waits for nothing.
+pub(crate) fn caught<T>(task: &'static str, detail: &str, work: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(work))
+        .map_err(|panic| panicked(task, detail, &Panicked::from(panic)))
         .ok()
+}
+
+fn panicked(task: &str, detail: &str, error: &Panicked) {
+    PANICS.with(&[task]).inc();
+    tracing::error!(task, detail, %error, "a task of the agent crashed");
 }
 
 /// Runs what `start` makes for ever: when it returns or panics it is started again,
@@ -212,6 +221,13 @@ mod tests {
         assert_eq!(broken.await, None);
         assert_eq!(contained("contained", "detail", async { 7 }).await, Some(7));
         assert_eq!(PANICS.with(&["contained"]).get(), 1);
+
+        let broken = caught("caught", "detail", || {
+            assert!(std::hint::black_box(false), "boom");
+        });
+        assert_eq!(broken, None);
+        assert_eq!(caught("caught", "detail", || 7), Some(7));
+        assert_eq!(PANICS.with(&["caught"]).get(), 1);
 
         spawn_watched("watched", "detail", async {
             assert!(std::hint::black_box(false), "boom");

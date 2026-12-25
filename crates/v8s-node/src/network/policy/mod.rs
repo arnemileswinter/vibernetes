@@ -19,7 +19,7 @@ mod spec;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -29,17 +29,20 @@ use k8s_openapi::api::core::v1::{ObjectReference, Pod};
 use tokio::sync::{Mutex, Notify, watch};
 use v8s_api::client::{Client, ListWatch, ListWatchEvent, ListWatchOptions, Object};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
+use v8s_api::meta::StringMap;
+use v8s_api::selector::Selector;
 use v8s_proxy::{Owner, TableId};
 
 use self::cluster::{Cluster, Key, PodInfo};
-use self::ruleset::{Change, Ruleset};
+use self::ruleset::{Change, Compiled, Ruleset};
 pub(crate) use self::script::TABLE;
 use self::spec::Policy;
-use super::cidr::Family;
+use super::cidr::{Cidr, Family};
 use super::nft::{Nft, is_in_doubt};
 use crate::Clock;
 use crate::api::PODS;
 use crate::events::{EventRecorder, WARNING};
+use crate::supervision::{caught, contained};
 
 pub(super) const NAMESPACES: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "namespaces");
@@ -53,6 +56,8 @@ const REPAIR_PERIOD: Duration = Duration::from_secs(60);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// How long a new pod waits for the policies to be known before it is refused.
 const SYNC_WAIT: Duration = Duration::from_secs(30);
+/// What the panics of this module are counted as.
+const TASK: &str = "network policy";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PolicyError {
@@ -60,6 +65,30 @@ pub(crate) enum PolicyError {
     NotSynced,
     #[error("loading the network policy table: {0}")]
     Nft(io::Error),
+    #[error("working out the network policies panicked")]
+    Panicked,
+}
+
+/// The steps that look at what somebody wrote into a policy or a pod. A panic in one is
+/// contained; tests put in steps that panic.
+#[derive(Clone, Copy)]
+pub(crate) struct Steps {
+    read: fn(&[u8]) -> (Policy, Vec<String>),
+    pod: fn(&StringMap, &[u8], &str, &[IpAddr]) -> Option<PodInfo>,
+    /// The addresses of a block without its exceptions.
+    ranges: fn(&Cidr, &[Cidr]) -> Vec<(IpAddr, IpAddr)>,
+    selects: fn(&Selector, &StringMap) -> bool,
+}
+
+impl Default for Steps {
+    fn default() -> Self {
+        Self {
+            read: Policy::read,
+            pod: PodInfo::of,
+            ranges: ruleset::block_ranges,
+            selects: Selector::matches,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -70,6 +99,11 @@ struct State {
     listed_policies: bool,
     /// What cannot be read of a policy, as last told in an event.
     unread: BTreeMap<Key, Vec<String>>,
+    uids: BTreeMap<Key, Box<str>>,
+    /// The policies that panicked when the ruleset was last worked out, and those of them
+    /// an event was recorded for.
+    panicked: BTreeSet<Key>,
+    told: BTreeSet<Key>,
     /// What the kernel holds, when this agent put it there.
     loaded: Option<Ruleset>,
     /// Whether the last transaction was given up or timed out, which leaves open whether
@@ -100,10 +134,33 @@ pub(crate) struct Policies {
     changed: Notify,
     synced: watch::Sender<bool>,
     owner: Owner,
+    steps: Steps,
 }
 
 fn key(object: &Object) -> Key {
     (object.meta.namespace.clone(), object.meta.name.clone())
+}
+
+fn warn_owner((namespace, name): &Key, uid: &str, note: String, events: &EventRecorder) {
+    let reference = ObjectReference {
+        api_version: Some("networking.k8s.io/v1".to_owned()),
+        kind: Some("NetworkPolicy".to_owned()),
+        namespace: Some(namespace.to_string()),
+        name: Some(name.to_string()),
+        uid: Some(uid.to_owned()),
+        ..ObjectReference::default()
+    };
+    events.record(&reference, WARNING, "UnreadableNetworkPolicy", note);
+}
+
+/// Tells the owners of the policies that panicked in the last ruleset, once each.
+fn report_panicked(state: &mut State, events: &EventRecorder) {
+    for policy in state.panicked.difference(&state.told) {
+        let uid = state.uids.get(policy).map_or("", |uid| &**uid);
+        let note = "this node cannot apply the policy and isolates every pod of its namespace here, in both directions";
+        warn_owner(policy, uid, note.to_owned(), events);
+    }
+    state.told.clone_from(&state.panicked);
 }
 
 /// Tells the owner of a policy what of it this node cannot read, once per trouble.
@@ -131,22 +188,10 @@ fn report(
         trouble = first,
         "part of a network policy cannot be read and allows nothing"
     );
-    let reference = ObjectReference {
-        api_version: Some("networking.k8s.io/v1".to_owned()),
-        kind: Some("NetworkPolicy".to_owned()),
-        namespace: Some(object.meta.namespace.to_string()),
-        name: Some(object.meta.name.to_string()),
-        uid: Some(object.meta.uid.to_string()),
-        ..ObjectReference::default()
-    };
-    events.record(
-        &reference,
-        WARNING,
-        "UnreadableNetworkPolicy",
-        format!(
-            "this node cannot read a part of the policy, which allows nothing here: {first}{more}"
-        ),
+    let note = format!(
+        "this node cannot read a part of the policy, which allows nothing here: {first}{more}"
     );
+    warn_owner(&policy, &object.meta.uid, note, events);
     unread.insert(policy, trouble.to_vec());
 }
 
@@ -161,14 +206,27 @@ impl Policies {
             changed: Notify::new(),
             synced: watch::Sender::new(false),
             owner,
+            steps: Steps::default(),
         }
+    }
+
+    /// As [`Policies::write`]. After a panic the kernel keeps what it has.
+    async fn load(
+        &self,
+        state: &mut State,
+        nft: &dyn Nft,
+        repair: bool,
+    ) -> Result<(), PolicyError> {
+        contained(TASK, "the table", self.write(state, nft, repair))
+            .await
+            .unwrap_or(Err(PolicyError::Panicked))
     }
 
     /// Brings the kernel to what the state says. Until pods, namespaces and policies have
     /// all been listed the kernel keeps what it has: after a restart that is what the
     /// agent before this one enforced. A table that something else took away is written
     /// whole.
-    async fn load(
+    async fn write(
         &self,
         state: &mut State,
         nft: &dyn Nft,
@@ -179,7 +237,9 @@ impl Policies {
         }
         let look = self.owner.look();
         let lost = state.is_lost(nft);
-        let ruleset = ruleset::compile(&state.cluster, &self.families);
+        let Compiled { ruleset, panicked } =
+            ruleset::compile(&state.cluster, &self.families, self.steps);
+        state.panicked = panicked;
         let applied = state.loaded.as_ref();
         let applied = applied.filter(|_| !repair && !lost && !state.in_doubt);
         let change = ruleset.change_from(applied);
@@ -210,9 +270,40 @@ impl Policies {
         Ok(())
     }
 
-    fn pod(&self, object: &Object) -> Option<PodInfo> {
-        PodInfo::of(&object.meta.labels, &object.bytes, &self.node_name, &[])
-            .filter(|pod| !pod.ips.is_empty())
+    /// The pod as policies see it. When looking at it panics it is looked at without its
+    /// container ports, and there is an error only when that panics as well.
+    fn info(
+        &self,
+        (namespace, name): &Key,
+        labels: &StringMap,
+        bytes: &[u8],
+        ips: &[IpAddr],
+    ) -> Result<Option<PodInfo>, PolicyError> {
+        let detail = format!("{namespace}/{name}");
+        [self.steps.pod, PodInfo::without_ports]
+            .into_iter()
+            .find_map(|read| caught(TASK, &detail, || read(labels, bytes, &self.node_name, ips)))
+            .ok_or(PolicyError::Panicked)
+    }
+
+    /// `known` is what the pod was before. A pod of this node stays that when nothing can
+    /// be told of it any more: without it, it would be under no policy.
+    fn pod(&self, object: &Object, known: Option<&PodInfo>) -> Option<PodInfo> {
+        self.info(&key(object), &object.meta.labels, &object.bytes, &[])
+            .map_or_else(
+                |_| known.filter(|pod| pod.local).cloned(),
+                |pod| pod.filter(|pod| !pod.ips.is_empty()),
+            )
+    }
+
+    /// The policy, and what of it cannot be read. One that panics allows nothing.
+    fn policy(&self, object: &Object) -> (Policy, Vec<String>) {
+        let detail = format!("{}/{}", object.meta.namespace, object.meta.name);
+        caught(TASK, &detail, || (self.steps.read)(&object.bytes)).unwrap_or_else(|| {
+            let subject = caught(TASK, &detail, || Policy::subject_of(&object.bytes));
+            let trouble = "spec: reading it panicked".to_owned();
+            (Policy::closed(subject.flatten()), vec![trouble])
+        })
     }
 
     async fn on_pod(&self, event: ListWatchEvent) {
@@ -223,15 +314,22 @@ impl Policies {
             ListWatchEvent::Replace(objects) => {
                 *pods = objects
                     .iter()
-                    .filter_map(|object| Some((key(object), self.pod(object)?)))
+                    .filter_map(|object| {
+                        let key = key(object);
+                        let pod = self.pod(object, pods.get(&key))?;
+                        Some((key, pod))
+                    })
                     .collect();
                 state.listed_pods = true;
                 true
             }
-            ListWatchEvent::Apply(object) => match self.pod(&object) {
-                Some(pod) => pods.insert(key(&object), pod.clone()) != Some(pod),
-                None => pods.remove(&key(&object)).is_some(),
-            },
+            ListWatchEvent::Apply(object) => {
+                let key = key(&object);
+                match self.pod(&object, pods.get(&key)) {
+                    Some(pod) => pods.insert(key, pod.clone()) != Some(pod),
+                    None => pods.remove(&key).is_some(),
+                }
+            }
             ListWatchEvent::Delete(object) => pods.remove(&key(&object)).is_some(),
         };
         if changed {
@@ -268,7 +366,7 @@ impl Policies {
         let state = &mut *state;
         let unread = &mut state.unread;
         let mut read = |object: &Object| {
-            let (policy, trouble) = Policy::read(&object.bytes);
+            let (policy, trouble) = self.policy(object);
             report(object, &trouble, unread, events);
             policy
         };
@@ -280,16 +378,24 @@ impl Policies {
                     .map(|object| (key(object), read(object)))
                     .collect();
                 unread.retain(|policy, _| policies.contains_key(policy));
+                state.uids = objects
+                    .iter()
+                    .map(|object| (key(object), object.meta.uid.clone()))
+                    .collect();
                 state.listed_policies = true;
                 true
             }
             ListWatchEvent::Apply(object) => {
                 let policy = read(&object);
+                state.uids.insert(key(&object), object.meta.uid.clone());
                 policies.insert(key(&object), policy.clone()) != Some(policy)
             }
             ListWatchEvent::Delete(object) => {
-                unread.remove(&key(&object));
-                policies.remove(&key(&object)).is_some()
+                let key = key(&object);
+                unread.remove(&key);
+                state.uids.remove(&key);
+                state.told.remove(&key);
+                policies.remove(&key).is_some()
             }
         };
         if changed {
@@ -320,7 +426,7 @@ impl Policies {
 
     /// Loads the table after every batch of changes, regularly without one, and at once
     /// when something else took it away.
-    async fn keep_loaded(&self, nft: &dyn Nft) {
+    async fn keep_loaded(&self, nft: &dyn Nft, events: &EventRecorder) {
         let mut repair = tokio::time::interval(REPAIR_PERIOD);
         repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         repair.tick().await;
@@ -341,10 +447,11 @@ impl Policies {
                 self.owner.finish(look);
                 continue;
             }
-            match self
+            let loaded = self
                 .load(&mut state, nft, matches!(wake, Wake::Repair))
-                .await
-            {
+                .await;
+            report_panicked(&mut state, events);
+            match loaded {
                 Ok(()) | Err(PolicyError::NotSynced) => {}
                 Err(error) => {
                     tracing::warn!(%error, "network policies not updated");
@@ -372,7 +479,7 @@ impl Policies {
             Self::follow(&client, NETWORK_POLICIES, |event| {
                 self.on_policy(event, &events)
             }),
-            self.keep_loaded(nft),
+            self.keep_loaded(nft, &events),
         );
     }
 
@@ -403,13 +510,13 @@ impl Policies {
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
         let bytes = serde_json::to_vec(pod).unwrap_or_default();
-        let Some(info) = PodInfo::of(&labels, &bytes, &self.node_name, ips) else {
-            return Ok(());
-        };
         let key: Key = (
             metadata.namespace.as_deref().unwrap_or_default().into(),
             metadata.name.as_deref().unwrap_or_default().into(),
         );
+        let Some(info) = self.info(&key, &labels, &bytes, ips)? else {
+            return Ok(());
+        };
         let info = PodInfo {
             local: true,
             ..info
@@ -422,6 +529,9 @@ impl Policies {
         let result = self.load(&mut state, nft, false).await;
         if result.is_err() {
             state.cluster.sandboxes.remove(sandbox_id);
+        }
+        if state.panicked != state.told {
+            self.changed.notify_one();
         }
         result
     }

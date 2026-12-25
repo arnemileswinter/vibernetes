@@ -126,6 +126,27 @@ impl PodInfo {
         node_name: &str,
         ips: &[IpAddr],
     ) -> Option<Self> {
+        Self::read(labels, pod, node_name, ips, named_ports)
+    }
+
+    /// As [`PodInfo::of`], without looking at the container ports: no rule that names a port
+    /// lets anything through to the pod.
+    pub(crate) fn without_ports(
+        labels: &StringMap,
+        pod: &[u8],
+        node_name: &str,
+        ips: &[IpAddr],
+    ) -> Option<Self> {
+        Self::read(labels, pod, node_name, ips, |_| Box::default())
+    }
+
+    fn read(
+        labels: &StringMap,
+        pod: &[u8],
+        node_name: &str,
+        ips: &[IpAddr],
+        ports: fn(&RawSpec<'_>) -> Box<[NamedPort]>,
+    ) -> Option<Self> {
         let raw: RawPod<'_> = serde_json::from_slice(pod).ok()?;
         let spec = raw.spec.unwrap_or_default();
         let status = raw.status.unwrap_or_default();
@@ -148,7 +169,7 @@ impl PodInfo {
         Some(Self {
             labels: labels.clone(),
             ips: addresses.into(),
-            ports: named_ports(&spec),
+            ports: ports(&spec),
             local: spec.node_name.as_deref() == Some(node_name),
         })
     }

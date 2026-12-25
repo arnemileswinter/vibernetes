@@ -167,6 +167,14 @@ impl Unread {
         !object.is_empty()
     }
 
+    fn subject(&mut self, spec: &mut Map<String, Value>) -> Option<Selector> {
+        let selector = self.field::<LabelSelector>(spec, "spec", "podSelector");
+        let selector = selector.ok()?.unwrap_or_default().as_selector();
+        selector
+            .map_err(|error| self.note("spec.podSelector", error))
+            .ok()
+    }
+
     fn peer_labels(&mut self, path: &str, selector: &LabelSelector) -> Labels {
         match selector.as_selector() {
             Ok(selector) => Labels::of(selector),
@@ -294,26 +302,33 @@ impl Policy {
             Ok(raw) => Self::of_spec(raw.spec.unwrap_or_default(), &mut unread),
             Err(error) => {
                 unread.note("spec", error);
-                Self {
-                    subject: Labels::of(Selector::everything()),
-                    ingress: Some(Vec::new()),
-                    egress: Some(Vec::new()),
-                }
+                Self::closed(None)
             }
         };
         (policy, unread.0)
     }
 
+    /// What stands in for a policy whose rules are not known: it allows the pods it applies
+    /// to nothing in either direction. Without a subject these are all of its namespace.
+    pub(crate) fn closed(subject: Option<Labels>) -> Self {
+        Self {
+            subject: subject.unwrap_or_else(|| Labels::of(Selector::everything())),
+            ingress: Some(Vec::new()),
+            egress: Some(Vec::new()),
+        }
+    }
+
+    /// The pods the policy applies to, read apart from the rest of it. `None` when that
+    /// cannot be read.
+    pub(crate) fn subject_of(bytes: &[u8]) -> Option<Labels> {
+        let raw: RawPolicy = serde_json::from_slice(bytes).ok()?;
+        let mut spec = raw.spec.unwrap_or_default();
+        Unread::default().subject(&mut spec).map(Labels::of)
+    }
+
     fn of_spec(mut spec: Map<String, Value>, unread: &mut Unread) -> Self {
         let subject = unread
-            .field::<LabelSelector>(&mut spec, "spec", "podSelector")
-            .ok()
-            .and_then(|selector| {
-                let selector = selector.unwrap_or_default().as_selector();
-                selector
-                    .map_err(|error| unread.note("spec.podSelector", error))
-                    .ok()
-            })
+            .subject(&mut spec)
             .unwrap_or_else(Selector::everything);
         let types = unread.field::<Vec<String>>(&mut spec, "spec", "policyTypes");
         let ingress = unread.field::<Vec<Value>>(&mut spec, "spec", "ingress");

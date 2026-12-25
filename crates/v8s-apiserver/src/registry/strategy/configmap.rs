@@ -17,6 +17,12 @@ pub(super) fn map<'a>(object: &'a Value, field: &str) -> &'a Map<String, Value> 
         .unwrap_or(&EMPTY)
 }
 
+/// The number of bytes a base64 value stands for.
+pub(super) fn decoded_len(value: &Value) -> usize {
+    let text = value.as_str().unwrap_or_default().trim_end_matches('=');
+    text.len() * 3 / 4
+}
+
 /// Why `key` cannot be a key of a ConfigMap or Secret; empty if it can.
 pub(super) fn key_errors(key: &str) -> Vec<String> {
     let mut errors = Vec::new();
@@ -94,21 +100,26 @@ impl Strategy for ConfigMap {
         let mut errors = ErrorList::new();
         let mut size = 0;
         let (data, binary) = (map(object, "data"), map(object, "binaryData"));
-        for (field, entries) in [("data", data), ("binaryData", binary)] {
-            let path = Path::new(field);
-            for (key, value) in entries {
-                for message in key_errors(key) {
-                    errors.push(Error::invalid(&path.key(key), key.as_str(), message));
-                }
-                size += value.as_str().map_or(0, str::len);
+        let path = Path::new("data");
+        for (key, value) in data {
+            for message in key_errors(key) {
+                errors.push(Error::invalid(&path.key(key), key.as_str(), message));
             }
+            if binary.contains_key(key) {
+                errors.push(Error::invalid(
+                    &path.key(key),
+                    key.as_str(),
+                    "duplicate of key present in binaryData",
+                ));
+            }
+            size += value.as_str().map_or(0, str::len);
         }
-        for key in binary.keys().filter(|key| data.contains_key(*key)) {
-            errors.push(Error::invalid(
-                &Path::new("binaryData").key(key),
-                key.as_str(),
-                "duplicate of key present in data",
-            ));
+        let path = Path::new("binaryData");
+        for (key, value) in binary {
+            for message in key_errors(key) {
+                errors.push(Error::invalid(&path.key(key), key.as_str(), message));
+            }
+            size += decoded_len(value);
         }
         if size > MAX_TOTAL_SIZE {
             errors.push(Error::too_long(&Path::new(""), MAX_TOTAL_SIZE));
@@ -120,5 +131,157 @@ impl Strategy for ConfigMap {
         let mut errors = immutable_errors(object, old, &["data", "binaryData"]);
         errors.append(self.validate(ctx, object));
         errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::super::fixture::{Fixture, causes};
+
+    const KEY: &str = "a valid config key must consist of alphanumeric characters, '-', '_' or \
+        '.' (e.g. 'key.name',  or 'KEY_NAME',  or 'key-name', regex used for validation is \
+        '[-._a-zA-Z0-9]+')";
+
+    fn configmap(data: Value, binary: Value) -> Value {
+        let mut object = json!({"metadata": {"name": "validname"}});
+        object["data"] = data;
+        object["binaryData"] = binary;
+        object
+    }
+
+    #[tokio::test]
+    async fn keys_and_size() {
+        let f = Fixture::new("", "configmaps").await;
+        let valid = [
+            configmap(json!({"key": "value"}), json!({})),
+            configmap(json!({}), json!({})),
+            configmap(json!({".dotfile": "v", "a..b": "v"}), json!({})),
+            configmap(json!({"key": "value"}), json!({"bin": "AQID"})),
+            configmap(json!({"k": "a".repeat(1024 * 1024)}), json!({})),
+        ];
+        for (i, mut object) in valid.into_iter().enumerate() {
+            object["metadata"]["name"] = format!("valid-{i}").into();
+            f.create(object).await.unwrap();
+        }
+        let invalid = [
+            (
+                configmap(json!({"a*b": "value"}), json!({})),
+                vec![format!("data[a*b]: Invalid value: \"a*b\": {KEY}")],
+            ),
+            (
+                configmap(json!({"": "value"}), json!({})),
+                vec![format!("data[]: Invalid value: \"\": {KEY}")],
+            ),
+            (
+                configmap(json!({"..": "value"}), json!({})),
+                vec!["data[..]: Invalid value: \"..\": must not be '..'".to_owned()],
+            ),
+            (
+                configmap(json!({".": "value"}), json!({})),
+                vec!["data[.]: Invalid value: \".\": must not be '.'".to_owned()],
+            ),
+            (
+                configmap(json!({"..badDotfile": "value"}), json!({})),
+                vec![
+                    "data[..badDotfile]: Invalid value: \"..badDotfile\": must not start with \
+                     '..'"
+                        .to_owned(),
+                ],
+            ),
+            (
+                configmap(json!({}), json!({"a/b": "AQID"})),
+                vec![format!("binaryData[a/b]: Invalid value: \"a/b\": {KEY}")],
+            ),
+            (
+                configmap(json!({"abc": "v"}), json!({"abc": "AQID"})),
+                vec![
+                    "data[abc]: Invalid value: \"abc\": duplicate of key present in binaryData"
+                        .to_owned(),
+                ],
+            ),
+            (
+                configmap(json!({"k": "a".repeat(1024 * 1024 + 1)}), json!({})),
+                vec![": Too long: may not be more than 1048576 bytes".to_owned()],
+            ),
+            (
+                configmap(
+                    json!({"k": "a".repeat(1024 * 1024 - 2)}),
+                    json!({"bin": "AQID"}),
+                ),
+                vec![": Too long: may not be more than 1048576 bytes".to_owned()],
+            ),
+        ];
+        for (object, expected) in invalid {
+            let refused = f.create(object.clone()).await.unwrap_err();
+            assert_eq!(causes(&refused), expected, "{}", object["data"]);
+        }
+        let key = "k".repeat(254);
+        let refused = f
+            .create(configmap(json!({key.as_str(): "v"}), json!({})))
+            .await
+            .unwrap_err();
+        assert!(causes(&refused)[0].ends_with("must be no more than 253 characters"));
+    }
+
+    #[tokio::test]
+    async fn immutable_content_stays() {
+        let f = Fixture::new("", "configmaps").await;
+        let mut plain = configmap(json!({"data": "value"}), json!({}));
+        plain["metadata"]["name"] = "plain".into();
+        let plain = f.create(plain).await.unwrap();
+        let mut frozen = plain.clone();
+        frozen["immutable"] = true.into();
+        frozen["data"]["more"] = "x".into();
+        let frozen = f.update(None, &frozen).await.unwrap();
+
+        let attempts = [
+            (
+                json!(false),
+                frozen["data"].clone(),
+                json!(null),
+                vec!["immutable"],
+            ),
+            (
+                json!(null),
+                frozen["data"].clone(),
+                json!(null),
+                vec!["immutable"],
+            ),
+            (
+                json!(true),
+                json!({"data": "other"}),
+                json!(null),
+                vec!["data"],
+            ),
+            (
+                json!(true),
+                frozen["data"].clone(),
+                json!({"bin": "AQID"}),
+                vec!["binaryData"],
+            ),
+            (
+                json!(false),
+                json!({}),
+                json!({"bin": "AQID"}),
+                vec!["immutable", "data", "binaryData"],
+            ),
+        ];
+        for (immutable, data, binary, fields) in attempts {
+            let mut changed = frozen.clone();
+            changed["immutable"] = immutable;
+            changed["data"] = data;
+            changed["binaryData"] = binary;
+            let refused = f.update(None, &changed).await.unwrap_err();
+            let expected: Vec<String> = fields
+                .iter()
+                .map(|f| format!("{f}: Forbidden: field is immutable when `immutable` is set"))
+                .collect();
+            assert_eq!(causes(&refused), expected);
+        }
+        let mut relabelled = frozen.clone();
+        relabelled["metadata"]["labels"] = json!({"a": "b"});
+        f.update(None, &relabelled).await.unwrap();
     }
 }

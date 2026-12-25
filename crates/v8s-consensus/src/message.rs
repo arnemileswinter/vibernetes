@@ -1,6 +1,6 @@
 use bytes::Bytes;
 
-use crate::entry::{Entry, Index, SnapshotMeta, Term};
+use crate::entry::{Digest, Entry, Index, SnapshotMeta, Term};
 use crate::wire::{Reader, WireError, Writer};
 
 /// No server follows a term beyond this one. Terms grow by one per
@@ -18,6 +18,8 @@ pub enum Message {
         term: Term,
         last_index: Index,
         last_term: Term,
+        /// The state after the last entry.
+        last_state: Digest,
         pre: bool,
         transfer: bool,
     },
@@ -30,6 +32,7 @@ pub enum Message {
         term: Term,
         prev_index: Index,
         prev_term: Term,
+        prev_state: Digest,
         entries: Vec<Entry>,
         commit: Index,
     },
@@ -88,6 +91,7 @@ impl Message {
                 term,
                 last_index,
                 last_term,
+                last_state,
                 pre,
                 transfer,
             } => {
@@ -95,6 +99,7 @@ impl Message {
                 w.u64(*term);
                 w.u64(*last_index);
                 w.u64(*last_term);
+                w.array(&last_state.0);
                 w.u8(u8::from(*pre));
                 w.u8(u8::from(*transfer));
             }
@@ -108,6 +113,7 @@ impl Message {
                 term,
                 prev_index,
                 prev_term,
+                prev_state,
                 entries,
                 commit,
             } => {
@@ -115,6 +121,7 @@ impl Message {
                 w.u64(*term);
                 w.u64(*prev_index);
                 w.u64(*prev_term);
+                w.array(&prev_state.0);
                 w.u64(*commit);
                 w.u32(u32::try_from(entries.len()).unwrap_or(u32::MAX));
                 for entry in entries {
@@ -197,6 +204,7 @@ impl Message {
                 term: r.u64()?,
                 last_index: r.u64()?,
                 last_term: r.u64()?,
+                last_state: Digest(r.array()?),
                 pre: r.bool()?,
                 transfer: r.bool()?,
             },
@@ -209,6 +217,7 @@ impl Message {
                 let term = r.u64()?;
                 let prev_index = r.u64()?;
                 let prev_term = r.u64()?;
+                let prev_state = Digest(r.array()?);
                 let commit = r.u64()?;
                 let count = r.u32()?;
                 let mut entries = Vec::new();
@@ -219,6 +228,7 @@ impl Message {
                     term,
                     prev_index,
                     prev_term,
+                    prev_state,
                     entries,
                     commit,
                 }
@@ -328,16 +338,20 @@ mod tests {
 
     #[test]
     fn every_message_round_trips() {
-        let meta = SnapshotMeta {
+        let mut meta = SnapshotMeta {
             index: 9,
             term: 3,
+            state: Digest([8; 16]),
+            origin: Digest([8; 16]),
             membership: Membership::single(7, "a:1".into(), crate::entry::KeyPin([3; 48])),
         };
+        meta.membership.removed = [2, 5].into();
         let messages = [
             Message::Vote {
                 term: 4,
                 last_index: 10,
                 last_term: 3,
+                last_state: Digest([7; 16]),
                 pre: true,
                 transfer: false,
             },
@@ -350,20 +364,24 @@ mod tests {
                 term: 4,
                 prev_index: 10,
                 prev_term: 3,
+                prev_state: Digest([6; 16]),
                 entries: vec![
                     Entry {
                         index: 11,
                         term: 4,
+                        state: Digest([8; 16]),
                         payload: Payload::Noop,
                     },
                     Entry {
                         index: 12,
                         term: 4,
+                        state: Digest([8; 16]),
                         payload: Payload::Command(Bytes::from_static(b"x")),
                     },
                     Entry {
                         index: 13,
                         term: 4,
+                        state: Digest([8; 16]),
                         payload: Payload::Membership(meta.membership.clone()),
                     },
                 ],

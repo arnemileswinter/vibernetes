@@ -5,7 +5,7 @@ use bytes::Bytes;
 use redb::{Database, Durability, ReadableDatabase, ReadableTable, TableDefinition};
 
 use super::{Backend, BackendError, Batch, Record};
-use crate::Revision;
+use crate::{Position, Revision};
 
 /// Key to create revision, mod revision, time to live in milliseconds (all
 /// little endian; `u64::MAX` for no time to live) and value.
@@ -13,6 +13,9 @@ const KEYS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("keys");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const CEILING: &str = "ceiling";
 const POSITION: &str = "position";
+/// The two halves of the name of the state at [`POSITION`]; a file without
+/// them is from a store that never was in a replicated log.
+const STATE: [&str; 2] = ["state-0", "state-1"];
 const FORMAT: &str = "format";
 /// Version of the layout above. A later version of this code reads the files
 /// of this one; this one refuses a file of a later version.
@@ -81,6 +84,18 @@ fn insert(
     Ok(())
 }
 
+fn put_position(
+    meta: &mut redb::Table<'_, &str, u64>,
+    position: Position,
+) -> Result<(), BackendError> {
+    let state = u128::from_le_bytes(position.state);
+    let values = [position.index, state as u64, (state >> 64) as u64];
+    for (name, value) in [POSITION, STATE[0], STATE[1]].into_iter().zip(values) {
+        meta.insert(name, value).map_err(error)?;
+    }
+    Ok(())
+}
+
 fn error(e: impl Into<redb::Error>) -> BackendError {
     BackendError::new(e.into())
 }
@@ -146,7 +161,7 @@ impl Backend for Redb {
                 meta.insert(CEILING, ceiling).map_err(error)?;
             }
             if let Some(position) = batch.position {
-                meta.insert(POSITION, position).map_err(error)?;
+                put_position(&mut meta, position)?;
             }
         }
         txn.commit().map_err(error)
@@ -157,7 +172,7 @@ impl Backend for Redb {
     fn replace(
         &mut self,
         ceiling: Revision,
-        position: u64,
+        position: Position,
         next: &mut dyn FnMut() -> Result<Option<Record>, BackendError>,
     ) -> Result<(), BackendError> {
         let mut txn = self.db.begin_write().map_err(error)?;
@@ -172,16 +187,24 @@ impl Backend for Redb {
             }
             let mut meta = txn.open_table(META).map_err(error)?;
             meta.insert(CEILING, ceiling).map_err(error)?;
-            meta.insert(POSITION, position).map_err(error)?;
+            put_position(&mut meta, position)?;
         }
         txn.commit().map_err(error)
     }
 
-    fn position(&mut self) -> Result<u64, BackendError> {
+    fn position(&mut self) -> Result<Position, BackendError> {
         let txn = self.db.begin_read().map_err(error)?;
         match txn.open_table(META) {
-            Ok(meta) => Ok(meta.get(POSITION).map_err(error)?.map_or(0, |v| v.value())),
-            Err(redb::TableError::TableDoesNotExist(_)) => Ok(0),
+            Ok(meta) => {
+                let number = |name| Ok(meta.get(name).map_err(error)?.map_or(0, |v| v.value()));
+                let [low, high] = STATE.map(number);
+                let state = u128::from(low?) | u128::from(high?) << 64;
+                Ok(Position {
+                    index: number(POSITION)?,
+                    state: state.to_le_bytes(),
+                })
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(Position::default()),
             Err(e) => Err(error(e)),
         }
     }
@@ -198,6 +221,13 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
 
     use super::*;
+
+    fn at(index: u64) -> Position {
+        Position {
+            index,
+            state: [index as u8; 16],
+        }
+    }
 
     fn stamp(path: &Path, version: u64) {
         let db = Database::create(path).unwrap();
@@ -252,7 +282,7 @@ mod tests {
                 .apply(&Batch {
                     puts: vec![record],
                     ceiling: Some(n),
-                    position: relaxed.then_some(n),
+                    position: relaxed.then_some(at(n)),
                     relaxed,
                     ..Batch::default()
                 })
@@ -274,7 +304,7 @@ mod tests {
             let read = Redb::open(&copy).and_then(|mut store| {
                 let mut records = 0;
                 store.load(&mut |_| records += 1)?;
-                Ok((records, store.position()?))
+                Ok((records, store.position()?.index))
             });
             match read {
                 Ok((40, _)) => {}
@@ -340,7 +370,7 @@ mod tests {
                 records.insert(record.key.clone(), record);
             })
             .unwrap();
-        (records, ceiling, store.position().unwrap())
+        (records, ceiling, store.position().unwrap().index)
     }
 
     fn after_power_cut(disk: &FaultyDisk, seed: u64) -> Contents {
@@ -349,7 +379,7 @@ mod tests {
 
     fn replace(store: &mut Redb, records: Vec<Record>) -> Result<(), BackendError> {
         let mut records = records.into_iter();
-        store.replace(200, 20, &mut || Ok(records.next()))
+        store.replace(200, at(20), &mut || Ok(records.next()))
     }
 
     /// A store of forty records on a disk that holds them durably, with a
@@ -360,7 +390,7 @@ mod tests {
         let first = Batch {
             puts: numbered(0..40, 100),
             ceiling: Some(100),
-            position: Some(10),
+            position: Some(at(10)),
             ..Batch::default()
         };
         store.apply(&first).unwrap();
@@ -369,7 +399,7 @@ mod tests {
             puts: numbered(5..8, 101),
             deletes: vec![Bytes::from("/key/030")],
             ceiling: Some(101),
-            position: Some(11),
+            position: Some(at(11)),
             relaxed: true,
         };
         store.apply(&second).unwrap();
@@ -435,7 +465,7 @@ mod tests {
             puts: numbered(35..45, revision),
             deletes: vec![Bytes::from("/key/001")],
             ceiling: Some(revision),
-            position: Some(revision),
+            position: Some(at(revision)),
             relaxed: false,
         };
         with_every_fault(
@@ -461,7 +491,7 @@ mod tests {
     fn an_image_that_ends_early_changes_nothing() {
         let (disk, mut store, old) = before();
         let mut left = numbered(0..30, 200).into_iter();
-        let outcome = store.replace(200, 20, &mut || match left.next() {
+        let outcome = store.replace(200, at(20), &mut || match left.next() {
             Some(record) => Ok(Some(record)),
             None => Err(BackendError::new("cut short")),
         });
@@ -491,7 +521,7 @@ mod tests {
             entries: numbered(20..70, 200).into_iter().map(entry).collect(),
         };
         let logged = || Config {
-            log: Some(std::sync::Arc::new(|_| {})),
+            log: Some(std::sync::Arc::new(|_, _| {})),
             ..Config::default()
         };
         for fault in [Fault::Error, Fault::LostSync, Fault::Full] {
@@ -504,16 +534,16 @@ mod tests {
                 revision: 200,
                 entries: Box::new(cut.into_iter()),
             };
-            let refused = store.install(cut, 20).await;
+            let refused = store.install(cut, at(20)).await;
             assert!(matches!(refused, Err(TxnError::Image(_))), "{refused:?}");
             assert!(!store.backend_failing());
 
             disk.arm(1, fault);
-            let failed = store.install(dump(), 20).await;
+            let failed = store.install(dump(), at(20)).await;
             assert!(matches!(failed, Err(TxnError::Backend(_))), "{failed:?}");
             assert!(disk.struck());
             assert!(store.backend_failing());
-            assert_eq!(store.durable_position(), 11);
+            assert_eq!(store.durable_position(), at(11));
             assert_eq!(store.revision(), 101);
             assert_eq!(store.range(crate::Range::default()).unwrap().items, held);
         }

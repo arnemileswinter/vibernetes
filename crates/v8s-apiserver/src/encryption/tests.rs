@@ -291,7 +291,11 @@ async fn a_service_wraps_the_keys_and_nothing_opens_without_it() {
     let refused = Store::open(Box::new(disk.clone()), plain()).err().unwrap();
     assert!(refused.to_string().contains("KMS provider \"vault\""));
     let empty = Store::open(Box::new(Memory::new()), plain()).unwrap();
-    let refused = empty.install(dump, 1).await.unwrap_err().to_string();
+    let refused = empty
+        .install(dump, v8s_store::Position::default())
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(refused.contains("KMS provider \"vault\""), "{refused}");
     assert!(empty.get(SECRET.as_bytes()).is_none());
 

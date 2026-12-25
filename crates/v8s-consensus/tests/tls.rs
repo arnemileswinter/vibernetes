@@ -15,8 +15,9 @@ use v8s_consensus::core::{Change, Config};
 use v8s_consensus::net::{Channel, Limits, Net};
 use v8s_consensus::tls::{ORGANIZATION, Question, Tls, common_name};
 use v8s_consensus::{
-    Identity, Index, InstallError, KeyPin, MachineError, Membership, Memory, Node, NodeId, Options,
-    ProposeError, ReadError, SnapshotSink, SnapshotSource, StateMachine, Transport, cluster,
+    Digest, Identity, Index, InstallError, KeyPin, MachineError, Membership, Memory, Node, NodeId,
+    Options, ProposeError, ReadError, SnapshotSink, SnapshotSource, StateMachine, Term, Transport,
+    cluster,
 };
 use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
@@ -27,6 +28,10 @@ type Chain = (Vec<CertificateDer<'static>>, PrivateKey);
 struct Authority {
     ca: CertificateAuthority,
     trust: TrustBundle,
+}
+
+fn term(node: &Node) -> Term {
+    node.leadership().borrow().term
 }
 
 fn validity() -> Validity {
@@ -204,11 +209,16 @@ impl StateMachine for Applied {
     type Source = Image;
     type Sink = Image;
 
-    async fn durable(&mut self) -> Result<Index, MachineError> {
-        Ok(0)
+    async fn durable(&mut self) -> Result<(Index, Digest), MachineError> {
+        Ok((0, Digest::default()))
     }
 
-    async fn apply(&mut self, index: Index, command: Option<Bytes>) -> Result<(), MachineError> {
+    async fn apply(
+        &mut self,
+        index: Index,
+        _: Digest,
+        command: Option<Bytes>,
+    ) -> Result<(), MachineError> {
         self.0.lock().unwrap().extend(command);
         *self.1.lock().unwrap() = index;
         Ok(())
@@ -227,7 +237,7 @@ impl StateMachine for Applied {
         Ok(Image(Vec::new()))
     }
 
-    async fn install(&mut self, index: Index, image: Image) -> Result<(), InstallError> {
+    async fn install(&mut self, index: Index, _: Digest, image: Image) -> Result<(), InstallError> {
         *self.0.lock().unwrap() = image.0;
         *self.1.lock().unwrap() = index;
         Ok(())
@@ -250,7 +260,14 @@ async fn server(
     let mut log = Memory::default();
     let net = match known {
         None => {
-            cluster::bootstrap(&mut log, identity, 0, address.clone(), key).unwrap();
+            cluster::bootstrap(
+                &mut log,
+                identity,
+                (0, Digest::default()),
+                address.clone(),
+                key,
+            )
+            .unwrap();
             Net::new(tls, identity, address.clone(), Limits::default())
         }
         Some(known) => {
@@ -280,7 +297,10 @@ async fn a_cluster_forms_over_tls() {
     let peers = Authority::new("control-plane peers");
     let (first, first_net, first_applied, first_address, _) = server(&peers, 1, None).await;
     first.leadership().wait_for(|l| l.is_leader).await.unwrap();
-    first.propose(Bytes::from_static(b"one")).await.unwrap();
+    first
+        .propose(term(&first), Bytes::from_static(b"one"))
+        .await
+        .unwrap();
     let mut others = Vec::new();
     for id in 2..=3 {
         let known = first.status().await.unwrap().membership;
@@ -296,7 +316,7 @@ async fn a_cluster_forms_over_tls() {
     let _ = first.transfer_leadership(None).await;
     let mut at = first.clone();
     loop {
-        match at.propose(Bytes::from_static(b"two")).await {
+        match at.propose(term(&at), Bytes::from_static(b"two")).await {
             Ok(_) => break,
             Err(ProposeError::NotLeader { leader }) => {
                 let nodes = others.iter().map(|(node, _)| node).chain([&first]);

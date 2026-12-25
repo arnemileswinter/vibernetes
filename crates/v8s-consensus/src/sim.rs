@@ -12,9 +12,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use bytes::Bytes;
 
 use self::history::{Call, Op, linearizable};
-use crate::core::{Change, Config, Effect, HardState, Load, Raft, Role, Save};
-use crate::entry::{Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta, Term};
-use crate::machine::MachineError;
+use crate::core::{Change, Config, Effect, Load, Raft, RecoverError, Role, Save};
+use crate::entry::{Digest, Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta, Term};
 use crate::message::Message;
 use crate::storage::{LogStore, Memory};
 
@@ -34,6 +33,8 @@ pub struct Faults {
     /// Every sync of every disk takes about this long, always, and the
     /// servers run with the timing they ship with. Zero: off.
     pub steady_disk_ms: u64,
+    /// How often a write takes long from the leader that makes it to the log.
+    pub late_permille: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -44,8 +45,8 @@ pub struct Options {
     /// How many of the voters, the last ones, lack the state from before the
     /// first entry of the log.
     pub hollow: usize,
-    /// Whether those have the log itself, and so can tell at start.
-    pub hollow_has_log: bool,
+    /// Whether those had it once and lost it, and not only never got it.
+    pub hollow_lost_it: bool,
     pub clients: usize,
     pub chaos_ms: u64,
     pub faults: Faults,
@@ -57,6 +58,9 @@ pub struct Stats {
     /// Leaderships that began before the final settling.
     pub chaos_terms: u64,
     pub writes: u64,
+    /// Writes made under an earlier leadership of the server that led again
+    /// when they were proposed.
+    pub outlived: u64,
     pub reads: u64,
     pub unknown: u64,
     pub committed: u64,
@@ -65,16 +69,18 @@ pub struct Stats {
     pub changes: u64,
     pub transfers: u64,
     pub loads: u64,
-    /// Servers that found that they lack state, and ended for good.
+    /// Servers that found at start that they lack state, and ended for good.
     pub gone: u64,
 }
 
 const KEYS: u64 = 3;
+/// What the ids of a server that joins again and again are apart.
+const LIVES: u64 = 100;
 /// A register and its value that the servers of the first configuration hold
 /// before the first entry of the log, and that is in no entry.
 const FOUNDING: (u64, u64) = (u64::MAX, u64::MAX);
-/// What the log of an older control plane holds, in a register no client uses.
-const EARLIER: (u64, u64) = (KEYS, u64::MAX - 1);
+/// The name of the founding state.
+const FOUNDED: Digest = Digest([0xF0; 16]);
 const TICK_MS: u64 = 10;
 const OP_TIMEOUT_MS: u64 = 4000;
 const SETTLE_MS: u64 = 20_000;
@@ -144,6 +150,7 @@ fn entry_hash(entry: &Entry) -> u64 {
 struct Machine {
     kv: BTreeMap<u64, u64>,
     applied: Index,
+    state: Digest,
 }
 
 impl Machine {
@@ -170,6 +177,7 @@ impl Machine {
         let mut machine = Self {
             kv: BTreeMap::new(),
             applied: word(0)?,
+            state: Digest::default(),
         };
         for at in (8..raw.len()).step_by(16) {
             machine.kv.insert(word(at)?, word(at + 8)?);
@@ -178,20 +186,18 @@ impl Machine {
     }
 }
 
-fn command(key: u64, value: u64, padding: usize) -> Bytes {
+fn command(term: Term, key: u64, value: u64, padding: usize) -> Bytes {
     let mut out = key.to_le_bytes().to_vec();
     out.extend_from_slice(&value.to_le_bytes());
-    out.resize(16 + padding, 0xAA);
+    out.extend_from_slice(&term.to_le_bytes());
+    out.resize(24 + padding, 0xAA);
     out.into()
 }
 
-fn first_write() -> Payload {
-    Payload::Command(command(EARLIER.0, EARLIER.1, 0))
-}
-
-fn parse(data: &[u8]) -> (u64, u64) {
+/// Key, value, and the term it was made in.
+fn parse(data: &[u8]) -> (u64, u64, Term) {
     let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
-    (word(0), word(8))
+    (word(0), word(8), word(16))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -240,8 +246,16 @@ struct Node {
 
 enum Ev {
     Tick(usize),
+    /// What a leader made of a write reaches the log.
+    Propose {
+        node: usize,
+        incarnation: u64,
+        term: Term,
+        data: Bytes,
+        record: Record,
+    },
     Deliver {
-        to: usize,
+        to: NodeId,
         from: NodeId,
         message: Message,
     },
@@ -337,6 +351,7 @@ impl World {
                     )
                 })
                 .collect(),
+            removed: BTreeSet::new(),
         };
         let pinned: BTreeMap<NodeId, KeyPin> = membership
             .members
@@ -345,36 +360,28 @@ impl World {
             .collect();
         let nodes = (0..opt.voters + opt.spares)
             .map(|n| {
+                let hollow = n < opt.voters && n >= opt.voters - opt.hollow;
                 let floor = if n < opt.voters {
+                    let named = if hollow && !opt.hollow_lost_it {
+                        Digest::default()
+                    } else {
+                        FOUNDED
+                    };
                     SnapshotMeta {
                         index: 0,
                         term: 0,
+                        state: named,
+                        origin: named,
                         membership: membership.clone(),
                     }
                 } else {
                     SnapshotMeta::default()
                 };
-                let hollow = n < opt.voters && n >= opt.voters - opt.hollow;
-                let mut disk = Memory::new(floor);
-                if opt.hollow > 0 && n < opt.voters && (!hollow || opt.hollow_has_log) {
-                    let entry = |index, payload| Entry {
-                        index,
-                        term: 1,
-                        payload,
-                    };
-                    disk.save(&Save {
-                        hard: Some(HardState {
-                            term: 1,
-                            vote: None,
-                        }),
-                        entries: vec![entry(1, Payload::Noop), entry(2, first_write())],
-                        ..Save::default()
-                    })
-                    .unwrap();
-                }
+                let disk = Memory::new(floor);
                 let mut machine = Machine::default();
                 if n < opt.voters && !hollow {
                     machine.kv.insert(FOUNDING.0, FOUNDING.1);
+                    machine.state = FOUNDED;
                 }
                 Node {
                     id: n as u64 + 1,
@@ -525,8 +532,9 @@ impl World {
     fn observe(&mut self, n: usize, raft: &Raft) {
         let status = raft.status();
         let leads = status.role == Role::Leader;
-        if self.nodes[n].hollow && raft.leadership().is_leader {
-            self.fail(format!("node {} serves as leader without the state", n + 1));
+        let state = self.nodes[n].hollow == self.hollow_majority();
+        if !state && status.role == Role::Leader {
+            self.fail(format!("node {} leads those who hold another state", n + 1));
         }
         if leads && !self.nodes[n].was_leader {
             self.stats.terms += 1;
@@ -699,13 +707,24 @@ impl World {
         at - self.time
     }
 
+    /// The node that has the id `id`, unless it joined anew since then.
+    fn place(&self, id: NodeId) -> Option<usize> {
+        self.nodes.iter().position(|node| node.id == id)
+    }
+
+    /// Makes `n`, which was removed, a new server without anything.
+    fn renew(&mut self, n: usize) {
+        self.crash(n);
+        let node = &mut self.nodes[n];
+        node.id += LIVES;
+        node.disk = Memory::new(SnapshotMeta::default());
+        node.disk_before = node.disk.fork();
+        node.durable = Machine::default();
+        node.machine = Machine::default();
+        self.restart(n);
+    }
+
     fn transmit(&mut self, from: usize, to: NodeId, message: &Message) {
-        let Some(target) = (to as usize)
-            .checked_sub(1)
-            .filter(|t| *t < self.nodes.len())
-        else {
-            return;
-        };
         let copies = if self.chaos && self.rng.chance(self.opt.faults.loss_permille) {
             0
         } else if self.chaos && self.rng.chance(self.opt.faults.duplicate_permille) {
@@ -719,7 +738,7 @@ impl World {
             self.schedule(
                 delay,
                 Ev::Deliver {
-                    to: target,
+                    to,
                     from: self.nodes[from].id,
                     message,
                 },
@@ -783,7 +802,9 @@ impl World {
                 self.schedule(TICK_MS, Ev::Tick(n));
             }
             Ev::Deliver { to, from, message } => {
-                let source = from as usize - 1;
+                let (Some(to), Some(source)) = (self.place(to), self.place(from)) else {
+                    return true;
+                };
                 if !self.blocked.contains(&(source, to)) {
                     self.with_raft(to, |raft, now, out| raft.step(now, from, message, out));
                 }
@@ -889,6 +910,16 @@ impl World {
                 }
             }
             Ev::Client(client) => self.client(client),
+            Ev::Propose {
+                node,
+                incarnation,
+                term,
+                data,
+                record,
+            } => {
+                let alive = self.nodes[node].incarnation == incarnation;
+                self.propose(node, term, data, record, alive);
+            }
             Ev::Timeout(record) => {
                 let outcome = if self.records[record].write.is_some() {
                     Outcome::Unknown
@@ -918,13 +949,6 @@ impl World {
             return;
         };
         for entry in entries {
-            if self.nodes[n].hollow {
-                if matches!(entry.payload, Payload::Command(_)) {
-                    return self.give_up(n);
-                }
-                self.nodes[n].machine.applied = entry.index;
-                continue;
-            }
             let machine = &mut self.nodes[n].machine;
             if entry.index != machine.applied + 1 {
                 let applied = machine.applied;
@@ -935,9 +959,16 @@ impl World {
                 ));
             }
             machine.applied = entry.index;
+            machine.state = entry.state;
             let mut value = None;
             if let Payload::Command(data) = &entry.payload {
-                let (key, written) = parse(data);
+                let (key, written, made) = parse(data);
+                if made != entry.term {
+                    return self.fail(format!(
+                        "write {written} was made in term {made} and is in the log in {}",
+                        entry.term
+                    ));
+                }
                 machine.kv.insert(key, written);
                 value = Some(written);
             }
@@ -989,9 +1020,10 @@ impl World {
     }
 
     fn install(&mut self, n: usize, meta: &SnapshotMeta) {
-        let Some(machine) = Machine::decode(&self.nodes[n].sink) else {
+        let Some(mut machine) = Machine::decode(&self.nodes[n].sink) else {
             return self.fail(format!("node {} received a damaged snapshot", n + 1));
         };
+        machine.state = meta.state;
         let expected = self
             .committed
             .get((meta.index as usize).wrapping_sub(1))
@@ -1050,17 +1082,24 @@ impl World {
             } else {
                 self.rng.below(120) as usize
             };
-            let mut position = None;
-            self.with_raft(n, |raft, now, out| {
-                position = raft.propose(now, command(key, value, padding), out).ok();
-            });
-            let Some((index, term)) = position else {
+            let Some(term) = self.leads(n) else {
                 let retry = self.rng.between(5, 80);
                 return self.schedule(retry, Ev::Client(client));
             };
             record.write = Some(value);
-            self.records.push(record);
-            self.nodes[n].proposals.insert(index, (term, id));
+            let late = if self.rng.chance(self.opt.faults.late_permille) {
+                self.rng.between(100, 6000)
+            } else {
+                self.rng.below(3)
+            };
+            let event = Ev::Propose {
+                node: n,
+                incarnation: self.nodes[n].incarnation,
+                term,
+                data: command(term, key, value, padding),
+                record,
+            };
+            return self.schedule(late, event);
         } else {
             if self.nodes[n].raft.is_none() {
                 let retry = self.rng.between(5, 80);
@@ -1072,6 +1111,32 @@ impl World {
             self.nodes[n].read_ids.insert(read, id);
             self.with_raft(n, |raft, now, out| raft.read_index(now, read, out));
         }
+        self.schedule(OP_TIMEOUT_MS, Ev::Timeout(id));
+    }
+
+    /// The term in which `n` leads with everything applied.
+    fn leads(&self, n: usize) -> Option<Term> {
+        let leadership = self.nodes[n].raft.as_ref()?.leadership();
+        leadership.is_leader.then_some(leadership.term)
+    }
+
+    fn propose(&mut self, n: usize, term: Term, data: Bytes, record: Record, alive: bool) {
+        if self.leads(n).is_some_and(|now| now != term) {
+            self.stats.outlived += 1;
+        }
+        let mut position = None;
+        if alive {
+            self.with_raft(n, |raft, now, out| {
+                position = raft.propose(now, term, data, out).ok();
+            });
+        }
+        let Some((index, term)) = position else {
+            let retry = self.rng.between(5, 80);
+            return self.schedule(retry, Ev::Client(record.client));
+        };
+        let id = self.records.len();
+        self.records.push(record);
+        self.nodes[n].proposals.insert(index, (term, id));
         self.schedule(OP_TIMEOUT_MS, Ev::Timeout(id));
     }
 
@@ -1108,36 +1173,17 @@ impl World {
         }
     }
 
-    /// The state machine of `n` cannot apply a command: its state lacks what
-    /// that one goes on from. It lets go of everything at once, and ends.
-    fn give_up(&mut self, n: usize) {
-        self.with_raft(n, Raft::storage_failed);
-        let status = self.nodes[n].raft.as_ref().map(Raft::status);
-        if status.is_some_and(|status| status.role != Role::Follower) {
-            self.fail(format!("node {} stays in office without the state", n + 1));
-        }
-        self.crash(n);
-        self.nodes[n].gone = true;
-        self.stats.gone += 1;
+    fn hollow_majority(&self) -> bool {
+        2 * self.opt.hollow > self.opt.voters
     }
 
     fn restart(&mut self, n: usize) {
         if self.nodes[n].raft.is_some() || self.nodes[n].gone {
             return;
         }
-        if self.nodes[n].hollow {
-            let mut disk = self.nodes[n].disk.fork();
-            let recovered = disk.load().unwrap();
-            let applied = self.nodes[n].machine.applied;
-            let lacks = || MachineError::new("the state is not there");
-            if crate::check(&mut disk, &recovered, applied, &mut |_, _| Err(lacks())).is_err() {
-                self.nodes[n].gone = true;
-                self.stats.gone += 1;
-                return;
-            }
-        }
         let recovered = self.nodes[n].disk.load().unwrap();
-        let applied = self.nodes[n].machine.applied;
+        let durable = &self.nodes[n].machine;
+        let applied = (durable.applied, durable.state);
         match Raft::new(
             self.config(self.nodes[n].id),
             recovered,
@@ -1145,6 +1191,10 @@ impl World {
             self.clock(n),
         ) {
             Ok(raft) => self.nodes[n].raft = Some(raft),
+            Err(RecoverError::OtherState { .. }) if self.nodes[n].hollow => {
+                self.nodes[n].gone = true;
+                self.stats.gone += 1;
+            }
             Err(e) => self.fail(format!("node {} cannot recover: {e}", n + 1)),
         }
     }
@@ -1216,9 +1266,11 @@ impl World {
         let Some(status) = self.nodes[leader].raft.as_ref().map(Raft::status) else {
             return;
         };
-        let target = self.rng.between(1, self.nodes.len() as u64);
+        let n = self.rng.below(self.nodes.len() as u64) as usize;
+        let target = self.nodes[n].id;
         if faults.membership && self.rng.chance(150) {
             let change = match status.membership.members.get(&target) {
+                None if status.membership.removed.contains(&target) => return self.renew(n),
                 None => {
                     self.admissions += 1;
                     let key = key_pin(target, self.admissions);
@@ -1242,7 +1294,7 @@ impl World {
             });
             self.stats.changes += u64::from(accepted);
             if promoted && accepted {
-                self.voter_is_whole(target as usize - 1, status.first_index);
+                self.voter_is_whole(n, status.first_index);
             }
         } else if faults.transfers && self.rng.chance(60) {
             let mut accepted = false;
@@ -1284,11 +1336,22 @@ impl World {
         true
     }
 
-    /// Runs a cluster whose majority lacks the state: nothing may come of it.
-    pub fn run_without_quorum(mut self) -> Result<Stats, String> {
+    /// Runs a cluster whose majority lacks the state: whatever they agree on,
+    /// the others keep what they hold and take nothing on top of it.
+    pub fn run_with_hollow_majority(mut self) -> Result<Stats, String> {
         self.run_for(self.opt.chaos_ms);
-        if self.violation.is_none() && (self.stats.terms > 0 || !self.committed.is_empty()) {
-            self.fail("a cluster goes on whose majority lacks the state");
+        self.chaos = false;
+        self.blocked.clear();
+        for n in 0..self.nodes.len() {
+            self.nodes[n].slow_disk = false;
+            self.restart(n);
+        }
+        self.run_for(SETTLE_MS);
+        for n in 0..self.nodes.len() {
+            let node = &self.nodes[n];
+            if !node.hollow && (node.machine.applied > 0 || node.machine.state != FOUNDED) {
+                self.fail(format!("node {} gave up its state", n + 1));
+            }
         }
         match self.violation {
             Some(violation) => Err(violation),
@@ -1345,7 +1408,9 @@ impl World {
         let id = self.records.len();
         let mut position = None;
         self.with_raft(leader, |raft, now, out| {
-            position = raft.propose(now, command(0, value, 0), out).ok();
+            let term = raft.leadership().term;
+            let data = command(term, 0, value, 0);
+            position = raft.propose(now, term, data, out).ok();
         });
         let Some((index, term)) = position else {
             return self.fail("liveness: the settled leader refuses a write");
@@ -1372,9 +1437,11 @@ impl World {
         let total = self.committed.len() as u64;
         let digest = self.nodes[leader].machine.digest();
         for id in status.membership.members.keys() {
-            let node = &self.nodes[*id as usize - 1];
+            let Some(node) = self.place(*id).map(|n| &self.nodes[n]) else {
+                return self.fail(format!("member {id} was removed and is one again"));
+            };
             if node.hollow {
-                if !node.gone {
+                if node.machine.applied > 0 {
                     return self.fail(format!("member {id} goes on without the state"));
                 }
                 continue;
@@ -1393,7 +1460,7 @@ impl World {
             }
         }
         // Every acknowledged write is in the state every member converged on.
-        let mut model = BTreeMap::from([(FOUNDING.1, FOUNDING.0), (EARLIER.1, EARLIER.0)]);
+        let mut model = BTreeMap::from([(FOUNDING.1, FOUNDING.0)]);
         for record in &self.records {
             if let (Some(value), Outcome::Done) = (record.write, record.outcome)
                 && !self.committed_values.contains(&value)

@@ -389,8 +389,9 @@ for long runs.
   reordering, partitions, crashes that lose unsynced writes, slow disks, skewed clocks, compaction, leadership transfer
   and membership changes, alone and all at once on three and five servers. Every run is checked for one leader per
   term, identical applied logs, no acknowledged write lost, and linearizability of all client calls. A violation prints
-  the seed. The servers begin with state that is in no entry of the log: one that gets a vote holds it, and one that
-  lacks it ends without ever serving as leader. `V8S_SIM_SEEDS=<n>` sets the seeds per scenario, `V8S_SIM_FIRST=<seed>` the first.
+  the seed. The servers begin with state that is in no entry of the log: those that
+  lack it never lead one that holds it, and one that holds it keeps it against a majority that does not. A write that
+  waited while another server led is refused. `V8S_SIM_SEEDS=<n>` sets the seeds per scenario, `V8S_SIM_FIRST=<seed>` the first.
 - Driver and protocol on an in-memory network that is cut and healed (`tests/partition.rs`): a leader without a
   majority steps down, refuses writes and confirms no read; random cuts never fork the logs or break what was promised
   about a write. `V8S_NET_SEEDS=<n>` sets the number of random schedules.

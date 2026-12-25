@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::backend::{Backend, BackendError};
-use crate::log::{Dump, Image, LogBatch, LogSink};
+use crate::log::{Dump, Image, LogBatch, LogSink, Position};
 use crate::seal::{SealError, Sealer};
 use crate::state::{Limits, ReadAt, State, Watcher};
 use crate::volatile::{Usage, Volatile};
@@ -173,7 +173,7 @@ pub(crate) struct Shared {
     pub max_batch_bytes: usize,
     pub log: Option<LogSink>,
     /// Log position the backend is known to hold durably.
-    pub position: AtomicU64,
+    pub position: Mutex<Position>,
     /// Whether the backend refused the last thing asked of it.
     pub backend_failing: AtomicBool,
     /// Keys whose value on disk [`Sealer::needs_reseal`].
@@ -199,6 +199,10 @@ impl Shared {
     /// Whether `key` is under a sealed prefix.
     pub fn is_sealed(&self, key: &[u8]) -> bool {
         self.sealed_prefixes.iter().any(|p| key.starts_with(p))
+    }
+
+    pub fn position(&self) -> MutexGuard<'_, Position> {
+        self.position.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn stale(&self) -> MutexGuard<'_, BTreeSet<Bytes>> {
@@ -250,7 +254,7 @@ impl Store {
             max_txn_bytes: config.max_txn_bytes,
             max_batch_bytes: config.max_batch_bytes,
             log: config.log,
-            position: AtomicU64::new(0),
+            position: Mutex::default(),
             backend_failing: AtomicBool::new(false),
             stale: Mutex::default(),
             volatile: config.volatile,
@@ -324,7 +328,7 @@ impl Store {
         };
         shared.state = RwLock::new(State::new(index, revision));
         let position = backend.position()?;
-        shared.position = AtomicU64::new(position);
+        shared.position = Mutex::new(position);
         shared.stale = Mutex::new(stale);
 
         let shared = Arc::new(shared);
@@ -339,7 +343,7 @@ impl Store {
             deadlines,
             deadline_of,
             retry_at: Instant::now(),
-            leading: !logged,
+            leading: (!logged).then_some(0),
             inflight: None,
             position,
         };
@@ -429,7 +433,7 @@ impl Store {
     /// Applies the batch at `position` of the log. A store without a log
     /// sink follows from the first call on: it takes no transactions of its
     /// own and leaves expiry to the batches it is given.
-    pub async fn replay(&self, batch: LogBatch, position: u64) -> Result<(), TxnError> {
+    pub async fn replay(&self, batch: LogBatch, position: Position) -> Result<(), TxnError> {
         let (reply, result) = oneshot::channel();
         self.control(Msg::Replay {
             batch,
@@ -439,10 +443,11 @@ impl Store {
         result.await.unwrap_or(Err(TxnError::Closed))
     }
 
-    /// Starts or stops originating batches. Lead only once everything the
+    /// Starts originating batches, under the leadership of that number, or
+    /// stops. Lead only once everything the
     /// log agreed on before was replayed: transactions are evaluated against
     /// the state as it is.
-    pub fn lead(&self, leading: bool) -> Result<(), TxnError> {
+    pub fn lead(&self, leading: Option<u64>) -> Result<(), TxnError> {
         self.control(Msg::Lead(leading))
     }
 
@@ -455,15 +460,15 @@ impl Store {
     }
 
     /// Makes everything replayed so far durable and returns its log position.
-    pub async fn checkpoint(&self) -> Result<u64, TxnError> {
+    pub async fn checkpoint(&self) -> Result<Position, TxnError> {
         let (reply, result) = oneshot::channel();
         self.control(Msg::Checkpoint(reply))?;
         result.await.unwrap_or(Err(TxnError::Closed))
     }
 
     /// The log position the backend holds durably: replay continues after it.
-    pub fn durable_position(&self) -> u64 {
-        self.shared.position.load(Ordering::Acquire)
+    pub fn durable_position(&self) -> Position {
+        *self.shared.position()
     }
 
     /// All state at the current revision, consistent with the log: the next
@@ -482,7 +487,11 @@ impl Store {
     /// Reads are served from the old state until all of the new one is
     /// durable, and stay so if it cannot be. Besides the old state this
     /// takes memory for the values that differ from it and for one entry.
-    pub async fn install(&self, image: impl Into<Image>, position: u64) -> Result<(), TxnError> {
+    pub async fn install(
+        &self,
+        image: impl Into<Image>,
+        position: Position,
+    ) -> Result<(), TxnError> {
         let (reply, result) = oneshot::channel();
         self.control(Msg::Install {
             image: image.into(),

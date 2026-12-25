@@ -6,7 +6,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use crate::core::{Change, HardState, Rejected, Save};
-use crate::entry::{Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta};
+use crate::entry::{Digest, Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta};
 use crate::machine::{InstallError, MachineError, StateMachine};
 use crate::node::{ChangeError, Node};
 use crate::snapshot::SnapshotError;
@@ -47,13 +47,12 @@ fn fresh(log: &mut dyn LogStore) -> Result<(), ClusterError> {
 /// the key this server proves itself to later members with.
 ///
 /// The log goes on after `begin`, the index the state machine durably stands
-/// at. That is zero only for one that holds nothing: a server that joins is
-/// sent the log from its first entry if there is one, and what the state
-/// machine held before is in none.
+/// at and the name its state has there. That name is picked at random with
+/// the state, so that no other server can have it but through an image.
 pub fn bootstrap(
     log: &mut dyn LogStore,
     identity: Identity,
-    begin: Index,
+    (begin, state): (Index, Digest),
     address: String,
     key: KeyPin,
 ) -> Result<(), ClusterError> {
@@ -64,6 +63,8 @@ pub fn bootstrap(
     let floor = SnapshotMeta {
         index: begin,
         term: begin.min(1),
+        state,
+        origin: state,
         membership: Membership::single(identity.node, address, key),
     };
     log.save(&Save {
@@ -111,6 +112,7 @@ pub fn force_new_cluster(
     let alone = Entry {
         index,
         term,
+        state: (recovered.entries.last()).map_or(recovered.floor.state, |(_, _, state)| *state),
         payload: Payload::Membership(Membership::single(identity.node, address, key)),
     };
     log.save(&Save {
@@ -129,11 +131,13 @@ pub fn force_new_cluster(
 
 /// Starts a new single-member cluster from a snapshot file written by
 /// [`snapshot::write`](crate::snapshot::write): the backup is the state, the
-/// members it was taken from are not carried over. `log` must be empty.
+/// members it was taken from are not carried over. `state`, picked at random,
+/// names it from now on. `log` must be empty.
 pub async fn restore<M: StateMachine>(
     log: &mut dyn LogStore,
     machine: &mut M,
     input: &mut dyn Read,
+    state: Digest,
     identity: Identity,
     address: String,
     key: KeyPin,
@@ -147,6 +151,8 @@ pub async fn restore<M: StateMachine>(
     let meta = SnapshotMeta {
         index: taken.index.max(1),
         term: taken.term.max(1),
+        state,
+        origin: state,
         membership: Membership::single(identity.node, address, key),
     };
     // Same order as a snapshot from a leader: the intent survives a crash
@@ -159,7 +165,7 @@ pub async fn restore<M: StateMachine>(
         intent: Some(Some(meta.clone())),
         ..Save::default()
     })?;
-    machine.install(meta.index, image).await?;
+    machine.install(meta.index, state, image).await?;
     log.save(&Save {
         truncate_after: Some(meta.index),
         floor: Some(meta.clone()),

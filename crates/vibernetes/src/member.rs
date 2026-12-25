@@ -39,11 +39,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use v8s_apiserver::pki::{PkiError, supplied, write_private};
-use v8s_consensus::core::{Config as CoreConfig, Rejected};
+use v8s_consensus::core::{Config as CoreConfig, RecoverError, Rejected};
 use v8s_consensus::net::{self, Limits, Net};
 use v8s_consensus::tls::{self, Enroller, ORGANIZATION, Question, Tls};
 use v8s_consensus::{
-    ChangeError, Identity, KeyPin, LogStore, MachineError, Membership, Node, NodeId, Options, Redb,
+    ChangeError, Digest, Identity, KeyPin, LogStore, Membership, Node, NodeId, Options, Redb,
     cluster,
 };
 use v8s_crypto::alg::KeyType;
@@ -53,7 +53,6 @@ use v8s_store::{Backend, Config, Expect, Forward, Op, Range, Store};
 
 use crate::erase::erase;
 use crate::panics::critical;
-use crate::replica::Continuity;
 use crate::supervise;
 use crate::{forward, renewal, replica};
 
@@ -716,7 +715,9 @@ pub async fn restore(
     )?;
     let (mut machine, _) = replica::replica(store.clone(), dir);
     let address = settings.advertise.to_string();
-    let restored = cluster::restore(&mut log, &mut machine, input, identity, address, own).await;
+    let state = Digest(v8s_crypto::random::bytes()?);
+    let restored =
+        cluster::restore(&mut log, &mut machine, input, state, identity, address, own).await;
     store.shutdown().await;
     restored?;
     info!(
@@ -757,16 +758,12 @@ pub fn reset(dir: &Path, confirmed: bool) -> Result<String, Error> {
                 .into(),
         );
     }
-    {
-        let mut store = v8s_store::Redb::open(&dir.join(STORE))?;
-        let revision = store.load(&mut |_| ())?;
-        let position = store.position()?;
-        let mut state = Continuity::new(position, revision);
-        v8s_consensus::check(&mut log, &recovered, position, &mut |index, command| {
-            let batch = replica::decode_batch(command.clone()).map_err(MachineError::new)?;
-            state.follow(index, &batch).map_err(MachineError::new)
-        })
-        .map_err(|error| format!("{error}; reset another server or restore a snapshot"))?;
+    let held = v8s_store::Redb::open(&dir.join(STORE))?.position()?;
+    if recovered.state(held.index) != Some(Digest(held.state)) {
+        return Err(RecoverError::OtherState {
+            applied: held.index,
+        }
+        .into());
     }
     let members = recovered
         .memberships
@@ -789,7 +786,7 @@ pub fn reset(dir: &Path, confirmed: bool) -> Result<String, Error> {
     let term = recovered
         .entries
         .last()
-        .map_or(recovered.floor.term, |(term, _)| *term);
+        .map_or(recovered.floor.term, |(term, ..)| *term);
     let mut said = format!(
         "this server: {:016x} at {}\ncluster {:016x}, log up to entry {last} of term {term}\n",
         identity.node, own.address, identity.cluster

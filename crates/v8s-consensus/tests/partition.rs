@@ -18,8 +18,8 @@ use tokio::sync::mpsc;
 use v8s_consensus::core::Config;
 use v8s_consensus::net::{Channel, Limits, Net, Peer};
 use v8s_consensus::{
-    Identity, Index, InstallError, KeyPin, MachineError, Membership, Memory, Node, NodeId, Options,
-    ProposeError, SnapshotSink, SnapshotSource, StateMachine, cluster,
+    Digest, Identity, Index, InstallError, KeyPin, MachineError, Membership, Memory, Node, NodeId,
+    Options, ProposeError, SnapshotSink, SnapshotSource, StateMachine, Term, cluster,
 };
 
 type Incoming = mpsc::Sender<(Link, Peer)>;
@@ -194,11 +194,16 @@ impl StateMachine for Kv {
     type Source = Image;
     type Sink = Image;
 
-    async fn durable(&mut self) -> Result<Index, MachineError> {
-        Ok(0)
+    async fn durable(&mut self) -> Result<(Index, Digest), MachineError> {
+        Ok((0, Digest::default()))
     }
 
-    async fn apply(&mut self, index: Index, command: Option<Bytes>) -> Result<(), MachineError> {
+    async fn apply(
+        &mut self,
+        index: Index,
+        _: Digest,
+        command: Option<Bytes>,
+    ) -> Result<(), MachineError> {
         self.0.lock().unwrap().extend(command);
         *self.1.lock().unwrap() = index;
         Ok(())
@@ -217,7 +222,7 @@ impl StateMachine for Kv {
         Ok(Image(Vec::new()))
     }
 
-    async fn install(&mut self, index: Index, image: Image) -> Result<(), InstallError> {
+    async fn install(&mut self, index: Index, _: Digest, image: Image) -> Result<(), InstallError> {
         *self.0.lock().unwrap() = image.0;
         *self.1.lock().unwrap() = index;
         Ok(())
@@ -244,6 +249,10 @@ impl Server {
 }
 
 /// The key the server `id` has.
+fn term(node: &Node) -> Term {
+    node.leadership().borrow().term
+}
+
 fn pin(id: NodeId) -> KeyPin {
     KeyPin([id as u8; 48])
 }
@@ -256,7 +265,14 @@ async fn server(wire: &Arc<Wire>, id: NodeId, first: bool) -> Server {
     };
     let mut log = Memory::default();
     if first {
-        cluster::bootstrap(&mut log, identity, 0, address.clone(), pin(id)).unwrap();
+        cluster::bootstrap(
+            &mut log,
+            identity,
+            (0, Digest::default()),
+            address.clone(),
+            pin(id),
+        )
+        .unwrap();
     } else {
         cluster::prepare_join(&mut log, identity).unwrap();
     }
@@ -342,7 +358,11 @@ async fn a_leader_cut_off_from_the_majority_steps_down_and_vouches_for_nothing()
     let servers = form(&wire).await;
     let old = within(30, "a leader", leader(&servers, None)).await;
     let before = Bytes::from_static(b"before");
-    servers[old].node.propose(before.clone()).await.unwrap();
+    servers[old]
+        .node
+        .propose(term(&servers[old].node), before.clone())
+        .await
+        .unwrap();
     within(
         30,
         "all servers to hold the first write",
@@ -355,7 +375,12 @@ async fn a_leader_cut_off_from_the_majority_steps_down_and_vouches_for_nothing()
     let new = within(30, "a leader in the majority", leader(&servers, Some(old))).await;
     let during = Bytes::from_static(b"during");
     within(30, "a write in the majority", async {
-        while servers[new].node.propose(during.clone()).await.is_err() {
+        while servers[new]
+            .node
+            .propose(term(&servers[new].node), during.clone())
+            .await
+            .is_err()
+        {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -370,7 +395,10 @@ async fn a_leader_cut_off_from_the_majority_steps_down_and_vouches_for_nothing()
     })
     .await;
     let stale = Bytes::from_static(b"stale");
-    let refused = servers[old].node.propose(stale.clone()).await;
+    let refused = servers[old]
+        .node
+        .propose(term(&servers[old].node), stale.clone())
+        .await;
     assert!(matches!(
         refused,
         Err(ProposeError::NotLeader { .. } | ProposeError::Lost)
@@ -392,7 +420,11 @@ async fn a_leader_cut_off_from_the_majority_steps_down_and_vouches_for_nothing()
     // One of them leads, and the one that was alone takes part again.
     let now = within(30, "a leader after the heal", leader(&servers, None)).await;
     let after = Bytes::from_static(b"after");
-    servers[now].node.propose(after.clone()).await.unwrap();
+    servers[now]
+        .node
+        .propose(term(&servers[now].node), after.clone())
+        .await
+        .unwrap();
     within(30, "the last write everywhere", converged(&servers)).await;
     assert_eq!(servers[old].applied(), [before, during, after]);
 }
@@ -444,7 +476,7 @@ async fn schedule(seed: u64) {
         for server in &servers {
             offered += 1;
             let command = Bytes::from(format!("{seed}-{offered}"));
-            let proposed = server.node.propose(command.clone());
+            let proposed = server.node.propose(term(&server.node), command.clone());
             match tokio::time::timeout(Duration::from_secs(20), proposed).await {
                 Ok(Ok(_)) => acknowledged.push(command),
                 Ok(Err(ProposeError::Unknown)) | Err(_) => {}

@@ -336,6 +336,10 @@ refuse its certificate, because its id is no longer in the configuration. Ids ar
 that a join token let in and that is not a member yet loses that at the same time, and every one-time token that waits to
 be used ends, because the removed one may have made it: make a new one for a server that is to join.
 
+Cut a server that is not trusted any more off the network of the servers first, port 6444 both ways, and keep it cut off
+until every other server names the same members. Only the leader can record a removal, and a compromised leader need not
+hand over: cut off, it stops leading within seconds and the others elect another.
+
 A server that was compromised could also add a member itself for as long as it was one. After the removal compare
 `vibernetes member list` with your servers, address and key, and remove what is not yours: a member that stays holds
 every key.

@@ -15,7 +15,9 @@ use bytes::Bytes;
 
 use self::log::Log;
 use self::progress::{Flow, Leader, Progress, Read, Snap};
-use crate::entry::{Entry, Index, KeyPin, Member, Membership, NodeId, Payload, SnapshotMeta, Term};
+use crate::entry::{
+    Digest, Entry, Index, KeyPin, Member, Membership, NodeId, Payload, SnapshotMeta, Term,
+};
 use crate::message::{MAX_TERM, Message};
 
 /// Protocol constants. Times are milliseconds on the caller's monotonic clock.
@@ -101,12 +103,29 @@ pub struct Save {
 pub struct Recovered {
     pub hard: HardState,
     pub floor: SnapshotMeta,
-    /// Term and size of every entry above the floor, in order.
-    pub entries: Vec<(Term, u32)>,
+    /// Term, size and state of every entry above the floor, in order.
+    pub entries: Vec<(Term, u32, Digest)>,
     /// Membership entries above the floor.
     pub memberships: Vec<(Index, Membership)>,
     pub intent: Option<SnapshotMeta>,
 }
+
+impl Recovered {
+    /// The state at `index`, as far as the log knows it.
+    pub fn state(&self, index: Index) -> Option<Digest> {
+        let Some(above) = index.checked_sub(self.floor.index.saturating_add(1)) else {
+            return (index == self.floor.index).then_some(self.floor.state);
+        };
+        let entry = self.entries.get(usize::try_from(above).ok()?)?;
+        Some(entry.2)
+    }
+}
+
+/// What to do about a server whose log and state do not belong together.
+const KEEP: &str = "It takes no part in the control plane. Keep the data directory: it may hold what \
+     the others lack. Ask the servers that serve for the objects you know. Only when they have \
+     them all, remove this server there (`vibernetes member list`, `vibernetes member remove <id>`) \
+     and join it again from an empty data directory";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Load {
@@ -195,6 +214,8 @@ pub enum Rejected {
     UnknownMember,
     #[error("already a member")]
     AlreadyMember,
+    #[error("removed; a server joins again under a new id")]
+    Removed,
     #[error("the learner has not caught up")]
     NotCaughtUp,
     #[error("the leader cannot remove itself; transfer leadership first")]
@@ -221,10 +242,21 @@ pub enum Change {
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RecoverError {
-    #[error("state machine is at {applied}, beyond the log's last index {last}")]
+    #[error(
+        "this server does not hold the log that its state goes on in: the state is at entry \
+         {applied}, and the log ends at {last}. {KEEP}"
+    )]
     StateAhead { applied: Index, last: Index },
-    #[error("state machine is at {applied}, below the log's first index {floor}")]
+    #[error(
+        "this server does not hold the state that its log goes on from: the state is at entry \
+         {applied}, and the log goes on from {floor}. {KEEP}"
+    )]
     StateBehind { applied: Index, floor: Index },
+    #[error(
+        "this server does not hold the state that its log goes on from: at entry {applied} it is \
+         another. {KEEP}"
+    )]
+    OtherState { applied: Index },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +287,9 @@ pub struct Status {
     /// On the leader: what each other member is known to hold.
     pub matched: Vec<(NodeId, Index)>,
     pub failed: bool,
+    /// The leader this server does not follow, because their states differ,
+    /// and the entry it saw that at.
+    pub foreign: Option<(NodeId, Index)>,
 }
 
 struct Ticket {
@@ -302,6 +337,8 @@ pub struct Raft {
     /// Membership entries above the floor, ascending.
     memberships: VecDeque<(Index, Membership)>,
     floor_membership: Membership,
+    /// See [`SnapshotMeta::origin`].
+    origin: Digest,
 
     hard_dirty: bool,
     /// First index not yet handed to a save.
@@ -324,15 +361,18 @@ pub struct Raft {
     /// A received snapshot waiting for its intent record, then for the install.
     installing: Option<(SnapshotMeta, Option<u64>)>,
     failed: bool,
+    /// The leader of this term whose state is not the one held here.
+    foreign: Option<(Term, NodeId, Index)>,
     announced: Leadership,
 }
 
 impl Raft {
-    /// `applied` is the last entry the state machine holds durably.
+    /// `applied` is the last entry the state machine holds durably, and
+    /// `state` the name of the state it holds.
     pub fn new(
         cfg: Config,
         recovered: Recovered,
-        applied: Index,
+        (applied, state): (Index, Digest),
         now: u64,
     ) -> Result<Self, RecoverError> {
         let Recovered {
@@ -353,7 +393,7 @@ impl Raft {
                 reset = true;
             }
         }
-        let log = Log::new(floor.index, floor.term, entries.into_iter());
+        let log = Log::new(floor.index, floor.term, floor.state, entries.into_iter());
         if applied > log.last_index() {
             return Err(RecoverError::StateAhead {
                 applied,
@@ -365,6 +405,9 @@ impl Raft {
                 applied,
                 floor: floor.index,
             });
+        }
+        if log.state(applied) != Some(state) {
+            return Err(RecoverError::OtherState { applied });
         }
         let membership = memberships
             .last()
@@ -389,6 +432,7 @@ impl Raft {
             membership,
             memberships: memberships.into(),
             floor_membership: floor.membership,
+            origin: floor.origin,
             hard_dirty: false,
             truncate: reset.then_some(floor.index),
             floor_dirty: reset,
@@ -404,6 +448,7 @@ impl Raft {
             oversized: 0,
             installing: None,
             failed: false,
+            foreign: None,
             announced: Leadership::default(),
             log,
         };
@@ -432,7 +477,13 @@ impl Raft {
                 .flat_map(|lead| lead.peers.iter().map(|(id, p)| (*id, p.matched)))
                 .collect(),
             failed: self.failed,
+            foreign: self.foreign(),
         }
+    }
+
+    /// See [`Status::foreign`].
+    pub fn foreign(&self) -> Option<(NodeId, Index)> {
+        self.foreign.map(|(_, leader, index)| (leader, index))
     }
 
     /// See [`Status::refused_snapshot_bytes`].
@@ -469,6 +520,8 @@ impl Raft {
         Some(SnapshotMeta {
             index,
             term: self.log.term(index)?,
+            state: self.log.state(index)?,
+            origin: self.origin,
             membership: self.membership_at(index).clone(),
         })
     }
@@ -566,14 +619,21 @@ impl Raft {
     /// Appends a command to the leader's log. The entry is committed once it
     /// comes back in an [`Effect::Apply`] with the returned term; an entry of
     /// another term at that index means it was lost.
+    /// `term` is the one in which this server led with everything applied
+    /// when `data` was made. What was made in another builds on a state that
+    /// others may have changed since, and is refused.
     pub fn propose(
         &mut self,
         now: u64,
+        term: Term,
         data: Bytes,
         out: &mut Vec<Effect>,
     ) -> Result<(Index, Term), Rejected> {
         self.now = now;
         self.check_proposal(data.len())?;
+        if term != self.term || !self.leadership().is_leader {
+            return Err(Rejected::NotReady);
+        }
         let position = self.append_new(Payload::Command(data));
         self.replicate_all(out);
         self.flush(out);
@@ -608,6 +668,9 @@ impl Raft {
             Change::AddLearner { id, address, key } => {
                 if next.members.contains_key(&id) {
                     return Err(Rejected::AlreadyMember);
+                }
+                if next.removed.contains(&id) {
+                    return Err(Rejected::Removed);
                 }
                 next.members.insert(
                     id,
@@ -645,6 +708,7 @@ impl Raft {
                 if next.members.remove(&id).is_none() {
                     return Err(Rejected::UnknownMember);
                 }
+                next.removed.insert(id);
             }
         }
         let position = self.append_new(Payload::Membership(next));
@@ -934,10 +998,11 @@ impl Raft {
         };
         self.intent_dirty = Some(None);
         if ok {
-            self.log.reset(meta.index, meta.term);
+            self.log.reset(meta.index, meta.term, meta.state);
             self.memberships.clear();
             self.membership = meta.membership.clone();
             self.floor_membership = meta.membership;
+            self.origin = meta.origin;
             self.commit = meta.index;
             self.applied = meta.index;
             self.applying = None;
@@ -959,7 +1024,7 @@ impl Raft {
     /// image. The first entry of a log says nothing about what the state was
     /// before it, and a cluster may have been founded on some.
     fn blank(&self) -> bool {
-        self.log.last_index() == 0 && self.floor_membership.members.is_empty()
+        self.log.floor_index() == 0 && self.floor_membership.members.is_empty()
     }
 
     /// Whether the log already contains everything a snapshot at `meta` does.
@@ -1042,6 +1107,8 @@ impl Raft {
             floor: self.floor_dirty.then(|| SnapshotMeta {
                 index: self.log.floor_index(),
                 term: self.log.term(self.log.floor_index()).unwrap_or_default(),
+                state: self.log.state(self.log.floor_index()).unwrap_or_default(),
+                origin: self.origin,
                 membership: self.floor_membership.clone(),
             }),
             intent: self.intent_dirty.take(),
@@ -1097,6 +1164,7 @@ impl Raft {
             },
             last_index: self.log.last_index(),
             last_term: self.log.last_term(),
+            last_state: self.log.last_state(),
             pre,
             transfer,
         };
@@ -1140,6 +1208,7 @@ impl Raft {
     fn become_leader(&mut self, out: &mut Vec<Effect>) {
         let next = self.log.last_index().saturating_add(1);
         self.role = Role::Leader;
+        self.foreign = None;
         self.leader = Some(self.cfg.id);
         self.lead = Some(Leader {
             peers: self
@@ -1187,6 +1256,7 @@ impl Raft {
         let entry = Entry {
             index: self.log.last_index().saturating_add(1),
             term: self.term,
+            state: self.log.last_state().after(&payload),
             payload,
         };
         let position = (entry.index, entry.term);
@@ -1244,10 +1314,16 @@ impl Raft {
                 term,
                 last_index,
                 last_term,
+                last_state,
                 pre,
                 transfer,
             } => {
-                self.on_vote(from, term, (last_term, last_index), pre, transfer, out);
+                // Whoever holds another state after the same entry is not
+                // to say how it goes on.
+                let same = self.log.term(last_index) != Some(last_term)
+                    || self.log.state(last_index) == Some(last_state);
+                let last = (last_term, last_index);
+                self.on_vote(from, term, last, same, (pre, transfer), out);
             }
             Message::VoteReply { term, granted, pre } => {
                 self.on_vote_reply(from, term, granted, pre, out);
@@ -1256,11 +1332,13 @@ impl Raft {
                 term,
                 prev_index,
                 prev_term,
+                prev_state,
                 entries,
                 commit,
             } => {
                 if self.accept_leader(from, term, out) {
-                    self.on_append(from, prev_index, prev_term, entries, commit, out);
+                    let prev = (prev_index, prev_term, prev_state);
+                    self.on_append(from, prev, entries, commit, out);
                 }
             }
             Message::AppendReply {
@@ -1342,8 +1420,8 @@ impl Raft {
         from: NodeId,
         term: Term,
         last: (Term, Index),
-        pre: bool,
-        transfer: bool,
+        same: bool,
+        (pre, transfer): (bool, bool),
         out: &mut Vec<Effect>,
     ) {
         // A server that hears its leader does not help depose it, so a
@@ -1353,7 +1431,7 @@ impl Raft {
         if (loyal && !transfer) || self.failed {
             return;
         }
-        let current = (self.log.last_term(), self.log.last_index()) <= last;
+        let current = same && (self.log.last_term(), self.log.last_index()) <= last;
         if pre {
             let granted = term > self.term && current;
             let term = if granted { term } else { self.term };
@@ -1422,20 +1500,62 @@ impl Raft {
         if self.lead.is_some() && term == self.term {
             return false;
         }
+        if self
+            .foreign
+            .is_some_and(|(at, leader, _)| (at, leader) == (term, from))
+        {
+            return false;
+        }
         if term > self.term || self.role != Role::Follower {
             self.become_follower(term, Some(from), out);
         }
         self.leader = Some(from);
+        self.foreign = None;
         self.last_contact = self.now;
         self.reset_election();
         true
     }
 
+    /// Stops following `from` for as long as it leads: at `index` its state
+    /// is another than the one held here. Nothing it sends is confirmed, and
+    /// what is held stays.
+    fn turn_away(&mut self, from: NodeId, index: Index) {
+        self.foreign = Some((self.term, from, index));
+        self.leader = None;
+    }
+
+    /// See [`InstallError::Foreign`](crate::InstallError::Foreign).
+    pub fn foreign_image(&mut self) {
+        if let Some(leader) = self.leader.filter(|_| self.lead.is_none()) {
+            self.turn_away(leader, self.commit);
+        }
+    }
+
+    /// The first index at which the leader's state, before and after each of
+    /// `entries`, is another than here.
+    fn differs(
+        &self,
+        (index, term, state): (Index, Term, Digest),
+        entries: &[Entry],
+    ) -> Option<Index> {
+        let held = |index, term, state| {
+            self.log.term(index) != Some(term) || self.log.state(index) == Some(state)
+        };
+        if !held(index, term, state) {
+            return Some(index);
+        }
+        let mut state = state;
+        let wrong = entries.iter().find(|entry| {
+            state = state.after(&entry.payload);
+            entry.state != state || !held(entry.index, entry.term, state)
+        });
+        wrong.map(|entry| entry.index)
+    }
+
     fn on_append(
         &mut self,
         from: NodeId,
-        prev_index: Index,
-        prev_term: Term,
+        prev: (Index, Term, Digest),
         entries: Vec<Entry>,
         commit: Index,
         out: &mut Vec<Effect>,
@@ -1444,6 +1564,7 @@ impl Raft {
             return;
         }
         let term = self.term;
+        let (prev_index, prev_term, _) = prev;
         if self.blank()
             || (prev_index > self.commit && self.log.term(prev_index) != Some(prev_term))
         {
@@ -1463,6 +1584,9 @@ impl Raft {
             };
             Self::send(out, from, reply);
             return;
+        }
+        if let Some(index) = self.differs(prev, &entries) {
+            return self.turn_away(from, index);
         }
         let mut entries = entries;
         let pending = self.log.bytes_after(self.applied.min(self.persisted));
@@ -1593,8 +1717,18 @@ impl Raft {
             self.oversized = self.oversized.max(size);
             return;
         }
+        if !self.blank() && meta.origin != self.origin {
+            return self.turn_away(from, meta.index);
+        }
         if self.holds(&meta) {
             self.incoming = None;
+            if self
+                .log
+                .state(meta.index)
+                .is_some_and(|state| state != meta.state)
+            {
+                return self.turn_away(from, meta.index);
+            }
             return self.confirm_snapshot(meta.index, out);
         }
         match &mut self.incoming {
@@ -1812,7 +1946,9 @@ impl Raft {
                 return;
             }
             let prev_index = progress.next - 1;
-            let Some(prev_term) = self.log.term(prev_index) else {
+            let (Some(prev_term), Some(prev_state)) =
+                (self.log.term(prev_index), self.log.state(prev_index))
+            else {
                 return;
             };
             let Some(entries) = self.log.slice(progress.next, last, budget) else {
@@ -1843,6 +1979,7 @@ impl Raft {
                     term,
                     prev_index,
                     prev_term,
+                    prev_state,
                     entries,
                     commit,
                 },
@@ -1862,8 +1999,9 @@ impl Raft {
         };
         let prev_index = progress.next - 1;
         let usable = entries.first().is_some_and(|e| e.index == progress.next);
-        match self.log.term(prev_index).filter(|_| usable) {
-            Some(prev_term) => {
+        let prev = self.log.term(prev_index).zip(self.log.state(prev_index));
+        match prev.filter(|_| usable) {
+            Some((prev_term, prev_state)) => {
                 if probe {
                     progress.flow = Flow::Probe { paused: true };
                 } else if let Some(sent) = entries.last() {
@@ -1881,6 +2019,7 @@ impl Raft {
                         term,
                         prev_index,
                         prev_term,
+                        prev_state,
                         entries,
                         commit,
                     },

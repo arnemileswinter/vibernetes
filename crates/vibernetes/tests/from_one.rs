@@ -8,10 +8,9 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use v8s_apiserver::pki::write_private;
 use v8s_consensus::core::{HardState, Save};
-use v8s_consensus::{Entry, KeyPin, LogStore, Membership, Payload, SnapshotMeta};
+use v8s_consensus::{KeyPin, LogStore, Membership, SnapshotMeta};
 use v8s_store::{
-    Backend, Change, Config, Expect, Limit, LogBatch, Op, Range, Redb, Store, Value, Volatile,
-    WatchError,
+    Backend, Config, Expect, Limit, Op, Range, Redb, Store, Value, Volatile, WatchError,
 };
 use vibernetes::member::{self, Member, Mode, Settings};
 use vibernetes::{backup, replica};
@@ -211,7 +210,7 @@ async fn restored(member: &Member, from: &Dir, to: &Dir) {
     let store = alone(&to.0);
     backup::restore(&to.0, &snapshot, &store).await.unwrap();
     // It stands at a place in a log that it does not have.
-    assert!(store.durable_position() > 1);
+    assert!(store.durable_position().index > 1);
     store.shutdown().await;
 }
 
@@ -291,7 +290,7 @@ async fn a_start_that_ended_half_way_is_done_again() {
                 ..config()
             };
             let store = Store::open(file(&dir.0), logged).unwrap();
-            let begin = replica::begin(&store, &volatile()).await.unwrap();
+            let (begin, state) = replica::begin(&store, &volatile()).await.unwrap();
             assert!(store.revision() > newest);
             newest = store.revision();
             assert_eq!(kept(&store), held);
@@ -307,6 +306,8 @@ async fn a_start_that_ended_half_way_is_done_again() {
                     floor: Some(SnapshotMeta {
                         index: begin,
                         term: 1,
+                        state,
+                        origin: state,
                         membership,
                     }),
                     ..Save::default()
@@ -323,88 +324,44 @@ async fn a_start_that_ended_half_way_is_done_again() {
     grows(&dir, &held, newest).await;
 }
 
-/// Gives the server on `dir`, which is one of `both`, a log from entry one
-/// over a state from before it that ended at `revision`, as only the first
-/// of them, `founder`, holds it.
-fn begin_at_zero(dir: &Dir, founder: Option<&Membership>, both: &Membership, revision: u64) {
-    let path = dir.0.join("consensus.redb");
-    let identity = {
-        let mut log = v8s_consensus::Redb::open(&path).unwrap();
-        log.identity().unwrap().unwrap()
-    };
-    std::fs::remove_file(&path).unwrap();
-    let mut log = v8s_consensus::Redb::open(&path).unwrap();
-    let written = LogBatch {
-        changes: vec![Change {
-            revision: revision + 1,
-            key: Bytes::from_static(b"things/after"),
-            value: Some(Bytes::from_static(b"founding")),
-            last: None,
-            ttl: None,
-        }],
-    };
-    let payloads = [
-        Payload::Noop,
-        Payload::Command(replica::encode_batch(&written)),
-        Payload::Membership(both.clone()),
-    ];
-    let entries = payloads.into_iter().zip(1..).map(|(payload, index)| Entry {
-        index,
-        term: 1,
-        payload,
-    });
-    let save = Save {
-        hard: Some(HardState {
-            term: 1,
-            vote: None,
-        }),
-        entries: entries.collect(),
-        floor: founder.map(|membership| SnapshotMeta {
-            index: 0,
-            term: 0,
-            membership: membership.clone(),
-        }),
-        ..Save::default()
-    };
-    log.save(&save).unwrap();
-    log.set_identity(identity).unwrap();
-}
-
-/// A control plane whose second server was sent the log and not the state
-/// from before it.
+/// A server whose store is not the one its log goes on from.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_without_the_state_does_not_start_and_the_other_goes_on_without_it() {
     let (dir, two) = (Dir::with_keys("holds"), Dir::new("lacks"));
     let store = alone(&dir.0);
     fill(&store, "alone").await;
-    let mut held = kept(&store);
     store.shutdown().await;
-    let (used, aside) = (dir.0.join("store.redb"), dir.0.join("aside.redb"));
-    std::fs::copy(&used, &aside).unwrap();
-    let revision = file(&dir.0).load(&mut |_| ()).unwrap();
-
     let init = settings(&dir.0, Mode::Init);
     let first = started(&init).await;
-    let own = first.node.status().await.unwrap().membership;
     let second = joined(&init, &two).await;
-    let both = first.node.status().await.unwrap().membership;
+    let held = kept(&second.store);
     second.shutdown().await;
     first.shutdown().await;
-    std::fs::rename(&aside, &used).unwrap();
-    std::fs::remove_file(two.0.join("store.redb")).unwrap();
-    begin_at_zero(&dir, Some(&own), &both, revision);
-    begin_at_zero(&two, None, &both, revision);
+    let used = two.0.join("store.redb");
+    let at = Backend::position(&mut *file(&two.0)).unwrap();
+    std::fs::copy(&used, two.0.join("aside")).unwrap();
 
-    // However often it is started, and it cannot be made to stand for the rest.
-    for _ in 0..2 {
-        let resume = settings(&two.0, Mode::Resume);
-        let now = SystemTime::now();
-        let prepared = member::prepare(&resume, now).await.unwrap();
-        let start = Member::start(prepared, &resume, file(&two.0), config(), now).await;
-        let refused = start.err().unwrap().to_string();
-        assert!(refused.contains("member remove"), "{refused}");
-        let refused = member::reset(&two.0, true).unwrap_err().to_string();
-        assert!(refused.contains("does not hold the state"), "{refused}");
+    // Empty; then as far as the log says, and another state all the same.
+    for same_place in [false, true] {
+        std::fs::remove_file(&used).unwrap();
+        if same_place {
+            let other = v8s_store::Position {
+                state: [1; 16],
+                ..at
+            };
+            file(&two.0).replace(9, other, &mut || Ok(None)).unwrap();
+        }
+        // However often it is started, and it cannot be made to stand for the rest.
+        for _ in 0..2 {
+            let resume = settings(&two.0, Mode::Resume);
+            let now = SystemTime::now();
+            let prepared = member::prepare(&resume, now).await.unwrap();
+            let start = Member::start(prepared, &resume, file(&two.0), config(), now).await;
+            let refused = start.err().unwrap().to_string();
+            assert!(refused.contains("Keep the data directory"), "{refused}");
+            let refused = member::reset(&two.0, true).unwrap_err().to_string();
+            assert!(refused.contains("Keep the data directory"), "{refused}");
+        }
     }
 
     // The one that has everything becomes a control plane of its own.
@@ -414,14 +371,14 @@ async fn a_member_without_the_state_does_not_start_and_the_other_goes_on_without
         ..init
     };
     let first = started(&again).await;
-    let now = kept(&first.store);
-    held.extend(now.iter().find(|(key, _)| key == "things/after").cloned());
-    held.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(now, held);
-    std::fs::remove_dir_all(&two.0).unwrap();
-    std::fs::create_dir_all(&two.0).unwrap();
-    let second = joined(&again, &two).await;
+    assert_eq!(kept(&first.store), held);
+    let anew = Dir::new("anew");
+    let second = joined(&again, &anew).await;
     assert_eq!(kept(&second.store), held);
     second.shutdown().await;
     first.shutdown().await;
+
+    // With its own store back, the other one starts as if nothing had been.
+    std::fs::copy(two.0.join("aside"), &used).unwrap();
+    member::reset(&two.0, true).unwrap();
 }

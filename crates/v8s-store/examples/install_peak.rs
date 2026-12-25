@@ -10,6 +10,13 @@ use std::sync::Arc;
 use bytes::Bytes;
 use v8s_store::{Config, DumpEntry, Image, Redb, Store};
 
+fn at(index: u64) -> v8s_store::Position {
+    v8s_store::Position {
+        index,
+        ..Default::default()
+    }
+}
+
 fn status(field: &str) -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = status.lines().find(|line| line.starts_with(field)).unwrap();
@@ -33,7 +40,7 @@ async fn main() {
     let (entries, size, changed) = (number(), number() as usize, number());
     let dir = std::path::PathBuf::from(args.next().unwrap());
     let config = Config {
-        log: Some(Arc::new(|_| {})),
+        log: Some(Arc::new(|_, _| {})),
         ..Config::default()
     };
     let backend = Redb::open(&dir.join("store.redb")).unwrap();
@@ -45,11 +52,11 @@ async fn main() {
             Ok(entry(n, size, version))
         })),
     };
-    store.install(image(0), 7).await.unwrap();
+    store.install(image(0), at(7)).await.unwrap();
     // Starts the peak anew.
     std::fs::write("/proc/self/clear_refs", "5").unwrap();
     let before = status("VmRSS:");
-    store.install(image(1), 8).await.unwrap();
+    store.install(image(1), at(8)).await.unwrap();
     let (peak, after) = (status("VmHWM:"), status("VmRSS:"));
     assert_eq!(store.revision(), entries + 2);
     println!(

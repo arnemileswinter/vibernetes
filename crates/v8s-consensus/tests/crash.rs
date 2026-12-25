@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use v8s_consensus::core::{HardState, Save};
 use v8s_consensus::{
-    Entry, Identity, LogStore, Membership, Payload, Redb, SnapshotMeta, StorageError,
+    Digest, Entry, Identity, LogStore, Membership, Payload, Redb, SnapshotMeta, StorageError,
 };
 
 const CHILD: &str = "V8S_CRASH_DIR";
@@ -106,6 +106,7 @@ fn crash_child() {
             save.entries.push(Entry {
                 index: last,
                 term,
+                state: Digest::default(),
                 payload,
             });
         }
@@ -114,6 +115,8 @@ fn crash_child() {
             save.floor = Some(SnapshotMeta {
                 index: floor,
                 term,
+                state: Digest::default(),
+                origin: Digest::default(),
                 membership: Membership::default(),
             });
         }
@@ -177,12 +180,14 @@ fn a_save_is_all_or_nothing_and_reads_back() {
     let entry = |index, term| Entry {
         index,
         term,
+        state: Digest::default(),
         payload: Payload::Command(payload(index, term)),
     };
     let members = Membership::single(3, "s3:6444".into(), v8s_consensus::KeyPin([3; 48]));
     let config = Entry {
         index: 4,
         term: 2,
+        state: Digest::default(),
         payload: Payload::Membership(members.clone()),
     };
     log.save(&Save {
@@ -198,11 +203,15 @@ fn a_save_is_all_or_nothing_and_reads_back() {
     let floor = SnapshotMeta {
         index: 2,
         term: 1,
+        state: Digest::default(),
+        origin: Digest::default(),
         membership: Membership::default(),
     };
     let intent = SnapshotMeta {
         index: 90,
         term: 3,
+        state: Digest::default(),
+        origin: Digest::default(),
         membership: members.clone(),
     };
     log.save(&Save {
@@ -269,6 +278,7 @@ fn damage_is_reported_and_never_returned_as_data() {
         .map(|index| Entry {
             index,
             term: 1,
+            state: Digest::default(),
             payload: Payload::Command(payload(index, 1)),
         })
         .collect();

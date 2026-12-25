@@ -10,17 +10,16 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::sync::{mpsc, watch};
 use v8s_consensus::{
-    Index, InstallError, MachineError, Node, NodeId, ProposeError, SnapshotSink, SnapshotSource,
-    StateMachine,
+    Digest, Index, InstallError, MachineError, Node, NodeId, ProposeError, SnapshotSink,
+    SnapshotSource, StateMachine, Term,
 };
 use v8s_store::{
-    Change, DumpEntry, Image, ImageError, LogBatch, LogSink, Revision, Store, TxnError, Volatile,
+    Change, DumpEntry, Image, ImageError, LogBatch, LogSink, Position, Store, TxnError, Volatile,
 };
 
 const BATCH: u8 = 1;
@@ -322,70 +321,21 @@ impl Hold {
     }
 }
 
-/// This server's state lacks what the log goes on from. Neither the log nor
-/// time brings it back, so the server is of no use as a member and harms the
-/// others as a leader.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "this server does not hold the state that its log goes on from: entry {index} begins with \
-     revision {first}, and the state ends at {revision}. It takes no part in the control plane any \
-     more. On another server, `vibernetes member list` shows its id and `vibernetes member remove \
-     <id>` removes it; then join it again with an empty data directory. If no server serves any \
-     more, `vibernetes member reset` on the one that holds the state makes that one a control plane \
-     of its own"
-)]
-pub struct Incomplete {
-    index: Index,
-    first: Revision,
-    revision: Revision,
-}
-
-/// Follows the revisions through a log, from a state that stands at `position`.
-///
-/// Whoever originates a batch has applied what is before it in the log, so a
-/// batch begins at most one above the state there. One that begins lower was
-/// overtaken by another leader's and is void on every server.
-pub struct Continuity {
-    position: Index,
-    revision: Revision,
-}
-
-impl Continuity {
-    pub fn new(position: Index, revision: Revision) -> Self {
-        Self { position, revision }
-    }
-
-    pub fn follow(&mut self, index: Index, batch: &LogBatch) -> Result<(), Incomplete> {
-        let (Some(first), Some(last)) = (batch.changes.first(), batch.changes.last()) else {
-            return Ok(());
-        };
-        let next = self.revision.saturating_add(1);
-        let ahead = index > self.position;
-        if first.revision > next || (first.revision == next && !ahead) {
-            return Err(Incomplete {
-                index,
-                first: first.revision,
-                revision: self.revision,
-            });
-        }
-        if first.revision == next {
-            self.revision = last.revision;
-        }
-        Ok(())
-    }
-}
-
 /// The store as consensus sees it.
 pub struct Replica {
     store: Store,
     /// Without one a missing key is an error like any other.
     hold: Option<Hold>,
-    /// Where the log was followed to at start.
-    followed: Option<Continuity>,
     applied: Index,
-    voided: Arc<AtomicU64>,
     /// Where an image from a leader waits until it is whole.
     staging: PathBuf,
+}
+
+fn position(index: Index, state: Digest) -> Position {
+    Position {
+        index,
+        state: state.0,
+    }
 }
 
 fn failed(error: TxnError) -> MachineError {
@@ -417,11 +367,11 @@ impl Replica {
         }
     }
 
-    async fn replay(&self, batch: &LogBatch, index: Index) -> Result<(), TxnError> {
+    async fn replay(&self, batch: &LogBatch, at: Position) -> Result<(), TxnError> {
         let mut pause = *HOLD.start();
         loop {
-            let outcome = self.store.replay(batch.clone(), index).await;
-            if !self.holds(index, &outcome, &mut pause).await {
+            let outcome = self.store.replay(batch.clone(), at).await;
+            if !self.holds(at.index, &outcome, &mut pause).await {
                 return outcome;
             }
         }
@@ -432,55 +382,34 @@ impl StateMachine for Replica {
     type Source = Outgoing;
     type Sink = Incoming;
 
-    async fn durable(&mut self) -> Result<Index, MachineError> {
-        Ok(self.store.durable_position())
+    async fn durable(&mut self) -> Result<(Index, Digest), MachineError> {
+        let Position { index, state } = self.store.durable_position();
+        Ok((index, Digest(state)))
     }
 
-    fn check(&mut self, index: Index, command: &Bytes) -> Result<(), MachineError> {
-        let batch = decode_batch(command.clone()).map_err(MachineError::new)?;
-        self.followed
-            .get_or_insert_with(|| {
-                Continuity::new(self.store.durable_position(), self.store.revision())
-            })
-            .follow(index, &batch)
-            .map_err(MachineError::new)
-    }
-
-    async fn apply(&mut self, index: Index, command: Option<Bytes>) -> Result<(), MachineError> {
+    async fn apply(
+        &mut self,
+        index: Index,
+        state: Digest,
+        command: Option<Bytes>,
+    ) -> Result<(), MachineError> {
         self.applied = index;
         let Some(command) = command else {
             return Ok(());
         };
         let batch = decode_batch(command).map_err(MachineError::new)?;
-        let first = batch.changes.first().map(|change| change.revision);
-        match self.replay(&batch, index).await {
-            Ok(()) => Ok(()),
-            Err(TxnError::OutOfOrder { current })
-                if first.is_some_and(|first| first > current.saturating_add(1)) =>
-            {
-                Err(MachineError::new(Incomplete {
-                    index,
-                    first: first.unwrap_or_default(),
-                    revision: current,
-                }))
-            }
-            // The same on every replica, since they hold the same state: the
-            // batch is void everywhere, and its origin is told so.
-            Err(TxnError::OutOfOrder { current }) => {
-                tracing::warn!(
-                    index,
-                    current,
-                    "a batch was overtaken by another; it is void"
-                );
-                self.voided.store(index, Ordering::Release);
-                Ok(())
-            }
-            Err(error) => Err(failed(error)),
-        }
+        let position = position(index, state);
+        // Whoever made the batch led with all of the state before it, so one
+        // that does not continue that state is a fault and not a lost race.
+        self.replay(&batch, position).await.map_err(failed)
     }
 
     async fn sync(&mut self) -> Result<Index, MachineError> {
-        self.store.checkpoint().await.map_err(failed)
+        self.store
+            .checkpoint()
+            .await
+            .map(|at| at.index)
+            .map_err(failed)
     }
 
     async fn snapshot(&mut self) -> Result<(Index, Outgoing), MachineError> {
@@ -499,12 +428,18 @@ impl StateMachine for Replica {
         Incoming::create(&self.staging)
     }
 
-    async fn install(&mut self, index: Index, mut image: Incoming) -> Result<(), InstallError> {
+    async fn install(
+        &mut self,
+        index: Index,
+        state: Digest,
+        mut image: Incoming,
+    ) -> Result<(), InstallError> {
+        let position = position(index, state);
         image.finish().map_err(InstallError::Image)?;
         let mut pause = *HOLD.start();
         let installed = loop {
             let staged = image.image().map_err(InstallError::Image)?;
-            let outcome = self.store.install(staged, index).await;
+            let outcome = self.store.install(staged, position).await;
             if !self.holds(index, &outcome, &mut pause).await {
                 break outcome;
             }
@@ -514,23 +449,24 @@ impl StateMachine for Replica {
                 self.applied = index;
                 Ok(())
             }
-            Err(
-                error @ (TxnError::Image(_) | TxnError::OutOfOrder { .. } | TxnError::KeyAway(_)),
-            ) => Err(InstallError::Image(failed(error))),
+            Err(error @ (TxnError::Image(_) | TxnError::KeyAway(_))) => {
+                Err(InstallError::Image(failed(error)))
+            }
+            Err(error @ TxnError::OutOfOrder { .. }) => Err(InstallError::Foreign(failed(error))),
             Err(error) => Err(InstallError::Storage(failed(error))),
         }
     }
 }
 
 /// What the store's writer hands its batches to.
-pub struct Proposals(mpsc::Receiver<LogBatch>);
+pub struct Proposals(mpsc::Receiver<(Term, LogBatch)>);
 
 /// The log sink for [`v8s_store::Config::log`], and the other end for [`drive`].
 pub fn sink() -> (LogSink, Proposals) {
     // The store keeps one batch in flight, so one place is enough.
     let (batches, proposals) = mpsc::channel(1);
-    let sink: LogSink = Arc::new(move |batch| {
-        if batches.try_send(batch.clone()).is_err() {
+    let sink: LogSink = Arc::new(move |term, batch| {
+        if batches.try_send((term, batch.clone())).is_err() {
             tracing::error!("a batch was originated while another is in flight");
         }
     });
@@ -551,31 +487,31 @@ pub fn discard_staged(staging: &Path) {
 /// `staging` is a directory of the server's own, on a disk that has room
 /// for the state: an image a leader sends waits there until it is whole.
 pub fn replica(store: Store, staging: &Path) -> (Replica, Driver) {
-    let voided = Arc::new(AtomicU64::new(0));
-    let applied = store.durable_position();
+    let applied = store.durable_position().index;
     discard_staged(staging);
     (
         Replica {
-            followed: None,
             store: store.clone(),
             hold: None,
             applied,
-            voided: voided.clone(),
             staging: staging.to_owned(),
         },
-        Driver { store, voided },
+        Driver { store },
     )
 }
 
 /// Makes what `store` holds the state a new log begins with, and returns the
-/// index that log goes on after. `volatile` is what a
+/// index that log goes on after and the name of the state there. `volatile` is what a
 /// store without a log forgets when it is opened: what its file still has of
 /// them is from before.
 ///
 /// The state gets a revision above every one the store ever handed out, so
 /// that a watch from before is told to list again. Until the log is there this
 /// may be repeated.
-pub async fn begin(store: &Store, volatile: &[Volatile]) -> Result<Index, TxnError> {
+pub async fn begin(
+    store: &Store,
+    volatile: &[Volatile],
+) -> Result<(Index, Digest), Box<dyn std::error::Error + Send + Sync>> {
     let mut dump = store.dump().await?;
     dump.entries.retain(|entry| {
         !volatile
@@ -588,24 +524,25 @@ pub async fn begin(store: &Store, volatile: &[Volatile]) -> Result<Index, TxnErr
         .revision
         .checked_add(2)
         .ok_or(TxnError::RevisionsExhausted)?;
-    let index = store.durable_position().max(1);
-    store.install(dump, index).await?;
-    Ok(index)
+    let index = store.durable_position().index.max(1);
+    let state = Digest(v8s_crypto::random::bytes()?);
+    store.install(dump, position(index, state)).await?;
+    Ok((index, state))
 }
 
 pub struct Driver {
     store: Store,
-    voided: Arc<AtomicU64>,
 }
 
 /// Runs for as long as the node does: tells the store when it leads,
 /// proposes its batches and reports what became of each.
 pub async fn drive(driver: Driver, node: Node, mut proposals: Proposals) {
-    let Driver { store, voided } = driver;
+    let Driver { store } = driver;
     let mut leadership = node.leadership();
-    let mut leading = false;
+    let mut leading = None;
     loop {
-        let now = leadership.borrow_and_update().is_leader;
+        let now = *leadership.borrow_and_update();
+        let now = now.is_leader.then_some(now.term);
         if now != leading {
             leading = now;
             // Leading starts only after everything agreed on before was applied.
@@ -613,7 +550,7 @@ pub async fn drive(driver: Driver, node: Node, mut proposals: Proposals) {
                 return;
             }
         }
-        let batch = tokio::select! {
+        let (term, batch) = tokio::select! {
             changed = leadership.changed() => match changed {
                 Ok(()) => continue,
                 Err(_) => return,
@@ -623,8 +560,7 @@ pub async fn drive(driver: Driver, node: Node, mut proposals: Proposals) {
                 None => return,
             },
         };
-        let outcome = match node.propose(encode_batch(&batch)).await {
-            Ok(index) if voided.load(Ordering::Acquire) == index => Err(TxnError::Following),
+        let outcome = match node.propose(term, encode_batch(&batch)).await {
             Ok(_) => Ok(()),
             Err(ProposeError::Unknown | ProposeError::Unhealthy | ProposeError::Stopped) => {
                 Err(TxnError::Unknown)
@@ -685,55 +621,38 @@ pub async fn hand_over(node: Node, hold: Hold) {
 mod tests {
     use super::*;
 
-    fn batch(revisions: &[Revision]) -> LogBatch {
-        let change = |revision: &Revision| Change {
-            revision: *revision,
-            key: Bytes::from(format!("things/{revision}")),
-            value: Some(Bytes::from_static(b"{}")),
-            last: None,
-            ttl: None,
-        };
-        LogBatch {
-            changes: revisions.iter().map(change).collect(),
-        }
-    }
-
-    #[test]
-    fn a_log_is_followed_from_the_state_it_goes_on_from() {
-        // At entry 5 with revision 10; what is before is in the state.
-        let mut state = Continuity::new(5, 10);
-        state.follow(3, &batch(&[8, 9])).unwrap();
-        state.follow(5, &batch(&[10])).unwrap();
-        state.follow(6, &batch(&[11, 12])).unwrap();
-        // Overtaken by the one before.
-        state.follow(7, &batch(&[11, 12, 13])).unwrap();
-        state.follow(8, &batch(&[])).unwrap();
-        state.follow(9, &batch(&[13])).unwrap();
-        assert!(state.follow(10, &batch(&[15])).is_err());
-
-        // Joined with nothing, and led since then: the log shows it.
-        let mut state = Continuity::new(300, 286);
-        assert!(state.follow(2, &batch(&[4101])).is_err());
-        let mut state = Continuity::new(5, 10);
-        assert!(state.follow(5, &batch(&[11])).is_err());
-    }
-
+    /// A batch that does not continue the state ends the replica: whoever
+    /// made it was told that it is done, or will be.
     #[tokio::test]
-    async fn a_gap_ends_the_replica_and_an_overtaken_batch_does_not() {
+    async fn no_batch_is_skipped() {
         let (sink, _proposals) = sink();
         let config = v8s_store::Config {
             log: Some(sink),
             ..v8s_store::Config::default()
         };
         let store = Store::open(Box::new(v8s_store::Memory::default()), config).unwrap();
-        let (mut machine, driver) = replica(store.clone(), &std::env::temp_dir());
-        let command = |revisions: &[Revision]| Some(encode_batch(&batch(revisions)));
-        machine.apply(1, command(&[1])).await.unwrap();
-        machine.apply(2, command(&[1])).await.unwrap();
-        assert_eq!(driver.voided.load(Ordering::Acquire), 2);
-        let gap = machine.apply(3, command(&[3])).await.unwrap_err();
-        assert!(gap.to_string().contains("member remove"), "{gap}");
+        let (mut machine, _driver) = replica(store.clone(), &std::env::temp_dir());
+        let command = |revision| {
+            let change = Change {
+                revision,
+                key: Bytes::from(format!("things/{revision}")),
+                value: Some(Bytes::from_static(b"{}")),
+                last: None,
+                ttl: None,
+            };
+            Some(encode_batch(&LogBatch {
+                changes: vec![change],
+            }))
+        };
+        let named = Digest([7; 16]);
+        machine.apply(1, named, command(1)).await.unwrap();
+        for revision in [1, 3] {
+            let refused = machine.apply(2, Digest([8; 16]), command(revision)).await;
+            assert!(refused.is_err());
+        }
         assert_eq!(store.revision(), 1);
+        machine.sync().await.unwrap();
+        assert_eq!(machine.durable().await.unwrap(), (1, named));
     }
 
     #[test]
@@ -775,6 +694,45 @@ mod tests {
         for cut in 0..encoded.len() {
             assert!(decode_batch(encoded.slice(..cut)).is_err(), "cut at {cut}");
         }
+    }
+
+    /// Snapshots of every earlier version hold the state like this.
+    #[test]
+    fn the_layout_of_an_image_is_the_one_it_always_had() {
+        let mut image = 9u64.to_le_bytes().to_vec();
+        for (key, value, ttl) in [("a/1", "one", u64::MAX), ("v/2", "", 1500)] {
+            image.extend((28 + key.len() as u32 + value.len() as u32).to_le_bytes());
+            image.extend((key.len() as u32).to_le_bytes());
+            image.extend(key.bytes());
+            for number in [4, 7, ttl] {
+                image.extend(number.to_le_bytes());
+            }
+            image.extend(value.bytes());
+        }
+        let mut incoming = Incoming::create(&std::env::temp_dir()).unwrap();
+        incoming.write(image.clone().into()).unwrap();
+        incoming.finish().unwrap();
+        let read = incoming.image().unwrap();
+        assert_eq!(read.revision, 9);
+        let entries: Vec<DumpEntry> = read.entries.map(Result::unwrap).collect();
+        let entry = |key, value, ttl| DumpEntry {
+            key: Bytes::from_static(key),
+            value: Bytes::from_static(value),
+            create_revision: 4,
+            mod_revision: 7,
+            ttl,
+        };
+        let late = Some(Duration::from_millis(1500));
+        assert_eq!(
+            entries,
+            [entry(b"a/1", b"one", None), entry(b"v/2", b"", late)]
+        );
+        let mut outgoing = Outgoing {
+            revision: Some(9),
+            size: image.len() as u64,
+            entries: entries.into_iter(),
+        };
+        assert_eq!(outgoing.read(usize::MAX).unwrap().unwrap(), image);
     }
 
     #[test]

@@ -18,11 +18,13 @@ pub mod tls;
 mod transport;
 mod wire;
 
-pub use entry::{Entry, Index, KeyPin, Member, Membership, NodeId, Payload, SnapshotMeta, Term};
+pub use entry::{
+    Digest, Entry, Index, KeyPin, Member, Membership, NodeId, Payload, SnapshotMeta, Term,
+};
 pub use machine::{InstallError, MachineError, SnapshotSink, SnapshotSource, StateMachine};
 pub use message::Message;
 pub use node::{
-    ChangeError, Export, Failure, Node, Options, Part, ProposeError, ReadError, StartError, check,
+    ChangeError, Export, Failure, Node, Options, Part, ProposeError, ReadError, StartError,
 };
 pub use storage::{Identity, LogStore, Memory, Redb, StorageError};
 pub use transport::{Reply, Transport, TransportError};

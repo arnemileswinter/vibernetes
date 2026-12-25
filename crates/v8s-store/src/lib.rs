@@ -21,7 +21,7 @@ mod writer;
 use bytes::Bytes;
 
 pub use backend::{Backend, BackendError, Batch, Memory, Record, Redb};
-pub use log::{Change, Dump, DumpEntry, Image, ImageError, LogBatch, LogSink};
+pub use log::{Change, Dump, DumpEntry, Image, ImageError, LogBatch, LogSink, Position};
 pub use seal::{SealError, Sealer};
 pub use store::{
     Barrier, Config, Forward, OpenError, Page, Range, RangeError, Stats, Store, StoreFailed,

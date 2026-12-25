@@ -9,7 +9,7 @@ use bytes::Bytes;
 use tokio::sync::oneshot;
 
 use crate::backend::{Backend, BackendError, Batch, Record};
-use crate::log::{Change, Dump, DumpEntry, Image, ImageError, LogBatch};
+use crate::log::{Change, Dump, DumpEntry, Image, ImageError, LogBatch, Position};
 use crate::seal::{SealError, Sealer};
 use crate::state::State;
 use crate::store::{OpenError, Shared};
@@ -158,16 +158,16 @@ pub(crate) enum Msg {
     },
     Replay {
         batch: LogBatch,
-        position: u64,
+        position: Position,
         reply: Reply<()>,
     },
-    Lead(bool),
+    Lead(Option<u64>),
     Settle(Result<(), TxnError>),
-    Checkpoint(Reply<u64>),
+    Checkpoint(Reply<Position>),
     Dump(Reply<Dump>),
     Install {
         image: Image,
-        position: u64,
+        position: Position,
         reply: Reply<()>,
     },
     Reseal {
@@ -203,12 +203,12 @@ pub(crate) struct Writer {
     /// Whether this store originates batches. A store with a log sink does
     /// so only while told to lead; one without stops when it is given
     /// somebody else's batch or dump.
-    pub leading: bool,
+    pub leading: Option<u64>,
     /// The answers for the batch handed to the log sink and not yet settled.
     /// Nothing else is evaluated meanwhile: the next batch builds on it.
     pub inflight: Option<Vec<Answer>>,
     /// Log position of the last replayed batch or installed dump.
-    pub position: u64,
+    pub position: Position,
 }
 
 type Answer = (Option<Reply<Revision>>, Result<Revision, TxnError>);
@@ -276,7 +276,7 @@ impl Writer {
         // Transactions that wait for the batch in flight to settle.
         let mut txns: Vec<Txn> = Vec::new();
         loop {
-            let originates = self.leading && self.inflight.is_none();
+            let originates = self.leading.is_some() && self.inflight.is_none();
             let first = match self.deadlines.first().filter(|_| originates) {
                 // What waited for the batch in flight goes next, without waiting for more.
                 _ if self.inflight.is_none() && !txns.is_empty() => self.queue.try_recv().ok(),
@@ -336,7 +336,7 @@ impl Writer {
                     position,
                     reply,
                 }) => {
-                    self.leading &= self.shared.log.is_some();
+                    self.leading = self.leading.filter(|_| self.shared.log.is_some());
                     let _ = reply.send(self.apply(&batch, Some(position)));
                 }
                 Some(Msg::Lead(leading)) => self.leading = leading,
@@ -356,7 +356,7 @@ impl Writer {
                         .store(synced.is_err(), Ordering::Release);
                     let _ = reply.send(match synced {
                         Ok(()) => {
-                            self.shared.position.store(self.position, Ordering::Release);
+                            *self.shared.position() = self.position;
                             Ok(self.position)
                         }
                         Err(e) => Err(TxnError::Backend(Arc::new(e))),
@@ -370,7 +370,7 @@ impl Writer {
                     position,
                     reply,
                 }) => {
-                    self.leading &= self.shared.log.is_some();
+                    self.leading = self.leading.filter(|_| self.shared.log.is_some());
                     let _ = reply.send(self.install(image, position));
                 }
                 Some(Msg::Reseal { prefix, reply }) => {
@@ -409,14 +409,14 @@ impl Writer {
     /// Evaluates the transactions and what has expired into one batch, applies
     /// it and answers the callers.
     fn commit(&mut self, mut txns: Vec<Txn>) {
-        if !self.leading {
+        let Some(leadership) = self.leading else {
             for (_, reply) in txns {
                 if let Some(reply) = reply {
                     let _ = reply.send(Err(TxnError::Following));
                 }
             }
             return;
-        }
+        };
         let now = Instant::now();
         let mut added = 0;
         let expired: Vec<Op> = self
@@ -443,7 +443,7 @@ impl Writer {
             .filter(|_| !batch.changes.is_empty())
         {
             // The batch takes effect when the log hands it back.
-            log(&batch);
+            log(leadership, &batch);
             self.inflight = Some(results);
             return;
         }
@@ -711,7 +711,7 @@ impl Writer {
     /// log position in the backend without waiting for the disk: the log is
     /// what is durable, and after a crash the backend holds the state of some
     /// earlier position from which the log is replayed.
-    fn apply(&mut self, batch: &LogBatch, position: Option<u64>) -> Result<(), TxnError> {
+    fn apply(&mut self, batch: &LogBatch, position: Option<Position>) -> Result<(), TxnError> {
         let shared = Arc::clone(&self.shared);
         let logged = shared.log.is_some();
         let state = shared.state.read().unwrap_or_else(PoisonError::into_inner);
@@ -908,7 +908,7 @@ impl Writer {
 
     /// Replaces all state with `image`. Watches end, because the events
     /// between the old state and the new were never seen here.
-    fn install(&mut self, image: Image, position: u64) -> Result<(), TxnError> {
+    fn install(&mut self, image: Image, position: Position) -> Result<(), TxnError> {
         let shared = Arc::clone(&self.shared);
         let logged = shared.log.is_some();
         let read = || shared.state.read().unwrap_or_else(PoisonError::into_inner);
@@ -1006,7 +1006,7 @@ impl Writer {
         replaced.map_err(|e| TxnError::Backend(Arc::new(e)))?;
         self.ceiling = ceiling;
         self.position = position;
-        shared.position.store(position, Ordering::Release);
+        *shared.position() = position;
 
         let now = Instant::now();
         *shared.stale() = stale;

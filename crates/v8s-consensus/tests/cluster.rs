@@ -8,11 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use v8s_consensus::core::{Change, Config, HardState, Recovered, Rejected, Role, Save};
+use v8s_consensus::core::{Change, Config, Recovered, Rejected, Role, Save};
 use v8s_consensus::{
-    ChangeError, Entry, Identity, Index, InstallError, LogStore, MachineError, Membership, Memory,
-    Message, Node, NodeId, Options, Payload, ProposeError, ReadError, Reply, SnapshotMeta,
-    SnapshotSink, SnapshotSource, StateMachine, StorageError, Transport, TransportError, cluster,
+    ChangeError, Digest, Entry, Identity, Index, InstallError, LogStore, MachineError, Membership,
+    Memory, Message, Node, NodeId, Options, ProposeError, ReadError, Reply, SnapshotMeta,
+    SnapshotSink, SnapshotSource, StateMachine, StorageError, Term, Transport, TransportError,
+    cluster,
 };
 
 #[derive(Default)]
@@ -69,8 +70,8 @@ enum Trouble {
 /// survives a restart; the rest is replayed from the log.
 #[derive(Clone, Default)]
 struct Kv {
-    live: Arc<Mutex<(Index, Table)>>,
-    disk: Arc<Mutex<(Index, Table)>>,
+    live: Arc<Mutex<(Index, Table, Digest)>>,
+    disk: Arc<Mutex<(Index, Table, Digest)>>,
     /// While set, nothing is applied: a disk that takes its time.
     stalled: Arc<std::sync::atomic::AtomicBool>,
     trouble: Arc<Mutex<Option<Trouble>>>,
@@ -114,6 +115,10 @@ impl Kv {
 }
 
 /// The key the server `id` has.
+fn term(node: &Node) -> Term {
+    node.leadership().borrow().term
+}
+
 fn pin(id: NodeId) -> v8s_consensus::KeyPin {
     v8s_consensus::KeyPin([id as u8; 48])
 }
@@ -147,17 +152,24 @@ impl StateMachine for Kv {
     type Source = Image;
     type Sink = Staged;
 
-    async fn durable(&mut self) -> Result<Index, MachineError> {
-        Ok(self.disk.lock().unwrap().0)
+    async fn durable(&mut self) -> Result<(Index, Digest), MachineError> {
+        let disk = self.disk.lock().unwrap();
+        Ok((disk.0, disk.2))
     }
 
-    async fn apply(&mut self, index: Index, command: Option<Bytes>) -> Result<(), MachineError> {
+    async fn apply(
+        &mut self,
+        index: Index,
+        state: Digest,
+        command: Option<Bytes>,
+    ) -> Result<(), MachineError> {
         while self.stalled.load(std::sync::atomic::Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let mut live = self.live.lock().unwrap();
         assert_eq!(index, live.0 + 1, "entries are applied in order, once");
         live.0 = index;
+        live.2 = state;
         if let Some(command) = command {
             let at = command.iter().position(|b| *b == b'=').unwrap();
             live.1.insert(command.slice(..at), command.slice(at + 1..));
@@ -190,7 +202,12 @@ impl StateMachine for Kv {
         Ok(Staged(Vec::new(), self.clone()))
     }
 
-    async fn install(&mut self, index: Index, image: Staged) -> Result<(), InstallError> {
+    async fn install(
+        &mut self,
+        index: Index,
+        state: Digest,
+        image: Staged,
+    ) -> Result<(), InstallError> {
         if self.troubled(Trouble::Image) {
             let error = MachineError::new("sealed with another key");
             return Err(InstallError::Image(error));
@@ -209,11 +226,11 @@ impl StateMachine for Kv {
             let key = part(&mut raw);
             table.insert(key, part(&mut raw));
         }
-        *self.disk.lock().unwrap() = (index, table.clone());
+        *self.disk.lock().unwrap() = (index, table.clone(), state);
         if self.troubled(Trouble::StorageAfter) {
             return Err(failed());
         }
-        *self.live.lock().unwrap() = (index, table);
+        *self.live.lock().unwrap() = (index, table, state);
         Ok(())
     }
 }
@@ -312,6 +329,7 @@ impl Cluster {
                     )
                 })
                 .collect(),
+            ..Membership::default()
         };
         let mut cluster = Self {
             hub: Arc::default(),
@@ -322,6 +340,8 @@ impl Cluster {
             let floor = SnapshotMeta {
                 index: 0,
                 term: 0,
+                state: Digest::default(),
+                origin: Digest::default(),
                 membership: membership.clone(),
             };
             cluster.start(id, Memory::new(floor), Kv::default()).await;
@@ -386,7 +406,7 @@ impl Cluster {
             let leader = self.leader().await;
             match self
                 .node(leader)
-                .propose(format!("{key}={value}").into())
+                .propose(term(self.node(leader)), format!("{key}={value}").into())
                 .await
             {
                 Ok(index) => return index,
@@ -415,7 +435,10 @@ async fn writes_go_through_the_leader_and_reach_everyone() {
         assert_eq!(server.kv.get("a").as_deref(), Some("1"));
     }
     let follower = *cluster.servers.keys().find(|id| **id != leader).unwrap();
-    let refused = cluster.node(follower).propose("a=2".into()).await;
+    let refused = cluster
+        .node(follower)
+        .propose(term(cluster.node(follower)), "a=2".into())
+        .await;
     assert_eq!(
         refused,
         Err(ProposeError::NotLeader {
@@ -566,10 +589,11 @@ async fn a_newcomer_gets_the_state_from_before_the_log() {
         cluster: 7,
         node: 1,
     };
-    cluster::bootstrap(&mut log, identity, 0, "1".into(), pin(1)).unwrap();
+    let named = Digest([9; 16]);
+    cluster::bootstrap(&mut log, identity, (0, named), "1".into(), pin(1)).unwrap();
     let before = Table::from([(Bytes::from("before"), Bytes::from("the log"))]);
-    kv.live.lock().unwrap().1 = before.clone();
-    kv.disk.lock().unwrap().1 = before;
+    *kv.live.lock().unwrap() = (0, before.clone(), named);
+    *kv.disk.lock().unwrap() = (0, before, named);
     cluster.start(1, log, kv).await;
     cluster.put("after", "it").await;
     assert_eq!(cluster.node(1).status().await.unwrap().first_index, 1);
@@ -594,57 +618,62 @@ async fn a_newcomer_gets_the_state_from_before_the_log() {
     assert_eq!(kv.get("after").as_deref(), Some("it"));
 }
 
-/// A member that joined by the log from its first entry on, of a cluster
-/// founded on nothing: it holds everything and goes on from there.
+/// Two servers without the state elect one of them and agree with each
+/// other. The one that holds it does not follow, and keeps what it has.
 #[tokio::test(start_paused = true)]
-async fn a_member_with_the_whole_log_goes_on_from_it() {
+async fn the_server_that_holds_the_state_follows_no_leader_without_it() {
     let mut cluster = Cluster::new(0).await;
-    let mut founded = Membership::single(1, "1".into(), pin(1));
-    let floor = SnapshotMeta {
-        index: 0,
-        term: 0,
-        membership: founded.clone(),
+    let mut membership = Membership::default();
+    for id in 1..=3 {
+        let member = Membership::single(id, id.to_string(), pin(id));
+        membership.members.extend(member.members);
+    }
+    let named = Digest([9; 16]);
+    for id in 1..=3 {
+        let state = if id == 1 { named } else { Digest::default() };
+        let floor = SnapshotMeta {
+            index: 0,
+            term: 0,
+            state,
+            origin: state,
+            membership: membership.clone(),
+        };
+        let kv = Kv::default();
+        if id == 1 {
+            let before = Table::from([(Bytes::from("before"), Bytes::from("the log"))]);
+            *kv.live.lock().unwrap() = (0, before.clone(), named);
+            *kv.disk.lock().unwrap() = (0, before, named);
+        }
+        cluster.start(id, Memory::new(floor), kv).await;
+    }
+    cluster.put("without", "it").await;
+    let seen = async {
+        while cluster.node(1).status().await.unwrap().foreign.is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     };
-    let mut second = founded.members[&1].clone();
-    (second.address, second.key) = ("2".into(), pin(2));
-    founded.members.insert(2, second);
-    let payloads = [
-        Payload::Noop,
-        Payload::Command("before=the upgrade".into()),
-        Payload::Membership(founded),
-    ];
-    let entries = payloads.into_iter().zip(1..).map(|(payload, index)| Entry {
-        index,
-        term: 1,
-        payload,
+    let seen = tokio::time::timeout(Duration::from_secs(60), seen).await;
+    seen.expect("it takes that leader for one like any other");
+    // Whatever else that leader sends.
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let status = cluster.node(1).status().await.unwrap();
+        assert!(status.foreign.is_some() && status.leader.is_none());
+    }
+    let (log, kv) = cluster.stop(1).await;
+    assert_eq!(kv.get("before").as_deref(), Some("the log"));
+    assert_eq!(kv.applied(), 0);
+    // A server that lost the state does not start on the log of it.
+    let link = Arc::new(Link {
+        hub: cluster.hub.clone(),
+        id: 1,
     });
-    let entries: Vec<Entry> = entries.collect();
-    for (id, mut log) in [(1, Memory::new(floor)), (2, Memory::default())] {
-        log.save(&Save {
-            hard: Some(HardState {
-                term: 1,
-                vote: None,
-            }),
-            entries: entries.clone(),
-            ..Save::default()
-        })
-        .unwrap();
-        cluster.start(id, log, Kv::default()).await;
-    }
-    // The other one has to be sent something for this.
-    if cluster.leader().await != 1 {
-        cluster.node(2).transfer_leadership(Some(1)).await.unwrap();
-    }
-    let agreed = async {
-        let last = cluster.put("after", "it").await;
-        cluster.settled(last).await;
-    };
-    let agreed = tokio::time::timeout(Duration::from_secs(60), agreed).await;
-    agreed.expect("the member takes no more entries");
-    for server in cluster.servers.values() {
-        assert_eq!(server.kv.get("before").as_deref(), Some("the upgrade"));
-        assert_eq!(server.kv.get("after").as_deref(), Some("it"));
-    }
+    let start = Node::start(options(1), Box::new(log), Kv::default(), link).await;
+    let refused = start.err().unwrap();
+    assert!(
+        refused.to_string().contains("Keep the data directory"),
+        "{refused}"
+    );
 }
 
 /// Whoever is asked: the leader itself, which hands over and passes the
@@ -685,7 +714,7 @@ async fn a_state_machine_that_stalls_is_waited_for() {
     for n in 0..600 {
         let node = cluster.node(leader).clone();
         writes.push(tokio::spawn(async move {
-            node.propose(format!("k{n}=v").into()).await
+            node.propose(term(&node), format!("k{n}=v").into()).await
         }));
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -726,7 +755,9 @@ async fn a_disk_that_stalls_is_waited_for() {
     let slow = cluster.leader().await;
     cluster.servers[&slow].stuck.store(true, order);
     for n in 0..2000 {
-        let asked = cluster.node(slow).propose(format!("k{n}=v").into());
+        let asked = cluster
+            .node(slow)
+            .propose(term(cluster.node(slow)), format!("k{n}=v").into());
         let asked = tokio::time::timeout(Duration::from_millis(5), asked).await;
         assert_ne!(
             asked,
@@ -779,7 +810,7 @@ async fn work_beyond_a_workers_queue_waits_and_callers_come_back() {
     cluster.servers[&leader].kv.stall(true);
     let held = tokio::spawn({
         let node = cluster.node(leader).clone();
-        async move { node.propose("held=1".into()).await }
+        async move { node.propose(term(&node), "held=1".into()).await }
     });
     for (id, (log, kv)) in stopped {
         cluster.start(id, log, kv.reopen()).await;
@@ -789,7 +820,7 @@ async fn work_beyond_a_workers_queue_waits_and_callers_come_back() {
     for _ in 0..2000 {
         let node = cluster.node(leader);
         let moment = Duration::from_millis(10);
-        let write = tokio::time::timeout(moment, node.propose("more=1".into())).await;
+        let write = tokio::time::timeout(moment, node.propose(term(&node), "more=1".into())).await;
         assert_ne!(
             write,
             Ok(Err(ProposeError::Unhealthy)),
@@ -904,7 +935,9 @@ async fn a_server_whose_disk_fails_steps_down_and_stays_up() {
     // The write that hits the broken disk is committed by the other two.
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
-        cluster.node(leader).propose("a=1".into()),
+        cluster
+            .node(leader)
+            .propose(term(cluster.node(leader)), "a=1".into()),
     )
     .await;
     let mut watch = cluster.node(leader).leadership();
@@ -912,7 +945,10 @@ async fn a_server_whose_disk_fails_steps_down_and_stays_up() {
     let status = cluster.node(leader).status().await.unwrap();
     assert!(status.failed);
     assert_eq!(
-        cluster.node(leader).propose("a=2".into()).await,
+        cluster
+            .node(leader)
+            .propose(term(cluster.node(leader)), "a=2".into())
+            .await,
         Err(ProposeError::Unhealthy)
     );
     // Whoever owns the member is told, and why.
@@ -985,6 +1021,7 @@ async fn a_snapshot_file_restores_into_a_new_cluster_of_one() {
         &mut log,
         &mut kv,
         &mut &damaged[..],
+        Digest([5; 16]),
         identity,
         "50".into(),
         pin(50),
@@ -997,6 +1034,7 @@ async fn a_snapshot_file_restores_into_a_new_cluster_of_one() {
         &mut log,
         &mut kv,
         &mut &file[..],
+        Digest([5; 16]),
         identity,
         "50".into(),
         pin(50),
@@ -1029,7 +1067,7 @@ async fn force_new_cluster_makes_the_survivor_a_cluster_of_one() {
     // Two servers are gone for good.
     cluster.stop(1).await;
     cluster.stop(2).await;
-    let alone = cluster.node(3).propose("b=2".into());
+    let alone = cluster.node(3).propose(term(cluster.node(3)), "b=2".into());
     let stuck = tokio::time::timeout(Duration::from_secs(20), alone).await;
     assert!(!matches!(stuck, Ok(Ok(_))), "one of three committed alone");
     let (mut log, kv) = cluster.stop(3).await;

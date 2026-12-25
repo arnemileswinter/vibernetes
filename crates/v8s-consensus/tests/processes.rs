@@ -20,8 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 use v8s_consensus::core::{Config, Save};
 use v8s_consensus::net::{Channel, Limits, Net, Peer};
 use v8s_consensus::{
-    Identity, Index, InstallError, KeyPin, LogStore, MachineError, Member, Membership, Node,
-    NodeId, Options, Redb, SnapshotMeta, SnapshotSink, SnapshotSource, StateMachine,
+    Digest, Identity, Index, InstallError, KeyPin, LogStore, MachineError, Member, Membership,
+    Node, NodeId, Options, Redb, SnapshotMeta, SnapshotSink, SnapshotSource, StateMachine, Term,
 };
 
 const DIR: &str = "V8S_PROCESS_DIR";
@@ -86,11 +86,16 @@ impl StateMachine for Journal {
     type Source = Nothing;
     type Sink = Nothing;
 
-    async fn durable(&mut self) -> Result<Index, MachineError> {
-        Ok(0)
+    async fn durable(&mut self) -> Result<(Index, Digest), MachineError> {
+        Ok((0, Digest::default()))
     }
 
-    async fn apply(&mut self, index: Index, command: Option<Bytes>) -> Result<(), MachineError> {
+    async fn apply(
+        &mut self,
+        index: Index,
+        _: Digest,
+        command: Option<Bytes>,
+    ) -> Result<(), MachineError> {
         if let Some(command) = command {
             let line = format!("{index} {}\n", String::from_utf8_lossy(&command));
             self.0
@@ -112,11 +117,15 @@ impl StateMachine for Journal {
         Ok(Nothing)
     }
 
-    async fn install(&mut self, _: Index, _: Nothing) -> Result<(), InstallError> {
+    async fn install(&mut self, _: Index, _: Digest, _: Nothing) -> Result<(), InstallError> {
         Err(InstallError::Image(MachineError::new(
             "the log is never cut in this test",
         )))
     }
+}
+
+fn term(node: &Node) -> Term {
+    node.leadership().borrow().term
 }
 
 fn ports() -> Vec<u16> {
@@ -156,7 +165,12 @@ fn server_process() {
         let floor = SnapshotMeta {
             index: 0,
             term: 0,
-            membership: Membership { members },
+            state: Digest::default(),
+            origin: Digest::default(),
+            membership: Membership {
+                members,
+                ..Membership::default()
+            },
         };
         log.save(&Save {
             floor: Some(floor),
@@ -197,7 +211,10 @@ fn server_process() {
                 break;
             }
             let payload = format!("{id}-{}-{sequence}", std::process::id());
-            match node.propose(Bytes::from(payload.clone())).await {
+            match node
+                .propose(term(&node), Bytes::from(payload.clone()))
+                .await
+            {
                 Ok(index) => println!("acked {index} {payload}"),
                 Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
             }

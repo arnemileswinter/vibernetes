@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use v8s_consensus::core::{Change, Config as CoreConfig, Save};
 use v8s_consensus::{
-    Identity, LogStore, Member, Membership, Message, Node, NodeId, Options, Reply, SnapshotMeta,
-    Transport, TransportError,
+    Digest, Identity, LogStore, Member, Membership, Message, Node, NodeId, Options, Reply,
+    SnapshotMeta, Transport, TransportError,
 };
 use v8s_store::{Config, Expect, Op, Redb, Store};
 use vibernetes::replica;
@@ -73,8 +73,11 @@ async fn replicated(dir: &Path, servers: u64) -> Vec<(Store, Node)> {
         let floor = SnapshotMeta {
             index: 0,
             term: 0,
+            state: Digest::default(),
+            origin: Digest::default(),
             membership: Membership {
                 members: members.clone(),
+                ..Membership::default()
             },
         };
         log.save(&Save {

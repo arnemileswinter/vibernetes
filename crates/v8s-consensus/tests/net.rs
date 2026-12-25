@@ -15,9 +15,9 @@ use tokio::sync::mpsc;
 use v8s_consensus::core::{Change, Config};
 use v8s_consensus::net::{Channel, Limits, Net, Peer};
 use v8s_consensus::{
-    Identity, Index, InstallError, KeyPin, LogStore, MachineError, Membership, Memory, Node,
-    NodeId, Options, Reply, SnapshotSink, SnapshotSource, StateMachine, Transport, TransportError,
-    cluster,
+    Digest, Identity, Index, InstallError, KeyPin, LogStore, MachineError, Membership, Memory,
+    Node, NodeId, Options, Reply, SnapshotSink, SnapshotSource, StateMachine, Term, Transport,
+    TransportError, cluster,
 };
 
 type Incoming = mpsc::Sender<(DuplexStream, Peer)>;
@@ -28,6 +28,10 @@ type Incoming = mpsc::Sender<(DuplexStream, Peer)>;
 struct Wire(Mutex<BTreeMap<String, (Peer, Incoming)>>);
 
 /// The key the server `id` was made with.
+fn term(node: &Node) -> Term {
+    node.leadership().borrow().term
+}
+
 fn pin(id: NodeId) -> KeyPin {
     KeyPin([id as u8; 48])
 }
@@ -117,11 +121,16 @@ impl StateMachine for Kv {
     type Source = Image;
     type Sink = Image;
 
-    async fn durable(&mut self) -> Result<Index, MachineError> {
-        Ok(0)
+    async fn durable(&mut self) -> Result<(Index, Digest), MachineError> {
+        Ok((0, Digest::default()))
     }
 
-    async fn apply(&mut self, index: Index, command: Option<Bytes>) -> Result<(), MachineError> {
+    async fn apply(
+        &mut self,
+        index: Index,
+        _: Digest,
+        command: Option<Bytes>,
+    ) -> Result<(), MachineError> {
         self.0.lock().unwrap().extend(command);
         *self.1.lock().unwrap() = index;
         Ok(())
@@ -140,7 +149,7 @@ impl StateMachine for Kv {
         Ok(Image(Vec::new()))
     }
 
-    async fn install(&mut self, index: Index, image: Image) -> Result<(), InstallError> {
+    async fn install(&mut self, index: Index, _: Digest, image: Image) -> Result<(), InstallError> {
         *self.0.lock().unwrap() = image.0;
         *self.1.lock().unwrap() = index;
         Ok(())
@@ -181,7 +190,14 @@ async fn server_at(
     };
     let mut log = Memory::default();
     if first {
-        cluster::bootstrap(&mut log, identity, 0, address.clone(), key).unwrap();
+        cluster::bootstrap(
+            &mut log,
+            identity,
+            (0, Digest::default()),
+            address.clone(),
+            key,
+        )
+        .unwrap();
     } else {
         cluster::prepare_join(&mut log, identity).unwrap();
     }
@@ -232,7 +248,7 @@ async fn a_cluster_forms_and_grows_over_the_protocol() {
     leader(&first.node).await;
     first
         .node
-        .propose(Bytes::from_static(b"before"))
+        .propose(term(&first.node), Bytes::from_static(b"before"))
         .await
         .unwrap();
 
@@ -263,7 +279,7 @@ async fn a_cluster_forms_and_grows_over_the_protocol() {
 
     servers[0]
         .node
-        .propose(Bytes::from_static(b"after"))
+        .propose(term(&servers[0].node), Bytes::from_static(b"after"))
         .await
         .unwrap();
     for server in &servers {
@@ -278,8 +294,8 @@ async fn a_cluster_forms_and_grows_over_the_protocol() {
     wire.0.lock().unwrap().remove("s1:6444");
     let (mut a, mut b) = (servers[1].node.leadership(), servers[2].node.leadership());
     tokio::select! {
-        _ = a.wait_for(|l| l.is_leader) => servers[1].node.propose(Bytes::from_static(b"on")).await.unwrap(),
-        _ = b.wait_for(|l| l.is_leader) => servers[2].node.propose(Bytes::from_static(b"on")).await.unwrap(),
+        _ = a.wait_for(|l| l.is_leader) => servers[1].node.propose(term(&servers[1].node), Bytes::from_static(b"on")).await.unwrap(),
+        _ = b.wait_for(|l| l.is_leader) => servers[2].node.propose(term(&servers[2].node), Bytes::from_static(b"on")).await.unwrap(),
     };
 }
 
@@ -523,7 +539,7 @@ async fn frames_that_break_the_rules_end_the_connection() {
 
     first
         .node
-        .propose(Bytes::from_static(b"still serving"))
+        .propose(term(&first.node), Bytes::from_static(b"still serving"))
         .await
         .unwrap();
 }

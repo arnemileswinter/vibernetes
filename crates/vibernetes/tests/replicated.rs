@@ -14,8 +14,8 @@ use v8s_api::ident::GroupVersionResource;
 use v8s_apiserver::registry::{ClaimFinding, Registry, ServiceNetwork};
 use v8s_consensus::core::{Change, Config as CoreConfig};
 use v8s_consensus::{
-    Identity, LogStore, Member, Membership, Message, Node, NodeId, Options, Reply, SnapshotMeta,
-    Transport, TransportError, cluster,
+    Digest, Identity, LogStore, Member, Membership, Message, Node, NodeId, Options, Reply,
+    SnapshotMeta, Transport, TransportError, cluster,
 };
 use v8s_store::{Config, Expect, Limit, Op, Range, SealError, Sealer, Store, TxnError, Volatile};
 use vibernetes::replica::{self, Hold};
@@ -212,8 +212,11 @@ fn disks(members: u64) -> Vec<Disks> {
     let floor = SnapshotMeta {
         index: 0,
         term: 0,
+        state: Digest::default(),
+        origin: Digest::default(),
         membership: Membership {
             members: members.clone(),
+            ..Membership::default()
         },
     };
     let fresh = |_| Disks {

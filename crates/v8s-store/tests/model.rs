@@ -328,13 +328,13 @@ impl v8s_store::Backend for Slow {
     fn replace(
         &mut self,
         ceiling: Revision,
-        position: u64,
+        position: v8s_store::Position,
         next: &mut dyn FnMut() -> Result<Option<v8s_store::Record>, v8s_store::BackendError>,
     ) -> Result<(), v8s_store::BackendError> {
         self.0.replace(ceiling, position, next)
     }
 
-    fn position(&mut self) -> Result<u64, v8s_store::BackendError> {
+    fn position(&mut self) -> Result<v8s_store::Position, v8s_store::BackendError> {
         self.0.position()
     }
 
@@ -344,6 +344,13 @@ impl v8s_store::Backend for Slow {
 }
 
 type Log = Arc<Mutex<Vec<v8s_store::LogBatch>>>;
+
+fn at(index: u64) -> v8s_store::Position {
+    v8s_store::Position {
+        index,
+        state: [index as u8; 16],
+    }
+}
 
 fn replicated(sink: Option<v8s_store::LogSink>) -> Config {
     Config {
@@ -363,18 +370,18 @@ fn replicated(sink: Option<v8s_store::LogSink>) -> Config {
 fn leading(backend: Box<dyn v8s_store::Backend>, log: &Log) -> Store {
     let (proposed, agreed) = std::sync::mpsc::channel::<v8s_store::LogBatch>();
     let proposed = Mutex::new(proposed);
-    let sink: v8s_store::LogSink = Arc::new(move |batch| {
+    let sink: v8s_store::LogSink = Arc::new(move |_, batch| {
         proposed.lock().unwrap().send(batch.clone()).unwrap();
     });
     let store = Store::open(backend, replicated(Some(sink))).unwrap();
-    store.lead(true).unwrap();
+    store.lead(Some(1)).unwrap();
     let (replica, log) = (store.clone(), Arc::clone(log));
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         for (position, batch) in agreed.iter().enumerate() {
-            let replayed = replica.replay(batch.clone(), position as u64 + 1);
+            let replayed = replica.replay(batch.clone(), at(position as u64 + 1));
             if runtime.block_on(replayed).is_err() {
                 break;
             }
@@ -463,13 +470,13 @@ async fn replaying_the_log_reproduces_state_revisions_and_events() {
         );
 
         let follower_disk = Memory::new();
-        let ignored: v8s_store::LogSink = Arc::new(|_| {});
+        let ignored: v8s_store::LogSink = Arc::new(|_, _| {});
         let follower =
             Store::open(Box::new(follower_disk.clone()), replicated(Some(ignored))).unwrap();
         let mut follower_watch = follower.watch(Bytes::new(), follower.revision()).unwrap();
         for (position, batch) in log.iter().enumerate() {
             let position = position as u64 + 1;
-            follower.replay(batch.clone(), position).await.unwrap();
+            follower.replay(batch.clone(), at(position)).await.unwrap();
         }
         let got_state = follower.range(Range::default()).unwrap();
         assert_eq!(got_state.items, want_state.items, "seed {seed}");
@@ -488,7 +495,7 @@ async fn replaying_the_log_reproduces_state_revisions_and_events() {
             follower.commit(vec![own]).await,
             Err(TxnError::Following)
         ));
-        let again = follower.replay(log[0].clone(), 1).await;
+        let again = follower.replay(log[0].clone(), at(1)).await;
         assert!(
             matches!(again, Err(TxnError::OutOfOrder { current }) if current == got_state.revision)
         );
@@ -554,7 +561,7 @@ async fn a_dump_installs_the_state_a_log_continues_from() {
             ..Range::default()
         })
         .unwrap();
-    joiner.install(dump.clone(), 42).await.unwrap();
+    joiner.install(dump.clone(), at(42)).await.unwrap();
 
     assert_eq!(
         watch.recv().await.unwrap_err(),
@@ -575,7 +582,7 @@ async fn a_dump_installs_the_state_a_log_continues_from() {
         entries: Vec::new(),
     };
     assert!(matches!(
-        joiner.install(older, 43).await,
+        joiner.install(older, at(43)).await,
         Err(TxnError::OutOfOrder { .. })
     ));
 
@@ -589,7 +596,10 @@ async fn a_dump_installs_the_state_a_log_continues_from() {
     assert_eq!(joiner.get(b"v/event").unwrap().bytes, "soon gone");
     let batches = std::mem::take(&mut *log.lock().unwrap());
     for (position, batch) in batches.into_iter().enumerate() {
-        joiner.replay(batch, 43 + position as u64).await.unwrap();
+        joiner
+            .replay(batch, at(43 + position as u64))
+            .await
+            .unwrap();
     }
     assert_eq!(watch.recv().await.unwrap().key, "a/new");
     assert_eq!(watch.recv().await.unwrap().key, "v/event");
@@ -628,7 +638,7 @@ fn recording() -> (v8s_store::LogSink, Log) {
     let log = Log::default();
     let proposed = Arc::clone(&log);
     let sink: v8s_store::LogSink =
-        Arc::new(move |batch| proposed.lock().unwrap().push(batch.clone()));
+        Arc::new(move |_, batch| proposed.lock().unwrap().push(batch.clone()));
     (sink, log)
 }
 
@@ -653,7 +663,7 @@ async fn a_transaction_and_a_batch_stay_within_their_limits() {
         ..replicated(Some(sink))
     };
     let store = Store::open(Box::new(Memory::new()), config).unwrap();
-    store.lead(true).unwrap();
+    store.lead(Some(1)).unwrap();
     let refused = store
         .commit(vec![put("a/big", &"x".repeat(96), None)])
         .await;
@@ -677,14 +687,14 @@ async fn a_transaction_and_a_batch_stay_within_their_limits() {
     let batch = proposed(&log).await;
     let waiting = [write("a/1"), write("a/2"), write("a/3")];
     tokio::time::sleep(Duration::from_millis(50)).await;
-    store.replay(batch, 1).await.unwrap();
+    store.replay(batch, at(1)).await.unwrap();
     store.settle(Ok(())).unwrap();
     first.await.unwrap().unwrap();
     let mut sizes = Vec::new();
     for position in 2.. {
         let batch = proposed(&log).await;
         sizes.push(batch.changes.len());
-        store.replay(batch, position).await.unwrap();
+        store.replay(batch, at(position)).await.unwrap();
         store.settle(Ok(())).unwrap();
         if sizes.iter().sum::<usize>() == 3 {
             break;
@@ -704,7 +714,7 @@ async fn nothing_is_visible_or_acknowledged_before_the_log_agreed() {
     // A replica does not originate until it is told to lead.
     let refused = store.commit(vec![put("a/1", "x", None)]).await;
     assert!(matches!(refused, Err(TxnError::Following)));
-    store.lead(true).unwrap();
+    store.lead(Some(1)).unwrap();
 
     let mut watch = store.watch(Bytes::new(), store.revision()).unwrap();
     let first = tokio::spawn({
@@ -722,7 +732,7 @@ async fn nothing_is_visible_or_acknowledged_before_the_log_agreed() {
     assert!(log.lock().unwrap().is_empty());
     assert!(watch.progress().is_some(), "no event before agreement");
 
-    store.replay(batch, 7).await.unwrap();
+    store.replay(batch, at(7)).await.unwrap();
     assert_eq!(store.get(b"a/1").unwrap().bytes, "x");
     assert!(
         !first.is_finished(),
@@ -740,7 +750,7 @@ async fn nothing_is_visible_or_acknowledged_before_the_log_agreed() {
     assert_eq!(store.revision(), 1);
 
     // Demoted, it follows; promoted again, it originates on top of what it replayed.
-    store.lead(false).unwrap();
+    store.lead(None).unwrap();
     let refused = store.commit(vec![put("a/3", "z", None)]).await;
     assert!(matches!(refused, Err(TxnError::Following)));
     let other = v8s_store::LogBatch {
@@ -752,15 +762,15 @@ async fn nothing_is_visible_or_acknowledged_before_the_log_agreed() {
             ttl: None,
         }],
     };
-    store.replay(other, 9).await.unwrap();
-    store.lead(true).unwrap();
+    store.replay(other, at(9)).await.unwrap();
+    store.lead(Some(1)).unwrap();
     let third = tokio::spawn({
         let store = store.clone();
         async move { store.commit(vec![put("a/3", "z", None)]).await }
     });
     let batch = proposed(&log).await;
     assert_eq!(batch.changes[0].revision, 3);
-    store.replay(batch, 10).await.unwrap();
+    store.replay(batch, at(10)).await.unwrap();
     store.settle(Ok(())).unwrap();
     assert_eq!(third.await.unwrap().unwrap(), 3);
 }
@@ -770,8 +780,8 @@ async fn a_replica_restarts_at_its_checkpoint_with_every_key_and_the_exact_revis
     let disk = Memory::new();
     let (sink, log) = recording();
     let store = Store::open(Box::new(disk.clone()), replicated(Some(sink))).unwrap();
-    store.lead(true).unwrap();
-    assert_eq!(store.durable_position(), 0);
+    store.lead(Some(1)).unwrap();
+    assert_eq!(store.durable_position(), at(0));
     let ttl = Some(Duration::from_millis(150));
     for (position, ops) in [
         vec![put("a/1", "plain", None)],
@@ -789,12 +799,12 @@ async fn a_replica_restarts_at_its_checkpoint_with_every_key_and_the_exact_revis
             async move { store.commit(ops).await }
         });
         let batch = proposed(&log).await;
-        store.replay(batch, position as u64 + 11).await.unwrap();
+        store.replay(batch, at(position as u64 + 11)).await.unwrap();
         store.settle(Ok(())).unwrap();
         commit.await.unwrap().unwrap();
     }
-    assert_eq!(store.checkpoint().await.unwrap(), 13);
-    assert_eq!(store.durable_position(), 13);
+    assert_eq!(store.checkpoint().await.unwrap(), at(13));
+    assert_eq!(store.durable_position(), at(13));
     let before = store.range(Range::default()).unwrap();
     // What a dump carries is what is on disk: sealed stays sealed.
     let dump = store.dump().await.unwrap();
@@ -805,11 +815,11 @@ async fn a_replica_restarts_at_its_checkpoint_with_every_key_and_the_exact_revis
 
     let (sink, log) = recording();
     let store = Store::open(Box::new(disk), replicated(Some(sink))).unwrap();
-    assert_eq!(store.durable_position(), 13);
+    assert_eq!(store.durable_position(), at(13));
     let after = store.range(Range::default()).unwrap();
     assert_eq!((after.items, after.revision), (before.items, 3));
     // The time to live came back with the key: leading again, the store expires it.
-    store.lead(true).unwrap();
+    store.lead(Some(1)).unwrap();
     let expiry = proposed(&log).await;
     assert_eq!(expiry.changes.len(), 1);
     assert_eq!(
@@ -832,16 +842,16 @@ async fn an_installed_image_keeps_one_copy_of_what_did_not_change() {
     };
     let dump = |revision, entries| v8s_store::Dump { revision, entries };
     let first = vec![entry("a/changes", "1"), entry("a/stays", "same")];
-    store.install(dump(5, first), 5).await.unwrap();
+    store.install(dump(5, first), at(5)).await.unwrap();
     let before = store.get(b"a/stays").unwrap().bytes;
     let second = vec![entry("a/changes", "2"), entry("a/stays", "same")];
-    store.install(dump(9, second), 9).await.unwrap();
+    store.install(dump(9, second), at(9)).await.unwrap();
     assert_eq!(store.get(b"a/changes").unwrap().bytes, "2");
     let after = store.get(b"a/stays").unwrap().bytes;
     assert_eq!(after.as_ptr(), before.as_ptr());
 
     let twice = vec![entry("a/x", "1"), entry("a/x", "2")];
-    let refused = store.install(dump(10, twice), 10).await;
+    let refused = store.install(dump(10, twice), at(10)).await;
     assert!(matches!(refused, Err(TxnError::Image(_))), "{refused:?}");
     assert_eq!((store.revision(), store.count(b"").0), (9, 2));
 }

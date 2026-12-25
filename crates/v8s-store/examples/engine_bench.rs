@@ -66,13 +66,13 @@ impl Backend for Counted {
     fn replace(
         &mut self,
         ceiling: Revision,
-        position: u64,
+        position: v8s_store::Position,
         next: &mut dyn FnMut() -> Result<Option<Record>, BackendError>,
     ) -> Result<(), BackendError> {
         self.inner.replace(ceiling, position, next)
     }
 
-    fn position(&mut self) -> Result<u64, BackendError> {
+    fn position(&mut self) -> Result<v8s_store::Position, BackendError> {
         self.inner.position()
     }
 

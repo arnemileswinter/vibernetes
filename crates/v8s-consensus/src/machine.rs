@@ -2,7 +2,7 @@ use std::future::Future;
 
 use bytes::Bytes;
 
-use crate::entry::Index;
+use crate::entry::{Digest, Index};
 
 /// What consensus replicates. The store's write log implements this in the
 /// wiring layer: `apply` replays one batch, a snapshot is a dump.
@@ -15,23 +15,18 @@ pub trait StateMachine: Send + 'static {
     type Source: SnapshotSource;
     type Sink: SnapshotSink;
 
-    /// The index the durable state corresponds to. Called once, first.
-    fn durable(&mut self) -> impl Future<Output = Result<Index, MachineError>> + Send;
-
-    /// Looks at a command the log holds. Called at start for each of them,
-    /// in order, those the durable state reflects included, before the
-    /// member votes, leads or answers anything. An error means that the log
-    /// does not go on from this state, and the member does not start.
-    fn check(&mut self, _index: Index, _command: &Bytes) -> Result<(), MachineError> {
-        Ok(())
-    }
+    /// The index the durable state corresponds to, and the name it was given
+    /// with it. Called once, first.
+    fn durable(&mut self) -> impl Future<Output = Result<(Index, Digest), MachineError>> + Send;
 
     /// Applies the entry at `index`, which follows the last applied one.
+    /// `state` names the state after it and is made durable together with it.
     /// `command` is `None` for entries consensus wrote for itself; the index
     /// advances all the same.
     fn apply(
         &mut self,
         index: Index,
+        state: Digest,
         command: Option<Bytes>,
     ) -> impl Future<Output = Result<(), MachineError>> + Send;
 
@@ -47,10 +42,11 @@ pub trait StateMachine: Send + 'static {
     fn sink(&mut self) -> Result<Self::Sink, MachineError>;
 
     /// Replaces the whole state with a staged image of the state at `index`,
-    /// atomically and durably.
+    /// named `state`, atomically and durably.
     fn install(
         &mut self,
         index: Index,
+        state: Digest,
         image: Self::Sink,
     ) -> impl Future<Output = Result<(), InstallError>> + Send;
 }
@@ -75,6 +71,11 @@ pub enum InstallError {
     /// and another image may be tried.
     #[error("refused an image of the state: {0}")]
     Image(#[source] MachineError),
+    /// The state this server holds is not one that the image goes on from.
+    /// Nothing changed. Which of the two is the right one is not for either
+    /// to say, so the server keeps its own and does not follow that leader.
+    #[error("{0}")]
+    Foreign(#[source] MachineError),
     /// The storage failed. Which state is durable, the old one or the new
     /// one, only a restart tells.
     #[error(transparent)]

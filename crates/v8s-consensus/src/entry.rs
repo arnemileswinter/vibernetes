@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 
@@ -30,10 +30,35 @@ impl std::fmt::Display for KeyPin {
     }
 }
 
+/// Names a state by how it came about: a value picked at random where the
+/// cluster was founded, and every command since. It travels with the state
+/// only, so a server that was sent the log and not the state cannot name the
+/// state the log goes on from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Digest(pub [u8; 16]);
+
+impl Digest {
+    /// The state after `payload`. Only commands change it.
+    pub fn after(self, payload: &Payload) -> Self {
+        let Payload::Command(data) = payload else {
+            return self;
+        };
+        let mut whole = Vec::with_capacity(self.0.len() + data.len());
+        whole.extend_from_slice(&self.0);
+        whole.extend_from_slice(data);
+        let mut next = Self::default();
+        next.0
+            .copy_from_slice(&v8s_crypto::digest::sha384(&whole)[..16]);
+        next
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub index: Index,
     pub term: Term,
+    /// The state after this entry.
+    pub state: Digest,
     pub payload: Payload,
 }
 
@@ -48,7 +73,7 @@ pub enum Payload {
 }
 
 /// Bytes an entry is accounted with in every byte bound, besides its payload.
-const ENTRY_OVERHEAD: usize = 24;
+const ENTRY_OVERHEAD: usize = 40;
 
 impl Entry {
     pub fn size(&self) -> usize {
@@ -56,13 +81,17 @@ impl Entry {
             + match &self.payload {
                 Payload::Noop => 0,
                 Payload::Command(data) => data.len(),
-                Payload::Membership(m) => m.members.values().map(|m| 64 + m.address.len()).sum(),
+                Payload::Membership(m) => {
+                    let members = m.members.values().map(|m| 64 + m.address.len());
+                    members.sum::<usize>() + 8 * m.removed.len()
+                }
             }
     }
 
     pub(crate) fn encode(&self, w: &mut Writer) {
         w.u64(self.index);
         w.u64(self.term);
+        w.array(&self.state.0);
         match &self.payload {
             Payload::Noop => w.u8(0),
             Payload::Command(data) => {
@@ -79,6 +108,7 @@ impl Entry {
     pub(crate) fn decode(r: &mut Reader) -> Result<Self, WireError> {
         let index = r.u64()?;
         let term = r.u64()?;
+        let state = Digest(r.array()?);
         let payload = match r.u8()? {
             0 => Payload::Noop,
             1 => Payload::Command(r.bytes()?),
@@ -88,6 +118,7 @@ impl Entry {
         Ok(Self {
             index,
             term,
+            state,
             payload,
         })
     }
@@ -107,6 +138,8 @@ pub struct Member {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Membership {
     pub members: BTreeMap<NodeId, Member>,
+    /// Every member there was and is no more. None comes back under its id.
+    pub removed: BTreeSet<NodeId>,
 }
 
 impl Membership {
@@ -120,6 +153,7 @@ impl Membership {
                     key,
                 },
             )]),
+            removed: BTreeSet::new(),
         }
     }
 
@@ -154,6 +188,29 @@ impl Membership {
     }
 
     pub(crate) fn encode(&self, w: &mut Writer) {
+        self.encode_members(w);
+        self.encode_removed(w);
+    }
+
+    pub(crate) fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        let mut membership = Self::decode_members(r)?;
+        membership.decode_removed(r)?;
+        Ok(membership)
+    }
+
+    fn encode_removed(&self, w: &mut Writer) {
+        w.u32(u32::try_from(self.removed.len()).unwrap_or(u32::MAX));
+        self.removed.iter().for_each(|id| w.u64(*id));
+    }
+
+    fn decode_removed(&mut self, r: &mut Reader) -> Result<(), WireError> {
+        for _ in 0..r.u32()? {
+            self.removed.insert(r.u64()?);
+        }
+        Ok(())
+    }
+
+    fn encode_members(&self, w: &mut Writer) {
         w.u32(u32::try_from(self.members.len()).unwrap_or(u32::MAX));
         for (id, member) in &self.members {
             w.u64(*id);
@@ -163,7 +220,7 @@ impl Membership {
         }
     }
 
-    pub(crate) fn decode(r: &mut Reader) -> Result<Self, WireError> {
+    fn decode_members(r: &mut Reader) -> Result<Self, WireError> {
         let count = r.u32()?;
         let mut members = BTreeMap::new();
         for _ in 0..count {
@@ -185,7 +242,10 @@ impl Membership {
                 },
             );
         }
-        Ok(Self { members })
+        Ok(Self {
+            members,
+            removed: BTreeSet::new(),
+        })
     }
 }
 
@@ -194,21 +254,45 @@ impl Membership {
 pub struct SnapshotMeta {
     pub index: Index,
     pub term: Term,
+    /// The state at `index`.
+    pub state: Digest,
+    /// What the state the cluster was founded on was named. A server takes
+    /// no image in place of its state but one that goes back to the same.
+    pub origin: Digest,
     pub membership: Membership,
 }
 
 impl SnapshotMeta {
     pub(crate) fn encode(&self, w: &mut Writer) {
-        w.u64(self.index);
-        w.u64(self.term);
-        self.membership.encode(w);
+        self.encode_place(w);
+        w.array(&self.state.0);
+        w.array(&self.origin.0);
+        self.membership.encode_removed(w);
     }
 
     pub(crate) fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        let mut meta = Self::decode_place(r)?;
+        meta.state = Digest(r.array()?);
+        meta.origin = Digest(r.array()?);
+        meta.membership.decode_removed(r)?;
+        Ok(meta)
+    }
+
+    /// What a file carries. Whoever founds a cluster on it gives the state
+    /// another name and the cluster its own members, so nobody was removed.
+    pub(crate) fn encode_place(&self, w: &mut Writer) {
+        w.u64(self.index);
+        w.u64(self.term);
+        self.membership.encode_members(w);
+    }
+
+    pub(crate) fn decode_place(r: &mut Reader) -> Result<Self, WireError> {
         Ok(Self {
             index: r.u64()?,
             term: r.u64()?,
-            membership: Membership::decode(r)?,
+            state: Digest::default(),
+            origin: Digest::default(),
+            membership: Membership::decode_members(r)?,
         })
     }
 }

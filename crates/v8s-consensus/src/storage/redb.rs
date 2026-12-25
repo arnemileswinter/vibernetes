@@ -17,7 +17,7 @@ const HARD: &str = "hard";
 const FLOOR: &str = "floor";
 const INTENT: &str = "intent";
 const IDENTITY: &str = "identity";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const CACHE_BYTES: usize = 4 << 20;
 
 /// The log in one redb file. A save is one transaction and one fsync; redb
@@ -162,7 +162,8 @@ impl LogStore for Redb {
                 return Err(StorageError::Corrupt(expected));
             }
             let entry = entry(expected, record.value())?;
-            entries.push((entry.term, u32::try_from(entry.size()).unwrap_or(u32::MAX)));
+            let size = u32::try_from(entry.size()).unwrap_or(u32::MAX);
+            entries.push((entry.term, size, entry.state));
             if let Payload::Membership(membership) = entry.payload {
                 memberships.push((entry.index, membership));
             }
@@ -257,7 +258,7 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
 
     use super::*;
-    use crate::entry::Membership;
+    use crate::entry::{Digest, Membership};
     use crate::storage::faulty_disk::{Fault, FaultyDisk};
 
     fn stamp(path: &Path, version: u8) {
@@ -306,6 +307,7 @@ mod tests {
             let entry = Entry {
                 index,
                 term: index,
+                state: Digest([index as u8; 16]),
                 payload: Payload::Command(Bytes::from(vec![7; 3000])),
             };
             log.save(&Save {
@@ -356,6 +358,7 @@ mod tests {
                 .map(|index| Entry {
                     index,
                     term,
+                    state: Digest([index as u8; 16]),
                     payload: Payload::Command(Bytes::from(vec![term as u8; 900])),
                 })
                 .collect(),
@@ -367,6 +370,8 @@ mod tests {
         SnapshotMeta {
             index,
             term: 2,
+            state: Digest([index as u8; 16]),
+            origin: Digest([index as u8; 16]),
             membership: Membership::default(),
         }
     }

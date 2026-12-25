@@ -23,6 +23,7 @@ fn sweep(count: u64, options: impl Fn(u64) -> Options) -> Stats {
                 total.terms += stats.terms;
                 total.chaos_terms += stats.chaos_terms;
                 total.writes += stats.writes;
+                total.outlived += stats.outlived;
                 total.reads += stats.reads;
                 total.unknown += stats.unknown;
                 total.committed += stats.committed;
@@ -54,6 +55,7 @@ const ALL: Faults = Faults {
     transfers: true,
     lying_disk: false,
     steady_disk_ms: 0,
+    late_permille: 0,
 };
 
 fn base(seed: u64) -> Options {
@@ -62,7 +64,7 @@ fn base(seed: u64) -> Options {
         voters: 3,
         spares: 0,
         hollow: 0,
-        hollow_has_log: false,
+        hollow_lost_it: false,
         clients: 4,
         chaos_ms: 20_000,
         faults: Faults::default(),
@@ -123,6 +125,23 @@ fn slow_disks_and_skewed_clocks() {
     assert!(stats.writes > 0, "{stats:?}");
 }
 
+/// A write waits while its server stops leading, another leads, and the first
+/// leads again: it was made of a state that is no longer the last one.
+#[test]
+fn a_write_made_under_an_earlier_leadership_never_reaches_the_log() {
+    let faults = Faults {
+        transfers: true,
+        partitions: true,
+        late_permille: 300,
+        ..Faults::default()
+    };
+    let stats = sweep(seeds(100), |seed| Options {
+        faults,
+        ..base(seed)
+    });
+    assert!(stats.outlived > 0 && stats.writes > 0, "{stats:?}");
+}
+
 #[test]
 fn everything_at_once_on_three_servers() {
     let stats = sweep(seeds(150), |seed| Options {
@@ -157,41 +176,43 @@ fn membership_changes_under_faults() {
     assert!(stats.changes > 0 && stats.installs > 0, "{stats:?}");
 }
 
-/// Voters that lack the state from before the log, as a server had that was
-/// only sent the log. Each of them ends, at start or as soon as it is to
-/// apply something, and never serves as leader; the others lose nothing.
+/// Voters that lack the state from before the log, because they never got it
+/// or lost it. Those that lost it do not start; the others get no vote and
+/// confirm nothing until a leader sends them the state. The rest go on.
 #[test]
-fn a_voter_without_the_state_ends_and_never_leads() {
-    for hollow_has_log in [true, false] {
+fn voters_without_the_state_never_lead_the_others() {
+    for hollow_lost_it in [true, false] {
         let count = seeds(100);
         let stats = sweep(count, |seed| {
             let hollow = 1 + seed as usize % 2;
             Options {
                 voters: 2 * hollow + 1,
                 hollow,
-                hollow_has_log,
+                hollow_lost_it,
                 faults: ALL,
                 ..base(seed)
             }
         });
-        assert!(stats.gone >= count && stats.writes > 0, "{stats:?}");
+        assert!(stats.writes > 0, "{stats:?}");
+        assert_eq!(stats.gone > 0, hollow_lost_it, "{stats:?}");
     }
 }
 
-/// The control plane one server founded on its state, and two that joined
-/// it without: those two do not make a majority against the first.
+/// A leader without the state, and a follower as empty as it is: the one
+/// server that holds the state follows neither, and keeps what it has.
 #[test]
-fn a_majority_without_the_state_brings_nothing_about() {
-    for seed in first_seed()..first_seed() + seeds(50) {
+fn an_empty_majority_takes_nothing_from_the_server_that_holds_the_state() {
+    let (mut led, count) = (0, seeds(100));
+    for seed in first_seed()..first_seed() + count {
         let options = Options {
             hollow: 2,
-            hollow_has_log: true,
             faults: ALL,
             ..base(seed)
         };
-        let run = World::new(options).run_without_quorum();
-        assert_eq!(run.unwrap().gone, 2, "seed {seed}");
+        let run = World::new(options).run_with_hollow_majority();
+        led += u64::from(run.unwrap().terms > 0);
     }
+    assert_eq!(led, count, "nobody led against it");
 }
 
 /// A voter that restarts with more log waiting to be applied than it may

@@ -347,7 +347,7 @@ pub async fn restore(dir: &Path, file: &Path, store: &Store) -> Result<(), Error
     let (mut machine, _) = replica::replica(store.clone(), dir);
     let mut image = machine.sink()?;
     let meta = snapshot::read(&mut input, &mut image)?;
-    machine.install(meta.index, image).await?;
+    machine.install(meta.index, meta.state, image).await?;
     Ok(())
 }
 
@@ -428,7 +428,7 @@ pub async fn restore_with_new_keys(
         let (mut machine, _) = replica::replica(store.clone(), &work);
         let mut sink = machine.sink()?;
         let meta = snapshot::read(&mut input, &mut sink)?;
-        machine.install(meta.index, sink).await?;
+        machine.install(meta.index, meta.state, sink).await?;
         Ok::<_, Error>(())
     }
     .await;

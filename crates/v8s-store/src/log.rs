@@ -28,6 +28,14 @@ pub struct Change {
     pub ttl: Option<Duration>,
 }
 
+/// Where in the replicated log a state stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Position {
+    pub index: u64,
+    /// The name the log gives the state there; the store only keeps it.
+    pub state: [u8; 16],
+}
+
 /// All state at one revision, for a store that joins without the log before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dump {
@@ -67,8 +75,10 @@ impl From<Dump> for Image {
 }
 
 /// Orders the batches a store originates among the servers that replicate
-/// it. Called on the writer thread and must not block. Whatever becomes of
+/// it. Given with each batch is the leadership it was made under, as
+/// [`Store::lead`](crate::Store::lead) was told: under any other, the state
+/// may be another than the one the batch builds on. Called on the writer thread and must not block. Whatever becomes of
 /// the batch, [`Store::settle`](crate::Store::settle) must be called once
 /// for it, after the batch came back through
 /// [`Store::replay`](crate::Store::replay) if it was agreed on.
-pub type LogSink = Arc<dyn Fn(&LogBatch) + Send + Sync>;
+pub type LogSink = Arc<dyn Fn(u64, &LogBatch) + Send + Sync>;

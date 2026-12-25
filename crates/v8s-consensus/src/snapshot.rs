@@ -44,7 +44,7 @@ pub fn write(
     source: &mut dyn SnapshotSource,
 ) -> Result<u64, SnapshotError> {
     let mut header = Writer::default();
-    meta.encode(&mut header);
+    meta.encode_place(&mut header);
     let mut head = Writer::default();
     head.0.extend_from_slice(MAGIC);
     head.u32(VERSION);
@@ -107,7 +107,7 @@ pub fn read(
         return Err(WireError::Checksum.into());
     }
     let mut header = Reader(header);
-    let meta = SnapshotMeta::decode(&mut header)?;
+    let meta = SnapshotMeta::decode_place(&mut header)?;
     header.end()?;
     let (mut total, mut sum) = (0u64, 0u32);
     loop {
@@ -133,7 +133,7 @@ pub fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entry::Membership;
+    use crate::entry::{Digest, Membership};
 
     struct Image(Bytes);
 
@@ -162,6 +162,8 @@ mod tests {
         let meta = SnapshotMeta {
             index: 42,
             term: 7,
+            state: Digest::default(),
+            origin: Digest::default(),
             membership: Membership::single(9, "s:6444".into(), crate::entry::KeyPin([5; 48])),
         };
         let mut out = Vec::new();
@@ -182,6 +184,35 @@ mod tests {
             read(&mut &empty[..], &mut Staged::default()).unwrap().index,
             42
         );
+    }
+
+    /// The one way over from another version's servers is a file one of them
+    /// wrote, so its layout stays as it is or gets another version.
+    #[test]
+    fn the_layout_is_the_one_that_version_2_always_had() {
+        let mut header = [42u64.to_le_bytes(), 7u64.to_le_bytes()].concat();
+        header.extend(1u32.to_le_bytes());
+        header.extend(9u64.to_le_bytes());
+        header.push(1);
+        header.extend(6u32.to_le_bytes());
+        header.extend(b"s:6444");
+        header.extend([5; 48]);
+        let mut whole = b"v8s-snap".to_vec();
+        whole.extend(2u32.to_le_bytes());
+        whole.extend((header.len() as u32).to_le_bytes());
+        whole.extend(&header);
+        whole.extend(crc32c(0, &header).to_le_bytes());
+        whole.extend(3u32.to_le_bytes());
+        whole.extend(b"xyz");
+        whole.extend(crc32c(0, b"xyz").to_le_bytes());
+        whole.extend(0u32.to_le_bytes());
+        whole.extend(3u64.to_le_bytes());
+        whole.extend(crc32c(0, b"xyz").to_le_bytes());
+        let (meta, out) = file(b"xyz");
+        assert_eq!(out, whole);
+        let mut staged = Staged::default();
+        assert_eq!(read(&mut &whole[..], &mut staged).unwrap(), meta);
+        assert_eq!(staged.0, b"xyz");
     }
 
     #[test]

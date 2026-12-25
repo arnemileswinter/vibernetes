@@ -70,6 +70,13 @@ fn keys(page: &v8s_store::Page) -> Vec<&[u8]> {
     page.items.iter().map(|kv| &kv.key[..]).collect()
 }
 
+fn at(index: u64) -> v8s_store::Position {
+    v8s_store::Position {
+        index,
+        ..Default::default()
+    }
+}
+
 /// Wraps [`Memory`] to fail, stall and count commits on demand.
 #[derive(Clone, Default)]
 struct Faulty {
@@ -96,7 +103,7 @@ impl Backend for Faulty {
     fn replace(
         &mut self,
         ceiling: Revision,
-        position: u64,
+        position: v8s_store::Position,
         next: &mut dyn FnMut() -> Result<Option<Record>, BackendError>,
     ) -> Result<(), BackendError> {
         if self.fail.load(Ordering::SeqCst) {
@@ -105,7 +112,7 @@ impl Backend for Faulty {
         self.inner.replace(ceiling, position, next)
     }
 
-    fn position(&mut self) -> Result<u64, BackendError> {
+    fn position(&mut self) -> Result<v8s_store::Position, BackendError> {
         self.inner.position()
     }
 
@@ -1141,7 +1148,7 @@ async fn a_dump_keeps_what_is_stale_recognisable() {
     let dump = store.dump().await.unwrap();
 
     let other = Store::open(Box::new(Memory::new()), sealed(2)).unwrap();
-    other.install(dump, 1).await.unwrap();
+    other.install(dump, at(1)).await.unwrap();
     assert!(other.is_stale(b"secrets/a") && !other.is_stale(b"secrets/b"));
     assert_eq!(other.get(b"secrets/a").unwrap().bytes, b("old"));
 }
@@ -1208,7 +1215,7 @@ async fn a_dump_the_sealer_opens_in_part_changes_nothing() {
     let store = Store::open(Box::new(disk.clone()), sealed(1)).unwrap();
     store.commit(vec![put("secrets/own", "x")]).await.unwrap();
     let (revision, position) = (store.revision(), store.durable_position());
-    let refused = store.install(dump, 7).await.unwrap_err();
+    let refused = store.install(dump, at(7)).await.unwrap_err();
     let TxnError::Image(reason) = refused else {
         panic!("{refused:?}");
     };

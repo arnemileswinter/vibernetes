@@ -1,16 +1,19 @@
 use std::collections::VecDeque;
 
-use crate::entry::{Entry, Index, Term};
+use crate::entry::{Digest, Entry, Index, Term};
 
 /// The core's view of the log: terms and sizes of every retained entry, and
 /// the payloads of a bounded tail. Older payloads are on disk only.
 pub(super) struct Log {
     floor_index: Index,
     floor_term: Term,
+    floor_state: Digest,
     /// First index of each run of equal terms above the floor, ascending.
     runs: VecDeque<(Index, Term)>,
     /// Cumulative bytes through each retained entry.
     ends: VecDeque<u64>,
+    /// The state after each retained entry.
+    states: VecDeque<Digest>,
     /// Cumulative bytes through the floor.
     base: u64,
     /// Contiguous and, unless empty, ending at the last index.
@@ -22,29 +25,33 @@ impl Log {
     pub fn new(
         floor_index: Index,
         floor_term: Term,
-        entries: impl Iterator<Item = (Term, u32)>,
+        floor_state: Digest,
+        entries: impl Iterator<Item = (Term, u32, Digest)>,
     ) -> Self {
         let mut log = Self {
             floor_index,
             floor_term,
+            floor_state,
             runs: VecDeque::new(),
             ends: VecDeque::new(),
+            states: VecDeque::new(),
             base: 0,
             buffer: VecDeque::new(),
             buffer_bytes: 0,
         };
-        for (term, size) in entries {
-            log.push_meta(term, u64::from(size));
+        for (term, size, state) in entries {
+            log.push_meta(term, u64::from(size), state);
         }
         log
     }
 
-    fn push_meta(&mut self, term: Term, size: u64) {
+    fn push_meta(&mut self, term: Term, size: u64, state: Digest) {
         if term != self.last_term() {
             self.runs
                 .push_back((self.last_index().saturating_add(1), term));
         }
         self.ends.push_back(self.total() + size);
+        self.states.push_back(state);
     }
 
     fn total(&self) -> u64 {
@@ -73,6 +80,18 @@ impl Log {
         } else {
             self.runs[after - 1].1
         })
+    }
+
+    /// The state after the entry at `index`.
+    pub fn state(&self, index: Index) -> Option<Digest> {
+        match index.checked_sub(self.floor_index)? {
+            0 => Some(self.floor_state),
+            nth => self.states.get(nth as usize - 1).copied(),
+        }
+    }
+
+    pub fn last_state(&self) -> Digest {
+        self.states.back().copied().unwrap_or(self.floor_state)
     }
 
     /// First index of the run of equal terms that `index` belongs to.
@@ -108,7 +127,7 @@ impl Log {
     pub fn append(&mut self, entry: Entry) {
         debug_assert_eq!(entry.index, self.last_index() + 1);
         let size = entry.size();
-        self.push_meta(entry.term, size as u64);
+        self.push_meta(entry.term, size as u64, entry.state);
         self.buffer_bytes += size;
         self.buffer.push_back(entry);
     }
@@ -117,6 +136,7 @@ impl Log {
     pub fn truncate_from(&mut self, index: Index) {
         debug_assert!(index > self.floor_index);
         self.ends.truncate((index - self.floor_index - 1) as usize);
+        self.states.truncate(self.ends.len());
         while self.runs.back().is_some_and(|run| run.0 >= index) {
             self.runs.pop_back();
         }
@@ -129,14 +149,18 @@ impl Log {
 
     /// Makes `index` the floor: its term stays known, entries up to it go.
     pub fn compact_to(&mut self, index: Index) {
-        let Some(term) = self.term(index) else { return };
+        let (Some(term), Some(state)) = (self.term(index), self.state(index)) else {
+            return;
+        };
         self.base = self.through(index);
         self.ends.drain(..(index - self.floor_index) as usize);
+        self.states.drain(..(index - self.floor_index) as usize);
         while self.runs.front().is_some_and(|run| run.0 <= index) {
             self.runs.pop_front();
         }
         self.floor_index = index;
         self.floor_term = term;
+        self.floor_state = state;
         while self
             .buffer
             .front()
@@ -149,14 +173,16 @@ impl Log {
     }
 
     /// Forgets every entry: the state at `index` came from a snapshot.
-    pub fn reset(&mut self, index: Index, term: Term) {
+    pub fn reset(&mut self, index: Index, term: Term, state: Digest) {
         self.base = self.total();
         self.ends.clear();
+        self.states.clear();
         self.runs.clear();
         self.buffer.clear();
         self.buffer_bytes = 0;
         self.floor_index = index;
         self.floor_term = term;
+        self.floor_state = state;
     }
 
     /// Lowest index whose payload is in memory.
@@ -218,18 +244,23 @@ mod tests {
     use super::*;
     use crate::entry::Payload;
 
+    fn state(index: Index) -> Digest {
+        Digest([index as u8; 16])
+    }
+
     fn entry(index: Index, term: Term, len: usize) -> Entry {
         Entry {
             index,
             term,
+            state: state(index),
             payload: Payload::Command(Bytes::from(vec![0; len])),
         }
     }
 
     fn log() -> Log {
-        let mut log = Log::new(0, 0, std::iter::empty());
+        let mut log = Log::new(0, 0, state(0), std::iter::empty());
         for (index, term) in [(1, 1), (2, 1), (3, 2), (4, 4), (5, 4)] {
-            log.append(entry(index, term, 76));
+            log.append(entry(index, term, 60));
         }
         log
     }
@@ -253,6 +284,12 @@ mod tests {
         assert_eq!(log.last_term(), 2);
         log.append(entry(4, 5, 0));
         assert_eq!(log.term(4), Some(5));
+        let states = (2..=5).map(|i| log.state(i));
+        assert_eq!(
+            states.collect::<Vec<_>>(),
+            [None, Some(state(3)), Some(state(4)), None]
+        );
+        assert_eq!(log.last_state(), state(4));
     }
 
     #[test]
@@ -271,14 +308,19 @@ mod tests {
 
     #[test]
     fn rebuilt_from_metadata_alone() {
-        let mut log = Log::new(10, 3, [(3, 100), (5, 100)].into_iter());
+        let mut log = Log::new(
+            10,
+            3,
+            state(10),
+            [(3, 100, state(11)), (5, 100, state(12))].into_iter(),
+        );
         assert_eq!(log.last_index(), 12);
         assert_eq!(log.term(11), Some(3));
         assert_eq!(log.term(12), Some(5));
         assert!(log.slice(11, 12, 1000).is_none());
         log.append(entry(13, 5, 0));
         assert_eq!(log.slice(13, 13, 1000).unwrap().len(), 1);
-        log.reset(40, 6);
+        log.reset(40, 6, state(40));
         assert_eq!(
             (log.last_index(), log.last_term(), log.bytes_after(0)),
             (40, 6, 0)

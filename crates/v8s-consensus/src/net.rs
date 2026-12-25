@@ -34,7 +34,7 @@ use crate::wire::{Reader, WireError, Writer, crc32c};
 pub const DEFAULT_PORT: u16 = 6444;
 
 const MAGIC: u32 = 0x7238_7376;
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const HELLO_BYTES: usize = 512;
 const MAX_ADDRESS: usize = 255;
 
@@ -356,7 +356,7 @@ fn decode_change(frame: Bytes) -> Result<Change, WireError> {
     Ok(change)
 }
 
-const REJECTED: [Rejected; 11] = [
+const REJECTED: [Rejected; 12] = [
     Rejected::Busy,
     Rejected::TooLarge,
     Rejected::Transferring,
@@ -368,6 +368,7 @@ const REJECTED: [Rejected; 11] = [
     Rejected::NotCaughtUp,
     Rejected::IsLeader,
     Rejected::NotVoter,
+    Rejected::Removed,
 ];
 
 fn encode_reply(reply: &Reply) -> Vec<u8> {

@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use crate::core::{
     Change, Config, Effect, Leadership, Load, Raft, RecoverError, Recovered, Rejected, Save, Status,
 };
-use crate::entry::{Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta, Term};
+use crate::entry::{Digest, Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta, Term};
 use crate::machine::{InstallError, MachineError, SnapshotSink, SnapshotSource, StateMachine};
 use crate::message::Message;
 use crate::storage::{LogStore, StorageError};
@@ -152,6 +152,7 @@ type ReadReply = oneshot::Sender<Result<Index, ReadError>>;
 
 enum Input {
     Propose {
+        term: Term,
         data: Bytes,
         reply: oneshot::Sender<Result<Index, ProposeError>>,
     },
@@ -257,6 +258,7 @@ enum MachineJob {
     },
     SnapshotInstall {
         index: Index,
+        state: Digest,
     },
     Sync,
     Export {
@@ -288,36 +290,6 @@ pub struct Failure {
     pub why: String,
 }
 
-/// Shows `judge` every command `log` holds, in order, until it objects.
-/// `applied` is the index the state stands at.
-pub fn check(
-    log: &mut dyn LogStore,
-    recovered: &Recovered,
-    applied: Index,
-    judge: &mut dyn FnMut(Index, &Bytes) -> Result<(), MachineError>,
-) -> Result<(), StartError> {
-    const PIECE: usize = 1 << 20;
-    // An image took the place of the state, and of the whole log with it.
-    if (recovered.intent.as_ref()).is_some_and(|image| image.index == applied) {
-        return Ok(());
-    }
-    let last = recovered.floor.index + recovered.entries.len() as u64;
-    let mut next = recovered.floor.index + 1;
-    while next <= last {
-        let entries = log.read(next, last, PIECE)?;
-        let Some(end) = entries.last().map(|entry| entry.index) else {
-            return Err(StorageError::Engine("the log ends early".into()).into());
-        };
-        for entry in &entries {
-            if let Payload::Command(command) = &entry.payload {
-                judge(entry.index, command)?;
-            }
-        }
-        next = end + 1;
-    }
-    Ok(())
-}
-
 /// A running consensus member. Clones share it.
 #[derive(Clone)]
 pub struct Node {
@@ -340,19 +312,7 @@ impl Node {
     ) -> Result<Self, StartError> {
         let (done_tx, done_rx) = mpsc::channel(64);
         let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<LogJob>(options.worker_queue.max(1));
-        let applied = machine.durable().await?;
-        let opened = tokio::task::spawn_blocking(move || {
-            let recovered = log.load()?;
-            check(log.as_mut(), &recovered, applied, &mut |index, command| {
-                machine.check(index, command)
-            })?;
-            Ok::<_, StartError>((log, machine, recovered))
-        });
-        let (log, machine, recovered) = opened
-            .await
-            .map_err(|_| StorageError::Engine("log storage stopped".into()))??;
-        let id = options.core.id;
-        let raft = Raft::new(options.core.clone(), recovered, applied, 0)?;
+        let (loaded_tx, loaded_rx) = oneshot::channel();
         let log_done = done_tx.clone();
         let (log_alive, log_ended) = oneshot::channel::<()>();
         std::thread::Builder::new()
@@ -360,9 +320,16 @@ impl Node {
             .spawn(move || {
                 // Dropped when the thread ends, however it ends.
                 let _alive = log_alive;
+                let _ = loaded_tx.send(log.load());
                 log_thread(log, &log_rx, &log_done);
             })
             .map_err(StartError::Thread)?;
+        let recovered: Recovered = loaded_rx
+            .await
+            .map_err(|_| StorageError::Engine("log storage stopped".into()))??;
+        let (applied, state) = machine.durable().await?;
+        let id = options.core.id;
+        let raft = Raft::new(options.core.clone(), recovered, (applied, state), 0)?;
         let (machine_tx, machine_rx) = mpsc::channel(options.worker_queue.max(1));
         let applying = tokio::spawn(machine_task(machine, machine_rx, done_tx));
         let (input_tx, input_rx) = mpsc::channel(options.queue);
@@ -394,6 +361,7 @@ impl Node {
             log_backlog: VecDeque::new(),
             machine_backlog: VecDeque::new(),
             refused_snapshot: 0,
+            foreign: None,
         };
         let driving = tokio::spawn(driver.run(input_rx, done_rx));
         // The three run for as long as the member does. Whichever ends
@@ -455,11 +423,13 @@ impl Node {
     }
 
     /// Replicates `command` and returns its log index once it is committed
-    /// and applied on this server.
-    pub async fn propose(&self, command: Bytes) -> Result<Index, ProposeError> {
+    /// and applied on this server. `term` is that of the
+    /// [`leadership`](Self::leadership) under which the command was made.
+    pub async fn propose(&self, term: Term, command: Bytes) -> Result<Index, ProposeError> {
         let (reply, result) = oneshot::channel();
         self.input
             .try_send(Input::Propose {
+                term,
                 data: command,
                 reply,
             })
@@ -648,7 +618,7 @@ async fn machine_task<M: StateMachine>(
                         Payload::Command(data) => Some(data),
                         Payload::Noop | Payload::Membership(_) => None,
                     };
-                    result = machine.apply(entry.index, command).await;
+                    result = machine.apply(entry.index, entry.state, command).await;
                     if result.is_err() {
                         break;
                     }
@@ -695,9 +665,9 @@ async fn machine_task<M: StateMachine>(
                 });
                 Done::SnapshotWritten { result }
             }
-            MachineJob::SnapshotInstall { index } => {
+            MachineJob::SnapshotInstall { index, state } => {
                 let result = match sink.take() {
-                    Some(image) => machine.install(index, image).await,
+                    Some(image) => machine.install(index, state, image).await,
                     None => Err(InstallError::Image(MachineError::new("nothing is staged"))),
                 };
                 Done::SnapshotInstalled { index, result }
@@ -753,6 +723,7 @@ struct Driver<T> {
     log_backlog: VecDeque<LogJob>,
     machine_backlog: VecDeque<MachineJob>,
     refused_snapshot: u64,
+    foreign: Option<NodeId>,
 }
 
 impl<T: Transport> Driver<T> {
@@ -820,6 +791,17 @@ impl<T: Transport> Driver<T> {
                  takes, or than the leader said it was"
             );
         }
+        let foreign = self.raft.foreign();
+        if let Some((leader, index)) = foreign.filter(|(leader, _)| self.foreign != Some(*leader)) {
+            tracing::error!(
+                node = self.options.core.id,
+                index,
+                "this server does not follow the leader {leader:016x}: the two hold different \
+                 states, and one of them lacks objects. Keep both data directories, look at the \
+                 objects on each server, and go on from the one that has them"
+            );
+        }
+        self.foreign = foreign.map(|(leader, _)| leader);
     }
 
     /// Whether a worker has not taken everything it was given. A slow disk
@@ -917,7 +899,10 @@ impl<T: Transport> Driver<T> {
                 machine(MachineJob::SnapshotWrite { offset, data });
             }
             Effect::SnapshotInstall(meta) => {
-                machine(MachineJob::SnapshotInstall { index: meta.index });
+                machine(MachineJob::SnapshotInstall {
+                    index: meta.index,
+                    state: meta.state,
+                });
             }
             Effect::ReadReady { id, index } => {
                 if let Some((_, _, waiters)) = self.read_inflight.take_if(|read| read.0 == id) {
@@ -998,19 +983,12 @@ impl<T: Transport> Driver<T> {
     fn on_input(&mut self, input: Input, out: &mut Vec<Effect>) {
         let now = self.now();
         match input {
-            Input::Propose { data, reply } => {
+            Input::Propose { term, data, reply } => {
                 if self.waiters.len() >= self.options.max_waiters {
                     let _ = reply.send(Err(ProposeError::Busy));
                     return;
                 }
-                // Whoever proposes built the command on this server's state,
-                // which is complete only once the leader is ready.
-                let leadership = self.raft.leadership();
-                if leadership.leader == Some(self.options.core.id) && !leadership.is_leader {
-                    let _ = reply.send(Err(ProposeError::NotLeader { leader: None }));
-                    return;
-                }
-                match self.raft.propose(now, data, out) {
+                match self.raft.propose(now, term, data, out) {
                     Ok((index, term)) => {
                         self.waiters.insert(index, (term, Waiter::Propose(reply)));
                     }
@@ -1019,6 +997,7 @@ impl<T: Transport> Driver<T> {
                             Rejected::Busy => ProposeError::Busy,
                             Rejected::TooLarge => ProposeError::TooLarge,
                             Rejected::Failed => ProposeError::Unhealthy,
+                            Rejected::NotReady => ProposeError::Lost,
                             _ => ProposeError::NotLeader {
                                 leader: self.leader_hint(),
                             },
@@ -1193,6 +1172,9 @@ impl<T: Transport> Driver<T> {
                     }
                 }
                 self.raft.snapshot_installed(now, result.is_ok(), out);
+                if matches!(result, Err(InstallError::Foreign(_))) {
+                    self.raft.foreign_image();
+                }
                 self.release_reads();
             }
             Done::Synced { result } => {

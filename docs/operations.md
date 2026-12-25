@@ -12,8 +12,10 @@ switch to the new configuration.
   servers keep a majority while one restarts. The chaos scenario
   `rolling-restart --next-binary` (`docs/testing.md`) does this between two
   binaries.
-- Upgrade every server that is a member before another one joins: a new server refuses to begin with the log alone, which
-  a leader of an older version may send it instead of the state, and does not become a voter until the leader is upgraded.
+- The servers of a replicated control plane speak one version of their protocol and write one version of their log. Between
+  binaries that differ in either there is no upgrade in place and no mixed operation, see
+  [Another version of the log](#another-version-of-the-log). A server that runs alone, without `consensus.redb` in its
+  data directory, is upgraded in place.
 - Then restart the agents.
 - Supported while versions are mixed: servers of two neighbouring minor
   versions, for the time of the rolling restart; agents at the servers' minor
@@ -62,16 +64,40 @@ What a restart does:
   Node is `Ready=False` and the condition's message carries the reason the read
   failed; it tries again every 5 s.
 
+### Another version of the log
+
+A server that finds the log of another version in its data directory says so, changes nothing there and ends. The way
+over is a snapshot. Every step keeps the old data directories.
+
+1. With the old version, ask each server by itself for objects you know (`kubectl --server=https://<server>:6443 get
+   deployments,secrets -A`). On one that has them all, run `vibernetes snapshot save <file>`, and copy its keys as in
+   [Backup and restore](#backup-and-restore).
+2. Stop every server. Restore the snapshot with the new version in an empty data directory, as a replicated control plane,
+   and start that server.
+3. Look at the same objects again. Only when they are all there, join the other servers, each from an empty data directory.
+   Move the old directories aside and delete them when the control plane has all its servers.
+
 ## A server that does not hold the state
 
-A control-plane server whose state lacks what its log goes on from ends, and ends again at every start, with an error
-that begins `this server does not hold the state that its log goes on from` and exit code 2, so that systemd leaves it
-stopped. It votes for nobody, never leads and serves nothing.
+The state has a name, picked at random when a control plane is founded or restored, that changes with every write and
+reaches another server only together with the state. The servers compare it: a follower with its leader before it confirms
+anything, a voter with the candidate, and a server at start with its own log. Nothing is written on top of a state
+that differs, and the server that holds one keeps it. It shows in one of two ways:
 
-- While the others serve: `vibernetes member list` on one of them shows its id, `vibernetes member remove <id>` removes
-  it, and it joins again from an empty data directory.
-- When too few are left to agree on anything: make the server that holds the state a control plane of its own, as in the
-  next section. `member reset` refuses on a server that lacks it.
+- A server does not start: `this server does not hold the state that its log goes on from`, exit code 2, so that
+  systemd leaves it stopped.
+- A server runs and does not follow the leader: `the two hold different states` in its log, with the id of the leader.
+  It confirms nothing to it and serves nothing. The others go on while they are a majority.
+
+Neither says which of the two lacks objects. Keep the data directory of every server until that is known:
+
+1. Ask the servers that serve for objects you know, and for some from long ago:
+   `kubectl --server=https://<server>:6443 get deployments,secrets -A`.
+2. If they have them all, the other server is the one that lacks state: `vibernetes member list` on one that serves shows
+   its id, `vibernetes member remove <id>` removes it, and it joins again from an empty data directory. Move its old one
+   aside and delete it once it has joined.
+3. If they lack some, the server that does not follow holds them. Stop the others, and make that one a control plane of
+   its own, as in the next section. `member reset` refuses on a server whose state is not the one of its log.
 
 ## Most servers lost
 
@@ -86,9 +112,10 @@ it holds.
 3. `vibernetes member reset --data-dir=<dir>` prints the servers that stop being members and what is lost, and changes
    nothing. `vibernetes member reset --confirm --data-dir=<dir>` does it. It refuses while the server runs, and on a
    server that was removed, had not caught up, was in the middle of taking over the leader's state, or does not hold the
-   state its log goes on from.
+   state its log goes on from. Two servers whose states differ are told apart by looking at the objects, see the section
+   before: the higher log entry says nothing about that.
 4. Start the server. It is the only member; it serves, and nodes and clients go on with the certificates they have.
-5. Empty the data directory of every other server, also of survivors, and join each anew with a token of its own
+5. Look at the objects. When they are there, move the data directory of every other server aside, also of survivors, and join each anew with a token of its own
    ([install.md § Three control-plane servers](install.md#three-control-plane-servers)).
 
 What is lost: writes the lost servers acknowledged that this server had not received yet. What becomes final: writes at

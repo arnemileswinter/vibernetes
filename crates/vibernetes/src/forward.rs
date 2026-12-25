@@ -329,8 +329,8 @@ mod tests {
 
     use v8s_consensus::core::{Change, Config as CoreConfig};
     use v8s_consensus::{
-        KeyPin, Member, Membership, Message, NodeId, Options, Reply, SnapshotMeta, Transport,
-        TransportError,
+        Digest, KeyPin, Member, Membership, Message, NodeId, Options, Reply, SnapshotMeta,
+        Transport, TransportError,
     };
 
     use super::*;
@@ -440,8 +440,11 @@ mod tests {
         let log = v8s_consensus::Memory::new(SnapshotMeta {
             index: 0,
             term: 0,
+            state: Digest::default(),
+            origin: Digest::default(),
             membership: Membership {
                 members: members.collect(),
+                ..Membership::default()
             },
         });
         let (sink, proposals) = crate::replica::sink();

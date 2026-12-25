@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 
-use crate::Revision;
+use crate::{Position, Revision};
 
 pub use self::redb::Redb;
 
@@ -33,7 +33,7 @@ pub struct Batch {
     pub ceiling: Option<Revision>,
     /// Position in the replicated log that the state corresponds to after
     /// this batch.
-    pub position: Option<u64>,
+    pub position: Option<Position>,
     /// The batch need not survive power loss by itself: a log elsewhere
     /// holds it. It still applies atomically, and a later durable batch or
     /// [`Backend::sync`] makes it durable together with all before it.
@@ -57,12 +57,12 @@ pub trait Backend: Send + 'static {
     fn replace(
         &mut self,
         ceiling: Revision,
-        position: u64,
+        position: Position,
         next: &mut dyn FnMut() -> Result<Option<Record>, BackendError>,
     ) -> Result<(), BackendError>;
 
     /// The log position stored with the last batch that carried one.
-    fn position(&mut self) -> Result<u64, BackendError>;
+    fn position(&mut self) -> Result<Position, BackendError>;
 
     /// Makes every relaxed batch applied so far durable.
     fn sync(&mut self) -> Result<(), BackendError>;
@@ -87,7 +87,7 @@ pub struct Memory(Arc<Mutex<MemoryState>>);
 struct MemoryState {
     records: BTreeMap<Bytes, Record>,
     ceiling: Revision,
-    position: u64,
+    position: Position,
 }
 
 impl Memory {
@@ -123,7 +123,7 @@ impl Backend for Memory {
     fn replace(
         &mut self,
         ceiling: Revision,
-        position: u64,
+        position: Position,
         next: &mut dyn FnMut() -> Result<Option<Record>, BackendError>,
     ) -> Result<(), BackendError> {
         let mut records = BTreeMap::new();
@@ -138,7 +138,7 @@ impl Backend for Memory {
         Ok(())
     }
 
-    fn position(&mut self) -> Result<u64, BackendError> {
+    fn position(&mut self) -> Result<Position, BackendError> {
         Ok(self
             .0
             .lock()

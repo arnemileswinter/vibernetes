@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use v8s_consensus::core::{Change, Config, Recovered, Save};
 use v8s_consensus::{
-    Entry, Identity, Index, InstallError, LogStore, MachineError, Member, Membership, Memory,
-    Message, Node, NodeId, Options, Reply, SnapshotMeta, SnapshotSink, SnapshotSource,
-    StateMachine, StorageError, Transport, TransportError,
+    Digest, Entry, Identity, Index, InstallError, LogStore, MachineError, Member, Membership,
+    Memory, Message, Node, NodeId, Options, Reply, SnapshotMeta, SnapshotSink, SnapshotSource,
+    StateMachine, StorageError, Term, Transport, TransportError,
 };
 
 #[derive(Default)]
@@ -110,11 +110,16 @@ impl StateMachine for Blob {
     type Source = Stream;
     type Sink = Count;
 
-    async fn durable(&mut self) -> Result<Index, MachineError> {
-        Ok(self.applied)
+    async fn durable(&mut self) -> Result<(Index, Digest), MachineError> {
+        Ok((self.applied, Digest::default()))
     }
 
-    async fn apply(&mut self, index: Index, _: Option<Bytes>) -> Result<(), MachineError> {
+    async fn apply(
+        &mut self,
+        index: Index,
+        _: Digest,
+        _: Option<Bytes>,
+    ) -> Result<(), MachineError> {
         self.applied = index;
         Ok(())
     }
@@ -131,10 +136,14 @@ impl StateMachine for Blob {
         Ok(Count(self.received.clone()))
     }
 
-    async fn install(&mut self, index: Index, _: Count) -> Result<(), InstallError> {
+    async fn install(&mut self, index: Index, _: Digest, _: Count) -> Result<(), InstallError> {
         self.applied = index;
         Ok(())
     }
+}
+
+fn term(node: &Node) -> Term {
+    node.leadership().borrow().term
 }
 
 fn rss_kib(field: &str) -> u64 {
@@ -162,6 +171,7 @@ fn members(count: u64) -> Membership {
                 )
             })
             .collect(),
+        ..Membership::default()
     }
 }
 
@@ -182,6 +192,8 @@ async fn cluster(count: u64, sync: Duration) -> Cluster {
         let floor = SnapshotMeta {
             index: 0,
             term: 0,
+            state: Digest::default(),
+            origin: Digest::default(),
             membership: members(count),
         };
         let log = Slow {
@@ -224,7 +236,10 @@ async fn latency(count: u64, sync: Duration, rate: u64) {
         let leader = leader.clone();
         pending.push(tokio::spawn(async move {
             let asked = Instant::now();
-            leader.propose(Bytes::from(vec![0; 1024])).await.unwrap();
+            leader
+                .propose(term(&leader), Bytes::from(vec![0; 1024]))
+                .await
+                .unwrap();
             asked.elapsed()
         }));
     }
@@ -251,7 +266,10 @@ async fn memory() {
     let baseline = rss_kib("VmRSS:");
     let cluster = cluster(3, Duration::from_millis(1)).await;
     let leader = find_leader(&cluster.nodes).await;
-    leader.propose(Bytes::from_static(b"warm")).await.unwrap();
+    leader
+        .propose(term(&leader), Bytes::from_static(b"warm"))
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_secs(10)).await;
     let idle = rss_kib("VmRSS:");
     println!(
@@ -269,6 +287,8 @@ async fn memory() {
     let mut log = Memory::new(SnapshotMeta {
         index: 0,
         term: 0,
+        state: Digest::default(),
+        origin: Digest::default(),
         membership: members(1),
     });
     let first = Blob {
@@ -291,7 +311,9 @@ async fn memory() {
     hub.0.lock().unwrap().insert(1, node.clone());
     find_leader(std::slice::from_ref(&node)).await;
     for _ in 0..200 {
-        node.propose(Bytes::from(vec![0; 1024])).await.unwrap();
+        node.propose(term(&node), Bytes::from(vec![0; 1024]))
+            .await
+            .unwrap();
     }
     while log.load().unwrap().floor.index == 0 {
         tokio::time::sleep(Duration::from_millis(100)).await;

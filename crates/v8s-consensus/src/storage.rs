@@ -53,8 +53,10 @@ pub enum StorageError {
     State,
     #[error(
         "the log is in format {found}, written by another version of vibernetes; this one reads \
-         format {supported} and nothing else. Its data is not carried over: restore a snapshot \
-         taken with this version, or join with an empty data directory"
+         format {supported} and nothing else. Keep this directory. With the version that wrote it, \
+         look at the objects on each server and save a snapshot on one that has them all; with this \
+         version, restore that in an empty directory, look at the objects again, and only then \
+         join the other servers from empty directories"
     )]
     Format { found: u8, supported: u8 },
 }
@@ -115,7 +117,7 @@ impl LogStore for Memory {
             entries: state
                 .entries
                 .values()
-                .map(|e| (e.term, u32::try_from(e.size()).unwrap_or(u32::MAX)))
+                .map(|e| (e.term, u32::try_from(e.size()).unwrap_or(u32::MAX), e.state))
                 .collect(),
             memberships: state
                 .entries

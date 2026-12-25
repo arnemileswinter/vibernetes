@@ -22,7 +22,7 @@ use v8s_crypto::{ct, digest};
 use v8s_store::{Expect, Op, Range, SealError, Sealer, Store, TxnError};
 
 use self::config::{Entry, LocalKey, Provider, Scope};
-use self::kms::{KmsError, Plugin, Wrapped};
+use self::kms::{KmsError, MAX_OPENED, Plugin, Wrapped};
 use crate::registry::{Catalog, StorageClass};
 
 pub use self::config::ConfigError;
@@ -39,6 +39,9 @@ const PLUGIN_POLL: Duration = Duration::from_millis(100);
 /// They unwrap them at once: an outage of the service after a change of leader then keeps
 /// nobody from going on.
 pub(crate) const DATA_KEYS: &str = "vibernetes/kms/";
+/// Of the keys told, how many of the newest are unwrapped. The rest of what a plugin keeps
+/// is for those that values are read with.
+const MAX_LEARNED: usize = MAX_OPENED / 2;
 const DATA_KEY_TTL: Duration = Duration::from_secs(3 * 60 * 60);
 const DATA_KEYS_TOLD_AGAIN: Duration = Duration::from_secs(60 * 60);
 /// Reservations of node ports: no resource, so no migration would ever seal them anew.
@@ -509,7 +512,9 @@ async fn learn(store: &Store, rules: &Arc<Rules>) -> Result<(), String> {
         prefix: DATA_KEYS.as_bytes(),
         ..Range::default()
     });
-    let told = told.map_err(|error| error.to_string())?.items;
+    let mut told = told.map_err(|error| error.to_string())?.items;
+    told.sort_unstable_by_key(|item| std::cmp::Reverse(item.value.mod_revision));
+    told.truncate(MAX_LEARNED);
     let rules = Arc::clone(rules);
     // One that cannot be unwrapped keeps none of the others back.
     let learned = tokio::task::spawn_blocking(move || {

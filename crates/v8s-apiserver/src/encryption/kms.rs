@@ -34,7 +34,7 @@ const MAX_KEY_ID: usize = 1 << 10;
 const MAX_WRAPPED_KEY: usize = 1 << 10;
 const MAX_ANNOTATIONS: usize = 32 << 10;
 /// Unwrapped keys kept. A server makes one at every start and for every key of the service.
-const MAX_OPENED: usize = 1024;
+pub(super) const MAX_OPENED: usize = 1024;
 const MAX_WAITING: usize = 16;
 
 /// The messages of `k8s.io/kms/apis/v2`.
@@ -151,7 +151,8 @@ pub(super) struct Plugin {
     settings: PluginSettings,
     calls: mpsc::Sender<Call>,
     state: Arc<Mutex<State>>,
-    opened: Mutex<HashMap<Vec<u8>, Arc<DataKey>>>,
+    /// Unwrapped keys, and when they were.
+    opened: Mutex<HashMap<Vec<u8>, (Instant, Arc<DataKey>)>>,
 }
 
 impl Plugin {
@@ -278,23 +279,24 @@ impl Plugin {
         }
         let carried = wrapped_key(envelope)?;
         let known = lock(&self.opened).get(carried).cloned();
-        let key = match known {
-            Some(key) => key,
-            None => {
-                let secret = self.unwrap(wrapped)?;
-                self.keep(carried, &secret)?
-            }
-        };
-        Ok(key.open(path, envelope)?)
+        if let Some(Ok(plaintext)) = known.map(|(_, key)| key.open(path, envelope)) {
+            return Ok(plaintext);
+        }
+        // A value is given up only over a key the plugin has just handed out.
+        let secret = self.unwrap(wrapped)?;
+        Ok(self.keep(carried, &secret)?.open(path, envelope)?)
     }
 
     fn keep(&self, carried: &[u8], secret: &[u8]) -> Result<Arc<DataKey>, SealError> {
         let key = Arc::new(DataKey::new(secret, carried.to_vec())?);
         let mut opened = lock(&self.opened);
-        if opened.len() >= MAX_OPENED {
-            opened.clear();
+        if opened.len() >= MAX_OPENED && !opened.contains_key(carried) {
+            let oldest = opened.iter().min_by_key(|(_, (since, _))| *since);
+            if let Some(oldest) = oldest.map(|(carried, _)| carried.clone()) {
+                opened.remove(&oldest);
+            }
         }
-        opened.insert(carried.to_vec(), Arc::clone(&key));
+        opened.insert(carried.to_vec(), (Instant::now(), Arc::clone(&key)));
         Ok(key)
     }
 
@@ -805,6 +807,32 @@ mod tests {
         ));
         let _back = Fake::start(&at);
         assert_eq!(open(&fourth, b"p", &sealed).unwrap(), b"value");
+    }
+
+    #[test]
+    fn a_kept_key_that_does_not_fit_is_asked_for_again() {
+        let fake = Fake::start(&socket("kept"));
+        let sealed = plugin(&fake).seal(b"p", b"value").unwrap();
+        let other = plugin(&fake);
+        other.keep(wrapped_key(&sealed).unwrap(), &[7; 32]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(open(&other, b"p", &sealed).unwrap(), b"value");
+        }
+        assert_eq!(fake.count("Decrypt"), 1);
+    }
+
+    #[test]
+    fn the_oldest_key_makes_room() {
+        let fake = Fake::start(&socket("room"));
+        let plugin = plugin(&fake);
+        for key in 0..=MAX_OPENED {
+            plugin.keep(&key.to_be_bytes(), &[7; 32]).unwrap();
+            std::thread::sleep(Duration::from_micros(1));
+        }
+        let opened = lock(&plugin.opened);
+        assert_eq!(opened.len(), MAX_OPENED);
+        assert!(!opened.contains_key(&0usize.to_be_bytes()[..]));
+        assert!(opened.contains_key(&1usize.to_be_bytes()[..]));
     }
 
     #[test]

@@ -177,7 +177,9 @@ Every server saves a snapshot by itself:
 - only if the disk has room for a file as large as `store.redb` and 256 MiB
   beside it: on a full disk the store cannot grow and the server ends. A
   finished snapshot is never removed to make that room. `snapshot save` to the
-  disk of the data directory is held to the same. A save that fails leaves
+  disk of the data directory is held to the same. Subvolumes of btrfs and
+  datasets of ZFS count as disks of their own although they share the room, so
+  a `snapshot save` from one to another is not checked. A save that fails leaves
   nothing; what a killed one left (`*.<16 hex digits>.partial`) goes before the
   next save and at the next start.
 - on every server of a replicated control plane, each into its own directory.

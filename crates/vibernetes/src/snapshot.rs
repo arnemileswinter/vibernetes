@@ -25,7 +25,7 @@ restore makes the state in <file> that of a data directory that has none yet
 and holds the sealing.key and pki/ of the cluster the backup is from. Start
 `vibernetes server` on it afterwards.
 
-  --data-dir=<dir>      state directory (default: the working directory)
+  --data-dir=<dir>      state directory (default /var/lib/vibernetes)
   --cluster-init        restore as the first server of a replicated control
                         plane; the others join it anew with empty directories
   --node-ip=<ip>        with --cluster-init: address the other servers reach
@@ -42,7 +42,7 @@ struct Options {
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Options, Error> {
     let mut options = Options {
-        data_dir: PathBuf::from("."),
+        data_dir: PathBuf::from(flags::DATA_DIR),
         cluster_init: false,
         node_ip: Ipv4Addr::LOCALHOST.into(),
         cluster_port: v8s_consensus::net::DEFAULT_PORT,

@@ -80,7 +80,7 @@ impl std::str::FromStr for NodePorts {
 const USAGE: &str = "\
 usage: vibernetes server [flags]
 
-  --data-dir=<dir>                  state directory (default: the working directory)
+  --data-dir=<dir>                  state directory (default /var/lib/vibernetes)
   --bind-address=<ip>               address to listen on (default 0.0.0.0)
   --secure-port=<port>              port to listen on (default 6443)
   --node-ip=<ip>                    address of this machine in the cluster
@@ -144,7 +144,7 @@ struct Options {
 impl Options {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, FlagError> {
         let mut options = Self {
-            data_dir: PathBuf::from("."),
+            data_dir: PathBuf::from(flags::DATA_DIR),
             bind_address: Ipv4Addr::UNSPECIFIED.into(),
             secure_port: 6443,
             node_ip: None,
@@ -729,7 +729,7 @@ mod tests {
         let defaults = parse(&[]).unwrap();
         assert_eq!(defaults.secure_port, 6443);
         assert_eq!(defaults.bind_address, IpAddr::from(Ipv4Addr::UNSPECIFIED));
-        assert_eq!(defaults.data_dir, PathBuf::from("."));
+        assert_eq!(defaults.data_dir, PathBuf::from("/var/lib/vibernetes"));
         assert_eq!(defaults.advertised(), IpAddr::from(Ipv4Addr::LOCALHOST));
         let service_ip = defaults.service_cidr().unwrap().nth(1);
         assert_eq!(service_ip, Some(IpAddr::from([10, 43, 0, 1])));

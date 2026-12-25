@@ -20,7 +20,7 @@ remove takes a server out of the control plane for good, so that one that is
 gone no longer counts for the majority. Its data directory must not be
 started again; a replacement joins with an empty one.
 
-  --data-dir=<dir>  state directory (default: the working directory)";
+  --data-dir=<dir>  state directory (default /var/lib/vibernetes)";
 
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     let usage = |e: Error| -> Error { format!("{e}\n{USAGE}").into() };
@@ -36,7 +36,7 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
         }
         Some(other) => return Err(usage(format!("unknown command {other:?}").into())),
     };
-    let mut dir = PathBuf::from(".");
+    let mut dir = PathBuf::from(flags::DATA_DIR);
     flags::parse(args, |flag| {
         match flag.name() {
             "data-dir" => dir = flag.value()?.into(),

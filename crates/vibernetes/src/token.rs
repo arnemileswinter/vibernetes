@@ -36,7 +36,7 @@ usage: vibernetes token <command> [flags]
   ca-hash --ca-file=<file>   print the hash of a certificate authority
 
   --kubeconfig=<file>        administrator identity (default: $KUBECONFIG, then
-                             admin.kubeconfig in the working directory)";
+                             /var/lib/vibernetes/admin.kubeconfig)";
 
 const NAMESPACE: &str = "kube-system";
 const SECRET_TYPE: &str = "bootstrap.kubernetes.io/token";
@@ -146,7 +146,7 @@ impl std::str::FromStr for Ttl {
 fn admin(kubeconfig: Option<PathBuf>) -> Result<HttpClient, Error> {
     let path = kubeconfig
         .or_else(|| std::env::var_os("KUBECONFIG").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("admin.kubeconfig"));
+        .unwrap_or_else(|| Path::new(crate::flags::DATA_DIR).join("admin.kubeconfig"));
     Ok(HttpClient::new(load_kubeconfig(&path, None)?)?)
 }
 

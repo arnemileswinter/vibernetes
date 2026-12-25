@@ -26,7 +26,7 @@ usage: vibernetes agent [flags]
                              of its hash
   --node-name=<name>         name of the node (default: the host name)
   --node-ip=<ip>             address of this machine in the cluster; repeatable
-  --root-dir=<dir>           state directory (default: the working directory)
+  --data-dir=<dir>           state directory (default /var/lib/vibernetes)
   --cri-socket=<path>        socket of the container runtime
                              (default /run/containerd/containerd.sock)
   --cluster-cidr=<cidr>      addresses of Pods in the cluster (default 10.42.0.0/16);
@@ -52,7 +52,7 @@ struct Options {
     ca_file: Option<PathBuf>,
     node_name: Option<String>,
     node_ips: Vec<IpAddr>,
-    root_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
     cri_socket: Option<PathBuf>,
     cluster_cidrs: Vec<Cidr>,
     wireguard_port: Option<u16>,
@@ -75,7 +75,7 @@ impl Options {
                 "ca-file" => options.ca_file = Some(flag.value()?.into()),
                 "node-name" => options.node_name = Some(flag.value()?),
                 "node-ip" => options.node_ips.push(flag.parse()?),
-                "root-dir" => options.root_dir = Some(flag.value()?.into()),
+                "data-dir" => options.data_dir = Some(flag.value()?.into()),
                 "cri-socket" => options.cri_socket = Some(flag.value()?.into()),
                 "cluster-cidr" => options.cluster_cidrs.push(flag.parse()?),
                 "wireguard-port" => options.wireguard_port = Some(flag.parse()?),
@@ -147,9 +147,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
         Some(name) => name.clone(),
         None => node::host_name()?,
     };
-    let root_dir = match &options.root_dir {
+    let root_dir = match &options.data_dir {
         Some(dir) => dir.clone(),
-        None => std::env::current_dir()?,
+        None => PathBuf::from(flags::DATA_DIR),
     };
     let root_dir = std::path::absolute(&root_dir)?;
 

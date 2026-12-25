@@ -4,6 +4,10 @@ use std::str::FromStr;
 
 use thiserror::Error;
 
+/// Where every command keeps and looks for the state of this machine, unless `--data-dir`
+/// names another place.
+pub const DATA_DIR: &str = "/var/lib/vibernetes";
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FlagError {
     #[error("unexpected argument {0:?}")]

@@ -1219,7 +1219,7 @@ pub async fn run(settings: Settings, mut leading: watch::Receiver<bool>) -> Resu
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use v8s_apiserver::registry::ServiceNetwork;
+    use v8s_apiserver::registry::{ServiceNetwork, UserInfo};
 
     use super::*;
 
@@ -1248,7 +1248,7 @@ mod tests {
     fn certificate_controller_may(registry: &Registry, verb: &str, signer: &str) -> bool {
         use v8s_apiserver::authz::{Attributes, Authorizer};
 
-        let user = v8s_apiserver::registry::UserInfo {
+        let user = UserInfo {
             name: format!("system:serviceaccount:{ACCOUNT_NAMESPACE}:certificate-controller"),
             groups: vec![
                 "system:serviceaccounts".to_owned(),
@@ -1658,6 +1658,209 @@ mod tests {
             Vec::new(),
             "requests the default policy refuses"
         );
+    }
+
+    const NODE_CLIENT: &str = "kubernetes.io/kube-apiserver-client-kubelet";
+    const NODE_SERVING: &str = "kubernetes.io/kubelet-serving";
+
+    fn bootstrapper() -> UserInfo {
+        UserInfo {
+            name: "system:bootstrap:abcdef".to_owned(),
+            groups: vec![
+                "system:bootstrappers".to_owned(),
+                "system:authenticated".to_owned(),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Asks for a certificate that says its holder is `node`; the certificate, or the
+    /// reason there is none.
+    async fn certified(
+        registry: &Registry,
+        user: UserInfo,
+        (request, signer): (&str, &str),
+        node: &str,
+        key: &v8s_crypto::key::PrivateKey,
+    ) -> Result<Vec<u8>, String> {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        use v8s_crypto::cert::{LeafSpec, Usage};
+
+        let serves = signer == NODE_SERVING;
+        let names = [node.to_owned()];
+        let spec = LeafSpec {
+            common_name: &format!("system:node:{node}"),
+            organization: Some("system:nodes"),
+            usage: if serves { Usage::Server } else { Usage::Client },
+            dns_names: if serves { &names } else { &[] },
+            ip_addresses: &[],
+        };
+        let der = STANDARD.encode(v8s_crypto::csr::create(&spec, key).unwrap());
+        let lines: Vec<String> = der
+            .as_bytes()
+            .chunks(64)
+            .map(|line| String::from_utf8_lossy(line).into_owned())
+            .collect();
+        let pem = format!(
+            "-----BEGIN CERTIFICATE REQUEST-----\n{}\n-----END CERTIFICATE REQUEST-----\n",
+            lines.join("\n")
+        );
+        let usage = if serves { "server auth" } else { "client auth" };
+        let body = json!({
+            "metadata": {"name": request},
+            "spec": {
+                "request": STANDARD.encode(pem),
+                "signerName": signer,
+                "usages": ["digital signature", usage],
+            },
+        });
+        let client = InProcess::acting_as(registry.clone(), user);
+        made(
+            &client,
+            "certificates.k8s.io",
+            "v1",
+            "certificatesigningrequests",
+            &body,
+        )
+        .await;
+        let admin = InProcess::new(registry.clone(), "system:test");
+        let requests =
+            GroupVersionResource::new("certificates.k8s.io", "v1", "certificatesigningrequests");
+        let target = ResourceRef::cluster(requests, request);
+        for _ in 0..600 {
+            let stored = admin.get(&target).await.unwrap();
+            let stored: Value = serde_json::from_slice(&stored.bytes).unwrap();
+            let status = &stored["status"];
+            if let Some(certificate) = status["certificate"].as_str() {
+                return Ok(STANDARD.decode(certificate).unwrap());
+            }
+            let conditions = status["conditions"].as_array().cloned().unwrap_or_default();
+            if let Some(refused) = conditions.iter().find(|c| c["type"] != "Approved") {
+                return Err(refused["reason"].as_str().unwrap().to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("nothing was decided about {request}");
+    }
+
+    /// The life of a node name through the real approver, signer, authorities and records:
+    /// first come, renewed, taken away, given to another machine.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_name_is_joined_renewed_revoked_and_given_away() {
+        use v8s_apiserver::authn::{AgentToken, AgentTokens, TokenAuthenticator};
+        use v8s_apiserver::registry::node_identity::KeyRole;
+        use v8s_crypto::alg::KeyType;
+        use v8s_crypto::key::PrivateKey;
+
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("v8s-node-names-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&scratch.0);
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let config = Registry::store_config(v8s_store::Config::default());
+        let store = v8s_store::Store::open(Box::new(v8s_store::Memory::new()), config).unwrap();
+        let registry = Registry::new(store);
+        registry.bootstrap().await.unwrap();
+        let server = ["192.0.2.1".to_owned()];
+        let claimed = registry.node_identities().claim("s1", &server).await;
+        claimed.unwrap();
+        let settings = bootstrapped(&registry, &scratch);
+        let refusals = Arc::<Refusals>::default();
+        let (root_ca, _) = watch::channel(settings.root_ca.clone());
+        let (stop, stopped) = watch::channel(false);
+        let mut tasks = start(&settings, &root_ca, &stopped, &refusals).unwrap();
+
+        let key = || PrivateKey::generate(KeyType::DEFAULT).unwrap();
+        let (joined, thief, renewed, serving) = (key(), key(), key(), key());
+        let (other, successor) = (key(), key());
+        let taken = |key: &PrivateKey| {
+            let pin = key.public_key().pin();
+            let nodes = registry.node_identities();
+            nodes.holds("n1", KeyRole::Client, &pin).unwrap()
+        };
+        let node = || UserInfo {
+            name: "system:node:n1".to_owned(),
+            groups: vec!["system:nodes".to_owned(), "system:authenticated".to_owned()],
+            ..Default::default()
+        };
+        let ask = |user, request, signer, name, key| {
+            certified(&registry, user, (request, signer), name, key)
+        };
+
+        // The name goes to the first machine, before it has a Node object.
+        let first = ask(bootstrapper(), "first", NODE_CLIENT, "n1", &joined).await;
+        assert!(first.is_ok(), "{first:?}");
+        assert!(taken(&joined));
+        let denied = |reason: &str| Err(reason.to_owned());
+        let stolen = ask(bootstrapper(), "stolen", NODE_CLIENT, "n1", &thief).await;
+        assert_eq!(stolen, denied("NodeKeyMismatch"));
+        assert!(!taken(&thief));
+        // Nor does the node of a server go to anybody.
+        let squatted = ask(bootstrapper(), "squatted", NODE_CLIENT, "s1", &thief).await;
+        assert_eq!(squatted, denied("NodeIsServer"));
+
+        // A token for another node does not reach to a name that is free.
+        let tokens = AgentTokens::default();
+        let limited = ["n9".to_owned()];
+        let token = AgentToken {
+            id: "abcdef",
+            secret: "q7x2m9k4w8r5t1zp",
+            nodes: Some(&limited),
+        };
+        tokens.accept(&[token], None);
+        let mut holder = tokens
+            .authenticate_token("abcdef.q7x2m9k4w8r5t1zp", SystemTime::now())
+            .unwrap()
+            .unwrap();
+        holder.groups.push("system:authenticated".to_owned());
+        let beyond = ask(holder.clone(), "beyond", NODE_CLIENT, "n8", &thief).await;
+        assert_eq!(beyond, denied("NodeNameNotAllowed"));
+        let within = ask(holder, "within", NODE_CLIENT, "n9", &other).await;
+        assert!(within.is_ok(), "{within:?}");
+
+        // The node renews with a key of its own choice and gets one to serve with.
+        let admin = InProcess::new(registry.clone(), "system:test");
+        let object = json!({
+            "metadata": {"name": "n1"},
+            "status": {"addresses": [{"type": "Hostname", "address": "n1"}]},
+        });
+        made(&admin, "", "v1", "nodes", &object).await;
+        let renewal = ask(node(), "renewal", NODE_CLIENT, "n1", &renewed).await;
+        assert!(renewal.is_ok(), "{renewal:?}");
+        assert!(taken(&renewed) && taken(&joined));
+        let serves = ask(node(), "serving", NODE_SERVING, "n1", &serving).await;
+        assert!(serves.is_ok(), "{serves:?}");
+        let nodes = registry.node_identities();
+        assert!(nodes.serves("n1", &serving.public_key().pin()).unwrap());
+
+        // Deleting the object of an honest node takes nothing from it.
+        let object = ResourceRef::cluster(GroupVersionResource::new("", "v1", "nodes"), "n1");
+        admin
+            .delete(&object, &DeleteOptions::default())
+            .await
+            .unwrap();
+        assert!(taken(&renewed));
+        let stolen = ask(bootstrapper(), "stolen-again", NODE_CLIENT, "n1", &thief).await;
+        assert_eq!(stolen, denied("NodeKeyMismatch"));
+
+        nodes.revoke("n1").await.unwrap();
+        assert!(!taken(&joined) && !taken(&renewed));
+        assert!(!nodes.serves("n1", &serving.public_key().pin()).unwrap());
+        for (request, user) in [("late-renewal", node()), ("rejoin", bootstrapper())] {
+            let refused = ask(user, request, NODE_CLIENT, "n1", &renewed).await;
+            assert_eq!(refused, denied("NodeRevoked"), "{request}");
+        }
+
+        nodes.allow("n1").await.unwrap();
+        assert!(!taken(&renewed));
+        let next = ask(bootstrapper(), "successor", NODE_CLIENT, "n1", &successor).await;
+        assert!(next.is_ok(), "{next:?}");
+        assert!(taken(&successor) && !taken(&renewed));
+        assert!(!nodes.serves("n1", &serving.public_key().pin()).unwrap());
+
+        stop.send_replace(true);
+        assert!(stopped_within(&mut tasks, STOP_DEADLINE).await);
+        assert_eq!(refusals.seen(), Vec::new());
     }
 
     #[tokio::test]

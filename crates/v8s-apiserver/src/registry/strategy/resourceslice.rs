@@ -346,6 +346,16 @@ fn drop_disabled_fields(object: &mut Value, old: Option<&Value>) {
     }
 }
 
+fn warnings(object: &Value) -> Vec<String> {
+    let driver = field(object, "spec").map_or("", |spec| string(spec, "driver"));
+    if driver == driver.to_lowercase() {
+        return Vec::new();
+    }
+    vec![format!(
+        "spec.driver: driver names should be lowercase; {driver:?} contains uppercase characters"
+    )]
+}
+
 impl Strategy for ResourceSlice {
     fn selectable_fields(&self) -> &'static [&'static str] {
         &["spec.nodeName", "spec.driver", "spec.pool.name"]
@@ -366,6 +376,10 @@ impl Strategy for ResourceSlice {
     fn validate_update(&self, _ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
         validate(object, Some(old))
     }
+
+    fn warnings(&self, _ctx: &Context<'_>, object: &Value, _old: Option<&Value>) -> Vec<String> {
+        warnings(object)
+    }
 }
 
 #[cfg(test)]
@@ -380,6 +394,21 @@ mod tests {
             "pool": {"name": "cluster", "generation": 1, "resourceSliceCount": 1},
             "nodeName": "no-such-node",
         }})
+    }
+
+    #[test]
+    fn a_driver_in_upper_case_is_warned_of() {
+        let mut slice = slice();
+        assert!(warnings(&slice).is_empty());
+        slice["spec"]["driver"] = json!("DRA.example.com");
+        assert!(validate(&slice, None).is_empty());
+        assert_eq!(
+            warnings(&slice),
+            [
+                "spec.driver: driver names should be lowercase; \"DRA.example.com\" contains \
+                 uppercase characters"
+            ]
+        );
     }
 
     #[test]

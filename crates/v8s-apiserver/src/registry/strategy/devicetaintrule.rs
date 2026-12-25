@@ -92,6 +92,21 @@ fn validate_status(object: &Value) -> ErrorList {
     errors
 }
 
+fn warnings(object: &Value) -> Vec<String> {
+    let Some(selector) = at(object, "spec/deviceSelector") else {
+        return Vec::new();
+    };
+    let mut keys = ["driver", "pool", "device", "all"].iter();
+    if keys.any(|key| field(selector, key).is_some()) {
+        return Vec::new();
+    }
+    vec![
+        "spec.deviceSelector: an empty selector matches every device from every driver in the \
+         cluster; set `all: true` to make this explicit and silence this warning"
+            .to_owned(),
+    ]
+}
+
 impl Strategy for DeviceTaintRule {
     fn prepare_for_create(&self, ctx: &Context<'_>, object: &mut Value) {
         remove(object, "status");
@@ -121,6 +136,13 @@ impl Strategy for DeviceTaintRule {
             validate_spec(object, Some(effect(old)))
         }
     }
+
+    fn warnings(&self, ctx: &Context<'_>, object: &Value, _old: Option<&Value>) -> Vec<String> {
+        if ctx.subresource == Some("status") {
+            return Vec::new();
+        }
+        warnings(object)
+    }
 }
 
 #[cfg(test)]
@@ -128,6 +150,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_selector_that_says_nothing_is_warned_of() {
+        assert!(warnings(&json!({"spec": {}})).is_empty());
+        for selector in [json!({"all": true}), json!({"driver": "gpu.example.com"})] {
+            assert!(warnings(&json!({"spec": {"deviceSelector": selector}})).is_empty());
+        }
+        let warned = warnings(&json!({"spec": {"deviceSelector": {}}}));
+        assert_eq!(
+            warned,
+            [
+                "spec.deviceSelector: an empty selector matches every device from every driver \
+                 in the cluster; set `all: true` to make this explicit and silence this warning"
+            ]
+        );
+    }
 
     #[test]
     fn a_taint_needs_a_key_and_a_known_effect() {

@@ -19,6 +19,7 @@ mod vol_data;
 use std::collections::{BTreeMap, HashMap};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -334,6 +335,7 @@ struct Published {
     at: Instant,
     size: Size,
     relabel: bool,
+    identity: u64,
 }
 
 impl Published {
@@ -412,6 +414,8 @@ pub(crate) struct Csi {
     locks: Locks,
     /// By pod uid and volume name; an entry lives as long as the pod's volumes.
     published: Mutex<HashMap<(String, String), Published>>,
+    /// Counts the identities the node has had, whose tokens the drivers hold.
+    identity: AtomicU64,
 }
 
 impl Csi {
@@ -436,9 +440,16 @@ impl Csi {
             in_use,
             locks: Locks::default(),
             published: Mutex::new(HashMap::new()),
+            identity: AtomicU64::new(0),
         };
         csi.reconstruct();
         csi
+    }
+
+    /// The node has a new identity: drivers that want their volumes published again get
+    /// them so at the next setup, with new tokens.
+    pub(super) fn identity_changed(&self) {
+        self.identity.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Registers the drivers that announce themselves in `plugins_registry`, until dropped.
@@ -885,6 +896,7 @@ impl Csi {
         let pod = setup.pod;
         let pod_uid = pod.metadata.uid.as_deref().unwrap_or_default();
         let key = (pod_uid.to_owned(), setup.spec_name.to_owned());
+        let identity = self.identity.load(Ordering::Relaxed);
         let earlier = self
             .published
             .lock()
@@ -892,7 +904,8 @@ impl Csi {
             .get(&key)
             .cloned();
         if let Some(earlier) = &earlier
-            && (!earlier.republish || earlier.at.elapsed() < REPUBLISH_PERIOD)
+            && (!earlier.republish
+                || (earlier.identity == identity && earlier.at.elapsed() < REPUBLISH_PERIOD))
         {
             return Ok(earlier.clone());
         }
@@ -1086,6 +1099,7 @@ impl Csi {
             at: Instant::now(),
             size: earlier.map(|earlier| earlier.size).unwrap_or_default(),
             relabel,
+            identity,
         };
         self.published
             .lock()

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use tokio::sync::watch;
 
 use v8s_api::client::{BoxFuture, Client};
 
@@ -77,6 +78,7 @@ pub struct Agent<R> {
     alerts: Arc<Alerts>,
     health: Arc<RuntimeHealth>,
     volume_usage: Arc<VolumeUsage>,
+    identity: Option<watch::Receiver<()>>,
 }
 
 /// Why [`Agent::run`] returned: the named part of the agent ended, and the node would
@@ -111,6 +113,7 @@ impl<R: Runtime> Agent<R> {
             pods: Arc::new(PodDirectory::default()),
             alerts: Arc::new(Alerts::default()),
             volume_usage: Arc::new(VolumeUsage::default()),
+            identity: None,
         }
     }
 
@@ -168,6 +171,14 @@ impl<R: Runtime> Agent<R> {
     #[must_use]
     pub fn with_static_pod_check(mut self, check: StaticPodCheck) -> Self {
         self.static_pod_check = Some(check);
+        self
+    }
+
+    /// Follows the node's identity in the cluster: tokens the cluster issued to an earlier
+    /// one may count no more, so with every change the pods get new ones at once.
+    #[must_use]
+    pub fn with_identity(mut self, identity: watch::Receiver<()>) -> Self {
+        self.identity = Some(identity);
         self
     }
 
@@ -358,7 +369,8 @@ impl<R: Runtime> Agent<R> {
             }),
             self.machine.kernel_version.clone(),
             apparmor::is_enabled(std::path::Path::new("/")),
-        );
+        )
+        .with_identity(self.identity);
         let node = NodeLifecycle::new(
             self.client,
             self.runtime,

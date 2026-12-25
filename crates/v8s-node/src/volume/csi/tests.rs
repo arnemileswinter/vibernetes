@@ -1147,6 +1147,20 @@ async fn a_driver_is_told_about_the_pod_and_given_its_tokens_again_and_again() {
         again.volume_context["csi.storage.k8s.io/serviceAccount.tokens"]
             .contains("token-builder-3")
     );
+
+    node.csi.identity_changed();
+    node.csi
+        .set_up_persistent(&pod, &pv, &bound(), false)
+        .await
+        .unwrap();
+    let calls = driver.take_calls();
+    let [Call::Publish(renewed)] = calls.as_slice() else {
+        panic!("{calls:?}");
+    };
+    assert!(
+        renewed.volume_context["csi.storage.k8s.io/serviceAccount.tokens"]
+            .contains("token-builder-5")
+    );
 }
 
 #[tokio::test]

@@ -10,6 +10,7 @@ use k8s_openapi::api::core::v1::{ContainerStatus, Pod, PodCondition};
 use k8s_openapi::jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use v8s_api::client::fake::FakeClient;
 use v8s_api::client::{
@@ -20,6 +21,7 @@ use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 
 use super::directory::{PodDirectory, Termination};
+use super::generate::pod_dir;
 use super::host::PodView;
 use super::manager::PodManager;
 use super::probe::ProbeManager;
@@ -171,6 +173,7 @@ struct Cluster {
     alerts: Arc<Alerts>,
     /// The swap the node shares among its pods.
     swap_bytes: u64,
+    identity: watch::Sender<()>,
     agent: JoinSet<()>,
 }
 
@@ -215,6 +218,7 @@ impl Cluster {
             pods: Arc::new(PodDirectory::default()),
             alerts: Arc::new(Alerts::default()),
             swap_bytes: 0,
+            identity: watch::Sender::new(()),
             agent: JoinSet::new(),
         };
         cluster.start_agent();
@@ -264,8 +268,9 @@ impl Cluster {
             view: Arc::new(PodView::new(PathBuf::from("/var/log/pods"))),
         });
         self.agent.spawn(write_events);
-        self.agent
-            .spawn(PodManager::new(shared, "6.12.0".to_owned(), self.apparmor).run());
+        let pods = PodManager::new(shared, "6.12.0".to_owned(), self.apparmor)
+            .with_identity(Some(self.identity.subscribe()));
+        self.agent.spawn(pods.run());
     }
 
     /// Stops the agent the way a crash does: nothing is cleaned up.
@@ -1761,6 +1766,42 @@ async fn a_running_pod_outlives_its_token_and_gets_a_new_one() {
         .await;
     let late = cluster.clock.unix_seconds() - back;
     assert!((0..=61).contains(&late), "{late}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn running_pods_get_new_tokens_within_seconds_of_a_new_node_identity() {
+    let cluster = Cluster::start();
+    let mut tokens = Vec::new();
+    for name in ["one", "two"] {
+        let pod = cluster
+            .create_pod(
+                name,
+                json!({"volumes": [{"name": "access", "projected": {"sources": [
+                           {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}}]}}],
+                       "containers": [{"name": "a", "volumeMounts": [
+                           {"name": "access", "mountPath": "/var/run/secrets/tokens"}]}]}),
+            )
+            .await;
+        cluster.wait_for(name, "ready", is_ready).await;
+        let volumes = pod_dir(&cluster.config.root_dir, &pod.metadata.uid.unwrap()).join("volumes");
+        let file = volumes.join("kubernetes.io~projected/access/token");
+        let first = std::fs::read_to_string(&file).unwrap();
+        tokens.push((file, first));
+    }
+
+    let before = cluster.clock.unix_seconds();
+    cluster.identity.send_replace(());
+    cluster
+        .wait_until("both tokens replaced", || {
+            tokens.iter().all(|(file, first)| {
+                std::fs::read_to_string(file).is_ok_and(|token| token != *first)
+            })
+        })
+        .await;
+    assert!(cluster.clock.unix_seconds() - before <= 5);
+    for name in ["one", "two"] {
+        assert_eq!(restarts(&cluster.pod(name).await.unwrap(), "a"), 0);
+    }
 }
 
 #[tokio::test(start_paused = true)]

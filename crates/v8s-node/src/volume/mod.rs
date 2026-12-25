@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -66,8 +67,10 @@ const DEFAULT_TOKEN_SECONDS: i64 = 3600;
 /// once it is this old.
 const TOKEN_REFRESH_PERCENT: i64 = 80;
 const TOKEN_MAX_AGE_SECONDS: i64 = 24 * 3600;
-/// The wait after a failed replacement while the old token still works.
+/// How soon a failed request for a new token is made again: for one that is only old, and
+/// for one the cluster may refuse already.
 const TOKEN_RETRY_SECONDS: i64 = 60;
+const REFUSED_TOKEN_RETRY_SECONDS: i64 = 5;
 /// The wait before a volume that could not be brought up to date is tried again; it
 /// doubles with every failure.
 const FIRST_RETRY: Duration = Duration::from_millis(500);
@@ -247,6 +250,7 @@ struct Token {
     value: String,
     issued_at: i64,
     expires_at: i64,
+    identity: u64,
 }
 
 pub(crate) struct VolumeManager {
@@ -262,6 +266,9 @@ pub(crate) struct VolumeManager {
     in_use: Arc<VolumesInUse>,
     /// By pod uid, service account, audience and requested lifetime.
     tokens: Mutex<HashMap<(String, String, String, i64), Token>>,
+    /// Counts the identities the node has had: the cluster may refuse the tokens it
+    /// issued to an earlier one.
+    identity: AtomicU64,
     trust_bundles: TrustBundles,
     pod_certificates: PodCertificates,
     /// By pod uid, the volumes of the pods that have had all of theirs set up.
@@ -478,7 +485,14 @@ impl VolumeManager {
             allocatable,
             tokens: Mutex::new(HashMap::new()),
             ready: Mutex::new(HashMap::new()),
+            identity: AtomicU64::new(0),
         }
+    }
+
+    /// The node has a new identity: the next setup of a pod asks for new tokens.
+    pub(crate) fn identity_changed(&self) {
+        self.identity.fetch_add(1, Ordering::Relaxed);
+        self.csi.identity_changed();
     }
 
     /// The CSI side of the node, whose driver registration the agent runs.
@@ -609,6 +623,7 @@ impl VolumeManager {
             .unwrap_or(DEFAULT_TOKEN_SECONDS);
         let key = (uid.clone(), account.clone(), audience.clone(), lifetime);
         let now = self.clock.unix_seconds();
+        let identity = self.identity.load(Ordering::Relaxed);
         let refresh_at = |token: &Token| {
             let by_lifetime = token.issued_at
                 + (token.expires_at - token.issued_at) * TOKEN_REFRESH_PERCENT / 100;
@@ -616,11 +631,12 @@ impl VolumeManager {
         };
         let cached = {
             let tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
-            tokens
-                .get(&key)
-                .map(|t| (t.value.clone(), refresh_at(t), t.expires_at))
+            tokens.get(&key).map(|t| {
+                let is_current = t.identity == identity;
+                (t.value.clone(), refresh_at(t), t.expires_at, is_current)
+            })
         };
-        if let Some((value, refresh, _)) = &cached
+        if let Some((value, refresh, _, true)) = &cached
             && now < *refresh
         {
             return Ok((value.clone(), refresh - now));
@@ -653,10 +669,15 @@ impl VolumeManager {
             .await;
         let answer = match (answer, cached) {
             (Ok(answer), _) => answer,
-            // The old token still works for a while; try again soon.
-            (Err(status), Some((value, _, expires_at))) if now < expires_at => {
+            // The old token may still work for a while; try again soon.
+            (Err(status), Some((value, _, expires_at, is_current))) if now < expires_at => {
                 tracing::warn!(namespace, %account, error = %status, "token not replaced yet");
-                return Ok((value, (expires_at - now).min(TOKEN_RETRY_SECONDS)));
+                let retry = if is_current {
+                    TOKEN_RETRY_SECONDS
+                } else {
+                    REFUSED_TOKEN_RETRY_SECONDS
+                };
+                return Ok((value, (expires_at - now).min(retry)));
             }
             (Err(status), _) => return Err(status.into()),
         };
@@ -675,6 +696,7 @@ impl VolumeManager {
             value: value.clone(),
             issued_at: now,
             expires_at,
+            identity,
         };
         let refresh = refresh_at(&token);
         self.tokens

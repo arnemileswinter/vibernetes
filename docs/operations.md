@@ -380,8 +380,10 @@ the state is elsewhere). `list` prints each name with its state:
 - A machine is set up anew, or another takes its place under the name:
   switch the old one off, then `allow`. The machine whose name it was is not the
   node any more, and the tokens of the pods that ran there end. Pods that stay
-  on a machine that gets its name back have refused tokens until the agent
-  renews them, which can take an hour: restart those that call the API.
+  on a machine that gets its name back have new tokens within seconds of its
+  new certificate. Those that read the token file once only are to be restarted,
+  and so are those with a CSI volume whose driver takes tokens and does not set
+  `requiresRepublish`.
 - A node is taken out for good: `kubectl delete node <name>` and `revoke`, so
   that its keys are worth nothing. A server's name is freed with `allow` after
   `vibernetes member remove`.

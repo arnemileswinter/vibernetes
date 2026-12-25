@@ -824,6 +824,7 @@ async fn own_node(
             swap_behavior: options.swap_behavior,
             resolv_conf: options.resolv_conf.clone(),
             joined: Box::pin(std::future::ready(())),
+            identity: None,
             cluster_dns: Some(dns),
             kubelet_serving: Some(Box::pin(std::future::ready(node::KubeletServing {
                 certificate: file.clone(),

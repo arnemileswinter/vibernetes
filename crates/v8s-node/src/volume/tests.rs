@@ -366,6 +366,31 @@ fn the_wait_between_attempts_is_bounded() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn projected_token_is_replaced_when_the_node_has_a_new_identity() {
+    let node = Node::new();
+    let pod = node
+        .pod(json!([{"name": "access", "projected": {"sources": [
+            {"serviceAccountToken": {"path": "token", "expirationSeconds": 1000}}]}}]))
+        .await;
+    let token = |volumes: &PodVolumes| read(&volumes.by_name["access"], "token");
+    let first = token(&node.volumes.set_up(&pod).await.unwrap());
+
+    // While the cluster issues none the pod keeps the old one, for a short while.
+    node.volumes.identity_changed();
+    node.api.fail_token_requests(true);
+    let volumes = node.volumes.set_up(&pod).await.unwrap();
+    assert_eq!(token(&volumes), first);
+    assert_eq!(volumes.refresh_in, Some(Duration::from_secs(5)));
+
+    node.api.fail_token_requests(false);
+    let volumes = node.volumes.set_up(&pod).await.unwrap();
+    let second = token(&volumes);
+    assert_ne!(second, first);
+    assert_eq!(volumes.refresh_in, Some(Duration::from_secs(800)));
+    assert_eq!(token(&node.volumes.set_up(&pod).await.unwrap()), second);
+}
+
 #[tokio::test]
 async fn empty_dir_lives_as_long_as_the_pod() {
     let node = Node::new();

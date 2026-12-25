@@ -619,6 +619,7 @@ async fn a_node_the_cluster_does_not_know_any_more_joins_again_with_its_key() {
         .unwrap()
         .push("system:node:n1".to_owned());
     let client = joined.client.clone();
+    let mut certificates = joined.rotation.client_certificates();
     let rotation = tokio::spawn(joined.rotation.run());
     let refused = client.list(&requests(), &ListOptions::default()).await;
     assert_eq!(refused.unwrap_err().code, 401);
@@ -630,6 +631,10 @@ async fn a_node_the_cluster_does_not_know_any_more_joins_again_with_its_key() {
     .await
     .unwrap();
     turned_away.lock().unwrap().clear();
+    tokio::time::timeout(Duration::from_secs(5), certificates.changed())
+        .await
+        .unwrap()
+        .unwrap();
 
     let asked = keys_asked_for(&cluster, NODE_SIGNER).await;
     assert_eq!(asked.len(), 2);

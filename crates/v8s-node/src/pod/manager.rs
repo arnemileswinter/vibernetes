@@ -114,6 +114,8 @@ pub(crate) struct PodManager<R> {
     waiting_statics: Vec<StaticPod>,
     /// The mirror pods of this node in the API, by namespace and name.
     mirrors: HashMap<(String, String), Arc<Pod>>,
+    /// Told when the node has a new identity in the cluster.
+    identity: Option<watch::Receiver<()>>,
     tasks: JoinSet<Finished>,
 }
 
@@ -169,6 +171,16 @@ async fn read_pods(mut pods: ListWatch, updates: mpsc::Sender<ListWatchEvent>) -
     }
 }
 
+/// Resolves with the next change of `identity`; never when nobody is left to tell of one.
+async fn changed(identity: &mut Option<watch::Receiver<()>>) {
+    if let Some(identity) = identity
+        && identity.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
 impl<R: Runtime> PodManager<R> {
     /// `apparmor` is whether the kernel enforces AppArmor profiles.
     pub(crate) fn new(shared: Arc<Shared<R>>, kernel_release: String, apparmor: bool) -> Self {
@@ -186,8 +198,15 @@ impl<R: Runtime> PodManager<R> {
             statics: HashMap::new(),
             waiting_statics: Vec::new(),
             mirrors: HashMap::new(),
+            identity: None,
             tasks: JoinSet::new(),
         }
+    }
+
+    /// Gives the pods new tokens at once whenever `identity` changes.
+    pub(crate) fn with_identity(mut self, identity: Option<watch::Receiver<()>>) -> Self {
+        self.identity = identity;
+        self
     }
 
     pub(crate) async fn run(mut self) {
@@ -266,6 +285,12 @@ impl<R: Runtime> PodManager<R> {
                 }
                 _ = pending_retry.tick() => self.retry_pending().await,
                 _ = mirror_retry.tick() => self.reconcile_mirrors().await,
+                () = changed(&mut self.identity) => {
+                    syncer.volumes.identity_changed();
+                    for handle in self.workers.values() {
+                        handle.poke.notify_one();
+                    }
+                }
                 Some(uid) = events.recv() => {
                     if let Some(handle) = self.workers.get(&uid) {
                         handle.poke.notify_one();

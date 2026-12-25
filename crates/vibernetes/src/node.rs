@@ -55,6 +55,8 @@ pub struct Options {
     pub mtu: Option<u32>,
     /// Resolves once the clients reach a cluster: for a node that joins, after the join.
     pub joined: Pin<Box<dyn Future<Output = ()> + Send>>,
+    /// Changes with the certificate the node is known by, if it has one that does.
+    pub identity: Option<watch::Receiver<()>>,
     /// How pods resolve names; without it the node asks the cluster.
     pub cluster_dns: Option<cluster_dns::Settings>,
     /// Without it the node has no API of its own: no logs, exec or port forwarding.
@@ -456,7 +458,7 @@ pub async fn run(
     settings.token_auth = options.kubelet_token_auth;
     // The IPv6 wildcard: the listener takes connections of both families.
     let kubelet_address = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), settings.port);
-    let agent = Agent::new(
+    let mut agent = Agent::new(
         client.clone(),
         runtime.clone(),
         config,
@@ -466,6 +468,9 @@ pub async fn run(
     .with_pod_network(network)
     .with_sha256(v8s_crypto::digest::sha256)
     .with_static_pod_check(v8s_apiserver::registry::strategy::default_and_validate_pod);
+    if let Some(identity) = options.identity {
+        agent = agent.with_identity(identity);
+    }
     let mut metrics = Endpoints::new(&options.node_name, agent.metrics_source());
     let kubelet_api = KubeletApi::new(agent.pod_view(), runtime, client.clone(), settings);
 

@@ -389,6 +389,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let network_client = Arc::new(Late::<HttpClient>::default());
     let (serving, kubelet_serving) = tokio::sync::oneshot::channel::<node::KubeletServing>();
     let (has_joined, joined) = tokio::sync::oneshot::channel::<()>();
+    let (identity_changed, identity) = tokio::sync::watch::channel(());
     let mut told_apart = None;
     let (joining, kubelet_serving): (Joining, _) = match &options.kubeconfig {
         Some(path) => {
@@ -444,7 +445,13 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 client.fill(joined.client);
                 network_client.fill(joined.network_client);
                 let _ = has_joined.send(());
-                joined.rotation.run().await;
+                let mut certificates = joined.rotation.client_certificates();
+                let following = async move {
+                    while certificates.changed().await.is_ok() {
+                        identity_changed.send_replace(());
+                    }
+                };
+                tokio::join!(joined.rotation.run(), following);
                 Ok(())
             };
             let served = async move {
@@ -516,6 +523,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             joined: Box::pin(async move {
                 let _ = joined.await;
             }),
+            identity: Some(identity),
             cluster_dns: options.cluster_dns.map(|dns| cluster_dns::Settings {
                 address: dns.0,
                 domain: options

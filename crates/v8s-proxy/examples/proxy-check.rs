@@ -8,7 +8,7 @@
 //! - a JSON object: created, or replaced if it exists;
 //! - `-` and a JSON object: deleted;
 //! - `wait`: blocks until the proxy has synced what was sent, then prints
-//!   `synced <syncs> <seconds they took>`.
+//!   `synced <syncs> <seconds they took>`. The first one starts the proxy.
 //!
 //! `proxy-check pod <name>` stands in for a pod: it answers HTTP on port 8080 with
 //! `<name> <client address>` and UDP datagrams on port 5353 with `<name>`.
@@ -122,19 +122,30 @@ async fn proxy(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Err
 
     let client = Arc::new(FakeClient::new());
     let (stop, shutdown) = watch::channel(false);
-    let proxy = tokio::spawn(v8s_proxy::run(Arc::clone(&client) as _, config, shutdown));
+    // The proxy starts at the first `wait`, with what was sent until then as the state
+    // it lists: a proxy that starts finds its cluster, not an empty one that fills up.
+    let mut start = Some((config, shutdown));
+    let mut proxy = None;
 
     let mut seen = status.metrics();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
         match line.trim() {
             "" => {}
-            "wait" => seen = synced(&status, &seen).await,
+            "wait" => {
+                if let Some((config, shutdown)) = start.take() {
+                    let run = v8s_proxy::run(Arc::clone(&client) as _, config, shutdown);
+                    proxy = Some(tokio::spawn(run));
+                }
+                seen = synced(&status, &seen).await;
+            }
             line => apply(&client, line).await?,
         }
     }
-    stop.send(true)?;
-    proxy.await??;
+    if let Some(proxy) = proxy {
+        stop.send(true)?;
+        proxy.await??;
+    }
     Ok(())
 }
 

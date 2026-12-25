@@ -14,6 +14,7 @@ struct State {
     /// The numbers set on each unit, by property.
     units: BTreeMap<String, BTreeMap<String, u64>>,
     refusing: bool,
+    silent: bool,
     calls: Vec<String>,
 }
 
@@ -29,6 +30,15 @@ fn slice_path(root: &Path, name: &str) -> PathBuf {
         path.push(format!("{}.slice", &name[..end]));
     }
     path.join(name)
+}
+
+impl State {
+    fn failure(&self) -> Option<SystemdError> {
+        if self.silent {
+            return Some(SystemdError::NoAnswer);
+        }
+        self.refusing.then(|| refused("ShuttingDown"))
+    }
 }
 
 fn refused(name: &str) -> SystemdError {
@@ -53,6 +63,11 @@ impl FakeSystemd {
     /// From now on every call is refused, or none.
     pub(crate) fn refuse(&self, refusing: bool) {
         self.state().refusing = refusing;
+    }
+
+    /// From now on no call is answered, or every one.
+    pub(crate) fn silence(&self, silent: bool) {
+        self.state().silent = silent;
     }
 
     /// `<method> <unit>` of every call so far.
@@ -101,8 +116,8 @@ impl FakeSystemd {
     ) -> Result<(), SystemdError> {
         let mut state = self.state();
         state.calls.push(format!("{method} {unit}"));
-        if state.refusing {
-            return Err(refused("ShuttingDown"));
+        if let Some(failure) = state.failure() {
+            return Err(failure);
         }
         let start = method == "StartTransientUnit";
         if start && state.units.contains_key(unit) {
@@ -141,8 +156,8 @@ impl ServiceManager for FakeSystemd {
         Box::pin(async move {
             let mut state = self.state();
             state.calls.push(format!("StopUnit {unit}"));
-            if state.refusing {
-                return Err(refused("ShuttingDown"));
+            if let Some(failure) = state.failure() {
+                return Err(failure);
             }
             let dir = slice_path(&self.root, unit);
             // A slice the runtime made on its own is a unit as well.

@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::path::PathBuf;
 
 use k8s_openapi::api::core::v1::Event;
 use v8s_api::client::ListOptions;
@@ -620,5 +621,13 @@ fn what_keeps_the_node_from_being_fit_for_pods_is_named() {
     health.await_cgroup_check();
     assert!(health.not_ready().unwrap().contains("cgroup driver"));
     health.cgroups_checked();
+    assert_eq!(health.not_ready(), None);
+    let slices = Arc::new(Slices::new(PathBuf::from("/nonexistent")));
+    health.depend_on(slices.clone());
+    assert_eq!(health.not_ready(), None);
+    slices.set_trouble(Some("systemd is gone".to_owned()));
+    let why = "pods cannot be limited: systemd is gone";
+    assert_eq!(health.not_ready().as_deref(), Some(why));
+    slices.set_trouble(None);
     assert_eq!(health.not_ready(), None);
 }

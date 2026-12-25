@@ -26,10 +26,12 @@ const ANSWER_WITHIN: Duration = Duration::from_secs(30);
 const RECONNECTS: u32 = 5;
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const LONGEST_GREETING: u64 = 512;
+/// The name of a refusal to let the agent in at all.
+const AUTHENTICATION: &str = "authentication";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SystemdError {
-    #[error("systemd cannot be reached: {0}")]
+    #[error("systemd cannot be reached at {socket}: {0}", socket = SOCKET)]
     Unreachable(#[from] io::Error),
     #[error("systemd did not answer within {} s", ANSWER_WITHIN.as_secs())]
     NoAnswer,
@@ -47,6 +49,11 @@ impl SystemdError {
 
     pub(crate) fn is_no_such_unit(&self) -> bool {
         self.is_refusal("org.freedesktop.systemd1.NoSuchUnit")
+    }
+
+    /// Whether systemd took the call and decided on it, so that another may fare better.
+    pub(crate) fn is_answer(&self) -> bool {
+        matches!(self, Self::Refused { name, .. } if name != AUTHENTICATION)
     }
 
     fn is_refusal(&self, reason: &str) -> bool {
@@ -140,7 +147,7 @@ impl Systemd {
         }
         if !greeting.starts_with(b"OK ") {
             return Err(SystemdError::Refused {
-                name: "authentication".to_owned(),
+                name: AUTHENTICATION.to_owned(),
                 message: String::from_utf8_lossy(greeting.trim_ascii()).into_owned(),
             });
         }

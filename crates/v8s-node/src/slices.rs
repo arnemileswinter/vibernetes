@@ -8,9 +8,10 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::pod::resources::hugepage_size_name;
@@ -267,6 +268,9 @@ fn remove_cgroups(dir: &Path) {
 pub(crate) struct Slices {
     root: PathBuf,
     systemd: Arc<dyn ServiceManager>,
+    /// Why no pod can be limited, if so.
+    trouble: Mutex<Option<String>>,
+    troubled: Notify,
 }
 
 impl Slices {
@@ -275,7 +279,38 @@ impl Slices {
     }
 
     pub(crate) fn managed_by(root: PathBuf, systemd: Arc<dyn ServiceManager>) -> Self {
-        Self { root, systemd }
+        Self {
+            root,
+            systemd,
+            trouble: Mutex::default(),
+            troubled: Notify::new(),
+        }
+    }
+
+    /// Why no pod can be limited, until [`Self::set_trouble`] takes it back.
+    pub(crate) fn trouble(&self) -> Option<String> {
+        let trouble = self.trouble.lock();
+        trouble.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn set_trouble(&self, trouble: Option<String>) {
+        *self.trouble.lock().unwrap_or_else(PoisonError::into_inner) = trouble;
+    }
+
+    /// Waits until systemd fails to answer a call. For one waiter alone.
+    pub(crate) async fn troubled(&self) {
+        self.troubled.notified().await;
+    }
+
+    /// Takes note when systemd did not answer: that concerns every slice.
+    fn noted(&self, called: Result<(), SystemdError>) -> Result<(), SystemdError> {
+        if let Err(error) = &called
+            && !error.is_answer()
+        {
+            self.set_trouble(Some(error.to_string()));
+            self.troubled.notify_one();
+        }
+        called
     }
 
     pub(crate) fn has(&self, path: &Path, limits: &Limits) -> bool {
@@ -356,9 +391,9 @@ impl Slices {
         ];
         properties.extend(limiting.iter().copied());
         // This takes over a slice the runtime had systemd make on the fly, too.
-        match self.systemd.start_transient_unit(unit, &properties).await {
+        match self.noted(self.systemd.start_transient_unit(unit, &properties).await) {
             Err(error) if error.is_unit_exists() => {
-                self.systemd.set_unit_properties(unit, &limiting).await?;
+                self.noted(self.systemd.set_unit_properties(unit, &limiting).await)?;
             }
             started => started?,
         }
@@ -386,7 +421,7 @@ impl Slices {
                 .await
                 .ok_or(SliceError::Populated)?;
         }
-        match self.systemd.stop_unit(unit_of(path)).await {
+        match self.noted(self.systemd.stop_unit(unit_of(path)).await) {
             Err(error) if !error.is_no_such_unit() => return Err(error.into()),
             _ => {}
         }
@@ -615,6 +650,24 @@ mod tests {
         assert!(!dir.join("hugetlb.1GB.rsvd.max").exists());
         std::fs::write(dir.join("hugetlb.1GB.max"), "max").unwrap();
         assert!(!slices.has(&path, &limits));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_systemd_without_answers_is_trouble_and_a_refusal_is_not() {
+        let (root, systemd, slices) = slices("trouble");
+        let path = pod_path("a");
+        systemd.refuse(true);
+        slices.apply(&path, &some_limits()).await.unwrap_err();
+        assert_eq!(slices.trouble(), None);
+        systemd.silence(true);
+        slices.apply(&path, &some_limits()).await.unwrap_err();
+        slices.troubled().await;
+        assert!(slices.trouble().unwrap().contains("did not answer"));
+        slices.set_trouble(None);
+        std::fs::create_dir_all(root.join(&path)).unwrap();
+        slices.remove(&path).await.unwrap_err();
+        assert!(slices.trouble().is_some());
         std::fs::remove_dir_all(root).unwrap();
     }
 

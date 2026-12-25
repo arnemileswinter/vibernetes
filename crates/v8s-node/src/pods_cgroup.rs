@@ -14,13 +14,15 @@ use crate::events::{EventRecorder, NORMAL, WARNING, node_reference};
 use crate::node::Machine;
 use crate::pod::directory::PodDirectory;
 use crate::pod::resources::{QosClass, cpu_request_millis, cpu_weight_of, qos_class};
-use crate::slices::{BEST_EFFORT, BURSTABLE, Limits, Slices};
+use crate::slices::{BEST_EFFORT, BURSTABLE, Limits, SliceError, Slices};
 use crate::stats::PODS_CGROUP;
 
 /// How often the limits are checked when no pod comes, goes or changes.
 pub(crate) const PERIOD: Duration = Duration::from_secs(60);
 /// Pods that change within this time of each other are taken into account together.
 const SETTLE: Duration = Duration::from_secs(1);
+/// How long apart systemd is tried while it does not do as told.
+const SYSTEMD_RETRY: Duration = Duration::from_secs(10);
 
 /// How long apart the runtime is asked for its cgroup driver while it cannot be reached.
 const DRIVER_RETRY: Duration = Duration::from_secs(2);
@@ -208,15 +210,18 @@ impl PodsCgroup {
         ]
     }
 
-    /// Brings each slice that is not as wanted to its limits. One that cannot be does
-    /// not keep the others from theirs.
+    /// Brings each slice that is not as wanted to its limits, or all while there is
+    /// trouble with systemd. One that systemd refuses does not keep the others from theirs.
     async fn enforce(&mut self) {
         let wanted = self.wanted();
+        let again = self.slices.trouble().is_some();
+        let (mut asked, mut answers, mut trouble) = (false, true, None);
         for (told, (path, limits)) in self.told.iter_mut().zip(wanted) {
             let slice = Path::new(path);
-            if told.as_ref() == Some(&limits) && self.slices.has(slice, &limits) {
+            if !again && told.as_ref() == Some(&limits) && self.slices.has(slice, &limits) {
                 continue;
             }
+            asked = true;
             let applied = self.slices.apply(slice, &limits);
             let applied = crate::metrics::cgroup_operation("update", applied).await;
             if path == PODS_CGROUP && !self.announced {
@@ -239,17 +244,35 @@ impl PodsCgroup {
                 Ok(()) => Some(limits),
                 Err(error) => {
                     tracing::warn!(slice = path, %error, "limits not applied");
+                    if let SliceError::Systemd(error) = error {
+                        trouble.get_or_insert_with(|| error.to_string());
+                        answers = error.is_answer();
+                    }
                     None
                 }
             };
+            if !answers {
+                break;
+            }
+        }
+        if asked {
+            self.slices.set_trouble(trouble);
         }
     }
 
     pub(crate) async fn run(mut self) {
         loop {
             self.enforce().await;
+            if self.slices.trouble().is_some() {
+                tokio::time::sleep(SYSTEMD_RETRY).await;
+                continue;
+            }
             tokio::time::sleep(SETTLE).await;
-            let _ = tokio::time::timeout(PERIOD, self.pods.changed()).await;
+            tokio::select! {
+                () = self.pods.changed() => {}
+                () = self.slices.troubled() => {}
+                () = tokio::time::sleep(PERIOD) => {}
+            }
         }
     }
 }
@@ -341,9 +364,9 @@ mod tests {
         Arc::new(serde_json::from_value(pod).unwrap())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn the_weight_of_burstable_pods_follows_them() {
-        let root = std::env::temp_dir().join(format!("v8s-pods-weight-{}", std::process::id()));
+    /// The slices of a node below an empty directory, and what keeps them.
+    fn unreserved(name: &str) -> (PathBuf, Arc<FakeSystemd>, Arc<PodDirectory>, PodsCgroup) {
+        let root = std::env::temp_dir().join(format!("v8s-pods-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let ip: IpAddr = "192.168.1.7".parse().unwrap();
         let config = Config::new("n1", vec![ip]);
@@ -351,8 +374,59 @@ mod tests {
         let systemd = FakeSystemd::new(root.clone());
         let slices = Arc::new(Slices::managed_by(root.clone(), systemd.clone()));
         let clock = crate::Clock::starting_at(1_000);
-        let (events, _events) = EventRecorder::new(Arc::new(FakeClient::new()), clock, "n1");
+        let (events, _) = EventRecorder::new(Arc::new(FakeClient::new()), clock, "n1");
         let cgroup = PodsCgroup::new(slices, pods.clone(), events, &config, &machine());
+        (root, systemd, pods, cgroup)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn systemd_is_tried_at_ease_until_it_answers() {
+        let (root, systemd, _, cgroup) = unreserved("trouble");
+        let slices = cgroup.slices.clone();
+        systemd.silence(true);
+        let changes = async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let why = slices.trouble().unwrap();
+            assert!(why.contains("did not answer"), "{why}");
+            let tried = systemd.calls().len();
+            assert!((6..=7).contains(&tried), "{tried}");
+            systemd.silence(false);
+            tokio::time::sleep(SYSTEMD_RETRY + SETTLE).await;
+            assert_eq!(slices.trouble(), None);
+            assert!(root.join(BEST_EFFORT).exists());
+
+            // A refusal of the slice of all pods is trouble as well.
+            systemd.refuse(true);
+            std::fs::write(root.join(PODS_CGROUP).join("memory.max"), "max").unwrap();
+            tokio::time::sleep(PERIOD + 3 * SETTLE).await;
+            assert!(slices.trouble().unwrap().contains("refused"));
+            systemd.refuse(false);
+            tokio::time::sleep(SYSTEMD_RETRY + SETTLE).await;
+            assert_eq!(slices.trouble(), None);
+
+            // So is a pod's slice without an answer, and it is looked into at once.
+            systemd.silence(true);
+            let pod = Path::new(BURSTABLE).join("kubepods-burstable-poda.slice");
+            let limits = Limits {
+                cpu_weight: Some(4),
+                ..Limits::default()
+            };
+            slices.apply(&pod, &limits).await.unwrap_err();
+            assert!(slices.trouble().is_some());
+            systemd.silence(false);
+            tokio::time::sleep(2 * SETTLE).await;
+            assert_eq!(slices.trouble(), None);
+        };
+        tokio::select! {
+            () = cgroup.run() => {}
+            () = changes => {}
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_weight_of_burstable_pods_follows_them() {
+        let (root, systemd, pods, cgroup) = unreserved("weight");
         let poke = Arc::new(Notify::new());
         let has_weight_of = |cpu_millis: i64| {
             let weight = std::fs::read_to_string(root.join(BURSTABLE).join("cpu.weight")).unwrap();

@@ -274,6 +274,7 @@ impl<R: Runtime> Agent<R> {
         let huge_pages = self.machine.hugepages.iter();
         syncer.huge_page_sizes = huge_pages.map(|(size, _)| *size).collect();
         let syncer = Arc::new(syncer);
+        health.depend_on(syncer.slices.clone());
         health.await_cgroup_check();
         let cgroups_checked = {
             let (runtime, health) = (self.runtime.clone(), health.clone());

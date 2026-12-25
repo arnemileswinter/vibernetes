@@ -5,7 +5,7 @@ mod machine;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
@@ -35,6 +35,7 @@ use crate::eviction::{Pressure, Signal};
 use crate::flags::KUBELET_LABELS;
 use crate::network::PodNetwork;
 use crate::pod::declared_features;
+use crate::slices::Slices;
 use crate::volume::in_use::VolumesInUse;
 
 /// How often the node status is computed and the lease renewed.
@@ -60,6 +61,7 @@ pub(crate) struct RuntimeHealth {
     pod_network: Option<Arc<PodNetwork>>,
     cluster_dns: SharedClusterDns,
     cgroups_unchecked: AtomicBool,
+    slices: OnceLock<Arc<Slices>>,
 }
 
 #[derive(Debug, Default)]
@@ -94,7 +96,14 @@ impl RuntimeHealth {
             pod_network,
             cluster_dns,
             cgroups_unchecked: AtomicBool::new(false),
+            slices: OnceLock::new(),
         }
+    }
+
+    /// From now on the runtime counts as not ready while the pods in `slices` cannot be
+    /// limited.
+    pub(crate) fn depend_on(&self, slices: Arc<Slices>) {
+        let _ = self.slices.set(slices);
     }
 
     /// From now on the runtime counts as not ready until [`Self::cgroups_checked`].
@@ -132,13 +141,20 @@ impl RuntimeHealth {
             Some(at) if at.elapsed() >= RUNTIME_DOWN_AFTER => {
                 Some("container runtime is down".to_owned())
             }
-            Some(_) => health.runtime_error.clone().or_else(|| {
-                self.cgroups_unchecked.load(Ordering::Relaxed).then(|| {
-                    "the cgroup driver of the container runtime is not checked yet; no pod is \
-                     started before"
-                        .to_owned()
+            Some(_) => health
+                .runtime_error
+                .clone()
+                .or_else(|| {
+                    self.cgroups_unchecked.load(Ordering::Relaxed).then(|| {
+                        "the cgroup driver of the container runtime is not checked yet; no pod \
+                         is started before"
+                            .to_owned()
+                    })
                 })
-            }),
+                .or_else(|| {
+                    let trouble = self.slices.get()?.trouble()?;
+                    Some(format!("pods cannot be limited: {trouble}"))
+                }),
         }
     }
 

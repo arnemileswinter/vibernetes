@@ -1022,8 +1022,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     {
         return Err(exit::unusable(format!(
             "{} is missing, and the servers of a replicated control plane share it: copy pki/ \
-             from another server that has it; where none has, make it on one server with \
-             `vibernetes certificate rotate-ca prepare --authority=kubelet` first",
+             from another server",
             missing.display()
         )));
     }

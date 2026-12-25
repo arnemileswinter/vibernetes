@@ -18,8 +18,8 @@ use v8s_crypto::cert::{CertificateAuthority, Validity};
 use v8s_crypto::key::PrivateKey;
 
 use super::{
-    Authority, BACKDATE, CA_LIFETIME, CLIENT_CA, FRONT_PROXY_CA, KUBELET_CA, PkiError, SERVER_CA,
-    expiry, io_error, pem_encode, private_key_pem, read_keys, read_private, unix, write_private,
+    BACKDATE, CA_LIFETIME, CLIENT_CA, FRONT_PROXY_CA, KUBELET_CA, PkiError, SERVER_CA, expiry,
+    io_error, pem_encode, private_key_pem, read_keys, read_private, unix, write_private,
 };
 
 /// The authorities of a cluster that are replaced this way.
@@ -128,15 +128,11 @@ pub fn missing_kubelet_authority(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Makes the successor of an authority: trusted from the next start of the servers,
-/// issuing nothing yet. A kubelet authority the cluster does not have yet is made itself,
-/// and issues from that start.
+/// issuing nothing yet.
 ///
 /// # Errors
 /// When the directory holds no such authority, or a successor already waits.
 pub fn prepare(dir: &Path, role: Role, key_type: KeyType, now: SystemTime) -> Result<(), PkiError> {
-    if role == Role::Kubelet && missing_kubelet_authority(dir).is_some() {
-        return Authority::load_or_create(dir, KUBELET_CA, key_type, now).map(drop);
-    }
     let files = Files::of(dir, role);
     let key = Files::key_at(&files.key)?.ok_or_else(|| PkiError::Incomplete(files.key.clone()))?;
     if files
@@ -321,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn a_kubelet_authority_the_cluster_lacks_is_made_once() {
+    fn a_kubelet_authority_the_cluster_lacks_is_missed_and_not_made() {
         let dir = TempDir::new();
         let pki_dir = dir.0.join("pki");
         // A directory without a cluster gets none.
@@ -335,12 +331,9 @@ mod tests {
             missing_kubelet_authority(&pki_dir),
             Some(pki_dir.join("kubelet-ca.crt"))
         );
-        prepare(&pki_dir, Role::Kubelet, KeyType::DEFAULT, SystemTime::now()).unwrap();
-        assert_eq!(missing_kubelet_authority(&pki_dir), None);
-        assert!(!pki_dir.join("kubelet-ca-next.key").exists());
-        let made = fs::read(pki_dir.join("kubelet-ca.crt")).unwrap();
-        test_pki(&dir);
-        assert_eq!(fs::read(pki_dir.join("kubelet-ca.crt")).unwrap(), made);
+        let prepared = prepare(&pki_dir, Role::Kubelet, KeyType::DEFAULT, SystemTime::now());
+        assert!(matches!(prepared, Err(PkiError::Incomplete(_))));
+        assert!(!pki_dir.join("kubelet-ca.crt").exists());
     }
 
     #[test]

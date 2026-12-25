@@ -349,9 +349,8 @@ Before `finish`, make sure nothing of the old authority is still in use:
   `kube-system/extension-apiserver-authentication`; restart those that do not
   watch it.
 
-A replicated control plane whose servers have no `pki/kubelet-ca.crt` does not
-start and names the file: `prepare` with `--authority=kubelet` on one server
-makes the authority, and copying `pki/` gives it to the others.
+A server of a replicated control plane that has lost `pki/kubelet-ca.crt` does not
+start and names the file: copy `pki/` from another server.
 
 Pods are not restarted: `kube-root-ca.crt` follows the server authorities.
 A step can be repeated on another server only by copying the files; running

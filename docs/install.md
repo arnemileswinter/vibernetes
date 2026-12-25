@@ -461,16 +461,23 @@ Every node, at fixed paths outside the state directory:
 
 ## Uninstall
 
-There is no reset command. Stopping the unit leaves the pods running. This
-procedure is not tested.
+`vibernetes uninstall` takes a node off a machine. It has not been run against
+a node yet.
 
-1. Delete the workloads, or accept that the reboot in step 3 ends them.
-2. `systemctl disable --now vibernetes`; remove the unit, or
-   `services.vibernetes.enable = false` on NixOS.
-3. Reboot. This ends the containers and removes pod mounts, the nftables tables
-   `v8s-node`, `v8s-policy` and `v8s-proxy`, and the interface `v8s-wg`.
-4. Remove the state directory, `/var/lib/kubelet` and `/var/log/pods`. Remove
-   containerd's images and its configuration if nothing else uses it.
+1. `systemctl disable --now vibernetes`, or `services.vibernetes.enable = false`
+   on NixOS. Stopping the unit leaves the pods running; a running server or
+   agent would start again what the next step stops.
+2. `vibernetes uninstall`, as root, with the container runtime running and
+   `nft` on the search path. It stops and removes every pod sandbox and
+   container of the runtime, unmounts everything below `/var/lib/kubelet`,
+   removes the interface `v8s-wg`, the nftables tables `v8s-node`, `v8s-policy`
+   and `v8s-proxy`, and the CNI configuration. It tries every step, lists what
+   failed and exits with an error then; run it again.
+3. `vibernetes uninstall --remove-data` also deletes `/var/lib/kubelet`,
+   `/var/log/pods` and, when nothing failed, the state directory (`--data-dir`).
+4. Remove the unit files. Remove containerd's images and its configuration if
+   nothing else uses it. The Node object stays in the cluster until it is
+   deleted there.
 
 Removing a server's data directory destroys the cluster's authorities and the
 sealing key; keep a backup if the state may be needed again.

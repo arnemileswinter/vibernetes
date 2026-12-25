@@ -18,6 +18,7 @@ mod server;
 mod snapshot;
 mod snapshot_schedule;
 mod token;
+mod uninstall;
 
 use std::process::ExitCode;
 
@@ -32,6 +33,7 @@ commands:
   token      manage the tokens nodes join with
   snapshot   back up a running server, or restore a backup
   member     list or remove the servers of a replicated control plane
+  uninstall  take a stopped node off this machine
   version    print the version
 
 `vibernetes <command> --help` lists the flags of a command.";
@@ -44,6 +46,7 @@ fn main() -> ExitCode {
         Some("token") => token::main(args),
         Some("snapshot") => snapshot::main(args),
         Some("member") => members::main(args),
+        Some("uninstall") => uninstall::main(args),
         Some("version" | "--version") => {
             println!(
                 "vibernetes {} (commit {}), Kubernetes {}",

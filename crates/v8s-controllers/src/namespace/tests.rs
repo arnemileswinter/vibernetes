@@ -1,6 +1,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use bytes::Bytes;
 use serde_json::{Value, json};
 use v8s_api::client::fake::FakeClient;
 use v8s_api::client::{BoxFuture, ObjectList, Patch, WatchOptions, WatchStream};
@@ -23,6 +24,8 @@ struct Api {
     fake: FakeClient,
     failing_lists: Mutex<Vec<GroupVersionResource>>,
     conflicts: AtomicI64,
+    /// The bodies of the namespace updates that were let through, by subresource.
+    updates: Mutex<Vec<(String, Value)>>,
 }
 
 /// Stands in for `spec.finalizers` in the fake's bookkeeping.
@@ -34,6 +37,7 @@ impl Api {
             fake: FakeClient::new(),
             failing_lists: Mutex::default(),
             conflicts: AtomicI64::new(0),
+            updates: Mutex::default(),
         })
     }
 
@@ -43,7 +47,11 @@ impl Api {
             namespace: namespace.map(Into::into),
         };
         self.fake
-            .create(&scope, encode(&body).unwrap(), &WriteOptions::default())
+            .create(
+                &scope,
+                Bytes::from(body.to_string()),
+                &WriteOptions::default(),
+            )
             .await
             .unwrap();
     }
@@ -152,6 +160,13 @@ impl Client for Api {
                 ))
             });
         }
+        if target.gvr == NAMESPACES {
+            let subresource = target.subresource.as_deref().unwrap_or_default();
+            self.updates.lock().unwrap().push((
+                subresource.to_owned(),
+                serde_json::from_slice(&body).unwrap(),
+            ));
+        }
         if target.subresource.as_deref() != Some("finalize") {
             return self.fake.update(target, body, options);
         }
@@ -166,7 +181,8 @@ impl Client for Api {
             }
             stored["spec"]["finalizers"] = finalizers;
             stored["metadata"]["resourceVersion"] = sent["metadata"]["resourceVersion"].clone();
-            self.fake.update(&object, encode(&stored)?, options).await
+            let stored = Bytes::from(stored.to_string());
+            self.fake.update(&object, stored, options).await
         })
     }
 
@@ -586,6 +602,37 @@ async fn a_deleted_namespace_is_emptied_and_finalized() {
     assert!(f.api.names(PODS, "n").await.is_empty());
     assert_eq!(f.api.names(CONFIGMAPS, "other").await, ["keep"]);
     assert!(f.api.namespace("other").await.is_some());
+}
+
+#[tokio::test]
+async fn every_update_carries_what_the_type_does_not_know() {
+    let f = standard();
+    f.api
+        .create(
+            NAMESPACES,
+            None,
+            json!({
+                "metadata": {"name": "n", "finalizers": [HOLD]},
+                "spec": {"finalizers": ["kubernetes"], "future": 1},
+                "status": {"phase": "Active", "future": 2},
+                "future": {"a": 3},
+            }),
+        )
+        .await;
+    f.api.delete_namespace("n").await;
+    f.controller.sync_namespace("n").await.unwrap();
+
+    let updates = f.api.updates.lock().unwrap();
+    let subresources: Vec<_> = updates.iter().map(|(s, _)| s.as_str()).collect();
+    assert_eq!(subresources, ["status", "status", "finalize"]);
+    for (subresource, body) in &*updates {
+        assert_eq!(body["spec"]["future"], 1, "{subresource}");
+        assert_eq!(body["future"], json!({"a": 3}), "{subresource}");
+        if subresource == "status" {
+            assert_eq!(body["status"]["phase"], "Terminating");
+            assert_eq!(body["status"]["future"], 2);
+        }
+    }
 }
 
 #[tokio::test]

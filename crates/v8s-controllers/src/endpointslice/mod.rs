@@ -26,7 +26,9 @@ pub use self::selectors::ServiceSelectors;
 use self::tracker::WriteTracker;
 use self::trigger::TriggerTimes;
 use crate::framework::resource::{NODES, PODS};
-use crate::framework::{Context, Error, EventRecorder, EventType, Informer, Owner, Reconciler};
+use crate::framework::{
+    Context, Error, EventRecorder, EventType, Informer, Owner, Reconciler, rewritten,
+};
 use crate::serviceaccount::namespace_is_terminating;
 
 pub(crate) static SERVICES: GroupVersionResource =
@@ -687,6 +689,16 @@ pub(crate) fn encode<T: serde::Serialize>(object: &T) -> Result<Bytes, Status> {
         .map_err(internal)
 }
 
+/// The body that makes `slice` of the cached slice of that name.
+pub(crate) fn encode_update(slices: &Informer, slice: &EndpointSlice) -> Result<Bytes, Status> {
+    let namespace = slice.metadata.namespace.as_deref().unwrap_or_default();
+    let name = name_of(slice);
+    let stored = slices
+        .get(namespace, name)
+        .ok_or_else(|| Status::not_found(&ENDPOINT_SLICES.group_resource(), name))?;
+    rewritten(&stored, slice).map_err(internal)
+}
+
 /// The Service as the object events are about.
 pub(crate) fn service_owner(meta: &v8s_api::meta::ObjectMeta) -> Owner<'_> {
     Owner {
@@ -881,7 +893,7 @@ impl EndpointSliceController {
                 .client
                 .update(
                     &scope.object(name),
-                    encode(slice)?,
+                    encode_update(&self.slices, slice)?,
                     &WriteOptions::default(),
                 )
                 .await

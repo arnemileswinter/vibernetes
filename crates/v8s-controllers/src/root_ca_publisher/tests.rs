@@ -63,6 +63,7 @@ async fn a_modified_bundle_is_put_right_and_other_fields_are_kept() {
             "metadata": {"name": CONFIG_MAP_NAME, "labels": {"keep": "me"},
                          "annotations": {"other": "kept"}},
             "data": {"ca.crt": "tampered", "extra": "x"},
+            "future": {"a": 1},
         }),
     )
     .await;
@@ -72,6 +73,7 @@ async fn a_modified_bundle_is_put_right_and_other_fields_are_kept() {
     assert_eq!(config_map["data"], json!({"ca.crt": "CA 1"}));
     assert_eq!(config_map["metadata"]["labels"]["keep"], "me");
     assert_eq!(config_map["metadata"]["annotations"]["other"], "kept");
+    assert_eq!(config_map["future"], json!({"a": 1}));
     assert_eq!(
         config_map["metadata"]["annotations"]["kubernetes.io/description"],
         DESCRIPTION

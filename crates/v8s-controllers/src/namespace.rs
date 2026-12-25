@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use bytes::Bytes;
 use k8s_openapi::api::core::v1::{Namespace, NamespaceCondition, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time as MetaTime;
 use k8s_openapi::jiff::Timestamp;
@@ -19,7 +18,7 @@ use v8s_api::status::Status;
 use v8s_api::time::Time;
 
 use crate::discovery::{ApiResource, Discovery, Verbs};
-use crate::framework::{Clock, Context, Error, Reconciler};
+use crate::framework::{Clock, Context, Error, Reconciler, rewritten};
 
 const NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
 const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
@@ -282,12 +281,6 @@ impl From<Status> for SyncError {
     }
 }
 
-fn encode<T: serde::Serialize>(object: &T) -> Result<Bytes, Status> {
-    serde_json::to_vec(object)
-        .map(Bytes::from)
-        .map_err(|e| Status::internal_error(format_args!("encoding request: {e}")))
-}
-
 fn decode<T: serde::de::DeserializeOwned>(object: &Object) -> Result<T, Status> {
     object
         .decode()
@@ -363,44 +356,54 @@ impl NamespaceController {
         Time::from_unix(self.clock.now().as_second())
     }
 
-    async fn get(&self, name: &str) -> Result<Option<Namespace>, Status> {
+    async fn get(&self, name: &str) -> Result<Option<Object>, Status> {
         match self
             .client
             .get(&ResourceRef::cluster(NAMESPACES, name))
             .await
         {
-            Ok(object) => decode(&object).map(Some),
+            Ok(object) => Ok(Some(object)),
             Err(status) if status.is_not_found() => Ok(None),
             Err(status) => Err(status),
         }
+    }
+
+    /// Writes what `new` made of `namespace`.
+    async fn update(
+        &self,
+        namespace: &Object,
+        subresource: &str,
+        new: &Namespace,
+    ) -> Result<Object, Status> {
+        let target =
+            ResourceRef::cluster(NAMESPACES, &*namespace.meta.name).subresource(subresource);
+        let body = rewritten(namespace, new)
+            .map_err(|e| Status::internal_error(format_args!("encoding request: {e}")))?;
+        self.client
+            .update(&target, body, &WriteOptions::default())
+            .await
     }
 
     /// Applies `write` to the namespace, fetching it again after each conflict. `None` when
     /// the namespace is gone.
     async fn retry_on_conflict(
         &self,
-        mut namespace: Namespace,
+        mut namespace: Object,
         subresource: &str,
         change: impl Fn(&Namespace) -> Option<Namespace>,
-    ) -> Result<Option<Namespace>, Status> {
-        let name = namespace.metadata.name.clone().unwrap_or_default();
-        let target = ResourceRef::cluster(NAMESPACES, name.as_str()).subresource(subresource);
+    ) -> Result<Option<Object>, Status> {
         loop {
-            let Some(changed) = change(&namespace) else {
+            let Some(changed) = change(&decode(&namespace)?) else {
                 return Ok(Some(namespace));
             };
-            match self
-                .client
-                .update(&target, encode(&changed)?, &WriteOptions::default())
-                .await
-            {
-                Ok(object) => return decode(&object).map(Some),
+            match self.update(&namespace, subresource, &changed).await {
+                Ok(object) => return Ok(Some(object)),
                 Err(status) if status.is_not_found() => return Ok(None),
                 Err(status) if status.is_conflict() => {
-                    let Some(latest) = self.get(&name).await? else {
+                    let Some(latest) = self.get(&namespace.meta.name).await? else {
                         return Ok(None);
                     };
-                    if latest.metadata.uid != namespace.metadata.uid {
+                    if latest.meta.uid != namespace.meta.uid {
                         return Err(Status::internal_error(
                             "namespace uid has changed across retries",
                         ));
@@ -416,7 +419,7 @@ impl NamespaceController {
         let Some(namespace) = self.get(name).await? else {
             return Ok(());
         };
-        if namespace.metadata.deletion_timestamp.is_none() {
+        if !namespace.meta.is_deleting() {
             return Ok(());
         }
         let terminating = self
@@ -432,13 +435,12 @@ impl NamespaceController {
         let Some(mut namespace) = terminating else {
             return Ok(());
         };
-        let Some(deleted_at) = &namespace.metadata.deletion_timestamp else {
+        let Some(deleted_at) = namespace.meta.deletion_timestamp else {
             return Ok(());
         };
-        if spec_finalizers(&namespace).is_empty() {
+        if spec_finalizers(&decode(&namespace)?).is_empty() {
             return Ok(());
         }
-        let deleted_at = Time::from_unix(deleted_at.0.as_second());
 
         let (estimate, errors) = self.delete_all_content(&mut namespace, deleted_at).await;
         if !errors.is_empty() {
@@ -456,10 +458,10 @@ impl NamespaceController {
 
     async fn delete_all_content(
         &self,
-        namespace: &mut Namespace,
+        namespace: &mut Object,
         deleted_at: Time,
     ) -> (i64, Vec<String>) {
-        let name = namespace.metadata.name.clone().unwrap_or_default();
+        let name = namespace.meta.name.clone();
         let mut errors = Vec::new();
         let mut delete_errors = Vec::new();
         let discovered = self.discovery.preferred_resources();
@@ -508,25 +510,29 @@ impl NamespaceController {
             &delete_errors,
             (!pods_remain).then_some(&totals),
         );
-        let conditions = &mut namespace.status.get_or_insert_default().conditions;
-        if update_conditions(conditions.get_or_insert_default(), &failing, self.now()) {
-            let target = ResourceRef::cluster(NAMESPACES, name.as_str()).subresource("status");
-            let updated = match encode(namespace) {
-                Ok(body) => {
-                    self.client
-                        .update(&target, body, &WriteOptions::default())
-                        .await
-                }
-                Err(status) => Err(status),
-            };
-            match updated.and_then(|object| decode(&object)) {
-                Ok(updated) => *namespace = updated,
-                Err(error) => {
-                    tracing::warn!(namespace = name, %error, "couldn't update status condition");
-                }
+        match self.report(namespace, &failing).await {
+            Ok(Some(updated)) => *namespace = updated,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(namespace = &*name, %error, "couldn't update status condition");
             }
         }
         (estimate, errors)
+    }
+
+    /// Puts what holds the namespace back into its conditions. `None` when they say so
+    /// already.
+    async fn report(
+        &self,
+        namespace: &Object,
+        failing: &[NamespaceCondition],
+    ) -> Result<Option<Object>, Status> {
+        let mut new: Namespace = decode(namespace)?;
+        let conditions = &mut new.status.get_or_insert_default().conditions;
+        if !update_conditions(conditions.get_or_insert_default(), failing, self.now()) {
+            return Ok(None);
+        }
+        self.update(namespace, "status", &new).await.map(Some)
     }
 
     /// Deletes every object of `resource` in the namespace and reports what is still there.

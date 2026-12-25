@@ -4,7 +4,6 @@
 
 use std::sync::{Arc, Weak};
 
-use bytes::Bytes;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{Secret, ServiceAccount};
 use tokio::sync::{mpsc, watch};
@@ -17,7 +16,7 @@ use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::meta;
 use v8s_api::status::Status;
 
-use crate::framework::{Context, Informer, Informers, Shutdown};
+use crate::framework::{Context, Informer, Informers, Shutdown, rewritten};
 use crate::serviceaccount::SERVICE_ACCOUNTS;
 
 pub(crate) const SECRETS: GroupVersionResource =
@@ -300,14 +299,12 @@ impl ServiceAccountTokenController {
         if live.meta.resource_version != cached.meta.resource_version {
             return Ok(());
         }
-        let live: Secret = live.decode().map_err(internal)?;
-        let Some(new) = completed(&live, &account, &root_ca, &*self.signer).map_err(internal)?
+        let secret: Secret = live.decode().map_err(internal)?;
+        let Some(new) = completed(&secret, &account, &root_ca, &*self.signer).map_err(internal)?
         else {
             return Ok(());
         };
-        let body = serde_json::to_vec(&new)
-            .map(Bytes::from)
-            .map_err(internal)?;
+        let body = rewritten(&live, &new).map_err(internal)?;
         match self
             .client
             .update(&target, body, &WriteOptions::default())
@@ -333,9 +330,7 @@ impl ServiceAccountTokenController {
             }
             let target =
                 ResourceRef::namespaced(SERVICE_ACCOUNTS, &*key.namespace, &*cached.meta.name);
-            let body = serde_json::to_vec(&account)
-                .map(Bytes::from)
-                .map_err(internal)?;
+            let body = rewritten(&cached, &account).map_err(internal)?;
             match self
                 .client
                 .update(&target, body, &WriteOptions::default())

@@ -440,6 +440,32 @@ async fn the_controller_follows_services_and_pods() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_update_keeps_what_the_type_does_not_know() {
+    let cluster = Cluster::new();
+    cluster.create(SERVICES.clone(), web()).await;
+    cluster
+        .create(PODS.clone(), pod("a", "10.1.0.1", true))
+        .await;
+    let controller = controller(&cluster);
+    cluster.refresh_all().await;
+    let key = ObjectKey::new("ns", "web");
+    controller.sync_service(&key).await.unwrap();
+    cluster.refresh_all().await;
+    let future = json!({"future": {"a": 1}});
+    cluster.patch(ENDPOINTS, "ns", "web", future).await;
+    cluster
+        .create(PODS.clone(), pod("b", "10.1.0.2", true))
+        .await;
+    cluster.refresh_all().await;
+
+    controller.sync_service(&key).await.unwrap();
+    let endpoints = cluster.raw(ENDPOINTS, "ns", "web").await;
+    let addresses = endpoints["subsets"][0]["addresses"].as_array().unwrap();
+    assert_eq!(addresses.len(), 2);
+    assert_eq!(endpoints["future"], json!({"a": 1}));
+}
+
+#[tokio::test(start_paused = true)]
 async fn leftovers_without_a_service_are_removed_at_start() {
     let cluster = Cluster::new();
     cluster

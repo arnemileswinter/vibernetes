@@ -20,7 +20,7 @@ use crate::endpoints::{ENDPOINTS, LEADER_ANNOTATION, repack_subsets};
 use crate::endpointslice::tracker::WriteTracker;
 use crate::endpointslice::{
     AddressType, ChangeHandler, ENDPOINT_SLICES, LABEL_MANAGED_BY, LABEL_SERVICE_NAME, SERVICES,
-    encode, internal, old_and_new, owners_to_sync,
+    encode, encode_update, internal, old_and_new, owners_to_sync,
 };
 use crate::framework::{Context, Error, EventRecorder, EventType, Informer, Owner, Reconciler};
 use crate::serviceaccount::namespace_is_terminating;
@@ -504,7 +504,11 @@ impl EndpointSliceMirroringController {
             let name = slice.metadata.name.as_deref().unwrap_or_default();
             let updated = self
                 .client
-                .update(&scope.object(name), encode(slice)?, &options)
+                .update(
+                    &scope.object(name),
+                    encode_update(&self.slices, slice)?,
+                    &options,
+                )
                 .await?;
             self.tracker
                 .wrote(key, name, &updated.meta.resource_version);

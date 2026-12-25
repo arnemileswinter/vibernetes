@@ -13,7 +13,7 @@ use v8s_api::client::{BoxFuture, Client, ListWatch, ListWatchOptions, WriteOptio
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::status::Status;
 
-use crate::framework::{Context, Error, Informer, Reconciler, Shutdown};
+use crate::framework::{Context, Error, Informer, Reconciler, Shutdown, rewritten};
 use crate::serviceaccount::{NAMESPACES, is_active, namespace_is_terminating};
 
 pub(crate) const CONFIG_MAPS: GroupVersionResource =
@@ -46,12 +46,6 @@ fn published(current: &ConfigMap, root_ca: &str) -> Option<ConfigMap> {
         .get_or_insert_default()
         .insert(DESCRIPTION_ANNOTATION.to_owned(), DESCRIPTION.to_owned());
     Some(new)
-}
-
-fn encode(config_map: &ConfigMap) -> Result<Bytes, Status> {
-    serde_json::to_vec(config_map)
-        .map(Bytes::from)
-        .map_err(|e| Status::internal_error(format_args!("encoding request: {e}")))
 }
 
 pub struct RootCaPublisher {
@@ -144,7 +138,7 @@ impl RootCaPublisher {
         }
         let root_ca = self.root_ca.borrow().clone();
         let scope = ResourceScope::namespaced(CONFIG_MAPS, namespace);
-        let Some(current) = self
+        let Some(stored) = self
             .config_maps
             .get(&ObjectKey::new(namespace, CONFIG_MAP_NAME))
         else {
@@ -178,16 +172,18 @@ impl RootCaPublisher {
                 Err(status) => Err(status),
             };
         };
-        let current: ConfigMap = current
+        let current: ConfigMap = stored
             .decode()
             .map_err(|e| Status::internal_error(format_args!("decoding ConfigMap: {e}")))?;
         let Some(new) = published(&current, &root_ca) else {
             return Ok(());
         };
+        let body = rewritten(&stored, &new)
+            .map_err(|e| Status::internal_error(format_args!("encoding request: {e}")))?;
         self.client
             .update(
                 &scope.object(CONFIG_MAP_NAME),
-                encode(&new)?,
+                body,
                 &WriteOptions::default(),
             )
             .await

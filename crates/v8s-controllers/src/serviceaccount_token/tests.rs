@@ -280,6 +280,48 @@ async fn a_deleted_secret_is_dropped_from_the_accounts_that_list_it() {
     assert_eq!(names, ["kept"]);
 }
 
+#[tokio::test]
+async fn updates_keep_what_the_types_do_not_know() {
+    let f = Fixture::new(Arc::new(Signer));
+    f.account(
+        "builder",
+        json!({
+            "secrets": [{"name": "gone"}, {"name": "kept", "future": 1}],
+            "future": {"a": 2},
+        }),
+    )
+    .await;
+    create(
+        &f.client,
+        SECRETS,
+        Some("n"),
+        &json!({
+            "metadata": {"name": "t", "annotations": {NAME_ANNOTATION: "builder"}},
+            "type": SECRET_TYPE,
+            "future": {"a": 3},
+        }),
+    )
+    .await;
+    f.refresh().await;
+    for name in ["t", "gone"] {
+        f.controller
+            .sync_secret(&ObjectKey::new("n", name))
+            .await
+            .unwrap();
+    }
+
+    let raw = async |gvr: GroupVersionResource, name: &str| -> Value {
+        let target = ResourceRef::namespaced(gvr, "n", name);
+        f.client.get(&target).await.unwrap().decode().unwrap()
+    };
+    let secret = raw(SECRETS, "t").await;
+    assert!(secret["data"]["token"].is_string());
+    assert_eq!(secret["future"], json!({"a": 3}));
+    let account = raw(SERVICE_ACCOUNTS, "builder").await;
+    assert_eq!(account["secrets"], json!([{"name": "kept", "future": 1}]));
+    assert_eq!(account["future"], json!({"a": 2}));
+}
+
 #[test]
 fn nothing_is_missing_from_a_complete_secret() {
     let secret: Secret = serde_json::from_value(json!({

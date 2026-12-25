@@ -22,7 +22,7 @@ use crate::endpointslice::{
 use crate::framework::resource::PODS;
 use crate::framework::{
     Context, Error, EventRecorder, EventType, Informer, Informers, Owner, Reconciler, Shutdown,
-    run_workers,
+    rewritten, run_workers,
 };
 use crate::serviceaccount::namespace_is_terminating;
 
@@ -444,8 +444,9 @@ impl EndpointsController {
             return Ok(());
         };
         let options = WriteOptions::default();
-        let written = if current.is_some() {
-            self.client.update(&target, encode(&new)?, &options).await
+        let written = if let Some(stored) = &cached {
+            let body = rewritten(stored, &new).map_err(internal)?;
+            self.client.update(&target, body, &options).await
         } else {
             self.client.create(&scope, encode(&new)?, &options).await
         };

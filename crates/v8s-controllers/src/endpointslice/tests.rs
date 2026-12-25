@@ -62,6 +62,17 @@ impl Cluster {
             .unwrap();
     }
 
+    /// The object as the API has it.
+    pub(crate) async fn raw(
+        &self,
+        gvr: GroupVersionResource,
+        namespace: &str,
+        name: &str,
+    ) -> Value {
+        let target = ResourceScope::namespaced(gvr, namespace).object(name);
+        self.client.get(&target).await.unwrap().decode().unwrap()
+    }
+
     pub(crate) async fn delete(&self, gvr: GroupVersionResource, namespace: &str, name: &str) {
         self.client
             .delete(
@@ -768,6 +779,25 @@ async fn foreign_changes_to_a_slice_are_put_right() {
     assert_eq!(drain(controller.queue()).await, ["ns/web"]);
     controller.sync_service(&key).await.unwrap();
     assert_eq!(cluster.slices_of("web").await.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn updating_a_slice_keeps_what_the_type_does_not_know() {
+    let cluster = web_cluster().await;
+    let controller = controller(&cluster);
+    cluster.refresh_all().await;
+    let key = ObjectKey::new("ns", "web");
+    controller.sync_service(&key).await.unwrap();
+    cluster.refresh_all().await;
+    let name = name_of(&cluster.slices_of("web").await[0]).to_owned();
+    let future = json!({"future": {"a": 1}, "endpoints": []});
+    cluster.patch(ENDPOINT_SLICES, "ns", &name, future).await;
+    cluster.refresh_all().await;
+
+    controller.sync_service(&key).await.unwrap();
+    let slice = cluster.raw(ENDPOINT_SLICES, "ns", &name).await;
+    assert_eq!(slice["endpoints"].as_array().unwrap().len(), 2);
+    assert_eq!(slice["future"], json!({"a": 1}));
 }
 
 #[tokio::test(start_paused = true)]

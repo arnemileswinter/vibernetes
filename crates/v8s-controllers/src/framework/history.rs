@@ -13,7 +13,7 @@ use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::selector::labels::Selector;
 
 use super::resource::CONTROLLER_REVISIONS;
-use super::{Error, Informer, Owner};
+use super::{Error, Informer, Owner, rewritten};
 
 pub const REVISION_HASH_LABEL: &str = "controller.kubernetes.io/hash";
 
@@ -222,6 +222,19 @@ impl History {
         }
     }
 
+    /// The revision as it is stored: from the cache if that shows the version `revision` was
+    /// read at.
+    async fn stored(&self, revision: &ControllerRevision) -> Result<Object, Error> {
+        let (namespace, name) = name_of(revision);
+        let read_at = revision.metadata.resource_version.as_deref();
+        let cached = self.revisions.get(namespace, name);
+        if let Some(cached) = cached.filter(|c| Some(&*c.meta.resource_version) == read_at) {
+            return Ok(cached);
+        }
+        let target = ResourceRef::namespaced(CONTROLLER_REVISIONS.clone(), namespace, name);
+        Ok(self.client.get(&target).await?)
+    }
+
     /// Renumbers a stored revision.
     ///
     /// # Errors
@@ -238,7 +251,7 @@ impl History {
         clone.revision = Some(number);
         let (namespace, name) = name_of(revision);
         let target = ResourceRef::namespaced(CONTROLLER_REVISIONS.clone(), namespace, name);
-        let body = Bytes::from(serde_json::to_vec(&clone)?);
+        let body = rewritten(&self.stored(revision).await?, &clone)?;
         Ok(self
             .client
             .update(&target, body, &WriteOptions::default())
@@ -264,6 +277,7 @@ mod tests {
     use k8s_openapi::jiff::Timestamp;
     use serde_json::json;
     use v8s_api::client::fake::FakeClient;
+    use v8s_api::client::{ListOptions, ListWatchEvent, Patch};
     use v8s_api::meta::ObjectMeta;
 
     use super::*;
@@ -456,5 +470,39 @@ mod tests {
                 .unwrap_err()
                 .is_not_found()
         );
+    }
+
+    #[tokio::test]
+    async fn renumbering_keeps_what_the_type_does_not_know() {
+        let client = Arc::new(FakeClient::new());
+        let informers = Informers::new(client.clone());
+        let informer = informers.informer(&CONTROLLER_REVISIONS);
+        let history = History::new(client.clone(), informer.clone());
+        let meta = owner_meta();
+        let owner = owner(&meta);
+        let scope = ResourceScope::namespaced(CONTROLLER_REVISIONS.clone(), "ns");
+        let first = new_revision(&owner, &BTreeMap::new(), json!({"v": 1}), 1, Some(0));
+        let stale = history.create(&owner, &first, &mut 0).await.unwrap();
+        let target = scope.object(name_of(&stale).1);
+        let future = Patch::merge(json!({"future": {"a": 1}}).to_string());
+        client
+            .patch(&target, future, &WriteOptions::default())
+            .await
+            .unwrap();
+
+        let conflict = history.update_revision(&stale, 2).await.unwrap_err();
+        assert!(matches!(conflict, Error::Api(status) if status.is_conflict()));
+
+        // Read from the API while the cache is empty and from the cache once it is not.
+        let mut current = history.create(&owner, &first, &mut 0).await.unwrap();
+        for number in [2, 3] {
+            current = history.update_revision(&current, number).await.unwrap();
+            let stored = client.get(&target).await.unwrap();
+            let stored: Value = stored.decode().unwrap();
+            assert_eq!(stored["revision"], number);
+            assert_eq!(stored["future"], json!({"a": 1}));
+            let listed = client.list(&scope, &ListOptions::default()).await.unwrap();
+            informer.apply(ListWatchEvent::Replace(listed.items));
+        }
     }
 }

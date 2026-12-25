@@ -270,6 +270,40 @@ async fn custom_endpoints_of_a_selectorless_service_are_mirrored() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn updating_a_slice_keeps_what_the_type_does_not_know() {
+    let cluster = Cluster::new();
+    cluster
+        .create(SERVICES.clone(), service("manual", json!({})))
+        .await;
+    let subset = |ip: &str| {
+        json!([{
+            "addresses": [{"ip": ip}],
+            "ports": [{"name": "http", "port": 80, "protocol": "TCP"}],
+        }])
+    };
+    cluster
+        .create(ENDPOINTS, unowned(custom(&subset("10.9.0.1"))))
+        .await;
+    let controller = controller(&cluster);
+    cluster.refresh_all().await;
+    let key = ObjectKey::new("ns", "manual");
+    controller.sync_endpoints(&key).await.unwrap();
+    cluster.refresh_all().await;
+    let slices = cluster.slices_of("manual").await;
+    let name = slices[0].metadata.name.as_deref().unwrap();
+    let future = json!({"future": {"a": 1}});
+    cluster.patch(ENDPOINT_SLICES, "ns", name, future).await;
+    let moved = json!({"subsets": subset("10.9.0.2")});
+    cluster.patch(ENDPOINTS, "ns", "manual", moved).await;
+    cluster.refresh_all().await;
+
+    controller.sync_endpoints(&key).await.unwrap();
+    let slice = cluster.raw(ENDPOINT_SLICES, "ns", name).await;
+    assert_eq!(slice["endpoints"][0]["addresses"], json!(["10.9.0.2"]));
+    assert_eq!(slice["future"], json!({"a": 1}));
+}
+
+#[tokio::test(start_paused = true)]
 async fn nothing_is_mirrored_without_a_service_or_for_one_with_a_selector() {
     let cluster = Cluster::new();
     cluster

@@ -6,7 +6,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use k8s_openapi::api::core::v1::Pod;
-use v8s_metrics::{CounterVec, Encoder, HistogramVec, Kind, Process};
+use v8s_metrics::{Counter, CounterVec, Encoder, HistogramVec, Kind, Process};
 
 use super::RuntimeCounts;
 use super::summary::{Fs, Summary, float};
@@ -60,6 +60,13 @@ static VOLUME_REQUESTED_RESIZES: CounterVec<2> = CounterVec::new(
     "Number of requested resizes for volumes. Counts resize requests by medium and operation.",
     ["medium", "operation"],
     8,
+    (),
+);
+static POD_INFEASIBLE_RESIZES: CounterVec<3> = CounterVec::new(
+    "kubelet_pod_infeasible_resizes_total",
+    "Number of infeasible resizes for pods. Labels 'container_resources' and 'pod_resources' report whether the resize changes container-level and pod-level spec resources, respectively.",
+    ["reason_detail", "container_resources", "pod_resources"],
+    32,
     (),
 );
 static RUNTIME_OPERATIONS_ERRORS: CounterVec<1> = CounterVec::new(
@@ -172,6 +179,12 @@ pub(crate) fn volume_resize_requested(medium: &str, operation: &str) {
     VOLUME_REQUESTED_RESIZES.with(&[medium, operation]).inc();
 }
 
+/// The resizes the node can never carry out, by why and by whose resources they change.
+pub(crate) fn infeasible_resizes(detail: &str, containers: bool, whole_pod: bool) -> Counter {
+    let text = |changed| if changed { "true" } else { "false" };
+    POD_INFEASIBLE_RESIZES.with(&[detail, text(containers), text(whole_pod)])
+}
+
 pub(super) fn write(node_name: &str, counts: Option<RuntimeCounts>, out: &mut Encoder) {
     out.family(
         "kubelet_node_name",
@@ -209,6 +222,7 @@ pub(super) fn write(node_name: &str, counts: Option<RuntimeCounts>, out: &mut En
     out.collect(&PLEG_RELIST_INTERVAL);
     out.collect(&RUNTIME_OPERATIONS);
     out.collect(&VOLUME_REQUESTED_RESIZES);
+    out.collect(&POD_INFEASIBLE_RESIZES);
     out.collect(&RUNTIME_OPERATIONS_ERRORS);
     out.collect(&RUNTIME_OPERATIONS_DURATION);
     crate::supervision::collect(out);

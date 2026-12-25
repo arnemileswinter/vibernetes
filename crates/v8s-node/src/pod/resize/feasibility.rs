@@ -49,8 +49,26 @@ fn alters_swap(pod: &Pod, granted: &Pod, shared_swap_bytes: u64) -> bool {
         })
 }
 
+/// Why the node cannot carry out a change.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Refusal {
+    /// The reason as the metrics tell it.
+    pub detail: &'static str,
+    message: &'static str,
+}
+
+impl From<Refusal> for Rejection {
+    fn from(refusal: Refusal) -> Self {
+        Self {
+            reason: "Infeasible".to_owned(),
+            message: refusal.message.to_owned(),
+            obstacle: Obstacle::Infeasible,
+        }
+    }
+}
+
 /// Turns away a change from `granted` to `pod` that the node cannot carry out.
-pub(crate) fn admit(pod: &Pod, granted: &Pod, modes: Modes) -> Option<Rejection> {
+pub(crate) fn admit(pod: &Pod, granted: &Pod, modes: Modes) -> Option<Refusal> {
     let changes = |resource: &str| {
         containers(pod)
             .zip(containers(granted))
@@ -59,20 +77,25 @@ pub(crate) fn admit(pod: &Pod, granted: &Pod, modes: Modes) -> Option<Rejection>
     let pinned = |pins: bool, resource: &str| {
         pins && qos_class(pod) == QosClass::Guaranteed && changes(resource)
     };
-    let message = if alters_swap(pod, granted, modes.shared_swap_bytes) {
-        "In-place resize of containers with swap is not supported."
+    let (detail, message) = if alters_swap(pod, granted, modes.shared_swap_bytes) {
+        (
+            "swap_limitation",
+            "In-place resize of containers with swap is not supported.",
+        )
     } else if pinned(modes.pins_cpus, CPU) {
-        "Resize is infeasible for Guaranteed Pods when CPU allocation mode is exclusive"
+        (
+            "guaranteed_pod_cpu_manager_static_policy",
+            "Resize is infeasible for Guaranteed Pods when CPU allocation mode is exclusive",
+        )
     } else if pinned(modes.pins_memory, MEMORY) {
-        "Resize is infeasible for Guaranteed Pods when memory allocation mode is exclusive"
+        (
+            "guaranteed_pod_memory_manager_static_policy",
+            "Resize is infeasible for Guaranteed Pods when memory allocation mode is exclusive",
+        )
     } else {
         return None;
     };
-    Some(Rejection {
-        reason: "Infeasible".to_owned(),
-        message: message.to_owned(),
-        obstacle: Obstacle::Infeasible,
-    })
+    Some(Refusal { detail, message })
 }
 
 #[cfg(test)]
@@ -109,7 +132,7 @@ mod tests {
     }
 
     fn message(pod: &Pod, granted: &Pod, modes: Modes) -> Option<String> {
-        let rejection = admit(pod, granted, modes)?;
+        let rejection = Rejection::from(admit(pod, granted, modes)?);
         assert_eq!(rejection.obstacle, Obstacle::Infeasible);
         Some(rejection.message)
     }
@@ -185,6 +208,15 @@ mod tests {
             )
         );
         assert_eq!(message(&more_cpu, &granted, memory), None);
+        let detail = |pod, modes| admit(pod, &granted, modes).map(|refusal| refusal.detail);
+        assert_eq!(
+            detail(&more_cpu, cpus),
+            Some("guaranteed_pod_cpu_manager_static_policy")
+        );
+        assert_eq!(
+            detail(&more_memory, memory),
+            Some("guaranteed_pod_memory_manager_static_policy")
+        );
         let burstable = |cpu| of_container((cpu, "4"), ("1Gi", "1Gi"));
         assert_eq!(message(&burstable("2"), &burstable("1"), cpus), None);
     }

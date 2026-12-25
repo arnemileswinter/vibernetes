@@ -85,6 +85,43 @@ pub(crate) fn desired_amounts(pod: &Pod, container: &Container) -> Amounts {
     }
 }
 
+/// Whether the two ask for the same, however the quantities are written.
+fn same_resources(a: Option<&ResourceRequirements>, b: Option<&ResourceRequirements>) -> bool {
+    let none = ResourceRequirements::default();
+    let (a, b) = (a.unwrap_or(&none), b.unwrap_or(&none));
+    let list = |list: &Option<std::collections::BTreeMap<String, QuantityText>>| {
+        let list = list.iter().flatten();
+        list.map(|(name, text)| (name.clone(), text.0.parse::<Quantity>().ok()))
+            .collect::<Vec<_>>()
+    };
+    list(&a.requests) == list(&b.requests)
+        && list(&a.limits) == list(&b.limits)
+        && a.claims.iter().flatten().eq(b.claims.iter().flatten())
+}
+
+/// Whether the change from `granted` to `pod` is one of the containers' resources, and
+/// whether it is one of the pod's as a whole.
+fn resized_parts(pod: &Pod, granted: &Pod) -> (bool, bool) {
+    let spec = |pod: &Pod| pod.spec.clone().unwrap_or_default();
+    let (wanted, held) = (spec(pod), spec(granted));
+    let containers = |spec: &PodSpec| -> Vec<Container> {
+        let init = spec.init_containers.iter().flatten();
+        init.chain(&spec.containers).cloned().collect()
+    };
+    let of_containers = containers(&wanted)
+        .iter()
+        .zip(&containers(&held))
+        .any(|(wanted, held)| !same_resources(wanted.resources.as_ref(), held.resources.as_ref()));
+    let of_pod = !same_resources(wanted.resources.as_ref(), held.resources.as_ref());
+    (of_containers, of_pod)
+}
+
+/// Counts a change that the node can never carry out.
+pub(crate) fn record_infeasible(detail: &str, pod: &Pod, granted: &Pod) {
+    let (of_containers, of_pod) = resized_parts(pod, granted);
+    crate::metrics::infeasible_resizes(detail, of_containers, of_pod).inc();
+}
+
 /// Counts the changes the new spec of a pod asks of its memory-backed volumes.
 pub(crate) fn record_volume_requests(old: &Pod, new: &Pod) {
     let memory_limits = |pod: &Pod| -> Vec<(String, Option<Quantity>)> {

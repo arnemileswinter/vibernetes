@@ -32,7 +32,8 @@ pub use self::cadvisor::Cgroups;
 pub(crate) use self::cadvisor::Scanner;
 pub(crate) use self::certificates::serving_certificate;
 pub(crate) use self::kubelet::{
-    cgroup_operation, pod_worker, relist, runtime_operation, volume_resize_requested,
+    cgroup_operation, infeasible_resizes, pod_worker, relist, runtime_operation,
+    volume_resize_requested,
 };
 pub(crate) use self::pods::{
     Startup, container_not_started, container_starting, evicted, image_pulled, pod_started,

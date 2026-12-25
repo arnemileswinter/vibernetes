@@ -262,3 +262,24 @@ fn event_messages_list_what_the_pod_asks_for() {
     assert!(deferred.starts_with("Pod resize OutOfcpu: {"));
     assert!(deferred.ends_with(r#""generation":4,"error":"no \"room\""}"#));
 }
+
+#[test]
+fn a_resize_is_one_of_containers_or_of_the_pod_as_a_whole() {
+    let sized = |cpu, whole: &str| {
+        pod(
+            json!([container("a", (cpu, cpu), ("1Gi", "1Gi")), {"name": "b"}]),
+            Some(json!({"requests": {"cpu": whole}})),
+        )
+    };
+    let granted = sized("1", "2");
+    assert_eq!(
+        resized_parts(&sized("1000m", "2000m"), &granted),
+        (false, false)
+    );
+    assert_eq!(resized_parts(&sized("2", "2"), &granted), (true, false));
+    assert_eq!(resized_parts(&sized("1", "3"), &granted), (false, true));
+    assert_eq!(resized_parts(&sized("2", "3"), &granted), (true, true));
+    let empty = pod(json!([{"name": "a", "resources": {"limits": {}}}]), None);
+    let unset = pod(json!([{"name": "a"}]), None);
+    assert_eq!(resized_parts(&empty, &unset), (false, false));
+}

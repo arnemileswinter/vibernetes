@@ -673,8 +673,9 @@ impl<R: Runtime> PodManager<R> {
             pins_cpus,
             pins_memory,
         };
-        let rejection = match feasibility::admit(pod, &granted, modes) {
-            Some(rejection) => Some(rejection),
+        let refusal = feasibility::admit(pod, &granted, modes);
+        let rejection = match refusal {
+            Some(refusal) => Some(refusal.into()),
             None => self.admit(pod).await,
         };
         match rejection {
@@ -708,6 +709,10 @@ impl<R: Runtime> PodManager<R> {
                     since: syncer.clock.unix_nanos(),
                 };
                 if allocations.set_pending(pod_uid, Some(pending)) {
+                    if rejection.obstacle == Obstacle::Infeasible {
+                        let detail = refusal.map_or(rejection.reason.as_str(), |r| r.detail);
+                        resize::record_infeasible(detail, pod, &granted);
+                    }
                     let prefix = format!("Pod resize {}", rejection.reason);
                     syncer.events.record(
                         &object,

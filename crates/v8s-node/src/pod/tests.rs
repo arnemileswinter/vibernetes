@@ -1879,6 +1879,8 @@ async fn a_resize_the_node_cannot_carry_out_is_infeasible_until_the_pod_changes(
     cluster.wait_for("web", "ready", is_ready).await;
     pod_cgroup_dir(&cluster, &created, 1000);
     cluster.runtime.clear_calls();
+    let counted = || crate::metrics::infeasible_resizes("swap_limitation", true, false).get();
+    let before = counted();
 
     cluster
         .patch_pod("web", json!({"spec": with("96Mi")}))
@@ -1900,6 +1902,8 @@ async fn a_resize_the_node_cannot_carry_out_is_infeasible_until_the_pod_changes(
         .wait_for_event("ResizeInfeasible", "Pod resize Infeasible: {\"containers\"")
         .await;
     assert!(cluster.calls_of("UpdateContainerResources").is_empty());
+    // The status written since is no other resize.
+    assert_eq!(counted(), before + 1);
 
     cluster
         .patch_pod("web", json!({"spec": with("64Mi")}))

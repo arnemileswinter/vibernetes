@@ -252,7 +252,7 @@ mod tests {
     async fn a_server_labels_its_node_at_every_start_and_when_it_registers_anew() {
         let (admin, client) = clients().await;
         let missing = claim(&client, "a", "1", true).await.unwrap_err();
-        assert!(missing.is_not_found());
+        assert!(missing.is_not_found(), "{missing}");
 
         register(&admin, "a", &json!({"labels": {"disk": "ssd"}})).await;
         claim(&client, "a", "1", true).await.unwrap();

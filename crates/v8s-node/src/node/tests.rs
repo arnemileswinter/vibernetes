@@ -452,6 +452,10 @@ async fn status_lists_images_runtime_handlers_and_huge_pages() {
         Some(true)
     );
 
+    let declared = status.declared_features.clone().unwrap();
+    assert!(declared.is_sorted());
+    assert!(declared.contains(&"RestartAllContainersOnContainerExits".to_owned()));
+
     let images = status.images.unwrap();
     assert_eq!(
         images[0].names.as_deref().unwrap(),

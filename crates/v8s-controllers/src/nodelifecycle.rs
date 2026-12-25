@@ -45,12 +45,6 @@ const NO_EXECUTE: &str = "NoExecute";
 
 const EXCLUDE_DISRUPTION_LABEL: &str = "node.kubernetes.io/exclude-disruption";
 
-/// Labels kept equal to their stable successors.
-const MIRRORED_LABELS: [(&str, &str); 2] = [
-    ("kubernetes.io/os", "beta.kubernetes.io/os"),
-    ("kubernetes.io/arch", "beta.kubernetes.io/arch"),
-];
-
 /// The conditions a silent kubelet can no longer vouch for.
 const KUBELET_CONDITIONS: [&str; 4] = ["Ready", "MemoryPressure", "DiskPressure", "PIDPressure"];
 
@@ -148,16 +142,6 @@ fn no_schedule_changes(node: &NodeView) -> (Vec<&'static str>, Vec<String>) {
         }
     }
     (add, remove)
-}
-
-fn label_changes(labels: &v8s_api::meta::StringMap) -> Vec<(&'static str, String)> {
-    MIRRORED_LABELS
-        .iter()
-        .filter_map(|(stable, legacy)| {
-            let value = labels.get(stable)?;
-            (labels.get(legacy) != Some(value)).then(|| (*legacy, value.to_owned()))
-        })
-        .collect()
 }
 
 #[derive(Deserialize, Default)]
@@ -598,25 +582,6 @@ impl NodeLifecycleController {
             let add: Vec<(&str, &str)> = add.iter().map(|key| (*key, NO_SCHEDULE)).collect();
             if let Err(error) = self.swap_taints(name, &add, &remove).await {
                 tracing::warn!(node = name, %error, "updating condition taints");
-            }
-        }
-        let labels = label_changes(&node.meta.labels);
-        if !labels.is_empty() {
-            let labels: serde_json::Map<String, Value> = labels
-                .into_iter()
-                .map(|(key, value)| (key.to_owned(), value.into()))
-                .collect();
-            let patch = json!({"metadata": {"labels": labels}});
-            let result = self
-                .client
-                .patch(
-                    &ResourceRef::cluster(NODES.clone(), name),
-                    Patch::merge(patch.to_string()),
-                    &WriteOptions::default(),
-                )
-                .await;
-            if let Err(error) = result {
-                tracing::warn!(node = name, %error, "reconciling node labels");
             }
         }
     }

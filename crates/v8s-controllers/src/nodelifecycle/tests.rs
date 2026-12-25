@@ -116,35 +116,6 @@ fn own(values: &[&str]) -> Vec<String> {
     values.iter().map(|v| (*v).to_owned()).collect()
 }
 
-#[test]
-fn legacy_labels_mirror_the_stable_ones() {
-    let labels = |value: Value| {
-        object(&json!({"metadata": {"labels": value}}))
-            .meta
-            .labels
-            .clone()
-    };
-    let cases = [
-        (json!({}), vec![]),
-        (json!({"beta.kubernetes.io/os": "linux"}), vec![]),
-        (
-            json!({"kubernetes.io/os": "linux", "kubernetes.io/arch": "arm64"}),
-            vec![
-                ("beta.kubernetes.io/os", "linux".to_owned()),
-                ("beta.kubernetes.io/arch", "arm64".to_owned()),
-            ],
-        ),
-        (
-            json!({"kubernetes.io/os": "linux", "beta.kubernetes.io/os": "windows",
-                   "kubernetes.io/arch": "arm64", "beta.kubernetes.io/arch": "arm64"}),
-            vec![("beta.kubernetes.io/os", "linux".to_owned())],
-        ),
-    ];
-    for (given, expected) in cases {
-        assert_eq!(label_changes(&labels(given.clone())), expected, "{given}");
-    }
-}
-
 fn ready(status: &str, heartbeat: i64) -> NodeCondition {
     NodeCondition {
         type_: "Ready".to_owned(),
@@ -775,13 +746,12 @@ async fn each_zone_is_tainted_at_its_own_rate_until_no_zone_answers() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn node_changes_are_mirrored_into_taints_and_labels() {
+async fn node_changes_are_mirrored_into_taints() {
     let mut cluster = Cluster::start();
     cluster.node("n").await;
     cluster.node("other").await;
     cluster.kubelets(&["n", "other"]);
     let patch = json!({
-        "metadata": {"labels": {"kubernetes.io/os": "linux", "kubernetes.io/arch": "arm64"}},
         "spec": {"unschedulable": true,
                  "taints": [{"key": "example.com/mine", "effect": "NoExecute"}]},
     });
@@ -801,11 +771,6 @@ async fn node_changes_are_mirrored_into_taints_and_labels() {
         ["example.com/mine:NoExecute", "unschedulable:NoSchedule"]
     );
     let node = cluster.get_node("n").await;
-    assert_eq!(node["metadata"]["labels"]["beta.kubernetes.io/os"], "linux");
-    assert_eq!(
-        node["metadata"]["labels"]["beta.kubernetes.io/arch"],
-        "arm64"
-    );
     assert!(node["spec"]["taints"][1]["timeAdded"].is_string());
 
     cluster

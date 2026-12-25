@@ -9,11 +9,9 @@ use crate::volumes::Volumes;
 
 pub const CONFLICT: &str = "node(s) had no available volume zone";
 
-const BETA_ZONE: &str = "failure-domain.beta.kubernetes.io/zone";
-const BETA_REGION: &str = "failure-domain.beta.kubernetes.io/region";
 const ZONE: &str = "topology.kubernetes.io/zone";
 const REGION: &str = "topology.kubernetes.io/region";
-const TOPOLOGY_LABELS: [&str; 4] = [BETA_ZONE, BETA_REGION, ZONE, REGION];
+const TOPOLOGY_LABELS: [&str; 2] = [ZONE, REGION];
 
 /// A topology label of a volume and the values a node may have for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,12 +95,7 @@ pub fn filter(topologies: &[Topology], node: &NodeInfo) -> Result<(), Rejection>
         return Ok(());
     }
     for topology in topologies {
-        let stable = match topology.key {
-            BETA_ZONE => ZONE,
-            BETA_REGION => REGION,
-            key => key,
-        };
-        let value = labels.get(topology.key).or_else(|| labels.get(stable));
+        let value = labels.get(topology.key);
         if !value.is_some_and(|value| topology.values.contains(value)) {
             return Err(unresolvable(CONFLICT));
         }

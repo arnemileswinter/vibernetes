@@ -514,8 +514,6 @@ impl<R: Runtime> NodeLifecycle<R> {
             ),
             ("kubernetes.io/os".to_owned(), "linux".to_owned()),
             ("kubernetes.io/arch".to_owned(), arch.to_owned()),
-            ("beta.kubernetes.io/os".to_owned(), "linux".to_owned()),
-            ("beta.kubernetes.io/arch".to_owned(), arch.to_owned()),
         ]);
         labels.extend(self.config.node_labels.clone());
         labels

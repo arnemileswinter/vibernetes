@@ -7,7 +7,6 @@ use v8s_scheduler::volumes::{Resource, Volumes};
 use crate::support::{plain_node, pod, storage};
 
 const BETA_ZONE: &str = "failure-domain.beta.kubernetes.io/zone";
-const BETA_REGION: &str = "failure-domain.beta.kubernetes.io/region";
 const ZONE: &str = "topology.kubernetes.io/zone";
 const REGION: &str = "topology.kubernetes.io/region";
 
@@ -66,11 +65,6 @@ fn verdict(
 fn single_zone() {
     let volumes = storage(&[
         volume("Vol_1", json!({BETA_ZONE: "us-west1-a"})),
-        volume(
-            "Vol_2",
-            json!({BETA_REGION: "us-west1", "uselessLabel": "none"}),
-        ),
-        volume("Vol_3", json!({BETA_REGION: "us-west1"})),
         volume("Vol_Stable_1", json!({ZONE: "us-west1-a"})),
         volume(
             "Vol_Stable_2",
@@ -81,8 +75,6 @@ fn single_zone() {
             json!({ZONE: "us-west1-a", REGION: "us-west1-a"}),
         ),
         bound("PVC_1", "Vol_1"),
-        bound("PVC_2", "Vol_2"),
-        bound("PVC_3", "Vol_3"),
         bound("PVC_4", "Vol_not_exist"),
         bound("PVC_Stable_1", "Vol_Stable_1"),
         bound("PVC_Stable_2", "Vol_Stable_2"),
@@ -92,34 +84,10 @@ fn single_zone() {
         (
             "pod without volume",
             None,
-            json!({BETA_ZONE: "us-west1-a"}),
+            json!({ZONE: "us-west1-a"}),
             true,
         ),
-        ("node without labels", Some("PVC_1"), json!({}), true),
-        (
-            "beta zone label matched",
-            Some("PVC_1"),
-            json!({BETA_ZONE: "us-west1-a", "uselessLabel": "none"}),
-            true,
-        ),
-        (
-            "beta region label matched",
-            Some("PVC_2"),
-            json!({BETA_REGION: "us-west1", "uselessLabel": "none"}),
-            true,
-        ),
-        (
-            "beta region label doesn't match",
-            Some("PVC_2"),
-            json!({BETA_REGION: "no_us-west1", "uselessLabel": "none"}),
-            false,
-        ),
-        (
-            "beta zone label doesn't match",
-            Some("PVC_1"),
-            json!({BETA_ZONE: "no_us-west1-a", "uselessLabel": "none"}),
-            false,
-        ),
+        ("node without labels", Some("PVC_Stable_1"), json!({}), true),
         (
             "zone label matched",
             Some("PVC_Stable_1"),
@@ -151,22 +119,16 @@ fn single_zone() {
             false,
         ),
         (
-            "pv with zone,node with beta zone",
+            "pv with zone, node with region and beta zone",
             Some("PVC_Stable_1"),
-            json!({BETA_ZONE: "us-west1-a"}),
+            json!({REGION: "us-west1", BETA_ZONE: "us-west1-a"}),
             false,
         ),
         (
-            "pv with beta label,node with ga label, matched",
-            Some("PVC_1"),
-            json!({ZONE: "us-west1-a"}),
-            true,
-        ),
-        (
-            "pv with beta label,node with ga label, don't match",
+            "the beta label of a pv does not count",
             Some("PVC_1"),
             json!({ZONE: "us-west1-b"}),
-            false,
+            true,
         ),
     ];
     for (name, claim, labels, fits) in cases {
@@ -190,34 +152,13 @@ fn single_zone() {
 #[test]
 fn multi_zone() {
     let volumes = storage(&[
-        volume("Vol_1", json!({BETA_ZONE: "us-west1-a"})),
-        volume(
-            "Vol_2",
-            json!({BETA_ZONE: "us-west1-b", "uselessLabel": "none"}),
-        ),
-        volume("Vol_3", json!({BETA_ZONE: "us-west1-c__us-west1-a"})),
         volume("Vol_Stable_1", json!({ZONE: "us-west1-a"})),
         volume("Vol_Stable_2", json!({ZONE: "us-west1-c__us-west1-a"})),
-        bound("PVC_1", "Vol_1"),
-        bound("PVC_2", "Vol_2"),
-        bound("PVC_3", "Vol_3"),
         bound("PVC_Stable_1", "Vol_Stable_1"),
         bound("PVC_Stable_2", "Vol_Stable_2"),
     ]);
     let cases: Vec<(&str, &str, Value, bool)> = vec![
-        ("node without labels", "PVC_3", json!({}), true),
-        (
-            "beta zone label matched",
-            "PVC_3",
-            json!({BETA_ZONE: "us-west1-a", "uselessLabel": "none"}),
-            true,
-        ),
-        (
-            "beta zone label doesn't match",
-            "PVC_1",
-            json!({BETA_ZONE: "us-west1-b", "uselessLabel": "none"}),
-            false,
-        ),
+        ("node without labels", "PVC_Stable_2", json!({}), true),
         (
             "zone label matched",
             "PVC_Stable_2",
@@ -256,7 +197,7 @@ fn with_binding() {
     let volumes = storage(&[
         class("Class_Immediate", None),
         class("Class_Wait", Some("WaitForFirstConsumer")),
-        volume("Vol_1", json!({BETA_ZONE: "us-west1-a"})),
+        volume("Vol_1", json!({ZONE: "us-west1-a"})),
         bound("PVC_1", "Vol_1"),
         claim("PVC_NoSC", json!({"storageClassName": "Class_0"})),
         claim("PVC_EmptySC", json!({})),
@@ -286,7 +227,7 @@ fn with_binding() {
         ("unbound volume wait binding mode", "PVC_WaitSC", Ok(None)),
     ];
     for (name, claim, want) in cases {
-        let labels = json!({BETA_ZONE: "us-west1-a", "uselessLabel": "none"});
+        let labels = json!({ZONE: "us-west1-a", "uselessLabel": "none"});
         assert_eq!(
             verdict(Some(claim), labels, &volumes),
             want.map_err(ToOwned::to_owned),

@@ -16,12 +16,7 @@ use crate::pod::security::validate_sysctl_patterns;
 
 /// The labels of the reserved namespaces a kubelet may set on its own node, which are
 /// also those it keeps current on a node that exists.
-pub(crate) const KUBELET_LABELS: [&str; 11] = [
-    "beta.kubernetes.io/arch",
-    "beta.kubernetes.io/instance-type",
-    "beta.kubernetes.io/os",
-    "failure-domain.beta.kubernetes.io/region",
-    "failure-domain.beta.kubernetes.io/zone",
+pub(crate) const KUBELET_LABELS: [&str; 6] = [
     "kubernetes.io/arch",
     "kubernetes.io/hostname",
     "kubernetes.io/os",
@@ -367,6 +362,8 @@ mod tests {
         for label in [
             "node-role.kubernetes.io/control-plane=",
             "node-restriction.kubernetes.io/tier=1",
+            "beta.kubernetes.io/instance-type=big",
+            "failure-domain.beta.kubernetes.io/zone=a",
             "x.k8s.io/a=b",
             "-bad=x",
             "ok=not ok",

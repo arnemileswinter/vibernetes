@@ -11,24 +11,14 @@ use v8s_api::meta::StringMap;
 
 use super::{NodeLifecycleConfig, metrics};
 
-const ZONE_LABELS: [&str; 2] = [
-    "failure-domain.beta.kubernetes.io/zone",
-    "topology.kubernetes.io/zone",
-];
-const REGION_LABELS: [&str; 2] = [
-    "failure-domain.beta.kubernetes.io/region",
-    "topology.kubernetes.io/region",
-];
+const ZONE_LABEL: &str = "topology.kubernetes.io/zone";
+const REGION_LABEL: &str = "topology.kubernetes.io/region";
 
 /// What identifies a node's zone: its region and zone, or nothing for a node that names
-/// neither. The older labels count before the stable ones.
+/// neither.
 pub(super) fn zone_key(labels: &StringMap) -> Box<str> {
-    let first = |keys: [&str; 2]| {
-        keys.into_iter()
-            .find_map(|key| labels.get(key))
-            .unwrap_or_default()
-    };
-    let (region, zone) = (first(REGION_LABELS), first(ZONE_LABELS));
+    let region = labels.get(REGION_LABEL).unwrap_or_default();
+    let zone = labels.get(ZONE_LABEL).unwrap_or_default();
     if region.is_empty() && zone.is_empty() {
         return Box::default();
     }
@@ -388,21 +378,12 @@ mod tests {
             let labels: StringMap = labels.iter().copied().collect();
             zone_key(&labels).into_string()
         };
-        let (region, zone) = (
-            "topology.kubernetes.io/region",
-            "topology.kubernetes.io/zone",
-        );
-        let (old_region, old_zone) = (
-            "failure-domain.beta.kubernetes.io/region",
-            "failure-domain.beta.kubernetes.io/zone",
-        );
+        let (region, zone) = (REGION_LABEL, ZONE_LABEL);
         assert_eq!(key(&[]), "");
         assert_eq!(key(&[(region, ""), (zone, "")]), "");
         assert_eq!(key(&[(zone, "z")]), ":\0:z");
         assert_eq!(key(&[(region, "r")]), "r:\0:");
         assert_eq!(key(&[(region, "r"), (zone, "z")]), "r:\0:z");
-        assert_eq!(key(&[(old_region, "r"), (old_zone, "z")]), "r:\0:z");
-        assert_eq!(key(&[(zone, "new"), (old_zone, "old")]), ":\0:old");
     }
 
     /// Zones of the given sizes whose nodes are named after the zone and a number.

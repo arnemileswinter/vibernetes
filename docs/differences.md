@@ -124,7 +124,8 @@ meets that is not as in a kubeadm cluster:
   together get 30 seconds, or the longest `httpTimeout` if that is longer. At
   most 256 pods are being bound at a time.
 - A user who has 256 undecided CertificateSigningRequests, or 8192 in all, is
-  answered 429 on creating another; upstream has no bound.
+  answered 429 on creating another; of the 8192 the oldest denied ones make way.
+  Upstream has no bound.
 - CertificateSigningRequests with a P-224 key or an RSA key below 2048 bits
   are refused when they are created.
 - aarch64 is built and not tested in a cluster.

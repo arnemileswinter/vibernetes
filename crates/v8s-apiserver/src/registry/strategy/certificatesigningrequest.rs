@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use bytes::Bytes;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use v8s_api::meta::validation::ValidateNameFn;
@@ -8,18 +9,25 @@ use v8s_api::status::Status;
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::{Map, Value};
 use v8s_crypto::csr::CertificateRequest;
-use v8s_store::Range;
+use v8s_store::{Expect, Op, Range};
 
 use super::access::{at, child_mut, field, int, list, list_mut, set, string, strings};
-use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy, signername, x509};
+use super::{
+    AGE_COLUMN, Column, Context, Effects, Generation, NAME_COLUMN, Strategy, signername, x509,
+};
 use crate::pki::{RequestError, request_der};
+use crate::registry::parse_stored;
+use crate::registry::write::encode;
 
 /// Requests one user may have that wait for a decision, for up to a day. Whoever has a join
 /// token may file them.
 const MAX_UNDECIDED: usize = 256;
 /// Requests one user may have at all. A machine that is denied a name asks every few
-/// seconds, and that must not hold up the others with its token.
+/// seconds, and that must not hold up the others with its token: a new request takes the
+/// place of the oldest denied one.
 const MAX_REQUESTS: usize = 8192;
+/// Denied requests deleted at most with one new one.
+const DELETED_AT_ONCE: usize = 64;
 const LEGACY_UNKNOWN_SIGNER: &str = "kubernetes.io/legacy-unknown";
 const APPROVED: &str = "Approved";
 const DENIED: &str = "Denied";
@@ -419,10 +427,18 @@ fn copy_field(object: &mut Value, old: &Value, key: &str) {
 /// What the bounds on the requests of one user look at.
 #[derive(Deserialize)]
 struct Filed<'a> {
+    #[serde(default)]
+    metadata: FiledMeta,
     #[serde(borrow, default)]
     spec: FiledSpec<'a>,
+    #[serde(borrow, default)]
+    status: FiledStatus<'a>,
+}
+
+#[derive(Deserialize, Default)]
+struct FiledMeta {
     #[serde(default)]
-    status: FiledStatus,
+    finalizers: Option<Vec<IgnoredAny>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -432,50 +448,84 @@ struct FiledSpec<'a> {
 }
 
 #[derive(Deserialize, Default)]
-struct FiledStatus {
+struct FiledStatus<'a> {
     #[serde(default)]
     certificate: Option<IgnoredAny>,
-    #[serde(default)]
-    conditions: Option<Vec<IgnoredAny>>,
+    #[serde(borrow, default)]
+    conditions: Option<Vec<FiledCondition<'a>>>,
 }
 
-impl FiledStatus {
-    fn is_decided(&self) -> bool {
-        self.certificate.is_some() || self.conditions.as_ref().is_some_and(|c| !c.is_empty())
-    }
+#[derive(Deserialize)]
+struct FiledCondition<'a> {
+    #[serde(borrow, default, rename = "type")]
+    kind: Cow<'a, str>,
 }
 
-/// Refuses another request of a user who has too many.
-fn is_within_bounds(ctx: &Context<'_>) -> Result<(), Status> {
-    let stored = ctx
-        .registry
-        .store()
-        .range(Range {
-            prefix: &ctx.info.prefix(None),
-            ..Range::default()
-        })
-        .map_err(Status::internal_error)?;
-    let (mut all, mut undecided) = (0, 0);
-    for item in &stored.items {
-        let Ok(filed) = serde_json::from_slice::<Filed<'_>>(&item.value.bytes) else {
-            continue;
-        };
-        if filed.spec.username == ctx.user.name {
-            all += 1;
-            undecided += usize::from(!filed.status.is_decided());
+/// The requests of one user that are stored.
+#[derive(Default)]
+struct Requests {
+    all: usize,
+    undecided: usize,
+    /// Those that were denied and that nobody waits for: when each was made, and its key.
+    denied: Vec<(u64, Bytes)>,
+}
+
+impl Requests {
+    fn of_requester(ctx: &Context<'_>) -> Result<Self, Status> {
+        let stored = ctx
+            .registry
+            .store()
+            .range(Range {
+                prefix: &ctx.info.prefix(None),
+                ..Range::default()
+            })
+            .map_err(Status::internal_error)?;
+        let mut requests = Self::default();
+        for item in stored.items {
+            let Ok(filed) = serde_json::from_slice::<Filed<'_>>(&item.value.bytes) else {
+                continue;
+            };
+            if filed.spec.username != ctx.user.name {
+                continue;
+            }
+            requests.all += 1;
+            let conditions = filed.status.conditions.unwrap_or_default();
+            if filed.status.certificate.is_none() && conditions.is_empty() {
+                requests.undecided += 1;
+            }
+            let held = filed.metadata.finalizers.is_some_and(|f| !f.is_empty());
+            if !held && conditions.iter().any(|condition| condition.kind == DENIED) {
+                requests.denied.push((item.value.create_revision, item.key));
+            }
         }
+        Ok(requests)
     }
-    if undecided < MAX_UNDECIDED && all < MAX_REQUESTS {
-        return Ok(());
+
+    /// Refuses another request of a user who has too many.
+    fn admit_another(&self, user: &str) -> Result<(), Status> {
+        if self.undecided < MAX_UNDECIDED && self.all - self.denied.len() < MAX_REQUESTS {
+            return Ok(());
+        }
+        Err(Status::too_many_requests(
+            format!(
+                "{user:?} has {} certificate signing requests, {} of them undecided; at most \
+                 {MAX_REQUESTS} and {MAX_UNDECIDED} are kept. Where many machines ask with one \
+                 join token, give them a new one: its requests are counted by themselves",
+                self.all, self.undecided
+            ),
+            60,
+        ))
     }
-    Err(Status::too_many_requests(
-        format!(
-            "{:?} has {all} certificate signing requests, {undecided} of them undecided; at \
-             most {MAX_REQUESTS} and {MAX_UNDECIDED} are kept",
-            ctx.user.name
-        ),
-        60,
-    ))
+
+    /// The oldest denied ones that make room for another.
+    fn superseded(mut self) -> impl Iterator<Item = Bytes> {
+        let excess = (self.all + 1).saturating_sub(MAX_REQUESTS);
+        self.denied.sort_unstable();
+        self.denied
+            .into_iter()
+            .take(excess.min(DELETED_AT_ONCE))
+            .map(|(_, key)| key)
+    }
 }
 
 impl Strategy for CertificateSigningRequest {
@@ -560,7 +610,7 @@ impl Strategy for CertificateSigningRequest {
         old: Option<&Value>,
     ) -> Result<(), Status> {
         if old.is_none() {
-            is_within_bounds(ctx)?;
+            Requests::of_requester(ctx)?.admit_another(&ctx.user.name)?;
         }
         Ok(())
     }
@@ -624,6 +674,31 @@ impl Strategy for CertificateSigningRequest {
 
     fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {
         validate(object, &Options::default())
+    }
+
+    fn side_effects(
+        &self,
+        ctx: &Context<'_>,
+        object: Option<&Value>,
+        old: Option<&Value>,
+    ) -> Result<Effects, Status> {
+        let mut effects = Effects::default();
+        if object.is_none() || old.is_some() {
+            return Ok(effects);
+        }
+        for key in Requests::of_requester(ctx)?.superseded() {
+            let Some(current) = ctx.registry.store().get(&key) else {
+                continue;
+            };
+            let last = encode(&parse_stored(&current.bytes)?)?;
+            effects.ops.push(Op::Delete {
+                key,
+                last: Some(last.bytes),
+                revision_at: Some(last.rv_offset),
+                expect: Expect::ModRevision(current.mod_revision),
+            });
+        }
+        Ok(effects)
     }
 
     fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
@@ -1406,6 +1481,50 @@ mod tests {
         server.update(Some("approval"), &denied).await.unwrap();
         server.create(named("another")).await.unwrap();
         assert_eq!(server.create(named("last")).await.unwrap_err().code, 429);
+    }
+
+    #[tokio::test]
+    async fn a_new_request_takes_the_place_of_the_oldest_denied_one() {
+        let server = Server::new("certificates.k8s.io", "certificatesigningrequests").await;
+        let named = |name: &str| with("/metadata/name", json!(name));
+        let info = server
+            .registry
+            .resource(&server.target("csr", None).gvr)
+            .unwrap();
+        // As if stored one after the other: `d-0` is the oldest denied one.
+        let decided = |name: String, conditions: Value| {
+            let mut object = named(&name);
+            put(&mut object, "/spec/username", json!(server.user.name));
+            put(&mut object, "/status/conditions", conditions);
+            Op::Put {
+                key: info.key(None, &name),
+                value: object.to_string().into(),
+                revision_at: None,
+                expect: Expect::Absent,
+                ttl: None,
+            }
+        };
+        let approved = json!([condition(APPROVED)]);
+        for n in 0..2 {
+            let op = decided(format!("d-{n}"), json!([condition(DENIED)]));
+            server.registry.commit(vec![op]).await.unwrap();
+        }
+        let others: Vec<Op> = (2..MAX_REQUESTS)
+            .map(|n| decided(format!("a-{n}"), approved.clone()))
+            .collect();
+        for batch in others.chunks(512) {
+            server.registry.commit(batch.to_vec()).await.unwrap();
+        }
+        let there = |name: &str| server.registry.get(&server.target(name, None)).is_ok();
+
+        server.create(named("new")).await.unwrap();
+        assert!(there("new") && there("d-1") && !there("d-0"));
+        server.create(named("newer")).await.unwrap();
+        assert!(there("newer") && !there("d-1"));
+        // Of those that were not denied none has to go.
+        let refused = server.create(named("newest")).await.unwrap_err();
+        assert_eq!(refused.code, 429, "{refused}");
+        assert!(refused.message.contains("give them a new one"), "{refused}");
     }
 
     #[tokio::test]

@@ -680,6 +680,11 @@ on the server; the message says what helps. The reasons:
 - `NodeExists`: a Node of the name is registered and no machine is recorded for
   it: `vibernetes node allow <name>`.
 
+An answer of 429 that speaks of certificate signing requests means that too many
+machines ask with the same token, or one of them without end. Delete the token
+and give the machines that are to join a new one: its requests are counted by
+themselves.
+
 **An agent logs `the cluster does not take this node's certificate any more`.**
 The node is revoked, its name was given to another machine, or the cluster was
 restored from a snapshot older than the node. `vibernetes node list` says which.

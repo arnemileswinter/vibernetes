@@ -799,6 +799,7 @@ impl<R: Runtime> Syncer<R> {
             hosts_file: hosts_file.as_deref(),
             termination_log: Some(&termination_log),
             node_memory_bytes: self.node_memory_bytes,
+            seccomp_default: self.config.seccomp_default,
             target_id,
         })
         .map_err(|e| config_error(e.to_string()))?;

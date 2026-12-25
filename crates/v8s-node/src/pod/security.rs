@@ -15,9 +15,6 @@ use crate::cri::v1::security_profile::ProfileType;
 /// Where `Localhost` seccomp profiles are resolved.
 pub(crate) const SECCOMP_PROFILE_ROOT: &str = "/var/lib/kubelet/seccomp";
 
-/// The profile of a container that names none: `false` leaves it unconfined.
-const SECCOMP_DEFAULT: bool = false;
-
 const APPARMOR_ANNOTATION_PREFIX: &str = "container.apparmor.security.beta.kubernetes.io/";
 const APPARMOR_RUNTIME_DEFAULT: &str = "runtime/default";
 const APPARMOR_UNCONFINED: &str = "unconfined";
@@ -177,6 +174,7 @@ pub(crate) fn container_security_context(
     image_uid: Option<i64>,
     image_username: &str,
     target_id: Option<&str>,
+    seccomp_default: bool,
 ) -> Result<v1::LinuxContainerSecurityContext, SecurityError> {
     let effective = effective_security_context(pod, container);
     verify_run_as_non_root(pod, container, &effective, image_uid, image_username)?;
@@ -193,7 +191,7 @@ pub(crate) fn container_security_context(
         seccomp: Some(seccomp_profile(
             pod_sc,
             container.security_context.as_ref(),
-            SECCOMP_DEFAULT,
+            seccomp_default,
         )?),
         apparmor,
         no_new_privs: no_new_privileges(&effective),
@@ -918,7 +916,7 @@ mod tests {
         ];
         for (desc, sc, uid, username, fail) in cases {
             let pod = pod_of(None, sc);
-            let result = container_security_context(&pod, first(&pod), uid, username, None);
+            let result = container_security_context(&pod, first(&pod), uid, username, None, true);
             assert_eq!(result.is_err(), fail, "{desc}");
         }
     }
@@ -931,7 +929,7 @@ mod tests {
         });
         let pod = pod_of(None, non_root);
         let message = |uid, username| {
-            container_security_context(&pod, first(&pod), uid, username, None)
+            container_security_context(&pod, first(&pod), uid, username, None, true)
                 .unwrap_err()
                 .to_string()
         };
@@ -958,7 +956,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            container_security_context(&pod, first(&pod), None, "", None)
+            container_security_context(&pod, first(&pod), None, "", None, true)
                 .unwrap_err()
                 .to_string(),
             "container's runAsUser breaks non-root policy (pod: \"bar_new(12345678)\", container: foo)"
@@ -1399,7 +1397,7 @@ mod tests {
                 ..Default::default()
             }),
         );
-        let sc = container_security_context(&pod, first(&pod), Some(99), "", None).unwrap();
+        let sc = container_security_context(&pod, first(&pod), Some(99), "", None, true).unwrap();
         assert_eq!(sc.run_as_user, Some(int64(10)));
         assert_eq!(sc.run_as_group, Some(int64(2)));
         assert_eq!(sc.run_as_username, "");
@@ -1414,16 +1412,20 @@ mod tests {
         let caps = sc.capabilities.unwrap();
         assert_eq!(caps.add_capabilities, ["NET_ADMIN"]);
         assert_eq!(caps.drop_capabilities, ["ALL"]);
-        assert_eq!(sc.seccomp, Some(security_profile(ProfileType::Unconfined)));
+        assert_eq!(
+            sc.seccomp,
+            Some(security_profile(ProfileType::RuntimeDefault))
+        );
         assert_eq!(sc.apparmor, None);
     }
 
     #[test]
     fn image_user_fills_in_for_missing_run_as_user() {
         let pod = pod_of(None, None);
-        let sc = container_security_context(&pod, first(&pod), Some(2), "", None).unwrap();
+        let sc = container_security_context(&pod, first(&pod), Some(2), "", None, true).unwrap();
         assert_eq!(sc.run_as_user, Some(int64(2)));
-        let sc = container_security_context(&pod, first(&pod), None, "testUser", None).unwrap();
+        let sc =
+            container_security_context(&pod, first(&pod), None, "testUser", None, true).unwrap();
         assert_eq!(sc.run_as_user, None);
         assert_eq!(sc.run_as_username, "testUser");
         assert_eq!(sc.readonly_paths, DEFAULT_READONLY_PATHS);
@@ -1432,7 +1434,7 @@ mod tests {
     #[test]
     fn target_container_only_replaces_a_private_pid_namespace() {
         let pod = pod_of(None, None);
-        let ns = container_security_context(&pod, first(&pod), None, "", Some("abc"))
+        let ns = container_security_context(&pod, first(&pod), None, "", Some("abc"), true)
             .unwrap()
             .namespace_options
             .unwrap();
@@ -1441,7 +1443,7 @@ mod tests {
 
         let mut shared = pod_of(None, None);
         shared.spec.as_mut().unwrap().share_process_namespace = Some(true);
-        let ns = container_security_context(&shared, first(&shared), None, "", Some("abc"))
+        let ns = container_security_context(&shared, first(&shared), None, "", Some("abc"), true)
             .unwrap()
             .namespace_options
             .unwrap();

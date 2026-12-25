@@ -54,6 +54,9 @@ pub struct Config {
     pub pod_pids_limit: Option<i64>,
     /// Sysctl name patterns pods may set although they are not in the safe set.
     pub allowed_unsafe_sysctls: Vec<String>,
+    /// Containers that name no seccomp profile run under the runtime's default profile;
+    /// `false` leaves them unconfined.
+    pub seccomp_default: bool,
 }
 
 impl Config {
@@ -79,6 +82,7 @@ impl Config {
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
             pod_pids_limit: None,
             allowed_unsafe_sysctls: Vec::new(),
+            seccomp_default: true,
         }
     }
 }

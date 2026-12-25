@@ -154,6 +154,8 @@ pub(crate) struct ContainerInputs<'a> {
     /// The host file the container's termination message is written to.
     pub termination_log: Option<&'a Path>,
     pub node_memory_bytes: i64,
+    /// Containers that name no seccomp profile get the runtime's default one.
+    pub seccomp_default: bool,
     /// The container whose process namespace an ephemeral container joins.
     pub target_id: Option<&'a str>,
 }
@@ -253,6 +255,7 @@ pub(crate) fn container_config(
         inputs.image.uid,
         &inputs.image.username,
         inputs.target_id,
+        inputs.seccomp_default,
     )?;
     Ok(v1::ContainerConfig {
         metadata: Some(v1::ContainerMetadata {

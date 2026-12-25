@@ -1672,3 +1672,36 @@ async fn mount_of_an_unknown_volume_is_a_config_error() {
         Some("cannot find volume \"nope\" to mount into container \"a\"")
     );
 }
+#[tokio::test(start_paused = true)]
+async fn containers_without_a_seccomp_profile_get_the_runtime_default() {
+    use v1::security_profile::ProfileType;
+    let seccomp = |cluster: &Cluster, name: &str| {
+        let config = cluster.runtime.container_config(name).unwrap();
+        let context = config.linux.unwrap().security_context.unwrap();
+        context.seccomp.unwrap().profile_type
+    };
+    let mut cluster = Cluster::start();
+    cluster
+        .create_pod(
+            "confined",
+            json!({"containers": [{"name": "a"},
+                {"name": "b", "securityContext": {"seccompProfile": {"type": "Unconfined"}}}]}),
+        )
+        .await;
+    cluster.wait_for_phase("confined", "Running").await;
+    assert_eq!(
+        seccomp(&cluster, "a"),
+        i32::from(ProfileType::RuntimeDefault)
+    );
+    assert_eq!(seccomp(&cluster, "b"), i32::from(ProfileType::Unconfined));
+
+    cluster.stop_agent().await;
+    cluster.config.seccomp_default = false;
+    cluster.start_agent();
+    cluster
+        .create_pod("free", json!({"containers": [{"name": "c"}]}))
+        .await;
+    cluster.wait_for_phase("free", "Running").await;
+    assert_eq!(seccomp(&cluster, "c"), i32::from(ProfileType::Unconfined));
+}
+

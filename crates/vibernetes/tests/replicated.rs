@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use serde_json::{Value, json};
+use v8s_api::ident::GroupVersionResource;
+use v8s_apiserver::registry::{Registry, ServiceNetwork};
 use v8s_consensus::core::{Change, Config as CoreConfig};
 use v8s_consensus::{
     Identity, LogStore, Member, Membership, Message, Node, NodeId, Options, Reply, SnapshotMeta,
@@ -312,4 +315,158 @@ async fn a_new_server_and_a_restarted_one_hold_the_same_state_and_revision() {
         assert!(server.store.get(b"v/event").is_none());
         assert_eq!(server.store.revision(), servers[0].store.revision());
     }
+}
+
+/// Takes what a store cannot commit itself to the one that leads, as the server's
+/// forwarding does.
+fn forward_to_the_leader(servers: &[Server]) {
+    let peers: Vec<_> = servers
+        .iter()
+        .map(|server| (server.node.clone(), server.store.clone()))
+        .collect();
+    let peers = Arc::new(peers);
+    for server in servers {
+        let peers = peers.clone();
+        server.store.forward(Arc::new(move |ops| {
+            let peers = peers.clone();
+            Box::pin(async move {
+                loop {
+                    let leader = peers
+                        .iter()
+                        .find(|(node, _)| node.leadership().borrow().is_leader);
+                    if let Some((_, store)) = leader {
+                        match store.commit_here(ops.clone()).await {
+                            Err(TxnError::Following) => {}
+                            outcome => return outcome,
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        }));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_claims_are_repaired_once_while_the_leader_changes() {
+    const SERVICES: usize = 300;
+    const LEAKED: usize = 20;
+    let hub = Arc::new(Hub::default());
+    let disks = disks(3);
+    let mut servers = Vec::new();
+    for (id, disks) in (1..).zip(&disks) {
+        servers.push(start(&hub, id, disks).await);
+    }
+    forward_to_the_leader(&servers);
+    let registries: Vec<Registry> = servers
+        .iter()
+        .map(|server| {
+            let registry = Registry::new(server.store.clone());
+            let network = ServiceNetwork::new(&["10.0.0.0/16"], 30000..=32767).unwrap();
+            registry.set_service_network(network);
+            registry
+        })
+        .collect();
+    let first = leader(&servers).await;
+    registries[first].bootstrap().await.unwrap();
+
+    let resource = |group, resource| {
+        let gvr = GroupVersionResource::from_static(group, "v1", resource);
+        registries[first].resource(&gvr).unwrap()
+    };
+    let services = resource("", "services");
+    let addresses = resource("networking.k8s.io", "ipaddresses");
+    let ip = |i: usize| format!("10.0.{}.{}", 1 + i / 200, 1 + i % 200);
+    let leaked_ip = |i: usize| format!("10.0.100.{}", 1 + i);
+    let text = |key: &Bytes| String::from_utf8(key.to_vec()).unwrap();
+    for i in 0..SERVICES {
+        let name = format!("web-{i}");
+        let service = json!({
+            "metadata": {"name": name, "namespace": "bar", "uid": name},
+            "spec": {
+                "clusterIP": ip(i),
+                "clusterIPs": [ip(i)],
+                "ports": [{"nodePort": 30000 + i, "protocol": "TCP"}],
+            },
+        });
+        let key = text(&services.key(Some("bar"), &name));
+        commit(&servers, put(&key, &service.to_string(), None)).await;
+    }
+    for i in 0..LEAKED {
+        let address = json!({
+            "metadata": {
+                "name": leaked_ip(i),
+                "creationTimestamp": "2020-01-01T00:00:00Z",
+                "labels": {"ipaddress.kubernetes.io/managed-by": "ipallocator.k8s.io"},
+            },
+            "spec": {"parentRef": {"resource": "services", "namespace": "bar", "name": "gone"}},
+        });
+        let key = text(&addresses.key(None, &leaked_ip(i)));
+        commit(&servers, put(&key, &address.to_string(), None)).await;
+        let port = format!("/core/servicenodeports/{}", 32000 + i);
+        commit(&servers, put(&port, "bar/gone", None)).await;
+    }
+    converged(&servers).await;
+
+    let old = registries[first].clone();
+    let interrupted = tokio::spawn(async move { old.repair_service_claims(&|| true).await });
+    while registries[first].object_count(&addresses) < (LEAKED + SERVICES / 10) as u64 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(!interrupted.is_finished());
+    let second = (first + 1) % 3;
+    let target = servers[second].node.id();
+    loop {
+        let at = leader(&servers).await;
+        if at == second {
+            break;
+        }
+        // Refused while the target is behind.
+        let _ = servers[at].node.transfer_leadership(Some(target)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // As its controller, the new leader starts again after a pass that failed.
+    let mut found = Vec::new();
+    loop {
+        let repaired = registries[second].repair_service_claims(&|| true).await;
+        found.extend(repaired.cluster_ips);
+        found.extend(repaired.node_ports);
+        if repaired.failure.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let repaired = interrupted.await.unwrap();
+    found.extend(repaired.cluster_ips);
+    found.extend(repaired.node_ports);
+    converged(&servers).await;
+
+    let last = registries[second].repair_service_claims(&|| true).await;
+    assert!(last.failure.is_none());
+    assert!(last.cluster_ips.is_empty() && last.node_ports.is_empty());
+    let mut told: BTreeMap<_, usize> = BTreeMap::new();
+    for finding in &found {
+        *told
+            .entry((finding.reason, &finding.object.name))
+            .or_default() += 1;
+    }
+    let repeated = told
+        .iter()
+        .filter(|((reason, _), times)| *reason != "UnknownError" && **times > 1);
+    assert_eq!(repeated.count(), 0, "{told:?}");
+
+    let store = &servers[second].store;
+    assert_eq!(registries[second].object_count(&addresses), SERVICES as u64);
+    for i in 0..SERVICES {
+        let name = format!("web-{i}");
+        let claim = store.get(&addresses.key(None, &ip(i))).unwrap();
+        let claim: Value = serde_json::from_slice(&claim.bytes).unwrap();
+        assert_eq!(claim["spec"]["parentRef"]["name"], name);
+        let port = format!("/core/servicenodeports/{}", 30000 + i);
+        let holder = store.get(port.as_bytes()).unwrap();
+        assert_eq!(holder.bytes, format!("bar/{name}"));
+    }
+    let (ports, _) = store.count(b"/core/servicenodeports/");
+    assert_eq!(ports, SERVICES as u64);
 }

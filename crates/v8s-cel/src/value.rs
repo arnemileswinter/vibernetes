@@ -246,7 +246,7 @@ impl Value {
         Self::convert(json, None)
     }
 
-    /// The value of a JSON document described by a schema: date-times become timestamps,
+    /// The value of a JSON document described by a schema: dates become timestamps,
     /// durations durations and base64 bytes, and fields with a schema default of unknown
     /// shape stay dynamic.
     #[must_use]
@@ -277,6 +277,9 @@ impl Value {
                 let format = schema.and_then(|s| s.validation().format());
                 match (kind, format) {
                     (Some(Kind::Time | Kind::MicroTime), _) | (_, Some("date-time")) => s
+                        .parse::<Timestamp>()
+                        .map_or_else(|_| Self::string(s), Self::Timestamp),
+                    (_, Some("date")) => format!("{s}T00:00:00Z")
                         .parse::<Timestamp>()
                         .map_or_else(|_| Self::string(s), Self::Timestamp),
                     (_, Some("duration")) => s

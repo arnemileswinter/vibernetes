@@ -2,6 +2,7 @@
 //! the registration of what it defines in the registry's catalog, where custom
 //! resources are served by the code that serves built-in ones.
 
+mod cel_schema;
 mod conditions;
 mod definition;
 mod jsonpath;
@@ -29,6 +30,7 @@ use v8s_api::schema::OwnedSchema;
 use v8s_api::status::Status;
 use v8s_api::time::Time;
 
+pub use self::cel_schema::Place;
 pub use self::definition::CustomResourceDefinition;
 pub use self::publish::{
     Flavor, OpenApiParts, Published, PublishedGroup, PublishedVersion, document_v3, model_name,

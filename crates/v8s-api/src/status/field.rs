@@ -6,43 +6,44 @@ use serde_json::Value;
 
 use crate::gofmt::{self, FloatStyle};
 
-/// The location of a field inside an object, e.g. `spec.containers[0].name`.
+/// The location of a field inside an object, e.g. `spec.containers[0].name`. The default
+/// is that of the object itself, which an error calls `<nil>`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Path(String);
+pub struct Path(Option<String>);
 
 impl Path {
     #[must_use]
     pub fn new(name: &str) -> Self {
-        Self(name.to_owned())
+        Self(Some(name.to_owned()))
     }
 
     #[must_use]
     pub fn child(&self, name: &str) -> Self {
-        if self.0.is_empty() {
-            return Self::new(name);
+        match self.as_str() {
+            "" => Self::new(name),
+            above => Self(Some(format!("{above}.{name}"))),
         }
-        Self(format!("{}.{name}", self.0))
     }
 
     #[must_use]
     pub fn index(&self, index: usize) -> Self {
-        Self(format!("{}[{index}]", self.0))
+        Self(Some(format!("{}[{index}]", self.as_str())))
     }
 
     #[must_use]
     pub fn key(&self, key: &str) -> Self {
-        Self(format!("{}[{key}]", self.0))
+        Self(Some(format!("{}[{key}]", self.as_str())))
     }
 
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_deref().unwrap_or_default()
     }
 }
 
 impl fmt::Display for Path {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.0.as_deref().unwrap_or("<nil>"))
     }
 }
 
@@ -199,7 +200,7 @@ impl Error {
     fn new(error_type: ErrorType, field: &Path, bad_value: BadValue, detail: String) -> Self {
         Self {
             error_type,
-            field: field.0.clone(),
+            field: field.to_string(),
             bad_value,
             detail,
         }

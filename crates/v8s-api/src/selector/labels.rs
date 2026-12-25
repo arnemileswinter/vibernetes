@@ -567,7 +567,7 @@ impl<'a> Parser<'a> {
             return syntax(format!("found '{literal}', expected: identifier"));
         }
         // Upstream reports this error against a nil path.
-        if let Some(e) = key_error(literal, &Path::new("<nil>")) {
+        if let Some(e) = key_error(literal, &Path::default()) {
             return Err(SelectorError::Key(e));
         }
         let (next, _) = self.lookahead(Context::Values);

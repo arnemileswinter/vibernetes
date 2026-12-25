@@ -394,13 +394,7 @@ fn errors(schema: &Value, object: Value) -> Vec<String> {
     let table = table(schema.clone());
     let mut errors: Vec<String> = validate(&object, table.root(), &Path::default(), false)
         .iter()
-        .map(|e| {
-            if e.field.is_empty() {
-                format!("<nil>: {}", e.body())
-            } else {
-                e.to_string()
-            }
-        })
+        .map(ToString::to_string)
         .collect();
     errors.sort();
     errors

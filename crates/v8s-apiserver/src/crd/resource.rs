@@ -14,6 +14,7 @@ use v8s_api::status::Status;
 use v8s_api::status::field::{Error, ErrorList, ErrorType, Path};
 use v8s_api::time::Time;
 
+use super::cel_schema::Place;
 use super::jsonpath::{JsonPath, print};
 use super::rules::Rules;
 use super::types::{Column, Definition, Scale, Version};
@@ -402,7 +403,7 @@ impl CustomResource {
         let has_defaults = has_default(raw_schema);
         Self {
             resource: GroupResource::new(crd.spec.group.as_str(), names.plural.as_str()),
-            rules: Rules::compile(raw_schema, schema.root()),
+            rules: Rules::compile(raw_schema, Place::Resource),
             schema,
             has_defaults,
             has_status: subresources.is_some_and(|s| s.status.is_some()),
@@ -477,13 +478,13 @@ impl CustomResource {
         });
         if blocked {
             errors.push(Error::invalid(
-                &Path::new(""),
+                &Path::default(),
                 &Value::Null,
                 "some validation rules were not checked because the object was invalid; correct \
                  the existing errors to complete validation",
             ));
         } else {
-            errors.append(rules.check(self.schema.root(), object, old));
+            errors.append(rules.check(object, old));
         }
     }
 
@@ -677,7 +678,7 @@ impl Strategy for CustomResource {
     }
 
     fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {
-        let mut errors = validate(object, self.schema.root(), &Path::new(""), true);
+        let mut errors = validate(object, self.schema.root(), &Path::default(), true);
         errors.append(self.validate_scale(object, false));
         self.check_rules(&mut errors, object, None);
         errors
@@ -685,7 +686,7 @@ impl Strategy for CustomResource {
 
     fn validate_update(&self, ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
         let schema = self.schema.root();
-        let top = Path::new("");
+        let top = Path::default();
         let changes = Correlated::new(object, old, schema);
         let mut errors = ErrorList::new();
         if ctx.subresource == Some("status") {

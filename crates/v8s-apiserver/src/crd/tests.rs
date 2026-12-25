@@ -1956,6 +1956,149 @@ async fn validation_rules_are_checked_and_evaluated() {
     );
 }
 
+/// A definition with one more property of `spec`.
+fn with_property(property: Value) -> Value {
+    let mut crd = widgets_crd();
+    crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["extra"] =
+        property;
+    crd
+}
+
+#[tokio::test]
+async fn rules_select_escaped_names_and_the_name_of_every_resource() {
+    let f = fixture().await;
+    let mut crd = with_property(json!({
+        "type": "object",
+        "properties": {
+            "a-b": {"type": "integer"},
+            "namespace": {"type": "string"},
+            "1up": {"type": "integer", "x-kubernetes-validations": [{"rule": "self > 0"}]},
+            "day": {"type": "string", "format": "date"},
+        },
+        "x-kubernetes-preserve-unknown-fields": true,
+        "x-kubernetes-validations": [
+            {"rule": "!has(self.a__dash__b) || self.a__dash__b < 5", "message": "a-b"},
+            {"rule": "!has(self.__namespace__) || self.__namespace__ != 'x'", "message": "ns"},
+            {"rule": "!has(self.day) || self.day.getFullYear() > 2000", "message": "day"},
+        ],
+    }));
+    crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["x-kubernetes-validations"] =
+        json!([{"rule": "self.metadata.name.startsWith('w')", "message": "name"}]);
+    f.define(&crd).await;
+    let create = async |name: &str, extra: Value| {
+        let object = json!({"metadata": {"name": name}, "spec": {"extra": extra}});
+        f.create(&widgets(), &object)
+            .await
+            .map_err(|refused| refused.message)
+    };
+    let valid = json!({"a-b": 4, "namespace": "y", "1up": 1, "day": "2024-02-29"});
+    create("w", valid).await.unwrap();
+    for (name, extra, problem) in [
+        ("v", json!({}), "<nil>: Invalid value: name"),
+        ("w1", json!({"a-b": 5}), "spec.extra: Invalid value: a-b"),
+        (
+            "w2",
+            json!({"a-b": 5, "a__dash__b": 1}),
+            "spec.extra: Invalid value: a-b",
+        ),
+        (
+            "w3",
+            json!({"namespace": "x"}),
+            "spec.extra: Invalid value: ns",
+        ),
+        (
+            "w4",
+            json!({"day": "1999-12-31"}),
+            "spec.extra: Invalid value: day",
+        ),
+        ("w5", json!({"1up": 0}), "spec.extra.1up: Invalid value: 0"),
+    ] {
+        let refused = create(name, extra).await.unwrap_err();
+        assert!(refused.contains(problem), "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn rules_cannot_use_what_the_schema_leaves_open() {
+    let f = fixture().await;
+    let open = |rule: &str| {
+        with_property(json!({
+            "type": "object",
+            "properties": {"any": {"x-kubernetes-preserve-unknown-fields": true}},
+            "x-kubernetes-preserve-unknown-fields": true,
+            "x-kubernetes-validations": [{"rule": rule}],
+        }))
+    };
+    for rule in ["self.unknown == 1", "has(self.any)"] {
+        let refused = f
+            .create(&ResourceScope::all(definitions()), &open(rule))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message.contains("undefined field"),
+            "{}",
+            refused.message
+        );
+    }
+    f.define(&open("self == self")).await;
+}
+
+/// The cases of upstream's `TestDefaultValidationWithOptionalOldSelf` (v1.38) and what
+/// its `ValidateDefaults` checks besides.
+#[tokio::test]
+async fn defaults_satisfy_rules_and_make_valid_metadata() {
+    let f = fixture().await;
+    let ruled = |rule: &str| {
+        json!({"type": "string", "default": "default", "x-kubernetes-validations": [
+            {"rule": rule, "optionalOldSelf": true, "message": "foobarErrorMessage"}]})
+    };
+    let embedded = |metadata: Value| {
+        json!({
+            "type": "object",
+            "x-kubernetes-embedded-resource": true,
+            "x-kubernetes-preserve-unknown-fields": true,
+            "properties": {"metadata": metadata},
+        })
+    };
+    let named = |name: &str| {
+        embedded(json!({"type": "object", "properties": {
+            "name": {"type": "string", "default": name}}}))
+    };
+    let path = "properties[extra]";
+    for (property, at, problem) in [
+        (ruled("oldSelf.hasValue()"), "", "foobarErrorMessage"),
+        (
+            named("no/name"),
+            ".properties[metadata].properties[name]",
+            "must result in valid metadata: metadata.name: Invalid value",
+        ),
+        (
+            embedded(
+                json!({"type": "object", "default": {"labels": {"a": "b c"}},
+                "x-kubernetes-preserve-unknown-fields": true}),
+            ),
+            ".properties[metadata]",
+            "must result in valid metadata: metadata.labels",
+        ),
+    ] {
+        let refused = f
+            .create(&ResourceScope::all(definitions()), &with_property(property))
+            .await
+            .unwrap_err();
+        let at = format!("{path}{at}.default: Invalid value");
+        assert!(
+            refused.message.contains(&at) && refused.message.contains(problem),
+            "{}",
+            refused.message
+        );
+    }
+    let mut crd = with_property(ruled("oldSelf.orValue(self) == self"));
+    let properties = &mut crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]
+        ["properties"];
+    properties["pod"] = named("name");
+    f.define(&crd).await;
+}
+
 fn large_part(depth: usize, i: usize, description: &str) -> Value {
     if depth > 0 {
         let properties: serde_json::Map<String, Value> = (0..6)

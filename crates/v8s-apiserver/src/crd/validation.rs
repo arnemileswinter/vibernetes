@@ -10,16 +10,20 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
-use serde_json::Value;
+use serde_json::{Value, json};
 use v8s_api::meta::validation::{is_dns1035_label, is_dns1123_subdomain};
-use v8s_api::schema::{OwnedSchema, Schema, prune, validate as validate_value};
+use v8s_api::schema::{OwnedSchema, Schema, prune, validate as validate_value, validate_resources};
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
+use v8s_cel::{Budget, RUNTIME_BUDGET};
 
+use super::cel_schema::Place;
+use super::rules::Rules;
 use super::structural;
 use super::types::{
     API_APPROVED_ANNOTATION, ClientConfig, Column, Conversion, Definition, Items, Names, Props,
     PropsOrBool, SelectableField, Subresources, Version,
 };
+use crate::limits;
 
 pub const MAX_SELECTABLE_FIELDS: usize = 8;
 
@@ -57,6 +61,7 @@ pub trait RuleChecker: Send + Sync {
     fn check(
         &self,
         schema: &Value,
+        place: Place,
         rule: &str,
         is_message: bool,
         optional_old_self: bool,
@@ -1238,12 +1243,24 @@ fn validate_schema_root(
     } else {
         let structure = structural::validate(&schema_path, schema);
         if structure.is_empty() {
-            let defaults = match &table {
-                Ok(table) => validate_defaults(schema, raw, table.root(), true, &schema_path),
-                Err(_) => ErrorList::new(),
+            let mut defaults = Defaults {
+                rules: options
+                    .rules
+                    .map(|_| Budget::new(RUNTIME_BUDGET).with_deadline(limits::deadline())),
+                errors: ErrorList::new(),
+                stopped: false,
             };
-            rules_usable = defaults.is_empty();
-            errors.append(defaults);
+            if let Ok(table) = &table {
+                let within = Within {
+                    resource: table.root(),
+                    steps: Vec::new(),
+                    of_metadata: false,
+                };
+                let place = Place::Resource;
+                defaults.check(schema, raw, table.root(), place, &within, &schema_path);
+            }
+            rules_usable = defaults.errors.is_empty();
+            errors.append(defaults.errors);
         } else {
             errors.append(structure);
         }
@@ -1260,6 +1277,7 @@ fn validate_schema_root(
         inside_meta: false,
         uncorrelatable: None,
         cardinality: Some(1),
+        place: Place::Resource,
     };
     let mut found = Found::default();
     walk.schema(schema, raw, &schema_path, &state, true, true, &mut found);
@@ -1300,57 +1318,153 @@ fn validate_schema_root(
     errors
 }
 
-/// Defaults must be valid values of the schema they sit in, and must not hold fields the
+/// Checks that defaults are valid values of the schema they sit in and hold no fields the
 /// schema would prune.
-fn validate_defaults(
-    schema: &Props,
-    raw: &Value,
-    table: Schema<'_>,
-    embedded: bool,
-    path: &Path,
-) -> ErrorList {
-    let mut errors = ErrorList::new();
-    let embedded = embedded || schema.x_embedded_resource;
-    if let Some(default) = &schema.default {
-        let default_path = path.child("default");
-        let mut pruned = default.clone();
-        prune(&mut pruned, table, embedded);
-        if pruned != *default {
-            errors.push(Error::invalid(
-                &default_path,
-                default,
-                "must not have unknown fields",
-            ));
+struct Defaults {
+    /// Whether rules are held against the defaults, and what they may still cost.
+    rules: Option<Budget>,
+    errors: ErrorList,
+    /// The budget is spent: no further default is checked.
+    stopped: bool,
+}
+
+/// How a value inside of the type or metadata of a resource is reached.
+#[derive(Clone)]
+enum Step {
+    Property(String),
+    Item,
+}
+
+/// The resource that a schema is a part of.
+#[derive(Clone)]
+struct Within<'t> {
+    resource: Schema<'t>,
+    steps: Vec<Step>,
+    /// Whether the schema is part of its type or metadata.
+    of_metadata: bool,
+}
+
+impl Within<'_> {
+    fn step(&self, step: Step, of_metadata: bool) -> Self {
+        let mut steps = self.steps.clone();
+        steps.push(step);
+        Self {
+            resource: self.resource,
+            steps,
+            of_metadata: self.of_metadata || of_metadata,
         }
-        errors.append(validate_value(default, table, &default_path, embedded));
     }
-    if let (Some(items), Some(table)) = (schema.item(), table.items()) {
-        let raw = raw.get("items").unwrap_or(&Value::Null);
-        errors.append(validate_defaults(
-            items,
-            raw,
-            table,
-            false,
-            &path.child("items"),
-        ));
+
+    /// The resource with nothing but `value` at this place, and a type if that is not it.
+    fn resource_with(&self, value: &Value) -> Value {
+        let mut resource = self
+            .steps
+            .iter()
+            .rev()
+            .fold(value.clone(), |held, step| match step {
+                Step::Property(name) => json!({ name: held }),
+                Step::Item => json!([held]),
+            });
+        if let Some(resource) = resource.as_object_mut() {
+            for (field, value) in [("kind", "Validation"), ("apiVersion", "validation/v1")] {
+                resource.entry(field).or_insert_with(|| value.into());
+            }
+        }
+        resource
     }
-    for (name, property) in &schema.properties {
-        let Some(field) = table.field(name) else {
-            continue;
+}
+
+impl Defaults {
+    fn check(
+        &mut self,
+        schema: &Props,
+        raw: &Value,
+        table: Schema<'_>,
+        place: Place,
+        within: &Within<'_>,
+        path: &Path,
+    ) {
+        let is_resource = place == Place::Resource || schema.x_embedded_resource;
+        let root = Within {
+            resource: table,
+            steps: Vec::new(),
+            of_metadata: false,
         };
-        let raw = raw
-            .get("properties")
-            .and_then(|p| p.get(name))
-            .unwrap_or(&Value::Null);
-        errors.append(validate_defaults(
-            property,
-            raw,
-            field.schema(),
-            false,
-            &path.child("properties").key(name),
-        ));
+        let within = if is_resource { &root } else { within };
+        if let Some(default) = &schema.default {
+            let path = path.child("default");
+            let mut errors = Self::values(default, table, is_resource, within, &path);
+            if errors.is_empty()
+                && let Some(budget) = &mut self.rules
+                && let Some(rules) = Rules::compile(raw, place)
+            {
+                let (found, complete) = rules.check_default(default, table, &path, budget);
+                errors = found;
+                self.stopped = !complete;
+            }
+            self.errors.append(errors);
+        }
+        if self.stopped {
+            return;
+        }
+        if let (Some(items), Some(table)) = (schema.item(), table.items()) {
+            let raw = raw.get("items").unwrap_or(&Value::Null);
+            let within = within.step(Step::Item, false);
+            let path = path.child("items");
+            self.check(items, raw, table, Place::Elsewhere, &within, &path);
+        }
+        for (name, property) in &schema.properties {
+            if self.stopped {
+                return;
+            }
+            let Some(field) = table.field(name) else {
+                continue;
+            };
+            let raw = raw
+                .get("properties")
+                .and_then(|p| p.get(name))
+                .unwrap_or(&Value::Null);
+            let of_metadata = is_resource && META_FIELDS.contains(&name.as_str());
+            let within = within.step(Step::Property(name.clone()), of_metadata);
+            let path = path.child("properties").key(name);
+            self.check(
+                property,
+                raw,
+                field.schema(),
+                Place::Elsewhere,
+                &within,
+                &path,
+            );
+        }
     }
-    errors
+
+    /// What is wrong with a default apart from rules.
+    fn values(
+        default: &Value,
+        table: Schema<'_>,
+        is_resource: bool,
+        within: &Within<'_>,
+        path: &Path,
+    ) -> ErrorList {
+        if within.of_metadata {
+            let resource = within.resource_with(default);
+            let errors = validate_resources(&resource, within.resource, &Path::default(), true);
+            if let Some(problem) = errors.aggregate() {
+                let detail = format!("must result in valid metadata: {problem}");
+                return Error::invalid(path, default, detail).into();
+            }
+            return validate_value(default, table, path, is_resource);
+        }
+        let mut errors = ErrorList::new();
+        let mut pruned = default.clone();
+        prune(&mut pruned, table, is_resource);
+        if pruned != *default {
+            let detail = "must not have unknown fields";
+            errors.push(Error::invalid(path, default, detail));
+        }
+        errors.append(validate_value(default, table, path, is_resource));
+        errors
+    }
 }
 
 #[derive(Clone)]
@@ -1363,6 +1477,7 @@ struct State {
     /// How often this schema node can occur in one object; `None` when a list or map
     /// above it declares no bound.
     cardinality: Option<u64>,
+    place: Place,
 }
 
 impl State {
@@ -1379,6 +1494,7 @@ impl State {
                 .cardinality
                 .zip(elements)
                 .map(|(above, elements)| above.saturating_mul(elements)),
+            place: Place::Elsewhere,
             ..self.clone()
         }
     }
@@ -1542,6 +1658,7 @@ impl Walk<'_> {
         let correlatable_map = s.x_map_type.as_deref().is_none_or(|t| t == "granular");
         for (name, property) in &s.properties {
             let mut state = state.clone();
+            state.place = own.place.property(raw, name);
             if !correlatable_map {
                 state = state.forbid_old_self(path);
             }
@@ -1917,7 +2034,7 @@ impl Walk<'_> {
                 )
             };
             let optional = rule.optional_old_self == Some(true);
-            let checked = checker.check(raw, &rule.rule, false, optional);
+            let checked = checker.check(raw, state.place, &rule.rule, false, optional);
             if let Ok(info) = &checked {
                 let occurrences = state.cardinality.unwrap_or(info.max_cardinality);
                 let cost = info.max_cost.saturating_mul(occurrences);
@@ -1961,7 +2078,7 @@ impl Walk<'_> {
                 continue;
             }
             let path = path.child("messageExpression");
-            match checker.check(raw, &rule.message_expression, true, optional) {
+            match checker.check(raw, state.place, &rule.message_expression, true, optional) {
                 Err(problem) => found.rules.push(Error::invalid(&path, shown(), problem)),
                 Ok(info) => {
                     if self.limit_each_rule && info.max_cost > RULE_COST_LIMIT {
@@ -1996,6 +2113,7 @@ mod cost_tests {
             inside_meta: false,
             uncorrelatable: None,
             cardinality: Some(1),
+            place: Place::Resource,
         };
         schemas
             .iter()

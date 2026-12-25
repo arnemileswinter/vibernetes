@@ -77,17 +77,18 @@ fn mount(container: &mut Value, volume: &str) -> bool {
     true
 }
 
-fn mount_token(pod: &mut Value) {
+fn mount_token(pod: &mut Value) -> Result<(), Status> {
     let existing = list(pod, "/spec/volumes")
         .iter()
         .map(|volume| text(volume, "/name"))
         .find(|name| name.starts_with(VOLUME_PREFIX))
         .map(str::to_owned);
-    let volume = existing
-        .clone()
-        .unwrap_or_else(|| generate_name(VOLUME_PREFIX));
+    let volume = match &existing {
+        Some(name) => name.clone(),
+        None => generate_name(VOLUME_PREFIX)?,
+    };
     let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) else {
-        return;
+        return Ok(());
     };
     let mut needed = false;
     for kind in ["initContainers", "containers"] {
@@ -108,6 +109,7 @@ fn mount_token(pod: &mut Value) {
             volumes.push(json!({"name": volume, "projected": token_volume()}));
         }
     }
+    Ok(())
 }
 
 fn should_automount(account: &Value, pod: &Value) -> bool {
@@ -417,7 +419,7 @@ impl Plugin for ServiceAccount {
         }
         let account = account(request, pod)?;
         if should_automount(&account, pod) {
-            mount_token(pod);
+            mount_token(pod)?;
         }
         let pull_secrets: Vec<Value> = list(&account, "/imagePullSecrets")
             .iter()

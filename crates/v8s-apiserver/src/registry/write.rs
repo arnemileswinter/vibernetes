@@ -352,7 +352,7 @@ impl Registry {
         };
         set_namespace(info, &mut object, namespace)?;
         // Strategies derive content from the uid, so it is there before they prepare.
-        set_meta(&mut object, "uid", Some(objectmeta::new_uid().into()));
+        set_meta(&mut object, "uid", Some(objectmeta::new_uid()?.into()));
         let prepare = |object: &mut Value| -> Result<(), Status> {
             for key in [
                 "deletionTimestamp",
@@ -414,7 +414,7 @@ impl Registry {
         let base = meta_str(&object, "generateName").to_owned();
         let generate = meta_str(&object, "name").is_empty() && !base.is_empty();
         if generate {
-            let name = objectmeta::generate_name(&base);
+            let name = objectmeta::generate_name(&base)?;
             set_meta(&mut object, "name", Some(name.into()));
             // What a strategy derives from the name waits for the generated one.
             strategy.prepare_for_create(&ctx, &mut object);
@@ -497,7 +497,7 @@ impl Registry {
                 }
                 Err(TxnError::Conflict { op: 1.., .. }) => {}
                 Err(TxnError::Conflict { .. }) if generate && attempt < GENERATE_NAME_ATTEMPTS => {
-                    let name = objectmeta::generate_name(&base);
+                    let name = objectmeta::generate_name(&base)?;
                     set_meta(&mut object, "name", Some(name.into()));
                     strategy.prepare_for_create(&ctx, &mut object);
                     strategy.canonicalize(&mut object);

@@ -899,7 +899,7 @@ impl Plan<'_> {
                 "kind": "IPAddress",
                 "metadata": {
                     "name": ip.to_string(),
-                    "uid": new_uid(),
+                    "uid": new_uid()?,
                     "creationTimestamp": self.ctx.now.to_string(),
                     "labels": {
                         "ipaddress.kubernetes.io/ip-family": family.name(),

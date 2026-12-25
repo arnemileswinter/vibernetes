@@ -4,6 +4,7 @@ use v8s_api::ident::parse_api_version;
 use v8s_api::meta::validation::{
     ValidateNameFn, is_dns1123_label, is_label_value, is_qualified_name,
 };
+use v8s_api::status::Status;
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::{Map, Value};
 
@@ -67,45 +68,35 @@ pub(crate) fn copy_meta(object: &mut Value, from: &Value, key: &str) {
     set_meta(object, key, metadata(from).get(key).cloned());
 }
 
-fn random<const N: usize>() -> [u8; N] {
-    let mut buf = [0u8; N];
-    // The system generator does not fail on the supported platforms once the process runs.
-    let _ = v8s_crypto::random::fill(&mut buf);
-    buf
-}
-
 /// A random version 4 UUID in its canonical text form.
-pub(crate) fn new_uid() -> String {
-    let mut b: [u8; 16] = random();
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    format!(
-        "{}-{}-{}-{}-{}",
-        hex(&b[0..4]),
-        hex(&b[4..6]),
-        hex(&b[6..8]),
-        hex(&b[8..10]),
-        hex(&b[10..16])
-    )
+///
+/// # Errors
+/// 500 when the system generator fails: a request ends rather than share an identifier.
+pub(crate) fn new_uid() -> Result<String, Status> {
+    v8s_crypto::random::uuid().map_err(Status::internal_error)
 }
 
 /// A name from a `generateName` prefix: the prefix, cut so the result stays a valid name,
 /// and five characters that cannot spell a word.
-pub(crate) fn generate_name(base: &str) -> String {
+///
+/// # Errors
+/// As [`new_uid`].
+pub(crate) fn generate_name(base: &str) -> Result<String, Status> {
+    let suffix: [u8; SUFFIX_LENGTH] =
+        v8s_crypto::random::bytes().map_err(Status::internal_error)?;
     let mut cut = base.len().min(GENERATED_NAME_MAX_BASE);
     while !base.is_char_boundary(cut) {
         cut -= 1;
     }
     let mut name = String::with_capacity(cut + SUFFIX_LENGTH);
     name.push_str(&base[..cut]);
-    for byte in random::<SUFFIX_LENGTH>() {
+    for byte in suffix {
         // 27 does not divide 256; the bias is irrelevant for collision avoidance.
         name.push(char::from(
             SUFFIX_ALPHABET[usize::from(byte) % SUFFIX_ALPHABET.len()],
         ));
     }
-    name
+    Ok(name)
 }
 
 fn string_map<'a>(object: &'a Value, key: &str) -> impl Iterator<Item = (&'a str, &'a str)> {
@@ -313,20 +304,20 @@ mod tests {
 
     #[test]
     fn uid_is_a_version_4_uuid() {
-        let uid = new_uid();
+        let uid = new_uid().unwrap();
         assert_eq!(uid.len(), 36);
         assert_eq!(uid.as_bytes()[14], b'4');
         assert!(matches!(uid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
-        assert_ne!(uid, new_uid());
+        assert_ne!(uid, new_uid().unwrap());
     }
 
     #[test]
     fn generated_names_keep_the_prefix_and_stay_valid() {
-        let name = generate_name("web-");
+        let name = generate_name("web-").unwrap();
         assert!(name.starts_with("web-"));
         assert_eq!(name.len(), 9);
         assert!(name[4..].bytes().all(|b| SUFFIX_ALPHABET.contains(&b)));
-        assert_eq!(generate_name(&"a".repeat(70)).len(), 63);
+        assert_eq!(generate_name(&"a".repeat(70)).unwrap().len(), 63);
     }
 
     fn messages(errors: &ErrorList) -> Vec<String> {

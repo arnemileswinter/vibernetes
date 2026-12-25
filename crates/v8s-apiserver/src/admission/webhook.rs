@@ -343,7 +343,7 @@ impl Hook {
             .endpoint
             .as_ref()
             .map_err(|e| calling(format!("could not get REST client: {e}")))?;
-        let uid = new_uid();
+        let uid = new_uid().map_err(Failure::Rejected)?;
         let mut asked = admission_request(request, object, &uid);
         asked["requestKind"] = kind_json(original.kind);
         asked["requestResource"] = resource_json(original.resource);

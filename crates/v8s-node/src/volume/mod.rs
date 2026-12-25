@@ -13,6 +13,7 @@ mod local;
 mod nfs;
 mod pem;
 mod persistent;
+mod pod_certificate;
 mod trust_bundle;
 
 use std::collections::{BTreeMap, HashMap};
@@ -35,6 +36,7 @@ use v8s_api::quantity::Quantity;
 use self::atomic_writer::{AtomicWriter, FileProjection};
 use self::csi::Csi;
 use self::in_use::VolumesInUse;
+use self::pod_certificate::PodCertificates;
 use self::trust_bundle::TrustBundles;
 use crate::api::{CONFIGMAPS, SECRETS, SERVICE_ACCOUNTS};
 use crate::cri::v1;
@@ -65,6 +67,8 @@ pub(crate) enum VolumeError {
     Write(#[from] atomic_writer::AtomicWriteError),
     #[error("{0}")]
     TrustBundle(#[from] trust_bundle::TrustBundleError),
+    #[error("{0}")]
+    PodCertificate(#[from] pod_certificate::PodCertificateError),
     #[error("{context}: {source}")]
     Io {
         context: String,
@@ -140,6 +144,7 @@ pub(crate) struct VolumeManager {
     /// By pod uid, service account, audience and requested lifetime.
     tokens: Mutex<HashMap<(String, String, String, i64), Token>>,
     trust_bundles: TrustBundles,
+    pod_certificates: PodCertificates,
 }
 
 fn mode_of(mode: Option<i32>, default: Option<i32>) -> u32 {
@@ -255,6 +260,7 @@ impl VolumeManager {
             )),
             in_use,
             trust_bundles: TrustBundles::new(client.clone()),
+            pod_certificates: PodCertificates::new(client.clone(), clock),
             client,
             clock,
             root_dir,
@@ -520,7 +526,7 @@ impl VolumeManager {
             return Ok(None);
         };
         let default_mode = projected.default_mode;
-        for source in projected.sources.iter().flatten() {
+        for (index, source) in projected.sources.iter().flatten().enumerate() {
             if let Some(source) = &source.config_map {
                 let optional = source.optional == Some(true);
                 if let Some(data) = self.config_map(namespace, &source.name, optional).await? {
@@ -570,6 +576,30 @@ impl VolumeManager {
                         fs_user,
                     },
                 );
+            } else if let Some(source) = &source.pod_certificate {
+                let credentials = self
+                    .pod_certificates
+                    .credentials(pod, &volume.name, index, source)
+                    .await?;
+                let refresh_in = credentials.refresh_in;
+                refresh = Some(refresh.map_or(refresh_in, |r| r.min(refresh_in)));
+                let (fs_user, mode) = credential_owner_and_mode(pod, projected, source.user);
+                let file = |data: Vec<u8>| FileProjection {
+                    data,
+                    mode,
+                    fs_user,
+                };
+                let path = |path: &Option<String>| path.clone().filter(|p| !p.is_empty());
+                if let Some(path) = path(&source.credential_bundle_path) {
+                    let bundle = [&credentials.key[..], &credentials.chain[..]].concat();
+                    payload.insert(path, file(bundle));
+                }
+                if let Some(path) = path(&source.key_path) {
+                    payload.insert(path, file(credentials.key));
+                }
+                if let Some(path) = path(&source.certificate_chain_path) {
+                    payload.insert(path, file(credentials.chain));
+                }
             } else {
                 return Err(VolumeError::Unsupported);
             }
@@ -835,6 +865,7 @@ impl VolumeManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|key, _| key.0 != pod_uid);
+        self.pod_certificates.forget(pod_uid);
         let dir = pod_dir(&self.root_dir, pod_uid);
         if !dir.exists() {
             return Ok(());

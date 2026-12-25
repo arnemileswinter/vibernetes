@@ -39,6 +39,9 @@ pub(crate) const LEASES: GroupVersionResource =
 pub(crate) const CLUSTER_TRUST_BUNDLES: GroupVersionResource =
     GroupVersionResource::from_static("certificates.k8s.io", "v1", "clustertrustbundles");
 
+pub(crate) const POD_CERTIFICATE_REQUESTS: GroupVersionResource =
+    GroupVersionResource::from_static("certificates.k8s.io", "v1", "podcertificaterequests");
+
 pub(crate) fn time(unix_seconds: i64) -> Time {
     Time(Timestamp::from_second(unix_seconds).unwrap_or(Timestamp::UNIX_EPOCH))
 }

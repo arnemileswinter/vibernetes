@@ -36,7 +36,12 @@ fn invalid(
 }
 
 /// The object a requested token is bound to, checked against what is stored.
-fn binding(ctx: &Context<'_>, namespace: &str, request: &Value) -> Result<Binding, Status> {
+fn binding(
+    ctx: &Context<'_>,
+    namespace: &str,
+    account: &str,
+    request: &Value,
+) -> Result<Binding, Status> {
     let Some(reference) = request
         .pointer("/spec/boundObjectRef")
         .filter(|r| r.is_object())
@@ -81,6 +86,16 @@ fn binding(ctx: &Context<'_>, namespace: &str, request: &Value) -> Result<Bindin
             let pod: Value = pod
                 .and_then(|b| serde_json::from_slice(&b).ok())
                 .unwrap_or_default();
+            let runs_as = match text(&pod, "/spec/serviceAccountName") {
+                "" => "default",
+                named => named,
+            };
+            if runs_as != account {
+                return Err(Status::bad_request(format!(
+                    "cannot bind token for serviceaccount \"{account}\" to pod running with \
+                     different serviceaccount name."
+                )));
+            }
             let node_name = text(&pod, "/spec/nodeName");
             let node = match lookup(BoundKind::Node, "", node_name) {
                 Ok(Some(node)) if !node_name.is_empty() => Some(ObjectRef {
@@ -177,7 +192,7 @@ fn issue(ctx: &Context<'_>, account: &Value, request: &mut Value) -> Result<(), 
     if audiences.is_empty() {
         audiences.clone_from(&tokens.audiences);
     }
-    let binding = binding(ctx, namespace, request)?;
+    let binding = binding(ctx, namespace, name, request)?;
     let spec = TokenSpec {
         namespace,
         service_account: &ObjectRef {

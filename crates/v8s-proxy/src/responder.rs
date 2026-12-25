@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14,18 +14,23 @@ use tokio::time::timeout;
 
 /// Connections served at once per listener; further ones wait in the accept queue.
 const MAX_CONNECTIONS: usize = 256;
-/// Those of one source address; further ones are closed.
+/// Those of one source at one listener; further ones are closed.
 const MAX_PER_SOURCE: usize = 32;
+/// Those of one source at all listeners together, a part of [`MAX_IN_TOTAL`]; further
+/// ones are closed.
+const MAX_PER_SOURCE_IN_TOTAL: usize = 256;
 /// Those of all listeners together: with [`REQUEST_HEAD_MAX`] this bounds the memory,
 /// however many Services have health checks.
 const MAX_IN_TOTAL: usize = 1024;
+const _: () = assert!(MAX_PER_SOURCE_IN_TOTAL * 4 <= MAX_IN_TOTAL);
 const REQUEST_HEAD_MAX: usize = 4096;
 /// Time for the whole request head, and as much again for the answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
 static ALL_CONNECTIONS: Semaphore = Semaphore::const_new(MAX_IN_TOTAL);
+static ALL_SOURCES: LazyLock<Sources> = LazyLock::new(Sources::default);
 
-/// The open connections of a listener by where they come from.
+/// Open connections by where they come from.
 #[derive(Clone, Default)]
 struct Sources(Arc<Mutex<HashMap<IpAddr, usize>>>);
 
@@ -36,17 +41,17 @@ struct Place {
 }
 
 impl Sources {
-    /// A place for one more connection from `address`, unless its source has all it gets.
+    /// A place for one more connection from `address`, unless its source has `most`.
     /// A source is an IPv4 address or an IPv6 network of 64 bits, as one machine has all
     /// addresses of such a network.
-    fn place(&self, address: IpAddr) -> Option<Place> {
+    fn place(&self, address: IpAddr, most: usize) -> Option<Place> {
         let source = match address.to_canonical() {
             IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64)),
             v4 @ IpAddr::V4(_) => v4,
         };
         let mut open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let count = open.entry(source).or_insert(0);
-        if *count >= MAX_PER_SOURCE {
+        if *count >= most {
             return None;
         }
         *count += 1;
@@ -180,7 +185,10 @@ where
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let Some(place) = sources.place(remote.ip()) else {
+        let Some(place) = sources.place(remote.ip(), MAX_PER_SOURCE) else {
+            continue;
+        };
+        let Some(place_in_all) = ALL_SOURCES.place(remote.ip(), MAX_PER_SOURCE_IN_TOTAL) else {
             continue;
         };
         // Taken after a connection is there: a listener that waits for one needs none.
@@ -190,7 +198,7 @@ where
         let respond = Arc::clone(&respond);
         tokio::spawn(async move {
             answer(stream, &*respond).await;
-            drop((permit, place, one_of_all));
+            drop((permit, place, place_in_all, one_of_all));
         });
     }
 }
@@ -262,7 +270,7 @@ mod tests {
     #[test]
     fn a_source_has_its_share_of_places_and_gets_them_back() {
         let sources = Sources::default();
-        let place = |address: &str| sources.place(address.parse().unwrap());
+        let place = |address: &str| sources.place(address.parse().unwrap(), MAX_PER_SOURCE);
         let taken: Vec<Place> = (0..MAX_PER_SOURCE)
             .map(|host| place(&format!("2001:db8::{host:x}")).unwrap())
             .collect();

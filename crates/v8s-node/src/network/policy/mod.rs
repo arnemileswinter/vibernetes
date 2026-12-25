@@ -27,6 +27,7 @@ use k8s_openapi::api::core::v1::Pod;
 use tokio::sync::{Mutex, Notify, watch};
 use v8s_api::client::{Client, ListWatch, ListWatchEvent, ListWatchOptions, Object};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
+use v8s_proxy::{Owner, TableId};
 
 use self::cluster::{Cluster, Key, PodInfo};
 use self::ruleset::{Change, Ruleset};
@@ -65,6 +66,22 @@ struct State {
     listed_policies: bool,
     /// What the kernel holds, when this agent put it there.
     loaded: Option<Ruleset>,
+    /// The table `loaded` went into.
+    written: TableId,
+}
+
+impl State {
+    /// Whether something else took away the table this agent loaded.
+    fn is_lost(&self, nft: &dyn Nft) -> bool {
+        self.loaded.is_some() && nft.table(TABLE).lost_since(self.written)
+    }
+}
+
+/// What has [`Policies::keep_loaded`] turn to the table.
+enum Wake {
+    Changed,
+    Repair,
+    Look,
 }
 
 pub(crate) struct Policies {
@@ -73,6 +90,7 @@ pub(crate) struct Policies {
     state: Mutex<State>,
     changed: Notify,
     synced: watch::Sender<bool>,
+    owner: Owner,
 }
 
 fn key(object: &Object) -> Key {
@@ -80,7 +98,7 @@ fn key(object: &Object) -> Key {
 }
 
 impl Policies {
-    pub(crate) fn new(node_name: &str, mut families: Vec<Family>) -> Self {
+    pub(crate) fn new(node_name: &str, mut families: Vec<Family>, owner: Owner) -> Self {
         families.sort_unstable();
         families.dedup();
         Self {
@@ -89,12 +107,14 @@ impl Policies {
             state: Mutex::new(State::default()),
             changed: Notify::new(),
             synced: watch::Sender::new(false),
+            owner,
         }
     }
 
     /// Brings the kernel to what the state says. Until pods, namespaces and policies have
     /// all been listed the kernel keeps what it has: after a restart that is what the
-    /// agent before this one enforced.
+    /// agent before this one enforced. A table that something else took away is written
+    /// whole.
     async fn load(
         &self,
         state: &mut State,
@@ -104,17 +124,31 @@ impl Policies {
         if !(state.listed_pods && state.listed_namespaces && state.listed_policies) {
             return Err(PolicyError::NotSynced);
         }
+        let look = self.owner.look();
+        let lost = state.is_lost(nft);
         let ruleset = ruleset::compile(&state.cluster, &self.families);
-        let change = ruleset.change_from(state.loaded.as_ref().filter(|_| !repair));
+        let applied = state.loaded.as_ref().filter(|_| !repair && !lost);
+        let change = ruleset.change_from(applied);
         let script = match &change {
             Change::Nothing => None,
             Change::Structure => Some(ruleset.script()),
             Change::Elements(_) => ruleset.update_script(&change),
         };
         if let Some(script) = script {
+            if lost {
+                // No other table comes before this one, so the turn always comes.
+                let _ = self.owner.turn().await;
+            }
             nft.apply(&script).await.map_err(PolicyError::Nft)?;
         }
+        if matches!(change, Change::Structure) {
+            state.written = nft.table(TABLE);
+        }
         state.loaded = Some(ruleset);
+        if lost {
+            self.owner.recovered(TABLE);
+        }
+        self.owner.finish(look);
         self.synced.send_replace(true);
         Ok(())
     }
@@ -227,24 +261,40 @@ impl Policies {
         }
     }
 
-    /// Loads the table after every batch of changes, and regularly without one.
+    /// Loads the table after every batch of changes, regularly without one, and at once
+    /// when something else took it away.
     async fn keep_loaded(&self, nft: &dyn Nft) {
         let mut repair = tokio::time::interval(REPAIR_PERIOD);
         repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         repair.tick().await;
         loop {
-            let repairing = tokio::select! {
+            // Before the first load the table is not this agent's.
+            let synced = *self.synced.borrow();
+            let wake = tokio::select! {
                 () = self.changed.notified() => {
                     tokio::time::sleep(BATCH).await;
-                    false
+                    Wake::Changed
                 }
-                _ = repair.tick() => true,
+                _ = repair.tick() => Wake::Repair,
+                () = self.owner.due(), if synced => Wake::Look,
             };
             let mut state = self.state.lock().await;
-            match self.load(&mut state, nft, repairing).await {
+            let look = self.owner.look();
+            if matches!(wake, Wake::Look) && !state.is_lost(nft) {
+                self.owner.finish(look);
+                continue;
+            }
+            match self
+                .load(&mut state, nft, matches!(wake, Wake::Repair))
+                .await
+            {
                 Ok(()) | Err(PolicyError::NotSynced) => {}
                 Err(error) => {
                     tracing::warn!(%error, "network policies not updated");
+                    if state.is_lost(nft) {
+                        self.owner.postpone();
+                        continue;
+                    }
                     drop(state);
                     tokio::time::sleep(RETRY_AFTER).await;
                     self.changed.notify_one();

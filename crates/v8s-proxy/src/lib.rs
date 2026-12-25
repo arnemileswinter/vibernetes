@@ -11,11 +11,13 @@ mod endpoints;
 mod healthcheck;
 mod listen;
 mod metrics;
+mod netfilter;
 mod nft;
 mod plan;
 mod proxy;
 mod ruleset;
 mod status;
+mod tables;
 mod transaction;
 
 #[cfg(test)]
@@ -30,3 +32,4 @@ pub use self::listen::listen;
 pub use self::proxy::{ConfigError, NodePortAddresses, ProxyConfig, Shutdown, run};
 pub use self::ruleset::{Cidr, TABLE};
 pub use self::status::{Health, Metrics, Status};
+pub use self::tables::{Look, Owner, Stage, TableId, Tables};

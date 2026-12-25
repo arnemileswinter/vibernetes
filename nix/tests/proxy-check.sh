@@ -195,6 +195,10 @@ synced
 expect "removed endpoint gets no new connections" "ep2 " "$(spread pc-client $node_ip:30080)"
 expect "affinity switched off balances again" "ep1 ep2 " "$(spread pc-ep1 10.96.0.13)"
 
+at $node nft flush ruleset
+sleep 1
+expect "services are back a second after a flushed ruleset" "ep1" "$(get pc-ep1 10.96.0.11)"
+
 send '-{"apiVersion":"v1","kind":"Service","metadata":{"namespace":"default","name":"web"}}'
 synced
 expect "deleted service: cluster IP is dropped" 28 "$(refusal pc-ep1 10.96.0.10)"

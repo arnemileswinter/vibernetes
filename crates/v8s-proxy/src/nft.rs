@@ -16,6 +16,7 @@ use tokio::process::Command;
 use v8s_api::client::BoxFuture;
 
 use crate::ruleset::{self, Family, Name, Op};
+use crate::tables::TableId;
 
 /// Time `nft` has for one call; it is killed after that.
 const NFT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -70,6 +71,9 @@ pub trait Nft: Send {
     /// anything of.
     fn existing(&mut self, family: Family) -> BoxFuture<'_, Option<Existing>>;
 
+    /// Which table of `family` the kernel has.
+    fn table(&self, family: Family) -> TableId;
+
     /// Applies `ops` to the table of `family` as one transaction.
     fn run<'a>(
         &'a mut self,
@@ -101,6 +105,10 @@ impl Nft for NftCommand {
                 .success()
                 .then(|| Existing::parse(&output.stdout))?
         })
+    }
+
+    fn table(&self, family: Family) -> TableId {
+        TableId::read(&ruleset::table(family))
     }
 
     fn run<'a>(

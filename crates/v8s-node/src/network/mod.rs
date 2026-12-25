@@ -39,6 +39,7 @@ use v8s_api::client::{
 use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::status::Reason;
 use v8s_crypto::wireguard::{PresharedKey, PrivateKey, PublicKey};
+use v8s_proxy::{Owner, Stage, TableId, Tables};
 
 pub use self::cidr::{Cidr, Family, ParseCidrError};
 use self::conflist::Conflist;
@@ -164,6 +165,8 @@ pub enum NetworkError {
     ReservedHostPort(u16),
     #[error("{0}")]
     Policy(String),
+    #[error("the node's nftables table is gone and the network policies are not back yet")]
+    TableLost,
     #[error("{0}")]
     PresharedSecret(String),
     #[error("{0}")]
@@ -192,6 +195,8 @@ struct Dataplane {
     /// the last agent are accounted for, the host port rules in the kernel stay as found.
     host_ports_complete: bool,
     loaded: Option<String>,
+    /// The tables `loaded` went into, by the name nft has for them.
+    written: BTreeMap<String, TableId>,
     /// The UDP host ports in the kernel, each with the pod address it leads to.
     loaded_udp: BTreeSet<(u16, SocketAddr)>,
 }
@@ -240,6 +245,8 @@ pub struct PodNetwork {
     /// cluster was asked.
     control_ports: Mutex<Option<BTreeSet<(IpAddr, u16)>>>,
     policies: Policies,
+    tables: Arc<Tables>,
+    owner: Owner,
     /// Reads what is not the node's own, when the node's client may not.
     cluster: Option<Arc<dyn Client>>,
 }
@@ -257,9 +264,12 @@ impl PodNetwork {
 
     fn with(config: NetworkConfig, kernel: Box<dyn Kernel>, nft: Box<dyn Nft>) -> Self {
         let families = config.cluster_cidrs.iter().map(Cidr::family).collect();
+        let tables = Arc::new(Tables::default());
         Self {
             cluster: None,
-            policies: Policies::new(&config.node_name, families),
+            policies: Policies::new(&config.node_name, families, tables.owner(Stage::Policy)),
+            owner: tables.owner(Stage::Node),
+            tables,
             config,
             nft,
             kernel: Mutex::new(kernel),
@@ -279,6 +289,7 @@ impl PodNetwork {
                 host_ports: BTreeMap::new(),
                 host_ports_complete: false,
                 loaded: None,
+                written: BTreeMap::new(),
                 loaded_udp: BTreeSet::new(),
             }),
         }
@@ -286,6 +297,14 @@ impl PodNetwork {
 
     fn status(&self) -> std::sync::MutexGuard<'_, Status> {
         self.status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells when to look whether the node's nftables tables are still there, for the
+    /// service proxy, whose tables come back after those of the pod network.
+    /// [`PodNetwork::run`] keeps it going.
+    #[must_use]
+    pub fn tables(&self) -> Arc<Tables> {
+        self.tables.clone()
     }
 
     /// Why pods cannot be networked on this node right now; `None` when they can. Goes
@@ -388,17 +407,49 @@ impl PodNetwork {
         self.load(&mut dataplane, false).await
     }
 
-    /// Loads the table when it differs from what was loaded last, or always with `repair`.
+    /// The tables this agent loaded that something else took away.
+    fn lost_tables(&self, dataplane: &Dataplane) -> Vec<String> {
+        dataplane
+            .written
+            .iter()
+            .filter(|(table, written)| self.nft.table(table).lost_since(**written))
+            .map(|(table, _)| table.clone())
+            .collect()
+    }
+
+    /// Writes the table again when something else took it away, once the policies are back.
+    async fn restore(&self) {
+        let mut dataplane = self.dataplane.lock().await;
+        let look = self.owner.look();
+        if self.lost_tables(&dataplane).is_empty() {
+            self.owner.finish(look);
+        } else if let Err(error) = self.load(&mut dataplane, false).await {
+            tracing::warn!(%error, "the node's nftables table is not back");
+            self.owner.postpone();
+        }
+    }
+
+    async fn keep_table(&self) {
+        loop {
+            self.owner.due().await;
+            self.restore().await;
+        }
+    }
+
+    /// Loads the table when it differs from what was loaded last or is gone, or always with
+    /// `repair`.
     async fn load(&self, dataplane: &mut Dataplane, repair: bool) -> Result<(), NetworkError> {
+        let look = self.owner.look();
+        let lost = self.lost_tables(dataplane);
         let mut families: Vec<Family> =
             self.config.cluster_cidrs.iter().map(Cidr::family).collect();
         families.sort_unstable();
         families.dedup();
         let script: String = families
-            .into_iter()
+            .iter()
             .map(|family| {
                 Ruleset {
-                    family,
+                    family: *family,
                     pod_cidrs: &dataplane.pod_cidrs,
                     cluster_cidrs: &self.config.cluster_cidrs,
                     node_addresses: &dataplane.node_addresses,
@@ -413,15 +464,38 @@ impl PodNetwork {
                 .render()
             })
             .collect();
-        if !repair && dataplane.loaded.as_deref() == Some(script.as_str()) {
+        if !repair && lost.is_empty() && dataplane.loaded.as_deref() == Some(script.as_str()) {
             return Ok(());
         }
         // Before the first pass there is no table to change; the pass loads what was set.
         if dataplane.loaded.is_none() && dataplane.pod_cidrs.is_empty() {
             return Ok(());
         }
-        self.nft.apply(&script).await.map_err(NetworkError::Nft)?;
+        let applied = if lost.is_empty() {
+            self.nft.apply(&script).await
+        } else {
+            if !self.owner.turn().await {
+                return Err(NetworkError::TableLost);
+            }
+            // Whatever has the table's name now is not the node's.
+            let mut anew: String = lost.iter().map(|table| nft::delete_table(table)).collect();
+            anew.push_str(&script);
+            self.nft.apply(&anew).await
+        };
+        applied.map_err(NetworkError::Nft)?;
         dataplane.loaded = Some(script);
+        dataplane.written = families
+            .iter()
+            .map(|family| nft::table(*family))
+            .map(|table| {
+                let id = self.nft.table(&table);
+                (table, id)
+            })
+            .collect();
+        for table in &lost {
+            self.owner.recovered(table);
+        }
+        self.owner.finish(look);
         if dataplane.host_ports_complete {
             let forwarded = hostport::udp_targets(&dataplane.host_ports);
             if let Some(flows) = &self.config.udp_flows {
@@ -817,6 +891,8 @@ impl PodNetwork {
     pub async fn run<R: Runtime>(&self, client: Arc<dyn Client>, runtime: Arc<R>) {
         let cluster = self.cluster.clone().unwrap_or_else(|| client.clone());
         tokio::join!(
+            self.tables.follow(),
+            self.keep_table(),
             self.policies.run(cluster.clone(), &*self.nft),
             self.follow_nodes(client, cluster, runtime),
         );

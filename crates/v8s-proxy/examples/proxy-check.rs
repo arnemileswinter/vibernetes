@@ -119,6 +119,8 @@ async fn proxy(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Err
     let mut config = ProxyConfig::new(node_name, node_ips);
     config.min_sync_period = Duration::ZERO;
     let status = Arc::clone(&config.status);
+    let tables = Arc::clone(&config.tables);
+    let watch = tokio::spawn(async move { tables.follow().await });
 
     let client = Arc::new(FakeClient::new());
     let (stop, shutdown) = watch::channel(false);
@@ -146,6 +148,7 @@ async fn proxy(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Err
         stop.send(true)?;
         proxy.await??;
     }
+    watch.abort();
     Ok(())
 }
 

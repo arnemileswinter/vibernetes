@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use serde_json::{Value, json};
@@ -6,30 +6,10 @@ use v8s_api::client::DeleteOptions;
 use v8s_api::client::fake::FakeClient;
 
 use super::mesh::fake::FakeKernel;
-use super::nft::Applying;
+use super::nft::fake::Recorded;
 use super::*;
 use crate::Clock;
 use crate::cri::fake::FakeRuntime;
-
-#[derive(Default)]
-struct RecordedNft {
-    scripts: Mutex<Vec<String>>,
-    fail: AtomicBool,
-}
-
-struct SharedNft(Arc<RecordedNft>);
-
-impl Nft for SharedNft {
-    fn apply<'a>(&'a self, script: &'a str) -> Applying<'a> {
-        Box::pin(async move {
-            if self.0.fail.load(Ordering::Relaxed) {
-                return Err(std::io::Error::other("refused"));
-            }
-            self.0.scripts.lock().unwrap().push(script.to_owned());
-            Ok(())
-        })
-    }
-}
 
 struct FixedSecret(Result<MeshSecret, String>);
 
@@ -54,7 +34,7 @@ struct Fixture {
     client: Arc<FakeClient>,
     runtime: Arc<FakeRuntime>,
     kernel: FakeKernel,
-    nft: Arc<RecordedNft>,
+    nft: Arc<Recorded>,
     network: Arc<PodNetwork>,
     keys: (PrivateKey, PublicKey),
 }
@@ -79,11 +59,11 @@ fn fixture(name: &str, configure: impl FnOnce(&mut NetworkConfig)) -> Fixture {
     configure(&mut config);
     let kernel = FakeKernel::default();
     kernel.state().underlay_mtu = 1500;
-    let nft = Arc::new(RecordedNft::default());
+    let nft = Arc::new(Recorded::default());
     let network = Arc::new(PodNetwork::with(
         config,
         Box::new(kernel.clone()),
-        Box::new(SharedNft(nft.clone())),
+        Box::new(nft.clone()),
     ));
     let keys = network.keys().unwrap();
     Fixture {
@@ -484,6 +464,53 @@ async fn follows_the_nodes_of_the_cluster() {
     tokio::time::sleep(REPAIR_PERIOD).await;
     assert_eq!(f.kernel.state().routes.len(), 1);
     task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn flushed_tables_are_written_again_the_policies_first() {
+    let f = fixture("flushed", |_| {});
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    let network = f.network.clone();
+    let client: Arc<dyn Client> = f.client.clone();
+    let runtime = f.runtime.clone();
+    let task = tokio::spawn(async move { network.run(client, runtime).await });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(f.network.not_ready(), None);
+    f.nft.take();
+
+    f.nft.flush();
+    // One period of the look that needs no report from the kernel.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let scripts = f.nft.take();
+    assert_eq!(scripts.len(), 2, "{scripts:?}");
+    assert!(scripts[0].starts_with("add table inet v8s-policy\ndelete table inet v8s-policy\n"));
+    assert!(
+        scripts[1].starts_with(
+            "add table ip v8s-node\ndelete table ip v8s-node\nadd table ip v8s-node\n"
+        )
+    );
+    assert!(scripts[1].contains("flush chain ip v8s-node host-ports\n"));
+
+    // What the node wrote is no loss.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(f.nft.take().is_empty());
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_table_stays_away_while_the_policies_do() {
+    let f = fixture("lost", |_| {});
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    assert!(f.sync().await);
+    f.nft.take();
+    f.nft.flush();
+    // Nothing enforces policies here.
+    assert!(!f.sync().await);
+    assert_eq!(
+        f.network.not_ready().unwrap(),
+        "the node's nftables table is gone and the network policies are not back yet"
+    );
+    assert!(f.nft.take().is_empty());
 }
 
 #[derive(Default)]

@@ -1,6 +1,5 @@
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -9,35 +8,12 @@ use serde_json::{Value, json};
 use v8s_api::client::fake::FakeClient;
 use v8s_api::client::{Client, DeleteOptions, WriteOptions};
 use v8s_api::ident::{ResourceRef, ResourceScope};
+use v8s_proxy::{Stage, Tables};
 
-use super::super::super::nft::{Applying, Nft};
+use super::super::super::nft::fake::Recorded;
 use super::super::{NAMESPACES, NETWORK_POLICIES, Policies, PolicyError};
 use super::*;
 use crate::api::PODS;
-
-#[derive(Default)]
-struct Recorded {
-    scripts: StdMutex<Vec<String>>,
-    fail: AtomicBool,
-}
-
-impl Nft for Recorded {
-    fn apply<'a>(&'a self, script: &'a str) -> Applying<'a> {
-        Box::pin(async move {
-            if self.fail.load(Ordering::Relaxed) {
-                return Err(std::io::Error::other("refused"));
-            }
-            self.scripts.lock().unwrap().push(script.to_owned());
-            Ok(())
-        })
-    }
-}
-
-impl Recorded {
-    fn take(&self) -> Vec<String> {
-        std::mem::take(&mut self.scripts.lock().unwrap())
-    }
-}
 
 struct Fixture {
     client: Arc<FakeClient>,
@@ -59,7 +35,11 @@ impl Fixture {
         Self {
             client: Arc::new(FakeClient::new()),
             nft: Arc::new(Recorded::default()),
-            policies: Arc::new(Policies::new("n1", vec![Family::V4])),
+            policies: Arc::new(Policies::new(
+                "n1",
+                vec![Family::V4],
+                Arc::new(Tables::default()).owner(Stage::Policy),
+            )),
         }
     }
 
@@ -286,6 +266,34 @@ async fn a_new_pod_is_under_its_policies_before_it_is_announced_as_ready() {
     let scripts = fixture.nft.take();
     assert_eq!(scripts.len(), 1);
     assert!(scripts[0].contains("delete element inet v8s-policy set-0-v4 { 10.42.0.7 }\n"));
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_is_not_let_through_on_the_strength_of_a_table_that_is_gone() {
+    let fixture = Fixture::new();
+    fixture.namespace("shop").await;
+    fixture.policy("shop", "web", &allow_from("client")).await;
+    let running = fixture.start();
+    fixture.settle().await;
+    let web = typed(&pod_object("shop", "web", "web", "n1", None));
+    let ip: IpAddr = "10.42.0.7".parse().unwrap();
+    let announce = || {
+        fixture
+            .policies
+            .announce(&*fixture.nft, "sandbox-1", &web, &[ip])
+    };
+    announce().await.unwrap();
+    fixture.nft.take();
+    // Nothing about the pod is new, but the kernel no longer knows it.
+    announce().await.unwrap();
+    assert!(fixture.nft.take().is_empty());
+    fixture.nft.flush();
+    announce().await.unwrap();
+    let scripts = fixture.nft.take();
+    assert_eq!(scripts.len(), 1);
+    assert!(scripts[0].starts_with("add table inet v8s-policy\ndelete table"));
+    assert!(scripts[0].contains("add element inet v8s-policy set-0-v4 { 10.42.0.7 }\n"));
     running.abort();
 }
 

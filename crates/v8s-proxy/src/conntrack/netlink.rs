@@ -4,18 +4,14 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::OwnedFd;
 
-use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, netlink};
+use rustix::net::{RecvFlags, SendFlags, SocketFlags};
 
 use super::{Conntrack, Flow, Tuple};
+use crate::netfilter::{self, NLA_F_NESTED, NLMSG_DONE, NLMSG_ERROR, attribute, attributes};
 use crate::ruleset::{Family, Protocol};
 
-const NLMSG_ERROR: u16 = 2;
-const NLMSG_DONE: u16 = 3;
-const NLM_F_REQUEST: u16 = 0x1;
 const NLM_F_ACK: u16 = 0x4;
 const NLM_F_DUMP: u16 = 0x300;
-const NLA_F_NESTED: u16 = 0x8000;
-const NLA_TYPE_MASK: u16 = 0x3fff;
 
 const CTNETLINK: u16 = 1 << 8;
 const CT_NEW: u16 = CTNETLINK;
@@ -40,21 +36,8 @@ const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 const ENOENT: i32 = 2;
 
-const HEADER: usize = 16;
 /// Large enough for any single netlink message the kernel sends in a dump.
 const RECEIVE_BUFFER: usize = 32 * 1024;
-
-const fn align(n: usize) -> usize {
-    (n + 3) & !3
-}
-
-fn attribute(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
-    let length = u16::try_from(4 + payload.len()).unwrap_or(u16::MAX);
-    out.extend_from_slice(&length.to_ne_bytes());
-    out.extend_from_slice(&kind.to_ne_bytes());
-    out.extend_from_slice(payload);
-    out.resize(align(out.len()), 0);
-}
 
 fn tuple_attribute(out: &mut Vec<u8>, kind: u16, tuple: &Tuple, protocol: u8) {
     let mut ip = Vec::new();
@@ -98,17 +81,7 @@ const fn af(family: Family) -> u8 {
 }
 
 fn message(kind: u16, flags: u16, family: Family, attributes: &[u8]) -> Vec<u8> {
-    let length = u32::try_from(HEADER + 4 + attributes.len()).unwrap_or(u32::MAX);
-    let mut out = Vec::with_capacity(length as usize);
-    out.extend_from_slice(&length.to_ne_bytes());
-    out.extend_from_slice(&kind.to_ne_bytes());
-    out.extend_from_slice(&(NLM_F_REQUEST | flags).to_ne_bytes());
-    out.extend_from_slice(&1u32.to_ne_bytes());
-    out.extend_from_slice(&0u32.to_ne_bytes());
-    // nfgenmsg: family, version, resource id.
-    out.extend_from_slice(&[af(family), 0, 0, 0]);
-    out.extend_from_slice(attributes);
-    out
+    netfilter::message(kind, flags, af(family), attributes)
 }
 
 fn dump_request(family: Family) -> Vec<u8> {
@@ -128,17 +101,6 @@ fn delete_request(flow: &Flow) -> Vec<u8> {
         Family::of(&flow.original.dst.ip()),
         &attributes,
     )
-}
-
-/// Attributes in `bytes` as (type, payload); stops at the first malformed one.
-fn attributes(mut bytes: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
-    std::iter::from_fn(move || {
-        let length = usize::from(u16::from_ne_bytes([*bytes.first()?, *bytes.get(1)?]));
-        let kind = u16::from_ne_bytes([*bytes.get(2)?, *bytes.get(3)?]) & NLA_TYPE_MASK;
-        let payload = bytes.get(4..length)?;
-        bytes = bytes.get(align(length)..).unwrap_or_default();
-        Some((kind, payload))
-    })
 }
 
 fn parse_tuple(bytes: &[u8]) -> Option<(u8, Tuple)> {
@@ -172,7 +134,7 @@ fn parse_tuple(bytes: &[u8]) -> Option<(u8, Tuple)> {
 /// The UDP or SCTP flow in the body of a conntrack message, after the netlink header.
 fn parse_flow(body: &[u8]) -> Option<Flow> {
     let (mut original, mut reply) = (None, None);
-    for (kind, payload) in attributes(body.get(4..)?) {
+    for (kind, payload) in attributes(body.get(netfilter::FAMILY_HEADER..)?) {
         match kind {
             CTA_TUPLE_ORIG => original = parse_tuple(payload),
             CTA_TUPLE_REPLY => reply = parse_tuple(payload),
@@ -200,24 +162,12 @@ enum Message<'a> {
     Other,
 }
 
-/// Splits a datagram into its netlink messages.
-fn messages(mut bytes: &[u8]) -> impl Iterator<Item = Message<'_>> {
-    std::iter::from_fn(move || {
-        let header = bytes.get(..HEADER)?;
-        let length = u32::from_ne_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        let kind = u16::from_ne_bytes([header[4], header[5]]);
-        let body = bytes.get(HEADER..length)?;
-        bytes = bytes.get(align(length)..).unwrap_or_default();
-        Some(match kind {
-            NLMSG_DONE => Message::Done,
-            NLMSG_ERROR => Message::Error(
-                body.get(..4)
-                    .and_then(|code| <[u8; 4]>::try_from(code).ok())
-                    .map_or(0, i32::from_ne_bytes),
-            ),
-            CT_NEW => Message::Flow(body),
-            _ => Message::Other,
-        })
+fn messages(datagram: &[u8]) -> impl Iterator<Item = Message<'_>> {
+    netfilter::messages(datagram).map(|(kind, body)| match kind {
+        NLMSG_DONE => Message::Done,
+        NLMSG_ERROR => Message::Error(netfilter::error_code(body)),
+        CT_NEW => Message::Flow(body),
+        _ => Message::Other,
     })
 }
 
@@ -226,12 +176,7 @@ fn messages(mut bytes: &[u8]) -> impl Iterator<Item = Message<'_>> {
 pub struct Netlink;
 
 fn request(request: &[u8]) -> io::Result<OwnedFd> {
-    let socket = rustix::net::socket_with(
-        AddressFamily::NETLINK,
-        SocketType::RAW,
-        SocketFlags::CLOEXEC,
-        Some(netlink::NETFILTER),
-    )?;
+    let socket = netfilter::socket(SocketFlags::empty())?;
     rustix::net::send(&socket, request, SendFlags::empty())?;
     Ok(socket)
 }
@@ -277,6 +222,7 @@ impl Conntrack for Netlink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::netfilter::HEADER;
 
     fn flow() -> Flow {
         let client: SocketAddr = "10.0.2.1:40000".parse().unwrap();

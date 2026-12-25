@@ -9,6 +9,7 @@ use v8s_api::client::BoxFuture;
 
 use crate::nft::{Existing, Nft, NftError};
 use crate::ruleset::{self, Family, Name, Op, Ruleset, Set, SetKind, Verdict, VerdictMap};
+use crate::tables::TableId;
 
 #[derive(Default)]
 pub struct Kernel {
@@ -17,6 +18,9 @@ pub struct Kernel {
     pub scripts: Vec<String>,
     /// Transactions to refuse before accepting again.
     pub failures: usize,
+    /// The number of each table: none is used twice.
+    pub handles: BTreeMap<Family, u64>,
+    pub last_handle: u64,
 }
 
 fn chain_in_use(table: &Ruleset, name: &Name) -> bool {
@@ -196,14 +200,31 @@ impl Kernel {
             return Err("injected failure".to_owned());
         }
         let mut table = self.tables.get(&family).cloned();
+        let mut handle = self.handles.get(&family).copied();
         for op in ops {
             apply(&mut table, family, mark, op).map_err(|error| format!("{op:?}: {error}"))?;
+            if table.is_none() {
+                handle = None;
+            } else if handle.is_none() {
+                self.last_handle += 1;
+                handle = Some(self.last_handle);
+            }
         }
+        match handle {
+            Some(handle) => self.handles.insert(family, handle),
+            None => self.handles.remove(&family),
+        };
         match table {
             Some(table) => self.tables.insert(family, table),
             None => self.tables.remove(&family),
         };
         Ok(())
+    }
+
+    /// What `nft flush ruleset` does.
+    pub fn flush(&mut self) {
+        self.tables.clear();
+        self.handles.clear();
     }
 
     /// The table without the chains that were emptied and await deletion.
@@ -246,6 +267,14 @@ impl Nft for FakeNft {
             maps: table.maps.keys().cloned().collect(),
         });
         Box::pin(std::future::ready(existing))
+    }
+
+    fn table(&self, family: Family) -> TableId {
+        let kernel = self.0.lock().unwrap();
+        match kernel.handles.get(&family) {
+            Some(handle) => TableId::Handle(*handle),
+            None => TableId::Absent,
+        }
     }
 
     fn run<'a>(

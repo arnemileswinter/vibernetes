@@ -383,6 +383,12 @@ kubectl top nodes
   passes the store's one writer.
 - A request that is not long-running ends after 60 s.
 - The server holds 512 connections, 128 per client address.
+- `vibernetes_nftables_table_recoveries_total{table}` on a node's `/metrics`
+  counts how often another program deleted a table of the node and the node
+  wrote it again; each time is also a warning in the log. NetworkPolicies and
+  Services are not in force until then, so a firewall that flushes the whole
+  ruleset when it reloads (`nftables.service` with `flush ruleset`) is better
+  changed to replace only its own tables.
 - `v8s_panics_total` on `/metrics` counts panics; one in a request ends that
   request only.
 

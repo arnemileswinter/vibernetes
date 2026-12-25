@@ -11,6 +11,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
+use v8s_proxy::TableId;
 
 use super::cidr::{Cidr, Family};
 use super::hostport::SandboxPorts;
@@ -47,6 +48,16 @@ pub(crate) struct Ruleset<'a> {
     /// Address and UDP port of every node's tunnel.
     pub control_udp: &'a BTreeSet<(IpAddr, u16)>,
     pub wireguard_port: u16,
+}
+
+/// The table of `family` as nft names it.
+pub(crate) fn table(family: Family) -> String {
+    format!("{} {TABLE}", family_name(family).0)
+}
+
+/// The transaction that leaves no `table`, whether there was one or not.
+pub(crate) fn delete_table(table: &str) -> String {
+    format!("add table {table}\ndelete table {table}\n")
 }
 
 const fn family_name(family: Family) -> (&'static str, &'static str, &'static str) {
@@ -282,6 +293,9 @@ pub(crate) type Applying<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Sen
 /// Hands a transaction to the kernel: all of it takes effect, or none.
 pub(crate) trait Nft: Send + Sync {
     fn apply<'a>(&'a self, script: &'a str) -> Applying<'a>;
+
+    /// Which table the kernel has under `table`, a family and a name.
+    fn table(&self, table: &str) -> TableId;
 }
 
 /// Time `nft` has for one transaction; it is killed after that.
@@ -293,6 +307,10 @@ pub(crate) struct NftCommand;
 impl Nft for NftCommand {
     fn apply<'a>(&'a self, script: &'a str) -> Applying<'a> {
         Box::pin(feed("nft", script, NFT_TIMEOUT))
+    }
+
+    fn table(&self, table: &str) -> TableId {
+        TableId::read(table)
     }
 }
 
@@ -326,6 +344,80 @@ async fn feed(program: &str, script: &str, limit: Duration) -> io::Result<()> {
             "{program}: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::{Applying, BTreeMap, Nft, TableId, io};
+
+    #[derive(Default)]
+    struct Tables {
+        numbers: BTreeMap<String, u64>,
+        last: u64,
+    }
+
+    /// Keeps the transactions it is given, and which tables they leave.
+    #[derive(Default)]
+    pub(crate) struct Recorded {
+        pub scripts: Mutex<Vec<String>>,
+        pub fail: AtomicBool,
+        tables: Mutex<Tables>,
+    }
+
+    impl Recorded {
+        /// What `nft flush ruleset` does.
+        pub(crate) fn flush(&self) {
+            self.tables.lock().unwrap().numbers.clear();
+        }
+
+        pub(crate) fn take(&self) -> Vec<String> {
+            std::mem::take(&mut self.scripts.lock().unwrap())
+        }
+    }
+
+    impl Nft for Recorded {
+        fn apply<'a>(&'a self, script: &'a str) -> Applying<'a> {
+            Box::pin(async move {
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(io::Error::other("refused"));
+                }
+                let mut tables = self.tables.lock().unwrap();
+                for line in script.lines() {
+                    if let Some(table) = line.strip_prefix("delete table ") {
+                        tables.numbers.remove(table);
+                    } else if let Some(table) = line.strip_prefix("add table ")
+                        && !tables.numbers.contains_key(table)
+                    {
+                        tables.last += 1;
+                        let number = tables.last;
+                        tables.numbers.insert(table.to_owned(), number);
+                    }
+                }
+                self.scripts.lock().unwrap().push(script.to_owned());
+                Ok(())
+            })
+        }
+
+        fn table(&self, table: &str) -> TableId {
+            match self.tables.lock().unwrap().numbers.get(table) {
+                Some(number) => TableId::Handle(*number),
+                None => TableId::Absent,
+            }
+        }
+    }
+
+    impl Nft for Arc<Recorded> {
+        fn apply<'a>(&'a self, script: &'a str) -> Applying<'a> {
+            (**self).apply(script)
+        }
+
+        fn table(&self, table: &str) -> TableId {
+            (**self).table(table)
+        }
     }
 }
 

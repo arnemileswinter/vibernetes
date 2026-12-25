@@ -11,6 +11,12 @@ use std::sync::Arc;
 
 pub const TABLE: &str = "v8s-proxy";
 
+/// The proxy's table of `family` as nft names it.
+#[must_use]
+pub fn table(family: Family) -> String {
+    format!("{} {TABLE}", family.nft())
+}
+
 const NAME_MAX: usize = 255;
 const COMMENT_MAX: usize = 128;
 

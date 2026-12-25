@@ -105,6 +105,7 @@ impl Collect for Status {
             m.conntrack_reconciler_sync_count,
             m.conntrack_reconciler_sync_duration_seconds_sum,
         );
+        crate::tables::collect(out);
     }
 }
 

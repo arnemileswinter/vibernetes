@@ -19,8 +19,9 @@ use crate::conntrack::{self, Conntrack, Frontends, Netlink};
 use crate::healthcheck::HealthChecks;
 use crate::nft::{Nft, NftCommand, NftError};
 use crate::plan::{self, Dataplane, Plan};
-use crate::ruleset::{Cidr, Family, Name, Op, Ruleset};
+use crate::ruleset::{self, Cidr, Family, Name, Op, Ruleset};
 use crate::status::Status;
+use crate::tables::{Owner, Stage, TableId, Tables};
 use crate::transaction::{replace, rewrite, transaction};
 
 /// Set to `true` to stop the proxy.
@@ -75,6 +76,9 @@ pub struct ProxyConfig {
     pub masquerade_bit: u8,
     /// Where the proxy reports health and counters; the caller keeps a clone.
     pub status: Arc<Status>,
+    /// Tells the proxy when to look whether its tables are still there. The caller keeps a
+    /// clone and has it [followed](Tables::follow).
+    pub tables: Arc<Tables>,
 }
 
 impl ProxyConfig {
@@ -88,6 +92,7 @@ impl ProxyConfig {
             sync_period: Duration::from_secs(30),
             masquerade_bit: 14,
             status: Arc::new(Status::new()),
+            tables: Arc::new(Tables::default()),
         }
     }
 }
@@ -219,6 +224,10 @@ struct FamilyState {
     dataplane: Dataplane,
     /// The table as the kernel has it, as far as the proxy knows; `None` when unknown.
     applied: Option<Ruleset>,
+    /// The table `applied` went into.
+    written: TableId,
+    /// Something else took the table away and it is not back yet.
+    lost: bool,
     /// Emptied chains awaiting deletion, with the time they were emptied.
     stale_chains: BTreeMap<Name, Instant>,
     last_full_sync: Instant,
@@ -235,6 +244,7 @@ struct Proxy {
     conntrack: Arc<dyn Conntrack>,
     health_checks: HealthChecks,
     status: Arc<Status>,
+    owner: Owner,
     client: Arc<dyn Client>,
     node_name: String,
     /// Refused addresses that already have their Event.
@@ -340,6 +350,7 @@ impl Proxy {
         family.adopt = true;
         if family.applied.is_none() {
             family.stale_chains.clear();
+            family.written = nft.table(family_id);
         }
         for name in tx.stale_chains {
             family.stale_chains.insert(name, start);
@@ -355,8 +366,39 @@ impl Proxy {
         Ok(everything)
     }
 
+    /// Looks for tables that something else took away; true when one is not back yet.
+    fn note_losses(&mut self) -> bool {
+        for family in &mut self.families {
+            let table = self.nft.table(family.dataplane.family);
+            if family.applied.is_some() && table.lost_since(family.written) {
+                family.lost = true;
+                family.applied = None;
+                family.stale_chains.clear();
+                // Flows that began without the table are translated to nowhere.
+                family.frontends = None;
+            }
+        }
+        self.families.iter().any(|family| family.lost)
+    }
+
     /// Brings every family's table in line with the cache. False when any failed.
     async fn sync(&mut self) -> bool {
+        let look = self.owner.look();
+        if self.note_losses() && !self.owner.turn().await {
+            tracing::error!("the node's other nftables tables are not back; services wait");
+            self.owner.postpone();
+            return false;
+        }
+        let ok = self.write().await;
+        if ok {
+            self.owner.finish(look);
+        } else if self.families.iter().any(|family| family.lost) {
+            self.owner.postpone();
+        }
+        ok
+    }
+
+    async fn write(&mut self) -> bool {
         let start = Instant::now();
         let mut ok = true;
         let mut any_full = false;
@@ -366,7 +408,13 @@ impl Proxy {
         for family in &mut self.families {
             let plan = plan::plan(&family.dataplane, &self.state);
             match Self::sync_family(&mut *self.nft, &self.status, family, &plan).await {
-                Ok(full) => any_full |= full,
+                Ok(full) => {
+                    any_full |= full;
+                    if std::mem::take(&mut family.lost) {
+                        self.owner
+                            .recovered(&ruleset::table(family.dataplane.family));
+                    }
+                }
                 Err(error) => {
                     tracing::error!(family = ?family.dataplane.family, %error, "sync failed");
                     self.status
@@ -542,6 +590,8 @@ pub(crate) async fn run_with(
             .map(|dataplane| FamilyState {
                 dataplane,
                 applied: None,
+                written: TableId::Unknown,
+                lost: false,
                 stale_chains: BTreeMap::new(),
                 last_full_sync: now,
                 force_full_sync: false,
@@ -553,6 +603,7 @@ pub(crate) async fn run_with(
         conntrack,
         health_checks: HealthChecks::new(bind, Arc::clone(&status)),
         status,
+        owner: config.tables.owner(Stage::Services),
         client: Arc::clone(&client),
         node_name: config.node_name.clone(),
         reported: BTreeSet::new(),
@@ -614,6 +665,16 @@ pub(crate) async fn run_with(
                         proxy.status.queued();
                     }
                     pending = true;
+                }
+            }
+            () = proxy.owner.due(), if initialized && !pending => {
+                let look = proxy.owner.look();
+                if proxy.note_losses() {
+                    proxy.status.queued();
+                    pending = true;
+                    not_before = Instant::now();
+                } else {
+                    proxy.owner.finish(look);
                 }
             }
             () = tokio::time::sleep_until(due), if initialized => {

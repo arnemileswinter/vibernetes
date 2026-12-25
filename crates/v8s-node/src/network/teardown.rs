@@ -4,24 +4,20 @@
 
 use std::io;
 
+use super::cidr::Family;
 use super::netlink::RouteSocket;
-use super::nft::{MESH_INTERFACE, Nft, NftCommand};
-use super::{NetworkConfig, conflist, nft, policy};
+use super::nft::{self, MESH_INTERFACE, Nft, NftCommand, delete_table};
+use super::{NetworkConfig, conflist, policy};
 
 /// The nftables tables of the node, the policy engine and the service proxy.
 fn tables() -> [String; 5] {
     [
-        format!("ip {}", nft::TABLE),
-        format!("ip6 {}", nft::TABLE),
+        nft::table(Family::V4),
+        nft::table(Family::V6),
         policy::TABLE.to_owned(),
         format!("ip {}", v8s_proxy::TABLE),
         format!("ip6 {}", v8s_proxy::TABLE),
     ]
-}
-
-/// The transaction that leaves no `table`, whether there was one or not.
-fn delete_table(table: &str) -> String {
-    format!("add table {table}\ndelete table {table}\n")
 }
 
 fn remove_mesh_link() -> io::Result<()> {

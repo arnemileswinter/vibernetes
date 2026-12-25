@@ -16,12 +16,14 @@ use crate::conntrack::{Flow, Tuple};
 use crate::kernel::{FakeNft, Kernel};
 use crate::proxy::{ConfigError, NodePortAddresses, ProxyConfig, run_with};
 use crate::status::Status;
+use crate::tables::{Stage, Tables};
 
 struct Harness {
     client: Arc<FakeClient>,
     kernel: Arc<Mutex<Kernel>>,
     conntrack: Arc<FakeConntrack>,
     status: Arc<Status>,
+    tables: Arc<Tables>,
     stop: watch::Sender<bool>,
     task: JoinHandle<Result<(), ConfigError>>,
 }
@@ -56,6 +58,7 @@ impl Harness {
         let mut config = ProxyConfig::new(NODE, vec![ip(NODE_IP)]);
         config.node_port_addresses = vec![NodePortAddresses::Primary];
         let status = Arc::clone(&config.status);
+        let tables = Arc::clone(&config.tables);
         let (stop, shutdown) = watch::channel(false);
         let harness_client = Arc::clone(&client);
         for object in objects {
@@ -80,6 +83,7 @@ impl Harness {
             kernel,
             conntrack,
             status,
+            tables,
             stop,
             task,
         }
@@ -129,6 +133,12 @@ impl Harness {
             );
             assert_eq!(got, ((*output).to_owned(), *masquerade), "{name}");
         }
+    }
+
+    /// What `nft flush ruleset` does to the kernel and has the kernel report.
+    fn flush_ruleset(&self) {
+        self.kernel.lock().unwrap().flush();
+        self.tables.ask();
     }
 
     async fn stop(self) {
@@ -423,6 +433,87 @@ async fn rewrites_everything_every_hour() {
     assert_eq!(scripts.len(), 2);
     assert!(scripts[1].starts_with("add table ip v8s-proxy\nadd chain ip v8s-proxy "));
     assert_eq!(harness.status.metrics().sync_full_proxy_rules_count, 2);
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_table_that_something_else_deleted_is_back_at_once() {
+    let harness = Harness::start(&[svc(json!({})), eps(&["10.180.0.1"])]).await;
+    settle().await;
+    // The proxy's own write is reported like any other and leads to no write.
+    harness.tables.ask();
+    settle().await;
+    assert_eq!(harness.scripts().len(), 1);
+
+    harness.flush_ruleset();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(harness.scripts().len(), 2);
+    harness.flows(&[("cluster IP", POD, "172.30.0.41", 80, "10.180.0.1:80", false)]);
+    settle().await;
+    assert_eq!(harness.scripts().len(), 2);
+
+    // Something that deletes the table again and again does not make the proxy write as
+    // often.
+    for _ in 0..100 {
+        harness.flush_ruleset();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let writes = harness.scripts().len() - 2;
+    assert!((4..=6).contains(&writes), "{writes} writes in five seconds");
+    settle().await;
+    harness.flows(&[("cluster IP", POD, "172.30.0.41", 80, "10.180.0.1:80", false)]);
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn services_come_back_after_the_policies() {
+    let harness = Harness::start(&[svc(json!({})), eps(&["10.180.0.1"])]).await;
+    let policies = harness.tables.owner(Stage::Policy);
+    settle().await;
+    harness.flush_ruleset();
+    // A change of a service in between opens nothing either.
+    harness.update(&eps(&["10.180.0.2"])).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(harness.scripts().len(), 1);
+
+    policies.finish(policies.look());
+    settle().await;
+    harness.flows(&[("cluster IP", POD, "172.30.0.41", 80, "10.180.0.2:80", false)]);
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn flows_that_began_without_the_table_are_ended() {
+    let udp = json!({ "name": "p53", "protocol": "UDP", "port": 53, "nodePort": 0 });
+    let harness = Harness::start(&[
+        svc(json!({ "ports": [udp] })),
+        slice_named(
+            "ns1",
+            "svc1",
+            "svc1-1",
+            "IPv4",
+            json!([{ "name": "p53", "protocol": "UDP", "port": 53 }]),
+            json!([endpoint("10.180.0.1", "remote")]),
+        ),
+    ])
+    .await;
+    settle().await;
+    let client = "10.0.0.2:1000".parse().unwrap();
+    let service = "172.30.0.41:53".parse().unwrap();
+    harness.conntrack.flows.lock().unwrap().push(Flow {
+        protocol: Protocol::Udp,
+        original: Tuple {
+            src: client,
+            dst: service,
+        },
+        reply: Tuple {
+            src: service,
+            dst: client,
+        },
+    });
+    harness.flush_ruleset();
+    settle().await;
+    assert!(harness.conntrack.flows.lock().unwrap().is_empty());
     harness.stop().await;
 }
 

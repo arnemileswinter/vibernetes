@@ -288,6 +288,7 @@ pub async fn run(
     )));
     let network =
         Arc::new(PodNetwork::new(network)?.reading_the_cluster_with(network_client.clone()));
+    let tables = network.tables();
 
     let mut config = Config::new(&options.node_name, options.node_ips.clone());
     config.resource_managers = options.resource_managers;
@@ -397,7 +398,8 @@ pub async fn run(
     let mut metrics = Endpoints::new(&options.node_name, agent.metrics_source());
     let kubelet_api = KubeletApi::new(agent.pod_view(), runtime, client.clone(), settings);
 
-    let proxy = ProxyConfig::new(options.node_name, options.node_ips);
+    let mut proxy = ProxyConfig::new(options.node_name, options.node_ips);
+    proxy.tables = tables;
     metrics.add_shared(proxy.status.clone());
     kubelet_api.serve_metrics(Arc::new(metrics));
     let (_running, shutdown) = tokio::sync::watch::channel(false);

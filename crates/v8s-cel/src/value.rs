@@ -136,6 +136,8 @@ impl fmt::Display for Key {
 pub struct MapValue {
     strings: BTreeMap<Arc<str>, Value>,
     others: BTreeMap<Key, Value>,
+    /// What indexing and selection yield for a key the map does not hold.
+    fallback: Option<Value>,
 }
 
 impl MapValue {
@@ -159,6 +161,20 @@ impl MapValue {
             Key::String(name) => self.strings.get(name),
             other => self.others.get(other),
         }
+    }
+
+    /// As [`MapValue::get`], with the map's fallback for a key it does not hold.
+    pub(crate) fn lookup(&self, key: &Key) -> Option<&Value> {
+        self.get(key).or(self.fallback.as_ref())
+    }
+
+    pub(crate) fn lookup_field(&self, name: &str) -> Option<&Value> {
+        self.strings.get(name).or(self.fallback.as_ref())
+    }
+
+    pub(crate) fn with_fallback(mut self, value: Value) -> Self {
+        self.fallback = Some(value);
+        self
     }
 
     /// The value the key held before, if any.

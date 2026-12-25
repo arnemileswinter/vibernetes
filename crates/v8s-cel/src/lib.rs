@@ -5,6 +5,7 @@
 mod ast;
 mod check;
 mod cost;
+pub mod device;
 mod engine;
 mod error;
 mod functions;

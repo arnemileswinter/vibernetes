@@ -1,0 +1,150 @@
+//! The environment of device selectors in dynamic resource allocation: one variable,
+//! `device`, with `driver`, `allowMultipleAllocations`, `attributes` and `capacity`,
+//! the last two keyed by domain and then by name. A domain the device does not use
+//! reads as an empty map, so `device.attributes["other.example"].x` fails on `x`.
+
+use std::sync::Arc;
+
+use v8s_api::quantity::Quantity;
+
+use crate::functions::semver::Semver;
+use crate::value::{Key, MapValue, Value};
+use crate::{Activation, Budget, Env, EvalError, Program, Type};
+
+/// What evaluating one selector against one device may cost.
+pub const SELECTOR_COST_LIMIT: u64 = 1_000_000;
+
+const DEVICE: &str = "device";
+
+/// The environment selectors compile against.
+#[must_use]
+pub fn env() -> Env<'static> {
+    Env::new().variable(DEVICE, Type::Dyn).bindings(true)
+}
+
+/// Whether the text is a semantic version, the only form a version attribute may have.
+#[must_use]
+pub fn is_version(text: &str) -> bool {
+    Semver::parse(text).is_ok()
+}
+
+/// The value of one device attribute.
+#[derive(Debug, Clone, Copy)]
+pub enum Attribute<'a> {
+    Int(i64),
+    Bool(bool),
+    String(&'a str),
+    Version(&'a str),
+    Ints(&'a [i64]),
+    Bools(&'a [bool]),
+    Strings(&'a [Box<str>]),
+    Versions(&'a [Box<str>]),
+}
+
+impl Attribute<'_> {
+    // `None` for a version that is not one.
+    fn value(self) -> Option<Value> {
+        let version = |text: &str| {
+            Semver::parse(text)
+                .ok()
+                .map(|version| Value::Semver(Arc::new(version)))
+        };
+        Some(match self {
+            Self::Int(i) => Value::Int(i),
+            Self::Bool(b) => Value::Bool(b),
+            Self::String(s) => Value::string(s),
+            Self::Version(v) => version(v)?,
+            Self::Ints(items) => Value::list(items.iter().map(|i| Value::Int(*i)).collect()),
+            Self::Bools(items) => Value::list(items.iter().map(|b| Value::Bool(*b)).collect()),
+            Self::Strings(items) => Value::list(items.iter().map(Value::string).collect()),
+            Self::Versions(items) => Value::list(
+                items
+                    .iter()
+                    .map(|v| version(v))
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+        })
+    }
+}
+
+type Domains = Vec<(Arc<str>, MapValue)>;
+
+/// A device as selectors see it.
+#[derive(Debug)]
+pub struct Device {
+    driver: Arc<str>,
+    allow_multiple_allocations: bool,
+    attributes: Domains,
+    capacity: Domains,
+}
+
+fn entry(domains: &mut Domains, domain: &str, name: &str, value: Value) {
+    let key = Key::String(Arc::from(name));
+    if let Some((_, names)) = domains.iter_mut().find(|(known, _)| &**known == domain) {
+        names.insert(key, value);
+    } else {
+        let mut names = MapValue::default();
+        names.insert(key, value);
+        domains.push((Arc::from(domain), names));
+    }
+}
+
+fn nested(domains: Domains) -> Value {
+    let map: MapValue = domains
+        .into_iter()
+        .map(|(domain, names)| (Key::String(domain), Value::map(names)))
+        .collect();
+    Value::map(map.with_fallback(Value::map(MapValue::default())))
+}
+
+impl Device {
+    #[must_use]
+    pub fn new(driver: &str, allow_multiple_allocations: bool) -> Self {
+        Self {
+            driver: Arc::from(driver),
+            allow_multiple_allocations,
+            attributes: Vec::new(),
+            capacity: Vec::new(),
+        }
+    }
+
+    /// Adds an attribute; one whose version does not parse stays absent.
+    pub fn attribute(&mut self, domain: &str, name: &str, attribute: Attribute<'_>) {
+        if let Some(value) = attribute.value() {
+            entry(&mut self.attributes, domain, name, value);
+        }
+    }
+
+    pub fn capacity(&mut self, domain: &str, name: &str, quantity: &Quantity) {
+        let value = Value::Quantity(Arc::new(quantity.clone()));
+        entry(&mut self.capacity, domain, name, value);
+    }
+
+    /// Whether the selector accepts the device.
+    ///
+    /// # Errors
+    /// The expression's own error, a result that is not a boolean, or the cost limit.
+    pub fn matches(self, selector: &Program) -> Result<bool, EvalError> {
+        let device: MapValue = [
+            ("driver", Value::String(self.driver)),
+            (
+                "allowMultipleAllocations",
+                Value::Bool(self.allow_multiple_allocations),
+            ),
+            ("attributes", nested(self.attributes)),
+            ("capacity", nested(self.capacity)),
+        ]
+        .into_iter()
+        .map(|(name, value)| (Key::String(Arc::from(name)), value))
+        .collect();
+        let activation = Activation::new().bind(DEVICE, Value::map(device));
+        let mut budget = Budget::new(SELECTOR_COST_LIMIT);
+        match selector.eval(&activation, &mut budget)? {
+            Value::Bool(matches) => Ok(matches),
+            other => Err(EvalError::new(format!(
+                "CEL result of type {} could not be converted to bool",
+                other.type_name()
+            ))),
+        }
+    }
+}

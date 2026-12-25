@@ -181,7 +181,7 @@ pub(crate) fn index_opt(container: &Value, index: &Value) -> Result<Option<Value
                     index.type_name()
                 )));
             };
-            Ok(entries.get(&key).cloned())
+            Ok(entries.lookup(&key).cloned())
         }
         _ => Err(EvalError::NoOverload),
     }

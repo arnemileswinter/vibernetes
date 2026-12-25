@@ -559,7 +559,7 @@ fn not_optional(value: &Value) -> EvalError {
 /// Field selection, or the presence test `has()` makes of it.
 pub(crate) fn select(value: &Value, field: &str, test: bool) -> Result {
     match value {
-        Value::Map(entries) => match entries.field(field) {
+        Value::Map(entries) => match entries.lookup_field(field) {
             Some(_) if test => Ok(Value::Bool(true)),
             Some(found) => Ok(found.clone()),
             None if test => Ok(Value::Bool(false)),

@@ -57,7 +57,7 @@ fn number(text: &str, what: &str) -> ::std::result::Result<u64, String> {
 }
 
 impl Semver {
-    fn parse(text: &str) -> ::std::result::Result<Self, String> {
+    pub(crate) fn parse(text: &str) -> ::std::result::Result<Self, String> {
         if text.is_empty() {
             return Err("Version string empty".to_owned());
         }

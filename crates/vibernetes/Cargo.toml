@@ -19,6 +19,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 v8s-api = { path = "../v8s-api" }
 v8s-apiserver = { path = "../v8s-apiserver" }
+v8s-cel = { path = "../v8s-cel" }
 v8s-client = { path = "../v8s-client" }
 v8s-consensus = { path = "../v8s-consensus" }
 v8s-controllers = { path = "../v8s-controllers" }

@@ -141,7 +141,7 @@ impl MutatingAdmissionPolicy {
             return Ok(None);
         }
         let params = v8s_cel::Value::from_json(param);
-        let mut budget = Budget::new(RUNTIME_BUDGET);
+        let mut budget = Budget::timed(RUNTIME_BUDGET);
         let mut current = object.clone();
         for mutation in &policy.mutations {
             // Each mutation sees what the ones before it made of the object.

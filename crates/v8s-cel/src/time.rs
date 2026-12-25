@@ -76,6 +76,17 @@ pub(crate) fn parse_zone(zone: &str) -> Option<i64> {
     (rest.is_empty() && hours < 24 && minutes < 60).then_some(sign * (hours * 3600 + minutes * 60))
 }
 
+/// The offset from UTC in seconds that `zone` has at `at`: a fixed offset as
+/// [`parse_zone`] reads it, or the name of a zone of the IANA time zone database.
+pub(crate) fn zone_offset(zone: &str, at: Timestamp) -> Option<i64> {
+    if let Some(offset) = parse_zone(zone) {
+        return Some(offset);
+    }
+    let zone = jiff::tz::TimeZone::get(zone).ok()?;
+    let at = jiff::Timestamp::from_second(at.unix()).ok()?;
+    Some(i64::from(zone.to_offset(at).seconds()))
+}
+
 impl Timestamp {
     pub(crate) fn new(secs: i64, nanos: i64) -> Option<Self> {
         let secs = secs.checked_add(nanos.div_euclid(NANOS))?;

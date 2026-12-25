@@ -60,6 +60,11 @@ const TRUE: &[&str] = &[
     "timestamp('2024-02-29T12:30:45Z').getDayOfYear() == 59",
     "timestamp('2024-02-29T12:30:45Z').getHours() == 12",
     "timestamp('2024-02-29T23:30:45Z').getHours('+02:00') == 1",
+    "timestamp('2024-07-01T12:00:00Z').getHours('Europe/Berlin') == 14",
+    "timestamp('2024-01-01T12:00:00Z').getHours('Europe/Berlin') == 13",
+    "timestamp('2024-03-10T12:00:00Z').getHours('America/New_York') == 8",
+    "timestamp('2024-02-29T23:30:45Z').getDayOfMonth('Asia/Tokyo') == 0",
+    "timestamp('2024-02-29T12:30:45.250Z').getMilliseconds('Europe/Berlin') == 250",
     "timestamp('2024-02-29T12:30:45.250Z').getMilliseconds() == 250",
     "timestamp('2024-01-01T00:00:00Z') + duration('24h') == timestamp('2024-01-02T00:00:00Z')",
     "timestamp('2024-01-02T00:00:00Z') - timestamp('2024-01-01T00:00:00Z') == duration('24h')",
@@ -432,4 +437,12 @@ fn programs_are_shareable() {
     fn shareable<T: Send + Sync + 'static>() {}
     shareable::<v8s_cel::Program>();
     shareable::<Env<'static>>();
+}
+
+#[test]
+fn an_unknown_time_zone_is_an_error() {
+    assert_eq!(
+        eval("timestamp('2024-01-01T00:00:00Z').getHours('Mars/Olympus')"),
+        Err("unknown time zone Mars/Olympus".to_owned())
+    );
 }

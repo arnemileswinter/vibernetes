@@ -5,7 +5,7 @@ use ::std::sync::Arc;
 
 use super::{Cx, Function, new_list, new_string, string};
 use crate::error::{EvalError, Result};
-use crate::time::{Duration, Timestamp, parse_zone};
+use crate::time::{Duration, Timestamp, zone_offset};
 use crate::value::{Key, MapValue, Value};
 
 const INT_OVERFLOW: &str = "integer overflow";
@@ -444,8 +444,8 @@ fn time_field(
                 None => 0,
                 Some(zone) => {
                     let zone = string(zone)?;
-                    parse_zone(zone)
-                        .ok_or_else(|| EvalError::new(format!("unsupported time zone {zone:?}")))?
+                    zone_offset(zone, *t)
+                        .ok_or_else(|| EvalError::new(format!("unknown time zone {zone}")))?
                 }
             };
             Ok(Value::Int(t.fields(offset)[index] + adjust))
@@ -498,8 +498,8 @@ fn get_milliseconds(_: &mut Cx<'_, '_>, args: &[Value]) -> Result {
         Value::Timestamp(t) => {
             if let Some(zone) = args.get(1) {
                 let zone = string(zone)?;
-                parse_zone(zone)
-                    .ok_or_else(|| EvalError::new(format!("unsupported time zone {zone:?}")))?;
+                zone_offset(zone, *t)
+                    .ok_or_else(|| EvalError::new(format!("unknown time zone {zone}")))?;
             }
             Ok(Value::Int(t.millis()))
         }

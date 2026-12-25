@@ -169,7 +169,7 @@ impl ValidatingAdmissionPolicy {
         let variables = policy.preamble.lazy();
         let with_authorizer = inputs.activation(&params, Some(&variables), true);
         let plain = inputs.activation(&params, Some(&variables), false);
-        let mut budget = Budget::new(RUNTIME_BUDGET);
+        let mut budget = Budget::timed(RUNTIME_BUDGET);
         let mut denials = Vec::new();
         let mut results = Vec::with_capacity(policy.validations.len());
         for validation in &policy.validations {
@@ -214,7 +214,7 @@ impl ValidatingAdmissionPolicy {
         }
 
         let mut annotations = Vec::new();
-        let mut budget = Budget::new(RUNTIME_BUDGET);
+        let mut budget = Budget::timed(RUNTIME_BUDGET);
         for (key, expression) in &policy.audit_annotations {
             match expression.eval(&plain, &mut budget) {
                 Ok(value) => match (value.as_str(), value.type_name()) {

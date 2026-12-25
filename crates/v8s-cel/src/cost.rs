@@ -3,7 +3,7 @@
 //! by the expressions of one request. A memory guard and a deadline bound what cost
 //! does not.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::error::EvalError;
 use crate::value::Value;
@@ -25,6 +25,9 @@ const LIST_CREATE: u64 = 10;
 const MAP_CREATE: u64 = 30;
 const STRUCT_CREATE: u64 = 40;
 
+/// How long the expressions of one request may run.
+pub const RUNTIME_DEADLINE: Duration = Duration::from_secs(10);
+
 /// What the expressions of one request may still spend.
 #[derive(Debug, Clone)]
 pub struct Budget {
@@ -41,6 +44,13 @@ impl Budget {
             per_call: PER_CALL_LIMIT,
             deadline: None,
         }
+    }
+
+    /// As [`Budget::new`], with [`RUNTIME_DEADLINE`] from now as the deadline: the
+    /// clock bounds what the cost of an operation misjudges.
+    #[must_use]
+    pub fn timed(total: u64) -> Self {
+        Self::new(total).with_deadline(Instant::now() + RUNTIME_DEADLINE)
     }
 
     #[must_use]

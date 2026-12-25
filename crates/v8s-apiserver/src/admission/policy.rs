@@ -119,7 +119,7 @@ impl Conditions {
         if self.0.is_empty() {
             return Ok(true);
         }
-        let mut budget = Budget::new(v8s_cel::MATCH_CONDITIONS_BUDGET);
+        let mut budget = Budget::timed(v8s_cel::MATCH_CONDITIONS_BUDGET);
         let activation = inputs.activation(&v8s_cel::Value::from_json(&Value::Null), None, true);
         let mut errors = Vec::new();
         for condition in &self.0 {

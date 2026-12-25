@@ -337,7 +337,7 @@ impl Rules {
     pub fn check(&self, schema: Schema<'_>, object: &Value, old: Option<&Value>) -> ErrorList {
         let mut errors = ErrorList::new();
         let mut state = Evaluation {
-            budget: Budget::new(RUNTIME_BUDGET),
+            budget: Budget::timed(RUNTIME_BUDGET),
             errors: &mut errors,
             stopped: false,
         };

@@ -15,7 +15,9 @@ mod value;
 
 use v8s_api::schema::Schema;
 
-pub use crate::cost::{Budget, MATCH_CONDITIONS_BUDGET, PER_CALL_LIMIT, RUNTIME_BUDGET};
+pub use crate::cost::{
+    Budget, MATCH_CONDITIONS_BUDGET, PER_CALL_LIMIT, RUNTIME_BUDGET, RUNTIME_DEADLINE,
+};
 pub use crate::error::{CompileError, EvalError};
 pub use crate::functions::{AccessCheck, Authorizer, Decision, ResourceTarget, Target};
 pub use crate::interp::{Activation, LazyVariables};
@@ -35,6 +37,10 @@ const MAX_DEPTH: usize = 200;
 /// Stack of the thread an expression is compiled on; what [`engine`]'s nesting limit
 /// needs in an unoptimized build, twice over. Only the touched part is ever resident.
 const COMPILE_STACK: usize = 32 * 1024 * 1024;
+
+/// The name of the threads expressions are compiled on. A panic on one of them is
+/// contained: [`Env::compile`] reports it as a compile error.
+pub const COMPILER_THREAD: &str = "cel-compile";
 
 /// What a declared variable holds.
 #[derive(Debug, Clone, Copy)]
@@ -134,13 +140,14 @@ impl<'s> Env<'s> {
             });
         }
         // The parser recurses through a dozen grammar rules per nesting level, more
-        // than a caller's stack is sure to hold; a thread of its own bounds that.
+        // than a caller's stack is sure to hold; a thread of its own bounds that, and
+        // a panic of the compiler ends there as a compile error.
         let failed = |what: &str| CompileError {
             message: format!("ERROR: <input>:1:1: {what}"),
         };
         std::thread::scope(|scope| {
             std::thread::Builder::new()
-                .name("cel-compile".to_owned())
+                .name(COMPILER_THREAD.to_owned())
                 .stack_size(COMPILE_STACK)
                 .spawn_scoped(scope, || self.compile_here(source))
                 .map_err(|_| failed("the compiler could not start"))?

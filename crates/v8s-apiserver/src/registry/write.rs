@@ -781,8 +781,8 @@ impl Registry {
                     }
                     // A patch that makes an object out of nothing is an apply.
                     Source::Transform(transform) if subresource.is_none() => {
-                        self.may_create(named, user, namespace, name).await?;
                         let created = transform(None)?;
+                        self.may_create(named, user, namespace, name).await?;
                         if meta_str(&created.object, "name") != name {
                             return Err(name_mismatch(&created.object, name));
                         }

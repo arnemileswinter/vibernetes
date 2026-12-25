@@ -1,0 +1,539 @@
+#!/usr/bin/env -S python3 -B
+"""Whether the machines of `nix/tests/vm up` come back to what the objects ask for.
+
+Disturbs a mixed workload behind the back of server and agent, one row per
+disturbance with the time to convergence, and exits non-zero at the first that
+leaves a difference. `--compare-only` looks once, at whatever runs in the
+cluster. See docs/testing.md.
+"""
+
+import collections
+import json
+import re
+import sys
+import time
+
+from harness import BUSYBOX, Failed, Kubectl, main, nodes, vm, wait
+
+NAMESPACE, CLOSED = "converge-check", "converge-check-closed"
+UNIT = "vibernetes.service"
+PODS = "/var/lib/kubelet/pods"
+DISKS = "/var/lib/converge-check"
+UID, MIRROR = "io.kubernetes.pod.uid", "kubernetes.io/config.mirror"
+PATIENCE = 420
+# Nodes and servers renew their leases every 10 s; two loops that undo each other write more.
+QUIET_WRITES_PER_SECOND = 0.5
+
+kubectl = Kubectl()
+generation = 0
+# Pods whose volumes were replaced on the node: their containers keep the old ones.
+replaced = set()
+fixed_chains = {}
+
+# ---- The comparison: objects against runtime, kernel and systemd ----
+
+KINDS = (
+    "nodes,pods,services,endpointslices.discovery.k8s.io,networkpolicies.networking.k8s.io,replicationcontrollers,"
+    "deployments.apps,replicasets.apps,statefulsets.apps,daemonsets.apps,jobs.batch,cronjobs.batch"
+)
+FACTS = f"""
+section() {{ printf '\\n=== %s\\n' "$1"; }}
+section sandboxes; crictl pods -o json | jq -c '.items[]' || exit 1
+section containers; crictl ps -a -o json | jq -c '.containers[]' || exit 1
+section tasks; ls /run/containerd/io.containerd.runtime.v2.task/k8s.io
+section namespaces; ls /run/netns
+section links; ip -o link show group 30264
+section leases; cd /run/vibernetes/cni/networks/vibernetes &&
+  for f in [0-9a-f]*; do [ ! -e "$f" ] || echo "$f $(head -n1 "$f" | tr -d '\\r')"; done
+section units; systemctl list-units --all --plain --no-legend 'kubepods*pod*' 'cri-containerd-*'
+section cgroups; find /sys/fs/cgroup/kubepods.slice -name '*-pod*.slice' -o -name 'cri-*.scope' |
+  while read -r d; do echo "${{d##*/}} $(cat "$d/cpu.max" "$d/memory.max" 2>/dev/null | tr '\\n' ' ')"; done
+section mounts; grep -Eo ' {PODS}/[^ ]+' /proc/1/mountinfo
+section directories; ls {PODS}
+section logs; ls /var/log/pods
+section tables; nft -n list ruleset
+section end
+"""
+
+
+def ref(item):
+    return f"{item['metadata'].get('namespace', '')}/{item['metadata']['name']}"
+
+
+def is_live(pod):
+    return pod["status"].get("phase") not in ("Succeeded", "Failed") and "deletionTimestamp" not in pod["metadata"]
+
+
+def is_ready(pod):
+    return any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"].get("conditions", []))
+
+
+def limits(pod):
+    """`cpu.max` and `memory.max` of a pod of plain containers that all have limits."""
+    cpu = memory = 0
+    for container in pod["spec"]["containers"]:
+        limit = container.get("resources", {}).get("limits", {})
+        found = re.fullmatch(r"(\d+)m (\d+)Mi", f"{limit.get('cpu')} {limit.get('memory')}")
+        if not found or pod["spec"].get("initContainers") or pod["spec"].get("resources"):
+            return None
+        cpu, memory = cpu + int(found[1]), memory + (int(found[2]) << 20)
+    return f"{-(-cpu // 10) * 1000} 100000 {memory}"
+
+
+def differs(what, held, wanted, allowed=()):
+    """What is left over, missing, or there more than once."""
+    held = collections.Counter(held)
+    yield from (f"{what} {name} is left over" for name in held.keys() - set(wanted) - set(allowed))
+    yield from (f"{what} {name} is missing" for name in set(wanted) - held.keys())
+    yield from (f"{what} {name} is there {count} times" for name, count in held.items() if count > 1)
+
+
+def targets(blocks, table, chain):
+    """The addresses a chain of the service proxy sends connections to."""
+    body = blocks.get((table, "chain", chain), "")
+    found = re.findall(r"(?:dnat to |\d : )(?:\[([0-9a-f:]+)\]:|([0-9.]+):|([0-9a-f.:]+) \. )\d+", body)
+    return {"".join(groups) for groups in found}.union(
+        *(targets(blocks, table, further) for further in re.findall(r"goto ([^\s,]+/[^\s,]+)", body))
+    )
+
+
+def on_node(node, pods, services):
+    text = vm(node, FACTS, timeout=180)
+    facts = dict(part.split("\n", 1) for part in text.split("\n=== ")[1:])
+    if "end" not in facts:
+        raise Failed(f"{node} does not tell all it holds")
+    lines = {name: [line.strip() for line in body.splitlines() if line.strip()] for name, body in facts.items()}
+    sandboxes, containers = ([json.loads(line) for line in lines[name]] for name in ("sandboxes", "containers"))
+
+    # The runtime knows a static pod by the uid of its manifest.
+    mine = {pod["metadata"].get("annotations", {}).get(MIRROR, pod["metadata"]["uid"]): pod for pod in pods
+            if pod["spec"].get("nodeName") == node}  # fmt: skip
+    live = {uid: pod for uid, pod in mine.items() if is_live(pod)}
+    ready = {s["id"]: s["metadata"]["uid"] for s in sandboxes if s["state"] == "SANDBOX_READY"}
+    networked = {s for s, uid in ready.items() if uid in mine and not mine[uid]["spec"].get("hostNetwork")}
+    running = {c["id"] for c in containers if c["state"] == "CONTAINER_RUNNING"}
+    leases = [line.split() for line in lines["leases"]]
+    cgroups = {re.sub(r".*-pod|\.slice|cri-containerd-|\.scope", "", name).replace("_", "-"): limit
+               for name, _, limit in (line.partition(" ") for line in lines["cgroups"])}  # fmt: skip
+    units = [re.sub(r".*-pod|\.s(lice|cope).*|cri-containerd-", "", line).replace("_", "-") for line in lines["units"]]
+    # What a volume keeps in memory counts for its pod until the pod leaves the API.
+    in_memory = {uid for uid, pod in mine.items()
+                 if any(v.get("emptyDir", {}).get("medium") for v in pod["spec"].get("volumes", []))}  # fmt: skip
+
+    yield from differs("ready sandbox of pod", ready.values(), live)
+    yield from differs("sandbox of pod", {s["metadata"]["uid"] for s in sandboxes}, live, mine)
+    yield from differs("container of pod", {c["labels"][UID] for c in containers}, live, mine)
+    yield from differs("task", lines["tasks"], {*ready, *running})
+    yield from differs("address of sandbox", [sandbox for _, sandbox in leases], networked)
+    yield from differs("cgroup", cgroups, {*live, *ready, *running}, in_memory)
+    yield from differs("systemd unit", units, {*live, *ready, *running}, in_memory)
+    yield from differs("directory of pod", lines["directories"], live, mine)
+    yield from differs("logs of pod", {name.rpartition("_")[2] for name in lines["logs"]}, live, mine)
+    yield from differs("mount of pod", {path.split("/")[5] for path in lines["mounts"]}, (), live)
+    for what in ("namespaces", "links"):
+        if len(lines[what]) != len(networked):
+            yield f"{len(lines[what])} network {what} for {len(networked)} sandboxes"
+
+    for uid, pod in live.items():
+        if limits(pod) not in (None, cgroups.get(uid)):
+            yield f"{ref(pod)} has the limits {cgroups.get(uid)}, not {limits(pod)}"
+        address = {ip for ip, sandbox in leases if ready.get(sandbox) == uid}
+        told = {entry["ip"] for entry in pod["status"].get("podIPs", [])}
+        if address != told and not pod["spec"].get("hostNetwork"):
+            yield f"{ref(pod)} is told to have {told} and has {address}"
+        for status in pod["status"].get("containerStatuses", []):
+            own = [c for c in containers if (c["labels"][UID], c["metadata"]["name"]) == (uid, status["name"])]
+            alive = [(c["metadata"].get("attempt", 0), c["id"]) for c in own if c["id"] in running]
+            if alive != [(status["restartCount"], status.get("containerID", "").rpartition("/")[2])] or len(own) > 2:
+                yield f"{ref(pod)}: the status of {status['name']} is not what the runtime has: {alive}"
+
+    blocks = {}
+    for table, body in re.findall(r"^table (\S+ v8s-\S+) \{\n(.*?)^\}", facts["tables"], re.M | re.S):
+        for kind, name, block in re.findall(r"^\t(chain|map) (\S+) \{\n(.*?)^\t\}", body, re.M | re.S):
+            # The runtime listens for streams on another port after each of its starts.
+            blocks[table, kind, name] = re.sub(r"dport \d+ (?=dnat to 127\.|dnat to \[::1)\S+ \S+ \S+", "", block)
+    # The chains that are not made for a pod, a service or a policy.
+    fixed = {key: block for key, block in blocks.items()
+             if key[1] == "chain" and not re.search(r"/|^host-port|^(in|e)gress", key[2])}  # fmt: skip
+    for key, block in fixed_chains.setdefault(node, fixed).items():
+        if fixed.get(key) != block:
+            yield f"chain {' '.join(key)} is not what it was"
+    forwards = {uid for uid, pod in live.items() if not pod["spec"].get("hostNetwork")
+                and any(p.get("hostPort") for c in pod["spec"]["containers"] for p in c.get("ports", []))}  # fmt: skip
+    commented = re.findall(r'comment "([0-9a-f]{64})"', "".join(b for key, b in blocks.items() if key[2] == "host-ports"))
+    yield from differs("host port of pod", {ready.get(sandbox, sandbox) for sandbox in commented}, forwards)
+
+    known = set()
+    for table in ("ip v8s-proxy", "ip6 v8s-proxy"):
+        entries, idle = (blocks.get((table, "map", name), "") for name in ("service-ips", "no-endpoint-services"))
+        known |= set(re.findall(r"([0-9a-f.:]+) \. \d+ \. \d+", entries + idle))
+        for ip, chain in re.findall(r"([0-9a-f.:]+) \. \d+ \. \d+ : goto ([^\s,]+)", entries):
+            sent = targets(blocks, table, chain)
+            if ip in services and sent != services[ip][1]:
+                yield f"{ref(services[ip][0])} goes to {sent}, its ready pods are {services[ip][1]}"
+    yield from differs("service address", known, services)
+
+    calls = set()
+    for ip, (service, ends) in services.items():
+        for port in service["spec"]["ports"] if ends else ():
+            if port["protocol"] == "TCP":
+                calls.add(f"{ip} {port['port']}")
+                if port.get("nodePort"):
+                    calls.add(f"{node} {port['nodePort']}")
+    ask = 'timeout 5 bash -c ": 3<>/dev/tcp/$0/$1" 2>/dev/null || echo "$0 port $1"'
+    called = "\n".join(sorted(calls))
+    for silent in vm(node, f"xargs -P 16 -L 1 bash -c '{ask}' <<'EOT'\n{called}\nEOT", timeout=300).splitlines():
+        yield f"no answer from {silent}"
+
+
+def compare():
+    """Every difference between the objects and what is there, as text."""
+    objects = collections.defaultdict(list)
+    for item in kubectl.get(KINDS, "--all-namespaces")["items"]:
+        objects[item["kind"]].append(item)
+    pods, out = objects["Pod"], []
+    live = [pod for pod in pods if is_live(pod)]
+    everything = {item["metadata"]["uid"] for items in objects.values() for item in items}
+    owned = collections.Counter()
+    for item in (item for items in objects.values() for item in items):
+        for owner in (o for o in item["metadata"].get("ownerReferences", []) if o.get("controller")):
+            if owner["kind"] in objects or owner["kind"] in ("ReplicaSet", "Job"):
+                out += [f"{item['kind']} {ref(item)} has lost its owner"] if owner["uid"] not in everything else []
+            if item["kind"] == "ReplicaSet":
+                owned[owner["uid"]] += item["spec"]["replicas"]
+            elif item["kind"] == "Pod" and is_live(item):
+                owned[owner["uid"]] += 1
+    for kind in ("Deployment", "ReplicaSet", "ReplicationController", "StatefulSet"):
+        out += [f"{kind} {ref(o)} wants {o['spec']['replicas']} and has {owned[o['metadata']['uid']]}"
+                for o in objects[kind] if owned[o["metadata"]["uid"]] != o["spec"]["replicas"]]  # fmt: skip
+    out += [f"pod {ref(pod)} is not ready" for pod in live if not is_ready(pod)]
+    out += [f"pod {ref(pod)} is still going" for pod in pods if "deletionTimestamp" in pod["metadata"]]
+    for node in objects["Node"]:
+        if not is_ready(node) or node["spec"].get("taints"):
+            out.append(f"node {node['metadata']['name']} is not ready or tainted: {node['spec'].get('taints')}")
+
+    def ready_pods(namespace, labels):
+        chosen = (p for p in live if p["metadata"]["namespace"] == namespace and is_ready(p))
+        return [p for p in chosen if labels.items() <= p["metadata"].get("labels", {}).items()]
+
+    services = {}
+    for service in objects["Service"]:
+        namespace, spec = service["metadata"]["namespace"], service["spec"]
+        slices = [s for s in objects["EndpointSlice"] if s["metadata"]["namespace"] == namespace
+                  and s["metadata"]["labels"].get("kubernetes.io/service-name") == service["metadata"]["name"]]  # fmt: skip
+        ends = {a for s in slices for e in s["endpoints"] or [] if e["conditions"].get("ready") for a in e["addresses"]}
+        if spec.get("selector") and not spec.get("publishNotReadyAddresses"):
+            wanted = {ip["ip"] for pod in ready_pods(namespace, spec["selector"]) for ip in pod["status"]["podIPs"]}
+            out += [f"{ref(service)}: endpoint {text}" for text in differs("", ends, wanted)]
+        outside = [entry.get("ip") for entry in service["status"].get("loadBalancer", {}).get("ingress", [])]
+        for ip in [*spec.get("clusterIPs", []), *spec.get("externalIPs", []), *filter(None, outside)] if spec.get("ports") else ():
+            if ip != "None":
+                services[ip] = service, {end for end in ends if (":" in end) == (":" in ip)}
+    for node in nodes():
+        out += [f"{node}: {difference}" for difference in on_node(node, pods, services)]
+    return sorted(out)
+
+
+def writes_per_second():
+    def revision():
+        return float(re.search(r"^vibernetes_store_revision (\S+)$", kubectl("get", "--raw", "/metrics"), re.M)[1])
+
+    before, began = revision(), time.monotonic()
+    time.sleep(20)
+    return (revision() - before) / (time.monotonic() - began)
+
+
+# ---- The workload ----
+
+
+def workload():
+    def of(kind, name, spec, namespace=NAMESPACE, api="apps/v1"):
+        return {"apiVersion": api, "kind": kind, "metadata": {"name": name, "namespace": namespace}, "spec": spec}
+
+    def template(app, command, volumes=(), restart="Always", port=None):
+        serves = {"readinessProbe": {"tcpSocket": {"port": 8080}}, "ports": [{"containerPort": 8080, **(port or {})}]}
+        container = {
+            "name": "main", "image": BUSYBOX, "command": ["sh", "-c", command],
+            "resources": {"requests": {"cpu": "5m", "memory": "8Mi"}, "limits": {"cpu": "200m", "memory": "24Mi"}},
+            "volumeMounts": [{"name": name, "mountPath": f"/www/{name}"} for name, _ in volumes],
+            **(serves if restart == "Always" else {}),
+        }  # fmt: skip
+        spec = {"containers": [container], "restartPolicy": restart, "terminationGracePeriodSeconds": 1,
+                "volumes": [{"name": name, **source} for name, source in volumes if source]}  # fmt: skip
+        return {"metadata": {"labels": {"app": app}}, "spec": spec}
+
+    def replicas(kind, app, count, *args, namespace=NAMESPACE, extra=None, **more):
+        spec = {"selector": {"matchLabels": {"app": app}}, "template": template(app, *args, **more), **(extra or {})}
+        return of(kind, app, {**spec, **({"replicas": count} if count else {})}, namespace)
+
+    def service(app, **spec):
+        ports = [{"port": 80, "targetPort": 8080}]
+        return of("Service", app, {"selector": {"app": app}, "ports": ports, **spec}, api="v1")
+
+    serve = "mkdir -p /www; echo ok >/www/index.html; exec httpd -f -p 8080 -h /www"
+    disk = {"accessModes": ["ReadWriteOnce"], "storageClassName": "converge-check"}
+    volumes = [("config", {"configMap": {"name": "content"}}), ("secret", {"secret": {"secretName": "content"}}),
+               ("memory", {"emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}})]  # fmt: skip
+    once = "[ -e /www/disk/name ] || hostname >/www/disk/name; "
+    job = {"template": template("job", "sleep 5", restart="Never")}
+    # A pod with a host port is privileged by the pod security standards.
+    for name, level in ((NAMESPACE, "baseline"), (CLOSED, "privileged")):
+        labels = {"pod-security.kubernetes.io/enforce": level}
+        yield {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name, "labels": labels}}
+    yield from content()
+    yield {"apiVersion": "storage.k8s.io/v1", "kind": "StorageClass", "metadata": {"name": "converge-check"},
+           "provisioner": "kubernetes.io/no-provisioner", "volumeBindingMode": "WaitForFirstConsumer"}  # fmt: skip
+    for node in nodes():
+        for n in range(3):
+            here = {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}
+            yield {"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": f"converge-check-{node}-{n}"}, "spec": {
+                **disk, "capacity": {"storage": "1Mi"}, "local": {"path": f"{DISKS}/{n}"},
+                "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [here]}]}}}}  # fmt: skip
+    yield replicas("Deployment", "web", 26, serve, volumes)
+    yield service("web", type="NodePort")
+    yield replicas("Deployment", "scaled", None, serve)
+    yield service("scaled", sessionAffinity="ClientIP")
+    yield of("HorizontalPodAutoscaler", "scaled", {
+        "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "scaled"},
+        "minReplicas": 10, "maxReplicas": 10}, api="autoscaling/v2")  # fmt: skip
+    claim = {"metadata": {"name": "disk"}, "spec": {**disk, "resources": {"requests": {"storage": "1Mi"}}}}
+    yield replicas("StatefulSet", "disk", 4, once + serve, [("disk", None)],
+                   extra={"serviceName": "disk", "volumeClaimTemplates": [claim]})  # fmt: skip
+    yield service("disk", clusterIP="None")
+    yield replicas("DaemonSet", "friend", None, serve)
+    yield replicas("DaemonSet", "forwarded", None, serve, namespace=CLOSED, port={"hostPort": 18080})
+    yield replicas("Deployment", "closed", 10, serve, namespace=CLOSED)
+    friend = {"namespaceSelector": {}, "podSelector": {"matchLabels": {"app": "friend"}}}
+    rules = {"podSelector": {"matchLabels": {"app": "closed"}}, "ingress": [{"from": [friend]}]}
+    yield of("NetworkPolicy", "closed", rules, CLOSED, "networking.k8s.io/v1")
+    yield of("Job", "job", {"completions": 4, "parallelism": 2, **job}, api="batch/v1")
+    yield of("CronJob", "cron", {"schedule": "*/10 * * * *", "jobTemplate": {"spec": job}}, api="batch/v1")
+
+
+def content():
+    meta = {"name": "content", "namespace": NAMESPACE}
+    yield {"apiVersion": "v1", "kind": "ConfigMap", "metadata": meta, "data": {"generation": str(generation)}}
+    yield {"apiVersion": "v1", "kind": "Secret", "metadata": meta, "stringData": {"generation": str(generation)}}
+
+
+def pods_of(app, node=None, namespace=NAMESPACE):
+    found = kubectl.get("-n", namespace, "pods", "-l", f"app={app}")["items"]
+    return [pod for pod in found if is_live(pod) and node in (None, pod["spec"].get("nodeName"))]
+
+
+def unserved():
+    """What the pods hold of volumes and policies, asked from outside and from other pods."""
+    wanted = {f"{pod['status'].get('podIP')}:8080/disk/name": pod["metadata"]["name"] for pod in pods_of("disk")}
+    out = []
+    for pod in pods_of("web"):
+        uid = pod["metadata"]["uid"]
+        for kind, plugin in (("config", "configmap"), ("secret", "secret")):
+            if uid in replaced:
+                path = f"{PODS}/{uid}/volumes/kubernetes.io~{plugin}/{kind}"
+                held = vm(pod["spec"]["nodeName"], f"mountpoint -q {path} && cat {path}/generation || true").strip()
+                out += [f"{path} holds {held!r}, not {generation}"] if held != str(generation) else []
+                continue
+            wanted[f"{pod['status'].get('podIP')}:8080/{kind}/generation"] = str(generation)
+    asked = f"for u in {' '.join(wanted)}; do echo \"$u $(curl -s -m 5 $u)\"; done"
+    answers = dict(line.partition(" ")[::2] for line in vm("server", asked, timeout=300).splitlines())
+    out += [f"{url} says {answers.get(url)!r}, not {text!r}" for url, text in wanted.items() if answers.get(url) != text]
+    closed = {pod["status"].get("podIP") for pod in pods_of("closed", namespace=CLOSED)}
+    for app, may in (("web", set()), ("friend", closed)):
+        for node in nodes():
+            loop = f"for ip in {' '.join(closed)}; do wget -q -T 2 -O /dev/null $ip:8080 && echo $ip; done; true"
+            name = pods_of(app, node)[0]["metadata"]["name"]
+            open_ = set(kubectl("-n", NAMESPACE, "exec", name, "--", "sh", "-c", loop, timeout=90).split())
+            out += [f"{app} on {node} reaches {open_}, not {may}"] if open_ != may else []
+    return out
+
+
+def settle():
+    """Waits until nothing differs and nothing is written; returns how long that took."""
+    began = time.monotonic()
+    while True:
+        looked = time.monotonic()
+        try:
+            left = compare() + unserved()
+            if not left:
+                rate = writes_per_second()
+                left = [f"{rate:.1f} writes per second"] if rate > QUIET_WRITES_PER_SECOND else compare()
+            if not left:
+                return f"converged after {looked - began:.0f} s"
+        except (Failed, IndexError, KeyError) as failed:
+            left = [f"{type(failed).__name__}: {failed}"]
+        if time.monotonic() - began > PATIENCE:
+            raise Failed(f"{len(left)} differences:\n  " + "\n  ".join(left[:20]))
+        time.sleep(3)
+
+
+# ---- The disturbances ----
+
+
+def ids(command, pod):
+    return f"$(crictl {command} -q --label {UID}={pod['metadata']['uid']})"
+
+
+def retried(*args):
+    wait("the server takes a write", lambda: kubectl(*args) or True, 120, 0.2)
+
+
+def renew(*_):
+    global generation
+    generation += 1
+    wait("the server takes a write", lambda: kubectl.apply(*content()), 120, 0.2)
+
+
+def of_a_pod(command, replaces_volumes=False):
+    """`command` gets the pod's directory as $pod and its network namespace as $net."""
+    network = '..|objects|select(.type? == "network")|.path // empty'
+
+    def does(node):
+        pod = pods_of("web", node)[0]
+        if replaces_volumes:
+            replaced.add(pod["metadata"]["uid"])
+        path = f"$(crictl inspectp -o json {ids('pods', pod)} | jq -r '{network}')"
+        vm(node, f"set -e; pod={PODS}/{pod['metadata']['uid']}; net={path}; net=${{net##*/}}; test -n \"$net\"; {command}")
+
+    return does
+
+
+def change_cgroup(node):
+    uid = pods_of("web", node)[0]["metadata"]["uid"].replace("-", "_")
+    vm(node, f"cd /sys/fs/cgroup/kubepods.slice/*/*-pod{uid}.slice && echo 5000 100000 >cpu.max && echo max >memory.max")
+
+
+def delete_a_rule(node):
+    """The last rule of the longest chain of each table, and those of one service."""
+    for table in re.findall(r"^table (\S+ v8s-\S+)$", vm(node, "nft list tables"), re.M):
+        found = re.findall(r"^\tchain (\S+) \{[^\n]*\n(.*?)^\t\}", vm(node, f"nft -a list table {table}"), re.M | re.S)
+        chain, body = max(found, key=lambda each: each[1].count("\n"))
+        vm(node, f"nft 'delete rule {table} {chain} handle {re.findall(r'# handle ([0-9]+)', body)[-1]}'")
+    vm(node, f"nft 'flush chain ip v8s-proxy service-{NAMESPACE}/web/tcp/'")
+
+
+def while_stopped(node):
+    """A container ends unseen and objects change: with the server's first answers, or while the agent is away."""
+    ended, *deleted = pods_of("web", "agent")[:4]
+    change = ("-n", NAMESPACE, "delete", "pod", "--wait=false", *(pod["metadata"]["name"] for pod in deleted))
+    vm(node, f"systemctl stop {UNIT}")
+    vm("agent", f"crictl stop -t 1 {ids('ps', ended)}")
+    if node == "agent":
+        kubectl(*change)
+        time.sleep(15)
+    vm(node, f"systemctl start --no-block {UNIT}")
+    if node == "server":
+        retried(*change)
+
+
+def cut_off(node):
+    device = json.loads(vm(node, "ip -j route get $(getent ahostsv4 server | cut -d' ' -f1 | head -n1)"))[0]["dev"]
+    chains = "".join(
+        f"add chain inet cut {hook} {{ type filter hook {hook} priority -500; }}; add rule inet cut {hook} {way} {device} drop; "
+        for hook, way in (("prerouting", "iifname"), ("postrouting", "oifname"))
+    )
+    vm(node, f"nft 'add table inet cut; {chains}'")
+
+
+def shell(command):
+    return lambda node: vm(node, command, timeout=300)
+
+
+kill = shell(f"systemctl kill --kill-whom=main --signal=KILL {UNIT}")
+kill_runtime = shell("systemctl kill --kill-whom=main --signal=KILL containerd")
+flush_tables = shell("nft list tables | grep v8s- | sed 's/^/flush /' | nft -f -")
+delete_tables = shell("nft list tables | grep v8s- | sed 's/^/delete /' | nft -f -")
+
+
+def remove_containers(node):
+    vm(node, "; ".join(f"crictl rm -f {ids('ps', pod)}" for pod in pods_of("web", node)[:3]))
+
+
+def remove_sandboxes(node):
+    vm(node, "; ".join(f"crictl rmp -f {ids('pods', pod)}" for pod in pods_of("web", node)[:1] + pods_of("disk", node)[:1]))
+
+
+def all_at_once(_):
+    kill_runtime("agent")
+    remove_containers("agent")
+    delete_tables("agent")
+    kill("server")
+    remove_sandboxes("server")
+    flush_tables("server")
+    kill("agent")
+    for replicas in (30, 20, 26):
+        renew()
+        retried("-n", NAMESPACE, "scale", "deployment/web", f"--replicas={replicas}")
+
+
+# Name, nodes, what it does, seconds until and how it is undone, whether containers are replaced.
+DISTURBANCES = (
+    ("kill", "both", kill, 0, None, False),
+    ("restart-containerd", "both", shell("systemctl restart containerd"), 0, None, False),
+    ("remove-containers", "both", remove_containers, 0, None, True),
+    ("remove-sandboxes", "both", remove_sandboxes, 0, None, True),
+    ("flush-tables", "both", flush_tables, 0, None, False),
+    ("delete-tables", "both", delete_tables, 0, None, False),
+    ("delete-a-rule", "both", delete_a_rule, 0, None, False),
+    ("delete-link", "agent", of_a_pod('ip -n "$net" link delete eth0'), 0, None, True),
+    ("delete-namespace", "agent", of_a_pod('ip netns delete "$net"'), 0, None, True),
+    ("delete-directory", "agent", of_a_pod('umount -l "$pod"/volumes/*/*; rm -rf --one-file-system "$pod"', True), 0, None, False),
+    ("unmount-volume", "agent", of_a_pod('umount -l "$pod"/volumes/kubernetes.io~configmap/config', True), 0, None, False),
+    ("change-cgroup", "both", change_cgroup, 0, None, False),
+    ("daemon-reload", "both", shell("systemctl daemon-reload"), 0, None, False),
+    ("cut-off", "agent", cut_off, 120, shell("nft delete table inet cut"), False),
+    ("while-stopped", "both", while_stopped, 0, None, True),
+    ("clock", "both", shell("timedatectl set-ntp false; date -s '10 minutes'"), 60,
+     shell("date -s '10 minutes ago'; timedatectl set-ntp true"), False),
+    ("full-disk", "both", shell("fallocate -l $(($(df --output=avail -BM /var/lib | tail -n1 | tr -d M) - 16))M /var/lib/fill"),
+     120, shell("rm -f /var/lib/fill"), True),
+    ("all-at-once", "cluster", all_at_once, 0, None, True),
+)  # fmt: skip
+
+
+def restarts():
+    pods = [pod for app in ("web", "scaled", "disk", "friend") for pod in pods_of(app)]
+    return {(p["metadata"]["uid"], c["restartCount"]) for p in pods for c in p["status"]["containerStatuses"]}
+
+
+def step(name, node, does, hold, undo, replaces):
+    def run():
+        before = restarts()
+        try:
+            does(node)
+            renew()
+            time.sleep(hold)
+        finally:
+            if undo:
+                undo(node)
+        note = settle()
+        if not replaces and restarts() != before:
+            raise Failed(f"{note}, but {len(restarts() - before)} containers were replaced")
+        return note
+
+    run.__name__ = name if node == "cluster" else f"{name}-{node}"
+    return run
+
+
+def deploy():
+    for node in nodes():
+        vm(node, f"mkdir -p {DISKS}/0 {DISKS}/1 {DISKS}/2")
+    kubectl.apply(*workload())
+    return settle()
+
+
+def cleanup():
+    kubectl("delete", "namespace", NAMESPACE, CLOSED, "--ignore-not-found", "--timeout=180s", timeout=200)
+    disks = (f"pv/converge-check-{node}-{n}" for node in nodes() for n in range(3))
+    kubectl("delete", "storageclass/converge-check", *disks, "--ignore-not-found")
+    for node in nodes():
+        vm(node, f"rm -rf {DISKS}")
+    wait("nothing is left of the workload", lambda: not compare(), 180)
+
+
+if "--compare-only" in sys.argv[1:]:
+    found = compare()
+    print("\n".join(found) or "no difference")
+    sys.exit(bool(found))
+steps = [step(name, node, *rest) for name, where, *rest in DISTURBANCES
+         for node in (("server", "agent") if where == "both" else (where,))]  # fmt: skip
+main(__doc__.splitlines()[0], [deploy, *steps], cleanup)

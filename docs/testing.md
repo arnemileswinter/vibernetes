@@ -221,6 +221,20 @@ For the pressure steps it restarts the agent with thresholds just below what the
 machine has free: the pod then takes 250 MiB of memory, 400 MiB of disk or 300
 processes. It restores the machines when it ends. It has not been run yet.
 
+## Convergence
+
+`nix/tests/converge-check` runs about 60 pods with volumes, services, host ports
+and network policies on the cluster of `vm up` and disturbs them behind the back
+of server and agent: processes killed, containers, sandboxes, nftables rules,
+links, network namespaces, pod directories and mounts removed, limits changed,
+the agent cut off, the clock moved, the disk full, and several of these at once
+while objects change. After each it waits until the store takes no writes but
+the leases and compares the objects with what containerd, the kernel and systemd
+hold on both nodes. A row per disturbance tells how long that took; it ends at
+the first that leaves a difference. `converge-check --compare-only` looks once
+at whatever runs, for instance after the conformance suite. It takes about an
+hour and has not been run yet.
+
 ## Network
 
 `nix/tests/vm network-check` proves the agent's network on the kernels of the

@@ -5,12 +5,8 @@ Volumes are logical volumes of the machines' empty second disk. Prints one row
 per step and exits non-zero at the first that fails. See docs/testing.md.
 """
 
-from harness import Failed, Kubectl, main, nodes, test_manifests, vm, wait
+from harness import BUSYBOX, Failed, Kubectl, main, nodes, test_manifests, vm, wait
 
-BUSYBOX = (
-    "registry.k8s.io/e2e-test-images/busybox:1.38.0-1"
-    "@sha256:302d6221f7d600725e0f926f9f04f8fbbb2a32678b4e991da760a5062d4dc7e1"
-)
 SYSTEM = "topolvm-system"
 NAMESPACE = "csi-check"
 GROUP = "csi-check"

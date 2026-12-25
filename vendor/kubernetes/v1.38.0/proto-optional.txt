@@ -1,0 +1,1367 @@
+k8s.io.api.admission.v1.AdmissionRequest 14 13 11
+k8s.io.api.admission.v1.AdmissionResponse 7 6 5 4 3
+k8s.io.api.admission.v1.AdmissionReview 2 1
+k8s.io.api.admission.v1beta1.AdmissionRequest 14 13 11
+k8s.io.api.admission.v1beta1.AdmissionResponse 7 6 5 4 3
+k8s.io.api.admission.v1beta1.AdmissionReview 2 1
+k8s.io.api.admissionregistration.v1.ApplyConfiguration
+k8s.io.api.admissionregistration.v1.AuditAnnotation
+k8s.io.api.admissionregistration.v1.ExpressionWarning
+k8s.io.api.admissionregistration.v1.JSONPatch
+k8s.io.api.admissionregistration.v1.MatchCondition
+k8s.io.api.admissionregistration.v1.MatchResources 7 4 3 2 1
+k8s.io.api.admissionregistration.v1.MutatingAdmissionPolicy
+k8s.io.api.admissionregistration.v1.MutatingAdmissionPolicyBinding
+k8s.io.api.admissionregistration.v1.MutatingAdmissionPolicyBindingList 2
+k8s.io.api.admissionregistration.v1.MutatingAdmissionPolicyBindingSpec 3 2
+k8s.io.api.admissionregistration.v1.MutatingAdmissionPolicyList 2
+k8s.io.api.admissionregistration.v1.MutatingAdmissionPolicySpec 6 5 4 3 2 1
+k8s.io.api.admissionregistration.v1.MutatingWebhook 12 11 10 9 8 7 6 5 4 3
+k8s.io.api.admissionregistration.v1.MutatingWebhookConfiguration 2
+k8s.io.api.admissionregistration.v1.MutatingWebhookConfigurationList 2
+k8s.io.api.admissionregistration.v1.Mutation 4 3
+k8s.io.api.admissionregistration.v1.NamedRuleWithOperations 1
+k8s.io.api.admissionregistration.v1.ParamKind
+k8s.io.api.admissionregistration.v1.ParamRef 4 3
+k8s.io.api.admissionregistration.v1.Rule 4 3 2 1
+k8s.io.api.admissionregistration.v1.RuleWithOperations 1
+k8s.io.api.admissionregistration.v1.ServiceReference 4 3
+k8s.io.api.admissionregistration.v1.TypeChecking 1
+k8s.io.api.admissionregistration.v1.ValidatingAdmissionPolicy
+k8s.io.api.admissionregistration.v1.ValidatingAdmissionPolicyBinding
+k8s.io.api.admissionregistration.v1.ValidatingAdmissionPolicyBindingList 2
+k8s.io.api.admissionregistration.v1.ValidatingAdmissionPolicyBindingSpec 4 3 2
+k8s.io.api.admissionregistration.v1.ValidatingAdmissionPolicyList 2
+k8s.io.api.admissionregistration.v1.ValidatingAdmissionPolicySpec 7 6 5 4 3 2 1
+k8s.io.api.admissionregistration.v1.ValidatingAdmissionPolicyStatus 3 2
+k8s.io.api.admissionregistration.v1.ValidatingWebhook 11 10 9 8 7 6 5 4 3
+k8s.io.api.admissionregistration.v1.ValidatingWebhookConfiguration 2
+k8s.io.api.admissionregistration.v1.ValidatingWebhookConfigurationList 2
+k8s.io.api.admissionregistration.v1.Validation 3
+k8s.io.api.admissionregistration.v1.Variable
+k8s.io.api.admissionregistration.v1.WebhookClientConfig 3 2 1
+k8s.io.api.admissionregistration.v1alpha1.ApplyConfiguration
+k8s.io.api.admissionregistration.v1alpha1.AuditAnnotation
+k8s.io.api.admissionregistration.v1alpha1.ExpressionWarning
+k8s.io.api.admissionregistration.v1alpha1.JSONPatch
+k8s.io.api.admissionregistration.v1alpha1.MatchCondition
+k8s.io.api.admissionregistration.v1alpha1.MatchResources 7 4 3 2 1
+k8s.io.api.admissionregistration.v1alpha1.MutatingAdmissionPolicy
+k8s.io.api.admissionregistration.v1alpha1.MutatingAdmissionPolicyBinding
+k8s.io.api.admissionregistration.v1alpha1.MutatingAdmissionPolicyBindingList 2
+k8s.io.api.admissionregistration.v1alpha1.MutatingAdmissionPolicyBindingSpec 3 2
+k8s.io.api.admissionregistration.v1alpha1.MutatingAdmissionPolicyList 2
+k8s.io.api.admissionregistration.v1alpha1.MutatingAdmissionPolicySpec 6 5 4 3 2 1
+k8s.io.api.admissionregistration.v1alpha1.Mutation 4 3
+k8s.io.api.admissionregistration.v1alpha1.NamedRuleWithOperations 1
+k8s.io.api.admissionregistration.v1alpha1.ParamKind
+k8s.io.api.admissionregistration.v1alpha1.ParamRef 4 3
+k8s.io.api.admissionregistration.v1alpha1.TypeChecking 1
+k8s.io.api.admissionregistration.v1alpha1.ValidatingAdmissionPolicy
+k8s.io.api.admissionregistration.v1alpha1.ValidatingAdmissionPolicyBinding
+k8s.io.api.admissionregistration.v1alpha1.ValidatingAdmissionPolicyBindingList 2
+k8s.io.api.admissionregistration.v1alpha1.ValidatingAdmissionPolicyBindingSpec 4 3 2
+k8s.io.api.admissionregistration.v1alpha1.ValidatingAdmissionPolicyList 2
+k8s.io.api.admissionregistration.v1alpha1.ValidatingAdmissionPolicySpec 7 6 5 4 3 2 1
+k8s.io.api.admissionregistration.v1alpha1.ValidatingAdmissionPolicyStatus 3 2
+k8s.io.api.admissionregistration.v1alpha1.Validation 3
+k8s.io.api.admissionregistration.v1alpha1.Variable
+k8s.io.api.admissionregistration.v1beta1.ApplyConfiguration
+k8s.io.api.admissionregistration.v1beta1.AuditAnnotation
+k8s.io.api.admissionregistration.v1beta1.ExpressionWarning
+k8s.io.api.admissionregistration.v1beta1.JSONPatch
+k8s.io.api.admissionregistration.v1beta1.MatchCondition
+k8s.io.api.admissionregistration.v1beta1.MatchResources 7 4 3 2 1
+k8s.io.api.admissionregistration.v1beta1.MutatingAdmissionPolicy
+k8s.io.api.admissionregistration.v1beta1.MutatingAdmissionPolicyBinding
+k8s.io.api.admissionregistration.v1beta1.MutatingAdmissionPolicyBindingList 2
+k8s.io.api.admissionregistration.v1beta1.MutatingAdmissionPolicyBindingSpec 3 2
+k8s.io.api.admissionregistration.v1beta1.MutatingAdmissionPolicyList 2
+k8s.io.api.admissionregistration.v1beta1.MutatingAdmissionPolicySpec 6 5 4 3 2 1
+k8s.io.api.admissionregistration.v1beta1.MutatingWebhook 12 11 10 9 8 7 6 5 4 3
+k8s.io.api.admissionregistration.v1beta1.MutatingWebhookConfiguration 2
+k8s.io.api.admissionregistration.v1beta1.MutatingWebhookConfigurationList 2
+k8s.io.api.admissionregistration.v1beta1.Mutation 4 3
+k8s.io.api.admissionregistration.v1beta1.NamedRuleWithOperations 1
+k8s.io.api.admissionregistration.v1beta1.ParamKind
+k8s.io.api.admissionregistration.v1beta1.ParamRef 4 3
+k8s.io.api.admissionregistration.v1beta1.ServiceReference 4 3
+k8s.io.api.admissionregistration.v1beta1.TypeChecking 1
+k8s.io.api.admissionregistration.v1beta1.ValidatingAdmissionPolicy
+k8s.io.api.admissionregistration.v1beta1.ValidatingAdmissionPolicyBinding
+k8s.io.api.admissionregistration.v1beta1.ValidatingAdmissionPolicyBindingList 2
+k8s.io.api.admissionregistration.v1beta1.ValidatingAdmissionPolicyBindingSpec 4 3 2
+k8s.io.api.admissionregistration.v1beta1.ValidatingAdmissionPolicyList 2
+k8s.io.api.admissionregistration.v1beta1.ValidatingAdmissionPolicySpec 7 6 5 4 3 2 1
+k8s.io.api.admissionregistration.v1beta1.ValidatingAdmissionPolicyStatus 3 2
+k8s.io.api.admissionregistration.v1beta1.ValidatingWebhook 11 10 9 8 7 6 5 4 3
+k8s.io.api.admissionregistration.v1beta1.ValidatingWebhookConfiguration 2
+k8s.io.api.admissionregistration.v1beta1.ValidatingWebhookConfigurationList 2
+k8s.io.api.admissionregistration.v1beta1.Validation 3
+k8s.io.api.admissionregistration.v1beta1.Variable
+k8s.io.api.admissionregistration.v1beta1.WebhookClientConfig 3 2 1
+k8s.io.api.apidiscovery.v2.APIGroupDiscovery 2
+k8s.io.api.apidiscovery.v2.APIGroupDiscoveryList 2
+k8s.io.api.apidiscovery.v2.APIResourceDiscovery 8 7 6 5 2
+k8s.io.api.apidiscovery.v2.APISubresourceDiscovery 4 3 2
+k8s.io.api.apidiscovery.v2.APIVersionDiscovery 2
+k8s.io.api.apiserverinternal.v1alpha1.ServerStorageVersion 4 3
+k8s.io.api.apiserverinternal.v1alpha1.StorageVersion
+k8s.io.api.apiserverinternal.v1alpha1.StorageVersionCondition
+k8s.io.api.apiserverinternal.v1alpha1.StorageVersionList 2
+k8s.io.api.apiserverinternal.v1alpha1.StorageVersionSpec
+k8s.io.api.apiserverinternal.v1alpha1.StorageVersionStatus 3 2 1
+k8s.io.api.apps.v1.ControllerRevision
+k8s.io.api.apps.v1.ControllerRevisionList 2
+k8s.io.api.apps.v1.DaemonSet
+k8s.io.api.apps.v1.DaemonSetCondition
+k8s.io.api.apps.v1.DaemonSetList 2
+k8s.io.api.apps.v1.DaemonSetSpec 6 1
+k8s.io.api.apps.v1.DaemonSetStatus 10 9
+k8s.io.api.apps.v1.DaemonSetUpdateStrategy 2
+k8s.io.api.apps.v1.Deployment
+k8s.io.api.apps.v1.DeploymentCondition
+k8s.io.api.apps.v1.DeploymentList 2
+k8s.io.api.apps.v1.DeploymentSchedulingConfiguration 4 3 2 1
+k8s.io.api.apps.v1.DeploymentSpec 10 9 6 2 1
+k8s.io.api.apps.v1.DeploymentStatus 9 8 6
+k8s.io.api.apps.v1.DeploymentStrategy 2
+k8s.io.api.apps.v1.ReplicaSet
+k8s.io.api.apps.v1.ReplicaSetCondition
+k8s.io.api.apps.v1.ReplicaSetList 2
+k8s.io.api.apps.v1.ReplicaSetSpec 2 1
+k8s.io.api.apps.v1.ReplicaSetStatus 7 6
+k8s.io.api.apps.v1.RollingUpdateDaemonSet 2 1
+k8s.io.api.apps.v1.RollingUpdateDeployment 2 1
+k8s.io.api.apps.v1.RollingUpdateStatefulSetStrategy 2 1
+k8s.io.api.apps.v1.StatefulSet
+k8s.io.api.apps.v1.StatefulSetCondition
+k8s.io.api.apps.v1.StatefulSetList 2
+k8s.io.api.apps.v1.StatefulSetOrdinals
+k8s.io.api.apps.v1.StatefulSetPersistentVolumeClaimRetentionPolicy
+k8s.io.api.apps.v1.StatefulSetSpec 11 10 8 4 2 1
+k8s.io.api.apps.v1.StatefulSetStatus 10 9
+k8s.io.api.apps.v1.StatefulSetUpdateStrategy 2
+k8s.io.api.apps.v1beta1.ControllerRevision
+k8s.io.api.apps.v1beta1.ControllerRevisionList 2
+k8s.io.api.apps.v1beta1.Deployment
+k8s.io.api.apps.v1beta1.DeploymentCondition
+k8s.io.api.apps.v1beta1.DeploymentList 2
+k8s.io.api.apps.v1beta1.DeploymentRollback 2
+k8s.io.api.apps.v1beta1.DeploymentSchedulingConfiguration 4 3 2 1
+k8s.io.api.apps.v1beta1.DeploymentSpec 10 9 8 6 2 1
+k8s.io.api.apps.v1beta1.DeploymentStatus 9 8 6
+k8s.io.api.apps.v1beta1.DeploymentStrategy 2
+k8s.io.api.apps.v1beta1.RollbackConfig
+k8s.io.api.apps.v1beta1.RollingUpdateDeployment 2 1
+k8s.io.api.apps.v1beta1.RollingUpdateStatefulSetStrategy 2 1
+k8s.io.api.apps.v1beta1.Scale
+k8s.io.api.apps.v1beta1.ScaleSpec
+k8s.io.api.apps.v1beta1.ScaleStatus 2
+k8s.io.api.apps.v1beta1.StatefulSet
+k8s.io.api.apps.v1beta1.StatefulSetCondition
+k8s.io.api.apps.v1beta1.StatefulSetList 2
+k8s.io.api.apps.v1beta1.StatefulSetOrdinals
+k8s.io.api.apps.v1beta1.StatefulSetPersistentVolumeClaimRetentionPolicy
+k8s.io.api.apps.v1beta1.StatefulSetSpec 11 10 8 4 2 1
+k8s.io.api.apps.v1beta1.StatefulSetStatus 10 9 1
+k8s.io.api.apps.v1beta1.StatefulSetUpdateStrategy 2
+k8s.io.api.apps.v1beta2.ControllerRevision
+k8s.io.api.apps.v1beta2.ControllerRevisionList 2
+k8s.io.api.apps.v1beta2.DaemonSet
+k8s.io.api.apps.v1beta2.DaemonSetCondition
+k8s.io.api.apps.v1beta2.DaemonSetList 2
+k8s.io.api.apps.v1beta2.DaemonSetSpec 6 1
+k8s.io.api.apps.v1beta2.DaemonSetStatus 10 9
+k8s.io.api.apps.v1beta2.DaemonSetUpdateStrategy 2
+k8s.io.api.apps.v1beta2.Deployment
+k8s.io.api.apps.v1beta2.DeploymentCondition
+k8s.io.api.apps.v1beta2.DeploymentList 2
+k8s.io.api.apps.v1beta2.DeploymentSchedulingConfiguration 4 3 2 1
+k8s.io.api.apps.v1beta2.DeploymentSpec 10 9 6 2 1
+k8s.io.api.apps.v1beta2.DeploymentStatus 9 8 6
+k8s.io.api.apps.v1beta2.DeploymentStrategy 2
+k8s.io.api.apps.v1beta2.ReplicaSet
+k8s.io.api.apps.v1beta2.ReplicaSetCondition
+k8s.io.api.apps.v1beta2.ReplicaSetList 2
+k8s.io.api.apps.v1beta2.ReplicaSetSpec 2 1
+k8s.io.api.apps.v1beta2.ReplicaSetStatus 7 6
+k8s.io.api.apps.v1beta2.RollingUpdateDaemonSet 2 1
+k8s.io.api.apps.v1beta2.RollingUpdateDeployment 2 1
+k8s.io.api.apps.v1beta2.RollingUpdateStatefulSetStrategy 2 1
+k8s.io.api.apps.v1beta2.Scale
+k8s.io.api.apps.v1beta2.ScaleSpec
+k8s.io.api.apps.v1beta2.ScaleStatus 2
+k8s.io.api.apps.v1beta2.StatefulSet
+k8s.io.api.apps.v1beta2.StatefulSetCondition
+k8s.io.api.apps.v1beta2.StatefulSetList 2
+k8s.io.api.apps.v1beta2.StatefulSetOrdinals
+k8s.io.api.apps.v1beta2.StatefulSetPersistentVolumeClaimRetentionPolicy
+k8s.io.api.apps.v1beta2.StatefulSetSpec 11 10 8 4 2 1
+k8s.io.api.apps.v1beta2.StatefulSetStatus 10 9
+k8s.io.api.apps.v1beta2.StatefulSetUpdateStrategy 2
+k8s.io.api.authentication.v1.AttestationValue
+k8s.io.api.authentication.v1.BoundObjectReference
+k8s.io.api.authentication.v1.ExtraValue
+k8s.io.api.authentication.v1.SelfSubjectReview
+k8s.io.api.authentication.v1.SelfSubjectReviewStatus
+k8s.io.api.authentication.v1.TokenRequest
+k8s.io.api.authentication.v1.TokenRequestSpec 5 4 3 1
+k8s.io.api.authentication.v1.TokenRequestStatus
+k8s.io.api.authentication.v1.TokenReview
+k8s.io.api.authentication.v1.TokenReviewSpec 2
+k8s.io.api.authentication.v1.TokenReviewStatus 4
+k8s.io.api.authentication.v1.UserInfo 4 3
+k8s.io.api.authentication.v1alpha1.SelfSubjectReview
+k8s.io.api.authentication.v1alpha1.SelfSubjectReviewStatus
+k8s.io.api.authentication.v1beta1.ExtraValue
+k8s.io.api.authentication.v1beta1.SelfSubjectReview
+k8s.io.api.authentication.v1beta1.SelfSubjectReviewStatus
+k8s.io.api.authentication.v1beta1.TokenReview
+k8s.io.api.authentication.v1beta1.TokenReviewSpec 2
+k8s.io.api.authentication.v1beta1.TokenReviewStatus 4
+k8s.io.api.authentication.v1beta1.UserInfo 4 3
+k8s.io.api.authorization.v1.AuthorizationOptions 1
+k8s.io.api.authorization.v1.Condition
+k8s.io.api.authorization.v1.ConditionsAwareDecision 6 5 4 3 2
+k8s.io.api.authorization.v1.ConditionsMap 3 2 1
+k8s.io.api.authorization.v1.ExtraValue
+k8s.io.api.authorization.v1.FieldSelectorAttributes 2
+k8s.io.api.authorization.v1.LabelSelectorAttributes 2
+k8s.io.api.authorization.v1.LocalSubjectAccessReview
+k8s.io.api.authorization.v1.NamedConditionsAwareDecision
+k8s.io.api.authorization.v1.NonResourceAttributes
+k8s.io.api.authorization.v1.NonResourceRule 2 1
+k8s.io.api.authorization.v1.ResourceAttributes 9 8
+k8s.io.api.authorization.v1.ResourceRule 4 3 2 1
+k8s.io.api.authorization.v1.SelfSubjectAccessReview
+k8s.io.api.authorization.v1.SelfSubjectAccessReviewSpec 3 2 1
+k8s.io.api.authorization.v1.SelfSubjectRulesReview
+k8s.io.api.authorization.v1.SelfSubjectRulesReviewSpec
+k8s.io.api.authorization.v1.SubjectAccessReview
+k8s.io.api.authorization.v1.SubjectAccessReviewSpec 7 5 4 2 1
+k8s.io.api.authorization.v1.SubjectAccessReviewStatus 5
+k8s.io.api.authorization.v1.SubjectRulesReviewStatus 2 1
+k8s.io.api.authorization.v1.UnconditionalDecision
+k8s.io.api.authorization.v1alpha1.AuthorizationConditionsRequest 2
+k8s.io.api.authorization.v1alpha1.AuthorizationConditionsResponse
+k8s.io.api.authorization.v1alpha1.AuthorizationConditionsReview 3 2
+k8s.io.api.authorization.v1beta1.ExtraValue
+k8s.io.api.authorization.v1beta1.LocalSubjectAccessReview
+k8s.io.api.authorization.v1beta1.NonResourceAttributes
+k8s.io.api.authorization.v1beta1.NonResourceRule 2 1
+k8s.io.api.authorization.v1beta1.ResourceAttributes 9 8
+k8s.io.api.authorization.v1beta1.ResourceRule 4 3 2 1
+k8s.io.api.authorization.v1beta1.SelfSubjectAccessReview
+k8s.io.api.authorization.v1beta1.SelfSubjectAccessReviewSpec 2 1
+k8s.io.api.authorization.v1beta1.SelfSubjectRulesReview
+k8s.io.api.authorization.v1beta1.SelfSubjectRulesReviewSpec
+k8s.io.api.authorization.v1beta1.SubjectAccessReview
+k8s.io.api.authorization.v1beta1.SubjectAccessReviewSpec 5 4 2 1
+k8s.io.api.authorization.v1beta1.SubjectAccessReviewStatus
+k8s.io.api.authorization.v1beta1.SubjectRulesReviewStatus 2 1
+k8s.io.api.autoscaling.v1.ContainerResourceMetricSource 3 2
+k8s.io.api.autoscaling.v1.ContainerResourceMetricStatus 2
+k8s.io.api.autoscaling.v1.CrossVersionObjectReference
+k8s.io.api.autoscaling.v1.ExternalMetricSource 4 3 2
+k8s.io.api.autoscaling.v1.ExternalMetricStatus 4 2
+k8s.io.api.autoscaling.v1.HorizontalPodAutoscaler
+k8s.io.api.autoscaling.v1.HorizontalPodAutoscalerCondition 6
+k8s.io.api.autoscaling.v1.HorizontalPodAutoscalerList 2
+k8s.io.api.autoscaling.v1.HorizontalPodAutoscalerSpec 4 2
+k8s.io.api.autoscaling.v1.HorizontalPodAutoscalerStatus 5 2 1
+k8s.io.api.autoscaling.v1.MetricSpec 7 5 4 3 2
+k8s.io.api.autoscaling.v1.MetricStatus 7 5 4 3 2
+k8s.io.api.autoscaling.v1.ObjectMetricSource 5 4
+k8s.io.api.autoscaling.v1.ObjectMetricStatus 5 4
+k8s.io.api.autoscaling.v1.PodsMetricSource 3
+k8s.io.api.autoscaling.v1.PodsMetricStatus 3
+k8s.io.api.autoscaling.v1.ResourceMetricSource 3 2
+k8s.io.api.autoscaling.v1.ResourceMetricStatus 2
+k8s.io.api.autoscaling.v1.Scale
+k8s.io.api.autoscaling.v1.ScaleSpec
+k8s.io.api.autoscaling.v1.ScaleStatus
+k8s.io.api.autoscaling.v2.ContainerResourceMetricSource
+k8s.io.api.autoscaling.v2.ContainerResourceMetricStatus
+k8s.io.api.autoscaling.v2.CrossVersionObjectReference
+k8s.io.api.autoscaling.v2.ExternalMetricSource
+k8s.io.api.autoscaling.v2.ExternalMetricStatus
+k8s.io.api.autoscaling.v2.HPAScalingPolicy
+k8s.io.api.autoscaling.v2.HPAScalingRules 4 3 2 1
+k8s.io.api.autoscaling.v2.HorizontalPodAutoscaler
+k8s.io.api.autoscaling.v2.HorizontalPodAutoscalerBehavior 2 1
+k8s.io.api.autoscaling.v2.HorizontalPodAutoscalerCondition 6
+k8s.io.api.autoscaling.v2.HorizontalPodAutoscalerList 2
+k8s.io.api.autoscaling.v2.HorizontalPodAutoscalerSpec 5 4 2
+k8s.io.api.autoscaling.v2.HorizontalPodAutoscalerStatus 6 5 2 1
+k8s.io.api.autoscaling.v2.MetricIdentifier 2
+k8s.io.api.autoscaling.v2.MetricSpec 7 5 4 3 2
+k8s.io.api.autoscaling.v2.MetricStatus 7 5 4 3 2
+k8s.io.api.autoscaling.v2.MetricTarget 4 3 2
+k8s.io.api.autoscaling.v2.MetricValueStatus 3 2 1
+k8s.io.api.autoscaling.v2.ObjectMetricSource
+k8s.io.api.autoscaling.v2.ObjectMetricStatus
+k8s.io.api.autoscaling.v2.PodsMetricSource
+k8s.io.api.autoscaling.v2.PodsMetricStatus
+k8s.io.api.autoscaling.v2.ResourceMetricSource
+k8s.io.api.autoscaling.v2.ResourceMetricStatus
+k8s.io.api.batch.v1.CronJob
+k8s.io.api.batch.v1.CronJobList 2
+k8s.io.api.batch.v1.CronJobSpec 8 7 6 4 2
+k8s.io.api.batch.v1.CronJobStatus 5 4 1
+k8s.io.api.batch.v1.Job
+k8s.io.api.batch.v1.JobCondition
+k8s.io.api.batch.v1.JobList 2
+k8s.io.api.batch.v1.JobSchedulingConfiguration 4 3 2 1
+k8s.io.api.batch.v1.JobSpec 17 16 15 14 13 12 11 10 9 8 7 5 4 3 2 1
+k8s.io.api.batch.v1.JobStatus 11 10 9 8 3 2 1
+k8s.io.api.batch.v1.JobTemplateSpec
+k8s.io.api.batch.v1.PodFailurePolicy 1
+k8s.io.api.batch.v1.PodFailurePolicyOnExitCodesRequirement 3 1
+k8s.io.api.batch.v1.PodFailurePolicyOnPodConditionsPattern
+k8s.io.api.batch.v1.PodFailurePolicyRule 4 3 2
+k8s.io.api.batch.v1.SuccessPolicy 1
+k8s.io.api.batch.v1.SuccessPolicyRule 2 1
+k8s.io.api.batch.v1.UncountedTerminatedPods 2 1
+k8s.io.api.batch.v1beta1.CronJob
+k8s.io.api.batch.v1beta1.CronJobList 2
+k8s.io.api.batch.v1beta1.CronJobSpec 8 7 6 4 2
+k8s.io.api.batch.v1beta1.CronJobStatus 5 4 1
+k8s.io.api.batch.v1beta1.JobTemplateSpec
+k8s.io.api.certificates.v1.CertificateSigningRequest
+k8s.io.api.certificates.v1.CertificateSigningRequestCondition
+k8s.io.api.certificates.v1.CertificateSigningRequestList 2
+k8s.io.api.certificates.v1.CertificateSigningRequestSpec 8 6 5 4 1
+k8s.io.api.certificates.v1.CertificateSigningRequestStatus 2 1
+k8s.io.api.certificates.v1.ClusterTrustBundle
+k8s.io.api.certificates.v1.ClusterTrustBundleList 2
+k8s.io.api.certificates.v1.ClusterTrustBundleSpec
+k8s.io.api.certificates.v1.ExtraValue
+k8s.io.api.certificates.v1.PodCertificateRequest
+k8s.io.api.certificates.v1.PodCertificateRequestList 2
+k8s.io.api.certificates.v1.PodCertificateRequestSpec 12 11 8
+k8s.io.api.certificates.v1.PodCertificateRequestStatus 6 5 4 1
+k8s.io.api.certificates.v1alpha1.ClusterTrustBundle
+k8s.io.api.certificates.v1alpha1.ClusterTrustBundleList 2
+k8s.io.api.certificates.v1alpha1.ClusterTrustBundleSpec
+k8s.io.api.certificates.v1beta1.CertificateSigningRequest
+k8s.io.api.certificates.v1beta1.CertificateSigningRequestCondition
+k8s.io.api.certificates.v1beta1.CertificateSigningRequestList 2
+k8s.io.api.certificates.v1beta1.CertificateSigningRequestSpec 8 7 6 5 4 1
+k8s.io.api.certificates.v1beta1.CertificateSigningRequestStatus 2 1
+k8s.io.api.certificates.v1beta1.ClusterTrustBundle
+k8s.io.api.certificates.v1beta1.ClusterTrustBundleList 2
+k8s.io.api.certificates.v1beta1.ClusterTrustBundleSpec
+k8s.io.api.certificates.v1beta1.ExtraValue
+k8s.io.api.certificates.v1beta1.PodCertificateRequest
+k8s.io.api.certificates.v1beta1.PodCertificateRequestList 2
+k8s.io.api.certificates.v1beta1.PodCertificateRequestSpec 12 11 10 9 8
+k8s.io.api.certificates.v1beta1.PodCertificateRequestStatus 6 5 4 1
+k8s.io.api.coordination.v1.Lease
+k8s.io.api.coordination.v1.LeaseList 2
+k8s.io.api.coordination.v1.LeaseSpec 7 6 5 4 3 2 1
+k8s.io.api.coordination.v1alpha2.LeaseCandidate
+k8s.io.api.coordination.v1alpha2.LeaseCandidateList 2
+k8s.io.api.coordination.v1alpha2.LeaseCandidateSpec 3 2
+k8s.io.api.coordination.v1beta1.Lease
+k8s.io.api.coordination.v1beta1.LeaseCandidate
+k8s.io.api.coordination.v1beta1.LeaseCandidateList 2
+k8s.io.api.coordination.v1beta1.LeaseCandidateSpec 3 2
+k8s.io.api.coordination.v1beta1.LeaseList 2
+k8s.io.api.coordination.v1beta1.LeaseSpec 7 6 5 4 3 2 1
+k8s.io.api.core.v1.AWSElasticBlockStoreVolumeSource
+k8s.io.api.core.v1.Affinity 3 2 1
+k8s.io.api.core.v1.AppArmorProfile 2
+k8s.io.api.core.v1.AttachedVolume
+k8s.io.api.core.v1.AvoidPods 1
+k8s.io.api.core.v1.AzureDiskVolumeSource 6 5 4 3
+k8s.io.api.core.v1.AzureFilePersistentVolumeSource 4
+k8s.io.api.core.v1.AzureFileVolumeSource
+k8s.io.api.core.v1.Binding
+k8s.io.api.core.v1.CSIPersistentVolumeSource 10 9 8 7 6 5
+k8s.io.api.core.v1.CSIVolumeSource 5 4 3 2
+k8s.io.api.core.v1.Capabilities 2 1
+k8s.io.api.core.v1.CephFSPersistentVolumeSource 5 1
+k8s.io.api.core.v1.CephFSVolumeSource 5 1
+k8s.io.api.core.v1.CgroupOptions 1
+k8s.io.api.core.v1.CinderPersistentVolumeSource 4
+k8s.io.api.core.v1.CinderVolumeSource 4
+k8s.io.api.core.v1.ClientIPConfig 1
+k8s.io.api.core.v1.ClusterTrustBundleProjection 6 5 3 2 1
+k8s.io.api.core.v1.ComponentCondition
+k8s.io.api.core.v1.ComponentStatus 2
+k8s.io.api.core.v1.ComponentStatusList 2
+k8s.io.api.core.v1.ConfigMap 4 3 2
+k8s.io.api.core.v1.ConfigMapEnvSource 2
+k8s.io.api.core.v1.ConfigMapKeySelector 3
+k8s.io.api.core.v1.ConfigMapList 2
+k8s.io.api.core.v1.ConfigMapNodeConfigSource
+k8s.io.api.core.v1.ConfigMapProjection 4 2
+k8s.io.api.core.v1.ConfigMapVolumeSource 5 4 3 2
+k8s.io.api.core.v1.Container 26 25 24 23 22 21 19 15 12 11 10 9 7 6 4 3
+k8s.io.api.core.v1.ContainerExtendedResourceRequest
+k8s.io.api.core.v1.ContainerImage 1
+k8s.io.api.core.v1.ContainerPort
+k8s.io.api.core.v1.ContainerResizePolicy
+k8s.io.api.core.v1.ContainerRestartRule 2
+k8s.io.api.core.v1.ContainerRestartRuleOnExitCodes 2
+k8s.io.api.core.v1.ContainerState 3 2 1
+k8s.io.api.core.v1.ContainerStateRunning
+k8s.io.api.core.v1.ContainerStateTerminated
+k8s.io.api.core.v1.ContainerStateWaiting
+k8s.io.api.core.v1.ContainerStatus 15 14 13 12 11 10 9
+k8s.io.api.core.v1.ContainerUser 1
+k8s.io.api.core.v1.DaemonEndpoint
+k8s.io.api.core.v1.DownwardAPIProjection 1
+k8s.io.api.core.v1.DownwardAPIVolumeFile 5 4 3 2
+k8s.io.api.core.v1.DownwardAPIVolumeSource 3 2 1
+k8s.io.api.core.v1.EmptyDirVolumeSource 3 2
+k8s.io.api.core.v1.EndpointAddress 4 2
+k8s.io.api.core.v1.EndpointPort 4
+k8s.io.api.core.v1.EndpointSubset 3 2 1
+k8s.io.api.core.v1.Endpoints 2
+k8s.io.api.core.v1.EndpointsList 2
+k8s.io.api.core.v1.EnvFromSource 3 2
+k8s.io.api.core.v1.EnvVar 3
+k8s.io.api.core.v1.EnvVarSource 5 4 3 2 1
+k8s.io.api.core.v1.EphemeralContainer
+k8s.io.api.core.v1.EphemeralContainerCommon 26 25 24 23 22 21 19 15 12 11 10 9 7 6 4 3
+k8s.io.api.core.v1.EphemeralVolumeSource 1
+k8s.io.api.core.v1.Event 13 11
+k8s.io.api.core.v1.EventList 2
+k8s.io.api.core.v1.EventSeries
+k8s.io.api.core.v1.EventSource
+k8s.io.api.core.v1.EvictionResponder 2
+k8s.io.api.core.v1.ExecAction 1
+k8s.io.api.core.v1.ExtraNodeAllocatableResource 3 2
+k8s.io.api.core.v1.FCVolumeSource 5 2 1
+k8s.io.api.core.v1.FileKeySelector 4
+k8s.io.api.core.v1.FlexPersistentVolumeSource 5 3
+k8s.io.api.core.v1.FlexVolumeSource 5 3
+k8s.io.api.core.v1.FlockerVolumeSource
+k8s.io.api.core.v1.GCEPersistentDiskVolumeSource
+k8s.io.api.core.v1.GRPCAction 3 2
+k8s.io.api.core.v1.GitRepoVolumeSource
+k8s.io.api.core.v1.GlusterfsPersistentVolumeSource 4
+k8s.io.api.core.v1.GlusterfsVolumeSource
+k8s.io.api.core.v1.HTTPGetAction 6 5
+k8s.io.api.core.v1.HTTPHeader
+k8s.io.api.core.v1.HostAlias 2
+k8s.io.api.core.v1.HostIP
+k8s.io.api.core.v1.HostPathVolumeSource 2
+k8s.io.api.core.v1.ISCSIPersistentVolumeSource 12 10 7
+k8s.io.api.core.v1.ISCSIVolumeSource 12 10 7
+k8s.io.api.core.v1.ImageVolumeSource
+k8s.io.api.core.v1.ImageVolumeStatus
+k8s.io.api.core.v1.KeyToPath 4 3
+k8s.io.api.core.v1.Lifecycle 3 2 1
+k8s.io.api.core.v1.LifecycleHandler 4 3 2 1
+k8s.io.api.core.v1.LimitRange
+k8s.io.api.core.v1.LimitRangeItem 6 5 4 3 2
+k8s.io.api.core.v1.LimitRangeList 2
+k8s.io.api.core.v1.LimitRangeSpec 1
+k8s.io.api.core.v1.LinuxContainerUser 3
+k8s.io.api.core.v1.List 2
+k8s.io.api.core.v1.LoadBalancerIngress 4 3
+k8s.io.api.core.v1.LoadBalancerStatus 1
+k8s.io.api.core.v1.LocalObjectReference
+k8s.io.api.core.v1.LocalVolumeSource 2
+k8s.io.api.core.v1.ModifyVolumeStatus
+k8s.io.api.core.v1.NFSVolumeSource
+k8s.io.api.core.v1.Namespace
+k8s.io.api.core.v1.NamespaceCondition
+k8s.io.api.core.v1.NamespaceList 2
+k8s.io.api.core.v1.NamespaceSpec 1
+k8s.io.api.core.v1.NamespaceStatus 2
+k8s.io.api.core.v1.Node
+k8s.io.api.core.v1.NodeAddress
+k8s.io.api.core.v1.NodeAffinity 2 1
+k8s.io.api.core.v1.NodeCondition
+k8s.io.api.core.v1.NodeConfigSource 2
+k8s.io.api.core.v1.NodeConfigStatus 3 2 1
+k8s.io.api.core.v1.NodeDaemonEndpoints
+k8s.io.api.core.v1.NodeFeatures 1
+k8s.io.api.core.v1.NodeList 2
+k8s.io.api.core.v1.NodePodPreemptionPolicy 1
+k8s.io.api.core.v1.NodeProxyOptions
+k8s.io.api.core.v1.NodeRuntimeHandler 2
+k8s.io.api.core.v1.NodeRuntimeHandlerFeatures 3 2 1
+k8s.io.api.core.v1.NodeSelector 1
+k8s.io.api.core.v1.NodeSelectorRequirement 3
+k8s.io.api.core.v1.NodeSelectorTerm 2 1
+k8s.io.api.core.v1.NodeSpec 8 7 6 5
+k8s.io.api.core.v1.NodeStatus 14 13 12 11 10 9 8 5 4 2 1
+k8s.io.api.core.v1.NodeSwapStatus 1
+k8s.io.api.core.v1.NodeSystemInfo 12 11
+k8s.io.api.core.v1.ObjectFieldSelector
+k8s.io.api.core.v1.ObjectReference
+k8s.io.api.core.v1.PersistentVolume
+k8s.io.api.core.v1.PersistentVolumeClaim
+k8s.io.api.core.v1.PersistentVolumeClaimCondition
+k8s.io.api.core.v1.PersistentVolumeClaimList 2
+k8s.io.api.core.v1.PersistentVolumeClaimSpec 9 8 7 6 5 4 1
+k8s.io.api.core.v1.PersistentVolumeClaimStatus 10 9 8 7 5 4 3 2
+k8s.io.api.core.v1.PersistentVolumeClaimTemplate
+k8s.io.api.core.v1.PersistentVolumeClaimVolumeSource
+k8s.io.api.core.v1.PersistentVolumeList 2
+k8s.io.api.core.v1.PersistentVolumeSource 22 21 20 19 18 17 16 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1
+k8s.io.api.core.v1.PersistentVolumeSpec 10 9 8 7 4 3 1
+k8s.io.api.core.v1.PersistentVolumeStatus 4
+k8s.io.api.core.v1.PhotonPersistentDiskVolumeSource
+k8s.io.api.core.v1.Pod
+k8s.io.api.core.v1.PodAffinity 2 1
+k8s.io.api.core.v1.PodAffinityTerm 6 5 4 2 1
+k8s.io.api.core.v1.PodAntiAffinity 2 1
+k8s.io.api.core.v1.PodAttachOptions
+k8s.io.api.core.v1.PodCertificateProjection 8 7 3
+k8s.io.api.core.v1.PodCondition
+k8s.io.api.core.v1.PodDNSConfig 3 2 1
+k8s.io.api.core.v1.PodDNSConfigOption 2
+k8s.io.api.core.v1.PodExecOptions 6
+k8s.io.api.core.v1.PodExtendedResourceClaimStatus 1
+k8s.io.api.core.v1.PodIP
+k8s.io.api.core.v1.PodList 2
+k8s.io.api.core.v1.PodLogOptions 10 8 7 5 4
+k8s.io.api.core.v1.PodOS
+k8s.io.api.core.v1.PodPortForwardOptions 1
+k8s.io.api.core.v1.PodProxyOptions
+k8s.io.api.core.v1.PodReadinessGate
+k8s.io.api.core.v1.PodResourceClaim 4 3
+k8s.io.api.core.v1.PodResourceClaimStatus 2
+k8s.io.api.core.v1.PodSchedulingGate
+k8s.io.api.core.v1.PodSchedulingGroup 1
+k8s.io.api.core.v1.PodSecurityContext 13 12 11 10 9 8 7 6 5 4 3 2 1
+k8s.io.api.core.v1.PodSignature 1
+k8s.io.api.core.v1.PodSpec 45 44 43 41 40 39 38 37 36 35 34 33 32 31 30 29 28 27 26 25 23 22 21 20 18 15 14 7 5 4 2 1
+k8s.io.api.core.v1.PodStatus 24 23 20 19 18 16 15 13 12 10 8 7 2
+k8s.io.api.core.v1.PodTemplate
+k8s.io.api.core.v1.PodTemplateList 2
+k8s.io.api.core.v1.PodTemplateSpec
+k8s.io.api.core.v1.PodVolumeStatus 2
+k8s.io.api.core.v1.PortStatus 3
+k8s.io.api.core.v1.PortworxVolumeSource
+k8s.io.api.core.v1.Preconditions 1
+k8s.io.api.core.v1.PreferAvoidPodsEntry
+k8s.io.api.core.v1.PreferredSchedulingTerm
+k8s.io.api.core.v1.Probe 7
+k8s.io.api.core.v1.ProbeHandler 4 3 2 1
+k8s.io.api.core.v1.ProjectedVolumeSource 3 2 1
+k8s.io.api.core.v1.QuobyteVolumeSource
+k8s.io.api.core.v1.RBDPersistentVolumeSource 7 1
+k8s.io.api.core.v1.RBDVolumeSource 7 1
+k8s.io.api.core.v1.RangeAllocation 3
+k8s.io.api.core.v1.ReplicationController
+k8s.io.api.core.v1.ReplicationControllerCondition
+k8s.io.api.core.v1.ReplicationControllerList 2
+k8s.io.api.core.v1.ReplicationControllerSpec 3 2 1
+k8s.io.api.core.v1.ReplicationControllerStatus 6
+k8s.io.api.core.v1.ResourceClaim
+k8s.io.api.core.v1.ResourceFieldSelector
+k8s.io.api.core.v1.ResourceHealth 6
+k8s.io.api.core.v1.ResourceQuota
+k8s.io.api.core.v1.ResourceQuotaList 2
+k8s.io.api.core.v1.ResourceQuotaSpec 3 2 1
+k8s.io.api.core.v1.ResourceQuotaStatus 2 1
+k8s.io.api.core.v1.ResourceRequirements 3 2 1
+k8s.io.api.core.v1.ResourceStatus 2
+k8s.io.api.core.v1.SELinuxOptions
+k8s.io.api.core.v1.ScaleIOPersistentVolumeSource 3
+k8s.io.api.core.v1.ScaleIOVolumeSource 3
+k8s.io.api.core.v1.ScopeSelector 1
+k8s.io.api.core.v1.ScopedResourceSelectorRequirement 3
+k8s.io.api.core.v1.SeccompProfile 3 2
+k8s.io.api.core.v1.Secret 5 4 2
+k8s.io.api.core.v1.SecretEnvSource 2
+k8s.io.api.core.v1.SecretKeySelector 3
+k8s.io.api.core.v1.SecretList 2
+k8s.io.api.core.v1.SecretProjection 4 2
+k8s.io.api.core.v1.SecretReference
+k8s.io.api.core.v1.SecretVolumeSource 5 4 3 2
+k8s.io.api.core.v1.SecurityContext 13 12 11 10 9 8 7 6 5 4 3 2 1
+k8s.io.api.core.v1.SecurityProfileOCI 2
+k8s.io.api.core.v1.SecurityProfileOCIBase 2
+k8s.io.api.core.v1.SerializedReference
+k8s.io.api.core.v1.Service
+k8s.io.api.core.v1.ServiceAccount 4 3 2
+k8s.io.api.core.v1.ServiceAccountList 2
+k8s.io.api.core.v1.ServiceAccountTokenProjection 4 2
+k8s.io.api.core.v1.ServiceList 2
+k8s.io.api.core.v1.ServicePort 6
+k8s.io.api.core.v1.ServiceProxyOptions
+k8s.io.api.core.v1.ServiceSpec 23 22 21 20 19 18 17 14 9 5 2 1
+k8s.io.api.core.v1.ServiceStatus 2
+k8s.io.api.core.v1.SessionAffinityConfig 1
+k8s.io.api.core.v1.SleepAction
+k8s.io.api.core.v1.StorageOSPersistentVolumeSource 5
+k8s.io.api.core.v1.StorageOSVolumeSource 5
+k8s.io.api.core.v1.Sysctl
+k8s.io.api.core.v1.TCPSocketAction
+k8s.io.api.core.v1.Taint 4
+k8s.io.api.core.v1.Toleration 5
+k8s.io.api.core.v1.TopologySelectorLabelRequirement 2
+k8s.io.api.core.v1.TopologySelectorTerm 1
+k8s.io.api.core.v1.TopologySpreadConstraint 8 7 6 5 4
+k8s.io.api.core.v1.TypedLocalObjectReference 1
+k8s.io.api.core.v1.TypedObjectReference 4 1
+k8s.io.api.core.v1.Volume
+k8s.io.api.core.v1.VolumeDevice
+k8s.io.api.core.v1.VolumeHealthCondition
+k8s.io.api.core.v1.VolumeHealthStatus 1
+k8s.io.api.core.v1.VolumeMount 8 7 5
+k8s.io.api.core.v1.VolumeMountStatus 5 4
+k8s.io.api.core.v1.VolumeNodeAffinity 1
+k8s.io.api.core.v1.VolumeProjection 6 5 4 3 2 1
+k8s.io.api.core.v1.VolumeResourceRequirements 2 1
+k8s.io.api.core.v1.VolumeSource 30 29 28 27 26 25 24 23 22 21 20 19 18 17 16 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1
+k8s.io.api.core.v1.VolumeStatus 1
+k8s.io.api.core.v1.VsphereVirtualDiskVolumeSource
+k8s.io.api.core.v1.WeightedPodAffinityTerm
+k8s.io.api.core.v1.WindowsSecurityContextOptions 4 3 2 1
+k8s.io.api.discovery.v1.Endpoint 8 7 6 5 4 3 1
+k8s.io.api.discovery.v1.EndpointConditions 3 2 1
+k8s.io.api.discovery.v1.EndpointHints 2 1
+k8s.io.api.discovery.v1.EndpointPort 4 3 2 1
+k8s.io.api.discovery.v1.EndpointSlice 3 2
+k8s.io.api.discovery.v1.EndpointSliceList 2
+k8s.io.api.discovery.v1.ForNode
+k8s.io.api.discovery.v1.ForZone
+k8s.io.api.discovery.v1beta1.Endpoint 7 6 5 4 3 1
+k8s.io.api.discovery.v1beta1.EndpointConditions 3 2 1
+k8s.io.api.discovery.v1beta1.EndpointHints 2 1
+k8s.io.api.discovery.v1beta1.EndpointPort 4 3 2 1
+k8s.io.api.discovery.v1beta1.EndpointSlice 3 2
+k8s.io.api.discovery.v1beta1.EndpointSliceList 2
+k8s.io.api.discovery.v1beta1.ForNode
+k8s.io.api.discovery.v1beta1.ForZone
+k8s.io.api.events.v1.Event 9 3
+k8s.io.api.events.v1.EventList 2
+k8s.io.api.events.v1.EventSeries
+k8s.io.api.events.v1beta1.Event 9 3
+k8s.io.api.events.v1beta1.EventList 2
+k8s.io.api.events.v1beta1.EventSeries
+k8s.io.api.extensions.v1beta1.DaemonSet
+k8s.io.api.extensions.v1beta1.DaemonSetCondition
+k8s.io.api.extensions.v1beta1.DaemonSetList 2
+k8s.io.api.extensions.v1beta1.DaemonSetSpec 6 1
+k8s.io.api.extensions.v1beta1.DaemonSetStatus 10 9
+k8s.io.api.extensions.v1beta1.DaemonSetUpdateStrategy 2
+k8s.io.api.extensions.v1beta1.Deployment
+k8s.io.api.extensions.v1beta1.DeploymentCondition
+k8s.io.api.extensions.v1beta1.DeploymentList 2
+k8s.io.api.extensions.v1beta1.DeploymentRollback 2
+k8s.io.api.extensions.v1beta1.DeploymentSchedulingConfiguration 4 3 2 1
+k8s.io.api.extensions.v1beta1.DeploymentSpec 10 9 8 6 2 1
+k8s.io.api.extensions.v1beta1.DeploymentStatus 9 8 6
+k8s.io.api.extensions.v1beta1.DeploymentStrategy 2
+k8s.io.api.extensions.v1beta1.HTTPIngressPath 3
+k8s.io.api.extensions.v1beta1.HTTPIngressRuleValue 1
+k8s.io.api.extensions.v1beta1.IPBlock 2
+k8s.io.api.extensions.v1beta1.Ingress
+k8s.io.api.extensions.v1beta1.IngressBackend 3
+k8s.io.api.extensions.v1beta1.IngressList 2
+k8s.io.api.extensions.v1beta1.IngressLoadBalancerIngress 4
+k8s.io.api.extensions.v1beta1.IngressLoadBalancerStatus 1
+k8s.io.api.extensions.v1beta1.IngressPortStatus 3
+k8s.io.api.extensions.v1beta1.IngressRule
+k8s.io.api.extensions.v1beta1.IngressRuleValue 1
+k8s.io.api.extensions.v1beta1.IngressSpec 4 3 2 1
+k8s.io.api.extensions.v1beta1.IngressStatus
+k8s.io.api.extensions.v1beta1.IngressTLS 1
+k8s.io.api.extensions.v1beta1.NetworkPolicy
+k8s.io.api.extensions.v1beta1.NetworkPolicyEgressRule 2 1
+k8s.io.api.extensions.v1beta1.NetworkPolicyIngressRule 2 1
+k8s.io.api.extensions.v1beta1.NetworkPolicyList 2
+k8s.io.api.extensions.v1beta1.NetworkPolicyPeer 3 2 1
+k8s.io.api.extensions.v1beta1.NetworkPolicyPort 3 2 1
+k8s.io.api.extensions.v1beta1.NetworkPolicySpec 4 3 2
+k8s.io.api.extensions.v1beta1.ReplicaSet
+k8s.io.api.extensions.v1beta1.ReplicaSetCondition
+k8s.io.api.extensions.v1beta1.ReplicaSetList 2
+k8s.io.api.extensions.v1beta1.ReplicaSetSpec 2 1
+k8s.io.api.extensions.v1beta1.ReplicaSetStatus 7 6
+k8s.io.api.extensions.v1beta1.RollbackConfig
+k8s.io.api.extensions.v1beta1.RollingUpdateDaemonSet 2 1
+k8s.io.api.extensions.v1beta1.RollingUpdateDeployment 2 1
+k8s.io.api.extensions.v1beta1.Scale
+k8s.io.api.extensions.v1beta1.ScaleSpec
+k8s.io.api.extensions.v1beta1.ScaleStatus 2
+k8s.io.api.flowcontrol.v1.ExemptPriorityLevelConfiguration 2 1
+k8s.io.api.flowcontrol.v1.FlowDistinguisherMethod
+k8s.io.api.flowcontrol.v1.FlowSchema
+k8s.io.api.flowcontrol.v1.FlowSchemaCondition
+k8s.io.api.flowcontrol.v1.FlowSchemaList 2
+k8s.io.api.flowcontrol.v1.FlowSchemaSpec 4 3
+k8s.io.api.flowcontrol.v1.FlowSchemaStatus 1
+k8s.io.api.flowcontrol.v1.GroupSubject
+k8s.io.api.flowcontrol.v1.LimitResponse 2
+k8s.io.api.flowcontrol.v1.LimitedPriorityLevelConfiguration 4 3 1
+k8s.io.api.flowcontrol.v1.NonResourcePolicyRule 6 1
+k8s.io.api.flowcontrol.v1.PolicyRulesWithSubjects 3 2 1
+k8s.io.api.flowcontrol.v1.PriorityLevelConfiguration
+k8s.io.api.flowcontrol.v1.PriorityLevelConfigurationCondition
+k8s.io.api.flowcontrol.v1.PriorityLevelConfigurationList 2
+k8s.io.api.flowcontrol.v1.PriorityLevelConfigurationReference
+k8s.io.api.flowcontrol.v1.PriorityLevelConfigurationSpec 3 2
+k8s.io.api.flowcontrol.v1.PriorityLevelConfigurationStatus 1
+k8s.io.api.flowcontrol.v1.QueuingConfiguration
+k8s.io.api.flowcontrol.v1.ResourcePolicyRule 5 3 2 1
+k8s.io.api.flowcontrol.v1.ServiceAccountSubject
+k8s.io.api.flowcontrol.v1.Subject 4 3 2
+k8s.io.api.flowcontrol.v1.UserSubject
+k8s.io.api.flowcontrol.v1beta1.ExemptPriorityLevelConfiguration 2 1
+k8s.io.api.flowcontrol.v1beta1.FlowDistinguisherMethod
+k8s.io.api.flowcontrol.v1beta1.FlowSchema
+k8s.io.api.flowcontrol.v1beta1.FlowSchemaCondition
+k8s.io.api.flowcontrol.v1beta1.FlowSchemaList 2
+k8s.io.api.flowcontrol.v1beta1.FlowSchemaSpec 4 3
+k8s.io.api.flowcontrol.v1beta1.FlowSchemaStatus 1
+k8s.io.api.flowcontrol.v1beta1.GroupSubject
+k8s.io.api.flowcontrol.v1beta1.LimitResponse 2
+k8s.io.api.flowcontrol.v1beta1.LimitedPriorityLevelConfiguration 4 3
+k8s.io.api.flowcontrol.v1beta1.NonResourcePolicyRule 6 1
+k8s.io.api.flowcontrol.v1beta1.PolicyRulesWithSubjects 3 2 1
+k8s.io.api.flowcontrol.v1beta1.PriorityLevelConfiguration
+k8s.io.api.flowcontrol.v1beta1.PriorityLevelConfigurationCondition
+k8s.io.api.flowcontrol.v1beta1.PriorityLevelConfigurationList 2
+k8s.io.api.flowcontrol.v1beta1.PriorityLevelConfigurationReference
+k8s.io.api.flowcontrol.v1beta1.PriorityLevelConfigurationSpec 3 2
+k8s.io.api.flowcontrol.v1beta1.PriorityLevelConfigurationStatus 1
+k8s.io.api.flowcontrol.v1beta1.QueuingConfiguration
+k8s.io.api.flowcontrol.v1beta1.ResourcePolicyRule 5 3 2 1
+k8s.io.api.flowcontrol.v1beta1.ServiceAccountSubject
+k8s.io.api.flowcontrol.v1beta1.Subject 4 3 2
+k8s.io.api.flowcontrol.v1beta1.UserSubject
+k8s.io.api.flowcontrol.v1beta2.ExemptPriorityLevelConfiguration 2 1
+k8s.io.api.flowcontrol.v1beta2.FlowDistinguisherMethod
+k8s.io.api.flowcontrol.v1beta2.FlowSchema
+k8s.io.api.flowcontrol.v1beta2.FlowSchemaCondition
+k8s.io.api.flowcontrol.v1beta2.FlowSchemaList 2
+k8s.io.api.flowcontrol.v1beta2.FlowSchemaSpec 4 3
+k8s.io.api.flowcontrol.v1beta2.FlowSchemaStatus 1
+k8s.io.api.flowcontrol.v1beta2.GroupSubject
+k8s.io.api.flowcontrol.v1beta2.LimitResponse 2
+k8s.io.api.flowcontrol.v1beta2.LimitedPriorityLevelConfiguration 4 3
+k8s.io.api.flowcontrol.v1beta2.NonResourcePolicyRule 6 1
+k8s.io.api.flowcontrol.v1beta2.PolicyRulesWithSubjects 3 2 1
+k8s.io.api.flowcontrol.v1beta2.PriorityLevelConfiguration
+k8s.io.api.flowcontrol.v1beta2.PriorityLevelConfigurationCondition
+k8s.io.api.flowcontrol.v1beta2.PriorityLevelConfigurationList 2
+k8s.io.api.flowcontrol.v1beta2.PriorityLevelConfigurationReference
+k8s.io.api.flowcontrol.v1beta2.PriorityLevelConfigurationSpec 3 2
+k8s.io.api.flowcontrol.v1beta2.PriorityLevelConfigurationStatus 1
+k8s.io.api.flowcontrol.v1beta2.QueuingConfiguration
+k8s.io.api.flowcontrol.v1beta2.ResourcePolicyRule 5 3 2 1
+k8s.io.api.flowcontrol.v1beta2.ServiceAccountSubject
+k8s.io.api.flowcontrol.v1beta2.Subject 4 3 2
+k8s.io.api.flowcontrol.v1beta2.UserSubject
+k8s.io.api.flowcontrol.v1beta3.ExemptPriorityLevelConfiguration 2 1
+k8s.io.api.flowcontrol.v1beta3.FlowDistinguisherMethod
+k8s.io.api.flowcontrol.v1beta3.FlowSchema
+k8s.io.api.flowcontrol.v1beta3.FlowSchemaCondition
+k8s.io.api.flowcontrol.v1beta3.FlowSchemaList 2
+k8s.io.api.flowcontrol.v1beta3.FlowSchemaSpec 4 3
+k8s.io.api.flowcontrol.v1beta3.FlowSchemaStatus 1
+k8s.io.api.flowcontrol.v1beta3.GroupSubject
+k8s.io.api.flowcontrol.v1beta3.LimitResponse 2
+k8s.io.api.flowcontrol.v1beta3.LimitedPriorityLevelConfiguration 4 3
+k8s.io.api.flowcontrol.v1beta3.NonResourcePolicyRule 6 1
+k8s.io.api.flowcontrol.v1beta3.PolicyRulesWithSubjects 3 2 1
+k8s.io.api.flowcontrol.v1beta3.PriorityLevelConfiguration
+k8s.io.api.flowcontrol.v1beta3.PriorityLevelConfigurationCondition
+k8s.io.api.flowcontrol.v1beta3.PriorityLevelConfigurationList 2
+k8s.io.api.flowcontrol.v1beta3.PriorityLevelConfigurationReference
+k8s.io.api.flowcontrol.v1beta3.PriorityLevelConfigurationSpec 3 2
+k8s.io.api.flowcontrol.v1beta3.PriorityLevelConfigurationStatus 1
+k8s.io.api.flowcontrol.v1beta3.QueuingConfiguration
+k8s.io.api.flowcontrol.v1beta3.ResourcePolicyRule 5 3 2 1
+k8s.io.api.flowcontrol.v1beta3.ServiceAccountSubject
+k8s.io.api.flowcontrol.v1beta3.Subject 4 3 2
+k8s.io.api.flowcontrol.v1beta3.UserSubject
+k8s.io.api.imagepolicy.v1alpha1.ImageReview
+k8s.io.api.imagepolicy.v1alpha1.ImageReviewContainerSpec
+k8s.io.api.imagepolicy.v1alpha1.ImageReviewSpec 2 1
+k8s.io.api.imagepolicy.v1alpha1.ImageReviewStatus 3
+k8s.io.api.lifecycle.v1alpha1.Eviction
+k8s.io.api.lifecycle.v1alpha1.EvictionList 2
+k8s.io.api.lifecycle.v1alpha1.EvictionPodReference
+k8s.io.api.lifecycle.v1alpha1.EvictionRequest
+k8s.io.api.lifecycle.v1alpha1.EvictionRequestList 2
+k8s.io.api.lifecycle.v1alpha1.EvictionRequestPodReference
+k8s.io.api.lifecycle.v1alpha1.EvictionRequestSpec
+k8s.io.api.lifecycle.v1alpha1.EvictionRequestStatus 2 1
+k8s.io.api.lifecycle.v1alpha1.EvictionRequestTarget 1
+k8s.io.api.lifecycle.v1alpha1.EvictionSpec
+k8s.io.api.lifecycle.v1alpha1.EvictionStatus 5 4 3 2 1
+k8s.io.api.lifecycle.v1alpha1.EvictionTarget 1
+k8s.io.api.lifecycle.v1alpha1.Requester
+k8s.io.api.lifecycle.v1alpha1.ResponderStatus 6 5 4 3 2
+k8s.io.api.lifecycle.v1alpha1.TargetResponder 2
+k8s.io.api.networking.v1.HTTPIngressPath 3
+k8s.io.api.networking.v1.HTTPIngressRuleValue 1
+k8s.io.api.networking.v1.IPAddress
+k8s.io.api.networking.v1.IPAddressList 2
+k8s.io.api.networking.v1.IPAddressSpec 1
+k8s.io.api.networking.v1.IPBlock 2
+k8s.io.api.networking.v1.Ingress
+k8s.io.api.networking.v1.IngressBackend 4 3
+k8s.io.api.networking.v1.IngressClass
+k8s.io.api.networking.v1.IngressClassList 2
+k8s.io.api.networking.v1.IngressClassParametersReference 5 4 1
+k8s.io.api.networking.v1.IngressClassSpec 2
+k8s.io.api.networking.v1.IngressList 2
+k8s.io.api.networking.v1.IngressLoadBalancerIngress 4
+k8s.io.api.networking.v1.IngressLoadBalancerStatus 1
+k8s.io.api.networking.v1.IngressPortStatus 3
+k8s.io.api.networking.v1.IngressRule
+k8s.io.api.networking.v1.IngressRuleValue 1
+k8s.io.api.networking.v1.IngressServiceBackend
+k8s.io.api.networking.v1.IngressSpec 4 3 2 1
+k8s.io.api.networking.v1.IngressStatus
+k8s.io.api.networking.v1.IngressTLS 1
+k8s.io.api.networking.v1.NetworkPolicy
+k8s.io.api.networking.v1.NetworkPolicyEgressRule 2 1
+k8s.io.api.networking.v1.NetworkPolicyIngressRule 2 1
+k8s.io.api.networking.v1.NetworkPolicyList 2
+k8s.io.api.networking.v1.NetworkPolicyPeer 3 2 1
+k8s.io.api.networking.v1.NetworkPolicyPort 3 2 1
+k8s.io.api.networking.v1.NetworkPolicySpec 4 3 2
+k8s.io.api.networking.v1.ParentReference
+k8s.io.api.networking.v1.ServiceBackendPort
+k8s.io.api.networking.v1.ServiceCIDR
+k8s.io.api.networking.v1.ServiceCIDRList 2
+k8s.io.api.networking.v1.ServiceCIDRSpec 1
+k8s.io.api.networking.v1.ServiceCIDRStatus 1
+k8s.io.api.networking.v1beta1.HTTPIngressPath 3
+k8s.io.api.networking.v1beta1.HTTPIngressRuleValue 1
+k8s.io.api.networking.v1beta1.IPAddress
+k8s.io.api.networking.v1beta1.IPAddressList 2
+k8s.io.api.networking.v1beta1.IPAddressSpec 1
+k8s.io.api.networking.v1beta1.Ingress
+k8s.io.api.networking.v1beta1.IngressBackend 3
+k8s.io.api.networking.v1beta1.IngressClass
+k8s.io.api.networking.v1beta1.IngressClassList 2
+k8s.io.api.networking.v1beta1.IngressClassParametersReference 5 4 1
+k8s.io.api.networking.v1beta1.IngressClassSpec 2
+k8s.io.api.networking.v1beta1.IngressList 2
+k8s.io.api.networking.v1beta1.IngressLoadBalancerIngress 4
+k8s.io.api.networking.v1beta1.IngressLoadBalancerStatus 1
+k8s.io.api.networking.v1beta1.IngressPortStatus 3
+k8s.io.api.networking.v1beta1.IngressRule
+k8s.io.api.networking.v1beta1.IngressRuleValue 1
+k8s.io.api.networking.v1beta1.IngressSpec 4 3 2 1
+k8s.io.api.networking.v1beta1.IngressStatus
+k8s.io.api.networking.v1beta1.IngressTLS 1
+k8s.io.api.networking.v1beta1.ParentReference
+k8s.io.api.networking.v1beta1.ServiceCIDR
+k8s.io.api.networking.v1beta1.ServiceCIDRList 2
+k8s.io.api.networking.v1beta1.ServiceCIDRSpec 1
+k8s.io.api.networking.v1beta1.ServiceCIDRStatus 1
+k8s.io.api.node.v1.Overhead 1
+k8s.io.api.node.v1.RuntimeClass 4 3
+k8s.io.api.node.v1.RuntimeClassList 2
+k8s.io.api.node.v1.Scheduling 2 1
+k8s.io.api.node.v1alpha1.Overhead 1
+k8s.io.api.node.v1alpha1.RuntimeClass
+k8s.io.api.node.v1alpha1.RuntimeClassList 2
+k8s.io.api.node.v1alpha1.RuntimeClassSpec 3 2
+k8s.io.api.node.v1alpha1.Scheduling 2 1
+k8s.io.api.node.v1beta1.Overhead 1
+k8s.io.api.node.v1beta1.RuntimeClass 4 3
+k8s.io.api.node.v1beta1.RuntimeClassList 2
+k8s.io.api.node.v1beta1.Scheduling 2 1
+k8s.io.api.policy.v1.Eviction 2
+k8s.io.api.policy.v1.PodDisruptionBudget
+k8s.io.api.policy.v1.PodDisruptionBudgetList 2
+k8s.io.api.policy.v1.PodDisruptionBudgetSpec 4 3 2 1
+k8s.io.api.policy.v1.PodDisruptionBudgetStatus 7 2
+k8s.io.api.policy.v1beta1.Eviction 2
+k8s.io.api.policy.v1beta1.PodDisruptionBudget
+k8s.io.api.policy.v1beta1.PodDisruptionBudgetList 2
+k8s.io.api.policy.v1beta1.PodDisruptionBudgetSpec 4 3 2 1
+k8s.io.api.policy.v1beta1.PodDisruptionBudgetStatus 7 2
+k8s.io.api.rbac.v1.AggregationRule 1
+k8s.io.api.rbac.v1.ClusterRole 3 2
+k8s.io.api.rbac.v1.ClusterRoleBinding 2
+k8s.io.api.rbac.v1.ClusterRoleBindingList 2
+k8s.io.api.rbac.v1.ClusterRoleList 2
+k8s.io.api.rbac.v1.PolicyRule 5 4 3 2 1
+k8s.io.api.rbac.v1.Role 2
+k8s.io.api.rbac.v1.RoleBinding 2
+k8s.io.api.rbac.v1.RoleBindingList 2
+k8s.io.api.rbac.v1.RoleList 2
+k8s.io.api.rbac.v1.RoleRef
+k8s.io.api.rbac.v1.Subject
+k8s.io.api.rbac.v1alpha1.AggregationRule 1
+k8s.io.api.rbac.v1alpha1.ClusterRole 3 2
+k8s.io.api.rbac.v1alpha1.ClusterRoleBinding 2
+k8s.io.api.rbac.v1alpha1.ClusterRoleBindingList 2
+k8s.io.api.rbac.v1alpha1.ClusterRoleList 2
+k8s.io.api.rbac.v1alpha1.PolicyRule 6 5 4 3 1
+k8s.io.api.rbac.v1alpha1.Role 2
+k8s.io.api.rbac.v1alpha1.RoleBinding 2
+k8s.io.api.rbac.v1alpha1.RoleBindingList 2
+k8s.io.api.rbac.v1alpha1.RoleList 2
+k8s.io.api.rbac.v1alpha1.RoleRef
+k8s.io.api.rbac.v1alpha1.Subject
+k8s.io.api.rbac.v1beta1.AggregationRule 1
+k8s.io.api.rbac.v1beta1.ClusterRole 3 2
+k8s.io.api.rbac.v1beta1.ClusterRoleBinding 2
+k8s.io.api.rbac.v1beta1.ClusterRoleBindingList 2
+k8s.io.api.rbac.v1beta1.ClusterRoleList 2
+k8s.io.api.rbac.v1beta1.PolicyRule 5 4 3 2 1
+k8s.io.api.rbac.v1beta1.Role 2
+k8s.io.api.rbac.v1beta1.RoleBinding 2
+k8s.io.api.rbac.v1beta1.RoleBindingList 2
+k8s.io.api.rbac.v1beta1.RoleList 2
+k8s.io.api.rbac.v1beta1.RoleRef
+k8s.io.api.rbac.v1beta1.Subject
+k8s.io.api.resource.v1.AllocatedDeviceStatus 7 6 5 4
+k8s.io.api.resource.v1.AllocationResult 5 3
+k8s.io.api.resource.v1.CELDeviceSelector
+k8s.io.api.resource.v1.CapacityRequestPolicy 4 3 1
+k8s.io.api.resource.v1.CapacityRequestPolicyRange 3 2 1
+k8s.io.api.resource.v1.CapacityRequirements 1
+k8s.io.api.resource.v1.Counter 2
+k8s.io.api.resource.v1.CounterRequirement 2 1
+k8s.io.api.resource.v1.CounterSet 2
+k8s.io.api.resource.v1.CounterSetConsumption 2
+k8s.io.api.resource.v1.CounterValueFrom
+k8s.io.api.resource.v1.Device 14 12 11 10 9 8 7 6 5 4 3 2
+k8s.io.api.resource.v1.DeviceAllocationConfiguration 2
+k8s.io.api.resource.v1.DeviceAllocationResult 2 1
+k8s.io.api.resource.v1.DeviceAttribute 9 8 7 6 5 4 3 2
+k8s.io.api.resource.v1.DeviceCapacity 2
+k8s.io.api.resource.v1.DeviceClaim 3 2 1
+k8s.io.api.resource.v1.DeviceClaimConfiguration 1
+k8s.io.api.resource.v1.DeviceClass
+k8s.io.api.resource.v1.DeviceClassConfiguration
+k8s.io.api.resource.v1.DeviceClassList 2
+k8s.io.api.resource.v1.DeviceClassSpec 5 4 2 1
+k8s.io.api.resource.v1.DeviceConfiguration 1
+k8s.io.api.resource.v1.DeviceConstraint 3 2 1
+k8s.io.api.resource.v1.DeviceCounterConsumption 3 2
+k8s.io.api.resource.v1.DeviceDerivedAttribute
+k8s.io.api.resource.v1.DeviceRequest 3 2
+k8s.io.api.resource.v1.DeviceRequestAllocationResult 12 11 10 9 8 7 6 5
+k8s.io.api.resource.v1.DeviceSelector 1
+k8s.io.api.resource.v1.DeviceSubRequest 8 7 6 3
+k8s.io.api.resource.v1.DeviceTaint 4
+k8s.io.api.resource.v1.DeviceTaintRule
+k8s.io.api.resource.v1.DeviceTaintRuleList 2
+k8s.io.api.resource.v1.DeviceTaintRuleSpec 1
+k8s.io.api.resource.v1.DeviceTaintRuleStatus 1
+k8s.io.api.resource.v1.DeviceTaintSelector 6 4 3 2
+k8s.io.api.resource.v1.DeviceToleration 5
+k8s.io.api.resource.v1.ExactDeviceRequest 8 7 6 5 2
+k8s.io.api.resource.v1.ExtendedResourceRequest 1
+k8s.io.api.resource.v1.NetworkDeviceData 2
+k8s.io.api.resource.v1.NodeAllocatableMapping 3 2 1
+k8s.io.api.resource.v1.NodeAllocatableOverhead 2 1
+k8s.io.api.resource.v1.NodeAllocatableResource 4 3
+k8s.io.api.resource.v1.OpaqueDeviceConfiguration
+k8s.io.api.resource.v1.ResourceClaim
+k8s.io.api.resource.v1.ResourceClaimConsumerReference
+k8s.io.api.resource.v1.ResourceClaimList 2
+k8s.io.api.resource.v1.ResourceClaimSpec
+k8s.io.api.resource.v1.ResourceClaimStatus 4 2 1
+k8s.io.api.resource.v1.ResourceClaimTemplate
+k8s.io.api.resource.v1.ResourceClaimTemplateList 2
+k8s.io.api.resource.v1.ResourceClaimTemplateSpec
+k8s.io.api.resource.v1.ResourcePool
+k8s.io.api.resource.v1.ResourceSlice
+k8s.io.api.resource.v1.ResourceSliceList 2
+k8s.io.api.resource.v1.ResourceSliceSpec 10 9 8 7 6 5 4 3
+k8s.io.api.resource.v1alpha3.CELDeviceSelector
+k8s.io.api.resource.v1alpha3.DeviceSelector 1
+k8s.io.api.resource.v1alpha3.DeviceTaint 4
+k8s.io.api.resource.v1alpha3.DeviceTaintRule
+k8s.io.api.resource.v1alpha3.DeviceTaintRuleList 2
+k8s.io.api.resource.v1alpha3.DeviceTaintRuleSpec 1
+k8s.io.api.resource.v1alpha3.DeviceTaintRuleStatus 1
+k8s.io.api.resource.v1alpha3.DeviceTaintSelector 6 4 3 2
+k8s.io.api.resource.v1alpha3.PartitionTypeStatus 3 2
+k8s.io.api.resource.v1alpha3.PoolStatus 13 11 10 8 7 6 5 4 3
+k8s.io.api.resource.v1alpha3.ResourcePoolStatusRequest 3
+k8s.io.api.resource.v1alpha3.ResourcePoolStatusRequestList 2
+k8s.io.api.resource.v1alpha3.ResourcePoolStatusRequestSpec 4 3 2
+k8s.io.api.resource.v1alpha3.ResourcePoolStatusRequestStatus 6 3 2
+k8s.io.api.resource.v1alpha3.ShareableCapacityStatus 4 3 2
+k8s.io.api.resource.v1alpha3.ShareableSummaryStatus 3 2 1
+k8s.io.api.resource.v1beta1.AllocatedDeviceStatus 7 6 5 4
+k8s.io.api.resource.v1beta1.AllocationResult 5 3
+k8s.io.api.resource.v1beta1.BasicDevice 14 11 10 9 8 7 6 5 4 3 2 1
+k8s.io.api.resource.v1beta1.CELDeviceSelector
+k8s.io.api.resource.v1beta1.CapacityRequestPolicy 4 3 1
+k8s.io.api.resource.v1beta1.CapacityRequestPolicyRange 3 2 1
+k8s.io.api.resource.v1beta1.CapacityRequirements 1
+k8s.io.api.resource.v1beta1.Counter 2
+k8s.io.api.resource.v1beta1.CounterRequirement 2 1
+k8s.io.api.resource.v1beta1.CounterSet 2
+k8s.io.api.resource.v1beta1.CounterSetConsumption 2
+k8s.io.api.resource.v1beta1.CounterValueFrom
+k8s.io.api.resource.v1beta1.Device 2
+k8s.io.api.resource.v1beta1.DeviceAllocationConfiguration 2
+k8s.io.api.resource.v1beta1.DeviceAllocationResult 2 1
+k8s.io.api.resource.v1beta1.DeviceAttribute 9 8 7 6 5 4 3 2
+k8s.io.api.resource.v1beta1.DeviceCapacity 2
+k8s.io.api.resource.v1beta1.DeviceClaim 3 2 1
+k8s.io.api.resource.v1beta1.DeviceClaimConfiguration 1
+k8s.io.api.resource.v1beta1.DeviceClass
+k8s.io.api.resource.v1beta1.DeviceClassConfiguration
+k8s.io.api.resource.v1beta1.DeviceClassList 2
+k8s.io.api.resource.v1beta1.DeviceClassSpec 5 4 2 1
+k8s.io.api.resource.v1beta1.DeviceConfiguration 1
+k8s.io.api.resource.v1beta1.DeviceConstraint 3 2 1
+k8s.io.api.resource.v1beta1.DeviceCounterConsumption 3 2
+k8s.io.api.resource.v1beta1.DeviceDerivedAttribute
+k8s.io.api.resource.v1beta1.DeviceRequest 10 9 8 7 6 3
+k8s.io.api.resource.v1beta1.DeviceRequestAllocationResult 12 11 10 9 8 7 6 5
+k8s.io.api.resource.v1beta1.DeviceSelector 1
+k8s.io.api.resource.v1beta1.DeviceSubRequest 9 8 7 3
+k8s.io.api.resource.v1beta1.DeviceTaint 4
+k8s.io.api.resource.v1beta1.DeviceToleration 5
+k8s.io.api.resource.v1beta1.ExtendedResourceRequest 1
+k8s.io.api.resource.v1beta1.NetworkDeviceData 2
+k8s.io.api.resource.v1beta1.NodeAllocatableMapping 3 2 1
+k8s.io.api.resource.v1beta1.NodeAllocatableOverhead 2 1
+k8s.io.api.resource.v1beta1.NodeAllocatableResource 4 3
+k8s.io.api.resource.v1beta1.OpaqueDeviceConfiguration
+k8s.io.api.resource.v1beta1.ResourceClaim
+k8s.io.api.resource.v1beta1.ResourceClaimConsumerReference
+k8s.io.api.resource.v1beta1.ResourceClaimList 2
+k8s.io.api.resource.v1beta1.ResourceClaimSpec
+k8s.io.api.resource.v1beta1.ResourceClaimStatus 4 2 1
+k8s.io.api.resource.v1beta1.ResourceClaimTemplate
+k8s.io.api.resource.v1beta1.ResourceClaimTemplateList 2
+k8s.io.api.resource.v1beta1.ResourceClaimTemplateSpec
+k8s.io.api.resource.v1beta1.ResourcePool
+k8s.io.api.resource.v1beta1.ResourceSlice
+k8s.io.api.resource.v1beta1.ResourceSliceList 2
+k8s.io.api.resource.v1beta1.ResourceSliceSpec 10 9 8 7 6 4
+k8s.io.api.resource.v1beta2.AllocatedDeviceStatus 7 6 5 4
+k8s.io.api.resource.v1beta2.AllocationResult 5 3
+k8s.io.api.resource.v1beta2.CELDeviceSelector
+k8s.io.api.resource.v1beta2.CapacityRequestPolicy 4 3 1
+k8s.io.api.resource.v1beta2.CapacityRequestPolicyRange 3 2 1
+k8s.io.api.resource.v1beta2.CapacityRequirements 1
+k8s.io.api.resource.v1beta2.Counter 2
+k8s.io.api.resource.v1beta2.CounterRequirement 2 1
+k8s.io.api.resource.v1beta2.CounterSet 2
+k8s.io.api.resource.v1beta2.CounterSetConsumption 2
+k8s.io.api.resource.v1beta2.CounterValueFrom
+k8s.io.api.resource.v1beta2.Device 14 12 11 10 9 8 7 6 5 4 3 2
+k8s.io.api.resource.v1beta2.DeviceAllocationConfiguration 2
+k8s.io.api.resource.v1beta2.DeviceAllocationResult 2 1
+k8s.io.api.resource.v1beta2.DeviceAttribute 9 8 7 6 5 4 3 2
+k8s.io.api.resource.v1beta2.DeviceCapacity 2
+k8s.io.api.resource.v1beta2.DeviceClaim 3 2 1
+k8s.io.api.resource.v1beta2.DeviceClaimConfiguration 1
+k8s.io.api.resource.v1beta2.DeviceClass
+k8s.io.api.resource.v1beta2.DeviceClassConfiguration
+k8s.io.api.resource.v1beta2.DeviceClassList 2
+k8s.io.api.resource.v1beta2.DeviceClassSpec 5 4 2 1
+k8s.io.api.resource.v1beta2.DeviceConfiguration 1
+k8s.io.api.resource.v1beta2.DeviceConstraint 3 2 1
+k8s.io.api.resource.v1beta2.DeviceCounterConsumption 3 2
+k8s.io.api.resource.v1beta2.DeviceDerivedAttribute
+k8s.io.api.resource.v1beta2.DeviceRequest 3 2
+k8s.io.api.resource.v1beta2.DeviceRequestAllocationResult 12 11 10 9 8 7 6 5
+k8s.io.api.resource.v1beta2.DeviceSelector 1
+k8s.io.api.resource.v1beta2.DeviceSubRequest 8 7 6 3
+k8s.io.api.resource.v1beta2.DeviceTaint 4
+k8s.io.api.resource.v1beta2.DeviceTaintRule
+k8s.io.api.resource.v1beta2.DeviceTaintRuleList 2
+k8s.io.api.resource.v1beta2.DeviceTaintRuleSpec 1
+k8s.io.api.resource.v1beta2.DeviceTaintRuleStatus 1
+k8s.io.api.resource.v1beta2.DeviceTaintSelector 6 4 3 2
+k8s.io.api.resource.v1beta2.DeviceToleration 5
+k8s.io.api.resource.v1beta2.ExactDeviceRequest 8 7 6 5 2
+k8s.io.api.resource.v1beta2.ExtendedResourceRequest 1
+k8s.io.api.resource.v1beta2.NetworkDeviceData 2
+k8s.io.api.resource.v1beta2.NodeAllocatableMapping 3 2 1
+k8s.io.api.resource.v1beta2.NodeAllocatableOverhead 2 1
+k8s.io.api.resource.v1beta2.NodeAllocatableResource 4 3
+k8s.io.api.resource.v1beta2.OpaqueDeviceConfiguration
+k8s.io.api.resource.v1beta2.ResourceClaim
+k8s.io.api.resource.v1beta2.ResourceClaimConsumerReference
+k8s.io.api.resource.v1beta2.ResourceClaimList 2
+k8s.io.api.resource.v1beta2.ResourceClaimSpec
+k8s.io.api.resource.v1beta2.ResourceClaimStatus 4 2 1
+k8s.io.api.resource.v1beta2.ResourceClaimTemplate
+k8s.io.api.resource.v1beta2.ResourceClaimTemplateList 2
+k8s.io.api.resource.v1beta2.ResourceClaimTemplateSpec
+k8s.io.api.resource.v1beta2.ResourcePool
+k8s.io.api.resource.v1beta2.ResourceSlice
+k8s.io.api.resource.v1beta2.ResourceSliceList 2
+k8s.io.api.resource.v1beta2.ResourceSliceSpec 10 9 8 7 6 5 4 3
+k8s.io.api.scheduling.v1.PriorityClass 5
+k8s.io.api.scheduling.v1.PriorityClassList 2
+k8s.io.api.scheduling.v1.WorkloadCompositePodGroupAllDisruptionMode
+k8s.io.api.scheduling.v1.WorkloadCompositePodGroupBasicSchedulingPolicy
+k8s.io.api.scheduling.v1.WorkloadCompositePodGroupDisruptionMode 2 1
+k8s.io.api.scheduling.v1.WorkloadCompositePodGroupGangSchedulingPolicy 1
+k8s.io.api.scheduling.v1.WorkloadCompositePodGroupSchedulingConstraints 1
+k8s.io.api.scheduling.v1.WorkloadCompositePodGroupSchedulingPolicy 2 1
+k8s.io.api.scheduling.v1.WorkloadCompositePodGroupSingleDisruptionMode
+k8s.io.api.scheduling.v1.WorkloadPodGroupAllDisruptionMode
+k8s.io.api.scheduling.v1.WorkloadPodGroupBasicSchedulingPolicy
+k8s.io.api.scheduling.v1.WorkloadPodGroupDisruptionMode 2 1
+k8s.io.api.scheduling.v1.WorkloadPodGroupGangSchedulingPolicy 1
+k8s.io.api.scheduling.v1.WorkloadPodGroupResourceClaim 3 2
+k8s.io.api.scheduling.v1.WorkloadPodGroupSchedulingConstraints 1
+k8s.io.api.scheduling.v1.WorkloadPodGroupSchedulingPolicy 2 1
+k8s.io.api.scheduling.v1.WorkloadPodGroupSingleDisruptionMode
+k8s.io.api.scheduling.v1.WorkloadTopologyConstraint
+k8s.io.api.scheduling.v1alpha3.AllCompositeDisruptionMode
+k8s.io.api.scheduling.v1alpha3.AllDisruptionMode
+k8s.io.api.scheduling.v1alpha3.BasicSchedulingPolicy
+k8s.io.api.scheduling.v1alpha3.CompositeBasicSchedulingPolicy
+k8s.io.api.scheduling.v1alpha3.CompositeDisruptionMode 2 1
+k8s.io.api.scheduling.v1alpha3.CompositeGangSchedulingPolicy
+k8s.io.api.scheduling.v1alpha3.CompositePodGroup
+k8s.io.api.scheduling.v1alpha3.CompositePodGroupList 2
+k8s.io.api.scheduling.v1alpha3.CompositePodGroupSchedulingConstraints 1
+k8s.io.api.scheduling.v1alpha3.CompositePodGroupSchedulingPolicy 2 1
+k8s.io.api.scheduling.v1alpha3.CompositePodGroupSpec 8 7 5 4 2 1
+k8s.io.api.scheduling.v1alpha3.CompositePodGroupStatus 1
+k8s.io.api.scheduling.v1alpha3.CompositePodGroupTemplate 9 8 7 6 4 3
+k8s.io.api.scheduling.v1alpha3.DisruptionMode 2 1
+k8s.io.api.scheduling.v1alpha3.GangSchedulingPolicy
+k8s.io.api.scheduling.v1alpha3.PodGroup
+k8s.io.api.scheduling.v1alpha3.PodGroupList 2
+k8s.io.api.scheduling.v1alpha3.PodGroupResourceClaim 3 2
+k8s.io.api.scheduling.v1alpha3.PodGroupResourceClaimStatus 2
+k8s.io.api.scheduling.v1alpha3.PodGroupSchedulingConstraints 1
+k8s.io.api.scheduling.v1alpha3.PodGroupSchedulingPolicy 2 1
+k8s.io.api.scheduling.v1alpha3.PodGroupSpec 9 8 6 5 4 2 1
+k8s.io.api.scheduling.v1alpha3.PodGroupStatus 2 1
+k8s.io.api.scheduling.v1alpha3.PodGroupTemplate 8 7 5 4 3
+k8s.io.api.scheduling.v1alpha3.SingleCompositeDisruptionMode
+k8s.io.api.scheduling.v1alpha3.SingleDisruptionMode
+k8s.io.api.scheduling.v1alpha3.TopologyConstraint
+k8s.io.api.scheduling.v1alpha3.TypedLocalObjectReference
+k8s.io.api.scheduling.v1alpha3.Workload
+k8s.io.api.scheduling.v1alpha3.WorkloadList 2
+k8s.io.api.scheduling.v1alpha3.WorkloadReference
+k8s.io.api.scheduling.v1alpha3.WorkloadSpec 3 2 1
+k8s.io.api.scheduling.v1beta1.AllCompositeDisruptionMode
+k8s.io.api.scheduling.v1beta1.AllDisruptionMode
+k8s.io.api.scheduling.v1beta1.BasicSchedulingPolicy
+k8s.io.api.scheduling.v1beta1.CompositeBasicSchedulingPolicy
+k8s.io.api.scheduling.v1beta1.CompositeDisruptionMode 2 1
+k8s.io.api.scheduling.v1beta1.CompositeGangSchedulingPolicy
+k8s.io.api.scheduling.v1beta1.CompositePodGroup
+k8s.io.api.scheduling.v1beta1.CompositePodGroupList 2
+k8s.io.api.scheduling.v1beta1.CompositePodGroupSchedulingConstraints 1
+k8s.io.api.scheduling.v1beta1.CompositePodGroupSchedulingPolicy 2 1
+k8s.io.api.scheduling.v1beta1.CompositePodGroupSpec 8 7 5 4 2 1
+k8s.io.api.scheduling.v1beta1.CompositePodGroupStatus 1
+k8s.io.api.scheduling.v1beta1.CompositePodGroupTemplate 9 8 7 6 4 3
+k8s.io.api.scheduling.v1beta1.DisruptionMode 2 1
+k8s.io.api.scheduling.v1beta1.GangSchedulingPolicy
+k8s.io.api.scheduling.v1beta1.PodGroup
+k8s.io.api.scheduling.v1beta1.PodGroupList 2
+k8s.io.api.scheduling.v1beta1.PodGroupResourceClaim 3 2
+k8s.io.api.scheduling.v1beta1.PodGroupResourceClaimStatus 2
+k8s.io.api.scheduling.v1beta1.PodGroupSchedulingConstraints 1
+k8s.io.api.scheduling.v1beta1.PodGroupSchedulingPolicy 2 1
+k8s.io.api.scheduling.v1beta1.PodGroupSpec 9 8 6 5 4 2 1
+k8s.io.api.scheduling.v1beta1.PodGroupStatus 2 1
+k8s.io.api.scheduling.v1beta1.PodGroupTemplate 8 7 5 4 3
+k8s.io.api.scheduling.v1beta1.PriorityClass 5
+k8s.io.api.scheduling.v1beta1.PriorityClassList 2
+k8s.io.api.scheduling.v1beta1.SingleCompositeDisruptionMode
+k8s.io.api.scheduling.v1beta1.SingleDisruptionMode
+k8s.io.api.scheduling.v1beta1.TopologyConstraint
+k8s.io.api.scheduling.v1beta1.TypedLocalObjectReference
+k8s.io.api.scheduling.v1beta1.Workload
+k8s.io.api.scheduling.v1beta1.WorkloadList 2
+k8s.io.api.scheduling.v1beta1.WorkloadReference
+k8s.io.api.scheduling.v1beta1.WorkloadSpec 3 2 1
+k8s.io.api.storage.v1.CSIDriver
+k8s.io.api.storage.v1.CSIDriverList 2
+k8s.io.api.storage.v1.CSIDriverSpec 11 10 9 8 7 6 5 4 3 2 1
+k8s.io.api.storage.v1.CSINode
+k8s.io.api.storage.v1.CSINodeDriver 4 3
+k8s.io.api.storage.v1.CSINodeDriverRegistration
+k8s.io.api.storage.v1.CSINodeList 2
+k8s.io.api.storage.v1.CSINodeSpec 2 1
+k8s.io.api.storage.v1.CSINodeStatus 1
+k8s.io.api.storage.v1.CSIStorageCapacity 5 4 2
+k8s.io.api.storage.v1.CSIStorageCapacityList 2
+k8s.io.api.storage.v1.StorageClass 8 7 6 5 4 3
+k8s.io.api.storage.v1.StorageClassList 2
+k8s.io.api.storage.v1.StorageHealth 2
+k8s.io.api.storage.v1.StorageHealthCondition 5 4
+k8s.io.api.storage.v1.TokenRequest 2
+k8s.io.api.storage.v1.VolumeAttachment
+k8s.io.api.storage.v1.VolumeAttachmentList 2
+k8s.io.api.storage.v1.VolumeAttachmentSource 2 1
+k8s.io.api.storage.v1.VolumeAttachmentSpec
+k8s.io.api.storage.v1.VolumeAttachmentStatus 4 3 2
+k8s.io.api.storage.v1.VolumeAttributesClass 3
+k8s.io.api.storage.v1.VolumeAttributesClassList 2
+k8s.io.api.storage.v1.VolumeError 3
+k8s.io.api.storage.v1.VolumeNodeResources 1
+k8s.io.api.storage.v1alpha1.CSIStorageCapacity 5 4 2
+k8s.io.api.storage.v1alpha1.CSIStorageCapacityList 2
+k8s.io.api.storage.v1alpha1.VolumeAttachment
+k8s.io.api.storage.v1alpha1.VolumeAttachmentList 2
+k8s.io.api.storage.v1alpha1.VolumeAttachmentSource 2 1
+k8s.io.api.storage.v1alpha1.VolumeAttachmentSpec
+k8s.io.api.storage.v1alpha1.VolumeAttachmentStatus 4 3 2
+k8s.io.api.storage.v1alpha1.VolumeAttributesClass 3
+k8s.io.api.storage.v1alpha1.VolumeAttributesClassList 2
+k8s.io.api.storage.v1alpha1.VolumeError 3
+k8s.io.api.storage.v1beta1.CSIDriver
+k8s.io.api.storage.v1beta1.CSIDriverList 2
+k8s.io.api.storage.v1beta1.CSIDriverSpec 11 10 9 8 7 6 5 4 3 2 1
+k8s.io.api.storage.v1beta1.CSINode
+k8s.io.api.storage.v1beta1.CSINodeDriver 4 3
+k8s.io.api.storage.v1beta1.CSINodeDriverRegistration
+k8s.io.api.storage.v1beta1.CSINodeList 2
+k8s.io.api.storage.v1beta1.CSINodeSpec 2 1
+k8s.io.api.storage.v1beta1.CSINodeStatus 1
+k8s.io.api.storage.v1beta1.CSIStorageCapacity 5 4 2
+k8s.io.api.storage.v1beta1.CSIStorageCapacityList 2
+k8s.io.api.storage.v1beta1.StorageClass 8 7 6 5 4 3
+k8s.io.api.storage.v1beta1.StorageClassList 2
+k8s.io.api.storage.v1beta1.StorageHealth 2
+k8s.io.api.storage.v1beta1.StorageHealthCondition 5 4
+k8s.io.api.storage.v1beta1.TokenRequest 2
+k8s.io.api.storage.v1beta1.VolumeAttachment
+k8s.io.api.storage.v1beta1.VolumeAttachmentList 2
+k8s.io.api.storage.v1beta1.VolumeAttachmentSource 2 1
+k8s.io.api.storage.v1beta1.VolumeAttachmentSpec
+k8s.io.api.storage.v1beta1.VolumeAttachmentStatus 4 3 2
+k8s.io.api.storage.v1beta1.VolumeAttributesClass 3
+k8s.io.api.storage.v1beta1.VolumeAttributesClassList 2
+k8s.io.api.storage.v1beta1.VolumeError 3
+k8s.io.api.storage.v1beta1.VolumeNodeResources 1
+k8s.io.api.storagemigration.v1.StorageVersionMigration
+k8s.io.api.storagemigration.v1.StorageVersionMigrationList 2
+k8s.io.api.storagemigration.v1.StorageVersionMigrationSpec
+k8s.io.api.storagemigration.v1.StorageVersionMigrationStatus 1
+k8s.io.api.storagemigration.v1beta1.StorageVersionMigration
+k8s.io.api.storagemigration.v1beta1.StorageVersionMigrationList 2
+k8s.io.api.storagemigration.v1beta1.StorageVersionMigrationSpec
+k8s.io.api.storagemigration.v1beta1.StorageVersionMigrationStatus 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.ConversionRequest 3
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.ConversionResponse 2
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.ConversionReview 2 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.CustomResourceColumnDefinition
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.CustomResourceConversion 2
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.CustomResourceDefinition
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.CustomResourceDefinitionCondition
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.CustomResourceDefinitionList 2
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.CustomResourceDefinitionNames 6 3
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.CustomResourceDefinitionSpec 9 7
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.CustomResourceDefinitionStatus 3 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.CustomResourceDefinitionVersion 9 8 6 5 4
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.CustomResourceSubresourceScale 3
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.CustomResourceSubresourceStatus
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.CustomResourceSubresources 2 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.CustomResourceValidation 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.ExternalDocumentation
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.JSON 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.JSONSchemaProps 44 43 42 41 38 36 35 34 33 32 31 30 29 28 27 26 25 24 23 22 21 20 19 17 16 14 13 11 9 8 3
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.JSONSchemaPropsOrArray 2 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.JSONSchemaPropsOrBool 2
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.JSONSchemaPropsOrStringArray 2 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.SelectableField
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.ServiceReference 4 3
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.ValidationRule 6 4
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.WebhookClientConfig 3 2 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1.WebhookConversion 3 2
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.ConversionRequest 3
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.ConversionResponse 2
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.ConversionReview 2 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.CustomResourceColumnDefinition
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.CustomResourceConversion 3 2
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.CustomResourceDefinition
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.CustomResourceDefinitionCondition
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.CustomResourceDefinitionList 2
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.CustomResourceDefinitionNames 6 3
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.CustomResourceDefinitionSpec 11 10 9 8 7 6 5
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.CustomResourceDefinitionStatus 3 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.CustomResourceDefinitionVersion 9 8 6 5 4
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.CustomResourceSubresourceScale 3
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.CustomResourceSubresourceStatus
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.CustomResourceSubresources 2 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.CustomResourceValidation 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.ExternalDocumentation
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.JSON 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.JSONSchemaProps 44 43 42 41 38 36 35 34 33 32 31 30 29 28 27 26 25 24 23 22 21 20 19 17 16 14 13 11 9 8 3
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.JSONSchemaPropsOrArray 2 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.JSONSchemaPropsOrBool 2
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.JSONSchemaPropsOrStringArray 2 1
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.SelectableField
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.ServiceReference 4 3
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.ValidationRule 6 4
+k8s.io.apiextensions_api.pkg.apis.apiextensions.v1beta1.WebhookClientConfig 3 2 1
+k8s.io.apimachinery.pkg.apis.meta.v1.APIGroup 4 2
+k8s.io.apimachinery.pkg.apis.meta.v1.APIGroupList 1
+k8s.io.apimachinery.pkg.apis.meta.v1.APIResource 7 5 4
+k8s.io.apimachinery.pkg.apis.meta.v1.APIResourceList 2
+k8s.io.apimachinery.pkg.apis.meta.v1.APIVersions 2 1
+k8s.io.apimachinery.pkg.apis.meta.v1.ApplyOptions 1
+k8s.io.apimachinery.pkg.apis.meta.v1.Condition
+k8s.io.apimachinery.pkg.apis.meta.v1.CreateOptions 1
+k8s.io.apimachinery.pkg.apis.meta.v1.DeleteOptions 6 5 4 3 2 1
+k8s.io.apimachinery.pkg.apis.meta.v1.Duration
+k8s.io.apimachinery.pkg.apis.meta.v1.FieldSelectorRequirement 3
+k8s.io.apimachinery.pkg.apis.meta.v1.GetOptions
+k8s.io.apimachinery.pkg.apis.meta.v1.GroupKind
+k8s.io.apimachinery.pkg.apis.meta.v1.GroupResource
+k8s.io.apimachinery.pkg.apis.meta.v1.GroupVersion
+k8s.io.apimachinery.pkg.apis.meta.v1.GroupVersionForDiscovery
+k8s.io.apimachinery.pkg.apis.meta.v1.GroupVersionKind
+k8s.io.apimachinery.pkg.apis.meta.v1.GroupVersionResource
+k8s.io.apimachinery.pkg.apis.meta.v1.LabelSelector 2 1
+k8s.io.apimachinery.pkg.apis.meta.v1.LabelSelectorRequirement 3
+k8s.io.apimachinery.pkg.apis.meta.v1.List 2
+k8s.io.apimachinery.pkg.apis.meta.v1.ListMeta 5 4
+k8s.io.apimachinery.pkg.apis.meta.v1.ListOptions 11 5
+k8s.io.apimachinery.pkg.apis.meta.v1.ManagedFieldsEntry 7 4
+k8s.io.apimachinery.pkg.apis.meta.v1.ObjectMeta 17 14 13 12 11 10 9
+k8s.io.apimachinery.pkg.apis.meta.v1.OwnerReference 7 6
+k8s.io.apimachinery.pkg.apis.meta.v1.PartialObjectMetadata
+k8s.io.apimachinery.pkg.apis.meta.v1.PartialObjectMetadataList 2
+k8s.io.apimachinery.pkg.apis.meta.v1.Patch
+k8s.io.apimachinery.pkg.apis.meta.v1.PatchOptions 2 1
+k8s.io.apimachinery.pkg.apis.meta.v1.Preconditions 2 1
+k8s.io.apimachinery.pkg.apis.meta.v1.RootPaths 1
+k8s.io.apimachinery.pkg.apis.meta.v1.ServerAddressByClientCIDR
+k8s.io.apimachinery.pkg.apis.meta.v1.ShardInfo
+k8s.io.apimachinery.pkg.apis.meta.v1.Status 5
+k8s.io.apimachinery.pkg.apis.meta.v1.StatusCause
+k8s.io.apimachinery.pkg.apis.meta.v1.StatusDetails 4
+k8s.io.apimachinery.pkg.apis.meta.v1.TableOptions
+k8s.io.apimachinery.pkg.apis.meta.v1.Timestamp
+k8s.io.apimachinery.pkg.apis.meta.v1.TypeMeta
+k8s.io.apimachinery.pkg.apis.meta.v1.UpdateOptions 1
+k8s.io.apimachinery.pkg.apis.meta.v1.Verbs
+k8s.io.apimachinery.pkg.apis.meta.v1.WatchEvent
+k8s.io.apimachinery.pkg.apis.meta.v1beta1.PartialObjectMetadataList 1
+k8s.io.apimachinery.pkg.apis.testapigroup.v1.Carp
+k8s.io.apimachinery.pkg.apis.testapigroup.v1.CarpCondition
+k8s.io.apimachinery.pkg.apis.testapigroup.v1.CarpInfo 4
+k8s.io.apimachinery.pkg.apis.testapigroup.v1.CarpList 2
+k8s.io.apimachinery.pkg.apis.testapigroup.v1.CarpSpec 7 5 4
+k8s.io.apimachinery.pkg.apis.testapigroup.v1.CarpStatus 8 7 2
+k8s.io.apimachinery.pkg.runtime.RawExtension 1
+k8s.io.apimachinery.pkg.runtime.TypeMeta
+k8s.io.apimachinery.pkg.runtime.Unknown 2
+k8s.io.apimachinery.pkg.util.intstr.IntOrString
+k8s.io.kube_aggregator.pkg.apis.apiregistration.v1.APIService
+k8s.io.kube_aggregator.pkg.apis.apiregistration.v1.APIServiceCondition
+k8s.io.kube_aggregator.pkg.apis.apiregistration.v1.APIServiceList 2
+k8s.io.kube_aggregator.pkg.apis.apiregistration.v1.APIServiceSpec 5 1
+k8s.io.kube_aggregator.pkg.apis.apiregistration.v1.APIServiceStatus 1
+k8s.io.kube_aggregator.pkg.apis.apiregistration.v1.ServiceReference 3
+k8s.io.kube_aggregator.pkg.apis.apiregistration.v1beta1.APIService
+k8s.io.kube_aggregator.pkg.apis.apiregistration.v1beta1.APIServiceCondition
+k8s.io.kube_aggregator.pkg.apis.apiregistration.v1beta1.APIServiceList 2
+k8s.io.kube_aggregator.pkg.apis.apiregistration.v1beta1.APIServiceSpec 5 1
+k8s.io.kube_aggregator.pkg.apis.apiregistration.v1beta1.APIServiceStatus 1
+k8s.io.kube_aggregator.pkg.apis.apiregistration.v1beta1.ServiceReference 3

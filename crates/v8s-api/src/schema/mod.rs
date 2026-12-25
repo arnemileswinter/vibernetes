@@ -307,6 +307,9 @@ pub struct Proto<'a> {
     pub ty: ProtoType,
     /// The list is not a repeated field but a message `{repeated items = 1}`.
     pub wrapped: bool,
+    /// Omitted when unset. A field that is not optional is written even when
+    /// it is zero or absent in JSON.
+    pub optional: bool,
 }
 
 /// A declared field of a struct.
@@ -362,6 +365,7 @@ impl<'a> Field<'a> {
             path: &self.f.proto_path[..len],
             ty: self.f.proto,
             wrapped: self.flag(field_flags::PROTO_WRAPPED),
+            optional: self.flag(field_flags::PROTO_OPTIONAL),
         })
     }
 

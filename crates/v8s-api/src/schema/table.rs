@@ -171,6 +171,9 @@ pub(crate) mod field_flags {
     pub(crate) const PATCH_RETAIN_KEYS: u8 = 1 << 3;
     /// In protobuf the list is wrapped in a message `{items = 1}`.
     pub(crate) const PROTO_WRAPPED: u8 = 1 << 4;
+    /// The Go field is a pointer, slice or map: protobuf omits it when unset.
+    /// Every other field is written even when it is zero.
+    pub(crate) const PROTO_OPTIONAL: u8 = 1 << 5;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

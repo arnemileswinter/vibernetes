@@ -507,7 +507,8 @@ mod tests {
             Proto {
                 path: &[2],
                 ty: ProtoType::Message,
-                wrapped: false
+                wrapped: false,
+                optional: false,
             }
         );
         let spec = pod.child("spec").unwrap();
@@ -544,7 +545,8 @@ mod tests {
             Proto {
                 path: &[4],
                 ty: ProtoType::String,
-                wrapped: true
+                wrapped: true,
+                optional: true,
             }
         );
         assert_eq!(
@@ -552,9 +554,16 @@ mod tests {
             Proto {
                 path: &[3],
                 ty: ProtoType::String,
-                wrapped: false
+                wrapped: false,
+                optional: true,
             }
         );
         assert_eq!(proto(kind("", "v1", "Secret"), "data").ty, ProtoType::Bytes);
+
+        // Pointers are optional, values are not.
+        assert!(proto(spec, "hostUsers").optional);
+        assert!(!proto(spec, "hostNetwork").optional);
+        assert!(proto(spec, "securityContext").optional);
+        assert!(!proto(pod, "status").optional);
     }
 }

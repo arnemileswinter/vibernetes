@@ -37,9 +37,18 @@ const NO_PROTO: [&str; 5] = [
     "io.k8s.apimachinery.pkg.apis.meta.v1.TableRowCondition",
 ];
 
+/// Messages whose Go marshaller is written by hand; each is a special kind.
+const HAND_WRITTEN: [&str; 5] = [
+    "k8s.io.apimachinery.pkg.api.resource.Quantity",
+    "k8s.io.apimachinery.pkg.api.resource.QuantityValue",
+    "k8s.io.apimachinery.pkg.apis.meta.v1.FieldsV1",
+    "k8s.io.apimachinery.pkg.apis.meta.v1.MicroTime",
+    "k8s.io.apimachinery.pkg.apis.meta.v1.Time",
+];
+
 fn main() -> Result<(), Error> {
     let vendor = Path::new(&env::var("CARGO_MANIFEST_DIR")?).join(VENDOR);
-    for input in ["openapi-v3", "proto", "discovery"] {
+    for input in ["openapi-v3", "proto", "proto-optional.txt", "discovery"] {
         println!("cargo:rerun-if-changed={}", vendor.join(input).display());
     }
     for input in [
@@ -56,11 +65,12 @@ fn main() -> Result<(), Error> {
     for name in definitions.keys() {
         builder.definition(name)?;
     }
-    attach_proto(
-        &mut builder,
-        &definitions,
-        &read_proto(&vendor.join("proto"))?,
+    let mut messages = read_proto(&vendor.join("proto"))?;
+    mark_optional(
+        &mut messages,
+        &fs::read_to_string(vendor.join("proto-optional.txt"))?,
     )?;
+    attach_proto(&mut builder, &definitions, &messages)?;
     let registry = Registry::read(&mut builder, &kinds, &vendor.join("discovery"))?;
 
     let mut out = String::new();
@@ -156,6 +166,8 @@ struct ProtoField {
     repeated: bool,
     /// Element or map value type; messages by full name.
     ty: String,
+    /// Written only when set.
+    optional: bool,
 }
 
 /// Messages by full name (`k8s.io.api.core.v1.Pod`).
@@ -210,8 +222,34 @@ fn parse_proto(text: &str, messages: &mut Messages) -> Result<(), Error> {
                 tag: tag.parse()?,
                 repeated,
                 ty,
+                optional: false,
             });
         }
+    }
+    Ok(())
+}
+
+/// Applies the list of fields the Go marshallers write only when set, given
+/// as lines of a message name followed by field numbers.
+fn mark_optional(messages: &mut Messages, list: &str) -> Result<(), Error> {
+    let mut listed = HAND_WRITTEN.len();
+    for line in list.lines() {
+        let mut words = line.split(' ');
+        let Some(fields) = words.next().and_then(|name| messages.get_mut(name)) else {
+            continue;
+        };
+        listed += 1;
+        for tag in words {
+            let tag: u8 = tag.parse()?;
+            fields
+                .iter_mut()
+                .find(|f| f.tag == tag)
+                .ok_or_else(|| format!("{line}: no field {tag}"))?
+                .optional = true;
+        }
+    }
+    if listed != messages.len() || HAND_WRITTEN.iter().any(|m| !messages.contains_key(*m)) {
+        return Err("the optional-field list does not cover every protobuf message".into());
     }
     Ok(())
 }
@@ -268,12 +306,16 @@ fn attach_proto(
             if wrapped {
                 target.flags |= field_flags::PROTO_WRAPPED;
             }
+            if field.optional {
+                target.flags |= field_flags::PROTO_OPTIONAL;
+            }
         }
     }
     Ok(())
 }
 
 /// Finds the protobuf field for a JSON field: by name, else inside a field that JSON inlines into the parent.
+/// An inlined message is embedded by value, so it is never optional.
 fn proto_path<'m>(
     messages: &'m Messages,
     message: &str,
@@ -286,7 +328,7 @@ fn proto_path<'m>(
     }
     fields
         .iter()
-        .filter(|inline| !siblings.iter().any(|s| same_name(&inline.name, s)))
+        .filter(|inline| !inline.optional && !siblings.iter().any(|s| same_name(&inline.name, s)))
         .find_map(|inline| {
             let ([first, second, third], field) = proto_path(messages, &inline.ty, json_name, &[])?;
             (third == 0).then_some(([inline.tag, first, second], field))

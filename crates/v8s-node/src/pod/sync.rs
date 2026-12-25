@@ -1117,7 +1117,8 @@ impl<R: Runtime> Syncer<R> {
         status: &RuntimePod,
         actions: &mut PodActions,
     ) -> resize::Plan {
-        let resize = resize::plan(pod, status, &self.allocations, self.config.pod_pids_limit);
+        let mut resize = resize::plan(pod, status, &self.allocations, self.config.pod_pids_limit);
+        resize.volumes = self.volumes.memory_volume_resizes(pod);
         let generation = self.allocations.generation(pod).unwrap_or(0);
         let object = pod_reference(pod, None);
         if resize.is_empty() {

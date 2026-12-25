@@ -122,17 +122,22 @@ fn amount(list: Option<&BTreeMap<String, ApiQuantity>>, name: &str) -> i64 {
 }
 
 /// The huge page resources the pod names, each a `hugepages-<size>`.
-fn hugepage_names(spec: &PodSpec) -> Vec<&str> {
+fn hugepage_names(pod: &Pod) -> Vec<String> {
+    let Some(spec) = pod.spec.as_ref() else {
+        return Vec::new();
+    };
     let pod_level = spec.resources.as_ref().and_then(|r| r.requests.as_ref());
-    let mut names: Vec<&str> = spec
+    let extra = super::extra_resources::of_pod(pod).map(|extra| extra.requests);
+    let mut names: Vec<String> = spec
         .containers
         .iter()
         .chain(spec.init_containers.iter().flatten())
         .filter_map(|c| c.resources.as_ref()?.requests.as_ref())
         .chain(pod_level)
+        .chain(extra.as_ref())
         .flat_map(BTreeMap::keys)
-        .map(String::as_str)
         .filter(|name| name.starts_with(HUGEPAGES_PREFIX))
+        .cloned()
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -140,8 +145,11 @@ fn hugepage_names(spec: &PodSpec) -> Vec<&str> {
 }
 
 /// What the pod asks of the node in bytes of the huge pages `name`, by the rule of
-/// [`pod_requests`].
-fn hugepage_request(spec: &PodSpec, name: &str) -> i64 {
+/// [`pod_requests`]: what its devices map of them counts as asked for.
+fn hugepage_request(pod: &Pod, name: &str) -> i64 {
+    let Some(spec) = pod.spec.as_ref() else {
+        return 0;
+    };
     let own = |c: &Container| amount(c.resources.as_ref().and_then(|r| r.requests.as_ref()), name);
     let pod_level = spec.resources.as_ref().and_then(|r| r.requests.as_ref());
     if pod_level.is_some_and(|l| l.contains_key(name)) {
@@ -156,29 +164,28 @@ fn hugepage_request(spec: &PodSpec, name: &str) -> i64 {
             peak = peak.max(sidecars.saturating_add(own(container)));
         }
     }
+    let extra = super::extra_resources::of_pod(pod)
+        .map_or(0, |extra| amount(Some(&extra.requests), name));
     spec.containers
         .iter()
         .map(own)
         .fold(sidecars, i64::saturating_add)
         .max(peak)
+        .saturating_add(extra)
 }
 
 /// Whether the node has the huge pages the pod asks for, next to those of `others`.
 /// The node offers what its status says is allocatable; a size it does not list is
 /// one it has none of.
 fn fits_hugepages(pod: &Pod, others: &[&Pod], node: &Node) -> Result<(), Rejection> {
-    let Some(spec) = pod.spec.as_ref() else {
-        return Ok(());
-    };
     let allocatable = node.status.as_ref().and_then(|s| s.allocatable.as_ref());
-    for name in hugepage_names(spec) {
-        let requested = hugepage_request(spec, name);
+    for name in &hugepage_names(pod) {
+        let requested = hugepage_request(pod, name);
         if requested <= 0 {
             continue;
         }
         let used = others
             .iter()
-            .filter_map(|other| other.spec.as_ref())
             .map(|other| hugepage_request(other, name))
             .fold(0, i64::saturating_add);
         let capacity = amount(allocatable, name);

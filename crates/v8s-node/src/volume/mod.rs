@@ -31,6 +31,7 @@ use k8s_openapi::api::core::v1::{
 use serde_json::{Value, json};
 use v8s_api::client::{Client, WriteOptions};
 use v8s_api::ident::ResourceScope;
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity as ApiQuantity;
 use v8s_api::quantity::Quantity;
 
 use self::atomic_writer::{AtomicWriter, FileProjection};
@@ -150,6 +151,26 @@ pub(crate) struct VolumeManager {
     tokens: Mutex<HashMap<(String, String, String, i64), Token>>,
     trust_bundles: TrustBundles,
     pod_certificates: PodCertificates,
+}
+
+/// A mounted memory-backed emptyDir and the size it is to get.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MemoryVolumeResize {
+    pub name: String,
+    path: PathBuf,
+    current: u64,
+    desired: u64,
+}
+
+impl MemoryVolumeResize {
+    pub(crate) fn shrinks(&self) -> bool {
+        self.desired < self.current
+    }
+
+    /// The kernel refuses a size below what the volume holds.
+    pub(crate) fn apply(&self) -> std::io::Result<()> {
+        sys::resize_tmpfs(&self.path, self.desired)
+    }
 }
 
 /// A tmpfs rounds its size to whole pages; sizes this close are the same size.
@@ -630,6 +651,55 @@ impl VolumeManager {
         Ok(Some(("kubernetes.io~projected", payload, refresh)))
     }
 
+    fn memory_volume_size(&self, pod: &Pod, size_limit: Option<&ApiQuantity>) -> u64 {
+        let size_limit = size_limit
+            .and_then(|q| q.0.parse::<Quantity>().ok())
+            .and_then(|q| u64::try_from(q.value()).ok());
+        let pod_limit = pod_cgroup(pod, None)
+            .memory_max
+            .and_then(|limit| u64::try_from(limit).ok());
+        memory_volume_size(self.allocatable.memory_bytes, pod_limit, size_limit)
+    }
+
+    /// The mounted memory-backed emptyDirs of the pod that do not have the size the pod
+    /// is granted: a volume follows its limit and the memory limit of its pod.
+    pub(crate) fn memory_volume_resizes(&self, pod: &Pod) -> Vec<MemoryVolumeResize> {
+        if !sys::is_root() {
+            return Vec::new();
+        }
+        let uid = pod.metadata.uid.as_deref().unwrap_or_default();
+        let dir = pod_dir(&self.root_dir, uid)
+            .join("volumes")
+            .join("kubernetes.io~empty-dir");
+        let mut resizes = Vec::new();
+        for volume in pod.spec.iter().flat_map(|s| s.volumes.iter().flatten()) {
+            let Some(source) = volume
+                .empty_dir
+                .as_ref()
+                .filter(|source| source.medium.as_deref() == Some("Memory"))
+            else {
+                continue;
+            };
+            let path = dir.join(&volume.name);
+            if !sys::is_mount_point(&path).unwrap_or(false) {
+                continue;
+            }
+            let Ok(current) = sys::filesystem_capacity(&path) else {
+                continue;
+            };
+            let desired = self.memory_volume_size(pod, source.size_limit.as_ref());
+            if current.abs_diff(desired) >= TMPFS_SIZE_SLACK {
+                resizes.push(MemoryVolumeResize {
+                    name: volume.name.clone(),
+                    path,
+                    current,
+                    desired,
+                });
+            }
+        }
+        resizes
+    }
+
     /// Makes every volume of the pod ready, and current where its content comes from
     /// the API.
     pub(crate) async fn set_up(&self, pod: &Pod) -> Result<PodVolumes, (String, VolumeError)> {
@@ -725,36 +795,11 @@ impl VolumeManager {
             let unmounted = in_memory
                 && path.is_dir()
                 && !sys::is_mount_point(&path).map_err(io_error("inspecting emptyDir"))?;
-            let memory_size = || {
-                let size_limit = source
-                    .size_limit
-                    .as_ref()
-                    .and_then(|q| q.0.parse::<Quantity>().ok())
-                    .and_then(|q| u64::try_from(q.value()).ok());
-                let pod_limit = pod_cgroup(pod, None)
-                    .memory_max
-                    .and_then(|limit| u64::try_from(limit).ok());
-                memory_volume_size(self.allocatable.memory_bytes, pod_limit, size_limit)
-            };
-            if in_memory && path.is_dir() && !unmounted {
-                // The volume follows its limit and the memory limit of its pod when they
-                // change. One that holds more than it now may stays as it is until it
-                // holds less.
-                let size = memory_size();
-                let differs = sys::filesystem_capacity(&path)
-                    .is_ok_and(|current| current.abs_diff(size) >= TMPFS_SIZE_SLACK);
-                if differs && let Err(error) = sys::resize_tmpfs(&path, size) {
-                    tracing::warn!(
-                        %error, volume = %volume.name, size,
-                        "memory-backed emptyDir not resized"
-                    );
-                }
-            }
             if !path.is_dir() || unmounted {
                 std::fs::create_dir_all(&path).map_err(io_error("creating emptyDir"))?;
                 if in_memory {
-                    sys::mount_tmpfs(&path, Some(memory_size()))
-                        .map_err(io_error("mounting tmpfs"))?;
+                    let size = self.memory_volume_size(pod, source.size_limit.as_ref());
+                    sys::mount_tmpfs(&path, Some(size)).map_err(io_error("mounting tmpfs"))?;
                 }
                 std::fs::set_permissions(&path, PermissionsExt::from_mode(0o777))
                     .map_err(io_error("opening emptyDir to all users"))?;

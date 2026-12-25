@@ -14,6 +14,7 @@ use super::resources::{
 };
 use super::runtime_pod::{RuntimePod, State, describe, uid};
 use super::sync::Syncer;
+use crate::volume::MemoryVolumeResize;
 use crate::cri::{ErrorKind, Runtime};
 
 const CPU: &str = "cpu";
@@ -36,6 +37,8 @@ pub(crate) struct Plan {
     cpu: Vec<ContainerUpdate>,
     /// What the pod's cgroup is set to and what it should be set to, when they differ.
     cgroup: Option<(PodCgroup, PodCgroup)>,
+    /// The memory-backed volumes that do not have their granted size.
+    pub volumes: Vec<MemoryVolumeResize>,
 }
 
 impl Plan {
@@ -44,7 +47,10 @@ impl Plan {
     }
 
     pub(crate) fn has_updates(&self) -> bool {
-        !self.memory.is_empty() || !self.cpu.is_empty() || self.cgroup.is_some()
+        !self.memory.is_empty()
+            || !self.cpu.is_empty()
+            || self.cgroup.is_some()
+            || !self.volumes.is_empty()
     }
 }
 
@@ -74,6 +80,41 @@ pub(crate) fn desired_amounts(pod: &Pod, container: &Container) -> Amounts {
         memory_request: amount(own, false, MEMORY).map_or(0, |q| q.value()),
         cpu_limit: limit(CPU, Quantity::milli_value),
         cpu_request: amount(own, false, CPU).map_or(0, |q| q.milli_value()),
+    }
+}
+
+/// Counts the changes the new spec of a pod asks of its memory-backed volumes.
+pub(crate) fn record_volume_requests(old: &Pod, new: &Pod) {
+    let memory_limits = |pod: &Pod| -> Vec<(String, Option<Quantity>)> {
+        pod.spec
+            .iter()
+            .flat_map(|spec| spec.volumes.iter().flatten())
+            .filter_map(|volume| {
+                let empty_dir = volume.empty_dir.as_ref()?;
+                (empty_dir.medium.as_deref() == Some("Memory")).then(|| {
+                    let limit = empty_dir.size_limit.as_ref();
+                    (volume.name.clone(), limit.and_then(|q| q.0.parse().ok()))
+                })
+            })
+            .collect()
+    };
+    let before = memory_limits(old);
+    for (name, new) in memory_limits(new) {
+        let Some((_, old)) = before.iter().find(|(before, _)| *before == name) else {
+            continue;
+        };
+        let set = |limit: &Option<Quantity>| limit.clone().filter(|limit| !limit.is_zero());
+        let operation = match (set(old), set(&new)) {
+            (None, None) => continue,
+            (Some(_), None) => "remove",
+            (None, Some(_)) => "add",
+            (Some(old), Some(new)) => match new.cmp(&old) {
+                std::cmp::Ordering::Less => "decrease",
+                std::cmp::Ordering::Greater => "increase",
+                std::cmp::Ordering::Equal => continue,
+            },
+        };
+        crate::metrics::volume_resize_requested("memory", operation);
     }
 }
 
@@ -394,6 +435,17 @@ pub(crate) async fn actuate<R: Runtime>(
     });
     let (mut memory, mut cpu) = (plan.memory.clone(), plan.cpu.clone());
     let unlimited = |limit: Option<i64>| limit.unwrap_or(i64::MAX);
+    // A volume gives memory back before the pod's limit shrinks and takes more only
+    // after it has grown.
+    let resize_volumes = |shrinking: bool| -> Result<(), String> {
+        for volume in plan.volumes.iter().filter(|v| v.shrinks() == shrinking) {
+            volume
+                .apply()
+                .map_err(|error| format!("failed to resize volume {}: {error}", volume.name))?;
+        }
+        Ok(())
+    };
+    resize_volumes(true)?;
     let mut actuation = Actuation {
         syncer,
         pod,
@@ -423,6 +475,7 @@ pub(crate) async fn actuate<R: Runtime>(
             actuation.set_pod(Part::MemoryLimit).await?;
         }
     }
+    resize_volumes(false)?;
 
     let quota = |cgroup: &PodCgroup| unlimited(cgroup.cpu_max.map(|(quota, _)| quota));
     let (was, will) = (quota(&actuation.current), quota(&actuation.desired));

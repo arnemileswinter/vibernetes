@@ -436,6 +436,11 @@ pub(crate) fn pod_request(pod: &Pod, resource: Resource) -> Quantity {
         if init_peak.cmp(&total) == Ordering::Greater {
             total = init_peak;
         }
+        let extra = crate::pod::extra_resources::of_pod(pod)
+            .and_then(|extra| extra.requests.get(name).and_then(parse));
+        if let Some(extra) = extra {
+            total.add(&extra);
+        }
     }
     let overhead = spec
         .overhead

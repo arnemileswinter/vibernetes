@@ -48,6 +48,13 @@ static RUNTIME_OPERATIONS: CounterVec<1> = CounterVec::new(
     OPERATIONS,
     (),
 );
+static VOLUME_REQUESTED_RESIZES: CounterVec<2> = CounterVec::new(
+    "kubelet_volume_requested_resizes_total",
+    "Number of requested resizes for volumes. Counts resize requests by medium and operation.",
+    ["medium", "operation"],
+    8,
+    (),
+);
 static RUNTIME_OPERATIONS_ERRORS: CounterVec<1> = CounterVec::new(
     "kubelet_runtime_operations_errors_total",
     "Cumulative number of runtime operation errors by operation type.",
@@ -142,6 +149,11 @@ pub(crate) async fn pod_worker<T>(sync: impl Future<Output = T>) -> T {
     result
 }
 
+/// Counts a change asked of a volume's size.
+pub(crate) fn volume_resize_requested(medium: &str, operation: &str) {
+    VOLUME_REQUESTED_RESIZES.with(&[medium, operation]).inc();
+}
+
 pub(super) fn write(node_name: &str, counts: Option<RuntimeCounts>, out: &mut Encoder) {
     out.family(
         "kubelet_node_name",
@@ -174,6 +186,7 @@ pub(super) fn write(node_name: &str, counts: Option<RuntimeCounts>, out: &mut En
     out.collect(&PLEG_RELIST_DURATION);
     out.collect(&PLEG_RELIST_INTERVAL);
     out.collect(&RUNTIME_OPERATIONS);
+    out.collect(&VOLUME_REQUESTED_RESIZES);
     out.collect(&RUNTIME_OPERATIONS_ERRORS);
     out.collect(&RUNTIME_OPERATIONS_DURATION);
     crate::supervision::collect(out);

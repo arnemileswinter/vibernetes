@@ -24,7 +24,7 @@ use k8s_openapi::api::core::v1::Pod;
 use v8s_api::client::BoxFuture;
 use v8s_metrics::{Collect, Encoder, Format};
 
-pub(crate) use self::kubelet::{pod_worker, relist, runtime_operation};
+pub(crate) use self::kubelet::{pod_worker, relist, runtime_operation, volume_resize_requested};
 pub(crate) use self::probes::{forget as probes_forget, probed};
 use self::summary::Summary;
 use crate::cri::{Runtime, v1};

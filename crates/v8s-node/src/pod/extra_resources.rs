@@ -17,6 +17,7 @@ use v8s_api::client::Object;
 use v8s_api::quantity::Quantity;
 
 const MEMORY: &str = "memory";
+const HUGEPAGES_PREFIX: &str = "hugepages-";
 
 #[derive(Deserialize)]
 struct WithExtra {
@@ -117,12 +118,25 @@ pub(crate) fn of_pod(pod: &Pod) -> Option<Extra> {
     entry(pod, "")
 }
 
+/// What the container of that name uses beyond its spec.
+pub(crate) fn of_container(pod: &Pod, container_name: &str) -> Option<Extra> {
+    entry(pod, container_name).filter(|_| !container_name.is_empty())
+}
+
 /// The container with what it uses beyond its spec: requests are added whatever the spec
 /// says, a limit only where the spec sets one, so that a container without a limit stays
-/// without.
+/// without. Huge pages are the exception, since without a limit a container may use
+/// none: there the entry is the limit, unless the pod as a whole has one.
 pub(crate) fn applied<'a>(pod: &Pod, container: &'a Container) -> Cow<'a, Container> {
-    let Some(extra) = entry(pod, &container.name).filter(|_| !container.name.is_empty()) else {
+    let Some(extra) = of_container(pod, &container.name) else {
         return Cow::Borrowed(container);
+    };
+    let pod_limits = |name: &str| {
+        pod.spec
+            .as_ref()
+            .and_then(|spec| spec.resources.as_ref())
+            .and_then(|own| own.limits.as_ref())
+            .is_some_and(|limits| limits.contains_key(name))
     };
     let mut container = container.clone();
     let resources = container.resources.get_or_insert_default();
@@ -143,6 +157,17 @@ pub(crate) fn applied<'a>(pod: &Pod, container: &'a Container) -> Cow<'a, Contai
             .filter(|own| !parsed(own).is_zero());
         if let Some(own) = own {
             *own = sum(own, amount);
+        } else if name.starts_with(HUGEPAGES_PREFIX)
+            && !pod_limits(name)
+            && !resources
+                .limits
+                .as_ref()
+                .is_some_and(|limits| limits.contains_key(name))
+        {
+            resources
+                .limits
+                .get_or_insert_default()
+                .insert(name.clone(), amount.clone());
         }
     }
     Cow::Owned(container)
@@ -240,6 +265,26 @@ mod tests {
         assert_eq!(a["limits"], json!({"memory": "4Gi"}));
         assert!(matches!(applied(&pod, &spec.containers[1]), Cow::Borrowed(_)));
         assert_eq!(parsed(&of_pod(&pod).unwrap().requests["cpu"]).value(), 3);
+    }
+
+    #[test]
+    fn huge_pages_of_a_device_are_the_limit_of_a_container_without_one() {
+        let with = |pod_level: Value| {
+            noted(json!({
+                "metadata": {"name": "p", "uid": format!("extra-huge-{pod_level}")},
+                "spec": {"resources": pod_level, "containers": [{"name": "a"}]},
+                "status": {"extraNodeAllocatableResources": [
+                    {"containerName": "a", "limits": {"hugepages-2Mi": "4Mi"}},
+                ]},
+            }))
+        };
+        let limits = |pod: &Pod| {
+            let container = &pod.spec.as_ref().unwrap().containers[0];
+            serde_json::to_value(&applied(pod, container).resources).unwrap()["limits"].clone()
+        };
+        assert_eq!(limits(&with(json!({}))), json!({"hugepages-2Mi": "4Mi"}));
+        let pod_level = json!({"limits": {"hugepages-2Mi": "8Mi"}});
+        assert_eq!(limits(&with(pod_level)), Value::Null);
     }
 
     #[test]

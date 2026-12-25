@@ -66,6 +66,10 @@ fn storage_violation(pod: &Pod, stats: &PodStats, dedicated_image_fs: bool) -> O
         let Some(empty_dir) = &volume.empty_dir else {
             continue;
         };
+        // The kernel holds a volume in memory to its size.
+        if empty_dir.medium.as_deref() == Some("Memory") {
+            continue;
+        }
         let size: Option<Quantity> = empty_dir.size_limit.as_ref().and_then(|q| q.0.parse().ok());
         let used = stats
             .volumes
@@ -128,6 +132,12 @@ fn storage_violation(pod: &Pod, stats: &PodStats, dedicated_image_fs: bool) -> O
         let mut used = used_of(container.logs.as_ref());
         if !dedicated_image_fs {
             used += used_of(container.rootfs.as_ref());
+        }
+        let mut container_limit = container_limit;
+        let extra = crate::pod::extra_resources::of_container(pod, &container.name)
+            .and_then(|extra| limit(Some(&extra.limits)));
+        if let Some(extra) = extra {
+            container_limit.add(&extra);
         }
         if bytes(used) > container_limit {
             return Some(format!(
@@ -196,13 +206,20 @@ fn eviction_message(
         else {
             continue;
         };
-        let request: Quantity = container
+        let mut request: Quantity = container
             .resources
             .as_ref()
             .and_then(|r| r.requests.as_ref())
             .and_then(|r| r.get(name))
             .and_then(|q| q.0.parse().ok())
             .unwrap_or_else(|| resource.quantity(0));
+        // What a device adds to the container is held against it up to its limit there,
+        // as its cgroup is sized.
+        let extra = crate::pod::extra_resources::of_container(pod, &container.name)
+            .and_then(|extra| extra.limits.get(name)?.0.parse::<Quantity>().ok());
+        if let Some(extra) = extra {
+            request.add(&extra);
+        }
         let used = match resource {
             Resource::EphemeralStorage => {
                 let rootfs = container_stats.rootfs.as_ref().and_then(|f| f.used_bytes);

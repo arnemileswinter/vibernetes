@@ -704,7 +704,10 @@ impl<R: Runtime> PodManager<R> {
         if let Some(handle) = self.workers.get(&pod_uid) {
             if !handle.rejected {
                 let warning = match &*handle.updates.borrow() {
-                    PodUpdate::Present(old) => declared_features::update_warning(old, &pod),
+                    PodUpdate::Present(old) => {
+                        resize::record_volume_requests(old, &pod);
+                        declared_features::update_warning(old, &pod)
+                    }
                     PodUpdate::Removed(_) => None,
                 };
                 if let Some(warning) = warning {

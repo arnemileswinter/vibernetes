@@ -398,6 +398,44 @@ mod tests {
     }
 
     #[test]
+    fn the_size_of_a_memory_volume_is_granted_with_the_pod() {
+        let dir = temp("volume");
+        let with = |generation: i64, limit: Option<&str>| -> Arc<Pod> {
+            let mut value = json!({"metadata": {"uid": "u1", "name": "p", "generation": generation},
+                "spec": {"containers": [{"name": "a"}], "volumes": [
+                    {"name": "m", "emptyDir": {"medium": "Memory"}},
+                    {"name": "d", "emptyDir": {"sizeLimit": "1Gi"}}]}});
+            if let Some(limit) = limit {
+                value["spec"]["volumes"][0]["emptyDir"]["sizeLimit"] = json!(limit);
+            }
+            Arc::new(serde_json::from_value(value).unwrap())
+        };
+        let (first, wanted) = (with(1, Some("64Mi")), with(2, Some("128Mi")));
+        let limit_of = |pod: &Pod| {
+            let volume = &pod.spec.as_ref().unwrap().volumes.as_ref().unwrap()[0];
+            let limit = volume.empty_dir.as_ref().unwrap().size_limit.as_ref();
+            limit.map(|limit| limit.0.clone())
+        };
+        {
+            let allocations = Allocations::load(&dir);
+            allocations.grant(&first).unwrap();
+            assert_eq!(limit_of(&allocations.allocated_pod(&wanted)).as_deref(), Some("64Mi"));
+        }
+        // The grant is read back, and holds until the change is granted.
+        let allocations = Allocations::load(&dir);
+        let allocated = allocations.allocated_pod(&wanted);
+        assert_eq!(limit_of(&allocated).as_deref(), Some("64Mi"));
+        assert_eq!(allocated.spec, first.spec);
+        // Dropping the limit is a change like any other.
+        assert_eq!(limit_of(&allocations.allocated_pod(&with(3, None))).as_deref(), Some("64Mi"));
+        allocations.grant(&wanted).unwrap();
+        assert!(Arc::ptr_eq(&allocations.allocated_pod(&wanted), &wanted));
+        allocations.grant(&with(3, None)).unwrap();
+        assert_eq!(limit_of(&allocations.allocated_pod(&with(3, None))), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn grants_and_actuations_survive_a_restart() {
         let dir = temp("restart");
         let wanted = pod(2, "200m", None);

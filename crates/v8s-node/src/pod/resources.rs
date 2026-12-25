@@ -72,6 +72,7 @@ pub(crate) fn container_resources(
     node_memory_capacity_bytes: i64,
     shared_swap_bytes: u64,
 ) -> v1::LinuxContainerResources {
+    let spec_container = container;
     let container = &*extra_resources::applied(pod, container);
     let own = container.resources.as_ref();
     let pod_level = pod.spec.as_ref().and_then(|s| s.resources.as_ref());
@@ -90,14 +91,25 @@ pub(crate) fn container_resources(
     let mut resources = linux_resources(Some(cpu_request), cpu_limit, memory_limit);
     resources.oom_score_adj = oom_score_adjust(pod, container, node_memory_capacity_bytes);
     resources.hugepage_limits = hugepage_limits(limits(pod_level), limits(own));
-    let memory_request = amount(requests(own), MEMORY).map_or(memory_limit, |q| q.value());
-    let swap = crate::swap::limit_bytes(
-        pod,
-        memory_request,
-        memory_limit,
-        node_memory_capacity_bytes,
-        shared_swap_bytes,
-    );
+    // Swap goes by what the container's spec requests; what devices add to it counts
+    // only in whether the pod as a whole may swap.
+    let spec = spec_container.resources.as_ref();
+    let spec_limit = match amount(limits(spec), MEMORY).map_or(0, |q| q.value()) {
+        0 => amount(limits(pod_level), MEMORY).map_or(0, |q| q.value()),
+        own => own,
+    };
+    let spec_request = amount(requests(spec), MEMORY).map_or(spec_limit, |q| q.value());
+    let swap = if pod_may_swap(pod) {
+        crate::swap::limit_bytes(
+            pod,
+            spec_request,
+            spec_limit,
+            node_memory_capacity_bytes,
+            shared_swap_bytes,
+        )
+    } else {
+        0
+    };
     for (key, value) in [
         ("memory.swap.max", swap.to_string()),
         ("memory.min", "0".to_owned()),
@@ -106,6 +118,21 @@ pub(crate) fn container_resources(
         resources.unified.insert(key.to_owned(), value);
     }
     resources
+}
+
+/// A pod that requests memory as a whole swaps only when that request, with what its
+/// devices add and without its overhead, is not also its limit.
+fn pod_may_swap(pod: &Pod) -> bool {
+    let declared = pod
+        .spec
+        .as_ref()
+        .and_then(|s| amount(requests(s.resources.as_ref()), MEMORY))
+        .is_some_and(|request| !request.is_zero());
+    if !declared {
+        return true;
+    }
+    let request = pod_requests(pod, false).memory.unwrap_or(0);
+    request > 0 && request != pod_limits(pod, false).memory.unwrap_or(0)
 }
 
 /// `(overhead, resources)` of the sandbox.

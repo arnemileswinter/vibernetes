@@ -10,6 +10,7 @@
 //! authorities with their keys and the key values are sealed with.
 
 use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -100,6 +101,15 @@ fn read(path: &Path) -> Result<Vec<u8>, Error> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
+/// A directory for keys: nobody but the owner enters it.
+fn private_dir(path: &Path) -> Result<(), Error> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
 /// The authority that signs control-plane servers, and nothing else.
 struct Peers {
     authority: CertificateAuthority,
@@ -117,7 +127,7 @@ impl Peers {
             "vibernetes control-plane servers",
             validity,
         )?;
-        std::fs::create_dir_all(dir.join("peer"))?;
+        private_dir(&dir.join("peer"))?;
         write_private(&dir.join(PEER_CA_KEY), key.pkcs8().secret_pkcs8_der())?;
         write_private(&dir.join(PEER_CA), authority.certificate())?;
         Self::load(dir)
@@ -325,8 +335,8 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
                 .map_err(|e| format!("{seed} did not let this server in: {e}"))?;
             let (cluster, files) =
                 decode_welcome(&welcome).ok_or("malformed answer to the join")?;
-            std::fs::create_dir_all(dir.join("peer"))?;
-            std::fs::create_dir_all(dir.join(PKI))?;
+            private_dir(&dir.join("peer"))?;
+            private_dir(&dir.join(PKI))?;
             for (name, contents) in &files {
                 write_private(&dir.join(name), contents)?;
             }

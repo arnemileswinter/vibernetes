@@ -292,3 +292,36 @@ async fn a_new_server_gets_one_question_answered_and_nothing_more() {
     // None of this is a connection between servers.
     nobody_arrives(&one).await;
 }
+
+#[tokio::test]
+async fn strangers_that_hold_connections_open_do_not_keep_members_out() {
+    let peers = Authority::new("control-plane peers");
+    let (serving, dialling) = peers.server(1);
+    let (one, address) = channel(&serving, &dialling, &peers.trust).await;
+    let (serving, dialling) = peers.server(2);
+    let (two, _) = channel(&serving, &dialling, &peers.trust).await;
+    // The servers of the control plane are at 127.0.0.1. A crowd from another
+    // address connects and says nothing, far more often than there is room.
+    one.members(std::slice::from_ref(&address));
+    let mut crowd = Vec::new();
+    for _ in 0..200 {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.2:0".parse().unwrap()).unwrap();
+        crowd.push(socket.connect(address.parse().unwrap()).await.unwrap());
+    }
+    let meeting = async { tokio::join!(two.dial(&address), one.accept()) };
+    let (dialled, accepted) = tokio::time::timeout(Duration::from_secs(2), meeting)
+        .await
+        .unwrap();
+    assert_eq!(dialled.unwrap().1.node, 1);
+    assert_eq!(accepted.unwrap().1.node, 2);
+    // One address gets little of the room that is open to all: most of the
+    // crowd was turned away at once rather than kept waiting.
+    let mut turned_away = 0;
+    for mut idle in crowd {
+        let mut byte = [0];
+        let closed = tokio::time::timeout(Duration::from_millis(20), idle.read(&mut byte)).await;
+        turned_away += usize::from(matches!(closed, Ok(Ok(0) | Err(_))));
+    }
+    assert!(turned_away >= 190, "{turned_away}");
+}

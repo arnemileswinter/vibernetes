@@ -9,8 +9,10 @@
 //! issue it to an agent. Each server holds two certificates of that shape,
 //! one to listen with and one to dial with.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use rustls_pki_types::{CertificateDer, ServerName};
@@ -32,7 +34,6 @@ use crate::net::{Channel, Peer};
 /// The organization in the certificate of a control-plane server.
 pub const ORGANIZATION: &str = "vibernetes:control-plane";
 
-const HANDSHAKE: Duration = Duration::from_secs(5);
 const ENROLLMENT: Duration = Duration::from_secs(30);
 const ENROLL_REQUEST: usize = 4096;
 const ENROLL_REPLY: usize = 4 << 20;
@@ -85,7 +86,50 @@ fn server_name(address: &str) -> io::Result<ServerName<'static>> {
     ServerName::try_from(host.to_owned())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "address is no server name"))
 }
-const HANDSHAKES: usize = 64;
+/// Handshakes at once from the addresses of members. Nobody else can use
+/// them up, so the servers of the control plane always reach each other.
+const MEMBER_HANDSHAKES: usize = 32;
+/// Handshakes at once from all other addresses, and from any one of them.
+const STRANGER_HANDSHAKES: usize = 32;
+const HANDSHAKES_PER_STRANGER: usize = 4;
+/// How long a connection may take to prove who it is. Short: until then it
+/// holds a place that anybody who reaches the port can take.
+const ACCEPT: Duration = Duration::from_secs(3);
+
+type Sources = Arc<std::sync::Mutex<BTreeMap<IpAddr, usize>>>;
+
+/// One handshake in progress from an address that is no member's.
+struct Turn {
+    sources: Sources,
+    from: IpAddr,
+}
+
+impl Turn {
+    fn take(sources: &Sources, from: IpAddr) -> Option<Self> {
+        let mut busy = sources.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = busy.entry(from).or_insert(0);
+        if *count >= HANDSHAKES_PER_STRANGER {
+            return None;
+        }
+        *count += 1;
+        Some(Self {
+            sources: sources.clone(),
+            from,
+        })
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut busy = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = busy.get_mut(&self.from) {
+            *count -= 1;
+            if *count == 0 {
+                busy.remove(&self.from);
+            }
+        }
+    }
+}
 
 /// The common name in the certificate of the server with this node id.
 pub fn common_name(node: NodeId) -> String {
@@ -120,6 +164,7 @@ pub struct Tls {
     accepted: Mutex<mpsc::Receiver<(TlsStream<TcpStream>, Peer)>>,
     accepting: JoinHandle<()>,
     certificates: Certificates,
+    known: Arc<std::sync::Mutex<BTreeSet<IpAddr>>>,
 }
 
 impl Tls {
@@ -142,18 +187,42 @@ impl Tls {
             dialling.clone(),
         )?));
         let certificates = Certificates { serving, dialling };
-        let (ready, accepted) = mpsc::channel(HANDSHAKES);
-        let slots = Arc::new(Semaphore::new(HANDSHAKES));
+        let (ready, accepted) = mpsc::channel(MEMBER_HANDSHAKES + STRANGER_HANDSHAKES);
+        let members = Arc::new(Semaphore::new(MEMBER_HANDSHAKES));
+        let strangers = Arc::new(Semaphore::new(STRANGER_HANDSHAKES));
+        let sources = Sources::default();
+        let known = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let addresses = known.clone();
         // Handshakes run beside the accept loop: a connection that stalls in
         // one holds a slot until the deadline and nothing else.
         let accepting = tokio::spawn(async move {
             loop {
-                let Ok((tcp, _)) = listener.accept().await else {
+                let Ok((tcp, from)) = listener.accept().await else {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 };
-                let Ok(slot) = slots.clone().try_acquire_owned() else {
-                    continue;
+                let member = addresses
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&from.ip());
+                let reserved = if member {
+                    members.clone().try_acquire_owned().ok()
+                } else {
+                    None
+                };
+                // Anything else, a member beyond the reserve included, shares what
+                // is open to all, and no single address gets much of it.
+                let slot = match reserved {
+                    Some(slot) => (slot, None),
+                    None => {
+                        let Some(turn) = Turn::take(&sources, from.ip()) else {
+                            continue;
+                        };
+                        let Ok(slot) = strangers.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        (slot, Some(turn))
+                    }
                 };
                 let (acceptor, ready) = (acceptor.clone(), ready.clone());
                 let enroller = enroller.clone();
@@ -174,13 +243,13 @@ impl Tls {
                         let peer = peer(stream.get_ref().1.peer_certificates())?;
                         Ok::<_, io::Error>(Some((TlsStream::from(stream), peer)))
                     };
-                    match tokio::time::timeout(HANDSHAKE, handshake).await {
+                    match tokio::time::timeout(ACCEPT, handshake).await {
                         Ok(Ok(Some(accepted))) => {
                             let _ = ready.send(accepted).await;
                         }
-                        Ok(Ok(None)) => tracing::info!("let a new server in"),
-                        Ok(Err(error)) => tracing::debug!(%error, "connection refused"),
-                        Err(_) => tracing::debug!("handshake took too long"),
+                        Ok(Ok(None)) => tracing::info!(%from, "let a new server in"),
+                        Ok(Err(error)) => tracing::info!(%from, %error, "connection refused"),
+                        Err(_) => tracing::debug!(%from, "handshake took too long"),
                     }
                     drop(slot);
                 });
@@ -191,6 +260,7 @@ impl Tls {
             accepted: Mutex::new(accepted),
             accepting,
             certificates,
+            known,
         })
     }
 
@@ -243,5 +313,14 @@ impl Channel for Tls {
             Some(accepted) => Ok(accepted),
             None => std::future::pending().await,
         }
+    }
+
+    fn members(&self, addresses: &[String]) {
+        let known = addresses
+            .iter()
+            .filter_map(|address| address.parse::<SocketAddr>().ok())
+            .map(|address| address.ip())
+            .collect();
+        *self.known.lock().unwrap_or_else(PoisonError::into_inner) = known;
     }
 }

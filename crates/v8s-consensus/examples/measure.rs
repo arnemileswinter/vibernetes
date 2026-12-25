@@ -309,8 +309,9 @@ async fn memory() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     println!(
-        "snapshot of {} MiB, sender and receiver in one process: resident memory rose by at most {} KiB; took {:.1} s",
+        "snapshot of {} MiB ({} MiB received), sender and receiver in one process: resident memory rose by at most {} KiB; took {:.1} s",
         size >> 20,
+        received.load(Ordering::Relaxed) >> 20,
         peak.saturating_sub(before),
         started.elapsed().as_secs_f64()
     );

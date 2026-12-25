@@ -14,6 +14,7 @@ mod node;
 mod sim;
 pub mod snapshot;
 mod storage;
+pub mod tls;
 mod transport;
 mod wire;
 

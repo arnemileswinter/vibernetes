@@ -21,6 +21,7 @@ fn sweep(count: u64, options: impl Fn(u64) -> Options) -> Stats {
         match World::new(options(seed)).run() {
             Ok(stats) => {
                 total.terms += stats.terms;
+                total.chaos_terms += stats.chaos_terms;
                 total.writes += stats.writes;
                 total.reads += stats.reads;
                 total.unknown += stats.unknown;
@@ -51,6 +52,7 @@ const ALL: Faults = Faults {
     compaction: true,
     transfers: true,
     lying_disk: false,
+    steady_disk_ms: 0,
 };
 
 fn base(seed: u64) -> Options {
@@ -171,4 +173,24 @@ fn a_disk_that_lies_is_caught() {
         })
         .count();
     assert!(caught > 0, "no seed noticed the lost writes");
+}
+
+/// With the timing the servers ship with, a disk that takes 200 ms or even
+/// 2 s for every sync slows commits down but never costs the leader its
+/// office: one election at the start, none after, for two minutes of load.
+#[test]
+fn slow_flash_does_not_make_leaders_flap() {
+    for steady_disk_ms in [30, 200, 2000] {
+        let count = seeds(4);
+        let stats = sweep(count, |seed| Options {
+            chaos_ms: 120_000,
+            faults: Faults {
+                steady_disk_ms,
+                ..Faults::default()
+            },
+            ..base(seed)
+        });
+        assert_eq!(stats.chaos_terms, count, "{steady_disk_ms} ms: {stats:?}");
+        assert!(stats.committed > 0, "{stats:?}");
+    }
 }

@@ -30,6 +30,9 @@ pub struct Faults {
     pub transfers: bool,
     /// Sabotage: a crash loses the last write the disk acknowledged.
     pub lying_disk: bool,
+    /// Every sync of every disk takes about this long, always, and the
+    /// servers run with the timing they ship with. Zero: off.
+    pub steady_disk_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +48,8 @@ pub struct Options {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub terms: u64,
+    /// Leaderships that began before the final settling.
+    pub chaos_terms: u64,
     pub writes: u64,
     pub reads: u64,
     pub unknown: u64,
@@ -364,6 +369,10 @@ impl World {
     }
 
     fn config(&self, id: NodeId) -> Config {
+        let seed = self.opt.seed ^ id.wrapping_mul(0x5851_F42D_4C95_7F2D);
+        if self.opt.faults.steady_disk_ms > 0 {
+            return Config::new(id, seed);
+        }
         Config {
             heartbeat_ms: 50,
             election_min_ms: 300,
@@ -377,7 +386,7 @@ impl World {
             install_timeout_ms: 5000,
             max_reads: 64,
             promote_lag_bytes: 2000,
-            ..Config::new(id, self.opt.seed ^ id.wrapping_mul(0x5851_F42D_4C95_7F2D))
+            ..Config::new(id, seed)
         }
     }
 
@@ -468,7 +477,10 @@ impl World {
                 }
                 let generation = save.generation;
                 self.nodes[n].saving = Some(save);
-                let delay = if self.nodes[n].slow_disk {
+                let steady = self.opt.faults.steady_disk_ms;
+                let delay = if steady > 0 {
+                    self.rng.between(steady, steady + steady / 4)
+                } else if self.nodes[n].slow_disk {
                     self.rng.between(200, 2000)
                 } else {
                     self.rng.between(1, 12)
@@ -1111,6 +1123,9 @@ impl World {
     /// checks that it converged on a state that explains what clients saw.
     pub fn run(mut self) -> Result<Stats, String> {
         self.run_for(self.opt.chaos_ms);
+        self.stats.chaos_terms = self.stats.terms;
+        // Settling is about convergence, on ordinary disks and timing.
+        self.opt.faults.steady_disk_ms = 0;
         self.chaos = false;
         self.blocked.clear();
         for n in 0..self.nodes.len() {

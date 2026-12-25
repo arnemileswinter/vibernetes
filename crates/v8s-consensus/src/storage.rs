@@ -73,10 +73,9 @@ impl Memory {
     }
 }
 
-#[cfg(test)]
 impl Memory {
-    /// An independent copy, for tests that model what a disk kept.
-    pub(crate) fn fork(&self) -> Self {
+    /// An independent copy: what the disk held at this moment.
+    pub fn fork(&self) -> Self {
         let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         Self(Arc::new(Mutex::new(state.clone())))
     }

@@ -76,8 +76,8 @@ impl Kv {
     fn reopen(&self) -> Self {
         let disk = self.disk.lock().unwrap().clone();
         Self {
-            live: Arc::new(Mutex::new(disk)),
-            disk: self.disk.clone(),
+            live: Arc::new(Mutex::new(disk.clone())),
+            disk: Arc::new(Mutex::new(disk)),
         }
     }
 }
@@ -510,16 +510,16 @@ async fn a_restart_replays_what_the_state_machine_had_not_made_durable() {
     }
     cluster.settled(last).await;
     let victim = cluster.leader().await;
-    // Kill without the shutdown sync: only what an earlier sync wrote remains.
-    let server = cluster.servers.remove(&victim).unwrap();
-    cluster.hub.nodes.lock().unwrap().remove(&victim);
+    // Kill without the shutdown sync: the restarted server gets what the
+    // disks held at this moment, the state machine usually behind the log.
     cluster.hub.cut.lock().unwrap().insert(victim);
-    // Usually behind `last`; how far depends on when the last sync ran.
-    let kv = server.kv.reopen();
+    let server = &cluster.servers[&victim];
+    let (log, kv) = (server.log.fork(), server.kv.reopen());
     assert!(kv.applied() <= last);
+    cluster.stop(victim).await;
     let last = cluster.put("while", "away").await;
     cluster.hub.cut.lock().unwrap().remove(&victim);
-    cluster.start(victim, server.log, kv).await;
+    cluster.start(victim, log, kv).await;
     cluster.settled(last).await;
     assert_eq!(cluster.servers[&victim].kv.get("k29").as_deref(), Some("v"));
     assert_eq!(

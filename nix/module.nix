@@ -324,8 +324,19 @@ in
       default = [ ];
       description = ''
         TCP ports of services on this machine itself that pods may reach, next
-        to the Kubernetes API, the kubelet and the node ports. With openFirewall, pods reach
+        to the Kubernetes API and the node ports. With openFirewall, pods reach
         nothing else on the host.
+      '';
+    };
+
+    podsReachKubelet = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Let pods of this node reach the kubelet API, TCP 10250, of every node.
+        Clusters that collect kubelet metrics from pods need it. The kubelet's
+        own authentication and authorization are then the only protection of
+        that port against pods.
       '';
     };
 
@@ -336,8 +347,7 @@ in
         Open what a node needs in the NixOS firewall:
 
         - UDP wireguardPort (51820): the mesh between the nodes
-        - TCP 10250: the kubelet API, from pods too: metrics collectors run
-          in pods, and the kubelet authenticates and authorizes every request
+        - TCP 10250: the kubelet API, not from pods unless podsReachKubelet
         - TCP and UDP nodePortRange (30000-32767): NodePort services and
           their health checks
         - on a server, TCP 6443: the Kubernetes API
@@ -345,11 +355,11 @@ in
           control plane, see controlPlanePeers; not from pods
 
         Pods are forwarded freely. On the host itself they reach the API, the
-        kubelet, the node ports and podHostPorts. A pod's packets to another
-        node carry its own node's address once they leave through the uplink,
-        so this filter cannot tell them from the node's; the node agent's own
-        rules drop pod traffic to clusterPort and wireguardPort of every node
-        where it leaves the pod, with or without this option.
+        node ports and podHostPorts. A pod's packets to another node carry its
+        own node's address once they leave through the uplink, so this filter
+        cannot tell them from the node's; the node agent's own rules drop pod
+        traffic to the kubelet port, clusterPort and wireguardPort of every
+        node where it leaves the pod, with or without this option.
       '';
     };
 
@@ -590,7 +600,9 @@ in
         if config.networking.nftables.enable then
           {
             extraInputRules = ''
-              tcp dport 10250 accept comment "kubelet"
+              ${
+                lib.optionalString (!cfg.podsReachKubelet) "iifname != { ${podInterfaceSet} } "
+              }tcp dport 10250 accept comment "kubelet"
             ''
             + lib.optionalString (cfg.role == "server") (
               if cfg.controlPlanePeers == [ ] then
@@ -610,7 +622,9 @@ in
             # Runs after the rules for the allowed ports and before the final refusal.
             extraCommands = ''
               ${lib.concatMapStrings (name: ''
-                ip46tables -A nixos-fw -i ${name} -p tcp --dport ${toString cfg.clusterPort} -j nixos-fw-refuse
+                ip46tables -A nixos-fw -i ${name} -p tcp -m multiport --dports ${
+                  lib.optionalString (!cfg.podsReachKubelet) "10250,"
+                }${toString cfg.clusterPort} -j nixos-fw-refuse
               '') podInterfaces}
               ip46tables -A nixos-fw -p tcp --dport 10250 -j nixos-fw-accept
             ''
@@ -706,6 +720,7 @@ in
           ++ flag "topology-manager-scope" cfg.topologyManagerScope
           ++ flag "reserved-cpus" cfg.reservedCpus
           ++ map (reserved: "--reserved-memory=${reserved}") cfg.reservedMemory
+          ++ lib.optional cfg.podsReachKubelet "--allow-pods-to-kubelet"
           ++ lib.optionals (cfg.role == "server") (
             [
               "--cluster-port=${toString cfg.clusterPort}"

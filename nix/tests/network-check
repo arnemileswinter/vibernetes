@@ -361,17 +361,25 @@ expect_matrix "no policy, TCP 80" TCP 80 "1111 1111 1111 1111"
 expect_matrix "no policy, UDP 53" UDP 53 "1111 1111 1111 1111"
 expect_probe "pod to its node without policy" 1 on agent $work/probe ya TCP 18090 $ip_agent
 
-step "pods reach the kubelet port of every node, the consensus port of none"
+step "pods reach neither the kubelet port nor the consensus port of any node"
 # Stand-ins for the kubelet and the control plane: nothing else listens there here.
 for name in server agent; do
   on "$name" $work/serve host TCP-LISTEN:10250,fork,reuseaddr TCP-LISTEN:6444,fork,reuseaddr
 done
 expect_probe "node to the other node's consensus port" 1 on server $work/probe host TCP 6444 $ip_agent
-expect_probe "pod to the other node's kubelet port" 1 on server $work/probe xa TCP 10250 $ip_agent
+expect_probe "node to the other node's kubelet port" 1 on server $work/probe host TCP 10250 $ip_agent
+expect_probe "pod to the other node's kubelet port" 0 on server $work/probe xa TCP 10250 $ip_agent
 expect_probe "pod to the other node's consensus port" 0 on server $work/probe xa TCP 6444 $ip_agent
-expect_probe "pod to its own node's kubelet port" 1 on server $work/probe xa TCP 10250 $ip_server
+expect_probe "pod to its own node's kubelet port" 0 on server $work/probe xa TCP 10250 $ip_server
 expect_probe "pod to its own node's consensus port" 0 on server $work/probe xa TCP 6444 $ip_server
 on server "nft list set ip v8s-node nodes" | grep -q "$ip_agent" || { echo "the other node is not in the set" >&2; exit 1; }
+# A node that lets its pods reach kubelets opens that port only.
+mesh server "V8S_VM_OBJECTS=$work/objects.json" V8S_VM_PODS_REACH_KUBELET=1 | grep -oE 'policies-loaded.*'
+expect_probe "allowed pod to the other node's kubelet port" 1 on server $work/probe xa TCP 10250 $ip_agent
+expect_probe "allowed pod to its own node's kubelet port" 1 on server $work/probe xa TCP 10250 $ip_server
+expect_probe "allowed pod to the other node's consensus port" 0 on server $work/probe xa TCP 6444 $ip_agent
+mesh server "V8S_VM_OBJECTS=$work/objects.json" | grep -oE 'policies-loaded.*'
+expect_probe "the kubelet port is closed again" 0 on server $work/probe xa TCP 10250 $ip_agent
 for name in server agent; do on "$name" "pkill -f 'TCP-LISTEN:(10250|6444)'" || true; done
 
 step "network policies: default deny in x, a allows b"

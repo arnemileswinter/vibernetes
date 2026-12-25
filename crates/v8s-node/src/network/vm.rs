@@ -107,6 +107,9 @@ async fn node() {
     if let Ok(secret) = env::var("V8S_VM_SECRET") {
         config.preshared_secret = Some(Arc::new(EnvSecret(secret.into_bytes())));
     }
+    if env::var("V8S_VM_PODS_REACH_KUBELET").is_ok() {
+        config.closed_to_pods.retain(|port| *port != 10250);
+    }
     let network = PodNetwork::new(config).unwrap();
     let keys = network.keys().unwrap();
     println!("public-key={}", keys.1);

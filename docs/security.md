@@ -30,8 +30,9 @@ Requests of the group `vibernetes:cluster-admins` are exempt from API Priority a
 
 The node agent's own nftables rules decide this, on every node and for IPv4 and IPv6 alike, whatever the host firewall allows:
 
-- **Consensus port (6444) and WireGuard port (51820):** dropped from pods towards every node of the cluster — on the pod's own node where the packet arrives, towards other nodes where it leaves the pod, before it takes the node's address. A Service or EndpointSlice that points at such a port is caught too.
-- **Kubelet (10250) and the API (6443):** reachable from pods. Both authenticate and authorize every request; metrics collectors in pods need the kubelet.
+- **Kubelet (10250), consensus port (6444) and WireGuard port (51820):** dropped from pods towards every node of the cluster — on the pod's own node where the packet arrives, towards other nodes where it leaves the pod, before it takes the node's address. A Service or EndpointSlice that points at such a port is caught too.
+- **Kubelet for metrics collectors in pods:** `--allow-pods-to-kubelet` on a node (NixOS: `podsReachKubelet`) leaves 10250 open to that node's pods. The kubelet's authentication and authorization are then the only protection of that port. The built-in resource metrics do not need it: the server process reads the kubelets from the host.
+- **The API (6443):** reachable from pods; it authenticates and authorizes every request.
 - **Pods in the host network** are the node and are not filtered.
 - A pod sends only from the addresses assigned to it; anything else is dropped at its interface.
 

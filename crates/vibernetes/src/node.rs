@@ -31,6 +31,8 @@ pub const DEFAULT_CLUSTER_CIDR: &str = "10.42.0.0/16";
 /// The mode of the kubelet's root directory, as upstream.
 const KUBELET_ROOT_MODE: u32 = 0o750;
 
+const KUBELET_PORT: u16 = 10250;
+
 pub struct Options {
     pub node_name: String,
     /// The node's addresses in the cluster, the primary one first; at least one.
@@ -43,6 +45,8 @@ pub struct Options {
     pub wireguard_port: Option<u16>,
     /// The consensus port, when this machine has one other than the default.
     pub cluster_port: Option<u16>,
+    /// Leaves the kubelet port of every node open to pods.
+    pub pods_reach_kubelet: bool,
     pub mtu: Option<u32>,
     /// How pods resolve names; without it the node asks the cluster.
     pub cluster_dns: Option<cluster_dns::Settings>,
@@ -241,7 +245,10 @@ pub async fn run(
         network.wireguard_port = port;
     }
     if let Some(port) = options.cluster_port {
-        network.closed_to_pods = vec![port];
+        network.closed_to_pods = vec![port, KUBELET_PORT];
+    }
+    if options.pods_reach_kubelet {
+        network.closed_to_pods.retain(|port| *port != KUBELET_PORT);
     }
     network.mtu = options.mtu;
     network.preshared_secret = Some(Arc::new(ApiSecret::new(

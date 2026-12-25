@@ -91,8 +91,8 @@ pub struct NetworkConfig {
     /// kernel's unless replaced. Without it such a flow lasts for as long as its client
     /// keeps sending.
     pub udp_flows: Option<Arc<dyn UdpFlows>>,
-    /// TCP ports of the node that only other nodes speak to, such as the consensus
-    /// port: pods get no answer on them and no host port may take them.
+    /// TCP ports that only nodes speak to, such as the consensus port and the kubelet's:
+    /// pods get no answer on them from any node, and no host port may take them.
     pub closed_to_pods: Vec<u16>,
     /// Ports the node's own services listen on, which no host port may take.
     pub reserved_host_ports: Vec<u16>,
@@ -113,7 +113,7 @@ impl NetworkConfig {
             mtu: None,
             preshared_secret: None,
             udp_flows: Some(Arc::new(v8s_proxy::UdpFlows)),
-            closed_to_pods: vec![6444],
+            closed_to_pods: vec![6444, 10250],
             reserved_host_ports: vec![6443, 10250],
         }
     }

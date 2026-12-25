@@ -58,6 +58,8 @@ usage: vibernetes agent [flags]
   --cluster-cidr=<cidr>      addresses of Pods in the cluster (default 10.42.0.0/16);
                              repeatable, one per address family
   --wireguard-port=<port>    UDP port of the node-to-node mesh (default 51820)
+  --allow-pods-to-kubelet    let pods of this node reach port 10250 of every node; the
+                             kubelet's own checks are then the only protection
   --mtu=<bytes>              MTU of the pod network (default: derived from the uplink)
   --resolv-conf=<file>       resolver configuration pods inherit (default: the first
                              of /etc/resolv.conf and /run/systemd/resolve/resolv.conf
@@ -112,6 +114,7 @@ struct Options {
     max_parallel_image_pulls: Option<u32>,
     cluster_cidrs: Vec<Cidr>,
     wireguard_port: Option<u16>,
+    allow_pods_to_kubelet: bool,
     mtu: Option<u32>,
     resolv_conf: Option<PathBuf>,
     fail_swap_on: Option<bool>,
@@ -162,6 +165,7 @@ impl Options {
                     .cluster_cidrs
                     .extend(flag.parse::<PerFamily<Cidr>>()?.0),
                 "wireguard-port" => options.wireguard_port = Some(flag.parse()?),
+                "allow-pods-to-kubelet" => options.allow_pods_to_kubelet = flag.switch()?,
                 "mtu" => options.mtu = Some(flag.parse()?),
                 "resolv-conf" => options.resolv_conf = Some(flag.value()?.into()),
                 "fail-swap-on" => options.fail_swap_on = Some(flag.parse()?),
@@ -438,6 +442,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             cluster_cidrs,
             wireguard_port: options.wireguard_port,
             cluster_port: None,
+            pods_reach_kubelet: options.allow_pods_to_kubelet,
             mtu: options.mtu,
             fail_swap_on: options.fail_swap_on.unwrap_or(false),
             swap_behavior: options.swap_behavior.unwrap_or_default(),

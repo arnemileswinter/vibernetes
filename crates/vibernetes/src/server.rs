@@ -139,6 +139,8 @@ usage: vibernetes server [flags]
   --coredns-image=<image>           image of the CoreDNS addon
   --disable-coredns                 deploy no cluster DNS; bring your own at --cluster-dns
   --allow-service-external-ips      let Services claim spec.externalIPs (default: refused)
+  --allow-pods-to-kubelet           let pods of this node reach port 10250 of every node;
+                                    the kubelet's own checks are then the only protection
   --ephemeral-store                 keep all state in memory; it is lost on exit
   --max-requests-inflight=<n>       with the next, the requests served at once; the
                                     priority levels share the sum, more wait or are
@@ -195,6 +197,7 @@ struct Options {
     disable_coredns: bool,
     anonymous_health_checks: bool,
     allow_service_external_ips: bool,
+    allow_pods_to_kubelet: bool,
     ephemeral_store: bool,
     max_requests_inflight: usize,
     max_mutating_requests_inflight: usize,
@@ -244,6 +247,7 @@ impl Options {
             disable_coredns: false,
             anonymous_health_checks: false,
             allow_service_external_ips: false,
+            allow_pods_to_kubelet: false,
             ephemeral_store: false,
             max_requests_inflight: 400,
             max_mutating_requests_inflight: 200,
@@ -306,6 +310,7 @@ impl Options {
                 "coredns-image" => options.coredns_image = flag.value()?,
                 "disable-coredns" => options.disable_coredns = flag.switch()?,
                 "anonymous-health-checks" => options.anonymous_health_checks = flag.switch()?,
+                "allow-pods-to-kubelet" => options.allow_pods_to_kubelet = flag.switch()?,
                 "allow-service-external-ips" => {
                     options.allow_service_external_ips = flag.switch()?;
                 }
@@ -544,6 +549,7 @@ async fn own_node(
                 .collect::<Result<_, _>>()?,
             wireguard_port: None,
             cluster_port: Some(options.cluster_port),
+            pods_reach_kubelet: options.allow_pods_to_kubelet,
             mtu: None,
             fail_swap_on: options.fail_swap_on,
             swap_behavior: options.swap_behavior,

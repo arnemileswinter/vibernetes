@@ -896,20 +896,12 @@ fn regular_containers() {
             "containers[0].lifecycle.preStop.httpGet.scheme: Unsupported value: \"\"",
         ),
         (
-            "invalid lifecycle, no tcp socket port",
+            "lifecycle with a tcp socket",
             merged(
                 container("life-123"),
-                json!({"lifecycle": {"preStop": {"tcpSocket": {}}}}),
+                json!({"lifecycle": {"preStop": {"tcpSocket": {"port": 80}}}}),
             ),
-            "containers[0].lifecycle.preStop.tcpSocket.port: Invalid value: 0",
-        ),
-        (
-            "invalid lifecycle, zero tcp socket port",
-            merged(
-                container("life-123"),
-                json!({"lifecycle": {"preStop": {"tcpSocket": {"port": 0}}}}),
-            ),
-            "containers[0].lifecycle.preStop.tcpSocket.port: Invalid value: 0",
+            "containers[0].lifecycle.preStop.tcpSocket: Forbidden: not supported in lifecycle hooks",
         ),
         (
             "invalid lifecycle, no action",

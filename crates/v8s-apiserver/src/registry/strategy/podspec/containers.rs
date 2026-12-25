@@ -1114,14 +1114,23 @@ fn validate_lifecycle(
 ) -> ErrorList {
     let mut errors = ErrorList::new();
     for key in ["postStart", "preStop"] {
-        if let Some(handler) = field(lifecycle, key) {
-            errors.append(validate_handler(
-                handler,
-                &["exec", "httpGet", "tcpSocket", "sleep"],
-                grace_period,
-                &path.child(key),
+        let Some(handler) = field(lifecycle, key) else {
+            continue;
+        };
+        let path = path.child(key);
+        if field(handler, "tcpSocket").is_some() {
+            errors.push(Error::forbidden(
+                &path.child("tcpSocket"),
+                "not supported in lifecycle hooks; use exec, httpGet or sleep",
             ));
+            continue;
         }
+        errors.append(validate_handler(
+            handler,
+            &["exec", "httpGet", "sleep"],
+            grace_period,
+            &path,
+        ));
     }
     if field(lifecycle, "stopSignal").is_some() {
         errors.append(validate_stop_signal(

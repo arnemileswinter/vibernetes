@@ -228,3 +228,39 @@ async fn links_in_the_log_directory_are_not_followed() {
     f.rotator.rotate_all().await;
     untouched();
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_container_that_panics_its_check_keeps_no_other_log_from_rotation() {
+    let f = fixture("panic", 3).await;
+    let other = f.runtime.container_config("c").unwrap();
+    let other = v1::ContainerConfig {
+        log_path: "c/1.log".to_owned(),
+        ..other
+    };
+    let sandbox = f.runtime.list_pod_sandbox(None).await.unwrap().remove(0).id;
+    let log_directory = f.dir.to_string_lossy().into_owned();
+    let config = v1::PodSandboxConfig {
+        log_directory,
+        ..v1::PodSandboxConfig::default()
+    };
+    let other = f.runtime.create_container(&sandbox, other, config).await;
+    f.runtime.start_container(&other.unwrap()).await.unwrap();
+    f.runtime.clear_calls();
+    for log in ["c/0.log", "c/1.log"] {
+        std::fs::write(f.dir.join(log), vec![b'a'; 2000]).unwrap();
+    }
+
+    // The one looked at first keeps its log, the other's is moved aside.
+    f.runtime.panic_next("ContainerStatus", 1);
+    f.rotator.rotate_all().await;
+    let kept = |files: &[String]| {
+        let current = ["0.log", "1.log"];
+        files
+            .iter()
+            .filter(|name| current.contains(&name.as_str()))
+            .count()
+    };
+    assert_eq!(kept(&f.files()), 1);
+    f.rotator.rotate_all().await;
+    assert_eq!(kept(&f.files()), 0);
+}

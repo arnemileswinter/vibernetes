@@ -75,6 +75,9 @@ enum Finished {
     Reader,
 }
 
+/// Under which a panic in the work of the manager itself is counted.
+const TASK: &str = "pod manager";
+
 /// The reason of a resource change that is not tried again until the pod changes.
 const INFEASIBLE: &str = "Infeasible";
 
@@ -342,12 +345,13 @@ impl<R: Runtime> PodManager<R> {
                         return;
                     }
                     Err(error) => {
-                        supervision::crashed("pod manager", "a reader or a timer", &error);
+                        supervision::crashed(TASK, "a reader or a timer", &error);
                         return;
                     }
                 },
                 () = tokio::time::sleep_until(compared + relist) => {
-                    crate::metrics::relist(self.compare_with_runtime()).await;
+                    let comparing = crate::metrics::relist(self.compare_with_runtime());
+                    supervision::contained(TASK, "comparison with the runtime", comparing).await;
                     compared = Instant::now();
                 }
             }
@@ -358,7 +362,9 @@ impl<R: Runtime> PodManager<R> {
         let mut mirrors: Vec<Arc<Pod>> = Vec::new();
         let mut pods: Vec<Arc<Pod>> = Vec::new();
         for object in objects {
-            let Ok(pod) = extra_resources::decode(object).map(Arc::new) else {
+            let decoding = async { extra_resources::decode(object).ok() };
+            let decoded = supervision::contained(TASK, &object.meta.name, decoding).await;
+            let Some(pod) = decoded.flatten().map(Arc::new) else {
                 continue;
             };
             if static_pods::is_mirror(&pod) {
@@ -376,10 +382,13 @@ impl<R: Runtime> PodManager<R> {
             let created = |p: &Pod| p.metadata.creation_timestamp.as_ref().map(|t| t.0);
             created(a).cmp(&created(b))
         });
-        let listed: HashSet<&str> = pods.iter().map(|p| uid(p)).collect();
+        // One that cannot be decoded is there all the same: what runs of it stays.
+        let listed: HashSet<&str> = objects.iter().map(|object| &*object.meta.uid).collect();
         let gone: Vec<String> = self
             .workers
             .keys()
+            .chain(self.restarting.keys())
+            .chain(self.waiting_for_room.keys())
             .filter(|uid| !listed.contains(uid.as_str()) && !self.statics.contains_key(*uid))
             .cloned()
             .collect();
@@ -405,6 +414,10 @@ impl<R: Runtime> PodManager<R> {
     }
 
     async fn apply(&mut self, object: &Object) {
+        supervision::contained(TASK, &object.meta.name, self.take_in(object)).await;
+    }
+
+    async fn take_in(&mut self, object: &Object) {
         match extra_resources::decode(object) {
             Ok(pod) if static_pods::is_mirror(&pod) => {
                 let key = static_pods::key(&pod);
@@ -444,11 +457,17 @@ impl<R: Runtime> PodManager<R> {
             self.shared.pods.remove(&pod_uid);
             return;
         };
+        supervision::restarted("pod worker");
+        self.start_later(pod_uid, pod);
+    }
+
+    /// Gives the pod a worker after a pause that grows with every crash over it.
+    fn start_later(&mut self, pod_uid: String, pod: Arc<Pod>) {
+        self.waiting_for_room.remove(&pod_uid);
         let crashes = self.crashes.entry(pod_uid.clone()).or_insert(0);
         *crashes = crashes.saturating_add(1);
         let pause = supervision::restart_delay(*crashes);
-        tracing::error!(pod = %pod_uid, ?pause, "the pod's worker crashed; it gets a new one");
-        supervision::restarted("pod worker");
+        tracing::error!(pod = %pod_uid, ?pause, "a crash over the pod; it gets a new worker");
         self.restarting.insert(pod_uid.clone(), pod);
         self.tasks.spawn(async move {
             tokio::time::sleep(pause).await;
@@ -579,6 +598,7 @@ impl<R: Runtime> PodManager<R> {
                 }
             }
         };
+        let work = supervision::contained(TASK, "mirror pods", work);
         let _ = tokio::time::timeout(MIRROR_TIMEOUT, work).await;
     }
 
@@ -588,9 +608,9 @@ impl<R: Runtime> PodManager<R> {
         if !self.workers.contains_key(pod_uid) {
             extra_resources::forget(pod_uid);
             self.shared.view.forget(pod_uid);
+            self.crashes.remove(pod_uid);
         }
         if self.restarting.remove(pod_uid).is_some() {
-            self.crashes.remove(pod_uid);
             self.shared.view.forget(pod_uid);
             self.shared.pods.remove(pod_uid);
         }
@@ -703,6 +723,10 @@ impl<R: Runtime> PodManager<R> {
     /// Grants the pod the resources it asks for if they differ from those it holds and
     /// the node has room for them; says so in the pod's conditions if it has not.
     async fn allocate(&self, pod: &Arc<Pod>) {
+        supervision::contained(TASK, uid(pod), self.grant_or_put_off(pod)).await;
+    }
+
+    async fn grant_or_put_off(&self, pod: &Arc<Pod>) {
         let syncer = &self.shared.syncer;
         let allocations = &syncer.allocations;
         let pod_uid = uid(pod);
@@ -813,7 +837,24 @@ impl<R: Runtime> PodManager<R> {
         }
     }
 
+    /// Hands the pod to its worker, or decides on it and gives it one. A panic over it
+    /// keeps nothing from the other pods.
     async fn dispatch(&mut self, pod: Arc<Pod>) {
+        let handing_over = self.hand_over(pod.clone());
+        let handed_over = supervision::contained(TASK, uid(&pod), handing_over).await;
+        if handed_over.is_some() {
+            return;
+        }
+        let pod_uid = uid(&pod).to_owned();
+        if let Some(handle) = self.workers.get(&pod_uid) {
+            // What is new may be that the pod is to end.
+            handle.updates.send_replace(PodUpdate::Present(pod));
+        } else {
+            self.start_later(pod_uid, pod);
+        }
+    }
+
+    async fn hand_over(&mut self, pod: Arc<Pod>) {
         let seen = Instant::now();
         let pod_uid = uid(&pod).to_owned();
         // A newer version of a pod that waits for a new worker gets that worker now.

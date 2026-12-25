@@ -445,3 +445,14 @@ fn messages_name_the_containers_above_their_requests() {
     assert_eq!(annotations["offending_containers_usage"], "120Mi");
     assert_eq!(annotations["starved_resource"], "memory");
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_look_that_panics_is_followed_by_another() {
+    let mut f = fixture("panic", memory_only());
+    f.pod("greedy", 300 * MI, container(""));
+    f.node_memory(950 * MI);
+    f.runtime.panic_next("ListPodSandboxStats", 1);
+    assert!(f.manager.look().await.is_empty());
+    tokio::time::sleep(MONITORING_INTERVAL).await;
+    assert_eq!(f.manager.look().await, ["greedy"]);
+}

@@ -14,6 +14,7 @@ use v8s_api::ident::{ResourceRef, ResourceScope};
 
 use crate::Clock;
 use crate::api::{self, EVENTS, NODES};
+use crate::supervision;
 
 /// Events waiting to be written.
 const QUEUE_CAPACITY: usize = 256;
@@ -129,17 +130,37 @@ async fn uid_of_node(client: &dyn Client, name: &str) -> Option<String> {
     }
 }
 
-async fn write_events(client: Arc<dyn Client>, mut records: mpsc::Receiver<Record>, node: String) {
-    let mut written: VecDeque<Written> = VecDeque::with_capacity(DEDUP_CAPACITY);
+/// Writes the events of the recorders, one after the other.
+struct Writer {
+    client: Arc<dyn Client>,
+    node: String,
+    node_uid: Option<String>,
+    written: VecDeque<Written>,
     // Names carry the time of the event; two events in the same nanosecond still differ.
-    let mut last_suffix = 0;
-    let mut node_uid = None;
-    while let Some(mut record) = records.recv().await {
+    last_suffix: i64,
+}
+
+async fn write_events(client: Arc<dyn Client>, mut records: mpsc::Receiver<Record>, node: String) {
+    let mut writer = Writer {
+        client,
+        node,
+        node_uid: None,
+        written: VecDeque::with_capacity(DEDUP_CAPACITY),
+        last_suffix: 0,
+    };
+    while let Some(record) = records.recv().await {
+        let reason = record.reason.clone();
+        supervision::contained("event writer", &reason, writer.write(record)).await;
+    }
+}
+
+impl Writer {
+    async fn write(&mut self, mut record: Record) {
         if record.object.kind.as_deref() == Some("Node") && record.object.uid.is_none() {
-            if node_uid.is_none() {
-                node_uid = uid_of_node(&*client, &node).await;
+            if self.node_uid.is_none() {
+                self.node_uid = uid_of_node(&*self.client, &self.node).await;
             }
-            record.object.uid.clone_from(&node_uid);
+            record.object.uid.clone_from(&self.node_uid);
         }
         let key = (
             record.object.uid.clone().unwrap_or_default(),
@@ -149,24 +170,29 @@ async fn write_events(client: Arc<dyn Client>, mut records: mpsc::Receiver<Recor
             record.message.clone(),
         );
         let last = api::time_from_nanos(record.unix_nanos);
-        if let Some(seen) = written.iter_mut().find(|w| w.key == key) {
+        if let Some(seen) = self.written.iter_mut().find(|w| w.key == key) {
             seen.count += 1;
             let patch = serde_json::json!({"count": seen.count, "lastTimestamp": last});
             let target = ResourceScope::namespaced(EVENTS, seen.namespace.as_str())
                 .object(seen.name.as_str());
             let patch = Patch::merge(patch.to_string());
-            if let Err(error) = client.patch(&target, patch, &WriteOptions::default()).await {
+            if let Err(error) = self
+                .client
+                .patch(&target, patch, &WriteOptions::default())
+                .await
+            {
                 tracing::debug!(%error, "event update failed");
             }
-            continue;
+            return;
         }
         let namespace = match record.object.namespace.as_deref() {
             None | Some("") => "default".to_owned(),
             Some(namespace) => namespace.to_owned(),
         };
-        last_suffix = record.unix_nanos.max(last_suffix + 1);
+        self.last_suffix = record.unix_nanos.max(self.last_suffix + 1);
+        let suffix = self.last_suffix;
         let name = format!(
-            "{}.{last_suffix:x}",
+            "{}.{suffix:x}",
             record.object.name.as_deref().unwrap_or_default()
         );
         let event = Event {
@@ -182,22 +208,22 @@ async fn write_events(client: Arc<dyn Client>, mut records: mpsc::Receiver<Recor
             type_: Some(record.type_.to_owned()),
             source: Some(EventSource {
                 component: Some("kubelet".to_owned()),
-                host: Some(node.clone()),
+                host: Some(self.node.clone()),
             }),
             reporting_component: Some("kubelet".to_owned()),
-            reporting_instance: Some(node.clone()),
+            reporting_instance: Some(self.node.clone()),
             first_timestamp: Some(last.clone()),
             last_timestamp: Some(last),
             count: Some(1),
             ..Event::default()
         };
         let scope = ResourceScope::namespaced(EVENTS, namespace.as_str());
-        match api::create(&*client, &scope, &event).await {
+        match api::create(&*self.client, &scope, &event).await {
             Ok(_) => {
-                if written.len() == DEDUP_CAPACITY {
-                    written.pop_front();
+                if self.written.len() == DEDUP_CAPACITY {
+                    self.written.pop_front();
                 }
-                written.push_back(Written {
+                self.written.push_back(Written {
                     key,
                     namespace,
                     name,

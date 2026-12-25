@@ -29,6 +29,7 @@ use crate::pod::admission::{Obstacle, Rejection};
 use crate::pod::directory::{PodDirectory, Termination, time_to_kill};
 use crate::pod::runtime_pod::{describe, uid};
 use crate::stats::{PodStats, StatsProvider};
+use crate::supervision;
 
 const MONITORING_INTERVAL: Duration = Duration::from_secs(10);
 /// How long the next eviction waits for what the last evicted pod leaves behind to go, once
@@ -390,10 +391,12 @@ impl<R: Runtime> EvictionManager<R> {
 
         let mut over_limit = Vec::new();
         for pod in &active {
-            let violation = summary
-                .pod(uid(pod))
-                .and_then(|stats| storage_violation(pod, stats, dedicated_image_fs));
-            if let Some((limit, message)) = violation {
+            let judging = async {
+                let stats = summary.pod(uid(pod))?;
+                storage_violation(pod, stats, dedicated_image_fs)
+            };
+            let violation = supervision::contained("eviction manager", uid(pod), judging).await;
+            if let Some((limit, message)) = violation.flatten() {
                 let order = Termination {
                     reason: REASON.to_owned(),
                     message,
@@ -490,9 +493,16 @@ impl<R: Runtime> EvictionManager<R> {
         }
     }
 
+    /// As [`Self::synchronize`]; a look that ends in a panic evicted nobody.
+    async fn look(&mut self) -> Vec<String> {
+        supervision::contained("eviction manager", "", self.synchronize())
+            .await
+            .unwrap_or_default()
+    }
+
     pub(crate) async fn run(mut self) {
         loop {
-            let evicted = self.synchronize().await;
+            let evicted = self.look().await;
             if evicted.is_empty() {
                 tokio::time::sleep(MONITORING_INTERVAL).await;
             } else {

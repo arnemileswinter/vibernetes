@@ -117,13 +117,17 @@ impl State {
         } else {
             format!("{method} {detail}")
         });
-        if let Some(left) = self.panics.get_mut(method).filter(|left| **left > 0) {
-            *left -= 1;
-            panic!("{method} brings its caller down");
-        }
+        self.may_panic(method);
         match self.failures.get_mut(method).and_then(VecDeque::pop_front) {
             Some(error) => Err(error),
             None => Ok(()),
+        }
+    }
+
+    fn may_panic(&mut self, method: &'static str) {
+        if let Some(left) = self.panics.get_mut(method).filter(|left| **left > 0) {
+            *left -= 1;
+            panic!("{method} brings its caller down");
         }
     }
 
@@ -516,7 +520,9 @@ impl Runtime for FakeRuntime {
     }
 
     async fn runtime_features(&self) -> Result<Option<v1::RuntimeFeatures>> {
-        Ok(self.state().runtime_features)
+        let mut state = self.state();
+        state.may_panic("RuntimeFeatures");
+        Ok(state.runtime_features)
     }
 
     async fn cni_plugins(&self) -> Result<Option<CniPlugins>> {

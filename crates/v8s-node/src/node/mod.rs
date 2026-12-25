@@ -36,6 +36,7 @@ use crate::flags::KUBELET_LABELS;
 use crate::network::PodNetwork;
 use crate::pod::declared_features;
 use crate::slices::Slices;
+use crate::supervision;
 use crate::volume::in_use::VolumesInUse;
 
 /// How often the node status is computed and the lease renewed.
@@ -660,6 +661,10 @@ impl<R: Runtime> NodeLifecycle<R> {
     }
 
     async fn check_runtime(&mut self) {
+        supervision::contained("runtime check", "", self.ask_runtime()).await;
+    }
+
+    async fn ask_runtime(&mut self) {
         self.health.observe(&self.runtime.status().await);
         if self.runtime_version.is_empty() {
             match self.runtime.version().await {
@@ -939,8 +944,12 @@ impl<R: Runtime> NodeLifecycle<R> {
     /// Registers the node, then keeps status and lease current until the task is dropped.
     pub async fn run(mut self) {
         let mut retry = Duration::from_millis(100);
-        while let Err(error) = self.register().await {
-            tracing::warn!(%error, "node registration failed");
+        loop {
+            match supervision::contained("node registration", "", self.register()).await {
+                Some(Ok(())) => break,
+                Some(Err(error)) => tracing::warn!(%error, "node registration failed"),
+                None => {}
+            }
             tokio::time::sleep(retry).await;
             retry = (retry * 2).min(Duration::from_secs(7));
         }
@@ -982,12 +991,15 @@ impl<R: Runtime> NodeLifecycle<R> {
                     }
                 }
                 _ = update.tick() => {
-                    if let Err(error) = answered_within(HEARTBEAT_ANSWER, self.sync_status()).await
-                    {
+                    let syncing = answered_within(HEARTBEAT_ANSWER, self.sync_status());
+                    let synced = supervision::contained("node status", "", syncing).await;
+                    if let Some(Err(error)) = synced {
                         tracing::warn!(%error, "node status update failed");
                     }
-                    if let Err(error) = answered_within(HEARTBEAT_ANSWER, self.renew_lease()).await
-                    {
+                    // Whatever the status met: without the lease the node is given up.
+                    let renewing = answered_within(HEARTBEAT_ANSWER, self.renew_lease());
+                    let renewed = supervision::contained("node lease", "", renewing).await;
+                    if let Some(Err(error)) = renewed {
                         tracing::warn!(%error, "node lease renewal failed");
                     }
                 }

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use k8s_openapi::api::core::v1::{Pod, Toleration};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use v8s_api::contain::Panicked;
 use v8s_api::schema::{Tables, prune, prune_nulls};
 use v8s_crypto::secret;
 
@@ -352,7 +354,11 @@ impl Manifests {
     fn read(&mut self, path: &Path, now: &str) -> Vec<StaticPod> {
         let decoded = secret::read_trusted(path)
             .map_err(|error| error.to_string())
-            .and_then(|text| decode(&text, path, &self.node_name, self.check))
+            .and_then(|text| {
+                let decoding = || decode(&text, path, &self.node_name, self.check);
+                catch_unwind(AssertUnwindSafe(decoding))
+                    .unwrap_or_else(|panic| Err(Panicked::from(panic).to_string()))
+            })
             .and_then(|objects| {
                 let pods = objects
                     .into_iter()
@@ -1031,6 +1037,26 @@ spec:
             std::env::temp_dir().join(format!("v8s-static-pods-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn a_manifest_that_panics_its_check_is_not_usable_and_the_others_are() {
+        let dir = scratch("panic");
+        std::fs::create_dir_all(&dir).unwrap();
+        let check: StaticPodCheck = |pod| {
+            assert_ne!(pod["metadata"]["labels"]["breaks"], "yes", "its checker");
+            fixture::check(pod)
+        };
+        let mut manifests = Manifests::new(dir.clone(), "node-1", check);
+        let broken = MANIFEST.replace("{app: web}", "{breaks: 'yes'}");
+        std::fs::write(dir.join("a.yaml"), broken).unwrap();
+        std::fs::write(dir.join("web.yaml"), MANIFEST).unwrap();
+        assert!(manifests.scan("t1"));
+        let pods = manifests.pods();
+        assert_eq!(pods.len(), 1);
+        let labels = pods[0].pod.metadata.labels.as_ref().unwrap();
+        assert_eq!(labels["app"], "web");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

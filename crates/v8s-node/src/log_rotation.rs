@@ -15,7 +15,7 @@ use miniz_oxide::deflate::stream::deflate;
 use miniz_oxide::{MZFlush, MZStatus};
 
 use crate::cri::{Runtime, v1};
-use crate::{Clock, Config, sys};
+use crate::{Clock, Config, supervision, sys};
 
 pub(crate) const PERIOD: Duration = Duration::from_secs(10);
 const COMPRESSED_SUFFIX: &str = ".gz";
@@ -242,7 +242,9 @@ impl<R: Runtime> LogRotator<R> {
             return;
         };
         for container in containers {
-            if let Err(error) = self.check(&container).await {
+            let checking = self.check(&container);
+            let checked = supervision::contained("log rotation", &container.id, checking).await;
+            if let Some(Err(error)) = checked {
                 tracing::warn!(%error, container = %container.id, "log rotation failed");
             }
         }

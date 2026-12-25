@@ -1678,6 +1678,49 @@ async fn a_pod_between_two_workers_is_no_orphan() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pod_that_panics_its_admission_holds_up_no_other_and_is_tried_again() {
+    let cluster = Cluster::start();
+    cluster.runtime.set_runtime_features(v1::RuntimeFeatures {
+        supplemental_groups_policy: true,
+        ..Default::default()
+    });
+    // Only a pod with this policy has the features of the runtime looked up.
+    let strict = json!({"securityContext": {"supplementalGroupsPolicy": "Strict"},
+        "containers": [{"name": "a"}]});
+    cluster.runtime.panic_next("RuntimeFeatures", 3);
+    cluster.create_pod("broken", strict).await;
+    cluster
+        .create_pod("web", json!({"containers": [{"name": "b"}]}))
+        .await;
+    cluster.wait_for("web", "ready", is_ready).await;
+    assert!(!is_ready(&cluster.pod("broken").await.unwrap()));
+
+    // The pauses add up to seven seconds.
+    cluster.wait_for("broken", "ready", is_ready).await;
+    cluster.delete_pod("broken", None).await;
+    cluster.wait_until_gone("broken").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_that_panics_its_admission_and_is_deleted_meanwhile_is_not_started() {
+    let cluster = Cluster::start();
+    let strict = json!({"securityContext": {"supplementalGroupsPolicy": "Strict"},
+        "containers": [{"name": "a"}]});
+    cluster.runtime.panic_next("RuntimeFeatures", u32::MAX);
+    cluster.create_pod("broken", strict).await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    cluster.delete_pod("broken", Some(0)).await;
+    cluster.wait_until_gone("broken").await;
+    cluster.runtime.panic_next("RuntimeFeatures", 0);
+    cluster.runtime.set_runtime_features(v1::RuntimeFeatures {
+        supplemental_groups_policy: true,
+        ..Default::default()
+    });
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(cluster.calls_of("RunPodSandbox").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pod_that_waits_for_room_is_no_orphan() {
     let cluster = Cluster::start();
     let cpu = |amount: &str| json!({"requests": {"cpu": amount}});

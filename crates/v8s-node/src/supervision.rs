@@ -2,11 +2,7 @@
 //! by returning or by a panic, is counted and either started again or, when the node
 //! cannot do without it, ends the agent for the service manager to start afresh.
 
-use std::any::Any;
 use std::future::Future;
-use std::panic::AssertUnwindSafe;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::task::{JoinError, JoinHandle};
@@ -58,30 +54,21 @@ pub(crate) fn restart_delay(times: u32) -> Duration {
         .min(RESTART_MAX)
 }
 
-/// A future that ends with the panic of the one it runs, where that would unwind.
-struct Caught<Fut>(Pin<Box<Fut>>);
-
-impl<Fut: Future> Future for Caught<Fut> {
-    type Output = Result<Fut::Output, Box<dyn Any + Send>>;
-
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        // What the future shares with others is behind locks that survive a panic of
-        // their holder; the future itself is not polled again.
-        let inner = &mut self.0;
-        match std::panic::catch_unwind(AssertUnwindSafe(|| inner.as_mut().poll(context))) {
-            Ok(Poll::Pending) => Poll::Pending,
-            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
-            Err(panic) => Poll::Ready(Err(panic)),
-        }
-    }
-}
-
-fn panic_message(panic: &(dyn Any + Send)) -> &str {
-    panic
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("a panic without a message")
+/// Runs `work` on one thing among others, such as a pod, or on one of the duties of a loop.
+/// A panic in it ends only it: it is counted and reported, and there is no result.
+/// `detail` says which one it was and goes to the log only.
+pub(crate) async fn contained<T>(
+    task: &'static str,
+    detail: &str,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let ended = v8s_api::contain::contained(work).await;
+    ended
+        .map_err(|error| {
+            PANICS.with(&[task]).inc();
+            tracing::error!(task, detail, %error, "a task of the agent crashed");
+        })
+        .ok()
 }
 
 /// Runs what `start` makes for ever: when it returns or panics it is started again,
@@ -95,14 +82,8 @@ where
     let mut times = 0;
     loop {
         let began = Instant::now();
-        if let Err(panic) = Caught(Box::pin(start())).await {
-            PANICS.with(&[name]).inc();
-            tracing::error!(
-                task = name,
-                panic = panic_message(&*panic),
-                "a task of the agent crashed"
-            );
-        }
+        // Boxed: the tasks of the agent run side by side in one future.
+        contained(name, "", Box::pin(start())).await;
         restarted(name);
         times = if began.elapsed() >= RESTART_MAX {
             1
@@ -224,6 +205,13 @@ mod tests {
         .await;
         assert!(ended.unwrap_err().is_panic());
         assert_eq!(isolated(async { 7 }).await.unwrap(), 7);
+
+        let broken = contained("contained", "detail", async {
+            assert!(std::hint::black_box(false), "boom");
+        });
+        assert_eq!(broken.await, None);
+        assert_eq!(contained("contained", "detail", async { 7 }).await, Some(7));
+        assert_eq!(PANICS.with(&["contained"]).get(), 1);
 
         spawn_watched("watched", "detail", async {
             assert!(std::hint::black_box(false), "boom");

@@ -17,6 +17,7 @@ use crate::pod::directory::PodDirectory;
 use crate::pod::resources::{QosClass, cpu_request_millis, cpu_weight_of, qos_class};
 use crate::slices::{BEST_EFFORT, BURSTABLE, Limits, SliceError, Slices};
 use crate::stats::PODS_CGROUP;
+use crate::supervision;
 
 /// How often the limits are checked when no pod comes, goes or changes.
 pub(crate) const PERIOD: Duration = Duration::from_secs(60);
@@ -280,7 +281,9 @@ impl PodsCgroup {
 
     pub(crate) async fn run(mut self) {
         loop {
-            if !self.enforce().await {
+            let enforcing = self.enforce();
+            let enforced = supervision::contained("pods cgroup", "", enforcing).await;
+            if enforced != Some(true) {
                 tokio::time::sleep(RETRY).await;
                 continue;
             }

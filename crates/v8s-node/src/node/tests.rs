@@ -685,3 +685,29 @@ async fn only_a_systemd_that_stays_silent_makes_the_node_not_ready() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_panics_the_look_at_the_runtime_costs_neither_node_nor_lease() {
+    let f = fixture(|_| {});
+    f.runtime.panic_next("ListImages", u32::MAX);
+    let running = tokio::spawn(f.lifecycle.run());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    node(&f.client).await;
+    let target = ResourceRef::namespaced(LEASES, "kube-node-lease", "n1");
+    let renewed = async || {
+        let lease = f.client.get(&target).await.unwrap();
+        lease
+            .decode::<Lease>()
+            .unwrap()
+            .spec
+            .unwrap()
+            .renew_time
+            .unwrap()
+            .0
+    };
+    let before = renewed().await;
+    tokio::time::sleep(UPDATE_PERIOD * 2).await;
+    assert!(renewed().await > before);
+    assert!(!running.is_finished());
+    running.abort();
+}

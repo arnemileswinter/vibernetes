@@ -13,6 +13,7 @@ use crate::log::{Change, Dump, DumpEntry, Image, ImageError, LogBatch};
 use crate::seal::{SealError, Sealer};
 use crate::state::State;
 use crate::store::{OpenError, Shared};
+use crate::volatile::{Limit, Usage, group, size};
 use crate::{Event, Revision, Value};
 
 /// The ceiling is persisted this far ahead of the revision that crosses it, so
@@ -21,6 +22,14 @@ const CEILING_STEP: Revision = 4096;
 
 /// Pause before expiring keys again after the backend failed.
 const BACKEND_RETRY: Duration = Duration::from_secs(1);
+
+/// The most that keys deleted because their time is up, and those that give way, each add to
+/// a batch, which is one entry of the log. What is left goes with the next batch.
+const MAX_EXPIRED: usize = 512 << 10;
+const MAX_GIVING_WAY: usize = 1 << 20;
+
+/// What the delete of a key takes in a batch besides the key.
+const DELETE_FRAME: usize = 32;
 
 /// Stale envelopes rewritten per backend commit.
 const RESEAL_CHUNK: usize = 256;
@@ -90,8 +99,9 @@ pub enum TxnError {
     RevisionOffset,
     #[error("time to live on a durable key")]
     TtlOnDurable,
-    #[error("volatile keys are at their size limit")]
-    VolatileFull,
+    /// The key's group would outgrow its [`Limit::Group`].
+    #[error("the volatile keys of the group are at their size limit")]
+    GroupFull,
     #[error("commit queue is full")]
     Overloaded,
     /// No write can follow the last revision a `u64` holds; nothing was changed.
@@ -183,7 +193,7 @@ pub(crate) struct Writer {
     /// Highest revision that may be handed out before the ceiling must move.
     pub ceiling: Revision,
     pub sealer: Option<Arc<dyn Sealer>>,
-    pub volatile_bytes: usize,
+    pub usage: Usage,
     /// When volatile keys with a time to live expire. Only a store that
     /// originates batches acts on them, by logging the deletes.
     pub deadlines: BTreeSet<(Instant, Bytes)>,
@@ -207,11 +217,22 @@ type Answer = (Option<Reply<Revision>>, Result<Revision, TxnError>);
 struct Pending {
     view: HashMap<Bytes, Option<Value>>,
     revision: Revision,
-    volatile_bytes: usize,
+    /// What each group of volatile keys that is changed takes then.
+    sizes: HashMap<Bytes, usize>,
     changes: Vec<Change>,
 }
 
 type Txn = (Vec<Op>, Option<Reply<Revision>>);
+
+/// Deletes `key` whatever its state.
+fn drop_key(key: Bytes) -> Op {
+    Op::Delete {
+        key,
+        last: None,
+        revision_at: None,
+        expect: Expect::Any,
+    }
+}
 
 fn unopened(key: &Bytes, source: SealError) -> BackendError {
     BackendError::new(OpenError::Unseal {
@@ -397,16 +418,15 @@ impl Writer {
             return;
         }
         let now = Instant::now();
+        let mut added = 0;
         let expired: Vec<Op> = self
             .deadlines
             .iter()
-            .take_while(|(deadline, _)| *deadline <= now)
-            .map(|(_, key)| Op::Delete {
-                key: key.clone(),
-                last: None,
-                revision_at: None,
-                expect: Expect::Any,
+            .take_while(|(deadline, key)| {
+                added += key.len() + DELETE_FRAME;
+                *deadline <= now && added <= MAX_EXPIRED
             })
+            .map(|(_, key)| drop_key(key.clone()))
             .collect();
         if !expired.is_empty() {
             txns.insert(0, (expired, None));
@@ -457,7 +477,7 @@ impl Writer {
         let mut pending = Pending {
             view: HashMap::new(),
             revision: state.revision,
-            volatile_bytes: self.volatile_bytes,
+            sizes: HashMap::new(),
             changes: Vec::new(),
         };
         let results = txns
@@ -469,12 +489,88 @@ impl Writer {
                 (reply, result)
             })
             .collect();
+        let giving_way = self.giving_way(&state, &pending);
+        if !giving_way.is_empty() {
+            // Fails only after the last revision there is, when nothing is written any more.
+            let _ = self.stage(&state, &mut pending, &giving_way);
+        }
         (
             LogBatch {
                 changes: pending.changes,
             },
             results,
         )
+    }
+
+    /// The deletes that bring what is volatile back within each [`Limit::Shared`] that
+    /// `pending` outgrows. They follow from the state and `pending` alone.
+    fn giving_way(&self, state: &State, pending: &Pending) -> Vec<Op> {
+        let mut ops = Vec::new();
+        let mut added = 0;
+        for class in &self.shared.volatile {
+            let Limit::Shared(max) = class.limit else {
+                continue;
+            };
+            let ours = |group: &Bytes| {
+                let found = self.shared.volatile_class(group);
+                found.is_some_and(|found| found.prefix == class.prefix)
+            };
+            if !pending.sizes.keys().any(ours) {
+                continue;
+            }
+            let mut sizes: HashMap<&Bytes, usize> = self.usage.groups(&class.prefix).collect();
+            sizes.extend(pending.sizes.iter().map(|(group, bytes)| (group, *bytes)));
+            sizes.retain(|group, _| ours(group));
+            let mut total: usize = sizes.values().sum();
+            if total <= max {
+                continue;
+            }
+            let mut by_size: BTreeSet<(usize, &Bytes)> = sizes
+                .into_iter()
+                .map(|(group, bytes)| (bytes, group))
+                .collect();
+            let mut oldest = HashMap::new();
+            while total > max && added < MAX_GIVING_WAY {
+                let Some((bytes, group)) = by_size.pop_last() else {
+                    break;
+                };
+                let keys = oldest
+                    .entry(group)
+                    .or_insert_with(|| self.oldest_first(state, pending, group));
+                if let Some((key, size)) = keys.next() {
+                    total -= size;
+                    by_size.insert((bytes - size, group));
+                    added += key.len() + DELETE_FRAME;
+                    ops.push(drop_key(key));
+                }
+            }
+        }
+        ops
+    }
+
+    /// The keys of a group of volatile keys as they are after `pending`, with their sizes,
+    /// those written longest ago first.
+    fn oldest_first<'a>(
+        &'a self,
+        state: &'a State,
+        pending: &'a Pending,
+        of: &'a Bytes,
+    ) -> impl Iterator<Item = (Bytes, usize)> + 'a {
+        let settled = self.usage.oldest_first(of);
+        let settled = settled
+            .filter(move |key| !pending.view.contains_key(*key))
+            .map(move |key| (key.clone(), size(key, state.index.get(key))));
+        let mut written: Vec<(Revision, Bytes, usize)> = pending
+            .view
+            .iter()
+            .filter(|(key, _)| group(key) == *of)
+            .filter_map(|(key, value)| {
+                let value = value.as_ref()?;
+                Some((value.mod_revision, key.clone(), size(key, Some(value))))
+            })
+            .collect();
+        written.sort_unstable();
+        settled.chain(written.into_iter().map(|(_, key, size)| (key, size)))
     }
 
     /// Evaluates one transaction on top of `pending`. Either all of it is
@@ -509,7 +605,7 @@ impl Writer {
             .checked_add(1)
             .ok_or(TxnError::RevisionsExhausted)?;
         let mut staged = Vec::with_capacity(ops.len());
-        let mut volatile_bytes = pending.volatile_bytes;
+        let mut sizes: HashMap<Bytes, usize> = HashMap::new();
         for (index, op) in ops.iter().enumerate() {
             let key = op.key();
             let previous = match pending.view.get(key) {
@@ -555,10 +651,13 @@ impl Writer {
                 ),
             };
             if self.shared.is_volatile(key) {
-                let size = |v: &Option<Value>| v.as_ref().map_or(0, |v| key.len() + v.bytes.len());
-                // What leaves was counted when it came: an underflow here is a count
-                // gone wrong and is to stop the writer, not to be smoothed over.
-                volatile_bytes = volatile_bytes - size(&previous) + size(&current);
+                let group = group(key);
+                let before = match sizes.get(&group) {
+                    Some(bytes) => *bytes,
+                    None => self.group_bytes(pending, &group),
+                };
+                let after = before - size(key, previous.as_ref()) + size(key, current.as_ref());
+                sizes.insert(group, after);
             }
             let stored = |bytes: &Bytes| match self.sealer_for(key) {
                 Some(sealer) => sealer.seal(key, bytes),
@@ -582,18 +681,27 @@ impl Writer {
         if staged.is_empty() {
             return Ok(());
         }
-        if volatile_bytes > self.shared.volatile_max_bytes
-            && volatile_bytes > pending.volatile_bytes
-        {
-            return Err(TxnError::VolatileFull);
+        for (group, bytes) in &sizes {
+            let class = self.shared.volatile_class(group);
+            if let Some(Limit::Group(max)) = class.map(|class| class.limit)
+                && *bytes > max
+                && *bytes > self.group_bytes(pending, group)
+            {
+                return Err(TxnError::GroupFull);
+            }
         }
         for (change, current) in staged {
             pending.view.insert(change.key.clone(), current);
             pending.changes.push(change);
         }
-        pending.volatile_bytes = volatile_bytes;
+        pending.sizes.extend(sizes);
         pending.revision = revision;
         Ok(())
+    }
+
+    fn group_bytes(&self, pending: &Pending, group: &Bytes) -> usize {
+        let changed = pending.sizes.get(group).copied();
+        changed.unwrap_or_else(|| self.usage.bytes(group))
     }
 
     /// Second half of the write path: makes `batch` durable, then visible.
@@ -713,10 +821,8 @@ impl Writer {
                 shared.stale().remove(&event.key);
             }
             if volatile {
-                let size =
-                    |v: &Option<Value>| v.as_ref().map_or(0, |v| event.key.len() + v.bytes.len());
-                self.volatile_bytes =
-                    self.volatile_bytes - size(&event.previous) + size(&event.current);
+                let (previous, current) = (event.previous.as_ref(), event.current.as_ref());
+                self.usage.change(&event.key, previous, current);
                 self.set_deadline(&event.key, change.ttl.map(|ttl| now + ttl));
             }
         }
@@ -823,7 +929,7 @@ impl Writer {
         let mut index = BTreeMap::new();
         let mut stale = BTreeSet::new();
         let mut lives = Vec::new();
-        let mut volatile_bytes = 0;
+        let mut usage = Usage::default();
         let sealer = self.sealer.clone();
         let mut take = |entry: DumpEntry| -> Result<Option<Record>, ImageError> {
             let sealer = sealer.as_deref().filter(|_| shared.is_sealed(&entry.key));
@@ -849,7 +955,6 @@ impl Writer {
             }
             let volatile = shared.is_volatile(&key);
             if volatile {
-                volatile_bytes += key.len() + bytes.len();
                 lives.extend(entry.ttl.map(|ttl| (key.clone(), ttl)));
             }
             let value = Value {
@@ -857,6 +962,9 @@ impl Writer {
                 create_revision: entry.create_revision,
                 mod_revision: entry.mod_revision,
             };
+            if volatile {
+                usage.change(&key, None, Some(&value));
+            }
             if index.insert(key, value).is_some() {
                 return Err("a key appears twice".into());
             }
@@ -902,7 +1010,7 @@ impl Writer {
 
         let now = Instant::now();
         *shared.stale() = stale;
-        self.volatile_bytes = volatile_bytes;
+        self.usage = usage;
         self.deadlines.clear();
         self.deadline_of.clear();
         for (key, ttl) in lives {

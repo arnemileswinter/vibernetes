@@ -7,6 +7,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use bytes::Bytes;
 use v8s_api::ident::{GroupKind, GroupResource, GroupVersionKind, GroupVersionResource};
 use v8s_api::schema::{OwnedSchema, Schema, Tables};
+use v8s_store::{Limit, Volatile};
 
 use super::strategy::{self, Strategy};
 use crate::deprecation::Deprecation;
@@ -18,8 +19,8 @@ pub enum StorageClass {
     Durable,
     /// Durable and encrypted at rest.
     Sealed,
-    /// In memory only; gone after a restart.
-    Volatile,
+    /// In memory only, within the limit; gone after a restart.
+    Volatile(Limit),
 }
 
 /// Where the schema table of a resource lives: in the static built-in tables, or in a
@@ -456,6 +457,22 @@ impl Catalog {
             .filter_map(|versions| versions.first())
             .filter(|info| info.strategy.storage_class() == class)
             .map(|info| Bytes::copy_from_slice(info.prefix.as_bytes()))
+            .collect()
+    }
+
+    /// What the built-in resources have that is volatile, for the store configuration.
+    #[must_use]
+    pub fn volatile(&self) -> Vec<Volatile> {
+        self.builtin
+            .values()
+            .filter_map(|versions| versions.first())
+            .filter_map(|info| match info.strategy.storage_class() {
+                StorageClass::Volatile(limit) => Some(Volatile {
+                    prefix: Bytes::copy_from_slice(info.prefix.as_bytes()),
+                    limit,
+                }),
+                StorageClass::Durable | StorageClass::Sealed => None,
+            })
             .collect()
     }
 }

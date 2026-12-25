@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use v8s_store::{
-    Backend, BackendError, Batch, Change, Config, Expect, LogBatch, Memory, Op, OpenError, Range,
-    RangeError, Record, Revision, SealError, Sealer, Store, TxnError, WatchClosed, WatchError,
+    Backend, BackendError, Batch, Change, Config, Expect, Limit, LogBatch, LogSink, Memory, Op,
+    OpenError, Range, RangeError, Record, Revision, SealError, Sealer, Store, TxnError, Volatile,
+    WatchClosed, WatchError,
 };
 
 fn b(s: &str) -> Bytes {
@@ -51,11 +52,18 @@ fn open(config: Config) -> Store {
     Store::open(Box::new(Memory::new()), config).unwrap()
 }
 
-fn volatile() -> Config {
+fn limited(limit: Limit) -> Config {
     Config {
-        volatile_prefixes: vec![b("v/")],
+        volatile: vec![Volatile {
+            prefix: b("v/"),
+            limit,
+        }],
         ..Config::default()
     }
+}
+
+fn volatile() -> Config {
+    limited(Limit::None)
 }
 
 fn keys(page: &v8s_store::Page) -> Vec<&[u8]> {
@@ -687,18 +695,20 @@ async fn ttl_expires_volatile_keys_with_a_delete_event() {
 }
 
 #[tokio::test]
-async fn volatile_keys_are_bounded() {
-    let store = open(Config {
-        volatile_max_bytes: 100,
-        ..volatile()
-    });
+async fn volatile_keys_are_bounded_by_group() {
+    let store = open(limited(Limit::Group(100)));
     store
         .commit(vec![put("v/a", &"x".repeat(60))])
         .await
         .unwrap();
     let full = store.commit(vec![put("v/b", &"x".repeat(60))]).await;
-    assert!(matches!(full, Err(TxnError::VolatileFull)));
+    assert!(matches!(full, Err(TxnError::GroupFull)));
     assert_eq!(store.get(b"v/b"), None);
+    // Another group is not touched by that.
+    store
+        .commit(vec![put("v/other/b", &"x".repeat(60))])
+        .await
+        .unwrap();
     // Durable keys do not count, and shrinking or replacing is always possible.
     store
         .commit(vec![put("d/a", &"x".repeat(500))])
@@ -708,6 +718,81 @@ async fn volatile_keys_are_bounded() {
         .commit(vec![delete("v/a"), put("v/b", &"x".repeat(60))])
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn the_oldest_keys_of_the_largest_group_give_way() {
+    let disk = Memory::new();
+    let store = Store::open(Box::new(disk.clone()), limited(Limit::Shared(100))).unwrap();
+    // Each takes 25 bytes.
+    let value = "x".repeat(20);
+    for key in ["v/b/0", "v/a/1", "v/a/2", "v/a/3"] {
+        store.commit(vec![put(key, &value)]).await.unwrap();
+    }
+    // Written again, the first is not the oldest any more.
+    store.commit(vec![put("v/a/1", &value)]).await.unwrap();
+    let mut watch = store.watch(b("v/"), store.revision()).unwrap();
+    let written = store.commit(vec![put("v/b/4", &value)]).await.unwrap();
+    let all = || {
+        let range = Range {
+            prefix: b"v/",
+            ..Range::default()
+        };
+        store.range(range).unwrap()
+    };
+    assert_eq!(keys(&all()), [&b"v/a/1"[..], b"v/a/3", b"v/b/0", b"v/b/4"]);
+    assert_eq!(watch.recv().await.unwrap().key, b("v/b/4"));
+    let gone = watch.recv().await.unwrap();
+    assert_eq!((&gone.key, &gone.current), (&b("v/a/2"), &None));
+    assert_eq!(gone.revision, written + 1);
+
+    // No write is refused, not even one that takes more than all may.
+    let large = "x".repeat(200);
+    store.commit(vec![put("v/c/5", &large)]).await.unwrap();
+    assert_eq!(store.count(b"v/c/").0, 0);
+    assert_eq!(store.count(b"v/").0, 4);
+    store.commit(vec![put("v/c/6", &value)]).await.unwrap();
+    assert_eq!(store.count(b"v/").0, 4);
+    assert!(store.get(b"v/c/6").is_some());
+}
+
+#[tokio::test]
+async fn what_gives_way_is_in_the_log() {
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&batches);
+    let sink: LogSink = Arc::new(move |batch: &LogBatch| {
+        recorded.lock().unwrap().push(batch.clone());
+    });
+    let config = |log| Config {
+        log: Some(log),
+        ..limited(Limit::Shared(100))
+    };
+    let leader = Store::open(Box::new(Memory::new()), config(sink)).unwrap();
+    leader.lead(true).unwrap();
+    let ignored: LogSink = Arc::new(|_| {});
+    let follower = Store::open(Box::new(Memory::new()), config(ignored)).unwrap();
+    // Each takes 25 bytes.
+    let value = "x".repeat(19);
+    for index in 0..12u64 {
+        let key = format!("v/{}/{index:02}", if index % 3 == 0 { "a" } else { "b" });
+        let commit = tokio::spawn({
+            let (leader, op) = (leader.clone(), put(&key, &value));
+            async move { leader.commit(vec![op]).await }
+        });
+        let batch = loop {
+            if let Some(batch) = batches.lock().unwrap().pop() {
+                break batch;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        for store in [&leader, &follower] {
+            store.replay(batch.clone(), index + 1).await.unwrap();
+        }
+        leader.settle(Ok(())).unwrap();
+        commit.await.unwrap().unwrap();
+    }
+    assert_eq!(leader.count(b"v/").0, 4);
+    assert_eq!(leader.dump().await.unwrap(), follower.dump().await.unwrap());
 }
 
 #[tokio::test]

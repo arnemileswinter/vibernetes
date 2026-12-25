@@ -5,7 +5,7 @@ use v8s_api::client::{DeleteOptions, Preconditions, PropagationPolicy};
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::patch::{APPLY_PATCH_YAML, JSON_PATCH, MERGE_PATCH, STRATEGIC_MERGE_PATCH};
 use v8s_api::status::{Reason, Status};
-use v8s_store::{Config, Expect, Memory, Op, Store};
+use v8s_store::{Config, Expect, Limit, Memory, Op, Store, Volatile};
 
 use super::write::encode;
 use super::*;
@@ -1471,7 +1471,7 @@ async fn events_and_leases_are_volatile_and_secrets_sealed() {
     let class = |gvr: GroupVersionResource| catalog.get(&gvr).unwrap().strategy.storage_class();
     assert_eq!(
         class(GroupVersionResource::from_static("", "v1", "events")),
-        StorageClass::Volatile
+        StorageClass::Volatile(Limit::Shared(32 << 20))
     );
     assert_eq!(
         class(GroupVersionResource::from_static(
@@ -1479,7 +1479,7 @@ async fn events_and_leases_are_volatile_and_secrets_sealed() {
             "v1",
             "events"
         )),
-        StorageClass::Volatile
+        StorageClass::Volatile(Limit::Shared(32 << 20))
     );
     assert_eq!(
         class(GroupVersionResource::from_static(
@@ -1487,8 +1487,18 @@ async fn events_and_leases_are_volatile_and_secrets_sealed() {
             "v1",
             "leases"
         )),
-        StorageClass::Volatile
+        StorageClass::Volatile(Limit::Group(4 << 20))
     );
+    let config = Registry::store_config(Config::default());
+    let limit = |key: &str| {
+        let fits = |class: &&Volatile| key.as_bytes().starts_with(&class.prefix);
+        config.volatile.iter().find(fits).map(|class| class.limit)
+    };
+    let node = "/coordination.k8s.io/leases/kube-node-lease/n";
+    assert_eq!(limit(node), Some(Limit::None));
+    let other = "/coordination.k8s.io/leases/kube-node-lease-2/n";
+    assert_eq!(limit(other), Some(Limit::Group(4 << 20)));
+    assert_eq!(limit("/core/events/a/n"), Some(Limit::Shared(32 << 20)));
     assert_eq!(class(SECRETS.clone()), StorageClass::Sealed);
     assert_eq!(class(CONFIGMAPS.clone()), StorageClass::Durable);
     assert!(

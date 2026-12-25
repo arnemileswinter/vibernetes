@@ -3,11 +3,15 @@ use std::time::Duration;
 use v8s_api::ident::GroupVersionResource;
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
+use v8s_store::Limit;
 
 use super::access::{field, int, string};
 use super::apimachinery::{immutable, qualified_name};
 use super::{Alias, Context, Generation, Strategy, field_at};
 use crate::registry::resource::StorageClass;
+
+/// On the events of all namespaces.
+const LIMIT: Limit = Limit::Shared(32 << 20);
 
 /// Events, as the core group shapes them. Those of `events.k8s.io` are the same objects.
 pub struct Event;
@@ -75,7 +79,7 @@ impl Strategy for GroupEvent {
     }
 
     fn storage_class(&self) -> StorageClass {
-        StorageClass::Volatile
+        StorageClass::Volatile(LIMIT)
     }
 }
 
@@ -253,7 +257,7 @@ impl Strategy for Event {
     }
 
     fn storage_class(&self) -> StorageClass {
-        StorageClass::Volatile
+        StorageClass::Volatile(LIMIT)
     }
 
     fn ttl(&self) -> Option<Duration> {

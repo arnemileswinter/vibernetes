@@ -13,6 +13,7 @@ use crate::backend::{Backend, BackendError};
 use crate::log::{Dump, Image, LogBatch, LogSink};
 use crate::seal::{SealError, Sealer};
 use crate::state::{Limits, ReadAt, State, Watcher};
+use crate::volatile::{Usage, Volatile};
 use crate::watch::{Watch, WatchError};
 use crate::writer::{Msg, Op, TxnError, Writer};
 use crate::{KeyValue, Revision, Value};
@@ -21,10 +22,9 @@ use crate::{KeyValue, Revision, Value};
 #[derive(Clone)]
 pub struct Config {
     /// Keys under these prefixes live in memory only and are gone after a
-    /// restart. All other keys are acknowledged once they are on disk.
-    pub volatile_prefixes: Vec<Bytes>,
-    /// Bound on the summed key and value sizes of volatile keys.
-    pub volatile_max_bytes: usize,
+    /// restart; of several that fit a key, the first counts. All other keys
+    /// are acknowledged once they are on disk.
+    pub volatile: Vec<Volatile>,
     /// Seals the values of keys under `sealed_prefixes`, on disk, in the log and in dumps.
     pub sealer: Option<Arc<dyn Sealer>>,
     pub sealed_prefixes: Vec<Bytes>,
@@ -64,8 +64,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            volatile_prefixes: Vec::new(),
-            volatile_max_bytes: 32 << 20,
+            volatile: Vec::new(),
             sealer: None,
             sealed_prefixes: Vec::new(),
             ring_max_events: 8192,
@@ -169,7 +168,6 @@ pub(crate) struct Shared {
     barrier: OnceLock<Barrier>,
     pub state: RwLock<State>,
     pub limits: Limits,
-    pub volatile_max_bytes: usize,
     pub commit_queue: usize,
     max_txn_bytes: usize,
     pub max_batch_bytes: usize,
@@ -180,7 +178,7 @@ pub(crate) struct Shared {
     pub backend_failing: AtomicBool,
     /// Keys whose value on disk [`Sealer::needs_reseal`].
     stale: Mutex<BTreeSet<Bytes>>,
-    volatile_prefixes: Vec<Bytes>,
+    pub volatile: Vec<Volatile>,
     sealed_prefixes: Vec<Bytes>,
     watch_queue: usize,
     max_watchers: usize,
@@ -188,7 +186,14 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub fn is_volatile(&self, key: &[u8]) -> bool {
-        self.volatile_prefixes.iter().any(|p| key.starts_with(p))
+        self.volatile_class(key).is_some()
+    }
+
+    /// What holds for the volatile `key` or group of keys.
+    pub fn volatile_class(&self, key: &[u8]) -> Option<&Volatile> {
+        self.volatile
+            .iter()
+            .find(|class| key.starts_with(&class.prefix))
     }
 
     /// Whether `key` is under a sealed prefix.
@@ -241,7 +246,6 @@ impl Store {
                 snapshot_ttl: config.snapshot_ttl,
                 watch_queue_bytes: config.watch_queue_bytes,
             },
-            volatile_max_bytes: config.volatile_max_bytes,
             commit_queue: config.commit_queue.max(1),
             max_txn_bytes: config.max_txn_bytes,
             max_batch_bytes: config.max_batch_bytes,
@@ -249,7 +253,7 @@ impl Store {
             position: AtomicU64::new(0),
             backend_failing: AtomicBool::new(false),
             stale: Mutex::default(),
-            volatile_prefixes: config.volatile_prefixes,
+            volatile: config.volatile,
             sealed_prefixes: config.sealed_prefixes,
             watch_queue: config.watch_queue.max(1),
             max_watchers: config.max_watchers,
@@ -260,7 +264,7 @@ impl Store {
         let mut stale = BTreeSet::new();
         let mut failed = None;
         let logged = shared.log.is_some();
-        let mut volatile_bytes = 0;
+        let mut usage = Usage::default();
         let mut deadlines = BTreeSet::new();
         let mut deadline_of = HashMap::new();
         let now = Instant::now();
@@ -289,7 +293,6 @@ impl Store {
                 None => record.value,
             };
             if volatile {
-                volatile_bytes += record.key.len() + bytes.len();
                 // Counted anew: later than the writer meant, never earlier.
                 if let Some(ttl) = record.ttl {
                     deadlines.insert((now + ttl, record.key.clone()));
@@ -301,6 +304,9 @@ impl Store {
                 create_revision: record.create_revision,
                 mod_revision: record.mod_revision,
             };
+            if volatile {
+                usage.change(&record.key, None, Some(&value));
+            }
             index.insert(record.key, value);
         })?;
         if let Some(error) = failed {
@@ -329,7 +335,7 @@ impl Store {
             queue: receiver,
             ceiling,
             sealer,
-            volatile_bytes,
+            usage,
             deadlines,
             deadline_of,
             retry_at: Instant::now(),

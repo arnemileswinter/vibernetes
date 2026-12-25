@@ -26,6 +26,10 @@ meets that is not as in a kubeadm cluster:
   and the client lists again.
 - A single server holds Events and Leases in memory and loses them at a
   restart; replicated servers keep them on disk.
+- Events take at most 32 MiB. Above that the oldest Events of the namespace
+  that holds most are deleted before their hour is over; no Event is refused.
+  The Leases of a namespace take at most 4 MiB, a write above that gets 429.
+  The Leases of nodes have no such limit.
 - Secrets are encrypted at rest without any configuration (XChaCha20-Poly1305,
   key in `sealing.key`). `--encryption-provider-config` takes upstream's
   EncryptionConfiguration for other resources and other keys, with these

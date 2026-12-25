@@ -10,7 +10,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use v8s_store::{
-    Config, Event, Expect, KeyValue, Memory, Op, Range, Revision, Store, TxnError, Value,
+    Config, Event, Expect, KeyValue, Limit, Memory, Op, Range, Revision, Store, TxnError, Value,
+    Volatile,
 };
 
 struct Rng(u64);
@@ -159,7 +160,10 @@ async fn random_transactions_match_the_model() {
     for seed in 1..=20u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let config = Config {
-            volatile_prefixes: vec![Bytes::from("v/")],
+            volatile: vec![Volatile {
+                prefix: Bytes::from("v/"),
+                limit: Limit::None,
+            }],
             ..Config::default()
         };
         let store = Store::open(Box::new(Memory::new()), config).unwrap();
@@ -343,7 +347,10 @@ type Log = Arc<Mutex<Vec<v8s_store::LogBatch>>>;
 
 fn replicated(sink: Option<v8s_store::LogSink>) -> Config {
     Config {
-        volatile_prefixes: vec![Bytes::from("v/")],
+        volatile: vec![Volatile {
+            prefix: Bytes::from("v/"),
+            limit: Limit::None,
+        }],
         sealer: Some(Arc::new(Xor(std::sync::atomic::AtomicU8::new(1)))),
         sealed_prefixes: vec![Bytes::from("b/")],
         log: sink,

@@ -1318,7 +1318,7 @@ impl Member {
         }
 
         let (sink, proposals) = replica::sink();
-        let volatile = config.volatile_prefixes.clone();
+        let volatile = config.volatile.clone();
         let store = Store::open(
             backend,
             Config {

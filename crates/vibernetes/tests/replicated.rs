@@ -17,7 +17,7 @@ use v8s_consensus::{
     Identity, LogStore, Member, Membership, Message, Node, NodeId, Options, Reply, SnapshotMeta,
     Transport, TransportError, cluster,
 };
-use v8s_store::{Config, Expect, Op, Range, SealError, Sealer, Store, TxnError};
+use v8s_store::{Config, Expect, Limit, Op, Range, SealError, Sealer, Store, TxnError, Volatile};
 use vibernetes::replica::{self, Hold};
 
 #[derive(Default)]
@@ -88,7 +88,10 @@ async fn start_sealed(
     let (sink, proposals) = replica::sink();
     let config = Config {
         log: Some(sink),
-        volatile_prefixes: vec![Bytes::from("v/")],
+        volatile: vec![Volatile {
+            prefix: Bytes::from("v/"),
+            limit: Limit::None,
+        }],
         sealer: Some(sealer),
         sealed_prefixes: vec![Bytes::from("secret/")],
         ..Config::default()

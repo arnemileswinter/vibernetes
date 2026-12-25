@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use v8s_crypto::seal::{self, Keyring, Sealed, SealingKey};
 use v8s_crypto::secret::{self, SecretFileError};
 use v8s_crypto::{ct, digest};
@@ -456,6 +456,7 @@ fn prefix(scope: &Scope) -> Bytes {
 struct Exchange {
     told: Option<(Vec<Vec<u8>>, Instant)>,
     trouble: Option<String>,
+    refused: Option<String>,
 }
 
 impl Exchange {
@@ -486,11 +487,20 @@ impl Exchange {
             ttl: Some(DATA_KEY_TTL),
         });
         let committed = tokio::time::timeout(ASSESS_INTERVAL, store.commit(ops.collect()));
-        match committed.await {
-            Ok(Ok(_)) => self.told = Some((own, Instant::now())),
-            Ok(Err(error)) => debug!(%error, "the data keys in use are not told yet"),
-            Err(_) => debug!("the data keys in use are not told yet"),
+        let refused = match committed.await {
+            Ok(Ok(_)) => {
+                self.told = Some((own, Instant::now()));
+                None
+            }
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(_) => Some("no answer in time".to_owned()),
+        };
+        if let Some(error) = &refused
+            && self.refused != refused
+        {
+            warn!(error, "the other servers are not told the data keys in use");
         }
+        self.refused = refused;
     }
 }
 

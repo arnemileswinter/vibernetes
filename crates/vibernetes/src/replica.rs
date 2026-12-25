@@ -19,7 +19,9 @@ use v8s_consensus::{
     Index, InstallError, MachineError, Node, NodeId, ProposeError, SnapshotSink, SnapshotSource,
     StateMachine,
 };
-use v8s_store::{Change, DumpEntry, Image, ImageError, LogBatch, LogSink, Store, TxnError};
+use v8s_store::{
+    Change, DumpEntry, Image, ImageError, LogBatch, LogSink, Store, TxnError, Volatile,
+};
 
 const BATCH: u8 = 1;
 const NO_TTL: u64 = u64::MAX;
@@ -486,17 +488,20 @@ pub fn replica(store: Store, staging: &Path) -> (Replica, Driver) {
 }
 
 /// Makes what `store` holds the state a new log begins with, and returns the
-/// index that log goes on after. `volatile` are the prefixes of the keys a
+/// index that log goes on after. `volatile` is what a
 /// store without a log forgets when it is opened: what its file still has of
 /// them is from before.
 ///
 /// The state gets a revision above every one the store ever handed out, so
 /// that a watch from before is told to list again. Until the log is there this
 /// may be repeated.
-pub async fn begin(store: &Store, volatile: &[Bytes]) -> Result<Index, TxnError> {
+pub async fn begin(store: &Store, volatile: &[Volatile]) -> Result<Index, TxnError> {
     let mut dump = store.dump().await?;
-    dump.entries
-        .retain(|entry| !volatile.iter().any(|prefix| entry.key.starts_with(prefix)));
+    dump.entries.retain(|entry| {
+        !volatile
+            .iter()
+            .any(|class| entry.key.starts_with(&class.prefix))
+    });
     // Without a log a store starts one above what its file says, and the file says so only
     // after the first write.
     dump.revision = dump

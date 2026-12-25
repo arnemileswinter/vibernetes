@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use v8s_store::{Backend, Batch, Config, Expect, Op, Range, Record, Redb, Store};
+use v8s_store::{Backend, Batch, Config, Expect, Limit, Op, Range, Record, Redb, Store, Volatile};
 
 struct TempDir(PathBuf);
 
@@ -85,7 +85,10 @@ fn batches_persist_across_reopen() {
 async fn store_recovers_durable_state_from_disk() {
     let dir = TempDir::new("store");
     let config = || Config {
-        volatile_prefixes: vec![Bytes::from("leases/")],
+        volatile: vec![Volatile {
+            prefix: Bytes::from("leases/"),
+            limit: Limit::None,
+        }],
         ..Config::default()
     };
     let put = |key: String, value: &str| Op::Put {

@@ -1,6 +1,7 @@
 use v8s_api::meta::validation::is_qualified_name;
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::value::Value;
+use v8s_store::Limit;
 
 use super::access::{at, existing_mut, int, opt_string, remove, string};
 use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy, field_at};
@@ -73,7 +74,7 @@ impl Strategy for Lease {
     }
 
     fn storage_class(&self) -> StorageClass {
-        StorageClass::Volatile
+        StorageClass::Volatile(Limit::Group(4 << 20))
     }
 
     fn allow_create_on_update(&self) -> bool {

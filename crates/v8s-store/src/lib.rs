@@ -14,6 +14,7 @@ mod log;
 mod seal;
 mod state;
 mod store;
+mod volatile;
 mod watch;
 mod writer;
 
@@ -25,6 +26,7 @@ pub use seal::{SealError, Sealer};
 pub use store::{
     Barrier, Config, Forward, OpenError, Page, Range, RangeError, Stats, Store, StoreFailed,
 };
+pub use volatile::{Limit, Volatile};
 pub use watch::{Watch, WatchClosed, WatchError};
 pub use writer::{Expect, Op, TxnError};
 

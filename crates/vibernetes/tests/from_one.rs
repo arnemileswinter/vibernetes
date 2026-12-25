@@ -9,7 +9,7 @@ use bytes::Bytes;
 use v8s_apiserver::pki::write_private;
 use v8s_consensus::core::{HardState, Save};
 use v8s_consensus::{KeyPin, LogStore, Membership, SnapshotMeta};
-use v8s_store::{Config, Expect, Op, Range, Redb, Store, Value, WatchError};
+use v8s_store::{Config, Expect, Limit, Op, Range, Redb, Store, Value, Volatile, WatchError};
 use vibernetes::member::{self, Member, Mode, Settings};
 use vibernetes::{backup, replica};
 
@@ -39,13 +39,16 @@ impl Drop for Dir {
     }
 }
 
-fn volatile() -> Vec<Bytes> {
-    vec![Bytes::from_static(b"v/")]
+fn volatile() -> Vec<Volatile> {
+    vec![Volatile {
+        prefix: Bytes::from_static(b"v/"),
+        limit: Limit::None,
+    }]
 }
 
 fn config() -> Config {
     Config {
-        volatile_prefixes: volatile(),
+        volatile: volatile(),
         ..Config::default()
     }
 }

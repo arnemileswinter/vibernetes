@@ -34,7 +34,7 @@ use v8s_api::meta::ObjectMeta;
 use v8s_api::status::Status;
 use v8s_api::time::Time;
 use v8s_api::value::Value;
-use v8s_store::{Config, Op, Store, TxnError};
+use v8s_store::{Config, Limit, Op, Store, TxnError, Volatile};
 
 pub use self::bootstrap::BootstrapError;
 pub use self::convert::{Conversion, ConvertFuture, Target};
@@ -55,6 +55,9 @@ use crate::authz::PRIVILEGED_GROUP;
 use crate::authz::configuration::{Link, default_chain};
 use crate::authz::rbac::PolicyRule;
 use crate::encryption::DATA_KEYS;
+
+/// The Leases of nodes, one for each: a node may write no other.
+const NODE_LEASES: &str = "/coordination.k8s.io/leases/kube-node-lease/";
 
 /// The identity of one of the server's own components.
 #[must_use]
@@ -126,8 +129,13 @@ impl Registry {
     #[must_use]
     pub fn store_config(mut config: Config) -> Config {
         let catalog = Catalog::builtin();
-        config.volatile_prefixes = catalog.prefixes(StorageClass::Volatile);
-        config.volatile_prefixes.push(DATA_KEYS.into());
+        config.volatile = [NODE_LEASES, DATA_KEYS]
+            .map(|prefix| Volatile {
+                prefix: prefix.into(),
+                limit: Limit::None,
+            })
+            .into();
+        config.volatile.extend(catalog.volatile());
         config.sealed_prefixes = vec![Bytes::from_static(b"/")];
         config
     }
@@ -286,9 +294,10 @@ fn store_error(error: &TxnError) -> Status {
         TxnError::TooLarge { limit, .. } => Status::request_entity_too_large(&format!(
             "the object is larger than the store takes; limit is {limit}"
         )),
-        TxnError::VolatileFull => {
-            Status::too_many_requests("storage for volatile objects is full", 1)
-        }
+        TxnError::GroupFull => Status::too_many_requests(
+            "the objects of this kind in the namespace are at their size limit",
+            1,
+        ),
         // Until writes are forwarded to the leader, the client is sent to try again; a
         // load balancer in front of several servers then reaches the leader.
         TxnError::Following => Status {

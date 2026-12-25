@@ -8,9 +8,10 @@ use vibernetes::member::JoinFailure;
 use crate::Error;
 use crate::flags::FlagError;
 
-/// Flags, or files they name, that cannot be used. Nothing was started.
+/// Flags, or files they name, that cannot be used: a mistake on this machine. The units
+/// start the process again after every other code.
 const UNUSABLE: u8 = 2;
-/// The cluster turned this machine away; trying again changes nothing.
+/// The cluster turned this machine away, until something changes there.
 const REFUSED: u8 = 3;
 
 /// The usage of a command, for somebody who asked for it.
@@ -46,7 +47,8 @@ pub fn with_usage(error: Error, usage: &str) -> Error {
     }
 }
 
-fn code(error: &Error) -> u8 {
+/// The code the process ends with on `error`.
+pub fn code(error: &Error) -> u8 {
     if error.is::<FlagError>() || error.is::<Unusable>() {
         return UNUSABLE;
     }

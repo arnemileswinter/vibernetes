@@ -37,6 +37,8 @@ NotifyAccess=main
 TimeoutStartSec=0
 Restart=always
 RestartSec=5
+# A mistake in the configuration stays visible as a failed unit.
+RestartPreventExitStatus=2
 StateDirectory=vibernetes kubelet
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/vibernetes

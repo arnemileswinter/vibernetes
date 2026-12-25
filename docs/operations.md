@@ -319,11 +319,20 @@ The join token of control-plane servers is single-use and good for an hour;
 | --- | --- |
 | 0 | a clean stop, or the command did what it was asked for |
 | 1 | it failed; the last line says at what |
-| 2 | a flag, or a file a flag names, cannot be used; nothing was started |
-| 3 | the cluster turned this machine away: the join token is refused, the certificate request is denied, or the pinned hash is of another authority. An operator has to act |
+| 2 | a flag, or a file a flag names, cannot be used, or the pinned hash is of another authority: a mistake on this machine |
+| 3 | the cluster turned this machine away: the join token is refused or the certificate request is denied |
 | 101 | a task the process cannot work without panicked |
 
-The unit restarts the process after 5 s, also for errors that cannot go away.
+The unit restarts the process after 5 s, except after exit code 2: a mistake on
+this machine leaves the unit failed, in `systemctl --failed`, until somebody
+corrects it and runs `systemctl restart vibernetes`. A file that is missing at
+boot counts as such a mistake. The NixOS module starts the unit after the file
+systems its token files are on; with `dist/vibernetes.service`, add
+`RequiresMountsFor=<file>` when a file is on a mount of its own.
+
+A machine that was turned away (3) goes on asking every 5 s, because what lets
+it in happens elsewhere: a server gets the token, or a Node of its name is
+deleted. Until then the unit is `activating (auto-restart)`, not failed.
 
 ## Health and metrics
 
@@ -492,8 +501,9 @@ and name the server as its certificate does (`--tls-san`).
 given`.** The hash in the token file or in `--ca-cert-hash` is not this
 cluster's, or `--server` names another cluster. Compare with
 `vibernetes token ca-hash --ca-file=<data-dir>/pki/server-ca.crt` on the
-server. While one of several servers does not answer, the agent keeps trying
-and logs this for the others.
+server. The unit stays failed; restart it after the correction. While one of
+several servers does not answer, the agent keeps trying and logs this for the
+others.
 
 **Agent ends with `the server refused the join token`.** The server answered
 401 or 403: the token is unknown, expired or withdrawn (`vibernetes token

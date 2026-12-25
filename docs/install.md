@@ -465,7 +465,9 @@ hosts, mode 0600 or 0400:
   nothing else names the authority.
 
 A file that is named and missing, empty or malformed ends the start with a
-message that names it; the server also refuses `--agent-token-file` and
+message that names it, and the unit stays failed until it is started again
+([operations.md § Logs](operations.md#logs)). An agent whose token the servers
+do not have yet goes on asking. The server also refuses `--agent-token-file` and
 `--server-ca-file` when others than the owner can read them.
 
 To exchange the token, put a second line with a new token into the servers'

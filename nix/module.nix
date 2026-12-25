@@ -966,7 +966,18 @@ in
       wants = [ "network-online.target" ];
       requires = lib.optional runsNode "containerd.service";
       after = [ "network-online.target" ] ++ lib.optional runsNode "containerd.service";
-      unitConfig.RequiresMountsFor = [ cfg.dataDir ];
+      unitConfig = {
+        RequiresMountsFor = [ cfg.dataDir ];
+        # A file that is not there is a mistake in the configuration, not one that is late.
+        WantsMountsFor = map toString (
+          lib.filter (file: file != null) [
+            cfg.tokenFile
+            cfg.agentTokenFile
+            cfg.serverCaFile
+            cfg.joinTokenFile
+          ]
+        );
+      };
       # nft programs the pod network and Services; mount attaches volumes, and the rest
       # brings in and formats disks of a storage network.
       path = [
@@ -1053,6 +1064,8 @@ in
         TimeoutStartSec = 0;
         Restart = "always";
         RestartSec = 5;
+        # A mistake in the configuration stays visible as a failed unit.
+        RestartPreventExitStatus = 2;
         WorkingDirectory = cfg.dataDir;
         UMask = "0077";
         # glibc gives freed memory back to the kernel from 128 KiB on, not from

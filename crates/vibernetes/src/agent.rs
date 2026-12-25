@@ -289,7 +289,9 @@ fn final_error(error: JoinError) -> Error {
         | JoinError::NoTrust
         | JoinError::NoServer
         | JoinError::NoCredentials(_) => exit::unusable(error),
-        JoinError::Api(_) | JoinError::Pin { .. } | JoinError::Refused { .. } => {
+        // The hash is this machine's, not the cluster's.
+        JoinError::Pin { .. } => exit::unusable(format!("{error}: {}", advice(&error))),
+        JoinError::Api(_) | JoinError::Refused { .. } => {
             exit::refused(format!("{error}: {}", advice(&error)))
         }
         _ => error.into(),
@@ -589,7 +591,9 @@ mod tests {
         assert!(is_transient(&silent));
         let another = JoinError::Pin { server };
         assert!(!is_transient(&another));
-        let said = final_error(another).to_string();
+        let ended = final_error(another);
+        assert_eq!(exit::code(&ended), 2);
+        let said = ended.to_string();
         assert!(said.contains("192.0.2.1:6443"), "{said}");
         assert!(said.contains("vibernetes token ca-hash"), "{said}");
         assert!(!is_transient(&JoinError::NoTrust));

@@ -383,6 +383,58 @@ fn meta_ref(flavor: Flavor, name: &str, description: &str) -> Value {
     }
 }
 
+/// Whether a schema says something with a keyword: an empty text, an empty list and `false`
+/// are what leaving it out means.
+fn is_stated(key: &str, value: &Value) -> bool {
+    match key {
+        "additionalProperties" | "default" | "example" | "externalDocs" | "items" | "not" => {
+            !value.is_null()
+        }
+        _ => match value {
+            Value::Null => false,
+            Value::Bool(set) => *set,
+            Value::String(text) => !text.is_empty(),
+            Value::Array(list) => !list.is_empty(),
+            Value::Object(map) => !map.is_empty(),
+            Value::Number(_) => true,
+        },
+    }
+}
+
+/// Removes the keywords that say nothing, in every schema below this one too.
+fn drop_unstated(schema: &mut Value) {
+    let Value::Object(schema) = schema else {
+        return;
+    };
+    schema.retain(|key, value| is_stated(key, value));
+    for (key, value) in schema {
+        match (key.as_str(), value) {
+            ("properties", Value::Object(properties)) => {
+                properties.values_mut().for_each(drop_unstated);
+            }
+            ("allOf" | "anyOf" | "oneOf", Value::Array(clauses)) => {
+                clauses.iter_mut().for_each(drop_unstated);
+            }
+            ("items" | "additionalProperties" | "not", nested) => drop_unstated(nested),
+            ("x-kubernetes-validations", Value::Array(rules)) => {
+                for rule in rules.iter_mut().filter_map(Value::as_object_mut) {
+                    rule.retain(|key, value| {
+                        key == "rule" || !(value.is_null() || value.as_str() == Some(""))
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The schema of a version as an OpenAPI document of `flavor` states it.
+fn published(schema: &Value, flavor: Flavor) -> Value {
+    let mut schema = schema.clone();
+    drop_unstated(&mut schema);
+    convert(&schema, flavor)
+}
+
 /// A structural schema as an OpenAPI document of `flavor` can state it.
 fn convert(schema: &Value, flavor: Flavor) -> Value {
     let Value::Object(source) = schema else {
@@ -528,7 +580,7 @@ pub fn schemas<S>(
         .is_some_and(|s| flag(s, "x-kubernetes-preserve-unknown-fields"));
     let mut kind = match schema {
         Some(schema) if !(flavor == Flavor::V2 && preserves) => {
-            let mut converted = convert(schema, flavor);
+            let mut converted = published(schema, flavor);
             if let Some(top) = converted.as_object_mut() {
                 let mut properties = match top.remove("properties") {
                     Some(Value::Object(properties)) => properties,
@@ -1094,6 +1146,58 @@ mod tests {
         let expected = storage_version_hash("example.com", "v2", "Widget");
         assert_eq!(hash(true), Some(expected.into()));
         assert_eq!(hash(false), None);
+    }
+
+    #[test]
+    fn what_says_nothing_is_not_published() {
+        let schema = json!({
+            "type": "object",
+            "description": "",
+            "nullable": false,
+            "required": [],
+            "properties": {
+                "a": {"type": "integer", "minimum": 0, "exclusiveMinimum": false,
+                    "exclusiveMaximum": false, "default": 0},
+                "b": {"type": "boolean", "nullable": false, "default": false, "example": null},
+                "c": {"type": "array", "uniqueItems": false,
+                    "items": {"type": "string", "minLength": 0, "format": ""}},
+                "d": {"type": "object", "properties": {}, "default": {},
+                    "x-kubernetes-embedded-resource": false,
+                    "anyOf": [{"required": ["x"]}, {"nullable": false, "enum": []}]},
+                "e": {"x-kubernetes-int-or-string": true, "nullable": true},
+                "nullable": {"type": "object", "additionalProperties": {"type": "string",
+                    "nullable": false}},
+                "f": {"type": "string", "not": {}, "x-kubernetes-validations": [
+                    {"rule": "self == ''", "message": "", "optionalOldSelf": false}]},
+            },
+        });
+        assert_eq!(
+            published(&schema, Flavor::V3),
+            json!({
+                "type": "object",
+                "properties": {
+                    "a": {"type": "integer", "minimum": 0, "default": 0},
+                    "b": {"type": "boolean", "default": false},
+                    "c": {"type": "array", "items": {"type": "string", "minLength": 0}},
+                    "d": {"type": "object", "default": {}, "anyOf": [{"required": ["x"]}, {}]},
+                    "e": {"x-kubernetes-int-or-string": true, "nullable": true,
+                        "anyOf": [{"type": "integer"}, {"type": "string"}]},
+                    "nullable": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "f": {"type": "string", "not": {}, "x-kubernetes-validations": [
+                        {"rule": "self == ''", "optionalOldSelf": false}]},
+                },
+            })
+        );
+        let v2 = published(&schema, Flavor::V2);
+        assert_eq!(
+            v2["properties"]["a"],
+            json!({"type": "integer", "minimum": 0, "default": 0})
+        );
+        assert_eq!(
+            v2["properties"]["d"],
+            json!({"type": "object", "default": {}})
+        );
+        assert!(v2.get("required").is_none());
     }
 
     #[test]

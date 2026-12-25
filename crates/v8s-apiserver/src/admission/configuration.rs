@@ -12,9 +12,6 @@ use v8s_api::value::Value;
 
 use crate::registry::{ListOptions, Registry};
 
-/// Entries kept beyond the objects that currently exist, before the rest is dropped.
-const SLACK: usize = 64;
-
 /// What was compiled from the objects of one resource, keyed by their stored bytes.
 pub(super) struct Compiled<T> {
     resource: GroupVersionResource,
@@ -39,22 +36,67 @@ impl<T> Compiled<T> {
             .map_err(|status| Status::internal_error(status.message))?;
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let mut current = Vec::with_capacity(listed.items.len());
+        // What is kept is what exists: the state an object had before a change, or
+        // an object that is gone, leaves with this request.
+        let mut kept = HashMap::with_capacity(listed.items.len());
         for bytes in &listed.items {
             let compiled = match entries.get(bytes) {
                 Some(compiled) => Arc::clone(compiled),
                 None => {
                     let object: Value =
                         serde_json::from_slice(bytes).map_err(Status::internal_error)?;
-                    let compiled = Arc::new((self.compile)(&object));
-                    entries.insert(bytes.clone(), Arc::clone(&compiled));
-                    compiled
+                    Arc::new((self.compile)(&object))
                 }
             };
+            kept.insert(bytes.clone(), Arc::clone(&compiled));
             current.push(compiled);
         }
-        if entries.len() > listed.items.len() + SLACK {
-            entries.retain(|bytes, _| listed.items.contains(bytes));
-        }
+        *entries = kept;
         Ok(current)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::admission::tests::{CONFIGMAPS, Fixture};
+
+    static COMPILED: AtomicUsize = AtomicUsize::new(0);
+
+    fn count(_: &Value) -> usize {
+        COMPILED.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[tokio::test]
+    async fn an_object_is_compiled_once_per_state_and_forgotten_when_it_changes_or_goes() {
+        let f = Fixture::new(Vec::new()).await;
+        let cache = Compiled::new(CONFIGMAPS.clone(), count);
+        let held = |cache: &Compiled<usize>| cache.entries.lock().unwrap().len();
+        let existing = cache.load(&f.registry).unwrap().len();
+        let map = |value: &str| json!({"metadata": {"name": "a"}, "data": {"k": value}});
+
+        f.create(&CONFIGMAPS, Some("default"), map("1"))
+            .await
+            .unwrap();
+        let first = cache.load(&f.registry).unwrap();
+        assert_eq!(first.len(), existing + 1);
+        let compiled = COMPILED.load(Ordering::Relaxed);
+        assert_eq!(cache.load(&f.registry).unwrap(), first);
+        assert_eq!(COMPILED.load(Ordering::Relaxed), compiled);
+
+        f.update(&CONFIGMAPS, Some("default"), map("2"))
+            .await
+            .unwrap();
+        cache.load(&f.registry).unwrap();
+        assert_eq!(COMPILED.load(Ordering::Relaxed), compiled + 1);
+        assert_eq!(held(&cache), existing + 1);
+
+        f.delete(&CONFIGMAPS, Some("default"), "a").await.unwrap();
+        cache.load(&f.registry).unwrap();
+        assert_eq!(held(&cache), existing);
     }
 }

@@ -161,7 +161,7 @@ impl Cluster {
     }
 
     /// `(type, reason, regarding name, note, series count)` of every event.
-    async fn events(&self) -> Vec<(String, String, String, String, u64)> {
+    pub async fn events(&self) -> Vec<(String, String, String, String, u64)> {
         let scope = ResourceScope::namespaced(EVENTS, NS);
         let list = self
             .client

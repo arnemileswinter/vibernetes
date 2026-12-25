@@ -336,9 +336,14 @@ async fn an_extender_names_the_pods_to_evict_for_what_it_manages() {
     cluster
         .pod("high", with(gpu("1"), json!({"priority": 100})))
         .await;
-    let why = cluster.unschedulable("high").await;
-    assert!(why.contains("1 no gpu left"), "{why}");
-    assert!(why.contains("preempting 1 victims"), "{why}");
+    cluster.unschedulable("high").await;
+    settle().await;
+    // The end of the victim has the pod tried again, which replaces its condition.
+    let events = cluster.events().await;
+    let told = |(_, _, pod, note, _): &(String, String, String, String, u64)| {
+        pod == "high" && note.contains("1 no gpu left") && note.contains("preempting 1 victims")
+    };
+    assert!(events.iter().any(told), "{events:#?}");
     assert!(cluster.get("low").await.is_none());
     let calls = calls.lock().unwrap();
     let (_, question) = calls

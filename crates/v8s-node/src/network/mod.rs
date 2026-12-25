@@ -1,0 +1,640 @@
+//! The pod network of this node: the CNI configuration the runtime gives pods their
+//! interfaces from, the WireGuard mesh that carries pod traffic between nodes, and the
+//! agent's nftables table with masquerading and host ports.
+//!
+//! [`PodNetwork`] is the whole surface. [`PodNetwork::run`] keeps the node's kernel in line
+//! with the Node objects of the cluster; the rest of the agent asks it whether pods can be
+//! networked ([`PodNetwork::not_ready`]), which ranges its pods live in
+//! ([`PodNetwork::pod_cidrs`]) and has it forward host ports
+//! ([`PodNetwork::set_host_ports`], [`PodNetwork::remove_host_ports`]).
+
+mod cidr;
+mod conflist;
+mod hostport;
+mod key;
+mod mesh;
+mod mtu;
+mod netlink;
+mod nft;
+mod peers;
+mod secret;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod vm;
+mod wireguard;
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::Pod;
+use v8s_api::client::{
+    Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, Patch, WriteOptions,
+};
+use v8s_api::ident::{ResourceRef, ResourceScope};
+use v8s_crypto::wireguard::{PresharedKey, PrivateKey, PublicKey};
+
+pub use self::cidr::{Cidr, Family, ParseCidrError};
+use self::conflist::Conflist;
+use self::hostport::SandboxPorts;
+pub use self::hostport::{HostPort, Protocol};
+use self::mesh::{Desired, Kernel, LinuxKernel};
+use self::nft::{Nft, NftCommand, Ruleset};
+use self::peers::{ENDPOINT_ANNOTATION, NodeInfo, Own, PUBLIC_KEY_ANNOTATION};
+pub use self::secret::{ApiSecret, PresharedSecret};
+use self::wireguard::PeerConfig;
+use crate::api::{NODES, PODS};
+use crate::cri::{self, Runtime, v1};
+
+/// The kernel is compared with the wanted state this often even when no Node changed.
+const REPAIR_PERIOD: Duration = Duration::from_secs(30);
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+const SANDBOX_READY: i32 = 0;
+
+/// What the pod network is told about its node and cluster.
+#[derive(Clone)]
+pub struct NetworkConfig {
+    pub node_name: String,
+    /// The address other nodes reach this node's tunnel at.
+    pub node_ip: IpAddr,
+    /// The pod ranges of the whole cluster, at most one per address family.
+    pub cluster_cidrs: Vec<Cidr>,
+    /// The directory the runtime reads CNI configuration from.
+    pub cni_conf_dir: PathBuf,
+    /// Where pod address leases are recorded; must not survive a boot.
+    pub ipam_dir: PathBuf,
+    /// The WireGuard private key is created here on the first start.
+    pub key_file: PathBuf,
+    pub wireguard_port: u16,
+    /// Keeps the path through a NAT in front of this node open; zero to send none.
+    pub persistent_keepalive_seconds: u16,
+    /// MTU of pod interfaces and the tunnel, instead of the detected one.
+    pub mtu: Option<u32>,
+    /// Hardens the tunnels with a preshared key per pair of nodes when set.
+    pub preshared_secret: Option<Arc<dyn PresharedSecret>>,
+}
+
+impl NetworkConfig {
+    #[must_use]
+    pub fn new(node_name: &str, node_ip: IpAddr, cluster_cidrs: Vec<Cidr>) -> Self {
+        Self {
+            node_name: node_name.to_owned(),
+            node_ip,
+            cluster_cidrs,
+            cni_conf_dir: PathBuf::from("/var/lib/vibernetes/cni/net.d"),
+            ipam_dir: PathBuf::from("/run/vibernetes/cni/networks"),
+            key_file: PathBuf::from("/var/lib/vibernetes/network/wireguard.key"),
+            wireguard_port: 51820,
+            persistent_keepalive_seconds: 0,
+            mtu: None,
+            preshared_secret: None,
+        }
+    }
+}
+
+/// A tunnel to another node, for diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerStatus {
+    pub node: String,
+    pub endpoint: SocketAddr,
+    pub allowed_ips: Vec<Cidr>,
+    /// Unix time of the last completed handshake; `None` when there was none yet.
+    pub last_handshake: Option<i64>,
+    pub received_bytes: u64,
+    pub sent_bytes: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum NetworkError {
+    #[error("the node's WireGuard key: {0}")]
+    Key(std::io::Error),
+    #[error("the node is not registered yet")]
+    NotRegistered,
+    #[error("publishing the node's WireGuard key: {0}")]
+    Publish(String),
+    #[error("no pod CIDR is assigned to the node yet")]
+    NoPodCidr,
+    #[error("the node's pod CIDR {0:?} is not a range inside the cluster's pod network")]
+    PodCidr(String),
+    #[error("kernel settings: {0}")]
+    Kernel(std::io::Error),
+    #[error("{0}")]
+    Mtu(String),
+    #[error("writing the CNI configuration: {0}")]
+    Conflist(std::io::Error),
+    #[error("listing pod sandboxes: {0}")]
+    Runtime(#[from] cri::RuntimeError),
+    #[error("listing the node's pods: {0}")]
+    Pods(String),
+    #[error("loading the nftables table: {0}")]
+    Nft(std::io::Error),
+    #[error("{0}")]
+    PresharedSecret(String),
+    #[error("{0}")]
+    Mesh(String),
+}
+
+struct Status {
+    not_ready: Option<String>,
+    pod_cidrs: Vec<Cidr>,
+    peers: Vec<PeerStatus>,
+}
+
+/// The agent's nftables table as last loaded, and what goes into it.
+struct Dataplane {
+    pod_cidrs: Vec<Cidr>,
+    host_ports: BTreeMap<String, SandboxPorts>,
+    /// Whether `host_ports` holds every sandbox's ports. Until the sandboxes that outlived
+    /// the last agent are accounted for, the host port rules in the kernel stay as found.
+    host_ports_complete: bool,
+    loaded: Option<String>,
+}
+
+/// See the [module documentation](self).
+pub struct PodNetwork {
+    config: NetworkConfig,
+    nft: Box<dyn Nft>,
+    kernel: Mutex<Box<dyn Kernel>>,
+    status: Mutex<Status>,
+    dataplane: tokio::sync::Mutex<Dataplane>,
+}
+
+impl PodNetwork {
+    /// # Errors
+    /// When the kernel's configuration interface cannot be opened.
+    pub fn new(config: NetworkConfig) -> std::io::Result<Self> {
+        Ok(Self::with(
+            config,
+            Box::new(LinuxKernel::open()?),
+            Box::new(NftCommand),
+        ))
+    }
+
+    fn with(config: NetworkConfig, kernel: Box<dyn Kernel>, nft: Box<dyn Nft>) -> Self {
+        Self {
+            config,
+            nft,
+            kernel: Mutex::new(kernel),
+            status: Mutex::new(Status {
+                not_ready: Some("the pod network is not configured yet".to_owned()),
+                pod_cidrs: Vec::new(),
+                peers: Vec::new(),
+            }),
+            dataplane: tokio::sync::Mutex::new(Dataplane {
+                pod_cidrs: Vec::new(),
+                host_ports: BTreeMap::new(),
+                host_ports_complete: false,
+                loaded: None,
+            }),
+        }
+    }
+
+    fn status(&self) -> std::sync::MutexGuard<'_, Status> {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Why pods cannot be networked on this node right now; `None` when they can. Goes
+    /// into the node's `Ready` condition next to the runtime's `NetworkReady`.
+    #[must_use]
+    pub fn not_ready(&self) -> Option<String> {
+        self.status().not_ready.clone()
+    }
+
+    /// The node's pod ranges, empty until they are assigned and in use.
+    #[must_use]
+    pub fn pod_cidrs(&self) -> Vec<Cidr> {
+        self.status().pod_cidrs.clone()
+    }
+
+    /// The tunnels to other nodes as of the last look at the kernel.
+    #[must_use]
+    pub fn peers(&self) -> Vec<PeerStatus> {
+        self.status().peers.clone()
+    }
+
+    /// Forwards the host ports of a sandbox to it, replacing what was forwarded to that
+    /// sandbox before. Call it for every sandbox that has an address, whether or not it
+    /// has host ports.
+    ///
+    /// # Errors
+    /// When the kernel refuses the rules; nothing changed then.
+    pub async fn set_host_ports(
+        &self,
+        sandbox_id: &str,
+        pod_ips: &[IpAddr],
+        ports: Vec<HostPort>,
+    ) -> Result<(), NetworkError> {
+        let mut dataplane = self.dataplane.lock().await;
+        let entry = SandboxPorts {
+            pod_ips: pod_ips.to_vec(),
+            ports,
+        };
+        let previous = if entry.ports.is_empty() {
+            dataplane.host_ports.remove(sandbox_id)
+        } else {
+            dataplane.host_ports.insert(sandbox_id.to_owned(), entry)
+        };
+        let result = self.load(&mut dataplane, false).await;
+        if result.is_err() {
+            match previous {
+                Some(previous) => dataplane.host_ports.insert(sandbox_id.to_owned(), previous),
+                None => dataplane.host_ports.remove(sandbox_id),
+            };
+        }
+        result
+    }
+
+    /// Stops forwarding to a sandbox that is going away.
+    ///
+    /// # Errors
+    /// When the kernel refuses the change; the sandbox's ports are forgotten regardless and
+    /// leave the kernel with the next change.
+    pub async fn remove_host_ports(&self, sandbox_id: &str) -> Result<(), NetworkError> {
+        let mut dataplane = self.dataplane.lock().await;
+        if dataplane.host_ports.remove(sandbox_id).is_none() {
+            return Ok(());
+        }
+        self.load(&mut dataplane, false).await
+    }
+
+    /// Loads the table when it differs from what was loaded last, or always with `repair`.
+    async fn load(&self, dataplane: &mut Dataplane, repair: bool) -> Result<(), NetworkError> {
+        let mut families: Vec<Family> =
+            self.config.cluster_cidrs.iter().map(Cidr::family).collect();
+        families.sort_unstable();
+        families.dedup();
+        let script: String = families
+            .into_iter()
+            .map(|family| {
+                Ruleset {
+                    family,
+                    pod_cidrs: &dataplane.pod_cidrs,
+                    cluster_cidrs: &self.config.cluster_cidrs,
+                    host_ports: dataplane
+                        .host_ports_complete
+                        .then_some(&dataplane.host_ports),
+                }
+                .render()
+            })
+            .collect();
+        if !repair && dataplane.loaded.as_deref() == Some(script.as_str()) {
+            return Ok(());
+        }
+        // Before the first pass there is no table to change; the pass loads what was set.
+        if dataplane.loaded.is_none() && dataplane.pod_cidrs.is_empty() {
+            return Ok(());
+        }
+        self.nft.apply(&script).await.map_err(NetworkError::Nft)?;
+        dataplane.loaded = Some(script);
+        Ok(())
+    }
+
+    /// The host ports of the sandboxes that are running now, from the runtime's sandboxes
+    /// and the node's pods.
+    async fn running_host_ports<R: Runtime>(
+        &self,
+        client: &dyn Client,
+        runtime: &R,
+    ) -> Result<BTreeMap<String, SandboxPorts>, NetworkError> {
+        let ready = v1::PodSandboxFilter {
+            state: Some(v1::PodSandboxStateValue {
+                state: SANDBOX_READY,
+            }),
+            ..v1::PodSandboxFilter::default()
+        };
+        let sandboxes = runtime.list_pod_sandbox(Some(ready)).await?;
+        let mut ports_by_uid: BTreeMap<String, Vec<HostPort>> = BTreeMap::new();
+        let mut options = ListOptions {
+            field_selector: Some(format!("spec.nodeName={}", self.config.node_name)),
+            limit: Some(100),
+            ..ListOptions::default()
+        };
+        loop {
+            let page = client
+                .list(&ResourceScope::all(PODS), &options)
+                .await
+                .map_err(|status| NetworkError::Pods(status.to_string()))?;
+            for object in &page.items {
+                let Ok(pod) = object.decode::<Pod>() else {
+                    continue;
+                };
+                let ports = pod.spec.as_ref().map(HostPort::of_pod).unwrap_or_default();
+                if !ports.is_empty() {
+                    ports_by_uid.insert(object.meta.uid.to_string(), ports);
+                }
+            }
+            match page.continue_token {
+                Some(token) if !token.is_empty() => options.continue_token = Some(token),
+                _ => break,
+            }
+        }
+        let mut found = BTreeMap::new();
+        for sandbox in sandboxes {
+            let uid = sandbox.metadata.map(|m| m.uid).unwrap_or_default();
+            let Some(ports) = ports_by_uid.get(&uid) else {
+                continue;
+            };
+            let status = match runtime.pod_sandbox_status(&sandbox.id).await {
+                Ok(status) => status,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let Some(network) = status.network else {
+                continue;
+            };
+            let pod_ips: Vec<IpAddr> = std::iter::once(network.ip)
+                .chain(network.additional_ips.into_iter().map(|ip| ip.ip))
+                .filter_map(|ip| ip.parse().ok())
+                .collect();
+            if !pod_ips.is_empty() {
+                found.insert(
+                    sandbox.id,
+                    SandboxPorts {
+                        pod_ips,
+                        ports: ports.clone(),
+                    },
+                );
+            }
+        }
+        Ok(found)
+    }
+
+    fn endpoint(&self) -> SocketAddr {
+        SocketAddr::new(self.config.node_ip, self.config.wireguard_port)
+    }
+
+    /// Puts the node's public key and endpoint on its own Node object.
+    async fn publish(
+        &self,
+        client: &dyn Client,
+        own: &NodeInfo,
+        public_key: &PublicKey,
+    ) -> Result<(), NetworkError> {
+        let key = public_key.to_base64();
+        let endpoint = self.endpoint().to_string();
+        if own.public_key.as_deref() == Some(&key) && own.endpoint.as_deref() == Some(&endpoint) {
+            return Ok(());
+        }
+        let patch = serde_json::json!({
+            "metadata": { "annotations": {
+                PUBLIC_KEY_ANNOTATION: key,
+                ENDPOINT_ANNOTATION: endpoint,
+            }}
+        });
+        client
+            .patch(
+                &ResourceRef::cluster(NODES, self.config.node_name.clone()),
+                Patch::merge(patch.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .map(drop)
+            .map_err(|status| NetworkError::Publish(status.to_string()))
+    }
+
+    fn own_pod_cidrs(&self, own: &NodeInfo) -> Result<Vec<Cidr>, NetworkError> {
+        if own.pod_cidrs.is_empty() {
+            return Err(NetworkError::NoPodCidr);
+        }
+        own.pod_cidrs
+            .iter()
+            .map(|text| {
+                text.parse::<Cidr>()
+                    .ok()
+                    .filter(|cidr| {
+                        self.config
+                            .cluster_cidrs
+                            .iter()
+                            .any(|cluster| cluster.contains_range(cidr))
+                    })
+                    .ok_or_else(|| NetworkError::PodCidr(text.clone()))
+            })
+            .collect()
+    }
+
+    async fn reconcile<R: Runtime>(
+        &self,
+        client: &dyn Client,
+        runtime: &R,
+        private_key: &PrivateKey,
+        public_key: &PublicKey,
+        nodes: &BTreeMap<String, NodeInfo>,
+    ) -> Result<(), NetworkError> {
+        let own = nodes
+            .get(&self.config.node_name)
+            .ok_or(NetworkError::NotRegistered)?;
+        self.publish(client, own, public_key).await?;
+        let pod_cidrs = self.own_pod_cidrs(own)?;
+
+        let mtu = {
+            let mut kernel = self.kernel.lock().unwrap_or_else(PoisonError::into_inner);
+            for cidr in &pod_cidrs {
+                kernel
+                    .enable_forwarding(cidr.family())
+                    .map_err(NetworkError::Kernel)?;
+            }
+            let underlay = match self.config.mtu {
+                Some(_) => 0,
+                None => kernel
+                    .underlay_mtu(&self.config.node_ip)
+                    .map_err(NetworkError::Kernel)?,
+            };
+            mtu::pod_mtu(underlay, Family::of(&self.config.node_ip), self.config.mtu)
+                .map_err(|error| NetworkError::Mtu(error.to_string()))?
+        };
+
+        {
+            let mut dataplane = self.dataplane.lock().await;
+            if !dataplane.host_ports_complete {
+                let mut running = self.running_host_ports(client, runtime).await?;
+                // What was set since this agent started is newer than what was found.
+                running.append(&mut dataplane.host_ports);
+                dataplane.host_ports = running;
+                dataplane.host_ports_complete = true;
+            }
+            dataplane.pod_cidrs.clone_from(&pod_cidrs);
+            self.load(&mut dataplane, true).await?;
+        }
+
+        let conflist = Conflist {
+            pod_cidrs: &pod_cidrs,
+            cluster_cidrs: &self.config.cluster_cidrs,
+            mtu,
+            ipam_dir: &self.config.ipam_dir,
+        };
+        conflist::write(&self.config.cni_conf_dir, &conflist.render())
+            .map_err(NetworkError::Conflist)?;
+
+        let secret = match &self.config.preshared_secret {
+            Some(source) => Some(source.read().await.map_err(NetworkError::PresharedSecret)?),
+            None => None,
+        };
+        let set = peers::compute(
+            &Own {
+                name: &self.config.node_name,
+                public_key,
+                pod_cidrs: &pod_cidrs,
+            },
+            &self.config.cluster_cidrs,
+            nodes,
+        );
+        for (node, rejection) in &set.rejected {
+            tracing::warn!(%node, %rejection, "no tunnel to node");
+        }
+        let mut wanted = Vec::with_capacity(set.peers.len());
+        for peer in &set.peers {
+            let preshared_key = match &secret {
+                Some(secret) => Some(
+                    PresharedKey::derive(secret, public_key, &peer.public_key)
+                        .map_err(|error| NetworkError::PresharedSecret(error.to_string()))?,
+                ),
+                None => None,
+            };
+            wanted.push(PeerConfig {
+                public_key: peer.public_key,
+                preshared_key,
+                endpoint: peer.endpoint,
+                keepalive_seconds: self.config.persistent_keepalive_seconds,
+                allowed_ips: peer.allowed_ips.clone(),
+            });
+        }
+        let addresses: Vec<IpAddr> = pod_cidrs.iter().map(Cidr::gateway).collect();
+        let states = {
+            let mut kernel = self.kernel.lock().unwrap_or_else(PoisonError::into_inner);
+            mesh::reconcile(
+                &mut **kernel,
+                &Desired {
+                    mtu,
+                    private_key,
+                    listen_port: self.config.wireguard_port,
+                    addresses: &addresses,
+                    peers: &wanted,
+                },
+            )
+            .map_err(|error| NetworkError::Mesh(error.to_string()))?
+        };
+        let peers = set
+            .peers
+            .into_iter()
+            .map(|peer| {
+                let state = states.iter().find(|s| s.public_key == peer.public_key);
+                PeerStatus {
+                    node: peer.node,
+                    endpoint: peer.endpoint,
+                    allowed_ips: peer.allowed_ips,
+                    last_handshake: state.map(|s| s.last_handshake).filter(|at| *at != 0),
+                    received_bytes: state.map_or(0, |s| s.received_bytes),
+                    sent_bytes: state.map_or(0, |s| s.sent_bytes),
+                }
+            })
+            .collect();
+        let mut status = self.status();
+        status.pod_cidrs = pod_cidrs;
+        status.peers = peers;
+        Ok(())
+    }
+
+    /// One pass; records the outcome as the network's readiness.
+    async fn sync<R: Runtime>(
+        &self,
+        client: &dyn Client,
+        runtime: &R,
+        keys: &(PrivateKey, PublicKey),
+        nodes: &BTreeMap<String, NodeInfo>,
+    ) -> bool {
+        let result = self
+            .reconcile(client, runtime, &keys.0, &keys.1, nodes)
+            .await;
+        let not_ready = result.err().map(|error| error.to_string());
+        let mut status = self.status();
+        if status.not_ready != not_ready {
+            match &not_ready {
+                Some(reason) => tracing::warn!(%reason, "pod network not ready"),
+                None => tracing::info!("pod network ready"),
+            }
+        }
+        status.not_ready = not_ready;
+        status.not_ready.is_none()
+    }
+
+    fn keys(&self) -> Result<(PrivateKey, PublicKey), NetworkError> {
+        let private = key::load_or_generate(&self.config.key_file).map_err(NetworkError::Key)?;
+        let public = private
+            .public_key()
+            .map_err(|error| NetworkError::Key(std::io::Error::other(error)))?;
+        Ok((private, public))
+    }
+
+    /// Builds the pod network and keeps it in line with the cluster's nodes until the
+    /// returned future is dropped. What it built stays in the kernel and serves the pods
+    /// that keep running.
+    pub async fn run<R: Runtime>(&self, client: Arc<dyn Client>, runtime: Arc<R>) {
+        let keys = loop {
+            match self.keys() {
+                Ok(keys) => break keys,
+                Err(error) => {
+                    tracing::error!(%error, "pod network cannot start");
+                    self.status().not_ready = Some(error.to_string());
+                    tokio::time::sleep(RETRY_AFTER).await;
+                }
+            }
+        };
+        let mut nodes: BTreeMap<String, NodeInfo> = BTreeMap::new();
+        let mut watch = ListWatch::new(
+            client.clone(),
+            ResourceScope::all(NODES),
+            ListWatchOptions::default(),
+        );
+        let mut repair = tokio::time::interval(REPAIR_PERIOD);
+        repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut listed = false;
+        let mut ready = false;
+        loop {
+            let retry = async {
+                if listed && !ready {
+                    tokio::time::sleep(RETRY_AFTER).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let changed = tokio::select! {
+                event = watch.next() => match event {
+                    Ok(ListWatchEvent::Replace(objects)) => {
+                        listed = true;
+                        nodes = objects
+                            .iter()
+                            .map(|object| (object.meta.name.to_string(), NodeInfo::of(object)))
+                            .collect();
+                        true
+                    }
+                    Ok(ListWatchEvent::Apply(object)) => {
+                        let info = NodeInfo::of(&object);
+                        let name = object.meta.name.to_string();
+                        if nodes.get(&name) == Some(&info) {
+                            false
+                        } else {
+                            nodes.insert(name, info);
+                            true
+                        }
+                    }
+                    Ok(ListWatchEvent::Delete(object)) => {
+                        nodes.remove(&*object.meta.name).is_some()
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "watching nodes failed");
+                        tokio::time::sleep(RETRY_AFTER).await;
+                        false
+                    }
+                },
+                _ = repair.tick() => listed,
+                () = retry => true,
+            };
+            if changed {
+                ready = self.sync(&*client, &*runtime, &keys, &nodes).await;
+            }
+        }
+    }
+}

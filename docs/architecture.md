@@ -138,12 +138,17 @@ The kubelet API serves logs, exec, attach and port-forward over WebSocket (`v5.c
 
 ## Pod network
 
-The agent builds the pod network itself.
+The agent builds the pod network itself, in three parts.
 
-- A node-IPAM controller assigns each node a pod CIDR. The agent writes the CNI configuration from it: stock `ptp`, `host-local` and `loopback` plugins.
-- Nodes form a kernel WireGuard mesh. Each node publishes its public key on its own Node object; the Node authorizer guarantees a node can write only that object. A peer's allowed IPs are exactly its pod CIDR and node address.
-- HostPort is DNAT in the agent's nftables table.
-- NetworkPolicy is not enforced.
+- **Pod interfaces.** A node-IPAM controller assigns each node a pod CIDR. The agent writes the CNI configuration from it: the stock `ptp` plugin with `host-local` address management (the runtime adds loopback). Every pod has a routed point-to-point link to its node; there is no bridge.
+- **Mesh.** Nodes form a kernel WireGuard mesh on the interface `v8s-wg`, configured over netlink. A node creates its private key on first start and publishes the public key and its endpoint as annotations on its own Node object (`node.vibernetes.io/wireguard-public-key`, `node.vibernetes.io/wireguard-endpoint`); the Node authorizer and NodeRestriction let a node write only that object. A peer's allowed IPs are exactly its pod CIDRs, and only when they lie inside the cluster's pod network and overlap no other node's; of two nodes claiming the same range the one registered first keeps it. An optional cluster-wide secret adds a preshared key per pair of nodes, which keeps recorded traffic safe from a later break of the key exchange. A node without peers needs no WireGuard.
+- **Table.** The agent owns the nftables table `v8s-node`: masquerading of pod traffic that leaves the cluster's pod network, and HostPort as destination NAT ahead of the service proxy's.
+
+What is encrypted: every packet between a pod and a pod on another node, and between a node and a pod on another node (the node sends from an address in its own pod CIDR). Traffic addressed to a node's own address (the API, the kubelet API, host ports, node ports, host-network pods) travels the node network and is protected by TLS where the protocol is.
+
+The MTU of pod interfaces and of the tunnel is the MTU of the node's network interface less the WireGuard overhead (60 bytes over IPv4, 80 over IPv6).
+
+NetworkPolicy is not enforced.
 
 ## Services and DNS
 
@@ -153,7 +158,7 @@ Cluster DNS is CoreDNS, deployed by the server as an ordinary addon behind the `
 
 ## External interfaces
 
-Only upstream-defined interfaces are exposed: the Kubernetes API, CRI, CNI, and the kubelet API. Vibernetes adds no API groups and no annotations of its own.
+Only upstream-defined interfaces are exposed: the Kubernetes API, CRI, CNI, and the kubelet API. Vibernetes adds no API groups; it sets annotations only on objects the writing component owns.
 
 ## Supply chain
 

@@ -1875,6 +1875,7 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "v8s-api",
+ "v8s-crypto",
 ]
 
 [[package]]

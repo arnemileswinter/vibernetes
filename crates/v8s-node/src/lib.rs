@@ -6,6 +6,7 @@ mod clock;
 mod config;
 pub mod cri;
 mod events;
+pub mod network;
 pub mod node;
 mod pod;
 mod sys;

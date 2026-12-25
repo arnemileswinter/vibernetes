@@ -1,0 +1,462 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use bytes::Bytes;
+use serde_json::{Value, json};
+use v8s_api::client::DeleteOptions;
+use v8s_api::client::fake::FakeClient;
+
+use super::mesh::fake::FakeKernel;
+use super::nft::Applying;
+use super::*;
+use crate::Clock;
+use crate::cri::fake::FakeRuntime;
+
+#[derive(Default)]
+struct RecordedNft {
+    scripts: Mutex<Vec<String>>,
+    fail: AtomicBool,
+}
+
+struct SharedNft(Arc<RecordedNft>);
+
+impl Nft for SharedNft {
+    fn apply<'a>(&'a self, script: &'a str) -> Applying<'a> {
+        Box::pin(async move {
+            if self.0.fail.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("refused"));
+            }
+            self.0.scripts.lock().unwrap().push(script.to_owned());
+            Ok(())
+        })
+    }
+}
+
+struct FixedSecret(Result<Vec<u8>, String>);
+
+impl PresharedSecret for FixedSecret {
+    fn read(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + '_>> {
+        Box::pin(std::future::ready(self.0.clone()))
+    }
+}
+
+use std::future::Future;
+use std::pin::Pin;
+
+struct Fixture {
+    dir: PathBuf,
+    client: Arc<FakeClient>,
+    runtime: Arc<FakeRuntime>,
+    kernel: FakeKernel,
+    nft: Arc<RecordedNft>,
+    network: Arc<PodNetwork>,
+    keys: (PrivateKey, PublicKey),
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn fixture(name: &str, configure: impl FnOnce(&mut NetworkConfig)) -> Fixture {
+    let dir = std::env::temp_dir().join(format!("v8s-network-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut config = NetworkConfig::new(
+        "n1",
+        "192.168.1.1".parse().unwrap(),
+        vec!["10.42.0.0/16".parse().unwrap()],
+    );
+    config.cni_conf_dir = dir.join("cni/net.d");
+    config.key_file = dir.join("network/wireguard.key");
+    configure(&mut config);
+    let kernel = FakeKernel::default();
+    kernel.state().underlay_mtu = 1500;
+    let nft = Arc::new(RecordedNft::default());
+    let network = Arc::new(PodNetwork::with(
+        config,
+        Box::new(kernel.clone()),
+        Box::new(SharedNft(nft.clone())),
+    ));
+    let keys = network.keys().unwrap();
+    Fixture {
+        dir,
+        client: Arc::new(FakeClient::new()),
+        runtime: FakeRuntime::new(Clock::starting_at(1_000_000)),
+        kernel,
+        nft,
+        network,
+        keys,
+    }
+}
+
+fn peer_key(byte: u8) -> PublicKey {
+    PublicKey::from_bytes([byte; 32])
+}
+
+impl Fixture {
+    async fn node(&self, name: &str, pod_cidr: Option<&str>, key: Option<u8>) {
+        let mut node =
+            json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": name}, "spec": {}});
+        if let Some(cidr) = pod_cidr {
+            node["spec"] = json!({"podCIDR": cidr, "podCIDRs": [cidr]});
+        }
+        if let Some(key) = key {
+            node["metadata"]["annotations"] = json!({
+                PUBLIC_KEY_ANNOTATION: peer_key(key).to_base64(),
+                ENDPOINT_ANNOTATION: format!("192.168.1.{key}:51820"),
+            });
+        }
+        self.client
+            .create(
+                &ResourceScope::all(NODES),
+                Bytes::from(node.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn nodes(&self) -> BTreeMap<String, NodeInfo> {
+        let list = self
+            .client
+            .list(&ResourceScope::all(NODES), &ListOptions::default())
+            .await
+            .unwrap();
+        list.items
+            .iter()
+            .map(|object| (object.meta.name.to_string(), NodeInfo::of(object)))
+            .collect()
+    }
+
+    async fn sync(&self) -> bool {
+        let nodes = self.nodes().await;
+        self.network
+            .sync(&*self.client, &*self.runtime, &self.keys, &nodes)
+            .await
+    }
+
+    fn last_script(&self) -> String {
+        self.nft
+            .scripts
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn conflist(&self) -> Option<Value> {
+        let text =
+            std::fs::read_to_string(self.dir.join("cni/net.d").join(conflist::FILE_NAME)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// A pod on this node with a running sandbox; returns the sandbox id and its address.
+    async fn pod_with_sandbox(&self, name: &str, ports: Value) -> (String, IpAddr) {
+        let pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": "default"},
+            "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "i", "ports": ports}]},
+        });
+        let created = self
+            .client
+            .create(
+                &ResourceScope::namespaced(PODS, "default"),
+                Bytes::from(pod.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        let config = v1::PodSandboxConfig {
+            metadata: Some(v1::PodSandboxMetadata {
+                name: name.to_owned(),
+                uid: created.meta.uid.to_string(),
+                namespace: "default".to_owned(),
+                attempt: 0,
+            }),
+            ..v1::PodSandboxConfig::default()
+        };
+        let id = self
+            .runtime
+            .run_pod_sandbox(config, String::new())
+            .await
+            .unwrap();
+        let status = self.runtime.pod_sandbox_status(&id).await.unwrap();
+        (id, status.network.unwrap().ip.parse().unwrap())
+    }
+}
+
+#[tokio::test]
+async fn builds_the_network_of_a_node_with_a_peer() {
+    let f = fixture("full", |_| {});
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    f.node("n2", Some("10.42.1.0/24"), Some(2)).await;
+    assert!(f.network.not_ready().is_some());
+    assert!(f.sync().await, "{:?}", f.network.not_ready());
+
+    let own = &f.nodes().await["n1"];
+    assert_eq!(own.public_key, Some(f.keys.1.to_base64()));
+    assert_eq!(own.endpoint.as_deref(), Some("192.168.1.1:51820"));
+
+    let conflist = f.conflist().unwrap();
+    assert_eq!(conflist["plugins"][0]["mtu"], 1440);
+    assert_eq!(
+        conflist["plugins"][0]["ipam"]["ranges"],
+        json!([[{"subnet": "10.42.0.0/24"}]])
+    );
+    assert!(f.last_script().contains(
+        "ip saddr 10.42.0.0/24 ip daddr != { 224.0.0.0/4, 10.42.0.0/16 } oifname != \"v8s-wg\" masquerade"
+    ));
+    {
+        let kernel = f.kernel.state();
+        assert_eq!(kernel.forwarding, [Family::V4]);
+        assert_eq!(kernel.link.as_ref().unwrap().mtu, 1440);
+        assert_eq!(kernel.addresses, ["10.42.0.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(kernel.device.peers.len(), 1);
+        assert_eq!(kernel.device.peers[0].public_key, peer_key(2));
+        assert_eq!(kernel.device.peers[0].preshared_key, [0; 32]);
+        assert_eq!(kernel.routes.len(), 1);
+        assert_eq!(kernel.routes[0].destination.to_string(), "10.42.1.0/24");
+        assert_eq!(kernel.routes[0].source, Some("10.42.0.1".parse().unwrap()));
+    }
+    assert_eq!(f.network.not_ready(), None);
+    assert_eq!(f.network.pod_cidrs(), ["10.42.0.0/24".parse().unwrap()]);
+    assert_eq!(
+        f.network.peers(),
+        [PeerStatus {
+            node: "n2".to_owned(),
+            endpoint: "192.168.1.2:51820".parse().unwrap(),
+            allowed_ips: vec!["10.42.1.0/24".parse().unwrap()],
+            last_handshake: None,
+            received_bytes: 0,
+            sent_bytes: 0,
+        }]
+    );
+
+    // Nothing to publish or to change the second time.
+    let revision = f.client.revision();
+    let writes = f.kernel.state().writes;
+    assert!(f.sync().await);
+    assert_eq!(f.client.revision(), revision);
+    assert_eq!(f.kernel.state().writes, writes);
+}
+
+#[tokio::test]
+async fn waits_for_registration_and_a_pod_cidr() {
+    let f = fixture("unassigned", |_| {});
+    assert!(!f.sync().await);
+    assert_eq!(
+        f.network.not_ready().unwrap(),
+        "the node is not registered yet"
+    );
+    f.node("n1", None, None).await;
+    assert!(!f.sync().await);
+    assert_eq!(
+        f.network.not_ready().unwrap(),
+        "no pod CIDR is assigned to the node yet"
+    );
+    // The key is published before there is a range, so that peers are ready when there is.
+    assert!(f.nodes().await["n1"].public_key.is_some());
+    assert!(f.conflist().is_none());
+    assert!(f.nft.scripts.lock().unwrap().is_empty());
+    assert!(f.network.pod_cidrs().is_empty());
+}
+
+#[tokio::test]
+async fn refuses_a_pod_cidr_outside_the_cluster_network() {
+    let f = fixture("foreign", |_| {});
+    f.node("n1", Some("192.168.1.0/24"), None).await;
+    assert!(!f.sync().await);
+    assert!(f.network.not_ready().unwrap().contains("192.168.1.0/24"));
+    assert!(f.conflist().is_none());
+}
+
+#[tokio::test]
+async fn a_single_node_needs_no_wireguard_and_a_mesh_without_it_is_not_ready() {
+    let f = fixture("nowg", |_| {});
+    f.kernel.state().wireguard_missing = true;
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    assert!(f.sync().await, "{:?}", f.network.not_ready());
+    assert!(f.kernel.state().link.is_none());
+    assert!(f.conflist().is_some());
+
+    f.node("n2", Some("10.42.1.0/24"), Some(2)).await;
+    assert!(!f.sync().await);
+    assert!(
+        f.network
+            .not_ready()
+            .unwrap()
+            .contains("the kernel has no WireGuard")
+    );
+
+    f.kernel.state().wireguard_missing = false;
+    assert!(f.sync().await);
+}
+
+#[tokio::test]
+async fn configured_mtu_wins_over_the_detected_one() {
+    let f = fixture("mtu", |config| config.mtu = Some(1300));
+    f.kernel.state().underlay_mtu = 9000;
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    assert!(f.sync().await);
+    assert_eq!(f.conflist().unwrap()["plugins"][0]["mtu"], 1300);
+
+    let small = fixture("mtu-small", |_| {});
+    small.kernel.state().underlay_mtu = 1300;
+    small.node("n1", Some("10.42.0.0/24"), None).await;
+    assert!(!small.sync().await);
+    assert!(
+        small
+            .network
+            .not_ready()
+            .unwrap()
+            .contains("less than 1280")
+    );
+}
+
+#[tokio::test]
+async fn a_bogus_node_gets_no_tunnel_and_does_not_break_the_others() {
+    let f = fixture("bogus", |_| {});
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    f.node("n2", Some("10.42.1.0/24"), Some(2)).await;
+    f.node("thief", Some("10.42.1.0/24"), Some(3)).await;
+    f.node("wide", Some("0.0.0.0/0"), Some(4)).await;
+    assert!(f.sync().await);
+    let peers = f.network.peers();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].node, "n2");
+    assert_eq!(f.kernel.state().routes.len(), 1);
+}
+
+#[tokio::test]
+async fn preshared_keys_are_derived_per_pair_or_the_mesh_stays_down() {
+    let f = fixture("psk", |config| {
+        config.preshared_secret = Some(Arc::new(FixedSecret(Ok(vec![5; 32]))));
+    });
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    f.node("n2", Some("10.42.1.0/24"), Some(2)).await;
+    f.node("n3", Some("10.42.2.0/24"), Some(3)).await;
+    assert!(f.sync().await);
+    {
+        let kernel = f.kernel.state();
+        let key_of = |byte| {
+            kernel
+                .device
+                .peers
+                .iter()
+                .find(|p| p.public_key == peer_key(byte))
+                .unwrap()
+                .preshared_key
+        };
+        let expected = PresharedKey::derive(&[5; 32], &f.keys.1, &peer_key(2)).unwrap();
+        assert!(expected.matches(&key_of(2)));
+        assert_ne!(key_of(2), key_of(3));
+    }
+
+    let down = fixture("psk-down", |config| {
+        config.preshared_secret = Some(Arc::new(FixedSecret(Err("forbidden".to_owned()))));
+    });
+    down.node("n1", Some("10.42.0.0/24"), None).await;
+    down.node("n2", Some("10.42.1.0/24"), Some(2)).await;
+    assert!(!down.sync().await);
+    assert_eq!(down.network.not_ready().unwrap(), "forbidden");
+    assert!(down.kernel.state().device.peers.is_empty());
+}
+
+#[tokio::test]
+async fn host_ports_of_running_sandboxes_are_found_at_start() {
+    let f = fixture("hostports", |_| {});
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    let (old, old_ip) = f
+        .pod_with_sandbox("old", json!([{"containerPort": 80, "hostPort": 8080}]))
+        .await;
+    f.pod_with_sandbox("plain", json!([{"containerPort": 80}]))
+        .await;
+
+    // Before the first pass nothing is loaded: the kernel keeps what the last agent left.
+    let (new, new_ip) = f.pod_with_sandbox("new", json!([])).await;
+    let ports = vec![HostPort {
+        protocol: Protocol::Udp,
+        host_ip: Some("192.168.1.1".parse().unwrap()),
+        host_port: 53,
+        container_port: 5353,
+    }];
+    f.network
+        .set_host_ports(&new, &[new_ip], ports.clone())
+        .await
+        .unwrap();
+    assert!(f.nft.scripts.lock().unwrap().is_empty());
+
+    assert!(f.sync().await, "{:?}", f.network.not_ready());
+    let script = f.last_script();
+    assert!(script.contains("flush chain ip v8s-node host-ports\n"));
+    assert!(script.contains(&format!(
+        "host-ports tcp dport 8080 dnat to {old_ip}:80 comment \"{old}\"\n"
+    )));
+    assert!(script.contains(&format!(
+        "host-ports ip daddr 192.168.1.1 udp dport 53 dnat to {new_ip}:5353 comment \"{new}\"\n"
+    )));
+    assert_eq!(script.matches(" dnat to ").count(), 2);
+
+    f.network.remove_host_ports(&old).await.unwrap();
+    assert!(!f.last_script().contains("8080"));
+    let loads = f.nft.scripts.lock().unwrap().len();
+    f.network.remove_host_ports(&old).await.unwrap();
+    f.network
+        .set_host_ports(&new, &[new_ip], ports)
+        .await
+        .unwrap();
+    assert_eq!(f.nft.scripts.lock().unwrap().len(), loads);
+
+    // A refused change leaves the record as the kernel has it.
+    f.nft.fail.store(true, Ordering::Relaxed);
+    assert!(
+        f.network
+            .set_host_ports(&new, &[new_ip], Vec::new())
+            .await
+            .is_err()
+    );
+    f.nft.fail.store(false, Ordering::Relaxed);
+    assert!(f.sync().await);
+    assert!(f.last_script().contains("udp dport 53"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn follows_the_nodes_of_the_cluster() {
+    let f = fixture("run", |_| {});
+    let network = f.network.clone();
+    let client: Arc<dyn Client> = f.client.clone();
+    let runtime = f.runtime.clone();
+    let task = tokio::spawn(async move { network.run(client, runtime).await });
+    let settle = || tokio::time::sleep(Duration::from_secs(1));
+
+    settle().await;
+    assert!(f.network.not_ready().is_some());
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    settle().await;
+    assert_eq!(f.network.not_ready(), None);
+    assert!(f.kernel.state().link.is_none());
+
+    f.node("n2", Some("10.42.1.0/24"), Some(2)).await;
+    settle().await;
+    assert_eq!(f.kernel.state().device.peers.len(), 1);
+
+    f.client
+        .delete(
+            &ResourceRef::cluster(NODES, "n2"),
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    settle().await;
+    assert!(f.kernel.state().device.peers.is_empty());
+    assert!(f.kernel.state().routes.is_empty());
+
+    // What breaks in the kernel is repaired without any change in the cluster.
+    f.node("n3", Some("10.42.2.0/24"), Some(3)).await;
+    settle().await;
+    f.kernel.state().routes.clear();
+    tokio::time::sleep(REPAIR_PERIOD).await;
+    assert_eq!(f.kernel.state().routes.len(), 1);
+    task.abort();
+}

@@ -1,5 +1,7 @@
 //! The privileged and low-level operations of the agent, in one place: mounts, path
-//! resolution confined to a directory, ownership, filesystem facts.
+//! resolution confined to a directory, ownership, filesystem facts, netlink sockets.
+
+pub(crate) mod netlink;
 
 use std::ffi::CString;
 use std::io;

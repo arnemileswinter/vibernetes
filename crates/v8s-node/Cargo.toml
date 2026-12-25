@@ -16,11 +16,12 @@ rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tonic.workspace = true
 tonic-prost.workspace = true
 tracing.workspace = true
 v8s-api = { path = "../v8s-api" }
+v8s-crypto = { path = "../v8s-crypto" }
 
 [build-dependencies]
 tonic-prost-build.workspace = true

@@ -13,6 +13,7 @@ mod configuration;
 mod default_ingress_class;
 mod default_storage_class;
 mod default_toleration_seconds;
+mod deny_service_external_ips;
 mod expression_check;
 mod limit_ranger;
 mod matching;
@@ -62,6 +63,7 @@ pub use self::cluster_trust_bundle_attest::ClusterTrustBundleAttest;
 pub use self::default_ingress_class::DefaultIngressClass;
 pub use self::default_storage_class::DefaultStorageClass;
 pub use self::default_toleration_seconds::DefaultTolerationSeconds;
+pub use self::deny_service_external_ips::DenyServiceExternalIPs;
 pub use self::expression_check::check_expression;
 pub use self::limit_ranger::LimitRanger;
 pub use self::mutating_admission_policy::MutatingAdmissionPolicy;
@@ -404,6 +406,8 @@ pub struct Dependencies {
     /// Connects to admission webhooks.
     pub dialer: Arc<dyn Dialer>,
     pub pod_security: PodSecurityConfiguration,
+    /// Whether Services may gain `spec.externalIPs`.
+    pub allow_service_external_ips: bool,
 }
 
 pub struct Chain {
@@ -425,9 +429,10 @@ impl Chain {
             quota,
             dialer,
             pod_security,
+            allow_service_external_ips,
         } = dependencies;
         let webhooks = Arc::new(webhook_client::Client::new(dialer));
-        Self::new(vec![
+        let mut steps = vec![
             Step::sync(NamespaceLifecycle),
             Step::sync(LimitRanger),
             Step::sync(ServiceAccount),
@@ -448,6 +453,7 @@ impl Chain {
             Step::sync(ClusterTrustBundleAttest::new(Arc::clone(&authorizer))),
             Step::sync(CertificateSubjectRestriction),
             Step::sync(DefaultIngressClass),
+            Step::sync(DenyServiceExternalIPs),
             Step::sync(PodTopologyLabels),
             Step::sync(MutatingAdmissionPolicy::new(Arc::clone(&authorizer))),
             Step::asynchronous(MutatingAdmissionWebhook::new(
@@ -457,7 +463,11 @@ impl Chain {
             Step::sync(ValidatingAdmissionPolicy::new(Arc::clone(&authorizer))),
             Step::asynchronous(ValidatingAdmissionWebhook::new(webhooks, authorizer)),
             Step::asynchronous(ResourceQuota::new(quota)),
-        ])
+        ];
+        if allow_service_external_ips {
+            steps.retain(|step| step.name() != DenyServiceExternalIPs.name());
+        }
+        Self::new(steps)
     }
 
     /// The names of the plugins in the order they run.

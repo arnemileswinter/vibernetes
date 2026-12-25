@@ -1436,6 +1436,7 @@ fn the_standard_chain_runs_in_upstream_order() {
         quota: Arc::new(resource_quota::tests::Counting),
         dialer: Arc::new(NoNetwork),
         pod_security: PodSecurityConfiguration::default(),
+        allow_service_external_ips: false,
     });
     assert_eq!(
         chain.names().collect::<Vec<_>>(),
@@ -1458,6 +1459,7 @@ fn the_standard_chain_runs_in_upstream_order() {
             "ClusterTrustBundleAttest",
             "CertificateSubjectRestriction",
             "DefaultIngressClass",
+            "DenyServiceExternalIPs",
             "PodTopologyLabels",
             "MutatingAdmissionPolicy",
             "MutatingAdmissionWebhook",
@@ -1466,4 +1468,36 @@ fn the_standard_chain_runs_in_upstream_order() {
             "ResourceQuota",
         ]
     );
+}
+
+#[tokio::test]
+async fn services_gain_no_external_ips() {
+    static SERVICES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "services");
+    let f = Fixture::new(vec![Step::sync(DenyServiceExternalIPs)]).await;
+    let service = |name: &str, ips: &[&str]| {
+        json!({
+            "metadata": {"name": name},
+            "spec": {
+                "clusterIP": "None",
+                "ports": [{"port": 53, "protocol": "UDP"}],
+                "externalIPs": ips,
+            },
+        })
+    };
+    let refused = f
+        .create(&SERVICES, Some("default"), service("a", &["192.0.2.1"]))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 403);
+
+    let mut plain = f
+        .create(&SERVICES, Some("default"), service("b", &[]))
+        .await
+        .unwrap();
+    plain["spec"]["externalIPs"] = json!(["192.0.2.1"]);
+    let refused = f
+        .update(&SERVICES, Some("default"), plain)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 403);
 }

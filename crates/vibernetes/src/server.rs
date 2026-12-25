@@ -102,6 +102,7 @@ usage: vibernetes server [flags]
                                     the Service range)
   --coredns-image=<image>           image of the CoreDNS addon
   --disable-coredns                 deploy no cluster DNS; bring your own at --cluster-dns
+  --allow-service-external-ips      let Services claim spec.externalIPs (default: refused)
   --ephemeral-store                 keep all state in memory; it is lost on exit
   --max-requests-inflight=<n>       reading requests served at once, more are answered
                                     429; 0 lifts the bound (default 400)
@@ -139,6 +140,7 @@ struct Options {
     cluster_dns: Option<IpAddr>,
     coredns_image: String,
     disable_coredns: bool,
+    allow_service_external_ips: bool,
     ephemeral_store: bool,
     max_requests_inflight: usize,
     max_mutating_requests_inflight: usize,
@@ -170,6 +172,7 @@ impl Options {
             cluster_dns: None,
             coredns_image: cluster_dns::DEFAULT_IMAGE.to_owned(),
             disable_coredns: false,
+            allow_service_external_ips: false,
             ephemeral_store: false,
             max_requests_inflight: 400,
             max_mutating_requests_inflight: 200,
@@ -199,6 +202,9 @@ impl Options {
                 "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
                 "coredns-image" => options.coredns_image = flag.value()?,
                 "disable-coredns" => options.disable_coredns = flag.switch()?,
+                "allow-service-external-ips" => {
+                    options.allow_service_external_ips = flag.switch()?;
+                }
                 "ephemeral-store" => options.ephemeral_store = flag.switch()?,
                 "max-requests-inflight" => options.max_requests_inflight = flag.parse()?,
                 "max-mutating-requests-inflight" => {
@@ -546,7 +552,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let addons = InProcess::new(registry.clone(), "system:vibernetes-server");
     cluster_dns::deploy(&addons, &dns, image).await?;
     set_expression_check(v8s_apiserver::admission::check_expression);
-    registry.set_admission(Arc::new(admission::chain(&registry)));
+    registry.set_admission(Arc::new(admission::chain(
+        &registry,
+        options.allow_service_external_ips,
+    )));
 
     let listen = SocketAddr::new(options.bind_address, options.secure_port);
     let listener = TcpListener::bind(listen).await.map_err(|e| {

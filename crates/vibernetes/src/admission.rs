@@ -18,12 +18,13 @@ use v8s_apiserver::registry::Registry;
 use v8s_controllers::resourcequota::evaluator::{Evaluator, Quota};
 
 /// The chain of built-in plugins for `registry`.
-pub fn chain(registry: &Registry) -> Chain {
+pub fn chain(registry: &Registry, allow_service_external_ips: bool) -> Chain {
     Chain::standard(Dependencies {
         authorizer: Arc::new(registry.authorizer()),
         quota: Arc::new(Quotas),
         dialer: Arc::new(Endpoints(EndpointResolver::new(Arc::new(registry.clone())))),
         pod_security: PodSecurityConfiguration::default(),
+        allow_service_external_ips,
     })
 }
 

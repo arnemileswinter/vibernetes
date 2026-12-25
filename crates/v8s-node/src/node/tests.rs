@@ -1,9 +1,12 @@
 use std::net::IpAddr;
 
+use k8s_openapi::api::core::v1::Event;
+use v8s_api::client::ListOptions;
 use v8s_api::client::fake::FakeClient;
 use v8s_api::time::Time;
 
 use super::*;
+use crate::api::EVENTS;
 use crate::config::{Reserved, Taint as ConfigTaint};
 use crate::cri::fake::FakeRuntime;
 
@@ -261,6 +264,61 @@ async fn unchanged_status_is_posted_only_at_the_report_period() {
         condition(&node, "Ready").last_heartbeat_time,
         condition(&node, "Ready").last_transition_time
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reboot_and_a_cordon_are_told_once() {
+    let mut f = fixture(|_| {});
+    f.lifecycle.register().await.unwrap();
+    f.lifecycle.sync_status().await.unwrap();
+    let told = async |f: &Fixture| {
+        // Lets the task that writes the events catch up.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let scope = ResourceScope::all(EVENTS);
+        let list = f.client.list(&scope, &ListOptions::default()).await;
+        let events = list.unwrap().items;
+        let events = events.iter().map(|event| event.decode::<Event>().unwrap());
+        let mut told: Vec<(String, String, Option<i32>)> = events
+            .map(|e| (e.reason.unwrap(), e.message.unwrap(), e.count))
+            .collect();
+        told.sort();
+        told
+    };
+    assert!(told(&f).await.is_empty());
+
+    let target = ResourceRef::cluster(NODES, "n1");
+    let status = target.clone().subresource("status");
+    let mut value: Value = f.client.get(&target).await.unwrap().decode().unwrap();
+    value["status"]["nodeInfo"]["bootID"] = json!("earlier");
+    api::update(&*f.client, &status, &value).await.unwrap();
+    f.lifecycle.sync_status().await.unwrap();
+    f.lifecycle.sync_status().await.unwrap();
+    let reboot = (
+        "Rebooted".to_owned(),
+        "Node n1 has been rebooted, boot id: boot".to_owned(),
+        Some(1),
+    );
+    assert_eq!(told(&f).await, [reboot.clone()]);
+
+    let status_is = |reason: &str| {
+        let message = format!("Node n1 status is now: {reason}");
+        (reason.to_owned(), message, Some(1))
+    };
+    let (closed, open) = (
+        status_is("NodeNotSchedulable"),
+        status_is("NodeSchedulable"),
+    );
+    for (unschedulable, expected) in [
+        (true, vec![closed.clone(), reboot.clone()]),
+        (false, vec![closed, open, reboot]),
+    ] {
+        let mut value: Value = f.client.get(&target).await.unwrap().decode().unwrap();
+        value["spec"]["unschedulable"] = json!(unschedulable);
+        api::update(&*f.client, &target, &value).await.unwrap();
+        f.lifecycle.sync_status().await.unwrap();
+        f.lifecycle.sync_status().await.unwrap();
+        assert_eq!(told(&f).await, expected);
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -384,6 +384,10 @@ pub struct NodeLifecycle<R> {
     runtime_handlers: Vec<NodeRuntimeHandler>,
     features: Option<NodeFeatures>,
     node_uid: String,
+    /// Whether the node was last seen closed to new pods.
+    unschedulable: bool,
+    /// Whether the event about the reboot before this start was sent.
+    reboot_told: bool,
     last_report: Option<Instant>,
     volumes_in_use: Option<Arc<VolumesInUse>>,
     devices: Option<Arc<DeviceManager>>,
@@ -418,6 +422,8 @@ impl<R: Runtime> NodeLifecycle<R> {
             runtime_handlers: Vec::new(),
             features: None,
             node_uid: String::new(),
+            unschedulable: false,
+            reboot_told: false,
             last_report: None,
             volumes_in_use: None,
             devices: None,
@@ -448,6 +454,43 @@ impl<R: Runtime> NodeLifecycle<R> {
             name: Some(self.config.node_name.clone()),
             uid: Some(self.config.node_name.clone()),
             ..ObjectReference::default()
+        }
+    }
+
+    fn announce(&self, reason: &str) {
+        self.events.record(
+            &self.object_reference(),
+            events::NORMAL,
+            reason,
+            format!("Node {} status is now: {reason}", self.config.node_name),
+        );
+    }
+
+    /// Sends the events about what the node object says that this start or whoever
+    /// administers the node changed.
+    fn tell_changes(&mut self, node: &Value) {
+        let boot_id = node.pointer("/status/nodeInfo/bootID");
+        let boot_id = boot_id.and_then(Value::as_str).unwrap_or_default();
+        if !boot_id.is_empty() && boot_id != self.machine.boot_id && !self.reboot_told {
+            self.reboot_told = true;
+            self.events.record(
+                &self.object_reference(),
+                events::WARNING,
+                "Rebooted",
+                format!(
+                    "Node {} has been rebooted, boot id: {}",
+                    self.config.node_name, self.machine.boot_id
+                ),
+            );
+        }
+        let unschedulable = node.pointer("/spec/unschedulable") == Some(&Value::Bool(true));
+        if unschedulable != self.unschedulable {
+            self.unschedulable = unschedulable;
+            self.announce(if unschedulable {
+                "NodeNotSchedulable"
+            } else {
+                "NodeSchedulable"
+            });
         }
     }
 
@@ -742,6 +785,7 @@ impl<R: Runtime> NodeLifecycle<R> {
             .and_then(|s| s.get("conditions"))
             .and_then(|c| serde_json::from_value(c.clone()).ok())
             .unwrap_or_default();
+        self.tell_changes(&value);
         let wanted = self.status(&previous);
         let conditions = wanted.conditions.clone().unwrap_or_default();
         for condition in &conditions {
@@ -752,12 +796,7 @@ impl<R: Runtime> NodeLifecycle<R> {
                 .find(|pressure| pressure.as_str() == condition.type_);
             if let (Some(pressure), true) = (pressure, changed) {
                 let (_, _, reason) = pressure_texts(pressure, condition.status == "True");
-                self.events.record(
-                    &self.object_reference(),
-                    events::NORMAL,
-                    reason,
-                    format!("Node {} status is now: {reason}", self.config.node_name),
-                );
+                self.announce(reason);
             }
             if condition.type_ == "Ready" && changed {
                 let reason = if condition.status == "True" {
@@ -765,12 +804,7 @@ impl<R: Runtime> NodeLifecycle<R> {
                 } else {
                     "NodeNotReady"
                 };
-                self.events.record(
-                    &self.object_reference(),
-                    events::NORMAL,
-                    reason,
-                    format!("Node {} status is now: {reason}", self.config.node_name),
-                );
+                self.announce(reason);
             }
         }
 

@@ -2,17 +2,16 @@
 //! or without an API server. Each is shown in the API by a mirror pod the node creates.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_core::Stream;
+use inotify::{EventStream, Inotify, WatchMask};
 use k8s_openapi::api::core::v1::{Pod, Toleration};
-use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use serde_json::{Value, json};
-use tokio::io::Interest;
-use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 
 use super::runtime_pod::{name, namespace, uid};
@@ -426,49 +425,46 @@ impl Manifests {
 }
 
 /// The kernel's word that something in the directory changed.
-struct Notices(AsyncFd<OwnedFd>);
+struct Notices(EventStream<[u8; 4096]>);
 
 impl Notices {
     /// `None` when the directory cannot be watched: it is not there, or the kernel
     /// has no watches left.
     fn open(dir: &Path) -> Option<Self> {
-        let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok()?;
-        let changes = WatchFlags::CREATE
-            | WatchFlags::DELETE
-            | WatchFlags::MODIFY
-            | WatchFlags::CLOSE_WRITE
-            | WatchFlags::MOVED_FROM
-            | WatchFlags::MOVED_TO
-            | WatchFlags::ATTRIB
-            | WatchFlags::DELETE_SELF
-            | WatchFlags::MOVE_SELF
-            | WatchFlags::ONLYDIR;
-        inotify::add_watch(&watch, dir, changes).ok()?;
-        #[allow(
-            deprecated,
-            reason = "its successor is unsafe; the descriptor is owned and stays open"
-        )]
-        let registered = AsyncFd::with_interest(watch, Interest::READABLE);
-        registered.ok().map(Self)
+        let watch = Inotify::init().ok()?;
+        let changes = WatchMask::CREATE
+            | WatchMask::DELETE
+            | WatchMask::MODIFY
+            | WatchMask::CLOSE_WRITE
+            | WatchMask::MOVED_FROM
+            | WatchMask::MOVED_TO
+            | WatchMask::ATTRIB
+            | WatchMask::DELETE_SELF
+            | WatchMask::MOVE_SELF
+            | WatchMask::ONLYDIR;
+        watch.watches().add(dir, changes).ok()?;
+        watch.into_event_stream([0; 4096]).ok().map(Self)
+    }
+
+    /// Whether the next notice is one; `false` when the watch does not work any more.
+    async fn next(&mut self) -> bool {
+        let notice = std::future::poll_fn(|context| Pin::new(&mut self.0).poll_next(context));
+        matches!(notice.await, Some(Ok(_)))
     }
 
     /// Resolves at the next change, taking every notice there is; `false` when the
     /// watch does not work any more.
-    async fn changed(&self) -> bool {
-        let Ok(mut ready) = self.0.readable().await else {
+    async fn changed(&mut self) -> bool {
+        if !self.next().await {
             return false;
-        };
-        let mut notices = [0u8; 4096];
+        }
         loop {
-            match rustix::io::read(self.0.get_ref(), &mut notices[..]) {
-                Ok(0) => return false,
-                Ok(_) => {}
-                Err(rustix::io::Errno::AGAIN) => break,
-                Err(_) => return false,
+            match tokio::time::timeout(Duration::ZERO, self.next()).await {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(_) => return true,
             }
         }
-        ready.clear_ready();
-        true
     }
 }
 
@@ -500,13 +496,14 @@ pub(crate) async fn watch(
             return;
         }
         first = false;
-        let Some(watched) = &notices else {
+        let Some(watched) = &mut notices else {
             tokio::time::sleep(CHECK).await;
             continue;
         };
         // A watch that saw nothing is set up afresh: its directory may be another
         // one by now.
-        match tokio::time::timeout(RECHECK, watched.changed()).await {
+        let seen = tokio::time::timeout(RECHECK, watched.changed()).await;
+        match seen {
             Ok(true) => tokio::time::sleep(SETTLE).await,
             Ok(false) | Err(_) => notices = None,
         }

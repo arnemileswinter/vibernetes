@@ -67,6 +67,18 @@ pub(crate) fn mount_tmpfs(target: &Path, size_bytes: Option<u64>) -> io::Result<
     Ok(())
 }
 
+/// Changes how much the tmpfs mounted at `target` may hold. The kernel refuses a size
+/// below what it holds already.
+pub(crate) fn resize_tmpfs(target: &Path, size_bytes: u64) -> io::Result<()> {
+    let data = CString::new(format!("size={size_bytes}")).map_err(io::Error::other)?;
+    rustix::mount::mount_remount(
+        target,
+        MountFlags::NOSUID | MountFlags::NODEV,
+        data.as_c_str(),
+    )?;
+    Ok(())
+}
+
 /// Bind-mounts the file or directory behind `source` at `target`. Going through the
 /// descriptor binds exactly what was opened, whatever happens to its path meanwhile.
 pub(crate) fn bind_mount(source: &OwnedFd, target: &Path) -> io::Result<()> {

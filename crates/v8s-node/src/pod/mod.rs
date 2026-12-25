@@ -4,6 +4,8 @@ pub(crate) mod action;
 pub(crate) mod actions;
 pub(crate) mod admission;
 pub(crate) mod allocation;
+pub(crate) mod declared_features;
+pub(crate) mod extra_resources;
 pub(crate) mod backoff;
 pub(crate) mod credential_provider;
 pub(crate) mod directory;

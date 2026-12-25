@@ -23,6 +23,7 @@ use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 
 pub use self::machine::{Machine, architecture};
+use crate::pod::declared_features;
 use crate::Clock;
 use crate::api::{self, LEASES, NODES};
 use crate::config::{Config, KUBERNETES_VERSION};
@@ -127,16 +128,6 @@ impl RuntimeHealth {
         runtime.or_else(|| self.pod_network.as_ref()?.not_ready())
     }
 }
-
-/// The features the node declares, by name in order: what pods may rely on here that
-/// not every node of a cluster does. Only what this agent does is named.
-const DECLARED_FEATURES: [&str; 5] = [
-    "DRAOptionalNodeOperations",
-    "ExtendWebSocketsToKubelet",
-    "InPlacePodLevelResourcesVerticalScaling",
-    "PodCertificateMLDSA",
-    "RestartAllContainersOnContainerExits",
-];
 
 /// How many images a node status lists, and how many names of each.
 const MAX_REPORTED_IMAGES: usize = 50;
@@ -542,7 +533,7 @@ impl<R: Runtime> NodeLifecycle<R> {
             runtime_handlers: (!self.runtime_handlers.is_empty())
                 .then(|| self.runtime_handlers.clone()),
             features: self.features.clone(),
-            declared_features: Some(DECLARED_FEATURES.map(str::to_owned).to_vec()),
+            declared_features: Some(declared_features::DECLARED.map(str::to_owned).to_vec()),
             conditions: Some(self.conditions(previous)),
             daemon_endpoints: Some(NodeDaemonEndpoints {
                 kubelet_endpoint: Some(DaemonEndpoint {

@@ -8,7 +8,6 @@ use k8s_openapi::api::core::v1::{Container, Pod, PodSpec, ResourceRequirements};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity as QuantityText;
 use v8s_api::quantity::Quantity;
 
-use super::actions::is_restartable_init;
 use super::allocation::{Allocations, Amounts};
 use super::resources::{
     PodCgroup, container_resources, pod_cgroup, pod_cgroup_path, sandbox_resources,
@@ -109,11 +108,11 @@ pub(crate) fn plan(
     let pod_uid = uid(pod);
     let mut plan = Plan::default();
     let mut running = false;
+    // An init container that is still running is resized like any other.
     let resizable = spec
         .init_containers
         .iter()
         .flatten()
-        .filter(|c| is_restartable_init(c))
         .chain(&spec.containers);
     for container in resizable {
         let Some(record) = status

@@ -21,6 +21,8 @@ use v8s_api::ident::{ResourceRef, ResourceScope};
 
 use super::admission::{NodeFacts, Rejection, admit, asks_for_more};
 use super::allocation::Pending;
+use super::declared_features;
+use super::extra_resources;
 use super::preemption;
 use super::publish;
 use super::resize;
@@ -107,6 +109,9 @@ pub(crate) struct PodManager<R> {
     waiting_statics: Vec<Arc<Pod>>,
     /// The mirror pods of this node in the API, by namespace and name.
     mirrors: HashMap<(String, String), Arc<Pod>>,
+    /// Uids of the pods whose claims add to the node's resources, which this node does
+    /// not do; bounded by the pods bound to the node.
+    extra_node_allocatable: HashSet<String>,
     tasks: JoinSet<Finished>,
 }
 
@@ -177,6 +182,7 @@ impl<R: Runtime> PodManager<R> {
             statics: HashMap::new(),
             waiting_statics: Vec::new(),
             mirrors: HashMap::new(),
+            extra_node_allocatable: HashSet::new(),
             tasks: JoinSet::new(),
         }
     }
@@ -305,9 +311,14 @@ impl<R: Runtime> PodManager<R> {
     }
 
     async fn replace(&mut self, objects: &[Object]) {
+        self.extra_node_allocatable = objects
+            .iter()
+            .filter(|object| declared_features::uses_extra_node_allocatable(object))
+            .map(|object| object.meta.uid.clone())
+            .collect();
         let (mirrors, mut pods): (Vec<Arc<Pod>>, Vec<Arc<Pod>>) = objects
             .iter()
-            .filter_map(|o| o.decode().ok().map(Arc::new))
+            .filter_map(|o| extra_resources::decode(o).ok().map(Arc::new))
             .partition(|pod| static_pods::is_mirror(pod));
         self.mirrors = mirrors
             .into_iter()
@@ -346,7 +357,12 @@ impl<R: Runtime> PodManager<R> {
     }
 
     async fn apply(&mut self, object: &Object) {
-        match object.decode::<Pod>() {
+        if declared_features::uses_extra_node_allocatable(object) {
+            self.extra_node_allocatable.insert(object.meta.uid.clone());
+        } else {
+            self.extra_node_allocatable.remove(&object.meta.uid);
+        }
+        match extra_resources::decode(object) {
             Ok(pod) if static_pods::is_mirror(&pod) => {
                 let key = static_pods::key(&pod);
                 // The static pod it shows has a status to write into it.
@@ -516,6 +532,7 @@ impl<R: Runtime> PodManager<R> {
 
     fn remove(&mut self, pod_uid: &str) {
         self.waiting_for_room.remove(pod_uid);
+        self.extra_node_allocatable.remove(pod_uid);
         if self.restarting.remove(pod_uid).is_some() {
             self.crashes.remove(pod_uid);
             self.shared.view.forget(pod_uid);
@@ -694,6 +711,18 @@ impl<R: Runtime> PodManager<R> {
         self.restarting.remove(&pod_uid);
         if let Some(handle) = self.workers.get(&pod_uid) {
             if !handle.rejected {
+                let warning = match &*handle.updates.borrow() {
+                    PodUpdate::Present(old) => declared_features::update_warning(old, &pod),
+                    PodUpdate::Removed(_) => None,
+                };
+                if let Some(warning) = warning {
+                    self.shared.syncer.events.record(
+                        &pod_reference(&pod, None),
+                        WARNING,
+                        "FailedNodeDeclaredFeaturesCheck",
+                        warning,
+                    );
+                }
                 self.shared.pods.put(&pod_uid, pod.clone(), &handle.poke);
                 self.allocate(&pod).await;
             }
@@ -714,7 +743,12 @@ impl<R: Runtime> PodManager<R> {
                 .is_some_and(|waiting| waiting.until <= Instant::now());
             // A pod met again after a restart is admitted with what it was granted.
             let granted = allocations.allocated_pod(&pod);
-            let admission = self.admit_making_room(&granted, !waited_out).await;
+            let unsupported =
+                declared_features::admit(self.extra_node_allocatable.contains(&pod_uid));
+            let admission = match unsupported {
+                Some(rejection) => Admission::Rejected(rejection),
+                None => self.admit_making_room(&granted, !waited_out).await,
+            };
             let rejection = match admission {
                 Admission::Admitted => None,
                 Admission::Rejected(rejection) => Some(rejection),

@@ -505,6 +505,11 @@ fn aggregate_all(
     total
 }
 
+/// What the containers of a pod request together at their peak, by resource.
+pub(crate) fn peak_container_requests(spec: &PodSpec) -> BTreeMap<String, Quantity> {
+    aggregate_all(spec, container_requests)
+}
+
 /// What the pod as a whole requests and is limited to, overhead included: the sums over
 /// its containers, replaced by what the pod itself declares.
 pub(crate) fn effective_pod_resources(pod: &Pod) -> ResourceRequirements {

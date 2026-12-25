@@ -22,6 +22,13 @@ Needs a human: triage, minor and major updates, the nixpkgs pull request, mergin
 
 Verify a download: `gh attestation verify <file> --repo <owner>/vibernetes`.
 
+## What a node can read
+
+To enforce NetworkPolicy a node lists the pods, namespaces and policies of the
+whole cluster, and every node holds the mesh's preshared key. A compromised
+node therefore reads every pod spec, which upstream's node authorizer would
+keep from it. Secrets and ConfigMaps stay limited to the node's own pods.
+
 ## Rotation
 
 Every key, certificate and sealed value names its algorithm and key, and verification accepts sets (see [architecture.md § Cryptography](architecture.md#cryptography)).

@@ -29,7 +29,7 @@ use v8s_consensus::{Identity, LogStore, Node, NodeId, Options, Redb, cluster};
 use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
 use v8s_crypto::key::PrivateKey;
-use v8s_store::{Backend, Config, Store};
+use v8s_store::{Backend, Config, Forward, Store};
 
 use crate::{forward, replica};
 
@@ -41,6 +41,8 @@ const PEER_CA_KEY: &str = "peer/ca.key";
 const SEALING_KEY: &str = "sealing.key";
 const PKI: &str = "pki";
 pub const JOIN_TOKEN: &str = "join-token";
+/// Holds the address asked to let this server in until it is a voter.
+const JOINING: &str = "joining";
 const TOKEN_PREFIX: &str = "v8s1";
 const AUTHORITY_YEARS: i64 = 10;
 const CERTIFICATE_DAYS: i64 = 365;
@@ -302,10 +304,11 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
     let mut log = Redb::open(&dir.join(LOG))?;
     if let Some(identity) = log.identity()? {
         let peers = Peers::load(dir)?;
-        // Asking again to be made a voter is harmless once it is one.
+        // A server that stopped before it was made a voter asks again;
+        // asking is harmless once it is one.
         let seed = match &settings.mode {
             Mode::Join { seed, .. } => Some(seed.clone()),
-            _ => None,
+            _ => std::fs::read_to_string(dir.join(JOINING)).ok(),
         };
         return Ok(Prepared {
             log,
@@ -354,6 +357,7 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
                 cluster,
                 node: random_id()?,
             };
+            write_private(&dir.join(JOINING), seed.as_bytes())?;
             cluster::prepare_join(&mut log, identity)?;
             info!(cluster, node = identity.node, %seed, "let into the cluster");
             Ok(Prepared {
@@ -431,6 +435,7 @@ pub struct Member {
     pub node: Node,
     /// Whether this server leads: where the control loops run.
     pub leading: watch::Receiver<bool>,
+    forward: Forward,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -483,7 +488,8 @@ impl Member {
         let options = Options::new(CoreConfig::new(identity.node, random_id()?));
         let node = Node::start(options, Box::new(log), machine, net.clone()).await?;
         net.provide_calls(forward::serve(store.clone()));
-        store.forward(forward::forward(store.clone(), node.clone(), net.clone()));
+        let forward = forward::forward(store.clone(), node.clone(), net.clone());
+        store.forward(forward.clone());
         let mut tasks = vec![
             net.listen(node.clone()),
             tokio::spawn(replica::drive(driver, node.clone(), proposals)),
@@ -505,9 +511,13 @@ impl Member {
         }));
         if let Some(seed) = seed {
             let id = identity.node;
+            let joining = settings.dir.join(JOINING);
             tasks.push(tokio::spawn(async move {
                 match cluster::join(&*net, id, &advertise, &[seed], JOIN_PATIENCE).await {
-                    Ok(()) => info!("joined the cluster as a voting member"),
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(joining);
+                        info!("joined the cluster as a voting member");
+                    }
                     Err(error) => warn!(%error, "not a voting member yet; restart to try again"),
                 }
             }));
@@ -516,23 +526,27 @@ impl Member {
             store,
             node,
             leading,
+            forward,
             tasks,
         })
     }
 
-    /// Waits until this server leads or knows the server that does: from
-    /// then on its writes have somewhere to go.
+    /// Waits until this server holds everything the control plane had
+    /// agreed on when it asked: what it reads from then on is no older than
+    /// its own start, and its writes have somewhere to go.
     pub async fn settled(&self) {
-        let mut waited = Duration::ZERO;
-        while let Some(status) = self.node.status().await {
-            if status.leader.is_some() {
+        loop {
+            if let Ok(revision) = (self.forward)(Vec::new()).await {
+                while self.store.revision() < revision {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 return;
             }
-            if waited.as_secs() % 10 == 9 && waited.subsec_millis() == 900 {
-                info!("waiting for the control plane to have a leader");
+            if self.node.status().await.is_none() {
+                return;
             }
+            info!("waiting for the control plane to have a leader");
             tokio::time::sleep(Duration::from_millis(100)).await;
-            waited += Duration::from_millis(100);
         }
     }
 

@@ -992,7 +992,7 @@ async fn finish_reset(store: Store, dir: PathBuf) {
         match ended {
             Ok(()) => return,
             Err(error) => {
-                warn!(%error, "cannot end the join tokens from before the reset or restore yet")
+                warn!(%error, "cannot end the join tokens from before the reset or restore yet");
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;

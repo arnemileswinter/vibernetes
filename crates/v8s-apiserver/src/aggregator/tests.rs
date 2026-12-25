@@ -23,6 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
+use v8s_api::client::BoxFuture;
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity, inspect};
@@ -305,8 +306,13 @@ impl Fixed {
 }
 
 impl ServiceResolver for Fixed {
-    fn resolve(&self, _: &str, _: &str, _: u16) -> Result<SocketAddr, ResolveError> {
-        self.0.lock().unwrap().clone()
+    fn resolve<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: u16,
+    ) -> BoxFuture<'a, Result<SocketAddr, ResolveError>> {
+        Box::pin(std::future::ready(self.0.lock().unwrap().clone()))
     }
 }
 
@@ -843,7 +849,7 @@ async fn services_resolve_through_their_endpoint_slices() {
     let options = WriteOptions::default();
     let resolver = EndpointResolver::new(registry.clone());
     assert_eq!(
-        resolver.resolve("default", "api", 443),
+        resolver.resolve("default", "api", 443).await,
         Err(ResolveError::ServiceNotFound {
             namespace: "default".to_owned(),
             name: "api".to_owned(),
@@ -856,14 +862,14 @@ async fn services_resolve_through_their_endpoint_slices() {
     registry
         .create(
             &user,
-            &ResourceScope::namespaced(services, "default"),
+            &ResourceScope::namespaced(services.clone(), "default"),
             service.to_string().as_bytes(),
             &options,
         )
         .await
         .unwrap();
     assert!(matches!(
-        resolver.resolve("default", "api", 443),
+        resolver.resolve("default", "api", 443).await,
         Err(ResolveError::NoEndpointSlices { .. })
     ));
 
@@ -889,13 +895,38 @@ async fn services_resolve_through_their_endpoint_slices() {
             .unwrap();
     }
     assert_eq!(
-        resolver.resolve("default", "api", 443),
+        resolver.resolve("default", "api", 443).await,
         Ok("10.42.0.7:8443".parse().unwrap())
     );
     assert!(matches!(
-        resolver.resolve("default", "api", 80),
+        resolver.resolve("default", "api", 80).await,
         Err(ResolveError::NoServicePort { port: 80, .. })
     ));
+
+    for (name, stands_for) in [("away", "192.0.2.7"), ("inside", "169.254.169.254")] {
+        let service = json!({"metadata": {"name": name},
+            "spec": {"type": "ExternalName", "externalName": stands_for}});
+        registry
+            .create(
+                &user,
+                &ResourceScope::namespaced(services.clone(), "default"),
+                service.to_string().as_bytes(),
+                &options,
+            )
+            .await
+            .unwrap();
+    }
+    // The port is the one asked for: such a Service lists none.
+    assert_eq!(
+        resolver.resolve("default", "away", 8443).await,
+        Ok("192.0.2.7:8443".parse().unwrap())
+    );
+    assert_eq!(
+        resolver.resolve("default", "inside", 443).await,
+        Err(ResolveError::ExternalName(
+            "lookup 169.254.169.254: address not allowed".to_owned()
+        ))
+    );
 }
 
 #[tokio::test]

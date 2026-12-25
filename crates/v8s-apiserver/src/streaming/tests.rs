@@ -707,7 +707,7 @@ fn addresses_the_server_does_not_proxy_to() {
         "2001:db8::1",
     ] {
         assert!(
-            location::is_global_unicast(allowed.parse().unwrap()),
+            crate::egress::is_global_unicast(allowed.parse().unwrap()),
             "{allowed}"
         );
     }
@@ -723,7 +723,7 @@ fn addresses_the_server_does_not_proxy_to() {
         "ff02::1",
     ] {
         assert!(
-            !location::is_global_unicast(refused.parse().unwrap()),
+            !crate::egress::is_global_unicast(refused.parse().unwrap()),
             "{refused}"
         );
     }

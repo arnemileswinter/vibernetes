@@ -61,6 +61,9 @@ meets that is not as in a kubeadm cluster:
 - Aggregated APIServices are served and proxied. As upstream, namespace
   deletion, garbage collection, quota and PodDisruptionBudgets include the
   objects that an extension API server holds.
+- An `ExternalName` Service can stand behind a webhook or an APIService. The
+  name is refused when any address it resolves to is a loopback, link-local or
+  group address; upstream connects to it.
 
 ## Not implemented
 

@@ -150,6 +150,7 @@ impl Webhook {
             } => self
                 .resolver
                 .resolve(namespace, name, *port)
+                .await
                 .map_err(|e| e.to_string()),
         }
     }
@@ -243,6 +244,7 @@ mod tests {
     use rustls::sign::CertifiedKey;
     use tokio::net::TcpListener;
     use tokio_rustls::TlsAcceptor;
+    use v8s_api::client::BoxFuture;
     use v8s_crypto::alg::KeyType;
     use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
     use v8s_crypto::key::PrivateKey;
@@ -364,8 +366,13 @@ mod tests {
     struct To(SocketAddr);
 
     impl ServiceResolver for To {
-        fn resolve(&self, _: &str, _: &str, _: u16) -> Result<SocketAddr, ResolveError> {
-            Ok(self.0)
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: u16,
+        ) -> BoxFuture<'a, Result<SocketAddr, ResolveError>> {
+            Box::pin(std::future::ready(Ok(self.0)))
         }
     }
 

@@ -712,12 +712,7 @@ impl Strategy for CustomResource {
         errors
     }
 
-    fn admit(
-        &self,
-        _ctx: &Context<'_>,
-        object: &Value,
-        old: Option<&Value>,
-    ) -> Result<(), Status> {
+    fn admit(&self, _ctx: &Context<'_>, object: &Value, old: Option<&Value>) -> Result<(), Status> {
         if self.terminating && old.is_none() {
             return Err(Status::forbidden(
                 &self.resource,

@@ -91,17 +91,27 @@ pub enum ResolveError {
     NoEndpointSlices { name: String },
     #[error("no endpoints available for service {name:?}")]
     NoReadyEndpoint { name: String, port_name: String },
+    /// The name an ExternalName Service stands for leads nowhere, or where the server
+    /// does not go.
+    #[error("{0}")]
+    ExternalName(String),
     #[error("{0}")]
     Lookup(String),
 }
 
 /// Picks the address a call to a Service port goes to.
 pub trait ServiceResolver: Send + Sync + 'static {
-    fn resolve(&self, namespace: &str, name: &str, port: u16) -> Result<SocketAddr, ResolveError>;
+    fn resolve<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+        port: u16,
+    ) -> BoxFuture<'a, Result<SocketAddr, ResolveError>>;
 }
 
 /// Resolves through the Service and its EndpointSlices to a ready endpoint chosen at
-/// random, so that calls work without a service proxy on the server's host.
+/// random, so that calls work without a service proxy on the server's host. An
+/// ExternalName Service resolves to an address of the name it stands for.
 pub struct EndpointResolver {
     registry: Arc<Registry>,
 }
@@ -111,10 +121,8 @@ impl EndpointResolver {
     pub fn new(registry: Arc<Registry>) -> Self {
         Self { registry }
     }
-}
 
-impl ServiceResolver for EndpointResolver {
-    fn resolve(&self, namespace: &str, name: &str, port: u16) -> Result<SocketAddr, ResolveError> {
+    fn service(&self, namespace: &str, name: &str) -> Result<Value, ResolveError> {
         let target = ResourceScope::namespaced(SERVICES.clone(), namespace).object(name);
         let service = self.registry.get(&target).map_err(|status| {
             if status.code == 404 {
@@ -126,8 +134,16 @@ impl ServiceResolver for EndpointResolver {
                 ResolveError::Lookup(status.message)
             }
         })?;
-        let service: Value =
-            serde_json::from_slice(&service).map_err(|e| ResolveError::Lookup(e.to_string()))?;
+        serde_json::from_slice(&service).map_err(|e| ResolveError::Lookup(e.to_string()))
+    }
+
+    fn endpoint(
+        &self,
+        service: &Value,
+        namespace: &str,
+        name: &str,
+        port: u16,
+    ) -> Result<SocketAddr, ResolveError> {
         let options = ListOptions {
             label_selector: Some(format!("kubernetes.io/service-name={name}")),
             ..ListOptions::default()
@@ -144,12 +160,75 @@ impl ServiceResolver for EndpointResolver {
             .collect();
         pick_endpoint(
             name,
-            &service,
+            service,
             &slices,
             ServicePort::Number(port),
             random_index,
             |_| true,
         )
+    }
+}
+
+impl ServiceResolver for EndpointResolver {
+    fn resolve<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+        port: u16,
+    ) -> BoxFuture<'a, Result<SocketAddr, ResolveError>> {
+        Box::pin(async move {
+            let service = self.service(namespace, name)?;
+            if service["spec"]["type"] == "ExternalName" {
+                let host = service["spec"]["externalName"].as_str().unwrap_or_default();
+                return external_address(host, port).await;
+            }
+            self.endpoint(&service, namespace, name, port)
+        })
+    }
+}
+
+/// An address of the name an ExternalName Service stands for. Whoever may write Services
+/// chooses the name, so it must not lead to this machine or a link-local address; the
+/// address that was checked is the one dialled.
+async fn external_address(host: &str, port: u16) -> Result<SocketAddr, ResolveError> {
+    let failed = |problem: &str| ResolveError::ExternalName(format!("lookup {host}: {problem}"));
+    let lookup = timeout(DIAL_TIMEOUT, tokio::net::lookup_host((host, port)));
+    let addresses: Vec<SocketAddr> = match lookup.await {
+        Ok(Ok(addresses)) => addresses.collect(),
+        Ok(Err(error)) => return Err(failed(&error.to_string())),
+        Err(_) => return Err(failed("i/o timeout")),
+    };
+    let Some(first) = addresses.first() else {
+        return Err(failed("no such host"));
+    };
+    if !addresses.iter().all(|to| is_global_unicast(to.ip())) {
+        return Err(failed("address not allowed"));
+    }
+    Ok(*first)
+}
+
+/// Whether traffic may be sent to `ip` on a client's word: not to this machine, not to
+/// a link-local or a group address.
+pub(crate) fn is_global_unicast(ip: IpAddr) -> bool {
+    // An IPv4 address written as IPv6 is the IPv4 address.
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    };
+    match ip {
+        IpAddr::V4(ip) => {
+            !(ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_link_local()
+                || ip.is_broadcast())
+        }
+        IpAddr::V6(ip) => {
+            !(ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_unicast_link_local())
+        }
     }
 }
 
@@ -565,6 +644,38 @@ mod tests {
             fail(&external, &ready, 443),
             "unsupported service type \"ExternalName\""
         );
+    }
+
+    #[test]
+    fn ipv4_addresses_written_as_ipv6_are_judged_as_ipv4() {
+        for refused in [
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0.0.0.0",
+            "::1",
+        ] {
+            assert!(!is_global_unicast(refused.parse().unwrap()), "{refused}");
+        }
+        for allowed in ["::ffff:10.0.0.1", "10.0.0.1", "fd00::1"] {
+            assert!(is_global_unicast(allowed.parse().unwrap()), "{allowed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_external_name_never_leads_to_the_server_itself() {
+        assert_eq!(
+            external_address("192.0.2.7", 8443).await,
+            Ok("192.0.2.7:8443".parse().unwrap())
+        );
+        for refused in ["127.0.0.1", "169.254.169.254", "0.0.0.0"] {
+            assert_eq!(
+                external_address(refused, 443)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                format!("lookup {refused}: address not allowed")
+            );
+        }
     }
 
     #[test]

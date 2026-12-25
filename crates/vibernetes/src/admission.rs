@@ -173,6 +173,7 @@ impl Dialer for Endpoints {
                     let address = self
                         .0
                         .resolve(namespace, name, *port)
+                        .await
                         .map_err(|e| io::Error::other(e.to_string()))?;
                     TcpStream::connect(address).await?
                 }

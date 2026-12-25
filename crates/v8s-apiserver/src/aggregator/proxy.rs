@@ -219,6 +219,7 @@ impl Proxy {
         let addr = match self
             .resolver
             .resolve(&backend.namespace, &backend.service, backend.port)
+            .await
         {
             Ok(addr) => addr,
             Err(error) => {

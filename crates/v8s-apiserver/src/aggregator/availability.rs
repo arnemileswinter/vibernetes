@@ -69,7 +69,9 @@ pub async fn get(
     let client = backend
         .client()
         .map_err(|e| CallError::Client(e.to_owned()))?;
-    let addr: SocketAddr = resolver.resolve(&backend.namespace, &backend.service, backend.port)?;
+    let addr: SocketAddr = resolver
+        .resolve(&backend.namespace, &backend.service, backend.port)
+        .await?;
     let url = format!("https://{addr}{path}");
     let mut request = Request::new(empty());
     if let Ok(uri) = path.parse() {
@@ -132,8 +134,9 @@ pub fn discovery_path(group: &str, version: &str) -> String {
 /// Checks a remote APIService.
 pub async fn check(resolver: &Arc<dyn ServiceResolver>, backend: &Arc<Backend>) -> Verdict {
     let (name, namespace) = (&backend.service, &backend.namespace);
-    match resolver.resolve(namespace, name, backend.port) {
-        Ok(_) | Err(ResolveError::UnsupportedType(_)) => {}
+    match resolver.resolve(namespace, name, backend.port).await {
+        // What is wrong with an external name is what the probes find.
+        Ok(_) | Err(ResolveError::UnsupportedType(_) | ResolveError::ExternalName(_)) => {}
         Err(ResolveError::ServiceNotFound { .. }) => {
             return Verdict::unavailable(
                 "ServiceNotFound",

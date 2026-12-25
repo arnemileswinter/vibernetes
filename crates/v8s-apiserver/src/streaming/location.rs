@@ -9,7 +9,7 @@ use v8s_api::client::BoxFuture;
 use v8s_api::status::Status;
 
 use crate::authn::UserInfo;
-use crate::egress::{ResolveError, ServicePort, pick_endpoint};
+use crate::egress::{ResolveError, ServicePort, is_global_unicast, pick_endpoint};
 use crate::request_info::RequestInfo;
 
 /// The kubelet's port when the Node object names none.
@@ -107,31 +107,6 @@ fn list<'a>(value: &'a Value, pointer: &str) -> impl Iterator<Item = &'a Value> 
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-}
-
-/// Whether traffic may be sent to `ip` on a client's word: not to this machine, not to
-/// a link-local or a group address.
-pub(super) fn is_global_unicast(ip: IpAddr) -> bool {
-    // An IPv4 address written as IPv6 is the IPv4 address.
-    let ip = match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-        IpAddr::V4(_) => ip,
-    };
-    match ip {
-        IpAddr::V4(ip) => {
-            !(ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_multicast()
-                || ip.is_link_local()
-                || ip.is_broadcast())
-        }
-        IpAddr::V6(ip) => {
-            !(ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_multicast()
-                || ip.is_unicast_link_local())
-        }
-    }
 }
 
 fn container_names(pod: &Value) -> impl Iterator<Item = &str> {
@@ -333,24 +308,4 @@ pub(super) async fn node_proxy(objects: &dyn Objects, id: &str) -> Result<Backen
         host: addresses[0].to_string(),
         port: port.parse().map_err(|_| invalid())?,
     })
-}
-
-#[cfg(test)]
-mod address_tests {
-    use super::is_global_unicast;
-
-    #[test]
-    fn ipv4_addresses_written_as_ipv6_are_judged_as_ipv4() {
-        for refused in [
-            "::ffff:127.0.0.1",
-            "::ffff:169.254.169.254",
-            "::ffff:0.0.0.0",
-            "::1",
-        ] {
-            assert!(!is_global_unicast(refused.parse().unwrap()), "{refused}");
-        }
-        for allowed in ["::ffff:10.0.0.1", "10.0.0.1", "fd00::1"] {
-            assert!(is_global_unicast(allowed.parse().unwrap()), "{allowed}");
-        }
-    }
 }

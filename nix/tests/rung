@@ -90,8 +90,10 @@ def tool(name):
     return path
 
 
-def ginkgo_filters(name):
+def ginkgo_filters(name, only=None):
     focus, skip, _ = RUNGS[name]
+    if only:
+        focus = only
     args = [f"--ginkgo.focus=({focus}).*{CONFORMANCE}" if focus else f"--ginkgo.focus={CONFORMANCE}"]
     if skip:
         args.append(f"--ginkgo.skip={skip}")
@@ -113,12 +115,12 @@ def read_junit(path):
             yield case.get("name", ""), "passed", ""
 
 
-def dry_run(name, out):
+def dry_run(name, out, only=None):
     """Names of the tests a rung selects, without touching a cluster."""
     out.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [tool("e2e.test"), "--provider=skeleton", "--ginkgo.dry-run", f"--report-dir={out}"]
-        + ginkgo_filters(name),
+        + ginkgo_filters(name, only),
         cwd=out,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -200,7 +202,15 @@ def run_ginkgo(name, kubeconfig, out, log, args, extra):
     ]
     if args.json:
         common.append(f"--kube-api-content-type={JSON_CONTENT_TYPE}")
-    filters = ginkgo_filters(name)
+    filters = ginkgo_filters(name, args.focus)
+    expected = RUNGS[name][2]
+    if args.focus:
+        # ginkgo cannot intersect two focus expressions: the rung's own stays out, so check the selection.
+        selected = dry_run(name, out / "selection", args.focus)
+        outside = selected - dry_run(name, out / "selection")
+        if outside:
+            sys.exit(f"--focus selects tests outside rung {name}: {sorted(outside)[0]}")
+        expected = len(selected)
     passes = [[tool("e2e.test")] + common + filters + ["--ginkgo.no-color"] + extra]
     if args.parallel > 1:
         # Serial tests cannot share the cluster with others: run them in a second pass.
@@ -215,7 +225,7 @@ def run_ginkgo(name, kubeconfig, out, log, args, extra):
         log.write(f"\n$ {' '.join(argv)}\n")
         log.flush()
         subprocess.run(argv, cwd=out, stdout=log, stderr=subprocess.STDOUT)
-    return RUNGS[name][2]
+    return expected
 
 
 def main():
@@ -224,6 +234,7 @@ def main():
     parser.add_argument("--kubeconfig", default=os.environ.get("KUBECONFIG"))
     parser.add_argument("--json", action="store_true", help="JSON instead of protobuf for typed clients (bring-up only)")
     parser.add_argument("--parallel", type=int, default=1, metavar="N", help="ginkgo processes; [Serial] tests run after")
+    parser.add_argument("--focus", metavar="REGEX", help="only the tests of the rung whose name matches")
     parser.add_argument("--out", type=pathlib.Path, help="output directory")
     parser.add_argument("--list", action="store_true", help="print the rungs and their expected test counts")
     parser.add_argument("--verify", action="store_true", help="dry-run every rung and check counts and partition")
@@ -246,6 +257,8 @@ def main():
         return verify(args.out or state / "runs" / f"verify-{stamp}")
     if not args.rung:
         parser.error("name a rung, or pass --list or --verify")
+    if args.focus and args.rung == "smoke":
+        parser.error("smoke has no test names to focus on")
     if args.rung == "full" and args.json:
         parser.error("the full run uses protobuf, as a certification run does")
     kubeconfig = args.kubeconfig or str(state / "kubeconfig")

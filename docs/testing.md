@@ -121,6 +121,7 @@ and fails if a count changed or a test is in no rung or in two.
 nix/tests/rung smoke
 nix/tests/rung api --json            # typed clients speak JSON; bring-up only
 nix/tests/rung node --parallel 4     # [Serial] tests run in a second pass
+nix/tests/rung api --focus 'Watchers|chunking'      # a part of a rung, by test name
 nix/tests/rung apps -- --ginkgo.skip='\[Slow\]'   # anything after -- goes to e2e.test
 nix/tests/rung full                  # about two hours
 ```

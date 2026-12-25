@@ -1,14 +1,25 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use v8s_api::meta::validation::ValidateNameFn;
+use v8s_api::status::Status;
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::{Map, Value};
 use v8s_crypto::csr::CertificateRequest;
+use v8s_store::Range;
 
 use super::access::{at, child_mut, field, int, list, list_mut, set, string, strings};
 use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy, signername, x509};
 use crate::pki::{RequestError, request_der};
 
+/// Requests one user may have that wait for a decision, for up to a day. Whoever has a join
+/// token may file them.
+const MAX_UNDECIDED: usize = 256;
+/// Requests one user may have at all. A machine that is denied a name asks every few
+/// seconds, and that must not hold up the others with its token.
+const MAX_REQUESTS: usize = 8192;
 const LEGACY_UNKNOWN_SIGNER: &str = "kubernetes.io/legacy-unknown";
 const APPROVED: &str = "Approved";
 const DENIED: &str = "Denied";
@@ -405,6 +416,68 @@ fn copy_field(object: &mut Value, old: &Value, key: &str) {
     }
 }
 
+/// What the bounds on the requests of one user look at.
+#[derive(Deserialize)]
+struct Filed<'a> {
+    #[serde(borrow, default)]
+    spec: FiledSpec<'a>,
+    #[serde(default)]
+    status: FiledStatus,
+}
+
+#[derive(Deserialize, Default)]
+struct FiledSpec<'a> {
+    #[serde(borrow, default)]
+    username: Cow<'a, str>,
+}
+
+#[derive(Deserialize, Default)]
+struct FiledStatus {
+    #[serde(default)]
+    certificate: Option<IgnoredAny>,
+    #[serde(default)]
+    conditions: Option<Vec<IgnoredAny>>,
+}
+
+impl FiledStatus {
+    fn is_decided(&self) -> bool {
+        self.certificate.is_some() || self.conditions.as_ref().is_some_and(|c| !c.is_empty())
+    }
+}
+
+/// Refuses another request of a user who has too many.
+fn is_within_bounds(ctx: &Context<'_>) -> Result<(), Status> {
+    let stored = ctx
+        .registry
+        .store()
+        .range(Range {
+            prefix: &ctx.info.prefix(None),
+            ..Range::default()
+        })
+        .map_err(Status::internal_error)?;
+    let (mut all, mut undecided) = (0, 0);
+    for item in &stored.items {
+        let Ok(filed) = serde_json::from_slice::<Filed<'_>>(&item.value.bytes) else {
+            continue;
+        };
+        if filed.spec.username == ctx.user.name {
+            all += 1;
+            undecided += usize::from(!filed.status.is_decided());
+        }
+    }
+    if undecided < MAX_UNDECIDED && all < MAX_REQUESTS {
+        return Ok(());
+    }
+    Err(Status::too_many_requests(
+        format!(
+            "{:?} has {all} certificate signing requests, {undecided} of them undecided; at \
+             most {MAX_REQUESTS} and {MAX_UNDECIDED} are kept",
+            ctx.user.name
+        ),
+        60,
+    ))
+}
+
 impl Strategy for CertificateSigningRequest {
     fn name_validator(&self) -> ValidateNameFn {
         any_name
@@ -478,6 +551,18 @@ impl Strategy for CertificateSigningRequest {
             duration.into(),
             condition.into(),
         ]
+    }
+
+    fn begin(
+        &self,
+        ctx: &Context<'_>,
+        _object: &mut Value,
+        old: Option<&Value>,
+    ) -> Result<(), Status> {
+        if old.is_none() {
+            is_within_bounds(ctx)?;
+        }
+        Ok(())
     }
 
     fn prepare_for_create(&self, ctx: &Context<'_>, object: &mut Value) {
@@ -599,6 +684,7 @@ mod tests {
     use v8s_crypto::csr::generate;
     use v8s_store::{Config, Memory, Store};
 
+    use super::super::fixture::Fixture as Server;
     use super::*;
     use crate::registry::{ListOptions, Registry, WriteOptions, system_user};
 
@@ -1286,6 +1372,40 @@ mod tests {
             json!(certificate_pem_of(&signed))
         );
         assert!(issued["status"]["conditions"][0].get("reason").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_user_has_only_so_many_undecided_requests() {
+        let server = Server::new("certificates.k8s.io", "certificatesigningrequests").await;
+        let named = |name: &str| with("/metadata/name", json!(name));
+        for n in 0..MAX_UNDECIDED {
+            server.create(named(&format!("csr-{n}"))).await.unwrap();
+        }
+        let refused = server.create(named("more")).await.unwrap_err();
+        assert_eq!(refused.code, 429, "{refused}");
+        // Nobody else is held up.
+        let other = system_user("other");
+        let scope = ResourceScope::all(server.target("other", None).gvr);
+        let body = named("other").to_string();
+        let filed = server
+            .registry
+            .create(&other, &scope, body.as_bytes(), &WriteOptions::default())
+            .await;
+        filed.unwrap();
+        // One that is signed or denied counts no more.
+        let mut signed = named("csr-0");
+        put(&mut signed, "/status/certificate", json!(certificate_pem()));
+        server.update(Some("status"), &signed).await.unwrap();
+        server.create(named("more")).await.unwrap();
+        let mut denied = named("csr-1");
+        put(
+            &mut denied,
+            "/status/conditions",
+            json!([condition(DENIED)]),
+        );
+        server.update(Some("approval"), &denied).await.unwrap();
+        server.create(named("another")).await.unwrap();
+        assert_eq!(server.create(named("last")).await.unwrap_err().code, 429);
     }
 
     #[tokio::test]

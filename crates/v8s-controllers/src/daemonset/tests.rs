@@ -988,6 +988,51 @@ async fn an_unscheduled_pod_for_a_node_that_is_gone_is_deleted() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_node_waits_for_its_terminating_pod_to_go() {
+    let h = start(&["node-1"]).await;
+    let mut set = daemon_set(V1);
+    set["spec"]["template"]["metadata"]["finalizers"] = json!(["example.com/hold"]);
+    h.create(&DAEMON_SETS, NS, &set).await;
+    converge(&h).await;
+    let pod = name(&pods(&h).await[0]).to_owned();
+
+    h.delete(&PODS, NS, &pod).await;
+    converge(&h).await;
+    h.advance(Duration::from_secs(600)).await;
+    let all = pods(&h).await;
+    assert_eq!(all.len(), 1);
+    assert!(!all[0]["metadata"]["deletionTimestamp"].is_null());
+    // The pod still runs, so the node is not without one yet.
+    assert_eq!(numbers(&h).await, [1, 1, 1, 1, 1, 0, 0]);
+
+    h.patch(&PODS, NS, &pod, &json!({"metadata": {"finalizers": null}}))
+        .await;
+    converge(&h).await;
+    let all = pods(&h).await;
+    assert_eq!(all.len(), 1);
+    assert_ne!(name(&all[0]), pod);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_template_with_a_node_name_runs_on_that_node_only() {
+    let h = start(&["node-1", "node-2"]).await;
+    let mut set = daemon_set(V1);
+    set["spec"]["template"]["spec"]["nodeName"] = "node-9".into();
+    h.create(&DAEMON_SETS, NS, &set).await;
+    converge(&h).await;
+    assert!(pods(&h).await.is_empty());
+    assert_eq!(numbers(&h).await, [0, 0, 0, 0, 0, 0, 0]);
+
+    let rename = json!({"spec": {"template": {"spec": {"nodeName": "node-2"}}}});
+    h.patch(&DAEMON_SETS, NS, "agent", &rename).await;
+    converge(&h).await;
+    assert_eq!(nodes_with_pods(&h).await, ["node-2"]);
+    assert_eq!(numbers(&h).await, [1, 1, 1, 1, 1, 0, 0]);
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_creates_are_reported_and_retried() {
     let h = start(&["node-1", "node-2", "node-3"]).await;
     let quota = ApiStatus::forbidden(

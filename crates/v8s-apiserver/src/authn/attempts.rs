@@ -1,8 +1,10 @@
-//! How often one address may be wrong about a join token. Its secret is short enough to be
-//! written down, and the port is open to whoever reaches the server.
+//! How often one address may be wrong about the secret of a join token. It is short enough
+//! to be written down, and the port is open to whoever reaches the server.
 //!
-//! An address that was wrong too often gets no answer to its next token, right or wrong,
-//! until it has waited: the refusal says nothing about the token.
+//! An address that was wrong about a token too often gets no answer to its next secret for
+//! that one, right or wrong, until it has waited: the refusal says nothing about the secret.
+//! Machines behind one address do not hold each other up: each token counts for itself,
+//! and an id that no token has counts for nothing, since there is no secret to find.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -14,44 +16,51 @@ use v8s_api::status::Status;
 
 use super::{bearer_token, bootstrap_token};
 
-/// Wrong tokens in a row that are answered.
+/// Wrong secrets in a row that are answered.
 const BURST: u32 = 20;
 /// The time after which one more is.
 const EVERY: Duration = Duration::from_secs(2);
-/// Addresses told apart. Those beyond share one count, under what no [`subscriber`] is.
-const ADDRESSES: usize = 4096;
+/// Counts kept apart. The addresses beyond share one for each token, under what no
+/// [`subscriber`] is.
+const COUNTS: usize = 4096;
 const BEYOND: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 
-/// Whether the request presents something with the form of a join token.
+/// The id in what the request presents, when that has the form of a join token.
 #[must_use]
-pub fn is_join(headers: &HeaderMap) -> bool {
-    bearer_token(headers).is_some_and(|token| bootstrap_token::split(token).is_some())
+pub fn join_token_id(headers: &HeaderMap) -> Option<&str> {
+    let (id, _) = bootstrap_token::split(bearer_token(headers)?)?;
+    Some(id)
 }
 
-/// For each address that was wrong lately, when that will be forgotten.
+/// An address and the id of a token.
+type Key = (IpAddr, String);
+
+/// For each address that was wrong about a token lately, when that will be forgotten.
 #[derive(Debug, Default)]
-pub struct JoinAttempts(Mutex<HashMap<IpAddr, Instant>>);
+pub struct JoinAttempts(Mutex<HashMap<Key, Instant>>);
 
 impl JoinAttempts {
-    /// Counts an attempt of `address`, before its token is looked at.
+    /// Counts an attempt of `address` at the token `id`, which exists, before its secret is
+    /// looked at.
     ///
     /// # Errors
-    /// When too many went wrong; the token is not to be looked at.
-    pub fn begin(&self, address: IpAddr, now: Instant) -> Result<(), Status> {
+    /// When too many went wrong; the secret is not to be looked at.
+    pub fn begin(&self, address: IpAddr, id: &str, now: Instant) -> Result<(), Status> {
         let mut attempts = self.lock();
-        let address = subscriber(address);
-        if attempts.len() >= ADDRESSES && !attempts.contains_key(&address) {
+        let mut key = (subscriber(address), id.to_owned());
+        if attempts.len() >= COUNTS && !attempts.contains_key(&key) {
             attempts.retain(|_, forgotten| *forgotten > now);
+            if attempts.len() >= COUNTS {
+                key.0 = BEYOND;
+            }
         }
-        let free = attempts.len() < ADDRESSES || attempts.contains_key(&address);
-        let key = if free { address } else { BEYOND };
         let forgotten = attempts.entry(key).or_insert(now);
         let after = (*forgotten).max(now) + EVERY;
         let wait = after.duration_since(now).saturating_sub(EVERY * BURST);
         if !wait.is_zero() {
             let seconds = i32::try_from(wait.as_secs() + 1).unwrap_or(i32::MAX);
             return Err(Status::too_many_requests(
-                "Too many wrong join tokens from this address, please try again later.",
+                "Too many wrong secrets for this join token from this address, please try again later.",
                 seconds,
             ));
         }
@@ -60,20 +69,18 @@ impl JoinAttempts {
     }
 
     /// Takes back what [`JoinAttempts::begin`] counted: the token was right.
-    pub fn succeeded(&self, address: IpAddr) {
+    pub fn succeeded(&self, address: IpAddr, id: &str) {
         let mut attempts = self.lock();
-        let address = subscriber(address);
-        let key = if attempts.contains_key(&address) {
-            address
-        } else {
-            BEYOND
-        };
+        let mut key = (subscriber(address), id.to_owned());
+        if !attempts.contains_key(&key) {
+            key.0 = BEYOND;
+        }
         if let Some(forgotten) = attempts.get_mut(&key) {
             *forgotten = forgotten.checked_sub(EVERY).unwrap_or(*forgotten);
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, Instant>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<Key, Instant>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -96,9 +103,15 @@ mod tests {
 
     use super::*;
 
+    const ID: &str = "a1b2c3";
+
     fn spend(attempts: &JoinAttempts, address: IpAddr, now: Instant) -> u32 {
+        spend_on(attempts, address, ID, now)
+    }
+
+    fn spend_on(attempts: &JoinAttempts, address: IpAddr, id: &str, now: Instant) -> u32 {
         (0..1000)
-            .take_while(|_| attempts.begin(address, now).is_ok())
+            .take_while(|_| attempts.begin(address, id, now).is_ok())
             .count()
             .try_into()
             .unwrap()
@@ -110,7 +123,7 @@ mod tests {
         let (here, there) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
         let now = Instant::now();
         assert_eq!(spend(&attempts, here, now), BURST);
-        let refused = attempts.begin(here, now).unwrap_err();
+        let refused = attempts.begin(here, ID, now).unwrap_err();
         assert_eq!(refused.code, 429);
         // Being refused costs nothing more, and nobody else pays.
         assert_eq!(spend(&attempts, here, now + EVERY), 1);
@@ -121,13 +134,23 @@ mod tests {
     }
 
     #[test]
+    fn guessing_at_one_token_blocks_no_other_behind_the_address() {
+        let attempts = JoinAttempts::default();
+        let shared = "192.0.2.1".parse().unwrap();
+        let now = Instant::now();
+        assert_eq!(spend(&attempts, shared, now), BURST);
+        assert_eq!(spend_on(&attempts, shared, "d4e5f6", now), BURST);
+        assert_eq!(spend(&attempts, shared, now), 0);
+    }
+
+    #[test]
     fn a_right_token_costs_nothing() {
         let attempts = JoinAttempts::default();
         let node = "2001:db8::1".parse().unwrap();
         let now = Instant::now();
         for _ in 0..BURST * 3 {
-            attempts.begin(node, now).unwrap();
-            attempts.succeeded(node);
+            attempts.begin(node, ID, now).unwrap();
+            attempts.succeeded(node, ID);
         }
         // The next address of the same network is no other party.
         let neighbour = "2001:db8::2".parse().unwrap();
@@ -144,15 +167,15 @@ mod tests {
         let attempts = JoinAttempts::default();
         let now = Instant::now();
         let address = |n: usize| IpAddr::from(u32::try_from(n).unwrap().to_be_bytes());
-        for n in 0..ADDRESSES {
-            attempts.begin(address(n), now).unwrap();
+        for n in 0..COUNTS {
+            attempts.begin(address(n), ID, now).unwrap();
         }
-        assert_eq!(spend(&attempts, address(ADDRESSES), now), BURST);
-        assert_eq!(spend(&attempts, address(ADDRESSES + 1), now), 0);
-        assert!(attempts.lock().len() <= ADDRESSES + 1);
+        assert_eq!(spend(&attempts, address(COUNTS), now), BURST);
+        assert_eq!(spend(&attempts, address(COUNTS + 1), now), 0);
+        assert!(attempts.lock().len() <= COUNTS + 1);
         // Old ones make room.
         let later = now + EVERY * 100;
-        assert_eq!(spend(&attempts, address(ADDRESSES + 1), later), BURST);
+        assert_eq!(spend(&attempts, address(COUNTS + 1), later), BURST);
         assert_eq!(attempts.lock().len(), 1);
     }
 
@@ -161,10 +184,10 @@ mod tests {
         let with = |value: &str| {
             let mut headers = HeaderMap::new();
             headers.insert(AUTHORIZATION, value.parse().unwrap());
-            is_join(&headers)
+            join_token_id(&headers).map(str::to_owned)
         };
-        assert!(with("Bearer a1b2c3.0123456789abcdef"));
-        assert!(!with("Bearer eyJhbGciOi.eyJpc3Mi.c2ln"));
-        assert!(!is_join(&HeaderMap::new()));
+        assert_eq!(with("Bearer a1b2c3.0123456789abcdef").as_deref(), Some(ID));
+        assert_eq!(with("Bearer eyJhbGciOi.eyJpc3Mi.c2ln"), None);
+        assert_eq!(join_token_id(&HeaderMap::new()), None);
     }
 }

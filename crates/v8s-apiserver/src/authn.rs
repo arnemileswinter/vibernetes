@@ -28,7 +28,7 @@ mod webhook;
 mod x509;
 
 pub use agent_token::{AgentToken, AgentTokens};
-pub use attempts::{JoinAttempts, is_join};
+pub use attempts::{JoinAttempts, join_token_id};
 pub use bootstrap_token::{
     BootstrapToken, BootstrapTokenAuthenticator, BootstrapTokens, NODE_NAMES_EXTRA, NODE_NAMES_KEY,
 };
@@ -112,6 +112,12 @@ pub enum AuthnError {
 pub trait Authenticator: Send + Sync {
     /// `Ok(None)` when the request carries no credential of this kind.
     fn authenticate(&self, credentials: &Credentials<'_>) -> Result<Option<UserInfo>, AuthnError>;
+
+    /// Whether there is a join token with this id, good or not. One that cannot be looked
+    /// up may exist.
+    fn knows_join_token(&self, _id: &str) -> bool {
+        false
+    }
 }
 
 /// Checks one kind of bearer token.
@@ -122,6 +128,12 @@ pub trait TokenAuthenticator: Send + Sync {
         token: &str,
         now: SystemTime,
     ) -> Result<Option<UserInfo>, AuthnError>;
+
+    /// Whether there is a join token with this id, good or not. One that cannot be looked
+    /// up may exist.
+    fn knows_join_token(&self, _id: &str) -> bool {
+        false
+    }
 
     /// As [`TokenAuthenticator::authenticate_token`] for a caller that accepts
     /// `audiences` in place of the server's own: with the user come those of them the
@@ -193,6 +205,13 @@ impl Chain {
     pub fn with_anonymous_health_checks(mut self, open: bool) -> Self {
         self.anonymous_health_checks = open;
         self
+    }
+
+    /// Whether there is a join token with this id, good or not.
+    #[must_use]
+    pub fn knows_join_token(&self, id: &str) -> bool {
+        let mut authenticators = self.authenticators.iter();
+        authenticators.any(|authenticator| authenticator.knows_join_token(id))
     }
 
     /// The first identity an authenticator establishes, marked as
@@ -294,6 +313,11 @@ impl Authenticator for BearerToken {
             }
         }
         Err(rejection.unwrap_or(AuthnError::InvalidBearerToken))
+    }
+
+    fn knows_join_token(&self, id: &str) -> bool {
+        let mut authenticators = self.authenticators.iter();
+        authenticators.any(|authenticator| authenticator.knows_join_token(id))
     }
 }
 

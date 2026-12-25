@@ -94,6 +94,10 @@ impl<T: BootstrapTokens> TokenAuthenticator for BootstrapTokenAuthenticator<T> {
     fn is_meant(&self, token: &str) -> bool {
         split(token).is_some()
     }
+
+    fn knows_join_token(&self, id: &str) -> bool {
+        !matches!(self.tokens.get(id), Ok(None))
+    }
 }
 
 /// `[a-z0-9]{6}\.[a-z0-9]{16}`
@@ -202,6 +206,15 @@ mod tests {
         BootstrapTokenAuthenticator::new(Stored(stored))
             .authenticate_token(token, now)
             .unwrap()
+    }
+
+    #[test]
+    fn a_token_is_known_by_its_id_alone() {
+        let tokens = BootstrapTokenAuthenticator::new(Stored(Some(stored())));
+        assert!(tokens.knows_join_token(ID));
+        assert!(!tokens.knows_join_token("node02"));
+        // One that may exist is not guessed at without a bound.
+        assert!(tokens.knows_join_token("broken"));
     }
 
     #[test]

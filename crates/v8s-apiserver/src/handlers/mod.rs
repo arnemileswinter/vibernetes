@@ -41,7 +41,7 @@ use crate::aggregator::proxy::{Backend, Requester, Route};
 use crate::audit::{self, AuditLog, Audited, Origin};
 use crate::authn::{
     Chain, Credentials, JWKS_CONTENT_TYPE, JWKS_PATH, JoinAttempts, OPENID_CONFIGURATION_PATH,
-    OpenIdMetadata, UserInfo, is_join,
+    OpenIdMetadata, UserInfo, join_token_id,
 };
 use crate::authz::{Attributes, Authorizer, forbidden_message};
 use crate::compress::{compressed, compressed_stream};
@@ -903,9 +903,12 @@ impl Api {
             Ok(info) => info,
             Err(error_) => return error(&Status::bad_request(error_.to_string())),
         };
-        let joining = is_join(&parts.headers).then(|| connection.remote_addr.ip());
-        if let Some(address) = joining
-            && let Err(status) = self.join_attempts.begin(address, Instant::now())
+        let peer = connection.remote_addr.ip();
+        let joining = join_token_id(&parts.headers)
+            .filter(|id| self.authenticator.knows_join_token(id))
+            .map(str::to_owned);
+        if let Some(id) = &joining
+            && let Err(status) = self.join_attempts.begin(peer, id, Instant::now())
         {
             let origin = Origin {
                 info: &info,
@@ -958,8 +961,8 @@ impl Api {
                 return audited.respond(error(&Status::unauthorized("Unauthorized")));
             }
         };
-        if let Some(address) = joining {
-            self.join_attempts.succeeded(address);
+        if let Some(id) = &joining {
+            self.join_attempts.succeeded(peer, id);
         }
         let authenticated = user.clone();
         // What stays open ends with the identity it was opened with.

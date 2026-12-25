@@ -81,6 +81,11 @@ impl TokenAuthenticator for AgentTokens {
             ..UserInfo::default()
         }))
     }
+
+    fn knows_join_token(&self, id: &str) -> bool {
+        let accepted = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        accepted.tokens.iter().any(|standing| standing.id == id)
+    }
 }
 
 #[cfg(test)]

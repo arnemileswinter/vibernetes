@@ -26,8 +26,8 @@ use tokio::time::timeout;
 use v8s_apiserver::admission;
 use v8s_apiserver::audit::{AuditConfig, AuditLog, Policy};
 use v8s_apiserver::authn::{
-    BearerToken, Chain, JoinAttempts, OpenIdMetadata, TokenAuthenticator, TokenIssuer,
-    TokenVerifier, WebhookTokenAuthenticator, WebhookTokenConfig, X509,
+    AgentToken, AgentTokens, BearerToken, Chain, JoinAttempts, OpenIdMetadata, TokenAuthenticator,
+    TokenIssuer, TokenVerifier, WebhookTokenAuthenticator, WebhookTokenConfig, X509,
 };
 use v8s_apiserver::discovery::Discovery;
 use v8s_apiserver::handlers::{Api, Encodings};
@@ -46,6 +46,25 @@ use v8s_store::{Backend, BackendError, Batch, Config, Expect, Memory, Op, Record
 
 const TABLE: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
 const CONFIGMAPS: &str = "/api/v1/namespaces/default/configmaps";
+
+const JOIN_TOKENS: [AgentToken<'_>; 2] = [
+    AgentToken {
+        id: "a1b2c3",
+        secret: "q7w9e2r4t6y8u1i3",
+        nodes: None,
+    },
+    AgentToken {
+        id: "d4e5f6",
+        secret: "m5n3b1v9c7x2z4l6",
+        nodes: None,
+    },
+];
+
+fn join_tokens() -> AgentTokens {
+    let tokens = AgentTokens::default();
+    tokens.accept(&JOIN_TOKENS, None);
+    tokens
+}
 
 struct Server {
     address: SocketAddr,
@@ -121,9 +140,9 @@ async fn server_asking(
     let authenticators = || -> Vec<Box<dyn TokenAuthenticator>> {
         let keys = pki.service_account_keys();
         let audiences = vec![issuer.clone()];
-        let mut authenticators: Vec<Box<dyn TokenAuthenticator>> = vec![Box::new(
-            TokenVerifier::new(issuer.clone(), keys, audiences, registry.clone()),
-        )];
+        let verifier = TokenVerifier::new(issuer.clone(), keys, audiences, registry.clone());
+        let mut authenticators: Vec<Box<dyn TokenAuthenticator>> =
+            vec![Box::new(verifier), Box::new(join_tokens())];
         if let Some(webhook) = &webhook {
             authenticators.push(Box::new(webhook.clone()));
         }
@@ -1257,15 +1276,25 @@ async fn a_request_that_fails_authentication_is_audited() {
 async fn an_address_that_guesses_join_tokens_is_no_longer_answered() {
     let server = server().await;
     let mut stranger = server.client(None).await;
-    let mut codes = Vec::new();
-    for guess in 0..21 {
-        let token = format!("Bearer a1b2c3.{guess:016}");
-        let headers = [("authorization", token.as_str())];
-        let answer = stranger.call(Method::GET, "/api", &headers, "").await;
-        codes.push(answer.status.as_u16());
+    // An id that no token has costs nobody anything.
+    for id in ["zzzzzz", JOIN_TOKENS[0].id] {
+        let mut codes = Vec::new();
+        for guess in 0..21 {
+            let token = format!("Bearer {id}.{guess:016}");
+            let headers = [("authorization", token.as_str())];
+            let answer = stranger.call(Method::GET, "/api", &headers, "").await;
+            codes.push(answer.status.as_u16());
+        }
+        assert_eq!(codes[..20], [401; 20]);
+        let last = if id == JOIN_TOKENS[0].id { 429 } else { 401 };
+        assert_eq!(codes[20], last, "{id}");
     }
-    assert_eq!(codes[..20], [401; 20]);
-    assert_eq!(codes[20], 429);
+    // A machine behind the same address joins with a token of its own.
+    let AgentToken { id, secret, .. } = JOIN_TOKENS[1];
+    let token = format!("Bearer {id}.{secret}");
+    let headers = [("authorization", token.as_str())];
+    let answer = stranger.call(Method::GET, "/api", &headers, "").await;
+    assert_eq!(answer.status, StatusCode::OK);
     // Whoever has another credential is heard from the same address.
     let mut admin = server.admin().await;
     let answer = admin.call(Method::GET, "/api", &[], "").await;

@@ -196,20 +196,20 @@ impl DataKey {
 
     /// Opens an envelope that carries this key: see [`wrapped_key`].
     pub fn open(&self, path: &[u8], envelope: &[u8]) -> Result<Vec<u8>, SealError> {
-        let (algorithm, wrapped, body) = parse_wrapped(envelope)?;
-        if algorithm != self.cipher.algorithm().id().as_bytes() {
+        let envelope = Wrapped::parse(envelope)?;
+        if envelope.algorithm != self.cipher.algorithm().id().as_bytes() {
             return Err(SealError::Algorithm);
         }
-        if wrapped != self.wrapped {
+        if envelope.key != self.wrapped {
             return Err(SealError::UnknownKey);
         }
-        self.cipher.open(body, path)
+        self.cipher.open(envelope.body, path)
     }
 }
 
 /// The wrapped key an envelope of a [`DataKey`] carries.
 pub fn wrapped_key(envelope: &[u8]) -> Result<&[u8], SealError> {
-    parse_wrapped(envelope).map(|(_, wrapped, _)| wrapped)
+    Wrapped::parse(envelope).map(|envelope| envelope.key)
 }
 
 /// The id of the key an envelope of a [`Keyring`] was sealed with.
@@ -218,17 +218,29 @@ pub fn key_id(envelope: &[u8]) -> Option<&str> {
     std::str::from_utf8(Envelope::parse(envelope).ok()?.key_id).ok()
 }
 
-/// The algorithm id, the wrapped key, and the nonce with what follows it.
-fn parse_wrapped(envelope: &[u8]) -> Result<(&[u8], &[u8], &[u8]), SealError> {
-    let (version, rest) = envelope.split_first().ok_or(SealError::Malformed)?;
-    if *version != WRAPPED_VERSION {
-        return Err(SealError::Version);
+struct Wrapped<'a> {
+    algorithm: &'a [u8],
+    key: &'a [u8],
+    /// The nonce with what follows it.
+    body: &'a [u8],
+}
+
+impl<'a> Wrapped<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self, SealError> {
+        let (version, rest) = bytes.split_first().ok_or(SealError::Malformed)?;
+        if *version != WRAPPED_VERSION {
+            return Err(SealError::Version);
+        }
+        let (algorithm, rest) = field(rest)?;
+        let (len, rest) = rest.split_first_chunk::<4>().ok_or(SealError::Malformed)?;
+        let len = usize::try_from(u32::from_be_bytes(*len)).map_err(|_| SealError::Malformed)?;
+        let (key, body) = rest.split_at_checked(len).ok_or(SealError::Malformed)?;
+        Ok(Self {
+            algorithm,
+            key,
+            body,
+        })
     }
-    let (algorithm, rest) = field(rest)?;
-    let (len, rest) = rest.split_first_chunk::<4>().ok_or(SealError::Malformed)?;
-    let len = usize::try_from(u32::from_be_bytes(*len)).map_err(|_| SealError::Malformed)?;
-    let (wrapped, body) = rest.split_at_checked(len).ok_or(SealError::Malformed)?;
-    Ok((algorithm, wrapped, body))
 }
 
 /// Splits off what one length byte announces.

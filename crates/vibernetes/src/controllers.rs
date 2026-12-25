@@ -11,18 +11,25 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{error, info, warn};
-use v8s_api::client::{BoxFuture, Client};
+use v8s_api::client::{
+    BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, WatchOptions,
+    WatchStream, WriteOptions,
+};
+use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::selector::labels::Selector;
 use v8s_api::status::Status;
 use v8s_apiserver::aggregator::Aggregator;
+use v8s_apiserver::aggregator::discovery::RemoteVersion;
+use v8s_apiserver::aggregator::proxy::Route;
 use v8s_apiserver::inprocess::InProcess;
-use v8s_apiserver::pki::Pki;
+use v8s_apiserver::pki::{CONTROLLER_MANAGER_USER, Pki};
 use v8s_apiserver::registry::Registry;
 use v8s_apiserver::resource_metrics::{ExtensionApis, ResourceMetrics};
+use v8s_client::HttpClient;
 use v8s_controllers::cidr::Cidr;
 use v8s_controllers::clusterroleaggregation::ClusterRoleAggregationController;
 use v8s_controllers::devicetainteviction::DeviceTaintEvictionController;
-use v8s_controllers::discovery::{ApiResource, Discovered, Discovery, Verbs};
+use v8s_controllers::discovery::{ApiResource, Discovered, Discovery, DiscoveryFailure, Verbs};
 use v8s_controllers::disruption::BuiltinScaleTargets;
 use v8s_controllers::endpoints::EndpointsController;
 use v8s_controllers::endpointslice::{AddressType, EndpointSliceController, ServiceSelectors};
@@ -70,6 +77,8 @@ pub struct Settings {
     pub registry: Registry,
     pub resource_metrics: ResourceMetrics,
     pub aggregator: Arc<Aggregator>,
+    /// This server's own HTTP endpoint, the way to what extension API servers serve.
+    pub endpoint: Arc<HttpClient>,
     pub service_cidr: Cidr,
     pub cluster_cidr: Cidr,
     /// The certificates clients in the cluster trust the API server by, as PEM.
@@ -79,21 +88,187 @@ pub struct Settings {
     pub api_server_names: Vec<String>,
 }
 
-/// The resources the registry serves, in place of a discovery round trip.
-struct Served(Registry);
+/// Everything served: the resources of the registry, and those of extension API servers
+/// as the aggregation layer last discovered them.
+struct Served {
+    registry: Registry,
+    aggregator: Arc<Aggregator>,
+}
+
+/// The resources an `APIVersionDiscovery` document lists.
+fn remote_resources(remote: &RemoteVersion, document: &serde_json::Value) -> Vec<ApiResource> {
+    let listed = document["resources"].as_array();
+    let resources = listed.into_iter().flatten().filter_map(|resource| {
+        let name = resource["resource"].as_str()?;
+        let verbs = resource["verbs"].as_array();
+        let verbs = verbs.into_iter().flatten().filter_map(|verb| verb.as_str());
+        Some(ApiResource {
+            gvr: GroupVersionResource::new(&*remote.group, &*remote.version, name),
+            kind: resource["responseKind"]["kind"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            namespaced: resource["scope"] == "Namespaced",
+            verbs: Verbs::from_names(verbs),
+        })
+    });
+    resources.collect()
+}
+
+/// `local` with what `remote` says of extension API servers: the preferred version of
+/// each of their groups, in place of a local group-version of the same name. A
+/// group-version whose resources are not known is a failure, so that nobody takes the
+/// rest for everything.
+fn with_remote(local: Vec<ApiResource>, remote: &[RemoteVersion]) -> Discovered {
+    let mut discovered = Discovered {
+        resources: local,
+        failures: Vec::new(),
+    };
+    let mut groups: Vec<&str> = Vec::new();
+    for version in remote {
+        discovered
+            .resources
+            .retain(|r| r.gvr.group != *version.group || r.gvr.version != *version.version);
+        let preferred = !groups.contains(&&*version.group);
+        match version.discovery.as_ref().filter(|_| !version.stale) {
+            None => {
+                let group_version = format!("{}/{}", version.group, version.version);
+                discovered.failures.push(DiscoveryFailure {
+                    message: format!("stale GroupVersion discovery: {group_version}"),
+                    group_version,
+                });
+            }
+            Some(document) if preferred => {
+                groups.push(&version.group);
+                discovered
+                    .resources
+                    .extend(remote_resources(version, document));
+            }
+            Some(_) => {}
+        }
+    }
+    discovered
+}
 
 impl Discovery for Served {
     fn preferred_resources(&self) -> Discovered {
-        let resources = self.0.catalog().iter().map(|info| ApiResource {
+        let local = self.registry.catalog().iter().map(|info| ApiResource {
             gvr: info.gvr.clone(),
             kind: info.gvk.kind.clone(),
             namespaced: info.namespaced,
             verbs: Verbs::from_names(info.verbs.iter().copied()),
         });
-        Discovered {
-            resources: resources.collect(),
-            failures: Vec::new(),
+        with_remote(local.collect(), &self.aggregator.remote_versions())
+    }
+}
+
+/// The client of the control loops: the registry itself for what this server stores, and
+/// the server's HTTP endpoint for what an extension API server serves.
+struct Routed {
+    local: InProcess,
+    endpoint: Arc<HttpClient>,
+    aggregator: Arc<Aggregator>,
+}
+
+impl Routed {
+    fn to(&self, gvr: &GroupVersionResource) -> &dyn Client {
+        match self.aggregator.proxy().route(&gvr.group, &gvr.version) {
+            Some(Route::Remote(_)) => &*self.endpoint,
+            Some(Route::Local) | None => &self.local,
         }
+    }
+}
+
+impl Client for Routed {
+    fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object, Status>> {
+        self.to(&target.gvr).get(target)
+    }
+
+    fn list<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a ListOptions,
+    ) -> BoxFuture<'a, Result<ObjectList, Status>> {
+        self.to(&scope.gvr).list(scope, options)
+    }
+
+    fn watch<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a WatchOptions,
+    ) -> BoxFuture<'a, Result<WatchStream, Status>> {
+        self.to(&scope.gvr).watch(scope, options)
+    }
+
+    fn list_metadata<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a ListOptions,
+    ) -> BoxFuture<'a, Result<ObjectList, Status>> {
+        self.to(&scope.gvr).list_metadata(scope, options)
+    }
+
+    fn watch_metadata<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a WatchOptions,
+    ) -> BoxFuture<'a, Result<WatchStream, Status>> {
+        self.to(&scope.gvr).watch_metadata(scope, options)
+    }
+
+    fn create<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        body: Bytes,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Object, Status>> {
+        self.to(&scope.gvr).create(scope, body, options)
+    }
+
+    fn create_subresource<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        body: Bytes,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Bytes, Status>> {
+        self.to(&target.gvr)
+            .create_subresource(target, body, options)
+    }
+
+    fn update<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        body: Bytes,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Object, Status>> {
+        self.to(&target.gvr).update(target, body, options)
+    }
+
+    fn patch<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        patch: Patch,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Object, Status>> {
+        self.to(&target.gvr).patch(target, patch, options)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        options: &'a DeleteOptions,
+    ) -> BoxFuture<'a, Result<Option<Object>, Status>> {
+        self.to(&target.gvr).delete(target, options)
+    }
+
+    fn delete_collection<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        selection: &'a ListOptions,
+        options: &'a DeleteOptions,
+    ) -> BoxFuture<'a, Result<(), Status>> {
+        self.to(&scope.gvr)
+            .delete_collection(scope, selection, options)
     }
 }
 
@@ -191,12 +366,16 @@ fn start(
     stop: &Shutdown,
 ) -> Result<JoinSet<Ended>, IpamError> {
     let registry = &settings.registry;
-    let client: Arc<dyn Client> = Arc::new(InProcess::new(
-        registry.clone(),
-        "system:kube-controller-manager",
-    ));
+    let client: Arc<dyn Client> = Arc::new(Routed {
+        local: InProcess::new(registry.clone(), CONTROLLER_MANAGER_USER),
+        endpoint: settings.endpoint.clone(),
+        aggregator: settings.aggregator.clone(),
+    });
     let ctx = Arc::new(Context::new(client.clone(), Arc::new(SystemClock)));
-    let discovery: Arc<dyn Discovery> = Arc::new(Served(registry.clone()));
+    let discovery: Arc<dyn Discovery> = Arc::new(Served {
+        registry: registry.clone(),
+        aggregator: settings.aggregator.clone(),
+    });
     let selectors = ServiceSelectors::new(&ctx);
     let node_ipam = NodeIpamController::new(
         &ctx,
@@ -429,6 +608,8 @@ pub async fn run(settings: Settings, mut leading: watch::Receiver<bool>) -> Resu
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[tokio::test]
@@ -478,5 +659,71 @@ mod tests {
         });
         let ended = tasks.join_next().await.unwrap().unwrap();
         assert_eq!((ended.name, ended.panicked), ("panics", true));
+    }
+
+    fn local(group: &str, version: &str, resource: &str) -> ApiResource {
+        ApiResource {
+            gvr: GroupVersionResource::new(group, version, resource),
+            kind: "Kind".into(),
+            namespaced: true,
+            verbs: Verbs::ALL,
+        }
+    }
+
+    fn remote(version: &str, discovered: bool, stale: bool) -> RemoteVersion {
+        let document = json!({"version": version, "resources": [{
+            "resource": "flunders",
+            "responseKind": {"group": "wardle.example.com", "version": version, "kind": "Flunder"},
+            "scope": "Namespaced",
+            "verbs": ["delete", "deletecollection", "get", "list", "watch"],
+        }]});
+        RemoteVersion {
+            group: "wardle.example.com".to_owned(),
+            version: version.to_owned(),
+            discovery: discovered.then_some(document),
+            stale,
+        }
+    }
+
+    #[test]
+    fn an_extension_api_server_adds_its_preferred_version() {
+        let pods = local("", "v1", "pods");
+        let versions = [remote("v1", true, false), remote("v1alpha1", true, false)];
+        let discovered = with_remote(vec![pods.clone()], &versions);
+        assert!(discovered.failures.is_empty());
+        let flunders = ApiResource {
+            gvr: GroupVersionResource::new("wardle.example.com", "v1", "flunders"),
+            kind: "Flunder".into(),
+            namespaced: true,
+            verbs: Verbs::from_names(["delete", "deletecollection", "get", "list", "watch"]),
+        };
+        assert_eq!(discovered.resources, [pods, flunders]);
+    }
+
+    #[test]
+    fn a_group_version_that_does_not_answer_is_a_failure() {
+        for unknown in [remote("v1", false, true), remote("v1", true, true)] {
+            let discovered = with_remote(vec![local("", "v1", "pods")], &[unknown]);
+            assert_eq!(discovered.resources.len(), 1);
+            assert_eq!(
+                discovered.failure_message().as_deref(),
+                Some(
+                    "unable to retrieve the complete list of server APIs: \
+                     wardle.example.com/v1: stale GroupVersion discovery: wardle.example.com/v1"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_remote_group_version_replaces_the_local_one_of_its_name() {
+        let own = local("wardle.example.com", "v1", "fischers");
+        let discovered = with_remote(vec![own], &[remote("v1", true, false)]);
+        let names: Vec<&str> = discovered
+            .resources
+            .iter()
+            .map(|r| &*r.gvr.resource)
+            .collect();
+        assert_eq!(names, ["flunders"]);
     }
 }

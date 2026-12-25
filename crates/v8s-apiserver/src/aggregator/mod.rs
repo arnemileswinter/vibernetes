@@ -184,6 +184,28 @@ impl Aggregator {
         discovery::merge_aggregated(local, &versions, &services)
     }
 
+    /// What is known of every remote group-version: groups in the order of their
+    /// priority, and within a group its preferred version first.
+    #[must_use]
+    pub fn remote_versions(&self) -> Vec<RemoteVersion> {
+        let services = self.services();
+        let remote = self.remote();
+        let registered = services.iter().filter(|s| s.spec.service.is_some());
+        priority::sorted_by_group_and_version(registered.collect())
+            .into_iter()
+            .flatten()
+            .map(|s| {
+                let known = remote.discovery.get(&s.metadata.name);
+                RemoteVersion {
+                    group: s.spec.group.clone(),
+                    version: s.spec.version.clone(),
+                    discovery: known.and_then(|(discovery, _)| discovery.clone()),
+                    stale: known.is_none_or(|(_, stale)| *stale),
+                }
+            })
+            .collect()
+    }
+
     /// The unaggregated `/apis` document.
     #[must_use]
     pub fn api_group_list(&self) -> Value {

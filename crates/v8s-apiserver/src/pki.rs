@@ -45,6 +45,8 @@ pub use v8s_crypto::csr::CertificateRequest;
 /// only be revoked by replacing the authority, so no credential for it is
 /// ever issued.
 pub const ADMIN_GROUP: &str = "vibernetes:cluster-admins";
+/// The user the control loops are towards this server's own HTTP endpoint.
+pub const CONTROLLER_MANAGER_USER: &str = "system:kube-controller-manager";
 pub const ADMIN_USER: &str = "vibernetes-admin";
 /// Common name of the certificate the server presents to aggregated API servers.
 pub const FRONT_PROXY_CLIENT: &str = "front-proxy-client";
@@ -430,6 +432,14 @@ impl Pki {
         } else {
             authorities[1]
         }
+    }
+
+    /// The identity the control loops show this server's own HTTP endpoint, through
+    /// which they reach what extension API servers serve.
+    pub fn issue_controller_client(&self, now: SystemTime) -> Result<Identity, PkiError> {
+        let spec = client(CONTROLLER_MANAGER_USER, Some(ADMIN_GROUP));
+        self.cluster_ca
+            .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
     }
 
     pub fn issue_front_proxy_client(&self, now: SystemTime) -> Result<Identity, PkiError> {

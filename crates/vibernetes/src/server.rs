@@ -28,7 +28,9 @@ use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::limits::RequestLimits;
 use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
 use v8s_apiserver::openapi::OpenApi;
-use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, LEAF_LIFETIME, Pki, PkiConfig, write_private};
+use v8s_apiserver::pki::{
+    FRONT_PROXY_CLIENT, Identity, LEAF_LIFETIME, Pki, PkiConfig, write_private,
+};
 use v8s_apiserver::registry::strategy::admissionregistration::set_expression_check;
 use v8s_apiserver::registry::{Registry, ServiceNetwork, Tokens};
 use v8s_apiserver::resource_metrics::{Kubelets, ResourceMetrics};
@@ -36,7 +38,7 @@ use v8s_apiserver::sealer::KeyringSealer;
 use v8s_apiserver::serve::{Limits, serve};
 use v8s_apiserver::streaming::{Streaming, renewable_kubelet_client};
 use v8s_apiserver::tls::Tls;
-use v8s_client::JoinToken;
+use v8s_client::{Config as ClientConfig, Credentials, HttpClient, JoinToken, Server};
 use v8s_controllers::cidr::{Cidr, CidrError};
 use v8s_controllers::kubernetes_service::{KubernetesService, KubernetesServiceConfig};
 use v8s_crypto::alg::{Aead, KeyType};
@@ -782,10 +784,17 @@ async fn run(mut options: Options) -> Result<(), Error> {
 
     // Alone, this server always leads; in a replicated control plane the signal follows
     // the store, and the loops below run on one server at a time.
+    let own_url = format!("https://127.0.0.1:{}", options.secure_port);
+    let endpoint = Arc::new(HttpClient::new(ClientConfig::new(
+        Server::parse(&own_url, None)?,
+        pki.cluster_ca().trust().clone(),
+        client_certificate(pki.issue_controller_client(now)?),
+    ))?);
     let settings = controllers::Settings {
         registry,
         resource_metrics,
         aggregator: aggregator.clone(),
+        endpoint: endpoint.clone(),
         service_cidr,
         cluster_cidr,
         root_ca: pki.cluster_ca().trust_pem().into(),
@@ -810,6 +819,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 tls.rotate(&pki.issue_serving(now)?)?;
                 kubelet_identity.rotate(&pki.issue_kubelet_client(now)?)?;
                 aggregator.rotate(pki.issue_front_proxy_client(now)?);
+                endpoint.set_credentials(client_certificate(pki.issue_controller_client(now)?));
                 // The file is the server's own; a copy an operator took ends with the
                 // certificate in it and is taken again from here.
                 write_private(&admin, pki.admin_kubeconfig(&server, now)?.as_bytes())?;
@@ -907,6 +917,13 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
         .enable_all()
         .build()?
         .block_on(run(options))
+}
+
+fn client_certificate(identity: Identity) -> Credentials {
+    Credentials::Certificate {
+        chain: vec![identity.certificate],
+        key: Arc::new(identity.private_key),
+    }
 }
 
 #[cfg(test)]

@@ -228,8 +228,9 @@ kubectl top nodes
 
 - API server: `/healthz`, `/livez`, `/readyz`. All three check `ping`, `log`
   and `etcd`; `etcd` is the name upstream tools know and reads from the store.
-  `/readyz` also checks `leader` on a replicated server (a leader is known)
-  and `shutdown` (the server was not asked to stop). A server asked to stop
+  `/readyz` also checks `leader` on a replicated server (a leader is known),
+  `informer-sync` (on the server that leads, the controllers and the scheduler
+  have read the cluster) and `shutdown` (the server was not asked to stop). A server asked to stop
   Every server keeps itself in the endpoints of the `kubernetes` Service while
   it is ready, and leaves them before it stops accepting connections.
 - API server metrics: `/metrics` and `/metrics/slis`.

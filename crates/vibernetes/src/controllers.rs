@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -108,6 +109,50 @@ pub struct Settings {
     pub pki: Arc<Pki>,
     /// Names and addresses of the API alone; no node gets a serving certificate for one.
     pub api_server_names: Vec<String>,
+    pub informer_sync: InformerSync,
+}
+
+/// Whether the control loops of this server decide on the whole cluster state: false
+/// from the moment the server leads until the loops have read what they act on.
+#[derive(Clone)]
+pub struct InformerSync {
+    leading: watch::Receiver<bool>,
+    synced: Arc<AtomicBool>,
+}
+
+impl InformerSync {
+    pub fn new(leading: watch::Receiver<bool>) -> Self {
+        Self {
+            leading,
+            synced: Arc::default(),
+        }
+    }
+
+    /// The readiness check. A server that does not lead runs no loops and passes.
+    pub fn check(&self) -> Result<(), String> {
+        if *self.leading.borrow() && !self.synced.load(Ordering::Acquire) {
+            Err("the control loops have not read the cluster state yet".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Passes the check once the controllers' caches are filled and the scheduler says
+    /// that its own are.
+    async fn follow(
+        self,
+        controllers: impl Future<Output = ()>,
+        mut scheduler: watch::Receiver<bool>,
+    ) {
+        controllers.await;
+        if scheduler.wait_for(|synced| *synced).await.is_ok() {
+            self.synced.store(true, Ordering::Release);
+        }
+    }
+
+    fn reset(&self) {
+        self.synced.store(false, Ordering::Release);
+    }
 }
 
 /// Everything served: the resources of the registry, and those of extension API servers
@@ -626,10 +671,25 @@ fn start(
     );
 
     let scheduler: Arc<dyn Client> = Arc::new(InProcess::user(registry.clone(), SCHEDULER));
+    let scheduling = v8s_scheduler::Config::default();
+    let (informers, scheduler_synced) = (ctx.informers.clone(), scheduling.synced.subscribe());
+    let (sync, mut stopped) = (settings.informer_sync.clone(), stop.clone());
+    spawn(&mut tasks, "informer-sync", async move {
+        let controllers = async { informers.wait_synced().await };
+        // No loop ends while the server leads: this one stays when it has told.
+        let told = async {
+            sync.follow(controllers, scheduler_synced).await;
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = told => {}
+            _ = stopped.wait_for(|stop| *stop) => {}
+        }
+    });
     let mut stopped = stop.clone();
     spawn(&mut tasks, "scheduler", async move {
         tokio::select! {
-            () = v8s_scheduler::run(scheduler, v8s_scheduler::Config::default()) => {}
+            () = v8s_scheduler::run(scheduler, scheduling) => {}
             _ = stopped.wait_for(|stop| *stop) => {}
         }
     });
@@ -748,6 +808,7 @@ pub async fn run(settings: Settings, mut leading: watch::Receiver<bool>) -> Resu
             )
             .into());
         }
+        settings.informer_sync.reset();
         info!("control loops stopped");
         match over {
             Over::Gone => return Ok(()),
@@ -882,5 +943,35 @@ mod tests {
             .map(|r| &*r.gvr.resource)
             .collect();
         assert_eq!(names, ["flunders"]);
+    }
+
+    #[tokio::test]
+    async fn a_leader_is_ready_once_controllers_and_scheduler_have_read_the_cluster() {
+        let (leadership, leading) = watch::channel(false);
+        let sync = InformerSync::new(leading);
+        assert_eq!(sync.check(), Ok(()), "a follower runs no loops");
+
+        leadership.send_replace(true);
+        assert!(sync.check().unwrap_err().contains("not read the cluster state"));
+        let (controllers_synced, controllers) = tokio::sync::oneshot::channel::<()>();
+        let (scheduler_synced, scheduler) = watch::channel(false);
+        let following = tokio::spawn(sync.clone().follow(
+            async {
+                let _ = controllers.await;
+            },
+            scheduler,
+        ));
+        scheduler_synced.send_replace(true);
+        tokio::task::yield_now().await;
+        assert!(sync.check().is_err(), "the controllers have not read it yet");
+        controllers_synced.send(()).unwrap();
+        following.await.unwrap();
+        assert_eq!(sync.check(), Ok(()));
+
+        // Leading again starts from nothing.
+        sync.reset();
+        assert!(sync.check().is_err());
+        leadership.send_replace(false);
+        assert_eq!(sync.check(), Ok(()));
     }
 }

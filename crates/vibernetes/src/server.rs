@@ -339,6 +339,18 @@ fn sealing_key(path: &Path) -> Result<SealingKey, Error> {
     Ok(SealingKey::new("1", Aead::XChaCha20Poly1305, &secret)?)
 }
 
+/// Adds to readiness that the control loops of a leading server have read the cluster,
+/// under upstream's name for filled caches.
+fn with_informer_sync(mut health: HealthChecks, sync: &controllers::InformerSync) -> HealthChecks {
+    let sync = sync.clone();
+    health.add(
+        "informer-sync",
+        &[v8s_apiserver::health::Endpoint::Readyz],
+        move || sync.check(),
+    );
+    health
+}
+
 /// What `/livez`, `/readyz` and `/healthz` look at, under the names upstream tools know.
 /// Alive is a process that answers; ready is one whose store answers, that knows a leader
 /// when the control plane is replicated, and that was not asked to stop.
@@ -711,6 +723,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
     // Set when the server is asked to stop: it is not ready from then on.
     let leaving = Arc::new(AtomicBool::new(false));
     let health = health_checks(&registry, member.as_ref(), &leaving);
+    let informer_sync = controllers::InformerSync::new(leading.clone());
+    let health = with_informer_sync(health, &informer_sync);
     let api = Api {
         authenticator: Chain::new(vec![
             Box::new(RequestHeader::new(front_proxy.clone())),
@@ -747,6 +761,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     // leads. Asked to stop, it first takes itself out, so that clients are sent elsewhere,
     // and only then stops accepting.
     let readiness = health_checks(&registry, member.as_ref(), &leaving);
+    let readiness = with_informer_sync(readiness, &informer_sync);
     let kubernetes = KubernetesService::new(
         Arc::new(InProcess::user(registry.clone(), "system:apiserver")),
         KubernetesServiceConfig {
@@ -798,6 +813,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         root_ca: pki.cluster_ca().trust_pem().into(),
         pki: pki.clone(),
         api_server_names,
+        informer_sync,
     };
     let mut loops = tokio::spawn(critical(
         "control-loops",

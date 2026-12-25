@@ -11,7 +11,7 @@ use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use v8s_api::client::cache::{Change, ObjectKey, Store, reflect};
 use v8s_api::client::{
@@ -120,6 +120,8 @@ pub struct Config {
     pub volume_scoring: Scoring,
     /// How long allocated devices may take to meet their binding conditions.
     pub device_binding_timeout: Duration,
+    /// Told whether the scheduler has read the pods, nodes and volumes it decides on.
+    pub synced: watch::Sender<bool>,
 }
 
 impl Default for Config {
@@ -130,6 +132,7 @@ impl Default for Config {
             bind_timeout: Duration::from_secs(600),
             volume_scoring: Scoring::default(),
             device_binding_timeout: Duration::from_secs(600),
+            synced: watch::Sender::new(false),
         }
     }
 }
@@ -214,6 +217,7 @@ pub async fn run(client: Arc<dyn Client>, config: Config) {
         device_binding_timeout: config.device_binding_timeout,
         waiting: BTreeMap::new(),
         bind_timeout: config.bind_timeout,
+        synced: config.synced,
         queue: Queue::default(),
         rng: Rng::new(config.seed),
         events: Recorder::new(Arc::clone(&client), config.instance),
@@ -403,6 +407,7 @@ struct Scheduler<'a> {
     /// By pod UID. Each holds a place in the cache, so there are no more than pending pods.
     waiting: BTreeMap<Box<str>, Waiting>,
     bind_timeout: Duration,
+    synced: watch::Sender<bool>,
     queue: Queue,
     rng: Rng,
     events: Recorder,
@@ -444,6 +449,8 @@ impl Scheduler<'_> {
             let synced = self.pods.has_synced()
                 && self.nodes.has_synced()
                 && self.storage.iter().all(Store::has_synced);
+            self.synced
+                .send_if_modified(|told| std::mem::replace(told, synced) != synced);
             if synced {
                 self.check_waiting().await;
                 self.check_binding().await;

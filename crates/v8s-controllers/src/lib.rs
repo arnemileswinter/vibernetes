@@ -30,6 +30,7 @@ pub mod pv_binder;
 pub mod pv_protection;
 pub mod pvc_protection;
 pub mod replicaset;
+pub mod resourceclaim;
 pub mod resourcequota;
 pub mod root_ca_publisher;
 pub mod serviceaccount;

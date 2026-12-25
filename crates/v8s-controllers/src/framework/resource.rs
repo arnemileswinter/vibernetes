@@ -37,3 +37,7 @@ pub static CERTIFICATE_SIGNING_REQUESTS: GroupVersionResource =
     GroupVersionResource::from_static("certificates.k8s.io", "v1", "certificatesigningrequests");
 pub static SUBJECT_ACCESS_REVIEWS: GroupVersionResource =
     GroupVersionResource::from_static("authorization.k8s.io", "v1", "subjectaccessreviews");
+pub static RESOURCE_CLAIMS: GroupVersionResource =
+    GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceclaims");
+pub static RESOURCE_CLAIM_TEMPLATES: GroupVersionResource =
+    GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceclaimtemplates");

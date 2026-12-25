@@ -45,6 +45,8 @@ pub struct Options {
     pub wireguard_port: Option<u16>,
     /// The consensus port, when this machine has one other than the default.
     pub cluster_port: Option<u16>,
+    /// Addresses of API servers this machine knows before the cluster names any.
+    pub api_servers: Vec<IpAddr>,
     /// Leaves the kubelet port of every node open to pods.
     pub pods_reach_kubelet: bool,
     pub mtu: Option<u32>,
@@ -247,6 +249,7 @@ pub async fn run(
     if let Some(port) = options.cluster_port {
         network.closed_to_pods = vec![port, KUBELET_PORT];
     }
+    network.api_servers = options.api_servers;
     if options.pods_reach_kubelet {
         network.closed_to_pods.retain(|port| *port != KUBELET_PORT);
     }

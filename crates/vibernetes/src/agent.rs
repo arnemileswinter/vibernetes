@@ -411,6 +411,16 @@ async fn run(mut options: Options) -> Result<(), Error> {
             (Box::pin(joining), Some(served))
         }
     };
+    // Servers named by address are closed to this node's pods before the cluster lists them.
+    let named_servers: Vec<Server> = options
+        .servers
+        .iter()
+        .filter_map(|url| Server::parse(url, None).ok())
+        .collect();
+    let api_servers: Vec<IpAddr> = named_servers
+        .iter()
+        .filter_map(|server| server.host().parse().ok())
+        .collect();
 
     let mut cluster_cidrs = options.cluster_cidrs;
     if cluster_cidrs.is_empty() {
@@ -442,6 +452,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             cluster_cidrs,
             wireguard_port: options.wireguard_port,
             cluster_port: None,
+            api_servers,
             pods_reach_kubelet: options.allow_pods_to_kubelet,
             mtu: options.mtu,
             fail_swap_on: options.fail_swap_on.unwrap_or(false),

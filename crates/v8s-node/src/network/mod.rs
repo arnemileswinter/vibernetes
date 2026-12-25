@@ -91,6 +91,9 @@ pub struct NetworkConfig {
     /// kernel's unless replaced. Without it such a flow lasts for as long as its client
     /// keeps sending.
     pub udp_flows: Option<Arc<dyn UdpFlows>>,
+    /// Addresses of API servers known before the cluster names any, such as the one
+    /// the node joined through: closed to pods like a node's from the first table on.
+    pub api_servers: Vec<IpAddr>,
     /// TCP ports that only nodes speak to, such as the consensus port and the kubelet's:
     /// pods get no answer on them from any node, and no host port may take them.
     pub closed_to_pods: Vec<u16>,
@@ -113,6 +116,7 @@ impl NetworkConfig {
             mtu: None,
             preshared_secret: None,
             udp_flows: Some(Arc::new(v8s_proxy::UdpFlows)),
+            api_servers: Vec::new(),
             closed_to_pods: vec![6444, 10250],
             reserved_host_ports: vec![6443, 10250],
         }
@@ -583,6 +587,7 @@ impl PodNetwork {
                 .values()
                 .flat_map(NodeInfo::node_addresses)
                 .chain(self.servers().values().flatten().copied())
+                .chain(self.config.api_servers.iter().copied())
                 .collect();
             self.load(&mut dataplane, true).await?;
         }
@@ -775,6 +780,9 @@ impl PodNetwork {
         let mut repair = tokio::time::interval(REPAIR_PERIOD);
         repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut listed = false;
+        // Pods get no network before the servers' addresses are known as well: the CNI
+        // configuration is written by the first pass, and that waits for both lists.
+        let mut servers_listed = false;
         let mut ready = false;
         loop {
             let retry = async {
@@ -832,17 +840,22 @@ impl PodNetwork {
                         let mut servers = self.servers();
                         let changed = *servers != slices;
                         *servers = slices;
-                        changed && listed
+                        let first = !servers_listed;
+                        servers_listed = true;
+                        changed || first
                     }
                     Ok(ListWatchEvent::Apply(object)) => {
                         self.note_servers(&object.meta.name, Some(slice_addresses(&object)))
-                            && listed
                     }
                     Ok(ListWatchEvent::Delete(object)) => {
-                        self.note_servers(&object.meta.name, None) && listed
+                        self.note_servers(&object.meta.name, None)
                     }
                     Err(error) => {
                         tracing::warn!(%error, "watching the API servers' addresses failed");
+                        if !servers_listed {
+                            self.status().not_ready =
+                                Some(format!("the API servers' addresses are not known: {error}"));
+                        }
                         tokio::time::sleep(RETRY_AFTER).await;
                         false
                     }
@@ -851,7 +864,7 @@ impl PodNetwork {
                 () = retry => true,
                 () = rekey => true,
             };
-            if changed {
+            if changed && listed && servers_listed {
                 ready = self.sync(&*client, &*runtime, &keys, &nodes).await;
             }
         }

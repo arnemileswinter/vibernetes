@@ -549,6 +549,7 @@ async fn own_node(
                 .collect::<Result<_, _>>()?,
             wireguard_port: None,
             cluster_port: Some(options.cluster_port),
+            api_servers: vec![options.advertised()],
             pods_reach_kubelet: options.allow_pods_to_kubelet,
             mtu: None,
             fail_swap_on: options.fail_swap_on,

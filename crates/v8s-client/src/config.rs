@@ -106,6 +106,12 @@ pub struct Server {
 }
 
 impl Server {
+    /// The host of the URL: a name, or an address without brackets.
+    #[must_use]
+    pub fn host(&self) -> &str {
+        self.host.trim_start_matches('[').trim_end_matches(']')
+    }
+
     /// Parses `https://host[:port][/prefix]`. `tls_server_name` replaces the host for
     /// certificate verification.
     ///

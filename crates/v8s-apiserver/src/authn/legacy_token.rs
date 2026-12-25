@@ -177,6 +177,10 @@ mod tests {
             let use_ = format!("{namespace}/{name} {uid} {day}");
             self.recorded.lock().unwrap().push(use_);
         }
+
+        fn is_withdrawn(&self, _node: &str, _issued: i64) -> Result<bool, LookupError> {
+            Ok(false)
+        }
     }
 
     /// The outcome, the annotations and the warnings.

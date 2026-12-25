@@ -406,13 +406,16 @@ mod tests {
         let admits = |images: &PulledImages, offered: &[Source]| {
             images.admits("sha256:a", "r.io/a", offered)
         };
-        assert!(admits(&images, &[secret("one", "u1", "other")]));
         assert!(!admits(&images, &[secret("two", "u2", "h2")]));
         assert!(!admits(&images, &[Source::Node]));
         assert!(!admits(&images, &[]));
         // The same credentials in another secret count, and are remembered by its name.
         assert!(admits(&images, &[secret("copy", "u3", "h1")]));
         assert!(admits(&images, &[secret("copy", "u3", "changed")]));
+        // The secret that pulled counts whatever it holds by now, and what it held
+        // before no longer speaks for it.
+        assert!(admits(&images, &[secret("one", "u1", "other")]));
+        assert!(!admits(&images, &[secret("three", "u4", "h1")]));
 
         // The records outlive the agent.
         let again = PulledImages::new(dir.clone(), digest);

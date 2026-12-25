@@ -357,7 +357,7 @@ impl Manifests {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let changed = !self.files.is_empty();
+                let changed = !self.pods().is_empty();
                 self.files.clear();
                 self.seen.clear();
                 return changed;

@@ -1855,6 +1855,43 @@ async fn a_running_pod_outlives_its_token_and_gets_a_new_one() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_volume_replaced_under_a_running_container_is_told_once_and_restarts_nothing() {
+    let cluster = Cluster::start();
+    let settings = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "settings", "namespace": "default"}, "data": {"color": "blue"}});
+    cluster.create(CONFIGMAPS, settings).await;
+    let mounts = json!([{"name": "settings", "mountPath": "/etc/settings"}]);
+    let pod = cluster
+        .create_pod(
+            "web",
+            json!({"volumes": [{"name": "settings", "configMap": {"name": "settings"}}],
+                   "containers": [{"name": "a", "volumeMounts": mounts}]}),
+        )
+        .await;
+    cluster.wait_for("web", "ready", is_ready).await;
+    tokio::time::sleep(Duration::from_secs(180)).await;
+    let told = "Volume \"settings\" was removed or unmounted on the node and is set up anew; \
+                containers that were running keep the old one";
+    assert!(!cluster.has_event("VolumeReplaced", told).await);
+
+    let volumes = pod_dir(&cluster.config.root_dir, &pod.metadata.uid.unwrap())
+        .unwrap()
+        .join("volumes");
+    // Moved and not removed, as a running container holds on to it.
+    std::fs::rename(&volumes, volumes.with_file_name("removed")).unwrap();
+    cluster.wait_for_event("VolumeReplaced", told).await;
+    let file = volumes.join("kubernetes.io~configmap/settings/color");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "blue");
+    tokio::time::sleep(Duration::from_secs(180)).await;
+    assert_eq!(restarts(&cluster.pod("web").await.unwrap(), "a"), 0);
+    let events = cluster.events().await;
+    let told = events
+        .iter()
+        .filter(|(reason, _)| reason == "VolumeReplaced");
+    assert_eq!(told.count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn running_pods_get_new_tokens_within_seconds_of_a_new_node_identity() {
     let cluster = Cluster::start();
     let mut tokens = Vec::new();

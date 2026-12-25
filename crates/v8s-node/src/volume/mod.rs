@@ -23,7 +23,7 @@ mod usage;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -254,6 +254,28 @@ struct Ready {
     group: Option<u32>,
     /// How often in a row the volume could not be brought up to date.
     failures: u32,
+    /// Which directory or mount is at the volume's path, if this node fills it.
+    entry: Option<(u64, u64)>,
+}
+
+/// Tells one directory or mount at `path` from another, for the volumes this node makes
+/// itself. Others may be on a server that does not answer.
+fn entry_at(path: &Path) -> Option<(u64, u64)> {
+    let kind = path.parent()?.file_name()?.to_str()?;
+    let kind = kind.strip_prefix("kubernetes.io~")?;
+    if ![
+        "configmap",
+        "secret",
+        "downward-api",
+        "projected",
+        "empty-dir",
+    ]
+    .contains(&kind)
+    {
+        return None;
+    }
+    let entry = std::fs::metadata(path).ok()?;
+    Some((entry.dev(), entry.ino()))
 }
 
 /// How long to wait before a volume is tried again that failed so often in a row.
@@ -943,6 +965,18 @@ impl VolumeManager {
                             ),
                         });
                     }
+                    let entry = earlier.get(name).and_then(|ready| ready.entry);
+                    if entry.is_some() && entry != entry_at(&mounted.path) {
+                        volumes.notices.push(Notice {
+                            claim: None,
+                            type_: WARNING,
+                            reason: "VolumeReplaced",
+                            message: format!(
+                                "Volume {name:?} was removed or unmounted on the node and is \
+                                 set up anew; containers that were running keep the old one"
+                            ),
+                        });
+                    }
                     mounted
                 }
                 Err(error) => {
@@ -984,6 +1018,10 @@ impl VolumeManager {
                     metered: volumes.metered.get(name).cloned(),
                     group: volumes.groups.get(name).copied(),
                     failures: failures.get(name.as_str()).copied().unwrap_or_default(),
+                    entry: match earlier.get(name) {
+                        Some(ready) if failures.contains_key(name.as_str()) => ready.entry,
+                        _ => entry_at(&mounted.path),
+                    },
                 };
                 (name.clone(), ready)
             })

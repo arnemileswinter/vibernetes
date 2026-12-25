@@ -448,7 +448,98 @@ fn types_are_checked_with_upstream_messages() {
 
     let integer = json!({ "properties": { "field": { "type": "integer" } } });
     assert!(errors(&integer, json!({ "field": 3.0 })).is_empty());
-    assert_eq!(errors(&integer, json!({ "field": 3.5 })).len(), 1);
+    assert_eq!(
+        errors(&integer, json!({ "field": 3.5 })),
+        [
+            r#"<nil>: Invalid value: "": Checked value must be of type integer (default format) in field"#,
+            r#"field: Invalid value: "number": field in body must be of type integer: "number""#,
+        ]
+    );
+}
+
+#[test]
+fn numbers_fit_their_format() {
+    let schema = json!({ "properties": {
+        "int32": { "type": "integer", "format": "int32" },
+        "int64": { "type": "integer", "format": "int64" },
+        "float": { "type": "number", "format": "float" },
+        "double": { "type": "number", "format": "double" },
+    }});
+    for valid in [
+        json!({ "int32": i32::MIN, "int64": i64::MIN, "float": f32::MIN, "double": f64::MIN }),
+        json!({ "int32": 0, "int64": 0, "float": 0, "double": 0 }),
+        json!({ "int32": i32::MAX, "int64": i64::MAX, "float": f32::MAX, "double": f64::MAX }),
+    ] {
+        assert_eq!(errors(&schema, valid), Vec::<String>::new());
+    }
+    let largest = f64::from(f32::MAX);
+    for (object, ty, format) in [
+        (json!({ "int32": 2_147_483_648_i64 }), "integer", "int32"),
+        (json!({ "int32": -2_147_483_649_i64 }), "integer", "int32"),
+        (json!({ "float": largest * 1.1 }), "number", "float"),
+        (json!({ "float": -largest * 1.1 }), "number", "float"),
+    ] {
+        let expected = format!(
+            r#"<nil>: Invalid value: "": Checked value must be of type {ty} with format {format} in {format}"#
+        );
+        assert_eq!(errors(&schema, object), [expected]);
+    }
+    for large in [1.1e19, -1.1e19] {
+        assert_eq!(
+            errors(&schema, json!({ "int64": large })),
+            [
+                r#"<nil>: Invalid value: "": Checked value must be of type integer with format int64 in int64"#,
+                r#"int64: Invalid value: "float64": int64 in body must be of type int64: "float64""#,
+            ]
+        );
+    }
+    assert_eq!(
+        errors(&schema, json!({ "int32": "1", "float": true })),
+        [
+            r#"float: Invalid value: "": float in body must be of type float: """#,
+            r#"int32: Invalid value: "string": int32 in body must be of type integer: "string""#,
+        ]
+    );
+}
+
+#[test]
+fn numbers_are_compared_by_value() {
+    let schema = json!({ "properties": {
+        "large": { "type": "integer", "maximum": 9_007_199_254_740_993_i64 },
+        "step": { "type": "number", "multipleOf": 0.1 },
+        "zero": { "type": "number", "minimum": 0 },
+    }});
+    let valid = json!({ "large": 9_007_199_254_740_992_i64, "step": 0.3, "zero": -0.0 });
+    assert_eq!(errors(&schema, valid), Vec::<String>::new());
+    let invalid = json!({ "large": 9_007_199_254_740_994_i64, "step": 0.35, "zero": -0.5 });
+    assert_eq!(errors(&schema, invalid).len(), 3);
+}
+
+#[test]
+fn a_value_of_an_enumeration_is_one_of_its_values() {
+    let schema = json!({ "properties": {
+        "int": { "type": "integer", "enum": [1, 2] },
+        "number": { "type": "number", "enum": [1.0, 2.5] },
+        "string": { "type": "string", "enum": ["a", "b"] },
+        "nothing": { "type": "string", "nullable": true, "enum": ["a", null] },
+    }});
+    for valid in [
+        json!({ "int": 1, "number": 2.5, "string": "b" }),
+        json!({ "int": 2.0, "number": 1 }),
+    ] {
+        assert_eq!(errors(&schema, valid), Vec::<String>::new());
+    }
+    assert_eq!(
+        errors(&schema, json!({ "int": "x", "string": true })),
+        [
+            r#"int: Invalid value: "string": int in body must be of type integer: "string""#,
+            r#"int: Unsupported value: "x": supported values: "1", "2""#,
+            r#"string: Invalid value: "boolean": string in body must be of type string: "boolean""#,
+            r#"string: Unsupported value: true: supported values: "a", "b""#,
+        ]
+    );
+    // As upstream, listing null does not make it a value.
+    assert_eq!(errors(&schema, json!({ "nothing": null })).len(), 1);
 }
 
 #[test]
@@ -521,7 +612,6 @@ fn value_constraints_are_enforced() {
         [
             "<nil>: Too few: 1: must have at least 2 items",
             "missing: Required value",
-            r#"name: Invalid value: "TOOLONG": name in body should match '^[a-z]+$'"#,
             "name: Too long: may not be more than 4 bytes",
         ]
     );
@@ -781,6 +871,20 @@ fn an_update_may_keep_what_was_already_invalid() {
             "{new}"
         );
     }
+
+    let formats = json!({"type": "object", "properties": {
+        "int32": {"type": "integer", "format": "int32"},
+        "unrelated": {"type": "string"},
+    }});
+    let object = |n: i64, text: &str| json!({"int32": n, "unrelated": text});
+    let above = i64::from(i32::MAX) + 1;
+    assert!(update(&formats, object(above, "a"), object(above, "a")));
+    assert!(update(&formats, object(above, "b"), object(above, "a")));
+    assert!(!update(
+        &formats,
+        object(above + 1, "a"),
+        object(above, "a")
+    ));
 }
 
 #[test]

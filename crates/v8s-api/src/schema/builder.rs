@@ -394,11 +394,13 @@ impl<'d> Builder<'d> {
         kind: Kind,
         extra: &mut Extra,
     ) -> Result<()> {
-        // These formats are the node's kind already.
-        if !matches!(
-            (kind, format),
-            (Kind::Int32, "int32") | (Kind::Int64, "int64") | (Kind::Bytes, "byte")
-        ) {
+        // The kind of a built-in type's node says these formats already.
+        let said = self.defs.is_some()
+            && matches!(
+                (kind, format),
+                (Kind::Int32, "int32") | (Kind::Int64, "int64") | (Kind::Bytes, "byte")
+            );
+        if !said {
             extra.format = self.intern(format);
         }
         extra.maximum = self.number(s, "maximum")?;

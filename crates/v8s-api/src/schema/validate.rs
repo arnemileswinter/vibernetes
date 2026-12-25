@@ -5,16 +5,17 @@
 //! `x-kubernetes-validations` rules. Built-in types carry no constraints in
 //! their tables; for them it checks structure only.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use regex_lite::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 
+use super::format::{declared_type, format_accepts, known_format};
 use super::{Correlated, Kind, ListType, Schema, Tables};
 use crate::gofmt::{self, FloatStyle};
-use crate::meta::validation::{is_dns1035_label, is_dns1123_label, is_dns1123_subdomain};
+use crate::meta::validation::{is_dns1035_label, is_dns1123_label};
 use crate::quantity::Quantity;
 use crate::status::field::{BadValue, Error, ErrorList, Path};
 use crate::time::{MicroTime, Time};
@@ -118,20 +119,92 @@ fn json_type(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
-        Value::Number(n) if n.is_f64() => "number",
-        Value::Number(_) => "integer",
+        Value::Number(n) if n.as_i64().is_some() => "integer",
+        Value::Number(_) => "number",
         Value::String(_) => "string",
         Value::Array(_) => "array",
         Value::Object(_) => "object",
     }
 }
 
-fn is_integer(value: &Value) -> bool {
-    match value {
-        Value::Number(n) if n.is_f64() => n.as_f64().is_some_and(|f| f.fract() == 0.0),
-        Value::Number(_) => true,
-        _ => false,
+/// A number as Go decodes it: an integer if it is written as one and fits.
+#[derive(Clone, Copy)]
+struct Number {
+    integer: Option<i64>,
+    float: f64,
+}
+
+impl Number {
+    fn of(value: &Value) -> Option<Self> {
+        let float = value.as_f64()?;
+        let integer = value.as_i64();
+        Some(Self { integer, float })
     }
+
+    fn from_float(float: f64) -> Self {
+        let integer = None;
+        Self { integer, float }
+    }
+
+    fn compare(self, other: f64) -> Ordering {
+        match (self.integer, integral(other)) {
+            (Some(integer), Some(other)) => integer.cmp(&other),
+            // Both zeros are the same.
+            _ => (self.float + 0.0).total_cmp(&(other + 0.0)),
+        }
+    }
+
+    fn is_multiple_of(self, factor: f64) -> bool {
+        match (self.integer, integral(factor)) {
+            (Some(integer), Some(factor)) => integer % factor == 0,
+            _ if factor < 1.0 => is_json_integer(1.0 / factor * self.float),
+            _ => is_json_integer(self.float / factor),
+        }
+    }
+
+    /// Whether the type and format that the schema declares can hold the number.
+    fn fits(self, kind: Kind, format: Option<&str>) -> bool {
+        let integer = self.integer.or_else(|| integral(self.float));
+        match (kind, format) {
+            (Kind::Int32, _) => integer.is_some_and(|n| i32::try_from(n).is_ok()),
+            (Kind::Int64, _) => integer.is_some(),
+            #[expect(clippy::cast_possible_truncation, reason = "an overflow is infinite")]
+            (Kind::Double, Some("float")) => (self.float as f32).is_finite(),
+            _ => true,
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "guarded by the range check"
+)]
+fn integral(n: f64) -> Option<i64> {
+    const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+    (n.fract() == 0.0 && (-LIMIT..LIMIT).contains(&n)).then_some(n as i64)
+}
+
+/// Whether a float stands for an integer: it is one, or next to one, among those that
+/// floats tell apart.
+fn is_json_integer(n: f64) -> bool {
+    const LARGEST: f64 = 9_007_199_254_740_991.0;
+    let rounded = n.round();
+    n.abs() <= LARGEST && (n - rounded).abs() <= 1e-9 * rounded.abs()
+}
+
+fn is_integer(value: &Value) -> bool {
+    Number::of(value).is_some_and(|n| n.integer.is_some() || is_json_integer(n.float))
+}
+
+/// Whether a value is one that an enumeration allows. `1` and `1.0` are the same.
+fn is_same(value: &Value, allowed: &Value) -> bool {
+    value == allowed
+        || Number::of(value)
+            .zip(Number::of(allowed))
+            .is_some_and(|(value, allowed)| match allowed.integer {
+                Some(integer) if value.integer.is_some() => value.integer == Some(integer),
+                _ => value.compare(allowed.float).is_eq(),
+            })
 }
 
 /// The JSON types a kind accepts, as the schema would name them, and whether
@@ -154,16 +227,34 @@ fn expected_type(kind: Kind, value: &Value) -> Option<(&'static str, bool)> {
     })
 }
 
-fn number_text(n: f64) -> String {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "guarded by the range check"
-    )]
-    if n.fract() == 0.0 && n.abs() < 9e15 {
-        (n as i64).to_string()
-    } else {
-        gofmt::float(n, FloatStyle::Print)
+/// What a value is not, and what it is instead, if it is of the wrong type.
+fn type_mismatch<'s>(
+    kind: Kind,
+    format: Option<&'s str>,
+    value: &Value,
+) -> Option<(&'s str, &'static str)> {
+    let expected = expected_type(kind, value);
+    if expected.is_some_and(|(_, accepted)| accepted) {
+        return None;
     }
+    // A format is named in place of the type, and what the value is by its own format.
+    let own_format = match value {
+        Value::Number(n) if n.as_i64().is_some() => Some("int64"),
+        Value::Number(_) => Some("float64"),
+        Value::Bool(_) | Value::Object(_) => Some(""),
+        _ => None,
+    };
+    match (format.zip(own_format), expected) {
+        (Some(mismatch), _) => Some(mismatch),
+        (None, Some((ty, _))) => Some((ty, json_type(value))),
+        (None, None) => None,
+    }
+}
+
+fn number_text(n: f64) -> String {
+    integral(n)
+        .filter(|_| n.abs() < 9e15)
+        .map_or_else(|| gofmt::float(n, FloatStyle::Print), |n| n.to_string())
 }
 
 fn count(len: usize) -> i64 {
@@ -272,37 +363,30 @@ impl<'p> Validator<'p> {
         old: Option<&Correlated<'_>>,
     ) {
         let kind = schema.kind();
-        // The zero time is written as null.
-        let null_allowed =
-            schema.nullable() || matches!(kind, Kind::Untyped | Kind::Time | Kind::MicroTime);
-        if value.is_null() && null_allowed {
+        if value.is_null() {
+            // The zero time is written as null.
+            let allowed =
+                schema.nullable() || matches!(kind, Kind::Untyped | Kind::Time | Kind::MicroTime);
+            if !allowed && let Some((ty, _)) = expected_type(kind, value) {
+                self.wrong_type(name, "null", ty, "null");
+            }
+            self.enumeration(value, schema, name);
             return;
         }
-        if let Some((ty, false)) = expected_type(kind, value) {
-            self.wrong_type(name, json_type(value), ty, json_type(value));
-            self.junctors(value, schema, name);
-            return;
+        let v = schema.validation();
+        let format = v
+            .format()
+            .filter(|format| known_format(declared_type(kind), format));
+        if let Some((ty, got)) = type_mismatch(kind, format, value) {
+            self.wrong_type(name, got, ty, got);
         }
-        self.constraints(value, schema, name);
+        self.junctors(value, schema, name);
         match value {
             Value::String(text) => {
-                let well_formed = match kind {
-                    Kind::Time => text.parse::<Time>().is_ok(),
-                    Kind::MicroTime => text.parse::<MicroTime>().is_ok(),
-                    Kind::Quantity => text.parse::<Quantity>().is_ok(),
-                    Kind::Bytes => is_base64(text),
-                    _ => true,
-                };
-                if !well_formed && kind == Kind::Bytes {
-                    self.not_base64(name);
-                } else if !well_formed {
-                    let format = match kind {
-                        Kind::Quantity => "quantity",
-                        _ => "date-time",
-                    };
-                    self.wrong_type(name, value, format, text);
-                }
+                self.length_and_pattern(text, schema, name);
+                self.string_format(text, kind, format, name);
             }
+            Value::Number(_) => self.number(value, schema, format, name),
             Value::Array(items) => {
                 if self.parts.lists && schema.list_type_declared() {
                     self.list_uniqueness(items, schema, name);
@@ -313,39 +397,63 @@ impl<'p> Validator<'p> {
                         self.check(element, item, &format!("{name}[{i}]"), false, old.as_ref());
                     }
                 }
-            }
-            Value::Object(object) => {
-                for required in schema.required() {
-                    if !object.contains_key(required) {
-                        self.errors
-                            .push(Error::required(&self.at(&join(name, required)), ""));
-                    }
+                let length = count(items.len());
+                if let Some(min) = v.min_items().filter(|min| length < *min) {
+                    self.errors
+                        .push(Error::too_few(&self.at(name), items.len(), size(min)));
                 }
-                if self.parts.resources && (resource || schema.embedded_resource()) {
-                    self.embedded_resource(object, name);
+                if let Some(max) = v.max_items().filter(|max| length > *max) {
+                    self.errors
+                        .push(Error::too_many(&self.at(name), items.len(), size(max)));
                 }
-                for (key, child) in object {
-                    if let Some(child_schema) = schema.child(key) {
-                        // Both objects are converted to the version of the request, so
-                        // a change of these does not show.
-                        let shown =
-                            !name.is_empty() || !matches!(key.as_str(), "apiVersion" | "kind");
-                        let old = old.filter(|_| shown).and_then(|old| old.key(key));
-                        self.check(child, child_schema, &join(name, key), false, old.as_ref());
-                    }
+                if v.unique_items() && !duplicates(items.iter()).is_empty() {
+                    self.invalid(name, "", "shouldn't contain duplicates");
                 }
             }
             _ => {}
         }
+        self.enumeration(value, schema, name);
+        let Value::Object(object) = value else {
+            return;
+        };
+        let length = count(object.len());
+        if let Some(min) = v.min_properties().filter(|min| length < *min) {
+            self.errors
+                .push(Error::too_few(&self.at(name), object.len(), size(min)));
+        }
+        if let Some(max) = v.max_properties().filter(|max| length > *max) {
+            self.errors
+                .push(Error::too_many(&self.at(name), object.len(), size(max)));
+        }
+        if self.parts.resources && (resource || schema.embedded_resource()) {
+            self.embedded_resource(object, name);
+        }
+        for (key, child) in object {
+            if let Some(child_schema) = schema.child(key) {
+                // Both objects are converted to the version of the request, so a change of
+                // these does not show.
+                let shown = !name.is_empty() || !matches!(key.as_str(), "apiVersion" | "kind");
+                let old = old.filter(|_| shown).and_then(|old| old.key(key));
+                self.check(child, child_schema, &join(name, key), false, old.as_ref());
+            }
+        }
+        for required in schema.required() {
+            if !object.contains_key(required) {
+                self.errors
+                    .push(Error::required(&self.at(&join(name, required)), ""));
+            }
+        }
     }
 
-    fn constraints(&mut self, value: &Value, schema: Schema<'_>, name: &str) {
-        let v = schema.validation();
-        let allowed: Vec<Value> = v
+    fn enumeration(&mut self, value: &Value, schema: Schema<'_>, name: &str) {
+        let allowed: Vec<Value> = schema
+            .validation()
             .enumeration()
             .filter_map(|text| serde_json::from_str(text).ok())
             .collect();
-        if !allowed.is_empty() && !allowed.contains(value) {
+        // Null is not enumerable, listed or not.
+        let found = !value.is_null() && allowed.iter().any(|allowed| is_same(value, allowed));
+        if !allowed.is_empty() && !found {
             let texts: Vec<String> = allowed
                 .iter()
                 .map(|a| a.as_str().map_or_else(|| a.to_string(), str::to_owned))
@@ -354,100 +462,118 @@ impl<'p> Validator<'p> {
             self.errors
                 .push(Error::not_supported(&self.at(name), value, &texts));
         }
-        match value {
-            Value::String(text) => {
-                let length = count(text.chars().count());
-                if let Some(max) = v.max_length().filter(|max| length > *max) {
-                    self.errors.push(Error::too_long(&self.at(name), size(max)));
-                }
-                if let Some(min) = v.min_length().filter(|min| length < *min) {
-                    self.errors
-                        .push(Error::too_short(&self.at(name), size(min)));
-                }
-                if let Some(pattern) = v.pattern() {
-                    match compiled_pattern(pattern) {
-                        Ok(regex) if regex.is_match(text) => {}
-                        Ok(_) => self.invalid(name, value, &format!("should match '{pattern}'")),
-                        Err(error) => self.invalid(
-                            name,
-                            value,
-                            &format!("should match '{pattern}, but pattern is invalid: {error}'"),
-                        ),
-                    }
-                }
-                if let Some(format) = v.format().filter(|format| !format_accepts(format, text)) {
-                    if format == "byte" {
-                        self.not_base64(name);
-                    } else {
-                        self.wrong_type(name, value, format, text);
-                    }
-                }
+    }
+
+    /// The first of the limits on a text that it breaks.
+    fn length_and_pattern(&mut self, text: &str, schema: Schema<'_>, name: &str) {
+        let v = schema.validation();
+        let length = count(text.chars().count());
+        if let Some(max) = v.max_length().filter(|max| length > *max) {
+            self.errors.push(Error::too_long(&self.at(name), size(max)));
+        } else if let Some(min) = v.min_length().filter(|min| length < *min) {
+            self.errors
+                .push(Error::too_short(&self.at(name), size(min)));
+        } else if let Some(pattern) = v.pattern() {
+            match compiled_pattern(pattern) {
+                Ok(regex) if regex.is_match(text) => {}
+                Ok(_) => self.invalid(name, text, &format!("should match '{pattern}'")),
+                Err(error) => self.invalid(
+                    name,
+                    text,
+                    &format!("should match '{pattern}, but pattern is invalid: {error}'"),
+                ),
             }
-            Value::Number(number) => {
-                let Some(n) = number.as_f64() else { return };
-                if let Some((max, exclusive)) = v.maximum()
-                    && (n > max || (exclusive && n >= max))
-                {
-                    let relation = if exclusive {
-                        "less than"
-                    } else {
-                        "less than or equal to"
-                    };
-                    self.invalid(
-                        name,
-                        value,
-                        &format!("should be {relation} {}", number_text(max)),
-                    );
-                }
-                if let Some((min, exclusive)) = v.minimum()
-                    && (n < min || (exclusive && n <= min))
-                {
-                    let relation = if exclusive {
-                        "greater than"
-                    } else {
-                        "greater than or equal to"
-                    };
-                    self.invalid(
-                        name,
-                        value,
-                        &format!("should be {relation} {}", number_text(min)),
-                    );
-                }
-                if let Some(factor) = v.multiple_of()
-                    && (n / factor).fract() != 0.0
-                {
-                    let what = format!("should be a multiple of {}", number_text(factor));
-                    self.invalid(name, value, &what);
-                }
-            }
-            Value::Array(items) => {
-                let length = count(items.len());
-                if let Some(max) = v.max_items().filter(|max| length > *max) {
-                    self.errors
-                        .push(Error::too_many(&self.at(name), items.len(), size(max)));
-                }
-                if let Some(min) = v.min_items().filter(|min| length < *min) {
-                    self.errors
-                        .push(Error::too_few(&self.at(name), items.len(), size(min)));
-                }
-                if v.unique_items() && !duplicates(items.iter()).is_empty() {
-                    self.invalid(name, "", "shouldn't contain duplicates");
-                }
-            }
-            Value::Object(object) => {
-                let length = count(object.len());
-                if let Some(max) = v.max_properties().filter(|max| length > *max) {
-                    self.errors
-                        .push(Error::too_many(&self.at(name), object.len(), size(max)));
-                }
-                if let Some(min) = v.min_properties().filter(|min| length < *min) {
-                    self.errors
-                        .push(Error::too_few(&self.at(name), object.len(), size(min)));
-                }
-            }
-            _ => {}
         }
-        self.junctors(value, schema, name);
+    }
+
+    fn string_format(&mut self, text: &str, kind: Kind, format: Option<&str>, name: &str) {
+        let (well_formed, format) = match (kind, format) {
+            (_, Some(format)) => (format_accepts(format, text), format),
+            (Kind::Bytes, None) => (is_base64(text), "byte"),
+            (Kind::Time, None) => (text.parse::<Time>().is_ok(), "date-time"),
+            (Kind::MicroTime, None) => (text.parse::<MicroTime>().is_ok(), "date-time"),
+            (Kind::Quantity, None) => (text.parse::<Quantity>().is_ok(), "quantity"),
+            _ => return,
+        };
+        if well_formed {
+            return;
+        }
+        if format == "byte" {
+            self.not_base64(name);
+        } else {
+            self.wrong_type(name, text, format, text);
+        }
+    }
+
+    fn number(&mut self, value: &Value, schema: Schema<'_>, format: Option<&str>, name: &str) {
+        let Some(n) = Number::of(value) else { return };
+        let (v, kind) = (schema.validation(), schema.kind());
+        self.range(n, "Checked", kind, format, name);
+        if let Some(factor) = v.multiple_of() {
+            self.range(Number::from_float(factor), "MultipleOf", kind, format, name);
+            if factor <= 0.0 {
+                let detail = format!(
+                    "factor MultipleOf declared for {name} must be positive: {}",
+                    number_text(factor)
+                );
+                self.errors
+                    .push(Error::invalid(&self.at(name), factor, detail));
+            } else if !n.is_multiple_of(factor) {
+                let what = format!("should be a multiple of {}", number_text(factor));
+                self.invalid(name, value, &what);
+            }
+        }
+        if let Some((min, exclusive)) = v.minimum() {
+            self.range(
+                Number::from_float(min),
+                "Minimum boundary",
+                kind,
+                format,
+                name,
+            );
+            let relation = match n.compare(min) {
+                Ordering::Less | Ordering::Equal if exclusive => "greater than",
+                Ordering::Less => "greater than or equal to",
+                _ => "",
+            };
+            if !relation.is_empty() {
+                let what = format!("should be {relation} {}", number_text(min));
+                self.invalid(name, value, &what);
+            }
+        }
+        if let Some((max, exclusive)) = v.maximum() {
+            self.range(
+                Number::from_float(max),
+                "Maximum boundary",
+                kind,
+                format,
+                name,
+            );
+            let relation = match n.compare(max) {
+                Ordering::Greater | Ordering::Equal if exclusive => "less than",
+                Ordering::Greater => "less than or equal to",
+                _ => "",
+            };
+            if !relation.is_empty() {
+                let what = format!("should be {relation} {}", number_text(max));
+                self.invalid(name, value, &what);
+            }
+        }
+    }
+
+    /// Reports a number of the value or of the schema that the declared type cannot hold.
+    fn range(&mut self, n: Number, what: &str, kind: Kind, format: Option<&str>, name: &str) {
+        if n.fits(kind, format) {
+            return;
+        }
+        let ty = declared_type(kind);
+        let detail = match format {
+            Some(format) => {
+                format!("{what} value must be of type {ty} with format {format} in {name}")
+            }
+            None => format!("{what} value must be of type {ty} (default format) in {name}"),
+        };
+        self.errors.push(Error::invalid(self.base, "", detail));
     }
 
     /// `allOf`, `anyOf`, `oneOf` and `not`. Their own errors are located at
@@ -460,21 +586,6 @@ impl<'p> Validator<'p> {
                 .push(Error::invalid(this.base, "", format!("{quoted} {what}")));
             this.errors.append(&mut causes);
         };
-
-        let clauses: Vec<Vec<Error>> = v
-            .all_of()
-            .map(|clause| self.passes(value, clause, name))
-            .collect();
-        if clauses.iter().any(|errors| !errors.is_empty()) {
-            let none = clauses.iter().all(|errors| !errors.is_empty());
-            let suffix = if none { ". None validated" } else { "" };
-            let causes = clauses.into_iter().flatten().collect();
-            fail(
-                self,
-                format!("must validate all the schemas (allOf){suffix}"),
-                causes,
-            );
-        }
 
         let mut alternatives: Vec<Vec<Error>> = v
             .any_of()
@@ -513,6 +624,21 @@ impl<'p> Validator<'p> {
                 self,
                 format!("must validate one and only one schema (oneOf). {found}"),
                 closest,
+            );
+        }
+
+        let clauses: Vec<Vec<Error>> = v
+            .all_of()
+            .map(|clause| self.passes(value, clause, name))
+            .collect();
+        if clauses.iter().any(|errors| !errors.is_empty()) {
+            let none = clauses.iter().all(|errors| !errors.is_empty());
+            let suffix = if none { ". None validated" } else { "" };
+            self.errors.extend(clauses.into_iter().flatten());
+            fail(
+                self,
+                format!("must validate all the schemas (allOf){suffix}"),
+                Vec::new(),
             );
         }
 
@@ -672,10 +798,6 @@ fn is_base64(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
 }
 
-fn matches(pattern: &str, text: &str) -> bool {
-    compiled_pattern(pattern).is_ok_and(|regex| regex.is_match(text))
-}
-
 /// Memory a compiled pattern may take; a pattern that needs more is invalid.
 const PATTERN_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 /// Patterns kept compiled; when full, all are dropped and compiled again on use.
@@ -705,54 +827,6 @@ pub fn compiled_pattern(pattern: &str) -> Result<Arc<Regex>, String> {
     }
     cache.insert(pattern.to_owned(), compiled.clone());
     compiled
-}
-
-/// Whether `text` is of the string format. Formats without a check here
-/// accept everything, as do formats the API does not know.
-fn format_accepts(format: &str, text: &str) -> bool {
-    const UUID_HEAD: &str = "[0-9a-f]{8}-?[0-9a-f]{4}-?";
-    const UUID_TAIL: &str = "[0-9a-f]{12}$";
-    match format.replace('-', "").as_str() {
-        "datetime" => text.parse::<MicroTime>().is_ok() || text.parse::<Time>().is_ok(),
-        "date" => matches(r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$", text),
-        "byte" => is_base64(text),
-        "ipv4" => text.parse::<Ipv4Addr>().is_ok(),
-        "ipv6" => text.parse::<Ipv6Addr>().is_ok(),
-        "cidr" => crate::cidr::split(text).is_some(),
-        "mac" => matches(
-            r"^(?i)([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$|^(?i)([0-9a-f]{2}[:-]){7}[0-9a-f]{2}$|^(?i)([0-9a-f]{4}\.){2}[0-9a-f]{4}$",
-            text,
-        ),
-        "uuid" => matches(
-            &format!("(?i)^{UUID_HEAD}[0-9a-f]{{4}}-?[0-9a-f]{{4}}-?{UUID_TAIL}"),
-            text,
-        ),
-        "uuid3" => matches(
-            &format!("(?i)^{UUID_HEAD}3[0-9a-f]{{3}}-?[0-9a-f]{{4}}-?{UUID_TAIL}"),
-            text,
-        ),
-        "uuid4" => matches(
-            &format!("(?i)^{UUID_HEAD}4[0-9a-f]{{3}}-?[89ab][0-9a-f]{{3}}-?{UUID_TAIL}"),
-            text,
-        ),
-        "uuid5" => matches(
-            &format!("(?i)^{UUID_HEAD}5[0-9a-f]{{3}}-?[89ab][0-9a-f]{{3}}-?{UUID_TAIL}"),
-            text,
-        ),
-        "hostname" => {
-            text.len() <= 255
-                && matches(
-                    r"^([a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])(\.([a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9\-]{0,61}[a-zA-Z0-9]))*$",
-                    text,
-                )
-        }
-        "hexcolor" => matches("^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$", text),
-        "ssn" => matches(r"^\d{3}[- ]?\d{2}[- ]?\d{4}$", text),
-        "bsonobjectid" => matches("^[0-9a-fA-F]{24}$", text),
-        "k8sshortname" => is_dns1123_label(text).is_empty(),
-        "k8slongname" => is_dns1123_subdomain(text).is_empty(),
-        _ => true,
-    }
 }
 
 #[cfg(test)]

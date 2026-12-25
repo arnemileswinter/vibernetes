@@ -13,30 +13,27 @@ use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::registry::Registry;
 use v8s_controllers::cidr::Cidr;
 use v8s_controllers::clusterroleaggregation::ClusterRoleAggregationController;
-use v8s_controllers::daemonset::DaemonSetController;
-use v8s_controllers::deployment::DeploymentController;
 use v8s_controllers::discovery::{ApiResource, Discovered, Discovery, Verbs};
+use v8s_controllers::disruption::BuiltinScaleTargets;
 use v8s_controllers::endpoints::EndpointsController;
 use v8s_controllers::endpointslice::{AddressType, EndpointSliceController, ServiceSelectors};
 use v8s_controllers::endpointslice_mirroring::EndpointSliceMirroringController;
 use v8s_controllers::framework::{Context, Reconciler, Shutdown, SystemClock, run_workers};
 use v8s_controllers::garbagecollector::GarbageCollector;
-use v8s_controllers::job::JobController;
 use v8s_controllers::kubernetes_service::{KubernetesService, KubernetesServiceConfig};
 use v8s_controllers::namespace::NamespaceController;
 use v8s_controllers::nodeipam::{IpamError, NodeIpamConfig, NodeIpamController};
 use v8s_controllers::nodelifecycle::{NodeLifecycleConfig, NodeLifecycleController};
 use v8s_controllers::podgc::{PodGcConfig, PodGcController};
-use v8s_controllers::replicaset::{Kind, ReplicaSetController};
 use v8s_controllers::resourcequota::ResourceQuotaController;
 use v8s_controllers::root_ca_publisher::RootCaPublisher;
 use v8s_controllers::serviceaccount::ServiceAccountController;
 use v8s_controllers::serviceaccount_token::{
     LegacyTokenClaims, ServiceAccountTokenController, TokenSignError, TokenSigner,
 };
-use v8s_controllers::statefulset::StatefulSetController;
 use v8s_controllers::tainteviction::TaintEvictionController;
 use v8s_controllers::ttlafterfinished::TtlAfterFinishedController;
+use v8s_controllers::workloads;
 
 /// Keys of one controller worked on at a time.
 const WORKERS: usize = 5;
@@ -102,7 +99,6 @@ fn start(
     let ctx = Arc::new(Context::new(client.clone(), Arc::new(SystemClock)));
     let discovery: Arc<dyn Discovery> = Arc::new(Served(registry.clone()));
     let selectors = ServiceSelectors::new(&ctx);
-    let job = JobController::new(&ctx);
     let node_ipam = NodeIpamController::new(
         &ctx,
         &NodeIpamConfig {
@@ -120,24 +116,22 @@ fn start(
     let root_ca_publisher = RootCaPublisher::new(&ctx, root_ca.subscribe());
     let queued: Vec<Arc<dyn Reconciler>> = vec![
         ClusterRoleAggregationController::new(&ctx),
-        DaemonSetController::new(&ctx),
-        DeploymentController::new(&ctx),
         EndpointSliceController::new(&ctx, selectors.clone(), vec![address_type]),
         EndpointSliceMirroringController::new(&ctx),
-        job.orphan_pods(),
-        job,
         NamespaceController::new(&ctx, discovery.clone()),
         node_ipam,
-        ReplicaSetController::new(&ctx, Kind::ReplicaSet),
-        ReplicaSetController::new(&ctx, Kind::ReplicationController),
         quota.clone(),
         root_ca_publisher.clone(),
         ServiceAccountController::new(&ctx),
-        StatefulSetController::new(&ctx),
         TtlAfterFinishedController::new(&ctx),
     ];
 
     let mut tasks = JoinSet::new();
+    let (shared, stopped) = (ctx.clone(), stop.clone());
+    tasks.spawn(async move {
+        let targets = Arc::new(BuiltinScaleTargets);
+        workloads::run(&shared, targets, workloads::DEFAULT_WORKERS, stopped).await;
+    });
     for controller in queued {
         tasks.spawn(run_workers(
             ctx.informers.clone(),

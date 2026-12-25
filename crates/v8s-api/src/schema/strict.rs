@@ -10,9 +10,7 @@ use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess,
 
 use super::{Kind, Schema};
 use crate::gofmt;
-
-/// The most violations reported for one document.
-const MAX_ERRORS: usize = 100;
+use crate::status::field::Reported;
 
 /// A field that strict decoding rejects. The path is dotted with `[i]` for
 /// array elements: `spec.containers[0].imagePullPolicy`.
@@ -37,7 +35,7 @@ impl fmt::Display for StrictError {
 }
 
 /// Finds the fields of a JSON document that are unknown to `schema` or occur
-/// twice, in document order, each reported once.
+/// twice, in document order, each reported once, as many as [`Reported`] has room for.
 ///
 /// With a schema this is what decoding into the built-in type reports:
 /// nothing is looked at below values of free-form kinds. Without a schema
@@ -70,11 +68,17 @@ pub fn strict_errors(
 struct Found {
     errors: Vec<StrictError>,
     seen: HashSet<StrictError>,
+    reported: Reported,
 }
 
 impl Found {
-    fn add(&mut self, error: StrictError) {
-        if self.errors.len() < MAX_ERRORS && self.seen.insert(error.clone()) {
+    fn add(&mut self, kind: fn(String) -> StrictError, path: &str) {
+        if self.reported.is_full() {
+            return;
+        }
+        let error = kind(path.to_owned());
+        if self.seen.insert(error.clone()) {
+            self.reported.take(path.len());
             self.errors.push(error);
         }
     }
@@ -197,12 +201,12 @@ impl<'de> Visitor<'de> for Check<'_, '_> {
                 Scope::Known(schema) => schema.child(&key).map(Scope::Known),
             };
             let Some(scope) = scope else {
-                self.found.add(StrictError::Unknown(self.path.clone()));
+                self.found.add(StrictError::Unknown, self.path);
                 map.next_value::<IgnoredAny>()?;
                 continue;
             };
             if !seen.insert(key.into_owned()) {
-                self.found.add(StrictError::Duplicate(self.path.clone()));
+                self.found.add(StrictError::Duplicate, self.path);
             }
             map.next_value_seed(Check {
                 scope,
@@ -293,7 +297,7 @@ mod tests {
         let fields: Vec<String> = (0..150).map(|i| format!(r#""u{i}":1"#)).collect();
         assert_eq!(
             check("Pod", &format!("{{{}}}", fields.join(","))).len(),
-            MAX_ERRORS
+            Reported::MAX_COUNT
         );
     }
 

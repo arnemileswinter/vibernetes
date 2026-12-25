@@ -1251,8 +1251,8 @@ fn validate_schema_root(
     };
     let mut found = Found::default();
     walk.schema(schema, raw, &schema_path, &state, true, true, &mut found);
-    errors.0.append(&mut found.schema);
-    errors.0.append(&mut found.rules);
+    errors.append(found.schema);
+    errors.append(found.rules);
     if found.total_cost > SCHEMA_COST_LIMIT {
         for (path, _) in &found.most_expensive {
             errors.push(Error::forbidden(
@@ -1490,8 +1490,8 @@ impl State {
 
 #[derive(Default)]
 struct Found {
-    schema: Vec<Error>,
-    rules: Vec<Error>,
+    schema: ErrorList,
+    rules: ErrorList,
     /// The estimated costs of all rules together.
     total_cost: u64,
     /// The rules that weigh at least a hundredth of the limit, the heaviest first.
@@ -1518,7 +1518,7 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn standard(s: &Props, path: &Path, state: &State, errors: &mut Vec<Error>) {
+    fn standard(s: &Props, path: &Path, state: &State, errors: &mut ErrorList) {
         if !s.kind.is_empty() && !OPENAPI_TYPES.contains(&s.kind.as_str()) {
             errors.push(Error::not_supported(
                 &path.child("type"),
@@ -1723,7 +1723,7 @@ impl Walk<'_> {
         self.rules(s, raw, path, own, rules_context, before, found);
     }
 
-    fn extensions(s: &Props, path: &Path, errors: &mut Vec<Error>) {
+    fn extensions(s: &Props, path: &Path, errors: &mut ErrorList) {
         if s.x_preserve_unknown_fields == Some(false) {
             errors.push(Error::invalid(
                 &path.child("x-kubernetes-preserve-unknown-fields"),
@@ -1731,7 +1731,7 @@ impl Walk<'_> {
                 "must be true or undefined",
             ));
         }
-        let typed = |errors: &mut Vec<Error>, expected: &str, extension: &str| {
+        let typed = |errors: &mut ErrorList, expected: &str, extension: &str| {
             let detail = format!("must be {expected} if {extension} is specified");
             if s.kind.is_empty() {
                 errors.push(Error::required(&path.child("type"), detail));
@@ -1863,7 +1863,7 @@ impl Walk<'_> {
         }
     }
 
-    fn map_list_keys(s: &Props, path: &Path, errors: &mut Vec<Error>) {
+    fn map_list_keys(s: &Props, path: &Path, errors: &mut ErrorList) {
         let (Some(items), Some(list_type)) = (s.item(), s.x_list_type.as_deref()) else {
             return;
         };
@@ -1983,6 +1983,7 @@ impl Walk<'_> {
         }
         if s.x_validations.is_empty()
             || found.schema.len() != errors_before
+            || found.schema.is_full()
             || !self.check_rules
             || !rules_context
         {

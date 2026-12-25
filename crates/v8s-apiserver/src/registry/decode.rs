@@ -128,9 +128,11 @@ pub(super) fn decode_form(
         } else {
             validate(&object, schema, &top, false)
         };
+        // Errors that a full list leaves out may be about types.
+        let any = errors.is_full();
         let wrong: Vec<String> = errors
             .iter()
-            .filter(|e| e.error_type == ErrorType::TypeInvalid)
+            .filter(|e| any || e.error_type == ErrorType::TypeInvalid)
             .map(ToString::to_string)
             .collect();
         if !wrong.is_empty() {

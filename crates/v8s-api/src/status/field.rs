@@ -1,5 +1,6 @@
 //! Field paths and field-level validation errors.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde_json::Value;
@@ -304,6 +305,16 @@ impl Error {
         Self::new(ErrorType::Internal, field, BadValue::Omitted, detail.into())
     }
 
+    /// The bytes of text the error holds.
+    fn size(&self) -> usize {
+        let shown = match &self.bad_value {
+            BadValue::String(text) => text.len(),
+            BadValue::Json(value) => value.to_string().len(),
+            _ => 0,
+        };
+        self.field.len() + self.detail.len() + shown
+    }
+
     /// The error without its field: type text, value where the type shows one, detail.
     #[must_use]
     pub fn body(&self) -> String {
@@ -338,48 +349,125 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Validation failures in the order they were found.
+/// How much may still be reported about one object. A small object can have a mistake in
+/// every element, and a long key in the path of each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reported {
+    count: usize,
+    bytes: usize,
+}
+
+impl Reported {
+    pub const MAX_COUNT: usize = 100;
+    /// The report that exceeds it is the last.
+    pub const MAX_BYTES: usize = 1024 * 1024;
+
+    #[must_use]
+    pub const fn is_full(self) -> bool {
+        self.count >= Self::MAX_COUNT || self.bytes >= Self::MAX_BYTES
+    }
+
+    /// Whether there is room for one more, which has `bytes`, and takes it.
+    pub fn take(&mut self, bytes: usize) -> bool {
+        let room = !self.is_full();
+        if room {
+            self.count += 1;
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
+        room
+    }
+}
+
+/// What stands for the errors that are not listed.
+pub const NOT_LISTED: &str = "there may be more errors, only the first are listed";
+
+/// Validation failures in the order they were found: the first of them, as many as
+/// [`Reported`] has room for. The others are dropped as they come, so whoever keeps some
+/// errors of a list and not the rest has to look at [`Self::is_full`].
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct ErrorList(pub Vec<Error>);
+pub struct ErrorList {
+    errors: Vec<Error>,
+    reported: Reported,
+}
 
 impl ErrorList {
     #[must_use]
     pub const fn new() -> Self {
-        Self(Vec::new())
+        Self {
+            errors: Vec::new(),
+            reported: Reported { count: 0, bytes: 0 },
+        }
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.errors.is_empty()
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.errors.len()
+    }
+
+    /// Whether further errors are dropped. Looking for them is of no use.
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        self.reported.is_full()
     }
 
     pub fn push(&mut self, error: Error) {
-        self.0.push(error);
+        if !self.is_full() && self.reported.take(error.size()) {
+            self.errors.push(error);
+        }
     }
 
-    pub fn append(&mut self, mut other: Self) {
-        self.0.append(&mut other.0);
+    pub fn append(&mut self, other: Self) {
+        self.extend(other);
+    }
+
+    /// Keeps the first `len` errors.
+    pub fn truncate(&mut self, len: usize) {
+        if len < self.errors.len() {
+            let mut kept = std::mem::take(self).errors;
+            kept.truncate(len);
+            self.extend(kept);
+        }
+    }
+
+    /// Drops every error from the one at `start` on that repeats another of these.
+    pub fn drop_repeated(&mut self, start: usize) {
+        let mut seen = HashSet::new();
+        let errors = std::mem::take(self).errors;
+        let distinct = errors
+            .into_iter()
+            .enumerate()
+            .filter(|(i, error)| *i < start || seen.insert(error.to_string()))
+            .map(|(_, error)| error);
+        self.extend(distinct);
+    }
+
+    /// Orders the errors by their text.
+    pub fn sort(&mut self) {
+        self.errors.sort_by_cached_key(ToString::to_string);
     }
 
     pub fn iter(&self) -> std::slice::Iter<'_, Error> {
-        self.0.iter()
+        self.errors.iter()
     }
 
     /// The combined message: duplicates dropped, a single message bare, several as
-    /// `[first, second]`. `None` for an empty list.
+    /// `[first, second]`, and [`NOT_LISTED`] at the end of a full list. `None` for an empty
+    /// one.
     #[must_use]
     pub fn aggregate(&self) -> Option<String> {
-        let mut messages: Vec<String> = Vec::with_capacity(self.0.len());
-        for error in &self.0 {
-            let message = error.to_string();
-            if !messages.contains(&message) {
-                messages.push(message);
-            }
+        let mut seen = HashSet::new();
+        let mut messages: Vec<String> = self
+            .iter()
+            .map(ToString::to_string)
+            .filter(|message| seen.insert(message.clone()))
+            .collect();
+        if self.is_full() {
+            messages.push(NOT_LISTED.to_owned());
         }
         match messages.len() {
             0 => None,
@@ -391,13 +479,27 @@ impl ErrorList {
 
 impl From<Error> for ErrorList {
     fn from(error: Error) -> Self {
-        Self(vec![error])
+        Self::from_iter([error])
     }
 }
 
 impl FromIterator<Error> for ErrorList {
     fn from_iter<I: IntoIterator<Item = Error>>(iter: I) -> Self {
-        Self(iter.into_iter().collect())
+        let mut errors = Self::new();
+        errors.extend(iter);
+        errors
+    }
+}
+
+impl Extend<Error> for ErrorList {
+    /// Takes from `iter` until the list is full.
+    fn extend<I: IntoIterator<Item = Error>>(&mut self, iter: I) {
+        let mut iter = iter.into_iter();
+        while !self.is_full()
+            && let Some(error) = iter.next()
+        {
+            self.push(error);
+        }
     }
 }
 
@@ -405,7 +507,7 @@ impl IntoIterator for ErrorList {
     type Item = Error;
     type IntoIter = std::vec::IntoIter<Error>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+        self.errors.into_iter()
     }
 }
 
@@ -413,7 +515,7 @@ impl<'a> IntoIterator for &'a ErrorList {
     type Item = &'a Error;
     type IntoIter = std::slice::Iter<'a, Error>;
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
+        self.errors.iter()
     }
 }
 
@@ -549,6 +651,57 @@ mod tests {
             list.aggregate().as_deref(),
             Some("[a: Required value, b: Invalid value: \"x\": bad]")
         );
+    }
+
+    #[test]
+    fn a_full_list_takes_no_more() {
+        let f = Path::new("f");
+        let made = std::cell::Cell::new(0);
+        let distinct = (0..350_000).map(|i| {
+            made.set(made.get() + 1);
+            Error::invalid(&f, format!("{i}"), "bad")
+        });
+        let mut list: ErrorList = distinct.collect();
+        assert_eq!(made.get(), Reported::MAX_COUNT);
+        assert_eq!(list.len(), Reported::MAX_COUNT);
+        assert!(list.is_full());
+        list.push(Error::required(&f, ""));
+        list.append(Error::required(&f, "").into());
+        assert_eq!(list.len(), Reported::MAX_COUNT);
+        let message = list.aggregate().unwrap();
+        assert!(message.starts_with("[f: Invalid value: \"0\": bad, f: Invalid value: \"1\""));
+        assert!(message.ends_with(&format!("\"99\": bad, {NOT_LISTED}]")));
+
+        list.truncate(1);
+        assert!(!list.is_full());
+        assert_eq!(
+            list.aggregate().as_deref(),
+            Some("f: Invalid value: \"0\": bad")
+        );
+    }
+
+    #[test]
+    fn long_errors_fill_a_list_as_well() {
+        let long = Path::new(&"k".repeat(Reported::MAX_BYTES / 4));
+        let list: ErrorList = (0..50).map(|_| Error::required(&long, "")).collect();
+        assert_eq!(list.len(), 4);
+        assert!(list.is_full());
+        let value = Value::from("v".repeat(Reported::MAX_BYTES));
+        let mut list = ErrorList::from(Error::invalid(&Path::new("f"), &value, ""));
+        assert!(list.is_full());
+        list.truncate(0);
+        assert_eq!(list, ErrorList::new());
+    }
+
+    #[test]
+    fn repeated_errors_make_room() {
+        let f = Path::new("f");
+        let mut list = ErrorList::from(Error::required(&f, ""));
+        list.extend((0..200).map(|_| Error::required(&f, "")));
+        assert!(list.is_full());
+        list.drop_repeated(1);
+        assert_eq!(list.len(), 2);
+        assert!(!list.is_full());
     }
 
     #[test]

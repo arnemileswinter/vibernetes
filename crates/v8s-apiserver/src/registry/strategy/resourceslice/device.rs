@@ -494,12 +494,12 @@ fn node_mapping<'a>(
             let detail = "capacityMultiplier is required when capacityKey is set";
             errors.push(Error::required(&path.child("capacityMultiplier"), detail));
         }
-        errors.0.extend(positive("capacityMultiplier"));
+        errors.extend(positive("capacityMultiplier"));
     } else if multiplied {
         let detail = "capacityKey is required when capacityMultiplier is set";
         errors.push(Error::required(&path.child("capacityKey"), detail));
     }
-    errors.0.extend(positive("deviceMultiplier"));
+    errors.extend(positive("deviceMultiplier"));
     errors
 }
 

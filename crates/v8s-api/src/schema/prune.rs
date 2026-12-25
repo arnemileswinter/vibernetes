@@ -3,12 +3,13 @@
 use serde_json::Value;
 
 use super::{Field, Schema, Tables};
+use crate::status::field::Reported;
 
 const META_FIELDS: [&str; 3] = ["apiVersion", "kind", "metadata"];
 
 /// Removes every field of `value` that `schema` does not declare and returns
-/// the paths of the removed fields, sorted, in the form strict field
-/// validation reports them.
+/// the paths of the first removed fields, as many as [`Reported`] has room
+/// for, sorted, in the form strict field validation reports them.
 ///
 /// Nothing is removed below a node that preserves unknown fields, except
 /// inside the fields it does declare. Where an object is a resource of its
@@ -19,10 +20,7 @@ const META_FIELDS: [&str; 3] = ["apiVersion", "kind", "metadata"];
 /// Built-in types declare their type and object metadata themselves, so they
 /// are pruned with `is_resource_root` false.
 pub fn prune(value: &mut Value, schema: Schema<'_>, is_resource_root: bool) -> Vec<String> {
-    let mut pruner = Pruner {
-        path: String::new(),
-        unknown: Vec::new(),
-    };
+    let mut pruner = Pruner::new();
     pruner.prune(value, Some(schema), is_resource_root);
     pruner.unknown.sort();
     pruner.unknown
@@ -30,16 +28,13 @@ pub fn prune(value: &mut Value, schema: Schema<'_>, is_resource_root: bool) -> V
 
 /// Prunes the `metadata` of the root (if `is_resource_root`) and of every
 /// embedded resource as object metadata, and drops a null creation
-/// timestamp. Returns the paths of the removed fields, sorted.
+/// timestamp. Returns the paths of removed fields as [`prune`] does.
 pub fn prune_metadata(
     value: &mut Value,
     schema: Schema<'_>,
     is_resource_root: bool,
 ) -> Vec<String> {
-    let mut pruner = Pruner {
-        path: String::new(),
-        unknown: Vec::new(),
-    };
+    let mut pruner = Pruner::new();
     pruner.metadata(value, Some(schema), is_resource_root);
     pruner.unknown.sort();
     pruner.unknown
@@ -54,9 +49,18 @@ fn object_meta() -> Option<Schema<'static>> {
 struct Pruner {
     path: String,
     unknown: Vec<String>,
+    reported: Reported,
 }
 
 impl Pruner {
+    fn new() -> Self {
+        Self {
+            path: String::new(),
+            unknown: Vec::new(),
+            reported: Reported::default(),
+        }
+    }
+
     fn key(&mut self, key: &str) -> usize {
         let base = self.path.len();
         if base != 0 {
@@ -91,7 +95,9 @@ impl Pruner {
                     } else if !keep {
                         if !META_FIELDS.contains(&key.as_str()) || !at_root {
                             let base = self.key(key);
-                            self.unknown.push(self.path.clone());
+                            if self.reported.take(self.path.len()) {
+                                self.unknown.push(self.path.clone());
+                            }
                             self.path.truncate(base);
                         }
                         removed.push(key.clone());

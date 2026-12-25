@@ -363,7 +363,7 @@ impl Status {
 
     #[must_use]
     pub fn invalid(kind: &GroupKind, name: &str, errors: &field::ErrorList) -> Self {
-        let causes = errors
+        let mut causes: Vec<StatusCause> = errors
             .iter()
             .map(|e| StatusCause {
                 cause_type: e.error_type.as_str().to_owned(),
@@ -371,6 +371,13 @@ impl Status {
                 field: e.field.clone(),
             })
             .collect();
+        if errors.is_full() {
+            causes.push(StatusCause {
+                cause_type: field::ErrorType::TooMany.as_str().to_owned(),
+                message: field::NOT_LISTED.to_owned(),
+                field: field::Path::default().to_string(),
+            });
+        }
         let message = match errors.aggregate() {
             None => format!("{kind} {} is invalid", quote(name)),
             Some(aggregate) => format!("{kind} {} is invalid: {aggregate}", quote(name)),
@@ -810,12 +817,22 @@ mod tests {
         let one = Status::invalid(
             &GroupKind::from_static("", "Pod"),
             "p",
-            &errors.0[0].clone().into(),
+            &errors.iter().next().unwrap().clone().into(),
         );
         assert_eq!(
             one.message,
             "Pod \"p\" is invalid: spec.selector: Required value"
         );
+        let many = (0..350_000).map(|i| Error::invalid(&spec, format!("{i}"), "bad"));
+        let many = Status::invalid(&kind, "web", &many.collect());
+        assert!(many.message.len() < 10_000);
+        assert!(
+            many.message
+                .ends_with(&format!("bad, {}]", field::NOT_LISTED))
+        );
+        let causes = many.details.unwrap().causes;
+        assert_eq!(causes.len(), field::Reported::MAX_COUNT + 1);
+        assert_eq!(causes.last().unwrap().message, field::NOT_LISTED);
         let none = Status::invalid(&GroupKind::from_static("", "Pod"), "p", &ErrorList::new());
         assert_eq!(none.message, "Pod \"p\" is invalid");
     }

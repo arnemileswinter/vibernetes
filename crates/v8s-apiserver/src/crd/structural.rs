@@ -48,11 +48,11 @@ fn unsupported_here(s: &Props) -> Option<&'static str> {
 
 /// The violations of the structural-schema rules, ordered by their text.
 pub fn validate(path: &Path, schema: &Props) -> ErrorList {
-    let mut errors = Vec::new();
+    let mut errors = ErrorList::new();
     invariants(schema, Level::Root, path, &mut errors);
     completeness(schema, path, &mut errors);
-    errors.sort_by_cached_key(ToString::to_string);
-    ErrorList(errors)
+    errors.sort();
+    errors
 }
 
 fn preserves(s: &Props) -> bool {
@@ -70,7 +70,7 @@ fn is_int_or_string_any_of(any_of: &[Props]) -> bool {
     matches!(any_of, [a, b] if only_type(a, "integer") && only_type(b, "string"))
 }
 
-fn invariants(s: &Props, level: Level, path: &Path, errors: &mut Vec<Error>) {
+fn invariants(s: &Props, level: Level, path: &Path, errors: &mut ErrorList) {
     if s.kind == "array" && s.items.is_none() {
         errors.push(Error::required(&path.child("items"), "must be specified"));
     }
@@ -205,7 +205,7 @@ fn value_validation(
     skip_first_all_of_any_of: bool,
     level: Level,
     path: &Path,
-    errors: &mut Vec<Error>,
+    errors: &mut ErrorList,
 ) {
     if !skip_any_of {
         for (i, clause) in v.any_of.iter().enumerate() {
@@ -233,7 +233,7 @@ fn value_validation(
     }
 }
 
-fn nested(v: &Props, skip_any_of: bool, level: Level, path: &Path, errors: &mut Vec<Error>) {
+fn nested(v: &Props, skip_any_of: bool, level: Level, path: &Path, errors: &mut ErrorList) {
     value_validation(v, skip_any_of, false, level, path, errors);
     if let Some(items) = v.item() {
         nested(items, false, level, &path.child("items"), errors);
@@ -315,7 +315,7 @@ fn nested(v: &Props, skip_any_of: bool, level: Level, path: &Path, errors: &mut 
     }
 }
 
-fn completeness(s: &Props, path: &Path, errors: &mut Vec<Error>) {
+fn completeness(s: &Props, path: &Path, errors: &mut ErrorList) {
     if let Some(items) = s.item() {
         completeness(items, &path.child("items"), errors);
     }
@@ -334,7 +334,7 @@ fn value_completeness(
     s: Option<&Props>,
     s_path: &Path,
     v_path: &Path,
-    errors: &mut Vec<Error>,
+    errors: &mut ErrorList,
 ) {
     let Some(s) = s else {
         errors.push(Error::required(
@@ -363,7 +363,7 @@ fn nested_completeness(
     s: Option<&Props>,
     s_path: &Path,
     v_path: &Path,
-    errors: &mut Vec<Error>,
+    errors: &mut ErrorList,
 ) {
     let Some(structure) = s else {
         errors.push(Error::required(

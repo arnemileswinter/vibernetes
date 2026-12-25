@@ -262,13 +262,13 @@ fn check_shape(path: &Path, shape: &[ShapePoint]) -> ErrorList {
     }
     for (index, point) in shape.iter().enumerate() {
         let path = path.index(index);
-        errors.0.extend(out_of_range(
+        errors.extend(out_of_range(
             &path.child("utilization"),
             point.utilization,
             0,
             100,
         ));
-        errors.0.extend(out_of_range(
+        errors.extend(out_of_range(
             &path.child("score"),
             point.score,
             0,

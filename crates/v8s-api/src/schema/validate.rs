@@ -36,7 +36,7 @@ pub fn validate(
 ) -> ErrorList {
     let mut validator = Validator::new(path, Parts::ALL);
     validator.check(value, schema, "", is_resource_root, None);
-    ErrorList(validator.errors)
+    validator.errors
 }
 
 /// Validates the types, required fields and value constraints of an updated value.
@@ -52,7 +52,7 @@ pub fn validate_update(
 ) -> ErrorList {
     let mut validator = Validator::new(path, Parts::VALUES);
     validator.check(value, schema, "", false, old);
-    ErrorList(validator.errors)
+    validator.errors
 }
 
 /// The repeated elements of the lists that declare themselves a set or a map.
@@ -60,7 +60,7 @@ pub fn validate_update(
 pub fn validate_lists(value: &Value, schema: Schema<'_>, path: &Path) -> ErrorList {
     let mut validator = Validator::new(path, Parts::LISTS);
     validator.walk(value, schema, "", false);
-    ErrorList(validator.errors)
+    validator.errors
 }
 
 /// The shape of the embedded resources, and with `is_resource_root` of `value` itself.
@@ -73,7 +73,7 @@ pub fn validate_resources(
 ) -> ErrorList {
     let mut validator = Validator::new(path, Parts::RESOURCES);
     validator.walk(value, schema, "", is_resource_root);
-    ErrorList(validator.errors)
+    validator.errors
 }
 
 /// What is checked besides the values themselves.
@@ -105,7 +105,7 @@ impl Parts {
 struct Validator<'p> {
     base: &'p Path,
     parts: Parts,
-    errors: Vec<Error>,
+    errors: ErrorList,
     /// How many checks the value came to and passed, counted as upstream counts them:
     /// of alternatives that all fail, the one with the most is the one reported.
     matches: usize,
@@ -274,7 +274,7 @@ impl<'p> Validator<'p> {
         Self {
             base,
             parts,
-            errors: Vec::new(),
+            errors: ErrorList::new(),
             matches: 0,
         }
     }
@@ -315,20 +315,9 @@ impl<'p> Validator<'p> {
         nested
     }
 
-    fn merge(&mut self, mut other: Self) {
-        self.errors.append(&mut other.errors);
+    fn merge(&mut self, other: Self) {
+        self.errors.append(other.errors);
         self.matches += other.matches;
-    }
-
-    /// Drops every error since `start` that repeats another one: a clause may demand what
-    /// the schema around it does.
-    fn drop_repeated(&mut self, start: usize) {
-        let mut seen = HashSet::new();
-        let found = self.errors.split_off(start);
-        let distinct = found
-            .into_iter()
-            .filter(|error| seen.insert(error.to_string()));
-        self.errors.extend(distinct);
     }
 
     /// Checks a value and what it holds. All of it is accepted if `old` says that it is
@@ -341,11 +330,15 @@ impl<'p> Validator<'p> {
         resource: bool,
         old: Option<&Correlated<'_>>,
     ) {
+        if self.errors.is_full() {
+            return;
+        }
         let before = self.errors.len();
         self.check_changed(value, schema, name, resource, old);
         let v = schema.validation();
         if v.any_of().len() + v.one_of().len() + v.all_of().len() > 0 {
-            self.drop_repeated(before);
+            // A clause may demand what the schema around it does.
+            self.errors.drop_repeated(before);
         }
         if self.errors.len() > before && old.is_some_and(Correlated::unchanged) {
             self.errors.truncate(before);
@@ -354,6 +347,9 @@ impl<'p> Validator<'p> {
 
     /// Visits everything a value holds for the parts that are not about single values.
     fn walk(&mut self, value: &Value, schema: Schema<'_>, name: &str, resource: bool) {
+        if self.errors.is_full() {
+            return;
+        }
         match value {
             Value::Array(items) => {
                 if self.parts.lists && schema.list_type_declared() {
@@ -760,12 +756,12 @@ impl<'p> Validator<'p> {
         if let Some(schema) = object_meta() {
             let mut nested = Validator::new(self.base, Parts::ALL);
             nested.check(metadata, schema, &name, false, None);
-            self.errors.append(&mut nested.errors);
+            self.errors.append(nested.errors);
         }
         if whole {
             if let Some(metadata) = metadata.as_object() {
                 let errors = validate_embedded_meta(metadata, &self.at(&name));
-                self.errors.extend(errors.0);
+                self.errors.append(errors);
             }
             return;
         }

@@ -158,6 +158,9 @@ pub fn validate_object_meta(
         .filter_map(Value::as_str)
         .collect();
     for name in &finalizers {
+        if errors.is_full() {
+            break;
+        }
         for message in is_qualified_name(name) {
             errors.push(Error::invalid(&finalizer_path, *name, message));
         }
@@ -170,4 +173,27 @@ pub fn validate_object_meta(
         ));
     }
     errors
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::super::validation::name_is_dns_subdomain;
+    use super::*;
+    use crate::status::field::Reported;
+
+    #[test]
+    fn a_mistake_in_every_element_is_reported_for_the_first() {
+        let finalizers: Vec<String> = (0..350_000).map(|i| format!("_{i}")).collect();
+        let metadata = json!({"name": "a", "finalizers": finalizers});
+        let errors = validate_object_meta(
+            metadata.as_object().unwrap(),
+            false,
+            name_is_dns_subdomain,
+            &Path::new("metadata"),
+        );
+        assert_eq!(errors.len(), Reported::MAX_COUNT);
+        assert!(errors.aggregate().unwrap().len() < 100_000);
+    }
 }

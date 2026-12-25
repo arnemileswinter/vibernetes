@@ -1145,9 +1145,13 @@ mod tests {
                 (Ok(_), None) => {}
                 (Err(SelectorError::Requirement(errs)), Some((field, bad))) => {
                     assert_eq!(errs.len(), 1, "{key}");
-                    assert_eq!(errs.0[0].field, field, "{key}");
+                    assert_eq!(errs.iter().next().unwrap().field, field, "{key}");
                     if !bad.is_empty() {
-                        assert_eq!(errs.0[0].bad_value.to_string(), bad, "{key}");
+                        assert_eq!(
+                            errs.iter().next().unwrap().bad_value.to_string(),
+                            bad,
+                            "{key}"
+                        );
                     }
                 }
                 (got, want) => panic!("{key}: got {got:?}, want {want:?}"),
@@ -1483,7 +1487,7 @@ mod tests {
             panic!("expected a requirement error");
         };
         assert_eq!(errs.len(), 1);
-        assert_eq!(errs.0[0].field, "values[0][Key]");
+        assert_eq!(errs.iter().next().unwrap().field, "values[0][Key]");
         assert_eq!(
             errs.aggregate().unwrap(),
             format!("values[0][Key]: Invalid value: \"{long}\": must be no more than 63 bytes")

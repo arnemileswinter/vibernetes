@@ -1190,7 +1190,10 @@ fn pod_context() {
     );
     assert_eq!(errors.len(), 1);
     assert!(
-        errors.0[0]
+        errors
+            .iter()
+            .next()
+            .unwrap()
             .to_string()
             .starts_with("volumes[0].name: Invalid value: \"data\": PVC name \"")
     );

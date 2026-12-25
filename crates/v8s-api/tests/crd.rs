@@ -12,7 +12,7 @@ use v8s_api::schema::{
     Correlated, Kind, ListType, OwnedSchema, StrictError, apply_defaults, prune, prune_metadata,
     prune_nulls, strict_errors, validate, validate_update,
 };
-use v8s_api::status::field::Path;
+use v8s_api::status::field::{Path, Reported};
 
 fn table(schema: Value) -> OwnedSchema {
     OwnedSchema::from_openapi(&schema).unwrap()
@@ -924,6 +924,36 @@ fn an_update_may_keep_what_was_already_invalid() {
         object(above + 1, "a"),
         object(above, "a")
     ));
+}
+
+#[test]
+fn what_an_update_may_keep_does_not_hide_what_it_may_not() {
+    let table = table(json!({
+        "type": "object",
+        "additionalProperties": {"type": "number", "maximum": 5},
+    }));
+    let old: Value = (0..1000).map(|i| (format!("{i:03}"), 9)).collect();
+    let mut new = old.clone();
+    new["999"] = json!(8);
+    let changes = Correlated::new(&new, &old, table.root());
+    let errors = validate_update(&new, table.root(), &Path::default(), Some(&changes));
+    assert_eq!(errors.len(), 1);
+}
+
+#[test]
+fn reports_are_bounded_in_number_and_size() {
+    let numbers = table(json!({"type": "array", "items": {"type": "number", "maximum": 5}}));
+    let wrong = json!(vec![9; 100_000]);
+    let errors = validate(&wrong, numbers.root(), &Path::default(), false);
+    assert_eq!(errors.len(), Reported::MAX_COUNT);
+    assert!(errors.is_full());
+
+    let maps = table(json!({"additionalProperties": {"items": properties(&["a"])}}));
+    let key = "k".repeat(Reported::MAX_BYTES / 2);
+    let mut long = json!({ key: vec![json!({"b": 1}); 1000] });
+    let unknown = prune(&mut long, maps.root(), false);
+    assert_eq!(unknown.len(), 2);
+    assert_eq!(long[&"k".repeat(Reported::MAX_BYTES / 2)][999], json!({}));
 }
 
 #[test]

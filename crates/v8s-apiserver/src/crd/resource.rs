@@ -437,7 +437,7 @@ impl CustomResource {
                     | ErrorType::TypeInvalid
             )
         });
-        if blocked {
+        if blocked || errors.is_full() {
             errors.push(Error::invalid(
                 &Path::default(),
                 &Value::Null,

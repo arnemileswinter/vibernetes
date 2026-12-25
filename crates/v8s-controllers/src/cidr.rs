@@ -63,6 +63,20 @@ impl Cidr {
         ip.is_ipv6() == self.ipv6 && to_bits(ip) & !self.host_mask() == self.network
     }
 
+    /// The highest address of the network.
+    #[must_use]
+    pub fn last(&self) -> IpAddr {
+        self.address(self.network | self.host_mask())
+    }
+
+    /// Whether the two networks share an address.
+    #[must_use]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.ipv6 == other.ipv6
+            && self.network <= (other.network | other.host_mask())
+            && other.network <= (self.network | self.host_mask())
+    }
+
     /// The address `offset` places after the network address, if the network is that large.
     #[must_use]
     pub fn nth(&self, offset: u128) -> Option<IpAddr> {

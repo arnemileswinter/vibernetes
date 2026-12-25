@@ -266,9 +266,11 @@ Notes:
   `--network-kubeconfig=<file>`, the identity its proxy and pod network read the
   cluster with: a user in the group `system:node-networks`. Without it the agent
   exits at start with `--kubeconfig needs --network-kubeconfig`, before it
-  contacts the cluster; nothing of the node runs. A node's own identity may not
-  read Services, EndpointSlices, NetworkPolicies or the Pods of other nodes, so
-  naming the same file for both works only for an identity that may.
+  contacts the cluster; nothing of the node runs. The two must be two users:
+  the agent exits with `--kubeconfig and --network-kubeconfig name the same
+  identity` when both are the same file, and, once the cluster has answered
+  who each is (a SelfSubjectReview, asked again every 5 s until it answers),
+  when both are the same user.
 
 ## Three control-plane servers
 

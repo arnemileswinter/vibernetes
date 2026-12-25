@@ -2,11 +2,14 @@
 //! current and runs the node agent on the client they identify.
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use tracing::{info, warn};
+use v8s_api::client::{Client, WriteOptions};
+use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_client::{HttpClient, Join, JoinError, JoinToken, Joined, Server, load_kubeconfig};
 use v8s_crypto::cert::{CaPin, TrustBundle};
 use v8s_node::network::Cidr;
@@ -73,9 +76,9 @@ file that carries the hash. A node that has joined needs none of them again.
 A node that joins gets two identities from the cluster: its own, and one for its proxy
 and pod network, which may read Services, EndpointSlices, NetworkPolicies and the Pods of
 all nodes, which a node itself may not. With --kubeconfig the agent asks the cluster for
-neither, so both are named: without --network-kubeconfig it does not start. Naming the
-same file twice runs proxy and pod network as the node, which works only for an identity
-the cluster lets read all of that.";
+neither, so both are named: without --network-kubeconfig it does not start, and it does
+not start either when both are the same file or the cluster takes both for the same
+user.";
 
 #[derive(Debug, Default)]
 struct Options {
@@ -163,6 +166,47 @@ const NO_NETWORK_IDENTITY: &str = "--kubeconfig needs --network-kubeconfig: prox
     the kubeconfig of a user in the group system:node-networks, or join with --token-file \
     and the cluster issues one";
 
+const ONE_IDENTITY: &str = "--kubeconfig and --network-kubeconfig name the same identity: a \
+    node and its proxy and pod network are two users, so that what one of them may read the \
+    other may not";
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// The user the cluster takes this client for. Asked until the cluster answers: the node
+/// does not start under identities nobody has told apart.
+async fn user_of(client: &dyn Client) -> String {
+    let reviews = ResourceScope::all(GroupVersionResource::from_static(
+        "authentication.k8s.io",
+        "v1",
+        "selfsubjectreviews",
+    ));
+    let body = Bytes::from_static(
+        br#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}"#,
+    );
+    loop {
+        match client
+            .create(&reviews, body.clone(), &WriteOptions::default())
+            .await
+        {
+            Ok(review) => {
+                let review = review.decode::<serde_json::Value>().unwrap_or_default();
+                let name = review.pointer("/status/userInfo/username");
+                if let Some(name) = name.and_then(serde_json::Value::as_str) {
+                    return name.to_owned();
+                }
+                warn!("the cluster did not say who this node is; asking again");
+            }
+            Err(error) => warn!(%error, "the cluster has not said who this node is yet"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
 /// Whether trying again can help: the cluster may not be up yet, or may not have decided.
 fn is_transient(error: &JoinError) -> bool {
     match error {
@@ -246,8 +290,14 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let (client, network_client, rotation) = match &options.kubeconfig {
         Some(path) => {
             let network = options.network_kubeconfig.as_deref().ok_or(NO_NETWORK_IDENTITY)?;
+            if same_file(path, network) {
+                return Err(ONE_IDENTITY.into());
+            }
             let client = HttpClient::new(load_kubeconfig(path, None)?)?;
             let network_client = HttpClient::new(load_kubeconfig(network, None)?)?;
+            if user_of(&client).await == user_of(&network_client).await {
+                return Err(ONE_IDENTITY.into());
+            }
             (client, network_client, None)
         }
         None if options.network_kubeconfig.is_some() => {
@@ -375,6 +425,13 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().starts_with("--network-kubeconfig is for --kubeconfig"));
+        let error = run(with(&[
+            "--kubeconfig=/nonexistent/one",
+            "--network-kubeconfig=/nonexistent/one",
+        ]))
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("name the same identity"));
     }
 
     #[test]

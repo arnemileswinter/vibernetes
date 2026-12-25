@@ -84,7 +84,6 @@ pub struct CertificateSigningRequest;
 struct Options {
     allow_setting_approval_conditions: bool,
     allow_setting_certificate: bool,
-    allow_legacy_signer_name: bool,
     allow_duplicate_condition_types: bool,
     allow_empty_condition_type: bool,
     allow_arbitrary_certificate: bool,
@@ -290,7 +289,7 @@ fn validate(object: &Value, options: &Options) -> ErrorList {
     }
     let signer = spec_str(object, "signerName");
     let signer_path = path.child("signerName");
-    if !options.allow_legacy_signer_name && signer == LEGACY_UNKNOWN_SIGNER {
+    if signer == LEGACY_UNKNOWN_SIGNER {
         errors.push(Error::invalid(
             &signer_path,
             signer,
@@ -323,7 +322,6 @@ fn validate(object: &Value, options: &Options) -> ErrorList {
 
 fn options_from(object: &Value, old: &Value) -> Options {
     Options {
-        allow_legacy_signer_name: spec_str(old, "signerName") == LEGACY_UNKNOWN_SIGNER,
         allow_duplicate_condition_types: has_duplicates(
             conditions(old).iter().map(|c| string(c, "type")),
         ),
@@ -1250,8 +1248,7 @@ mod tests {
 
     #[test]
     fn update_keeps_accepting_what_is_stored() {
-        let mut old = with("/spec/signerName", json!("kubernetes.io/legacy-unknown"));
-        put(&mut old, "/spec/usages", json!(["any", "any", "bogus"]));
+        let mut old = with("/spec/usages", json!(["any", "any", "bogus"]));
         put(
             &mut old,
             "/status/conditions",
@@ -1262,7 +1259,7 @@ mod tests {
             "/status/certificate",
             json!(STANDARD.encode("junk")),
         );
-        assert_eq!(create_errors(&old).len(), 7);
+        assert_eq!(create_errors(&old).len(), 6);
         assert_eq!(update_errors("status", &old, &old), [""; 0]);
     }
 

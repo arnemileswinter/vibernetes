@@ -65,6 +65,12 @@ const DEFAULT_TOKEN_SECONDS: i64 = 3600;
 /// once it is this old.
 const TOKEN_REFRESH_PERCENT: i64 = 80;
 const TOKEN_MAX_AGE_SECONDS: i64 = 24 * 3600;
+/// The wait after a failed replacement while the old token still works.
+const TOKEN_RETRY_SECONDS: i64 = 60;
+/// The wait before a volume that could not be brought up to date is tried again; it
+/// doubles with every failure.
+const FIRST_RETRY: Duration = Duration::from_millis(500);
+const LAST_RETRY: Duration = Duration::from_secs(122);
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum VolumeError {
@@ -165,7 +171,8 @@ pub(crate) struct Notice {
 pub(crate) struct PodVolumes {
     pub by_name: BTreeMap<String, MountedVolume>,
     pub notices: Vec<Notice>,
-    /// When content with a lifetime, a token, wants to be written again.
+    /// When content with a lifetime, a token, wants to be written again, or a volume that
+    /// could not be brought up to date is to be tried again.
     pub refresh_in: Option<Duration>,
     /// What tells how full the volumes are, by volume name.
     metered: BTreeMap<String, Metered>,
@@ -188,6 +195,15 @@ impl PodVolumes {
 struct Ready {
     mounted: MountedVolume,
     metered: Option<Metered>,
+    /// How often in a row the volume could not be brought up to date.
+    failures: u32,
+}
+
+/// How long to wait before a volume is tried again that failed so often in a row.
+fn retry_after(failures: u32) -> Duration {
+    FIRST_RETRY
+        .saturating_mul(1 << failures.saturating_sub(1).min(8))
+        .min(LAST_RETRY)
 }
 
 struct Token {
@@ -601,8 +617,9 @@ impl VolumeManager {
         let answer = match (answer, cached) {
             (Ok(answer), _) => answer,
             // The old token still works for a while; try again soon.
-            (Err(_), Some((value, _, expires_at))) if now < expires_at => {
-                return Ok((value, 60));
+            (Err(status), Some((value, _, expires_at))) if now < expires_at => {
+                tracing::warn!(namespace, %account, error = %status, "token not replaced yet");
+                return Ok((value, (expires_at - now).min(TOKEN_RETRY_SECONDS)));
             }
             (Err(status), _) => return Err(status.into()),
         };
@@ -826,6 +843,7 @@ impl VolumeManager {
             .unwrap_or_default();
         let used = used_volumes(pod);
         let mut volumes = PodVolumes::default();
+        let mut failures: HashMap<&str, u32> = HashMap::new();
         for volume in pod.spec.iter().flat_map(|s| s.volumes.iter().flatten()) {
             let name = &volume.name;
             if !used.contains(name.as_str()) {
@@ -846,6 +864,9 @@ impl VolumeManager {
                         reason: "FailedMount",
                         message: format!("MountVolume.SetUp failed for volume {name:?} : {error}"),
                     });
+                    let failed = ready.failures.saturating_add(1);
+                    failures.insert(name, failed);
+                    volumes.refresh_within(retry_after(failed));
                     if let Some(metered) = &ready.metered {
                         volumes.metered.insert(name.clone(), metered.clone());
                     }
@@ -861,6 +882,7 @@ impl VolumeManager {
                 let ready = Ready {
                     mounted: mounted.clone(),
                     metered: volumes.metered.get(name).cloned(),
+                    failures: failures.get(name.as_str()).copied().unwrap_or_default(),
                 };
                 (name.clone(), ready)
             })

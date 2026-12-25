@@ -319,13 +319,51 @@ async fn projected_token_is_replaced_at_four_fifths_of_its_life() {
     let second = read(&volumes.by_name["access"], "token");
     let volumes = node.volumes.set_up(&pod).await.unwrap();
     assert_eq!(read(&volumes.by_name["access"], "token"), second);
-    tokio::time::advance(Duration::from_secs(200)).await;
+    assert!(volumes.notices.is_empty());
+    assert_eq!(volumes.refresh_in, Some(Duration::from_secs(60)));
+    tokio::time::advance(Duration::from_secs(60)).await;
     let volumes = node.volumes.set_up(&pod).await.unwrap();
-    assert_eq!(volumes.notices[0].reason, "FailedMount");
+    assert_eq!(volumes.refresh_in, Some(Duration::from_secs(40)));
+
+    // Once it has expired the running pod keeps its volume and is told, and every failure
+    // doubles the wait for the next attempt.
+    tokio::time::advance(Duration::from_secs(40)).await;
+    for wait in [500, 1000, 2000, 4000] {
+        let volumes = node.volumes.set_up(&pod).await.unwrap();
+        assert_eq!(read(&volumes.by_name["access"], "token"), second);
+        let [notice] = volumes.notices.as_slice() else {
+            panic!("{:?}", volumes.notices);
+        };
+        assert_eq!((notice.type_, notice.reason), (WARNING, "FailedMount"));
+        assert!(
+            notice
+                .message
+                .starts_with("MountVolume.SetUp failed for volume \"access\" : "),
+            "{}",
+            notice.message
+        );
+        assert_eq!(volumes.refresh_in, Some(Duration::from_millis(wait)));
+    }
     // Nothing starts on a token that has expired.
     let mut next = pod.clone();
     next.metadata.uid = Some("next".to_owned());
     assert!(node.volumes.set_up(&next).await.is_err());
+
+    // The first attempt after the API is back replaces the token.
+    node.api.fail_token_requests(false);
+    let volumes = node.volumes.set_up(&pod).await.unwrap();
+    assert_ne!(read(&volumes.by_name["access"], "token"), second);
+    assert!(volumes.notices.is_empty());
+    assert_eq!(volumes.refresh_in, Some(Duration::from_secs(800)));
+}
+
+#[test]
+fn the_wait_between_attempts_is_bounded() {
+    assert_eq!(retry_after(1), Duration::from_millis(500));
+    assert_eq!(retry_after(8), Duration::from_secs(64));
+    for failures in [9, 10, 100, u32::MAX] {
+        assert_eq!(retry_after(failures), Duration::from_secs(122));
+    }
 }
 
 #[tokio::test]

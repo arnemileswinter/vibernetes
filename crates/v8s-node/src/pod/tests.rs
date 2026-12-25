@@ -1581,6 +1581,52 @@ async fn volumes_are_ready_before_the_pod_starts_and_follow_their_source() {
         .await;
 }
 
+/// The pod runs on with a token that has expired, its events say so, and the API's first
+/// answer replaces the token.
+#[tokio::test(start_paused = true)]
+async fn a_running_pod_outlives_its_token_and_gets_a_new_one() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod(
+            "vol",
+            json!({"volumes": [{"name": "access", "projected": {"sources": [
+                       {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}}]}}],
+                   "containers": [{"name": "a", "volumeMounts": [
+                       {"name": "access", "mountPath": "/var/run/secrets/tokens"}]}]}),
+        )
+        .await;
+    cluster.wait_for("vol", "ready", is_ready).await;
+    let config = cluster.runtime.container_config("a").unwrap();
+    let mount = config
+        .mounts
+        .iter()
+        .find(|m| m.container_path == "/var/run/secrets/tokens")
+        .unwrap();
+    let token = PathBuf::from(&mount.host_path).join("token");
+    let first = std::fs::read_to_string(&token).unwrap();
+
+    cluster.api.fail_token_requests(true);
+    tokio::time::sleep(Duration::from_secs(500)).await;
+    let failure = "MountVolume.SetUp failed for volume \"access\" : ";
+    assert!(!cluster.has_event("FailedMount", failure).await);
+    cluster.wait_for_event("FailedMount", failure).await;
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert_eq!(std::fs::read_to_string(&token).unwrap(), first);
+    let pod = cluster.pod("vol").await.unwrap();
+    assert!(is_ready(&pod));
+    assert_eq!(restarts(&pod, "a"), 0);
+
+    cluster.api.fail_token_requests(false);
+    let back = cluster.clock.unix_seconds();
+    cluster
+        .wait_until("token replaced", || {
+            std::fs::read_to_string(&token).is_ok_and(|t| t != first)
+        })
+        .await;
+    let late = cluster.clock.unix_seconds() - back;
+    assert!((0..=61).contains(&late), "{late}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn mount_of_an_unknown_volume_is_a_config_error() {
     let cluster = Cluster::start();

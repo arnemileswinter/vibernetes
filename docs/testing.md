@@ -200,6 +200,27 @@ prints a row per step and ends at the first that fails:
 It has the kernel kill a process of its own on the agent. It removes what it
 made; `--keep` leaves it. It has not been run yet.
 
+## Eviction
+
+`nix/tests/eviction-check` runs against the cluster of `vm up`, a server and an
+agent, and takes pods away in every way a node can. It prints a row per step
+and ends at the first that fails:
+
+| Step | Fails when |
+| --- | --- |
+| `deploy` | the pods the later steps look at do not get ready |
+| `memory-pressure`, `disk-pressure`, `pid-pressure` | the pod that takes too much is not evicted with its message and `DisruptionTarget`, its volume stays, another pod, containerd or the agent goes too, the node has no condition and taint, a new pod is scheduled there meanwhile or not afterwards, or an unused image stays while the disk is short |
+| `storage-limits` | a pod above the size of an `emptyDir` or its `ephemeral-storage` limit stays |
+| `node-lost` | with the agent cut off the network, a Deployment's pod is not replaced, a StatefulSet's pod is, or a static, a DaemonSet's or a tolerating pod goes; or an old pod still runs when the agent is back |
+| `all-silent` | a pod is evicted while no node is ready |
+| `drain` | `kubectl drain` ends against a PodDisruptionBudget, or does not once the budget allows it |
+| `shutdown` | in a reboot a critical pod stops before an ordinary one, their status does not say why they ended, or the node does not run its pods again |
+
+After each step it runs `converge-check --compare-only`, if there is one beside it.
+For the pressure steps it restarts the agent with thresholds just below what the
+machine has free: the pod then takes 250 MiB of memory, 400 MiB of disk or 300
+processes. It restores the machines when it ends. It has not been run yet.
+
 ## Network
 
 `nix/tests/vm network-check` proves the agent's network on the kernels of the

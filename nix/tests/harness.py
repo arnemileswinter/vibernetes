@@ -11,6 +11,10 @@ import time
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 VM = str(REPO / "nix/tests/vm")
+BUSYBOX = (
+    "registry.k8s.io/e2e-test-images/busybox:1.38.0-1"
+    "@sha256:302d6221f7d600725e0f926f9f04f8fbbb2a32678b4e991da760a5062d4dc7e1"
+)
 
 
 class Failed(Exception):

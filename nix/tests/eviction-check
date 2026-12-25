@@ -1,0 +1,361 @@
+#!/usr/bin/env -S python3 -B
+"""How the machines of `nix/tests/vm up` take pods away: under pressure, with a node lost, drained or shut down.
+
+Prints one row per step and exits non-zero at the first that fails. See
+docs/testing.md.
+"""
+
+import base64
+import functools
+import json
+import time
+
+from harness import BUSYBOX, REPO, VM, Failed, Kubectl, checked, main, run, vm, wait
+
+NAMESPACE = "eviction-check"
+NODE, OTHER = "agent", "server"
+UNIT = "vibernetes.service"
+DROP_IN = f"/run/systemd/system/{UNIT}.d/eviction-check.conf"
+MANIFEST = "/var/lib/vibernetes/agent/pod-manifests/eviction-check.json"
+CONVERGE = REPO / "nix/tests/converge-check"
+UNUSED = "registry.k8s.io/pause:3.9"
+MI = 1024 * 1024
+SLEEP = "sleep infinity"
+STOPS_AT_ONCE = "trap 'exit 0' TERM; sleep infinity & wait"
+STOPS_LATE = "trap 'sleep 5; exit 0' TERM; sleep infinity & wait"
+
+kubectl = Kubectl()
+
+
+def spec(command=SLEEP, resources=None, volume=None, **more):
+    main_ = {"name": "main", "image": BUSYBOX, "command": ["sh", "-c", command], "resources": resources or {}}
+    main_["volumeMounts"] = [{"name": "data", "mountPath": "/data"}]
+    volumes = [{"name": "data", "emptyDir": volume or {}}]
+    return {"terminationGracePeriodSeconds": 10, "containers": [main_], "volumes": volumes, **more}
+
+
+def pod(name, *args, **more):
+    on_node = {"nodeSelector": {"kubernetes.io/hostname": NODE}}
+    metadata = {"name": name, "namespace": NAMESPACE, "labels": {"app": name}}
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": metadata, "spec": spec(*args, **on_node, **more)}
+
+
+def workload(kind, name, template, **more):
+    labels = {"app": name}
+    return {
+        "apiVersion": "apps/v1",
+        "kind": kind,
+        "metadata": {"name": name, "namespace": NAMESPACE},
+        "spec": {
+            "selector": {"matchLabels": labels},
+            "template": {"metadata": {"labels": labels}, "spec": template},
+            **more,
+        },
+    }
+
+
+def get(name):
+    return kubectl.get("-n", NAMESPACE, "pod", name)
+
+
+def pods(app, node=None):
+    found = kubectl.get("-n", NAMESPACE, "pods", "-l", f"app={app}")["items"]
+    return [p for p in found if p["status"]["phase"] != "Failed" and node in (None, p["spec"].get("nodeName"))]
+
+
+def condition(thing, type_):
+    return next((c for c in thing["status"].get("conditions", []) if c["type"] == type_), {"status": ""})
+
+
+def ready(app, node=None, count=1):
+    def look():
+        found = pods(app, node)
+        settled = (condition(p, "Ready")["status"] == "True" and "deletionTimestamp" not in p["metadata"] for p in found)
+        return len(found) == count and all(settled) and found
+
+    return wait(f"{count} of {app} ready on {node or 'any node'}", look, 300)
+
+
+def taints(node):
+    return {(t["key"].removeprefix("node.kubernetes.io/"), t["effect"]) for t in node["spec"].get("taints", [])}
+
+
+def node_ready(name, status):
+    return wait(f"{name} is ready: {status}", lambda: condition(kubectl.get("node", name), "Ready")["status"] == status)
+
+
+def evicted(name, message):
+    """Waits until the agent has evicted the pod and compares what it says of it."""
+    found = wait(f"{name} is evicted", lambda: (p := get(name))["status"]["phase"] == "Failed" and p, 240)
+    status, target = found["status"], condition(found, "DisruptionTarget")
+    said = status.get("message", "")
+    if status.get("reason") != "Evicted" or not said.startswith(message):
+        raise Failed(f"{name} failed with {status.get('reason')}: {said}")
+    if (target["status"], target.get("reason")) != ("True", "TerminationByKubelet"):
+        raise Failed(f"{name} has the DisruptionTarget {target}")
+    return found
+
+
+def flags(*wanted):
+    """Restarts the agent with these flags beside its own."""
+    write = (
+        f" && mkdir -p $(dirname {DROP_IN}) && start=$(systemctl cat {UNIT} | grep '^ExecStart=')"
+        f" && printf '[Service]\\nExecStart=\\n%s {' '.join(wanted)}\\n' \"$start\" > {DROP_IN}"
+    )
+    vm(NODE, f"rm -f {DROP_IN} && systemctl daemon-reload{write if wanted else ''}")
+    vm(NODE, f"systemctl daemon-reload && systemctl restart {UNIT}", 180)
+    node_ready(NODE, "True")
+
+
+def cut():
+    """Takes the agent off the cluster's network. ssh comes in on another."""
+    chains = "".join(
+        f"add chain inet cut {hook} {{ type filter hook {hook} priority -500; }}; add rule inet cut {hook} {way} $dev drop; "
+        for hook, way in (("prerouting", "iifname"), ("postrouting", "oifname"))
+    )
+    vm(NODE, f"dev=$(ip -j route get $(getent ahostsv4 {OTHER} | cut -d' ' -f1 | head -n1) | jq -r '.[0].dev') && nft \"add table inet cut; {chains}\"")
+    node_ready(NODE, "Unknown")
+
+
+def mend():
+    vm(NODE, "nft delete table inet cut")
+
+
+def standing():
+    """What pressure must leave alone: daemons, and pods within their requests."""
+    daemons = vm(NODE, f"systemctl show -P MainPID {UNIT} containerd.service").split()
+    companions = [ready(app, NODE)[0] for app in ("within", "guaranteed", "static", "everywhere", "db", "web")]
+    return daemons, [(p["metadata"]["uid"], p["status"]["containerStatuses"][0]["restartCount"]) for p in companions]
+
+
+def deploy():
+    labels = {"pod-security.kubernetes.io/enforce": "baseline"}
+    kubectl.apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NAMESPACE, "labels": labels}})
+    static = base64.b64encode(json.dumps(pod("static")).encode()).decode()
+    vm(NODE, f"mkdir -p $(dirname {MANIFEST}) && echo {static} | base64 -d > {MANIFEST}")
+    briefly = {
+        "tolerations": [
+            {"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 20}
+        ]
+    }
+    here = {"key": "kubernetes.io/hostname", "operator": "In", "values": [NODE]}
+    preferred = [{"weight": 100, "preference": {"matchExpressions": [here]}}]
+    affinity = {"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": preferred}}
+    small = {"cpu": "50m", "memory": "32Mi"}
+    kubectl.apply(
+        pod("within", f"head -c {60 * MI} /dev/zero >/data/f; {SLEEP}", {"requests": {"memory": "80Mi"}}, {"medium": "Memory"}),
+        pod("guaranteed", SLEEP, {"requests": small, "limits": small}),
+        workload("DaemonSet", "everywhere", spec()),
+        workload("StatefulSet", "db", spec(nodeSelector={"kubernetes.io/hostname": NODE}, **briefly), serviceName="db"),
+        workload("Deployment", "web", spec(affinity=affinity, **briefly), replicas=1),
+        {
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": {"name": "web", "namespace": NAMESPACE},
+            "spec": {"minAvailable": 1, "selector": {"matchLabels": {"app": "web"}}},
+        },
+    )
+    standing()
+
+
+def pressure(type_, taint, signal, starved, room, margin, medium, command):
+    """The pod that takes too much goes, alone; the node says so and takes no further pod until it is over."""
+
+    def step():
+        if starved == "ephemeral-storage":
+            vm(NODE, f"crictl rmi --prune; crictl pull {UNUSED}")
+        summary = json.loads(kubectl("get", "--raw", f"/api/v1/nodes/{NODE}/proxy/stats/summary"))["node"]
+        flags(
+            f"--eviction-hard={signal}<{room(summary) - margin}",
+            f"--eviction-minimum-reclaim={signal}=0",
+            "--eviction-pressure-transition-period=30s",
+        )
+        before = standing()
+        kubectl.apply(pod("hog", f"{command}; {SLEEP}", None, medium))
+        began = time.monotonic()
+        hog = evicted("hog", f"The node was low on resource: {starved}. ")
+        took = time.monotonic() - began
+
+        def told():
+            node = kubectl.get("node", NODE)
+            return condition(node, type_)["status"] == "True" and (taint, "NoSchedule") in taints(node)
+
+        wait(f"{type_} and its taint", told, 30, 1)
+        kubectl.apply(pod("late"))
+        wait("no pod is scheduled there", lambda: condition(get("late"), "PodScheduled")["status"] == "False", 20, 1)
+        volume = f"/var/lib/kubelet/pods/{hog['metadata']['uid']}/volumes/kubernetes.io~empty-dir/data"
+        wait("its volume is deleted", lambda: vm(NODE, f"[ ! -e {volume} ] && echo gone"), 30)
+        if starved == "ephemeral-storage":
+            vm(NODE, f"[ -z \"$(crictl images -q {UNUSED})\" ]")
+        ready("late", NODE)
+        if standing() != before:
+            raise Failed("another pod or a daemon went as well")
+        kubectl("-n", NAMESPACE, "delete", "pod", "hog", "late")
+        flags()
+        return f"evicted after {took:.0f} s"
+
+    step.__name__ = taint
+    return step
+
+
+def storage_limits():
+    """A pod above a limit of its own goes without any pressure."""
+    fill = f"head -c {5 * MI} /dev/zero"
+    kubectl.apply(
+        pod("volume", f"{fill} >/data/f; {SLEEP}", None, {"sizeLimit": "1Mi"}),
+        pod("layer", f"{fill} >/f; {SLEEP}", {"limits": {"ephemeral-storage": "1Mi"}}),
+    )
+    evicted("volume", 'Usage of EmptyDir volume "data" exceeds the limit "1Mi". ')
+    evicted("layer", 'Container main exceeded its local ephemeral storage limit "1Mi". ')
+    kubectl("-n", NAMESPACE, "delete", "pod", "volume", "layer")
+
+
+def node_lost():
+    """Pods leave a silent node when their toleration ends, a StatefulSet waits, and nothing runs twice afterwards."""
+    stays = [ready(app, NODE)[0]["metadata"] for app in ("within", "static", "everywhere")]
+    db, web = (ready(app, NODE)[0]["metadata"]["uid"] for app in ("db", "web"))
+    began = time.monotonic()
+    cut()
+    lost = time.monotonic() - began
+    ready("web", OTHER)
+    replaced = time.monotonic() - began
+    wait("the pod of the StatefulSet is to go", lambda: "deletionTimestamp" in get("db-0")["metadata"], 60)
+    time.sleep(30)
+    if get("db-0")["metadata"]["uid"] != db:
+        raise Failed("the StatefulSet has a second pod while the first may run")
+    for one in stays:
+        now = get(one["name"])["metadata"]
+        if now["uid"] != one["uid"] or "deletionTimestamp" in now:
+            raise Failed(f"{one['name']} did not stay")
+    mend()
+    node_ready(NODE, "True")
+    for uid in (db, web):
+        left = f"crictl pods -q --state ready --label io.kubernetes.pod.uid={uid}"
+        wait("the old pods stop", lambda left=left: not vm(NODE, left).strip(), 120)
+    ready("web")
+    if ready("db", NODE)[0]["metadata"]["uid"] == db:
+        raise Failed("the old pod of the StatefulSet is still there")
+    return f"not ready after {lost:.0f} s, replaced after {replaced:.0f} s"
+
+
+def all_silent():
+    """When no node answers, the fault is taken to be the control plane's: every pod stays."""
+
+    def uids():
+        found = kubectl.get("-n", NAMESPACE, "pods")["items"]
+        return {p["metadata"]["uid"] for p in found if "deletionTimestamp" not in p["metadata"]}
+
+    before = uids()
+    # The server's node goes first, so that the agent is never the only one missing.
+    vm(OTHER, "systemctl kill --kill-whom=main --signal=STOP containerd.service")
+    node_ready(OTHER, "False")
+    cut()
+    # Three times what `db` tolerates.
+    time.sleep(60)
+    for name in (NODE, OTHER):
+        if any(effect == "NoExecute" for _, effect in taints(kubectl.get("node", name))):
+            raise Failed(f"{name} has a taint that evicts")
+    if uids() != before:
+        raise Failed("a pod was evicted")
+    vm(OTHER, "systemctl kill --kill-whom=main --signal=CONT containerd.service")
+    mend()
+    for name in (NODE, OTHER):
+        node_ready(name, "True")
+    if uids() != before:
+        raise Failed("a pod was evicted when the nodes came back")
+
+
+def drain():
+    """A budget holds the drain up until another pod takes over."""
+    kubectl("-n", NAMESPACE, "delete", "pod", "-l", "app=web")
+    ready("web", NODE)
+    command = ("drain", NODE, "--ignore-daemonsets", "--delete-emptydir-data", "--force")
+    try:
+        kubectl(*command, "--timeout=30s")
+    except Failed as failed:
+        if "disruption budget" not in str(failed):
+            raise
+    else:
+        raise Failed("the drain ended against the budget")
+    ready("web", NODE)
+    kubectl("-n", NAMESPACE, "scale", "deployment", "web", "--replicas=2")
+    kubectl(*command, "--timeout=180s", timeout=200)
+    ready("web", OTHER, 2)
+    ready("everywhere", NODE)
+    ready("static", NODE)
+    kubectl("uncordon", NODE)
+    ready("db", NODE)
+
+
+def shutdown():
+    """A machine that shuts down stops ordinary pods before critical ones, says so, and is back after the boot."""
+    kubectl.apply(pod("ordinary", STOPS_LATE), pod("critical", STOPS_AT_ONCE, priorityClassName="system-node-critical"))
+    ready("ordinary")
+    ready("critical")
+    boot = kubectl.get("node", NODE)["status"]["nodeInfo"]["bootID"]
+    # The connection ends with the machine.
+    run([VM, "ssh", NODE, "systemctl reboot"])
+    wait("the machine boots", lambda: kubectl.get("node", NODE)["status"]["nodeInfo"]["bootID"] != boot, 300)
+    node_ready(NODE, "True")
+    ended = []
+    for name in ("ordinary", "critical"):
+        found = get(name)
+        status = found["status"]
+        if (status["phase"], status.get("reason")) != ("Failed", "Terminated"):
+            raise Failed(f"{name} is {status['phase']} for {status.get('reason')}")
+        if condition(found, "DisruptionTarget")["status"] != "True":
+            raise Failed(f"{name} has no DisruptionTarget")
+        ended.append(status["containerStatuses"][0]["state"]["terminated"]["finishedAt"])
+    if ended[1] < ended[0]:
+        raise Failed(f"the critical pod ended at {ended[1]}, the ordinary one at {ended[0]}")
+    for app in ("static", "everywhere", "db"):
+        ready(app, NODE)
+    kubectl("-n", NAMESPACE, "delete", "pod", "ordinary", "critical")
+
+
+def converging(step):
+    """After every step the machines hold what the objects ask for, and nothing else."""
+
+    @functools.wraps(step)
+    def both():
+        note = step()
+        if CONVERGE.exists():
+            wait("no difference", lambda: checked(run([str(CONVERGE), "--compare-only"]), "converge-check"), 180, 5)
+        return note
+
+    return both
+
+
+def cleanup():
+    vm(OTHER, "systemctl kill --kill-whom=main --signal=CONT containerd.service")
+    vm(NODE, f"nft delete table inet cut 2>/dev/null; rm -f {MANIFEST}")
+    if vm(NODE, f"[ ! -e {DROP_IN} ] || echo set").strip():
+        flags()
+    kubectl("uncordon", NODE)
+    kubectl("delete", "namespace", NAMESPACE, "--ignore-not-found", "--timeout=180s", timeout=190)
+
+
+STEPS = (
+    deploy,
+    pressure(
+        "MemoryPressure", "memory-pressure", "memory.available", "memory",
+        lambda node: node["memory"]["availableBytes"], 100 * MI,
+        {"medium": "Memory"}, f"head -c {250 * MI} /dev/zero >/data/f",
+    ),
+    pressure(
+        "DiskPressure", "disk-pressure", "nodefs.available", "ephemeral-storage",
+        lambda node: node["fs"]["availableBytes"], 200 * MI,
+        None, f"head -c {400 * MI} /dev/zero >/data/f",
+    ),
+    pressure(
+        "PIDPressure", "pid-pressure", "pid.available", "pids",
+        lambda node: node["rlimit"]["maxpid"] - node["rlimit"]["curproc"], 150,
+        None, "for i in $(seq 300); do sleep infinity & done",
+    ),
+    storage_limits,
+    node_lost,
+    all_silent,
+    drain,
+    shutdown,
+)  # fmt: skip
+main(__doc__.splitlines()[0], [converging(step) for step in STEPS], cleanup)

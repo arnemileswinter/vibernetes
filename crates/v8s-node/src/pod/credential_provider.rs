@@ -24,13 +24,9 @@ use crate::api::SERVICE_ACCOUNTS;
 use crate::cri::v1;
 
 const CONFIG_KIND: &str = "CredentialProviderConfig";
-const CONFIG_API_VERSIONS: [&str; 3] = [
-    "kubelet.config.k8s.io/v1",
-    "kubelet.config.k8s.io/v1beta1",
-    "kubelet.config.k8s.io/v1alpha1",
-];
-const API_GROUP: &str = "credentialprovider.kubelet.k8s.io";
-const API_V1: &str = "credentialprovider.kubelet.k8s.io/v1";
+const CONFIG_API_VERSION: &str = "kubelet.config.k8s.io/v1";
+/// The version in which providers are asked and have to answer.
+const API_VERSION: &str = "credentialprovider.kubelet.k8s.io/v1";
 /// Time a provider has to answer; it is killed after that.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(60);
 /// Answers kept; beyond that the oldest to expire make room.
@@ -81,7 +77,6 @@ pub(crate) struct Provider {
     pub name: String,
     pub match_images: Vec<String>,
     pub default_cache: Duration,
-    pub api_version: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub token: Option<TokenAttributes>,
@@ -286,21 +281,15 @@ fn provider(raw: RawProvider) -> Result<Provider, String> {
                 format!("provider {name:?}: defaultCacheDuration: Invalid value: {text:?}")
             })
         })?;
-    let version = raw.api_version.strip_prefix(API_GROUP).unwrap_or_default();
-    if !["/v1", "/v1beta1", "/v1alpha1"].contains(&version) {
+    if raw.api_version != API_VERSION {
         return Err(format!(
-            "provider {name:?}: apiVersion: Unsupported value: {:?}",
+            "provider {name:?}: apiVersion: Unsupported value: {:?}: must be {API_VERSION}",
             raw.api_version
         ));
     }
     let token = match raw.token_attributes {
         None => None,
         Some(token) => {
-            if raw.api_version != API_V1 {
-                return Err(format!(
-                    "provider {name:?}: tokenAttributes: Forbidden: needs apiVersion {API_V1}"
-                ));
-            }
             if token.service_account_token_audience.is_empty() {
                 return Err(format!(
                     "provider {name:?}: tokenAttributes.serviceAccountTokenAudience: Required value"
@@ -348,7 +337,6 @@ fn provider(raw: RawProvider) -> Result<Provider, String> {
         name,
         match_images: raw.match_images,
         default_cache,
-        api_version: raw.api_version,
         args: raw.args,
         env: raw.env.into_iter().map(|e| (e.name, e.value)).collect(),
         token,
@@ -359,10 +347,10 @@ fn provider(raw: RawProvider) -> Result<Provider, String> {
 pub(crate) fn parse(text: &[u8]) -> Result<Vec<Provider>, String> {
     let value = v8s_api::patch::yaml::to_value(text).map_err(|error| error.to_string())?;
     let raw: RawConfig = serde_json::from_value(value).map_err(|error| error.to_string())?;
-    if raw.kind != CONFIG_KIND || !CONFIG_API_VERSIONS.contains(&raw.api_version.as_str()) {
+    if raw.kind != CONFIG_KIND || raw.api_version != CONFIG_API_VERSION {
         return Err(format!(
-            "not a {CONFIG_KIND} of {}: {} {}",
-            CONFIG_API_VERSIONS[0], raw.api_version, raw.kind
+            "not a {CONFIG_KIND} of {CONFIG_API_VERSION}: {} {}",
+            raw.api_version, raw.kind
         ));
     }
     raw.providers.into_iter().map(provider).collect()
@@ -626,7 +614,7 @@ impl Providers {
         account: Option<&Account>,
     ) -> Result<Response, String> {
         let mut request = json!({
-            "apiVersion": provider.api_version,
+            "apiVersion": API_VERSION,
             "kind": "CredentialProviderRequest",
             "image": image,
         });
@@ -669,10 +657,10 @@ impl Providers {
         if response.kind != "CredentialProviderResponse" {
             return Err(format!("answered with a {:?}", response.kind));
         }
-        if response.api_version != provider.api_version {
+        if response.api_version != API_VERSION {
             return Err(format!(
-                "answered in {:?}, asked in {:?}",
-                response.api_version, provider.api_version
+                "answered in {:?}, asked in {API_VERSION:?}",
+                response.api_version
             ));
         }
         Ok(response)
@@ -807,7 +795,7 @@ providers:
 - name: second
   matchImages: [registry.test]
   defaultCacheDuration: "0"
-  apiVersion: credentialprovider.kubelet.k8s.io/v1beta1
+  apiVersion: credentialprovider.kubelet.k8s.io/v1
 "#;
 
     #[test]
@@ -903,7 +891,15 @@ providers:
         let broken = |from: &str, to: &str| parse(CONFIG.replace(from, to).as_bytes()).unwrap_err();
         assert!(broken("name: first", "name: a/b").contains("providers.name"));
         assert!(broken("defaultCacheDuration: 10m", "").contains("defaultCacheDuration"));
-        assert!(broken("kubelet.k8s.io/v1beta1", "kubelet.k8s.io/v2").contains("apiVersion"));
+        for version in ["v2", "v1beta1", "v1alpha1"] {
+            let error = broken("kubelet.k8s.io/v1", &format!("kubelet.k8s.io/{version}"));
+            assert!(error.contains(&format!("must be {API_VERSION}")), "{error}");
+            let error = broken("config.k8s.io/v1", &format!("config.k8s.io/{version}"));
+            assert!(
+                error.contains(&format!("not a {CONFIG_KIND} of {CONFIG_API_VERSION}")),
+                "{error}"
+            );
+        }
         assert!(broken("[registry.test]", "[]").contains("matchImages"));
         assert!(broken("[registry.test]", "['https://registry.test']").contains("matchImages"));
         assert!(broken("kind: CredentialProviderConfig", "kind: Other").contains("not a"));
@@ -1014,7 +1010,7 @@ providers:
         scratch.program(
             "second",
             &response(
-                "v1beta1",
+                "v1",
                 "Image",
                 r#", "cacheDuration": "5m""#,
                 r#"{"registry.test": {"username": "two", "password": "p2"}}"#,
@@ -1108,7 +1104,7 @@ providers:
         scratch.program(
             "second",
             &response(
-                "v1beta1",
+                "v1",
                 "Global",
                 "",
                 r#"{"registry.test": {"username": "u", "password": "p"}}"#,
@@ -1126,7 +1122,7 @@ providers:
     async fn token_providers_need_the_pods_service_account() {
         let scratch = Scratch::new("token");
         scratch.program("first", &response("v1", "Registry", "", "{}"));
-        scratch.program("second", &response("v1beta1", "Registry", "", "{}"));
+        scratch.program("second", &response("v1", "Registry", "", "{}"));
         let token = "  tokenAttributes:\n    serviceAccountTokenAudience: registry\n    \
                      cacheType: ServiceAccount\n    requireServiceAccount: true\n";
         let providers = scratch.providers(&CONFIG.replace("  args: [--flag]\n", token));

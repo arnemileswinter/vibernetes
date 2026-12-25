@@ -6,6 +6,17 @@ use v8s_api::meta::validation::{
 };
 use v8s_api::status::field::{Error, ErrorList, Path};
 
+/// Whether the signer is one of those Kubernetes itself defines.
+pub(super) fn is_kubernetes_signer(signer: &str) -> bool {
+    let host = signer.split('/').next().unwrap_or_default();
+    host == "kubernetes.io" || host.ends_with(".kubernetes.io")
+}
+
+/// The signer a ClusterTrustBundle name implies, if it has the prefixed form.
+pub(super) fn signer_of_trust_bundle_name(name: &str) -> Option<String> {
+    name.rfind(':').map(|at| name[..at].replace(':', "/"))
+}
+
 pub(super) fn validate(path: &Path, signer: &str) -> ErrorList {
     let mut errors = ErrorList::new();
     if signer.is_empty() {

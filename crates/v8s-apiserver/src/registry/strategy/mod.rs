@@ -19,6 +19,9 @@ mod limitrange;
 mod namespace;
 mod networkpolicy;
 mod node;
+mod persistentvolume;
+mod persistentvolumeclaim;
+mod podspec;
 mod priorityclass;
 mod resourcequota;
 mod resources;
@@ -156,6 +159,33 @@ pub struct CustomColumn {
     pub format: String,
     pub description: String,
     pub priority: i32,
+}
+
+/// A duration the way table cells show it: the two most significant units, `3d4h`.
+#[must_use]
+pub fn human_duration(seconds: i64) -> String {
+    let pair = |major: i64, major_unit: &str, minor: i64, minor_unit: &str| {
+        if minor == 0 {
+            format!("{major}{major_unit}")
+        } else {
+            format!("{major}{major_unit}{minor}{minor_unit}")
+        }
+    };
+    let (minutes, hours) = (seconds / 60, seconds / 3600);
+    let (days, years) = (hours / 24, hours / 24 / 365);
+    match seconds {
+        ..-1 => "<invalid>".to_owned(),
+        -1 => "0s".to_owned(),
+        0..120 => format!("{seconds}s"),
+        _ if minutes < 10 => pair(minutes, "m", seconds % 60, "s"),
+        _ if minutes < 180 => format!("{minutes}m"),
+        _ if hours < 8 => pair(hours, "h", minutes % 60, "m"),
+        _ if hours < 48 => format!("{hours}h"),
+        _ if hours < 192 => pair(days, "d", hours % 24, "h"),
+        _ if hours < 17520 => format!("{days}d"),
+        _ if hours < 70080 => pair(years, "y", days % 365, "d"),
+        _ => format!("{years}y"),
+    }
 }
 
 pub trait Strategy: Send + Sync + 'static {
@@ -353,6 +383,8 @@ pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy
         ("", "limitranges") => &limitrange::LimitRange,
         ("", "namespaces") => &namespace::Namespace,
         ("", "nodes") => &node::Node,
+        ("", "persistentvolumeclaims") => &persistentvolumeclaim::PersistentVolumeClaim,
+        ("", "persistentvolumes") => &persistentvolume::PersistentVolume,
         ("", "resourcequotas") => &resourcequota::ResourceQuota,
         ("", "secrets") => &secret::Secret,
         ("", "serviceaccounts") => &serviceaccount::ServiceAccount,

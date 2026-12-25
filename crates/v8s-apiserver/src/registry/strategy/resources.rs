@@ -1,8 +1,6 @@
 //! Resource names and quantities: which names are valid where, and the rules for
 //! `ResourceList` and `ResourceRequirements` values.
 
-#![allow(dead_code, reason = "shared by strategies that are still landing")]
-
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
@@ -116,7 +114,7 @@ fn is_pod_level(name: &str) -> bool {
     name == CPU || name == MEMORY || is_huge_page(name)
 }
 
-fn is_limit_only(name: &str) -> bool {
+pub(super) fn is_limit_only(name: &str) -> bool {
     name == SWAP || name == PID
 }
 
@@ -182,6 +180,7 @@ fn validate_pod_level_name(name: &str, path: &Path, options: RequirementOptions)
     errors
 }
 
+#[cfg_attr(not(test), expect(dead_code, reason = "for ResourceQuota"))]
 pub(super) fn validate_quota_name(name: &str, path: &Path) -> ErrorList {
     let mut errors = validate_name(name, path);
     if !name.contains('/') && !is_standard_quota(name) {
@@ -218,7 +217,7 @@ pub(super) fn validate_quantity_value(name: &str, quantity: &Quantity, path: &Pa
     errors
 }
 
-fn huge_page_value_error(name: &str, quantity: &Quantity) -> Option<String> {
+pub(super) fn huge_page_value_error(name: &str, quantity: &Quantity) -> Option<String> {
     let divisible = name
         .strip_prefix(HUGE_PAGES_PREFIX)
         .and_then(|size| size.parse::<Quantity>().ok())

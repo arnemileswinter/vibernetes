@@ -1,7 +1,5 @@
 //! Reading and defaulting fields of the dynamic value. Absent and `null` are the same.
 
-#![allow(dead_code, reason = "shared by strategies that are still landing")]
-
 use std::sync::LazyLock;
 
 use v8s_api::value::{Map, Value};
@@ -122,5 +120,98 @@ pub(super) fn set(object: &mut Value, key: &str, value: impl Into<Value>) {
 pub(super) fn remove(object: &mut Value, key: &str) {
     if let Some(fields) = object.as_object_mut() {
         fields.remove(key);
+    }
+}
+
+/// Whether two optional values mean the same to the API: an absent value equals an empty
+/// list or map, and quantities are compared by amount, not by spelling.
+pub(super) fn semantic_eq(a: Option<&Value>, b: Option<&Value>) -> bool {
+    semantic_eq_as(a, b, Reading::Plain)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Reading {
+    Plain,
+    /// A map from resource name to quantity.
+    QuantityMap,
+    Quantity,
+}
+
+fn is_empty(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(items)) => items.is_empty(),
+        Some(Value::Object(fields)) => fields.is_empty(),
+        Some(_) => false,
+    }
+}
+
+const QUANTITY_MAPS: [&str; 4] = ["limits", "requests", "overhead", "capacity"];
+const QUANTITY_FIELDS: [&str; 2] = ["sizeLimit", "divisor"];
+
+fn semantic_eq_as(a: Option<&Value>, b: Option<&Value>, reading: Reading) -> bool {
+    match (a, b) {
+        (Some(Value::Object(a)), Some(Value::Object(b))) => a
+            .keys()
+            .chain(b.keys().filter(|key| !a.contains_key(*key)))
+            .all(|key| {
+                let child = match key.as_str() {
+                    _ if reading == Reading::QuantityMap => Reading::Quantity,
+                    key if QUANTITY_MAPS.contains(&key) => Reading::QuantityMap,
+                    key if QUANTITY_FIELDS.contains(&key) => Reading::Quantity,
+                    _ => Reading::Plain,
+                };
+                semantic_eq_as(a.get(key), b.get(key), child)
+            }),
+        (Some(Value::Array(a)), Some(Value::Array(b))) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| semantic_eq_as(Some(a), Some(b), Reading::Plain))
+        }
+        (Some(a), Some(b)) if reading == Reading::Quantity => {
+            match (super::resources::quantity(a), super::resources::quantity(b)) {
+                (Some(a), Some(b)) => a == b,
+                _ => a == b,
+            }
+        }
+        (Some(a), Some(b)) if a == b => true,
+        _ => is_empty(a) && is_empty(b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn semantic_equality() {
+        let eq = |a: Value, b: Value| semantic_eq(Some(&a), Some(&b));
+        assert!(eq(json!({"a": []}), json!({})));
+        assert!(eq(json!({"a": {}}), json!({"a": null})));
+        assert!(eq(
+            json!({"resources": {"limits": {"cpu": "1", "memory": "1Gi"}}}),
+            json!({"resources": {"limits": {"cpu": "1000m", "memory": "1024Mi"}}})
+        ));
+        assert!(eq(json!({"sizeLimit": "1Ki"}), json!({"sizeLimit": 1024})));
+        assert!(!eq(json!({"image": "1"}), json!({"image": "1000m"})));
+        assert!(!eq(json!({"a": [1, 2]}), json!({"a": [2, 1]})));
+        assert!(!eq(json!({"a": "x"}), json!({})));
+        assert!(semantic_eq(None, Some(&json!([]))));
+    }
+
+    #[test]
+    fn defaulting_respects_what_is_set() {
+        let mut object = json!({"a": "", "b": 0, "c": null});
+        default_to(&mut object, "a", "x");
+        default_to(&mut object, "b", 5);
+        default_to(&mut object, "c", true);
+        default_to(&mut object, "d", "y");
+        assert_eq!(object, json!({"a": "x", "b": 0, "c": true, "d": "y"}));
+        assert!(child_mut(&mut object, "e").is_some());
+        assert!(child_mut(&mut object, "a").is_none());
+        assert_eq!(at(&object, "e"), Some(&json!({})));
     }
 }

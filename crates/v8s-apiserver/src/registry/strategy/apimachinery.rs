@@ -1,14 +1,13 @@
 //! Checks that are not specific to one API group: names, label and annotation maps,
 //! numbers, ports, IP addresses and CIDRs, label selectors.
 
-#![allow(dead_code, reason = "shared by strategies that are still landing")]
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use v8s_api::meta::validation::{
     is_dns1035_label, is_dns1123_label, is_dns1123_subdomain, is_label_value, is_qualified_name,
 };
 use v8s_api::selector::LabelSelector;
+use v8s_api::selector::labels::label_selector_as_selector;
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::Value;
 
@@ -32,6 +31,7 @@ pub(super) fn dns1123_subdomain(value: &str, path: &Path) -> ErrorList {
     invalid_each(value, path, is_dns1123_subdomain(value))
 }
 
+#[expect(dead_code, reason = "for Service names")]
 pub(super) fn dns1035_label(value: &str, path: &Path) -> ErrorList {
     invalid_each(value, path, is_dns1035_label(value))
 }
@@ -177,49 +177,6 @@ pub(super) fn is_http_header_name(value: &str) -> Vec<String> {
     )]
 }
 
-pub(super) fn is_c_identifier(value: &str) -> Vec<String> {
-    let first = |b: u8| b.is_ascii_alphabetic() || b == b'_';
-    let ok = value.bytes().next().is_some_and(first)
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if ok {
-        return Vec::new();
-    }
-    vec![regex_error(
-        "a valid C identifier must start with alphabetic character or '_', followed by a string \
-         of alphanumeric characters or '_'",
-        "[A-Za-z_][A-Za-z0-9_]*",
-        &["my_name", "MY_NAME", "MyName"],
-    )]
-}
-
-fn chdir_prefix_errors(value: &str) -> Vec<String> {
-    match value {
-        "." => vec!["must not be '.'".to_owned()],
-        ".." => vec!["must not be '..'".to_owned()],
-        _ if value.starts_with("..") => vec!["must not start with '..'".to_owned()],
-        _ => Vec::new(),
-    }
-}
-
-pub(super) fn is_env_var_name(value: &str) -> Vec<String> {
-    let charset = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_');
-    let ok =
-        value.bytes().next().is_some_and(|b| !b.is_ascii_digit()) && value.bytes().all(charset);
-    let mut errors = Vec::new();
-    if !ok {
-        errors.push(regex_error(
-            "a valid environment variable name must consist of alphabetic characters, digits, \
-             '_', '-', or '.', and must not start with a digit",
-            "[-._a-zA-Z][-._a-zA-Z0-9]*",
-            &["my.env-name", "MY_ENV.NAME", "MyEnvName1"],
-        ));
-    }
-    errors.extend(chdir_prefix_errors(value));
-    errors
-}
-
 pub(super) fn is_relaxed_env_var_name(value: &str) -> Vec<String> {
     let mut errors = Vec::new();
     if value.is_empty() {
@@ -309,6 +266,7 @@ fn parse_ip(path: &Path, value: &str, strict: bool) -> Result<IpAddr, ErrorList>
 }
 
 /// An IP address in canonical form.
+#[cfg_attr(not(test), expect(dead_code, reason = "for Service and its addresses"))]
 pub(super) fn ip(path: &Path, value: &str) -> ErrorList {
     match parse_ip(path, value, true) {
         Err(errors) => errors,
@@ -419,6 +377,7 @@ fn parse_cidr(path: &Path, value: &str, strict: bool) -> Result<Cidr, ErrorList>
 }
 
 /// A CIDR in canonical form.
+#[cfg_attr(not(test), expect(dead_code, reason = "for Service and its addresses"))]
 pub(super) fn cidr(path: &Path, value: &str) -> ErrorList {
     match parse_cidr(path, value, true) {
         Err(errors) => errors,
@@ -452,6 +411,135 @@ pub(super) fn label_selector(
     parse_label_selector(selector)
         .map(|s| s.validate(path, allow_invalid_label_values))
         .unwrap_or_default()
+}
+
+/// An `IntOrString` that is a non-negative integer or a percentage.
+pub(super) fn positive_int_or_percent(value: &Value, path: &Path) -> ErrorList {
+    match value {
+        Value::String(text) => invalid_each(text, path, is_valid_percent(text)),
+        Value::Number(number) => nonnegative(number.as_i64().unwrap_or(0), path),
+        _ => Error::invalid(path, value, "must be an integer or percentage (e.g '5%%')").into(),
+    }
+}
+
+/// The number in a valid percentage `IntOrString`.
+pub(super) fn percent_value(value: &Value) -> Option<i64> {
+    let text = value.as_str()?;
+    if !is_valid_percent(text).is_empty() {
+        return None;
+    }
+    Some(text.trim_end_matches('%').parse().unwrap_or(i64::MAX))
+}
+
+pub(super) fn not_more_than_100_percent(value: &Value, path: &Path) -> ErrorList {
+    match percent_value(value) {
+        Some(percent) if percent > 100 => {
+            Error::invalid(path, value, "must not be greater than 100%").into()
+        }
+        _ => ErrorList::new(),
+    }
+}
+
+fn is_condition_reason(reason: &str) -> bool {
+    let bytes = reason.as_bytes();
+    let inner = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b',' | b':');
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.iter().all(inner)
+        && bytes
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+/// A list of `metav1.Condition`: types unique, every condition well-formed.
+pub(super) fn conditions(conditions: &[Value], path: &Path) -> ErrorList {
+    const STATUSES: [&str; 3] = ["False", "True", "Unknown"];
+    let text = |condition: &'_ Value, key: &str| -> String {
+        condition
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut errors = ErrorList::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, condition) in conditions.iter().enumerate() {
+        let at = path.index(i);
+        let kind = text(condition, "type");
+        if !seen.insert(kind.clone()) {
+            errors.push(Error::duplicate(&at, kind.as_str()));
+        }
+        if kind.is_empty() {
+            errors.push(Error::required(&at.child("type"), "is required"));
+        } else {
+            errors.append(qualified_name(&kind, &at.child("type")));
+        }
+        let status = text(condition, "status");
+        if status.is_empty() {
+            errors.push(Error::required(&at.child("status"), ""));
+        } else if !STATUSES.contains(&status.as_str()) {
+            errors.push(Error::not_supported(
+                &at.child("status"),
+                status.as_str(),
+                &STATUSES,
+            ));
+        }
+        let observed = condition
+            .get("observedGeneration")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if observed < 0 {
+            errors.push(Error::invalid(
+                &at.child("observedGeneration"),
+                observed,
+                "must be greater than or equal to zero",
+            ));
+        }
+        if text(condition, "lastTransitionTime").is_empty() {
+            errors.push(Error::required(&at.child("lastTransitionTime"), ""));
+        }
+        let reason = text(condition, "reason");
+        if reason.is_empty() {
+            errors.push(Error::required(&at.child("reason"), ""));
+        } else {
+            if !is_condition_reason(&reason) {
+                errors.push(Error::invalid(
+                    &at.child("reason"),
+                    reason.as_str(),
+                    regex_error(
+                        "a condition reason must start with alphabetic character, optionally \
+                         followed by a string of alphanumeric characters or '_,:', and must end \
+                         with an alphanumeric character or '_'",
+                        "[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?",
+                        &[
+                            "my_name",
+                            "MY_NAME",
+                            "MyName",
+                            "ReasonA,ReasonB",
+                            "ReasonA:ReasonB",
+                        ],
+                    ),
+                ));
+            }
+            if reason.len() > 1024 {
+                errors.push(Error::too_long(&at.child("reason"), 1024));
+            }
+        }
+        if text(condition, "message").len() > 32 * 1024 {
+            errors.push(Error::too_long(&at.child("message"), 32 * 1024));
+        }
+    }
+    errors
+}
+
+/// A `LabelSelector` the way table cells show it.
+pub(super) fn format_label_selector(selector: Option<&Value>) -> String {
+    match label_selector_as_selector(parse_label_selector(selector).as_ref()) {
+        Ok(selector) => match selector.to_string() {
+            text if text.is_empty() => "<none>".to_owned(),
+            text => text,
+        },
+        Err(_) => "<error>".to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -549,14 +637,9 @@ mod tests {
 
     #[test]
     fn names_of_other_kinds() {
-        assert!(is_env_var_name("MY_ENV.NAME-1").is_empty());
-        assert_eq!(is_env_var_name("1abc").len(), 1);
-        assert_eq!(is_env_var_name("..x").len(), 1);
         assert!(is_relaxed_env_var_name("a b#").is_empty());
         assert_eq!(is_relaxed_env_var_name("a=b").len(), 1);
         assert_eq!(is_relaxed_env_var_name("").len(), 1);
-        assert!(is_c_identifier("_a1").is_empty());
-        assert_eq!(is_c_identifier("1a").len(), 1);
         assert!(is_http_header_name("X-Header").is_empty());
         assert_eq!(is_http_header_name("X_Header").len(), 1);
         assert!(is_valid_percent("10%").is_empty());

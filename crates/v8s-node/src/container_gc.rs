@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::Config;
-use crate::cri::{Runtime, v1};
+use crate::cri::{Runtime, RuntimeError, v1};
+use crate::events::{EventRecorder, WARNING, node_reference};
 use crate::pod::directory::PodDirectory;
 use crate::pod::runtime_pod::{POD_NAME_LABEL, POD_NAMESPACE_LABEL, POD_UID_LABEL};
 
@@ -35,17 +36,26 @@ fn remove_log(log: &Path) {
 pub(crate) struct ContainerGc<R> {
     runtime: Arc<R>,
     pods: Arc<PodDirectory>,
+    events: EventRecorder,
+    node_name: String,
     pod_logs_dir: PathBuf,
     max_per_container: Option<usize>,
     max_total: Option<usize>,
 }
 
 impl<R: Runtime> ContainerGc<R> {
-    pub(crate) fn new(runtime: Arc<R>, pods: Arc<PodDirectory>, config: &Config) -> Self {
+    pub(crate) fn new(
+        runtime: Arc<R>,
+        pods: Arc<PodDirectory>,
+        events: EventRecorder,
+        config: &Config,
+    ) -> Self {
         let bound = |limit: Option<u32>| limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
         Self {
             runtime,
             pods,
+            events,
+            node_name: config.node_name.clone(),
             pod_logs_dir: config.pod_logs_dir.clone(),
             max_per_container: bound(config.max_dead_containers_per_container),
             max_total: bound(config.max_dead_containers),
@@ -172,25 +182,31 @@ impl<R: Runtime> ContainerGc<R> {
 
     /// One pass over the runtime. With `finished_too`, pods that have finished lose their
     /// last containers and sandboxes as well; that is how disk space is won back.
-    pub(crate) async fn collect(&self, finished_too: bool) {
-        let Ok(containers) = self.runtime.list_containers(None).await else {
-            return;
-        };
+    ///
+    /// # Errors
+    /// When the runtime does not tell what it holds.
+    pub(crate) async fn collect(&self, finished_too: bool) -> Result<(), RuntimeError> {
+        let containers = self.runtime.list_containers(None).await?;
         self.collect_containers(&containers, finished_too).await;
-        let (Ok(containers), Ok(sandboxes)) = (
-            self.runtime.list_containers(None).await,
-            self.runtime.list_pod_sandbox(None).await,
-        ) else {
-            return;
-        };
+        let containers = self.runtime.list_containers(None).await?;
+        let sandboxes = self.runtime.list_pod_sandbox(None).await?;
         self.collect_sandboxes(sandboxes, &containers, finished_too)
             .await;
+        Ok(())
     }
 
     pub(crate) async fn run(self: Arc<Self>) {
         loop {
             tokio::time::sleep(PERIOD).await;
-            self.collect(false).await;
+            if let Err(error) = self.collect(false).await {
+                tracing::warn!(%error, "container garbage collection failed");
+                self.events.record(
+                    &node_reference(&self.node_name),
+                    WARNING,
+                    "ContainerGCFailed",
+                    error.to_string(),
+                );
+            }
         }
     }
 }

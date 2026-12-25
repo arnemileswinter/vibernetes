@@ -349,7 +349,9 @@ impl<R: Runtime> EvictionManager<R> {
         if !reclaimable {
             return false;
         }
-        self.container_gc.collect(true).await;
+        if let Err(error) = self.container_gc.collect(true).await {
+            tracing::warn!(%error, "removing finished containers failed");
+        }
         if let Err(error) = self.image_gc.delete_unused().await {
             tracing::warn!(%error, "removing unused images failed");
         }

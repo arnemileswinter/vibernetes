@@ -81,7 +81,12 @@ fn fixture(name: &str, eviction: EvictionConfig) -> Fixture {
         events.clone(),
         &config,
     ));
-    let container_gc = Arc::new(ContainerGc::new(runtime.clone(), pods.clone(), &config));
+    let container_gc = Arc::new(ContainerGc::new(
+        runtime.clone(),
+        pods.clone(),
+        events.clone(),
+        &config,
+    ));
     let manager = EvictionManager::new(
         config.eviction.clone(),
         "n1",

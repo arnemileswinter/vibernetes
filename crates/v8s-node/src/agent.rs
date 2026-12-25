@@ -329,6 +329,7 @@ impl<R: Runtime> Agent<R> {
         let container_gc = Arc::new(ContainerGc::new(
             self.runtime.clone(),
             directory.clone(),
+            events.clone(),
             &self.config,
         ));
         let log_rotator = LogRotator::new(self.runtime.clone(), self.clock, &self.config);

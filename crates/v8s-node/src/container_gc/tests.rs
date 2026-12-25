@@ -1,37 +1,55 @@
 use std::net::IpAddr;
 
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Event, Pod};
 use serde_json::json;
 use tokio::sync::Notify;
+use v8s_api::client::fake::FakeClient;
+use v8s_api::client::{Client, ListOptions};
+use v8s_api::ident::ResourceScope;
 
 use super::*;
 use crate::Clock;
+use crate::api::EVENTS;
+use crate::cri::ErrorKind;
 use crate::cri::fake::FakeRuntime;
 
 struct Fixture {
     runtime: Arc<FakeRuntime>,
     pods: Arc<PodDirectory>,
+    client: Arc<FakeClient>,
+    events: EventRecorder,
     config: Config,
 }
 
 fn fixture() -> Fixture {
-    let runtime = FakeRuntime::new(Clock::starting_at(1_000));
+    let clock = Clock::starting_at(1_000);
+    let runtime = FakeRuntime::new(clock);
     runtime.add_local_image("busybox:1");
     let ip: IpAddr = "192.168.1.7".parse().unwrap();
     let mut config = Config::new("n1", vec![ip]);
     config.pod_logs_dir = PathBuf::from("/nonexistent/logs");
     let pods = Arc::new(PodDirectory::default());
     pods.mark_synced();
+    let client = Arc::new(FakeClient::new());
+    let (events, task) = EventRecorder::new(client.clone(), clock, "n1");
+    tokio::spawn(task);
     Fixture {
         runtime,
         pods,
+        client,
+        events,
         config,
     }
 }
 
 impl Fixture {
     fn gc(&self) -> ContainerGc<FakeRuntime> {
-        ContainerGc::new(self.runtime.clone(), self.pods.clone(), &self.config)
+        ContainerGc::new(
+            self.runtime.clone(),
+            self.pods.clone(),
+            self.events.clone(),
+            &self.config,
+        )
     }
 
     fn know(&self, uid: &str, phase: &str) {
@@ -146,13 +164,13 @@ async fn live_pods_keep_the_newest_dead_instance_of_each_container() {
     let running = f.container("u1", &sandbox, "a", 3, true).await;
     let other = f.container("u1", &sandbox, "b", 0, false).await;
 
-    f.gc().collect(false).await;
+    f.gc().collect(false).await.unwrap();
     assert_eq!(
         f.container_ids().await,
         sorted(vec![newest_dead.clone(), running.clone(), other.clone()])
     );
     // Reclaiming disk space does not touch a pod that still runs either.
-    f.gc().collect(true).await;
+    f.gc().collect(true).await.unwrap();
     assert_eq!(
         f.container_ids().await,
         sorted(vec![newest_dead, running, other])
@@ -171,11 +189,11 @@ async fn gone_pods_lose_everything_and_finished_ones_on_demand() {
     f.container("gone", &gone, "a", 0, false).await;
     f.runtime.stop_pod_sandbox(&gone.0).await.unwrap();
 
-    f.gc().collect(false).await;
+    f.gc().collect(false).await.unwrap();
     assert_eq!(f.container_ids().await, vec![last]);
     assert_eq!(f.sandbox_ids().await, vec![done.0.clone()]);
 
-    f.gc().collect(true).await;
+    f.gc().collect(true).await.unwrap();
     assert!(f.container_ids().await.is_empty());
     assert!(f.sandbox_ids().await.is_empty());
 }
@@ -184,11 +202,11 @@ async fn gone_pods_lose_everything_and_finished_ones_on_demand() {
 async fn nothing_is_judged_gone_before_the_pods_are_listed() {
     let f = fixture();
     let pods = Arc::new(PodDirectory::default());
-    let gc = ContainerGc::new(f.runtime.clone(), pods, &f.config);
+    let gc = ContainerGc::new(f.runtime.clone(), pods, f.events.clone(), &f.config);
     let sandbox = f.sandbox("u1", 0).await;
     let dead = f.container("u1", &sandbox, "a", 0, false).await;
     f.runtime.stop_pod_sandbox(&sandbox.0).await.unwrap();
-    gc.collect(true).await;
+    gc.collect(true).await.unwrap();
     assert_eq!(f.container_ids().await, vec![dead]);
     assert_eq!(f.sandbox_ids().await, vec![sandbox.0]);
 }
@@ -201,7 +219,7 @@ async fn old_sandboxes_of_a_live_pod_go_once_they_are_empty() {
     f.runtime.stop_pod_sandbox(&first.0).await.unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
     let second = f.sandbox("u1", 1).await;
-    f.gc().collect(false).await;
+    f.gc().collect(false).await.unwrap();
     assert_eq!(f.sandbox_ids().await, vec![second.0]);
 }
 
@@ -218,7 +236,7 @@ async fn the_node_wide_bound_takes_the_oldest_first() {
     let b1 = f.container("u1", &sandbox, "b", 1, false).await;
     let _c0 = f.container("u1", &sandbox, "c", 0, false).await;
     let c1 = f.container("u1", &sandbox, "c", 1, false).await;
-    f.gc().collect(false).await;
+    f.gc().collect(false).await.unwrap();
     // Six dead, three allowed: one per container, the newest.
     assert_eq!(f.container_ids().await, sorted(vec![a1, b1, c1]));
 }
@@ -237,11 +255,36 @@ async fn logs_go_with_their_container() {
     let gone = f.sandbox("gone", 0).await;
     f.container("gone", &gone, "a", 0, false).await;
 
-    f.gc().collect(false).await;
+    f.gc().collect(false).await.unwrap();
     let left: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(left, ["10.log"]);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pass_the_runtime_does_not_answer_is_told() {
+    let f = fixture();
+    f.runtime.fail_next(
+        "ListContainers",
+        RuntimeError::new(ErrorKind::Unavailable, "gone"),
+    );
+    let gc = tokio::spawn(Arc::new(f.gc()).run());
+    tokio::time::sleep(PERIOD * 3).await;
+    gc.abort();
+    let scope = ResourceScope::all(EVENTS);
+    let events = f.client.list(&scope, &ListOptions::default()).await;
+    let events: Vec<Event> = events
+        .unwrap()
+        .items
+        .iter()
+        .map(|event| event.decode().unwrap())
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].reason.as_deref(), Some("ContainerGCFailed"));
+    assert_eq!(events[0].type_.as_deref(), Some("Warning"));
+    assert_eq!(events[0].count, Some(1));
+    assert!(events[0].message.as_ref().unwrap().contains("gone"));
 }

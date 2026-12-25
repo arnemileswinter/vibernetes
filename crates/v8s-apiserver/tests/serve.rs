@@ -29,6 +29,8 @@ use v8s_crypto::alg::KeyType;
 struct Echo {
     requests: AtomicUsize,
     release: Notify,
+    /// Writes whose request was read to its end.
+    read: AtomicUsize,
     /// Writes that went on after their client was answered, and those that ended.
     outlived: AtomicUsize,
     finished: AtomicUsize,
@@ -76,6 +78,8 @@ impl Handler for Echo {
             // A write whose store does not answer until it is released.
             "/write" | "/write/patient" => {
                 let answered = request.extensions().get::<Answered>().cloned().unwrap();
+                read_body(request.into_body(), 16).await.unwrap();
+                self.read.fetch_add(1, Ordering::SeqCst);
                 tokio::select! {
                     () = self.release.notified() => {}
                     () = answered.wait() => {
@@ -154,6 +158,7 @@ async fn start(limits: Limits) -> Server {
     let handler = Arc::new(Echo {
         requests: AtomicUsize::new(0),
         release: Notify::new(),
+        read: AtomicUsize::new(0),
         outlived: AtomicUsize::new(0),
         finished: AtomicUsize::new(0),
     });
@@ -379,6 +384,108 @@ async fn a_write_that_outlasts_its_deadline_is_answered_and_goes_on() {
     stream.write_all(request.as_bytes()).await.unwrap();
     stream.flush().await.unwrap();
     assert!(reaches(&server.handler.requests, begun + 1).await);
+    drop(stream);
+    assert!(reaches(&server.handler.outlived, 2).await);
+    server.handler.release.notify_one();
+    assert!(reaches(&server.handler.finished, 2).await);
+}
+
+/// The way a client leaves while its write is under way.
+#[derive(Debug, Clone, Copy)]
+enum Leaves {
+    /// Ends the TLS session, then the connection.
+    Politely,
+    /// Only ends the connection.
+    Abruptly,
+}
+
+#[tokio::test]
+async fn a_write_is_told_when_its_http1_client_leaves_after_the_whole_request() {
+    let server = start(Limits::default()).await;
+    let config = client_config(&server.pki, None, &["http/1.1"]);
+    for (told, leaves) in [Leaves::Politely, Leaves::Abruptly].into_iter().enumerate() {
+        let mut stream = connect(server.addr, config.clone()).await.unwrap();
+        let request = "POST /write/patient HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbody";
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        assert!(reaches(&server.handler.read, told + 1).await);
+        // As long as the client is there the write is not told anything.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(server.handler.outlived.load(Ordering::SeqCst), told);
+        match leaves {
+            Leaves::Politely => stream.shutdown().await.unwrap(),
+            Leaves::Abruptly => drop(stream),
+        }
+        assert!(
+            reaches(&server.handler.outlived, told + 1).await,
+            "{leaves:?}"
+        );
+        server.handler.release.notify_one();
+        assert!(reaches(&server.handler.finished, told + 1).await);
+    }
+}
+
+/// Everything an HTTP/2 client sends to post `body` to `path` on a new connection.
+fn http2_post(path: &str, body: &[u8]) -> Vec<u8> {
+    fn frame(kind: u8, flags: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
+        let length = u8::try_from(payload.len()).unwrap();
+        let mut frame = vec![0, 0, length, kind, flags, 0, 0, 0, stream];
+        frame.extend_from_slice(payload);
+        frame
+    }
+    const SETTINGS: u8 = 4;
+    const HEADERS: u8 = 1;
+    const DATA: u8 = 0;
+    const END_STREAM: u8 = 1;
+    const END_HEADERS: u8 = 4;
+    // `:method: POST` and `:scheme: https` by their index, then the name by its index
+    // and the value as it is.
+    let mut fields = vec![0x83, 0x87];
+    for (name, value) in [(1, "localhost"), (4, path)] {
+        fields.extend([name, u8::try_from(value.len()).unwrap()]);
+        fields.extend_from_slice(value.as_bytes());
+    }
+    let mut request = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    request.extend(frame(SETTINGS, 0, 0, &[]));
+    request.extend(frame(HEADERS, END_HEADERS, 1, &fields));
+    request.extend(frame(DATA, END_STREAM, 1, body));
+    request
+}
+
+#[tokio::test]
+async fn a_write_is_told_when_its_http2_client_leaves_after_the_whole_request() {
+    let server = start(Limits::default()).await;
+    let stream = connect(server.addr, client_config(&server.pki, None, &["h2"]))
+        .await
+        .unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+    let connection = tokio::spawn(connection);
+
+    // A request that is given up resets its stream; the connection stays.
+    let request = Request::post("https://localhost/write/patient")
+        .body(Full::new(Bytes::from_static(b"body")))
+        .unwrap();
+    let request = tokio::spawn(sender.send_request(request));
+    assert!(reaches(&server.handler.read, 1).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(server.handler.outlived.load(Ordering::SeqCst), 0);
+    request.abort();
+    assert!(reaches(&server.handler.outlived, 1).await);
+    server.handler.release.notify_one();
+    assert!(reaches(&server.handler.finished, 1).await);
+    assert!(!connection.is_finished());
+
+    // A client that is gone takes its connection with it.
+    let mut stream = connect(server.addr, client_config(&server.pki, None, &["h2"]))
+        .await
+        .unwrap();
+    let request = http2_post("/write/patient", b"body");
+    stream.write_all(&request).await.unwrap();
+    stream.flush().await.unwrap();
+    assert!(reaches(&server.handler.read, 2).await);
     drop(stream);
     assert!(reaches(&server.handler.outlived, 2).await);
     server.handler.release.notify_one();

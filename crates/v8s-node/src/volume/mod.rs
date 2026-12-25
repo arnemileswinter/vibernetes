@@ -9,6 +9,7 @@ pub(crate) mod atomic_writer;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -513,11 +514,8 @@ impl VolumeManager {
                         .filter(|size| *size > 0);
                     sys::mount_tmpfs(&path, size).map_err(io_error("mounting tmpfs"))?;
                 }
-                std::fs::set_permissions(
-                    &path,
-                    std::os::unix::fs::PermissionsExt::from_mode(0o777),
-                )
-                .map_err(io_error("opening emptyDir to all users"))?;
+                std::fs::set_permissions(&path, PermissionsExt::from_mode(0o777))
+                    .map_err(io_error("opening emptyDir to all users"))?;
                 if let Some(gid) = fs_group {
                     sys::set_group_ownership(&path, gid, false)
                         .map_err(io_error("applying fsGroup"))?;
@@ -542,7 +540,7 @@ impl VolumeManager {
             if sys::is_root() {
                 sys::mount_tmpfs(&path, None).map_err(io_error("mounting tmpfs"))?;
             }
-            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755))
                 .map_err(io_error("setting volume directory mode"))?;
         }
         let set_group = |written: &Path| match fs_group {
@@ -665,7 +663,13 @@ fn bind_sub_path(volume: &Path, sub_path: &Path, target: &Path) -> Result<(), Vo
     if !sys::is_root() {
         return Err(VolumeError::SubPathUnprivileged);
     }
-    let opened = sys::open_beneath(volume, sub_path).map_err(io_error(format!(
+    // New directories on the way are as open as the volume itself.
+    let mode = std::fs::metadata(volume)
+        .map_err(io_error("reading the volume's mode"))?
+        .permissions()
+        .mode()
+        & 0o7777;
+    let opened = sys::open_beneath(volume, sub_path, mode).map_err(io_error(format!(
         "resolving sub path {} in its volume",
         sub_path.display()
     )))?;

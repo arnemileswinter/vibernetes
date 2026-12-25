@@ -120,9 +120,9 @@ fn open_in(root: &OwnedFd, path: &Path, flags: OFlags) -> io::Result<OwnedFd> {
 
 /// Opens `sub_path` below `root` such that no symbolic link, `..` or absolute component
 /// can lead out of `root`: the kernel resolves the whole path as if `root` were `/`.
-/// Missing directories are created. The descriptor stays valid for what it refers to
-/// even if the path is changed afterwards.
-pub(crate) fn open_beneath(root: &Path, sub_path: &Path) -> io::Result<OwnedFd> {
+/// Missing directories are created with `dir_mode`. The descriptor stays valid for what
+/// it refers to even if the path is changed afterwards.
+pub(crate) fn open_beneath(root: &Path, sub_path: &Path, dir_mode: u32) -> io::Result<OwnedFd> {
     let root: OwnedFd = std::fs::File::open(root)?.into();
     match open_in(&root, sub_path, OFlags::empty()) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -138,9 +138,21 @@ pub(crate) fn open_beneath(root: &Path, sub_path: &Path) -> io::Result<OwnedFd> 
         walked.push(name);
         if matches!(open_in(&root, &walked, OFlags::empty()), Err(e) if e.kind() == io::ErrorKind::NotFound)
         {
-            match rustix::fs::mkdirat(parent.as_fd(), name, Mode::from_raw_mode(0o750)) {
-                Err(rustix::io::Errno::EXIST) | Ok(()) => {}
+            match rustix::fs::mkdirat(parent.as_fd(), name, Mode::from_raw_mode(dir_mode)) {
+                Err(rustix::io::Errno::EXIST) => {}
                 Err(error) => return Err(error.into()),
+                Ok(()) => {
+                    // The mode again, past the umask, on the directory itself: a link
+                    // put in its place meanwhile is not followed.
+                    let made = rustix::fs::openat2(
+                        parent.as_fd(),
+                        name,
+                        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+                    )?;
+                    rustix::fs::fchmod(&made, Mode::from_raw_mode(dir_mode))?;
+                }
             }
         }
     }
@@ -212,7 +224,7 @@ mod tests {
             "new/nested/dir",
         ];
         for sub_path in cases {
-            match open_beneath(&volume, Path::new(sub_path)) {
+            match open_beneath(&volume, Path::new(sub_path), 0o2775) {
                 Ok(opened) => {
                     let resolved = target(&opened);
                     assert!(
@@ -225,17 +237,22 @@ mod tests {
             }
         }
         assert_eq!(
-            target(&open_beneath(&volume, Path::new("inside")).unwrap()),
+            target(&open_beneath(&volume, Path::new("inside"), 0o750).unwrap()),
             volume.join("data/inner")
         );
         assert_eq!(
-            target(&open_beneath(&volume, Path::new("rooted/inner")).unwrap()),
+            target(&open_beneath(&volume, Path::new("rooted/inner"), 0o750).unwrap()),
             volume.join("data/inner")
         );
         assert!(volume.join("new/nested/dir").is_dir());
+        let mode = std::fs::metadata(volume.join("new/nested"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o2775);
         assert!(!outside.join("nested").exists());
         // Creating below a link that points outside creates inside the volume instead.
-        let created = open_beneath(&volume, Path::new("escape-relative/made")).unwrap();
+        let created = open_beneath(&volume, Path::new("escape-relative/made"), 0o750).unwrap();
         assert!(target(&created).starts_with(&volume));
         assert!(!outside.join("made").exists());
         assert!(is_directory(&created).unwrap());

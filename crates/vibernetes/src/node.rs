@@ -10,7 +10,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{info, warn};
 use v8s_api::client::Client;
@@ -196,9 +195,7 @@ where
             }
         }
     };
-    let listener = TcpListener::bind(address)
-        .await
-        .map_err(|e| format!("node API on {address}: {e}"))?;
+    let listener = v8s_proxy::listen(address).map_err(|e| format!("node API on {address}: {e}"))?;
     info!(%address, "serving the node's API");
     let follow_trust = {
         let tls = tls.clone();

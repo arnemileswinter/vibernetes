@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls_pki_types::CertificateDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::UnixListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -599,7 +599,7 @@ impl Member {
         }
         let serving = peers.issue(identity.node, Usage::Server, &addresses, now)?;
         let dialling = peers.issue(identity.node, Usage::Client, &addresses, now)?;
-        let listener = TcpListener::bind(settings.listen).await.map_err(|e| {
+        let listener = v8s_proxy::listen(settings.listen).map_err(|e| {
             format!(
                 "cannot listen for the other servers on {} (--cluster-port): {e}",
                 settings.listen

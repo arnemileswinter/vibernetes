@@ -137,7 +137,7 @@ impl HealthChecks {
                     .store(check.local_endpoints, Ordering::Relaxed);
                 continue;
             }
-            let listener = match TcpListener::bind(SocketAddr::new(self.bind, check.port)).await {
+            let listener = match crate::listen::listen(SocketAddr::new(self.bind, check.port)) {
                 Ok(listener) => listener,
                 Err(error) => {
                     tracing::warn!(

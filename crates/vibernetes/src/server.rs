@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
 use v8s_api::ident::{GroupVersionResource, ResourceRef};
@@ -772,8 +771,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     )));
 
     let listen = SocketAddr::new(options.bind_address, options.secure_port);
-    let listener = TcpListener::bind(listen)
-        .await
+    let listener = v8s_proxy::listen(listen)
         .map_err(|e| format!("cannot listen on {listen} (--bind-address, --secure-port): {e}"))?;
     let address = SocketAddr::new(options.advertised(), options.secure_port);
     let issuer = format!("https://kubernetes.default.svc.{}", options.cluster_domain);

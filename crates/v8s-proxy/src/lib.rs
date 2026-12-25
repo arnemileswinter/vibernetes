@@ -9,6 +9,7 @@ mod cache;
 mod conntrack;
 mod endpoints;
 mod healthcheck;
+mod listen;
 mod metrics;
 mod nft;
 mod plan;
@@ -25,6 +26,7 @@ mod tests;
 mod trace;
 
 pub use self::conntrack::UdpFlows;
+pub use self::listen::listen;
 pub use self::proxy::{ConfigError, NodePortAddresses, ProxyConfig, Shutdown, run};
 pub use self::ruleset::{Cidr, TABLE};
 pub use self::status::{Health, Metrics, Status};

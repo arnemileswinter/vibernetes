@@ -490,6 +490,22 @@ impl Streaming {
                 location::service_proxy(objects, &info.namespace, &info.name, rotation)
             })?,
             ("nodes", "proxy") => {
+                // Through the node's API a session into a container opens with a GET
+                // too; it is a `create` here as it is on the pod.
+                if kubelet_session(&info.parts) {
+                    let attributes = Attributes {
+                        verb: "create",
+                        ..Attributes::new(user, info)
+                    };
+                    let authorization = authorizer.authorize(&attributes);
+                    if !authorization.is_allowed() {
+                        return Err(Status::forbidden(
+                            &GroupResource::new("", "nodes"),
+                            &info.name,
+                            forbidden_message(&attributes, &authorization.reason),
+                        ));
+                    }
+                }
                 let backend = location::node_proxy(&*self.objects, &info.name).await?;
                 self.proxy(parts, 5, |_| Ok(backend))?
             }
@@ -629,5 +645,36 @@ impl Streaming {
             },
             _ => Status::internal_error(refusal),
         })
+    }
+}
+
+/// Whether the path behind a node's `proxy` subresource (`[nodes, name, proxy, ...]`)
+/// starts a command in a container or opens streams into one.
+fn kubelet_session(parts: &[String]) -> bool {
+    let first = parts.iter().skip(3).find(|segment| !segment.is_empty());
+    first.is_some_and(|segment| {
+        ["exec", "attach", "portforward", "run", "cri"]
+            .iter()
+            .any(|session| segment.eq_ignore_ascii_case(session))
+    })
+}
+
+#[cfg(test)]
+mod kubelet_session_tests {
+    use super::kubelet_session;
+
+    #[test]
+    fn sessions_behind_the_node_proxy_are_recognised() {
+        let parts = |path: &str| -> Vec<String> {
+            let rest = path.split('/').map(str::to_owned);
+            ["nodes", "n", "proxy"].map(str::to_owned).into_iter().chain(rest).collect()
+        };
+        for path in ["exec/ns/pod/c", "attach/ns/pod/c", "portForward/ns/pod", "run/ns/pod/c"] {
+            assert!(kubelet_session(&parts(path)), "{path}");
+        }
+        assert!(kubelet_session(&parts("/exec/ns/pod/c")));
+        for path in ["pods", "metrics", "logs/exec", "stats/summary", ""] {
+            assert!(!kubelet_session(&parts(path)), "{path}");
+        }
     }
 }

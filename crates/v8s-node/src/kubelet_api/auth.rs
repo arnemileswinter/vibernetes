@@ -37,7 +37,19 @@ fn is_subpath(subpath: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-pub(crate) fn verb(method: &Method) -> &'static str {
+/// Whether `path` starts a command in a container or opens streams into one.
+fn opens_session(path: &str) -> bool {
+    ["/exec/", "/attach/", "/portForward/", "/run/"]
+        .iter()
+        .any(|session| is_subpath(path, session))
+}
+
+/// The verb a request is reviewed as. Opening a session into a container is a
+/// `create` whatever the method: a WebSocket client can only send GET.
+pub(crate) fn verb(method: &Method, path: &str) -> &'static str {
+    if opens_session(path) {
+        return "create";
+    }
     match *method {
         Method::POST => "create",
         Method::GET => "get",
@@ -110,7 +122,7 @@ impl Authorizer {
     }
 
     pub(crate) async fn authorize(&self, user: &User, method: &Method, path: &str) -> Decision {
-        let verb = verb(method);
+        let verb = verb(method, path);
         let mut decision = Decision::Denied;
         for subresource in subresources(path) {
             match self.review(user, verb, subresource).await {
@@ -191,5 +203,29 @@ fn decision(allowed: bool) -> Decision {
         Decision::Allowed
     } else {
         Decision::Denied
+    }
+}
+
+#[cfg(test)]
+mod verb_tests {
+    use super::*;
+
+    #[test]
+    fn sessions_into_containers_are_created_whatever_the_method() {
+        for path in [
+            "/exec/ns/pod/c",
+            "/exec/ns/pod/uid/c",
+            "/attach/ns/pod/c",
+            "/portForward/ns/pod",
+            "/run/ns/pod/c",
+        ] {
+            for method in [Method::GET, Method::POST, Method::PUT] {
+                assert_eq!(verb(&method, path), "create", "{method} {path}");
+            }
+        }
+        assert_eq!(verb(&Method::GET, "/pods"), "get");
+        assert_eq!(verb(&Method::GET, "/executive"), "get");
+        assert_eq!(verb(&Method::POST, "/checkpoint/ns/pod/c"), "create");
+        assert_eq!(verb(&Method::DELETE, "/logs/x"), "delete");
     }
 }

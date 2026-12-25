@@ -498,7 +498,7 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
                     format!(
                         "Forbidden (user={}, verb={}, resource=nodes, subresource(s)={:?})\n",
                         user.name,
-                        verb(&method),
+                        verb(&method, &path),
                         subresources(&path)
                     ),
                 );
@@ -509,7 +509,7 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
                     format!(
                         "Authorization error (user={}, verb={}, resource=nodes, subresource(s)={:?})",
                         user.name,
-                        verb(&method),
+                        verb(&method, &path),
                         subresources(&path)
                     ),
                 );

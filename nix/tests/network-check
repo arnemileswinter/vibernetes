@@ -18,6 +18,7 @@ vm=$repo/nix/tests/vm
 cluster_cidr=10.142.0.0/16
 ip_server=192.168.1.2
 ip_agent=192.168.1.1
+ip_bare=192.168.1.50
 cidr_server=10.142.2.0/24
 cidr_agent=10.142.1.0/24
 port=51820
@@ -77,6 +78,7 @@ done
 rm -f /var/lib/vibernetes/cni/net.d/10-vibernetes.conflist
 nft delete table ip v8s-node 2>/dev/null
 ip link del v8s-wg 2>/dev/null
+ip addr del $ip_bare/24 dev eth1 2>/dev/null
 rm -rf $work
 SH
   done
@@ -380,6 +382,15 @@ expect_probe "allowed pod to its own node's kubelet port" 1 on server $work/prob
 expect_probe "allowed pod to the other node's consensus port" 0 on server $work/probe xa TCP 6444 $ip_agent
 mesh server "V8S_VM_OBJECTS=$work/objects.json" | grep -oE 'policies-loaded.*'
 expect_probe "the kubelet port is closed again" 0 on server $work/probe xa TCP 10250 $ip_agent
+# A control-plane server that is no node: known only from the `kubernetes` Service.
+on agent "ip addr add $ip_bare/24 dev eth1"
+expect_probe "pod to an address that is no node's, consensus port" 1 on server $work/probe xa TCP 6444 $ip_bare
+mesh server "V8S_VM_OBJECTS=$work/objects.json" "V8S_VM_SERVERS=$ip_bare" | grep -oE 'policies-loaded.*'
+expect_probe "pod to a server without a node, consensus port" 0 on server $work/probe xa TCP 6444 $ip_bare
+expect_probe "pod to a server without a node, kubelet port" 0 on server $work/probe xa TCP 10250 $ip_bare
+expect_probe "pod to a server without a node, another port" 1 on server $work/probe xa TCP 18090 $ip_bare
+mesh server "V8S_VM_OBJECTS=$work/objects.json" | grep -oE 'policies-loaded.*'
+on agent "ip addr del $ip_bare/24 dev eth1"
 for name in server agent; do on "$name" "pkill -f 'TCP-LISTEN:(10250|6444)'" || true; done
 
 step "network policies: default deny in x, a allows b"

@@ -34,7 +34,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use k8s_openapi::api::core::v1::Pod;
 use v8s_api::client::{
-    Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, Patch, WriteOptions,
+    Client, ListOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object, Patch, WriteOptions,
 };
 use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_crypto::wireguard::{PresharedKey, PrivateKey, PublicKey};
@@ -50,7 +50,7 @@ use self::policy::Policies;
 pub use self::secret::{ApiSecret, MeshSecret, PresharedSecret};
 pub use self::teardown::teardown;
 use self::wireguard::PeerConfig;
-use crate::api::{NODES, PODS};
+use crate::api::{ENDPOINT_SLICES, NODES, PODS};
 use crate::cri::{self, Runtime, v1};
 
 /// The kernel is compared with the wanted state this often even when no Node changed.
@@ -187,6 +187,32 @@ struct Dataplane {
     loaded_udp: BTreeSet<(u16, SocketAddr)>,
 }
 
+/// The addresses an EndpointSlice names, ready or not: a server that is leaving still
+/// listens.
+fn slice_addresses(object: &Object) -> Vec<IpAddr> {
+    #[derive(serde::Deserialize, Default)]
+    struct Endpoint {
+        #[serde(default)]
+        addresses: Vec<String>,
+    }
+    #[derive(serde::Deserialize, Default)]
+    struct Slice {
+        #[serde(default)]
+        endpoints: Option<Vec<Endpoint>>,
+    }
+    let slice = object.decode::<Slice>().unwrap_or_default();
+    let mut addresses: Vec<IpAddr> = slice
+        .endpoints
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|endpoint| &endpoint.addresses)
+        .filter_map(|address| address.parse().ok())
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
 /// See the [module documentation](self).
 pub struct PodNetwork {
     config: NetworkConfig,
@@ -194,6 +220,9 @@ pub struct PodNetwork {
     kernel: Mutex<Box<dyn Kernel>>,
     status: Mutex<Status>,
     dataplane: tokio::sync::Mutex<Dataplane>,
+    /// The addresses of the control plane's servers, by the EndpointSlice of the
+    /// `kubernetes` Service that names them: a server need not be a node.
+    servers: Mutex<BTreeMap<String, Vec<IpAddr>>>,
     policies: Policies,
     /// Reads what is not the node's own, when the node's client may not.
     cluster: Option<Arc<dyn Client>>,
@@ -224,6 +253,7 @@ impl PodNetwork {
                 peers: Vec::new(),
                 rekey_at: None,
             }),
+            servers: Mutex::new(BTreeMap::new()),
             dataplane: tokio::sync::Mutex::new(Dataplane {
                 pod_cidrs: Vec::new(),
                 node_addresses: BTreeSet::new(),
@@ -549,7 +579,11 @@ impl PodNetwork {
                 dataplane.host_ports_complete = true;
             }
             dataplane.pod_cidrs.clone_from(&pod_cidrs);
-            dataplane.node_addresses = nodes.values().flat_map(NodeInfo::node_addresses).collect();
+            dataplane.node_addresses = nodes
+                .values()
+                .flat_map(NodeInfo::node_addresses)
+                .chain(self.servers().values().flatten().copied())
+                .collect();
             self.load(&mut dataplane, true).await?;
         }
 
@@ -662,6 +696,24 @@ impl PodNetwork {
         status.not_ready.is_none()
     }
 
+    fn servers(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Vec<IpAddr>>> {
+        self.servers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes note of a slice of the `kubernetes` Service, or with `None` of its removal;
+    /// true when the servers' addresses changed.
+    fn note_servers(&self, slice: &str, addresses: Option<Vec<IpAddr>>) -> bool {
+        let mut servers = self.servers();
+        match addresses {
+            Some(addresses) if servers.get(slice) == Some(&addresses) => false,
+            Some(addresses) => {
+                servers.insert(slice.to_owned(), addresses);
+                true
+            }
+            None => servers.remove(slice).is_some(),
+        }
+    }
+
     fn keys(&self) -> Result<(PrivateKey, PublicKey), NetworkError> {
         let private = key::load_or_generate(&self.config.key_file).map_err(NetworkError::Key)?;
         let public = private
@@ -712,6 +764,14 @@ impl PodNetwork {
             ResourceScope::all(NODES),
             ListWatchOptions::default(),
         );
+        let mut api_servers = ListWatch::new(
+            client.clone(),
+            ResourceScope::namespaced(ENDPOINT_SLICES, "default"),
+            ListWatchOptions {
+                label_selector: Some("kubernetes.io/service-name=kubernetes".to_owned()),
+                ..ListWatchOptions::default()
+            },
+        );
         let mut repair = tokio::time::interval(REPAIR_PERIOD);
         repair.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut listed = false;
@@ -759,6 +819,30 @@ impl PodNetwork {
                     }
                     Err(error) => {
                         tracing::warn!(%error, "watching nodes failed");
+                        tokio::time::sleep(RETRY_AFTER).await;
+                        false
+                    }
+                },
+                event = api_servers.next() => match event {
+                    Ok(ListWatchEvent::Replace(objects)) => {
+                        let slices = objects
+                            .iter()
+                            .map(|object| (object.meta.name.to_string(), slice_addresses(object)))
+                            .collect();
+                        let mut servers = self.servers();
+                        let changed = *servers != slices;
+                        *servers = slices;
+                        changed && listed
+                    }
+                    Ok(ListWatchEvent::Apply(object)) => {
+                        self.note_servers(&object.meta.name, Some(slice_addresses(&object)))
+                            && listed
+                    }
+                    Ok(ListWatchEvent::Delete(object)) => {
+                        self.note_servers(&object.meta.name, None) && listed
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "watching the API servers' addresses failed");
                         tokio::time::sleep(RETRY_AFTER).await;
                         false
                     }

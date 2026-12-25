@@ -10,6 +10,8 @@ use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 
 pub(crate) const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
+pub(crate) const ENDPOINT_SLICES: GroupVersionResource =
+    GroupVersionResource::from_static("discovery.k8s.io", "v1", "endpointslices");
 pub(crate) const EVENTS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "events");
 pub(crate) const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");

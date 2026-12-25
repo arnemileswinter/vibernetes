@@ -551,3 +551,27 @@ async fn host_ports_of_the_node_itself_are_refused() {
     }
     assert_eq!(f.network.reserved_host_port(&[port(8080, None)]), None);
 }
+
+#[tokio::test]
+async fn nodes_and_servers_without_a_node_are_closed_to_pods_alike() {
+    let f = fixture("node-set", |_| {});
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    f.node("n2", Some("10.42.1.0/24"), Some(2)).await;
+    let server = || Some(vec!["192.168.1.9".parse().unwrap()]);
+    assert!(f.network.note_servers("kubernetes", server()));
+    assert!(!f.network.note_servers("kubernetes", server()));
+    assert!(f.sync().await, "{:?}", f.network.not_ready());
+    let script = f.last_script();
+    assert!(
+        script.contains("add element ip v8s-node nodes { 192.168.1.2, 192.168.1.9 }\n"),
+        "{script}"
+    );
+    assert!(script.contains("daddr @nodes tcp dport { 6444, 10250 } drop\n"));
+
+    assert!(f.network.note_servers("kubernetes", None));
+    assert!(f.sync().await);
+    assert!(
+        f.last_script()
+            .contains("add element ip v8s-node nodes { 192.168.1.2 }\n")
+    );
+}

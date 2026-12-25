@@ -875,3 +875,13 @@ fn credential_files_belong_to_the_user_that_reads_them() {
     }
 }
 
+#[test]
+fn memory_volumes_are_sized_by_the_smallest_limit() {
+    let gi = 1 << 30;
+    assert_eq!(memory_volume_size(4 * gi, None, None), 4 * gi);
+    assert_eq!(memory_volume_size(4 * gi, Some(gi), None), gi);
+    assert_eq!(memory_volume_size(4 * gi, Some(gi), Some(2 * gi)), gi);
+    assert_eq!(memory_volume_size(4 * gi, Some(2 * gi), Some(gi)), gi);
+    assert_eq!(memory_volume_size(4 * gi, Some(8 * gi), Some(0)), 4 * gi);
+    assert_eq!(memory_volume_size(4 * gi, None, Some(8 * gi)), 4 * gi);
+}

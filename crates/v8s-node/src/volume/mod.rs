@@ -44,6 +44,7 @@ use crate::node::Allocatable;
 use crate::pod::downward::{FieldContext, container_named, field_value, resource_value};
 use crate::pod::expansion::expand;
 use crate::pod::generate::pod_dir;
+use crate::pod::resources::pod_cgroup;
 use crate::{Clock, sys};
 
 const DEFAULT_MODE: u32 = 0o644;
@@ -145,6 +146,20 @@ pub(crate) struct VolumeManager {
     tokens: Mutex<HashMap<(String, String, String, i64), Token>>,
     trust_bundles: TrustBundles,
     pod_certificates: PodCertificates,
+}
+
+/// How much a memory-backed emptyDir may hold: no more than the pods of the node may use
+/// together, than its pod may use, and than its own limit.
+fn memory_volume_size(
+    node_allocatable: u64,
+    pod_limit: Option<u64>,
+    size_limit: Option<u64>,
+) -> u64 {
+    [pod_limit, size_limit]
+        .into_iter()
+        .flatten()
+        .filter(|limit| *limit > 0)
+        .fold(node_allocatable, u64::min)
 }
 
 fn mode_of(mode: Option<i32>, default: Option<i32>) -> u32 {
@@ -704,15 +719,18 @@ impl VolumeManager {
                 && !sys::is_mount_point(&path).map_err(io_error("inspecting emptyDir"))?;
             if !path.is_dir() || unmounted {
                 std::fs::create_dir_all(&path).map_err(io_error("creating emptyDir"))?;
-                let in_memory = source.medium.as_deref() == Some("Memory");
-                if in_memory && sys::is_root() {
-                    let size = source
+                if in_memory {
+                    let size_limit = source
                         .size_limit
                         .as_ref()
                         .and_then(|q| q.0.parse::<Quantity>().ok())
-                        .and_then(|q| u64::try_from(q.value()).ok())
-                        .filter(|size| *size > 0);
-                    sys::mount_tmpfs(&path, size).map_err(io_error("mounting tmpfs"))?;
+                        .and_then(|q| u64::try_from(q.value()).ok());
+                    let pod_limit = pod_cgroup(pod, None)
+                        .memory_max
+                        .and_then(|limit| u64::try_from(limit).ok());
+                    let size =
+                        memory_volume_size(self.allocatable.memory_bytes, pod_limit, size_limit);
+                    sys::mount_tmpfs(&path, Some(size)).map_err(io_error("mounting tmpfs"))?;
                 }
                 std::fs::set_permissions(&path, PermissionsExt::from_mode(0o777))
                     .map_err(io_error("opening emptyDir to all users"))?;

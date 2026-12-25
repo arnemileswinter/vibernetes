@@ -266,3 +266,65 @@ fn the_older_service_keeps_a_contested_external_ip() {
         )]
     );
 }
+
+#[test]
+fn the_ipv6_table_refuses_what_the_cluster_owns_in_ipv6() {
+    let dns = "fd00:172:30::a";
+    let mut fixture = Fixture::family(Family::V6);
+    fixture.state.replace_nodes(&[
+        node(&["10.0.0.0/8", "fd00:10::/64"], None),
+        object(&json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": { "name": "server" },
+            "status": { "addresses": [
+                { "type": "InternalIP", "address": SERVER },
+                { "type": "InternalIP", "address": "2001:db8::10" },
+            ] },
+        })),
+    ]);
+    let external = [dns, "2001:db8::10", "fd00:10::5", "2001:db8:99::1", SERVER];
+    let fixture = fixture.with(
+        &[object(&json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "namespace": "tenant", "name": "six" },
+            "spec": {
+                "clusterIP": "172.30.9.1",
+                "clusterIPs": ["172.30.9.1", "fd00:172:30::901"],
+                "ipFamilies": ["IPv4", "IPv6"],
+                "ports": [tcp("p", 53, 0)],
+                "externalIPs": external,
+            },
+        }))],
+        &[slice_named(
+            "tenant",
+            "six",
+            "six-v6",
+            "IPv6",
+            json!([{ "name": "p", "protocol": "TCP", "port": 53 }]),
+            json!([endpoint("fd00:10::9", NODE)]),
+        )],
+    );
+    let plan = fixture.plan();
+    assert!(programmed(&plan, "2001:db8:99::1", 53));
+    for refused in [dns, "2001:db8::10", "fd00:10::5"] {
+        assert!(!programmed(&plan, refused, 53), "{refused}");
+    }
+    assert_eq!(
+        refusals(&plan),
+        [
+            (
+                "six".to_owned(),
+                "2001:db8::10".to_owned(),
+                "is an address of a node"
+            ),
+            (
+                "six".to_owned(),
+                "fd00:10::5".to_owned(),
+                "is inside a pod CIDR"
+            ),
+            ("six".to_owned(), dns.to_owned(), "is inside a Service CIDR"),
+        ]
+    );
+}

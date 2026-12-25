@@ -442,6 +442,7 @@ async fn udp_flows_to_removed_endpoints_are_deleted() {
     let flow = |client: &str, endpoint: &str| {
         let client = client.parse().unwrap();
         Flow {
+            protocol: Protocol::Udp,
             original: Tuple {
                 src: client,
                 dst: "172.30.0.10:53".parse().unwrap(),

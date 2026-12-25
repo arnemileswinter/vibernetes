@@ -7,7 +7,7 @@ use std::os::fd::OwnedFd;
 use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, netlink};
 
 use super::{Conntrack, Flow, Tuple};
-use crate::ruleset::Family;
+use crate::ruleset::{Family, Protocol};
 
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
@@ -35,6 +35,7 @@ const CTA_PROTO_SRC_PORT: u16 = 2;
 const CTA_PROTO_DST_PORT: u16 = 3;
 
 const IPPROTO_UDP: u8 = 17;
+const IPPROTO_SCTP: u8 = 132;
 const AF_INET: u8 = 2;
 const AF_INET6: u8 = 10;
 const ENOENT: i32 = 2;
@@ -55,7 +56,7 @@ fn attribute(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
     out.resize(align(out.len()), 0);
 }
 
-fn tuple_attribute(out: &mut Vec<u8>, kind: u16, tuple: &Tuple) {
+fn tuple_attribute(out: &mut Vec<u8>, kind: u16, tuple: &Tuple, protocol: u8) {
     let mut ip = Vec::new();
     match (tuple.src.ip(), tuple.dst.ip()) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
@@ -72,7 +73,7 @@ fn tuple_attribute(out: &mut Vec<u8>, kind: u16, tuple: &Tuple) {
         }
     }
     let mut proto = Vec::new();
-    attribute(&mut proto, CTA_PROTO_NUM, &[IPPROTO_UDP]);
+    attribute(&mut proto, CTA_PROTO_NUM, &[protocol]);
     attribute(
         &mut proto,
         CTA_PROTO_SRC_PORT,
@@ -115,8 +116,12 @@ fn dump_request(family: Family) -> Vec<u8> {
 }
 
 fn delete_request(flow: &Flow) -> Vec<u8> {
+    let protocol = match flow.protocol {
+        Protocol::Sctp => IPPROTO_SCTP,
+        Protocol::Udp | Protocol::Tcp => IPPROTO_UDP,
+    };
     let mut attributes = Vec::new();
-    tuple_attribute(&mut attributes, CTA_TUPLE_ORIG, &flow.original);
+    tuple_attribute(&mut attributes, CTA_TUPLE_ORIG, &flow.original, protocol);
     message(
         CT_DELETE,
         NLM_F_ACK,
@@ -164,7 +169,7 @@ fn parse_tuple(bytes: &[u8]) -> Option<(u8, Tuple)> {
     ))
 }
 
-/// The UDP flow in the body of a conntrack message, after the netlink header.
+/// The UDP or SCTP flow in the body of a conntrack message, after the netlink header.
 fn parse_flow(body: &[u8]) -> Option<Flow> {
     let (mut original, mut reply) = (None, None);
     for (kind, payload) in attributes(body.get(4..)?) {
@@ -175,7 +180,16 @@ fn parse_flow(body: &[u8]) -> Option<Flow> {
         }
     }
     let ((protocol, original), (_, reply)) = (original?, reply?);
-    (protocol == IPPROTO_UDP).then_some(Flow { original, reply })
+    let protocol = match protocol {
+        IPPROTO_UDP => Protocol::Udp,
+        IPPROTO_SCTP => Protocol::Sctp,
+        _ => return None,
+    };
+    Some(Flow {
+        protocol,
+        original,
+        reply,
+    })
 }
 
 enum Message<'a> {
@@ -242,7 +256,7 @@ fn replies(socket: &OwnedFd, visit: &mut dyn FnMut(&[u8])) -> io::Result<()> {
 }
 
 impl Conntrack for Netlink {
-    fn udp_flows(&self, family: Family, visit: &mut dyn FnMut(Flow)) -> io::Result<()> {
+    fn flows(&self, family: Family, visit: &mut dyn FnMut(Flow)) -> io::Result<()> {
         let socket = request(&dump_request(family))?;
         replies(&socket, &mut |body| {
             if let Some(flow) = parse_flow(body) {
@@ -267,6 +281,7 @@ mod tests {
     fn flow() -> Flow {
         let client: SocketAddr = "10.0.2.1:40000".parse().unwrap();
         Flow {
+            protocol: Protocol::Udp,
             original: Tuple {
                 src: client,
                 dst: "172.30.0.10:53".parse().unwrap(),
@@ -307,8 +322,12 @@ mod tests {
 
     fn dump_message(flow: &Flow, protocol_udp: bool) -> Vec<u8> {
         let mut attributes = Vec::new();
-        tuple_attribute(&mut attributes, CTA_TUPLE_ORIG, &flow.original);
-        tuple_attribute(&mut attributes, CTA_TUPLE_REPLY, &flow.reply);
+        let protocol = match flow.protocol {
+            Protocol::Sctp => IPPROTO_SCTP,
+            Protocol::Udp | Protocol::Tcp => IPPROTO_UDP,
+        };
+        tuple_attribute(&mut attributes, CTA_TUPLE_ORIG, &flow.original, protocol);
+        tuple_attribute(&mut attributes, CTA_TUPLE_REPLY, &flow.reply, protocol);
         // An attribute the parser has no use for.
         attribute(&mut attributes, 7, &300u32.to_be_bytes());
         let mut message = message(CT_NEW, 0, Family::V4, &attributes);
@@ -322,6 +341,7 @@ mod tests {
     #[test]
     fn parses_a_dump_and_skips_other_protocols() {
         let v6 = Flow {
+            protocol: Protocol::Sctp,
             original: Tuple {
                 src: "[fd00::1]:1000".parse().unwrap(),
                 dst: "[fd00:10:96::a]:53".parse().unwrap(),

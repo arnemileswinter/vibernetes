@@ -733,7 +733,16 @@ impl Builder<'_> {
             self.chain(local_chain, rules);
         }
 
-        if protocol == Protocol::Udp {
+        if protocol != Protocol::Tcp {
+            let frontends = &mut self.plan.frontends;
+            let (addresses, node_ports) = if protocol == Protocol::Sctp {
+                (
+                    &mut frontends.sctp_addresses,
+                    &mut frontends.sctp_node_ports,
+                )
+            } else {
+                (&mut frontends.addresses, &mut frontends.node_ports)
+            };
             let serving: BTreeSet<SocketAddr> = all_endpoints
                 .iter()
                 .filter(|endpoint| endpoint.serving)
@@ -744,16 +753,10 @@ impl Builder<'_> {
                 .chain(&load_balancer_ips)
                 .chain(&external_ips)
             {
-                self.plan
-                    .frontends
-                    .addresses
-                    .insert(SocketAddr::new(*ip, port.port), serving.clone());
+                addresses.insert(SocketAddr::new(*ip, port.port), serving.clone());
             }
             if port.node_port != 0 {
-                self.plan
-                    .frontends
-                    .node_ports
-                    .insert(port.node_port, serving);
+                node_ports.insert(port.node_port, serving);
             }
         }
     }

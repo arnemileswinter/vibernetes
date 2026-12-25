@@ -1,5 +1,5 @@
-//! Removal of connection tracking entries that would keep sending UDP to endpoints that
-//! are gone.
+//! Removal of connection tracking entries that would keep sending UDP or SCTP to endpoints
+//! that are gone.
 //!
 //! A UDP flow has no end: as long as the client keeps sending, its entry stays alive and
 //! keeps translating to the endpoint it was created for, whatever the rules say by then.
@@ -13,13 +13,17 @@ use std::io;
 use std::net::SocketAddr;
 
 pub use self::netlink::Netlink;
-use crate::ruleset::Family;
+use crate::ruleset::{Family, Protocol};
 
 /// The UDP addresses services are reached at, each with the endpoints that serve it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Frontends {
     pub addresses: BTreeMap<SocketAddr, BTreeSet<SocketAddr>>,
     pub node_ports: BTreeMap<u16, BTreeSet<SocketAddr>>,
+    /// The same for SCTP: an association outlives its endpoint for as long as the client
+    /// keeps retransmitting.
+    pub sctp_addresses: BTreeMap<SocketAddr, BTreeSet<SocketAddr>>,
+    pub sctp_node_ports: BTreeMap<u16, BTreeSet<SocketAddr>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,20 +32,21 @@ pub struct Tuple {
     pub dst: SocketAddr,
 }
 
-/// A tracked UDP flow: the packet as the client sent it and the reply as the endpoint
+/// A tracked UDP or SCTP flow: the packet as the client sent it and the reply as the endpoint
 /// sends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Flow {
+    pub protocol: Protocol,
     pub original: Tuple,
     pub reply: Tuple,
 }
 
 pub trait Conntrack: Send + Sync {
-    /// Calls `visit` with every UDP flow of `family`.
+    /// Calls `visit` with every UDP and SCTP flow of `family`.
     ///
     /// # Errors
     /// When the table cannot be read.
-    fn udp_flows(&self, family: Family, visit: &mut dyn FnMut(Flow)) -> io::Result<()>;
+    fn flows(&self, family: Family, visit: &mut dyn FnMut(Flow)) -> io::Result<()>;
 
     /// Deletes one flow. A flow that is already gone is not an error.
     ///
@@ -61,18 +66,30 @@ fn with_removed(current: &Frontends, previous: Option<&Frontends>) -> Frontends 
     {
         frontends.addresses.entry(*address).or_default();
     }
+    for address in previous
+        .iter()
+        .flat_map(|previous| previous.sctp_addresses.keys())
+    {
+        frontends.sctp_addresses.entry(*address).or_default();
+    }
     frontends
         .node_ports
+        .retain(|_, serving| !serving.is_empty());
+    frontends
+        .sctp_node_ports
         .retain(|_, serving| !serving.is_empty());
     frontends
 }
 
 fn is_stale(flow: &Flow, frontends: &Frontends) -> bool {
     let target = flow.reply.src;
-    frontends
-        .addresses
+    let (addresses, node_ports) = match flow.protocol {
+        Protocol::Sctp => (&frontends.sctp_addresses, &frontends.sctp_node_ports),
+        Protocol::Udp | Protocol::Tcp => (&frontends.addresses, &frontends.node_ports),
+    };
+    addresses
         .get(&flow.original.dst)
-        .or_else(|| frontends.node_ports.get(&flow.original.dst.port()))
+        .or_else(|| node_ports.get(&flow.original.dst.port()))
         .is_some_and(|serving| !serving.contains(&target))
 }
 
@@ -89,7 +106,7 @@ pub fn clean(
 ) -> io::Result<usize> {
     let frontends = with_removed(current, previous);
     let mut stale = Vec::new();
-    conntrack.udp_flows(family, &mut |flow| {
+    conntrack.flows(family, &mut |flow| {
         if is_stale(&flow, &frontends) {
             stale.push(flow);
         }
@@ -106,8 +123,9 @@ fn forget_translated(
     target: SocketAddr,
 ) -> io::Result<usize> {
     let mut stale = Vec::new();
-    conntrack.udp_flows(Family::of(&target.ip()), &mut |flow| {
-        if flow.original.dst.port() == port && flow.reply.src == target {
+    conntrack.flows(Family::of(&target.ip()), &mut |flow| {
+        let udp = flow.protocol == Protocol::Udp;
+        if udp && flow.original.dst.port() == port && flow.reply.src == target {
             stale.push(flow);
         }
     })?;
@@ -145,7 +163,7 @@ pub mod fake {
     }
 
     impl Conntrack for FakeConntrack {
-        fn udp_flows(&self, family: Family, visit: &mut dyn FnMut(Flow)) -> io::Result<()> {
+        fn flows(&self, family: Family, visit: &mut dyn FnMut(Flow)) -> io::Result<()> {
             for flow in self.flows.lock().unwrap().iter() {
                 if Family::of(&flow.original.dst.ip()) == family {
                     visit(*flow);
@@ -170,6 +188,7 @@ mod tests {
         let client: SocketAddr = client.parse().unwrap();
         let endpoint: SocketAddr = endpoint.parse().unwrap();
         Flow {
+            protocol: Protocol::Udp,
             original: Tuple {
                 src: client,
                 dst: frontend.parse().unwrap(),
@@ -280,5 +299,42 @@ mod tests {
             1
         );
         assert_eq!(*conntrack.flows.lock().unwrap(), [kept]);
+    }
+
+    #[test]
+    fn sctp_flows_are_judged_by_the_sctp_frontends() {
+        let address: SocketAddr = "172.30.0.10:5000".parse().unwrap();
+        let mut current = Frontends::default();
+        current
+            .addresses
+            .insert(address, serving(&["10.0.1.1:5000"]));
+        current
+            .sctp_addresses
+            .insert(address, serving(&["10.0.1.2:5000"]));
+        current
+            .sctp_node_ports
+            .insert(30050, serving(&["10.0.1.2:5000"]));
+        let sctp = |client: &str, frontend: &str, endpoint: &str| Flow {
+            protocol: Protocol::Sctp,
+            ..flow(client, frontend, endpoint)
+        };
+        let keep = [
+            flow("10.0.2.1:1000", "172.30.0.10:5000", "10.0.1.1:5000"),
+            sctp("10.0.2.1:1000", "172.30.0.10:5000", "10.0.1.2:5000"),
+            sctp("10.0.2.1:1001", "192.168.0.2:30050", "10.0.1.2:5000"),
+        ];
+        let stale = [
+            flow("10.0.2.1:1002", "172.30.0.10:5000", "10.0.1.2:5000"),
+            sctp("10.0.2.1:1002", "172.30.0.10:5000", "10.0.1.1:5000"),
+            sctp("10.0.2.1:1003", "192.168.0.2:30050", "10.0.1.1:5000"),
+        ];
+        let conntrack = FakeConntrack::default();
+        conntrack
+            .flows
+            .lock()
+            .unwrap()
+            .extend(keep.iter().chain(&stale));
+        assert_eq!(clean(&conntrack, Family::V4, &current, None).unwrap(), 3);
+        assert_eq!(*conntrack.flows.lock().unwrap(), keep);
     }
 }

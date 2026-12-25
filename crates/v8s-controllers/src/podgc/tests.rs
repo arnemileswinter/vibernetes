@@ -1,6 +1,8 @@
 use v8s_api::client::fake::FakeClient;
 
 use super::*;
+use crate::framework::testing::FakeClock;
+use v8s_api::ident::{GroupVersionResource, ResourceScope};
 
 fn info(name: &str, phase: &str, reason: &str, created: i64) -> Pod {
     Pod {
@@ -248,30 +250,27 @@ fn marking_failed() {
 
 struct Cluster {
     api: Arc<FakeClient>,
-    running: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Cluster {
-    fn drop(&mut self) {
-        self.running.abort();
-    }
+    _tasks: tokio::task::JoinSet<()>,
+    _stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl Cluster {
     fn start(threshold: usize) -> Self {
         let api = Arc::new(FakeClient::new());
-        let client = api.clone();
         let config = PodGcConfig {
             terminated_pod_threshold: threshold,
             ..PodGcConfig::default()
         };
+        let ctx = Arc::new(Context::new(api.clone(), Arc::new(FakeClock::new())));
+        let controller = PodGcController::new(&ctx, config);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(controller.run(stopped.clone()));
+        tasks.spawn(async move { ctx.run(stopped).await });
         Self {
             api,
-            running: tokio::spawn(async move {
-                PodGcController::new(client, Arc::new(|| Time::from_unix(1000)), config)
-                    .run()
-                    .await;
-            }),
+            _tasks: tasks,
+            _stop: stop,
         }
     }
 
@@ -298,12 +297,12 @@ impl Cluster {
             "spec": {"nodeName": node},
             "status": {"phase": phase},
         });
-        self.create(PODS, &body).await;
+        self.create(PODS.clone(), &body).await;
     }
 
     async fn get(&self, name: &str) -> Option<Value> {
         self.api
-            .get(&ResourceRef::namespaced(PODS, "default", name))
+            .get(&ResourceRef::namespaced(PODS.clone(), "default", name))
             .await
             .ok()
             .map(|pod| pod.decode().unwrap())
@@ -326,10 +325,10 @@ impl Cluster {
 async fn orphans_are_failed_and_deleted_after_the_quarantine() {
     let cluster = Cluster::start(0);
     cluster
-        .create(NODES, &node("alive", "True", &json!([])))
+        .create(NODES.clone(), &node("alive", "True", &json!([])))
         .await;
     cluster
-        .create(NODES, &node("doomed", "True", &json!([])))
+        .create(NODES.clone(), &node("doomed", "True", &json!([])))
         .await;
     cluster.pod("stays", "alive", "Running", &[]).await;
     cluster.pod("orphan", "doomed", "Running", &[]).await;
@@ -340,7 +339,7 @@ async fn orphans_are_failed_and_deleted_after_the_quarantine() {
     cluster.pod("ghost", "never-existed", "Running", &[]).await;
 
     tokio::time::sleep(Duration::from_secs(30)).await;
-    cluster.delete(NODES, "doomed").await;
+    cluster.delete(NODES.clone(), "doomed").await;
 
     // First noticed at the next pass, then 40 s of quarantine, then the pass after that.
     tokio::time::sleep(Duration::from_secs(45)).await;
@@ -366,7 +365,7 @@ async fn a_node_that_returns_keeps_its_pods() {
     cluster.pod("early", "late-node", "Running", &[]).await;
     tokio::time::sleep(Duration::from_secs(30)).await;
     cluster
-        .create(NODES, &node("late-node", "True", &json!([])))
+        .create(NODES.clone(), &node("late-node", "True", &json!([])))
         .await;
     tokio::time::sleep(Duration::from_secs(300)).await;
     assert!(cluster.get("early").await.is_some());
@@ -375,7 +374,9 @@ async fn a_node_that_returns_keeps_its_pods() {
 #[tokio::test(start_paused = true)]
 async fn terminated_pods_are_trimmed_to_the_threshold() {
     let cluster = Cluster::start(2);
-    cluster.create(NODES, &node("n", "True", &json!([]))).await;
+    cluster
+        .create(NODES.clone(), &node("n", "True", &json!([])))
+        .await;
     for (time, name, phase) in [
         (1, "oldest", "Succeeded"),
         (2, "old", "Failed"),
@@ -402,16 +403,18 @@ async fn terminated_pods_are_trimmed_to_the_threshold() {
 async fn stuck_terminating_pods_are_removed() {
     let cluster = Cluster::start(0);
     let taint = json!([{"key": OUT_OF_SERVICE_TAINT, "effect": "NoExecute"}]);
-    cluster.create(NODES, &node("out", "False", &taint)).await;
     cluster
-        .create(NODES, &node("down", "False", &json!([])))
+        .create(NODES.clone(), &node("out", "False", &taint))
+        .await;
+    cluster
+        .create(NODES.clone(), &node("down", "False", &json!([])))
         .await;
     for (name, node) in [("on-out", "out"), ("on-down", "down"), ("nowhere", "")] {
         cluster.pod(name, node, "Running", &["kubelet"]).await;
     }
     cluster.pod("running-on-out", "out", "Running", &[]).await;
     for name in ["on-out", "on-down", "nowhere"] {
-        cluster.delete(PODS, name).await;
+        cluster.delete(PODS.clone(), name).await;
     }
 
     tokio::time::sleep(Duration::from_secs(25)).await;

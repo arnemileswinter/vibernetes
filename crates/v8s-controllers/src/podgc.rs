@@ -10,20 +10,15 @@ use bytes::Bytes;
 use k8s_openapi::api::core::v1::{NodeCondition, Taint};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 use tokio::time::Instant;
-use v8s_api::client::cache::{ObjectKey, Store, reflect};
-use v8s_api::client::{
-    Client, DeleteOptions, ListWatch, ListWatchOptions, Object, Preconditions, WriteOptions,
-};
-use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_api::client::cache::ObjectKey;
+use v8s_api::client::{Client, DeleteOptions, Object, Preconditions, WriteOptions};
+use v8s_api::ident::ResourceRef;
 use v8s_api::status::Status;
 use v8s_api::time::Time;
 
-use crate::Now;
-
-const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
-const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
+use crate::framework::resource::{NODES, PODS};
+use crate::framework::{Clock, Context, Informer, Shutdown};
 
 const OUT_OF_SERVICE_TAINT: &str = "node.kubernetes.io/out-of-service";
 
@@ -256,54 +251,41 @@ fn mark_failed(pod: &mut Value, condition: Option<Value>) -> bool {
 
 pub struct PodGcController {
     client: Arc<dyn Client>,
-    now: Now,
+    clock: Arc<dyn Clock>,
+    pods: Arc<Informer>,
+    nodes: Arc<Informer>,
     config: PodGcConfig,
 }
 
 impl PodGcController {
     #[must_use]
-    pub fn new(client: Arc<dyn Client>, now: Now, config: PodGcConfig) -> Self {
-        Self {
-            client,
-            now,
+    pub fn new(ctx: &Context, config: PodGcConfig) -> Arc<Self> {
+        Arc::new(Self {
+            client: ctx.client.clone(),
+            clock: ctx.clock.clone(),
+            pods: ctx.informers.informer(&PODS),
+            nodes: ctx.informers.informer(&NODES),
             config,
-        }
+        })
     }
 
-    /// Runs until dropped.
-    pub async fn run(&self) {
-        let pods = Store::<ObjectKey>::default();
-        let nodes = Store::<ObjectKey>::default();
-        // Only the stores are read; the change notifications are discarded as they come.
-        let (pod_changes, mut pod_changed) = mpsc::channel(64);
-        let (node_changes, mut node_changed) = mpsc::channel(64);
-        let watch = |gvr| {
-            ListWatch::new(
-                self.client.clone(),
-                ResourceScope::all(gvr),
-                ListWatchOptions::default(),
-            )
-        };
-        let reflecting = async {
-            tokio::join!(
-                reflect(watch(PODS), &pods, pod_changes),
-                reflect(watch(NODES), &nodes, node_changes),
-                async { while pod_changed.recv().await.is_some() {} },
-                async { while node_changed.recv().await.is_some() {} },
-            );
-        };
+    /// Collects every check period until shutdown.
+    pub async fn run(self: Arc<Self>, mut shutdown: Shutdown) {
         let collecting = async {
-            tokio::join!(pods.wait_synced(), nodes.wait_synced());
+            tokio::join!(self.pods.wait_synced(), self.nodes.wait_synced());
             let mut quarantine = Quarantine::default();
             let mut tick = tokio::time::interval(self.config.check_period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                self.collect(&pods.list(), &nodes.list(), &mut quarantine)
+                self.collect(&self.pods.list(), &self.nodes.list(), &mut quarantine)
                     .await;
             }
         };
-        tokio::join!(reflecting, collecting);
+        tokio::select! {
+            () = collecting => {}
+            _ = shutdown.wait_for(|stop| *stop) => {}
+        }
     }
 
     async fn collect(&self, pods: &[Object], nodes: &[Object], quarantine: &mut Quarantine) {
@@ -331,7 +313,11 @@ impl PodGcController {
         let mut gone = BTreeSet::new();
         for node in missing {
             // The cache may lag; only the API's word that the node is gone counts.
-            match self.client.get(&ResourceRef::cluster(NODES, &*node)).await {
+            match self
+                .client
+                .get(&ResourceRef::cluster(NODES.clone(), &*node))
+                .await
+            {
                 Err(status) if status.is_not_found() => {
                     gone.insert(node);
                 }
@@ -347,7 +333,7 @@ impl PodGcController {
                 "status": "True",
                 "reason": "DeletionByPodGC",
                 "message": "PodGC: node no longer exists",
-                "lastTransitionTime": (self.now)().to_string(),
+                "lastTransitionTime": Time::from_unix(self.clock.now().as_second()).to_string(),
             });
             self.delete(pod, Some(condition), "orphaned").await;
         }
@@ -370,7 +356,7 @@ impl PodGcController {
         pod: &Pod,
         condition: Option<Value>,
     ) -> Result<(), Status> {
-        let target = ResourceRef::namespaced(PODS, &*pod.key.namespace, &*pod.key.name);
+        let target = ResourceRef::namespaced(PODS.clone(), &*pod.key.namespace, &*pod.key.name);
         let current = self.client.get(&target).await?;
         if current.meta.uid != pod.uid {
             // Another pod has taken the name since the decision was made.

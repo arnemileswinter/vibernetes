@@ -14,6 +14,8 @@
 //! PKCS#8 names the algorithm of each key, so the files stay readable when
 //! the configured key type changes.
 
+mod request;
+
 use std::fs;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -32,7 +34,9 @@ use v8s_crypto::cert::{CertError, CertificateAuthority, TrustBundle, Validity};
 use v8s_crypto::key::{KeyError, KeySet, PrivateKey, PublicKey};
 use v8s_crypto::random;
 
-pub use v8s_crypto::cert::{LeafSpec, Usage};
+pub use self::request::{RequestError, certificate_expiry, inspect_request};
+pub use v8s_crypto::cert::{CaPin, LeafSpec, Usage};
+pub use v8s_crypto::csr::CertificateRequest;
 
 /// Group of the administrator certificate. It carries no built-in power: the
 /// bootstrap policy binds it to `cluster-admin`, so access can be withdrawn

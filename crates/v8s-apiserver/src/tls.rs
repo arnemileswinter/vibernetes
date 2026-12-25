@@ -62,11 +62,15 @@ fn unix(time: SystemTime) -> i64 {
 struct ServingCertificate(RwLock<Arc<CertifiedKey>>);
 
 impl ServingCertificate {
-    fn certified(identity: &Identity) -> Result<Arc<CertifiedKey>, TlsError> {
-        Ok(Arc::new(certified_key(
-            vec![identity.certificate.clone()],
-            &identity.private_key,
-        )?))
+    /// The chain ends with the cluster's authorities: a joining node that knows only
+    /// the pin of an authority's key takes the certificate from here.
+    fn certified(
+        identity: &Identity,
+        cluster: &TrustBundle,
+    ) -> Result<Arc<CertifiedKey>, TlsError> {
+        let mut chain = vec![identity.certificate.clone()];
+        chain.extend(cluster.certificates().iter().cloned());
+        Ok(Arc::new(certified_key(chain, &identity.private_key)?))
     }
 }
 
@@ -97,7 +101,7 @@ impl Tls {
         front_proxy: &TrustBundle,
     ) -> Result<Self, TlsError> {
         let serving = Arc::new(ServingCertificate(RwLock::new(
-            ServingCertificate::certified(serving)?,
+            ServingCertificate::certified(serving, cluster)?,
         )));
         let accepted = TrustBundle::new(
             cluster
@@ -122,7 +126,7 @@ impl Tls {
 
     /// Replaces the serving certificate for all handshakes from now on.
     pub fn rotate(&self, serving: &Identity) -> Result<(), TlsError> {
-        let certified = ServingCertificate::certified(serving)?;
+        let certified = ServingCertificate::certified(serving, &self.cluster)?;
         *self
             .serving
             .0

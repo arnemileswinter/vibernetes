@@ -31,6 +31,32 @@ pub(super) fn parts(parts: Vec<Bytes>) -> Body {
     Parts(parts.into()).boxed()
 }
 
+struct Pulled<I>(I);
+
+impl<I> hyper::body::Body for Pulled<I>
+where
+    I: Iterator<Item = Result<Bytes, BoxError>> + Unpin,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        Poll::Ready(self.0.next().map(|part| part.map(Frame::data)))
+    }
+}
+
+/// A body whose buffers are made one at a time, each when the one before it has been
+/// taken; an error ends the response where it stands.
+pub(super) fn pulled<I>(parts: I) -> Body
+where
+    I: Iterator<Item = Result<Bytes, BoxError>> + Send + Sync + Unpin + 'static,
+{
+    Pulled(parts).boxed()
+}
+
 struct Stream(mpsc::Receiver<Bytes>);
 
 impl hyper::body::Body for Stream {

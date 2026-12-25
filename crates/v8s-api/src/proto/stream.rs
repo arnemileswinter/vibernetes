@@ -17,6 +17,8 @@ pub struct ListEncoder<'a> {
     metadata: Schema<'a>,
     item: Schema<'a>,
     items: Vec<u8>,
+    /// Bytes of the items the caller sends itself, between `head` and `tail`.
+    apart: usize,
     dropped: Vec<String>,
 }
 
@@ -57,6 +59,7 @@ impl<'a> ListEncoder<'a> {
             metadata,
             item,
             items: Vec::new(),
+            apart: 0,
             dropped: Vec::new(),
         })
     }
@@ -89,6 +92,21 @@ impl<'a> ListEncoder<'a> {
         wire::put_bytes(&mut self.items, 2, message);
     }
 
+    /// Counts an already encoded item of `len` bytes without taking it: the caller
+    /// sends it as [`ListEncoder::framed`] gives it, after `head` and the pushed
+    /// items and before `tail`.
+    pub fn count_message(&mut self, len: usize) {
+        self.apart += wire::bytes_len(len);
+    }
+
+    /// An already encoded item as it stands in the list.
+    #[must_use]
+    pub fn framed(message: &[u8]) -> Bytes {
+        let mut framed = Vec::with_capacity(wire::bytes_len(message.len()));
+        wire::put_bytes(&mut framed, 2, message);
+        framed.into()
+    }
+
     /// Closes the list with its type and its `metadata` value.
     ///
     /// # Errors
@@ -107,7 +125,7 @@ impl<'a> ListEncoder<'a> {
         wire::put_key(&mut head, 2, LEN);
         wire::put_varint(
             &mut head,
-            (wire::bytes_len(list_meta.len()) + self.items.len()) as u64,
+            (wire::bytes_len(list_meta.len()) + self.items.len() + self.apart) as u64,
         );
         wire::put_bytes(&mut head, 1, &list_meta);
         Ok(ListBody {

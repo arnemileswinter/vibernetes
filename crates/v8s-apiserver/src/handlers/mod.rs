@@ -48,7 +48,9 @@ use crate::registry::{
 };
 use crate::request_info::RequestInfo;
 use crate::resource_metrics::ResourceMetrics;
-use crate::serve::{Body, BodyError, ConnectionInfo, Handler, MAX_REQUEST_BODY, full, read_body};
+use crate::serve::{
+    Body, BodyError, BoxError, ConnectionInfo, Handler, MAX_REQUEST_BODY, full, read_body,
+};
 use crate::streaming::Streaming;
 use crate::version;
 
@@ -181,8 +183,15 @@ impl Rendering<'_> {
         Ok(value_response(code, value, self.pretty))
     }
 
-    /// The list as protobuf: each item is encoded once, whoever lists it.
-    fn protobuf_list(&self, items: &[Bytes], meta: &ListMeta) -> Result<Response<Body>, Status> {
+    /// The list as protobuf: each item is encoded once, whoever lists it. The envelope
+    /// states the length of the list ahead of its items, so every item is encoded to be
+    /// measured; what the request then holds of them is bounded, and the rest is
+    /// encoded again when its turn to be sent comes.
+    fn protobuf_list(
+        &self,
+        items: Vec<Bytes>,
+        meta: &ListMeta,
+    ) -> Result<Response<Body>, Status> {
         let gvk = &self.resource.gvk;
         let kind = format!("{}List", gvk.kind);
         let unacceptable = || Status::not_acceptable(&[JSON]);
@@ -190,16 +199,32 @@ impl Rendering<'_> {
             .kind(&gvk.group, &gvk.version, &kind)
             .ok_or_else(unacceptable)?;
         let mut list = ListEncoder::new(schema).map_err(|_| unacceptable())?;
-        for item in items {
+        let mut measured = Vec::with_capacity(items.len());
+        let mut held = 0usize;
+        for item in &items {
             let body = self.encodings.body(item)?;
             let envelope = Envelope::parse(&body).map_err(Status::internal_error)?;
-            list.push_message(envelope.raw);
+            let len = envelope.raw.len();
+            list.count_message(len);
+            held = held.saturating_add(body.len());
+            measured.push(if held <= HELD_LIST_BYTES {
+                Measured::Body(body)
+            } else {
+                Measured::Len(len)
+            });
         }
         let list = list
             .finish(&gvk.api_version(), &kind, &meta.to_value())
             .map_err(Status::internal_error)?;
-        let parts = vec![list.head, list.items, Bytes::from_static(list.tail)];
-        Ok(response(StatusCode::OK, PROTOBUF, body::parts(parts)))
+        let encodings = self.encodings.clone();
+        let sent = items
+            .into_iter()
+            .zip(measured)
+            .map(move |(item, measured)| framed(&encodings, &item, measured));
+        let parts = std::iter::once(Ok(list.head))
+            .chain(sent)
+            .chain(std::iter::once(Ok(Bytes::from_static(list.tail))));
+        Ok(response(StatusCode::OK, PROTOBUF, body::pulled(parts)))
     }
 
     fn list(&self, items: Vec<Bytes>, meta: &ListMeta) -> Result<Response<Body>, Status> {
@@ -207,7 +232,7 @@ impl Rendering<'_> {
         let kind = self.resource.list_kind();
         let api_version = self.resource.gvk.api_version();
         let value = match self.output.transform {
-            Transform::None if self.output.protobuf() => return self.protobuf_list(&items, meta),
+            Transform::None if self.output.protobuf() => return self.protobuf_list(items, meta),
             Transform::None if !self.pretty => {
                 // The stored bytes go out as they are, between the pieces of the list.
                 let head = json!({
@@ -775,6 +800,36 @@ impl Handler for Api {
         );
         response
     }
+}
+
+/// Encoded items a protobuf list keeps from measuring them until they are sent.
+const HELD_LIST_BYTES: usize = 4 * 1024 * 1024;
+
+/// An item of a protobuf list after it was measured.
+enum Measured {
+    Body(Bytes),
+    /// The length of its message; the body was let go.
+    Len(usize),
+}
+
+/// The item as it stands in a protobuf list.
+fn framed(
+    encodings: &protobuf::Encodings,
+    item: &[u8],
+    measured: Measured,
+) -> Result<Bytes, BoxError> {
+    let (body, expected) = match measured {
+        Measured::Body(body) => (body, None),
+        Measured::Len(len) => {
+            let body = encodings.body(item).map_err(|status| status.message)?;
+            (body, Some(len))
+        }
+    };
+    let envelope = Envelope::parse(&body).map_err(|error| error.to_string())?;
+    if expected.is_some_and(|len| len != envelope.raw.len()) {
+        return Err("a list item changed its length between measuring and sending".into());
+    }
+    Ok(ListEncoder::framed(envelope.raw))
 }
 
 fn is_read(parts: &Parts) -> bool {

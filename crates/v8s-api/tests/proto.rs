@@ -300,6 +300,36 @@ fn list_is_built_item_by_item() {
 }
 
 #[test]
+fn list_items_sent_apart_make_the_same_list() {
+    for name in ["podlist", "podlist-empty", "partialobjectmetadatalist"] {
+        let vector = sparse().into_iter().find(|v| v.name == name).unwrap();
+        let list = schema_of(&vector.input);
+        let item = list.field("items").unwrap().schema().items().unwrap();
+        let mut encoder = ListEncoder::new(list).unwrap();
+        let mut sent = Vec::new();
+        for object in vector.input["items"].as_array().unwrap() {
+            let mut message = Vec::new();
+            proto::encode_message(object, item, &mut message).unwrap();
+            encoder.count_message(message.len());
+            sent.extend_from_slice(&ListEncoder::framed(&message));
+        }
+        let body = encoder
+            .finish(
+                vector.input["apiVersion"].as_str().unwrap(),
+                vector.input["kind"].as_str().unwrap(),
+                &vector.input["metadata"],
+            )
+            .unwrap();
+        assert!(body.items.is_empty());
+        assert_eq!(
+            [&body.head[..], &sent[..], body.tail].concat(),
+            vector.pb,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn list_encoder_refuses_what_is_not_a_list_and_survives_a_bad_item() {
     assert!(ListEncoder::new(kind("", "v1", "Pod")).is_err());
     assert!(ListEncoder::new(kind("meta.k8s.io", "v1", "Table")).is_err());

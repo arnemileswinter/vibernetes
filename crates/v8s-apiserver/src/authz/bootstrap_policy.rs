@@ -1,0 +1,309 @@
+//! The default RBAC policy: the roles and bindings of Kubernetes v1.38.0 as
+//! JSON lists of API objects, ready to be reconciled into the store, and
+//! the same policy as a [`RuleSource`].
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde::Deserialize;
+use thiserror::Error;
+
+use super::rbac::{Binding, PolicyRule, RoleRef, RuleSource, Subject};
+use crate::authn::LookupError;
+
+pub const CLUSTER_ROLES: &str = include_str!("bootstrap_policy/cluster-roles.json");
+pub const CLUSTER_ROLE_BINDINGS: &str = include_str!("bootstrap_policy/cluster-role-bindings.json");
+pub const NAMESPACE_ROLES: &str = include_str!("bootstrap_policy/namespace-roles.json");
+pub const NAMESPACE_ROLE_BINDINGS: &str =
+    include_str!("bootstrap_policy/namespace-role-bindings.json");
+
+/// Makes the holders of the administrator certificate cluster administrators
+/// through RBAC, where the grant can be seen and revoked.
+pub const ADMIN_CLUSTER_ROLE_BINDING: &str = r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"annotations":{"rbac.authorization.kubernetes.io/autoupdate":"true"},"labels":{"kubernetes.io/bootstrapping":"rbac-defaults"},"name":"vibernetes:cluster-admins"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"cluster-admin"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"vibernetes:cluster-admins"}]}"#;
+
+#[derive(Debug, Error)]
+#[error("embedded RBAC policy: {0}")]
+pub struct PolicyError(#[from] serde_json::Error);
+
+#[derive(Deserialize)]
+struct List {
+    items: Vec<Object>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Object {
+    metadata: Metadata,
+    /// Null for roles whose rules are aggregated from other roles.
+    #[serde(default)]
+    rules: Option<Vec<PolicyRule>>,
+    #[serde(default)]
+    subjects: Vec<Subject>,
+    role_ref: Option<RoleRef>,
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    name: String,
+    #[serde(default)]
+    namespace: String,
+}
+
+impl Object {
+    fn rules(self) -> ((String, String), Arc<[PolicyRule]>) {
+        (
+            (self.metadata.namespace, self.metadata.name),
+            self.rules.unwrap_or_default().into(),
+        )
+    }
+
+    fn binding(self) -> Binding {
+        Binding {
+            namespace: self.metadata.namespace,
+            name: self.metadata.name,
+            subjects: self.subjects,
+            role_ref: self.role_ref.unwrap_or_default(),
+        }
+    }
+}
+
+/// The default policy, held in memory.
+pub struct Policy {
+    /// Keyed by namespace, empty for ClusterRoles, and name.
+    roles: HashMap<(String, String), Arc<[PolicyRule]>>,
+    cluster_role_bindings: Arc<[Binding]>,
+    role_bindings: HashMap<String, Arc<[Binding]>>,
+}
+
+impl Policy {
+    pub fn load() -> Result<Self, PolicyError> {
+        let list = |json| serde_json::from_str::<List>(json).map(|list| list.items);
+        let mut roles: HashMap<_, _> = list(CLUSTER_ROLES)?
+            .into_iter()
+            .map(Object::rules)
+            .collect();
+        roles.extend(list(NAMESPACE_ROLES)?.into_iter().map(Object::rules));
+        let mut cluster_role_bindings: Vec<Binding> = list(CLUSTER_ROLE_BINDINGS)?
+            .into_iter()
+            .map(Object::binding)
+            .collect();
+        cluster_role_bindings
+            .push(serde_json::from_str::<Object>(ADMIN_CLUSTER_ROLE_BINDING)?.binding());
+        let mut by_namespace: HashMap<String, Vec<Binding>> = HashMap::new();
+        for binding in list(NAMESPACE_ROLE_BINDINGS)?
+            .into_iter()
+            .map(Object::binding)
+        {
+            by_namespace
+                .entry(binding.namespace.clone())
+                .or_default()
+                .push(binding);
+        }
+        Ok(Self {
+            roles,
+            cluster_role_bindings: cluster_role_bindings.into(),
+            role_bindings: by_namespace
+                .into_iter()
+                .map(|(namespace, bindings)| (namespace, bindings.into()))
+                .collect(),
+        })
+    }
+
+    /// The rules of the `system:node` ClusterRole, which the node authorizer grants every node.
+    pub fn node_rules(&self) -> Option<Vec<PolicyRule>> {
+        self.roles
+            .get(&(String::new(), "system:node".to_owned()))
+            .map(|rules| rules.to_vec())
+    }
+}
+
+impl RuleSource for Policy {
+    fn cluster_role_bindings(&self) -> Result<Arc<[Binding]>, LookupError> {
+        Ok(self.cluster_role_bindings.clone())
+    }
+
+    fn role_bindings(&self, namespace: &str) -> Result<Arc<[Binding]>, LookupError> {
+        Ok(self
+            .role_bindings
+            .get(namespace)
+            .cloned()
+            .unwrap_or_else(|| Arc::from([])))
+    }
+
+    fn cluster_role(&self, name: &str) -> Result<Option<Arc<[PolicyRule]>>, LookupError> {
+        self.role("", name)
+    }
+
+    fn role(&self, namespace: &str, name: &str) -> Result<Option<Arc<[PolicyRule]>>, LookupError> {
+        Ok(self
+            .roles
+            .get(&(namespace.to_owned(), name.to_owned()))
+            .cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authz::rbac::Rbac;
+    use crate::authz::testing::{path, resource, user};
+    use crate::authz::{Attributes, Authorizer};
+
+    #[test]
+    fn every_object_of_the_default_policy_is_loaded() {
+        let policy = Policy::load().unwrap();
+        let cluster_roles = policy
+            .roles
+            .keys()
+            .filter(|(namespace, _)| namespace.is_empty())
+            .count();
+        assert_eq!(cluster_roles, 32);
+        assert_eq!(policy.roles.len() - cluster_roles, 7);
+        assert_eq!(policy.cluster_role_bindings.len(), 13 + 1);
+        assert_eq!(
+            policy
+                .role_bindings
+                .values()
+                .map(|bindings| bindings.len())
+                .sum::<usize>(),
+            7
+        );
+        // Every binding refers to a role of the policy.
+        let bindings = policy
+            .cluster_role_bindings
+            .iter()
+            .chain(policy.role_bindings.values().flat_map(|b| b.iter()));
+        for binding in bindings {
+            // Nodes are authorized by the node authorizer, not by a binding.
+            assert_eq!(
+                binding.subjects.is_empty(),
+                binding.name == "system:node",
+                "{}",
+                binding.name
+            );
+            let namespace = if binding.role_ref.kind == "Role" {
+                binding.namespace.as_str()
+            } else {
+                ""
+            };
+            assert!(
+                policy
+                    .role(namespace, &binding.role_ref.name)
+                    .unwrap()
+                    .is_some(),
+                "{}",
+                binding.name
+            );
+        }
+        assert!(policy.node_rules().unwrap().len() > 10);
+    }
+
+    #[test]
+    fn administrator_certificate_group_is_cluster_admin() {
+        assert!(ADMIN_CLUSTER_ROLE_BINDING.contains(&format!(
+            r#""kind":"Group","name":"{}""#,
+            crate::pki::ADMIN_GROUP
+        )));
+        let rbac = Rbac::new(Policy::load().unwrap());
+        let admin = user(
+            crate::pki::ADMIN_USER,
+            &[crate::pki::ADMIN_GROUP, "system:authenticated"],
+        );
+        let secrets = Attributes {
+            namespace: "kube-system",
+            ..resource(&admin, "delete", "", "secrets")
+        };
+        assert!(rbac.authorize(&secrets).is_allowed());
+        assert!(
+            rbac.authorize(&path(&admin, "get", "/metrics"))
+                .is_allowed()
+        );
+        assert!(
+            rbac.authorize(&resource(&admin, "impersonate", "", "users"))
+                .is_allowed()
+        );
+    }
+
+    #[test]
+    fn anonymous_users_reach_health_and_version_only() {
+        let rbac = Rbac::new(Policy::load().unwrap());
+        let anonymous = user("system:anonymous", &["system:unauthenticated"]);
+        for url in ["/healthz", "/livez", "/readyz", "/version", "/version/"] {
+            assert!(
+                rbac.authorize(&path(&anonymous, "get", url)).is_allowed(),
+                "{url}"
+            );
+        }
+        for url in [
+            "/",
+            "/api",
+            "/apis",
+            "/metrics",
+            "/healthz/etcd",
+            "/openid/v1/jwks",
+        ] {
+            assert!(
+                !rbac.authorize(&path(&anonymous, "get", url)).is_allowed(),
+                "{url}"
+            );
+        }
+        assert!(
+            !rbac
+                .authorize(&path(&anonymous, "post", "/healthz"))
+                .is_allowed()
+        );
+        assert!(
+            !rbac
+                .authorize(&resource(&anonymous, "list", "", "pods"))
+                .is_allowed()
+        );
+    }
+
+    #[test]
+    fn authenticated_users_get_discovery_and_self_reviews() {
+        let rbac = Rbac::new(Policy::load().unwrap());
+        let jane = user("jane", &["system:authenticated"]);
+        for url in [
+            "/api",
+            "/api/v1",
+            "/apis",
+            "/apis/apps/v1",
+            "/openapi/v2",
+            "/healthz",
+            "/version",
+        ] {
+            assert!(
+                rbac.authorize(&path(&jane, "get", url)).is_allowed(),
+                "{url}"
+            );
+        }
+        assert!(
+            rbac.authorize(&resource(
+                &jane,
+                "create",
+                "authorization.k8s.io",
+                "selfsubjectaccessreviews"
+            ))
+            .is_allowed()
+        );
+        assert!(
+            !rbac
+                .authorize(&resource(&jane, "list", "", "pods"))
+                .is_allowed()
+        );
+        assert!(!rbac.authorize(&path(&jane, "get", "/metrics")).is_allowed());
+    }
+
+    #[test]
+    fn namespaced_roles_apply_in_their_namespace() {
+        let rbac = Rbac::new(Policy::load().unwrap());
+        let scheduler = user("system:kube-scheduler", &["system:authenticated"]);
+        let read = |namespace| Attributes {
+            namespace,
+            name: "extension-apiserver-authentication",
+            ..resource(&scheduler, "get", "", "configmaps")
+        };
+        assert!(rbac.authorize(&read("kube-system")).is_allowed());
+        assert!(!rbac.authorize(&read("default")).is_allowed());
+    }
+}

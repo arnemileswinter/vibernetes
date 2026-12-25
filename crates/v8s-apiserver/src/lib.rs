@@ -1,6 +1,7 @@
 //! HTTP API server: authn, authz, admission, registry, CRDs, aggregation.
 
 pub mod authn;
+pub mod authz;
 pub mod health;
 pub mod inprocess;
 pub mod pki;

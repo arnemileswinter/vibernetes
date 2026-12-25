@@ -61,6 +61,10 @@ use more than it asks for. With `disable_hugetlb_controller = false` it sets
 them, and only logs a warning for each container where the kernel has no
 `hugetlb` controller.
 
+The agent removes every pod slice below `kubepods.slice` that belongs to no pod
+it or its runtime knows, and kills what runs there. Stop and clean up a k3s or
+kubelet on the machine before the first start.
+
 The systemd unit for other distributions is `dist/vibernetes.service`; it
 reads `V8S_ROLE` and `V8S_FLAGS` from `/etc/vibernetes/env`
 ([README](../README.md#any-linux)). Do not add options that give the unit a

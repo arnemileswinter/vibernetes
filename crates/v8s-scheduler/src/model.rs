@@ -9,6 +9,7 @@ use v8s_api::meta::{ObjectMeta, StringMap};
 use v8s_api::selector::labels::{LabelSelector, Selector, SelectorError};
 use v8s_api::time::Time;
 
+use crate::config::Profile;
 use crate::dra::extra_resources::PodShape;
 use crate::plugins::node_declared_features;
 use crate::resources::{
@@ -386,6 +387,11 @@ impl NodeSelectorTerm {
         }
     }
 
+    /// Whether the term says something that can be read.
+    pub(crate) const fn is_valid(&self) -> bool {
+        self.valid
+    }
+
     #[must_use]
     pub fn matches(&self, node: &NodeInfo) -> bool {
         self.valid
@@ -464,7 +470,7 @@ pub struct SpreadConstraint {
 }
 
 impl SpreadConstraint {
-    fn new(
+    pub(crate) fn new(
         constraint: &view::TopologySpreadConstraint,
         labels: &StringMap,
     ) -> Result<Self, SelectorError> {
@@ -769,14 +775,19 @@ impl Pod {
         })
     }
 
+    /// The scheduler that is to place the pod.
     #[must_use]
-    pub fn meta(&self) -> &ObjectMeta {
-        &self.info.meta
+    pub fn scheduler(&self) -> &str {
+        if self.scheduler_name.is_empty() {
+            DEFAULT_SCHEDULER_NAME
+        } else {
+            &self.scheduler_name
+        }
     }
 
     #[must_use]
-    pub fn is_ours(&self) -> bool {
-        self.scheduler_name.is_empty() || &*self.scheduler_name == DEFAULT_SCHEDULER_NAME
+    pub fn meta(&self) -> &ObjectMeta {
+        &self.info.meta
     }
 }
 
@@ -914,6 +925,10 @@ pub struct Snapshot {
     pub nominated: BTreeMap<Box<str>, Vec<Arc<PodInfo>>>,
     pub volumes: Volumes,
     pub devices: crate::dra::Resources,
+    /// The rules the pod at hand is placed by.
+    pub profile: Arc<Profile>,
+    /// Where in `nodes` a search begins that may end before it saw all of them.
+    pub start: usize,
 }
 
 impl Snapshot {

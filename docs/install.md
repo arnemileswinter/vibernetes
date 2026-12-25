@@ -303,6 +303,7 @@ turns its options into flags, which therefore count instead of a file named in
 | `--cluster-domain` | `cluster.local` | DNS domain |
 | `--token-file` | none | see [Adding an agent](#adding-an-agent) |
 | `--agent-token-file`, `--agent-token-expires`, `--server-ca-file` | none | see [Machines declared before the cluster exists](#machines-declared-before-the-cluster-exists) |
+| `--scheduler-config` | none | a KubeSchedulerConfiguration (`kubescheduler.config.k8s.io/v1`), read at the start; every server of a control plane needs the same one ([differences](differences.md)) |
 | `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |
 | `--log-level` | `$V8S_LOG`, else `info` | `error`, `warn`, `info`, `debug` or `trace`; per target as `<target>=<level>`, parts separated by commas |
 | `--allow-service-external-ips` | off | let Services set `spec.externalIPs`; refused otherwise |

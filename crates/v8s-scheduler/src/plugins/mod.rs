@@ -1,4 +1,4 @@
-//! The filter and score rules of the default profile, one module per plugin. Each is a
+//! The filter and score rules, one module per plugin. Each is a
 //! function of a pod and node state; none reads a clock or the API.
 
 use std::borrow::Cow;
@@ -22,20 +22,27 @@ pub mod volume_restrictions;
 pub mod volume_zone;
 
 pub const MAX_NODE_SCORE: i64 = 100;
+/// The highest score a point of a shape can set.
+pub const MAX_CUSTOM_SCORE: i64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Plugin {
+    DefaultBinder,
+    DefaultPreemption,
     DeferredPodScheduling,
     DynamicResources,
+    ImageLocality,
     InterPodAffinity,
     NodeAffinity,
     NodeDeclaredFeatures,
     NodeName,
     NodePorts,
+    NodeResourcesBalancedAllocation,
     NodeResourcesFit,
     NodeUnschedulable,
     NodeVolumeLimits,
     PodTopologySpread,
+    PrioritySort,
     SchedulingGates,
     TaintToleration,
     VolumeBinding,
@@ -108,4 +115,24 @@ pub(crate) fn normalize(scores: &mut [i64], reverse: bool) {
             }
         };
     }
+}
+
+/// The score at `utilization` percent on the line through the points of `shape`, which are
+/// a utilization and a score of up to [`MAX_CUSTOM_SCORE`] each, by rising utilization.
+pub(crate) fn shape_score(shape: &[(i64, i64)], utilization: i64) -> i64 {
+    let scale = MAX_NODE_SCORE / MAX_CUSTOM_SCORE;
+    let mut previous: Option<(i64, i64)> = None;
+    for &(at, score) in shape {
+        let score = score.saturating_mul(scale);
+        if utilization <= at {
+            return match previous {
+                Some((before, earlier)) if at != before => {
+                    earlier + (score - earlier) * (utilization - before) / (at - before)
+                }
+                _ => score,
+            };
+        }
+        previous = Some((at, score));
+    }
+    previous.map_or(0, |(_, score)| score)
 }

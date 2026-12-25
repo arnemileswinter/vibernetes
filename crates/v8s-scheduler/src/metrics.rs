@@ -2,13 +2,15 @@
 //! exposes; the rest is what the scheduling loop reports through.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::time::Instant;
 use v8s_metrics::{CounterVec, GaugeVec, Group, HistogramVec};
 
-const PROFILE: &str = "default-scheduler";
+/// Series of a metric that tells profiles apart; more profiles than this allows for go
+/// uncounted.
+const PROFILE_SERIES: usize = 64;
 // 1 ms doubling fifteen times, as upstream.
 const SECONDS: &[f64] = &[
     0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128, 0.256, 0.512, 1.024, 2.048, 4.096,
@@ -19,14 +21,14 @@ static ATTEMPTS: CounterVec<2> = CounterVec::new(
     "scheduler_schedule_attempts_total",
     "Number of attempts to schedule pods, by the result. 'unschedulable' means a pod could not be scheduled, while 'error' means an internal scheduler problem.",
     ["result", "profile"],
-    4,
+    PROFILE_SERIES,
     (),
 );
 static ATTEMPT_DURATION: HistogramVec<2> = HistogramVec::new(
     "scheduler_scheduling_attempt_duration_seconds",
     "Scheduling attempt latency in seconds (scheduling algorithm + binding)",
     ["result", "profile"],
-    4,
+    PROFILE_SERIES,
     SECONDS,
 );
 static ALGORITHM_DURATION: HistogramVec<0> = HistogramVec::new(
@@ -103,35 +105,32 @@ pub static METRICS: Group = Group(&[
     &RESIZE_PREEMPTION_VICTIMS,
 ]);
 
-const RESULTS: [&str; 4] = ["", "scheduled", "unschedulable", "error"];
-// The result of the attempt under way; there is one scheduling loop.
-static RESULT: AtomicU8 = AtomicU8::new(0);
+// The result of the attempt under way and its profile; there is one scheduling loop.
+static RESULT: Mutex<Option<(&str, Box<str>)>> = Mutex::new(None);
 
-fn result(index: u8) {
-    RESULT.store(index, Relaxed);
-    if let Some(result) = RESULTS.get(usize::from(index)) {
-        ATTEMPTS.with(&[*result, PROFILE]).inc();
-    }
+fn last_result() -> MutexGuard<'static, Option<(&'static str, Box<str>)>> {
+    RESULT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn result(result: &'static str, profile: &str) {
+    ATTEMPTS.with(&[result, profile]).inc();
+    *last_result() = Some((result, profile.into()));
 }
 
 pub(crate) struct Attempt(Instant);
 
 impl Attempt {
     pub(crate) fn begin() -> Self {
-        RESULT.store(0, Relaxed);
+        *last_result() = None;
         Self(Instant::now())
     }
 
     /// `pending` is the queue's count of pods by place.
     #[expect(clippy::cast_precision_loss, reason = "a number of pods")]
     pub(crate) fn end(self, pending: &BTreeMap<&'static str, usize>) {
-        let result = RESULTS
-            .get(usize::from(RESULT.load(Relaxed)))
-            .copied()
-            .unwrap_or_default();
-        if !result.is_empty() {
+        if let Some((result, profile)) = last_result().take() {
             ATTEMPT_DURATION
-                .with(&[result, PROFILE])
+                .with(&[result, &profile])
                 .observe(self.0.elapsed().as_secs_f64());
         }
         for queue in ["active", "backoff", "unschedulable", "gated"] {
@@ -146,8 +145,8 @@ pub(crate) fn placed(took: Duration) {
 }
 
 /// The pod was bound; `history` is its attempts and the time since it became schedulable.
-pub(crate) fn scheduled(history: Option<(u32, Duration)>) {
-    result(1);
+pub(crate) fn scheduled(profile: &str, history: Option<(u32, Duration)>) {
+    result("scheduled", profile);
     if let Some((attempts, since)) = history {
         let label = if attempts >= 15 {
             "15+".to_owned()
@@ -168,12 +167,12 @@ pub(crate) fn preempting_for_resize(victims: usize) {
     RESIZE_PREEMPTION_VICTIMS.get().observe(victims as f64);
 }
 
-pub(crate) fn unschedulable() {
-    result(2);
+pub(crate) fn unschedulable(profile: &str) {
+    result("unschedulable", profile);
 }
 
-pub(crate) fn failed() {
-    result(3);
+pub(crate) fn failed(profile: &str) {
+    result("error", profile);
 }
 
 #[expect(clippy::cast_precision_loss, reason = "a number of pods")]
@@ -188,25 +187,27 @@ mod tests {
 
     use super::*;
 
+    const PROFILE: &str = "default-scheduler";
+
     #[tokio::test(start_paused = true)]
     async fn the_scheduling_loop_reports_under_upstream_names() {
         let pending = BTreeMap::from([("active", 2), ("gated", 1), ("in-flight", 1)]);
         let attempt = Attempt::begin();
         placed(Duration::from_millis(2));
         tokio::time::advance(Duration::from_millis(40)).await;
-        scheduled(Some((1, Duration::from_secs(3))));
+        scheduled(PROFILE, Some((1, Duration::from_secs(3))));
         attempt.end(&pending);
 
         let attempt = Attempt::begin();
         preempting(2);
-        unschedulable();
+        unschedulable(PROFILE);
         attempt.end(&pending);
         let attempt = Attempt::begin();
-        failed();
+        failed(PROFILE);
         attempt.end(&pending);
         // A pod that left the queue before it was tried is no attempt.
         Attempt::begin().end(&pending);
-        scheduled(Some((17, Duration::from_secs(400))));
+        scheduled(PROFILE, Some((17, Duration::from_secs(400))));
 
         let text = render(Format::Text, &[&METRICS]);
         assert_eq!(

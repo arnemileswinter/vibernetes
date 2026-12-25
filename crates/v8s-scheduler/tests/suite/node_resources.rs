@@ -1,14 +1,20 @@
 use serde_json::{Value, json};
 use v8s_scheduler::model::{NodeInfo, Pod};
 use v8s_scheduler::plugins::Rejection;
-use v8s_scheduler::plugins::node_resources::{
-    self, balanced_allocation_score, least_allocated_score,
-};
+use v8s_scheduler::plugins::node_resources::{self, FitArgs, Strategy};
 
 use crate::support::{node, plain_node, pod, reasons, requests, with_pods};
 
 fn filter(pod: &Pod, node: &NodeInfo) -> Result<(), Rejection> {
-    node_resources::filter(pod, node, &[])
+    node_resources::filter(pod, node, &[], &FitArgs::default())
+}
+
+fn least_allocated_score(pod: &Pod, node: &NodeInfo) -> i64 {
+    node_resources::score(pod, node, &FitArgs::default())
+}
+
+fn balanced_allocation_score(pod: &Pod, node: &NodeInfo) -> Option<i64> {
+    node_resources::balanced_allocation_score(pod, node, &["cpu".into(), "memory".into()])
 }
 
 fn container(cpu: &str, memory: &str) -> Value {
@@ -411,4 +417,64 @@ fn balanced_allocation_prefers_even_use() {
         balanced_allocation_score(&best_effort, &plain_node("c", json!({}))),
         None
     );
+}
+
+#[test]
+fn scoring_goes_by_the_configured_resources_and_shape() {
+    let gpus = |used: &str| {
+        let machine = node(
+            "n",
+            json!({}),
+            json!({}),
+            json!({"cpu": "10", "memory": "1000", "pods": "10", "example.com/gpu": "8"}),
+        );
+        let user = pod("u", json!({}), requests(json!({"example.com/gpu": used})));
+        with_pods(machine, &[&user])
+    };
+    let args = FitArgs {
+        strategy: Strategy::RequestedToCapacityRatio(vec![(0, 0), (100, 10)]),
+        resources: vec![
+            ("example.com/gpu".into(), 5),
+            ("example.com/none".into(), 1),
+        ],
+        ..FitArgs::default()
+    };
+    let wanted = pod("p", json!({}), requests(json!({"example.com/gpu": "2"})));
+    assert_eq!(node_resources::score(&wanted, &gpus("0"), &args), 25);
+    assert_eq!(node_resources::score(&wanted, &gpus("4"), &args), 75);
+    // A pod that does not ask for the resource is not scored by it.
+    let other = pod("p", json!({}), requests(json!({"cpu": "2"})));
+    assert_eq!(node_resources::score(&other, &gpus("4"), &args), 0);
+
+    // Fractions 0.5, 0.5 and 0.75 with the pod, none, none and 0.5 without it.
+    let resources: [Box<str>; 3] = ["cpu", "memory", "example.com/gpu"].map(Into::into);
+    let even = pod(
+        "p",
+        json!({}),
+        requests(json!({"cpu": "5", "memory": "500", "example.com/gpu": "2"})),
+    );
+    let balance = node_resources::balanced_allocation_score(&even, &gpus("4"), &resources);
+    // Deviations of 0.1179 and 0.2357.
+    assert_eq!(balance, Some(50 + (50 + 88 - 76) / 2));
+}
+
+#[test]
+fn ignored_resources_need_not_be_there() {
+    let machine = plain_node("n", json!({}));
+    let wanted = pod("p", json!({}), requests(json!({"example.com/gpu": "1"})));
+    assert_eq!(
+        reasons(filter(&wanted, &machine)).1,
+        ["Insufficient example.com/gpu"]
+    );
+    let by_name = FitArgs {
+        ignored: ["example.com/gpu".into()].into(),
+        ..FitArgs::default()
+    };
+    let by_group = FitArgs {
+        ignored_groups: ["example.com".into()].into(),
+        ..FitArgs::default()
+    };
+    for args in [by_name, by_group] {
+        assert!(node_resources::filter(&wanted, &machine, &[], &args).is_ok());
+    }
 }

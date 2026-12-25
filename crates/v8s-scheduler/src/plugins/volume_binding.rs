@@ -19,7 +19,6 @@ pub const UNBOUND_IMMEDIATE: &str = "pod has unbound immediate PersistentVolumeC
 
 const NO_PROVISIONER: &str = "kubernetes.io/no-provisioner";
 const MAX_UTILIZATION: i64 = 100;
-const MAX_CUSTOM_SCORE: i64 = 10;
 
 /// How nodes are scored by the storage a pod would use on them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +27,6 @@ pub struct Scoring {
     /// utilization; between points the score is interpolated. `None` scores only pods
     /// that bind to existing volumes, and those by how well the volume fits.
     pub shape: Option<Vec<(i64, i64)>>,
-    pub weight: i64,
 }
 
 impl Default for Scoring {
@@ -36,7 +34,6 @@ impl Default for Scoring {
     fn default() -> Self {
         Self {
             shape: Some(vec![(0, MAX_CUSTOM_SCORE), (MAX_UTILIZATION, 0)]),
-            weight: 1,
         }
     }
 }
@@ -351,24 +348,6 @@ pub fn filter(
             .map(Into::into)
             .collect(),
     })
-}
-
-fn shape_score(shape: &[(i64, i64)], utilization: i64) -> i64 {
-    let scale = MAX_NODE_SCORE / MAX_CUSTOM_SCORE;
-    let mut previous: Option<(i64, i64)> = None;
-    for &(at, score) in shape {
-        let score = score.saturating_mul(scale);
-        if utilization <= at {
-            return match previous {
-                Some((before, earlier)) if at != before => {
-                    earlier + (score - earlier) * (utilization - before) / (at - before)
-                }
-                _ => score,
-            };
-        }
-        previous = Some((at, score));
-    }
-    previous.map_or(0, |(_, score)| score)
 }
 
 /// The node's score by the utilization of its storage, per class, once the pod is on it.

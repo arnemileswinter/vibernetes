@@ -103,7 +103,17 @@ meets that is not as in a kubeadm cluster:
   a pod as upstream does.
 - cgroup v2 with the `cpu`, `memory` and `pids` controllers and the systemd
   cgroup driver are required: on another setup the node does not start.
-- Scheduler: one profile, `default-scheduler`; no extenders, no configuration.
+- Scheduler: without `--scheduler-config` one profile, `default-scheduler`,
+  that looks at every node of the cluster for each pod and for each search for
+  pods to evict. Pods are placed one at a time.
+- `--scheduler-config`: the file has no extenders. It takes the plugins and
+  extension points that upstream's default feature gates give; the plugin
+  configuration of one that does not exist is refused, not ignored.
+  `DefaultBinder` cannot be off at `bind`, and `VolumeBinding` and
+  `DynamicResources` are on at `preFilter`, `filter`, `reserve` and `preBind`
+  together or not at all. `leaderElection`, `clientConnection`, `parallelism`,
+  `enableProfiling`, `enableContentionProfiling` and `delayCacheUntilActive`
+  are read and have no effect: the scheduler runs inside the leading server.
 - CertificateSigningRequests with a P-224 key or an RSA key below 2048 bits
   are refused when they are created.
 - aarch64 is built and not tested in a cluster.
@@ -185,8 +195,8 @@ The complete flag lists are `vibernetes server --help` and
 Upstream's own configuration files are read by `--authentication-config` and
 `--authorization-config`
 ([install.md § Users and permissions from other systems](install.md#users-and-permissions-from-other-systems)),
-`--encryption-provider-config` and `--audit-policy-file`. In particular there is
-no equivalent of:
+`--encryption-provider-config`, `--audit-policy-file`, `--scheduler-config` and
+`--image-credential-provider-config`. In particular there is no equivalent of:
 
 - `--feature-gates`, `--runtime-config`
 - `--enable-admission-plugins`, `--disable-admission-plugins`,

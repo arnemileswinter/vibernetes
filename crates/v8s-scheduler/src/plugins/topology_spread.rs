@@ -13,6 +13,55 @@ pub const REASON: &str = "node(s) didn't match pod topology spread constraints";
 pub const REASON_MISSING_LABEL: &str =
     "node(s) didn't match pod topology spread constraints (missing required label)";
 
+/// The constraints of pods that have none. They apply to the pods that the pod's services
+/// and controller select.
+#[derive(Debug, Clone)]
+pub struct Defaults {
+    /// Their selectors are filled in per pod.
+    pub constraints: Vec<SpreadConstraint>,
+    /// They are the scheduler's own, and hold for a node as far as it has their labels.
+    pub system: bool,
+}
+
+impl Default for Defaults {
+    fn default() -> Self {
+        let constraint = |(topology_key, max_skew): (&str, i32)| SpreadConstraint {
+            max_skew,
+            topology_key: topology_key.into(),
+            hard: false,
+            selector: Selector::nothing(),
+            min_domains: 1,
+            honor_node_affinity: true,
+            honor_node_taints: false,
+        };
+        Self {
+            constraints: [(LABEL_HOSTNAME, 3), (LABEL_ZONE, 5)]
+                .map(constraint)
+                .into(),
+            system: true,
+        }
+    }
+}
+
+/// The pod's own constraints, or else the default ones, that rule nodes out (`hard`) or
+/// that nodes are scored by.
+fn constraints(pod: &Pod, defaults: &Defaults, hard: bool) -> Vec<SpreadConstraint> {
+    if !pod.spread.is_empty() {
+        let own = pod.spread.iter().filter(|c| c.hard == hard);
+        return own.cloned().collect();
+    }
+    let Some(selector) = &pod.default_spread_selector else {
+        return Vec::new();
+    };
+    let defaults = defaults.constraints.iter().filter(|c| c.hard == hard);
+    defaults
+        .map(|constraint| SpreadConstraint {
+            selector: selector.clone(),
+            ..constraint.clone()
+        })
+        .collect()
+}
+
 const LABEL_ZONE: &str = "topology.kubernetes.io/zone";
 
 fn has_all_keys(node: &NodeInfo, constraints: &[SpreadConstraint]) -> bool {
@@ -52,8 +101,7 @@ pub struct State {
 impl State {
     #[must_use]
     pub fn new(pod: &Pod, snapshot: &Snapshot) -> Self {
-        let constraints: Vec<SpreadConstraint> =
-            pod.spread.iter().filter(|c| c.hard).cloned().collect();
+        let constraints = constraints(pod, &snapshot.profile.args.spread, true);
         let mut counts = vec![BTreeMap::new(); constraints.len()];
         for node in &snapshot.nodes {
             if !has_all_keys(node, &constraints) {
@@ -121,29 +169,6 @@ impl State {
     }
 }
 
-/// The constraints a pod is scored by: its own `ScheduleAnyway` ones, or for a pod without
-/// any constraint the cluster defaults over the pods of its services and controller.
-fn soft_constraints(pod: &Pod) -> Vec<SpreadConstraint> {
-    if !pod.spread.is_empty() {
-        return pod.spread.iter().filter(|c| !c.hard).cloned().collect();
-    }
-    let Some(selector) = &pod.default_spread_selector else {
-        return Vec::new();
-    };
-    [(LABEL_HOSTNAME, 3), (LABEL_ZONE, 5)]
-        .into_iter()
-        .map(|(topology_key, max_skew)| SpreadConstraint {
-            max_skew,
-            topology_key: topology_key.into(),
-            hard: false,
-            selector: selector.clone(),
-            min_domains: 1,
-            honor_node_affinity: true,
-            honor_node_taints: false,
-        })
-        .collect()
-}
-
 #[derive(Debug, Clone)]
 pub struct ScoreState {
     constraints: Vec<SpreadConstraint>,
@@ -158,13 +183,14 @@ impl ScoreState {
     /// `None` when the pod has nothing to spread by.
     #[must_use]
     pub fn new(pod: &Pod, snapshot: &Snapshot, feasible: &[&NodeInfo]) -> Option<Self> {
-        let constraints = soft_constraints(pod);
+        let defaults = &snapshot.profile.args.spread;
+        let constraints = constraints(pod, defaults, false);
         if constraints.is_empty() {
             return None;
         }
-        // The defaults apply where a node has the label; a pod's own constraints rule out
-        // nodes that lack one.
-        let require_all = !pod.spread.is_empty();
+        // The scheduler's own defaults apply where a node has the label; all others rule
+        // out nodes that lack one.
+        let require_all = !pod.spread.is_empty() || !defaults.system;
         let mut ignored = BTreeSet::new();
         let mut counts = vec![BTreeMap::new(); constraints.len()];
         for node in feasible {

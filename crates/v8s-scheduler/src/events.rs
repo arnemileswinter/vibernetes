@@ -14,7 +14,6 @@ use v8s_api::time::MicroTime;
 
 const EVENTS: GroupVersionResource =
     GroupVersionResource::from_static("events.k8s.io", "v1", "events");
-const CONTROLLER: &str = "default-scheduler";
 const NOTE_LIMIT: usize = 1024;
 /// Events remembered for folding repeats; beyond it the memory starts over.
 const MAX_REMEMBERED: usize = 512;
@@ -25,6 +24,17 @@ const SERIES_WINDOW: Duration = Duration::from_secs(6 * 60);
 pub enum EventType {
     Normal,
     Warning,
+}
+
+pub struct Event<'a> {
+    /// The scheduler that reports.
+    pub reporter: &'a str,
+    pub regarding: &'a ObjectMeta,
+    pub related: Option<&'a ObjectMeta>,
+    pub kind: EventType,
+    pub reason: &'static str,
+    pub action: &'static str,
+    pub note: &'a str,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -89,15 +99,16 @@ impl Recorder {
     }
 
     /// Records the event, best effort: scheduling does not depend on it.
-    pub async fn record(
-        &mut self,
-        regarding: &ObjectMeta,
-        related: Option<&ObjectMeta>,
-        kind: EventType,
-        reason: &'static str,
-        action: &'static str,
-        note: &str,
-    ) {
+    pub async fn record(&mut self, event: Event<'_>) {
+        let Event {
+            reporter,
+            regarding,
+            related,
+            kind,
+            reason,
+            action,
+            note,
+        } = event;
         let note = if note.len() > NOTE_LIMIT {
             format!("{} ...", truncate(note))
         } else {
@@ -139,7 +150,7 @@ impl Recorder {
             "kind": "Event",
             "metadata": {"name": name, "namespace": &*regarding.namespace},
             "eventTime": time.to_string(),
-            "reportingController": CONTROLLER,
+            "reportingController": reporter,
             "reportingInstance": self.instance,
             "action": action,
             "reason": reason,

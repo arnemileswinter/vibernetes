@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use crate::config::Profile;
 use crate::model::{NodeInfo, PodInfo, Snapshot};
 
 struct Assigned {
@@ -146,13 +147,15 @@ impl Cache {
     }
 
     #[must_use]
-    pub fn snapshot(&self) -> Snapshot {
+    pub fn snapshot(&self, profile: Arc<Profile>) -> Snapshot {
         Snapshot {
             nodes: self.nodes.values().cloned().collect(),
             namespace_labels: BTreeMap::new(),
             nominated: self.nominated.clone(),
             volumes: crate::volumes::Volumes::default(),
             devices: crate::dra::Resources::default(),
+            profile,
+            start: 0,
         }
     }
 }

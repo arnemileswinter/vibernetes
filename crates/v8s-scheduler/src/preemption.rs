@@ -21,6 +21,34 @@ const NO_VICTIMS_RESIZE: &str = "No preemption victims found for pod resize";
 const NOT_HELPFUL: &str = "Preemption is not helpful for scheduling";
 const NOT_HELPFUL_RESIZE: &str = "Preemption is not helpful for pod resize";
 
+/// What a profile sets for the search for pods to evict.
+#[derive(Debug, Clone)]
+pub struct Args {
+    /// The share of the nodes that might do that is enough to choose from, in percent.
+    pub min_candidate_nodes_percentage: i64,
+    /// The number of nodes below which there are not enough to choose from.
+    pub min_candidate_nodes_absolute: i64,
+}
+
+impl Default for Args {
+    /// Looks at every node that might do.
+    fn default() -> Self {
+        Self {
+            min_candidate_nodes_percentage: 100,
+            min_candidate_nodes_absolute: 0,
+        }
+    }
+}
+
+impl Args {
+    fn candidates(&self, nodes: usize) -> usize {
+        let set = |count: i64| usize::try_from(count).unwrap_or(0);
+        (nodes * set(self.min_candidate_nodes_percentage) / 100)
+            .max(set(self.min_candidate_nodes_absolute))
+            .min(nodes)
+    }
+}
+
 /// What matters of a PodDisruptionBudget when choosing victims.
 #[derive(Debug, Clone)]
 pub struct DisruptionBudget {
@@ -263,20 +291,33 @@ pub fn preempt(
     };
     let mut candidates = Vec::new();
     if let Some(cycle) = cycle {
-        for node in &snapshot.nodes {
-            if fit
-                .rejections
-                .get(node.name())
-                .is_none_or(|r| r.unresolvable)
-            {
-                continue;
-            }
+        let mut nodes: Vec<&Arc<NodeInfo>> = snapshot
+            .nodes
+            .iter()
+            .filter(|node| {
+                let rejection = fit.rejections.get(node.name());
+                rejection.is_some_and(|rejection| !rejection.unresolvable)
+            })
+            .collect();
+        let enough = snapshot.profile.args.preemption.candidates(nodes.len());
+        if !nodes.is_empty() {
+            let start = snapshot.start % nodes.len();
+            nodes.rotate_left(start);
+        }
+        let mut harmless = false;
+        for node in nodes {
             match select_victims(cycle, node, budgets) {
-                Ok((victims, budget_violations)) => candidates.push(Candidate {
-                    node: node.name().into(),
-                    victims,
-                    budget_violations,
-                }),
+                Ok((victims, budget_violations)) => {
+                    harmless |= budget_violations == 0;
+                    candidates.push(Candidate {
+                        node: node.name().into(),
+                        victims,
+                        budget_violations,
+                    });
+                    if harmless && candidates.len() >= enough {
+                        break;
+                    }
+                }
                 Err(rejection) => {
                     error.rejections.insert(node.name().into(), rejection);
                 }

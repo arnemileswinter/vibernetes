@@ -1,12 +1,56 @@
 //! Whether a node has room for a pod, and how full it would be with it.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
-use super::{MAX_NODE_SCORE, Plugin, Rejection};
+use super::{MAX_NODE_SCORE, Plugin, Rejection, shape_score};
 use crate::model::{NodeInfo, Pod};
-use crate::resources::{CPU, EPHEMERAL_STORAGE, MEMORY, Resources};
+use crate::resources::{CPU, EPHEMERAL_STORAGE, MEMORY, Resources, is_extended_resource_name};
 
 pub const REASON_TOO_MANY_PODS: &str = "Too many pods";
+
+/// How nodes are scored by how full they would be.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Strategy {
+    /// The emptier, the better.
+    #[default]
+    LeastAllocated,
+    /// The fuller, the better.
+    MostAllocated,
+    /// By points of utilization in percent and the score from 0 to 10 it earns.
+    RequestedToCapacityRatio(Vec<(i64, i64)>),
+}
+
+/// What a profile sets for the room on nodes.
+#[derive(Debug, Clone)]
+pub struct FitArgs {
+    /// Extended resources that nodes need not have, by name and by the part of the name
+    /// before the slash.
+    pub ignored: BTreeSet<Box<str>>,
+    pub ignored_groups: BTreeSet<Box<str>>,
+    pub strategy: Strategy,
+    /// The resources that count for the score, with their weights.
+    pub resources: Vec<(Box<str>, i64)>,
+}
+
+impl Default for FitArgs {
+    fn default() -> Self {
+        Self {
+            ignored: BTreeSet::new(),
+            ignored_groups: BTreeSet::new(),
+            strategy: Strategy::default(),
+            resources: vec![(CPU.into(), 1), (MEMORY.into(), 1)],
+        }
+    }
+}
+
+impl FitArgs {
+    fn ignores(&self, name: &str) -> bool {
+        let group = name.split('/').next().unwrap_or_default();
+        is_extended_resource_name(name)
+            && (self.ignored.contains(name) || self.ignored_groups.contains(group))
+    }
+}
 
 /// One resource the node lacks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +65,7 @@ pub fn insufficient_resources(
     request: &Resources,
     node: &NodeInfo,
     delegated: &[Box<str>],
+    args: &FitArgs,
 ) -> Vec<Insufficient> {
     let mut lacking = Vec::new();
     if i64::try_from(node.pods.len()).unwrap_or(i64::MAX) >= node.allowed_pods {
@@ -60,7 +105,8 @@ pub fn insufficient_resources(
     );
     for (name, wanted) in &request.scalar {
         // Devices stand in for a resource the node does not have itself.
-        if delegated.contains(name) && node.allocatable.scalar(name) <= 0 {
+        let provided = delegated.contains(name) && node.allocatable.scalar(name) <= 0;
+        if provided || args.ignores(name) {
             continue;
         }
         check(
@@ -74,11 +120,17 @@ pub fn insufficient_resources(
 }
 
 /// `delegated` names the resources that devices can provide where the node has none.
-pub fn filter(pod: &Pod, node: &NodeInfo, delegated: &[Box<str>]) -> Result<(), Rejection> {
+pub fn filter(
+    pod: &Pod,
+    node: &NodeInfo,
+    delegated: &[Box<str>],
+    args: &FitArgs,
+) -> Result<(), Rejection> {
     verdict(insufficient_resources(
         &pod.info.requests.requests,
         node,
         delegated,
+        args,
     ))
 }
 
@@ -91,6 +143,7 @@ pub fn filter_resize(
     desired: &Resources,
     node: &NodeInfo,
     has_class: impl Fn(&str) -> bool,
+    args: &FitArgs,
 ) -> Result<(), Rejection> {
     let mut used = node.requested.clone();
     for other in node.pods.iter().filter(|p| p.meta.uid != pod.meta().uid) {
@@ -114,7 +167,8 @@ pub fn filter_resize(
         .scalar
         .iter()
         .map(|(name, wanted)| (&**name, *wanted, offered.scalar(name), used.scalar(name)))
-        .filter(|(name, _, offered, _)| *offered > 0 || !has_class(name));
+        .filter(|(name, _, offered, _)| *offered > 0 || !has_class(name))
+        .filter(|(name, ..)| !args.ignores(name));
     let lacking: Vec<Insufficient> = native
         .into_iter()
         .chain(scalar)
@@ -158,32 +212,87 @@ fn least_requested_score(requested: i64, capacity: i64) -> i64 {
     }
 }
 
-/// Favours the node with the most CPU and memory left once the pod is on it. Containers
-/// without a request count with a default one, so that they do not look free.
-#[must_use]
-pub fn least_allocated_score(pod: &Pod, node: &NodeInfo) -> i64 {
-    let resources = [
-        (
-            node.allocatable.milli_cpu,
-            node.non_zero_milli_cpu,
-            pod.info.requests.non_zero_milli_cpu,
-        ),
-        (
-            node.allocatable.memory,
-            node.non_zero_memory,
-            pod.info.requests.non_zero_memory,
-        ),
-    ];
-    let mut score = 0;
-    let mut weights = 0;
-    for (allocatable, allocated, wanted) in resources {
-        if allocatable == 0 {
-            continue;
-        }
-        score += least_requested_score(allocated.saturating_add(wanted), allocatable);
-        weights += 1;
+fn most_requested_score(requested: i64, capacity: i64) -> i64 {
+    scaled_fraction(requested, capacity, MAX_NODE_SCORE)
+}
+
+/// One resource of a node, for scoring.
+struct Usage {
+    offered: i64,
+    allocated: i64,
+    /// Allocated once the pod is there as well.
+    requested: i64,
+}
+
+/// What the pod asks of the resource. `defaults` counts containers that do not say what
+/// they need with a default, so that they do not look free.
+fn wanted(pod: &Pod, name: &str, defaults: bool) -> i64 {
+    let asked = &pod.info.requests;
+    match name {
+        CPU if defaults => asked.non_zero_milli_cpu,
+        MEMORY if defaults => asked.non_zero_memory,
+        CPU => asked.requests.milli_cpu,
+        MEMORY => asked.requests.memory,
+        EPHEMERAL_STORAGE => asked.requests.ephemeral_storage,
+        name => asked.requests.scalar(name),
     }
-    if weights == 0 { 0 } else { score / weights }
+}
+
+/// `None` for a resource that says nothing about the node: the node has none of it, or it
+/// is not one that every pod uses and this pod does not ask for it.
+fn usage(pod: &Pod, node: &NodeInfo, name: &str, defaults: bool) -> Option<Usage> {
+    let (offered, used) = (&node.allocatable, &node.requested);
+    let (offered, allocated) = match name {
+        CPU if defaults => (offered.milli_cpu, node.non_zero_milli_cpu),
+        MEMORY if defaults => (offered.memory, node.non_zero_memory),
+        CPU => (offered.milli_cpu, used.milli_cpu),
+        MEMORY => (offered.memory, used.memory),
+        EPHEMERAL_STORAGE => (offered.ephemeral_storage, used.ephemeral_storage),
+        name => (offered.scalar(name), used.scalar(name)),
+    };
+    let wanted = wanted(pod, name, defaults);
+    let everywhere = [CPU, MEMORY, EPHEMERAL_STORAGE].contains(&name);
+    (offered != 0 && (everywhere || wanted != 0)).then(|| Usage {
+        offered,
+        allocated,
+        requested: allocated.saturating_add(wanted),
+    })
+}
+
+/// How well the node would be used with the pod on it, by the profile's strategy.
+#[must_use]
+pub fn score(pod: &Pod, node: &NodeInfo, args: &FitArgs) -> i64 {
+    let mut total = 0;
+    let mut weights = 0;
+    for (name, weight) in &args.resources {
+        let Some(usage) = usage(pod, node, name, true) else {
+            continue;
+        };
+        let Usage {
+            offered, requested, ..
+        } = usage;
+        let score = match &args.strategy {
+            Strategy::LeastAllocated => least_requested_score(requested, offered),
+            Strategy::MostAllocated => most_requested_score(requested, offered),
+            Strategy::RequestedToCapacityRatio(shape) => {
+                let score = shape_score(shape, scaled_fraction(requested, offered, 100));
+                // Only resources that earn something count.
+                if score <= 0 {
+                    continue;
+                }
+                score
+            }
+        };
+        total += score * weight;
+        weights += weight;
+    }
+    if weights == 0 {
+        return 0;
+    }
+    match args.strategy {
+        Strategy::RequestedToCapacityRatio(_) => (total + weights / 2) / weights,
+        _ => total / weights,
+    }
 }
 
 #[expect(
@@ -191,42 +300,40 @@ pub fn least_allocated_score(pod: &Pod, node: &NodeInfo) -> i64 {
     clippy::cast_possible_truncation,
     reason = "fractions of at most one, scaled to the score range"
 )]
-fn balance(requested: [i64; 2], allocatable: [i64; 2]) -> i64 {
-    let fractions: Vec<f64> = requested
+fn balance(resources: &[Usage], taken: impl Fn(&Usage) -> i64) -> i64 {
+    let fractions: Vec<f64> = resources
         .iter()
-        .zip(allocatable)
-        .filter(|(_, allocatable)| *allocatable != 0)
-        .map(|(requested, allocatable)| (*requested as f64 / allocatable as f64).min(1.0))
+        .map(|usage| (taken(usage) as f64 / usage.offered as f64).min(1.0))
         .collect();
     let deviation = match fractions[..] {
+        [] | [_] => 0.0,
         [a, b] => ((a - b) / 2.0).abs(),
-        _ => 0.0,
+        _ => {
+            let count = fractions.len() as f64;
+            let mean = fractions.iter().sum::<f64>() / count;
+            let squares = fractions.iter().map(|f| (f - mean) * (f - mean));
+            (squares.sum::<f64>() / count).sqrt()
+        }
     };
     ((1.0 - deviation) * MAX_NODE_SCORE as f64) as i64
 }
 
-/// Favours the node whose CPU and memory use the pod brings closer together. `None` for a
-/// pod that requests neither: it cannot change the balance.
+/// Favours the node whose use of `resources` the pod brings closer together. `None` for a
+/// pod that requests none of them: it cannot change the balance.
 #[must_use]
-pub fn balanced_allocation_score(pod: &Pod, node: &NodeInfo) -> Option<i64> {
-    let wanted = [
-        pod.info.requests.requests.milli_cpu,
-        pod.info.requests.requests.memory,
-    ];
-    if wanted == [0, 0] {
+pub fn balanced_allocation_score(
+    pod: &Pod,
+    node: &NodeInfo,
+    resources: &[Box<str>],
+) -> Option<i64> {
+    if resources.iter().all(|name| wanted(pod, name, false) == 0) {
         return None;
     }
-    let allocatable = [node.allocatable.milli_cpu, node.allocatable.memory];
-    let mut allocated = [node.requested.milli_cpu, node.requested.memory];
-    let mut requested = [0; 2];
-    for i in 0..2 {
-        if allocatable[i] == 0 {
-            allocated[i] = 0;
-        } else {
-            requested[i] = allocated[i].saturating_add(wanted[i]);
-        }
-    }
-    let with_pod = balance(requested, allocatable);
-    let without_pod = balance(allocated, allocatable);
+    let used: Vec<Usage> = resources
+        .iter()
+        .filter_map(|name| usage(pod, node, name, false))
+        .collect();
+    let with_pod = balance(&used, |usage| usage.requested);
+    let without_pod = balance(&used, |usage| usage.allocated);
     Some(MAX_NODE_SCORE / 2 + (MAX_NODE_SCORE / 2 + with_pod - without_pod) / 2)
 }

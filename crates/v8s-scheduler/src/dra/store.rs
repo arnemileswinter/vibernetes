@@ -174,8 +174,6 @@ pub struct Resources {
     pub synced: bool,
     /// Seconds since the epoch, for the devices that wait for binding conditions.
     pub now: i64,
-    /// Seconds an allocated device may take to meet its binding conditions.
-    pub binding_timeout: i64,
     /// Seeds the share IDs of allocations.
     pub seed: u64,
     claims: Arc<ClaimsByKey>,
@@ -195,15 +193,6 @@ fn newer(known: &ObjectMeta, new: &ObjectMeta) -> bool {
 }
 
 impl Resources {
-    /// Nothing known yet, with this much time for devices to meet binding conditions.
-    #[must_use]
-    pub fn new(binding_timeout: std::time::Duration) -> Self {
-        Self {
-            binding_timeout: i64::try_from(binding_timeout.as_secs()).unwrap_or(i64::MAX),
-            ..Self::default()
-        }
-    }
-
     /// Takes in an object as the API has it now. A claim older than the one known,
     /// which a write of the scheduler's own may have returned, is left out.
     ///

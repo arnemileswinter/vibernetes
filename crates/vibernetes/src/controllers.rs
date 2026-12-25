@@ -116,6 +116,7 @@ pub struct Settings {
     pub informer_sync: InformerSync,
     /// None when the server applies no manifests.
     pub manifests: Option<manifests::Settings>,
+    pub scheduling: v8s_scheduler::Configuration,
 }
 
 /// The controllers under the names kube-controller-manager's health checks have, with the
@@ -1007,7 +1008,10 @@ fn start(
         aggregator: settings.aggregator.clone(),
         refusals: refusals.clone(),
     });
-    let scheduling = v8s_scheduler::Config::default();
+    let scheduling = v8s_scheduler::Config {
+        configuration: settings.scheduling.clone(),
+        ..v8s_scheduler::Config::default()
+    };
     let (informers, scheduler_synced) = (ctx.informers.clone(), scheduling.synced.subscribe());
     let (sync, mut stopped) = (settings.informer_sync.clone(), stop.clone());
     *sync.informers() = Some(informers.clone());
@@ -1320,6 +1324,7 @@ mod tests {
             api_server_names: vec!["localhost".into()],
             informer_sync: InformerSync::new(leading, served),
             manifests: None,
+            scheduling: v8s_scheduler::Configuration::default(),
         }
     }
 

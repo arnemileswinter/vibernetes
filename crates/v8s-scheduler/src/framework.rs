@@ -11,9 +11,10 @@ use crate::plugins::volume_binding::{PodClaims, PodVolumes};
 use crate::plugins::{
     Plugin, Rejection, deferred_pod_scheduling, dynamic_resources, image_locality,
     inter_pod_affinity, node_affinity, node_declared_features, node_name, node_ports,
-    node_resources, node_unschedulable, node_volume_limits, taint_toleration, topology_spread,
-    volume_binding, volume_restrictions, volume_zone,
+    node_resources, node_unschedulable, node_volume_limits, normalize, taint_toleration,
+    topology_spread, volume_binding, volume_restrictions, volume_zone,
 };
+use crate::resources::Resources;
 
 pub const NO_NODES_AVAILABLE: &str = "no nodes available to schedule pods";
 
@@ -39,28 +40,37 @@ impl<'a> Cycle<'a> {
     /// When the pod can go nowhere, whatever the nodes look like.
     pub fn new(pod: &'a Pod, snapshot: &'a Snapshot) -> Result<Self, Rejection> {
         if pod.resize.is_some() {
-            return Ok(Self::for_resize(pod, snapshot));
+            // The pod is where it is; only the room on its node counts.
+            return Ok(Self::without_state(pod, snapshot));
         }
-        let candidates = node_affinity::candidate_nodes(pod)?;
-        let restrictions = volume_restrictions::State::new(&pod.info, snapshot)?;
-        let claims = volume_binding::pre_filter(&pod.info, &snapshot.volumes)?;
-        let zones = volume_zone::pre_filter(&pod.info, &snapshot.volumes)?;
-        let devices = dynamic_resources::pre_filter(pod, &snapshot.devices)?;
-        Ok(Self {
-            pod,
-            snapshot,
-            candidates,
-            restrictions,
-            claims,
-            zones,
-            devices,
-            affinity: inter_pod_affinity::State::new(&pod.info, snapshot),
-            spread: topology_spread::State::new(pod, snapshot),
-        })
+        let profile = &snapshot.profile;
+        let mut cycle = Self::without_state(pod, snapshot);
+        if profile.judges(Plugin::NodeAffinity) {
+            cycle.candidates = node_affinity::candidate_nodes(pod)?;
+        }
+        if profile.judges(Plugin::VolumeRestrictions) {
+            cycle.restrictions = volume_restrictions::State::new(&pod.info, snapshot)?;
+        }
+        if profile.judges(Plugin::VolumeBinding) {
+            cycle.claims = volume_binding::pre_filter(&pod.info, &snapshot.volumes)?;
+        }
+        if profile.judges(Plugin::VolumeZone) {
+            cycle.zones = volume_zone::pre_filter(&pod.info, &snapshot.volumes)?;
+        }
+        if profile.judges(Plugin::DynamicResources) {
+            let args = &profile.args.devices;
+            cycle.devices = dynamic_resources::pre_filter(pod, &snapshot.devices, args)?;
+        }
+        if profile.judges(Plugin::InterPodAffinity) {
+            cycle.affinity = inter_pod_affinity::State::new(&pod.info, snapshot);
+        }
+        if profile.judges(Plugin::PodTopologySpread) {
+            cycle.spread = topology_spread::State::new(pod, snapshot);
+        }
+        Ok(cycle)
     }
 
-    // The pod is where it is; only the room on its node counts.
-    fn for_resize(pod: &'a Pod, snapshot: &'a Snapshot) -> Self {
+    fn without_state(pod: &'a Pod, snapshot: &'a Snapshot) -> Self {
         Self {
             pod,
             snapshot,
@@ -86,31 +96,72 @@ impl<'a> Cycle<'a> {
     /// # Errors
     /// The first rule the node breaks.
     pub fn filter(&self, node: &NodeInfo) -> Result<(), Rejection> {
-        let pod = self.pod;
-        if let Some(desired) = &pod.resize {
-            deferred_pod_scheduling::filter(pod, node)?;
-            let has_class = |name: &str| self.snapshot.devices.device_class(name).is_some();
-            return node_resources::filter_resize(pod, desired, node, has_class);
+        for plugin in &self.snapshot.profile.filters {
+            match &self.pod.resize {
+                Some(desired) => self.judge_resize(*plugin, desired, node)?,
+                None => self.judge(*plugin, node)?,
+            }
         }
-        node_name::filter(pod, node)?;
-        node_unschedulable::filter(pod, node)?;
-        taint_toleration::filter(pod, node)?;
-        node_affinity::filter(pod, node)?;
-        node_ports::filter(pod, node)?;
-        let delegated = self.devices.as_ref().map_or(&[][..], |d| d.delegated());
-        node_resources::filter(pod, node, delegated)?;
-        self.restrictions.filter(&pod.info, node)?;
-        node_volume_limits::filter(&pod.info, node, &self.snapshot.volumes)?;
-        if let Some(claims) = &self.claims {
-            volume_binding::filter(claims, node, &self.snapshot.volumes)?;
+        Ok(())
+    }
+
+    fn judge_resize(
+        &self,
+        plugin: Plugin,
+        desired: &Resources,
+        node: &NodeInfo,
+    ) -> Result<(), Rejection> {
+        match plugin {
+            Plugin::DeferredPodScheduling => deferred_pod_scheduling::filter(self.pod, node),
+            Plugin::NodeResourcesFit => {
+                let has_class = |name: &str| self.snapshot.devices.device_class(name).is_some();
+                let args = &self.snapshot.profile.args.fit;
+                node_resources::filter_resize(self.pod, desired, node, has_class, args)
+            }
+            _ => Ok(()),
         }
-        volume_zone::filter(&self.zones, node)?;
-        self.spread.filter(pod, node)?;
-        self.affinity.filter(&pod.info, node, self.snapshot)?;
-        if let Some(devices) = &self.devices {
-            devices.filter(node)?;
+    }
+
+    fn judge(&self, plugin: Plugin, node: &NodeInfo) -> Result<(), Rejection> {
+        let (pod, snapshot) = (self.pod, self.snapshot);
+        let args = &snapshot.profile.args;
+        match plugin {
+            Plugin::NodeName => node_name::filter(pod, node),
+            Plugin::NodeUnschedulable => node_unschedulable::filter(pod, node),
+            Plugin::TaintToleration => taint_toleration::filter(pod, node),
+            Plugin::NodeAffinity => {
+                node_affinity::filter_added(&args.added_affinity, node)?;
+                node_affinity::filter(pod, node)
+            }
+            Plugin::NodePorts => node_ports::filter(pod, node),
+            Plugin::NodeResourcesFit => {
+                let delegated = self.devices.as_ref().map_or(&[][..], |d| d.delegated());
+                node_resources::filter(pod, node, delegated, &args.fit)
+            }
+            Plugin::VolumeRestrictions => self.restrictions.filter(&pod.info, node),
+            Plugin::NodeVolumeLimits => {
+                node_volume_limits::filter(&pod.info, node, &snapshot.volumes)
+            }
+            Plugin::VolumeBinding => match &self.claims {
+                Some(claims) => volume_binding::filter(claims, node, &snapshot.volumes).map(drop),
+                None => Ok(()),
+            },
+            Plugin::VolumeZone => volume_zone::filter(&self.zones, node),
+            Plugin::PodTopologySpread => self.spread.filter(pod, node),
+            Plugin::InterPodAffinity => self.affinity.filter(&pod.info, node, snapshot),
+            Plugin::DynamicResources => match &self.devices {
+                Some(devices) => devices.filter(node),
+                None => Ok(()),
+            },
+            Plugin::NodeDeclaredFeatures => node_declared_features::filter(pod, node),
+            Plugin::DefaultBinder
+            | Plugin::DefaultPreemption
+            | Plugin::DeferredPodScheduling
+            | Plugin::ImageLocality
+            | Plugin::NodeResourcesBalancedAllocation
+            | Plugin::PrioritySort
+            | Plugin::SchedulingGates => Ok(()),
         }
-        node_declared_features::filter(pod, node)
     }
 
     /// The pod's resource claims, if it has any.
@@ -247,51 +298,79 @@ impl fmt::Display for FitError {
     }
 }
 
-/// Filters every node. On success the feasible nodes, in snapshot order.
-///
-/// # Errors
-/// When no node is feasible.
-pub fn feasible_nodes<'a>(cycle: &Cycle<'a>) -> Result<Vec<&'a NodeInfo>, FitError> {
+/// The node that preemption made room on for the pod, if it still fits: the place to go.
+fn nominated_node<'a>(cycle: &Cycle<'a>) -> Option<&'a NodeInfo> {
+    let nominated = &cycle.pod.nominated_node_name;
+    if nominated.is_empty() {
+        return None;
+    }
+    let node = cycle.snapshot.node(nominated)?;
+    (cycle.is_candidate(node) && cycle.filter_with_nominated(node).is_ok()).then_some(&**node)
+}
+
+/// Filters the nodes, all of them or as many as the profile wants to choose from. The
+/// second value says why the others do not fit.
+fn search<'a>(cycle: &Cycle<'a>) -> (Vec<&'a NodeInfo>, FitError) {
     let snapshot = cycle.snapshot;
     let mut error = FitError {
         nodes: snapshot.nodes.len(),
         ..FitError::default()
     };
-    // Preemption made room on the nominated node; it is the place to go if it still fits.
-    let nominated = &cycle.pod.nominated_node_name;
-    if !nominated.is_empty()
-        && let Some(node) = snapshot.node(nominated)
-        && cycle.is_candidate(node)
-        && cycle.filter_with_nominated(node).is_ok()
-    {
-        return Ok(vec![node]);
+    let mut nodes: Vec<&'a NodeInfo> = snapshot
+        .nodes
+        .iter()
+        .map(|node| &**node)
+        .filter(|node| cycle.is_candidate(node))
+        .collect();
+    let enough = snapshot.profile.nodes_to_find(nodes.len());
+    if !nodes.is_empty() {
+        let start = snapshot.start % nodes.len();
+        nodes.rotate_left(start);
     }
     let mut feasible = Vec::new();
-    for node in &snapshot.nodes {
-        if !cycle.is_candidate(node) {
-            continue;
-        }
+    for node in nodes {
         match cycle.filter_with_nominated(node) {
-            Ok(()) => feasible.push(&**node),
+            Ok(()) => feasible.push(node),
             Err(rejection) => {
                 let failed = rejection.failed;
                 error.rejections.insert(node.name().into(), rejection);
                 if failed {
-                    return Err(error);
+                    return (Vec::new(), error);
                 }
             }
         }
+        if feasible.len() >= enough {
+            break;
+        }
     }
-    if !feasible.is_empty() {
-        return Ok(feasible);
+    (feasible, error)
+}
+
+/// Filters the nodes. On success the feasible ones the pod may choose from.
+///
+/// # Errors
+/// When no node is feasible.
+pub fn feasible_nodes<'a>(cycle: &Cycle<'a>) -> Result<Vec<&'a NodeInfo>, FitError> {
+    if let Some(node) = nominated_node(cycle) {
+        return Ok(vec![node]);
     }
-    if cycle.candidates.is_some() {
+    let (feasible, error) = search(cycle);
+    if feasible.is_empty() {
+        Err(infeasible(cycle, error))
+    } else {
+        Ok(feasible)
+    }
+}
+
+/// Completes the error with what holds for the nodes that were not looked at.
+fn infeasible(cycle: &Cycle<'_>, mut error: FitError) -> FitError {
+    if error.failure().is_none() && cycle.candidates.is_some() {
         error.absent = Some(Rejection::unresolvable(
             Plugin::NodeAffinity,
             Cow::Borrowed("node(s) didn't satisfy plugin(s) [NodeAffinity]"),
         ));
     }
-    Err(error)
+    error
 }
 
 /// A small deterministic generator for breaking ties: the same seed and the same inputs
@@ -319,85 +398,78 @@ impl Rng {
     }
 }
 
-const WEIGHT_TAINT_TOLERATION: i64 = 3;
-const WEIGHT_NODE_AFFINITY: i64 = 2;
-const WEIGHT_NODE_RESOURCES_FIT: i64 = 1;
-const WEIGHT_POD_TOPOLOGY_SPREAD: i64 = 2;
-const WEIGHT_INTER_POD_AFFINITY: i64 = 2;
-const WEIGHT_BALANCED_ALLOCATION: i64 = 1;
-const WEIGHT_IMAGE_LOCALITY: i64 = 1;
-const WEIGHT_DYNAMIC_RESOURCES: i64 = 2;
-
-/// The weighted sum of every score for each of the `feasible` nodes.
+/// The weighted sum of the profile's scores for each of the `feasible` nodes.
 #[must_use]
 pub fn scores(cycle: &Cycle<'_>, feasible: &[&NodeInfo]) -> Vec<i64> {
-    let (pod, snapshot) = (cycle.pod, cycle.snapshot);
     let mut total = vec![0; feasible.len()];
-    let mut add = |scores: &[i64], weight: i64| {
+    for (plugin, weight) in &cycle.snapshot.profile.scores {
+        let scores = scores_by(*plugin, cycle, feasible).unwrap_or_default();
         for (total, score) in total.iter_mut().zip(scores) {
             *total += score * weight;
         }
-    };
+    }
+    total
+}
+
+/// What one plugin makes of the nodes; `None` if it does not tell them apart.
+fn scores_by(plugin: Plugin, cycle: &Cycle<'_>, feasible: &[&NodeInfo]) -> Option<Vec<i64>> {
+    let (pod, snapshot) = (cycle.pod, cycle.snapshot);
+    let args = &snapshot.profile.args;
     let per_node = |score: &dyn Fn(&NodeInfo) -> i64| -> Vec<i64> {
         feasible.iter().map(|node| score(node)).collect()
     };
-
-    let mut taints = per_node(&|node| taint_toleration::score(pod, node));
-    taint_toleration::normalize_scores(&mut taints);
-    add(&taints, WEIGHT_TAINT_TOLERATION);
-
-    if !pod.node_affinity.preferred.is_empty() {
-        let mut affinity = per_node(&|node| node_affinity::score(pod, node));
-        node_affinity::normalize_scores(&mut affinity);
-        add(&affinity, WEIGHT_NODE_AFFINITY);
-    }
-
-    add(
-        &per_node(&|node| node_resources::least_allocated_score(pod, node)),
-        WEIGHT_NODE_RESOURCES_FIT,
-    );
-
-    if let Some(state) = topology_spread::ScoreState::new(pod, snapshot, feasible) {
-        let raw: Vec<Option<i64>> = feasible.iter().map(|node| state.score(node)).collect();
-        add(
-            &topology_spread::normalize_scores(&raw),
-            WEIGHT_POD_TOPOLOGY_SPREAD,
-        );
-    }
-
-    if let Some(state) = inter_pod_affinity::ScoreState::new(&pod.info, snapshot) {
-        let mut affinity = per_node(&|node| state.score(node));
-        state.normalize_scores(&mut affinity);
-        add(&affinity, WEIGHT_INTER_POD_AFFINITY);
-    }
-
-    add(
-        &per_node(&|node| node_resources::balanced_allocation_score(pod, node).unwrap_or(0)),
-        WEIGHT_BALANCED_ALLOCATION,
-    );
-    add(
-        &per_node(&|node| image_locality::score(pod, node, snapshot)),
-        WEIGHT_IMAGE_LOCALITY,
-    );
-
-    if let Some(devices) = cycle.devices().filter(|devices| devices.scores()) {
-        let mut raw = per_node(&|node| devices.score(node));
-        crate::plugins::normalize(&mut raw, false);
-        add(&raw, WEIGHT_DYNAMIC_RESOURCES);
-    }
-
-    let scoring = &snapshot.volumes.scoring;
-    if cycle.claims.is_some() && scoring.shape.is_some() {
-        add(
-            &per_node(&|node| {
+    Some(match plugin {
+        Plugin::TaintToleration => {
+            let mut taints = per_node(&|node| taint_toleration::score(pod, node));
+            taint_toleration::normalize_scores(&mut taints);
+            taints
+        }
+        Plugin::NodeAffinity => {
+            let added = &args.added_affinity;
+            if pod.node_affinity.preferred.is_empty() && added.preferred.is_empty() {
+                return None;
+            }
+            let mut affinity = per_node(&|node| {
+                node_affinity::preference(added, node) + node_affinity::score(pod, node)
+            });
+            node_affinity::normalize_scores(&mut affinity);
+            affinity
+        }
+        Plugin::NodeResourcesFit => per_node(&|node| node_resources::score(pod, node, &args.fit)),
+        Plugin::PodTopologySpread => {
+            let state = topology_spread::ScoreState::new(pod, snapshot, feasible)?;
+            let raw: Vec<Option<i64>> = feasible.iter().map(|node| state.score(node)).collect();
+            topology_spread::normalize_scores(&raw)
+        }
+        Plugin::InterPodAffinity => {
+            let state = inter_pod_affinity::ScoreState::new(&pod.info, snapshot)?;
+            let mut affinity = per_node(&|node| state.score(node));
+            state.normalize_scores(&mut affinity);
+            affinity
+        }
+        Plugin::NodeResourcesBalancedAllocation => per_node(&|node| {
+            node_resources::balanced_allocation_score(pod, node, &args.balanced).unwrap_or(0)
+        }),
+        Plugin::ImageLocality => per_node(&|node| image_locality::score(pod, node, snapshot)),
+        Plugin::DynamicResources => {
+            let devices = cycle.devices().filter(|devices| devices.scores())?;
+            let mut raw = per_node(&|node| devices.score(node));
+            normalize(&mut raw, false);
+            raw
+        }
+        Plugin::VolumeBinding => {
+            let scoring = &args.volume_scoring;
+            if cycle.claims.is_none() || scoring.shape.is_none() {
+                return None;
+            }
+            per_node(&|node| {
                 cycle
                     .pod_volumes(node)
                     .map_or(0, |volumes| volume_binding::score(&volumes, scoring))
-            }),
-            scoring.weight,
-        );
-    }
-    total
+            })
+        }
+        _ => return None,
+    })
 }
 
 /// The outcome of one attempt to place a pod.
@@ -414,26 +486,28 @@ pub struct NoFit<'a> {
     pub cycle: Option<Cycle<'a>>,
 }
 
-/// One whole attempt.
-pub fn place<'a>(pod: &'a Pod, snapshot: &'a Snapshot, rng: &mut Rng) -> Decision<'a> {
+/// The filter state for the pod.
+///
+/// # Errors
+/// When there is no node, and when the pod can go to none whatever it looks like.
+fn begin<'a>(pod: &'a Pod, snapshot: &'a Snapshot) -> Result<Cycle<'a>, FitError> {
     let nodes = snapshot.nodes.len();
     if nodes == 0 {
-        return Decision::Unschedulable(Box::new(NoFit {
-            error: FitError::default(),
-            cycle: None,
-        }));
+        return Err(FitError::default());
     }
-    let cycle = match Cycle::new(pod, snapshot) {
+    Cycle::new(pod, snapshot).map_err(|rejection| FitError {
+        nodes,
+        pre_filter: Some(rejection),
+        ..FitError::default()
+    })
+}
+
+/// One whole attempt.
+pub fn place<'a>(pod: &'a Pod, snapshot: &'a Snapshot, rng: &mut Rng) -> Decision<'a> {
+    let cycle = match begin(pod, snapshot) {
         Ok(cycle) => cycle,
-        Err(rejection) => {
-            return Decision::Unschedulable(Box::new(NoFit {
-                error: FitError {
-                    nodes,
-                    pre_filter: Some(rejection),
-                    ..FitError::default()
-                },
-                cycle: None,
-            }));
+        Err(error) => {
+            return Decision::Unschedulable(Box::new(NoFit { error, cycle: None }));
         }
     };
     match schedule(&cycle, rng) {
@@ -455,12 +529,17 @@ pub fn schedule<'a>(cycle: &Cycle<'a>, rng: &mut Rng) -> Result<&'a NodeInfo, Fi
         return Ok(only);
     }
     let scores = scores(cycle, &feasible);
+    Ok(best(&feasible, &scores, rng))
+}
+
+/// The node with the highest score, a seeded choice among equals. There is at least one.
+fn best<'a>(feasible: &[&'a NodeInfo], scores: &[i64], rng: &mut Rng) -> &'a NodeInfo {
     let best = scores.iter().copied().max().unwrap_or(0);
     let top: Vec<&NodeInfo> = feasible
         .iter()
-        .zip(&scores)
+        .zip(scores)
         .filter(|(_, score)| **score == best)
         .map(|(node, _)| *node)
         .collect();
-    Ok(top[rng.below(top.len())])
+    top[rng.below(top.len())]
 }

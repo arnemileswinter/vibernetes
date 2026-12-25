@@ -13,7 +13,7 @@ use v8s_api::client::{
 };
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
-use v8s_scheduler::{Config, run};
+use v8s_scheduler::{Config, Configuration, run};
 
 const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
 const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
@@ -44,7 +44,15 @@ impl Cluster {
     }
 
     fn over(client: Arc<dyn Client>) -> Self {
-        let scheduler = tokio::spawn(run(Arc::clone(&client), Config::default()));
+        Self::configured(client, Configuration::default())
+    }
+
+    fn configured(client: Arc<dyn Client>, configuration: Configuration) -> Self {
+        let config = Config {
+            configuration,
+            ..Config::default()
+        };
+        let scheduler = tokio::spawn(run(Arc::clone(&client), config));
         Self { client, scheduler }
     }
 
@@ -332,6 +340,45 @@ async fn only_ungated_pods_of_the_default_scheduler_are_placed() {
         .patch("gated", json!({"spec": {"schedulingGates": null}}))
         .await;
     assert_eq!(cluster.bound("gated").await, "n1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_pod_is_placed_by_the_profile_it_names() {
+    let configuration = Configuration::parse(
+        br#"
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+profiles:
+- schedulerName: default-scheduler
+- schedulerName: lenient
+  plugins:
+    multiPoint:
+      disabled: [{name: NodeUnschedulable}, {name: DefaultPreemption}]
+"#,
+    )
+    .unwrap();
+    let cluster = Cluster::configured(Arc::new(FakeClient::new()), configuration);
+    cluster.node("n1", "4").await;
+    let node = ResourceRef::cluster(NODES, "n1");
+    let cordon = Patch::merge(json!({"spec": {"unschedulable": true}}).to_string());
+    let options = WriteOptions::default();
+    cluster.client.patch(&node, cordon, &options).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    cluster.pod("strict", cpu("1")).await;
+    let lenient = with(cpu("1"), json!({"schedulerName": "lenient"}));
+    cluster.pod("lenient", lenient).await;
+    assert_eq!(cluster.bound("lenient").await, "n1");
+    let why = cluster.unschedulable("strict").await;
+    assert!(why.contains("1 node(s) were unschedulable"), "{why}");
+    assert!(why.contains("preemption: "), "{why}");
+
+    let large = with(cpu("9"), json!({"schedulerName": "lenient"}));
+    cluster.pod("large", large).await;
+    let why = cluster.unschedulable("large").await;
+    assert_eq!(
+        why,
+        "Unschedulable: 0/1 nodes are available: 1 Insufficient cpu."
+    );
 }
 
 #[tokio::test(start_paused = true)]

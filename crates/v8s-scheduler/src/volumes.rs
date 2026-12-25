@@ -11,7 +11,6 @@ use v8s_api::quantity::Quantity;
 use v8s_api::selector::labels::{LabelSelector, Selector};
 
 use crate::model::{ModelError, NodeInfo, NodeSelectorTerm};
-use crate::plugins::volume_binding::Scoring;
 use crate::view;
 
 pub const ANN_BIND_COMPLETED: &str = "pv.kubernetes.io/bind-completed";
@@ -322,18 +321,9 @@ pub struct Volumes {
     csi_drivers: Map<CsiDriver>,
     capacities: Map<Capacity>,
     attachments: Map<Attachment>,
-    pub scoring: Scoring,
 }
 
 impl Volumes {
-    #[must_use]
-    pub fn new(scoring: Scoring) -> Self {
-        Self {
-            scoring,
-            ..Self::default()
-        }
-    }
-
     /// Takes in a new version of an object.
     ///
     /// # Errors

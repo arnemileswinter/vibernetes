@@ -22,6 +22,7 @@ mod members;
 mod node;
 mod notify;
 mod private;
+mod scheduling;
 mod server;
 mod server_label;
 mod snapshot;

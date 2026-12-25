@@ -24,9 +24,10 @@ use v8s_api::selector::labels::{LabelSelector, LabelSelectorRequirement, Selecto
 use v8s_api::status::Status;
 
 use crate::cache::Cache;
+use crate::config::{Configuration, Profile};
 use crate::dra;
 use crate::dra::extra_resources::Entry;
-use crate::events::{EventType, Recorder, wall_clock};
+use crate::events::{Event, EventType, Recorder, wall_clock};
 use crate::framework::{Cycle, Decision, FitError, NoFit, Rng, place};
 use crate::metrics;
 use crate::model::{
@@ -34,7 +35,7 @@ use crate::model::{
 };
 use crate::plugins::Plugin;
 use crate::plugins::dynamic_resources::{ExtendedClaim, Placement, Reservation};
-use crate::plugins::volume_binding::{self, PodVolumes, Progress, Scoring};
+use crate::plugins::volume_binding::{self, PodVolumes, Progress};
 use crate::preemption::{Candidate, DisruptionBudget, Outcome, preempt};
 use crate::queue::{ClusterEvent, Queue};
 use crate::view;
@@ -118,11 +119,7 @@ pub struct Config {
     pub seed: u64,
     /// Identifies this scheduler in the events it reports.
     pub instance: String,
-    /// How long a placed pod may wait for its volumes to be bound before it is placed anew.
-    pub bind_timeout: Duration,
-    pub volume_scoring: Scoring,
-    /// How long allocated devices may take to meet their binding conditions.
-    pub device_binding_timeout: Duration,
+    pub configuration: Configuration,
     /// Told whether the scheduler has read the pods, nodes and volumes it decides on.
     pub synced: watch::Sender<bool>,
 }
@@ -132,15 +129,13 @@ impl Default for Config {
         Self {
             seed: 0,
             instance: DEFAULT_SCHEDULER_NAME.to_owned(),
-            bind_timeout: Duration::from_secs(600),
-            volume_scoring: Scoring::default(),
-            device_binding_timeout: Duration::from_secs(600),
+            configuration: Configuration::default(),
             synced: watch::Sender::new(false),
         }
     }
 }
 
-/// Schedules the pods of the default scheduler until the future is dropped. All state is
+/// Schedules the pods of the configured profiles until the future is dropped. All state is
 /// derived from the API, so dropping it at any point loses nothing.
 pub async fn run(client: Arc<dyn Client>, config: Config) {
     let pods = Store::default();
@@ -206,6 +201,7 @@ pub async fn run(client: Arc<dyn Client>, config: Config) {
             reflector(3, d3),
         );
     };
+    let configuration = config.configuration;
     let mut scheduler = Scheduler {
         client: Arc::clone(&client),
         pods: &pods,
@@ -213,16 +209,15 @@ pub async fn run(client: Arc<dyn Client>, config: Config) {
         storage: &storage,
         device_stores: &device_stores,
         cache: Cache::default(),
-        volumes: Volumes::new(config.volume_scoring),
-        devices: dra::Resources::new(config.device_binding_timeout),
+        volumes: Volumes::default(),
+        devices: dra::Resources::default(),
         reserved: BTreeMap::new(),
         extra_resources: BTreeMap::new(),
         binding: BTreeMap::new(),
-        device_binding_timeout: config.device_binding_timeout,
         waiting: BTreeMap::new(),
-        bind_timeout: config.bind_timeout,
         synced: config.synced,
-        queue: Queue::default(),
+        queue: Queue::new(configuration.initial_backoff, configuration.max_backoff),
+        configuration,
         rng: Rng::new(config.seed),
         events: Recorder::new(Arc::clone(&client), config.instance),
     };
@@ -413,11 +408,10 @@ struct Scheduler<'a> {
     extra_resources: BTreeMap<Box<str>, (Vec<Entry>, bool)>,
     /// By pod UID; a subset of `reserved`.
     binding: BTreeMap<Box<str>, Binding>,
-    device_binding_timeout: Duration,
     /// By pod UID. Each holds a place in the cache, so there are no more than pending pods.
     waiting: BTreeMap<Box<str>, Waiting>,
-    bind_timeout: Duration,
     synced: watch::Sender<bool>,
+    configuration: Configuration,
     queue: Queue,
     rng: Rng,
     events: Recorder,
@@ -469,7 +463,8 @@ impl Scheduler<'_> {
                 let attempt = metrics::Attempt::begin();
                 if let Err(error) = self.attempt(&uid, &key).await {
                     tracing::warn!(pod = %key, %error, "scheduling attempt failed");
-                    metrics::failed();
+                    let pod = self.pods.get(&key).and_then(|pod| Pod::decode(&pod).ok());
+                    metrics::failed(pod.as_ref().map_or(DEFAULT_SCHEDULER_NAME, Pod::scheduler));
                     self.queue.done_error(&uid, Instant::now());
                 }
                 attempt.end(&self.queue.counts());
@@ -639,7 +634,11 @@ impl Scheduler<'_> {
         if pod.terminal {
             self.pod_gone(&new.meta);
         } else if !pod.node_name.is_empty() {
-            let resize = pod.is_ours() && pod.resize.is_some();
+            let resize = pod.resize.is_some()
+                && self
+                    .configuration
+                    .profile(pod.scheduler())
+                    .is_some_and(|profile| profile.evaluates_resizes);
             if !resize {
                 self.queue.remove(uid);
             }
@@ -663,7 +662,7 @@ impl Scheduler<'_> {
                 let (key, priority) = (ObjectKey::of(new), pod.info.priority);
                 self.queue.upsert(uid, key, priority, false, now);
             }
-        } else if !pod.is_ours() || self.cache.is_assumed(uid) {
+        } else if !self.is_ours(&pod) || self.cache.is_assumed(uid) {
             // Another scheduler's pod, or an echo from before our own binding.
         } else if new.meta.is_deleting() {
             self.pod_gone(&new.meta);
@@ -683,15 +682,22 @@ impl Scheduler<'_> {
                     Pod::decode(old).is_ok_and(|old| old.resource_claims != pod.resource_claims)
                 });
             if !known || claims_named || old.is_none_or(|old| spec_or_labels_differ(old, new)) {
-                self.queue.upsert(
-                    uid,
-                    ObjectKey::of(new),
-                    pod.info.priority,
-                    !pod.scheduling_gates.is_empty(),
-                    now,
-                );
+                let gated = !pod.scheduling_gates.is_empty() && self.profile(&pod).holds_gated_pods;
+                let priority = pod.info.priority;
+                self.queue
+                    .upsert(uid, ObjectKey::of(new), priority, gated, now);
             }
         }
+    }
+
+    fn is_ours(&self, pod: &Pod) -> bool {
+        self.configuration.profile(pod.scheduler()).is_some()
+    }
+
+    /// The rules the pod is placed by.
+    fn profile(&self, pod: &Pod) -> Arc<Profile> {
+        let profile = self.configuration.profile(pod.scheduler());
+        profile.cloned().unwrap_or_default()
     }
 
     async fn namespace_labels(&self) -> Result<BTreeMap<Box<str>, StringMap>, Status> {
@@ -797,9 +803,9 @@ impl Scheduler<'_> {
             return Ok(());
         };
         let mut pod = match Pod::decode(&object) {
-            Ok(pod) if pod.is_ours() && pod.resize.is_some() => {
+            Ok(pod) if self.is_ours(&pod) && pod.resize.is_some() => {
                 if let Err(reason) = self.attempt_resize(&pod, &object).await {
-                    self.report_failure(pod.meta(), &reason).await;
+                    self.report_failure(&pod, &reason).await;
                     self.queue.done_error(uid, Instant::now());
                 }
                 return Ok(());
@@ -813,7 +819,11 @@ impl Scheduler<'_> {
         if pod.spread.is_empty() {
             pod.default_spread_selector = self.default_spread_selector(&pod).await;
         }
-        let mut snapshot = self.cache.snapshot();
+        let profile = self.profile(&pod);
+        let mut snapshot = self.cache.snapshot(Arc::clone(&profile));
+        if profile.may_stop_early() {
+            snapshot.start = self.rng.below(snapshot.nodes.len().max(1));
+        }
         snapshot.volumes = self.volumes.clone();
         let uses_devices = pod.has_resource_claims || !pod.device_requests.is_empty();
         if uses_devices {
@@ -882,45 +892,49 @@ impl Scheduler<'_> {
                         failure.message()
                     );
                     drop(cycle);
-                    metrics::failed();
-                    self.failed(pod.meta(), &message).await;
+                    metrics::failed(pod.scheduler());
+                    self.failed(&pod, &message).await;
                     return Ok(());
                 }
                 let mut nomination = Nomination::Keep;
                 let mut preempted = None;
                 if error.nodes > 0 {
                     let helpable = error.rejections.values().any(|r| !r.unresolvable);
-                    let budgets = if helpable && !pod.preemption_never {
+                    let preempts = profile.makes_room_by(Plugin::DefaultPreemption);
+                    let budgets = if preempts && helpable && !pod.preemption_never {
                         self.budgets().await?
                     } else {
                         Vec::new()
                     };
-                    let outcome = preempt(&pod, &snapshot, cycle.as_ref(), &error, &budgets);
-                    if let Outcome::Preempt(candidate) = &outcome {
+                    let outcome = preempts
+                        .then(|| preempt(&pod, &snapshot, cycle.as_ref(), &error, &budgets));
+                    if let Some(Outcome::Preempt(candidate)) = &outcome {
                         metrics::preempting(candidate.victims.len());
                     }
-                    error.post_filter = outcome.message();
-                    let stuck =
-                        cycle
-                            .as_ref()
-                            .and_then(|cycle| cycle.devices())
-                            .and_then(|devices| {
-                                let by_devices = |node: &&Arc<NodeInfo>| {
-                                    let rejection = error.rejections.get(node.name());
-                                    rejection
-                                        .or(error.absent.as_ref())
-                                        .is_some_and(|r| r.plugin == Plugin::DynamicResources)
-                                };
-                                let nodes = snapshot.nodes.iter().filter(by_devices);
-                                devices.to_deallocate(nodes.map(|node| &**node), uid)
-                            });
-                    let stale = cycle.as_ref().and_then(|cycle| cycle.devices());
-                    let stale = stale.and_then(|devices| devices.stale_extended()).cloned();
+                    let mut notes: Vec<String> = outcome.iter().map(Outcome::message).collect();
+                    let devices = cycle
+                        .as_ref()
+                        .filter(|_| profile.makes_room_by(Plugin::DynamicResources))
+                        .and_then(|cycle| cycle.devices());
+                    let stuck = devices.and_then(|devices| {
+                        let by_devices = |node: &&Arc<NodeInfo>| {
+                            let rejection = error.rejections.get(node.name());
+                            rejection
+                                .or(error.absent.as_ref())
+                                .is_some_and(|r| r.plugin == Plugin::DynamicResources)
+                        };
+                        let nodes = snapshot.nodes.iter().filter(by_devices);
+                        devices.to_deallocate(nodes.map(|node| &**node), uid)
+                    });
+                    let stale = devices
+                        .and_then(|devices| devices.stale_extended())
+                        .cloned();
                     if let Some(claim) = stuck.cloned() {
                         match self.deallocate(&claim).await {
-                            Ok(()) => error
-                                .post_filter
-                                .insert_str(0, "deallocation of ResourceClaim completed, "),
+                            Ok(()) => {
+                                let note = "deallocation of ResourceClaim completed";
+                                notes.insert(0, note.to_owned());
+                            }
                             Err(status) => {
                                 tracing::warn!(claim = %claim.meta.name, %status, "deallocating");
                             }
@@ -931,18 +945,20 @@ impl Scheduler<'_> {
                             .delete_claim(&meta.namespace, &meta.name, &meta.uid)
                             .await
                         {
-                            Ok(()) => error
-                                .post_filter
-                                .insert_str(0, "deletion of ResourceClaim completed, "),
+                            Ok(()) => {
+                                let note = "deletion of ResourceClaim completed";
+                                notes.insert(0, note.to_owned());
+                            }
                             Err(status) => {
                                 tracing::warn!(claim = %meta.name, %status, "deleting");
                             }
                         }
                     }
+                    error.post_filter = notes.join(", ");
                     match outcome {
-                        Outcome::NotEligible(_) => {}
-                        Outcome::NoCandidate(_) => nomination = Nomination::Clear,
-                        Outcome::Preempt(candidate) => preempted = Some(candidate),
+                        None | Some(Outcome::NotEligible(_)) => {}
+                        Some(Outcome::NoCandidate(_)) => nomination = Nomination::Clear,
+                        Some(Outcome::Preempt(candidate)) => preempted = Some(candidate),
                     }
                 }
                 drop(cycle);
@@ -981,7 +997,8 @@ impl Scheduler<'_> {
             // The node must count the pod as it is judged.
             self.pod_set(Some(object), object);
         }
-        let mut snapshot = self.cache.snapshot();
+        let profile = self.profile(pod);
+        let mut snapshot = self.cache.snapshot(Arc::clone(&profile));
         snapshot.nodes.retain(|node| *node.name() == *pod.node_name);
         if snapshot.nodes.is_empty() {
             return Err(format!(
@@ -1001,12 +1018,13 @@ impl Scheduler<'_> {
             Decision::Unschedulable(no_fit) => *no_fit,
         };
         let helpable = error.rejections.values().any(|r| !r.unresolvable);
-        let budgets = if helpable && !pod.preemption_never {
+        let preempts = profile.makes_room_by(Plugin::DefaultPreemption);
+        let budgets = if preempts && helpable && !pod.preemption_never {
             self.budgets().await.map_err(|s| s.to_string())?
         } else {
             Vec::new()
         };
-        let outcome = preempt(pod, &snapshot, cycle.as_ref(), &error, &budgets);
+        let outcome = preempts.then(|| preempt(pod, &snapshot, cycle.as_ref(), &error, &budgets));
         drop(cycle);
         let waits = self.pods.get(&ObjectKey::of(object)).is_some_and(|now| {
             now.meta.uid == meta.uid && Pod::decode(&now).is_ok_and(|pod| pod.resize.is_some())
@@ -1015,9 +1033,11 @@ impl Scheduler<'_> {
             self.queue.remove(uid);
             return Ok(());
         }
-        metrics::resize_preemption_attempted();
-        error.post_filter = outcome.message();
-        if let Outcome::Preempt(candidate) = &outcome {
+        if let Some(outcome) = &outcome {
+            metrics::resize_preemption_attempted();
+            error.post_filter = outcome.message();
+        }
+        if let Some(Outcome::Preempt(candidate)) = &outcome {
             let victims = candidate.victims.len();
             metrics::preempting_for_resize(victims);
             error.post_filter = match self.evict(pod, candidate).await {
@@ -1031,7 +1051,7 @@ impl Scheduler<'_> {
         }
         self.queue
             .done_unschedulable(uid, error.plugins(), Instant::now());
-        self.report_failure(meta, &error.to_string()).await;
+        self.report_failure(pod, &error.to_string()).await;
         Ok(())
     }
 
@@ -1119,13 +1139,14 @@ impl Scheduler<'_> {
             self.volumes_failed(&pod, &status.to_string()).await;
             return;
         }
+        let timeout = self.profile(&pod).args.volume_bind_timeout;
         self.waiting.insert(
             pod.meta().uid.clone(),
             Waiting {
                 pod,
                 node: node.into(),
                 volumes,
-                deadline: Instant::now() + self.bind_timeout,
+                deadline: Instant::now() + timeout,
             },
         );
     }
@@ -1137,7 +1158,7 @@ impl Scheduler<'_> {
         self.queue
             .cluster_changed(ClusterEvent::AssignedPodRemoved, Instant::now());
         let message = format!("running PreBind plugin \"VolumeBinding\": {reason}");
-        self.failed(pod.meta(), &message).await;
+        self.failed(pod, &message).await;
     }
 
     /// Binds the waiting pods whose volumes are bound and gives up on those whose
@@ -1647,27 +1668,29 @@ impl Scheduler<'_> {
         if let Err(reason) = outcome {
             return self.devices_failed(pod, &reason).await;
         }
-        match self.binding_progress(&meta.uid) {
+        match self.binding_progress(pod) {
             Progress::Bound => self.bind(pod, node).await,
             Progress::Failed(reason) => self.devices_failed(pod, &reason).await,
             Progress::Waiting => {
                 let note = format!("waiting for binding conditions for device on node {node}");
                 self.events
-                    .record(
-                        meta,
-                        None,
-                        EventType::Normal,
-                        "BindingConditionsPending",
-                        "Scheduling",
-                        &note,
-                    )
+                    .record(Event {
+                        reporter: pod.scheduler(),
+                        regarding: meta,
+                        related: None,
+                        kind: EventType::Normal,
+                        reason: "BindingConditionsPending",
+                        action: "Scheduling",
+                        note: &note,
+                    })
                     .await;
+                let timeout = self.profile(pod).args.devices.binding_timeout;
                 self.binding.insert(
                     meta.uid.clone(),
                     Binding {
                         pod: pod.clone(),
                         node: node.into(),
-                        deadline: Instant::now() + self.device_binding_timeout,
+                        deadline: Instant::now() + timeout,
                     },
                 );
             }
@@ -1675,10 +1698,11 @@ impl Scheduler<'_> {
     }
 
     // Whether the devices of the pod's claims have met their binding conditions.
-    fn binding_progress(&self, pod_uid: &str) -> Progress {
+    fn binding_progress(&self, pod: &Pod) -> Progress {
         let now = wall_clock().unix();
+        let timeout = self.profile(pod).args.devices.binding_seconds();
         let mut progress = Progress::Bound;
-        for reserved in self.reserved.get(pod_uid).into_iter().flatten() {
+        for reserved in self.reserved.get(&pod.meta().uid).into_iter().flatten() {
             let claim = self.devices.claim(&reserved.namespace, &reserved.name);
             let Some(claim) = claim.filter(|claim| claim.meta.uid == reserved.uid) else {
                 return Progress::Failed(format!("claim {} got deleted", reserved.name));
@@ -1686,7 +1710,7 @@ impl Scheduler<'_> {
             match claim.ready_for_binding() {
                 Err(failed) => return Progress::Failed(failed.to_string()),
                 Ok(true) => {}
-                Ok(false) if claim.binding_timed_out(now, self.devices.binding_timeout) => {
+                Ok(false) if claim.binding_timed_out(now, timeout) => {
                     return Progress::Failed(format!(
                         "device binding timeout: claim={}",
                         reserved.name
@@ -1708,7 +1732,7 @@ impl Scheduler<'_> {
         let settled: Vec<(Box<str>, Progress)> = self
             .binding
             .iter()
-            .filter_map(|(uid, binding)| match self.binding_progress(uid) {
+            .filter_map(|(uid, binding)| match self.binding_progress(&binding.pod) {
                 Progress::Waiting if binding.deadline <= now => Some((
                     uid.clone(),
                     Progress::Failed("device binding timeout".to_owned()),
@@ -1735,21 +1759,29 @@ impl Scheduler<'_> {
         self.queue
             .cluster_changed(ClusterEvent::AssignedPodRemoved, Instant::now());
         let message = format!("running PreBind plugin \"DynamicResources\": {reason}");
-        self.failed(pod.meta(), &message).await;
+        self.failed(pod, &message).await;
     }
 
-    async fn report_failure(&mut self, meta: &ObjectMeta, message: &str) {
-        let (reason, action) = ("FailedScheduling", "Scheduling");
+    async fn report_failure(&mut self, pod: &Pod, message: &str) {
         self.events
-            .record(meta, None, EventType::Warning, reason, action, message)
+            .record(Event {
+                reporter: pod.scheduler(),
+                regarding: pod.meta(),
+                related: None,
+                kind: EventType::Warning,
+                reason: "FailedScheduling",
+                action: "Scheduling",
+                note: message,
+            })
             .await;
     }
 
     /// Reports an attempt that failed for a reason that is not the pod's and queues the
     /// pod for another.
-    async fn failed(&mut self, meta: &ObjectMeta, message: &str) {
+    async fn failed(&mut self, pod: &Pod, message: &str) {
+        let meta = pod.meta();
         let uid = &*meta.uid;
-        self.report_failure(meta, message).await;
+        self.report_failure(pod, message).await;
         let condition = Condition {
             kind: "PodScheduled",
             status: "False",
@@ -1792,7 +1824,7 @@ impl Scheduler<'_> {
                 // The claims show what was written; nothing is left to remember.
                 self.reserved.remove(uid);
                 self.extra_resources.remove(uid);
-                metrics::scheduled(self.queue.history(uid, now));
+                metrics::scheduled(pod.scheduler(), self.queue.history(uid, now));
                 self.queue.done_scheduled(uid);
                 self.cache.clear_nomination(uid);
                 self.queue
@@ -1802,7 +1834,15 @@ impl Scheduler<'_> {
                     meta.namespace, meta.name
                 );
                 self.events
-                    .record(meta, None, EventType::Normal, "Scheduled", "Binding", &note)
+                    .record(Event {
+                        reporter: pod.scheduler(),
+                        regarding: meta,
+                        related: None,
+                        kind: EventType::Normal,
+                        reason: "Scheduled",
+                        action: "Binding",
+                        note: &note,
+                    })
                     .await;
             }
             Err(status) => {
@@ -1816,7 +1856,7 @@ impl Scheduler<'_> {
                 }
                 let message =
                     format!("binding rejected: running Bind plugin \"DefaultBinder\": {status}");
-                self.failed(meta, &message).await;
+                self.failed(pod, &message).await;
             }
         }
     }
@@ -1831,11 +1871,11 @@ impl Scheduler<'_> {
             }
             Nomination::Set(node) => self.cache.nominate(node, Arc::clone(&pod.info)),
         }
-        metrics::unschedulable();
+        metrics::unschedulable(pod.scheduler());
         self.queue
             .done_unschedulable(uid, error.plugins(), Instant::now());
         let message = error.to_string();
-        self.report_failure(meta, &message).await;
+        self.report_failure(pod, &message).await;
         let condition = Condition {
             kind: "PodScheduled",
             status: "False",
@@ -1928,8 +1968,10 @@ impl Scheduler<'_> {
     /// that were waiting for the same node.
     async fn evict(&mut self, pod: &Pod, candidate: &Candidate) -> Result<(), Status> {
         let preemptor = pod.meta();
-        let message =
-            format!("{DEFAULT_SCHEDULER_NAME}: preempting to accommodate a higher priority pod");
+        let message = format!(
+            "{}: preempting to accommodate a higher priority pod",
+            pod.scheduler()
+        );
         let condition = Condition {
             kind: "DisruptionTarget",
             status: "True",
@@ -1958,14 +2000,15 @@ impl Scheduler<'_> {
                 preemptor.uid, candidate.node
             );
             self.events
-                .record(
-                    meta,
-                    Some(preemptor),
-                    EventType::Normal,
-                    "Preempted",
-                    "Preempting",
-                    &note,
-                )
+                .record(Event {
+                    reporter: pod.scheduler(),
+                    regarding: meta,
+                    related: Some(preemptor),
+                    kind: EventType::Normal,
+                    reason: "Preempted",
+                    action: "Preempting",
+                    note: &note,
+                })
                 .await;
         }
         let outranked: Vec<Arc<crate::model::PodInfo>> = self

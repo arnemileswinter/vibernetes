@@ -5,8 +5,11 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::dra::allocator::{AllocateError, Allocator, Node, OPTIONAL_NODE_OPERATIONS};
+use crate::dra::allocator::{
+    AllocateError, Allocator, FILTER_TIMEOUT, Node, OPTIONAL_NODE_OPERATIONS,
+};
 use crate::dra::extra_resources::{self, Entry, NodeAllocatable, PodShape, Use, Users};
 use crate::dra::slice::{Slice, selector_matches};
 use crate::dra::{AllocatedState, Claim, ClaimSpec, Class, Resources, Selectors, api};
@@ -27,6 +30,32 @@ fn unresolvable(reason: impl Into<std::borrow::Cow<'static, str>>) -> Rejection 
 
 type ExtendedClaimParts = (ClaimSpec, Vec<ExtendedRequest>, Vec<RequestMapping>);
 
+/// What a profile sets for devices.
+#[derive(Debug, Clone)]
+pub struct Args {
+    /// Time for allocating the claims of a pod on one node; zero for no limit.
+    pub filter_timeout: Duration,
+    /// How long allocated devices may take to meet their binding conditions.
+    pub binding_timeout: Duration,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            filter_timeout: FILTER_TIMEOUT,
+            binding_timeout: Duration::from_secs(600),
+        }
+    }
+}
+
+impl Args {
+    /// The binding timeout in seconds.
+    #[must_use]
+    pub fn binding_seconds(&self) -> i64 {
+        i64::try_from(self.binding_timeout.as_secs()).unwrap_or(i64::MAX)
+    }
+}
+
 /// The claims of one pod and what allocating the open ones needs.
 #[derive(Debug, Clone)]
 pub struct State {
@@ -40,6 +69,7 @@ pub struct State {
     selectors: Arc<Selectors>,
     seed: u64,
     now: i64,
+    filter_timeout: Duration,
     binding_timeout: i64,
     extended: Option<Extended>,
     /// The resources of the pod that devices can stand in for.
@@ -246,7 +276,11 @@ fn pod_claims(pod: &Pod, resources: &Resources) -> Result<Vec<Arc<Claim>>, Rejec
 
 /// # Errors
 /// When the pod's claims cannot be satisfied on any node as things are.
-pub fn pre_filter(pod: &Pod, resources: &Resources) -> Result<Option<State>, Rejection> {
+pub fn pre_filter(
+    pod: &Pod,
+    resources: &Resources,
+    args: &Args,
+) -> Result<Option<State>, Rejection> {
     let asked = pod.info.requests.requests.scalar.iter();
     let extended: Vec<(Box<str>, Option<Arc<Class>>)> = asked
         .filter(|(name, amount)| **amount != 0 && is_device_resource(name))
@@ -336,7 +370,8 @@ pub fn pre_filter(pod: &Pod, resources: &Resources) -> Result<Option<State>, Rej
         selectors: Arc::clone(resources.selectors()),
         seed: resources.seed,
         now: resources.now,
-        binding_timeout: resources.binding_timeout,
+        filter_timeout: args.filter_timeout,
+        binding_timeout: args.binding_seconds(),
         extended,
         delegated,
     }))
@@ -473,7 +508,8 @@ impl State {
             &self.slices,
             &self.selectors,
             self.seed,
-        );
+        )
+        .with_timeout(self.filter_timeout);
         let node = Node {
             info: node,
             optional_node_operations: optional_node_operations(node),

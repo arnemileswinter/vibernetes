@@ -1290,15 +1290,11 @@ fn node_capacities(sizes: &[(&str, &str)]) -> Vec<(Resource, Value)> {
 fn shape(points: &[(i64, i64)]) -> Scoring {
     Scoring {
         shape: Some(points.to_vec()),
-        weight: 1,
     }
 }
 
 fn disabled() -> Scoring {
-    Scoring {
-        shape: None,
-        weight: 1,
-    }
+    Scoring { shape: None }
 }
 
 #[test]

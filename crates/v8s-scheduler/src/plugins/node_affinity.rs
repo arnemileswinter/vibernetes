@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 
 use super::{Plugin, Rejection, normalize};
-use crate::model::{NodeInfo, NodeOperator, Pod};
+use crate::model::{NodeAffinity, NodeInfo, NodeOperator, Pod};
 
 pub const REASON: &str = "node(s) didn't match Pod's node affinity/selector";
+pub const REASON_ENFORCED: &str = "node(s) didn't match scheduler-enforced node affinity";
 pub const REASON_CONFLICT: &str = "pod affinity terms conflict";
 
 /// The only nodes the required terms can match, when every term names its nodes through
@@ -50,6 +51,18 @@ pub fn candidate_nodes(pod: &Pod) -> Result<Option<BTreeSet<Box<str>>>, Rejectio
     }
 }
 
+/// Holds the node against what the profile demands of every node.
+pub fn filter_added(added: &NodeAffinity, node: &NodeInfo) -> Result<(), Rejection> {
+    if added.required_matches(node) {
+        Ok(())
+    } else {
+        Err(Rejection::unresolvable(
+            Plugin::NodeAffinity,
+            REASON_ENFORCED,
+        ))
+    }
+}
+
 pub fn filter(pod: &Pod, node: &NodeInfo) -> Result<(), Rejection> {
     if pod.node_affinity.required_matches(node) {
         Ok(())
@@ -61,7 +74,13 @@ pub fn filter(pod: &Pod, node: &NodeInfo) -> Result<(), Rejection> {
 /// The summed weight of the preferred terms the node matches.
 #[must_use]
 pub fn score(pod: &Pod, node: &NodeInfo) -> i64 {
-    pod.node_affinity
+    preference(&pod.node_affinity, node)
+}
+
+/// As [`score`], for terms that need not be a pod's own.
+#[must_use]
+pub fn preference(affinity: &NodeAffinity, node: &NodeInfo) -> i64 {
+    affinity
         .preferred
         .iter()
         .filter(|(weight, term)| *weight != 0 && term.matches(node))

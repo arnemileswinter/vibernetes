@@ -15,8 +15,24 @@ pub const REASON_ANTI_AFFINITY: &str = "node(s) didn't match pod anti-affinity r
 pub const REASON_EXISTING_ANTI_AFFINITY: &str =
     "node(s) didn't satisfy existing pods anti-affinity rules";
 
-/// How much an existing pod's required affinity to the incoming pod counts when scoring.
-const HARD_AFFINITY_WEIGHT: i64 = 1;
+/// What a profile sets for the preferences.
+#[derive(Debug, Clone)]
+pub struct Args {
+    /// How much an existing pod's required affinity to the incoming pod counts.
+    pub hard_pod_affinity_weight: i64,
+    /// Whether a pod without preferences of its own is placed regardless of those that
+    /// existing pods have about it.
+    pub ignore_preferred_terms_of_existing_pods: bool,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            hard_pod_affinity_weight: 1,
+            ignore_preferred_terms_of_existing_pods: false,
+        }
+    }
+}
 
 type Counts = BTreeMap<(Box<str>, Box<str>), i64>;
 
@@ -185,10 +201,14 @@ impl ScoreState {
     /// `None` when neither the pod nor any existing pod has a preference.
     #[must_use]
     pub fn new(pod: &PodInfo, snapshot: &Snapshot) -> Option<Self> {
+        let args = &snapshot.profile.args.inter_pod_affinity;
         let own = pod.affinity.as_deref();
         let has_preferences = own.is_some_and(|a| {
             !a.preferred_affinity.is_empty() || !a.preferred_anti_affinity.is_empty()
         });
+        if args.ignore_preferred_terms_of_existing_pods && !has_preferences {
+            return None;
+        }
         let own_namespace = snapshot.namespace_labels(&pod.meta.namespace);
         let mut topology = Counts::new();
         let mut any = has_preferences;
@@ -216,7 +236,7 @@ impl ScoreState {
                 any = true;
                 for term in &theirs.required_affinity {
                     if term.matches(&pod.meta, own_namespace) {
-                        bump_score(&mut topology, node, term, HARD_AFFINITY_WEIGHT);
+                        bump_score(&mut topology, node, term, args.hard_pod_affinity_weight);
                     }
                 }
                 for (terms, sign) in [

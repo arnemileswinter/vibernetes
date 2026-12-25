@@ -31,8 +31,11 @@ pub const MAX_DEVICES_PER_CLAIM: usize = 32;
 /// worst case; a pod that needs more is treated as one whose allocation timed out.
 pub const MAX_STEPS: u64 = 2_000_000;
 
-/// Time the allocation of one pod's claims on one node has, selectors included.
-const FILTER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time the allocation of one pod's claims on one node has, selectors included, unless
+/// something else is set.
+pub const FILTER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Stands for no limit; the steps of a search are bounded anyway.
+const UNLIMITED: Duration = Duration::from_secs(24 * 60 * 60);
 /// The feature a node declares when it can skip driver calls for a device.
 pub const OPTIONAL_NODE_OPERATIONS: &str = "DRAOptionalNodeOperations";
 
@@ -78,6 +81,7 @@ pub struct Allocator<'a> {
     available_counters: RefCell<BTreeMap<PoolId, Arc<CounterSets>>>,
     share_ids: RefCell<Rng>,
     steps: Cell<u64>,
+    timeout: Duration,
 }
 
 #[derive(Clone, Copy)]
@@ -352,7 +356,19 @@ impl<'a> Allocator<'a> {
             available_counters: RefCell::default(),
             share_ids: RefCell::new(Rng::new(seed)),
             steps: Cell::new(0),
+            timeout: FILTER_TIMEOUT,
         }
+    }
+
+    /// Gives the allocation on one node this much time; none at all sets no limit.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = if timeout.is_zero() {
+            UNLIMITED
+        } else {
+            timeout.min(UNLIMITED)
+        };
+        self
     }
 
     /// Steps the searches so far took.
@@ -387,7 +403,7 @@ impl<'a> Allocator<'a> {
         let budget = self.steps.get().saturating_add(MAX_STEPS);
         let mut attempt = Attempt {
             allocator: self,
-            deadline: Instant::now() + FILTER_TIMEOUT,
+            deadline: Instant::now() + self.timeout,
             node,
             claims,
             pools: pools::gather(self.slices, node.info),

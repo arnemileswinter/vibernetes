@@ -661,6 +661,16 @@ in
       description = "Directory of the image credential providers' programs, each named as in the configuration.";
     };
 
+    schedulerConfig = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        A KubeSchedulerConfiguration of kubescheduler.config.k8s.io/v1: the
+        scheduler's profiles and their plugins. Every server of a control plane
+        needs the same one.
+      '';
+    };
+
     serializeImagePulls = lib.mkOption {
       type = lib.types.nullOr lib.types.bool;
       default = null;
@@ -806,8 +816,9 @@ in
             && !cfg.disableAgent
             && !cfg.disableCoredns
             && cfg.corednsImage == null
+            && cfg.schedulerConfig == null
           );
-        message = "services.vibernetes: clusterInit, join, joinTokenFile, agentTokenFile, serverCaFile, advertiseAddress, tlsSans, disableAgent, disableCoredns and corednsImage are for role server.";
+        message = "services.vibernetes: clusterInit, join, joinTokenFile, agentTokenFile, serverCaFile, advertiseAddress, tlsSans, disableAgent, disableCoredns, corednsImage and schedulerConfig are for role server.";
       }
       {
         assertion = cfg.agentTokenExpires == null || cfg.agentTokenFile != null;
@@ -1052,6 +1063,7 @@ in
                 [ "--disable-snapshots" ]
             )
             ++ flag "coredns-image" cfg.corednsImage
+            ++ flag "scheduler-config" cfg.schedulerConfig
           )
           ++ lib.optionals (cfg.role == "agent") (
             lib.concatMap (flag "server") (lib.toList cfg.serverUrl) ++ flag "ca-cert-hash" cfg.caCertHash

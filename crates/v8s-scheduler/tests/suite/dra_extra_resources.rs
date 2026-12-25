@@ -64,7 +64,7 @@ fn cluster(node: NodeInfo, takes: Value, claim_status: Value) -> Snapshot {
             }),
         ),
     ];
-    let mut resources = Resources::new(std::time::Duration::from_secs(600));
+    let mut resources = Resources::default();
     resources.synced = true;
     resources.now = 1_000_000;
     for (resource, value) in &objects {

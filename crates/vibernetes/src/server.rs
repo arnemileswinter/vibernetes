@@ -63,7 +63,7 @@ use crate::snapshot_schedule::{self, Schedule};
 use crate::store_probe::Probe;
 use crate::{
     address, admission, children, cluster_cidr, cluster_dns, config_file, controllers, exit,
-    logging, manifests, node, private, server_label, token,
+    logging, manifests, node, private, scheduling, server_label, token,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -141,6 +141,9 @@ usage: vibernetes server [flags]
   --kubelet-healthz-port=<port>
                                     answer /healthz without TLS or credentials on this
                                     port of 127.0.0.1, 10248 elsewhere (default: 0, off)
+  --scheduler-config=<file>         a KubeSchedulerConfiguration: the scheduler's profiles
+                                    and their plugins (default: one profile,
+                                    default-scheduler, with upstream's plugins)
   --disable-agent                   run the control plane only; this machine is no node
   --advertise-address=<ip>          address clients are told to use (default: --node-ip)
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
@@ -242,6 +245,7 @@ struct Options {
     swap_behavior: v8s_node::SwapBehavior,
     pod_manifest_path: Option<PathBuf>,
     image_credential_provider_config: Option<PathBuf>,
+    scheduler_config: Option<PathBuf>,
     image_credential_provider_bin_dir: Option<PathBuf>,
     enable_system_log_handler: bool,
     kubelet_token_auth: bool,
@@ -306,6 +310,7 @@ impl Options {
             swap_behavior: v8s_node::SwapBehavior::NoSwap,
             pod_manifest_path: None,
             image_credential_provider_config: None,
+            scheduler_config: None,
             image_credential_provider_bin_dir: None,
             enable_system_log_handler: false,
             kubelet_token_auth: false,
@@ -370,6 +375,7 @@ impl Options {
                 "fail-swap-on" => options.fail_swap_on = flag.parse()?,
                 "swap-behavior" => options.swap_behavior = flag.parse()?,
                 "pod-manifest-path" => options.pod_manifest_path = Some(flag.value()?.into()),
+                "scheduler-config" => options.scheduler_config = Some(flag.value()?.into()),
                 "image-credential-provider-config" => {
                     options.image_credential_provider_config = Some(flag.value()?.into());
                 }
@@ -860,6 +866,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
              --encryption-provider-config",
         ));
     }
+    let scheduling =
+        scheduling::read(options.scheduler_config.as_deref()).map_err(exit::unusable)?;
     let dir = &options.data_dir;
     private::directory(dir)?;
     private::keys_are_private(dir)?;
@@ -1302,6 +1310,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         api_server_names,
         informer_sync,
         manifests,
+        scheduling,
     };
     let mut loops = tokio::spawn(critical(
         "control-loops",

@@ -350,6 +350,7 @@ async fn join(settings: &JoinSettings, node_name: &str, dir: PathBuf) -> Result<
 type Joining = Pin<Box<dyn Future<Output = Result<(), Error>>>>;
 
 async fn run(mut options: Options) -> Result<(), Error> {
+    node::check_node_flags(&options.node_flags)?;
     if options.node_ips.is_empty() {
         let found = address::chosen(address::of_default_route(), "--node-ip")?;
         info!(address = %found, "this machine's address, from its default route");

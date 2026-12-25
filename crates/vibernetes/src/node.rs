@@ -25,7 +25,7 @@ use v8s_proxy::ProxyConfig;
 use vibernetes::panics::critical;
 
 use crate::flags::{Flag, FlagError};
-use crate::{Error, cluster_dns};
+use crate::{Error, cluster_dns, exit};
 
 pub const DEFAULT_CRI_SOCKET: &str = "/run/containerd/containerd.sock";
 pub const DEFAULT_CLUSTER_CIDR: &str = "10.42.0.0/16";
@@ -227,6 +227,15 @@ pub fn node_flag<I: Iterator<Item = String>>(
             value,
             reason,
         })
+}
+
+/// Whether `flags` go together, before anything is started with them.
+///
+/// # Errors
+/// As a mistake on the command line.
+pub fn check_node_flags(flags: &NodeFlags) -> Result<(), Error> {
+    let mut any = Config::new("", Vec::new());
+    flags.apply(&mut any).map_err(exit::unusable)
 }
 
 /// Takes one of the flags [`Policies::FLAGS`] names.

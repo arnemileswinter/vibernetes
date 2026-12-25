@@ -719,6 +719,7 @@ pub(crate) fn store_config_with(keyring: Keyring) -> Config {
 }
 
 async fn run(mut options: Options) -> Result<(), Error> {
+    node::check_node_flags(&options.node_flags)?;
     let anonymous_health_checks = options.anonymous_health_checks;
     let now = SystemTime::now();
     let named = options.advertise_address.or(options.node_ip());

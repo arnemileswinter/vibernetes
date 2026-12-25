@@ -81,6 +81,7 @@ pub async fn run_workers(
         _ = shutdown.wait_for(|stop| *stop) => return,
     }
     let name = controller.name();
+    informers.begin(name);
     let mut tasks = JoinSet::new();
     for _ in 0..workers.max(1) {
         tasks.spawn(work(controller.clone()));

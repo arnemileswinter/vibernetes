@@ -118,6 +118,114 @@ pub struct Settings {
     pub manifests: Option<manifests::Settings>,
 }
 
+/// The controllers under the names kube-controller-manager's health checks have, with the
+/// control loops that are each of them here.
+pub const CONTROLLERS: [(&str, &[&str]); 40] = [
+    (
+        "serviceaccount-token-controller",
+        &["serviceaccount-token-controller"],
+    ),
+    ("endpoints-controller", &["endpoint-controller"]),
+    ("endpointslice-controller", &["endpointslice-controller"]),
+    (
+        "endpointslice-mirroring-controller",
+        &["endpointslicemirroring-controller"],
+    ),
+    (
+        "replicationcontroller-controller",
+        &["replication-controller"],
+    ),
+    (
+        "pod-garbage-collector-controller",
+        &["pod-garbage-collector-controller"],
+    ),
+    ("resourcequota-controller", &["resourcequota-controller"]),
+    ("namespace-controller", &["namespace-controller"]),
+    ("serviceaccount-controller", &["serviceaccount-controller"]),
+    (
+        "garbage-collector-controller",
+        &["garbage-collector-controller"],
+    ),
+    ("daemonset-controller", &["daemonset-controller"]),
+    ("job-controller", &["job-controller", "job-orphan-pod"]),
+    ("deployment-controller", &["deployment-controller"]),
+    ("replicaset-controller", &["replicaset-controller"]),
+    (
+        "horizontal-pod-autoscaler-controller",
+        &["horizontal-pod-autoscaler"],
+    ),
+    (
+        "disruption-controller",
+        &["disruption", "stale-pod-disruption"],
+    ),
+    ("statefulset-controller", &["statefulset-controller"]),
+    ("cronjob-controller", &["cronjob-controller"]),
+    (
+        "certificatesigningrequest-signing-controller",
+        &["csrsigning"],
+    ),
+    (
+        "certificatesigningrequest-approving-controller",
+        &["csrapproving"],
+    ),
+    (
+        "certificatesigningrequest-cleaner-controller",
+        &["certificatesigningrequest-cleaner-controller"],
+    ),
+    ("token-cleaner-controller", &["bootstrap-token-cleaner"]),
+    ("node-ipam-controller", &["nodeipam"]),
+    ("node-lifecycle-controller", &["node-lifecycle-controller"]),
+    ("taint-eviction-controller", &["taint-eviction-controller"]),
+    (
+        "device-taint-eviction-controller",
+        &["device-taint-eviction", "device-taint-eviction-rules"],
+    ),
+    (
+        "persistentvolume-binder-controller",
+        &["persistentvolume-binder"],
+    ),
+    (
+        "persistentvolume-attach-detach-controller",
+        &["attachdetach"],
+    ),
+    (
+        "persistentvolume-expander-controller",
+        &["volume-expansion"],
+    ),
+    (
+        "clusterrole-aggregation-controller",
+        &["clusterrole-aggregation"],
+    ),
+    (
+        "persistentvolumeclaim-protection-controller",
+        &["pvc-protection"],
+    ),
+    ("persistentvolume-protection-controller", &["pv-protection"]),
+    ("ttl-after-finished-controller", &["ttl-after-finished"]),
+    (
+        "root-ca-certificate-publisher-controller",
+        &["root-ca-certificate-publisher-controller"],
+    ),
+    ("ephemeral-volume-controller", &["ephemeral-volume"]),
+    (
+        "resourceclaim-controller",
+        &["resourceclaim", "resourceclaim-claims"],
+    ),
+    (
+        "validatingadmissionpolicy-status-controller",
+        &["validatingadmissionpolicy-status"],
+    ),
+    (
+        "volumeattributesclass-protection-controller",
+        &["vac-protection"],
+    ),
+    ("service-cidr-controller", &["service-cidr-controller"]),
+    (
+        "storage-version-migrator-controller",
+        &["storage-version-migrator-controller"],
+    ),
+];
+
 /// Whether the control loops of this server decide on the whole cluster state: false
 /// from the moment the server leads until the loops have read what they act on.
 #[derive(Clone)]
@@ -165,6 +273,27 @@ impl InformerSync {
             ))
         } else {
             Ok(())
+        }
+    }
+
+    /// The readiness check of the controller that is `loops`, by the same rule: whether each
+    /// of them has begun to work.
+    pub fn check_controller(&self, loops: &[&str]) -> Result<(), String> {
+        if *self.served.borrow() || !*self.leading.borrow() {
+            return Ok(());
+        }
+        let Some(informers) = self.informers().clone() else {
+            return Err("not started".to_owned());
+        };
+        let waiting: Vec<&str> = loops
+            .iter()
+            .copied()
+            .filter(|name| !informers.has_begun(name))
+            .collect();
+        if waiting.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("not begun: {}", waiting.join(", ")))
         }
     }
 
@@ -1462,6 +1591,19 @@ mod tests {
         };
         paths.walk().await;
 
+        eventually(
+            "every controller the health checks name",
+            &refusals,
+            || async {
+                let informers = settings.informer_sync.informers().clone().unwrap();
+                CONTROLLERS
+                    .iter()
+                    .flat_map(|(_, loops)| loops.iter())
+                    .all(|name| informers.has_begun(name))
+            },
+        )
+        .await;
+
         // The loops that had nothing to wait for above get to make their first requests.
         tokio::time::sleep(Duration::from_secs(3)).await;
         stop.send_replace(true);
@@ -1671,6 +1813,26 @@ mod tests {
                 .unwrap_err()
                 .contains("not read the cluster state")
         );
+        let loops = ["job-controller", "job-orphan-pod"];
+        assert_eq!(sync.check_controller(&loops), Err("not started".to_owned()));
+        let informers = Arc::new(Informers::new(Arc::new(InProcess::new(
+            Registry::new(
+                v8s_store::Store::open(
+                    Box::new(v8s_store::Memory::new()),
+                    Registry::store_config(v8s_store::Config::default()),
+                )
+                .unwrap(),
+            ),
+            "system:test",
+        ))));
+        *sync.informers() = Some(informers.clone());
+        informers.begin("job-controller");
+        assert_eq!(
+            sync.check_controller(&loops),
+            Err("not begun: job-orphan-pod".to_owned())
+        );
+        informers.begin("job-orphan-pod");
+        assert_eq!(sync.check_controller(&loops), Ok(()));
         let (controllers_synced, controllers) = tokio::sync::oneshot::channel::<()>();
         let (scheduler_synced, scheduler) = watch::channel(false);
         let following = tokio::spawn(sync.clone().follow(

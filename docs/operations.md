@@ -451,7 +451,10 @@ kubectl top nodes
   `apiservice-…` ones once every API group has its APIService.
   `kubectl get --raw='/readyz?verbose'` lists what is missing, and the path of
   one check, such as `/readyz/informer-sync`, says why: there, which resources
-  the controllers have not read yet.
+  the controllers have not read yet. `/readyz` also has one check for each
+  controller, named as in kube-controller-manager (`deployment-controller`),
+  which fails on a server that starts as the leader until that controller has
+  begun to work.
 - API server metrics: `/metrics` and `/metrics/slis`.
 - `/statusz` and `/flagz` of the API server and of the node show the version, the
   uptime and the flags the process was given, for `system:monitoring`.

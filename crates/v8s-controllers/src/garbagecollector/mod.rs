@@ -24,7 +24,7 @@ use v8s_api::status::Status;
 
 use self::graph::{Effect, Graph, Identity, Kind, Snapshot, Uid};
 use crate::discovery::{ApiResource, Discovery, Verbs};
-use crate::framework::{Context, EventRecorder, EventType, Owner, Shutdown};
+use crate::framework::{Context, EventRecorder, EventType, Informers, Owner, Shutdown};
 
 const COMPONENT: &str = "garbage-collector-controller";
 const FINALIZER_ORPHAN: &str = "orphan";
@@ -118,6 +118,7 @@ pub struct GarbageCollector {
     client: Arc<dyn Client>,
     /// Lists and watches what this controller follows itself.
     follower: Arc<dyn Client>,
+    informers: Arc<Informers>,
     discovery: Arc<dyn Discovery>,
     recorder: EventRecorder,
     state: Mutex<State>,
@@ -133,6 +134,7 @@ impl GarbageCollector {
         Arc::new(Self {
             client: ctx.client_for("generic-garbage-collector"),
             follower: ctx.follower_for("generic-garbage-collector"),
+            informers: ctx.informers.clone(),
             discovery,
             recorder: ctx.recorder(COMPONENT),
             state: Mutex::default(),
@@ -160,6 +162,7 @@ impl GarbageCollector {
             BTreeMap::new();
         loop {
             self.sync_monitors(&mut monitors, &mut tasks);
+            self.informers.begin(COMPONENT);
             tokio::select! {
                 () = tokio::time::sleep(RESYNC_PERIOD) => {}
                 _ = shutdown.wait_for(|stop| *stop) => break,

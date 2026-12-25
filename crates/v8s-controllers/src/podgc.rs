@@ -18,8 +18,9 @@ use v8s_api::status::Status;
 use v8s_api::time::Time;
 
 use crate::framework::resource::{NODES, PODS};
-use crate::framework::{Clock, Context, Informer, Shutdown};
+use crate::framework::{Clock, Context, Informer, Informers, Shutdown};
 
+const COMPONENT: &str = "pod-garbage-collector-controller";
 const OUT_OF_SERVICE_TAINT: &str = "node.kubernetes.io/out-of-service";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +255,7 @@ pub struct PodGcController {
     clock: Arc<dyn Clock>,
     pods: Arc<Informer>,
     nodes: Arc<Informer>,
+    informers: Arc<Informers>,
     config: PodGcConfig,
 }
 
@@ -265,6 +267,7 @@ impl PodGcController {
             clock: ctx.clock.clone(),
             pods: ctx.informers.informer(&PODS),
             nodes: ctx.informers.informer(&NODES),
+            informers: ctx.informers.clone(),
             config,
         })
     }
@@ -273,6 +276,7 @@ impl PodGcController {
     pub async fn run(self: Arc<Self>, mut shutdown: Shutdown) {
         let collecting = async {
             tokio::join!(self.pods.wait_synced(), self.nodes.wait_synced());
+            self.informers.begin(COMPONENT);
             let mut quarantine = Quarantine::default();
             let mut tick = tokio::time::interval(self.config.check_period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

@@ -193,6 +193,8 @@ pub struct Informers {
     // Holds at most one entry per resource.
     start: mpsc::UnboundedSender<Arc<Informer>>,
     pending: Mutex<Option<mpsc::UnboundedReceiver<Arc<Informer>>>>,
+    /// The control loops that read enough to work.
+    begun: Mutex<BTreeSet<&'static str>>,
 }
 
 impl Informers {
@@ -204,6 +206,7 @@ impl Informers {
             informers: Mutex::default(),
             start,
             pending: Mutex::new(Some(pending)),
+            begun: Mutex::default(),
         }
     }
 
@@ -253,6 +256,22 @@ impl Informers {
             .collect();
         unsynced.sort_unstable();
         unsynced
+    }
+
+    /// Notes that the control loop `name` has read what it needs and works from now on.
+    pub fn begin(&self, name: &'static str) {
+        self.begun
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name);
+    }
+
+    #[must_use]
+    pub fn has_begun(&self, name: &str) -> bool {
+        self.begun
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(name)
     }
 
     /// Keeps the informers current until shutdown. Runs once; a second call returns at once.

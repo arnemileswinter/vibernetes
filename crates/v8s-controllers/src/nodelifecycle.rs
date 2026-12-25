@@ -21,7 +21,9 @@ use v8s_api::status::Status;
 use v8s_api::time::Time;
 
 use crate::framework::resource::{NODES, PODS};
-use crate::framework::{Clock, Context, EventRecorder, EventType, Informer, Owner, Shutdown};
+use crate::framework::{
+    Clock, Context, EventRecorder, EventType, Informer, Informers, Owner, Shutdown,
+};
 
 pub mod metrics;
 mod zones;
@@ -32,6 +34,7 @@ use self::zones::{Verdict, Zones, zone_key};
 static LEASES: GroupVersionResource =
     GroupVersionResource::from_static("coordination.k8s.io", "v1", "leases");
 const COMPONENT: &str = "node-controller";
+const LOOP: &str = "node-lifecycle-controller";
 const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
 
 const NOT_READY: &str = "node.kubernetes.io/not-ready";
@@ -421,6 +424,7 @@ pub struct NodeLifecycleController {
     nodes: Arc<Informer>,
     pods: Arc<Informer>,
     leases: Arc<Informer>,
+    informers: Arc<Informers>,
     config: NodeLifecycleConfig,
     inbox: Mutex<Inbox>,
     reported: Notify,
@@ -436,6 +440,7 @@ impl NodeLifecycleController {
             nodes: ctx.informers.informer(&NODES),
             pods: ctx.informers.informer(&PODS),
             leases: ctx.informers.informer(&LEASES),
+            informers: ctx.informers.clone(),
             config,
             inbox: Mutex::default(),
             reported: Notify::new(),
@@ -522,6 +527,7 @@ impl NodeLifecycleController {
                 self.pods.wait_synced(),
                 self.leases.wait_synced()
             );
+            self.informers.begin(LOOP);
             let mut state = State::default();
             let mut tick = tokio::time::interval(self.config.monitor_period);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

@@ -19,7 +19,9 @@ use v8s_api::status::Status;
 use v8s_api::time::Time;
 
 use crate::framework::resource::{NODES, PODS};
-use crate::framework::{Clock, Context, EventRecorder, EventType, Informer, Owner, Shutdown};
+use crate::framework::{
+    Clock, Context, EventRecorder, EventType, Informer, Informers, Owner, Shutdown,
+};
 
 const COMPONENT: &str = "taint-eviction-controller";
 
@@ -237,6 +239,8 @@ pub struct TaintEvictionController {
     clock: Arc<dyn Clock>,
     recorder: EventRecorder,
     pods: Arc<Informer>,
+    nodes: Arc<Informer>,
+    informers: Arc<Informers>,
     state: Mutex<State>,
     /// Tells the loop that the earliest eviction may have changed.
     rescheduled: Notify,
@@ -250,6 +254,8 @@ impl TaintEvictionController {
             clock: ctx.clock.clone(),
             recorder: ctx.recorder(COMPONENT),
             pods: ctx.informers.informer(&PODS),
+            nodes: ctx.informers.informer(&NODES),
+            informers: ctx.informers.clone(),
             state: Mutex::default(),
             rescheduled: Notify::new(),
         });
@@ -257,7 +263,7 @@ impl TaintEvictionController {
         // known: a node change looks at the pods assigned to it, a pod change at the taints
         // of its node.
         let weak: Weak<Self> = Arc::downgrade(&controller);
-        ctx.informers.informer(&NODES).on_change(move |change| {
+        controller.nodes.on_change(move |change| {
             if let Some(controller) = weak.upgrade() {
                 controller.node_changed(change);
             }
@@ -276,7 +282,19 @@ impl TaintEvictionController {
     }
 
     /// Evicts pods as their time on a tainted node runs out, until shutdown.
-    pub async fn run(self: Arc<Self>, mut shutdown: Shutdown) {
+    pub async fn run(self: Arc<Self>, shutdown: Shutdown) {
+        let telling = async {
+            tokio::join!(self.pods.wait_synced(), self.nodes.wait_synced());
+            self.informers.begin(COMPONENT);
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = self.evict_when_due(shutdown) => {}
+            () = telling => {}
+        }
+    }
+
+    async fn evict_when_due(&self, mut shutdown: Shutdown) {
         loop {
             let next = self.state().timers.first().map(|(fire_at, _)| *fire_at);
             let timer = async {

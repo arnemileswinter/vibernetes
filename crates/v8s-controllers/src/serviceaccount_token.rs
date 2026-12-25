@@ -17,12 +17,13 @@ use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::meta;
 use v8s_api::status::Status;
 
-use crate::framework::{Context, Informer, Shutdown};
+use crate::framework::{Context, Informer, Informers, Shutdown};
 use crate::serviceaccount::SERVICE_ACCOUNTS;
 
 pub(crate) const SECRETS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "secrets");
 
+const COMPONENT: &str = "serviceaccount-token-controller";
 pub const SECRET_TYPE: &str = "kubernetes.io/service-account-token";
 /// Selects the Secrets this controller needs to see.
 pub const SECRET_FIELD_SELECTOR: &str = "type=kubernetes.io/service-account-token";
@@ -153,6 +154,7 @@ enum Work {
 pub struct ServiceAccountTokenController {
     client: Arc<dyn Client>,
     service_accounts: Arc<Informer>,
+    informers: Arc<Informers>,
     /// Only the Secrets of type [`SECRET_TYPE`].
     secrets: Store<ObjectKey>,
     signer: Arc<dyn TokenSigner>,
@@ -171,6 +173,7 @@ impl ServiceAccountTokenController {
         let controller = Arc::new(Self {
             client: ctx.client.clone(),
             service_accounts: ctx.informers.informer(&SERVICE_ACCOUNTS),
+            informers: ctx.informers.clone(),
             secrets: Store::default(),
             signer,
             root_ca,
@@ -217,6 +220,7 @@ impl ServiceAccountTokenController {
         let working = async {
             self.service_accounts.wait_synced().await;
             self.secrets.wait_synced().await;
+            self.informers.begin(COMPONENT);
             while let Some(work) = self.queue.get().await {
                 let result = match &work {
                     Work::Secret(key) => self.sync_secret(key).await,

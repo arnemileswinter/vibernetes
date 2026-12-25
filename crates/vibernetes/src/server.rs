@@ -626,12 +626,22 @@ fn with_start_hooks(
 }
 
 /// Adds to readiness that the control loops of a leading server have read the cluster,
-/// under upstream's name for filled caches.
-fn with_informer_sync(mut health: HealthChecks, sync: &controllers::InformerSync) -> HealthChecks {
-    let sync = sync.clone();
+/// under upstream's name for filled caches, and that each controller has begun, under its
+/// name in kube-controller-manager.
+fn with_informer_sync(
+    mut health: HealthChecks,
+    informer_sync: &controllers::InformerSync,
+) -> HealthChecks {
+    let sync = informer_sync.clone();
     health.add("informer-sync", &[health::Endpoint::Readyz], move || {
         sync.check()
     });
+    for (name, loops) in controllers::CONTROLLERS {
+        let sync = informer_sync.clone();
+        health.add(name, &[health::Endpoint::Readyz], move || {
+            sync.check_controller(loops)
+        });
+    }
     health
 }
 

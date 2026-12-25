@@ -15,6 +15,7 @@ use crate::certificates::{self, APPROVED, DENIED, FAILED, Pki};
 use crate::framework::resource::CERTIFICATE_SIGNING_REQUESTS;
 use crate::framework::{Clock, Context, Informer, Informers, Shutdown};
 
+const COMPONENT: &str = "certificatesigningrequest-cleaner-controller";
 const POLLING_INTERVAL: Duration = Duration::from_secs(3600);
 const APPROVED_EXPIRATION: SignedDuration = SignedDuration::from_hours(1);
 const DENIED_EXPIRATION: SignedDuration = SignedDuration::from_hours(1);
@@ -107,6 +108,7 @@ impl CsrCleanerController {
             () = self.informers.wait_synced() => {}
             _ = shutdown.wait_for(|stop| *stop) => return,
         }
+        self.informers.begin(COMPONENT);
         loop {
             self.sweep().await;
             tokio::select! {

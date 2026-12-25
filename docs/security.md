@@ -205,7 +205,8 @@ A server claims the name of its own machine at every start, before it serves the
 API, with everything it is reached under, and looks every minute whether it still
 has it. While it is a member of the control plane, `node revoke` and `node allow`
 of its name are refused. A server that is started with another `--node-name`
-gives its former name free. No machine joins under the name
+gives its former name up: while the Node of that name exists nobody joins under
+it (`NodeExists`), and a name the server had from `node allow` is revoked. No machine joins under the name
 (`NodeIsServer`), on whichever server, and no node gets a serving certificate
 for any of the names and addresses. If another machine has joined under the
 name before the server's first start, the control plane runs and the server is

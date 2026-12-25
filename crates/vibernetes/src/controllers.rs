@@ -1749,7 +1749,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_node_name_is_joined_renewed_revoked_and_given_away() {
         use v8s_apiserver::authn::{AgentToken, AgentTokens, TokenAuthenticator};
-        use v8s_apiserver::registry::node_identity::{KeyRole, ServerNode};
+        use v8s_apiserver::registry::node_identity::{Claim, KeyRole, ServerNode};
         use v8s_crypto::alg::KeyType;
         use v8s_crypto::key::PrivateKey;
 
@@ -1768,6 +1768,9 @@ mod tests {
         };
         let claimed = registry.node_identities().claim("s1", &server).await;
         claimed.unwrap();
+        let admin = InProcess::new(registry.clone(), "system:test");
+        let object = json!({"metadata": {"name": "s1"}});
+        made(&admin, "", "v1", "nodes", &object).await;
         let settings = bootstrapped(&registry, &scratch);
         let refusals = Arc::<Refusals>::default();
         let (root_ca, _) = watch::channel(settings.root_ca.clone());
@@ -1803,6 +1806,12 @@ mod tests {
         let squatted = ask(bootstrapper(), "squatted", NODE_CLIENT, "s1", &thief).await;
         assert_eq!(squatted, denied("NodeIsServer"));
 
+        // Nor when the server goes by another name and its former Node is still there.
+        let claimed = registry.node_identities().claim("s2", &server).await;
+        assert_eq!(claimed.unwrap(), Claim::Held);
+        let squatted = ask(bootstrapper(), "former", NODE_CLIENT, "s1", &thief).await;
+        assert_eq!(squatted, denied("NodeExists"));
+
         // A token for another node does not reach to a name that is free.
         let tokens = AgentTokens::default();
         let limited = ["n9".to_owned()];
@@ -1823,7 +1832,6 @@ mod tests {
         assert!(within.is_ok(), "{within:?}");
 
         // The node renews with a key of its own choice and gets one to serve with.
-        let admin = InProcess::new(registry.clone(), "system:test");
         let object = json!({
             "metadata": {"name": "n1"},
             "status": {"addresses": [{"type": "Hostname", "address": "n1"}]},

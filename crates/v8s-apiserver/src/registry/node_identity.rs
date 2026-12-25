@@ -358,6 +358,12 @@ fn all(store: &Store) -> Result<Vec<(String, Result<Record, LookupError>)>, Look
     Ok(records.collect())
 }
 
+/// Whether the record says nothing but that the name is a server's. One that an operator
+/// took from another machine before says of that one's tokens that they have ended.
+fn is_only_a_servers(record: &Record, member: u64) -> bool {
+    record.state == State::Server && record.member == member && record.since == 0
+}
+
 /// The record of a name that the server `member` goes by no more; `None` when the server
 /// neither has the name nor waits for it.
 fn given_up(record: Record, member: u64) -> Option<Record> {
@@ -366,6 +372,7 @@ fn given_up(record: Record, member: u64) -> Option<Record> {
     }
     if record.state == State::Server {
         return Some(Record {
+            state: State::Revoked,
             since: now().unix(),
             ..Record::default()
         });
@@ -591,6 +598,29 @@ impl NodeIdentities<'_> {
         }
     }
 
+    /// Drops the record of a name for as long as `may` says that it may go. Whoever
+    /// changes it at the same time is first, and it stays.
+    async fn drop_if(&self, name: &str, may: impl Fn(&Record) -> bool) -> Result<(), Status> {
+        self.0.linearize().await?;
+        let key = key_of(name);
+        let Some(stored) = self.0.store().get(&key) else {
+            return Ok(());
+        };
+        if !parse(name, &stored.bytes).is_ok_and(|record| may(&record)) {
+            return Ok(());
+        }
+        let delete = Op::Delete {
+            key: key.into(),
+            last: None,
+            revision_at: None,
+            expect: Expect::ModRevision(stored.mod_revision),
+        };
+        match self.0.commit(vec![delete]).await {
+            Ok(_) | Err(TxnError::Conflict { .. }) => Ok(()),
+            Err(error) => Err(store_error(&error)),
+        }
+    }
+
     /// Records the key of a request whose certificate, valid until `until`, is issued
     /// next. Once this returns [`Verdict::Fits`], every server accepts the certificate,
     /// and none gives the name to another key.
@@ -628,7 +658,10 @@ impl NodeIdentities<'_> {
     }
 
     /// Makes `name` the node name of a server. It stays the server's while the server is
-    /// down. A name the server had before, or waited for, is free again.
+    /// down. Of a name the server had before nothing is recorded any more, so that nobody
+    /// joins under it while its Node is there; one that an operator had given to the server
+    /// is revoked, so that what its earlier holder has stays worth nothing. Nor does the
+    /// server wait for another name any more.
     ///
     /// # Errors
     /// When a record cannot be read or written.
@@ -637,7 +670,13 @@ impl NodeIdentities<'_> {
         if claim == Claim::Held {
             for (other, record) in all(self.0.store()).map_err(Status::internal_error)? {
                 let given_up = |record| given_up(record, server.member);
-                if other != name && record.is_ok_and(|record| given_up(record).is_some()) {
+                let goes = |record: &Record| is_only_a_servers(record, server.member);
+                if other == name {
+                    continue;
+                }
+                if record.as_ref().is_ok_and(goes) {
+                    self.drop_if(&other, goes).await?;
+                } else if record.is_ok_and(|record| given_up(record).is_some()) {
                     let change = |record: Option<Record>| (record.and_then(given_up), ());
                     self.change(&other, Unreadable::Refuse, change).await?;
                 }
@@ -1053,11 +1092,26 @@ mod tests {
             nodes.server_names().unwrap(),
             ["10.0.0.1", "10.0.0.2", "new", "s2"]
         );
-        assert_eq!(refused(&registry, &joining("old", THREE)).await, None);
+        // Not open: whoever asks for it is told apart by whether there is a Node.
+        assert!(nodes.record("old").unwrap().is_none());
+        let asked = nodes.check(&joining("old", THREE)).unwrap();
+        assert_eq!(asked, Verdict::Unknown);
         // Nor does a name it waited for become its own later.
         assert!(nodes.holds("taken", KeyRole::Client, ONE).unwrap());
         let allowed = nodes.allow("taken", &BTreeSet::from([7, 8])).await;
         assert_eq!(allowed.unwrap(), State::Open);
+
+        // What the machine has that lost the name to the server does not count again.
+        assert_eq!(refused(&registry, &joining("given", ONE)).await, None);
+        assert_eq!(nodes.claim("given", &own).await.unwrap(), Claim::Taken);
+        nodes.allow("given", &NOBODY).await.unwrap();
+        assert_eq!(nodes.claim("given", &own).await.unwrap(), Claim::Held);
+        assert_eq!(nodes.claim("new", &own).await.unwrap(), Claim::Held);
+        assert!(nodes.is_withdrawn("given", now().unix()).unwrap());
+        assert_eq!(
+            refused(&registry, &joining("given", THREE)).await,
+            Some("NodeRevoked")
+        );
     }
 
     #[tokio::test]

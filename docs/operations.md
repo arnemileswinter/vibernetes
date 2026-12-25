@@ -78,8 +78,9 @@ Then make that directory the server's state directory and start the server.
     --cluster-init --node-ip=192.0.2.10
   ```
 
-  `--node-ip` is the address the other servers reach this one at (default
-  `127.0.0.1`), `--cluster-port` its port (default 6444). The server becomes
+  `--node-ip` is the address the other servers reach this one at. Always give
+  it: `restore` does not detect it and defaults to `127.0.0.1`.
+  `--cluster-port` is its port (default 6444). The server becomes
   the only member of a new cluster with a new join token. Every other server
   joins anew from an empty data directory
   ([install.md § Three control-plane servers](install.md#three-control-plane-servers)).
@@ -94,19 +95,25 @@ Algorithms: ECDSA P-384, TLS 1.3 only.
 | --- | --- | --- |
 | Cluster CA, front-proxy CA (`pki/`) | 10 years | never |
 | Server-to-server CA (`peer/`) | 10 years | never |
-| API serving certificate | 90 days | at server start only |
-| API server's client certificate towards nodes | 90 days | at server start only |
-| Front-proxy client certificate (aggregation) | 90 days | at server start only |
-| `admin.kubeconfig` | 90 days | rewritten at server start only |
+| API serving certificate | 90 days | at start, and every 72 days while the server runs |
+| API server's client certificate towards nodes | 90 days | the same |
+| Front-proxy client certificate (aggregation) | 90 days | the same |
+| `admin.kubeconfig` | 90 days | rewritten at the same times |
 | Server-to-server certificates | 365 days | at server start only |
 | Serving certificate of a server's own node | 90 days | by itself, after 72 days of uptime, and at start |
 | Agent client and serving certificates | at most 90 days | by itself, after 70 to 90 % of the lifetime |
 
-**Restart every server at least every 90 days.** A server that runs longer
-serves an expired certificate: kubectl and agents refuse it, and logs, exec and
-metrics towards nodes fail. Nothing warns before. A restart issues all of them
-anew; copies of `admin.kubeconfig` taken before are valid for 90 days from the
-start that wrote them, so copy it again after a restart.
+A server renews its own certificates after four fifths of their lifetime and
+logs `renewed`; open connections stay. A failed renewal is logged
+(`renewal failed; trying again`) and repeated after an hour.
+
+- A copy of `admin.kubeconfig` ends with the certificate in it, 90 days after
+  the server wrote the file. Take a new copy from the server before that.
+- Server-to-server certificates are not renewed while a server runs: restart
+  each replicated server at least once a year. A restart issues every
+  certificate of the server anew.
+- An authority with less than 180 days left is logged at start and at every
+  renewal: `a certificate authority of the cluster expires soon; replace it`.
 
 An agent that was off for longer than its client certificate lives joins again
 with a bootstrap token: give it a fresh token file.
@@ -194,9 +201,16 @@ package identifies the build.
 
 ## Troubleshooting
 
-**Server starts, node has InternalIP 127.0.0.1, agents' pods cannot reach the
-API.** `--node-ip` is missing on the server
-([install.md § Node address](install.md#node-address)).
+**Server or agent ends with `this machine has no default route to take its
+address from; give --node-ip`, or `the address of this machine would be …`.**
+Pass `--node-ip` ([install.md § Node address](install.md#node-address)).
+
+**Server ends with `other servers cannot reach this one at …; give
+--advertise-address`.** With `--cluster-init` or `--join` the advertised
+address must be one the other servers reach: pass `--node-ip`.
+
+**The node has the wrong InternalIP.** The host has several addresses and the
+one on the default route is not the cluster's: pass `--node-ip`.
 
 **`Address already in use (os error 98)` at server start.** Port 6443
 (`--secure-port`) or 6444 (`--cluster-port`) is taken; the message names

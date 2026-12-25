@@ -118,10 +118,14 @@ InternalIP, the WireGuard endpoint, the endpoint of the `kubernetes` Service
 and, on a replicated server, the address the other servers are told. Set it
 explicitly when the host has several addresses.
 
-At this commit set it on every server: without `--node-ip`,
-`--advertise-address` and a specific `--bind-address`, a server uses
-`127.0.0.1` for all of these and starts without a warning. An agent without
-`--node-ip` refuses to start (`the node needs an address: give --node-ip`).
+Without it, a server or agent takes the address of the interface that carries
+the default route, IPv4 before IPv6, and logs it (`this machine's address, from
+its default route`). A machine without a default route, or whose address would
+be loopback or link-local, does not start and names `--node-ip`. A server with
+`--advertise-address` or a specific `--bind-address` and no `--node-ip` uses
+that address instead. With `--cluster-init` or `--join` a server whose
+advertised address is loopback, link-local, unspecified or multicast does not
+start.
 
 `--advertise-address` overrides the address clients are told for the API alone.
 `--tls-san=<name|ip>` (repeatable) adds names to the serving certificate. It
@@ -135,7 +139,8 @@ Every start writes `<data-dir>/admin.kubeconfig`, mode 0600, owned by the user
 the server runs as. Its server is `https://127.0.0.1:<secure-port>`. Its
 client certificate is user `vibernetes-admin` in group
 `vibernetes:cluster-admins`, bound to `cluster-admin` by a ClusterRoleBinding,
-and is valid for 90 days from the start that wrote it
+and is valid for 90 days from when the file was written; the server rewrites
+it at every start and every 72 days while it runs
 (see [operations.md § Certificates](operations.md#certificates)).
 
 To use it from another machine, copy it and replace the server URL by a name or

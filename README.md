@@ -30,7 +30,7 @@ Server:
     enable = true;
     role = "server";
     openFirewall = true;
-    extraArgs = [ "--node-ip=192.0.2.10" ];
+    extraArgs = [ "--node-ip=192.0.2.10" ]; # needed when the host has several addresses
   };
   environment.systemPackages = [ config.services.vibernetes.package pkgs.kubectl ];
 }

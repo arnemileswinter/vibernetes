@@ -48,9 +48,10 @@ meets that is not as in a kubeadm cluster:
 
 ## Not implemented
 
-- HorizontalPodAutoscaler: resource metrics only. Custom, object and external
-  metrics are not read; the server has no client for `custom.metrics.k8s.io`
-  and `external.metrics.k8s.io`.
+- HorizontalPodAutoscaler: resource metrics come from the API server itself.
+  Custom, object and external metrics are read from `custom.metrics.k8s.io`
+  and `external.metrics.k8s.io` when an extension API server is registered for
+  them; none is shipped.
 - HorizontalPodAutoscaler scale-up stabilisation has a known defect
   (`crates/v8s-controllers/src/hpa/tests.rs`, the ignored test).
 - Admission plugins absent from the chain: `NodeDeclaredFeatureValidator`,
@@ -97,7 +98,7 @@ ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, ResourceQuota.
 | Admin identity | user `vibernetes-admin`, group `vibernetes:cluster-admins`, bound by a ClusterRoleBinding |
 | Audit | always on, level Metadata, `<data-dir>/audit.log` |
 | Node join | bootstrap token plus CA pin; the pin is `sha384:` of the authority's public key, not kubeadm's `sha256:` |
-| Server certificates | issued at start, 90 days, not renewed while running ([operations.md](operations.md#certificates)) |
+| Server certificates | 90 days, renewed by the server itself; `admin.kubeconfig` is rewritten with them ([operations.md](operations.md#certificates)) |
 | Health checks | `/readyz` and `/livez` have the check `ping` only; no `etcd` check |
 | Logs | plain text at INFO |
 

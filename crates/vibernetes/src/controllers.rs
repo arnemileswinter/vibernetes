@@ -34,6 +34,7 @@ use v8s_controllers::serviceaccount::ServiceAccountController;
 use v8s_controllers::serviceaccount_token::{
     LegacyTokenClaims, ServiceAccountTokenController, TokenSignError, TokenSigner,
 };
+use v8s_controllers::servicecidr::ServiceCidrController;
 use v8s_controllers::storage;
 use v8s_controllers::tainteviction::TaintEvictionController;
 use v8s_controllers::ttlafterfinished::TtlAfterFinishedController;
@@ -138,6 +139,7 @@ fn start(
         quota.clone(),
         root_ca_publisher.clone(),
         ServiceAccountController::new(&ctx),
+        ServiceCidrController::new(&ctx),
         TtlAfterFinishedController::new(&ctx),
     ];
 

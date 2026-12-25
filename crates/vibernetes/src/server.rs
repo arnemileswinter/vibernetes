@@ -26,7 +26,7 @@ use v8s_apiserver::health::HealthChecks;
 use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::openapi::OpenApi;
 use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, Pki, PkiConfig, write_private};
-use v8s_apiserver::registry::{Registry, Tokens};
+use v8s_apiserver::registry::{Registry, ServiceNetwork, Tokens};
 use v8s_apiserver::sealer::KeyringSealer;
 use v8s_apiserver::serve::{Limits, serve};
 use v8s_apiserver::streaming::{Streaming, kubelet_client};
@@ -41,6 +41,9 @@ use crate::flags::{self, FlagError};
 use crate::{admission, controllers, node, token};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// The ports Services of type NodePort and LoadBalancer are given.
+const NODE_PORTS: std::ops::RangeInclusive<u16> = 30000..=32767;
 
 const USAGE: &str = "\
 usage: vibernetes server [flags]
@@ -314,6 +317,10 @@ async fn run(options: Options) -> Result<(), Error> {
         }),
     )?;
     let registry = Registry::new(store.clone());
+    registry.set_service_network(ServiceNetwork::new(
+        &[&service_cidr.to_string()],
+        NODE_PORTS,
+    )?);
     registry.bootstrap().await?;
     if let Some(token) = &join_token {
         let system = InProcess::new(registry.clone(), "system:vibernetes-server");

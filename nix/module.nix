@@ -61,6 +61,12 @@ in
       description = "UDP port of the node-to-node WireGuard mesh. The same on every node.";
     };
 
+    clusterPort = lib.mkOption {
+      type = lib.types.port;
+      default = 6444;
+      description = "TCP port the servers of a control plane with several members reach each other on.";
+    };
+
     openFirewall = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -126,7 +132,13 @@ in
 
     networking.firewall = lib.mkIf cfg.openFirewall {
       allowedUDPPorts = [ cfg.wireguardPort ];
-      allowedTCPPorts = [ 10250 ] ++ lib.optional (cfg.role == "server") 6443;
+      allowedTCPPorts = [
+        10250
+      ]
+      ++ lib.optionals (cfg.role == "server") [
+        6443
+        cfg.clusterPort
+      ];
       # A node port with endpoints is forwarded and never meets the input rules;
       # these admit the health check ports, which the agent itself listens on, and
       # let a node port without endpoints be refused instead of dropped.
@@ -189,6 +201,7 @@ in
             (lib.getExe cfg.package)
             cfg.role
           ]
+          ++ lib.optional (cfg.role == "server") "--cluster-port=${toString cfg.clusterPort}"
           ++ lib.optional (cfg.role == "agent") "--wireguard-port=${toString cfg.wireguardPort}"
           ++ cfg.extraArgs
         );

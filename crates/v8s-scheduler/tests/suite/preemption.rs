@@ -282,6 +282,64 @@ fn the_node_with_fewer_budget_violations_wins() {
     );
 }
 
+#[test]
+fn the_node_with_the_least_important_victim_wins() {
+    const DEVICE: &str = "example.com/device";
+    let holder = |name: &str, priority: i32, start: &str| {
+        full_pod(
+            "default",
+            name,
+            json!({}),
+            json!({
+                "priority": priority,
+                "containers": [{"name": "c", "resources": {"requests": {DEVICE: "2"}}}],
+            }),
+            json!({"startTime": start}),
+        )
+    };
+    let bystander = |name: &str| {
+        full_pod(
+            "default",
+            name,
+            json!({}),
+            json!({"containers": [{"name": "c"}]}),
+            json!({"startTime": T1}),
+        )
+    };
+    let host = |name: &str, pods: &[&Pod]| {
+        with_pods(
+            node(
+                name,
+                json!({}),
+                json!({}),
+                json!({"cpu": "4", "pods": "10", DEVICE: "5"}),
+            ),
+            pods,
+        )
+    };
+    let low = holder("low", 1, T1);
+    let peer = holder("peer", 100, T2);
+    let first = holder("first", 100, T1);
+    let second = holder("second", 100, T2);
+    let (idle_a, idle_b) = (bystander("idle-a"), bystander("idle-b"));
+    let cluster = snapshot(vec![
+        host("agent", &[&low, &peer, &idle_a]),
+        host("server", &[&first, &second, &idle_b]),
+    ]);
+    let critical = pod(
+        "critical",
+        json!({}),
+        json!({
+            "priority": 2_000_000_000,
+            "containers": [{"name": "c", "resources": {"requests": {DEVICE: "2"}}}],
+        }),
+    );
+    assert_eq!(
+        victims(&run(&critical, &cluster, &[])),
+        ("agent".to_owned(), vec!["low".to_owned()])
+    );
+}
+
 fn candidate(node: &str, victims: &[&Pod], budget_violations: usize) -> Candidate {
     Candidate {
         node: node.into(),

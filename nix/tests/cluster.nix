@@ -84,12 +84,12 @@ in
       imports = [ node ];
       services.vibernetes = {
         role = "server";
-        extraArgs = [
-          "--node-ip=${config.networking.primaryIPAddress}"
-          "--tls-san=127.0.0.1"
-          "--tls-san=${config.networking.hostName}"
-          "--token-file=${token}"
+        nodeIp = config.networking.primaryIPAddress;
+        tlsSans = [
+          "127.0.0.1"
+          config.networking.hostName
         ];
+        tokenFile = token;
       };
       virtualisation = {
         cores = 2;
@@ -109,11 +109,9 @@ in
       imports = [ node ];
       services.vibernetes = {
         role = "agent";
-        extraArgs = [
-          "--server=https://server:6443"
-          "--node-ip=${config.networking.primaryIPAddress}"
-          "--token-file=${joinToken}"
-        ];
+        server = "https://server:6443";
+        nodeIp = config.networking.primaryIPAddress;
+        tokenFile = joinToken;
       };
       systemd.services.vibernetes.unitConfig.ConditionPathExists = joinToken;
       virtualisation = {

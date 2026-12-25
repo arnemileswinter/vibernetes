@@ -7,6 +7,7 @@
 let
   cfg = config.services.vibernetes;
   cniConfDir = "${cfg.dataDir}/cni/net.d";
+  flag = name: value: lib.optional (value != null) "--${name}=${toString value}";
 
   # CNI names the host end of a pod's link veth<random>; the two firewall
   # backends spell the wildcard differently.
@@ -32,6 +33,13 @@ let
   };
 in
 {
+  imports = [
+    (lib.mkRenamedOptionModule
+      [ "services" "vibernetes" "extraArgs" ]
+      [ "services" "vibernetes" "extraFlags" ]
+    )
+  ];
+
   options.services.vibernetes = {
     enable = lib.mkEnableOption "Vibernetes";
 
@@ -55,6 +63,110 @@ in
       description = "Directory holding all persistent state.";
     };
 
+    nodeIp = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "192.168.1.10";
+      description = ''
+        Address of this machine in the cluster. Unset, the binary takes the
+        address of the interface the default route leaves through. Never a
+        loopback address.
+      '';
+    };
+
+    server = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "https://192.168.1.10:6443";
+      description = "URL of the API server an agent joins. Required for role `agent`.";
+    };
+
+    tokenFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      example = "/run/secrets/vibernetes-token";
+      description = ''
+        File holding a node token, `<id>.<secret>`. On a server, agents can join
+        with this token for a day after each start. On an agent it is required
+        and may carry the hash of the cluster's certificate authority after the
+        token, as `vibernetes token create` prints it; otherwise set caCertHash.
+        Keep it out of the Nix store.
+      '';
+    };
+
+    caCertHash = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "sha384:…";
+      description = ''
+        Hash of the cluster's certificate authority an agent checks the server
+        against, as `vibernetes token ca-hash` prints it. Not needed when the
+        token file carries it.
+      '';
+    };
+
+    advertiseAddress = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Address clients are told to reach this server at. Defaults to the node address.";
+    };
+
+    tlsSans = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "k8s.example.org" ];
+      description = "Further names and addresses in the serving certificate of the API server.";
+    };
+
+    clusterInit = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Start a control plane that further servers can join. Excludes `join`.
+        A server with neither runs alone, or resumes the membership it has.
+      '';
+    };
+
+    join = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "192.168.1.10:6444";
+      description = ''
+        Join the control plane that the server at this address, `<ip>:<clusterPort>`,
+        is a member of. Needs joinTokenFile. Excludes `clusterInit`.
+      '';
+    };
+
+    joinTokenFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        File holding the token a server joins a control plane with: a copy of
+        `<dataDir>/join-token` of a member. Required with `join`.
+      '';
+    };
+
+    clusterDns = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Address of cluster DNS. Defaults to the tenth address of the Service
+        range. The same on every node.
+      '';
+    };
+
+    disableCoredns = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Deploy no cluster DNS; bring your own at clusterDns.";
+    };
+
+    corednsImage = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Image of the CoreDNS addon, instead of the one the binary names.";
+    };
+
     wireguardPort = lib.mkOption {
       type = lib.types.port;
       default = 51820;
@@ -71,9 +183,17 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Open what a node needs in the NixOS firewall: the WireGuard port, the
-        kubelet API, on a server the Kubernetes API, traffic from and to pods,
-        and the node ports.
+        Open what a node needs in the NixOS firewall:
+
+        - UDP wireguardPort (51820): the mesh between the nodes
+        - TCP 10250: the kubelet API
+        - TCP and UDP nodePortRange (30000-32767): NodePort services and
+          their health checks
+        - on a server, TCP 6443: the Kubernetes API
+        - on a server, TCP clusterPort (6444): the other servers of the
+          control plane
+
+        and traffic from and to pods on the pod interfaces.
       '';
     };
 
@@ -94,15 +214,50 @@ in
       '';
     };
 
-    extraArgs = lib.mkOption {
+    extraFlags = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Extra command-line arguments.";
+      example = [ "--cluster-cidr=10.42.0.0/16" ];
+      description = "Further flags, after those the options above produce; see `vibernetes server --help` and `vibernetes agent --help`.";
     };
   };
 
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion = !(cfg.clusterInit && cfg.join != null);
+        message = "services.vibernetes: clusterInit and join exclude each other.";
+      }
+      {
+        assertion = cfg.join == null || cfg.joinTokenFile != null;
+        message = "services.vibernetes.join needs joinTokenFile.";
+      }
+      {
+        assertion = cfg.role != "agent" || (cfg.server != null && cfg.tokenFile != null);
+        message = "services.vibernetes: role agent needs server and tokenFile.";
+      }
+      {
+        assertion =
+          cfg.role == "server"
+          || (
+            !cfg.clusterInit
+            && cfg.join == null
+            && cfg.joinTokenFile == null
+            && cfg.advertiseAddress == null
+            && cfg.tlsSans == [ ]
+            && !cfg.disableCoredns
+            && cfg.corednsImage == null
+          );
+        message = "services.vibernetes: clusterInit, join, joinTokenFile, advertiseAddress, tlsSans, disableCoredns and corednsImage are for role server.";
+      }
+      {
+        assertion = cfg.role == "agent" || (cfg.server == null && cfg.caCertHash == null);
+        message = "services.vibernetes: server and caCertHash are for role agent.";
+      }
+      {
+        assertion = cfg.nodeIp == null || !(lib.hasPrefix "127." cfg.nodeIp || cfg.nodeIp == "::1");
+        message = "services.vibernetes.nodeIp must not be a loopback address.";
+      }
       {
         assertion = cfg.role == "agent" || cfg.wireguardPort == 51820;
         message = "services.vibernetes.wireguardPort: the server role has no flag for the mesh port yet and listens on 51820.";
@@ -201,9 +356,25 @@ in
             (lib.getExe cfg.package)
             cfg.role
           ]
-          ++ lib.optional (cfg.role == "server") "--cluster-port=${toString cfg.clusterPort}"
-          ++ lib.optional (cfg.role == "agent") "--wireguard-port=${toString cfg.wireguardPort}"
-          ++ cfg.extraArgs
+          ++ flag "node-ip" cfg.nodeIp
+          ++ flag "token-file" cfg.tokenFile
+          ++ flag "cluster-dns" cfg.clusterDns
+          ++ lib.optionals (cfg.role == "server") (
+            [ "--cluster-port=${toString cfg.clusterPort}" ]
+            ++ flag "advertise-address" cfg.advertiseAddress
+            ++ map (san: "--tls-san=${san}") cfg.tlsSans
+            ++ lib.optional cfg.clusterInit "--cluster-init"
+            ++ flag "join" cfg.join
+            ++ flag "join-token-file" cfg.joinTokenFile
+            ++ lib.optional cfg.disableCoredns "--disable-coredns"
+            ++ flag "coredns-image" cfg.corednsImage
+          )
+          ++ lib.optionals (cfg.role == "agent") (
+            [ "--wireguard-port=${toString cfg.wireguardPort}" ]
+            ++ flag "server" cfg.server
+            ++ flag "ca-cert-hash" cfg.caCertHash
+          )
+          ++ cfg.extraFlags
         );
         Restart = "on-failure";
         RestartSec = 2;

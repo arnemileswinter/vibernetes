@@ -12,8 +12,8 @@ use super::path::{PathElement, PathElementError, path_string};
 /// that continue. No child is ever empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Set {
-    pub(super) members: BTreeSet<PathElement>,
-    pub(super) children: BTreeMap<PathElement, Set>,
+    members: BTreeSet<PathElement>,
+    children: BTreeMap<PathElement, Set>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -70,6 +70,26 @@ impl Set {
     #[must_use]
     pub fn size(&self) -> usize {
         self.members.len() + self.children.values().map(Self::size).sum::<usize>()
+    }
+
+    pub(crate) fn members(&self) -> impl Iterator<Item = &PathElement> {
+        self.members.iter()
+    }
+
+    pub(crate) fn children(&self) -> impl Iterator<Item = (&PathElement, &Set)> {
+        self.children.iter()
+    }
+
+    /// The paths below `element`, without that prefix.
+    pub(crate) fn child(&self, element: &PathElement) -> Option<&Set> {
+        self.children.get(element)
+    }
+
+    /// Adds the paths of `child` below `element`.
+    pub(crate) fn insert_child(&mut self, element: &PathElement, child: Set) {
+        if !child.is_empty() {
+            self.children.insert(element.clone(), child);
+        }
     }
 
     fn with_child(mut self, element: &PathElement, child: Set) -> Self {

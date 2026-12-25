@@ -121,6 +121,73 @@ pub(crate) fn type_name(value: &serde_json::Value) -> &'static str {
     }
 }
 
+/// Encodes a value like `encoding/json` does: object keys sorted, and `<`,
+/// `>`, `&`, U+2028 and U+2029 escaped in strings.
+pub(crate) fn json(value: &serde_json::Value) -> String {
+    let mut out = String::new();
+    write_json(value, &mut out);
+    out
+}
+
+fn write_json(value: &serde_json::Value, out: &mut String) {
+    use serde_json::Value;
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => match n.as_f64().filter(|_| n.is_f64()) {
+            Some(f) => out.push_str(&float(f, FloatStyle::Json)),
+            None => out.push_str(&n.to_string()),
+        },
+        Value::String(s) => write_json_string(s, out),
+        Value::Array(items) => {
+            out.push('[');
+            for (at, item) in items.iter().enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+                write_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(members) => {
+            out.push('{');
+            for (at, (key, member)) in members.iter().enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+                write_json_string(key, out);
+                out.push(':');
+                write_json(member, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// A string as `encoding/json` writes it.
+pub(crate) fn write_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +213,16 @@ mod tests {
         assert_eq!(type_name(&value["b"]), "[]interface {}");
         assert_eq!(type_name(&value["b"][0]), "int64");
         assert_eq!(type_name(&value["b"][2]), "float64");
+    }
+
+    #[test]
+    fn json_like_go() {
+        let value =
+            serde_json::json!({"b": [1, 1.5, 1e21, null, true], "a": "<&>\"\\\n\u{1}\u{2028}é"});
+        assert_eq!(
+            json(&value),
+            r#"{"a":"\u003c\u0026\u003e\"\\\n\u0001\u2028é","b":[1,1.5,1e+21,null,true]}"#
+        );
     }
 
     #[test]

@@ -7,13 +7,12 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use v8s_api::ident::GroupResource;
-use v8s_api::legacy_token::{INVALID_SINCE_LABEL, LAST_USED_LABEL};
 use v8s_api::status::Status;
 
 use super::{Catalog, Registry, stored_meta};
 use crate::authn::{
     Binding, BootstrapToken, BootstrapTokens, BoundKind, LiveObject, LookupError, NODE_NAMES_KEY,
-    ObjectRef, ServiceAccountLookup, TokenSecret, TokenSpec,
+    ObjectRef, ServiceAccountLookup, TokenSpec,
 };
 
 const BOOTSTRAP_NAMESPACE: &str = "kube-system";
@@ -103,55 +102,17 @@ impl ServiceAccountLookup for Registry {
         }))
     }
 
-    fn token_secret(
-        &self,
-        namespace: &str,
-        name: &str,
-        account: &str,
-    ) -> Result<Option<TokenSecret>, LookupError> {
-        let read = |resource: &str, name: &str| -> Result<Option<Value>, LookupError> {
-            self.stored("", resource, namespace, name)
-                .map(|bytes| serde_json::from_slice(&bytes))
-                .transpose()
-                .map_err(|e| LookupError(format!("stored {resource}: {e}")))
-        };
-        let Some(secret) = read("secrets", name)? else {
+    fn kept_token(&self, namespace: &str, name: &str) -> Result<Option<Vec<u8>>, LookupError> {
+        let Some(stored) = self.stored("", "secrets", namespace, name) else {
             return Ok(None);
         };
-        let Some(account) = read("serviceaccounts", account)? else {
-            return Ok(None);
-        };
-        let label = |key: &str| {
-            let labels = secret.get("metadata").and_then(|meta| meta.get("labels"));
-            labels
-                .and_then(|labels| labels.get(key))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
+        let secret: Value = serde_json::from_slice(&stored)
+            .map_err(|e| LookupError(format!("stored Secret: {e}")))?;
         let token = secret.pointer("/data/token").and_then(Value::as_str);
-        Ok(Some(TokenSecret {
-            uid: secret
-                .pointer("/metadata/uid")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            token: STANDARD
-                .decode(token.unwrap_or_default())
-                .map_err(|e| LookupError(format!("stored Secret: {e}")))?,
-            invalid_since: label(INVALID_SINCE_LABEL),
-            last_used: label(LAST_USED_LABEL),
-            auto_generated: account
-                .get("secrets")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .any(|reference| reference.get("name").and_then(Value::as_str) == Some(name)),
-        }))
-    }
-
-    fn record_use(&self, namespace: &str, name: &str, uid: &str, day: &str) {
-        self.record_token_use(namespace, name, uid, day);
+        STANDARD
+            .decode(token.unwrap_or_default())
+            .map(Some)
+            .map_err(|e| LookupError(format!("stored Secret: {e}")))
     }
 
     fn is_withdrawn(&self, node: &str, issued: i64) -> Result<bool, LookupError> {

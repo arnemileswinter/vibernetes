@@ -33,7 +33,6 @@ pub use bootstrap_token::{
     BootstrapToken, BootstrapTokenAuthenticator, BootstrapTokens, NODE_NAMES_EXTRA, NODE_NAMES_KEY,
 };
 pub(crate) use legacy_token::METRICS as LEGACY_TOKEN_METRICS;
-pub use legacy_token::TokenSecret;
 pub use oidc::{AuthenticationConfig, JwtAuthenticators, OidcFlags};
 pub use request_header::{RequestHeader, RequestHeaderConfig};
 pub use service_account::{

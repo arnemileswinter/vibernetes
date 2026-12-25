@@ -2610,7 +2610,7 @@ async fn discovery_and_documents() {
 }
 
 #[tokio::test]
-async fn the_use_of_a_token_kept_in_a_secret_is_recorded() {
+async fn a_token_kept_in_a_secret_counts_while_the_secret_holds_it() {
     let server = server().await;
     let mut admin = server.admin().await;
     let accounts = "/api/v1/namespaces/default/serviceaccounts";
@@ -2657,48 +2657,19 @@ async fn the_use_of_a_token_kept_in_a_secret_is_recorded() {
     let accepted = robot.call(Method::POST, whoami, &headers, "{}").await;
     assert_eq!(accepted.status, StatusCode::CREATED, "{:?}", accepted.body);
     assert!(accepted.headers.get("warning").is_none());
-    let mut labels = Value::Null;
-    for _ in 0..200 {
-        labels = admin.get(&path).await.json()["metadata"]["labels"].clone();
-        if !labels.is_null() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let last_used = labels["kubernetes.io/legacy-token-last-used"].as_str();
-    assert!(
-        last_used
-            .and_then(v8s_api::legacy_token::start_of)
-            .is_some(),
-        "{labels}"
-    );
 
-    // Listed by its account, the token counts as generated for it.
-    let listed = json!({"secrets": [{"name": "robot-token"}]}).to_string();
-    let patched = admin
-        .call(Method::PATCH, &format!("{accounts}/robot"), &merge, listed)
-        .await;
-    assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.body);
-    let warned = robot.call(Method::POST, whoami, &headers, "{}").await;
-    assert_eq!(warned.status, StatusCode::CREATED);
-    let warning = warned.headers["warning"].to_str().unwrap();
-    assert!(warning.contains("auto-generated"), "{warning}");
-
-    let marked = json!({
-        "metadata": {"labels": {"kubernetes.io/legacy-token-invalid-since": "2026-01-01"}},
-    });
-    let patched = admin
-        .call(Method::PATCH, &path, &merge, marked.to_string())
-        .await;
-    assert_eq!(patched.status, StatusCode::OK, "{:?}", patched.body);
-    let uri = "/api/v1/namespaces/default/pods?marker=invalidated";
-    let refused = robot.call(Method::GET, uri, &headers, "").await;
+    let removed = admin.call(Method::DELETE, &path, &[], "").await;
+    assert_eq!(removed.status, StatusCode::OK, "{:?}", removed.body);
+    let refused = robot.call(Method::POST, whoami, &headers, "{}").await;
     assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
-    let event = server.audited(uri).await;
-    assert_eq!(
-        event["annotations"]["authentication.k8s.io/legacy-token-invalidated"],
-        "robot-token/default"
-    );
+
+    // A Secret made again under the name is another one, even with the same token.
+    let mut again = secret;
+    again["stringData"] = json!({"token": token});
+    let created = admin.post(secrets, &again).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let refused = robot.call(Method::POST, whoami, &headers, "{}").await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

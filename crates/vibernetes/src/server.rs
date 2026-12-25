@@ -1548,8 +1548,6 @@ async fn run(mut options: Options) -> Result<(), Error> {
         () = aggregator.run() => {}
         // Every server keeps the flow-control objects its dispatcher reads.
         () = flow_objects.maintain_flow_control() => {}
-        // Every server records the use of the tokens presented to it.
-        () = flow_objects.track_legacy_tokens() => {}
         () = renewal => {}
         () = authorities => {}
         () = following_agent_tokens => {}

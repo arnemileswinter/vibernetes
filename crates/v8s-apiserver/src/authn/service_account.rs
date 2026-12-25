@@ -13,7 +13,7 @@ use thiserror::Error;
 use v8s_crypto::key::{Jwk, KeyError, KeySet, PrivateKey};
 use v8s_metrics::{CounterVec, Group};
 
-use super::legacy_token::{self, TokenSecret};
+use super::legacy_token;
 use super::{
     AuthnError, CREDENTIAL_ID_KEY, LookupError, Reviewed, TokenAuthenticator, UserInfo, jwt,
 };
@@ -146,18 +146,6 @@ pub enum TokenError {
     Invalidated,
     #[error("token does not match server's copy")]
     NotTheServersCopy,
-    #[error(
-        "the token in secret {namespace}/{secret} for service account {namespace}/{account} has \
-         been marked invalid. Use tokens from the TokenRequest API or manually created \
-         secret-based tokens, or remove the '{label}' label from the secret to temporarily \
-         allow use of this token"
-    )]
-    MarkedInvalid {
-        namespace: String,
-        secret: String,
-        account: String,
-        label: &'static str,
-    },
     #[error("token is bound to a webhook configuration, which is not supported")]
     WebhookBound,
 }
@@ -352,18 +340,9 @@ pub trait ServiceAccountLookup: Send + Sync {
         name: &str,
     ) -> Result<Option<LiveObject>, LookupError>;
 
-    /// The Secret `name` as the place a token of `account` is kept in. `Ok(None)` when it
-    /// does not exist.
-    fn token_secret(
-        &self,
-        namespace: &str,
-        name: &str,
-        account: &str,
-    ) -> Result<Option<TokenSecret>, LookupError>;
-
-    /// Records on the Secret `name` with that UID that its token was used on `day`. The
-    /// answer to the request does not wait for it.
-    fn record_use(&self, namespace: &str, name: &str, uid: &str, day: &str);
+    /// The token that the Secret `name` holds, empty when it holds none. `Ok(None)` when
+    /// the Secret does not exist.
+    fn kept_token(&self, namespace: &str, name: &str) -> Result<Option<Vec<u8>>, LookupError>;
 
     /// Whether what was issued at `issued` for something on `node` counts no more,
     /// because the node's identity was withdrawn since.
@@ -552,7 +531,7 @@ impl<L: ServiceAccountLookup> TokenVerifier<L> {
             )?;
         }
         if let Some(secret) = kept_in {
-            legacy_token::check(&self.lookup, token, namespace, &account.name, secret, now)?;
+            legacy_token::check(&self.lookup, token, namespace, &secret.name)?;
         }
         if let Some(pod) = &private.pod {
             bound(
@@ -833,16 +812,13 @@ mod tests {
                 .cloned())
         }
 
-        fn token_secret(
+        fn kept_token(
             &self,
             _namespace: &str,
             _name: &str,
-            _account: &str,
-        ) -> Result<Option<TokenSecret>, LookupError> {
+        ) -> Result<Option<Vec<u8>>, LookupError> {
             Ok(None)
         }
-
-        fn record_use(&self, _namespace: &str, _name: &str, _uid: &str, _day: &str) {}
 
         fn is_withdrawn(&self, node: &str, issued: i64) -> Result<bool, LookupError> {
             Ok(node == "stolen" || (node == "replaced" && issued <= NOW))

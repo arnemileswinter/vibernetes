@@ -28,6 +28,8 @@ type Error = Box<dyn std::error::Error>;
 
 const VENDOR: &str = "../../vendor/kubernetes/v1.38.0";
 const SUPPLEMENT: &str = "src/schema/supplement.json";
+/// Deprecated core resources of the discovery documents that are not served.
+const NOT_SERVED: [&str; 1] = ["componentstatuses"];
 /// Definitions that upstream serves as JSON only.
 const NO_PROTO: [&str; 5] = [
     "io.k8s.apimachinery.pkg.version.Info",
@@ -432,6 +434,10 @@ impl Registry {
         list: &Value,
     ) -> Result<Span, Error> {
         let mut entries: Vec<&Value> = list["resources"].as_array().into_iter().flatten().collect();
+        entries.retain(|entry| {
+            let name = entry["name"].as_str().unwrap_or_default();
+            !(group.is_empty() && NOT_SERVED.contains(&name))
+        });
         entries.sort_by_key(|entry| entry["name"].as_str());
         let start = self.resources.len();
         for entry in entries {

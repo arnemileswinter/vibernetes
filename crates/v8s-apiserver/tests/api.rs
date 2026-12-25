@@ -2321,6 +2321,18 @@ async fn tables_metadata_and_negotiation() {
 }
 
 #[tokio::test]
+async fn component_statuses_are_not_served() {
+    let server = server().await;
+    let mut client = server.admin().await;
+    for path in [
+        "/api/v1/componentstatuses",
+        "/api/v1/componentstatuses/scheduler",
+    ] {
+        assert_eq!(client.get(path).await.status, StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
 async fn discovery_and_documents() {
     let server = server().await;
     let mut client = server.admin().await;

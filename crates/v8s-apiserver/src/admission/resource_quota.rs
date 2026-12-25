@@ -18,9 +18,8 @@ static QUOTAS: GroupVersionResource = GroupVersionResource::from_static("", "v1"
 const RETRIES: usize = 3;
 
 /// Resources that are never stored, and events, which were never charged.
-const IGNORED: [(&str, &str); 10] = [
+const IGNORED: [(&str, &str); 9] = [
     ("", "bindings"),
-    ("", "componentstatuses"),
     ("authentication.k8s.io", "tokenreviews"),
     ("authentication.k8s.io", "selfsubjectreviews"),
     ("authorization.k8s.io", "subjectaccessreviews"),

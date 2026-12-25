@@ -18,6 +18,15 @@ const V3_REFS: &str = "#/components/schemas/";
 const V2_REFS: &str = "#/definitions/";
 const METHODS: [&str; 7] = ["get", "put", "post", "delete", "options", "head", "patch"];
 
+/// What the vendored documents describe of deprecated resources that are not served.
+const NOT_SERVED: [&str; 5] = [
+    "/api/v1/componentstatuses",
+    "/api/v1/componentstatuses/{name}",
+    "io.k8s.api.core.v1.ComponentCondition",
+    "io.k8s.api.core.v1.ComponentStatus",
+    "io.k8s.api.core.v1.ComponentStatusList",
+];
+
 type Error = Box<dyn std::error::Error>;
 
 fn stable(version: &str) -> bool {
@@ -211,6 +220,12 @@ fn main() -> Result<(), Error> {
         let file = entry?.file_name().to_string_lossy().into_owned();
         if let Some(path) = served_path(&file) {
             let mut document: Value = serde_json::from_slice(&fs::read(vendored.join(&file))?)?;
+            for section in ["/paths", "/components/schemas"] {
+                let section = document.pointer_mut(section).and_then(Value::as_object_mut);
+                if let Some(section) = section {
+                    section.retain(|name, _| !NOT_SERVED.contains(&name.as_str()));
+                }
+            }
             let schemas = document.pointer_mut("/components/schemas");
             for (name, schema) in schemas.and_then(Value::as_object_mut).into_iter().flatten() {
                 let additions = enums.get(name).and_then(Value::as_object);

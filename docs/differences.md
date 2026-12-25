@@ -55,6 +55,7 @@ meets that is not as in a kubeadm cluster:
 - No alpha or beta version of a built-in group is served, and no flag turns one
   on. Groups that have only such versions (`internal.apiserver.k8s.io`,
   `lifecycle.k8s.io`) are absent.
+- `componentstatuses` (`kubectl get cs`), deprecated upstream, is not served.
 - Admission and conversion webhooks are called with `v1` reviews only:
   `admissionReviewVersions` and `conversionReviewVersions` have to include `v1`.
 - `metrics.k8s.io/v1beta1` is served by the API server itself; `kubectl top`

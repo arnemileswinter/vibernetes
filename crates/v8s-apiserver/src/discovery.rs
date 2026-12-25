@@ -499,10 +499,10 @@ mod tests {
     async fn legacy_documents_match_upstream() {
         let discovery = Discovery::builtin("10.10.10.10:8050");
         assert_same(&body(&discovery, "/api", None).await, &vendored("api"));
-        assert_same(
-            &body(&discovery, "/api/v1", None).await,
-            &vendored("api__v1"),
-        );
+        let mut core = vendored("api__v1");
+        let resources = core["resources"].as_array_mut().unwrap();
+        resources.retain(|resource| resource["name"] != "componentstatuses");
+        assert_same(&body(&discovery, "/api/v1", None).await, &core);
         assert_same(
             &body(&discovery, "/apis/apps", None).await,
             &vendored("apis__apps"),

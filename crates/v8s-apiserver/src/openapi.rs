@@ -511,6 +511,11 @@ mod tests {
         )
         .await;
         assert_eq!(v2["swagger"], "2.0");
+        for section in ["paths", "definitions"] {
+            let mut names = v2[section].as_object().unwrap().keys();
+            let found = names.find(|name| name.to_lowercase().contains("componentstatus"));
+            assert_eq!(found, None);
+        }
         let pod = &v2["definitions"]["io.k8s.api.core.v1.Pod"];
         assert_eq!(
             pod["properties"]["spec"]["$ref"],

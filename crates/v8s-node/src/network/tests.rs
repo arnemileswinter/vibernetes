@@ -592,7 +592,8 @@ async fn a_link_is_lost_after_two_looks_apart() {
 #[tokio::test(start_paused = true)]
 async fn a_look_in_doubt_starts_the_wait_for_a_lost_link_again() {
     let f = node_with_a_lease("doubt").await;
-    let doubts: [(&str, fn(&Fixture, bool)); 3] = [
+    type Doubt = fn(&Fixture, bool);
+    let doubts: [(&str, Doubt); 3] = [
         ("the link is there", |f, doubt| {
             f.kernel.state().pod_links_deleted = !doubt;
         }),

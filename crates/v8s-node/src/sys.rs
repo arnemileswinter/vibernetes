@@ -726,7 +726,8 @@ mod tests {
             mount_tmpfs(target, None).unwrap();
             std::fs::write(target.join("data"), "x").unwrap();
         };
-        let cases: [(&str, &dyn Fn(&Path)); 3] = [
+        type Mount<'a> = &'a dyn Fn(&Path);
+        let cases: [(&str, Mount<'_>); 3] = [
             ("same-filesystem", &same_filesystem),
             ("file", &file),
             ("other-filesystem", &other_filesystem),

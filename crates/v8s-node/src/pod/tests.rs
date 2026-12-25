@@ -2411,3 +2411,58 @@ async fn static_pod_runs_from_its_manifest_and_is_mirrored() {
     cluster.wait_until_gone("static-n1").await;
     assert_eq!(phase(&cluster.pod("plain").await.unwrap()), "Running");
 }
+
+#[tokio::test(start_paused = true)]
+async fn image_pulled_with_a_secret_is_open_only_to_pods_that_hold_it() {
+    let cluster = Cluster::start();
+    // "user:pass"
+    let auths = json!({"auths": {"registry.test": {"auth": "dXNlcjpwYXNz"}}}).to_string();
+    let encoded = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(auths)
+    };
+    cluster
+        .create(
+            SECRETS,
+            json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "regcred", "namespace": "default"},
+                "type": "kubernetes.io/dockerconfigjson", "data": {".dockerconfigjson": encoded}}),
+        )
+        .await;
+    cluster
+        .runtime
+        .add_registry_image("registry.test/private:1", None, "");
+    let pulls = || cluster.calls_of("PullImage registry.test/private:1").len();
+    let spec = |secret: bool, policy: &str| {
+        let mut spec = json!({"containers": [{"name": "a", "image": "registry.test/private:1",
+            "imagePullPolicy": policy}]});
+        if secret {
+            spec["imagePullSecrets"] = json!([{"name": "regcred"}]);
+        }
+        spec
+    };
+
+    cluster.create_pod("holder", spec(true, "IfNotPresent")).await;
+    cluster.wait_for("holder", "ready", is_ready).await;
+    assert_eq!(pulls(), 1);
+    cluster.create_pod("same", spec(true, "IfNotPresent")).await;
+    cluster.wait_for("same", "ready", is_ready).await;
+    assert_eq!(pulls(), 1, "the secret that pulled the image lets its pods in");
+
+    cluster.create_pod("never", spec(false, "Never")).await;
+    cluster
+        .wait_for("never", "refused", |p| {
+            waiting_reason(p, "a") == Some("ErrImageNeverPull")
+        })
+        .await;
+    assert_eq!(pulls(), 1);
+
+    // Without the secret the pod has to pull for itself; the registry lets it, and
+    // from then on the image is open to every pod of the node.
+    cluster.create_pod("stranger", spec(false, "IfNotPresent")).await;
+    cluster.wait_for("stranger", "ready", is_ready).await;
+    assert_eq!(pulls(), 2);
+    assert_eq!(cluster.runtime.pull_auth().pop().unwrap(), None);
+    cluster.create_pod("later", spec(false, "Never")).await;
+    cluster.wait_for("later", "ready", is_ready).await;
+    assert_eq!(pulls(), 2);
+}

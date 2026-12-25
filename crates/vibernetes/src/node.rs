@@ -51,6 +51,10 @@ pub struct Options {
     /// The directory of static pod manifests when it is not the default one; an empty
     /// path turns static pods off.
     pub pod_manifest_path: Option<PathBuf>,
+    /// The configuration of the image credential providers and the directory of their
+    /// programs; both or neither.
+    pub image_credential_provider_config: Option<PathBuf>,
+    pub image_credential_provider_bin_dir: Option<PathBuf>,
 }
 
 /// The identity of the node's own API.
@@ -151,6 +155,9 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     if let Some(path) = options.pod_manifest_path {
         config.pod_manifest_path = (!path.as_os_str().is_empty()).then_some(path);
     }
+    config.image_credential_provider_config = options.image_credential_provider_config;
+    config.image_credential_provider_bin_dir = options.image_credential_provider_bin_dir;
+    config.check_image_credential_providers()?;
     std::fs::create_dir_all(&config.root_dir)?;
     let machine = Machine::read(std::path::Path::new("/"), &config.root_dir)?;
     let settings = Settings::new(&config);

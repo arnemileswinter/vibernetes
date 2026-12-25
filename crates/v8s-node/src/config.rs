@@ -89,6 +89,14 @@ pub struct Config {
     pub swap_behavior: SwapBehavior,
     /// The directory of static pod manifests; no static pods when unset.
     pub pod_manifest_path: Option<PathBuf>,
+    /// One image is pulled at a time; otherwise as many as `max_parallel_image_pulls`
+    /// allows, any number when that is unset.
+    pub serialize_image_pulls: bool,
+    pub max_parallel_image_pulls: Option<u32>,
+    /// The configuration of the image credential providers, a file or a directory of
+    /// files, and the directory their programs are in; none when unset.
+    pub image_credential_provider_config: Option<PathBuf>,
+    pub image_credential_provider_bin_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -128,6 +136,10 @@ impl Config {
             fail_swap_on: false,
             swap_behavior: SwapBehavior::NoSwap,
             pod_manifest_path: Some(PathBuf::from("/etc/kubernetes/manifests")),
+            serialize_image_pulls: true,
+            max_parallel_image_pulls: None,
+            image_credential_provider_config: None,
+            image_credential_provider_bin_dir: None,
         }
     }
 }

@@ -274,6 +274,22 @@ in
       '';
     };
 
+    imageCredentialProviderConfig = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = ''
+        Configuration of the image credential providers (kind CredentialProviderConfig
+        of kubelet.config.k8s.io/v1), a file or a directory of files. Needs
+        imageCredentialProviderBinDir.
+      '';
+    };
+
+    imageCredentialProviderBinDir = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = "Directory of the image credential providers' programs, each named as in the configuration.";
+    };
+
     extraFlags = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -465,6 +481,8 @@ in
           ++ flag "token-file" cfg.tokenFile
           ++ flag "cluster-dns" cfg.clusterDns
           ++ flag "pod-manifest-path" cfg.podManifestPath
+          ++ flag "image-credential-provider-config" cfg.imageCredentialProviderConfig
+          ++ flag "image-credential-provider-bin-dir" cfg.imageCredentialProviderBinDir
           ++ lib.optionals (cfg.role == "server") (
             [
               "--cluster-port=${toString cfg.clusterPort}"

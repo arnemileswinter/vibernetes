@@ -1,4 +1,5 @@
-//! Makes a container's image present on the node: pull policy, pull secrets, back-off.
+//! Makes a container's image present on the node: pull policy, pull secrets and
+//! credential providers, who may use an image that is already there, back-off.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -12,7 +13,10 @@ use v8s_api::client::Client;
 use v8s_api::ident::ResourceScope;
 
 use super::backoff::Backoff;
+use super::credential_provider::{self, Providers};
+use super::pulled_images::{PulledImages, Source, Verdict};
 use super::runtime_pod::{namespace, uid};
+use crate::Config;
 use crate::api::SECRETS;
 use crate::cri::{Runtime, v1};
 use crate::events::{EventRecorder, NORMAL, WARNING};
@@ -103,14 +107,32 @@ struct DockerConfigJson {
     auths: BTreeMap<String, RegistryEntry>,
 }
 
-/// Credentials by registry pattern, as pull secrets hold them.
+/// The image name with its registry and without tag or digest: what credentials are
+/// looked up and remembered by.
+fn repository_of(image: &str) -> String {
+    let (registry, repository) = split_registry(image);
+    let path = repository.split(['@', ':']).next().unwrap_or_default();
+    format!("{registry}/{path}")
+}
+
+struct KeyringEntry {
+    pattern: String,
+    auth: v1::AuthConfig,
+    source: Source,
+    /// From a credential provider and not from a pull secret.
+    provided: bool,
+}
+
+/// Credentials by registry pattern, as pull secrets hold and credential providers
+/// return them.
 #[derive(Default)]
 struct Keyring {
-    entries: Vec<(String, v1::AuthConfig)>,
+    entries: Vec<KeyringEntry>,
 }
 
 impl Keyring {
-    fn add(&mut self, entries: BTreeMap<String, RegistryEntry>) {
+    /// Adds the registry entries of the pull secret `secret`.
+    fn add(&mut self, entries: BTreeMap<String, RegistryEntry>, secret: &Secret) {
         for (registry, entry) in entries {
             let (mut username, mut password) = (entry.username, entry.password);
             if !entry.auth.is_empty() {
@@ -133,14 +155,27 @@ impl Keyring {
                 .trim_start_matches("http://")
                 .trim_end_matches('/')
                 .to_owned();
-            self.entries.push((
+            let hashed = format!("{username}\0{password}");
+            let credential_hash = v8s_crypto::digest::sha256(hashed.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let metadata = &secret.metadata;
+            self.entries.push(KeyringEntry {
                 pattern,
-                v1::AuthConfig {
+                auth: v1::AuthConfig {
                     username,
                     password,
                     ..v1::AuthConfig::default()
                 },
-            ));
+                source: Source::Secret {
+                    namespace: metadata.namespace.clone().unwrap_or_default(),
+                    name: metadata.name.clone().unwrap_or_default(),
+                    uid: metadata.uid.clone().unwrap_or_default(),
+                    credential_hash,
+                },
+                provided: false,
+            });
         }
     }
 
@@ -149,31 +184,51 @@ impl Keyring {
         if let Some(raw) = data.get(".dockerconfigjson")
             && let Ok(config) = serde_json::from_slice::<DockerConfigJson>(&raw.0)
         {
-            self.add(config.auths);
+            self.add(config.auths, secret);
         }
         if let Some(raw) = data.get(".dockercfg")
             && let Ok(auths) = serde_json::from_slice(&raw.0)
         {
-            self.add(auths);
+            self.add(auths, secret);
         }
     }
 
-    /// The credentials to try for `image`, most specific first.
-    fn lookup(&self, image: &str) -> Vec<v1::AuthConfig> {
+    fn add_provided(&mut self, credentials: Vec<credential_provider::Credential>) {
+        self.entries
+            .extend(credentials.into_iter().map(|credential| KeyringEntry {
+                pattern: credential.pattern,
+                auth: credential.auth,
+                source: credential.source,
+                provided: true,
+            }));
+    }
+
+    /// The credentials to try for `image` and whose they are: those of the pod's pull
+    /// secrets before those of credential providers, the most specific first.
+    fn lookup(&self, image: &str) -> Vec<(v1::AuthConfig, Source)> {
         let (registry, repository) = split_registry(image);
         let path = repository
             .split(['@', ':'])
             .next()
             .unwrap_or_default()
             .to_owned();
-        let mut matches: Vec<(usize, &v1::AuthConfig)> = self
+        let whole = format!("{registry}/{path}");
+        let mut matches: Vec<&KeyringEntry> = self
             .entries
             .iter()
-            .filter(|(pattern, _)| pattern_matches(pattern, registry, &path))
-            .map(|(pattern, auth)| (pattern.len(), auth))
+            .filter(|entry| {
+                if entry.provided {
+                    credential_provider::matches(&entry.pattern, &whole)
+                } else {
+                    pattern_matches(&entry.pattern, registry, &path)
+                }
+            })
             .collect();
-        matches.sort_by_key(|found| std::cmp::Reverse(found.0));
-        matches.into_iter().map(|(_, auth)| auth.clone()).collect()
+        matches.sort_by_key(|entry| (entry.provided, std::cmp::Reverse(entry.pattern.len())));
+        matches
+            .into_iter()
+            .map(|entry| (entry.auth.clone(), entry.source.clone()))
+            .collect()
     }
 }
 
@@ -223,22 +278,91 @@ pub(crate) struct ImageManager<R> {
     client: Arc<dyn Client>,
     events: EventRecorder,
     backoff: Backoff,
-    /// One pull at a time keeps memory and I/O bounded on small nodes.
-    pulling: tokio::sync::Mutex<()>,
+    /// How many pulls run at a time; one keeps memory and I/O bounded on small nodes.
+    pulls: tokio::sync::Semaphore,
+    providers: Option<Providers>,
+    /// With whose credentials images were pulled.
+    pulled: PulledImages,
 }
 
 impl<R: Runtime> ImageManager<R> {
-    pub(crate) fn new(runtime: Arc<R>, client: Arc<dyn Client>, events: EventRecorder) -> Self {
+    /// With the node's configuration: how many pulls run at a time, the credential
+    /// providers, and where pulls are remembered.
+    pub(crate) fn new(
+        runtime: Arc<R>,
+        client: Arc<dyn Client>,
+        events: EventRecorder,
+        config: &Config,
+    ) -> Self {
+        let pulls = if config.serialize_image_pulls {
+            1
+        } else {
+            config
+                .max_parallel_image_pulls
+                .and_then(|most| usize::try_from(most.max(1)).ok())
+                .map_or(tokio::sync::Semaphore::MAX_PERMITS, |most| {
+                    most.min(tokio::sync::Semaphore::MAX_PERMITS)
+                })
+        };
+        let providers = config.image_credential_provider_config.as_ref().and_then(|path| {
+            let bin_dir = config
+                .image_credential_provider_bin_dir
+                .clone()
+                .unwrap_or_default();
+            match credential_provider::load(path, &bin_dir) {
+                Ok(providers) => Some(Providers::new(
+                    providers,
+                    bin_dir,
+                    client.clone(),
+                    v8s_crypto::digest::sha256,
+                )),
+                Err(error) => {
+                    tracing::error!(%error, "no image credential providers");
+                    None
+                }
+            }
+        });
         Self {
             runtime,
             client,
             events,
             backoff: Backoff::new(BACKOFF_INITIAL, BACKOFF_MAX),
-            pulling: tokio::sync::Mutex::new(()),
+            pulls: tokio::sync::Semaphore::new(pulls),
+            providers,
+            pulled: Some(PulledImages::new(
+                config.root_dir.join("image_manager"),
+                v8s_crypto::digest::sha256,
+            )),
         }
     }
 
-    async fn keyring(&self, pod: &Pod, object: &ObjectReference) -> Keyring {
+    /// Whether the pod may use the image that is on the node as `present`.
+    async fn may_use(
+        &self,
+        pod: &Pod,
+        object: &ObjectReference,
+        image: &str,
+        present: &PresentImage,
+    ) -> bool {
+        let pulled = &self.pulled;
+        let repository = repository_of(image);
+        match pulled.verdict(image, &present.reference, &repository) {
+            Verdict::Open => true,
+            Verdict::Pull => false,
+            Verdict::Credentials => {
+                let offered: Vec<Source> = self
+                    .keyring(pod, object, image)
+                    .await
+                    .lookup(image)
+                    .into_iter()
+                    .map(|(_, source)| source)
+                    .collect();
+                pulled.admits(&present.reference, &repository, &offered)
+            }
+        }
+    }
+
+    async fn keyring(&self, pod: &Pod, object: &ObjectReference, image: &str) -> Keyring {
         let mut keyring = Keyring::default();
         let secrets = pod
             .spec
@@ -259,6 +383,9 @@ impl<R: Runtime> ImageManager<R> {
                     ),
                 ),
             }
+        }
+        if let Some(providers) = &self.providers {
+            keyring.add_provided(providers.credentials(&repository_of(image), pod).await);
         }
         keyring
     }
@@ -334,13 +461,24 @@ impl<R: Runtime> ImageManager<R> {
         };
         match (policy, present) {
             ("Never" | "IfNotPresent", Some(present)) => {
-                self.events.record(
-                    object,
-                    NORMAL,
-                    "Pulled",
-                    format!("Container image {requested:?} already present on machine"),
-                );
-                return Ok(present);
+                if self.may_use(pod, object, &image, &present).await {
+                    self.events.record(
+                        object,
+                        NORMAL,
+                        "Pulled",
+                        format!(
+                            "Container image {requested:?} already present on machine and can be accessed by the pod"
+                        ),
+                    );
+                    return Ok(present);
+                }
+                // On the node, but pulled with credentials the pod does not show.
+                if policy == "Never" {
+                    return Err(fail(
+                        ImageError::NeverPull(requested.to_owned()),
+                        "ErrImageNeverPull",
+                    ));
+                }
             }
             ("Never", None) => {
                 return Err(fail(
@@ -364,8 +502,8 @@ impl<R: Runtime> ImageManager<R> {
             );
             return Err(ImageError::BackOff(requested.to_owned()));
         }
-        let keyring = self.keyring(pod, object).await;
-        let mut attempts: Vec<Option<v1::AuthConfig>> =
+        let keyring = self.keyring(pod, object, &image).await;
+        let mut attempts: Vec<Option<(v1::AuthConfig, Source)>> =
             keyring.lookup(&image).into_iter().map(Some).collect();
         if attempts.is_empty() {
             attempts.push(None);
@@ -377,35 +515,39 @@ impl<R: Runtime> ImageManager<R> {
             format!("Pulling image {requested:?}"),
         );
         let waiting_since = Instant::now();
-        let serial = self.pulling.lock().await;
+        let turn = self.pulls.acquire().await;
         let started = Instant::now();
+        self.pulled.begin(&image);
         let mut failure = String::new();
-        let mut pulled = false;
-        for auth in attempts {
+        // Whose credentials the pull succeeded with; `Some(None)` for none at all.
+        let mut pulled: Option<Option<Source>> = None;
+        for attempt in attempts {
             let spec = v1::ImageSpec {
                 image: image.clone(),
                 ..v1::ImageSpec::default()
             };
+            let (auth, source) = attempt.unzip();
             match self
                 .runtime
                 .pull_image(spec, auth, Some(sandbox_config.clone()))
                 .await
             {
                 Ok(_) => {
-                    pulled = true;
+                    pulled = Some(source);
                     break;
                 }
                 Err(error) => failure = error.message,
             }
         }
-        drop(serial);
-        if !pulled {
+        drop(turn);
+        let Some(source) = pulled else {
+            self.pulled.failed(&image);
             self.backoff.next(&key, Instant::now());
             return Err(fail(
                 ImageError::Pull(format!("Failed to pull image {requested:?}: {failure}")),
                 "Failed",
             ));
-        }
+        };
         let present = self
             .inspect(&image)
             .await
@@ -418,6 +560,12 @@ impl<R: Runtime> ImageManager<R> {
                     "Failed",
                 )
             })?;
+        self.pulled.pulled(
+            &image,
+            &present.reference,
+            &repository_of(&image),
+            source.as_ref(),
+        );
         self.events.record(
             object,
             NORMAL,
@@ -459,10 +607,15 @@ mod tests {
 
     fn keyring(json: &str) -> Keyring {
         let mut keyring = Keyring::default();
+        let secret: Secret = serde_json::from_value(serde_json::json!({
+            "metadata": {"namespace": "ns", "name": "regcred", "uid": "secret-uid"}
+        }))
+        .unwrap();
         keyring.add(
             serde_json::from_str::<DockerConfigJson>(json)
                 .unwrap()
                 .auths,
+            &secret,
         );
         keyring
     }
@@ -482,7 +635,7 @@ mod tests {
             keyring
                 .lookup(image)
                 .into_iter()
-                .map(|a| a.username)
+                .map(|(auth, _)| auth.username)
                 .collect()
         };
         assert_eq!(users("registry.example.com/team/app:1"), ["team", "user"]);
@@ -492,6 +645,47 @@ mod tests {
         assert_eq!(users("docker.io/library/busybox:latest"), ["hub"]);
         assert_eq!(users("busybox"), ["hub"]);
         assert!(users("other.example.com/app").is_empty());
-        assert_eq!(keyring.lookup("registry.example.com/x")[0].password, "pass");
+        let (auth, source) = keyring.lookup("registry.example.com/x").remove(0);
+        assert_eq!(auth.password, "pass");
+        let Source::Secret {
+            namespace,
+            name,
+            uid,
+            credential_hash,
+        } = source
+        else {
+            panic!("not from a secret: {source:?}");
+        };
+        assert_eq!((namespace.as_str(), name.as_str(), uid.as_str()), ("ns", "regcred", "secret-uid"));
+        assert_eq!(credential_hash.len(), 64);
+    }
+
+    #[test]
+    fn provided_credentials_follow_those_of_pull_secrets() {
+        let mut keyring = keyring(r#"{"auths": {"registry.example.com": {"auth": "dXNlcjpwYXNz"}}}"#);
+        let provided = |pattern: &str, username: &str| credential_provider::Credential {
+            pattern: pattern.to_owned(),
+            auth: v1::AuthConfig {
+                username: username.to_owned(),
+                ..v1::AuthConfig::default()
+            },
+            source: Source::Node,
+        };
+        keyring.add_provided(vec![
+            provided("*.example.com", "glob"),
+            provided("registry.example.com/team", "team"),
+            provided("other.example.com", "other"),
+        ]);
+        let users: Vec<String> = keyring
+            .lookup("registry.example.com/team/app:1")
+            .into_iter()
+            .map(|(auth, _)| auth.username)
+            .collect();
+        assert_eq!(users, ["user", "team", "glob"]);
+        assert_eq!(repository_of("busybox:1.36"), "docker.io/library/busybox");
+        assert_eq!(
+            repository_of("registry.example.com:5000/team/app@sha256:abc"),
+            "registry.example.com:5000/team/app"
+        );
     }
 }

@@ -31,6 +31,11 @@ usage: vibernetes agent [flags]
                              (default /run/containerd/containerd.sock)
   --pod-manifest-path=<dir>  directory of static pod manifests (default
                              /etc/kubernetes/manifests); empty for none
+  --image-credential-provider-config=<path>
+                             configuration of the image credential providers, a file
+                             or a directory of files
+  --image-credential-provider-bin-dir=<dir>
+                             directory of the image credential providers' programs
   --cluster-cidr=<cidr>      addresses of Pods in the cluster (default 10.42.0.0/16);
                              repeatable, one per address family
   --wireguard-port=<port>    UDP port of the node-to-node mesh (default 51820)
@@ -61,6 +66,8 @@ struct Options {
     data_dir: Option<PathBuf>,
     cri_socket: Option<PathBuf>,
     pod_manifest_path: Option<PathBuf>,
+    image_credential_provider_config: Option<PathBuf>,
+    image_credential_provider_bin_dir: Option<PathBuf>,
     cluster_cidrs: Vec<Cidr>,
     wireguard_port: Option<u16>,
     mtu: Option<u32>,
@@ -87,6 +94,12 @@ impl Options {
                 "data-dir" => options.data_dir = Some(flag.value()?.into()),
                 "cri-socket" => options.cri_socket = Some(flag.value()?.into()),
                 "pod-manifest-path" => options.pod_manifest_path = Some(flag.value()?.into()),
+                "image-credential-provider-config" => {
+                    options.image_credential_provider_config = Some(flag.value()?.into());
+                }
+                "image-credential-provider-bin-dir" => {
+                    options.image_credential_provider_bin_dir = Some(flag.value()?.into());
+                }
                 "cluster-cidr" => options.cluster_cidrs.push(flag.parse()?),
                 "wireguard-port" => options.wireguard_port = Some(flag.parse()?),
                 "mtu" => options.mtu = Some(flag.parse()?),
@@ -236,6 +249,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
             }),
             kubelet_serving,
             pod_manifest_path: options.pod_manifest_path,
+            image_credential_provider_config: options.image_credential_provider_config,
+            image_credential_provider_bin_dir: options.image_credential_provider_bin_dir,
         },
     );
     let rotate = async {

@@ -188,7 +188,7 @@ impl<R: Runtime> Syncer<R> {
         Self {
             allocations: Allocations::load(&config.root_dir),
             user_namespaces: UserNamespaces::new(&config.root_dir, config.max_pods),
-            images: ImageManager::new(runtime.clone(), client.clone(), events.clone()),
+            images: ImageManager::new(runtime.clone(), client.clone(), events.clone(), &config),
             dra: Dra::new(client.clone(), clock, &config.root_dir, &config.node_name),
             volumes: VolumeManager::new(
                 client.clone(),

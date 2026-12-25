@@ -94,6 +94,11 @@ usage: vibernetes server [flags]
                                     (default) or LimitedSwap
   --pod-manifest-path=<dir>         directory of static pod manifests (default
                                     /etc/kubernetes/manifests); empty for none
+  --image-credential-provider-config=<path>
+                                    configuration of the image credential providers, a
+                                    file or a directory of files
+  --image-credential-provider-bin-dir=<dir>
+                                    directory of the image credential providers' programs
   --disable-agent                   run the control plane only; this machine is no node
   --advertise-address=<ip>          address clients are told to use (default: --node-ip)
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
@@ -139,6 +144,8 @@ struct Options {
     fail_swap_on: bool,
     swap_behavior: v8s_node::SwapBehavior,
     pod_manifest_path: Option<PathBuf>,
+    image_credential_provider_config: Option<PathBuf>,
+    image_credential_provider_bin_dir: Option<PathBuf>,
     disable_agent: bool,
     service_cidr: Option<Cidr>,
     cluster_cidr: Option<Cidr>,
@@ -174,6 +181,8 @@ impl Options {
             fail_swap_on: false,
             swap_behavior: v8s_node::SwapBehavior::NoSwap,
             pod_manifest_path: None,
+            image_credential_provider_config: None,
+            image_credential_provider_bin_dir: None,
             disable_agent: false,
             service_cidr: None,
             cluster_cidr: None,
@@ -207,6 +216,12 @@ impl Options {
                 "fail-swap-on" => options.fail_swap_on = flag.parse()?,
                 "swap-behavior" => options.swap_behavior = flag.parse()?,
                 "pod-manifest-path" => options.pod_manifest_path = Some(flag.value()?.into()),
+                "image-credential-provider-config" => {
+                    options.image_credential_provider_config = Some(flag.value()?.into());
+                }
+                "image-credential-provider-bin-dir" => {
+                    options.image_credential_provider_bin_dir = Some(flag.value()?.into());
+                }
                 "disable-agent" => options.disable_agent = flag.switch()?,
                 "service-cluster-ip-range" => options.service_cidr = Some(flag.parse()?),
                 "cluster-cidr" => options.cluster_cidr = Some(flag.parse()?),
@@ -404,6 +419,8 @@ async fn own_node(
                 issued: Box::pin(std::future::ready(())),
             }),
             pod_manifest_path: options.pod_manifest_path.clone(),
+            image_credential_provider_config: options.image_credential_provider_config.clone(),
+            image_credential_provider_bin_dir: options.image_credential_provider_bin_dir.clone(),
         },
     );
     let ended = tokio::select! {

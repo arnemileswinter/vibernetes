@@ -25,6 +25,7 @@ use crate::cri::{ErrorKind, Runtime};
 use crate::events::{WARNING, pod_reference};
 use crate::metrics::Startup;
 use crate::node::Alerts;
+use crate::volume::may_be_abandoned;
 
 /// A pod without news is synced again after this long.
 const RESYNC: Duration = Duration::from_secs(60);
@@ -124,6 +125,24 @@ fn calls_for_sync(old: &PodUpdate, new: &PodUpdate) -> bool {
         (metadata, foreign_conditions, terminal)
     };
     old.spec != new.spec || acted_on(old) != acted_on(new)
+}
+
+/// Waits until a running pod is to stop. That ends what is under way for it, which may be
+/// waiting for a registry, a volume or an API server that is out of reach.
+async fn told_to_stop(mut updates: watch::Receiver<PodUpdate>, pods: &PodDirectory, pod_uid: &str) {
+    let deleted = async {
+        let ended = updates.wait_for(|update| match update {
+            PodUpdate::Removed(_) => true,
+            PodUpdate::Present(pod) => pod.metadata.deletion_timestamp.is_some(),
+        });
+        if ended.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        () = deleted => {}
+        () = pods.ordered(pod_uid) => {}
+    }
 }
 
 pub(crate) struct Worker<R> {
@@ -319,6 +338,101 @@ impl<R: Runtime> Worker<R> {
         }
     }
 
+    /// Starts what the pod lacks and keeps it running. Returns when to look again. Tells
+    /// `mounted` when no mount for the pod is under way any more.
+    async fn keep_running(
+        &mut self,
+        pod: &Arc<Pod>,
+        runtime: &RuntimePod,
+        restarting_all: bool,
+        mounted: &Notify,
+    ) -> Duration {
+        let shared = self.shared.clone();
+        let syncer = &shared.syncer;
+        let mut wait = RESYNC;
+        let set_up = syncer.volumes.set_up(pod).await;
+        mounted.notify_one();
+        match set_up {
+            Ok(volumes) => {
+                self.attach_limit_since = None;
+                let reference = pod_reference(pod, None);
+                for notice in &volumes.notices {
+                    for object in std::iter::once(&reference).chain(&notice.claim) {
+                        syncer.events.record(
+                            object,
+                            notice.type_,
+                            notice.reason,
+                            notice.message.clone(),
+                        );
+                    }
+                }
+                if let Some(refresh) = volumes.refresh_in {
+                    wait = wait.min(refresh);
+                }
+                let restart_all = restarting_all && !actions::all_containers_removed(pod, runtime);
+                let synced = match syncer.dra.prepare(pod).await {
+                    Ok(()) => {
+                        syncer
+                            .sync(
+                                pod,
+                                runtime,
+                                &*shared.probes,
+                                &volumes,
+                                &mut self.failures,
+                                restart_all,
+                            )
+                            .await
+                    }
+                    Err(error) => {
+                        syncer.events.record(
+                            &pod_reference(pod, None),
+                            WARNING,
+                            "FailedPrepareDynamicResources",
+                            format!("Failed to prepare dynamic resources: {error}"),
+                        );
+                        Err(SyncError::new(error.to_string()))
+                    }
+                };
+                match synced {
+                    Ok(Some(retry)) => wait = wait.min(retry),
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::debug!(pod = %describe(pod), %error, "pod sync failed");
+                        wait = RETRY;
+                    }
+                }
+            }
+            Err((volume, error)) => {
+                if let Some((volume, message)) = error.filesystem_mismatch() {
+                    let reason = "FailedMountOnFilesystemMismatch";
+                    syncer.events.record(volume, WARNING, reason, message);
+                }
+                let (reason, message) = error.event(&volume, false);
+                syncer
+                    .events
+                    .record(&pod_reference(pod, None), WARNING, reason, message);
+                if error.is_attach_limit() {
+                    let since = *self.attach_limit_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= ATTACH_LIMIT_PATIENCE {
+                        self.failed = Some((
+                            "VolumeAttachmentLimitExceeded".to_owned(),
+                            format!(
+                                "Node has reached its volume attachment limit, rejecting \
+                                 pod. unmounted volumes=[{volume}]: {error}"
+                            ),
+                        ));
+                        self.phase = Phase::Terminating;
+                        return wait;
+                    }
+                } else {
+                    self.attach_limit_since = None;
+                }
+                wait = RETRY;
+            }
+        }
+        wait
+    }
+
     #[expect(clippy::too_many_lines, reason = "one pass over the pod's lifecycle")]
     async fn step(&mut self, update: &PodUpdate) -> Next {
         let shared = self.shared.clone();
@@ -398,85 +512,27 @@ impl<R: Runtime> Worker<R> {
         let mut wait = RESYNC;
         let mut settled = false;
         match self.phase {
-            Phase::Syncing => match syncer.volumes.set_up(pod).await {
-                Ok(volumes) => {
-                    self.attach_limit_since = None;
-                    let reference = pod_reference(pod, None);
-                    for notice in &volumes.notices {
-                        for object in std::iter::once(&reference).chain(&notice.claim) {
-                            syncer.events.record(
-                                object,
-                                notice.type_,
-                                notice.reason,
-                                notice.message.clone(),
-                            );
-                        }
-                    }
-                    if let Some(refresh) = volumes.refresh_in {
-                        wait = wait.min(refresh);
-                    }
-                    let restart_all =
-                        restarting_all && !actions::all_containers_removed(pod, &runtime);
-                    let synced = match syncer.dra.prepare(pod).await {
-                        Ok(()) => {
-                            syncer
-                                .sync(
-                                    pod,
-                                    &runtime,
-                                    &*shared.probes,
-                                    &volumes,
-                                    &mut self.failures,
-                                    restart_all,
-                                )
-                                .await
-                        }
-                        Err(error) => {
-                            syncer.events.record(
-                                &pod_reference(pod, None),
-                                WARNING,
-                                "FailedPrepareDynamicResources",
-                                format!("Failed to prepare dynamic resources: {error}"),
-                            );
-                            Err(SyncError::new(error.to_string()))
-                        }
-                    };
-                    match synced {
-                        Ok(Some(retry)) => wait = wait.min(retry),
-                        Ok(None) => {}
-                        Err(error) => {
-                            tracing::debug!(pod = %describe(pod), %error, "pod sync failed");
-                            wait = RETRY;
-                        }
+            Phase::Syncing => {
+                let mounted = Notify::new();
+                if may_be_abandoned(pod) {
+                    mounted.notify_one();
+                }
+                let updates = self.updates.clone();
+                let stop = async {
+                    mounted.notified().await;
+                    told_to_stop(updates, &shared.pods, pod_uid).await;
+                };
+                tokio::select! {
+                    biased;
+                    () = stop => return Next::Again,
+                    next = self.keep_running(pod, &runtime, restarting_all, &mounted) => {
+                        wait = next;
                     }
                 }
-                Err((volume, error)) => {
-                    if let Some((volume, message)) = error.filesystem_mismatch() {
-                        let reason = "FailedMountOnFilesystemMismatch";
-                        syncer.events.record(volume, WARNING, reason, message);
-                    }
-                    let (reason, message) = error.event(&volume, false);
-                    syncer
-                        .events
-                        .record(&pod_reference(pod, None), WARNING, reason, message);
-                    if error.is_attach_limit() {
-                        let since = *self.attach_limit_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= ATTACH_LIMIT_PATIENCE {
-                            self.failed = Some((
-                                "VolumeAttachmentLimitExceeded".to_owned(),
-                                format!(
-                                    "Node has reached its volume attachment limit, rejecting \
-                                     pod. unmounted volumes=[{volume}]: {error}"
-                                ),
-                            ));
-                            self.phase = Phase::Terminating;
-                            return Next::Again;
-                        }
-                    } else {
-                        self.attach_limit_since = None;
-                    }
-                    wait = RETRY;
+                if self.phase != Phase::Syncing {
+                    return Next::Again;
                 }
-            },
+            }
             Phase::Terminating => {
                 shared.probes.reconcile(
                     pod,
@@ -599,7 +655,15 @@ impl<R: Runtime> Worker<R> {
             || publish::evaluation_outlived(pod, &self.last_status)
             || self.published.as_deref() != Some(&self.last_status)
         {
-            match publish::publish(&*syncer.client, pod, &self.last_status, refuted).await {
+            let published = tokio::select! {
+                biased;
+                published = publish::publish(&*syncer.client, pod, &self.last_status, refuted) => {
+                    published
+                }
+                () = told_to_stop(self.updates.clone(), &shared.pods, pod_uid),
+                    if self.phase == Phase::Syncing => return Next::Again,
+            };
+            match published {
                 Ok(Published::Written) => {
                     self.startup
                         .published(pod, &self.last_status, syncer.clock.unix_nanos());

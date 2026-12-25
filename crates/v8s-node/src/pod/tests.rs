@@ -44,6 +44,7 @@ pub(crate) struct Api {
     clock: Clock,
     token_requests: Mutex<Vec<(String, Value)>>,
     fail_token_requests: AtomicBool,
+    withhold_config_maps: AtomicBool,
 }
 
 impl Api {
@@ -53,6 +54,7 @@ impl Api {
             clock,
             token_requests: Mutex::new(Vec::new()),
             fail_token_requests: AtomicBool::new(false),
+            withhold_config_maps: AtomicBool::new(false),
         }
     }
 
@@ -68,6 +70,9 @@ impl Api {
 
 impl Client for Api {
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
+        if target.gvr == CONFIGMAPS && self.withhold_config_maps.load(Ordering::Relaxed) {
+            return Box::pin(std::future::pending());
+        }
         self.inner.get(target)
     }
     fn list<'a>(
@@ -2825,6 +2830,37 @@ async fn a_pod_that_is_stopping_can_be_given_less_time() {
     assert!(cluster.pods.terminate(&evicted, order(4)));
     cluster.wait_until_gone("evicted").await;
     assert_eq!(stops(), ["200", "4"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_stops_also_while_its_sync_waits_for_the_api() {
+    let cluster = Cluster::start();
+    let settings = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "settings", "namespace": "default"}});
+    cluster.create(CONFIGMAPS, settings).await;
+    let spec = json!({"terminationGracePeriodSeconds": 2, "containers": [{"name": "a"}],
+        "volumes": [{"name": "settings", "configMap": {"name": "settings"}}]});
+    let created = cluster.create_pod("running", spec.clone()).await;
+    cluster.wait_for("running", "ready", is_ready).await;
+
+    let withhold = &cluster.api.withhold_config_maps;
+    withhold.store(true, Ordering::Relaxed);
+    cluster.create_pod("starting", spec).await;
+    // The running pod is looked at again meanwhile.
+    tokio::time::sleep(Duration::from_secs(90)).await;
+    let began = tokio::time::Instant::now();
+    let order = Termination {
+        reason: "Evicted".to_owned(),
+        message: "low".to_owned(),
+        grace_seconds: 1,
+        disruption: None,
+    };
+    let uid = created.metadata.uid.unwrap();
+    assert!(cluster.pods.terminate(&uid, order));
+    cluster.wait_for_phase("running", "Failed").await;
+    cluster.delete_pod("starting", None).await;
+    cluster.wait_until_gone("starting").await;
+    assert!(began.elapsed() < Duration::from_secs(20));
 }
 
 #[tokio::test(start_paused = true)]

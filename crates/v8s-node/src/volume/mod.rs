@@ -1364,6 +1364,22 @@ async fn remove_with_mounts(dir: PathBuf) -> Result<(), VolumeError> {
         .map_err(io_error("removing the pod's directory"))
 }
 
+/// Whether the set-up of the pod's volumes can be given up halfway. A mount goes on without
+/// the one who asked for it, and once the pod's directory is being deleted, the delete would
+/// reach through it.
+pub(crate) fn may_be_abandoned(pod: &Pod) -> bool {
+    let mut volumes = pod.spec.iter().flat_map(|s| s.volumes.iter().flatten());
+    volumes.all(|volume| {
+        volume.config_map.is_some()
+            || volume.secret.is_some()
+            || volume.projected.is_some()
+            || volume.downward_api.is_some()
+            || volume.empty_dir.is_some()
+            || volume.host_path.is_some()
+            || volume.image.is_some()
+    })
+}
+
 /// The volume source this node has no support for, by its field name.
 pub(crate) fn unsupported_source(volume: &Volume) -> Option<&'static str> {
     [

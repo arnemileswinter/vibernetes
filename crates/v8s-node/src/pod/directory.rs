@@ -36,6 +36,8 @@ struct Entry {
     pod: Arc<Pod>,
     poke: Arc<Notify>,
     ordered: Option<Termination>,
+    /// Told when `ordered` is set.
+    given: Arc<Notify>,
     /// The shortest grace an order has given the pod.
     grace: Option<i64>,
     /// Its containers have stopped for good and its volumes are gone.
@@ -80,6 +82,7 @@ impl PodDirectory {
                         pod,
                         poke: poke.clone(),
                         ordered: None,
+                        given: Arc::default(),
                         grace: None,
                         settled: false,
                     },
@@ -164,9 +167,25 @@ impl PodDirectory {
         };
         entry.ordered = Some(termination);
         entry.grace = Some(grace);
+        entry.given.notify_one();
         entry.poke.notify_one();
         self.changed.notify_one();
         true
+    }
+
+    /// Waits until there is an order for the pod that its worker has not taken.
+    pub(crate) async fn ordered(&self, uid: &str) {
+        loop {
+            let given = match self.lock().get(uid) {
+                Some(entry) if entry.ordered.is_some() => return,
+                Some(entry) => Some(entry.given.clone()),
+                None => None,
+            };
+            match given {
+                Some(given) => given.notified().await,
+                None => std::future::pending().await,
+            }
+        }
     }
 
     /// The order the pod's worker has not carried out yet.

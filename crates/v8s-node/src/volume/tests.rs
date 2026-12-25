@@ -1319,3 +1319,20 @@ async fn sub_paths_stay_inside_their_volume() {
         "unable to provision SubPath `a/../../b`: must not contain '..'"
     );
 }
+
+#[test]
+fn only_a_set_up_without_mounts_of_storage_may_be_abandoned() {
+    let pod = |volumes: serde_json::Value| -> Pod {
+        serde_json::from_value(json!({"spec": {"containers": [], "volumes": volumes}})).unwrap()
+    };
+    let settings = json!({"name": "settings", "configMap": {"name": "settings"}});
+    assert!(may_be_abandoned(&Pod::default()));
+    assert!(may_be_abandoned(&pod(json!([settings]))));
+    for storage in [
+        json!({"name": "disk", "nfs": {"server": "nas", "path": "/"}}),
+        json!({"name": "disk", "persistentVolumeClaim": {"claimName": "disk"}}),
+        json!({"name": "disk", "csi": {"driver": "example.org"}}),
+    ] {
+        assert!(!may_be_abandoned(&pod(json!([settings, storage]))));
+    }
+}

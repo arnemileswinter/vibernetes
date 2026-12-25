@@ -46,6 +46,7 @@ use v8s_controllers::hpa::{
 use v8s_controllers::namespace::NamespaceController;
 use v8s_controllers::nodeipam::{IpamError, NodeIpamConfig, NodeIpamController};
 use v8s_controllers::nodelifecycle::{NodeLifecycleConfig, NodeLifecycleController};
+use v8s_controllers::nodettl::NodeTtlController;
 use v8s_controllers::podgc::{PodGcConfig, PodGcController};
 use v8s_controllers::resourceclaim::ResourceClaimController;
 use v8s_controllers::resourcequota::ResourceQuotaController;
@@ -727,6 +728,7 @@ fn start(
         EndpointSliceMirroringController::new(&ctx),
         NamespaceController::new(&ctx, discovery.clone()),
         node_ipam,
+        NodeTtlController::new(&ctx),
         quota.clone(),
         root_ca_publisher.clone(),
         ServiceAccountController::new(&ctx),

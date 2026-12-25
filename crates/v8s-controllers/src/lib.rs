@@ -26,6 +26,7 @@ pub mod kubernetes_service;
 pub mod namespace;
 pub mod nodeipam;
 pub mod nodelifecycle;
+pub mod nodettl;
 mod pod_claims;
 pub mod podgc;
 pub mod pv_binder;

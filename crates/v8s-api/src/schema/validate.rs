@@ -5,10 +5,11 @@
 //! `x-kubernetes-validations` rules. Built-in types carry no constraints in
 //! their tables; for them it checks structure only.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use regex_lite::Regex;
+use regex_lite::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
 
 use super::{Kind, ListType, Schema, Tables};
@@ -232,7 +233,7 @@ impl Validator<'_> {
                         .push(Error::too_short(&self.at(name), size(min)));
                 }
                 if let Some(pattern) = v.pattern() {
-                    match Regex::new(pattern) {
+                    match compiled_pattern(pattern) {
                         Ok(regex) if regex.is_match(text) => {}
                         Ok(_) => self.invalid(name, value, &format!("should match '{pattern}'")),
                         Err(error) => self.invalid(
@@ -534,7 +535,38 @@ fn is_base64(text: &str) -> bool {
 }
 
 fn matches(pattern: &str, text: &str) -> bool {
-    Regex::new(pattern).is_ok_and(|regex| regex.is_match(text))
+    compiled_pattern(pattern).is_ok_and(|regex| regex.is_match(text))
+}
+
+/// Memory a compiled pattern may take; a pattern that needs more is invalid.
+const PATTERN_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+/// Patterns kept compiled; when full, all are dropped and compiled again on use.
+const CACHED_PATTERNS: usize = 512;
+
+type Compiled = Result<Arc<Regex>, String>;
+
+/// The compiled form of a schema's `pattern`, or why it is not one. Each pattern
+/// is compiled once, not per validated string, and within a size limit.
+pub fn compiled_pattern(pattern: &str) -> Result<Arc<Regex>, String> {
+    static CACHE: LazyLock<Mutex<HashMap<String, Compiled>>> = LazyLock::new(Mutex::default);
+    let cached = {
+        let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.get(pattern).cloned()
+    };
+    if let Some(compiled) = cached {
+        return compiled;
+    }
+    let compiled: Compiled = RegexBuilder::new(pattern)
+        .size_limit(PATTERN_SIZE_LIMIT)
+        .build()
+        .map(Arc::new)
+        .map_err(|error| error.to_string());
+    let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.len() >= CACHED_PATTERNS {
+        cache.clear();
+    }
+    cache.insert(pattern.to_owned(), compiled.clone());
+    compiled
 }
 
 /// Whether `text` is of the string format. Formats without a check here
@@ -593,5 +625,25 @@ fn format_accepts(format: &str, text: &str) -> bool {
         "k8sshortname" => is_dns1123_label(text).is_empty(),
         "k8slongname" => is_dns1123_subdomain(text).is_empty(),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::*;
+
+    #[test]
+    fn a_pattern_is_compiled_once() {
+        let first = compiled_pattern("^a_pattern_compiled_once[0-9]+$").unwrap();
+        let second = compiled_pattern("^a_pattern_compiled_once[0-9]+$").unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(first.is_match("a_pattern_compiled_once42"));
+    }
+
+    #[test]
+    fn invalid_and_oversized_patterns_are_refused() {
+        assert!(compiled_pattern("(unclosed").is_err());
+        let huge = format!("^(?:{}){{1000}}$", "[a-z]{1000}".repeat(8));
+        assert!(compiled_pattern(&huge).is_err());
     }
 }

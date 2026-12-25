@@ -1,7 +1,6 @@
 //! Whether an OpenAPI v3 schema is structural: every node of the value tree has a type
 //! and the logical junctors only constrain values.
 
-use regex_lite::Regex;
 use v8s_api::status::field::{Error, ErrorList, Path};
 
 use super::types::{Items, Props, PropsOrBool};
@@ -224,7 +223,7 @@ fn value_validation(
         nested(not, false, level, &path.child("not"), errors);
     }
     if !v.pattern.is_empty()
-        && let Err(error) = Regex::new(&v.pattern)
+        && let Err(error) = v8s_api::schema::compiled_pattern(&v.pattern)
     {
         errors.push(Error::invalid(
             &path.child("pattern"),

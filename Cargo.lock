@@ -1801,7 +1801,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "miniz_oxide",
- "regex-lite",
  "rustls",
  "rustls-pki-types",
  "serde",

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use v8s_metrics::{CounterVec, GaugeVec, Group, HistogramVec};
 
-// 1 µs to 1000 s by powers of ten, as upstream.
-const BUCKETS: &[f64] = &[1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0, 1000.0];
+// 10 ns to 10 s by powers of ten, as upstream.
+const BUCKETS: &[f64] = &[1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0];
 /// Controllers are a fixed set in code.
 const QUEUES: usize = 64;
 
@@ -137,6 +137,15 @@ mod tests {
         assert_eq!(get("workqueue_queue_duration_seconds_sum"), Some(0.005));
         assert_eq!(get("workqueue_work_duration_seconds_sum"), Some(0.02));
         assert_eq!(get("leader_election_master_status"), Some(1.0));
+        let bounds: Vec<f64> = samples
+            .iter()
+            .filter(|sample| {
+                sample.name == "workqueue_queue_duration_seconds_bucket"
+                    && sample.label("name") == Some("deployment")
+            })
+            .map(|sample| sample.label("le").unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(bounds, [BUCKETS, &[f64::INFINITY]].concat());
         leading("kube-controller-manager", false);
         let text = render(Format::Text, &[&METRICS]);
         let status = parse(&text)

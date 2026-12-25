@@ -442,12 +442,15 @@ not belong in the same place.
 
 A container with a `hostPath` volume on `/var/lib/kubelet` or `/var/log` can put
 symbolic links there. The node follows none below its own directories when it
-deletes, unmounts, creates or reads logs, and only those links in their place
-that were there when the agent started
-([install.md](install.md#data-directories)). Mount helpers, CSI drivers and
-the container runtime get paths, and the records of CSI and SAN volumes, the
-size of a memory volume and termination messages go by path too, as they do
-upstream. Give such a volume only to workloads you trust with the machine: one
+deletes, unmounts, creates, writes its state and records or reads logs, and
+only those links in their place that were there when the agent started
+([install.md](install.md#data-directories)). Behind such a link it deletes only
+what is named with a UUID or the hash of a static pod. Mount helpers, CSI
+drivers and the container runtime get paths, and the node reads its state, the
+records of CSI and SAN volumes, the size of a memory volume and termination
+messages by path too, as the kubelet does upstream. The path of a local volume
+is the administrator's: the directory a link there leads to is given to the
+pod's `fsGroup`. Give such a volume only to workloads you trust with the machine: one
 that runs as root with write access to `/var/lib/kubelet` is as good as root on
 the node.
 

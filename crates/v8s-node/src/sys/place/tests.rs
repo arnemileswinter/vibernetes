@@ -384,6 +384,47 @@ fn a_file_is_written_in_place_and_not_through_a_link() {
 }
 
 #[test]
+fn a_file_is_replaced_whole_and_through_no_link() {
+    let base = temp("replace");
+    let file = place(&base, "pods/u/record");
+    let dir = base.join("pods/u");
+    let outside = base.join("outside");
+    std::fs::write(&outside, "x").unwrap();
+    file.replace(b"first").unwrap();
+    for name in ["record", "record.tmp"] {
+        let _ = std::fs::remove_file(dir.join(name));
+        symlink(&outside, dir.join(name)).unwrap();
+        file.replace(b"second").unwrap();
+        let replaced = std::fs::symlink_metadata(file.path()).unwrap();
+        assert!(replaced.is_file() && replaced.mode() & 0o7777 == 0o600);
+        assert_eq!(std::fs::read(file.path()).unwrap(), b"second");
+        assert!(!dir.join("record.tmp").exists());
+    }
+    assert_eq!(std::fs::read(&outside).unwrap(), b"x");
+
+    replace_file(&base.join("state"), b"s").unwrap();
+    assert_eq!(std::fs::read(base.join("state")).unwrap(), b"s");
+
+    std::fs::rename(&dir, base.join("moved")).unwrap();
+    symlink(base.join("moved"), &dir).unwrap();
+    file.replace(b"third").unwrap_err();
+    file.link_to(&outside).unwrap_err();
+    assert_eq!(std::fs::read(base.join("moved/record")).unwrap(), b"second");
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_link_is_made_in_the_place_of_another() {
+    let base = temp("link-to");
+    let link = place(&base, "devices/pv");
+    for target in ["/dev/one", "/dev/two", "/dev/two"] {
+        link.link_to(Path::new(target)).unwrap();
+        assert_eq!(std::fs::read_link(link.path()).unwrap(), Path::new(target));
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn mount_points_are_made_as_wanted() {
     let base = temp("made");
     let target = place(&base, "volume-subpaths/v/c/0");

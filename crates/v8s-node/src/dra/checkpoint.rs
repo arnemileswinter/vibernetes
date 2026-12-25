@@ -4,11 +4,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::sys;
 
 pub(super) const FILE: &str = "dra_manager_state";
 const KIND: &str = "DRACheckpoint";
@@ -130,23 +131,6 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Vec<ClaimInfoState>, CheckpointErro
     Ok(data.claims)
 }
 
-/// Replaces the file at `path` so that a crash leaves either the old or the new content.
-pub(crate) fn write_atomically(path: &Path, content: &[u8]) -> io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
-    let staging = path.with_extension("tmp");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&staging)?;
-    file.write_all(content)?;
-    file.sync_all()?;
-    fs::rename(&staging, path)?;
-    fs::File::open(dir)?.sync_all()
-}
-
 pub(super) struct Checkpointer {
     path: PathBuf,
 }
@@ -168,7 +152,7 @@ impl Checkpointer {
     }
 
     pub(super) fn store(&self, claims: Vec<ClaimInfoState>) -> Result<(), CheckpointError> {
-        Ok(write_atomically(&self.path, &encode(claims)?)?)
+        Ok(sys::replace_file(&self.path, &encode(claims)?)?)
     }
 
     /// Moves a file that cannot be read out of the way, keeping it for inspection.

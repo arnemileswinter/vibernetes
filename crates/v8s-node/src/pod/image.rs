@@ -369,7 +369,7 @@ impl<R: Runtime> ImageManager<R> {
             failures: Mutex::new(HashMap::new()),
             providers,
             pulled: Arc::new(PulledImages::new(
-                config.root_dir.join("image_manager"),
+                config.root_dir.clone(),
                 v8s_crypto::digest::sha256,
             )),
         }

@@ -13,7 +13,7 @@ use super::topology::{
     parse_cpu_list,
 };
 use super::{Refusal, metrics};
-use crate::dra::write_atomically;
+use crate::sys;
 
 /// The agent's own file, in its root. The kubelet's `cpu_manager_state` is another
 /// format and is neither read nor written.
@@ -254,7 +254,7 @@ impl CpuManager {
                 .collect(),
         };
         let bytes = serde_json::to_vec(&stored).map_err(|error| error.to_string())?;
-        write_atomically(&self.path, &bytes)
+        sys::replace_file(&self.path, &bytes)
             .map_err(|error| format!("writing {}: {error}", self.path.display()))
     }
 

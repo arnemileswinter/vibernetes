@@ -6,7 +6,7 @@
 //! agent neither loses a grant nor takes an ungranted change for granted.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use super::resources::PodCgroup;
 use super::runtime_pod::uid;
+use crate::sys;
 
 const STATE_FILE: &str = "allocated_pods_state";
 
@@ -144,17 +145,8 @@ impl Allocations {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Replaces the state file: written beside it, flushed to disk, renamed over it.
     fn persist(&self, state: &State) -> io::Result<()> {
-        let data = serde_json::to_vec(&state.pods)?;
-        let dir = self.file.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(dir)?;
-        let temporary = self.file.with_extension("tmp");
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, &self.file)?;
-        std::fs::File::open(dir)?.sync_all()
+        sys::replace_file(&self.file, &serde_json::to_vec(&state.pods)?)
     }
 
     fn change(&self, change: impl FnOnce(&mut State) -> bool) -> io::Result<()> {

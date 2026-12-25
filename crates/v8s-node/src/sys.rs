@@ -18,7 +18,8 @@ use rustix::mount::MountFlags;
 
 pub use self::place::remove_root;
 pub(crate) use self::place::{
-    Place, is_behind_link, note_roots, pin_inside, remove_directories, unmount_below_root,
+    Place, is_behind_link, note_roots, pin_inside, remove_directories, replace_file,
+    unmount_below_root,
 };
 
 /// A directory that is opened to read its entries.
@@ -389,6 +390,13 @@ pub(crate) fn open_beneath(root: &Path, sub_path: &Path, dir_mode: u32) -> io::R
 /// itself opened.
 pub(crate) fn pin(path: &Path) -> io::Result<OwnedFd> {
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(rustix::fs::open(path, flags, Mode::empty())?)
+}
+
+/// Opens the directory `path` leads to, also through a symbolic link in the last component:
+/// for paths that an administrator gives.
+pub(crate) fn pin_target(path: &Path) -> io::Result<OwnedFd> {
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
     Ok(rustix::fs::open(path, flags, Mode::empty())?)
 }
 

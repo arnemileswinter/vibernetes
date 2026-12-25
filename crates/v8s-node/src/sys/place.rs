@@ -354,6 +354,43 @@ impl Place {
         file.set_permissions(PermissionsExt::from_mode(mode.as_raw_mode()))
     }
 
+    /// Puts a file with this content here in the place of any other file or link, for the
+    /// agent's user alone. A crash leaves the old file or the new one.
+    pub(crate) fn replace(&self, content: &[u8]) -> io::Result<()> {
+        let (parent, name) = self.made_parent()?;
+        let mut staged = name.to_owned();
+        staged.push(".tmp");
+        // An earlier attempt may have left it, or somebody else made it a link.
+        vacate(&parent, &staged).map_err(|error| refused(self.path(), error))?;
+        let new = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        let opened =
+            rustix::fs::openat2(&parent, &staged, new, Mode::from_raw_mode(0o600), CONFINED)
+                .map_err(|error| refused(self.path(), error))?;
+        let mut file = std::fs::File::from(opened);
+        let written = file
+            .write_all(content)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| Ok(rustix::fs::renameat(&parent, &staged, &parent, name)?));
+        if written.is_err() {
+            let _ = vacate(&parent, &staged);
+        }
+        written?;
+        let listed = rustix::fs::openat(&parent, ".", LISTED, Mode::empty())?;
+        Ok(rustix::fs::fsync(listed)?)
+    }
+
+    /// Makes this a symbolic link to `target` in the place of any file or other link.
+    pub(crate) fn link_to(&self, target: &Path) -> io::Result<()> {
+        let (parent, name) = self.made_parent()?;
+        let current = rustix::fs::readlinkat(&parent, name, Vec::new());
+        if current.is_ok_and(|current| *os(&current) == *target) {
+            return Ok(());
+        }
+        vacate(&parent, name)
+            .and_then(|()| rustix::fs::symlinkat(target, &parent, name))
+            .map_err(|error| refused(self.path(), error))
+    }
+
     fn unlink(&self, flags: AtFlags) -> io::Result<()> {
         let (parent, name) = self.parent()?;
         rustix::fs::unlinkat(&parent, name, flags).map_err(|error| refused(self.path(), error))
@@ -437,6 +474,22 @@ impl Place {
         }
         rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR)
             .map_err(|error| refused(self.path(), error))
+    }
+}
+
+/// Replaces a file in a directory the agent is configured with, see [`Place::replace`].
+pub(crate) fn replace_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => Place::new(dir, name)?.replace(content),
+        _ => Err(invalid(path)),
+    }
+}
+
+/// Removes the file or link `name` in `dir`, if there is one.
+fn vacate(dir: &OwnedFd, name: &OsStr) -> rustix::io::Result<()> {
+    match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
+        Err(Errno::NOENT) => Ok(()),
+        gone => gone,
     }
 }
 

@@ -3,7 +3,6 @@
 //! in the pod's directory: a restarted agent maps the pod as before.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -11,6 +10,7 @@ use k8s_openapi::api::core::v1::Pod;
 use serde::{Deserialize, Serialize};
 
 use crate::cri::v1;
+use crate::sys::Place;
 
 /// The ids of one pod: 0 to 65535 inside it.
 const IDS_PER_POD: u32 = 65536;
@@ -78,6 +78,7 @@ struct State {
 }
 
 pub(crate) struct UserNamespaces {
+    root: PathBuf,
     pods_dir: PathBuf,
     /// How many pods can have a user namespace at a time.
     blocks: u32,
@@ -132,6 +133,7 @@ impl UserNamespaces {
     /// `max_pods` bounds how many ranges of host ids are handed out.
     pub(crate) fn new(root_dir: &Path, max_pods: u32) -> Self {
         Self {
+            root: root_dir.to_owned(),
             pods_dir: root_dir.join("pods"),
             blocks: max_pods.min(LAST_BLOCK),
             state: Mutex::new(State::default()),
@@ -183,27 +185,14 @@ impl UserNamespaces {
 
     fn write(&self, pod_uid: &str, block: u32) -> Result<(), UsernsError> {
         let path = self.record_path(pod_uid);
-        let io = |context: &'static str, path: &Path| {
-            let path = path.to_path_buf();
-            move |source| UsernsError::Io {
-                context,
+        serde_json::to_vec(&Record::of(block))
+            .map_err(std::io::Error::other)
+            .and_then(|data| Place::of(&self.root, &path)?.replace(&data))
+            .map_err(|source| UsernsError::Io {
+                context: "writing",
                 path,
                 source,
-            }
-        };
-        let dir = self.pods_dir.join(pod_uid);
-        std::fs::create_dir_all(&dir).map_err(io("creating", &dir))?;
-        let data = serde_json::to_vec(&Record::of(block))
-            .map_err(|error| io("encoding", &path)(std::io::Error::other(error)))?;
-        // Written beside and renamed: a record is whole or absent.
-        let beside = dir.join(format!("{RECORD}.tmp"));
-        std::fs::File::create(&beside)
-            .and_then(|mut file| {
-                file.write_all(&data)?;
-                file.sync_all()
             })
-            .map_err(io("writing", &beside))?;
-        std::fs::rename(&beside, &path).map_err(io("writing", &path))
     }
 
     /// The user namespace of the pod: the one recorded for it, or a new one over host ids

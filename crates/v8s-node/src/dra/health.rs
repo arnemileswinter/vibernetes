@@ -7,8 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use super::checkpoint::write_atomically;
-use crate::Clock;
+use crate::{Clock, sys};
 
 pub(super) const FILE: &str = "dra_health_state";
 const DEFAULT_TIMEOUT_SECONDS: i64 = 30;
@@ -101,7 +100,7 @@ impl HealthCache {
     fn save(&self, drivers: &Drivers) {
         let saved = serde_json::to_vec(drivers)
             .map_err(std::io::Error::from)
-            .and_then(|bytes| write_atomically(&self.file, &bytes));
+            .and_then(|bytes| sys::replace_file(&self.file, &bytes));
         if let Err(error) = saved {
             tracing::warn!(%error, "saving device health failed; a restart may lose it");
         }

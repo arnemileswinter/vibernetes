@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::dra::write_atomically;
+use super::DIRECTORY;
+use crate::sys::Place;
 
 /// The agent's own file, in the device plugin directory. The kubelet's
 /// `kubelet_internal_checkpoint` is another format and is neither read nor written.
@@ -73,13 +74,16 @@ pub(super) enum CheckpointError {
 }
 
 pub(super) struct Checkpointer {
+    root: PathBuf,
     path: PathBuf,
 }
 
 impl Checkpointer {
-    pub(super) fn new(dir: &Path) -> Self {
+    /// The checkpoint of an agent that keeps its state below `root`.
+    pub(super) fn new(root: &Path) -> Self {
         Self {
-            path: dir.join(FILE),
+            root: root.to_owned(),
+            path: root.join(DIRECTORY).join(FILE),
         }
     }
 
@@ -107,7 +111,8 @@ impl Checkpointer {
     pub(super) fn store(&self, content: &Content) -> Result<(), CheckpointError> {
         let bytes = serde_json::to_vec(content)
             .map_err(|error| CheckpointError::Write(self.path.clone(), io::Error::other(error)))?;
-        write_atomically(&self.path, &bytes)
+        Place::of(&self.root, &self.path)
+            .and_then(|place| place.replace(&bytes))
             .map_err(|error| CheckpointError::Write(self.path.clone(), error))
     }
 }

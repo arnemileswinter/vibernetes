@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+use crate::sys::Place;
+
 pub(super) const FILE: &str = "vol_data.json";
 
 pub(super) const SPEC_NAME: &str = "specVolID";
@@ -22,10 +24,11 @@ pub(super) const EPHEMERAL: &str = "Ephemeral";
 
 pub(super) type VolData = BTreeMap<String, String>;
 
-pub(super) fn save(dir: &Path, data: &VolData) -> io::Result<()> {
+/// Records the volume in `dir`, which is below `root`, the agent's directory.
+pub(super) fn save(root: &Path, dir: &Path, data: &VolData) -> io::Result<()> {
     let mut encoded = serde_json::to_vec(data)?;
     encoded.push(b'\n');
-    std::fs::write(dir.join(FILE), encoded)
+    Place::of(root, &dir.join(FILE))?.replace(&encoded)
 }
 
 /// The record in `dir`, or `None` when there is none.

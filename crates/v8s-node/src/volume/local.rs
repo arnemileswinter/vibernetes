@@ -40,7 +40,7 @@ pub(super) fn set_up(
             "has mount options, which a directory used in place cannot take",
         ));
     }
-    let dir = sys::pin(Path::new(path)).map_err(io_error("opening the volume"))?;
+    let dir = sys::pin_target(Path::new(path)).map_err(io_error("opening the volume"))?;
     give_to_group(&dir, security)
 }
 
@@ -100,6 +100,39 @@ mod tests {
             .unwrap();
         }
         assert!(set_up(path, false, &[], Some(&own_group)).is_ok());
+
+        // The directory has the group and not the link to it.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(set_up(link.to_str().unwrap(), false, &[], Some(&own_group)).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_directory_behind_a_link_is_given_to_the_group() {
+        // Any group will do where the agent may give files away.
+        if !sys::is_root() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("v8s-node-local-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("disk")).unwrap();
+        std::fs::write(dir.join("disk/file"), b"").unwrap();
+        std::os::unix::fs::symlink("disk", dir.join("volume")).unwrap();
+        let group = PodSecurityContext {
+            fs_group: Some(4242),
+            ..PodSecurityContext::default()
+        };
+        let path = dir.join("volume");
+        set_up(path.to_str().unwrap(), false, &[], Some(&group)).unwrap();
+        for given in ["disk", "disk/file"] {
+            let metadata = std::fs::symlink_metadata(dir.join(given)).unwrap();
+            assert_eq!(
+                std::os::unix::fs::MetadataExt::gid(&metadata),
+                4242,
+                "{given}"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

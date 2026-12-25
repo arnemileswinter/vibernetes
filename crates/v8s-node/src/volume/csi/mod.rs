@@ -987,7 +987,7 @@ impl Csi {
             create_dirs(&paths.staging)?;
             if staged || setup.block {
                 create_dirs(&paths.staging_data)?;
-                vol_data::save(&paths.staging_data, &record)
+                vol_data::save(&self.root, &paths.staging_data, &record)
                     .map_err(io_error("saving the volume's record"))?;
             }
             if staged {
@@ -1029,7 +1029,8 @@ impl Csi {
             create_dirs(parent)?;
         }
         if let Some(data_dir) = &paths.target_data {
-            vol_data::save(data_dir, &record).map_err(io_error("saving the volume's record"))?;
+            vol_data::save(&self.root, data_dir, &record)
+                .map_err(io_error("saving the volume's record"))?;
         }
         let request = v1::NodePublishVolumeRequest {
             volume_id: setup.volume_handle.clone(),
@@ -1138,11 +1139,8 @@ impl Csi {
             if let Some(parent) = link.parent() {
                 create_dirs(parent)?;
             }
-            if std::fs::read_link(&link).is_ok_and(|current| current == device) {
-                continue;
-            }
-            let _ = std::fs::remove_file(&link);
-            std::os::unix::fs::symlink(device, &link)
+            Place::of(&self.root, &link)
+                .and_then(|place| place.link_to(device))
                 .map_err(io_error(format!("linking {}", link.display())))?;
         }
         Ok(())

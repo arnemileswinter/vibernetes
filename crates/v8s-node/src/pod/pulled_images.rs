@@ -150,6 +150,7 @@ pub(crate) enum Verdict {
 /// The records, each in a file of its own below the agent's directory so that they
 /// outlive the agent.
 pub(crate) struct PulledImages {
+    root: PathBuf,
     dir: PathBuf,
     digest: fn(&[u8]) -> [u8; 32],
     /// Records read or written since the start, by image reference; one per image of
@@ -158,10 +159,11 @@ pub(crate) struct PulledImages {
 }
 
 impl PulledImages {
-    /// Keeps the records in `dir`, in file names made with `digest`.
-    pub(crate) fn new(dir: PathBuf, digest: fn(&[u8]) -> [u8; 32]) -> Self {
+    /// Keeps the records below `root`, in file names made with `digest`.
+    pub(crate) fn new(root: PathBuf, digest: fn(&[u8]) -> [u8; 32]) -> Self {
         Self {
-            dir,
+            dir: root.join("image_manager"),
+            root,
             digest,
             records: Mutex::new(HashMap::new()),
         }
@@ -173,13 +175,8 @@ impl PulledImages {
         self.dir.join(kind).join(name)
     }
 
-    fn write(path: &Path, content: &[u8]) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let staged = path.with_extension("tmp");
-        std::fs::write(&staged, content)?;
-        std::fs::rename(&staged, path)
+    fn write(&self, path: &Path, content: &[u8]) -> io::Result<()> {
+        Place::of(&self.root, path)?.replace(content)
     }
 
     fn record(&self, image_ref: &str) -> Option<Record> {
@@ -199,7 +196,7 @@ impl PulledImages {
         let path = self.file("pulled", &record.image_ref);
         let written = serde_json::to_vec(&record)
             .map_err(io::Error::other)
-            .and_then(|content| Self::write(&path, &content));
+            .and_then(|content| self.write(&path, &content));
         if let Err(error) = written {
             tracing::warn!(image = %record.image_ref, %error, "image pull record not written");
         }
@@ -255,7 +252,7 @@ impl PulledImages {
     /// Notes that a pull of `image` starts. Until it has ended one way or the other the
     /// image counts as pulled by the node, also across a restart of the agent.
     pub(crate) fn begin(&self, image: &str) {
-        if let Err(error) = Self::write(&self.file("pulling", image), image.as_bytes()) {
+        if let Err(error) = self.write(&self.file("pulling", image), image.as_bytes()) {
             tracing::warn!(image, %error, "image pull intent not written");
         }
     }
@@ -471,7 +468,12 @@ mod tests {
             again.verdict("r.io/b:1", "sha256:b", "r.io/b"),
             Verdict::Open
         );
-        assert_eq!(std::fs::read_dir(dir.join("pulled")).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_dir(dir.join("image_manager/pulled"))
+                .unwrap()
+                .count(),
+            0
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

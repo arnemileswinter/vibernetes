@@ -293,7 +293,7 @@ impl DeviceManager {
     /// they register again.
     pub(crate) fn new(root: &Path) -> Arc<Self> {
         let dir = root.join(DIRECTORY);
-        let checkpointer = Checkpointer::new(&dir);
+        let checkpointer = Checkpointer::new(root);
         let content = checkpointer.load().unwrap_or_else(|error| {
             tracing::error!(%error, "unusable device checkpoint set aside, starting without allocations");
             checkpointer.set_aside();

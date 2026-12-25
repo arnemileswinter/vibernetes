@@ -133,12 +133,10 @@ impl Record {
 
     /// Replaces the record as a whole: half of one would keep the disk from ever being
     /// given back.
-    fn save(&self, dir: &Path) -> Result<(), SanError> {
-        let new = dir.join("disk.json.new");
+    fn save(&self, root: &Path, dir: &Path) -> Result<(), SanError> {
         serde_json::to_vec(self)
             .map_err(Into::into)
-            .and_then(|encoded| std::fs::write(&new, encoded))
-            .and_then(|()| std::fs::rename(&new, dir.join(RECORD)))
+            .and_then(|encoded| Place::of(root, &dir.join(RECORD))?.replace(&encoded))
             .map_err(io_error("writing the record of the disk"))
     }
 }
@@ -326,9 +324,9 @@ impl San {
             .join(wanted.volume);
         // Without a directory the pod would not be torn down, and the disk with it.
         create_dirs(&volumes)?;
-        create_dirs(&dir.join(PODS))?;
-        record.save(&dir)?;
-        std::fs::write(dir.join(PODS).join(pod_uid), b"")
+        record.save(&self.root, &dir)?;
+        Place::of(&self.root, &dir.join(PODS).join(pod_uid))
+            .and_then(|user| user.replace(b""))
             .map_err(io_error("noting the pod that uses the disk"))?;
 
         let slot = self.slot(dir);

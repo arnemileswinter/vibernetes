@@ -6,6 +6,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 
 use tracing::warn;
+use v8s_crypto::secret;
 
 use crate::Error;
 
@@ -57,7 +58,8 @@ fn keys(dir: &Path) -> Vec<std::path::PathBuf> {
     found
 }
 
-/// Refuses key material that group or others can reach: whoever could read it may have.
+/// Refuses key material that group or others can reach, because whoever could read it may
+/// have, and key material of another user, who can always read it.
 ///
 /// # Errors
 /// Naming the first such file and what to do about it.
@@ -73,6 +75,7 @@ pub fn keys_are_private(dir: &Path) -> Result<(), Error> {
             )
             .into());
         }
+        secret::check_file(&path)?;
     }
     Ok(())
 }

@@ -411,7 +411,11 @@ impl AuthorizationConfig {
             let reloaded = reload(self.file.content(), &self.required);
             self.waiting = matches!(
                 reloaded,
-                Err(ConfigError::Read { .. } | ConfigError::Absent(_) | ConfigError::Setup { .. })
+                Err(ConfigError::Read { .. }
+                    | ConfigError::Writable(_)
+                    | ConfigError::Secret(_)
+                    | ConfigError::Absent(_)
+                    | ConfigError::Setup { .. })
             );
             match reloaded {
                 Ok(links) => {

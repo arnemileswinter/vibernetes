@@ -120,7 +120,7 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
     // What the server keeps next to its store before it becomes a member.
     std::fs::create_dir_all(one.0.join("pki")).unwrap();
     std::fs::write(one.0.join("pki/ca.crt"), b"the cluster's authority").unwrap();
-    std::fs::write(one.0.join("sealing.key"), [7; 32]).unwrap();
+    write_private(&one.0.join("sealing.key"), &[7; 32]).unwrap();
 
     let first = settings(&one.0, Mode::Init);
     let leader = start(&first).await;
@@ -314,7 +314,7 @@ async fn servers_declared_with_one_standing_token_let_each_other_in() {
     );
     std::fs::create_dir_all(one.0.join("pki")).unwrap();
     std::fs::write(one.0.join("pki/ca.crt"), b"the cluster's authority").unwrap();
-    std::fs::write(one.0.join("sealing.key"), [7; 32]).unwrap();
+    write_private(&one.0.join("sealing.key"), &[7; 32]).unwrap();
     let held = Dir::new("standing-token");
     let token = held.0.join("token");
     let put_token = |text: &str| {
@@ -394,7 +394,7 @@ async fn a_server_that_was_given_the_authority_joins_no_other_cluster() {
         file
     });
     assert!(supplied::install(&one.0.join("pki"), &own, now).unwrap());
-    std::fs::write(one.0.join("sealing.key"), [7; 32]).unwrap();
+    write_private(&one.0.join("sealing.key"), &[7; 32]).unwrap();
     let token = one.0.join("token");
     let standing = member::standing::generate().unwrap();
     write_private(&token, standing.as_bytes()).unwrap();
@@ -432,7 +432,7 @@ async fn tokens_a_removed_server_made_let_nobody_in() {
         Dir::new("minted-three"),
     );
     std::fs::create_dir_all(one.0.join("pki")).unwrap();
-    std::fs::write(one.0.join("sealing.key"), [7; 32]).unwrap();
+    write_private(&one.0.join("sealing.key"), &[7; 32]).unwrap();
     let first = settings(&one.0, Mode::Init);
     let founder = start(&first).await;
     founder.settled().await;
@@ -518,7 +518,7 @@ async fn tokens_a_removed_server_made_let_nobody_in() {
 async fn a_server_that_was_let_in_joins_only_while_the_record_of_it_stands() {
     let (one, two) = (Dir::new("record-one"), Dir::new("record-two"));
     std::fs::create_dir_all(one.0.join("pki")).unwrap();
-    std::fs::write(one.0.join("sealing.key"), [7; 32]).unwrap();
+    write_private(&one.0.join("sealing.key"), &[7; 32]).unwrap();
     let first = settings(&one.0, Mode::Init);
     let founder = start(&first).await;
     founder.settled().await;
@@ -571,7 +571,7 @@ async fn a_server_that_was_let_in_joins_only_while_the_record_of_it_stands() {
 async fn a_server_whose_hour_is_over_is_let_in_again_with_a_new_token() {
     let (one, two) = (Dir::new("hour-one"), Dir::new("hour-two"));
     std::fs::create_dir_all(one.0.join("pki")).unwrap();
-    std::fs::write(one.0.join("sealing.key"), [7; 32]).unwrap();
+    write_private(&one.0.join("sealing.key"), &[7; 32]).unwrap();
     let first = settings(&one.0, Mode::Init);
     let founder = start(&first).await;
     founder.settled().await;

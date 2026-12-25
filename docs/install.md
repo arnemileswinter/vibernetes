@@ -309,7 +309,7 @@ vibernetes server --data-dir=/var/lib/vibernetes --node-ip=192.0.2.10
 `--data-dir` defaults to `/var/lib/vibernetes` on every command. The server
 creates the directory with mode 0700 and closes one that is open to others. It
 does not start when `sealing.key`, a `pki/*.key` or a `peer/*.key` is accessible
-to group or others, and names the file. It makes `sealing.key` where there is no
+to group or others or belongs to another user, and names the file. It makes `sealing.key` where there is no
 store yet; a directory with a `store.redb` and without the key is refused.
 
 ### Node address
@@ -453,6 +453,12 @@ jwt:
   or client certificate. `insecure-skip-tls-verify`, `proxy-url`, `exec`,
   basic authentication, impersonation (`as` and what goes with it) and fields
   that are not known are refused.
+- A kubeconfig of a webhook, also of an admission plugin, and the key and token
+  files it names are secret: mode 0600 or 0400, of root or of the user the
+  server runs as, and not in the Nix store. The authentication and the
+  authorization file and the certificates they name may be read by all; the
+  server refuses one that group or others can write. For a link, as secret
+  managers make them, the file it leads to counts.
 - What tokens and webhooks can and cannot grant is in
   [security.md](security.md#users-and-permissions-from-other-systems).
 
@@ -721,7 +727,9 @@ Notes:
   found out while the node runs: the agent asks the cluster who each is (a
   SelfSubjectReview, again every 5 s until it answers) and exits with the same
   message then. It does not wait for that answer to run its pods, so a node
-  starts while the API server is down.
+  starts while the API server is down. Both files, and the key and token files
+  they name, are secret: mode 0600 or 0400, of root or of the user the agent
+  runs as.
 
 ### Machines declared before the cluster exists
 

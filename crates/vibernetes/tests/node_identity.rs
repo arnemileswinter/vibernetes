@@ -30,7 +30,7 @@ impl Dir {
     /// A data directory with the key a server has before its store.
     fn with_key(name: &str) -> Self {
         let dir = Self::new(name);
-        std::fs::write(dir.0.join("sealing.key"), [7; 32]).unwrap();
+        write_private(&dir.0.join("sealing.key"), &[7; 32]).unwrap();
         dir
     }
 }

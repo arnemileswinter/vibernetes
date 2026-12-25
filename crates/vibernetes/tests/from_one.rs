@@ -26,7 +26,7 @@ impl Dir {
     /// With the keys a server has before it is a member of anything.
     fn with_keys(name: &str) -> Self {
         let dir = Self::new(name);
-        std::fs::write(dir.0.join("sealing.key"), [7; 32]).unwrap();
+        write_private(&dir.0.join("sealing.key"), &[7; 32]).unwrap();
         std::fs::create_dir_all(dir.0.join("pki")).unwrap();
         std::fs::write(dir.0.join("pki/ca.crt"), b"the cluster's authority").unwrap();
         dir

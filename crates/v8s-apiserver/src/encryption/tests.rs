@@ -249,7 +249,7 @@ impl File {
     }
 
     fn write(&self, text: &str) {
-        std::fs::write(&self.0, text).unwrap();
+        crate::pki::write_private(&self.0, text.as_bytes()).unwrap();
     }
 }
 
@@ -376,8 +376,17 @@ async fn a_changed_file_is_taken_up_only_if_everything_opens() {
     store.commit(vec![put(SECRET, "hunter2")]).await.unwrap();
     assert_eq!(id(), "aescbc:b");
 
-    // Now the former key can go.
+    // Now the former key can go. The file has to stay the owner's alone.
     write(&[("secrets", &[AES_B])]);
+    let set_mode = |mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(&file.0, mode).unwrap();
+    };
+    set_mode(0o640);
+    let refused = Encryption::load(&file.0, own()).err().unwrap().to_string();
+    assert!(refused.contains("chmod 600"), "{refused}");
+    assert!(encryption.reload(&store).await.is_err());
+    set_mode(0o400);
     assert!(encryption.reload(&store).await.unwrap());
     store.shutdown().await;
 }

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tracing::{info, warn};
 use v8s_crypto::seal::{self, Keyring, Sealed, SealingKey};
+use v8s_crypto::secret::{self, SecretFileError};
 use v8s_crypto::{ct, digest};
 use v8s_store::{Range, SealError, Sealer, Store, TxnError};
 
@@ -41,11 +42,8 @@ const DEFINITIONS: &str = "/apiextensions.k8s.io/customresourcedefinitions/";
 
 #[derive(Debug, thiserror::Error)]
 pub enum EncryptionError {
-    #[error("encryption provider configuration {path}: {source}")]
-    Read {
-        path: PathBuf,
-        source: std::io::Error,
-    },
+    #[error("encryption provider configuration {0}")]
+    Read(#[from] SecretFileError),
     #[error("encryption provider configuration {path}: {source}")]
     Config { path: PathBuf, source: ConfigError },
     #[error("key {name:?} of provider {kind}: {source}")]
@@ -571,10 +569,7 @@ impl Encryption {
 }
 
 fn read(path: &Path) -> Result<(Vec<u8>, [u8; 32]), EncryptionError> {
-    let text = std::fs::read(path).map_err(|source| EncryptionError::Read {
-        path: path.to_owned(),
-        source,
-    })?;
+    let text = secret::read_file(path)?;
     let digest = digest::sha256(&text);
     Ok((text, digest))
 }

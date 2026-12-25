@@ -1,7 +1,9 @@
 //! Configuration files in the format of an `apiserver.config.k8s.io` kind: decoded
 //! strictly, and watched for new content.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,6 +12,7 @@ use serde_json::Value;
 use thiserror::Error;
 use v8s_api::patch::yaml;
 use v8s_api::status::field::ErrorList;
+use v8s_crypto::secret::{self, SecretFileError};
 
 const API_VERSION: &str = "apiserver.config.k8s.io/v1";
 
@@ -20,6 +23,13 @@ const POLL_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 20 } else 
 pub enum ConfigError {
     #[error("failed to read {}: {source}", .path.display())]
     Read { path: PathBuf, source: io::Error },
+    #[error(
+        "{path}: group or others can change it, and with it who may do what: chmod go-w {path}",
+        path = .0.display()
+    )]
+    Writable(PathBuf),
+    #[error(transparent)]
+    Secret(#[from] SecretFileError),
     #[error("the configuration file is empty")]
     Empty,
     #[error("{0}")]
@@ -42,11 +52,25 @@ impl ConfigError {
     }
 }
 
+/// Reads a file that holds no secret, which others may read and only its owner may change.
+/// What is judged is the file a link leads to.
 pub(crate) fn read(path: &Path) -> Result<Vec<u8>, ConfigError> {
-    std::fs::read(path).map_err(|source| ConfigError::Read {
+    let failed = |source| ConfigError::Read {
         path: path.to_owned(),
         source,
-    })
+    };
+    let mut file = File::open(path).map_err(failed)?;
+    if file.metadata().map_err(failed)?.mode() & 0o022 != 0 {
+        return Err(ConfigError::Writable(path.to_owned()));
+    }
+    let mut content = Vec::new();
+    file.read_to_end(&mut content).map_err(failed)?;
+    Ok(content)
+}
+
+/// Reads a file that holds a secret.
+pub(crate) fn read_secret(path: &Path) -> Result<Vec<u8>, ConfigError> {
+    Ok(secret::read_file(path)?)
 }
 
 /// Decodes a document of `kind`. Keys the kind does not have and keys given twice are
@@ -136,6 +160,32 @@ mod tests {
 
     fn sample(text: &str) -> Result<Sample, String> {
         decode(text.as_bytes(), "Sample").map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_configuration_others_can_change_is_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let path = crate::remote::testing::temporary("a");
+        let link = path.with_extension("link");
+        symlink(&path, &link).unwrap();
+        for (mode, public, secret) in [
+            (0o600, true, true),
+            (0o444, true, false),
+            (0o644, true, false),
+            (0o664, false, false),
+            (0o646, false, false),
+        ] {
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+            for name in [&path, &link] {
+                assert_eq!(read(name).is_ok(), public, "{mode:o}");
+                assert_eq!(read_secret(name).is_ok(), secret, "{mode:o}");
+            }
+        }
+        let refused = read(&path).unwrap_err().to_string();
+        assert!(refused.contains("chmod go-w"), "{refused}");
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

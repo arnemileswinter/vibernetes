@@ -32,8 +32,8 @@ use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
 use v8s_apiserver::openapi::OpenApi;
 use v8s_apiserver::pki::retired::{Retired, of_authority};
 use v8s_apiserver::pki::{
-    FRONT_PROXY_CLIENT, Pki, PkiConfig, pem_encode, private_key_pem, published, replace, supplied,
-    write_private,
+    FRONT_PROXY_CLIENT, Pki, PkiConfig, pem_encode, private_key_pem, published, read_private,
+    replace, supplied, write_private,
 };
 use v8s_apiserver::registry::node_identity::ServerNode;
 use v8s_apiserver::registry::strategy::admissionregistration::set_expression_check;
@@ -639,9 +639,9 @@ fn listed(ranges: &[Cidr]) -> String {
 /// one opens nothing that is stored, and would hide that the right one is gone.
 fn sealing_key(dir: &Path) -> Result<SealingKey, Error> {
     let path = &dir.join("sealing.key");
-    let secret = match std::fs::read(path) {
-        Ok(secret) => secret,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let secret = match read_private(path)? {
+        Some(secret) => secret,
+        None => {
             let store = dir.join("store.redb");
             if store.try_exists()? {
                 return Err(exit::unusable(format!(
@@ -655,7 +655,6 @@ fn sealing_key(dir: &Path) -> Result<SealingKey, Error> {
             write_private(path, &secret)?;
             secret.to_vec()
         }
-        Err(error) => return Err(format!("{}: {error}", path.display()).into()),
     };
     Ok(SealingKey::new("1", Aead::XChaCha20Poly1305, &secret)?)
 }

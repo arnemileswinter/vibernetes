@@ -266,7 +266,7 @@ async fn a_reload_waits_for_the_kubeconfig_it_names() {
     std::fs::write(&path, document(&json!([hook, rbac]))).unwrap();
     let early = tokio::time::timeout(Duration::from_millis(500), config.changed()).await;
     assert!(early.is_err());
-    std::fs::write(&kubeconfig, content).unwrap();
+    crate::pki::write_private(&kubeconfig, &content).unwrap();
     let links = tokio::time::timeout(Duration::from_secs(30), config.changed()).await;
     assert_eq!(kinds(&links.unwrap()), ["Webhook", "RBAC"]);
 }

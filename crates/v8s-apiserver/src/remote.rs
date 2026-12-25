@@ -12,6 +12,7 @@ use http_body_util::{BodyExt, Limited};
 use rustls::ClientConfig;
 use thiserror::Error;
 use tokio::sync::Semaphore;
+use v8s_crypto::secret::{self, SecretFileError};
 
 use crate::egress::{Client, EgressError, Outside, ResolveError, lookup_host};
 use crate::serve::{empty, full};
@@ -63,6 +64,8 @@ pub(crate) enum CallError {
     Status { status: StatusCode, delay: bool },
     #[error("{}: {reason}", .path.display())]
     Token { path: PathBuf, reason: String },
+    #[error(transparent)]
+    Secret(#[from] SecretFileError),
     #[error("the request cannot be built")]
     Request,
     /// Says nothing about the server: it was not called.
@@ -156,7 +159,8 @@ impl Remote {
                     path: path.clone(),
                     reason,
                 };
-                let token = std::fs::read_to_string(path).map_err(|e| failed(e.to_string()))?;
+                let token = String::from_utf8(secret::read_file(path)?)
+                    .map_err(|_| failed(NotAToken.to_string()))?;
                 bearer(&token).map(Some).map_err(|e| failed(e.to_string()))
             }
         }
@@ -468,7 +472,7 @@ pub(crate) mod testing {
     pub(crate) fn temporary(content: &str) -> PathBuf {
         let name = format!("v8s-{}", v8s_crypto::random::uuid().unwrap());
         let path = std::env::temp_dir().join(name);
-        std::fs::write(&path, content).unwrap();
+        crate::pki::write_private(&path, content.as_bytes()).unwrap();
         path
     }
 }

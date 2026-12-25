@@ -29,7 +29,7 @@ use v8s_crypto::cert::TrustBundle;
 
 use crate::config::{
     Config, Credentials, Error, Server, Servers, WarningHook, certificates_from_pem,
-    private_key_from_pem, read, read_token,
+    private_key_from_pem, read, read_secret, read_token,
 };
 use crate::connection::{Sender, backoff, dial_any, jitter};
 use crate::request::{self, Target};
@@ -392,7 +392,7 @@ impl Inner {
                 // Taken first: a change between here and the reads is then seen later.
                 let stamp = stamp(certificate, key);
                 let chain = certificates_from_pem(&read(certificate)?, certificate)?;
-                let key = private_key_from_pem(&read(key)?, key)?;
+                let key = private_key_from_pem(&read_secret(key)?, key)?;
                 (
                     v8s_crypto::tls::client_config(trust, Some((chain, &key)))?,
                     Some(stamp),

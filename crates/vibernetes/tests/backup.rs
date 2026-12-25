@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use v8s_apiserver::pki::retired::{self, Retired};
+use v8s_apiserver::pki::write_private;
 use v8s_store::{Config, Dump, Expect, Op, Range, Redb, Store};
 use vibernetes::backup;
 use vibernetes::declared;
@@ -19,7 +20,7 @@ impl Dir {
         let dir = std::env::temp_dir().join(format!("v8s-backup-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("sealing.key"), [7; 32]).unwrap();
+        write_private(&dir.join("sealing.key"), &[7; 32]).unwrap();
         Self(dir)
     }
 }
@@ -157,7 +158,7 @@ async fn a_restored_store_holds_every_key_at_its_revisions() {
     assert!(backup::restore(&empty.0, &cut, &target).await.is_err());
     // Whoever does not hold the cluster's sealing key cannot make a file that
     // is taken, and a file of another cluster is not taken either.
-    std::fs::write(empty.0.join("sealing.key"), [8; 32]).unwrap();
+    write_private(&empty.0.join("sealing.key"), &[8; 32]).unwrap();
     assert!(backup::restore(&empty.0, &file, &target).await.is_err());
     assert!(target.dump().await.unwrap().entries.is_empty());
     target.shutdown().await;

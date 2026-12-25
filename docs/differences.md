@@ -41,6 +41,11 @@ meets that is not as in a kubeadm cluster:
     serves everything else and fails the reads of that value. A changed file
     is not taken up if it leaves a stored value unreadable.
   - Two keys of one name and one provider must be the same key.
+- A file with a secret (the EncryptionConfiguration, kubeconfigs with the key
+  and token files they name) is refused if group or others can reach it, if it
+  belongs to another user or if it is in the Nix store, and an authentication or
+  authorization configuration if group or others can write it; upstream reads
+  them whatever their mode.
 
 ## APIs served
 

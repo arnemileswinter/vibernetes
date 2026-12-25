@@ -14,6 +14,7 @@ use v8s_crypto::cert::TrustBundle;
 
 use crate::config::{
     Config, Credentials, Error, Server, Token, certificates_from_pem, private_key_from_pem, read,
+    read_secret,
 };
 
 fn parse_document(text: &str) -> Result<Value, Error> {
@@ -96,6 +97,7 @@ fn material(
     data: Option<&str>,
     file: Option<&str>,
     dir: &Path,
+    read: fn(&Path) -> Result<Vec<u8>, Error>,
 ) -> Result<Option<(Vec<u8>, PathBuf)>, Error> {
     match (data, file) {
         (Some(data), _) => Ok(Some((
@@ -152,12 +154,14 @@ fn credentials(user: User, dir: &Path) -> Result<Credentials, Error> {
             user.client_certificate_data.as_deref(),
             user.client_certificate.as_deref(),
             dir,
+            read,
         )?;
         let key = material(
             "client-key",
             user.client_key_data.as_deref(),
             user.client_key.as_deref(),
             dir,
+            read_secret,
         )?;
         if let (Some((certificate, certificate_origin)), Some((key, key_origin))) =
             (certificate, key)
@@ -241,6 +245,7 @@ fn config(text: &str, dir: &Path, context: Option<&str>) -> Result<Config, Error
         cluster.certificate_authority_data.as_deref(),
         cluster.certificate_authority.as_deref(),
         dir,
+        read,
     )?
     .ok_or_else(|| Error::Kubeconfig("the cluster names no certificate authority".to_owned()))?;
     let credentials = credentials(user, dir)?;
@@ -269,7 +274,7 @@ pub fn load_users(path: &Path) -> Result<Users, Error> {
 
 /// The text of a file and the directory its relative paths start from.
 fn open(path: &Path) -> Result<(String, &Path), Error> {
-    let text = String::from_utf8(read(path)?).map_err(|_| Error::Invalid {
+    let text = String::from_utf8(read_secret(path)?).map_err(|_| Error::Invalid {
         path: path.into(),
         reason: "not text".to_owned(),
     })?;

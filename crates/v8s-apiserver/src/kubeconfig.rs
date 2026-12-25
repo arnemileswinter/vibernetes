@@ -13,8 +13,9 @@ use serde_json::Value;
 use v8s_api::patch::yaml;
 use v8s_crypto::cert::TrustBundle;
 use v8s_crypto::key::PrivateKey;
+use v8s_crypto::secret::{self, SecretFileError};
 
-use crate::config_file::{ConfigError, read};
+use crate::config_file::{ConfigError, read, read_secret};
 use crate::remote::{Bearer, Remote, bearer};
 
 /// What any client may have noted here, and what means nothing for a webhook.
@@ -115,6 +116,7 @@ fn material(
     data: Option<&str>,
     file: Option<&str>,
     directory: &Path,
+    read: fn(&Path) -> Result<Vec<u8>, ConfigError>,
 ) -> Result<Option<Vec<u8>>, String> {
     match (data, file) {
         (Some(data), _) => STANDARD
@@ -191,6 +193,7 @@ fn remote(text: &[u8], directory: &Path) -> Result<Remote, String> {
         cluster.certificate_authority_data.as_deref(),
         cluster.certificate_authority.as_deref(),
         directory,
+        read,
     )?;
     let trust = match authority {
         Some(pem) => TrustBundle::new(certificates("certificate-authority", &pem)?),
@@ -202,12 +205,14 @@ fn remote(text: &[u8], directory: &Path) -> Result<Remote, String> {
         user.client_certificate_data.as_deref(),
         user.client_certificate.as_deref(),
         directory,
+        read,
     )?;
     let key = material(
         "client-key",
         user.client_key_data.as_deref(),
         user.client_key.as_deref(),
         directory,
+        read_secret,
     )?;
     let identity = match (chain, key) {
         (None, None) => None,
@@ -229,7 +234,14 @@ fn remote(text: &[u8], directory: &Path) -> Result<Remote, String> {
         (Some(token), _) => Some(Bearer::Token(
             bearer(&token).map_err(|e| format!("token {e}"))?,
         )),
-        (None, Some(file)) => Some(Bearer::File(directory.join(file))),
+        (None, Some(file)) => {
+            let file = directory.join(file);
+            // One that is not there yet may come; one that others can read stays wrong.
+            match secret::check_file(&file) {
+                Ok(()) | Err(SecretFileError::Io { .. }) => Some(Bearer::File(file)),
+                Err(error) => return Err(error.to_string()),
+            }
+        }
         (None, None) => None,
     };
     let remote = Remote::new(&cluster.server, tls, cluster.tls_server_name.as_deref())?;
@@ -238,7 +250,7 @@ fn remote(text: &[u8], directory: &Path) -> Result<Remote, String> {
 
 /// The server the file's current context names.
 pub(crate) fn load(path: &Path) -> Result<Remote, ConfigError> {
-    let text = read(path)?;
+    let text = read_secret(path)?;
     let directory = path.parent().map_or_else(PathBuf::new, Path::to_owned);
     remote(&text, &directory).map_err(|reason| ConfigError::Setup {
         what: format!("kubeconfig {}", path.display()),
@@ -288,6 +300,27 @@ mod tests {
         assert!(error.contains("go together"), "{error}");
         let error = load(&cluster, &json!({"token": "sec\nret"})).err().unwrap();
         assert!(!error.contains("sec"), "{error}");
+    }
+
+    #[test]
+    fn secrets_in_files_are_their_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cluster = json!({
+            "server": "https://hook.example",
+            "certificate-authority-data": authority(),
+        });
+        let token = crate::remote::testing::temporary("secret");
+        let user = json!({"tokenFile": token.to_str().unwrap()});
+        assert!(load(&cluster, &user).is_ok());
+        assert!(load(&cluster, &json!({"tokenFile": "not-there-yet"})).is_ok());
+        std::fs::set_permissions(&token, PermissionsExt::from_mode(0o644)).unwrap();
+        let error = load(&cluster, &user).err().unwrap();
+        assert!(error.contains("chmod 600"), "{error}");
+        // The same for the kubeconfig as a whole.
+        let error = super::load(&token).err().unwrap().to_string();
+        assert!(error.contains("chmod 600"), "{error}");
+        std::fs::remove_file(token).unwrap();
     }
 
     #[test]

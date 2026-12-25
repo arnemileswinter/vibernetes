@@ -25,6 +25,7 @@ use v8s_consensus::{
 };
 use v8s_crypto::alg::Aead;
 use v8s_crypto::seal::{Keyring, SealingKey};
+use v8s_crypto::secret;
 use v8s_store::{Config, Redb, Store};
 
 use crate::declared;
@@ -45,7 +46,7 @@ const MAX_SEAL: u64 = 4096;
 /// The key of the cluster whose data directory `dir` is.
 fn keyring(dir: &Path) -> Result<Keyring, Error> {
     let path = dir.join(SEALING_KEY);
-    let secret = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let secret = secret::read_file(&path)?;
     let key = SealingKey::new("1", Aead::XChaCha20Poly1305, &secret)?;
     Ok(Keyring::new(key))
 }
@@ -255,7 +256,7 @@ const PASSING: &str = "rekeying";
 const KEY: &str = "1";
 
 fn sealing_key(path: &Path, id: &str) -> Result<SealingKey, Error> {
-    let secret = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let secret = secret::read_file(path)?;
     Ok(SealingKey::new(id, Aead::XChaCha20Poly1305, &secret)?)
 }
 

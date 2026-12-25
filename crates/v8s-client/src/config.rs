@@ -10,6 +10,7 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
 use v8s_crypto::cert::TrustBundle;
 use v8s_crypto::key::PrivateKey;
+use v8s_crypto::secret::{self, SecretFileError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -30,6 +31,8 @@ pub enum Error {
     Key(#[from] v8s_crypto::key::KeyError),
     #[error(transparent)]
     Tls(#[from] v8s_crypto::tls::TlsError),
+    #[error(transparent)]
+    SecretFile(#[from] SecretFileError),
 }
 
 /// A bearer token. It is never printed.
@@ -88,7 +91,7 @@ impl Credentials {
             Self::TokenFile(path) => Self::Token(read_token(path)?),
             Self::CertificateFiles { certificate, key } => Self::Certificate {
                 chain: certificates_from_pem(&read(certificate)?, certificate)?,
-                key: private_key_from_pem(&read(key)?, key)?.into(),
+                key: private_key_from_pem(&read_secret(key)?, key)?.into(),
             },
             Self::Anonymous | Self::Token(_) | Self::Certificate { .. } => self.clone(),
         })
@@ -265,6 +268,11 @@ pub(crate) fn read(path: &Path) -> Result<Vec<u8>, Error> {
     })
 }
 
+/// Reads a file that holds a secret, which is its owner's alone.
+pub(crate) fn read_secret(path: &Path) -> Result<Vec<u8>, Error> {
+    Ok(secret::read_file(path)?)
+}
+
 fn invalid(path: &Path, reason: &str) -> Error {
     Error::Invalid {
         path: path.into(),
@@ -295,7 +303,7 @@ pub fn private_key_from_pem(pem: &[u8], origin: &Path) -> Result<PrivateKey, Err
 
 /// Reads a file holding one token, surrounded by nothing but whitespace.
 pub(crate) fn read_token(path: &Path) -> Result<Token, Error> {
-    let text = String::from_utf8(read(path)?).map_err(|_| invalid(path, "not text"))?;
+    let text = String::from_utf8(read_secret(path)?).map_err(|_| invalid(path, "not text"))?;
     Token::new(text.trim()).map_err(|_| invalid(path, "does not hold a token"))
 }
 

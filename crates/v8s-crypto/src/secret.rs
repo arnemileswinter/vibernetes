@@ -1,7 +1,7 @@
 //! Secrets handed to the process in files: reading them only from where nobody else can,
 //! and telling those that somebody could guess.
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -13,17 +13,21 @@ pub enum SecretFileError {
     #[error("{}: {source}", path.display())]
     Io { path: PathBuf, source: io::Error },
     #[error(
-        "{}: group or others have access to it; a file with a secret is its owner's alone \
-         (mode 0600 or 0400)",
-        .0.display()
+        "{path}: group or others have access to it; a file with a secret is its owner's alone \
+         (mode 0600 or 0400): chmod 600 {path}",
+        path = .0.display()
     )]
     Open(PathBuf),
     #[error(
-        "{}: it belongs to user {owner}; a file with a secret belongs to root or to the user \
-         this runs as",
-        path.display()
+        "{file}: it belongs to user {owner}; a file with a secret belongs to root or to the user \
+         this runs as: chown {user} {file}",
+        file = path.display()
     )]
-    Owner { path: PathBuf, owner: u32 },
+    Owner {
+        path: PathBuf,
+        owner: u32,
+        user: u32,
+    },
     #[error(
         "{}: it is in the Nix store, where everybody on the machine can read it, and in every \
          copy of the configuration; name a file that something outside the store puts there, \
@@ -33,17 +37,29 @@ pub enum SecretFileError {
     NixStore(PathBuf),
 }
 
-/// Reads a file that belongs to root or to the user this runs as, and that neither group
-/// nor others may touch. What is checked is the file that is read, whatever happens to its
-/// name meanwhile.
-///
-/// # Errors
-/// When it is not such a file or cannot be read.
-pub fn read_file(path: &Path) -> Result<Vec<u8>, SecretFileError> {
-    let named = |source| SecretFileError::Io {
+fn named(path: &Path) -> impl Fn(io::Error) -> SecretFileError {
+    move |source| SecretFileError::Io {
         path: path.into(),
         source,
-    };
+    }
+}
+
+/// Whether a file of `owner` with this mode is for root and `user` alone.
+fn judge(path: &Path, owner: u32, mode: u32, user: u32) -> Result<(), SecretFileError> {
+    if owner != 0 && owner != user {
+        return Err(SecretFileError::Owner {
+            path: path.into(),
+            owner,
+            user,
+        });
+    }
+    if mode & 0o077 != 0 {
+        return Err(SecretFileError::Open(path.into()));
+    }
+    Ok(())
+}
+
+fn judge_file(path: &Path, metadata: &Metadata) -> Result<(), SecretFileError> {
     // Read by all in any case; the advice is what differs.
     if path
         .canonicalize()
@@ -51,20 +67,30 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, SecretFileError> {
     {
         return Err(SecretFileError::NixStore(path.into()));
     }
-    let mut file = File::open(path).map_err(named)?;
-    let metadata = file.metadata().map_err(named)?;
-    let owner = metadata.uid();
-    if owner != 0 && owner != rustix::process::geteuid().as_raw() {
-        return Err(SecretFileError::Owner {
-            path: path.into(),
-            owner,
-        });
-    }
-    if metadata.mode() & 0o077 != 0 {
-        return Err(SecretFileError::Open(path.into()));
-    }
+    let user = rustix::process::geteuid().as_raw();
+    judge(path, metadata.uid(), metadata.mode(), user)
+}
+
+/// Whether the file, or the one a link leads to, belongs to root or to the user this runs
+/// as, and neither group nor others may touch it.
+///
+/// # Errors
+/// When it is not such a file or is not there.
+pub fn check_file(path: &Path) -> Result<(), SecretFileError> {
+    judge_file(path, &path.metadata().map_err(named(path))?)
+}
+
+/// Reads a file that belongs to root or to the user this runs as, and that neither group
+/// nor others may touch. What is checked is the file that is read, whatever happens to its
+/// name meanwhile.
+///
+/// # Errors
+/// When it is not such a file or cannot be read.
+pub fn read_file(path: &Path) -> Result<Vec<u8>, SecretFileError> {
+    let mut file = File::open(path).map_err(named(path))?;
+    judge_file(path, &file.metadata().map_err(named(path))?)?;
     let mut contents = Vec::new();
-    file.read_to_end(&mut contents).map_err(named)?;
+    file.read_to_end(&mut contents).map_err(named(path))?;
     Ok(contents)
 }
 
@@ -131,6 +157,7 @@ mod tests {
         ] {
             std::fs::set_permissions(&path, Permissions::from_mode(mode)).unwrap();
             for name in [&path, &link] {
+                assert_eq!(check_file(name).is_ok(), good, "{mode:o}");
                 match read_file(name) {
                     Ok(contents) => assert!(good && contents == b"s", "{mode:o}"),
                     Err(error) => {
@@ -143,6 +170,18 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_secret_of_another_user_is_refused_and_the_remedy_named() {
+        let path = Path::new("/etc/keys");
+        for (owner, user) in [(0, 0), (0, 1000), (1000, 1000)] {
+            judge(path, owner, 0o100_600, user).unwrap();
+        }
+        let foreign = judge(path, 1001, 0o100_600, 0).unwrap_err().to_string();
+        assert!(foreign.ends_with("chown 0 /etc/keys"), "{foreign}");
+        let open = judge(path, 0, 0o100_644, 0).unwrap_err().to_string();
+        assert!(open.ends_with("chmod 600 /etc/keys"), "{open}");
     }
 
     #[test]

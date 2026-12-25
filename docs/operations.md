@@ -210,7 +210,8 @@ resources:
   seals nothing; the server warns of it at the start and at each reload. For a
   custom resource that is so until its CustomResourceDefinition is there.
 - The file holds or guards keys: owner root, mode 0600, never on the same
-  backup medium as the snapshots.
+  backup medium as the snapshots. The server refuses one that group or others
+  can reach, that belongs to another user, or that is in the Nix store.
 - A KMS plugin is a unit of the machine that starts before `vibernetes`. It
   cannot be a pod, not even a static one: pods start after the store is open.
   The server waits 30 seconds for it and then ends with

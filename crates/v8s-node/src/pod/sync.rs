@@ -1199,6 +1199,7 @@ impl<R: Runtime> Syncer<R> {
                     hash: 0,
                     restart_count: 0,
                     resources: None,
+                    user: None,
                 };
                 let killed = self
                     .kill_container(

@@ -422,6 +422,7 @@ fn container_statuses(
                 .as_ref()
                 .and_then(|r| r.requests.clone());
         }
+        status.user = record.api_user();
         if *count == 0 {
             *slot = status;
         } else {

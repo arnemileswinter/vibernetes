@@ -100,6 +100,7 @@ fn record(name: &str, state: State, exit_code: i32) -> ContainerRecord {
         hash: container_hash(&container(name)),
         restart_count: 0,
         resources: None,
+        user: None,
     }
 }
 

@@ -194,6 +194,7 @@ mod tests {
             hash: 0,
             restart_count,
             resources: None,
+            user: None,
         }
     }
 

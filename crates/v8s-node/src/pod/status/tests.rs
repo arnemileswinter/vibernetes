@@ -1,4 +1,4 @@
-use k8s_openapi::api::core::v1::{PodReadinessGate, Probe};
+use k8s_openapi::api::core::v1::{ContainerUser, LinuxContainerUser, PodReadinessGate, Probe};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
 use super::*;
@@ -76,6 +76,7 @@ fn record(name: &str, state: State, exit_code: i32) -> ContainerRecord {
         hash: container_hash(&container(name)),
         restart_count: 0,
         resources: None,
+        user: None,
     }
 }
 
@@ -647,6 +648,39 @@ fn agent_failed_pods_carry_reason_and_message() {
     assert_eq!(status.phase.as_deref(), Some("Failed"));
     assert_eq!(status.reason.as_deref(), Some("DeadlineExceeded"));
     assert_eq!(cond(&status, "Ready").reason.as_deref(), Some("PodFailed"));
+}
+
+#[test]
+fn the_user_of_a_container_is_told_as_far_as_the_runtime_tells_it() {
+    let p = pod("Always", &[], &["a"]);
+    let linux = |supplemental_groups: &[i64]| v1::ContainerUser {
+        linux: Some(v1::LinuxContainerUser {
+            uid: 0,
+            gid: 0,
+            supplemental_groups: supplemental_groups.to_vec(),
+        }),
+    };
+    let told = |supplemental_groups: Option<Vec<i64>>| ContainerUser {
+        linux: Some(LinuxContainerUser {
+            uid: 0,
+            gid: 0,
+            supplemental_groups,
+        }),
+    };
+    for (user, want) in [
+        (None, None),
+        (
+            Some(v1::ContainerUser::default()),
+            Some(ContainerUser::default()),
+        ),
+        (Some(linux(&[])), Some(told(None))),
+        (Some(linux(&[10])), Some(told(Some(vec![10])))),
+    ] {
+        let mut running = record("a", State::Running, 0);
+        running.user = user;
+        let rt = runtime(vec![running]);
+        assert_eq!(cs(&Case::new(&p, &rt).generate(), "a").user, want);
+    }
 }
 
 #[test]

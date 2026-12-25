@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use k8s_openapi::api::core::v1::{Container, Pod};
+use k8s_openapi::api::core::v1::{Container, ContainerUser, LinuxContainerUser, Pod};
 
 use super::resources::{quota_to_milli_cpu, shares_to_milli_cpu};
 use crate::cri::v1::{ContainerState, PodSandboxState};
@@ -59,6 +59,21 @@ pub(crate) struct ContainerRecord {
     pub restart_count: i32,
     /// What the runtime says the container runs with.
     pub resources: Option<Reported>,
+    /// Who its first process started as; older runtimes do not tell.
+    pub user: Option<v1::ContainerUser>,
+}
+
+impl ContainerRecord {
+    pub(crate) fn api_user(&self) -> Option<ContainerUser> {
+        let user = self.user.as_ref()?;
+        let linux = user.linux.as_ref().map(|linux| LinuxContainerUser {
+            uid: linux.uid,
+            gid: linux.gid,
+            supplemental_groups: Some(linux.supplemental_groups.clone())
+                .filter(|groups| !groups.is_empty()),
+        });
+        Some(ContainerUser { linux })
+    }
 }
 
 /// CPU in millicores and memory in bytes as the runtime enforces them; zero where it
@@ -230,6 +245,7 @@ fn record(status: v1::ContainerStatus, sandbox_id: String) -> ContainerRecord {
         });
     ContainerRecord {
         resources,
+        user: status.user,
         name: status
             .labels
             .get(CONTAINER_NAME_LABEL)

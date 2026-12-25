@@ -190,6 +190,18 @@ impl State {
                     .and_then(|linux| linux.resources.clone()),
                 windows: None,
             }),
+            user: container
+                .config
+                .linux
+                .as_ref()
+                .and_then(|linux| linux.security_context.as_ref())
+                .map(|context| v1::ContainerUser {
+                    linux: Some(v1::LinuxContainerUser {
+                        uid: context.run_as_user.map_or(0, |user| user.value),
+                        gid: context.run_as_group.map_or(0, |group| group.value),
+                        supplemental_groups: context.supplemental_groups.clone(),
+                    }),
+                }),
             log_path: self
                 .sandboxes
                 .get(&container.sandbox_id)

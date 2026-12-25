@@ -548,8 +548,11 @@ impl Scheduler<'_> {
             }
             Change::Deleted { old, .. } => self.devices.remove(resource, &old.meta),
         }
-        self.queue
-            .cluster_changed(ClusterEvent::DevicesChanged, Instant::now());
+        let event = match resource {
+            dra::Resource::Class => ClusterEvent::DeviceClassChanged,
+            _ => ClusterEvent::DevicesChanged,
+        };
+        self.queue.cluster_changed(event, Instant::now());
     }
 
     fn on_node(&mut self, change: Change<ObjectKey>) {

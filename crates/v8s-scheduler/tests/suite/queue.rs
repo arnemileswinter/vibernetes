@@ -51,12 +51,11 @@ fn errors_back_off_from_one_second_to_ten() {
     for expected in [1, 2, 4, 8, 10, 10] {
         assert_eq!(pop(&mut queue, now).as_deref(), Some("p"));
         queue.done_error("p", now);
-        assert_eq!(queue.next_wake(), Some(now + secs(expected)));
-        assert_eq!(
-            pop(&mut queue, now + secs(expected) - Duration::from_millis(1)),
-            None
-        );
-        now += secs(expected);
+        // The second the back-off ends in is served in full.
+        let wake = now + secs(expected + 1);
+        assert_eq!(queue.next_wake(), Some(wake));
+        assert_eq!(pop(&mut queue, wake - Duration::from_millis(1)), None);
+        now = wake;
     }
     assert_eq!(pop(&mut queue, now).as_deref(), Some("p"));
     queue.done_scheduled("p");
@@ -83,16 +82,117 @@ fn unschedulable_pods_wait_for_a_change_that_may_help() {
 }
 
 #[test]
-fn a_helped_pod_still_serves_its_backoff() {
+fn a_helped_pod_backs_off_only_while_others_are_ready() {
+    let t = Instant::now();
+    let ms = |n| t + Duration::from_millis(n);
+    let mut queue = Queue::default();
+    add(&mut queue, "p", 1000, t);
+    assert!(pop(&mut queue, t).is_some());
+    queue.done_unschedulable("p", by(Plugin::NodeAffinity), t);
+    for name in ["q", "r"] {
+        add(&mut queue, name, 0, t);
+    }
+    queue.cluster_changed(ClusterEvent::NodeChanged, ms(100));
+    assert_eq!(queue.counts().get("backoff"), Some(&1));
+    assert_eq!(pop(&mut queue, ms(500)).as_deref(), Some("q"));
+    assert_eq!(pop(&mut queue, ms(500)).as_deref(), Some("r"));
+    assert_eq!(pop(&mut queue, ms(500)).as_deref(), Some("p"));
+}
+
+#[test]
+fn a_pod_whose_backoff_is_over_competes_by_priority() {
+    let t = Instant::now();
+    let mut queue = Queue::default();
+    add(&mut queue, "p", 1000, t);
+    assert!(pop(&mut queue, t).is_some());
+    queue.done_unschedulable("p", by(Plugin::NodeAffinity), t);
+    add(&mut queue, "q", 0, t);
+    queue.cluster_changed(ClusterEvent::NodeChanged, t);
+    assert_eq!(pop(&mut queue, t + secs(2)).as_deref(), Some("p"));
+}
+
+#[test]
+fn early_tries_go_by_the_second_the_backoff_ends_in_then_by_priority() {
+    let t = Instant::now();
+    let ms = |n| t + Duration::from_millis(n);
+    let mut queue = Queue::default();
+    for (name, priority) in [("late", 1000), ("low", 0), ("high", 5)] {
+        add(&mut queue, name, priority, t);
+    }
+    while pop(&mut queue, t).is_some() {}
+    queue.done_unschedulable("low", by(Plugin::NodeAffinity), ms(100));
+    queue.done_unschedulable("high", by(Plugin::NodeAffinity), ms(900));
+    queue.done_unschedulable("late", by(Plugin::NodeAffinity), ms(1100));
+    queue.cluster_changed(ClusterEvent::NodeChanged, ms(1200));
+    let order: Vec<String> = std::iter::from_fn(|| pop(&mut queue, ms(1200))).collect();
+    assert_eq!(order, ["high", "low", "late"]);
+}
+
+#[test]
+fn a_pod_that_failed_on_an_error_is_not_tried_early() {
     let t = Instant::now();
     let mut queue = Queue::default();
     add(&mut queue, "p", 0, t);
     assert!(pop(&mut queue, t).is_some());
-    queue.done_unschedulable("p", by(Plugin::NodeAffinity), t);
-    queue.cluster_changed(ClusterEvent::NodeChanged, t + Duration::from_millis(100));
-    assert_eq!(pop(&mut queue, t + Duration::from_millis(500)), None);
-    assert_eq!(queue.next_wake(), Some(t + secs(1)));
-    assert_eq!(pop(&mut queue, t + secs(1)).as_deref(), Some("p"));
+    queue.done_error("p", t);
+    queue.cluster_changed(ClusterEvent::NodeChanged, t);
+    assert_eq!(pop(&mut queue, t + secs(1)), None);
+    assert_eq!(pop(&mut queue, t + secs(2)).as_deref(), Some("p"));
+}
+
+#[test]
+fn a_rejection_ends_a_row_of_errors() {
+    let t = Instant::now();
+    let mut queue = Queue::default();
+    add(&mut queue, "p", 0, t);
+    let mut now = t;
+    for _ in 0..4 {
+        assert!(pop(&mut queue, now).is_some());
+        queue.done_error("p", now);
+        now += secs(20);
+    }
+    assert!(pop(&mut queue, now).is_some());
+    queue.done_unschedulable("p", by(Plugin::NodeAffinity), now);
+    queue.cluster_changed(ClusterEvent::NodeChanged, now);
+    assert_eq!(
+        queue.next_wake(),
+        Some(now + secs(2)),
+        "its first rejection"
+    );
+    assert!(pop(&mut queue, now).is_some());
+    queue.done_error("p", now);
+    assert_eq!(
+        queue.next_wake(),
+        Some(now + secs(2)),
+        "a new row of errors"
+    );
+}
+
+#[test]
+fn the_backoff_is_configurable() {
+    let t = Instant::now();
+    let mut queue = Queue::new(secs(3), secs(5));
+    add(&mut queue, "p", 0, t);
+    let mut now = t;
+    for expected in [3, 5, 5] {
+        assert!(pop(&mut queue, now).is_some());
+        queue.done_error("p", now);
+        assert_eq!(queue.next_wake(), Some(now + secs(expected + 1)));
+        now += secs(expected + 1);
+    }
+}
+
+#[test]
+fn a_departing_pod_does_not_help_against_node_rules() {
+    let t = Instant::now();
+    let mut queue = Queue::default();
+    add(&mut queue, "p", 0, t);
+    assert!(pop(&mut queue, t).is_some());
+    queue.done_unschedulable("p", by(Plugin::TaintToleration), t);
+    queue.cluster_changed(ClusterEvent::AssignedPodRemoved, t + secs(5));
+    assert_eq!(pop(&mut queue, t + secs(5)), None);
+    queue.cluster_changed(ClusterEvent::NodeChanged, t + secs(5));
+    assert_eq!(pop(&mut queue, t + secs(5)).as_deref(), Some("p"));
 }
 
 #[test]
@@ -114,12 +214,26 @@ fn a_change_during_the_attempt_makes_the_verdict_stale() {
     assert!(pop(&mut queue, t).is_some());
     queue.cluster_changed(ClusterEvent::NodeChanged, t);
     queue.done_unschedulable("p", by(Plugin::NodeResourcesFit), t);
-    // Not parked: tried again after the backoff without any further change.
+    // Not parked: tried again without any further change.
     assert_eq!(pop(&mut queue, t + secs(1)).as_deref(), Some("p"));
 
-    // A change before the attempt started does not count.
+    // A change that helps no plugin that turned the pod down does not count.
+    queue.cluster_changed(ClusterEvent::ClaimChanged, t + secs(1));
     queue.done_unschedulable("p", by(Plugin::NodeResourcesFit), t + secs(1));
+    assert_eq!(pop(&mut queue, t + secs(30)), None);
+    queue.cluster_changed(ClusterEvent::AssignedPodRemoved, t + secs(30));
+    assert_eq!(pop(&mut queue, t + secs(30)).as_deref(), Some("p"));
+
+    // A change before the attempt started does not count.
+    queue.done_unschedulable("p", by(Plugin::NodeResourcesFit), t + secs(31));
     assert_eq!(pop(&mut queue, t + secs(60)), None);
+
+    // The pod's own change does.
+    queue.upsert("p", key("p"), 0, false, t + secs(60));
+    assert!(pop(&mut queue, t + secs(60)).is_some());
+    queue.upsert("p", key("p"), 0, false, t + secs(60));
+    queue.done_unschedulable("p", by(Plugin::NodeAffinity), t + secs(60));
+    assert_eq!(pop(&mut queue, t + secs(60)).as_deref(), Some("p"));
 }
 
 #[test]

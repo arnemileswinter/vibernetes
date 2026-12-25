@@ -4,6 +4,11 @@
 //! *backing off* after a failed try; *unschedulable*, parked until the cluster changes in a
 //! way that might help; or *in flight*, being tried right now. Gated pods wait apart and are
 //! never tried. The queue reads no clock: every operation is told the time.
+//!
+//! A back-off ends with the second it falls into, counted from the first time the queue
+//! is told: the pods of one such window leave it together, the most important first. When
+//! nothing is active, the pod that is furthest in its back-off after a rejection is tried
+//! early; one whose attempt failed on an error serves its back-off in full.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
@@ -15,11 +20,13 @@ use crate::plugins::Plugin;
 
 pub const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(10);
+/// Back-offs that end within the same window of this length end together.
+pub const BACKOFF_WINDOW: Duration = Duration::from_secs(1);
 /// A parked pod is tried again after this long even if nothing seemed to change.
 pub const MAX_UNSCHEDULABLE: Duration = Duration::from_secs(5 * 60);
 
 /// A change in the cluster that may make a parked pod schedulable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ClusterEvent {
     /// A node appeared, or changed in labels, taints, capacity or schedulability.
     NodeChanged,
@@ -38,19 +45,29 @@ pub enum ClusterEvent {
     CapacityChanged,
     /// A volume was detached from a node.
     AttachmentRemoved,
-    /// A ResourceClaim, ResourceSlice, DeviceClass or DeviceTaintRule appeared, changed
-    /// or went away.
+    /// A ResourceClaim, ResourceSlice or DeviceTaintRule appeared, changed or went away.
     DevicesChanged,
+    /// A DeviceClass appeared, changed or went away.
+    DeviceClassChanged,
 }
 
 impl ClusterEvent {
-    // Pods that failed without a rejecting plugin, on an error, are helped by anything.
+    // Pods turned down by no plugin, for want of nodes, are helped by anything.
     fn may_help(self, rejected_by: &BTreeSet<Plugin>) -> bool {
         if rejected_by.is_empty() {
             return true;
         }
         let relevant: &[Plugin] = match self {
-            Self::NodeChanged | Self::AssignedPodRemoved => return true,
+            Self::NodeChanged => return true,
+            Self::AssignedPodRemoved => &[
+                Plugin::NodePorts,
+                Plugin::NodeResourcesFit,
+                Plugin::VolumeRestrictions,
+                Plugin::NodeVolumeLimits,
+                Plugin::PodTopologySpread,
+                Plugin::InterPodAffinity,
+                Plugin::DynamicResources,
+            ],
             Self::AssignedPodChanged => &[Plugin::InterPodAffinity, Plugin::PodTopologySpread],
             Self::ClaimChanged => &[
                 Plugin::VolumeBinding,
@@ -64,6 +81,8 @@ impl ClusterEvent {
             Self::CapacityChanged => &[Plugin::VolumeBinding],
             Self::AttachmentRemoved => &[Plugin::NodeVolumeLimits],
             Self::DevicesChanged => &[Plugin::DynamicResources],
+            // A class may be what serves an extended resource.
+            Self::DeviceClassChanged => &[Plugin::DynamicResources, Plugin::NodeResourcesFit],
         };
         relevant.iter().any(|plugin| rejected_by.contains(plugin))
     }
@@ -73,22 +92,32 @@ impl ClusterEvent {
 enum Place {
     Active,
     Backoff,
-    Unschedulable { rejected_by: BTreeSet<Plugin> },
+    Unschedulable {
+        rejected_by: BTreeSet<Plugin>,
+    },
     Gated,
-    InFlight { cycle: u64 },
+    InFlight {
+        cycle: u64,
+        /// The pod itself changed since the attempt began.
+        updated: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
 struct Entry {
     key: ObjectKey,
     priority: i32,
-    /// When the pod last entered the queue; the tie-break among equal priorities.
+    /// When the pod last entered the queue: the tie-break among equal priorities, and what
+    /// its back-off counts from.
     queued: Instant,
     /// When the pod first became schedulable.
     first_queued: Instant,
     sequence: u64,
     attempts: u32,
-    last_attempt: Instant,
+    /// Attempts that ended with the pod fitting nowhere.
+    rejections: u32,
+    /// Attempts that failed on an error since the last one that did not.
+    errors: u32,
     place: Place,
 }
 
@@ -98,32 +127,72 @@ impl Entry {
         (-i64::from(self.priority), self.queued, self.sequence)
     }
 
-    fn backoff_until(&self) -> Instant {
-        let doublings = self.attempts.saturating_sub(1).min(16);
-        let backoff = INITIAL_BACKOFF
-            .saturating_mul(1 << doublings)
-            .min(MAX_BACKOFF);
-        self.last_attempt + backoff
+    // The back-off grows with the errors in a row, or else with the rejections.
+    fn failures(&self) -> u32 {
+        if self.errors > 0 {
+            self.errors
+        } else {
+            self.rejections
+        }
     }
 }
+
+// The start of the window `at` falls into.
+fn window(epoch: Instant, at: Instant) -> Instant {
+    let since = at.saturating_duration_since(epoch);
+    epoch + Duration::from_secs(since.as_secs())
+}
+
+type Rank = (i64, Instant, u64);
 
 type Uid = Box<str>;
 
 /// Holds one entry per pending pod of the cluster, so it is as large as that set.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Queue {
+    initial_backoff: Duration,
+    max_backoff: Duration,
     pods: HashMap<Uid, Entry>,
-    active: BTreeSet<((i64, Instant, u64), Uid)>,
-    backoff: BTreeSet<(Instant, Uid)>,
-    /// Parked pods by the time they were parked.
+    active: BTreeSet<(Rank, Uid)>,
+    /// Rejected pods by the window their back-off ends in, then as when active.
+    backoff: BTreeSet<(Instant, Rank, Uid)>,
+    /// Pods whose attempt failed on an error, by the window their back-off ends in.
+    error_backoff: BTreeSet<(Instant, Uid)>,
+    /// Parked pods by the time they were parked, which is their time in the queue.
     unschedulable: BTreeSet<(Instant, Uid)>,
     cycle: u64,
-    /// The cycle during which the cluster last changed.
-    moved_in_cycle: Option<u64>,
+    /// The cycle during which each kind of change last happened.
+    changes: BTreeMap<ClusterEvent, u64>,
     sequence: u64,
+    /// The first time the queue was told.
+    epoch: Option<Instant>,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self::new(INITIAL_BACKOFF, MAX_BACKOFF)
+    }
 }
 
 impl Queue {
+    /// A pod's back-off starts at `initial_backoff` and doubles up to `max_backoff`.
+    #[must_use]
+    pub fn new(initial_backoff: Duration, max_backoff: Duration) -> Self {
+        Self {
+            initial_backoff,
+            max_backoff,
+            pods: HashMap::new(),
+            active: BTreeSet::new(),
+            backoff: BTreeSet::new(),
+            error_backoff: BTreeSet::new(),
+            unschedulable: BTreeSet::new(),
+            cycle: 0,
+            changes: BTreeMap::new(),
+            sequence: 0,
+            epoch: None,
+        }
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.pods.len()
@@ -139,17 +208,43 @@ impl Queue {
         self.pods.contains_key(uid)
     }
 
+    fn epoch(&mut self, now: Instant) -> Instant {
+        *self.epoch.get_or_insert(now)
+    }
+
+    // The start of the window in which the entry's back-off ends.
+    fn backoff_window(&self, entry: &Entry) -> Instant {
+        let doublings = entry.failures().saturating_sub(1).min(31);
+        let backoff = self
+            .initial_backoff
+            .saturating_mul(1 << doublings)
+            .min(self.max_backoff);
+        // An entry is only ever linked after the queue was told the time.
+        window(self.epoch.unwrap_or(entry.queued), entry.queued + backoff)
+    }
+
+    // A back-off lasts until the window it ends in is over.
+    fn backing_off(&mut self, entry: &Entry, now: Instant) -> bool {
+        let current = window(self.epoch(now), now);
+        entry.failures() > 0 && self.backoff_window(entry) >= current
+    }
+
     fn unlink(&mut self, uid: &str, entry: &Entry) {
         let uid: Uid = uid.into();
         match &entry.place {
             Place::Active => {
                 self.active.remove(&(entry.rank(), uid));
             }
+            Place::Backoff if entry.errors > 0 => {
+                self.error_backoff
+                    .remove(&(self.backoff_window(entry), uid));
+            }
             Place::Backoff => {
-                self.backoff.remove(&(entry.backoff_until(), uid));
+                self.backoff
+                    .remove(&(self.backoff_window(entry), entry.rank(), uid));
             }
             Place::Unschedulable { .. } => {
-                self.unschedulable.remove(&(entry.last_attempt, uid));
+                self.unschedulable.remove(&(entry.queued, uid));
             }
             Place::Gated | Place::InFlight { .. } => {}
         }
@@ -161,11 +256,15 @@ impl Queue {
             Place::Active => {
                 self.active.insert((entry.rank(), uid));
             }
+            Place::Backoff if entry.errors > 0 => {
+                self.error_backoff.insert((self.backoff_window(entry), uid));
+            }
             Place::Backoff => {
-                self.backoff.insert((entry.backoff_until(), uid));
+                self.backoff
+                    .insert((self.backoff_window(entry), entry.rank(), uid));
             }
             Place::Unschedulable { .. } => {
-                self.unschedulable.insert((entry.last_attempt, uid));
+                self.unschedulable.insert((entry.queued, uid));
             }
             Place::Gated | Place::InFlight { .. } => {}
         }
@@ -182,10 +281,10 @@ impl Queue {
 
     // Out of the parking lot: straight to the front if the backoff is over.
     fn release(&mut self, uid: &str, now: Instant) {
-        let Some(entry) = self.pods.get(uid) else {
+        let Some(entry) = self.pods.get(uid).cloned() else {
             return;
         };
-        let place = if entry.attempts > 0 && entry.backoff_until() > now {
+        let place = if self.backing_off(&entry, now) {
             Place::Backoff
         } else {
             Place::Active
@@ -195,6 +294,7 @@ impl Queue {
 
     /// A pending pod appeared, or changed in a way that may matter to its placement.
     pub fn upsert(&mut self, uid: &str, key: ObjectKey, priority: i32, gated: bool, now: Instant) {
+        self.epoch(now);
         match self.pods.remove(uid) {
             None => {
                 self.sequence += 1;
@@ -205,7 +305,8 @@ impl Queue {
                     first_queued: now,
                     sequence: self.sequence,
                     attempts: 0,
-                    last_attempt: now,
+                    rejections: 0,
+                    errors: 0,
                     place: if gated { Place::Gated } else { Place::Active },
                 };
                 self.link(uid, &entry);
@@ -215,21 +316,19 @@ impl Queue {
                 self.unlink(uid, &entry);
                 entry.priority = priority;
                 entry.key = key;
-                let in_flight = matches!(entry.place, Place::InFlight { .. });
-                if gated && !in_flight {
+                if let Place::InFlight { updated, .. } = &mut entry.place {
+                    // Its own change may be what the running attempt lacks.
+                    *updated = true;
+                } else if gated {
                     entry.place = Place::Gated;
                 } else if matches!(entry.place, Place::Gated | Place::Unschedulable { .. }) {
                     if entry.place == Place::Gated {
                         entry.first_queued = now;
                     }
                     entry.place = Place::Active;
-                    if entry.attempts > 0 && entry.backoff_until() > now {
+                    if self.backing_off(&entry, now) {
                         entry.place = Place::Backoff;
                     }
-                }
-                if in_flight {
-                    // Its own change may be what the running attempt lacks.
-                    self.moved_in_cycle = Some(self.cycle);
                 }
                 self.link(uid, &entry);
                 self.pods.insert(uid.into(), entry);
@@ -246,18 +345,31 @@ impl Queue {
     /// The next pod to try, which is then in flight until one of the `done_*` calls.
     pub fn pop(&mut self, now: Instant) -> Option<(Uid, ObjectKey)> {
         self.flush(now);
-        let (_, uid) = self.active.pop_first()?;
+        let uid = match self.active.pop_first() {
+            Some((_, uid)) => uid,
+            // Nothing to do otherwise: a rejected pod need not sit out its back-off.
+            None => self.backoff.pop_first()?.2,
+        };
         self.cycle += 1;
         let entry = self.pods.get_mut(&uid)?;
         entry.attempts += 1;
-        entry.last_attempt = now;
-        entry.place = Place::InFlight { cycle: self.cycle };
+        entry.place = Place::InFlight {
+            cycle: self.cycle,
+            updated: false,
+        };
         Some((uid, entry.key.clone()))
     }
 
     fn flush(&mut self, now: Instant) {
-        while let Some((until, uid)) = self.backoff.first().cloned() {
-            if until > now {
+        let current = window(self.epoch(now), now);
+        while let Some((ends, _, uid)) = self.backoff.first().cloned() {
+            if ends >= current {
+                break;
+            }
+            self.place(&uid, Place::Active);
+        }
+        while let Some((ends, uid)) = self.error_backoff.first().cloned() {
+            if ends >= current {
                 break;
             }
             self.place(&uid, Place::Active);
@@ -273,7 +385,13 @@ impl Queue {
     /// When [`Queue::pop`] may next return a pod although it returns none now.
     #[must_use]
     pub fn next_wake(&self) -> Option<Instant> {
-        let backoff = self.backoff.first().map(|(until, _)| *until);
+        let rejected = self.backoff.first().map(|(ends, ..)| *ends);
+        let errored = self.error_backoff.first().map(|(ends, _)| *ends);
+        let backoff = match (rejected, errored) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+        .map(|ends| ends + BACKOFF_WINDOW);
         let parked = self
             .unschedulable
             .first()
@@ -299,16 +417,24 @@ impl Queue {
         self.remove(uid);
     }
 
-    /// The pod in flight fits nowhere. It is parked, unless the cluster changed while it was
-    /// being tried: then the verdict may be stale and it only backs off.
+    /// The pod in flight fits nowhere. It is parked, unless a change that may help it
+    /// happened while it was being tried: then the verdict may be stale and it only backs off.
     pub fn done_unschedulable(&mut self, uid: &str, rejected_by: BTreeSet<Plugin>, now: Instant) {
-        let Some(Place::InFlight { cycle }) = self.pods.get(uid).map(|e| e.place.clone()) else {
+        let Some(entry) = self.pods.get_mut(uid) else {
             return;
         };
-        if let Some(entry) = self.pods.get_mut(uid) {
-            entry.queued = now;
-        }
-        if self.moved_in_cycle.is_some_and(|moved| moved >= cycle) {
+        let Place::InFlight { cycle, updated } = entry.place else {
+            return;
+        };
+        entry.queued = now;
+        entry.rejections = entry.rejections.saturating_add(1);
+        entry.errors = 0;
+        let stale = updated
+            || self
+                .changes
+                .iter()
+                .any(|(event, during)| *during >= cycle && event.may_help(&rejected_by));
+        if stale {
             self.release(uid, now);
         } else {
             self.place(uid, Place::Unschedulable { rejected_by });
@@ -321,13 +447,14 @@ impl Queue {
             && matches!(entry.place, Place::InFlight { .. })
         {
             entry.queued = now;
+            entry.errors = entry.errors.saturating_add(1);
             self.place(uid, Place::Backoff);
         }
     }
 
     /// The cluster changed: parked pods the change may help are tried again.
     pub fn cluster_changed(&mut self, event: ClusterEvent, now: Instant) {
-        self.moved_in_cycle = Some(self.cycle);
+        self.changes.insert(event, self.cycle);
         let helped: Vec<Uid> = self
             .pods
             .iter()

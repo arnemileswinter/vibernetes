@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
 use serde_json::Value;
+use v8s_api::ident::GroupResource;
 use v8s_metrics::{
     Collect, CounterVec, Encoder, Format, GaugeVec, Group, HistogramVec, Kind, Process,
 };
@@ -184,15 +185,15 @@ static WEBHOOK_REQUESTS: CounterVec<5> = CounterVec::new(
     (),
 );
 static WEBHOOK_REJECTIONS: CounterVec<5> = CounterVec::new(
-    "apiserver_admission_webhook_rejection_count",
-    "Admission webhook rejection count, identified by name and broken out for each admission type (validating or admit) and operation. Additional labels specify an error type (calling_webhook_error or apiserver_internal_error if an error occurred; no_error otherwise) and optionally a non-zero rejection code if the webhook rejects the request with an HTTP status code (honored by the apiserver when the code is greater or equal to 400). Codes greater than 600 are truncated to 600, to keep the metrics cardinality bounded.",
+    "apiserver_admission_webhook_rejection_total",
+    "Total number of admission webhook rejections, identified by name and broken out for each admission type (validating or admit) and operation. Additional labels specify an error type (calling_webhook_error or apiserver_internal_error if an error occurred; no_error otherwise) and optionally a non-zero rejection code if the webhook rejects the request with an HTTP status code (honored by the apiserver when the code is greater or equal to 400). Codes greater than 600 are truncated to 600, to keep the metrics cardinality bounded.",
     ["name", "type", "operation", "error_type", "rejection_code"],
     512,
     (),
 );
 static WEBHOOK_FAIL_OPEN: CounterVec<2> = CounterVec::new(
-    "apiserver_admission_webhook_fail_open_count",
-    "Admission webhook fail open count, identified by name and broken out for each admission type (validating or admit).",
+    "apiserver_admission_webhook_fail_open_total",
+    "Total number of admission webhook calls that failed open, identified by name and broken out for each admission type (validating or admit).",
     ["name", "type"],
     256,
     (),
@@ -481,25 +482,24 @@ impl Endpoint {
 
     #[expect(clippy::cast_precision_loss, reason = "the formats carry floats")]
     fn storage(&self, out: &mut Encoder) {
-        let mut counts: Vec<(String, u64)> = self
+        let mut counts: Vec<(GroupResource, u64)> = self
             .registry
             .catalog()
             .iter()
-            .map(|info| {
-                (
-                    info.group_resource().to_string(),
-                    self.registry.object_count(&info),
-                )
-            })
+            .map(|info| (info.group_resource(), self.registry.object_count(&info)))
             .collect();
         counts.sort_unstable();
         out.family(
-            "apiserver_storage_objects",
-            "Number of stored objects at the time of last check split by kind. In case of a fetching error, the value will be -1.",
+            "apiserver_resource_objects",
+            "Number of stored objects at the time of last check split by kind.",
             Kind::Gauge,
         );
         for (resource, count) in &counts {
-            out.sample(&[("resource", resource)], *count as f64);
+            let labels = [
+                ("group", &*resource.group),
+                ("resource", &*resource.resource),
+            ];
+            out.sample(&labels, *count as f64);
         }
         let stats = self.registry.store_stats();
         let gauges: [(&str, &str, f64); 5] = [

@@ -408,8 +408,11 @@ async fn every_family_the_dashboards_query_is_exposed_with_upstream_labels() {
     );
     assert!(
         get(
-            "apiserver_storage_objects",
-            &[("resource", "clusterroles.rbac.authorization.k8s.io")]
+            "apiserver_resource_objects",
+            &[
+                ("group", "rbac.authorization.k8s.io"),
+                ("resource", "clusterroles")
+            ]
         )
         .is_some_and(|count| count > 10.0)
     );

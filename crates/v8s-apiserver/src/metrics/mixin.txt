@@ -1,6 +1,7 @@
 # The metric families of the API server that the rules and dashboards of kube-prometheus
-# query, and those upstream's own alerts and SLOs are written against, each with the
-# labels upstream gives it.
+# query, those upstream's own alerts and SLOs are written against, and upstream's counts
+# of stored objects and of refusing and failing webhooks, each with the labels upstream
+# gives it.
 apiserver_request_total verb,dry_run,group,version,resource,subresource,scope,component,code
 apiserver_request_duration_seconds verb,dry_run,group,version,resource,subresource,scope,component
 apiserver_request_sli_duration_seconds verb,group,version,resource,subresource,scope,component
@@ -9,13 +10,13 @@ apiserver_response_sizes verb,group,version,resource,subresource,scope,component
 apiserver_longrunning_requests verb,group,version,resource,subresource,scope,component
 apiserver_current_inflight_requests request_kind
 apiserver_client_certificate_expiration_seconds
-apiserver_storage_objects resource
+apiserver_resource_objects group,resource
 apiserver_admission_controller_admission_duration_seconds name,type,operation,rejected
 apiserver_admission_step_admission_duration_seconds type,operation,rejected
 apiserver_admission_webhook_admission_duration_seconds name,type,operation,rejected
 apiserver_admission_webhook_request_total name,type,operation,code,rejected
-apiserver_admission_webhook_rejection_count name,type,operation,error_type,rejection_code
-apiserver_admission_webhook_fail_open_count name,type
+apiserver_admission_webhook_rejection_total name,type,operation,error_type,rejection_code
+apiserver_admission_webhook_fail_open_total name,type
 authentication_attempts result
 authorization_attempts_total result
 authorization_duration_seconds result

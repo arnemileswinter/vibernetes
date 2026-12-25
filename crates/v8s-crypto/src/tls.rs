@@ -6,10 +6,10 @@
 //! offer, so recorded traffic stays confidential against a later quantum
 //! adversary. No resumption: no ticket keys to guard and no session cache to bound.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{Resumption, WebPkiServerVerifier};
+use rustls::client::{ResolvesClientCert, Resumption, WebPkiServerVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::server::{NoServerSessionStorage, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
@@ -101,6 +101,75 @@ pub fn client_config(
         }
         None => builder.with_no_client_auth(),
     };
+    config.resumption = Resumption::disabled();
+    Ok(config)
+}
+
+/// A client certificate that can be replaced while the configuration is in use; every
+/// handshake presents the current one.
+#[derive(Debug)]
+pub struct ClientCertificate(RwLock<Arc<CertifiedKey>>);
+
+impl ClientCertificate {
+    /// # Errors
+    /// When the key cannot sign.
+    pub fn new(
+        chain: Vec<CertificateDer<'static>>,
+        key: &PrivateKey,
+    ) -> Result<Arc<Self>, TlsError> {
+        let certified = Arc::new(certified_key(chain, key)?);
+        Ok(Arc::new(Self(RwLock::new(certified))))
+    }
+
+    /// Presents `chain` from the next handshake on.
+    ///
+    /// # Errors
+    /// When the key cannot sign; the previous certificate stays.
+    pub fn replace(
+        &self,
+        chain: Vec<CertificateDer<'static>>,
+        key: &PrivateKey,
+    ) -> Result<(), TlsError> {
+        let certified = Arc::new(certified_key(chain, key)?);
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = certified;
+        Ok(())
+    }
+
+    fn current(&self) -> Arc<CertifiedKey> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl ResolvesClientCert for ClientCertificate {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _signature_schemes: &[SignatureScheme],
+    ) -> Option<Arc<CertifiedKey>> {
+        Some(self.current())
+    }
+
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// A client configuration trusting `server_trust` that presents whatever `certificate`
+/// holds at the time of a handshake.
+///
+/// # Errors
+/// When the trust bundle cannot be used.
+pub fn renewable_client_config(
+    server_trust: &TrustBundle,
+    certificate: Arc<ClientCertificate>,
+) -> Result<ClientConfig, TlsError> {
+    let mut config = ClientConfig::builder_with_provider(provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots(server_trust)?)
+        .with_client_cert_resolver(certificate);
     config.resumption = Resumption::disabled();
     Ok(config)
 }

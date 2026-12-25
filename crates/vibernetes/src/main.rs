@@ -8,6 +8,7 @@ mod controllers;
 mod flags;
 mod members;
 mod node;
+mod renewal;
 mod server;
 mod snapshot;
 mod token;

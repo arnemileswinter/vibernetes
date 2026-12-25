@@ -32,7 +32,8 @@ use v8s_api::status::{Reason, Status};
 use v8s_api::time::Time;
 use v8s_crypto::cert::TrustBundle;
 use v8s_crypto::tls::{
-    TlsError, client_config, insecure_client_config_without_server_verification,
+    ClientCertificate, TlsError, insecure_client_config_without_server_verification,
+    renewable_client_config,
 };
 
 use self::location::{Backend, Objects};
@@ -63,10 +64,36 @@ const SERVICE_LABEL: &str = "kubernetes.io/service-name";
 /// # Errors
 /// When the identity cannot be used.
 pub fn kubelet_client(trust: &TrustBundle, identity: &Identity) -> Result<ClientConfig, TlsError> {
+    renewable_kubelet_client(trust, identity).map(|(config, _)| config)
+}
+
+/// As [`kubelet_client`], with the handle that replaces the identity for all handshakes
+/// from then on.
+///
+/// # Errors
+/// When the identity cannot be used.
+pub fn renewable_kubelet_client(
+    trust: &TrustBundle,
+    identity: &Identity,
+) -> Result<(ClientConfig, KubeletIdentity), TlsError> {
     let chain = vec![identity.certificate.clone()];
-    let mut config = client_config(trust, Some((chain, &identity.private_key)))?;
+    let certificate = ClientCertificate::new(chain, &identity.private_key)?;
+    let mut config = renewable_client_config(trust, certificate.clone())?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(config)
+    Ok((config, KubeletIdentity(certificate)))
+}
+
+/// The identity the server shows kubelets, replaceable while it serves.
+#[derive(Clone)]
+pub struct KubeletIdentity(Arc<ClientCertificate>);
+
+impl KubeletIdentity {
+    /// # Errors
+    /// When the identity cannot be used; the previous one stays.
+    pub fn rotate(&self, identity: &Identity) -> Result<(), TlsError> {
+        let chain = vec![identity.certificate.clone()];
+        self.0.replace(chain, &identity.private_key)
+    }
 }
 
 impl Objects for Registry {

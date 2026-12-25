@@ -30,7 +30,7 @@ use v8s_apiserver::registry::{Registry, ServiceNetwork, Tokens};
 use v8s_apiserver::resource_metrics::{Kubelets, ResourceMetrics};
 use v8s_apiserver::sealer::KeyringSealer;
 use v8s_apiserver::serve::{Limits, serve};
-use v8s_apiserver::streaming::{Streaming, kubelet_client};
+use v8s_apiserver::streaming::{Streaming, renewable_kubelet_client};
 use v8s_apiserver::tls::Tls;
 use v8s_client::JoinToken;
 use v8s_controllers::cidr::{Cidr, CidrError};
@@ -77,6 +77,8 @@ usage: vibernetes server [flags]
   --join-token-file=<file>          the join token, <data-dir>/join-token of a member
   --cluster-port=<port>             port for the other servers (default 6444)";
 
+/// From when on an authority's end is announced at every start and renewal.
+const AUTHORITY_WARNING: Duration = Duration::from_secs(180 * 86400);
 const DEFAULT_SERVICE_CIDR: &str = "10.43.0.0/16";
 const DEFAULT_CLUSTER_CIDR: &str = "10.42.0.0/16";
 
@@ -490,7 +492,8 @@ async fn run(options: Options) -> Result<(), Error> {
         let custom = Arc::clone(&custom);
         async move { custom.run().await }
     });
-    let kubelet = kubelet_client(pki.cluster_ca().trust(), &pki.issue_kubelet_client(now)?)?;
+    let (kubelet, kubelet_identity) =
+        renewable_kubelet_client(pki.cluster_ca().trust(), &pki.issue_kubelet_client(now)?)?;
     let resource_metrics = ResourceMetrics::new(registry.clone());
     let kubelets: Arc<dyn Kubelets> = Arc::new(Streaming::new(
         registry.clone(),
@@ -505,6 +508,7 @@ async fn run(options: Options) -> Result<(), Error> {
     let mut metrics = Endpoint::new(registry.clone(), database);
     metrics.add(v8s_controllers::framework::metrics::METRICS);
     metrics.add(v8s_scheduler::metrics::METRICS);
+    metrics.add(v8s_apiserver::pki::METRICS);
     let api = Api {
         authenticator: Chain::new(vec![
             Box::new(RequestHeader::new(front_proxy.clone())),
@@ -549,6 +553,38 @@ async fn run(options: Options) -> Result<(), Error> {
         api_server_names,
     };
     let mut loops = tokio::spawn(controllers::run(settings, leading));
+    // Certificates the server issued for itself live ninety days; the authorities are the
+    // operator's to replace and are announced long before they end.
+    let renewal = {
+        let (tls, aggregator, pki) = (tls.clone(), aggregator.clone(), pki.clone());
+        let admin = dir.join("admin.kubeconfig");
+        let server = format!("https://127.0.0.1:{}", options.secure_port);
+        renewal::run("certificates of this server", LEAF_LIFETIME, renewal::RETRY, move |now| {
+            tls.rotate(&pki.issue_serving(now)?)?;
+            kubelet_identity.rotate(&pki.issue_kubelet_client(now)?)?;
+            aggregator.rotate(pki.issue_front_proxy_client(now)?);
+            // The file is the server's own; a copy an operator took ends with the
+            // certificate in it and is taken again from here.
+            write_private(&admin, pki.admin_kubeconfig(&server, now)?.as_bytes())?;
+            let (authority, remaining) = pki.observe_authorities(now);
+            if remaining < AUTHORITY_WARNING {
+                warn!(
+                    authority,
+                    days = remaining.as_secs() / 86400,
+                    "a certificate authority of the cluster expires soon; replace it"
+                );
+            }
+            Ok(())
+        })
+    };
+    let (authority, remaining) = pki.observe_authorities(now);
+    if remaining < AUTHORITY_WARNING {
+        warn!(
+            authority,
+            days = remaining.as_secs() / 86400,
+            "a certificate authority of the cluster expires soon; replace it"
+        );
+    }
     let mut this_node = std::pin::pin!(this_node);
     let mut node_ended = false;
     tokio::select! {
@@ -559,6 +595,7 @@ async fn run(options: Options) -> Result<(), Error> {
         }
         // Every server routes to extension API servers, so every server follows them.
         () = aggregator.run() => {}
+        () = renewal => {}
         ended = &mut loops => {
             ended??;
             return Err("the control loops ended while the server runs".into());

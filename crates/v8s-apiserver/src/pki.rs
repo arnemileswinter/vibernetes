@@ -33,6 +33,7 @@ use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CertError, CertificateAuthority, TrustBundle, Validity};
 use v8s_crypto::key::{KeyError, KeySet, PrivateKey, PublicKey};
 use v8s_crypto::random;
+use v8s_metrics::{GaugeVec, Group};
 
 pub use self::request::{RequestError, certificate_expiry, inspect_request};
 pub use v8s_crypto::cert::{CaPin, LeafSpec, Usage};
@@ -97,6 +98,17 @@ pub struct PkiConfig {
     pub dns_names: Vec<String>,
     pub ip_addresses: Vec<IpAddr>,
 }
+
+static AUTHORITY_EXPIRY: GaugeVec<1> = GaugeVec::new(
+    "vibernetes_certificate_authority_expiration_seconds",
+    "Seconds until the certificate of a certificate authority of this server expires.",
+    ["authority"],
+    2,
+    (),
+);
+
+/// What a metrics endpoint exposes of the PKI.
+pub static METRICS: Group = Group(&[&AUTHORITY_EXPIRY]);
 
 /// Client identity of a node agent, as the Node authorizer expects it;
 /// `node_user` is `system:node:<name>`.
@@ -213,6 +225,12 @@ impl Authority {
                 })
             }
         }
+    }
+
+    /// How long the issuing authority's certificate is still valid; zero once it is not.
+    pub fn remaining(&self, now: SystemTime) -> Duration {
+        let seconds = self.issuer.not_after().saturating_sub(unix(now));
+        Duration::from_secs(u64::try_from(seconds).unwrap_or(0))
     }
 
     /// The certificate of the issuing authority.
@@ -394,6 +412,24 @@ impl Pki {
         let spec = node_serving(&user, &dns_names, ip_addresses);
         self.cluster_ca
             .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
+    }
+
+    /// Records how long each authority is still valid and returns the shortest time with
+    /// the authority's name. Authorities are not renewed by the server: replacing one is
+    /// the operator's rotation.
+    pub fn observe_authorities(&self, now: SystemTime) -> (&'static str, Duration) {
+        let authorities = [
+            ("cluster", self.cluster_ca.remaining(now)),
+            ("front-proxy", self.front_proxy_ca.remaining(now)),
+        ];
+        for (name, remaining) in authorities {
+            AUTHORITY_EXPIRY.with(&[name]).set(remaining.as_secs_f64());
+        }
+        if authorities[0].1 <= authorities[1].1 {
+            authorities[0]
+        } else {
+            authorities[1]
+        }
     }
 
     pub fn issue_front_proxy_client(&self, now: SystemTime) -> Result<Identity, PkiError> {

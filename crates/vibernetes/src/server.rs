@@ -46,6 +46,7 @@ use v8s_store::{Backend, Config, Memory, Redb, Store};
 use vibernetes::backup;
 use vibernetes::member::{self, Member};
 use vibernetes::panics::critical;
+use vibernetes::supervise;
 
 use crate::flags::{self, FlagError};
 use crate::{address, admission, cluster_dns, controllers, logging, node, private, renewal, token};
@@ -610,9 +611,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 move || aggregator.served_changed()
             }),
     );
-    tokio::spawn({
+    supervise::critical("custom-resources", {
         let custom = Arc::clone(&custom);
-        critical("custom-resources", async move { custom.run().await })
+        async move { custom.run().await }
     });
     let (kubelet, kubelet_identity) =
         renewable_kubelet_client(pki.cluster_ca().trust(), &pki.issue_kubelet_client(now)?)?;
@@ -622,9 +623,12 @@ async fn run(mut options: Options) -> Result<(), Error> {
         kubelet.clone(),
         Arc::new(Direct),
     )?);
-    let scraping = tokio::spawn({
+    let scraping = supervise::restartable("resource-metrics", {
         let resource_metrics = resource_metrics.clone();
-        async move { resource_metrics.run(kubelets).await }
+        move || {
+            let (resource_metrics, kubelets) = (resource_metrics.clone(), kubelets.clone());
+            async move { resource_metrics.run(kubelets).await }
+        }
     });
     let database = (!options.ephemeral_store).then(|| dir.join("store.redb"));
     let mut metrics = Endpoint::new(registry.clone(), database);
@@ -688,10 +692,17 @@ async fn run(mut options: Options) -> Result<(), Error> {
     });
     let kubernetes = Arc::new(kubernetes);
     let (stop_registration, registration_stopped) = watch::channel(false);
-    let registration = tokio::spawn({
-        let kubernetes = kubernetes.clone();
-        async move { kubernetes.run(registration_stopped).await }
-    });
+    let registration = supervise::restartable_until(
+        "kubernetes-service",
+        registration_stopped.clone(),
+        {
+            let kubernetes = kubernetes.clone();
+            move || {
+                let (kubernetes, stopped) = (kubernetes.clone(), registration_stopped.clone());
+                async move { kubernetes.run(stopped).await }
+            }
+        },
+    );
     let stopping = async {
         node::terminated().await;
         info!("asked to stop: leaving the kubernetes Service, then draining connections");

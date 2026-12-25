@@ -39,6 +39,25 @@ pub fn panicked(task: &str) {
     PANICS.with(&[task]).inc();
 }
 
+static RESTARTS: CounterVec<1> = CounterVec::new(
+    "v8s_task_restarts_total",
+    "Counter of long-lived tasks of the process that ended and were started again or ended the process, by task.",
+    ["task"],
+    32,
+    (),
+);
+
+/// Counts the end of the long-lived task `task`.
+pub fn restarted(task: &str) {
+    RESTARTS.with(&[task]).inc();
+}
+
+/// How often the long-lived task `task` ended.
+#[must_use]
+pub fn restarts(task: &str) -> u64 {
+    RESTARTS.with(&[task]).get()
+}
+
 static AUTHORIZATION_ATTEMPTS: CounterVec<1> = CounterVec::new(
     "authorization_attempts_total",
     "Counter of authorization attempts broken down by result. It can be either 'allowed', 'denied', 'no-opinion', 'conditional' or 'error'.",
@@ -129,6 +148,7 @@ static FAMILIES: Group = Group(&[
     &request::AUTHENTICATION_ATTEMPTS,
     &AUTHORIZATION_ATTEMPTS,
     &PANICS,
+    &RESTARTS,
     &AUTHORIZATION_DURATION,
     &ADMISSION_STEP_DURATION,
     &ADMISSION_CONTROLLER_DURATION,

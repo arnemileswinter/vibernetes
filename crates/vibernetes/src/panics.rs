@@ -12,10 +12,11 @@ tokio::task_local! {
 }
 
 /// The exit code of a process that stopped because a critical task panicked.
-const EXIT_CODE: i32 = 101;
+pub const EXIT_CODE: i32 = 101;
 
 /// Marks `task` as one the process cannot work without: when it panics, the process
-/// exits. Tasks it spawns are not marked.
+/// exits. Tasks it spawns are not marked: a long-lived task is started through
+/// [`crate::supervise`], which sees the end of each one.
 pub fn critical<F: Future>(name: &'static str, task: F) -> impl Future<Output = F::Output> {
     CRITICAL.scope(name, task)
 }

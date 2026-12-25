@@ -33,6 +33,7 @@ use v8s_crypto::key::PrivateKey;
 use v8s_store::{Backend, Config, Forward, Store};
 
 use crate::panics::critical;
+use crate::supervise;
 use crate::{forward, replica};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -519,25 +520,30 @@ fn control(dir: &Path, node: Node) -> Result<JoinHandle<()>, Error> {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let dir = dir.to_owned();
-    Ok(tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                continue;
-            };
-            let exchange = async {
-                let mut request = String::new();
-                (&mut stream)
-                    .take(CONTROL_REQUEST)
-                    .read_to_string(&mut request)
-                    .await?;
-                let answer = match answer(&node, &dir, request.trim()).await {
-                    Ok(answer) => answer,
-                    Err(error) => format!("error: {error}\n"),
+    let listener = Arc::new(listener);
+    Ok(supervise::restartable("member-socket", move || {
+        let (listener, node, dir) = (listener.clone(), node.clone(), dir.clone());
+        async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
                 };
-                stream.write_all(answer.as_bytes()).await
-            };
-            let _ = tokio::time::timeout(Duration::from_secs(60), exchange).await;
+                let exchange = async {
+                    let mut request = String::new();
+                    (&mut stream)
+                        .take(CONTROL_REQUEST)
+                        .read_to_string(&mut request)
+                        .await?;
+                    let answer = match answer(&node, &dir, request.trim()).await {
+                        Ok(answer) => answer,
+                        Err(error) => format!("error: {error}\n"),
+                    };
+                    stream.write_all(answer.as_bytes()).await
+                };
+                // Whoever asked is gone or slow; the answer was theirs to wait for.
+                let _ = tokio::time::timeout(Duration::from_secs(60), exchange).await;
+            }
         }
     }))
 }
@@ -635,7 +641,9 @@ impl Member {
         store.barrier(forward::barrier(node.clone()));
         let mut tasks = vec![
             control(&settings.dir, node.clone())?,
-            net.listen(node.clone()),
+            // Without it the other servers cannot reach this one, which then neither
+            // follows nor leads.
+            supervise::critical_handle("consensus-listener", net.listen(node.clone())),
             tokio::spawn(critical(
                 "replica",
                 replica::drive(driver, node.clone(), proposals),
@@ -647,15 +655,19 @@ impl Member {
         // authority that issues them is in its data directory.
         let lifetime = Duration::from_secs(CERTIFICATE_DAYS.unsigned_abs() * 86_400);
         let node_id = identity.node;
-        tasks.push(tokio::spawn(async move {
+        let renewing = Arc::new((peers, addresses, certificates));
+        tasks.push(supervise::restartable("peer-certificates", move || {
+            let renewing = renewing.clone();
+            async move {
+            let (peers, addresses, certificates) = &*renewing;
             let mut wait = lifetime.mul_f64(0.8);
             loop {
                 tokio::time::sleep(wait).await;
                 let now = SystemTime::now();
                 let renewed = peers
-                    .issue(node_id, Usage::Server, &addresses, now)
+                    .issue(node_id, Usage::Server, addresses, now)
                     .and_then(|serving| {
-                        let dialling = peers.issue(node_id, Usage::Client, &addresses, now)?;
+                        let dialling = peers.issue(node_id, Usage::Client, addresses, now)?;
                         certificates
                             .renew((serving.0, &serving.1), (dialling.0, &dialling.1))
                             .map_err(Error::from)
@@ -671,11 +683,14 @@ impl Member {
                     }
                 };
             }
+            }
         }));
 
         let (leads, leading) = watch::channel(false);
         let mut leadership = node.leadership();
-        tasks.push(tokio::spawn(async move {
+        // Ends with the node at shutdown; a panic here would leave the control loops
+        // running on a server that no longer leads.
+        tasks.push(tokio::spawn(critical("leadership", async move {
             loop {
                 let now = leadership.borrow_and_update().is_leader;
                 if leads.send_replace(now) != now {
@@ -685,7 +700,7 @@ impl Member {
                     break;
                 }
             }
-        }));
+        })));
         if let Some(seed) = seed {
             let id = identity.node;
             let joining = settings.dir.join(JOINING);

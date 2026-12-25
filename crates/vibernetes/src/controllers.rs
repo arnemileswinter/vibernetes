@@ -2,13 +2,15 @@
 //! while this server leads, and keep nothing between terms: all they know is derived from
 //! the API again when a term starts.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tracing::{info, warn};
+use tokio::time::Instant;
+use tracing::{error, info, warn};
 use v8s_api::client::{BoxFuture, Client};
 use v8s_api::selector::labels::Selector;
 use v8s_api::status::Status;
@@ -46,7 +48,9 @@ use v8s_controllers::storage;
 use v8s_controllers::tainteviction::TaintEvictionController;
 use v8s_controllers::ttlafterfinished::TtlAfterFinishedController;
 use v8s_controllers::workloads;
+use vibernetes::supervise::{self, Ended};
 
+use crate::Error;
 use crate::certificates;
 
 /// Keys of one controller worked on at a time.
@@ -150,12 +154,23 @@ impl TokenSigner for SecretTokens {
     }
 }
 
+/// How long the loops get to end once they are told to; see [`run`].
+const STOP_DEADLINE: Duration = Duration::from_secs(30);
+
+fn spawn<F>(tasks: &mut JoinSet<Ended>, name: &'static str, task: F)
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tasks.spawn(supervise::watched(name, task));
+}
+
 /// Starts every control loop; they end when `stop` turns true.
 fn start(
     settings: &Settings,
     root_ca: &watch::Sender<Arc<str>>,
     stop: &Shutdown,
-) -> Result<JoinSet<()>, IpamError> {
+) -> Result<JoinSet<Ended>, IpamError> {
     let registry = &settings.registry;
     let client: Arc<dyn Client> = Arc::new(InProcess::new(
         registry.clone(),
@@ -210,39 +225,41 @@ fn start(
 
     let mut tasks = JoinSet::new();
     let (shared, stopped) = (ctx.clone(), stop.clone());
-    tasks.spawn(async move {
+    spawn(&mut tasks, "workloads", async move {
         let targets = Arc::new(BuiltinScaleTargets);
         workloads::run(&shared, targets, workloads::DEFAULT_WORKERS, stopped).await;
     });
     let (shared, stopped) = (ctx.clone(), stop.clone());
-    tasks.spawn(async move {
+    spawn(&mut tasks, "storage", async move {
         storage::run(&shared, v8s_crypto::digest::sha256, WORKERS, stopped).await;
     });
     for controller in queued {
-        tasks.spawn(run_workers(
-            ctx.informers.clone(),
-            controller,
-            WORKERS,
-            stop.clone(),
-        ));
+        let name = controller.name();
+        let workers = run_workers(ctx.informers.clone(), controller, WORKERS, stop.clone());
+        spawn(&mut tasks, name, workers);
     }
     let endpoints = EndpointsController::new(&ctx, selectors);
-    tasks.spawn(endpoints.run(ctx.informers.clone(), WORKERS, stop.clone()));
-    tasks.spawn(GarbageCollector::new(&ctx, discovery).run(stop.clone()));
-    tasks.spawn(quota.run(stop.clone()));
-    tasks.spawn(PodGcController::new(&ctx, PodGcConfig::default()).run(stop.clone()));
+    let endpoints = endpoints.run(ctx.informers.clone(), WORKERS, stop.clone());
+    spawn(&mut tasks, "endpoints", endpoints);
+    let collector = GarbageCollector::new(&ctx, discovery).run(stop.clone());
+    spawn(&mut tasks, "garbage-collector", collector);
+    spawn(&mut tasks, "resource-quota-monitor", quota.run(stop.clone()));
+    let pod_gc = PodGcController::new(&ctx, PodGcConfig::default()).run(stop.clone());
+    spawn(&mut tasks, "pod-garbage-collector", pod_gc);
     let lifecycle = NodeLifecycleController::new(&ctx, NodeLifecycleConfig::default());
-    tasks.spawn(lifecycle.run(stop.clone()));
-    tasks.spawn(TaintEvictionController::new(&ctx).run(stop.clone()));
-    tasks.spawn(root_ca_publisher.run(stop.clone()));
+    spawn(&mut tasks, "node-lifecycle", lifecycle.run(stop.clone()));
+    let evictions = TaintEvictionController::new(&ctx).run(stop.clone());
+    spawn(&mut tasks, "taint-eviction", evictions);
+    let publisher = root_ca_publisher.run(stop.clone());
+    spawn(&mut tasks, "root-ca-publisher-refresh", publisher);
     let signer = Arc::new(SecretTokens(registry.clone()));
     let tokens = ServiceAccountTokenController::new(&ctx, signer, root_ca.subscribe());
-    tasks.spawn(tokens.run(stop.clone()));
+    spawn(&mut tasks, "service-account-tokens", tokens.run(stop.clone()));
 
     let scheduler: Arc<dyn Client> =
         Arc::new(InProcess::new(registry.clone(), "system:kube-scheduler"));
     let mut stopped = stop.clone();
-    tasks.spawn(async move {
+    spawn(&mut tasks, "scheduler", async move {
         tokio::select! {
             () = v8s_scheduler::run(scheduler, v8s_scheduler::Config::default()) => {}
             _ = stopped.wait_for(|stop| *stop) => {}
@@ -251,11 +268,11 @@ fn start(
     let certificates =
         certificates::config(settings.pki.clone(), settings.api_server_names.clone());
     let (certificates_ctx, stopped) = (ctx.clone(), stop.clone());
-    tasks.spawn(async move {
+    spawn(&mut tasks, "certificates", async move {
         v8s_controllers::certificates::run(&certificates_ctx, certificates, stopped).await;
     });
     let stopped = stop.clone();
-    tasks.spawn(async move { ctx.run(stopped).await });
+    spawn(&mut tasks, "informers", async move { ctx.run(stopped).await });
     Ok(tasks)
 }
 
@@ -265,13 +282,52 @@ fn report_leading(leading: bool) {
     }
 }
 
+/// Waits for loops that were told to stop. Whether all of them ended within `deadline`;
+/// those that did not are cut off where they stand.
+async fn stopped_within(tasks: &mut JoinSet<Ended>, deadline: Duration) -> bool {
+    let all = async {
+        while let Some(ended) = tasks.join_next().await {
+            match ended {
+                Ok(Ended { name, panicked: true }) => {
+                    warn!(control_loop = name, "a control loop panicked while stopping");
+                }
+                Ok(_) => {}
+                Err(error) => warn!(%error, "a control loop ended abnormally"),
+            }
+        }
+    };
+    if tokio::time::timeout(deadline, all).await.is_ok() {
+        return true;
+    }
+    tasks.shutdown().await;
+    false
+}
+
+/// Why a term of the loops is over.
+enum Over {
+    /// Another server leads.
+    Lost,
+    /// The process is shutting down.
+    Gone,
+    /// One of the loops ended by itself.
+    Ended,
+}
+
 /// Runs the control loops whenever `leading` is true and stops them when it turns false.
 /// Returns when the sender of `leading` is gone, after the loops have stopped.
 ///
+/// No loop ends by itself while this server leads. When one does, by returning or by a
+/// panic, part of the cluster is unmanaged: the end is reported under the name of the loop
+/// and counted, and all loops are stopped and started again as at the start of a term,
+/// after a wait that grows while it keeps happening.
+///
 /// # Errors
-/// The settings do not make a working set of controllers.
-pub async fn run(settings: Settings, mut leading: watch::Receiver<bool>) -> Result<(), IpamError> {
+/// The settings do not make a working set of controllers, or loops that were told to stop
+/// did not: they were cut off, and the process must not go on as if they had left their
+/// work in order.
+pub async fn run(settings: Settings, mut leading: watch::Receiver<bool>) -> Result<(), Error> {
     let (root_ca, _) = watch::channel(settings.root_ca.clone());
+    let mut wait = supervise::RESTART_MIN;
     loop {
         if leading.wait_for(|leading| *leading).await.is_err() {
             return Ok(());
@@ -280,30 +336,105 @@ pub async fn run(settings: Settings, mut leading: watch::Receiver<bool>) -> Resu
         let mut tasks = start(&settings, &root_ca, &stopped)?;
         info!(loops = tasks.len(), "leading: control loops started");
         report_leading(true);
-        // A loop that panics while this server leads would leave part of the cluster
-        // unmanaged without anyone noticing: the panic goes on to end the process.
-        let lost = loop {
-            tokio::select! {
-                lost = leading.wait_for(|leading| !*leading) => break lost.is_ok(),
-                Some(ended) = tasks.join_next() => {
-                    if let Err(error) = ended
-                        && error.is_panic()
-                    {
-                        std::panic::resume_unwind(error.into_panic());
+        let started = Instant::now();
+        let over = tokio::select! {
+            lost = leading.wait_for(|leading| !*leading) => {
+                if lost.is_ok() { Over::Lost } else { Over::Gone }
+            }
+            Some(ended) = tasks.join_next() => {
+                let name = match ended {
+                    Ok(Ended { name, panicked }) => {
+                        error!(
+                            control_loop = name,
+                            panicked,
+                            "a control loop ended while this server leads; starting all of them again"
+                        );
+                        name
                     }
-                }
+                    Err(error) => {
+                        error!(%error, "the watcher of a control loop ended; starting all loops again");
+                        "control-loop-watcher"
+                    }
+                };
+                v8s_apiserver::metrics::restarted(name);
+                Over::Ended
             }
         };
         report_leading(false);
+        // No receiver is left when every loop has ended already.
         let _ = stop.send(true);
-        while let Some(ended) = tasks.join_next().await {
-            if let Err(error) = ended {
-                warn!(%error, "a control loop ended abnormally");
-            }
+        if !stopped_within(&mut tasks, STOP_DEADLINE).await {
+            return Err(format!(
+                "control loops did not stop within {}s of being told to",
+                STOP_DEADLINE.as_secs()
+            )
+            .into());
         }
         info!("control loops stopped");
-        if !lost {
-            return Ok(());
+        match over {
+            Over::Gone => return Ok(()),
+            Over::Lost => wait = supervise::RESTART_MIN,
+            Over::Ended => {
+                if started.elapsed() >= supervise::RESTART_MAX {
+                    wait = supervise::RESTART_MIN;
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(supervise::RESTART_MAX);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn loops_that_end_when_told_are_waited_for() {
+        let (stop, stopped) = watch::channel(false);
+        let mut tasks = JoinSet::new();
+        for name in ["one", "two"] {
+            let mut stopped = stopped.clone();
+            spawn(&mut tasks, name, async move {
+                let _ = stopped.wait_for(|stop| *stop).await;
+            });
+        }
+        stop.send_replace(true);
+        assert!(stopped_within(&mut tasks, Duration::from_secs(10)).await);
+        assert!(tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_loop_that_does_not_stop_is_cut_off_and_reported() {
+        let mut tasks = JoinSet::new();
+        let alive = Arc::new(());
+        let held = alive.clone();
+        spawn(&mut tasks, "deaf", async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        });
+        assert!(!stopped_within(&mut tasks, Duration::from_millis(20)).await);
+        assert!(tasks.is_empty());
+        for _ in 0..1000 {
+            if Arc::strong_count(&alive) == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        panic!("the loop is still running");
+    }
+
+    #[tokio::test]
+    async fn the_end_of_a_loop_is_told_with_its_name() {
+        let mut tasks = JoinSet::new();
+        spawn(&mut tasks, "returns", async {});
+        let ended = tasks.join_next().await.unwrap().unwrap();
+        assert_eq!((ended.name, ended.panicked), ("returns", false));
+        let fails = true;
+        spawn(&mut tasks, "panics", async move {
+            assert!(!fails, "the loop panics");
+        });
+        let ended = tasks.join_next().await.unwrap().unwrap();
+        assert_eq!((ended.name, ended.panicked), ("panics", true));
     }
 }

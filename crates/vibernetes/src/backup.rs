@@ -13,6 +13,7 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::net::UnixListener;
@@ -27,6 +28,7 @@ use v8s_store::{Config, Redb, Store};
 
 use crate::member::private_dir;
 use crate::replica;
+use crate::supervise;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -73,24 +75,28 @@ pub fn serve(dir: &Path, store: Store, node: Option<Node>) -> Result<JoinHandle<
     }
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
-            };
-            let sent = async {
-                let (meta, mut source) = image(&store, node.as_ref()).await?;
-                let stream = stream.into_std()?;
-                stream.set_nonblocking(false)?;
-                let written = tokio::task::spawn_blocking(move || {
-                    snapshot::write(&mut BufWriter::new(stream), &meta, &mut *source)
-                });
-                Ok::<_, Error>(written.await??)
-            };
-            match sent.await {
-                Ok(bytes) => info!(bytes, "handed out a snapshot of the state"),
-                Err(error) => warn!(%error, "could not hand out a snapshot"),
+    let listener = Arc::new(listener);
+    Ok(supervise::restartable("snapshot-socket", move || {
+        let (listener, store, node) = (listener.clone(), store.clone(), node.clone());
+        async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                };
+                let sent = async {
+                    let (meta, mut source) = image(&store, node.as_ref()).await?;
+                    let stream = stream.into_std()?;
+                    stream.set_nonblocking(false)?;
+                    let written = tokio::task::spawn_blocking(move || {
+                        snapshot::write(&mut BufWriter::new(stream), &meta, &mut *source)
+                    });
+                    Ok::<_, Error>(written.await??)
+                };
+                match sent.await {
+                    Ok(bytes) => info!(bytes, "handed out a snapshot of the state"),
+                    Err(error) => warn!(%error, "could not hand out a snapshot"),
+                }
             }
         }
     }))

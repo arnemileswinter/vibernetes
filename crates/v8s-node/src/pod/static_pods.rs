@@ -21,6 +21,7 @@ use super::runtime_pod::{is_pod_uid, name, namespace, uid};
 use super::security::refuse_profile_annotations;
 use crate::Clock;
 use crate::events::{EventRecorder, WARNING, pod_reference};
+use crate::volume::unsupported_source;
 
 /// Where a pod comes from; pods of the API carry none or `api`.
 pub(crate) const CONFIG_SOURCE_ANNOTATION: &str = "kubernetes.io/config.source";
@@ -152,20 +153,9 @@ fn api_reference(pod: &Value) -> Option<&'static str> {
         })
     };
     let secret_volume = |volume: &Value| {
-        ["/secret", "/azureFile", "/csi/nodePublishSecretRef"]
+        ["/secret", "/csi/nodePublishSecretRef", "/iscsi/secretRef"]
             .iter()
             .any(|pointer| has(volume, pointer))
-            || [
-                "cephfs",
-                "cinder",
-                "flexVolume",
-                "rbd",
-                "scaleIO",
-                "iscsi",
-                "storageos",
-            ]
-            .iter()
-            .any(|kind| has(volume, &format!("/{kind}/secretRef")))
             || sources(volume).iter().any(|source| has(source, "/secret"))
     };
     if !list(pod, "/spec/imagePullSecrets").is_empty()
@@ -190,9 +180,6 @@ fn api_reference(pod: &Value) -> Option<&'static str> {
     for volume in volumes {
         if has(volume, "/csi") {
             return Some("csidrivers (via CSI volumes)");
-        }
-        if has(volume, "/glusterfs") {
-            return Some("endpoints (via glusterFS volumes)");
         }
         if has(volume, "/persistentVolumeClaim") {
             return Some("persistentvolumeclaims");
@@ -246,6 +233,12 @@ fn static_pod(
         return Err("invalid pod: name is needed for the pod".to_owned());
     }
     refuse_profile_annotations(&pod).map_err(|error| format!("invalid pod: {error}"))?;
+    let volumes = pod.spec.iter().filter_map(|spec| spec.volumes.as_ref());
+    if let Some(source) = volumes.flatten().find_map(unsupported_source) {
+        return Err(format!(
+            "invalid pod: this node does not support {source} volumes"
+        ));
+    }
     let mut pod_uid = uid(&pod).to_owned();
     if pod_uid.is_empty() {
         let mut hashed = canonical;
@@ -848,6 +841,39 @@ spec:
             "projected: {sources: [{downwardAPI: {items: []}}]}",
         );
         assert!(one(&downward).is_ok());
+    }
+
+    #[test]
+    fn volumes_the_node_cannot_mount_are_refused() {
+        for (kind, source) in [
+            ("awsElasticBlockStore", "{volumeID: v}"),
+            ("azureDisk", "{diskName: d, diskURI: u}"),
+            ("azureFile", "{secretName: s, shareName: n}"),
+            ("cephfs", "{monitors: [m], secretRef: {name: s}}"),
+            ("cinder", "{volumeID: v, secretRef: {name: s}}"),
+            ("flexVolume", "{driver: d, secretRef: {name: s}}"),
+            ("flocker", "{datasetName: d}"),
+            ("gcePersistentDisk", "{pdName: d}"),
+            ("gitRepo", "{repository: r}"),
+            ("glusterfs", "{endpoints: e, path: p}"),
+            ("photonPersistentDisk", "{pdID: d}"),
+            ("portworxVolume", "{volumeID: v}"),
+            ("quobyte", "{registry: r, volume: v}"),
+            ("rbd", "{monitors: [m], image: i, secretRef: {name: s}}"),
+            (
+                "scaleIO",
+                "{gateway: g, system: s, secretRef: {name: s}, volumeName: v}",
+            ),
+            ("storageos", "{volumeName: v, secretRef: {name: s}}"),
+            ("vsphereVolume", "{volumePath: p}"),
+        ] {
+            let volume = format!("{kind}: {source}");
+            let text = MANIFEST.replace("hostPath: {path: /var/lib/web}", &volume);
+            assert_eq!(
+                one(&text).unwrap_err(),
+                format!("invalid pod: this node does not support {kind} volumes")
+            );
+        }
     }
 
     #[test]

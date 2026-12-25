@@ -1357,7 +1357,7 @@ impl VolumeManager {
 }
 
 /// The volume source this node has no support for, by its field name.
-fn unsupported_source(volume: &Volume) -> Option<&'static str> {
+pub(crate) fn unsupported_source(volume: &Volume) -> Option<&'static str> {
     [
         (
             "awsElasticBlockStore",

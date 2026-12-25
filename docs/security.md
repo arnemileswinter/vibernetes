@@ -49,6 +49,10 @@ taken out in trusted hands. When it is not (theft, compromise), those keys are c
 
 There is no rotation of these keys in a running control plane.
 
+## Known limitations
+
+- **Serving certificates of nodes.** A `kubernetes.io/kubelet-serving` request is approved for the addresses and names in the requesting Node's `status.addresses`, which the node writes itself. Names of other Nodes and of the API server are refused. A compromised node can therefore obtain a server certificate, signed by the cluster CA, for a name or address no Node and no API server uses. Open: the API server stamps each CertificateSigningRequest with the source address of the connection that created it, and the approver accepts only that address and the node's own name.
+
 ## Repository settings
 
 The workflows depend on these and cannot set them:

@@ -13,7 +13,7 @@ use super::matching::{Criteria, is_admission_configuration};
 use super::policy::{
     Binding, Expression, Failure, Inputs, Preamble, environment, equivalent_versions,
 };
-use super::{AsyncPlugin, BoxFuture, Operation, Outcome, Request};
+use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::authz::Authorizer;
 use crate::registry::ResourceInfo;
 
@@ -469,7 +469,7 @@ impl AsyncPlugin for ValidatingAdmissionPolicy {
         object: &'a Value,
         outcome: &'a mut Outcome,
     ) -> BoxFuture<'a, Result<(), Status>> {
-        if is_admission_configuration(request) || request.operation == Operation::Connect {
+        if is_admission_configuration(request) {
             return Box::pin(std::future::ready(Ok(())));
         }
         Box::pin(self.dispatch(request, object, outcome))

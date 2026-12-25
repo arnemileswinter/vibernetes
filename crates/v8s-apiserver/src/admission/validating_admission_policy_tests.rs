@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use v8s_api::ident::{GroupVersionResource, ResourceScope};
+use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 
-use super::tests::{CONFIGMAPS, Fixture};
+use super::tests::{CONFIGMAPS, Fixture, PODS};
 use super::*;
 use crate::authz::{Attributes, Authorization, Authorizer};
 use crate::registry::WriteOptions;
@@ -453,6 +453,52 @@ async fn an_exact_policy_ignores_other_versions() {
     )
     .await;
     f.create(&AUTOSCALERS_V1, Some("default"), autoscaler("a"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_policy_decides_about_connecting_to_a_pod() {
+    let f = bound(
+        json!({
+            "matchConstraints": {"resourceRules": [{
+                "operations": ["CONNECT"],
+                "apiGroups": [""],
+                "apiVersions": ["v1"],
+                "resources": ["pods/exec"],
+            }]},
+            "validations": [{
+                "expression": "object.command[0] != 'sh'",
+                "messageExpression": "'no ' + object.command[0] + ' in ' + request.name",
+            }],
+        }),
+        json!({}),
+    )
+    .await;
+    let exec = |command: &str| {
+        let options = json!({"apiVersion": "v1", "kind": "PodExecOptions", "command": [command]});
+        let target = ResourceRef::namespaced(PODS.clone(), "default", "web").subresource("exec");
+        let registry = &f.registry;
+        let user = &f.user;
+        async move {
+            registry
+                .admit_connect(user, &target, "PodExecOptions", options)
+                .await
+        }
+    };
+    exec("date").await.unwrap();
+    let refused = exec("sh").await.unwrap_err();
+    assert!(
+        refused.message.ends_with("denied request: no sh in web"),
+        "{}",
+        refused.message
+    );
+
+    // The rule names one subresource: another one is not the policy's.
+    let target = ResourceRef::namespaced(PODS.clone(), "default", "web").subresource("attach");
+    let options = json!({"apiVersion": "v1", "kind": "PodAttachOptions"});
+    f.registry
+        .admit_connect(&f.user, &target, "PodAttachOptions", options)
         .await
         .unwrap();
 }

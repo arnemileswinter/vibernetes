@@ -1367,7 +1367,9 @@ async fn bootstrap_makes_the_mesh_secret_once() {
     let secrets = GroupVersionResource::from_static("", "v1", "secrets");
     let mesh = ResourceScope::namespaced(secrets, "kube-system").object("vibernetes-mesh");
     let first = f.get(&mesh).unwrap();
-    let key = STANDARD.decode(first["data"]["psk"].as_str().unwrap()).unwrap();
+    let key = STANDARD
+        .decode(first["data"]["psk"].as_str().unwrap())
+        .unwrap();
     assert_eq!(key.len(), 32);
     assert_ne!(key, [0; 32]);
     f.registry.bootstrap().await.unwrap();

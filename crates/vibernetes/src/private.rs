@@ -44,7 +44,11 @@ fn keys(dir: &Path) -> Vec<std::path::PathBuf> {
         .map(|name| dir.join(name))
         .filter(|path| path.is_file())
         .collect();
-    for entry in fs::read_dir(dir.join("pki")).into_iter().flatten().flatten() {
+    for entry in fs::read_dir(dir.join("pki"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         let path = entry.path();
         if path.extension().is_some_and(|e| e == "key") && path.is_file() {
             found.push(path);
@@ -126,7 +130,10 @@ mod tests {
             keys_are_private(&dir).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
             let refused = keys_are_private(&dir).unwrap_err().to_string();
-            assert!(refused.contains(file) && refused.contains("640"), "{refused}");
+            assert!(
+                refused.contains(file) && refused.contains("640"),
+                "{refused}"
+            );
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         }
         // A certificate is public.

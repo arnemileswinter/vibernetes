@@ -551,7 +551,12 @@ impl Api {
                     output: rendering.output,
                     include: rendering.include,
                 };
-                Ok(watch::respond(watch, rendering, timeout, connection.clone()))
+                Ok(watch::respond(
+                    watch,
+                    rendering,
+                    timeout,
+                    connection.clone(),
+                ))
             }
             "create" if addressed && info.name.is_empty() => {
                 let options = write_options(parts, query, "CreateOptions")?;

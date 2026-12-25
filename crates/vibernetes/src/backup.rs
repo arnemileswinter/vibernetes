@@ -145,7 +145,7 @@ impl SnapshotSink for Discard {
 
 /// Opens a file [`save`] wrote, after checking all of it against the
 /// digest that the cluster of `keys` sealed.
-fn verified(file: &Path, keys: &Keyring) -> Result<impl Read, Error> {
+fn verified(file: &Path, keys: &Keyring) -> Result<impl Read + use<>, Error> {
     let named = |e: std::io::Error| format!("{}: {e}", file.display());
     let foreign = || format!("{}: not a snapshot file", file.display());
     let mut input = File::open(file).map_err(named)?;

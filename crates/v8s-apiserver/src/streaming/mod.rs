@@ -667,9 +667,18 @@ mod kubelet_session_tests {
     fn sessions_behind_the_node_proxy_are_recognised() {
         let parts = |path: &str| -> Vec<String> {
             let rest = path.split('/').map(str::to_owned);
-            ["nodes", "n", "proxy"].map(str::to_owned).into_iter().chain(rest).collect()
+            ["nodes", "n", "proxy"]
+                .map(str::to_owned)
+                .into_iter()
+                .chain(rest)
+                .collect()
         };
-        for path in ["exec/ns/pod/c", "attach/ns/pod/c", "portForward/ns/pod", "run/ns/pod/c"] {
+        for path in [
+            "exec/ns/pod/c",
+            "attach/ns/pod/c",
+            "portForward/ns/pod",
+            "run/ns/pod/c",
+        ] {
             assert!(kubelet_session(&parts(path)), "{path}");
         }
         assert!(kubelet_session(&parts("/exec/ns/pod/c")));

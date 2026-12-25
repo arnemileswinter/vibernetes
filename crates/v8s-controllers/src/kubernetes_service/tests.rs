@@ -1,5 +1,5 @@
-use v8s_api::client::fake::FakeClient;
 use v8s_api::client::Patch;
+use v8s_api::client::fake::FakeClient;
 
 use super::*;
 

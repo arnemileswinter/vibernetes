@@ -11,7 +11,6 @@ use serde_json::{Map, Number, Value};
 use crate::gofmt::{FloatStyle, float, quote};
 use crate::value::{MAX_DEPTH, height};
 
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum YamlError {
     #[error("yaml: {0}")]
@@ -509,9 +508,13 @@ both:
         let over = "[".repeat(128) + &"]".repeat(128);
         assert_eq!(to_value(over.as_bytes()), Err(YamlError::TooDeep));
         let nest = |inner: &str| "[".repeat(100) + inner + &"]".repeat(100);
-        let aliased = format!("a: &a {}
+        let aliased = format!(
+            "a: &a {}
 b: {}
-", nest("1"), nest("*a"));
+",
+            nest("1"),
+            nest("*a")
+        );
         assert_eq!(to_value(aliased.as_bytes()), Err(YamlError::TooDeep));
     }
 }

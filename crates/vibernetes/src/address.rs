@@ -56,10 +56,9 @@ pub fn chosen(detected: Option<IpAddr>, flag: &str) -> Result<IpAddr, Error> {
     match detected {
         Some(ip) => match unreachable(ip) {
             None => Ok(ip),
-            Some(why) => Err(format!(
-                "the address of this machine would be {ip}, {why}; give {flag}"
-            )
-            .into()),
+            Some(why) => {
+                Err(format!("the address of this machine would be {ip}, {why}; give {flag}").into())
+            }
         },
         None => Err(format!(
             "this machine has no default route to take its address from; give {flag}"
@@ -76,10 +75,9 @@ pub fn chosen(detected: Option<IpAddr>, flag: &str) -> Result<IpAddr, Error> {
 pub fn peer(ip: IpAddr, flag: &str) -> Result<(), Error> {
     match unreachable(ip) {
         None => Ok(()),
-        Some(why) => Err(format!(
-            "other servers cannot reach this one at {ip}, {why}; give {flag}"
-        )
-        .into()),
+        Some(why) => {
+            Err(format!("other servers cannot reach this one at {ip}, {why}; give {flag}").into())
+        }
     }
 }
 
@@ -111,17 +109,30 @@ mod tests {
 
     #[test]
     fn a_detected_address_is_taken_and_an_unusable_one_names_the_flag() {
-        assert_eq!(chosen(Some(ip("10.0.0.5")), "--node-ip").unwrap(), ip("10.0.0.5"));
-        let loopback = chosen(Some(ip("127.0.0.1")), "--node-ip").unwrap_err().to_string();
-        assert!(loopback.contains("loopback") && loopback.contains("--node-ip"), "{loopback}");
+        assert_eq!(
+            chosen(Some(ip("10.0.0.5")), "--node-ip").unwrap(),
+            ip("10.0.0.5")
+        );
+        let loopback = chosen(Some(ip("127.0.0.1")), "--node-ip")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            loopback.contains("loopback") && loopback.contains("--node-ip"),
+            "{loopback}"
+        );
         let none = chosen(None, "--node-ip").unwrap_err().to_string();
-        assert!(none.contains("no default route") && none.contains("--node-ip"), "{none}");
+        assert!(
+            none.contains("no default route") && none.contains("--node-ip"),
+            "{none}"
+        );
     }
 
     #[test]
     fn a_loopback_peer_address_is_refused() {
         assert!(peer(ip("10.0.0.5"), "--advertise-address").is_ok());
-        let refused = peer(ip("127.0.0.1"), "--advertise-address").unwrap_err().to_string();
+        let refused = peer(ip("127.0.0.1"), "--advertise-address")
+            .unwrap_err()
+            .to_string();
         assert!(refused.contains("--advertise-address"), "{refused}");
     }
 

@@ -1,10 +1,10 @@
 //! The HTTPS listener: accepts connections, sheds those beyond its bounds, terminates TLS,
 //! and hands HTTP/2 and HTTP/1.1 requests to a [`Handler`].
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -214,7 +214,10 @@ pub async fn serve<H: Handler>(
     drop(listener);
     let _ = phase.send(Phase::Draining);
     // Every connection holds one permit until its last user is gone.
-    if timeout(limits.shutdown_grace, gate.emptied()).await.is_err() {
+    if timeout(limits.shutdown_grace, gate.emptied())
+        .await
+        .is_err()
+    {
         let _ = phase.send(Phase::Closed);
     }
     Ok(())
@@ -440,9 +443,9 @@ async fn contained<H: Handler>(
 ) -> Response<Body> {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    let mut task = AbortOnDrop(tokio::spawn(async move {
-        handler.handle(request, info).await
-    }));
+    let mut task = AbortOnDrop(tokio::spawn(
+        async move { handler.handle(request, info).await },
+    ));
     match (&mut task.0).await {
         Ok(response) => response,
         Err(error) => {

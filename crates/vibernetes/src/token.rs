@@ -111,17 +111,18 @@ pub async fn provision_once(
     description: &str,
 ) -> Result<bool, Error> {
     let (id, _) = token.parts();
-    let scope = ResourceScope::namespaced(
-        GroupVersionResource::new("", "v1", "configmaps"),
-        NAMESPACE,
-    );
+    let scope =
+        ResourceScope::namespaced(GroupVersionResource::new("", "v1", "configmaps"), NAMESPACE);
     let target = scope.object(SEEN);
     let seen = match client.get(&target).await {
         Ok(object) => Some(object.decode::<serde_json::Value>()?),
         Err(status) if status.reason == Reason::NotFound => None,
         Err(status) => return Err(status.into()),
     };
-    if seen.as_ref().is_some_and(|map| map["data"].get(id).is_some()) {
+    if seen
+        .as_ref()
+        .is_some_and(|map| map["data"].get(id).is_some())
+    {
         return Ok(false);
     }
     provision(client, token, Some(ttl), description).await?;
@@ -129,9 +130,7 @@ pub async fn provision_once(
     let options = WriteOptions::default();
     if seen.is_some() {
         let patch = json!({"data": {id: now.to_string()}}).to_string();
-        client
-            .patch(&target, Patch::merge(patch), &options)
-            .await?;
+        client.patch(&target, Patch::merge(patch), &options).await?;
     } else {
         let body = json!({
             "apiVersion": "v1",
@@ -427,19 +426,38 @@ mod tests {
     async fn a_token_file_token_is_made_valid_once() {
         let client = FakeClient::new();
         let token = JoinToken::parse("abcdef.0123456789abcdef").unwrap();
-        assert!(provision_once(&client, &token, DEFAULT_TTL, "").await.unwrap());
+        assert!(
+            provision_once(&client, &token, DEFAULT_TTL, "")
+                .await
+                .unwrap()
+        );
         let target = secrets().object("bootstrap-token-abcdef");
         let first = client.get(&target).await.unwrap().bytes;
 
         // The next start leaves it as it is, and does not bring it back once it is gone.
-        assert!(!provision_once(&client, &token, DEFAULT_TTL, "").await.unwrap());
+        assert!(
+            !provision_once(&client, &token, DEFAULT_TTL, "")
+                .await
+                .unwrap()
+        );
         assert_eq!(client.get(&target).await.unwrap().bytes, first);
-        client.delete(&target, &DeleteOptions::default()).await.unwrap();
-        assert!(!provision_once(&client, &token, DEFAULT_TTL, "").await.unwrap());
+        client
+            .delete(&target, &DeleteOptions::default())
+            .await
+            .unwrap();
+        assert!(
+            !provision_once(&client, &token, DEFAULT_TTL, "")
+                .await
+                .unwrap()
+        );
         assert!(client.get(&target).await.is_err());
 
         // A new token in the file is another token.
         let other = JoinToken::parse("ghijkl.0123456789abcdef").unwrap();
-        assert!(provision_once(&client, &other, DEFAULT_TTL, "").await.unwrap());
+        assert!(
+            provision_once(&client, &other, DEFAULT_TTL, "")
+                .await
+                .unwrap()
+        );
     }
 }

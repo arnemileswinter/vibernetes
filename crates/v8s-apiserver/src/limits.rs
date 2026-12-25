@@ -90,7 +90,10 @@ fn is_mutating(verb: &str) -> bool {
 }
 
 fn too_busy() -> Status {
-    Status::too_many_requests("Too many requests, please try again later.", RETRY_AFTER_SECONDS)
+    Status::too_many_requests(
+        "Too many requests, please try again later.",
+        RETRY_AFTER_SECONDS,
+    )
 }
 
 impl RequestLimits {
@@ -167,9 +170,7 @@ fn body_bytes(method: &Method, headers: &HeaderMap) -> u32 {
         .and_then(|length| length.to_str().ok())
         .and_then(|length| length.parse::<u64>().ok());
     match declared {
-        Some(length) => u32::try_from(length)
-            .unwrap_or(u32::MAX)
-            .min(body_limit()),
+        Some(length) => u32::try_from(length).unwrap_or(u32::MAX).min(body_limit()),
         None if method == Method::GET || method == Method::HEAD => 0,
         None => body_limit(),
     }
@@ -237,7 +238,9 @@ mod tests {
     fn a_bound_of_zero_is_no_bound() {
         let limits = limits(0, 0);
         let get = info(&Method::GET, "/api/v1/namespaces/a/pods/p");
-        let held: Vec<_> = (0..1000).map(|_| limits.admit(&get, &[]).unwrap()).collect();
+        let held: Vec<_> = (0..1000)
+            .map(|_| limits.admit(&get, &[]).unwrap())
+            .collect();
         assert_eq!(held.len(), 1000);
     }
 

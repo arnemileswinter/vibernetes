@@ -1514,7 +1514,11 @@ async fn an_unauthorized_caller_gets_nothing() {
     ] {
         let (status, body) = fetch(&rig, "GET", target).await;
         assert_eq!(status, "HTTP/1.1 403 Forbidden", "{target}");
-        let verb = if target.starts_with("/exec/") { "create" } else { "get" };
+        let verb = if target.starts_with("/exec/") {
+            "create"
+        } else {
+            "get"
+        };
         let expected = format!("Forbidden (user=stranger, verb={verb}, resource=nodes");
         assert!(body.starts_with(&expected), "{body}");
     }

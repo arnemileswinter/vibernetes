@@ -344,7 +344,12 @@ mod address_tests {
 
     #[test]
     fn ipv4_addresses_written_as_ipv6_are_judged_as_ipv4() {
-        for refused in ["::ffff:127.0.0.1", "::ffff:169.254.169.254", "::ffff:0.0.0.0", "::1"] {
+        for refused in [
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:0.0.0.0",
+            "::1",
+        ] {
             assert!(!is_global_unicast(refused.parse().unwrap()), "{refused}");
         }
         for allowed in ["::ffff:10.0.0.1", "10.0.0.1", "fd00::1"] {

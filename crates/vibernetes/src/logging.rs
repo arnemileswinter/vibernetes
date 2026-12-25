@@ -45,6 +45,9 @@ mod tests {
         assert_eq!(level(None, Some("debug")).unwrap(), Level::DEBUG);
         assert_eq!(level(Some("WARN"), Some("debug")).unwrap(), Level::WARN);
         let refused = level(Some("loud"), None).unwrap_err().to_string();
-        assert!(refused.contains("loud") && refused.contains("trace"), "{refused}");
+        assert!(
+            refused.contains("loud") && refused.contains("trace"),
+            "{refused}"
+        );
     }
 }

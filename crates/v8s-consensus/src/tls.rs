@@ -182,10 +182,8 @@ impl Tls {
         let serving = ServerCertificate::new(serving.0, serving.1)?;
         let dialling = ClientCertificate::new(dialling.0, dialling.1)?;
         let acceptor = TlsAcceptor::from(Arc::new(server_config(trust, serving.clone())?));
-        let connector = TlsConnector::from(Arc::new(renewable_client_config(
-            trust,
-            dialling.clone(),
-        )?));
+        let connector =
+            TlsConnector::from(Arc::new(renewable_client_config(trust, dialling.clone())?));
         let certificates = Certificates { serving, dialling };
         let (ready, accepted) = mpsc::channel(MEMBER_HANDSHAKES + STRANGER_HANDSHAKES);
         let members = Arc::new(Semaphore::new(MEMBER_HANDSHAKES));

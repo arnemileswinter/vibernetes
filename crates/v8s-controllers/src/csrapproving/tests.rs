@@ -65,8 +65,9 @@ async fn a_bootstrapper_is_denied_the_identity_of_a_registered_node() {
     );
     h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
     h.settle().await;
-    let stored: CertificateSigningRequest =
-        h.get(&CERTIFICATE_SIGNING_REQUESTS, "", "node-csr-taken").await;
+    let stored: CertificateSigningRequest = h
+        .get(&CERTIFICATE_SIGNING_REQUESTS, "", "node-csr-taken")
+        .await;
     let conditions = certificates::conditions(&stored);
     assert_eq!(conditions.len(), 1, "{conditions:?}");
     assert_eq!(conditions[0].type_, "Denied");

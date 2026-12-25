@@ -261,6 +261,53 @@ async fn pods_combine_their_cgroup_the_runtime_and_the_disk() {
 }
 
 #[tokio::test]
+async fn volumes_of_claims_are_named_and_do_not_count_as_ephemeral_storage() {
+    use crate::volume::{Figures, Measured};
+    let mut f = fixture("claims");
+    let usage = Arc::new(VolumeUsage::default());
+    usage.record(
+        "u1",
+        "data",
+        Some(Measured {
+            claim: Some("data-web-0".to_owned()),
+            unix_nanos: 1_000_000_000_000,
+            figures: Figures {
+                available_bytes: 60 * MIB,
+                capacity_bytes: 100 * MIB,
+                used_bytes: 40 * MIB,
+                inodes_free: 90,
+                inodes: 100,
+                inodes_used: 10,
+            },
+        }),
+    );
+    f.provider = f.provider.with_volume_usage(usage);
+    let pod = pod(json!({
+        "metadata": {"name": "p", "namespace": "ns", "uid": "u1"},
+        "spec": {"containers": [],
+            "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data-web-0"}}]},
+    }));
+
+    let summary = f.provider.summary(std::slice::from_ref(&pod)).await;
+    let wire = serde_json::to_value(&summary).unwrap();
+    assert_eq!(
+        wire["pods"][0]["volume"],
+        json!([{
+            "name": "data",
+            "pvcRef": {"name": "data-web-0", "namespace": "ns"},
+            "time": "1970-01-01T00:16:40Z",
+            "availableBytes": 60 * MIB,
+            "capacityBytes": 100 * MIB,
+            "usedBytes": 40 * MIB,
+            "inodesFree": 90,
+            "inodes": 100,
+            "inodesUsed": 10,
+        }])
+    );
+    assert_eq!(wire["pods"][0]["ephemeral-storage"]["usedBytes"], 0);
+}
+
+#[tokio::test]
 async fn image_filesystem_is_the_one_the_runtime_names() {
     let f = fixture("imagefs");
     assert_eq!(f.provider.image_fs().await, None);

@@ -12,7 +12,9 @@ use super::v1::node_client::NodeClient;
 use super::v1::node_service_capability::rpc::Type as Rpc;
 use super::v1::volume_capability::access_mode::Mode;
 use super::v1::volume_capability::{AccessMode, AccessType, BlockVolume, MountVolume};
+use super::v1::volume_usage::Unit;
 use super::v1::{self, node_service_capability};
+use crate::volume::usage::Figures;
 
 /// Deadline of every call to a driver.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -24,6 +26,7 @@ pub(crate) struct Capabilities {
     pub expand: bool,
     pub volume_mount_group: bool,
     pub single_node_multi_writer: bool,
+    pub volume_stats: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +151,7 @@ impl DriverClient {
                 Ok(Rpc::ExpandVolume) => capabilities.expand = true,
                 Ok(Rpc::VolumeMountGroup) => capabilities.volume_mount_group = true,
                 Ok(Rpc::SingleNodeMultiWriter) => capabilities.single_node_multi_writer = true,
+                Ok(Rpc::GetVolumeStats) => capabilities.volume_stats = true,
                 _ => {}
             }
         }
@@ -212,6 +216,44 @@ impl DriverClient {
         let mut client = self.node.clone();
         call(request, async |r| client.node_expand_volume(r).await).await?;
         Ok(())
+    }
+
+    /// Size and use of the volume published at `target`.
+    pub(crate) async fn volume_stats(
+        &self,
+        volume_id: &str,
+        target: &Path,
+    ) -> Result<Figures, CsiError> {
+        let mut client = self.node.clone();
+        let request = v1::NodeGetVolumeStatsRequest {
+            volume_id: volume_id.to_owned(),
+            volume_path: target.to_string_lossy().into_owned(),
+            staging_target_path: String::new(),
+        };
+        let response = call(request, async |r| client.node_get_volume_stats(r).await).await?;
+        if response.usage.is_empty() {
+            return Err(CsiError::Invalid(
+                "failed to get usage from response. usage is nil".to_owned(),
+            ));
+        }
+        let count = |value: i64| u64::try_from(value).unwrap_or(0);
+        let mut figures = Figures::default();
+        for usage in response.usage {
+            match Unit::try_from(usage.unit) {
+                Ok(Unit::Bytes) => {
+                    figures.available_bytes = count(usage.available);
+                    figures.capacity_bytes = count(usage.total);
+                    figures.used_bytes = count(usage.used);
+                }
+                Ok(Unit::Inodes) => {
+                    figures.inodes_free = count(usage.available);
+                    figures.inodes = count(usage.total);
+                    figures.inodes_used = count(usage.used);
+                }
+                _ => {}
+            }
+        }
+        Ok(figures)
     }
 }
 

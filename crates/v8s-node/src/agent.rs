@@ -30,6 +30,7 @@ use crate::shutdown::NodeShutdown;
 use crate::stats::StatsProvider;
 use crate::supervision;
 use crate::swap::{self, SwapError};
+use crate::volume::VolumeUsage;
 use crate::volume::csi::{PluginHandler, Sha256};
 use crate::{Clock, Config};
 
@@ -73,6 +74,7 @@ pub struct Agent<R> {
     pods: Arc<PodDirectory>,
     alerts: Arc<Alerts>,
     health: Arc<RuntimeHealth>,
+    volume_usage: Arc<VolumeUsage>,
 }
 
 /// Why [`Agent::run`] returned: the named part of the agent ended, and the node would
@@ -103,6 +105,7 @@ impl<R: Runtime> Agent<R> {
             pods: Arc::new(PodDirectory::default()),
             alerts: Arc::new(Alerts::default()),
             health: Arc::new(RuntimeHealth::default()),
+            volume_usage: Arc::new(VolumeUsage::default()),
         }
     }
 
@@ -115,7 +118,8 @@ impl<R: Runtime> Agent<R> {
                 self.clock,
                 &self.config,
                 &self.machine,
-            ),
+            )
+            .with_volume_usage(self.volume_usage.clone()),
             cgroups: Scanner::new(&self.config, &self.machine, self.clock),
             pods: self.pods.clone(),
             runtime: self.runtime.clone(),
@@ -269,6 +273,7 @@ impl<R: Runtime> Agent<R> {
                 }
             }
         };
+        let (measured, volume_usage) = (syncer.clone(), self.volume_usage);
         let csi = syncer.volumes.csi();
         let dra = syncer.dra.clone();
         let devices = syncer.devices.clone();
@@ -356,6 +361,9 @@ impl<R: Runtime> Agent<R> {
         let restartable = async {
             tokio::join!(
                 supervision::restarting("CSI plugin registration", || csi.run(&plugin_handlers)),
+                supervision::restarting("volume stats", || {
+                    measured.volumes.measure(&volume_usage)
+                }),
                 supervision::restarting("dynamic resources", || dra.run()),
                 supervision::restarting("device plugins", || devices.run()),
                 supervision::restarting("resource managers", || {

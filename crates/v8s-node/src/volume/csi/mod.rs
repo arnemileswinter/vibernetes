@@ -40,6 +40,7 @@ pub(crate) use self::registration::PluginHandler;
 use self::registration::{Drivers, Registrar};
 use self::vol_data::{EPHEMERAL, PERSISTENT, VolData};
 use super::in_use::VolumesInUse;
+use super::usage::Figures;
 use crate::api::{CSI_DRIVERS, NODES, SECRETS, SERVICE_ACCOUNTS, VOLUME_ATTACHMENTS};
 use crate::{Clock, sys};
 
@@ -298,12 +299,15 @@ pub(crate) struct Mounted {
     /// The directory of a filesystem volume, or the device of a block volume.
     pub path: PathBuf,
     pub block: bool,
+    /// The driver's own name of the volume.
+    pub volume_handle: String,
     /// When the driver wants the volume published again.
     pub refresh_in: Option<Duration>,
 }
 
 #[derive(Clone)]
 struct Published {
+    volume_handle: String,
     target: PathBuf,
     staging: Option<PathBuf>,
     block: bool,
@@ -316,6 +320,7 @@ impl Published {
         Mounted {
             path: self.target.clone(),
             block: self.block,
+            volume_handle: self.volume_handle.clone(),
             refresh_in: self.republish.then_some(REPUBLISH_PERIOD),
         }
     }
@@ -976,6 +981,7 @@ impl Csi {
         }
 
         let published = Published {
+            volume_handle: setup.volume_handle.clone(),
             target: paths.target,
             staging: staged.then_some(paths.staging),
             block: setup.block,
@@ -988,6 +994,21 @@ impl Csi {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(key, published.clone());
         Ok(published)
+    }
+
+    /// What the driver tells about the use of the volume published at `path`; `None` when
+    /// it tells nothing about any volume.
+    pub(super) async fn usage(
+        &self,
+        driver: &str,
+        volume_handle: &str,
+        path: &Path,
+    ) -> Result<Option<Figures>, CsiError> {
+        let client = self.drivers.client(driver)?;
+        if !client.capabilities().await?.volume_stats {
+            return Ok(None);
+        }
+        client.volume_stats(volume_handle, path).await.map(Some)
     }
 
     /// Names the pod's device where the kubelet's layout has it.

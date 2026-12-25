@@ -92,6 +92,7 @@ fn disk_stats(pod: &Pod, rootfs: u64, logs: u64, volume: u64) -> PodStats {
         }],
         volumes: vec![VolumeStats {
             name: "v".to_owned(),
+            claim: None,
             fs: fs(volume, volume / MI),
         }],
         ..pod_stats(pod)

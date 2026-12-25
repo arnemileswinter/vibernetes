@@ -3,14 +3,14 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use k8s_openapi::api::core::v1::{
     Node, NodeSelectorRequirement, NodeSelectorTerm, PersistentVolume, PersistentVolumeClaim, Pod,
 };
 use v8s_api::ident::{ResourceRef, ResourceScope};
 
-use super::{MountedVolume, VolumeError, VolumeManager, check_host_path, local, nfs};
+use super::usage::Meter;
+use super::{MountedVolume, PodVolumes, VolumeError, VolumeManager, check_host_path, local, nfs};
 use crate::api::{NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES};
 use crate::pod::generate::pod_dir;
 
@@ -166,15 +166,16 @@ impl VolumeManager {
         )))
     }
 
-    /// Makes the volume behind a claim of the pod ready. A claim `created_for_pod` backs
-    /// an ephemeral volume and has to be owned by the pod.
+    /// Makes the persistent volume behind `volume_name`, a volume of the pod, ready. A
+    /// claim `created_for_pod` backs an ephemeral volume and has to be owned by the pod.
     pub(super) async fn set_up_claim(
         &self,
         pod: &Pod,
+        volume_name: &str,
         claim_name: &str,
         read_only: bool,
         created_for_pod: bool,
-        refresh_in: &mut Option<Duration>,
+        volumes: &mut PodVolumes,
     ) -> Result<MountedVolume, VolumeError> {
         let namespace = pod.metadata.namespace.as_deref().unwrap_or_default();
         let (claim, volume) = self.bound_volume(namespace, claim_name).await?;
@@ -203,14 +204,20 @@ impl VolumeManager {
             read_only,
             block,
         };
-        if spec.csi.is_some() {
+        if let Some(source) = &spec.csi {
             let published = self
                 .csi
                 .set_up_persistent(pod, &volume, &claim, read_only)
                 .await?;
             if let Some(wait) = published.refresh_in {
-                *refresh_in = Some(refresh_in.map_or(wait, |r| r.min(wait)));
+                volumes.refresh_within(wait);
             }
+            let meter = Meter::Csi {
+                driver: source.driver.clone(),
+                volume_handle: published.volume_handle,
+                path: published.path.clone(),
+            };
+            volumes.meter(volume_name, Some(claim_name), meter);
             return Ok(mounted(published.path));
         }
         self.check_node_affinity(&volume).await?;
@@ -230,7 +237,14 @@ impl VolumeManager {
                 spec.mount_options.as_deref().unwrap_or_default(),
                 fs_group,
             )?;
-            return Ok(mounted(PathBuf::from(&source.path)));
+            let path = PathBuf::from(&source.path);
+            let meter = if block {
+                Meter::Device(path.clone())
+            } else {
+                Meter::Filesystem(path.clone())
+            };
+            volumes.meter(volume_name, Some(claim_name), meter);
+            return Ok(mounted(path));
         }
         if let Some(source) = &spec.nfs {
             let uid = pod.metadata.uid.as_deref().unwrap_or_default();
@@ -243,6 +257,8 @@ impl VolumeManager {
                 options.push("ro".to_owned());
             }
             nfs::mount(&source.server, &source.path, options, &target).await?;
+            let meter = Meter::Filesystem(target.clone());
+            volumes.meter(volume_name, Some(claim_name), meter);
             return Ok(mounted(target));
         }
         Err(VolumeError::UnsupportedSource(

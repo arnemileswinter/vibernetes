@@ -171,9 +171,27 @@ impl NodeService for FakeDriver {
 
     async fn node_get_volume_stats(
         &self,
-        _: Request<v1::NodeGetVolumeStatsRequest>,
+        request: Request<v1::NodeGetVolumeStatsRequest>,
     ) -> Answer<v1::NodeGetVolumeStatsResponse> {
-        Err(tonic::Status::unimplemented("no volume stats"))
+        let request = request.into_inner();
+        if !self.capabilities.contains(&Rpc::GetVolumeStats) {
+            return Err(tonic::Status::unimplemented("no volume stats"));
+        }
+        if !Path::new(&request.volume_path).exists() {
+            return Err(tonic::Status::not_found("nothing is published there"));
+        }
+        let usage = |unit: v1::volume_usage::Unit, available, total, used| v1::VolumeUsage {
+            available,
+            total,
+            used,
+            unit: unit.into(),
+        };
+        Ok(Response::new(v1::NodeGetVolumeStatsResponse {
+            usage: vec![
+                usage(v1::volume_usage::Unit::Bytes, 70, 100, 30),
+                usage(v1::volume_usage::Unit::Inodes, 9, 10, 1),
+            ],
+        }))
     }
 
     async fn node_get_volume_health(
@@ -667,6 +685,7 @@ async fn an_attached_volume_is_staged_once_and_published_per_pod() {
         Mounted {
             path: target.clone(),
             block: false,
+            volume_handle: "vol-1".to_owned(),
             refresh_in: None,
         }
     );
@@ -829,6 +848,43 @@ async fn a_driver_that_does_not_attach_or_stage_is_only_published() {
     node.csi.tear_down_pod(uid(&pod)).await.unwrap();
     assert_eq!(driver.take_names(), ["unpublish"]);
     assert!(!global.exists());
+}
+
+#[tokio::test]
+async fn a_driver_that_can_tells_how_full_its_volumes_are() {
+    let (node, _driver) = Node::with_driver(&[Rpc::GetVolumeStats]).await;
+    node.csi_driver(spec(NO_ATTACH)).await;
+    let pod = node.pod("p", json!({})).await;
+    let mounted = node
+        .csi
+        .set_up_persistent(&pod, &volume("pv", json!({})), &bound(), false)
+        .await
+        .unwrap();
+
+    let usage = node.csi.usage(DRIVER, "vol-1", &mounted.path).await;
+    assert_eq!(
+        usage.unwrap(),
+        Some(Figures {
+            available_bytes: 70,
+            capacity_bytes: 100,
+            used_bytes: 30,
+            inodes_free: 9,
+            inodes: 10,
+            inodes_used: 1,
+        })
+    );
+    let missing = node.root.join("missing");
+    assert!(node.csi.usage(DRIVER, "vol-1", &missing).await.is_err());
+    assert!(
+        node.csi
+            .usage("other.example.com", "vol-1", &missing)
+            .await
+            .is_err()
+    );
+
+    let (node, _driver) = Node::with_driver(&[]).await;
+    let usage = node.csi.usage(DRIVER, "vol-1", &missing).await;
+    assert_eq!(usage.unwrap(), None);
 }
 
 #[tokio::test]

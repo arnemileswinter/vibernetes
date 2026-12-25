@@ -7,7 +7,7 @@
 //! Swap and pressure stalls of a container are read from its cgroup.
 
 pub(crate) mod cgroup;
-mod disk;
+pub(crate) mod disk;
 pub(crate) mod host;
 mod load;
 
@@ -29,6 +29,7 @@ use crate::node::Machine;
 use crate::pod::generate::{pod_dir, pod_log_dir};
 use crate::pod::resources::pod_cgroup_path;
 use crate::pod::runtime_pod::{name, namespace, uid};
+use crate::volume::VolumeUsage;
 use crate::{Clock, Config, api, sys};
 
 /// The cgroup that holds every pod.
@@ -278,8 +279,17 @@ pub(crate) struct NetworkStats {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct VolumeStats {
     pub name: String,
+    #[serde(rename = "pvcRef", skip_serializing_if = "Option::is_none")]
+    pub claim: Option<ClaimReference>,
     #[serde(flatten)]
     pub fs: FsStats,
+}
+
+/// The persistent volume claim behind a volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ClaimReference {
+    pub name: String,
+    pub namespace: String,
 }
 
 /// The smaller of the kernel's limits on process ids and on threads, and the number of
@@ -370,6 +380,8 @@ pub(crate) struct StatsProvider<R> {
     cpu_samples: Mutex<HashMap<String, (u64, i64)>>,
     /// Measured directory sizes per pod, of the pods of the last summary.
     disk: Mutex<HashMap<String, (Instant, Arc<PodDisk>)>>,
+    /// The volumes that do not count towards what a pod holds on the node's filesystem.
+    volume_usage: Option<Arc<VolumeUsage>>,
 }
 
 /// What one pod holds on the node's filesystem.
@@ -397,7 +409,40 @@ impl<R: Runtime> StatsProvider<R> {
             proc: PathBuf::from("/proc"),
             cpu_samples: Mutex::new(HashMap::new()),
             disk: Mutex::new(HashMap::new()),
+            volume_usage: None,
         }
+    }
+
+    /// Adds the volumes that are measured in the background to the pods' stats.
+    pub(crate) fn with_volume_usage(mut self, usage: Arc<VolumeUsage>) -> Self {
+        self.volume_usage = Some(usage);
+        self
+    }
+
+    fn mounted_volumes(&self, pod: &Pod) -> Vec<VolumeStats> {
+        let Some(usage) = &self.volume_usage else {
+            return Vec::new();
+        };
+        usage
+            .of_pod(uid(pod))
+            .into_iter()
+            .map(|(name, measured)| VolumeStats {
+                name,
+                claim: measured.claim.map(|claim| ClaimReference {
+                    name: claim,
+                    namespace: namespace(pod).to_owned(),
+                }),
+                fs: FsStats {
+                    time: api::time_from_nanos(measured.unix_nanos),
+                    available_bytes: Some(measured.figures.available_bytes),
+                    capacity_bytes: Some(measured.figures.capacity_bytes),
+                    used_bytes: Some(measured.figures.used_bytes),
+                    inodes_free: Some(measured.figures.inodes_free),
+                    inodes: Some(measured.figures.inodes),
+                    inodes_used: Some(measured.figures.inodes_used),
+                },
+            })
+            .collect()
     }
 
     fn now(&self) -> Time {
@@ -653,11 +698,12 @@ impl<R: Runtime> StatsProvider<R> {
             .flat_map(|s| &s.containers)
             .filter_map(|c| self.container(c, filesystems, &disk, &cgroup, created))
             .collect();
-        let volumes: Vec<VolumeStats> = disk
+        let mut volumes: Vec<VolumeStats> = disk
             .volumes
             .iter()
             .map(|(name, usage)| VolumeStats {
                 name: name.clone(),
+                claim: None,
                 fs: FsStats::of_usage(*usage, filesystems.node.as_ref(), time.clone()),
             })
             .collect();
@@ -672,6 +718,7 @@ impl<R: Runtime> StatsProvider<R> {
             ephemeral.bytes += volume.fs.used_bytes.unwrap_or(0);
             ephemeral.inodes += volume.fs.inodes_used.unwrap_or(0);
         }
+        volumes.extend(self.mounted_volumes(pod));
         let network = sandbox
             .and_then(|s| s.network.as_ref())
             .map(|network| NetworkStats {

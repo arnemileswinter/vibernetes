@@ -16,6 +16,7 @@ mod pem;
 mod persistent;
 mod pod_certificate;
 mod trust_bundle;
+mod usage;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
@@ -40,6 +41,10 @@ use self::csi::Csi;
 use self::in_use::VolumesInUse;
 use self::pod_certificate::PodCertificates;
 use self::trust_bundle::TrustBundles;
+#[cfg(test)]
+pub(crate) use self::usage::{Figures, Measured};
+use self::usage::{Meter, Metered};
+pub(crate) use self::usage::{VolumeUsage, collect_metrics};
 use crate::api::{CONFIGMAPS, SECRETS, SERVICE_ACCOUNTS};
 use crate::cri::v1;
 use crate::node::Allocatable;
@@ -133,6 +138,20 @@ pub(crate) struct PodVolumes {
     pub by_name: BTreeMap<String, MountedVolume>,
     /// When content with a lifetime, a token, wants to be written again.
     pub refresh_in: Option<Duration>,
+    /// What tells how full the volumes are, by volume name.
+    metered: BTreeMap<String, Metered>,
+}
+
+impl PodVolumes {
+    fn refresh_within(&mut self, wait: Duration) {
+        self.refresh_in = Some(self.refresh_in.map_or(wait, |r| r.min(wait)));
+    }
+
+    fn meter(&mut self, volume: &str, claim: Option<&str>, meter: Meter) {
+        let claim = claim.map(str::to_owned);
+        self.metered
+            .insert(volume.to_owned(), Metered { claim, meter });
+    }
 }
 
 struct Token {
@@ -154,6 +173,8 @@ pub(crate) struct VolumeManager {
     tokens: Mutex<HashMap<(String, String, String, i64), Token>>,
     trust_bundles: TrustBundles,
     pod_certificates: PodCertificates,
+    /// By pod uid, the volumes that are set up and can be measured.
+    metered: Mutex<HashMap<String, BTreeMap<String, Metered>>>,
 }
 
 /// A mounted memory-backed emptyDir and the size it is to get.
@@ -314,6 +335,7 @@ impl VolumeManager {
             host_ips,
             allocatable,
             tokens: Mutex::new(HashMap::new()),
+            metered: Mutex::new(HashMap::new()),
         }
     }
 
@@ -710,12 +732,19 @@ impl VolumeManager {
         for volume in pod.spec.iter().flat_map(|s| s.volumes.iter().flatten()) {
             let mount = crate::metrics::Mount::start(pod, volume);
             let mounted = self
-                .set_up_volume(pod, volume, &mut volumes.refresh_in)
+                .set_up_volume(pod, volume, &mut volumes)
                 .await;
             mount.end(mounted.is_ok());
             let mounted = mounted.map_err(|e| (volume.name.clone(), e))?;
             volumes.by_name.insert(volume.name.clone(), mounted);
         }
+        self.metered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                pod.metadata.uid.clone().unwrap_or_default(),
+                volumes.metered.clone(),
+            );
         Ok(volumes)
     }
 
@@ -723,7 +752,7 @@ impl VolumeManager {
         &self,
         pod: &Pod,
         volume: &Volume,
-        refresh_in: &mut Option<Duration>,
+        volumes: &mut PodVolumes,
     ) -> Result<MountedVolume, VolumeError> {
         let uid = pod.metadata.uid.as_deref().unwrap_or_default();
         let fs_group = pod
@@ -753,7 +782,14 @@ impl VolumeManager {
         if let Some(source) = &volume.persistent_volume_claim {
             let read_only = source.read_only == Some(true);
             return self
-                .set_up_claim(pod, &source.claim_name, read_only, false, refresh_in)
+                .set_up_claim(
+                    pod,
+                    &volume.name,
+                    &source.claim_name,
+                    read_only,
+                    false,
+                    volumes,
+                )
                 .await;
         }
         if volume.ephemeral.is_some() {
@@ -763,14 +799,20 @@ impl VolumeManager {
                 volume.name
             );
             return self
-                .set_up_claim(pod, &claim, false, true, refresh_in)
+                .set_up_claim(pod, &volume.name, &claim, false, true, volumes)
                 .await;
         }
-        if volume.csi.is_some() {
+        if let Some(source) = &volume.csi {
             let published = self.csi.set_up_inline(pod, volume).await?;
             if let Some(wait) = published.refresh_in {
-                *refresh_in = Some(refresh_in.map_or(wait, |r| r.min(wait)));
+                volumes.refresh_within(wait);
             }
+            let meter = Meter::Csi {
+                driver: source.driver.clone(),
+                volume_handle: published.volume_handle,
+                path: published.path.clone(),
+            };
+            volumes.meter(&volume.name, None, meter);
             return Ok(MountedVolume {
                 path: published.path,
                 read_only: false,
@@ -785,6 +827,7 @@ impl VolumeManager {
                 Vec::new()
             };
             nfs::mount(&source.server, &source.path, options, &path).await?;
+            volumes.meter(&volume.name, None, Meter::Filesystem(path.clone()));
             return Ok(MountedVolume {
                 path,
                 read_only: false,
@@ -821,6 +864,10 @@ impl VolumeManager {
                         .map_err(io_error("applying fsGroup"))?;
                 }
             }
+            // One on disk is measured with the rest of what the pod holds there.
+            if source.medium.as_deref().is_some_and(|m| !m.is_empty()) {
+                volumes.meter(&volume.name, None, Meter::Directory(path.clone()));
+            }
             return Ok(MountedVolume {
                 path,
                 read_only: false,
@@ -834,8 +881,7 @@ impl VolumeManager {
             return Err(VolumeError::Unsupported);
         };
         if let Some(seconds) = refresh {
-            let wait = Duration::from_secs(seconds.unsigned_abs());
-            *refresh_in = Some(refresh_in.map_or(wait, |r| r.min(wait)));
+            volumes.refresh_within(Duration::from_secs(seconds.unsigned_abs()));
         }
         let path = volumes_dir.join(kind).join(&volume.name);
         // Secrets and tokens stay off the disk wherever the agent can mount. A reboot keeps
@@ -857,6 +903,7 @@ impl VolumeManager {
             None => Ok(()),
         };
         AtomicWriter::new(&path)?.write(&payload, Some(&set_group))?;
+        volumes.meter(&volume.name, None, Meter::Directory(path.clone()));
         Ok(MountedVolume {
             path,
             read_only: true,
@@ -986,6 +1033,10 @@ impl VolumeManager {
     /// into them, then the volumes of CSI drivers, which are told to unpublish. Safe to
     /// call again; a pod whose containers have stopped needs none of it any more.
     pub(crate) async fn release(&self, pod_uid: &str) -> Result<(), VolumeError> {
+        self.metered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(pod_uid);
         let sub_paths = pod_dir(&self.root_dir, pod_uid).join("volume-subpaths");
         if sub_paths.exists() {
             sys::unmount_below(&sub_paths).map_err(io_error("unmounting sub paths"))?;

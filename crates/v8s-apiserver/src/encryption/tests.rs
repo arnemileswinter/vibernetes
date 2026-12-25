@@ -303,6 +303,49 @@ async fn a_service_wraps_the_keys_and_nothing_opens_without_it() {
 }
 
 #[tokio::test]
+async fn names_of_nothing_that_is_served_are_told() {
+    let rules = configured(&[
+        (
+            "secrets, configmap, deployments.apps, deployments",
+            &[AES_A],
+        ),
+        ("widgets.example.com, gadgets.example.com", &[AES_A]),
+        (
+            "'*.batch', '*.example.com', '*.sub.example.com', '*.'",
+            &[AES_A],
+        ),
+        ("'*.*'", &[AES_A]),
+    ]);
+    let store = Store::open(
+        Box::new(Memory::new()),
+        store_config(Arc::new(Rules::builtin(own()))),
+    )
+    .unwrap();
+    let told = |known: &[&str]| {
+        let mut unknown = rules.unknown(&store);
+        unknown.sort_unstable();
+        assert_eq!(unknown, known);
+    };
+    told(&[
+        "*.example.com",
+        "*.sub.example.com",
+        "configmap",
+        "deployments",
+        "gadgets.example.com",
+        "widgets.example.com",
+    ]);
+    let definition = format!("{DEFINITIONS}widgets.example.com");
+    store.commit(vec![put(&definition, "{}")]).await.unwrap();
+    told(&[
+        "*.sub.example.com",
+        "configmap",
+        "deployments",
+        "gadgets.example.com",
+    ]);
+    store.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_changed_file_is_taken_up_only_if_everything_opens() {
     let file = File::new("reload", &file(&[("secrets", &[AES_A])]));
     let write = |entries: &[(&str, &[&str])]| file.write(&self::file(entries));

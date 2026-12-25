@@ -18,7 +18,7 @@ use bytes::Bytes;
 use tracing::{info, warn};
 use v8s_crypto::seal::{self, Keyring, Sealed, SealingKey};
 use v8s_crypto::{ct, digest};
-use v8s_store::{SealError, Sealer, Store, TxnError};
+use v8s_store::{Range, SealError, Sealer, Store, TxnError};
 
 use self::config::{Entry, LocalKey, Provider, Scope};
 use self::kms::{KmsError, Plugin, Wrapped};
@@ -36,6 +36,8 @@ const PLUGIN_PATIENCE: Duration = Duration::from_secs(30);
 const PLUGIN_POLL: Duration = Duration::from_millis(100);
 /// Reservations of node ports: no resource, so no migration would ever seal them anew.
 const NODE_PORTS: &[u8] = b"/core/servicenodeports/";
+/// Under it, by plural and group, what defines the resources that are not built in.
+const DEFINITIONS: &str = "/apiextensions.k8s.io/customresourcedefinitions/";
 
 #[derive(Debug, thiserror::Error)]
 pub enum EncryptionError {
@@ -112,6 +114,8 @@ struct Rule {
 pub struct Rules {
     /// By the key prefix they are for; the first that matches decides.
     rules: Vec<(Bytes, Rule)>,
+    /// What the configuration names.
+    scopes: Vec<Scope>,
     builtin: Arc<Keyring>,
     plugins: Vec<Arc<Plugin>>,
 }
@@ -122,6 +126,7 @@ impl Rules {
     pub fn builtin(builtin: Arc<Keyring>) -> Self {
         let mut rules = Self {
             rules: Vec::new(),
+            scopes: Vec::new(),
             builtin,
             plugins: Vec::new(),
         };
@@ -160,16 +165,45 @@ impl Rules {
         // Single resources sort before groups, and groups before everything.
         scopes.sort_by(|(a, _), (b, _)| a.cmp(b));
         let mut rules = Vec::with_capacity(scopes.len() + 1);
-        for (scope, sources) in scopes {
-            rules.push((prefix(&scope), Rule::of(&sources)?));
+        for (scope, sources) in &scopes {
+            rules.push((prefix(scope), Rule::of(sources)?));
         }
         let mut rules = Self {
             rules,
+            scopes: scopes.into_iter().map(|(scope, _)| scope).collect(),
             builtin,
             plugins,
         };
         rules.keep_sealed();
         Ok(rules)
+    }
+
+    /// What the configuration names and nothing in `store` can be: a name nobody reports
+    /// leaves in the clear what it was to seal.
+    fn unknown(&self, store: &Store) -> Vec<String> {
+        let mut stored: Vec<Bytes> = Catalog::builtin()
+            .iter()
+            .map(|info| Bytes::copy_from_slice(info.resource_prefix().as_bytes()))
+            .collect();
+        let definitions = store.range(Range {
+            prefix: DEFINITIONS.as_bytes(),
+            ..Range::default()
+        });
+        for definition in definitions.into_iter().flat_map(|page| page.items) {
+            let name = std::str::from_utf8(&definition.key[DEFINITIONS.len()..]);
+            if let Some((resource, group)) = name.ok().and_then(|name| name.split_once('.')) {
+                stored.push(prefix(&Scope::Resource {
+                    group: group.to_owned(),
+                    resource: resource.to_owned(),
+                }));
+            }
+        }
+        let names_nothing = |scope: &&Scope| {
+            let named = prefix(scope);
+            !stored.iter().any(|prefix| prefix.starts_with(&named))
+        };
+        let unknown = self.scopes.iter().filter(names_nothing);
+        unknown.map(ToString::to_string).collect()
     }
 
     /// Sees to it that what is sealed by default stays readable, and that it stays sealed
@@ -461,6 +495,7 @@ impl Encryption {
     pub async fn run(&self, store: &Store, reload: bool) {
         let mut assessed = None;
         let mut looked = Instant::now();
+        self.report_unknown(store);
         let mut due = tokio::time::interval(ASSESS_INTERVAL);
         due.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -473,6 +508,7 @@ impl Encryption {
                         metrics::reloaded(true);
                         let path = self.path.display();
                         info!(%path, "encryption provider configuration reloaded");
+                        self.report_unknown(store);
                     }
                     Err(error) => {
                         metrics::reloaded(false);
@@ -502,6 +538,16 @@ impl Encryption {
                 }
                 Err(error) => warn!(%error, "cannot tell which stored values to re-encrypt"),
             }
+        }
+    }
+
+    fn report_unknown(&self, store: &Store) {
+        for resource in self.rules().unknown(store) {
+            warn!(
+                resource,
+                "the encryption provider configuration names a resource that is not served: \
+                 nothing is sealed by it"
+            );
         }
     }
 

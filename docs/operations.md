@@ -206,6 +206,9 @@ resources:
 - The first provider seals, all of them open. `identity` at the end lets
   values be read that were stored in the clear before; leave it out once they
   are migrated. Secrets sealed with `sealing.key` are always read.
+- A name that no served resource has, such as `configmap` for `configmaps`,
+  seals nothing; the server warns of it at the start and at each reload. For a
+  custom resource that is so until its CustomResourceDefinition is there.
 - The file holds or guards keys: owner root, mode 0600, never on the same
   backup medium as the snapshots.
 - A KMS plugin is a unit of the machine that starts before `vibernetes`. It

@@ -229,9 +229,10 @@ resources:
   accepted from then on.
 - A server that is started during such an outage is not up before the service
   answers: opening the store takes the service.
-- A key the service refuses, or a value that is damaged, ends the server. A
-  plugin that fails without saying why although it calls itself healthy is
-  believed after a minute.
+- A server waits like that on every failure of the plugin, without a limit,
+  also when the service refuses it the key: see to the permission, and the
+  server goes on by itself. Only a value that does not open with the key the
+  plugin returned, or that is malformed, ends the server.
 - With `--encryption-provider-config-automatic-reload` a changed file is taken
   up within a minute, if its plugins are healthy and it opens everything that
   is stored. Otherwise the server logs why and keeps the one in use. Without

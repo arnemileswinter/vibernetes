@@ -271,7 +271,7 @@ impl SnapshotSink for Incoming {
 
 /// A replica that cannot open an entry, because whoever holds its key is out of reach, waits
 /// for the key. It is still a member: it votes and keeps the log, up to what may wait to be
-/// applied, and confirms no read. A key that is wrong is not waited for.
+/// applied, and confirms no read. A value its key does not open is not waited for.
 #[derive(Clone)]
 pub struct Hold {
     why: Arc<watch::Sender<Option<String>>>,

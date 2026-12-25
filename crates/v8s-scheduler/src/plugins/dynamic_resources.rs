@@ -4,8 +4,10 @@
 //! resources of their node count against what the node has left.
 
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::dra::allocator::{
     AllocateError, Allocator, FILTER_TIMEOUT, Node, OPTIONAL_NODE_OPERATIONS,
@@ -33,7 +35,8 @@ type ExtendedClaimParts = (ClaimSpec, Vec<ExtendedRequest>, Vec<RequestMapping>)
 /// What a profile sets for devices.
 #[derive(Debug, Clone)]
 pub struct Args {
-    /// Time for allocating the claims of a pod on one node; zero for no limit.
+    /// Time for allocating the claims of a pod on one node; zero for no limit. One
+    /// attempt has no more for all the nodes it tries: every other pod waits for it.
     pub filter_timeout: Duration,
     /// How long allocated devices may take to meet their binding conditions.
     pub binding_timeout: Duration,
@@ -70,6 +73,8 @@ pub struct State {
     seed: u64,
     now: i64,
     filter_timeout: Duration,
+    /// Nanoseconds that allocating has taken in this attempt.
+    spent: Arc<AtomicU64>,
     binding_timeout: i64,
     extended: Option<Extended>,
     /// The resources of the pod that devices can stand in for.
@@ -371,6 +376,7 @@ pub fn pre_filter(
         seed: resources.seed,
         now: resources.now,
         filter_timeout: args.filter_timeout,
+        spent: Arc::default(),
         binding_timeout: args.binding_seconds(),
         extended,
         delegated,
@@ -488,6 +494,19 @@ impl State {
         Ok(Some((spec, requests, mappings)))
     }
 
+    /// The time left for allocating, in the form the allocator takes it.
+    fn time_left(&self) -> Result<Duration, AllocateError> {
+        if self.filter_timeout.is_zero() {
+            return Ok(self.filter_timeout);
+        }
+        let spent = Duration::from_nanos(self.spent.load(Ordering::Relaxed));
+        let left = self.filter_timeout.saturating_sub(spent);
+        if left.is_zero() {
+            return Err(AllocateError::TimedOut);
+        }
+        Ok(left)
+    }
+
     fn allocate(
         &self,
         node: &NodeInfo,
@@ -502,19 +521,34 @@ impl State {
             .map(|index| &self.claims[*index].spec)
             .chain(extended)
             .collect();
-        let allocator = Allocator::new(
-            &self.allocated,
-            &self.classes,
-            &self.slices,
-            &self.selectors,
-            self.seed,
-        )
-        .with_timeout(self.filter_timeout);
         let node = Node {
             info: node,
             optional_node_operations: optional_node_operations(node),
         };
-        match allocator.allocate(node, &claims) {
+        let allocated = self.time_left().and_then(|left| {
+            let started = Instant::now();
+            // The expressions and numbers in claims and slices come from users: one that
+            // breaks the allocator is the problem of the pod that asks for it.
+            let allocated = catch_unwind(AssertUnwindSafe(|| {
+                Allocator::new(
+                    &self.allocated,
+                    &self.classes,
+                    &self.slices,
+                    &self.selectors,
+                    self.seed,
+                )
+                .with_timeout(left)
+                .allocate(node, &claims)
+            }));
+            let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.spent.fetch_add(took, Ordering::Relaxed);
+            allocated.unwrap_or_else(|_| {
+                Err(AllocateError::Failed(
+                    "allocating the devices panicked".to_owned(),
+                ))
+            })
+        });
+        match allocated {
             Ok(Some(allocations)) => Ok(allocations),
             Ok(None) => Err(unresolvable("cannot allocate all claims")),
             Err(AllocateError::FailedOnNode(reason)) => Err(unresolvable(reason)),

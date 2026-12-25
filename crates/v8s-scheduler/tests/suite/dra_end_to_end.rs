@@ -387,22 +387,52 @@ async fn extended_resources_are_served_by_devices() {
 
 #[tokio::test(start_paused = true)]
 async fn a_claim_that_cannot_be_judged_ends_the_attempt_and_is_tried_again() {
+    // A list of twice the one before it, thirty times over.
+    let mut doubled = "v29 == v29".to_owned();
+    for level in (1..30).rev() {
+        let within = level - 1;
+        doubled = format!("cel.bind(v{level}, [v{within}, v{within}], {doubled})");
+    }
+    let doubled = format!("cel.bind(v0, ['x', 'x'], {doubled})");
     let cluster = Cluster::start(1, json!({})).await;
-    let object = json!({
-        "apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaim", "metadata": {"name": "c"},
-        "spec": {"devices": {"requests": [{"name": "gpu", "exactly": {
-            "deviceClassName": "gpu",
-            "selectors": [{"cel": {"expression": "device.attributes[\"none\"].size == 1"}}],
-        }}]}},
-    });
-    cluster.create(CLAIMS, Some(NS), object).await;
-    cluster.pod("p", "c").await;
-    let why = cluster.not_scheduled("p", "SchedulerError").await;
-    assert!(
-        why.starts_with("running \"DynamicResources\" filter plugin: "),
-        "{why}"
-    );
-    assert!(why.contains("CEL runtime error"), "{why}");
+    for (name, expression, reason) in [
+        (
+            "missing",
+            "device.attributes[\"none\"].size == 1",
+            "no such key: size",
+        ),
+        ("doubled", &*doubled, "actual cost limit exceeded"),
+        (
+            "repeated",
+            "device.driver.matches('(a{1000}){15}')",
+            "invalid repeat count",
+        ),
+        (
+            "precise",
+            "'%.99999999f'.format([1.0]) == ''",
+            "memory limit exceeded",
+        ),
+    ] {
+        let object = json!({
+            "apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaim",
+            "metadata": {"name": name},
+            "spec": {"devices": {"requests": [{"name": "gpu", "exactly": {
+                "deviceClassName": "gpu",
+                "selectors": [{"cel": {"expression": expression}}],
+            }}]}},
+        });
+        cluster.create(CLAIMS, Some(NS), object).await;
+        cluster.pod(name, name).await;
+        let why = cluster.not_scheduled(name, "SchedulerError").await;
+        assert!(
+            why.starts_with("running \"DynamicResources\" filter plugin: "),
+            "{why}"
+        );
+        assert!(why.contains("CEL runtime error"), "{why}");
+        assert!(why.contains(reason), "{why}");
+    }
+    cluster.pod_with_claim("p", "c").await;
+    cluster.bound("p").await;
 }
 
 #[tokio::test(start_paused = true)]

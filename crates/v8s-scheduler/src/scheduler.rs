@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::future::poll_fn;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::task::Poll;
 
@@ -430,6 +431,11 @@ async fn write_binding(client: &dyn Client, pod: &ObjectMeta, node: &str) -> Res
             Err(BindError::Rejected(reason))
         }
     }
+}
+
+/// Evaluates a pod. A panic is that pod's failure: the scheduler goes on with the others.
+fn contained<T>(evaluate: impl FnOnce() -> T) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(evaluate)).map_err(|_| "evaluating the pod panicked".to_owned())
 }
 
 /// What the pod does to its claims on the node it goes to, by the points at which the
@@ -934,7 +940,7 @@ impl Scheduler<'_> {
         let extenders = self.extenders(&object);
         let decision = match &extenders {
             Some(extenders) => extenders.place(&pod, &snapshot, &mut self.rng).await,
-            None => Ok(place(&pod, &snapshot, &mut self.rng)),
+            None => contained(|| place(&pod, &snapshot, &mut self.rng)),
         };
         metrics::placed(algorithm.elapsed());
         let decision = match decision {
@@ -1035,7 +1041,17 @@ impl Scheduler<'_> {
                                 Err(outcome) => outcome,
                             })
                         }
-                        None => Some(preempt(&pod, &snapshot, cycle_state, &error, &budgets)),
+                        None => {
+                            let preempting =
+                                || preempt(&pod, &snapshot, cycle_state, &error, &budgets);
+                            match contained(preempting) {
+                                Ok(outcome) => Some(outcome),
+                                Err(reason) => {
+                                    self.failed(&pod, &reason).await;
+                                    return Ok(());
+                                }
+                            }
+                        }
                     };
                     if let Some((evaluation, outcome)) = evaluation.zip(outcome.as_ref()) {
                         evaluation.found(outcome);
@@ -1138,7 +1154,7 @@ impl Scheduler<'_> {
         if !pod.device_requests.is_empty() {
             snapshot.devices = self.devices.clone();
         }
-        let NoFit { mut error, cycle } = match place(pod, &snapshot, &mut self.rng) {
+        let NoFit { mut error, cycle } = match contained(|| place(pod, &snapshot, &mut self.rng))? {
             Decision::Node(_) => {
                 self.resize_fits(meta).await.map_err(|s| s.to_string())?;
                 self.queue.remove(uid);
@@ -1154,7 +1170,8 @@ impl Scheduler<'_> {
         } else {
             Vec::new()
         };
-        let outcome = preempts.then(|| preempt(pod, &snapshot, cycle.as_ref(), &error, &budgets));
+        let preempting = || preempt(pod, &snapshot, cycle.as_ref(), &error, &budgets);
+        let outcome = preempts.then(|| contained(preempting)).transpose()?;
         drop(cycle);
         if let Some((evaluation, outcome)) = evaluation.zip(outcome.as_ref()) {
             evaluation.found(outcome);

@@ -149,7 +149,8 @@ exception for objects already stored.
   cgroup driver are required: on another setup the node does not start.
 - Scheduler: without `--scheduler-config` one profile, `default-scheduler`,
   that looks at every node of the cluster for each pod and for each search for
-  pods to evict. Pods are placed one at a time.
+  pods to evict. Pods are placed one at a time, so `filterTimeout` of
+  `DynamicResources` is the time a pod has for all nodes together, not for each.
 - `--scheduler-config` takes the plugins and extension points that upstream's
   default feature gates give; the plugin configuration of one that does not exist
   is refused, not ignored.

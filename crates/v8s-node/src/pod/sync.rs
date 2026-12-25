@@ -34,9 +34,10 @@ use crate::cri::{Runtime, RuntimeError, v1};
 use crate::devices::DeviceManager;
 use crate::dra::Dra;
 use crate::events::{EventRecorder, NORMAL, WARNING, pod_reference};
+use crate::eviction::Signal;
 use crate::network::{NetworkError, PodNetwork};
 use crate::node::{Allocatable, RuntimeHealth};
-use crate::resource_managers::ResourceManagers;
+use crate::resource_managers::{NodeReserved, ResourceManagers};
 use crate::volume::csi::Sha256;
 use crate::volume::{PodVolumes, VolumeManager};
 use crate::{Clock, Config};
@@ -193,15 +194,26 @@ impl<R: Runtime> Syncer<R> {
         .with_node_ips(config.node_ips.clone())
         .without_host_resolver(config.resolver_warning.clone());
         let devices = DeviceManager::new(&config.root_dir);
-        let reserved_cpu_millis = config
-            .system_reserved
-            .cpu_millis
-            .saturating_add(config.kube_reserved.cpu_millis);
+        let kept = |system: u64, kube: u64| system.saturating_add(kube);
+        let evicted_below = config
+            .eviction
+            .hard_reservation(Signal::MemoryAvailable, node_memory_bytes);
+        let reserved = NodeReserved {
+            cpu_millis: kept(
+                config.system_reserved.cpu_millis,
+                config.kube_reserved.cpu_millis,
+            ),
+            memory_bytes: kept(
+                config.system_reserved.memory_bytes,
+                config.kube_reserved.memory_bytes,
+            )
+            .saturating_add(evicted_below),
+        };
         let resources = Arc::new(ResourceManagers::new(
             &config.resource_managers,
             Path::new("/sys"),
             node_memory_bytes,
-            reserved_cpu_millis,
+            reserved,
             &config.root_dir,
             devices.clone(),
         ));

@@ -37,7 +37,9 @@ pub use eviction::{Amount, EvictionConfig, Signal, Threshold};
 pub use pod::host::PodView;
 pub use pod::static_pods::StaticPodCheck;
 pub use pods_cgroup::CgroupSetupError;
-pub use resource_managers::{CpuPolicy, MemoryPolicy, Policies, TopologyPolicy, TopologyScope};
+pub use resource_managers::{
+    CpuOptions, CpuPolicy, MemoryPolicy, Policies, TopologyOptions, TopologyPolicy, TopologyScope,
+};
 pub use shutdown::NodeShutdown;
 pub use teardown::{TeardownReport, teardown};
 pub use swap::{SwapBehavior, SwapError, UnknownSwapBehavior};

@@ -266,12 +266,12 @@ impl<R: Runtime> Agent<R> {
         let directory = self.pods;
         let resources = syncer.resources.clone();
         let (placed_runtime, placed_pods) = (self.runtime.clone(), directory.clone());
-        let pod_resources = PodResources {
-            pods: directory.clone(),
-            devices: syncer.devices.clone(),
-            resources: resources.clone(),
-            dra: syncer.dra.clone(),
-        };
+        let pod_resources = PodResources::new(
+            directory.clone(),
+            syncer.devices.clone(),
+            resources.clone(),
+            syncer.dra.clone(),
+        );
         let root_dir = self.config.root_dir.clone();
         let alerts = self.alerts;
         let stats = Arc::new(StatsProvider::new(

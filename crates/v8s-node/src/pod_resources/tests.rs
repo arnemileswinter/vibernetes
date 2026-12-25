@@ -10,7 +10,7 @@ use v8s_api::client::fake::FakeClient;
 
 use super::*;
 use crate::Clock;
-use crate::resource_managers::{CpuPolicy, MemoryPolicy, Policies};
+use crate::resource_managers::{CpuPolicy, MemoryPolicy, NodeReserved, Policies};
 
 static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
@@ -51,18 +51,16 @@ impl Node {
             policies,
             &dir.join("sys"),
             4 << 30,
-            0,
+            NodeReserved {
+                cpu_millis: 0,
+                memory_bytes: 1 << 30,
+            },
             &root,
             devices.clone(),
         ));
         let client = Arc::new(FakeClient::new());
         let dra = Dra::new(client, Clock::starting_at(1_700_000_000), &root, "node");
-        let api = PodResources {
-            pods: Arc::new(PodDirectory::default()),
-            devices,
-            resources,
-            dra,
-        };
+        let api = PodResources::new(Arc::new(PodDirectory::default()), devices, resources, dra);
         Self { dir, api }
     }
 
@@ -89,6 +87,7 @@ fn pinning() -> Policies {
         cpu: CpuPolicy::Static,
         memory: MemoryPolicy::Static,
         reserved_cpus: Some("0".to_owned()),
+        reserved_memory: vec![(0, "memory".to_owned(), 1 << 30)],
         ..Policies::default()
     }
 }
@@ -145,7 +144,7 @@ async fn what_there_is_to_give_leaves_out_the_systems_share() {
     let all = all.unwrap().into_inner();
     assert_eq!(all.cpu_ids, [1, 2, 3]);
     assert_eq!(all.memory.len(), 1);
-    assert_eq!(all.memory[0].size, 4 << 30);
+    assert_eq!(all.memory[0].size, 3 << 30);
     assert!(all.devices.is_empty());
 
     let unpinned = Node::new(&Policies::default());

@@ -57,7 +57,12 @@ impl Machine {
     fn managers(&self, policies: &Policies) -> ResourceManagers {
         let root = self.dir.join("root");
         let devices = DeviceManager::new(&root);
-        ResourceManagers::new(policies, &self.dir.join("sys"), 16 << 30, 0, &root, devices)
+        let reserved = NodeReserved {
+            cpu_millis: 0,
+            memory_bytes: 1 << 30,
+        };
+        let sys = self.dir.join("sys");
+        ResourceManagers::new(policies, &sys, 16 << 30, reserved, &root, devices)
     }
 }
 
@@ -67,6 +72,7 @@ fn pinning(topology: TopologyPolicy) -> Policies {
         memory: MemoryPolicy::Static,
         topology,
         reserved_cpus: Some("0".to_owned()),
+        reserved_memory: vec![(0, MEMORY.to_owned(), 1 << 30)],
         ..Policies::default()
     }
 }
@@ -114,7 +120,7 @@ async fn whole_cpus_of_guaranteed_pods_are_their_own() {
         (Some("2-3".to_owned()), Some("0".to_owned()))
     );
     assert_eq!(managers.container_cpus("a", "main"), [2, 3]);
-    assert_eq!(managers.container_memory("a", "main")[0].size(), 1 << 30);
+    assert_eq!(managers.container_memory("a", "main")[0].size, 1 << 30);
 
     // Part of a CPU, or a pod that is not Guaranteed: the shared pool, memory anywhere.
     let fraction = pod("b", &json!([guaranteed("main", "1500m", "1Gi")]));
@@ -135,11 +141,10 @@ async fn whole_cpus_of_guaranteed_pods_are_their_own() {
 
     let greedy = pod("d", &json!([guaranteed("main", "6", "1Gi")]));
     let refused = managers.admit(&greedy, &["a", "b", "c"]).await.unwrap_err();
-    assert_eq!(refused.reason, "UnexpectedAdmissionError");
+    assert_eq!(refused.reason, "OutOfcpu");
     assert_eq!(
         refused.message,
-        "Allocate failed due to not enough cpus available to satisfy request: requested=6, \
-         available=5, which is unexpected"
+        "not enough cpus available to satisfy request: requested=6, available=5"
     );
     // Once the first pod is gone its CPUs are in the pool again.
     managers.admit(&burstable, &["b"]).await.unwrap();
@@ -201,16 +206,48 @@ async fn policies_the_machine_cannot_honour_keep_every_pod_out() {
     assert!(refused.message.contains("reserved"), "{}", refused.message);
 }
 
+#[tokio::test]
+async fn reserved_memory_that_does_not_add_up_keeps_every_pod_out() {
+    let machine = Machine::new();
+    let short = Policies {
+        reserved_memory: vec![(0, MEMORY.to_owned(), 512 << 20)],
+        ..pinning(TopologyPolicy::None)
+    };
+    let managers = machine.managers(&short);
+    let plain = pod("a", &json!([{"name": "main"}]));
+    let refused = managers.admit(&plain, &[]).await.unwrap_err();
+    assert_eq!(refused.reason, "UnexpectedAdmissionError");
+    assert!(
+        refused.message.contains("determined by Node Allocatable"),
+        "{}",
+        refused.message
+    );
+}
+
+#[tokio::test]
+async fn more_numa_nodes_than_allowed_keep_every_pod_out() {
+    let machine = Machine::new();
+    let mut policies = pinning(TopologyPolicy::BestEffort);
+    policies.topology_options.max_allowable_numa_nodes = 1;
+    let plain = pod("a", &json!([{"name": "main"}]));
+    let refused = machine.managers(&policies).admit(&plain, &[]).await;
+    let message = refused.unwrap_err().message;
+    assert!(message.contains("more than 1 NUMA Nodes"), "{message}");
+}
+
 #[test]
 fn the_kubelets_flags_set_the_policies() {
     let mut policies = Policies::default();
     for (name, value) in [
         ("cpu-manager-policy", "static"),
+        ("cpu-manager-policy-options", "full-pcpus-only=true"),
         ("memory-manager-policy", "Static"),
         ("topology-manager-policy", "single-numa-node"),
+        ("topology-manager-policy-options", "max-allowable-numa-nodes=16"),
         ("topology-manager-scope", "pod"),
         ("reserved-cpus", "0-1"),
-        ("reserved-memory", "0:memory=1Gi,1:memory=512Mi"),
+        ("reserved-memory", "0:memory=1Gi,hugepages-2Mi=64Mi;1:memory=512Mi"),
+        ("reserved-memory", "2:memory=1Gi"),
     ] {
         assert!(Policies::FLAGS.contains(&name));
         policies.set(name, value).unwrap();
@@ -221,11 +258,27 @@ fn the_kubelets_flags_set_the_policies() {
         topology: TopologyPolicy::SingleNumaNode,
         topology_scope: TopologyScope::Pod,
         reserved_cpus: Some("0-1".to_owned()),
-        reserved_memory: vec![(0, 1 << 30), (1, 512 << 20)],
+        reserved_memory: vec![
+            (0, MEMORY.to_owned(), 1 << 30),
+            (0, "hugepages-2Mi".to_owned(), 64 << 20),
+            (1, MEMORY.to_owned(), 512 << 20),
+            (2, MEMORY.to_owned(), 1 << 30),
+        ],
+        cpu_options: CpuOptions {
+            full_pcpus_only: true,
+            ..CpuOptions::default()
+        },
+        topology_options: TopologyOptions {
+            max_allowable_numa_nodes: 16,
+            ..TopologyOptions::default()
+        },
     };
     assert_eq!(policies, expected);
+    assert!(policies.set("cpu-manager-policy-options", "align-by-socket=true").is_err());
+    assert!(policies.set("reserved-memory", "0:cpu=1").is_err());
+    assert!(policies.set("reserved-memory", "0=1Gi").is_err());
+    assert!(policies.set("reserved-memory", "x:memory=1Gi").is_err());
     assert!(policies.set("cpu-manager-policy", "dynamic").is_err());
     assert!(policies.set("reserved-cpus", "3-1").is_err());
-    assert!(policies.set("reserved-memory", "0:hugepages-2Mi=1Gi").is_err());
     assert!(policies.set("max-pods", "10").is_err());
 }

@@ -2,14 +2,16 @@
 //! for itself (devices of device plugins, CPUs, memory, devices of resource claims) and
 //! what there is to give, for monitoring agents and device plugins on the node. It is
 //! the kubelet's `podresources` `v1` gRPC service on the kubelet's socket path, open to
-//! the agent's user only.
+//! the agent's user only, and answers as many requests as upstream's does: a hundred a
+//! second after a burst of ten.
 
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use k8s_openapi::api::core::v1::{Container, Pod};
 use tonic::{Request, Response, Status};
+use v8s_metrics::{CounterVec, Encoder};
 
 use self::proto::v1;
 use self::proto::v1::pod_resources_lister_server::{PodResourcesLister, PodResourcesListerServer};
@@ -40,11 +42,89 @@ pub(crate) const DIRECTORY: &str = "pod-resources";
 const SOCKET: &str = "kubelet.sock";
 const BIND_RETRY: Duration = Duration::from_secs(10);
 
+const REQUESTS_PER_SECOND: f64 = 100.0;
+const BURST: f64 = 10.0;
+const API_VERSION: [&str; 1] = ["v1"];
+
+const fn family(name: &'static str, help: &'static str) -> CounterVec<1> {
+    CounterVec::new(name, help, ["server_api_version"], 1, ())
+}
+
+static REQUESTS: CounterVec<1> = family(
+    "kubelet_pod_resources_endpoint_requests_total",
+    "Cumulative number of requests to the PodResource endpoint. Broken down by server api version.",
+);
+static LIST_REQUESTS: CounterVec<1> = family(
+    "kubelet_pod_resources_endpoint_requests_list",
+    "Number of requests to the PodResource List endpoint. Broken down by server api version.",
+);
+static ALLOCATABLE_REQUESTS: CounterVec<1> = family(
+    "kubelet_pod_resources_endpoint_requests_get_allocatable",
+    "Number of requests to the PodResource GetAllocatableResources endpoint. Broken down by server api version.",
+);
+static GET_REQUESTS: CounterVec<1> = family(
+    "kubelet_pod_resources_endpoint_requests_get",
+    "Number of requests to the PodResource Get endpoint. Broken down by server api version.",
+);
+static LIST_ERRORS: CounterVec<1> = family(
+    "kubelet_pod_resources_endpoint_errors_list",
+    "Number of requests to the PodResource List endpoint which returned error. Broken down by server api version.",
+);
+static ALLOCATABLE_ERRORS: CounterVec<1> = family(
+    "kubelet_pod_resources_endpoint_errors_get_allocatable",
+    "Number of requests to the PodResource GetAllocatableResources endpoint which returned error. Broken down by server api version.",
+);
+static GET_ERRORS: CounterVec<1> = family(
+    "kubelet_pod_resources_endpoint_errors_get",
+    "Number of requests to the PodResource Get endpoint which returned error. Broken down by server api version.",
+);
+
+/// Writes the API's families. List and GetAllocatableResources cannot fail here, so
+/// their error counts stay at zero.
+pub(crate) fn collect_metrics(out: &mut Encoder) {
+    for family in [
+        &REQUESTS,
+        &LIST_REQUESTS,
+        &ALLOCATABLE_REQUESTS,
+        &GET_REQUESTS,
+        &LIST_ERRORS,
+        &ALLOCATABLE_ERRORS,
+        &GET_ERRORS,
+    ] {
+        // The series is there from the first scrape, as upstream's is.
+        let _zero = family.with(&API_VERSION);
+        out.collect(family);
+    }
+}
+
+/// How many requests may still be answered at once, and as of when.
+struct Limit(Mutex<(f64, Instant)>);
+
+impl Limit {
+    fn new() -> Self {
+        Self(Mutex::new((BURST, Instant::now())))
+    }
+
+    fn take(&self, now: Instant) -> Result<(), Status> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (tokens, since) = *state;
+        let gained = now.saturating_duration_since(since).as_secs_f64() * REQUESTS_PER_SECOND;
+        let tokens = (tokens + gained).min(BURST);
+        if tokens < 1.0 {
+            *state = (tokens, now);
+            return Err(Status::resource_exhausted("rejected by rate limit"));
+        }
+        *state = (tokens - 1.0, now);
+        Ok(())
+    }
+}
+
 pub(crate) struct PodResources {
-    pub pods: Arc<PodDirectory>,
-    pub devices: Arc<DeviceManager>,
-    pub resources: Arc<ResourceManagers>,
-    pub dra: Arc<Dra>,
+    pods: Arc<PodDirectory>,
+    devices: Arc<DeviceManager>,
+    resources: Arc<ResourceManagers>,
+    dra: Arc<Dra>,
+    limit: Limit,
 }
 
 fn topology(nodes: impl IntoIterator<Item = i64>) -> Option<v1::TopologyInfo> {
@@ -78,6 +158,29 @@ fn lasting_containers(pod: &Pod) -> impl Iterator<Item = &Container> {
 }
 
 impl PodResources {
+    pub(crate) fn new(
+        pods: Arc<PodDirectory>,
+        devices: Arc<DeviceManager>,
+        resources: Arc<ResourceManagers>,
+        dra: Arc<Dra>,
+    ) -> Self {
+        Self {
+            pods,
+            devices,
+            resources,
+            dra,
+            limit: Limit::new(),
+        }
+    }
+
+    // Lets a request in if the limit does, and counts it.
+    fn begin(&self, of_its_kind: &CounterVec<1>) -> Result<(), Status> {
+        self.limit.take(Instant::now())?;
+        REQUESTS.with(&API_VERSION).inc();
+        of_its_kind.with(&API_VERSION).inc();
+        Ok(())
+    }
+
     /// Serves the API on its socket below `root`, for good.
     pub(crate) async fn run(self, root: &Path) {
         let socket = root.join(DIRECTORY).join(SOCKET);
@@ -122,8 +225,8 @@ impl PodResources {
             memory: memory
                 .into_iter()
                 .map(|block| v1::ContainerMemory {
-                    size: block.size(),
-                    topology: topology(block.nodes.iter().map(|(node, _)| i64::from(*node))),
+                    size: block.size,
+                    topology: topology(block.nodes.iter().map(|node| i64::from(*node))),
                     memory_type: block.resource,
                 })
                 .collect(),
@@ -171,6 +274,7 @@ impl PodResourcesLister for PodResources {
         &self,
         _: Request<v1::ListPodResourcesRequest>,
     ) -> Result<Response<v1::ListPodResourcesResponse>, Status> {
+        self.begin(&LIST_REQUESTS)?;
         let pods = self.pods.active();
         Ok(Response::new(v1::ListPodResourcesResponse {
             pod_resources: pods.iter().map(|pod| self.pod(pod)).collect(),
@@ -181,6 +285,7 @@ impl PodResourcesLister for PodResources {
         &self,
         _: Request<v1::AllocatableResourcesRequest>,
     ) -> Result<Response<v1::AllocatableResourcesResponse>, Status> {
+        self.begin(&ALLOCATABLE_REQUESTS)?;
         let devices = self.devices.allocatable_devices();
         let cpus = self.resources.allocatable_cpus();
         let memory = self.resources.allocatable_memory();
@@ -205,6 +310,7 @@ impl PodResourcesLister for PodResources {
         &self,
         request: Request<v1::GetPodResourcesRequest>,
     ) -> Result<Response<v1::GetPodResourcesResponse>, Status> {
+        self.begin(&GET_REQUESTS)?;
         let request = request.into_inner();
         let pods = self.pods.active();
         let found = pods.iter().find(|pod| {
@@ -212,6 +318,7 @@ impl PodResourcesLister for PodResources {
                 && pod.metadata.namespace.as_deref() == Some(request.pod_namespace.as_str())
         });
         let Some(pod) = found else {
+            GET_ERRORS.with(&API_VERSION).inc();
             return Err(Status::unknown(format!(
                 "pod {} in namespace {} not found",
                 request.pod_name, request.pod_namespace

@@ -8,26 +8,29 @@
 //! without CPUs of their own on the shared pool as it changes.
 
 mod cpu;
+mod cpu_assignment;
 mod memory;
+mod metrics;
 mod topology;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use k8s_openapi::api::core::v1::{Container, Pod};
 use v8s_api::quantity::Quantity;
 
-pub use self::cpu::CpuPolicy;
 use self::cpu::CpuManager;
+pub use self::cpu::{CpuOptions, CpuPolicy};
 pub(crate) use self::memory::Block;
 pub use self::memory::MemoryPolicy;
-use self::memory::{Ended, HUGEPAGES_PREFIX, MEMORY, MemoryManager};
+use self::memory::{HUGEPAGES_PREFIX, MEMORY, MemoryManager, Order};
+pub(crate) use self::metrics::collect as collect_metrics;
 pub(crate) use self::topology::bit as topology_bit;
+use self::topology::merge;
 pub(crate) use self::topology::{Hint, Hints, Mask, Topology};
-pub use self::topology::{TopologyPolicy, TopologyScope};
-use self::topology::{MAX_NUMA_NODES, merge};
+pub use self::topology::{TopologyOptions, TopologyPolicy, TopologyScope};
 use crate::cri::{Runtime, v1};
 use crate::devices::DeviceManager;
 use crate::pod::directory::PodDirectory;
@@ -41,60 +44,100 @@ const RECONCILE_PERIOD: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Policies {
     pub cpu: CpuPolicy,
+    pub cpu_options: CpuOptions,
     pub memory: MemoryPolicy,
     pub topology: TopologyPolicy,
+    pub topology_options: TopologyOptions,
     pub topology_scope: TopologyScope,
     /// The CPUs of the system, as a list such as `0-1,8`; without it the static CPU
     /// policy takes as many as the node reserves CPU.
     pub reserved_cpus: Option<String>,
-    /// NUMA node and the bytes of its memory that are the system's.
-    pub reserved_memory: Vec<(u32, u64)>,
+    /// NUMA node, `memory` or a huge page resource, and the bytes of it that are the
+    /// system's.
+    pub reserved_memory: Vec<(u32, String, u64)>,
 }
 
 impl Policies {
     /// The flags [`Policies::set`] knows, named as the kubelet names them.
-    pub const FLAGS: [&'static str; 6] = [
+    pub const FLAGS: [&'static str; 8] = [
         "cpu-manager-policy",
+        "cpu-manager-policy-options",
         "memory-manager-policy",
         "topology-manager-policy",
+        "topology-manager-policy-options",
         "topology-manager-scope",
         "reserved-cpus",
         "reserved-memory",
     ];
 
-    /// Sets what the flag `name` stands for. `reserved-memory` is
-    /// `<NUMA node>:memory=<quantity>`, several separated by commas or given one
-    /// after the other.
+    /// Sets what the flag `name` stands for, each value in the kubelet's form.
+    /// `reserved-memory` adds to what earlier ones reserved.
     ///
     /// # Errors
     /// When the value is not one the flag can have.
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
         match name {
             "cpu-manager-policy" => self.cpu = CpuPolicy::parse(value)?,
+            "cpu-manager-policy-options" => self.cpu_options = CpuOptions::parse(value)?,
             "memory-manager-policy" => self.memory = MemoryPolicy::parse(value)?,
             "topology-manager-policy" => self.topology = TopologyPolicy::parse(value)?,
+            "topology-manager-policy-options" => {
+                self.topology_options = TopologyOptions::parse(value)?;
+            }
             "topology-manager-scope" => self.topology_scope = TopologyScope::parse(value)?,
             "reserved-cpus" => {
                 topology::parse_cpu_list(value)?;
                 self.reserved_cpus = Some(value.to_owned());
             }
-            "reserved-memory" => {
-                for part in value.split(',') {
-                    let invalid = || format!("{part:?} is not <NUMA node>:memory=<quantity>");
-                    let (node, amount) = part.split_once(":memory=").ok_or_else(invalid)?;
-                    let node: u32 = node.trim().parse().map_err(|_| invalid())?;
-                    let amount: Quantity = amount.trim().parse().map_err(|_| invalid())?;
-                    let bytes = u64::try_from(amount.value()).map_err(|_| invalid())?;
-                    self.reserved_memory.push((node, bytes));
-                }
-            }
+            "reserved-memory" => self.reserve_memory(value)?,
             other => return Err(format!("{other} is no resource manager flag")),
+        }
+        Ok(())
+    }
+
+    // `<NUMA node>:<type>=<quantity>[,<type>=<quantity>...]`, several separated by `;`.
+    fn reserve_memory(&mut self, value: &str) -> Result<(), String> {
+        for reservation in value.split(';').filter(|part| !part.is_empty()) {
+            let malformed = || {
+                format!(
+                    "the reserved memory has incorrect format, expected \
+                     numaNodeID:type=quantity[,type=quantity...], got {reservation}"
+                )
+            };
+            let (node, limits) = reservation.split_once(':').ok_or_else(malformed)?;
+            if limits.contains(':') {
+                return Err(malformed());
+            }
+            let node: u32 = node.parse().map_err(|_| {
+                format!("failed to convert the NUMA node ID, expected integer, got {node}")
+            })?;
+            for limit in limits.split(',') {
+                let (resource, quantity) = limit
+                    .split_once('=')
+                    .filter(|(_, quantity)| !quantity.contains('='))
+                    .ok_or_else(|| {
+                        format!(
+                            "the reserved limit has incorrect value, expected type=quantity, got \
+                             {limit}"
+                        )
+                    })?;
+                if resource != MEMORY && !resource.starts_with(HUGEPAGES_PREFIX) {
+                    return Err(format!(
+                        "memory type conversion error, unknown type: {resource:?}"
+                    ));
+                }
+                let unparsed = || format!("failed to parse the quantity: {quantity}");
+                let parsed: Quantity = quantity.parse().map_err(|_| unparsed())?;
+                let bytes = u64::try_from(parsed.value()).map_err(|_| unparsed())?;
+                self.reserved_memory
+                    .push((node, resource.to_owned(), bytes));
+            }
         }
         Ok(())
     }
 }
 
-/// Why a pod is not placed, in upstream's words.
+/// Why a pod is not placed: upstream's reason and words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refusal {
     pub reason: &'static str,
@@ -115,6 +158,27 @@ impl Refusal {
             message: "Resources cannot be allocated with Topology locality".to_owned(),
         }
     }
+
+    fn out_of_cpu(message: String) -> Self {
+        Self {
+            reason: "OutOfcpu",
+            message,
+        }
+    }
+
+    fn out_of_memory(message: String) -> Self {
+        Self {
+            reason: "OutOfmemory",
+            message,
+        }
+    }
+
+    fn smt_alignment(message: String) -> Self {
+        Self {
+            reason: "SMTAlignmentError",
+            message,
+        }
+    }
 }
 
 struct Managers {
@@ -125,12 +189,21 @@ struct Managers {
 pub(crate) struct ResourceManagers {
     topology: Topology,
     policy: TopologyPolicy,
+    options: TopologyOptions,
     scope: TopologyScope,
     managers: Mutex<Managers>,
     devices: Arc<DeviceManager>,
     /// Why the configured policies cannot be honoured on this machine: no pod is
     /// placed until that is put right.
     broken: Option<String>,
+}
+
+/// What of the node is kept from pods, which the managers take the system's share
+/// from.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NodeReserved {
+    pub cpu_millis: u64,
+    pub memory_bytes: u64,
 }
 
 // The pod's containers in the order they start, each with whether it has ended before
@@ -190,65 +263,82 @@ fn pinned_memory(pod: &Pod, container: &Container) -> BTreeMap<String, u64> {
 }
 
 impl ResourceManagers {
-    /// The managers of a machine whose `/sys` is `sys`. `reserved_cpu_millis` is the
-    /// CPU the node reserves for the system. A configuration this machine cannot
-    /// honour is not an error here: it keeps every pod out, with the reason.
+    /// The managers of a machine whose `/sys` is `sys`. A configuration this machine
+    /// cannot honour is not an error here: it keeps every pod out, with the reason.
     pub(crate) fn new(
         policies: &Policies,
         sys: &Path,
         memory_bytes: u64,
-        reserved_cpu_millis: u64,
+        reserved: NodeReserved,
         root: &Path,
         devices: Arc<DeviceManager>,
     ) -> Self {
         let pinning = policies.cpu != CpuPolicy::None
             || policies.memory != MemoryPolicy::None
             || policies.topology != TopologyPolicy::None;
-        let unpinned = |broken: Option<String>, devices| {
-            let topology = Topology::default();
-            Self {
-                managers: Mutex::new(Managers {
-                    cpu: CpuManager::unpinned(root),
-                    memory: MemoryManager::unpinned(root),
-                }),
-                topology,
-                policy: TopologyPolicy::None,
-                scope: TopologyScope::Container,
-                devices,
-                broken,
-            }
+        let unpinned = |broken: Option<String>, devices| Self {
+            managers: Mutex::new(Managers {
+                cpu: CpuManager::unpinned(root),
+                memory: MemoryManager::unpinned(root),
+            }),
+            topology: Topology::default(),
+            policy: TopologyPolicy::None,
+            options: TopologyOptions::default(),
+            scope: TopologyScope::Container,
+            devices,
+            broken,
         };
         if !pinning {
             return unpinned(None, devices);
         }
         let built = Topology::read(sys, memory_bytes).and_then(|topology| {
-            if policies.topology != TopologyPolicy::None && topology.nodes.len() > MAX_NUMA_NODES {
-                return Err(format!(
-                    "the machine has {} NUMA nodes, the topology manager aligns at most \
-                     {MAX_NUMA_NODES}",
-                    topology.nodes.len()
-                ));
+            let options = policies.topology_options;
+            if policies.topology != TopologyPolicy::None {
+                if topology.nodes.len() > options.max_allowable_numa_nodes {
+                    return Err(format!(
+                        "unsupported on machines with more than {} NUMA Nodes",
+                        options.max_allowable_numa_nodes
+                    ));
+                }
+                let told = |node: &topology::NumaNode| node.distances.len() >= topology.nodes.len();
+                if options.prefer_closest_numa_nodes && !topology.nodes.iter().all(told) {
+                    return Err(
+                        "the machine does not tell how far its NUMA nodes are from each other, \
+                         which prefer-closest-numa-nodes needs"
+                            .to_owned(),
+                    );
+                }
             }
             let cpu = CpuManager::new(
                 policies.cpu,
+                policies.cpu_options,
                 &topology,
                 policies.reserved_cpus.as_deref(),
-                reserved_cpu_millis,
+                reserved.cpu_millis,
                 root,
             )?;
-            let memory =
-                MemoryManager::new(policies.memory, &topology, &policies.reserved_memory, root)?;
+            let memory = MemoryManager::new(
+                policies.memory,
+                &topology,
+                &policies.reserved_memory,
+                reserved.memory_bytes,
+                root,
+            )?;
             Ok((topology, cpu, memory))
         });
         match built {
-            Ok((topology, cpu, memory)) => Self {
-                topology,
-                policy: policies.topology,
-                scope: policies.topology_scope,
-                managers: Mutex::new(Managers { cpu, memory }),
-                devices,
-                broken: None,
-            },
+            Ok((topology, cpu, memory)) => {
+                metrics::start();
+                Self {
+                    topology,
+                    policy: policies.topology,
+                    options: policies.topology_options,
+                    scope: policies.topology_scope,
+                    managers: Mutex::new(Managers { cpu, memory }),
+                    devices,
+                    broken: None,
+                }
+            }
             Err(error) => {
                 tracing::error!(%error, "the resource manager policies cannot be honoured; no pod is admitted");
                 unpinned(Some(error), devices)
@@ -260,6 +350,10 @@ impl ResourceManagers {
         self.managers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn merge(&self, hints: &[Hints]) -> (Hint, bool) {
+        merge(self.policy, self.options, &self.topology, hints)
+    }
+
     // What every provider says about where the container's resources can come from.
     fn hints(
         &self,
@@ -267,7 +361,6 @@ impl ResourceManagers {
         pod: &Pod,
         container: &Container,
         reusable: &BTreeSet<u32>,
-        ended: Ended<'_>,
     ) -> Vec<Hints> {
         let pod_uid = uid(pod);
         let mut hints = vec![
@@ -283,10 +376,12 @@ impl ResourceManagers {
                 pod_uid,
                 &container.name,
                 &pinned_memory(pod, container),
-                ended,
             ),
         ];
-        hints.extend(self.devices.hints(pod_uid, container, &self.topology.masks()));
+        hints.extend(
+            self.devices
+                .hints(pod_uid, container, &self.topology.masks()),
+        );
         hints
     }
 
@@ -304,6 +399,7 @@ impl ResourceManagers {
         let mut memory_at_once: BTreeMap<String, u64> = BTreeMap::new();
         let mut memory_together: BTreeMap<String, u64> = BTreeMap::new();
         let mut hints = Vec::new();
+        let masks = self.topology.masks();
         for (container, ends_first) in containers {
             let cpus = exclusive_cpus(pod, container);
             let memory = pinned_memory(pod, container);
@@ -320,16 +416,12 @@ impl ResourceManagers {
                     *sum = sum.saturating_add(bytes);
                 }
             }
-            hints.extend(self.devices.hints(pod_uid, container, &self.topology.masks()));
+            hints.extend(self.devices.hints(pod_uid, container, &masks));
         }
         for (resource, bytes) in memory_at_once {
             let most = memory_together.entry(resource).or_default();
             *most = (*most).max(bytes);
         }
-        let nobody = Ended {
-            pod_uid,
-            containers: &[],
-        };
         // No container is called by the empty name: the hints are for free resources.
         hints.push(managers.cpu.hints(
             &self.topology,
@@ -338,14 +430,125 @@ impl ResourceManagers {
             cpus_at_once.max(cpus_together),
             &BTreeSet::new(),
         ));
-        hints.push(managers.memory.hints(
-            &self.topology,
-            pod_uid,
-            "",
-            &memory_together,
-            nobody,
-        ));
+        hints.push(
+            managers
+                .memory
+                .hints(&self.topology, pod_uid, "", &memory_together),
+        );
         hints
+    }
+
+    // Counts a pod or container the policy did not let in.
+    fn not_aligned(&self, scope: &str) -> Refusal {
+        if self.policy == TopologyPolicy::SingleNumaNode {
+            metrics::ALIGNMENT_FAILURES
+                .with(&[scope, metrics::BOUNDARY_NUMA_NODE])
+                .inc();
+        }
+        Refusal::topology()
+    }
+
+    fn aligned(&self, scope: &str) {
+        if self.policy == TopologyPolicy::SingleNumaNode {
+            metrics::ALIGNED
+                .with(&[scope, metrics::BOUNDARY_NUMA_NODE])
+                .inc();
+        }
+    }
+
+    // CPUs and memory for every container; the NUMA nodes each container's devices
+    // are then to come from.
+    fn place(&self, pod: &Pod, active: &[&str]) -> Result<BTreeMap<String, Mask>, Refusal> {
+        let pod_uid = uid(pod);
+        let aligning = self.policy != TopologyPolicy::None;
+        let anywhere = Hint {
+            nodes: None,
+            preferred: false,
+        };
+        let mut affinity = BTreeMap::new();
+        let mut managers = self.managers();
+        let mut all: Vec<&str> = active.to_vec();
+        all.push(pod_uid);
+        managers.cpu.release_others(&all);
+        managers.memory.release_others(&all);
+
+        let containers = containers(pod);
+        // With the pod as the scope all containers come from the nodes that suit the
+        // pod as a whole.
+        let mut shared: Option<Hint> = None;
+        if aligning && self.scope == TopologyScope::Pod {
+            let placed = containers.iter().all(|(container, _)| {
+                let name = &container.name;
+                (exclusive_cpus(pod, container) == 0
+                    || managers.cpu.assigned(pod_uid, name).is_some())
+                    && (pinned_memory(pod, container).is_empty()
+                        || managers.memory.assigned(pod_uid, name).is_some())
+            });
+            // A pod that is placed stays where it is.
+            let hint = if placed {
+                anywhere
+            } else {
+                let hints = self.pod_hints(&managers, pod, &containers);
+                let (hint, admit) = self.merge(&hints);
+                if !admit {
+                    return Err(self.not_aligned(metrics::SCOPE_POD));
+                }
+                hint
+            };
+            shared = Some(hint);
+        }
+
+        let mut reusable: BTreeSet<u32> = BTreeSet::new();
+        let mut ended: Vec<&str> = Vec::new();
+        for (container, ends_first) in &containers {
+            let hint = match shared {
+                Some(hint) => hint,
+                None if aligning => {
+                    let hints = self.hints(&managers, pod, container, &reusable);
+                    let (hint, admit) = self.merge(&hints);
+                    if !admit {
+                        return Err(self.not_aligned(metrics::SCOPE_CONTAINER));
+                    }
+                    hint
+                }
+                None => anywhere,
+            };
+            let cpus = managers.cpu.allocate(
+                pod_uid,
+                &container.name,
+                exclusive_cpus(pod, container),
+                hint.nodes,
+                &reusable,
+            )?;
+            let order = Order {
+                ends_first: *ends_first,
+                ended: &ended,
+            };
+            managers.memory.allocate(
+                &self.topology,
+                pod_uid,
+                &container.name,
+                order,
+                &pinned_memory(pod, container),
+                hint,
+            )?;
+            if let Some(nodes) = hint.nodes {
+                affinity.insert(container.name.clone(), nodes);
+            }
+            if *ends_first {
+                reusable.extend(cpus);
+                ended.push(&container.name);
+            } else {
+                reusable.retain(|cpu| !cpus.contains(cpu));
+            }
+            if shared.is_none() {
+                self.aligned(metrics::SCOPE_CONTAINER);
+            }
+        }
+        if shared.is_some() {
+            self.aligned(metrics::SCOPE_POD);
+        }
+        Ok(affinity)
     }
 
     /// Places the pod: CPUs, memory and devices for every container, on the NUMA nodes
@@ -354,104 +557,30 @@ impl ResourceManagers {
     /// A container that is placed stays where it is.
     ///
     /// # Errors
-    /// `TopologyAffinityError` when the policy does not let the resources come from
-    /// where they are, `UnexpectedAdmissionError` when there are too few.
+    /// With upstream's reasons: `TopologyAffinityError` when the policy does not let
+    /// the resources come from where they are, `OutOfcpu`, `OutOfmemory` or
+    /// `SMTAlignmentError` when a manager cannot serve the request, and
+    /// `UnexpectedAdmissionError` for devices and everything else.
     pub(crate) async fn admit(&self, pod: &Pod, active: &[&str]) -> Result<(), Refusal> {
         if let Some(broken) = &self.broken {
             return Err(Refusal::unexpected(broken));
         }
-        let pod_uid = uid(pod);
-        let mut affinity: BTreeMap<String, Mask> = BTreeMap::new();
-        {
-            let mut managers = self.managers();
-            let mut all: Vec<&str> = active.to_vec();
-            all.push(pod_uid);
-            managers.cpu.release_others(&all);
-            managers.memory.release_others(&all);
-
-            let containers = containers(pod);
-            // With the pod as the scope all containers come from the nodes that suit
-            // every one of them.
-            let mut shared: Option<Hint> = None;
-            if self.scope == TopologyScope::Pod && self.policy != TopologyPolicy::None {
-                let placed = containers.iter().all(|(container, _)| {
-                    let name = &container.name;
-                    (exclusive_cpus(pod, container) == 0
-                        || managers.cpu.assigned(pod_uid, name).is_some())
-                        && (pinned_memory(pod, container).is_empty()
-                            || managers.memory.assigned(pod_uid, name).is_some())
-                });
-                // A pod that is placed stays where it is.
-                let hint = if placed {
-                    Hint {
-                        nodes: None,
-                        preferred: true,
-                    }
-                } else {
-                    let hints = self.pod_hints(&managers, pod, &containers);
-                    let (hint, admit) = merge(self.policy, self.topology.all_nodes(), &hints);
-                    if !admit {
-                        return Err(Refusal::topology());
-                    }
-                    hint
-                };
-                shared = Some(hint);
+        metrics::TOPOLOGY_ADMISSION_REQUESTS.get().inc();
+        let started = Instant::now();
+        let placed = match self.place(pod, active) {
+            Ok(affinity) => {
+                let devices = self.devices.admit(pod, active, &affinity).await;
+                devices.map_err(|error| Refusal::unexpected(&error))
             }
-
-            let mut reusable: BTreeSet<u32> = BTreeSet::new();
-            let mut ended_names: Vec<&str> = Vec::new();
-            for (container, ends_first) in &containers {
-                let ended = Ended {
-                    pod_uid,
-                    containers: &ended_names,
-                };
-                let hint = match shared {
-                    Some(hint) => hint,
-                    None => {
-                        let hints = self.hints(&managers, pod, container, &reusable, ended);
-                        let (hint, admit) = merge(self.policy, self.topology.all_nodes(), &hints);
-                        if !admit {
-                            return Err(Refusal::topology());
-                        }
-                        hint
-                    }
-                };
-                let cpus = managers
-                    .cpu
-                    .allocate(
-                        pod_uid,
-                        &container.name,
-                        exclusive_cpus(pod, container),
-                        hint.nodes,
-                        &reusable,
-                    )
-                    .map_err(|error| Refusal::unexpected(&error))?;
-                managers
-                    .memory
-                    .allocate(
-                        &self.topology,
-                        pod_uid,
-                        &container.name,
-                        &pinned_memory(pod, container),
-                        hint.nodes,
-                        ended,
-                    )
-                    .map_err(|error| Refusal::unexpected(&error))?;
-                if let Some(nodes) = hint.nodes {
-                    affinity.insert(container.name.clone(), nodes);
-                }
-                if *ends_first {
-                    reusable.extend(cpus);
-                    ended_names.push(&container.name);
-                } else {
-                    reusable.retain(|cpu| !cpus.contains(cpu));
-                }
-            }
+            Err(refusal) => Err(refusal),
+        };
+        metrics::TOPOLOGY_ADMISSION_DURATION
+            .get()
+            .observe(started.elapsed().as_secs_f64() * 1000.0);
+        if placed.is_err() {
+            metrics::TOPOLOGY_ADMISSION_ERRORS.get().inc();
         }
-        self.devices
-            .admit(pod, active, &affinity)
-            .await
-            .map_err(|error| Refusal::unexpected(&error))
+        placed
     }
 
     /// The `cpuset.cpus` and `cpuset.mems` the container runs with; `None` where

@@ -366,7 +366,9 @@ impl Nft for NftCommand {
 /// Has `program` read `script` as `nft` reads a transaction, and waits for it at most
 /// `limit`.
 async fn feed(program: &str, script: &str, limit: Duration) -> io::Result<()> {
-    let mut child = tokio::process::Command::new(program)
+    let mut command = tokio::process::Command::new(program);
+    crate::passed::hide_from(command.as_std_mut());
+    let mut child = command
         .args(["-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

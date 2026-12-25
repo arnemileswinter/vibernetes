@@ -30,6 +30,8 @@ use vibernetes::panics::critical;
 use crate::flags::{Flag, FlagError};
 use crate::{Error, cluster_dns, exit};
 
+/// The name the unit passes the opened device of the kernel log under.
+const KERNEL_LOG: &str = "kmsg";
 pub const DEFAULT_CRI_SOCKET: &str = "/run/containerd/containerd.sock";
 pub const DEFAULT_CLUSTER_CIDR: &str = "10.42.0.0/16";
 /// The mode of the kubelet's root directory, as upstream.
@@ -401,6 +403,8 @@ pub async fn run(
     network_client: Arc<dyn Client>,
     options: Options,
 ) -> Result<(), Error> {
+    // First of all, so that no program the node starts inherits it.
+    let kernel_log = v8s_node::passed_file(KERNEL_LOG);
     let node_ip = *options
         .node_ips
         .first()
@@ -516,7 +520,8 @@ pub async fn run(
     )
     .with_pod_network(network.clone())
     .with_sha256(v8s_crypto::digest::sha256)
-    .with_static_pod_check(v8s_apiserver::registry::strategy::default_and_validate_pod);
+    .with_static_pod_check(v8s_apiserver::registry::strategy::default_and_validate_pod)
+    .with_kernel_log(kernel_log);
     if let Some(identity) = options.identity {
         agent = agent.with_identity(identity);
     }

@@ -1,3 +1,4 @@
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -79,6 +80,7 @@ pub struct Agent<R> {
     health: Arc<RuntimeHealth>,
     volume_usage: Arc<VolumeUsage>,
     identity: Option<watch::Receiver<()>>,
+    kernel_log: Option<OwnedFd>,
 }
 
 /// Why [`Agent::run`] returned: the named part of the agent ended, and the node would
@@ -114,6 +116,7 @@ impl<R: Runtime> Agent<R> {
             alerts: Arc::new(Alerts::default()),
             volume_usage: Arc::new(VolumeUsage::default()),
             identity: None,
+            kernel_log: None,
         }
     }
 
@@ -187,6 +190,14 @@ impl<R: Runtime> Agent<R> {
     #[must_use]
     pub fn with_sha256(mut self, sha256: Sha256) -> Self {
         self.sha256 = Some(sha256);
+        self
+    }
+
+    /// Reads the kernel log from `log`, its device opened for reading, in place of opening
+    /// it, which the kernel may refuse to the agent.
+    #[must_use]
+    pub fn with_kernel_log(mut self, log: Option<OwnedFd>) -> Self {
+        self.kernel_log = log;
         self
     }
 
@@ -324,6 +335,7 @@ impl<R: Runtime> Agent<R> {
         let pods_api = || PodsApi::new(feed.clone(), fed_pods.clone());
         let root_dir = self.config.root_dir.clone();
         let (oom_events, oom_node) = (events.clone(), self.config.node_name.clone());
+        let kernel_log = self.kernel_log;
         let alerts = self.alerts;
         let stats = Arc::new(StatsProvider::new(
             self.runtime.clone(),
@@ -407,7 +419,9 @@ impl<R: Runtime> Agent<R> {
                 supervision::restarting("container garbage collection", || {
                     container_gc.clone().run()
                 }),
-                supervision::restarting("system OOM watch", || oom::run(&oom_events, &oom_node)),
+                supervision::restarting("system OOM watch", || {
+                    oom::run(kernel_log.as_ref(), &oom_events, &oom_node)
+                }),
                 network,
             );
         };

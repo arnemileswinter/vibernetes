@@ -34,6 +34,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rustls-pki-types = "1"
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 saphyr-parser = { version = "0.4", default-features = false }
+sd-listen-fds = { version = "0.2", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1", default-features = false, features = ["float_roundtrip", "raw_value", "std"] }
 subtle = { version = "2", default-features = false }

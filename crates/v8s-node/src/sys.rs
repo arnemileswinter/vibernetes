@@ -232,6 +232,7 @@ pub(crate) fn mount_with_helper(
 /// process it started in the meantime.
 fn finish_within(mut command: std::process::Command, limit: Duration) -> io::Result<()> {
     let program = command.get_program().to_string_lossy().into_owned();
+    crate::passed::hide_from(&mut command);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

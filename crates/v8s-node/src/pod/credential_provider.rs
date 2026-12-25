@@ -636,7 +636,9 @@ impl Providers {
                 request["serviceAccountAnnotations"] = json!(account.annotations);
             }
         }
-        let mut child = tokio::process::Command::new(self.bin_dir.join(&provider.name))
+        let mut command = tokio::process::Command::new(self.bin_dir.join(&provider.name));
+        crate::passed::hide_from(command.as_std_mut());
+        let mut child = command
             .args(&provider.args)
             .envs(provider.env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::piped())

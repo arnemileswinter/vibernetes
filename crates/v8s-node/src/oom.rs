@@ -2,6 +2,7 @@
 //! and tells of each with an event on the node.
 
 use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use rustix::fs::{Mode, OFlags};
 use tokio::io::Interest;
@@ -99,17 +100,25 @@ fn killed_process(line: &str) -> Option<(u32, &str)> {
     Some((pid.parse().ok()?, process))
 }
 
-/// Sends an event for every system OOM in the kernel log, those since the node booted
-/// included: one may have been what stopped the agent.
-async fn follow(events: &EventRecorder, node_name: &str) -> io::Result<()> {
-    let log = rustix::fs::open(
+fn open() -> io::Result<OwnedFd> {
+    Ok(rustix::fs::open(
         KERNEL_LOG,
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
-    )?;
+    )?)
+}
+
+fn set_non_blocking(log: &OwnedFd) -> io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(log)?;
+    Ok(rustix::fs::fcntl_setfl(log, flags | OFlags::NONBLOCK)?)
+}
+
+/// Sends an event for every system OOM in the kernel log, those since the node booted
+/// included: one may have been what stopped the agent.
+async fn follow(log: BorrowedFd<'_>, events: &EventRecorder, node_name: &str) -> io::Result<()> {
     #[expect(
         deprecated,
-        reason = "an OwnedFd holds its descriptor open, which is all the unsafe replacement asks for"
+        reason = "a borrowed descriptor stays open for as long as it is borrowed, which is all the unsafe replacement asks for"
     )]
     let log = AsyncFd::with_interest(log, Interest::READABLE)?;
     let mut buffer = vec![0; RECORD_BYTES];
@@ -144,8 +153,24 @@ async fn follow(events: &EventRecorder, node_name: &str) -> io::Result<()> {
     }
 }
 
-pub(crate) async fn run(events: &EventRecorder, node_name: &str) {
-    if let Err(error) = follow(events, node_name).await {
+async fn watch(
+    passed: Option<&OwnedFd>,
+    events: &EventRecorder,
+    node_name: &str,
+) -> io::Result<()> {
+    // The kernel checks the right to read its log when the device is opened, not when it
+    // is read.
+    if let Some(log) = passed {
+        set_non_blocking(log)?;
+        return follow(log.as_fd(), events, node_name).await;
+    }
+    let log = open()?;
+    follow(log.as_fd(), events, node_name).await
+}
+
+/// Watches the kernel log: `passed` if there is one, else the one it opens itself.
+pub(crate) async fn run(passed: Option<&OwnedFd>, events: &EventRecorder, node_name: &str) {
+    if let Err(error) = watch(passed, events, node_name).await {
         tracing::error!(%error, "the kernel log cannot be read; system OOMs go unreported");
     }
     // Reading again from the start would tell of the same kills once more.

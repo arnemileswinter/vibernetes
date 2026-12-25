@@ -20,6 +20,13 @@ use crate::tables::TableId;
 
 /// Time `nft` has for one call; it is killed after that.
 const NFT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How a service manager tells a process of files passed to it, which are not for `nft`.
+const PASSED_FILES: [&str; 4] = [
+    "LISTEN_PID",
+    "LISTEN_PIDFDID",
+    "LISTEN_FDS",
+    "LISTEN_FDNAMES",
+];
 /// How much of nft's complaint is kept.
 const STDERR_MAX: usize = 2048;
 
@@ -90,7 +97,7 @@ pub struct NftCommand;
 impl Nft for NftCommand {
     fn existing(&mut self, family: Family) -> BoxFuture<'_, Option<Existing>> {
         Box::pin(async move {
-            let listing = Command::new("nft")
+            let listing = command("nft")
                 .args(["-j", "list", "table", family.nft(), ruleset::TABLE])
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
@@ -122,10 +129,18 @@ impl Nft for NftCommand {
     }
 }
 
+fn command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    for variable in PASSED_FILES {
+        command.env_remove(variable);
+    }
+    command
+}
+
 /// Has `program` read `script` as `nft` reads a transaction, and waits for it at most
 /// `limit`.
 async fn feed(program: &str, script: &str, limit: Duration) -> Result<(), NftError> {
-    let mut child = Command::new(program)
+    let mut child = command(program)
         .args(["-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

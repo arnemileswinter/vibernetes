@@ -259,6 +259,12 @@ async fn run(options: Options) -> Result<(), Error> {
         .map(str::to_owned),
     );
     api_server_names.push(format!("kubernetes.default.svc.{}", options.cluster_domain));
+    // Agents reach the server under the machine's name, which is also its node's name.
+    for name in options.node_name.iter().cloned().chain(node::host_name()) {
+        if !dns_names.contains(&name) {
+            dns_names.push(name);
+        }
+    }
     api_server_names.extend(
         [
             service_ip,

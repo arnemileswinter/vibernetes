@@ -43,6 +43,7 @@ impl ExecResult {
 }
 
 type ExecHandler = Box<dyn Fn(&str, &[String]) -> ExecResult + Send + Sync>;
+type SandboxObserver = Box<dyn Fn(&v1::PodSandboxConfig) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 struct Sandbox {
@@ -98,6 +99,7 @@ pub struct FakeRuntime {
     clock: Clock,
     state: Mutex<State>,
     exec: Mutex<Option<ExecHandler>>,
+    sandbox_made: Mutex<Option<SandboxObserver>>,
 }
 
 fn not_found(what: &str, id: &str) -> RuntimeError {
@@ -266,6 +268,7 @@ impl FakeRuntime {
                 ..State::default()
             }),
             exec: Mutex::new(None),
+            sandbox_made: Mutex::new(None),
         })
     }
 
@@ -337,6 +340,14 @@ impl FakeRuntime {
             .entry(method)
             .or_default()
             .push_back(error);
+    }
+
+    /// Runs `observer` for every sandbox before its creation returns.
+    pub fn on_sandbox(&self, observer: impl Fn(&v1::PodSandboxConfig) + Send + Sync + 'static) {
+        *self
+            .sandbox_made
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(observer));
     }
 
     /// The next `times` calls of `method` panic, and with them the task that makes them.
@@ -543,6 +554,13 @@ impl Runtime for FakeRuntime {
         } else {
             format!("10.88.0.{}", state.next_id)
         };
+        if let Some(observer) = &*self
+            .sandbox_made
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            observer(&config);
+        }
         state.sandboxes.insert(
             id.clone(),
             Sandbox {

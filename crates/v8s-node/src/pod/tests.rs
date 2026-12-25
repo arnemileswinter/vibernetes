@@ -2055,6 +2055,35 @@ async fn the_swap_of_a_pod_is_bounded_when_it_asks_as_a_whole() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_slice_removed_while_its_sandbox_is_made_gets_its_limits_before_a_container() {
+    let cluster = Cluster::start();
+    let (root, systemd) = (cluster.config.cgroup_root.clone(), cluster.systemd.clone());
+    cluster.runtime.on_sandbox(move |config| {
+        let unit = &config.linux.as_ref().unwrap().cgroup_parent;
+        let slice = root
+            .join("kubepods.slice/kubepods-burstable.slice")
+            .join(unit);
+        std::fs::remove_dir_all(&slice).unwrap();
+        std::fs::create_dir_all(&slice).unwrap();
+        systemd.refuse(true);
+    });
+    let limited = json!({"containers": [sized("a", ("100m", "200m"), ("64Mi", "128Mi"))]});
+    let created = cluster.create_pod("web", limited).await;
+    cluster
+        .wait_for_event("FailedCreatePodContainer", "setting the limits of")
+        .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(cluster.calls_of("RunPodSandbox").len(), 1);
+    assert_eq!(cluster.calls_of("CreateContainer"), Vec::<String>::new());
+
+    cluster.systemd.refuse(false);
+    cluster.wait_for("web", "ready", is_ready).await;
+    let memory_max = cgroup_dir(&cluster, &created).join("memory.max");
+    assert_eq!(std::fs::read_to_string(memory_max).unwrap(), "134217728");
+    assert_eq!(cluster.calls_of("RunPodSandbox").len(), 1);
+}
+
 /// Waits until the slice is there, or is not.
 async fn wait_for_slice(dir: &Path, there: bool) {
     for _ in 0..12_000 {

@@ -1503,7 +1503,12 @@ impl<R: Runtime> Syncer<R> {
             return Ok(retry);
         }
         let mut sandbox = if plan.create_sandbox {
-            crate::metrics::pod_started(self.create_sandbox(pod, plan.attempt)).await?
+            let sandbox =
+                crate::metrics::pod_started(self.create_sandbox(pod, plan.attempt)).await?;
+            // The slice may have been removed meanwhile, as one without a pod: the runtime
+            // then made it anew, without limits.
+            self.keep_limits(pod).await?;
+            sandbox
         } else {
             Sandbox {
                 id: plan.sandbox_id.clone(),

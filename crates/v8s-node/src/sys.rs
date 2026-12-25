@@ -2,8 +2,9 @@
 //! resolution confined to a directory, ownership, filesystem facts, netlink sockets.
 
 pub(crate) mod netlink;
+mod place;
 
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown};
@@ -13,8 +14,10 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use rustix::fs::{Mode, OFlags, ResolveFlags};
-use rustix::io::Errno;
-use rustix::mount::{MountFlags, UnmountFlags};
+use rustix::mount::MountFlags;
+
+pub use self::place::remove_root;
+pub(crate) use self::place::{Place, pin_inside, remove_directories, unmount_below_root};
 
 /// The mount option of a tmpfs that is never swapped out.
 const NO_SWAP: &str = "noswap";
@@ -83,19 +86,19 @@ pub(crate) fn mount_tmpfs(target: &Path, size_bytes: Option<u64>) -> io::Result<
 
 /// Whether a tmpfs can be kept out of swap, tried out on a new directory in `dir`.
 pub(crate) fn tmpfs_avoids_swap(dir: &Path) -> bool {
-    let probe = dir.join("tmpfs-noswap-test");
-    if let Err(error) = std::fs::create_dir(&probe)
-        && error.kind() != io::ErrorKind::AlreadyExists
-    {
-        return false;
-    }
-    let mounted = mount_tmpfs_with(&probe, &[NO_SWAP]).is_ok();
-    if mounted && let Err(error) = unmount_below(&probe) {
-        tracing::warn!(%error, dir = %probe.display(), "test mount not removed");
-        return true;
-    }
-    let _ = std::fs::remove_dir(&probe);
-    mounted
+    let probe = || -> io::Result<bool> {
+        let place = Place::new(dir, "tmpfs-noswap-test")?;
+        // One that was interrupted.
+        place.unmount_below()?;
+        let target = place.create_dirs()?;
+        let mounted = mount_tmpfs_with(&descriptor_path(&target), &[NO_SWAP]).is_ok();
+        drop(target);
+        if let Err(error) = place.unmount_below().and_then(|()| place.remove_dir()) {
+            tracing::warn!(%error, dir = %place.path().display(), "test mount not removed");
+        }
+        Ok(mounted)
+    };
+    probe().unwrap_or(false)
 }
 
 /// Mounts a filesystem at `target` whose files are made of huge pages of `page_bytes`.
@@ -130,7 +133,9 @@ pub(crate) fn bind_mount(source: &OwnedFd, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn descriptor_path(descriptor: &OwnedFd) -> PathBuf {
+/// A path to what is open, for system calls and functions that take nothing else. It leads
+/// there whatever becomes of the names on the way, for as long as `descriptor` is open.
+pub(crate) fn descriptor_path(descriptor: &OwnedFd) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", descriptor.as_raw_fd()))
 }
 
@@ -175,63 +180,6 @@ fn mount_points_below(mount_table: &str, dir: &Path) -> Vec<PathBuf> {
 
 fn mount_table() -> io::Result<String> {
     std::fs::read_to_string("/proc/self/mountinfo")
-}
-
-/// `path` as the mount table names it, which knows no symbolic links. What is mounted at
-/// `path` itself is not asked: its server may not answer.
-fn in_mount_table(path: &Path) -> io::Result<PathBuf> {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return Ok(path.to_owned());
-    };
-    let parent = match parent.canonicalize() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path.to_owned()),
-        parent => parent?,
-    };
-    let path = parent.join(name);
-    let flags = OFlags::PATH | OFlags::CLOEXEC;
-    let parent = rustix::fs::open(&parent, flags, Mode::empty())?;
-    let found = rustix::fs::openat2(
-        &parent,
-        name,
-        flags | OFlags::NOFOLLOW,
-        Mode::empty(),
-        ResolveFlags::NO_XDEV,
-    );
-    match found {
-        Ok(found) if file_type(&found)? == rustix::fs::FileType::Symlink => path.canonicalize(),
-        Ok(_) | Err(Errno::XDEV | Errno::NOENT) => Ok(path),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Unmounts everything mounted at or below `dir`. After it returned without error
-/// nothing below `dir` reaches into another filesystem any more.
-pub(crate) fn unmount_below(dir: &Path) -> io::Result<()> {
-    let dir = in_mount_table(dir)?;
-    for point in mount_points_below(&mount_table()?, &dir) {
-        rustix::mount::unmount(&point, UnmountFlags::DETACH)?;
-    }
-    match mount_points_below(&mount_table()?, &dir).first() {
-        Some(left) => Err(io::Error::other(format!(
-            "{} is still mounted",
-            left.display()
-        ))),
-        None => Ok(()),
-    }
-}
-
-/// Unmounts what is mounted at `path`, and fails while something still uses it.
-pub(crate) fn unmount(path: &Path) -> io::Result<()> {
-    while is_mount_point(path)? {
-        rustix::mount::unmount(path, UnmountFlags::empty())?;
-    }
-    Ok(())
-}
-
-/// Whether something is mounted exactly at `path`.
-pub(crate) fn is_mount_point(path: &Path) -> io::Result<bool> {
-    let path = in_mount_table(path)?;
-    Ok(mount_points_below(&mount_table()?, &path).contains(&path))
 }
 
 /// Time the `mount` program has; it and its helper are killed after that. A server that
@@ -305,147 +253,10 @@ fn finish_within(mut command: std::process::Command, limit: Duration) -> io::Res
 
 /// Whether `dir` already belongs to the group `gid` the way [`set_group_ownership`]
 /// leaves a writable directory.
-pub(crate) fn group_owns(dir: &Path, gid: u32) -> bool {
-    std::fs::metadata(dir).is_ok_and(|metadata| {
+pub(crate) fn group_owns(dir: &OwnedFd, gid: u32) -> bool {
+    std::fs::metadata(descriptor_path(dir)).is_ok_and(|metadata| {
         metadata.gid() == gid && metadata.permissions().mode() & 0o2070 == 0o2070
     })
-}
-
-const WALKED: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC);
-/// How many directories are listed before the first of them is removed.
-const LISTED_AT_ONCE: usize = 1024;
-
-fn at(name: &CStr, error: Errno) -> io::Error {
-    let kind = io::Error::from(error).kind();
-    io::Error::new(kind, format!("{}: {error}", name.to_string_lossy()))
-}
-
-/// Opens the directory `name` in `dir`, and fails if anything is mounted there: a tree of
-/// another filesystem, or a directory of the same one, which has the same device number.
-fn enter(dir: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
-    let opened = rustix::fs::openat2(dir, name, WALKED, Mode::empty(), ResolveFlags::NO_XDEV);
-    opened.map_err(|error| match error {
-        Errno::XDEV => io::Error::new(
-            io::ErrorKind::CrossesDevices,
-            format!("something is mounted at {}", name.to_string_lossy()),
-        ),
-        error => at(name, error),
-    })
-}
-
-fn identity(dir: &OwnedFd) -> io::Result<(u64, u64)> {
-    let status = rustix::fs::fstat(dir)?;
-    Ok((status.st_dev, status.st_ino))
-}
-
-/// Directories in `dir`, at most [`LISTED_AT_ONCE`]. With `delete_files` everything else
-/// that is met on the way is deleted.
-fn directories_in(dir: &OwnedFd, delete_files: bool) -> io::Result<Vec<CString>> {
-    let mut names = Vec::new();
-    for entry in rustix::fs::Dir::read_from(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == c"." || name == c".." {
-            continue;
-        }
-        let is_directory = match entry.file_type() {
-            rustix::fs::FileType::Directory => true,
-            _ if !delete_files => false,
-            _ => match rustix::fs::unlinkat(dir, name, rustix::fs::AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT) => false,
-                // Not every filesystem says what an entry is.
-                Err(Errno::ISDIR) => true,
-                Err(error) => return Err(at(name, error)),
-            },
-        };
-        if is_directory {
-            names.push(name.to_owned());
-            if names.len() == LISTED_AT_ONCE {
-                break;
-            }
-        }
-    }
-    Ok(names)
-}
-
-/// A directory on the way from the top to the one being emptied.
-struct Passed {
-    /// The name in it that leads on.
-    name: CString,
-    /// The directories in it that are still to go.
-    left: Vec<CString>,
-    identity: (u64, u64),
-}
-
-/// Removes the directories below `top`, the deepest first, up to the first that cannot be
-/// removed; with `delete_files` everything else too. Whoever made them may have nested
-/// them deeper than a path can name or a process can open at once, so this goes one name
-/// at a time and holds two open.
-///
-/// It never leaves the tree `top` is in: nothing that is mounted below is entered, also
-/// when it is mounted meanwhile. The kernel does not remove what something is mounted at.
-fn empty(top: OwnedFd, delete_files: bool) -> io::Result<()> {
-    let mut current = top;
-    let mut left: Vec<CString> = Vec::new();
-    let mut above: Vec<Passed> = Vec::new();
-    loop {
-        if let Some(name) = left.pop() {
-            let below = enter(&current, &name)?;
-            above.push(Passed {
-                name,
-                left: std::mem::take(&mut left),
-                identity: identity(&current)?,
-            });
-            current = below;
-            continue;
-        }
-        left = directories_in(&current, delete_files)?;
-        if !left.is_empty() {
-            continue;
-        }
-        let Some(parent) = above.pop() else {
-            return Ok(());
-        };
-        current = enter(&current, c"..")?;
-        if identity(&current)? != parent.identity {
-            return Err(io::Error::other(format!(
-                "{} was moved while it was being removed",
-                parent.name.to_string_lossy()
-            )));
-        }
-        rustix::fs::unlinkat(&current, &parent.name, rustix::fs::AtFlags::REMOVEDIR)
-            .map_err(|error| at(&parent.name, error))?;
-        left = parent.left;
-    }
-}
-
-/// Removes `dir` and the directories below it, up to the first that cannot be removed.
-///
-/// This blocks for as long as there are directories; call it off the async runtime.
-pub(crate) fn remove_directories(dir: &Path) -> io::Result<()> {
-    empty(rustix::fs::open(dir, WALKED, Mode::empty())?, false)?;
-    std::fs::remove_dir(dir)
-}
-
-/// Removes `dir` with all it holds, but nothing while something is mounted below it: what
-/// is mounted there is a volume, whose content is not the node's to delete. A mount that
-/// appears meanwhile ends the removal and keeps its content.
-///
-/// This blocks for as long as there are files; call it off the async runtime.
-pub fn remove_tree(dir: &Path) -> io::Result<()> {
-    let dir = in_mount_table(dir)?;
-    let mounted = mount_points_below(&mount_table()?, &dir);
-    if let Some(point) = mounted.iter().find(|point| **point != dir) {
-        return Err(io::Error::new(
-            io::ErrorKind::ResourceBusy,
-            format!("something is mounted at {}", point.display()),
-        ));
-    }
-    empty(rustix::fs::open(&dir, WALKED, Mode::empty())?, true)?;
-    std::fs::remove_dir(dir)
 }
 
 fn open_in(root: &OwnedFd, path: &Path, flags: OFlags) -> io::Result<OwnedFd> {
@@ -473,31 +284,32 @@ pub(crate) fn read_beneath(root: &Path, sub_path: &Path) -> io::Result<Vec<u8>> 
     use std::io::Read;
     const LIMIT: u64 = 1 << 20;
     let root: OwnedFd = std::fs::File::open(root)?.into();
-    let found = open_in(&root, sub_path, OFlags::empty())?;
-    if rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&found)?.st_mode)
-        != rustix::fs::FileType::RegularFile
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
+    let file = open_regular(&open_in(&root, sub_path, OFlags::empty())?)?;
+    let mut content = Vec::new();
+    file.take(LIMIT).read_to_end(&mut content)?;
+    Ok(content)
+}
+
+/// Opens the regular file that `found` was opened as a path to. Anything else (a FIFO, a
+/// device, a socket, a directory) is an error and is never opened for reading: opening one
+/// can block forever.
+pub(crate) fn open_regular(found: &OwnedFd) -> io::Result<std::fs::File> {
+    let irregular = || io::Error::new(io::ErrorKind::InvalidInput, "not a regular file");
+    if file_type(found)? != rustix::fs::FileType::RegularFile {
+        return Err(irregular());
     }
     // The descriptor pins what was checked; opening it again cannot reach another file.
     // Not blocking covers a file replaced by a FIFO on a filesystem that reuses inodes.
     let file = std::fs::File::from(rustix::fs::open(
-        descriptor_path(&found),
+        descriptor_path(found),
         OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
         Mode::empty(),
     )?);
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(irregular())
     }
-    let mut content = Vec::new();
-    file.take(LIMIT).read_to_end(&mut content)?;
-    Ok(content)
 }
 
 /// Reads at most `limit` bytes of the regular file at `path`, its end when `tail` is set
@@ -566,6 +378,13 @@ pub(crate) fn open_beneath(root: &Path, sub_path: &Path, dir_mode: u32) -> io::R
     open_in(&root, sub_path, OFlags::empty())
 }
 
+/// Opens `path` for what goes by the descriptor. A symbolic link in the last component is
+/// itself opened.
+pub(crate) fn pin(path: &Path) -> io::Result<OwnedFd> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(rustix::fs::open(path, flags, Mode::empty())?)
+}
+
 /// Gives everything in `dir` to the group `gid` and lets that group use it: read, and
 /// write unless `read_only`; directories keep new files in the group.
 ///
@@ -573,14 +392,20 @@ pub(crate) fn open_beneath(root: &Path, sub_path: &Path, dir_mode: u32) -> io::R
 /// to the descriptor of its directory, so that a pod renaming things or planting
 /// symbolic links in the volume meanwhile cannot steer a change to a file outside of it.
 /// A symbolic link gets the group itself and is never followed.
-pub(crate) fn set_group_ownership(dir: &Path, gid: u32, read_only: bool) -> io::Result<()> {
+pub(crate) fn set_group_ownership(dir: &OwnedFd, gid: u32, read_only: bool) -> io::Result<()> {
     let pinned = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let root = rustix::fs::open(dir, pinned, Mode::empty())?;
-    if file_type(&root)? == rustix::fs::FileType::Symlink {
-        return lchown(dir, None, Some(gid));
+    if file_type(dir)? == rustix::fs::FileType::Symlink {
+        let group = Some(rustix::fs::Gid::from_raw(gid));
+        return Ok(rustix::fs::chownat(
+            dir,
+            "",
+            None,
+            group,
+            rustix::fs::AtFlags::EMPTY_PATH,
+        )?);
     }
     let group = if read_only { 0o040 } else { 0o060 };
-    let mut pending = vec![root];
+    let mut pending = vec![dir.try_clone()?];
     while let Some(entry) = pending.pop() {
         let status = rustix::fs::fstat(&entry)?;
         let mode = status.st_mode & 0o7777;
@@ -615,149 +440,6 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
-
-    #[test]
-    fn directories_go_however_deep_they_nest() {
-        let root = std::env::temp_dir().join(format!("v8s-sys-deep-{}", std::process::id()));
-        let _ = remove_directories(&root);
-        std::fs::create_dir_all(root.join("beside/below")).unwrap();
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-        let mut deepest = rustix::fs::open(&root, flags, Mode::empty()).unwrap();
-        let name = "n".repeat(100);
-        for _ in 0..2_000 {
-            rustix::fs::mkdirat(&deepest, &name, Mode::RWXU).unwrap();
-            deepest = rustix::fs::openat(&deepest, &name, flags, Mode::empty()).unwrap();
-        }
-        // What is not empty stays, with those above it.
-        std::fs::write(root.join("beside/file"), "").unwrap();
-        remove_directories(&root).unwrap_err();
-        assert!(root.join("beside/file").exists());
-        std::fs::remove_file(root.join("beside/file")).unwrap();
-        remove_directories(&root).unwrap();
-        assert!(!root.exists());
-        assert_eq!(
-            remove_directories(&root).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-    }
-
-    #[test]
-    fn a_tree_goes_with_all_it_holds_and_nothing_it_points_to() {
-        let base = temp("tree");
-        let tree = base.join("tree");
-        std::fs::create_dir_all(tree.join("below/deeper")).unwrap();
-        std::fs::create_dir_all(base.join("outside")).unwrap();
-        std::fs::write(base.join("outside/file"), "x").unwrap();
-        std::fs::write(tree.join("below/deeper/file"), "x").unwrap();
-        symlink(base.join("outside"), tree.join("below/link")).unwrap();
-        symlink("nowhere", tree.join("dangling")).unwrap();
-        for index in 0..=LISTED_AT_ONCE {
-            std::fs::create_dir(tree.join(index.to_string())).unwrap();
-        }
-        remove_tree(&tree).unwrap();
-        assert!(!tree.exists());
-        assert!(base.join("outside/file").exists());
-        let error = remove_tree(&tree).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        std::fs::remove_dir_all(base).unwrap();
-    }
-
-    #[test]
-    fn a_mount_point_is_not_entered() {
-        let root = rustix::fs::open("/", WALKED, Mode::empty()).unwrap();
-        let error = enter(&root, c"proc").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::CrossesDevices, "{error}");
-    }
-
-    /// Runs `work`, which is all the test `name` does, as root of a mount namespace of its
-    /// own. Does nothing where the kernel gives none.
-    fn with_own_mounts(name: &str, work: fn()) {
-        const INSIDE: &str = "V8S_TEST_OWN_MOUNTS";
-        if std::env::var_os(INSIDE).is_some() {
-            return work();
-        }
-        let unshare = |program: &std::ffi::OsStr| {
-            let mut command = std::process::Command::new("unshare");
-            command.args(["--user", "--map-root-user", "--mount"]);
-            command.arg(program);
-            command
-        };
-        let mut attempt = unshare("true".as_ref());
-        if !attempt.output().is_ok_and(|output| output.status.success()) {
-            eprintln!("no mount namespace to be had: {name} did not run");
-            return;
-        }
-        let test = std::env::current_exe().unwrap();
-        let output = unshare(test.as_os_str())
-            .args(["--exact", name])
-            .env(INSIDE, "1")
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success(), "{said}");
-        assert!(said.contains("1 passed"), "{said}");
-    }
-
-    #[test]
-    fn what_is_mounted_in_a_tree_is_never_deleted() {
-        with_own_mounts(
-            "sys::tests::what_is_mounted_in_a_tree_is_never_deleted",
-            delete_around_mounts,
-        );
-    }
-
-    fn delete_around_mounts() {
-        let base = temp("mounted").canonicalize().unwrap();
-        let (share, root) = (base.join("share"), base.join("root"));
-        std::fs::create_dir_all(&share).unwrap();
-        std::fs::write(share.join("data"), "x").unwrap();
-        symlink(&root, base.join("link")).unwrap();
-        let open = |path: &Path| OwnedFd::from(std::fs::File::open(path).unwrap());
-        let same_filesystem = |target: &Path| {
-            std::fs::create_dir(target).unwrap();
-            bind_mount(&open(&share), target).unwrap();
-        };
-        let file = |target: &Path| {
-            std::fs::write(target, "").unwrap();
-            bind_mount(&open(&share.join("data")), target).unwrap();
-        };
-        let other_filesystem = |target: &Path| {
-            std::fs::create_dir(target).unwrap();
-            mount_tmpfs(target, None).unwrap();
-            std::fs::write(target.join("data"), "x").unwrap();
-        };
-        type Mount<'a> = &'a dyn Fn(&Path);
-        let cases: [(&str, Mount<'_>); 3] = [
-            ("same-filesystem", &same_filesystem),
-            ("file", &file),
-            ("other-filesystem", &other_filesystem),
-        ];
-        for (case, mount) in cases {
-            let pod = root.join(case);
-            std::fs::create_dir_all(pod.join("volumes")).unwrap();
-            std::fs::write(pod.join("own"), "x").unwrap();
-            let target = pod.join("volumes/v");
-            mount(&target);
-
-            let linked = base.join("link").join(case);
-            assert!(is_mount_point(&linked.join("volumes/v")).unwrap(), "{case}");
-            let error = remove_tree(&linked).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::ResourceBusy, "{case}: {error}");
-            assert!(pod.join("own").exists(), "{case}");
-
-            // As if it had been mounted after the look at the mount table.
-            let top = rustix::fs::open(&pod, WALKED, Mode::empty()).unwrap();
-            empty(top, true).unwrap_err();
-            assert!(is_mount_point(&target).unwrap(), "{case}");
-            assert!(target.is_file() || target.join("data").exists(), "{case}");
-
-            unmount_below(&linked).unwrap();
-            remove_tree(&linked).unwrap();
-            assert!(!pod.exists(), "{case}");
-            assert_eq!(std::fs::read(share.join("data")).unwrap(), b"x", "{case}");
-        }
-        std::fs::remove_dir_all(base).unwrap();
-    }
 
     #[test]
     fn command_that_does_not_finish_is_killed_with_what_it_started() {
@@ -806,16 +488,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[test]
-    fn mount_points_are_told_from_directories() {
-        let dir = temp("mount-point");
-        std::fs::create_dir(dir.join("plain")).unwrap();
-        assert!(!is_mount_point(&dir.join("plain")).unwrap());
-        assert!(is_mount_point(Path::new("/proc")).unwrap());
-        assert!(is_mount_point(Path::new("/")).unwrap());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -941,7 +613,7 @@ mod tests {
         std::fs::set_permissions(dir.join("file"), PermissionsExt::from_mode(0o600)).unwrap();
         // The process's own group needs no privilege.
         let gid = rustix::process::getegid().as_raw();
-        set_group_ownership(&dir, gid, false).unwrap();
+        set_group_ownership(&pin(&dir).unwrap(), gid, false).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode(&dir.join("file")), 0o660);
         assert_eq!(mode(&dir) & 0o2070, 0o2070);
@@ -958,7 +630,7 @@ mod tests {
         symlink("../outside", dir.join("volume/link")).unwrap();
         symlink("../../outside", dir.join("volume/sub/link")).unwrap();
         let gid = rustix::process::getegid().as_raw();
-        set_group_ownership(&dir.join("volume"), gid, false).unwrap();
+        set_group_ownership(&pin(&dir.join("volume")).unwrap(), gid, false).unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode(&dir.join("outside")), 0o600);
         assert_eq!(mode(&dir.join("volume/sub/file")) & 0o060, 0o060);
@@ -979,7 +651,9 @@ mod tests {
             let mount = table.lines().find(|line| line.contains(&*target)).unwrap();
             assert_eq!(mount.contains(NO_SWAP), avoids_swap, "{mount}");
             resize_tmpfs(&dir, 2 << 20).unwrap();
-            unmount_below(&dir).unwrap();
+            Place::of(&std::env::temp_dir(), &dir)
+                .and_then(|place| place.unmount_below())
+                .unwrap();
         } else {
             assert!(!avoids_swap);
         }

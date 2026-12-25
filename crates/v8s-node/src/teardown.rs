@@ -8,8 +8,9 @@ use std::time::Duration;
 use crate::Config;
 use crate::cri::{GrpcRuntime, Runtime};
 use crate::network::NetworkConfig;
+use crate::pod::runtime_pod::is_pod_uid;
 use crate::slices::Slices;
-use crate::sys;
+use crate::sys::{self, Place};
 
 /// What a teardown did and what it could not do.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -65,12 +66,44 @@ async fn remove_pods<R: Runtime>(runtime: &R, report: &mut TeardownReport) {
     }
 }
 
+/// Whether the entry of the log directory is what the node made for a pod.
+fn holds_pod_logs(name: &str) -> bool {
+    let parts: Vec<&str> = name.split('_').collect();
+    matches!(parts[..], [_, _, uid] if is_pod_uid(uid))
+}
+
+/// Removes the logs of the pods, and their directory when nothing else is in it. A log
+/// collector may be able to write there, and a link in the place of the directory must not
+/// have the node empty what it leads to: only what is named like the logs of a pod goes.
+fn remove_pod_logs(logs_dir: &Path, report: &mut TeardownReport) {
+    let entries = match std::fs::read_dir(logs_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            let failure = format!("listing {}: {error}", logs_dir.display());
+            report.failures.push(failure);
+            return;
+        }
+        Ok(entries) => entries,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(holds_pod_logs) {
+            continue;
+        }
+        if let Err(error) = Place::new(logs_dir, &name).and_then(|logs| logs.remove_tree()) {
+            let failure = format!("removing {}: {error}", entry.path().display());
+            report.failures.push(failure);
+        }
+    }
+    let _ = std::fs::remove_dir(logs_dir);
+}
+
 /// Unmounts what is mounted below the kubelet directory; with `remove_data` the
 /// directory and the pod logs go too, but never while something is still mounted
 /// there: a volume's content is not the node's to delete.
 fn remove_mounts(config: &Config, remove_data: bool, report: &mut TeardownReport) {
     let unmounted = if config.root_dir.exists() {
-        sys::unmount_below(&config.root_dir)
+        sys::unmount_below_root(&config.root_dir)
     } else {
         Ok(())
     };
@@ -83,16 +116,14 @@ fn remove_mounts(config: &Config, remove_data: bool, report: &mut TeardownReport
     if !remove_data {
         return;
     }
-    let mut remove = |dir: &Path| match sys::remove_tree(dir) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => report
-            .failures
-            .push(format!("removing {}: {error}", dir.display())),
-        _ => {}
-    };
-    if unmounted.is_ok() {
-        remove(&config.root_dir);
+    if unmounted.is_ok()
+        && let Err(error) = sys::remove_root(&config.root_dir)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        let failure = format!("removing {}: {error}", config.root_dir.display());
+        report.failures.push(failure);
     }
-    remove(&config.pod_logs_dir);
+    remove_pod_logs(&config.pod_logs_dir, report);
 }
 
 /// Removes from this machine what the node agent with these settings put there: the
@@ -156,6 +187,33 @@ mod tests {
         let mut again = TeardownReport::default();
         remove_pods(&*runtime, &mut again).await;
         assert_eq!(again, TeardownReport::default());
+    }
+
+    #[test]
+    fn only_the_logs_of_pods_go() {
+        let base = std::env::temp_dir().join(format!("v8s-teardown-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let elsewhere = base.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("ns_web_uid-1/c")).unwrap();
+        std::fs::create_dir_all(elsewhere.join("conf")).unwrap();
+        std::fs::write(elsewhere.join("conf/file"), "x").unwrap();
+        std::fs::write(elsewhere.join("some_file"), "x").unwrap();
+        std::os::unix::fs::symlink("conf", elsewhere.join("ns_web_uid-2")).unwrap();
+        // What a container can put in the place of the directory.
+        let logs = base.join("logs");
+        std::os::unix::fs::symlink(&elsewhere, &logs).unwrap();
+
+        let mut report = TeardownReport::default();
+        remove_pod_logs(&logs, &mut report);
+        assert_eq!(report, TeardownReport::default());
+        let mut left: Vec<_> = std::fs::read_dir(&elsewhere)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["conf", "some_file"]);
+        assert!(elsewhere.join("conf/file").exists());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

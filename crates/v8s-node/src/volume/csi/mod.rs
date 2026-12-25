@@ -47,6 +47,7 @@ use super::selinux::{self, SeLinux};
 use super::usage::Figures;
 use crate::api::{CSI_DRIVERS, NODES, SECRETS, SERVICE_ACCOUNTS, VOLUME_ATTACHMENTS};
 use crate::pod::generate::pod_dir;
+use crate::sys::Place;
 use crate::{Clock, sys};
 
 /// The generated bindings, nested as their packages are.
@@ -186,30 +187,23 @@ fn create_dirs(dir: &Path) -> Result<(), CsiError> {
         .map_err(io_error(format!("creating {}", dir.display())))
 }
 
-fn remove_empty_dir(dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir(dir) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
-}
-
 /// Removes a mount directory the driver has left, and its record. A directory that is
 /// still a mount point stays, with its record, for the next attempt.
-fn remove_mount_dir(mount: &Path, data_dir: &Path) -> Result<(), CsiError> {
+fn remove_mount_dir(root: &Path, mount: &Path, data_dir: &Path) -> Result<(), CsiError> {
     let context = || format!("removing {}", mount.display());
-    match std::fs::symlink_metadata(mount) {
-        Ok(metadata) if metadata.is_dir() => {
-            if sys::is_mount_point(mount).map_err(io_error(context()))? {
-                return Err(CsiError::Invalid(format!(
-                    "{} is still mounted",
-                    mount.display()
-                )));
-            }
-            remove_empty_dir(mount).map_err(io_error(context()))?;
+    let place = Place::of(root, mount).map_err(io_error(context()))?;
+    if place.is_mount_point().map_err(io_error(context()))? {
+        return Err(CsiError::Invalid(format!(
+            "{} is still mounted",
+            mount.display()
+        )));
+    }
+    // A driver leaves a directory, or the file or link that stood for a device.
+    match place.clear().and_then(|()| place.remove_dir()) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(io_error(context())(error));
         }
-        Ok(_) => std::fs::remove_file(mount).map_err(io_error(context()))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(io_error(context())(error)),
+        _ => {}
     }
     vol_data::remove(data_dir).map_err(io_error(context()))?;
     // The record's directory may hold more than this mount.
@@ -1007,7 +1001,7 @@ impl Csi {
                 };
                 if let Err(error) = client.stage(request).await {
                     if error.is_final() && !self.staged_for_other_pod(setup, pod_uid) {
-                        let _ = remove_mount_dir(&paths.staging, &paths.staging_data);
+                        let _ = remove_mount_dir(&self.root, &paths.staging, &paths.staging_data);
                     }
                     return Err(error);
                 }
@@ -1056,7 +1050,7 @@ impl Csi {
                 && first
                 && let Some(data_dir) = &paths.target_data
             {
-                let _ = remove_mount_dir(&paths.target, data_dir);
+                let _ = remove_mount_dir(&self.root, &paths.target, data_dir);
             }
             return Err(error);
         }
@@ -1083,10 +1077,14 @@ impl Csi {
                 policy,
                 setup.read_only,
                 setup.pv_access_modes.as_deref(),
-            ) && !(on_mismatch && sys::group_owns(&paths.target, gid))
-            {
-                sys::set_group_ownership(&paths.target, gid, false)
-                    .map_err(io_error("applying fsGroup"))?;
+            ) {
+                let target = Place::of(&self.root, &paths.target)
+                    .and_then(|target| target.open_dir())
+                    .map_err(io_error("opening the volume"))?;
+                if !(on_mismatch && sys::group_owns(&target, gid)) {
+                    sys::set_group_ownership(&target, gid, false)
+                        .map_err(io_error("applying fsGroup"))?;
+                }
             }
         }
 
@@ -1258,7 +1256,7 @@ impl Csi {
                 .await?;
         }
         // The pod's record goes last: until then a retry finds the volume here.
-        remove_mount_dir(&target, volume_dir)
+        remove_mount_dir(&self.root, &target, volume_dir)
     }
 
     async fn unstage(
@@ -1274,7 +1272,7 @@ impl Csi {
         if staged && client.capabilities().await?.stage_unstage {
             client.unstage(volume_handle, staging).await?;
         }
-        remove_mount_dir(staging, data_dir)
+        remove_mount_dir(&self.root, staging, data_dir)
     }
 
     async fn unpublish_device(&self, pod_uid: &str, link: &Path) -> Result<(), CsiError> {

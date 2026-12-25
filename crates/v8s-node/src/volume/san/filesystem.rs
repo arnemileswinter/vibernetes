@@ -2,15 +2,14 @@
 //! once and bound into every pod that uses it.
 
 use std::io::Read as _;
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use k8s_openapi::api::core::v1::{Pod, PodSecurityContext};
 use rustix::io::Errno;
 
 use super::host::{Host, PROGRAM_TIMEOUT};
-use super::{SanError, create_dirs, io_error};
-use crate::sys;
+use super::{SanError, io_error};
+use crate::sys::{self, Place};
 use crate::volume::{local, selinux};
 
 const DEFAULT_TYPE: &str = "ext4";
@@ -59,18 +58,18 @@ async fn check_access(device: &Path) -> Result<(), SanError> {
         .map_err(|error| not_opened(device, error))
 }
 
-/// Unmounts `path`, and fails while something still uses it.
-pub(super) async fn unmount(path: PathBuf) -> Result<(), SanError> {
-    blocking("unmounting the disk", move || sys::unmount(&path)).await
+/// Unmounts what is mounted at `mount`, and fails while something still uses it.
+pub(super) async fn unmount(mount: Place) -> Result<(), SanError> {
+    blocking("unmounting the disk", move || mount.unmount()).await
 }
 
 /// Unmounts what is mounted at the directories in `dir`.
-pub(super) async fn unmount_all(dir: PathBuf) -> Result<(), SanError> {
+pub(super) async fn unmount_all(dir: Place) -> Result<(), SanError> {
     blocking("unmounting the disk from the pod", move || {
-        for name in super::host::names(&dir) {
-            let mount = dir.join(name);
-            sys::unmount(&mount)?;
-            std::fs::remove_dir(&mount)?;
+        for name in super::host::names(&dir.path()) {
+            let mount = dir.join(name)?;
+            mount.unmount()?;
+            mount.remove_dir()?;
         }
         Ok(())
     })
@@ -214,19 +213,24 @@ impl Filesystem {
 
     /// Binds the mounted disk to `target`, a directory of the pod, and gives it to the
     /// pod's group.
-    pub(super) async fn bind(self, mount: PathBuf, target: PathBuf) -> Result<PathBuf, SanError> {
-        create_dirs(&target)?;
+    pub(super) async fn bind(self, mount: Place, target: Place) -> Result<PathBuf, SanError> {
         tokio::task::spawn_blocking(move || {
-            if !sys::is_mount_point(&target).map_err(io_error("reading the mount table"))? {
-                std::fs::File::open(&mount)
-                    .and_then(|mount| sys::bind_mount(&OwnedFd::from(mount), &target))
-                    .map_err(io_error("binding the disk into the pod"))?;
-            }
+            let bind = || -> std::io::Result<()> {
+                if target.is_mount_point()? {
+                    return Ok(());
+                }
+                let disk = mount.open_dir()?;
+                sys::bind_mount(&disk, &sys::descriptor_path(&target.create_dirs()?))
+            };
+            bind().map_err(io_error("binding the disk into the pod"))?;
             if !self.read_only {
-                local::give_to_group(&target, self.security.as_ref())
+                let dir = target
+                    .open_dir()
+                    .map_err(io_error("opening the volume of the pod"))?;
+                local::give_to_group(&dir, self.security.as_ref())
                     .map_err(|error| SanError::Invalid(error.to_string()))?;
             }
-            Ok(target)
+            Ok(target.path())
         })
         .await
         .unwrap_or_else(|error| {

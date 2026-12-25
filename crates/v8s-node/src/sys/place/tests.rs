@@ -1,0 +1,500 @@
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::super::{bind_mount, mount_tmpfs};
+use super::*;
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("v8s-place-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+fn place(root: &Path, below: &str) -> Place {
+    Place::new(root, below).unwrap()
+}
+
+/// Makes a directory with two files and one more below it.
+fn fill(dir: &Path) {
+    std::fs::create_dir_all(dir.join("inner")).unwrap();
+    for file in ["one", "two", "inner/three"] {
+        std::fs::write(dir.join(file), "x").unwrap();
+    }
+}
+
+fn is_complete(dir: &Path) -> bool {
+    let is_there = |file: &str| dir.join(file).is_file();
+    is_there("one") && is_there("two") && is_there("inner/three")
+}
+
+/// Ends the other thread also when an assertion fails.
+struct Done<'a>(&'a AtomicBool);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Does `work` over and over while another thread keeps putting a link to `target` in the
+/// place of `dir` and `dir` back again.
+fn while_swapped(dir: &Path, target: &Path, mut work: impl FnMut()) {
+    let away = dir.with_extension("away");
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                if std::fs::rename(dir, &away).is_err() {
+                    std::thread::yield_now();
+                    continue;
+                }
+                let _ = symlink(target, dir);
+                std::thread::yield_now();
+                let _ = std::fs::remove_file(dir);
+                // Somebody may have made a new one meanwhile.
+                if std::fs::rename(&away, dir).is_err() {
+                    let _ = std::fs::remove_dir_all(&away);
+                }
+            }
+        });
+        let _done = Done(&done);
+        for _ in 0..300 {
+            work();
+        }
+    });
+}
+
+#[test]
+fn a_place_is_below_its_root() {
+    for below in ["", ".", "..", "a/..", "a/../b", "../a", "/a"] {
+        let error = Place::new("/root", below).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{below}");
+    }
+    Place::of(Path::new("/root"), Path::new("/rooted/a")).unwrap_err();
+    Place::of(Path::new("/root"), Path::new("/root")).unwrap_err();
+    let place = Place::of(Path::new("/root"), Path::new("/root/a/b")).unwrap();
+    assert_eq!(place, Place::new("/root", "a").unwrap().join("b").unwrap());
+    assert_eq!(place.path(), Path::new("/root/a/b"));
+    place.join("..").unwrap_err();
+    place.join("/etc").unwrap_err();
+}
+
+#[test]
+fn directories_go_however_deep_they_nest() {
+    let root = temp("deep");
+    std::fs::create_dir_all(root.join("beside/below")).unwrap();
+    let mut deepest = rustix::fs::open(&root, LISTED, Mode::empty()).unwrap();
+    let name = "n".repeat(100);
+    for _ in 0..LEVELS_KNOWN + 100 {
+        rustix::fs::mkdirat(&deepest, &name, Mode::RWXU).unwrap();
+        deepest = rustix::fs::openat(&deepest, &name, LISTED, Mode::empty()).unwrap();
+    }
+    // What is not empty stays, with those above it.
+    std::fs::write(root.join("beside/file"), "").unwrap();
+    remove_directories(&root).unwrap_err();
+    assert!(root.join("beside/file").exists());
+    std::fs::remove_file(root.join("beside/file")).unwrap();
+    remove_directories(&root).unwrap();
+    assert!(!root.exists());
+    assert_eq!(
+        remove_directories(&root).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn a_tree_goes_however_deep_and_wide_with_little_of_it_known() {
+    let root = temp("deep-and-wide");
+    let top = root.join("top");
+    let mut deepest = top.clone();
+    for level in 0..60 {
+        std::fs::create_dir_all(&deepest).unwrap();
+        // Before and after the one that leads on, whatever the order of the listing.
+        for beside in 0..20 {
+            let beside = deepest.join(format!("{beside}-of-{level}"));
+            std::fs::create_dir(&beside).unwrap();
+            std::fs::write(beside.join("file"), "").unwrap();
+        }
+        deepest.push("on");
+    }
+    let wide = top.join("wide");
+    for index in 0..3_000 {
+        std::fs::create_dir_all(wide.join(format!("{index}/inner"))).unwrap();
+        std::fs::write(wide.join(format!("file-{index}")), "").unwrap();
+    }
+    let opened = rustix::fs::open(&top, LISTED, Mode::empty()).unwrap();
+    empty_knowing(3, &opened, true).unwrap();
+    assert_eq!(std::fs::read_dir(&top).unwrap().count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_tree_goes_with_all_it_holds_and_nothing_it_points_to() {
+    let base = temp("tree");
+    let tree = base.join("tree");
+    let outside = base.join("outside");
+    fill(&outside);
+    fill(&tree);
+    symlink(&outside, tree.join("inner/link")).unwrap();
+    symlink("nowhere", tree.join("dangling")).unwrap();
+    place(&base, "tree").remove_tree().unwrap();
+    assert!(!tree.exists());
+    assert!(is_complete(&outside));
+    let error = place(&base, "tree").remove_tree().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    let error = place(&base, "missing/tree").remove_tree().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_link_in_the_place_of_a_directory_is_itself_removed() {
+    let base = temp("link");
+    let outside = base.join("outside");
+    fill(&outside);
+    for target in [outside.as_path(), Path::new("outside"), Path::new("gone")] {
+        symlink(target, base.join("pod")).unwrap();
+        assert!(place(&base, "pod").is_taken().unwrap());
+        place(&base, "pod").remove_tree().unwrap();
+        assert!(!place(&base, "pod").is_taken().unwrap());
+        assert!(is_complete(&outside));
+    }
+    std::fs::write(base.join("pod"), "x").unwrap();
+    place(&base, "pod").remove_tree().unwrap();
+    assert!(!base.join("pod").exists());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_link_on_the_way_is_refused_by_everything() {
+    let base = temp("way");
+    let outside = base.join("outside");
+    fill(&outside);
+    std::fs::create_dir(outside.join("empty")).unwrap();
+    symlink("outside", base.join("pods")).unwrap();
+    let inner = place(&base, "pods/inner");
+    inner.remove_tree().unwrap_err();
+    inner.remove_dir().unwrap_err();
+    inner.unmount_below().unwrap_err();
+    inner.is_mount_point().unwrap_err();
+    inner.is_taken().unwrap_err();
+    inner.open_dir().unwrap_err();
+    inner.clear().unwrap_err();
+    place(&base, "pods/empty").remove_dir().unwrap_err();
+    place(&base, "pods/one").remove_file().unwrap_err();
+    place(&base, "pods/one").through_parent().unwrap_err();
+    place(&base, "pods/one").write(b"y", 0o600).unwrap_err();
+    place(&base, "pods/new").create_dirs().unwrap_err();
+    place(&base, "pods/new").mount_point(false).unwrap_err();
+    // The same with the link as the name itself.
+    place(&base, "pods").open_dir().unwrap_err();
+    place(&base, "pods").create_dirs().unwrap_err();
+    place(&base, "pods").remove_dir().unwrap_err();
+    assert!(is_complete(&outside));
+    assert!(outside.join("empty").is_dir() && !outside.join("new").exists());
+    assert_eq!(std::fs::read(outside.join("one")).unwrap(), b"x");
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_swap_during_the_removal_leads_nowhere() {
+    let base = temp("swap");
+    let outside = base.join("outside");
+    fill(&outside);
+    // The directory itself, one on the way to it, and one in it.
+    for swapped in ["pods/pod", "pods", "pods/pod/inner"] {
+        let dir = base.join(swapped);
+        while_swapped(&dir, &outside, || {
+            let _ = std::fs::create_dir_all(base.join("pods/pod/inner/deeper"));
+            let _ = std::fs::write(base.join("pods/pod/inner/deeper/file"), "x");
+            let _ = place(&base, "pods/pod").remove_tree();
+            assert!(is_complete(&outside), "{swapped}");
+        });
+        let _ = std::fs::remove_dir_all(base.join("pods"));
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_directory_that_is_open_is_emptied_whatever_takes_its_name() {
+    let base = temp("held");
+    let outside = base.join("outside");
+    fill(&outside);
+    fill(&base.join("pod"));
+    let top = place(&base, "pod").open_dir().unwrap();
+    let top = enter(&top, c".").unwrap();
+    std::fs::rename(base.join("pod"), base.join("moved")).unwrap();
+    symlink(&outside, base.join("pod")).unwrap();
+    empty(&top, true).unwrap();
+    assert!(is_complete(&outside));
+    assert_eq!(std::fs::read_dir(base.join("moved")).unwrap().count(), 0);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_root_may_be_a_link() {
+    let base = temp("root");
+    let disk = base.join("disk");
+    fill(&disk);
+    symlink(&disk, base.join("data")).unwrap();
+    place(&base.join("data"), "inner").remove_tree().unwrap();
+    assert!(!disk.join("inner").exists() && disk.join("one").exists());
+    remove_root(&base.join("data")).unwrap();
+    assert!(!disk.exists());
+    let error = remove_root(&base.join("data")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_file_is_written_in_place_and_not_through_a_link() {
+    let base = temp("write");
+    let file = place(&base, "pods/u/etc-hosts");
+    file.write(b"first content", 0o644).unwrap();
+    let before = std::fs::metadata(file.path()).unwrap();
+    assert_eq!(before.mode() & 0o7777, 0o644);
+    file.write(b"second", 0o644).unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap(), b"second");
+    // Containers have the file itself mounted.
+    let after = std::fs::metadata(file.path()).unwrap();
+    assert_eq!(before.ino(), after.ino());
+
+    std::fs::write(base.join("outside"), "x").unwrap();
+    file.remove_file().unwrap();
+    symlink(base.join("outside"), file.path()).unwrap();
+    file.write(b"y", 0o666).unwrap_err();
+    assert_eq!(std::fs::read(base.join("outside")).unwrap(), b"x");
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn mount_points_are_made_as_wanted() {
+    let base = temp("made");
+    let target = place(&base, "volume-subpaths/v/c/0");
+    target.mount_point(true).unwrap();
+    assert!(target.path().is_dir());
+    target.mount_point(false).unwrap();
+    assert!(target.path().is_file());
+    target.mount_point(false).unwrap();
+    assert!(target.path().is_file());
+    target.mount_point(true).unwrap();
+    assert!(target.path().is_dir());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn what_a_path_leads_to_is_opened_only_inside_the_root() {
+    let base = temp("inside");
+    let logs = base.join("logs");
+    fill(&logs);
+    std::fs::write(base.join("secret"), "x").unwrap();
+    symlink("one", logs.join("link")).unwrap();
+    symlink(logs.join("inner"), logs.join("absolute")).unwrap();
+    symlink("../secret", logs.join("out")).unwrap();
+    let is_opened = |path: &str| pin_inside(&logs, &logs.join(path)).is_ok();
+    assert!(is_opened("one") && is_opened("link") && is_opened("absolute/three"));
+    assert!(is_opened(""));
+    assert!(!is_opened("out") && !is_opened("../secret") && !is_opened("missing"));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_mount_point_is_not_entered() {
+    let root = rustix::fs::open("/", LISTED, Mode::empty()).unwrap();
+    assert_eq!(enter(&root, c"proc").unwrap_err(), Errno::XDEV);
+    let error = place(Path::new("/"), "proc/self").open_dir().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::CrossesDevices, "{error}");
+}
+
+#[test]
+fn mount_points_are_told_from_directories() {
+    let base = temp("mount-point");
+    std::fs::create_dir(base.join("plain")).unwrap();
+    assert!(!place(&base, "plain").is_mount_point().unwrap());
+    assert!(!place(&base, "missing/plain").is_mount_point().unwrap());
+    assert!(place(Path::new("/"), "proc").is_mount_point().unwrap());
+    // A link to a mount point is none.
+    symlink("/proc", base.join("link")).unwrap();
+    assert!(!place(&base, "link").is_mount_point().unwrap());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+/// Runs `work`, which is all the test `name` does, as root of a mount namespace of its own.
+/// Does nothing where the kernel gives none.
+fn with_own_mounts(name: &str, work: fn()) {
+    const INSIDE: &str = "V8S_TEST_OWN_MOUNTS";
+    if std::env::var_os(INSIDE).is_some() {
+        return work();
+    }
+    let unshare = |program: &OsStr| {
+        let mut command = std::process::Command::new("unshare");
+        command.args(["--user", "--map-root-user", "--mount"]);
+        command.arg(program);
+        command
+    };
+    let mut attempt = unshare("true".as_ref());
+    if !attempt.output().is_ok_and(|output| output.status.success()) {
+        eprintln!("no mount namespace to be had: {name} did not run");
+        return;
+    }
+    let test = std::env::current_exe().unwrap();
+    let output = unshare(test.as_os_str())
+        .args(["--exact", &format!("sys::place::tests::{name}")])
+        .env(INSIDE, "1")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("1 passed"), "{said}");
+}
+
+#[test]
+fn what_is_mounted_in_a_tree_is_never_deleted() {
+    with_own_mounts(
+        "what_is_mounted_in_a_tree_is_never_deleted",
+        delete_around_mounts,
+    );
+}
+
+fn delete_around_mounts() {
+    let base = temp("mounted");
+    let (share, root) = (base.join("share"), base.join("root"));
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::write(share.join("data"), "x").unwrap();
+    symlink(&root, base.join("link")).unwrap();
+    let open = |path: &Path| OwnedFd::from(std::fs::File::open(path).unwrap());
+    let same_filesystem = |target: &Path| {
+        std::fs::create_dir(target).unwrap();
+        bind_mount(&open(&share), target).unwrap();
+    };
+    let file = |target: &Path| {
+        std::fs::write(target, "").unwrap();
+        bind_mount(&open(&share.join("data")), target).unwrap();
+    };
+    let other_filesystem = |target: &Path| {
+        std::fs::create_dir(target).unwrap();
+        mount_tmpfs(target, None).unwrap();
+        std::fs::write(target.join("data"), "x").unwrap();
+    };
+    type Mount<'a> = &'a dyn Fn(&Path);
+    let cases: [(&str, Mount<'_>); 3] = [
+        ("same-filesystem", &same_filesystem),
+        ("file", &file),
+        ("other-filesystem", &other_filesystem),
+    ];
+    for (case, mount) in cases {
+        let dir = root.join(case);
+        std::fs::create_dir_all(dir.join("volumes")).unwrap();
+        std::fs::write(dir.join("own"), "x").unwrap();
+        let target = dir.join("volumes/v");
+        mount(&target);
+
+        let pod = place(&base.join("link"), case);
+        let volume = pod.join("volumes/v").unwrap();
+        assert!(volume.is_mount_point().unwrap(), "{case}");
+        let error = pod.remove_tree().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ResourceBusy, "{case}: {error}");
+        assert!(dir.join("own").exists(), "{case}");
+        volume.remove_tree().unwrap_err();
+
+        // As if it had been mounted after the look at the mount table.
+        let top = rustix::fs::open(&dir, LISTED, Mode::empty()).unwrap();
+        empty(&top, true).unwrap_err();
+        assert!(volume.is_mount_point().unwrap(), "{case}");
+        assert!(target.is_file() || target.join("data").exists(), "{case}");
+
+        pod.unmount_below().unwrap();
+        pod.remove_tree().unwrap();
+        assert!(!dir.exists(), "{case}");
+        assert_eq!(std::fs::read(share.join("data")).unwrap(), b"x", "{case}");
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unmounting_never_goes_through_a_link() {
+    with_own_mounts("unmounting_never_goes_through_a_link", unmount_around_links);
+}
+
+fn unmount_around_links() {
+    let base = temp("unmount");
+    let mount_at = |below: &str| {
+        let place = place(&base, below);
+        let dir = place.create_dirs().unwrap();
+        mount_tmpfs(&descriptor_path(&dir), None).unwrap();
+        std::fs::write(base.join(below).join("data"), "x").unwrap();
+        place
+    };
+    let other = mount_at("other/volumes/v");
+    let is_intact =
+        || other.is_mount_point().unwrap() && base.join("other/volumes/v/data").exists();
+
+    // The link as the directory itself, then on the way.
+    symlink("other", base.join("pod")).unwrap();
+    place(&base, "pod").unmount_below().unwrap();
+    place(&base, "pod").unmount().unwrap();
+    assert!(is_intact());
+    place(&base, "pod/volumes").unmount_below().unwrap_err();
+    place(&base, "pod/volumes/v").unmount().unwrap_err();
+    assert!(is_intact());
+    symlink("volumes/v", base.join("other/direct")).unwrap();
+    place(&base, "other/direct").unmount().unwrap();
+    place(&base, "other/direct").unmount_below().unwrap();
+    assert!(is_intact());
+    std::fs::remove_file(base.join("pod")).unwrap();
+
+    // Swapped while the mounts are looked up and taken away.
+    let own = place(&base, "pods/pod/volumes/v");
+    own.create_dirs().unwrap();
+    for swapped in ["pods/pod/volumes", "pods/pod"] {
+        let target = base.join("other").join(if swapped.ends_with("volumes") {
+            "volumes"
+        } else {
+            ""
+        });
+        while_swapped(&base.join(swapped), &target, || {
+            if let Ok(dir) = own.open_dir() {
+                let _ = mount_tmpfs(&descriptor_path(&dir), None);
+            }
+            let _ = place(&base, "pods/pod").unmount_below();
+            let _ = own.unmount();
+            assert!(is_intact(), "{swapped}");
+        });
+        place(&base, "pods").unmount_below().unwrap();
+        assert!(!own.is_mount_point().unwrap());
+    }
+
+    place(&base, "other").unmount_below().unwrap();
+    assert!(!other.is_mount_point().unwrap());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_root_that_is_a_filesystem_stays_mounted() {
+    with_own_mounts(
+        "a_root_that_is_a_filesystem_stays_mounted",
+        empty_a_mounted_root,
+    );
+}
+
+fn empty_a_mounted_root() {
+    let base = temp("mounted-root");
+    let root = place(&base, "kubelet");
+    mount_tmpfs(&descriptor_path(&root.create_dirs().unwrap()), None).unwrap();
+    let below = place(&root.path(), "pods/u/volumes/v");
+    mount_tmpfs(&descriptor_path(&below.create_dirs().unwrap()), None).unwrap();
+    // One mounted inside another goes first.
+    let nested = place(&below.path(), "nested");
+    mount_tmpfs(&descriptor_path(&nested.create_dirs().unwrap()), None).unwrap();
+
+    let error = remove_root(&root.path()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ResourceBusy, "{error}");
+    unmount_below_root(&root.path()).unwrap();
+    assert!(root.is_mount_point().unwrap() && !below.is_mount_point().unwrap());
+    remove_root(&root.path()).unwrap();
+    assert!(root.is_mount_point().unwrap());
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    root.unmount().unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+}

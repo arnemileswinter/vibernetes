@@ -1186,6 +1186,12 @@ Every node, at fixed paths outside the state directory:
 | `/var/log/pods` | container logs |
 | containerd's own directories | images and containers |
 
+The state directory, `/var/lib/kubelet` and `/var/log/pods` may each be a
+symbolic link or a filesystem of their own. What the node makes below the latter
+two may not: a pod does not start when one of these directories, such as
+`/var/lib/kubelet/pods`, is a link or has something else mounted on it, because
+a container that can write there could otherwise lead the node elsewhere.
+
 ## Uninstall
 
 `vibernetes uninstall` takes a node off a machine. It has not been run against
@@ -1201,8 +1207,10 @@ a node yet.
    removes the interface `v8s-wg`, the nftables tables `v8s-node`, `v8s-policy`
    and `v8s-proxy`, and the CNI configuration. It tries every step, lists what
    failed and exits with an error then; run it again.
-3. `vibernetes uninstall --remove-data` also deletes `/var/lib/kubelet`,
-   `/var/log/pods` and, when nothing failed, the state directory (`--data-dir`).
+3. `vibernetes uninstall --remove-data` also deletes `/var/lib/kubelet`, the
+   logs of pods in `/var/log/pods` and, when nothing failed, the state directory
+   (`--data-dir`). A directory that is a filesystem of its own is emptied and
+   stays mounted; other files in `/var/log/pods` stay.
    A directory in which something is still mounted stays as it is, and the error
    names the mount: unmount it first.
 4. Remove the unit files. Remove containerd's images and its configuration if

@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,9 +40,10 @@ use crate::network::{NetworkError, PodNetwork};
 use crate::node::{Allocatable, RuntimeHealth};
 use crate::resource_managers::{NodeReserved, ResourceManagers};
 use crate::slices::{SliceError, Slices};
+use crate::sys::Place;
 use crate::volume::csi::Sha256;
 use crate::volume::{PodVolumes, VolumeManager, recursive_read_only};
-use crate::{Clock, Config, sys};
+use crate::{Clock, Config};
 
 const BACKOFF_INITIAL: Duration = Duration::from_secs(10);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
@@ -180,9 +180,9 @@ fn find_spec<'a>(pod: &'a Pod, name: &str) -> Option<(&'a Container, Kind)> {
         .find(|(c, _)| c.name == name)
 }
 
-async fn remove_logs(dir: PathBuf) {
-    let logs = dir.clone();
-    let removed = tokio::task::spawn_blocking(move || sys::remove_tree(&logs)).await;
+async fn remove_logs(logs_dir: &Path, dir: &Path) {
+    let place = Place::of(logs_dir, dir);
+    let removed = tokio::task::spawn_blocking(move || place?.remove_tree()).await;
     if let Err(error) = removed.unwrap_or_else(|error| Err(std::io::Error::other(error)))
         && error.kind() != std::io::ErrorKind::NotFound
     {
@@ -552,7 +552,8 @@ impl<R: Runtime> Syncer<R> {
                     let log = dir
                         .join(&record.name)
                         .join(format!("{}.log", record.restart_count));
-                    let _ = std::fs::remove_file(log);
+                    let _ = Place::of(&self.config.pod_logs_dir, &log)
+                        .and_then(|log| log.remove_file());
                 }
             }
         }
@@ -603,15 +604,16 @@ impl<R: Runtime> Syncer<R> {
                 tracing::debug!(%error, pod = pod_uid, "removing sandbox failed");
             }
         }
+        let logs_dir = &self.config.pod_logs_dir;
         match log_dir {
-            Some(dir) => remove_logs(dir.to_owned()).await,
+            Some(dir) => remove_logs(logs_dir, dir).await,
             // Without the pod, its log directory is the one that ends in its uid.
             None => {
                 let suffix = format!("_{pod_uid}");
-                let logs = std::fs::read_dir(&self.config.pod_logs_dir);
+                let logs = std::fs::read_dir(logs_dir);
                 for entry in logs.into_iter().flatten().flatten() {
                     if entry.file_name().to_string_lossy().ends_with(&suffix) {
-                        remove_logs(entry.path()).await;
+                        remove_logs(logs_dir, &entry.path()).await;
                     }
                 }
             }
@@ -825,7 +827,9 @@ impl<R: Runtime> Syncer<R> {
         if let Some(user_namespace) = &user_namespace {
             userns::apply_to_sandbox(&mut config, user_namespace);
         }
-        std::fs::create_dir_all(&config.log_directory).map_err(|e| failed(e.to_string()))?;
+        Place::of(&self.config.pod_logs_dir, Path::new(&config.log_directory))
+            .and_then(|dir| dir.create_dirs())
+            .map_err(|e| failed(e.to_string()))?;
         self.allocations
             .forget_cgroup(uid(pod))
             .map_err(|e| failed(format!("recording the pod's cgroup: {e}")))?;
@@ -911,9 +915,8 @@ impl<R: Runtime> Syncer<R> {
         };
         let dir = pod_dir(&self.config.root_dir, uid(pod)).map_err(|e| e.to_string())?;
         let path = dir.join("etc-hosts");
-        std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(&path, content))
-            .and_then(|()| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)))
+        Place::of(&self.config.root_dir, &path)
+            .and_then(|file| file.write(&content, 0o644))
             .map_err(|e| format!("writing {}: {e}", path.display()))?;
         Ok(path)
     }
@@ -930,9 +933,8 @@ impl<R: Runtime> Syncer<R> {
             reason = "low bits make the name"
         )]
         let path = dir.join(format!("{:08x}", self.clock.unix_nanos() as u32));
-        std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(&path, b""))
-            .and_then(|()| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)))
+        Place::of(&self.config.root_dir, &path)
+            .and_then(|file| file.write(b"", 0o666))
             .map_err(|e| format!("creating termination log {}: {e}", path.display()))?;
         Ok(path)
     }
@@ -1195,7 +1197,8 @@ impl<R: Runtime> Syncer<R> {
             .create_termination_log(pod, container)
             .map_err(config_error)?;
         let log_dir = pod_log_dir(&self.config.pod_logs_dir, pod).join(&container.name);
-        std::fs::create_dir_all(&log_dir)
+        Place::of(&self.config.pod_logs_dir, &log_dir)
+            .and_then(|dir| dir.create_dirs())
             .map_err(|e| config_error(format!("creating {}: {e}", log_dir.display())))?;
         let target_id = target
             .and_then(|name| status.find(name))

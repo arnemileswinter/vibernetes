@@ -341,7 +341,8 @@ impl VolumeManager {
             if read_only || source.read_only == Some(true) {
                 options.push("ro".to_owned());
             }
-            nfs::mount(&source.server, &source.path, options, &target).await?;
+            let place = self.place(&target)?;
+            nfs::mount(&source.server, &source.path, options, &place).await?;
             let meter = Meter::Filesystem(target.clone());
             volumes.meter(volume_name, Some(claim_name), meter);
             return Ok(mounted(target, false));

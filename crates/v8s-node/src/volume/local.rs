@@ -1,5 +1,6 @@
 //! Local persistent volumes: a directory or a block device of this node, used in place.
 
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 
@@ -39,12 +40,13 @@ pub(super) fn set_up(
             "has mount options, which a directory used in place cannot take",
         ));
     }
-    give_to_group(Path::new(path), security)
+    let dir = sys::pin(Path::new(path)).map_err(io_error("opening the volume"))?;
+    give_to_group(&dir, security)
 }
 
 /// Gives the files to the pod's `fsGroup`, if it has one.
 pub(super) fn give_to_group(
-    path: &Path,
+    dir: &OwnedFd,
     security: Option<&PodSecurityContext>,
 ) -> Result<(), VolumeError> {
     let Some(gid) = security
@@ -55,13 +57,13 @@ pub(super) fn give_to_group(
     };
     let on_mismatch =
         security.and_then(|c| c.fs_group_change_policy.as_deref()) == Some("OnRootMismatch");
-    if on_mismatch && sys::group_owns(path, gid) {
+    if on_mismatch && sys::group_owns(dir, gid) {
         return Ok(());
     }
     if !sys::is_root() {
         return Err(VolumeError::MountUnprivileged);
     }
-    sys::set_group_ownership(path, gid, false).map_err(io_error("applying fsGroup"))
+    sys::set_group_ownership(dir, gid, false).map_err(io_error("applying fsGroup"))
 }
 
 #[cfg(test)]
@@ -90,8 +92,12 @@ mod tests {
         // An unprivileged agent can only confirm ownership that is already right.
         if !sys::is_root() {
             assert!(set_up(path, false, &[], Some(&own_group)).is_err());
-            sys::set_group_ownership(&dir, own_group.fs_group.unwrap().try_into().unwrap(), false)
-                .unwrap();
+            sys::set_group_ownership(
+                &sys::pin(&dir).unwrap(),
+                own_group.fs_group.unwrap().try_into().unwrap(),
+                false,
+            )
+            .unwrap();
         }
         assert!(set_up(path, false, &[], Some(&own_group)).is_ok());
         std::fs::remove_dir_all(dir).unwrap();

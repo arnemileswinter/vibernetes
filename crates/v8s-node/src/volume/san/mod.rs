@@ -34,7 +34,7 @@ use super::usage::Meter;
 use super::{MountedVolume, PodVolumes, VolumeError, VolumeManager};
 use crate::api::NODES;
 use crate::pod::generate::pod_dir;
-use crate::sys;
+use crate::sys::Place;
 
 const ATTACH_WAIT: Duration = Duration::from_secs(5);
 const ATTACH_POLL: Duration = Duration::from_millis(500);
@@ -182,6 +182,8 @@ pub(crate) struct San {
 struct Slot {
     host: Arc<Host>,
     targets: Arc<Locks>,
+    /// The agent's directory, which `dir` is below.
+    root: PathBuf,
     dir: PathBuf,
 }
 
@@ -247,6 +249,7 @@ impl San {
         Slot {
             host: self.host.clone(),
             targets: self.targets.clone(),
+            root: self.root.clone(),
             dir,
         }
     }
@@ -376,6 +379,10 @@ impl San {
 }
 
 impl Slot {
+    fn place(&self, path: &Path) -> Result<Place, SanError> {
+        Place::of(&self.root, path).map_err(io_error("placing the disk"))
+    }
+
     async fn attach(&self, disk: &Disk, chap: &Chap) -> Result<PathBuf, SanError> {
         match disk {
             Disk::Iscsi(target) => {
@@ -397,13 +404,18 @@ impl Slot {
         let Some(filesystem) = filesystem else {
             return self.attach(disk, chap).await;
         };
-        let mount = self.dir.join(MOUNT);
-        create_dirs(&mount)?;
-        if !sys::is_mount_point(&mount).map_err(io_error("reading the mount table"))? {
+        let mount = self.place(&self.dir.join(MOUNT))?;
+        if !mount
+            .is_mount_point()
+            .map_err(io_error("reading the mount table"))?
+        {
+            mount
+                .create_dirs()
+                .map_err(io_error("creating the mount point of the disk"))?;
             let device = self.attach(disk, chap).await?;
-            filesystem.mount(&self.host, &device, &mount).await?;
+            filesystem.mount(&self.host, &device, &mount.path()).await?;
         }
-        filesystem.bind(mount, target).await
+        filesystem.bind(mount, self.place(&target)?).await
     }
 
     async fn tear_down(
@@ -412,12 +424,12 @@ impl Slot {
         pod_uid: &str,
         pod_mounts: PathBuf,
     ) -> Result<(), SanError> {
-        filesystem::unmount_all(pod_mounts).await?;
+        filesystem::unmount_all(self.place(&pod_mounts)?).await?;
         if pods_using(&self.dir).iter().any(|user| user != pod_uid) {
             return std::fs::remove_file(self.dir.join(PODS).join(pod_uid))
                 .map_err(io_error("noting that the pod uses the disk no more"));
         }
-        let mount = self.dir.join(MOUNT);
+        let mount = self.place(&self.dir.join(MOUNT))?;
         filesystem::unmount(mount.clone()).await?;
         let _sessions = match disk {
             Disk::Iscsi(target) => {
@@ -431,9 +443,9 @@ impl Slot {
                 None
             }
         };
-        match std::fs::remove_dir(&mount) {
+        match mount.remove_dir() {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-            _ => sys::remove_tree(&self.dir),
+            _ => self.place(&self.dir)?.remove_tree(),
         }
         .map_err(io_error("removing the directory of the disk"))
     }

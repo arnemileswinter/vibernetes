@@ -59,6 +59,7 @@ use crate::pod::downward::{FieldContext, container_named, field_value, resource_
 use crate::pod::expansion::expand;
 use crate::pod::generate::pod_dir;
 use crate::pod::resources::pod_cgroup;
+use crate::sys::Place;
 use crate::{Clock, sys};
 
 const DEFAULT_MODE: u32 = 0o644;
@@ -908,7 +909,8 @@ impl VolumeManager {
                 continue;
             };
             let path = dir.join(&volume.name);
-            if !sys::is_mount_point(&path).unwrap_or(false) {
+            let place = Place::of(&self.root_dir, &path);
+            if !place.is_ok_and(|place| place.is_mount_point().unwrap_or(false)) {
                 continue;
             }
             let Ok(current) = sys::filesystem_capacity(&path) else {
@@ -1136,7 +1138,8 @@ impl VolumeManager {
             } else {
                 Vec::new()
             };
-            nfs::mount(&source.server, &source.path, options, &path).await?;
+            let place = self.place(&path)?;
+            nfs::mount(&source.server, &source.path, options, &place).await?;
             volumes.meter(&volume.name, None, Meter::Filesystem(path.clone()));
             return Ok(MountedVolume {
                 path,
@@ -1155,25 +1158,33 @@ impl VolumeManager {
             if huge_pages.is_some() && !sys::is_root() {
                 return Err(VolumeError::MountUnprivileged);
             }
+            let place = self.place(&path)?;
             // A reboot keeps the directory and loses what was mounted on it.
-            let unmounted = (in_memory || huge_pages.is_some())
-                && path.is_dir()
-                && !sys::is_mount_point(&path).map_err(io_error("inspecting emptyDir"))?;
-            if !path.is_dir() || unmounted {
-                std::fs::create_dir_all(&path).map_err(io_error("creating emptyDir"))?;
+            let is_mounted = !(in_memory || huge_pages.is_some())
+                || place
+                    .is_mount_point()
+                    .map_err(io_error("inspecting emptyDir"))?;
+            if !is_mounted || !is_directory(&place)? {
+                let dir = place.create_dirs().map_err(io_error("creating emptyDir"))?;
+                let target = sys::descriptor_path(&dir);
                 if in_memory {
                     let size = self.memory_volume_size(pod, source.size_limit.as_ref());
-                    sys::mount_tmpfs(&path, Some(size)).map_err(io_error("mounting tmpfs"))?;
+                    sys::mount_tmpfs(&target, Some(size)).map_err(io_error("mounting tmpfs"))?;
                 }
                 if let Some(page) = huge_pages {
-                    sys::mount_hugetlbfs(&path, page).map_err(io_error("mounting hugetlbfs"))?;
+                    sys::mount_hugetlbfs(&target, page).map_err(io_error("mounting hugetlbfs"))?;
                 }
+                // What is mounted there now.
+                let dir = place.open_dir().map_err(io_error("opening emptyDir"))?;
                 let mode = source.mode.and_then(|mode| u32::try_from(mode).ok());
                 let mode = mode.map_or(0o777, |mode| mode & 0o1777);
-                std::fs::set_permissions(&path, PermissionsExt::from_mode(mode))
-                    .map_err(io_error("setting emptyDir mode"))?;
+                std::fs::set_permissions(
+                    sys::descriptor_path(&dir),
+                    PermissionsExt::from_mode(mode),
+                )
+                .map_err(io_error("setting emptyDir mode"))?;
                 if let Some(gid) = fs_group {
-                    sys::set_group_ownership(&path, gid, false)
+                    sys::set_group_ownership(&dir, gid, false)
                         .map_err(io_error("applying fsGroup"))?;
                 }
             }
@@ -1201,25 +1212,38 @@ impl VolumeManager {
             volumes.refresh_within(Duration::from_secs(seconds.unsigned_abs()));
         }
         let path = volumes_dir.join(kind).join(&volume.name);
+        let place = self.place(&path)?;
         // Secrets and tokens stay off the disk wherever the agent can mount. A reboot keeps
         // the directory and loses the tmpfs that was mounted on it.
-        let unmounted = sys::is_root()
-            && path.is_dir()
-            && !sys::is_mount_point(&path).map_err(io_error("inspecting volume directory"))?;
-        if !path.is_dir() || unmounted {
-            std::fs::create_dir_all(&path).map_err(io_error("creating volume directory"))?;
+        let is_mounted = !sys::is_root()
+            || place
+                .is_mount_point()
+                .map_err(io_error("inspecting volume directory"))?;
+        if !is_mounted || !is_directory(&place)? {
+            let dir = place
+                .create_dirs()
+                .map_err(io_error("creating volume directory"))?;
             if sys::is_root() {
-                sys::mount_tmpfs(&path, None).map_err(io_error("mounting tmpfs"))?;
+                sys::mount_tmpfs(&sys::descriptor_path(&dir), None)
+                    .map_err(io_error("mounting tmpfs"))?;
             }
-            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755))
+            // What is mounted there now.
+            let dir = place
+                .open_dir()
+                .map_err(io_error("opening volume directory"))?;
+            std::fs::set_permissions(sys::descriptor_path(&dir), PermissionsExt::from_mode(0o755))
                 .map_err(io_error("setting volume directory mode"))?;
         }
+        let dir = place
+            .open_dir()
+            .map_err(io_error("opening volume directory"))?;
         let set_group = |written: &Path| match fs_group {
-            Some(gid) => sys::set_group_ownership(written, gid, true)
-                .and_then(|()| sys::set_group_ownership(&path, gid, true)),
+            Some(gid) => sys::pin(written)
+                .and_then(|written| sys::set_group_ownership(&written, gid, true))
+                .and_then(|()| sys::set_group_ownership(&dir, gid, true)),
             None => Ok(()),
         };
-        AtomicWriter::new(&path)?.write(&payload, Some(&set_group))?;
+        AtomicWriter::new(sys::descriptor_path(&dir))?.write(&payload, Some(&set_group))?;
         volumes.meter(&volume.name, None, Meter::Directory(path.clone()));
         Ok(MountedVolume {
             path,
@@ -1296,7 +1320,7 @@ impl VolumeManager {
                     .join(&mount.name)
                     .join(&container.name)
                     .join(index.to_string());
-                bind_sub_path(&volume.path, Path::new(&sub_path), &target)?;
+                bind_sub_path(&volume.path, Path::new(&sub_path), &self.place(&target)?)?;
                 target
             };
             let read_only = mount.read_only == Some(true) || volume.read_only;
@@ -1351,6 +1375,11 @@ impl VolumeManager {
         Ok(devices)
     }
 
+    /// The place of a path below the agent's directory.
+    fn place(&self, path: &Path) -> Result<Place, VolumeError> {
+        Place::of(&self.root_dir, path).map_err(io_error("placing the volume"))
+    }
+
     /// Takes the volumes from a pod whose containers have stopped for good: the mounts of
     /// sub paths, then the volumes of CSI drivers, which are told to unpublish, then all
     /// others with what they hold. If anything fails nothing is deleted, because a delete
@@ -1363,13 +1392,19 @@ impl VolumeManager {
         let dir =
             pod_dir(&self.root_dir, pod_uid).map_err(io_error("finding the pod's directory"))?;
         let sub_paths = dir.join("volume-subpaths");
-        if sub_paths.exists() {
-            sys::unmount_below(&sub_paths).map_err(io_error("unmounting sub paths"))?;
+        // The node makes none of these a link, and does not follow one to a stranger's mounts.
+        for own in [&dir, &dir.join("volumes"), &sub_paths] {
+            self.place(own)?
+                .clear()
+                .map_err(io_error("removing what is no directory of the pod"))?;
         }
+        self.place(&sub_paths)?
+            .unmount_below()
+            .map_err(io_error("unmounting sub paths"))?;
         // Before the CSI side, which ends by reporting that the pod uses nothing attached.
         self.san.tear_down_pod(pod_uid).await?;
         self.csi.tear_down_pod(pod_uid).await?;
-        remove_with_mounts(dir.join("volumes")).await
+        remove_with_mounts(self.place(&dir.join("volumes"))?).await
     }
 
     /// Removes the pod's directory with all its volumes.
@@ -1381,25 +1416,39 @@ impl VolumeManager {
         self.pod_certificates.forget(pod_uid);
         let dir =
             pod_dir(&self.root_dir, pod_uid).map_err(io_error("finding the pod's directory"))?;
-        if !dir.exists() {
+        let place = self.place(&dir)?;
+        if !place
+            .is_taken()
+            .map_err(io_error("finding the pod's directory"))?
+        {
             return Ok(());
         }
         self.release(pod_uid).await?;
-        remove_with_mounts(dir).await
+        remove_with_mounts(place).await
     }
 }
 
 /// Unmounts what is mounted below the directory, then removes it with its content.
-async fn remove_with_mounts(dir: PathBuf) -> Result<(), VolumeError> {
-    if !dir.exists() {
-        return Ok(());
-    }
-    sys::unmount_below(&dir).map_err(io_error("unmounting the pod's volumes"))?;
+async fn remove_with_mounts(dir: Place) -> Result<(), VolumeError> {
+    dir.unmount_below()
+        .map_err(io_error("unmounting the pod's volumes"))?;
     // A pod can leave any number of files behind.
-    tokio::task::spawn_blocking(move || sys::remove_tree(&dir))
+    let removed = tokio::task::spawn_blocking(move || dir.remove_tree())
         .await
-        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
-        .map_err(io_error("removing the pod's directory"))
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+    match removed {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed.map_err(io_error("removing the pod's directory")),
+    }
+}
+
+/// Whether the place is taken by a directory. Anything else there is an error, a link too.
+fn is_directory(place: &Place) -> Result<bool, VolumeError> {
+    match place.open_dir() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error("inspecting the volume's directory")(error)),
+    }
 }
 
 /// Whether the set-up of the pod's volumes can be given up halfway. A mount goes on without
@@ -1522,7 +1571,7 @@ fn check_host_path(path: &str, type_: &str) -> Result<(), VolumeError> {
 }
 
 /// Bind-mounts what `sub_path` resolves to inside `volume` at `target`.
-fn bind_sub_path(volume: &Path, sub_path: &Path, target: &Path) -> Result<(), VolumeError> {
+fn bind_sub_path(volume: &Path, sub_path: &Path, target: &Place) -> Result<(), VolumeError> {
     if !sys::is_root() {
         return Err(VolumeError::SubPathUnprivileged);
     }
@@ -1537,25 +1586,9 @@ fn bind_sub_path(volume: &Path, sub_path: &Path, target: &Path) -> Result<(), Vo
         sub_path.display()
     )))?;
     let prepare = || -> std::io::Result<()> {
-        if target.exists() {
-            sys::unmount_below(target)?;
-        } else if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let want_dir = sys::is_directory(&opened)?;
-        if target.is_dir() != want_dir || !target.exists() {
-            if target.is_dir() {
-                std::fs::remove_dir(target)?;
-            } else if target.exists() {
-                std::fs::remove_file(target)?;
-            }
-            if want_dir {
-                std::fs::create_dir(target)?;
-            } else {
-                std::fs::write(target, b"")?;
-            }
-        }
-        sys::bind_mount(&opened, target)
+        target.unmount_below()?;
+        let target = target.mount_point(sys::is_directory(&opened)?)?;
+        sys::bind_mount(&opened, &sys::descriptor_path(&target))
     };
     prepare().map_err(io_error(format!(
         "mounting sub path {}",

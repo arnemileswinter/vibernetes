@@ -13,7 +13,7 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _, lchown, symlin
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::sys;
+use crate::sys::Place;
 
 pub(crate) struct FileProjection {
     pub data: Vec<u8>,
@@ -96,12 +96,12 @@ impl AtomicWriter {
 
             let new_link = self.target_dir.join(NEW_DATA_DIR_NAME);
             if let Err(e) = symlink(&ts_name, &new_link) {
-                let _ = sys::remove_tree(&ts_dir);
+                let _ = self.remove(&ts_dir);
                 return Err(io_error("creating link", &new_link)(e));
             }
             if let Err(e) = fs::rename(&new_link, &data_link) {
                 let _ = fs::remove_file(&new_link);
-                let _ = sys::remove_tree(&ts_dir);
+                let _ = self.remove(&ts_dir);
                 return Err(io_error("renaming link", &new_link)(e));
             }
         }
@@ -110,7 +110,7 @@ impl AtomicWriter {
         self.remove_user_visible_paths(&stale)?;
 
         if let Some(old) = old_ts_path {
-            match sys::remove_tree(&old) {
+            match self.remove(&old) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
                     return Err(io_error("removing old data directory", &old)(e));
                 }
@@ -119,6 +119,10 @@ impl AtomicWriter {
         }
 
         Ok(should_write)
+    }
+
+    fn remove(&self, version: &Path) -> io::Result<()> {
+        Place::of(&self.target_dir, version)?.remove_tree()
     }
 
     fn new_timestamp_dir(&self) -> Result<String, AtomicWriteError> {

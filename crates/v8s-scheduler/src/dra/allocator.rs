@@ -1039,19 +1039,19 @@ impl<'a> Attempt<'a, '_> {
         if let Some(length) = undo.results {
             self.results[at.claim].truncate(length);
         }
-        if let Some(taken) = undo.capacity {
-            if let Some(entry) = self.allocating_capacity.get_mut(&id) {
-                for (name, value) in &taken {
-                    if let Some(total) = entry.get_mut(name) {
-                        total.sub(value);
-                    }
+        if let Some(taken) = undo.capacity
+            && let Some(entry) = self.allocating_capacity.get_mut(&id)
+        {
+            for (name, value) in &taken {
+                if let Some(total) = entry.get_mut(name) {
+                    total.sub(value);
                 }
-                if entry.values().all(Quantity::is_zero) {
-                    if undo.capacity_entry_existed {
-                        entry.clear();
-                    } else {
-                        self.allocating_capacity.remove(&id);
-                    }
+            }
+            if entry.values().all(Quantity::is_zero) {
+                if undo.capacity_entry_existed {
+                    entry.clear();
+                } else {
+                    self.allocating_capacity.remove(&id);
                 }
             }
         }

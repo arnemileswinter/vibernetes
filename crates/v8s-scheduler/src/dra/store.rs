@@ -165,6 +165,7 @@ pub fn has_binding_conditions(allocation: &api::AllocationResult) -> bool {
 }
 
 type Named<T> = Arc<BTreeMap<Box<str>, Arc<T>>>;
+type ClaimsByKey = BTreeMap<(Box<str>, Box<str>), Arc<Claim>>;
 
 #[derive(Debug, Clone, Default)]
 pub struct Resources {
@@ -177,7 +178,7 @@ pub struct Resources {
     pub binding_timeout: i64,
     /// Seeds the share IDs of allocations.
     pub seed: u64,
-    claims: Arc<BTreeMap<(Box<str>, Box<str>), Arc<Claim>>>,
+    claims: Arc<ClaimsByKey>,
     slices: Named<Slice>,
     classes: Named<Class>,
     taint_rules: Named<api::DeviceTaintRuleSpec>,

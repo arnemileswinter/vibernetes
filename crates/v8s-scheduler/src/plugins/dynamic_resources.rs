@@ -22,6 +22,8 @@ fn unresolvable(reason: impl Into<std::borrow::Cow<'static, str>>) -> Rejection 
     Rejection::unresolvable(Plugin::DynamicResources, reason)
 }
 
+type ExtendedClaimParts = (ClaimSpec, Vec<ExtendedRequest>, Vec<RequestMapping>);
+
 /// The claims of one pod and what allocating the open ones needs.
 #[derive(Debug, Clone)]
 pub struct State {
@@ -382,10 +384,7 @@ impl State {
     }
 
     // The claim to make for the extended resources that this node leaves to devices.
-    fn extended_claim(
-        &self,
-        node: &NodeInfo,
-    ) -> Result<Option<(ClaimSpec, Vec<ExtendedRequest>, Vec<RequestMapping>)>, Rejection> {
+    fn extended_claim(&self, node: &NodeInfo) -> Result<Option<ExtendedClaimParts>, Rejection> {
         let Some(extended) = &self.extended else {
             return Ok(None);
         };

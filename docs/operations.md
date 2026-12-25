@@ -1,0 +1,264 @@
+# Operations
+
+Paths assume the state directory `/var/lib/vibernetes` and the unit
+`vibernetes`. Commands that take `--data-dir` default to the working directory.
+
+## Upgrade
+
+Replace the binary and restart the unit, one machine at a time; on NixOS,
+switch to the new configuration.
+
+- Restart servers one after the other and wait for each to serve again. Three
+  servers keep a majority while one restarts. The chaos scenario
+  `rolling-restart --next-binary` (`docs/testing.md`) does this between two
+  binaries.
+- Then restart the agents.
+- No version skew between servers, or between servers and agents, is promised.
+  Keep the time in which versions are mixed short.
+- Downgrade is not supported.
+
+What a restart does:
+
+- Containers keep running. The unit stops only the `vibernetes` process
+  (`KillMode=process`); the next start takes up the pods, the nftables tables
+  and the mesh as they are.
+- When the whole machine goes down (`systemctl is-system-running` says
+  `stopping`), the agent stops its pods first, within 30 s.
+- A single server does not answer the API while it restarts. Watches opened
+  before the restart get 410 and clients list again.
+- Events and Leases are kept in memory. They survive the restart of one
+  replicated server and are lost when all servers are down at once.
+- A restart reissues every certificate the process holds, see
+  [Certificates](#certificates).
+
+## Backup and restore
+
+A backup is three things: a snapshot file, `sealing.key` and `pki/`. The
+snapshot leaves the two out; Secrets in it stay sealed and are unreadable
+without `sealing.key`. No command copies the keys: copy them yourself, once,
+to a place as protected as the server. They do not change while the cluster
+lives.
+
+```sh
+vibernetes snapshot save /backup/v8s.snap --data-dir=/var/lib/vibernetes
+cp -a /var/lib/vibernetes/sealing.key /var/lib/vibernetes/pki /backup/keys/
+```
+
+`save`:
+
+- asks the running server through `<data-dir>/control/snapshot.sock`; run it as
+  the user the server runs as. Without a server it fails with
+  `no server to ask at …/control/snapshot.sock`.
+- works on any member of a replicated control plane.
+- writes the file with mode 0600 under a temporary name (the extension replaced
+  by `partial`), checks it, and renames it. The file ends in a digest over all
+  of it.
+
+Restore into a data directory that has no `store.redb` and no
+`consensus.redb`:
+
+```sh
+systemctl stop vibernetes
+mkdir -m 700 /var/lib/vibernetes.new
+cp -a /backup/keys/sealing.key /backup/keys/pki /var/lib/vibernetes.new/
+vibernetes snapshot restore /backup/v8s.snap --data-dir=/var/lib/vibernetes.new
+```
+
+Then make that directory the server's state directory and start the server.
+
+- `restore` refuses a directory that holds state, a directory without
+  `sealing.key`, and a file that does not match its digest.
+- `restore` does not check for `pki/`. Without it the next start creates new
+  authorities: every agent, kubeconfig and service-account token of the old
+  cluster is refused.
+- A replicated control plane is restored on one server:
+
+  ```sh
+  vibernetes snapshot restore /backup/v8s.snap --data-dir=/var/lib/vibernetes.new \
+    --cluster-init --node-ip=192.0.2.10
+  ```
+
+  `--node-ip` is the address the other servers reach this one at (default
+  `127.0.0.1`), `--cluster-port` its port (default 6444). The server becomes
+  the only member of a new cluster with a new join token. Every other server
+  joins anew from an empty data directory
+  ([install.md § Three control-plane servers](install.md#three-control-plane-servers)).
+- The snapshot holds the API state only: no container images, no volume
+  contents, no node state.
+
+## Certificates
+
+Algorithms: ECDSA P-384, TLS 1.3 only.
+
+| Certificate | Lifetime | Renewed |
+| --- | --- | --- |
+| Cluster CA, front-proxy CA (`pki/`) | 10 years | never |
+| Server-to-server CA (`peer/`) | 10 years | never |
+| API serving certificate | 90 days | at server start only |
+| API server's client certificate towards nodes | 90 days | at server start only |
+| Front-proxy client certificate (aggregation) | 90 days | at server start only |
+| `admin.kubeconfig` | 90 days | rewritten at server start only |
+| Server-to-server certificates | 365 days | at server start only |
+| Serving certificate of a server's own node | 90 days | by itself, after 72 days of uptime, and at start |
+| Agent client and serving certificates | at most 90 days | by itself, after 70 to 90 % of the lifetime |
+
+**Restart every server at least every 90 days.** A server that runs longer
+serves an expired certificate: kubectl and agents refuse it, and logs, exec and
+metrics towards nodes fail. Nothing warns before. A restart issues all of them
+anew; copies of `admin.kubeconfig` taken before are valid for 90 days from the
+start that wrote them, so copy it again after a restart.
+
+An agent that was off for longer than its client certificate lives joins again
+with a bootstrap token: give it a fresh token file.
+
+No command rotates an authority, the service-account key or `sealing.key`. The
+files accept sets (several certificates in `pki/ca.crt`, several keys in
+`pki/sa.key`), as [security.md § Rotation](security.md#rotation) describes; a
+procedure with commands does not exist.
+
+## Tokens
+
+```sh
+vibernetes token list
+vibernetes token create --ttl=1h --description="node c" --out=/root/c.token
+vibernetes token delete <id>
+```
+
+All three take `--kubeconfig=<file>` (default `$KUBECONFIG`, then
+`admin.kubeconfig` in the working directory). `list` prints id, expiry and
+description, never the secret. `delete` takes the six characters before the
+dot. A token is a Secret `bootstrap-token-<id>` of type
+`bootstrap.kubernetes.io/token` in `kube-system`. Joined nodes hold
+certificates and are not affected by deleting a token.
+
+To rotate: create a new token, delete the old one. A token given to the server
+with `--token-file` comes back at every server start for 24 hours; remove the
+flag to retire it.
+
+The join token of control-plane servers (`<data-dir>/join-token`) has no
+rotation.
+
+## Logs
+
+- Plain text on stderr, one line per event, without colour; under systemd
+  `journalctl -u vibernetes`.
+- The level is INFO and fixed: no verbosity flag, no environment variable, no
+  JSON format.
+- Audit log: `<data-dir>/audit.log`, one `audit.k8s.io/v1` Event per line at
+  level Metadata, always on. It rotates at 64 MiB and keeps 3 older files, so
+  up to 256 MiB. No flag changes path, size or policy.
+- Container logs are under `/var/log/pods`, rotated at 10 MiB, 5 files per
+  container.
+
+Exit code is 0 on a clean stop and 1 for every error, usage errors included.
+The unit restarts the process every 2 s on failure, also for errors that
+cannot go away.
+
+## Health and metrics
+
+All on the TLS ports, with a credential:
+
+```sh
+kubectl get --raw='/readyz?verbose'
+kubectl get --raw=/livez
+kubectl get --raw=/metrics
+kubectl top nodes
+```
+
+- API server: `/healthz`, `/livez`, `/readyz`. The only check registered is
+  `ping`: they say that the process answers, not that the store is healthy.
+- API server metrics: `/metrics` and `/metrics/slis`.
+- Node (port 10250, client certificate, authorized as `nodes/metrics`,
+  `nodes/stats`, `nodes/healthz`): `/healthz`, `/metrics`, `/metrics/resource`,
+  `/metrics/cadvisor`, `/metrics/probes`, `/stats/summary`.
+- `metrics.k8s.io/v1beta1` is served by the API server; no metrics-server is
+  needed.
+- CoreDNS: port 9153 of its pods.
+
+## Version
+
+`vibernetes version` prints the package version. `/version` reports
+`gitVersion` `v1.38.0`, the Kubernetes release implemented, with an empty
+`gitCommit`. Neither the binary nor a running server tells the commit it was
+built from, and nothing logs it at start. On NixOS the store path of the
+package identifies the build.
+
+## Disk and clock
+
+- Behaviour on a full disk is not documented here: it has not been traced or
+  tested.
+- Certificates are valid from 5 minutes before they are issued. Beyond that,
+  behaviour under clock skew between machines has not been traced or tested.
+- Image garbage collection on a node starts above 85 % use of the image
+  filesystem and frees down to 80 %.
+
+## Troubleshooting
+
+**Server starts, node has InternalIP 127.0.0.1, agents' pods cannot reach the
+API.** `--node-ip` is missing on the server
+([install.md § Node address](install.md#node-address)).
+
+**`Address already in use (os error 98)` at server start.** Port 6443
+(`--secure-port`) or 6444 (`--cluster-port`) is taken; the message names
+neither. `node API on <address>: …` is port 10250.
+
+**Server ends with `this machine cannot be a node: …`.** The node part failed:
+usually no containerd at `--cri-socket`. Fix it, or pass `--disable-agent`.
+
+**Node NotReady.**
+
+- containerd does not read the CNI directory the agent writes:
+  `conf_dir` in containerd's configuration must be `<state directory>/cni/net.d`,
+  and `bin_dirs` must hold `ptp` and `host-local`.
+- The agent runs with another state directory than intended: `--root-dir`
+  (`--data-dir` on a server) defaults to the working directory.
+- containerd is not at `/run/containerd/containerd.sock`: pass `--cri-socket`.
+- `nft` or `mount` is not on the unit's `PATH`.
+- Kernel modules of [install.md § Requirements](install.md#requirements) are
+  missing.
+
+**Agent logs `not joined yet` again and again.** It retries every 5 to 30 s,
+for ever, also for errors that cannot go away. The error in the line says
+which:
+
+- `… did not prove to belong to the pinned certificate authority`: the hash in
+  the token file or `--ca-cert-hash` is not this cluster's. Compare with
+  `vibernetes token ca-hash --ca-file=<data-dir>/pki/ca.crt` on the server.
+- An API error with status 401: the token is unknown or expired
+  (`vibernetes token list`). Tokens last 24 hours by default; a
+  `server --token-file` token lasts 24 hours from the server's start.
+- `certificate signing request … was …`: the request was denied or failed; the node name or addresses are
+  not what the approver accepts for this node.
+- A connection or certificate-name error: `--server` must be reachable on 6443
+  and name the server as its certificate does (`--tls-san`).
+
+**Agent ends with `the server cannot be authenticated`.** No pin and no
+`--ca-file`: the token file lacks the `sha384:` word.
+
+**Agent ends with `no valid certificate in … and no bootstrap token to obtain
+one`.** Its certificate expired while it was off: give `--token-file` with a
+fresh token.
+
+**A joining server ends with `<seed> did not let this server in`.** Wrong
+join-token file, or TCP 6444 of the seed is not reachable. The seed logs
+`a server asked to join with a wrong token` in the first case.
+
+**No DNS in pods.**
+
+- `kubectl -n kube-system get deploy coredns` and its pods: the image must be
+  pullable from the node; `--disable-coredns` deploys none.
+- The agent logged `the cluster publishes no DNS settings; pods resolve as the
+  node does`: it could not read `kube-system/kubelet-config` at start. Restart
+  the agent once the server is up.
+- Pods on another node than CoreDNS need the mesh: UDP 51820 open between the
+  nodes, the `wireguard` module loaded.
+- An agent started with a `--cluster-cidr` that differs from the server's.
+
+**`vibernetes snapshot save` or `member list` says `no server to ask at` /
+`no member to ask at`.** `--data-dir` is not the server's, the server does not
+run, or the caller is not the server's user. `member` works only on a server
+of a replicated control plane.
+
+**`unknown flag --help`.** `vibernetes token create --help` and other third
+positions do not print help; use `vibernetes token --help`. `-h` is accepted
+only directly after `vibernetes`, `token`, `snapshot` and `member`.

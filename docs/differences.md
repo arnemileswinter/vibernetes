@@ -1,0 +1,124 @@
+# Differences from upstream Kubernetes
+
+The API implemented is Kubernetes v1.38. What a kubectl user or an operator
+meets that is not as in a kubeadm cluster:
+
+## One binary
+
+- `vibernetes server` is kube-apiserver, the datastore, kube-controller-manager,
+  kube-scheduler and, unless `--disable-agent`, kubelet and kube-proxy in one
+  process. `vibernetes agent` is kubelet and kube-proxy. There are no
+  control-plane pods and no static pods for them in `kube-system`.
+- Controllers and scheduler run on the server that leads the store; there is no
+  separate leader election for them.
+- The pod network (routed `ptp` links, a WireGuard mesh, NetworkPolicy) is part
+  of the node agent. No CNI plugin is installed into the cluster and none can
+  be chosen.
+- `/version` reports `gitVersion` `v1.38.0`, compiler `rustc`, an empty
+  `goVersion` and an empty `gitCommit`.
+
+## Store
+
+- No etcd: the state is one redb file, replicated between servers by an
+  embedded Raft. No etcdctl, no etcd metrics. Backup is `vibernetes snapshot`.
+- The store keeps no history on disk. A watch from a resource version older
+  than the in-memory window, or from before a restart of the server, gets 410
+  and the client lists again.
+- Events and Leases are held in memory and lost when all servers are down at
+  once.
+- Secrets are always encrypted at rest (XChaCha20-Poly1305, key in
+  `sealing.key`). There is no EncryptionConfiguration.
+
+## APIs served
+
+- Every built-in group at its stable versions (`v1`, `v2`), from the vendored
+  v1.38 definitions: core, `admissionregistration.k8s.io`,
+  `apiextensions.k8s.io`, `apiregistration.k8s.io`, `apps`,
+  `authentication.k8s.io`, `authorization.k8s.io`, `autoscaling` (`v2`, `v1`),
+  `batch`, `certificates.k8s.io`, `coordination.k8s.io`, `discovery.k8s.io`,
+  `events.k8s.io`, `flowcontrol.apiserver.k8s.io`, `networking.k8s.io`,
+  `node.k8s.io`, `policy`, `rbac.authorization.k8s.io`, `resource.k8s.io`,
+  `scheduling.k8s.io`, `storage.k8s.io`, `storagemigration.k8s.io`.
+- No alpha or beta version of a built-in group is served, and no flag turns one
+  on. Groups that have only such versions (`internal.apiserver.k8s.io`,
+  `lifecycle.k8s.io`) are absent.
+- `metrics.k8s.io/v1beta1` is served by the API server itself; `kubectl top`
+  works without metrics-server.
+- CustomResourceDefinitions and aggregated APIServices work as upstream.
+
+## Not implemented
+
+- HorizontalPodAutoscaler: resource metrics only. Custom, object and external
+  metrics are not read; the server has no client for `custom.metrics.k8s.io`
+  and `external.metrics.k8s.io`.
+- HorizontalPodAutoscaler scale-up stabilisation has a known defect
+  (`crates/v8s-controllers/src/hpa/tests.rs`, the ignored test).
+- Admission plugins absent from the chain: `NodeDeclaredFeatureValidator`,
+  `PodResizeValidator`, `PodGroupProtection`.
+- CEL (admission policies, CRD validation rules) is checked for unknown names,
+  functions and fields when the expression is stored. Types of values are
+  checked when it runs, not before: an expression upstream rejects as ill-typed
+  can be accepted here and fail at evaluation.
+- Feature gates: none can be set.
+
+## Admission
+
+The chain is fixed, in this order: NamespaceLifecycle, LimitRanger,
+ServiceAccount, NodeRestriction, TaintNodesByCondition, PodSecurity, Priority,
+DefaultTolerationSeconds, DefaultStorageClass, StorageObjectInUseProtection,
+OwnerReferencesPermissionEnforcement, PersistentVolumeClaimResize,
+RuntimeClass, CertificateApproval, CertificateSigning,
+ClusterTrustBundleAttest, CertificateSubjectRestriction, DefaultIngressClass,
+PodTopologyLabels, MutatingAdmissionPolicy, MutatingAdmissionWebhook,
+ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, ResourceQuota.
+
+## Not included
+
+- No load-balancer implementation: a Service of type LoadBalancer gets a node
+  port and no external address.
+- No StorageClass and no volume provisioner. CSI drivers can be installed.
+- No ingress controller.
+- No directory of manifests or Helm charts applied at start. The only addon is
+  CoreDNS.
+
+## Defaults that differ
+
+| Topic | Here |
+| --- | --- |
+| TLS | 1.3 only, on every listener; older clients cannot connect. ChaCha20-Poly1305 preferred; key exchange X25519MLKEM768, X25519, secp384r1 |
+| Keys and signatures | ECDSA P-384: authorities, certificates, service-account tokens (`ES384`) |
+| Service range | `10.43.0.0/16`; cluster DNS at `10.43.0.10` |
+| Pod range | `10.42.0.0/16` |
+| Node ports | 30000-32767, fixed |
+| Service proxy | nftables only, table `v8s-proxy`; no iptables or IPVS mode |
+| Pod traffic between nodes | always encrypted (WireGuard, with a preshared key) |
+| NetworkPolicy | enforced without an addon |
+| Seccomp | containers without a profile run under the runtime's default profile |
+| Admin identity | user `vibernetes-admin`, group `vibernetes:cluster-admins`, bound by a ClusterRoleBinding |
+| Audit | always on, level Metadata, `<data-dir>/audit.log` |
+| Node join | bootstrap token plus CA pin; the pin is `sha384:` of the authority's public key, not kubeadm's `sha256:` |
+| Server certificates | issued at start, 90 days, not renewed while running ([operations.md](operations.md#certificates)) |
+| Health checks | `/readyz` and `/livez` have the check `ping` only; no `etcd` check |
+| Logs | plain text at INFO |
+
+## Flags that do not exist
+
+The complete flag lists are `vibernetes server --help` and
+`vibernetes agent --help`. There is no configuration file. In particular there
+is no equivalent of:
+
+- `--feature-gates`, `--runtime-config`
+- `--enable-admission-plugins`, `--disable-admission-plugins`,
+  `--admission-control-config-file`
+- `--audit-policy-file`, `--audit-log-path`, `--audit-log-maxsize`
+- `--service-node-port-range`
+- `--etcd-servers` and every other etcd flag
+- `--encryption-provider-config`
+- `--authorization-mode`, `--anonymous-auth`, OIDC and webhook authentication
+  flags
+- `-v`, `--v`, `--log-level`, `--logging-format`
+- kubelet flags and KubeletConfiguration files: `--max-pods`,
+  `--eviction-hard`, `--system-reserved`, `--node-labels`,
+  `--register-with-taints` (the node agent runs with upstream's defaults)
+- kube-proxy flags, `--proxy-mode`
+- on a server: `--wireguard-port`, `--mtu` (agents have both)

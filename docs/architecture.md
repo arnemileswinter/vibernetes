@@ -42,13 +42,16 @@ In-process callers use the same `registry` entry point as HTTP requests, with a 
 | `v8s-crypto` | Algorithm identifiers, key generation, signing and verification over key sets, certificate issuance and trust bundles, random, constant-time compare, the rustls provider and suite policy, `seal` | Do I/O or know Kubernetes |
 | `v8s-store` | Revisioned key-value state, compare-and-swap, range at a revision, watch, TTL, durability classes, encryption at rest | Know what a Kubernetes object is |
 | `v8s-metrics` | Metric families with a fixed number of series, the Prometheus text formats | Depend on another crate of the tree |
+| `v8s-consensus` | Raft over the store's log: core, driver, transport, log store | Depend on a crate of the tree other than `v8s-crypto` |
 | `v8s-api` | The type system: schema tables, object metadata, validation, pruning, defaulting hooks, selectors, quantities, patch, server-side apply, JSON⇄protobuf | Do I/O |
+| `v8s-cel` | CEL: parsing, checking, cost, evaluation | Depend on a crate of the tree other than `v8s-api` |
 | `v8s-apiserver` | TLS, authn, authz, admission, registry, CRDs, aggregation, discovery, OpenAPI, watch serving, PKI | Contain controller logic |
+| `v8s-client` | The `Client` trait over HTTP/2, kubeconfig, node join, certificate renewal | Depend on the apiserver crate outside tests |
 | `v8s-controllers` | Built-in controllers | Touch the store directly |
 | `v8s-scheduler` | Pod placement | Touch the store directly |
 | `v8s-node` | CRI client, pod lifecycle, volumes, probes, node status, kubelet API, pod network | Depend on the apiserver crate |
 | `v8s-proxy` | Service dataplane in nftables | Depend on the apiserver crate |
-| `vibernetes` | CLI, configuration, wiring, process lifecycle | Contain logic |
+| `vibernetes` | CLI, configuration, wiring, process lifecycle; server membership and join, snapshot files, the cluster DNS addon | Contain Kubernetes API logic |
 
 `v8s-controllers`, `v8s-scheduler`, `v8s-node` and `v8s-proxy` depend on one `Client` trait defined in `v8s-api` (get, list, watch, create, update, patch, delete, subresources). The server implements it in-process over the registry; agents implement it over HTTP/2. No component can tell which one it has.
 
@@ -62,12 +65,18 @@ In-process callers use the same `registry` entry point as HTTP requests, with a 
 - Each crate's public API is small and re-exported from `lib.rs`.
 - The dependency direction is fixed and Cargo enforces it:
 
-```
-v8s-store     v8s-crypto        v8s-api
-      └───────────────┼────────────────────┤
-               v8s-apiserver            ├── controllers, scheduler, node, proxy
-                      └──────── vibernetes ────────┘
-```
+| Crate | Depends on |
+|---|---|
+| `v8s-store`, `v8s-crypto`, `v8s-api`, `v8s-metrics` | nothing of the tree |
+| `v8s-consensus` | `v8s-crypto` |
+| `v8s-cel` | `v8s-api` |
+| `v8s-apiserver` | `v8s-api`, `v8s-cel`, `v8s-crypto`, `v8s-metrics`, `v8s-store` |
+| `v8s-client` | `v8s-api`, `v8s-crypto` |
+| `v8s-controllers` | `v8s-api`, `v8s-metrics` |
+| `v8s-scheduler` | `v8s-api`, `v8s-cel`, `v8s-metrics` |
+| `v8s-proxy` | `v8s-api`, `v8s-metrics` |
+| `v8s-node` | `v8s-api`, `v8s-crypto`, `v8s-metrics`, `v8s-proxy` |
+| `vibernetes` | every crate above except `v8s-cel` and `v8s-metrics` |
 
 `v8s-store`, `v8s-crypto` and `v8s-api` depend on no other crate of the tree. `v8s-metrics` is a leaf that the apiserver and the component crates depend on; the three above do not, and report through plain values instead.
 
@@ -140,12 +149,12 @@ The registry is generic over tables and strategies. Adding a resource means addi
 
 ## Security model
 
-- TLS 1.3 only (rustls; no OpenSSL). ChaCha20-Poly1305 is preferred because target CPUs have no AES acceleration. Key exchange prefers the hybrid X25519MLKEM768, then X25519, then secp384r1. The only plaintext listeners are loopback health endpoints.
-- The server creates its own CA hierarchy on first start: cluster CA, front-proxy CA, service-account signing key. Keys are files readable by the service user only. Leaf certificates are never stored: they live 90 days and are reissued on every start.
+- TLS 1.3 only (rustls; no OpenSSL). ChaCha20-Poly1305 is preferred because target CPUs have no AES acceleration. Key exchange prefers the hybrid X25519MLKEM768, then X25519, then secp384r1. The only plaintext listeners are the health-check node ports of Services.
+- The server creates its own CA hierarchy on first start: cluster CA, front-proxy CA, service-account signing key. Keys are files readable by the service user only. The server's leaf certificates live 90 days and are issued at every start, not while it runs ([operations.md § Certificates](operations.md#certificates)).
 - Authentication: client certificates, bound service-account tokens (with issuer discovery and JWKS), bootstrap tokens, front-proxy headers for aggregation. Anonymous requests reach health and discovery endpoints only.
 - Authorization: Node authorizer, then RBAC, deny by default. RBAC escalation and bind checks are enforced.
-- Admission: NodeRestriction, ServiceAccount, NamespaceLifecycle, LimitRanger, ResourceQuota, Pod Security, Priority, RuntimeClass, DefaultTolerationSeconds, then admission policies (CEL) and webhooks.
-- Nodes join with a short-lived bootstrap token and obtain client and serving certificates through the CertificateSigningRequest API; certificates rotate automatically.
+- Admission: a fixed chain of the upstream plugins, then admission policies (CEL), webhooks and ResourceQuota; the order is in [differences.md § Admission](differences.md#admission).
+- Nodes join with a short-lived bootstrap token and obtain client and serving certificates through the CertificateSigningRequest API; a node renews both by itself.
 - There is no network-reachable implicit admin and no `system:masters` credential. The admin kubeconfig is written to a root-only file on the server; its certificate names the group `vibernetes:cluster-admins`, which a ClusterRoleBinding binds to `cluster-admin`, so the access is visible in RBAC and revocable there.
 - Request size, header size, connection count and watch count are limited. Audit logging never blocks a request.
 

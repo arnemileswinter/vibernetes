@@ -655,7 +655,7 @@ mod tests {
         assert_eq!(errors.len(), 1);
     }
 
-    fn problems(devices: Value) -> Vec<String> {
+    fn problems(devices: &Value) -> Vec<String> {
         messages(&validate_spec(
             &json!({"devices": devices}),
             &Path::new("spec"),
@@ -676,22 +676,25 @@ mod tests {
                 }}],
             })
         };
-        assert_eq!(problems(devices(json!(["a", "a/s"]))), Vec::<String>::new());
-        assert_eq!(problems(devices(json!(["b"]))).len(), 2);
-        assert_eq!(problems(devices(json!(["a/t"]))).len(), 2);
-        assert_eq!(problems(devices(json!(["a", "a"]))).len(), 2);
+        assert_eq!(
+            problems(&devices(json!(["a", "a/s"]))),
+            Vec::<String>::new()
+        );
+        assert_eq!(problems(&devices(json!(["b"]))).len(), 2);
+        assert_eq!(problems(&devices(json!(["a/t"]))).len(), 2);
+        assert_eq!(problems(&devices(json!(["a", "a"]))).len(), 2);
     }
 
     #[test]
     fn a_constraint_names_an_attribute_with_its_domain() {
         let devices = |constraint: Value| json!({"constraints": [constraint]});
         let distinct = json!({"distinctAttribute": "example.com/model"});
-        assert_eq!(problems(devices(distinct)), Vec::<String>::new());
+        assert_eq!(problems(&devices(distinct)), Vec::<String>::new());
         assert_eq!(
-            problems(devices(json!({"matchAttribute": "model"}))).len(),
+            problems(&devices(json!({"matchAttribute": "model"}))).len(),
             1
         );
-        assert_eq!(problems(devices(json!({}))).len(), 1);
+        assert_eq!(problems(&devices(json!({}))).len(), 1);
     }
 
     #[test]
@@ -704,11 +707,11 @@ mod tests {
             }}]})
         };
         assert_eq!(
-            problems(devices(json!({"memory": "1Gi", "example.com/cores": "2"}))),
+            problems(&devices(json!({"memory": "1Gi", "example.com/cores": "2"}))),
             Vec::<String>::new()
         );
-        assert_eq!(problems(devices(json!({"memory": "-1"}))).len(), 1);
-        assert_eq!(problems(devices(json!({"a-b": "1"}))).len(), 1);
+        assert_eq!(problems(&devices(json!({"memory": "-1"}))).len(), 1);
+        assert_eq!(problems(&devices(json!({"a-b": "1"}))).len(), 1);
     }
 
     #[test]

@@ -43,7 +43,8 @@ pub struct Options {
     /// How pods resolve names; without it the node asks the cluster.
     pub cluster_dns: Option<cluster_dns::Settings>,
     /// Without it the node has no API of its own: no logs, exec or port forwarding.
-    pub kubelet_serving: Option<KubeletServing>,
+    /// Resolves once the identity is there: for a node that joins, after the join.
+    pub kubelet_serving: Option<Pin<Box<dyn Future<Output = KubeletServing> + Send>>>,
     /// Whether the node refuses a machine with swap on, and what pods get of the swap
     /// of one it starts on.
     pub fail_swap_on: bool,
@@ -90,7 +91,7 @@ pub fn host_name() -> Result<String, Error> {
 /// Serves the node's API once its certificate is there.
 async fn serve_kubelet_api<H, R>(
     api: Arc<KubeletApi<H, R>>,
-    serving: Option<KubeletServing>,
+    serving: Option<Pin<Box<dyn Future<Output = KubeletServing> + Send>>>,
     address: SocketAddr,
 ) -> Result<(), Error>
 where
@@ -100,6 +101,7 @@ where
     let Some(serving) = serving else {
         return std::future::pending().await;
     };
+    let serving = serving.await;
     serving.issued.await;
     let tls = loop {
         let (certificate, key) = (serving.certificate.clone(), serving.key.clone());
@@ -159,16 +161,30 @@ pub async fn run(
         Arc::new(PodNetwork::new(network)?.reading_the_cluster_with(network_client.clone()));
 
     let mut config = Config::new(&options.node_name, options.node_ips.clone());
+    // A node that is not told how its pods resolve names uses what the cluster told it
+    // last, so that it starts without the cluster; one that was never told asks, but
+    // not for long.
+    let remembered = options.state_dir.join("agent/cluster-dns.json");
+    let asks = options.cluster_dns.is_none();
     let dns = match options.cluster_dns {
         Some(dns) => Some(dns),
-        None => cluster_dns::published(&*client).await,
+        None => match cluster_dns::remembered(&remembered) {
+            Some(told) => told,
+            None => match cluster_dns::published(&*client).await {
+                Ok(told) => {
+                    cluster_dns::remember(&remembered, told.as_ref())?;
+                    told
+                }
+                Err(cluster_dns::Unanswered) => None,
+            },
+        },
     };
-    match dns {
+    match &dns {
         Some(dns) => {
             config.cluster_dns = vec![dns.address];
-            config.cluster_domain = dns.domain;
+            config.cluster_domain.clone_from(&dns.domain);
         }
-        None => warn!("the cluster publishes no DNS settings; pods resolve as the node does"),
+        None => warn!("no DNS settings of the cluster; pods resolve as the node does"),
     }
     match options
         .resolv_conf
@@ -213,6 +229,16 @@ pub async fn run(
         _ => {}
     }
     config.enable_system_log_handler = options.enable_system_log_handler;
+    let dns_changed = {
+        let client = client.clone();
+        async move {
+            if asks {
+                told_otherwise(&*client, &remembered, dns).await
+            } else {
+                std::future::pending().await
+            }
+        }
+    };
     std::fs::create_dir_all(&config.root_dir)?;
     let machine = Machine::read(std::path::Path::new("/"), &config.root_dir)?;
     let mut settings = Settings::new(&config);
@@ -254,6 +280,7 @@ pub async fn run(
                 served?;
                 Err(Error::from("the kubelet API listener ended"))
             }
+            changed = dns_changed => Err(changed),
         }
     };
     let mut running = std::pin::pin!(running);
@@ -269,6 +296,40 @@ pub async fn run(
         }
     }
     Ok(())
+}
+
+/// Resolves when the cluster tells other DNS settings than the node runs with, `used`,
+/// with why the node has to start again: they are fixed for the life of the process.
+/// They are in `file` by then for the next start.
+async fn told_otherwise(
+    client: &dyn Client,
+    file: &std::path::Path,
+    used: Option<cluster_dns::Settings>,
+) -> Error {
+    loop {
+        match cluster_dns::asked(client).await {
+            Ok(told) if told == used => {
+                if cluster_dns::remembered(file).as_ref() != Some(&told)
+                    && let Err(error) = cluster_dns::remember(file, told.as_ref())
+                {
+                    warn!(%error, "the cluster's DNS settings are not kept for the next start");
+                }
+                return std::future::pending().await;
+            }
+            Ok(told) => match cluster_dns::remember(file, told.as_ref()) {
+                Ok(()) => {
+                    return "the cluster's DNS settings are other than the node runs with: \
+                            starting again to use them"
+                        .into();
+                }
+                Err(error) => {
+                    warn!(%error, "the cluster's DNS settings are not kept; staying with the old");
+                }
+            },
+            Err(cluster_dns::Unanswered) => {}
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
 }
 
 /// Resolves when the process is asked to stop.

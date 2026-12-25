@@ -2,6 +2,7 @@
 //! every node resolves pods' names with, published where nodes read them.
 
 use std::net::IpAddr;
+use std::path::Path;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -360,29 +361,76 @@ pub async fn deploy(
     Ok(())
 }
 
-fn parse(config_map: &Value) -> Option<Settings> {
-    let text = config_map.pointer("/data/kubelet")?.as_str()?;
-    let configuration: Value = serde_json::from_str(text).ok()?;
+fn settings_of(configuration: &Value) -> Option<Settings> {
     Some(Settings {
         address: configuration["clusterDNS"][0].as_str()?.parse().ok()?,
         domain: configuration["clusterDomain"].as_str()?.to_owned(),
     })
 }
 
-/// The settings the cluster publishes for its nodes; `None` when it publishes none.
-pub async fn published(client: &dyn Client) -> Option<Settings> {
+fn parse(config_map: &Value) -> Option<Settings> {
+    let text = config_map.pointer("/data/kubelet")?.as_str()?;
+    settings_of(&serde_json::from_str(text).ok()?)
+}
+
+/// The cluster cannot be asked now.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unanswered;
+
+/// The settings the cluster publishes for its nodes, asked once; `Ok(None)` when it
+/// publishes none.
+pub async fn asked(client: &dyn Client) -> Result<Option<Settings>, Unanswered> {
     let target = in_namespace(core("configmaps"), NODE_SETTINGS);
-    for attempt in 1..=READ_ATTEMPTS {
-        match client.get(&target).await {
-            Ok(object) => return parse(&object.decode::<Value>().ok()?),
-            Err(status) if status.reason == Reason::NotFound => return None,
-            Err(status) => {
-                warn!(%status, attempt, "the cluster's DNS settings are not readable yet");
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
+    match client.get(&target).await {
+        Ok(object) => Ok(object.decode::<Value>().ok().and_then(|map| parse(&map))),
+        Err(status) if status.reason == Reason::NotFound => Ok(None),
+        Err(status) => {
+            warn!(%status, "the cluster's DNS settings are not readable yet");
+            Err(Unanswered)
         }
     }
-    None
+}
+
+/// [`asked`], a few times over some seconds.
+pub async fn published(client: &dyn Client) -> Result<Option<Settings>, Unanswered> {
+    for attempt in 1..=READ_ATTEMPTS {
+        if let Ok(told) = asked(client).await {
+            return Ok(told);
+        }
+        if attempt < READ_ATTEMPTS {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+    Err(Unanswered)
+}
+
+/// What the cluster last told this node, kept in `file` for a start without the
+/// cluster: its settings, or that it has none. `None` when it never told.
+#[must_use]
+pub fn remembered(file: &Path) -> Option<Option<Settings>> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let configuration: Value = serde_json::from_str(&text).ok()?;
+    Some(settings_of(&configuration))
+}
+
+/// Keeps what the cluster told for [`remembered`].
+///
+/// # Errors
+/// When the file cannot be written.
+pub fn remember(file: &Path, told: Option<&Settings>) -> std::io::Result<()> {
+    let configuration = match told {
+        Some(settings) => json!({
+            "clusterDNS": [settings.address.to_string()],
+            "clusterDomain": settings.domain,
+        }),
+        None => json!({}),
+    };
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let staged = file.with_extension("tmp");
+    std::fs::write(&staged, configuration.to_string())?;
+    std::fs::rename(staged, file)
 }
 
 #[cfg(test)]
@@ -394,6 +442,18 @@ mod tests {
             address: "10.43.0.10".parse().unwrap(),
             domain: "cluster.local".to_owned(),
         }
+    }
+
+    #[test]
+    fn what_the_cluster_told_is_remembered_across_starts() {
+        let dir = std::env::temp_dir().join(format!("v8s-cluster-dns-{}", std::process::id()));
+        let file = dir.join("agent/cluster-dns.json");
+        assert_eq!(remembered(&file), None);
+        remember(&file, Some(&settings())).unwrap();
+        assert_eq!(remembered(&file), Some(Some(settings())));
+        remember(&file, None).unwrap();
+        assert_eq!(remembered(&file), Some(None));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

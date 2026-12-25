@@ -446,12 +446,12 @@ async fn own_node(
             swap_behavior: options.swap_behavior,
             resolv_conf: options.resolv_conf.clone(),
             cluster_dns: Some(dns),
-            kubelet_serving: Some(node::KubeletServing {
+            kubelet_serving: Some(Box::pin(std::future::ready(node::KubeletServing {
                 certificate: file.clone(),
                 key: file.clone(),
                 client_trust: pki.cluster_ca().trust().clone(),
                 issued: Box::pin(std::future::ready(())),
-            }),
+            }))),
             pod_manifest_path: options.pod_manifest_path.clone(),
             image_credential_provider_config: options.image_credential_provider_config.clone(),
             image_credential_provider_bin_dir: options.image_credential_provider_bin_dir.clone(),

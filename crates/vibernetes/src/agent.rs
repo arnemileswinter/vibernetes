@@ -1,8 +1,10 @@
 //! `vibernetes agent`: one worker node. Joins the cluster, keeps the node's certificates
 //! current and runs the node agent on the client they identify.
 
+use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +17,7 @@ use v8s_crypto::cert::{CaPin, TrustBundle};
 use v8s_node::network::Cidr;
 
 use crate::flags::{self, FlagError};
+use crate::late_client::Late;
 use crate::{Error, address, cluster_dns, logging, node};
 
 const USAGE: &str = "\
@@ -239,15 +242,20 @@ fn advice(error: &JoinError) -> &'static str {
     }
 }
 
-async fn join(
-    options: &Options,
-    node_name: &str,
-    dir: PathBuf,
-) -> Result<Joined, Error> {
-    if options.servers.is_empty() {
+/// What a join needs of the flags.
+struct JoinSettings {
+    servers: Vec<String>,
+    node_ips: Vec<IpAddr>,
+    token_file: Option<PathBuf>,
+    pin: Option<CaPin>,
+    ca_file: Option<PathBuf>,
+}
+
+async fn join(settings: &JoinSettings, node_name: &str, dir: PathBuf) -> Result<Joined, Error> {
+    if settings.servers.is_empty() {
         return Err("--server is required".into());
     }
-    let servers = options
+    let servers = settings
         .servers
         .iter()
         .map(|url| Server::parse(url, None))
@@ -257,15 +265,15 @@ async fn join(
         let join = Join {
             servers: servers.clone(),
             node_name: node_name.to_owned(),
-            node_ips: options.node_ips.clone(),
+            node_ips: settings.node_ips.clone(),
             dir: dir.clone(),
-            token: options
+            token: settings
                 .token_file
                 .as_deref()
                 .map(JoinToken::read)
                 .transpose()?,
-            pin: options.pin.clone(),
-            ca_file: options.ca_file.clone(),
+            pin: settings.pin.clone(),
+            ca_file: settings.ca_file.clone(),
         };
         match join.run().await {
             Ok(joined) => return Ok(joined),
@@ -284,6 +292,9 @@ async fn join(
     }
 }
 
+/// How the node comes by its place in the cluster, beside running what it has.
+type Joining = Pin<Box<dyn Future<Output = Result<(), Error>>>>;
+
 async fn run(mut options: Options) -> Result<(), Error> {
     if options.node_ips.is_empty() {
         let found = address::chosen(address::of_default_route(), "--node-ip")?;
@@ -300,15 +311,26 @@ async fn run(mut options: Options) -> Result<(), Error> {
     };
     let root_dir = std::path::absolute(&root_dir)?;
 
-    let (client, network_client, rotation) = match &options.kubeconfig {
+    // The node runs on these from the start: its pods do not wait for the cluster.
+    // Until the join has made the clients of the cluster, every call through them
+    // fails as one to a cluster that cannot be reached.
+    let client = Arc::new(Late::<HttpClient>::default());
+    let network_client = Arc::new(Late::<HttpClient>::default());
+    let (serving, kubelet_serving) = tokio::sync::oneshot::channel::<node::KubeletServing>();
+    let mut told_apart = None;
+    let (joining, kubelet_serving): (Joining, _) = match &options.kubeconfig {
         Some(path) => {
             let network = options.network_kubeconfig.as_deref().ok_or(NO_NETWORK_IDENTITY)?;
             if same_file(path, network) {
                 return Err(ONE_IDENTITY.into());
             }
-            let client = HttpClient::new(load_kubeconfig(path, None)?)?;
-            let network_client = HttpClient::new(load_kubeconfig(network, None)?)?;
-            (client, network_client, None)
+            let given = HttpClient::new(load_kubeconfig(path, None)?)?;
+            let given_network = HttpClient::new(load_kubeconfig(network, None)?)?;
+            info!(node = node_name, server = %given.server(), "node agent starting");
+            told_apart = Some((given.clone(), given_network.clone()));
+            client.fill(given);
+            network_client.fill(given_network);
+            (Box::pin(std::future::pending()), None)
         }
         None if options.network_kubeconfig.is_some() => {
             return Err("--network-kubeconfig is for --kubeconfig: a node that joins gets \
@@ -316,45 +338,69 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 .into());
         }
         None => {
-            let joined = join(&options, &node_name, root_dir.join("agent")).await?;
-            (joined.client, joined.network_client, Some(joined.rotation))
+            info!(node = node_name, "node agent starting");
+            let settings = JoinSettings {
+                servers: options.servers.clone(),
+                node_ips: options.node_ips.clone(),
+                token_file: options.token_file.clone(),
+                pin: options.pin.clone(),
+                ca_file: options.ca_file.clone(),
+            };
+            let (client, network_client) = (client.clone(), network_client.clone());
+            let (node_name, dir) = (node_name.clone(), root_dir.join("agent"));
+            let joining = async move {
+                let joined = join(&settings, &node_name, dir).await?;
+                info!(server = %joined.client.server(), "joined the cluster");
+                // The node's own API is served only now: to clients the cluster's
+                // authority vouches for, and to nobody before it is known.
+                let mut issued = joined.rotation.serving();
+                let file = joined.rotation.serving_file();
+                let _ = serving.send(node::KubeletServing {
+                    certificate: file.clone(),
+                    key: file,
+                    client_trust: TrustBundle::new(joined.client.trust().certificates().to_vec())?,
+                    issued: Box::pin(async move {
+                        let _ = issued.wait_for(Option::is_some).await;
+                    }),
+                });
+                // The very clients of the join: the rotation renews their certificates.
+                client.fill(joined.client);
+                network_client.fill(joined.network_client);
+                joined.rotation.run().await;
+                Ok(())
+            };
+            let served = async move {
+                match kubelet_serving.await {
+                    Ok(serving) => serving,
+                    Err(_) => std::future::pending().await,
+                }
+            };
+            let served: Pin<Box<dyn Future<Output = node::KubeletServing> + Send>> =
+                Box::pin(served);
+            (Box::pin(joining), Some(served))
         }
     };
-    info!(node = node_name, server = %client.server(), "node agent starting");
 
     let mut cluster_cidrs = options.cluster_cidrs;
     if cluster_cidrs.is_empty() {
         cluster_cidrs.push(node::DEFAULT_CLUSTER_CIDR.parse()?);
     }
-    let kubelet_serving = match &rotation {
-        Some(rotation) => {
-            let mut issued = rotation.serving();
-            let file = rotation.serving_file();
-            Some(node::KubeletServing {
-                certificate: file.clone(),
-                key: file,
-                client_trust: TrustBundle::new(client.trust().certificates().to_vec())?,
-                issued: Box::pin(async move {
-                    let _ = issued.wait_for(Option::is_some).await;
-                }),
-            })
-        }
-        None => None,
-    };
     // Who the cluster takes the two for is known once it answers; the node does not wait
     // for that to run its pods.
-    let one_identity = {
-        let told_apart = rotation.is_some();
-        let (client, network_client) = (client.clone(), network_client.clone());
-        async move {
-            if told_apart || user_of(&client).await != user_of(&network_client).await {
-                std::future::pending::<()>().await;
+    let one_identity = async move {
+        let same = match &told_apart {
+            Some((client, network_client)) => {
+                user_of(client).await == user_of(network_client).await
             }
+            None => false,
+        };
+        if !same {
+            std::future::pending::<()>().await;
         }
     };
     let node = node::run(
-        Arc::new(client),
-        Arc::new(network_client),
+        client,
+        network_client,
         node::Options {
             node_name,
             node_ips: options.node_ips,
@@ -384,18 +430,12 @@ async fn run(mut options: Options) -> Result<(), Error> {
             max_parallel_image_pulls: options.max_parallel_image_pulls,
         },
     );
-    let rotate = async {
-        match rotation {
-            Some(rotation) => rotation.run().await,
-            None => std::future::pending().await,
-        }
-    };
     tokio::select! {
         ended = node => {
             info!("shutting down");
             ended
         }
-        () = rotate => Ok(()),
+        joined = joining => joined,
         () = one_identity => Err(ONE_IDENTITY.into()),
     }
 }

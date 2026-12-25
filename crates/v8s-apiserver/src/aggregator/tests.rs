@@ -851,7 +851,7 @@ async fn services_resolve_through_their_endpoint_slices() {
     );
 
     let services = GroupVersionResource::from_static("", "v1", "services");
-    let service = json!({"metadata": {"name": "api"}, "spec": {"clusterIP": "10.43.0.9",
+    let service = json!({"metadata": {"name": "api"}, "spec": {"clusterIP": "10.0.0.9",
         "ports": [{"name": "https", "port": 443, "protocol": "TCP", "targetPort": 8443}]}});
     registry
         .create(

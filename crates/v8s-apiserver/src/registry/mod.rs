@@ -39,6 +39,7 @@ pub use self::list::{List, ListOptions, inconsistent_continue};
 pub(crate) use self::objectmeta::generate_name;
 pub use self::resource::{Catalog, ResourceInfo, StorageClass, StrategyRef};
 pub use self::rules::RegistryAuthorizer;
+pub use self::strategy::{InvalidServiceNetwork, ServiceNetwork};
 pub use self::watch::{Watch, WatchEvent};
 pub use self::write::{WriteOptions, Written};
 use crate::admission::Chain;
@@ -80,6 +81,7 @@ struct Inner {
     node_rules: OnceLock<Vec<PolicyRule>>,
     tokens: OnceLock<Tokens>,
     admission: OnceLock<Arc<Chain>>,
+    service_network: OnceLock<ServiceNetwork>,
 }
 
 /// How tokens are checked by TokenReview and issued to service accounts.
@@ -102,6 +104,7 @@ impl Registry {
                 node_rules: OnceLock::new(),
                 tokens: OnceLock::new(),
                 admission: OnceLock::new(),
+                service_network: OnceLock::new(),
             }),
         }
     }
@@ -146,6 +149,18 @@ impl Registry {
     /// Sets how tokens are checked and issued; the first call wins.
     pub fn set_tokens(&self, tokens: Tokens) {
         let _ = self.inner.tokens.set(tokens);
+    }
+
+    /// Sets where Services get cluster IPs and node ports from; the first call wins, and
+    /// it has to come before [`Registry::bootstrap`].
+    pub fn set_service_network(&self, network: ServiceNetwork) {
+        let _ = self.inner.service_network.set(network);
+    }
+
+    fn service_network(&self) -> &ServiceNetwork {
+        self.inner
+            .service_network
+            .get_or_init(ServiceNetwork::default)
     }
 
     fn tokens(&self) -> Option<&Tokens> {

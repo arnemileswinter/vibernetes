@@ -92,7 +92,7 @@ impl Registry {
                     })?;
             }
         }
-        for wanted in strategy::bootstrap_objects() {
+        for wanted in strategy::bootstrap_objects(self) {
             let scope = ResourceScope {
                 gvr: wanted.gvr,
                 namespace: wanted.namespace.map(Into::into),

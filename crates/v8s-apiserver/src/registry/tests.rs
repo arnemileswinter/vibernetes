@@ -1368,3 +1368,47 @@ async fn bootstrap_creates_the_objects_strategies_name() {
     assert_eq!(class["value"], 2_000_001_000_i64);
     f.registry.bootstrap().await.unwrap();
 }
+
+#[test]
+fn the_served_group_versions_are_those_upstream_enables_by_default() {
+    let mut served: Vec<String> = super::Catalog::builtin()
+        .iter()
+        .map(|info| {
+            if info.gvr.group.is_empty() {
+                info.gvr.version.to_string()
+            } else {
+                format!("{}/{}", info.gvr.group, info.gvr.version)
+            }
+        })
+        .collect();
+    served.sort();
+    served.dedup();
+    assert_eq!(
+        served,
+        [
+            "admissionregistration.k8s.io/v1",
+            "apiextensions.k8s.io/v1",
+            "apiregistration.k8s.io/v1",
+            "apps/v1",
+            "authentication.k8s.io/v1",
+            "authorization.k8s.io/v1",
+            "autoscaling/v1",
+            "autoscaling/v2",
+            "batch/v1",
+            "certificates.k8s.io/v1",
+            "coordination.k8s.io/v1",
+            "discovery.k8s.io/v1",
+            "events.k8s.io/v1",
+            "flowcontrol.apiserver.k8s.io/v1",
+            "networking.k8s.io/v1",
+            "node.k8s.io/v1",
+            "policy/v1",
+            "rbac.authorization.k8s.io/v1",
+            "resource.k8s.io/v1",
+            "scheduling.k8s.io/v1",
+            "storage.k8s.io/v1",
+            "storagemigration.k8s.io/v1",
+            "v1",
+        ]
+    );
+}

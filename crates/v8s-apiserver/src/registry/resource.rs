@@ -187,23 +187,31 @@ fn prefix_of(group: &str, resource: &str) -> Box<str> {
     format!("/{group}/{resource}/").into()
 }
 
-/// Every served resource. A built-in group serves one version, its preferred one, which
-/// is also the stored form. Resources registered at run time may serve several versions.
+/// Every served resource. The versions of a built-in resource share one stored form, that
+/// of the group's preferred version, which comes first. Resources registered at run time
+/// may serve several versions too.
 pub struct Catalog {
-    builtin: HashMap<GroupResource, Arc<ResourceInfo>>,
+    builtin: HashMap<GroupResource, Vec<Arc<ResourceInfo>>>,
     dynamic: RwLock<HashMap<GroupResource, Vec<Arc<ResourceInfo>>>>,
 }
 
 impl Catalog {
     #[must_use]
     pub fn builtin() -> Self {
-        let mut resources = HashMap::new();
+        let mut resources: HashMap<GroupResource, Vec<Arc<ResourceInfo>>> = HashMap::new();
         for group in Tables::builtin().groups() {
-            let version = group.preferred_version();
-            if !served(version.version()) {
+            let preferred = group.preferred_version();
+            if !served(preferred.version()) {
                 continue;
             }
-            for resource in version.resources().filter(|r| !r.is_subresource()) {
+            let others = group
+                .versions()
+                .filter(|v| served(v.version()) && v.version() != preferred.version());
+            for (version, resource) in std::iter::once(preferred)
+                .chain(others)
+                .flat_map(|v| v.resources().map(move |r| (v, r)))
+                .filter(|(_, r)| !r.is_subresource())
+            {
                 let (kind_group, kind_version, kind) = resource.kind();
                 let info = ResourceInfo {
                     gvr: GroupVersionResource::new(
@@ -214,8 +222,9 @@ impl Catalog {
                     gvk: GroupVersionKind::new(kind_group, kind_version, kind),
                     namespaced: resource.namespaced(),
                     schema: SchemaSource::Builtin(resource.schema()),
-                    strategy: StrategyRef::Static(strategy::for_resource(
+                    strategy: StrategyRef::Static(strategy::for_version(
                         group.name(),
+                        version.version(),
                         resource.name(),
                     )),
                     subresources: resource
@@ -226,7 +235,10 @@ impl Catalog {
                     prefix: prefix_of(group.name(), resource.name()),
                     list_kind: None,
                 };
-                resources.insert(info.group_resource(), Arc::new(info));
+                resources
+                    .entry(info.group_resource())
+                    .or_default()
+                    .push(Arc::new(info));
             }
         }
         Self {
@@ -239,8 +251,11 @@ impl Catalog {
     #[must_use]
     pub fn get(&self, gvr: &GroupVersionResource) -> Option<Arc<ResourceInfo>> {
         let resource = gvr.group_resource();
-        if let Some(info) = self.builtin.get(&resource) {
-            return (info.gvr.version == gvr.version).then(|| Arc::clone(info));
+        if let Some(versions) = self.builtin.get(&resource) {
+            return versions
+                .iter()
+                .find(|info| info.gvr.version == gvr.version)
+                .cloned();
         }
         let dynamic = self.dynamic.read().unwrap_or_else(PoisonError::into_inner);
         dynamic
@@ -254,8 +269,8 @@ impl Catalog {
     #[must_use]
     pub fn served(&self, group: &str, resource: &str) -> Option<Arc<ResourceInfo>> {
         let resource = GroupResource::new(group, resource);
-        if let Some(info) = self.builtin.get(&resource) {
-            return Some(Arc::clone(info));
+        if let Some(versions) = self.builtin.get(&resource) {
+            return versions.first().cloned();
         }
         let dynamic = self.dynamic.read().unwrap_or_else(PoisonError::into_inner);
         dynamic.get(&resource)?.first().cloned()
@@ -282,7 +297,8 @@ impl Catalog {
         let all: Vec<_> = self
             .builtin
             .values()
-            .chain(dynamic.values().flatten())
+            .chain(dynamic.values())
+            .flatten()
             .cloned()
             .collect();
         all.into_iter()
@@ -293,6 +309,7 @@ impl Catalog {
     pub fn prefixes(&self, class: StorageClass) -> Vec<Bytes> {
         self.builtin
             .values()
+            .filter_map(|versions| versions.first())
             .filter(|info| info.strategy.storage_class() == class)
             .map(|info| Bytes::copy_from_slice(info.prefix.as_bytes()))
             .collect()

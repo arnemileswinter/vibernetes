@@ -14,11 +14,15 @@ mod controllerrevision;
 mod cronjob;
 mod daemonset;
 mod deployment;
+mod endpoints;
+mod endpointslice;
 mod event;
 mod features;
+mod horizontalpodautoscaler;
 mod ingress;
 mod ingressclass;
 mod job;
+mod ipaddress;
 mod lease;
 mod limitrange;
 mod namespace;
@@ -43,7 +47,9 @@ mod secret;
 mod selfsubjectaccessreview;
 mod selfsubjectreview;
 mod selfsubjectrulesreview;
+mod service;
 mod serviceaccount;
+mod servicecidr;
 mod signername;
 mod statefulset;
 mod subjectaccessreview;
@@ -62,6 +68,7 @@ use v8s_api::time::Time;
 use v8s_api::value::Value;
 use v8s_store::Op;
 
+pub use self::service::{InvalidServiceNetwork, ServiceNetwork};
 use super::convert::Conversion;
 use super::resource::{ResourceInfo, StorageClass};
 use super::{Registry, UserInfo, WriteOptions};
@@ -272,6 +279,17 @@ pub trait Strategy: Send + Sync + 'static {
         None
     }
 
+    /// Runs first on a create or update, `old` being the stored object of an update:
+    /// completes `object` from it and from the state of the cluster, or refuses the write.
+    fn begin(
+        &self,
+        _ctx: &Context<'_>,
+        _object: &mut Value,
+        _old: Option<&Value>,
+    ) -> Result<(), Status> {
+        Ok(())
+    }
+
     /// Sets defaults and drops what a client may not set, before validation.
     fn prepare_for_create(&self, _ctx: &Context<'_>, _object: &mut Value) {}
 
@@ -371,8 +389,10 @@ pub struct BootstrapObject {
 }
 
 /// The objects the strategies want to exist, created at each start if missing.
-pub(super) fn bootstrap_objects() -> Vec<BootstrapObject> {
-    priorityclass::bootstrap_objects()
+pub(super) fn bootstrap_objects(registry: &Registry) -> Vec<BootstrapObject> {
+    let mut objects = priorityclass::bootstrap_objects();
+    objects.extend(service::bootstrap_objects(registry.service_network()));
+    objects
 }
 
 /// The strategy of resources without special behaviour.
@@ -399,9 +419,24 @@ pub fn field_at(object: &Value, path: &str) -> String {
     }
 }
 
-pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy {
+/// The strategy of a resource at a served version. Versions other than the stored one
+/// have a strategy of their own only where their objects differ.
+pub(super) fn for_version(group: &str, version: &str, resource: &str) -> &'static dyn Strategy {
+    match (group, version, resource) {
+        ("autoscaling", "v1", "horizontalpodautoscalers") => {
+            &horizontalpodautoscaler::HorizontalPodAutoscalerV1
+        }
+        _ => for_resource(group, resource),
+    }
+}
+
+fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy {
     match (group, resource) {
+        ("autoscaling", "horizontalpodautoscalers") => {
+            &horizontalpodautoscaler::HorizontalPodAutoscaler
+        }
         ("", "configmaps") => &configmap::ConfigMap,
+        ("", "endpoints") => &endpoints::Endpoints,
         ("", "events") => &event::Event,
         ("events.k8s.io", "events") => &event::GroupEvent,
         ("", "limitranges") => &limitrange::LimitRange,
@@ -414,6 +449,7 @@ pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy
         ("", "replicationcontrollers") => &replicationcontroller::ReplicationController,
         ("", "resourcequotas") => &resourcequota::ResourceQuota,
         ("", "secrets") => &secret::Secret,
+        ("", "services") => &service::Service,
         ("", "serviceaccounts") => &serviceaccount::ServiceAccount,
         ("apiextensions.k8s.io", "customresourcedefinitions") => {
             &crate::crd::CustomResourceDefinition
@@ -440,8 +476,10 @@ pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy
         }
         ("certificates.k8s.io", "clustertrustbundles") => &clustertrustbundle::ClusterTrustBundle,
         ("coordination.k8s.io", "leases") => &lease::Lease,
+        ("discovery.k8s.io", "endpointslices") => &endpointslice::EndpointSlice,
         ("networking.k8s.io", "ingressclasses") => &ingressclass::IngressClass,
         ("networking.k8s.io", "ingresses") => &ingress::Ingress,
+        ("networking.k8s.io", "ipaddresses") => &ipaddress::IpAddress,
         ("networking.k8s.io", "networkpolicies") => &networkpolicy::NetworkPolicy,
         ("apps", "controllerrevisions") => &controllerrevision::ControllerRevision,
         ("apps", "daemonsets") => &daemonset::DaemonSet,
@@ -451,6 +489,7 @@ pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy
         ("batch", "cronjobs") => &cronjob::CronJob,
         ("batch", "jobs") => &job::Job,
         ("policy", "poddisruptionbudgets") => &poddisruptionbudget::PodDisruptionBudget,
+        ("networking.k8s.io", "servicecidrs") => &servicecidr::ServiceCidr,
         ("node.k8s.io", "runtimeclasses") => &runtimeclass::RuntimeClass,
         ("rbac.authorization.k8s.io", "clusterrolebindings") => {
             &rolebinding::RoleBinding { cluster: true }

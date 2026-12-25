@@ -320,7 +320,7 @@ impl Registry {
         set_namespace(info, &mut object, namespace)?;
         // Strategies derive content from the uid, so it is there before they prepare.
         set_meta(&mut object, "uid", Some(objectmeta::new_uid().into()));
-        let prepare = |object: &mut Value| {
+        let prepare = |object: &mut Value| -> Result<(), Status> {
             for key in [
                 "deletionTimestamp",
                 "deletionGracePeriodSeconds",
@@ -331,9 +331,11 @@ impl Registry {
             if strategy.generation() != Generation::Untracked {
                 set_meta(object, "generation", Some(1.into()));
             }
+            strategy.begin(&ctx, object, None)?;
             strategy.prepare_for_create(&ctx, object);
+            Ok(())
         };
-        prepare(&mut object);
+        prepare(&mut object)?;
 
         let requested_name = meta_str(&object, "name").to_owned();
         let request = Request {
@@ -354,7 +356,7 @@ impl Registry {
             chain.admit(&request, &mut object, &mut outcome).await?;
             if outcome.mutated_externally {
                 set_namespace(info, &mut object, namespace)?;
-                prepare(&mut object);
+                prepare(&mut object)?;
             }
         }
         if let Some(result) = strategy.review(&ctx, &mut object) {
@@ -428,6 +430,8 @@ impl Registry {
                     Status::already_exists(&resource, &name)
                 }
             };
+            let converted = convert::storage(strategy, stored).await?;
+            let stored = converted.as_ref().unwrap_or(stored);
             if options.dry_run {
                 if self.store().get(&key).is_some() {
                     return Err(exists());
@@ -439,8 +443,7 @@ impl Registry {
                     audit_annotations,
                 });
             }
-            let converted = convert::storage(strategy, stored).await?;
-            let encoding = encode(converted.as_ref().unwrap_or(stored))?;
+            let encoding = encode(stored)?;
             let put = Op::Put {
                 key,
                 value: encoding.bytes.clone(),
@@ -735,6 +738,7 @@ impl Registry {
 
                 copy_meta(&mut object, &old, "generation");
                 if !amend {
+                    strategy.begin(&ctx, &mut object, Some(&old))?;
                     strategy.prepare_for_update(&ctx, &mut object, &old);
                 }
                 if meta_str(&object, "uid").is_empty() {

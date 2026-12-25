@@ -77,6 +77,8 @@ pub fn encode_batch(batch: &LogBatch) -> Bytes {
     out.freeze()
 }
 
+/// Keys and values get memory of their own. The store keeps them for as long
+/// as they are current, and a slice would keep all of the batch with them.
 pub fn decode_batch(mut input: Bytes) -> Result<LogBatch, Malformed> {
     if input.try_get_u8() != Ok(BATCH) {
         return Err(Malformed);
@@ -85,10 +87,10 @@ pub fn decode_batch(mut input: Bytes) -> Result<LogBatch, Malformed> {
     let mut changes = Vec::new();
     for _ in 0..count {
         let revision = take_u64(&mut input)?;
-        let key = take_bytes(&mut input)?;
+        let key = Bytes::copy_from_slice(&take_bytes(&mut input)?);
         let flags = input.try_get_u8().map_err(|_| Malformed)?;
         let value = if flags & 1 != 0 {
-            Some(take_bytes(&mut input)?)
+            Some(Bytes::copy_from_slice(&take_bytes(&mut input)?))
         } else {
             None
         };
@@ -444,7 +446,14 @@ mod tests {
             ],
         };
         let encoded = encode_batch(&batch);
-        assert_eq!(decode_batch(encoded.clone()).ok(), Some(batch));
+        let decoded = decode_batch(encoded.clone()).unwrap();
+        assert_eq!(decoded, batch);
+        // Nothing the store keeps keeps the batch.
+        for change in &decoded.changes {
+            for kept in std::iter::once(&change.key).chain(&change.value) {
+                assert!(kept.is_empty() || !encoded.as_ptr_range().contains(&kept.as_ptr()));
+            }
+        }
         for cut in 0..encoded.len() {
             assert!(decode_batch(encoded.slice(..cut)).is_err(), "cut at {cut}");
         }

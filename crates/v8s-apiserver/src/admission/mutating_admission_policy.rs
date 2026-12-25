@@ -175,7 +175,8 @@ impl MutatingAdmissionPolicy {
                         .registry
                         .resource(request.resource)
                         .map_err(|status| status.message)?;
-                    let schema = info.schema();
+                    // The options of a connect request are not of the resource's kind.
+                    let schema = info.schema().filter(|_| *request.kind == info.gvk);
                     let managed = current.pointer("/metadata/managedFields").cloned();
                     let mut merged =
                         FieldManager::new(schema, &api_version, request.kind.kind.as_str())
@@ -354,7 +355,7 @@ impl AsyncPlugin for MutatingAdmissionPolicy {
         outcome: &'a mut Outcome,
     ) -> BoxFuture<'a, Result<(), Status>> {
         let skipped = is_admission_configuration(request)
-            || !matches!(request.operation, Operation::Create | Operation::Update)
+            || request.operation == Operation::Delete
             || object.is_null();
         if skipped {
             return Box::pin(std::future::ready(Ok(())));

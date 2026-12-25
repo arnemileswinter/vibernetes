@@ -156,7 +156,7 @@ impl Objects for Registry {
         info: &'a RequestInfo,
         kind: &'a str,
         options: Value,
-    ) -> BoxFuture<'a, Result<(), Status>> {
+    ) -> BoxFuture<'a, Result<Value, Status>> {
         Box::pin(async move {
             let target = ResourceRef {
                 gvr: GroupVersionResource::new(
@@ -209,6 +209,30 @@ fn connect_options(info: &RequestInfo, query: &str) -> (&'static str, Value) {
         options["command"] = query::values(query, "command").collect();
     }
     (kind, options)
+}
+
+/// The client's query with the session options of `options` in place of its own.
+fn admitted_query(query: &str, options: &Value) -> String {
+    const SETTLED: [&str; 6] = ["container", "stdin", "stdout", "stderr", "tty", "command"];
+    let mut admitted = String::new();
+    for (key, value) in query::pairs(query) {
+        if !SETTLED.contains(&&*key) {
+            add(&mut admitted, &key, &value);
+        }
+    }
+    if let Some(container) = options.get("container").and_then(Value::as_str) {
+        add(&mut admitted, "container", container);
+    }
+    for stream in ["stdin", "stdout", "stderr", "tty"] {
+        if options.get(stream).and_then(Value::as_bool) == Some(true) {
+            add(&mut admitted, stream, "true");
+        }
+    }
+    let command = options.get("command").and_then(Value::as_array);
+    for argument in command.into_iter().flatten().filter_map(Value::as_str) {
+        add(&mut admitted, "command", argument);
+    }
+    admitted
 }
 
 pub struct Streaming {
@@ -494,7 +518,7 @@ impl Streaming {
             remote,
         } = *caller;
         let query = parts.uri.query().unwrap_or_default();
-        let forward = match (info.resource.as_str(), info.subresource.as_str()) {
+        let mut forward = match (info.resource.as_str(), info.subresource.as_str()) {
             ("pods", "log") => {
                 if parts.method != Method::GET {
                     return Err(method_not_supported(info));
@@ -550,9 +574,15 @@ impl Streaming {
             }
         };
         let (kind, options) = connect_options(info, query);
-        self.objects
-            .admit_connect(user, info, kind, options)
+        let admitted = self
+            .objects
+            .admit_connect(user, info, kind, options.clone())
             .await?;
+        // Admission may change what a session runs or attaches to: the session is the
+        // one it settled on.
+        if admitted != options && matches!(kind, "PodExecOptions" | "PodAttachOptions") {
+            forward = self.session(info, &admitted_query(query, &admitted))?;
+        }
         self.transport
             .forward(forward, parts, body, remote, hold)
             .await

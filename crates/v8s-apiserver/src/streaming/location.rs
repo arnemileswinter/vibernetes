@@ -33,14 +33,14 @@ pub(super) trait Objects: Send + Sync {
     fn endpoint_slices(&self, namespace: &str, service: &str) -> Result<Vec<Value>, Status>;
 
     /// Admission of a request that connects to a subresource; `options` is its options
-    /// object of the core kind `kind`.
+    /// object of the core kind `kind`. The answer is the options to connect with.
     fn admit_connect<'a>(
         &'a self,
         user: &'a UserInfo,
         info: &'a RequestInfo,
         kind: &'a str,
         options: Value,
-    ) -> BoxFuture<'a, Result<(), Status>>;
+    ) -> BoxFuture<'a, Result<Value, Status>>;
 }
 
 /// How the connection to a backend is protected.

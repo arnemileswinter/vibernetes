@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use v8s_api::ident::GroupVersionResource;
+use v8s_api::ident::{GroupVersionResource, ResourceRef};
 
 use super::tests::{CONFIGMAPS, Fixture, PODS, pod};
 use super::*;
@@ -303,4 +303,42 @@ async fn a_policy_on_another_version_mutates_the_object_in_that_version() {
         .unwrap();
     assert_eq!(created["apiVersion"], "autoscaling/v1");
     assert_eq!(created["spec"]["maxReplicas"], 5);
+}
+
+#[tokio::test]
+async fn a_policy_mutates_the_options_of_a_connect_request() {
+    let f = fixture().await;
+    f.create(
+        &POLICIES,
+        None,
+        json!({"metadata": {"name": "shell"}, "spec": {
+            "matchConstraints": {"resourceRules": [{
+                "operations": ["CONNECT"],
+                "apiGroups": [""],
+                "apiVersions": ["v1"],
+                "resources": ["pods/exec"],
+            }]},
+            "reinvocationPolicy": "Never",
+            "mutations": [json_patch(
+                "[JSONPatch{op: 'replace', path: '/command', value: ['rbash'] + object.command}]",
+            )],
+        }}),
+    )
+    .await
+    .unwrap();
+    f.create(
+        &BINDINGS,
+        None,
+        json!({"metadata": {"name": "shell-b"}, "spec": {"policyName": "shell"}}),
+    )
+    .await
+    .unwrap();
+    let target = ResourceRef::namespaced(PODS.clone(), "default", "web").subresource("exec");
+    let options = json!({"apiVersion": "v1", "kind": "PodExecOptions", "command": ["date"]});
+    let admitted = f
+        .registry
+        .admit_connect(&f.user, &target, "PodExecOptions", options)
+        .await
+        .unwrap();
+    assert_eq!(admitted["command"], json!(["rbash", "date"]));
 }

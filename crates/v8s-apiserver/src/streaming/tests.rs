@@ -86,9 +86,9 @@ impl Objects for Fake {
         _: &'a UserInfo,
         _: &'a RequestInfo,
         _: &'a str,
-        _: Value,
-    ) -> BoxFuture<'a, Result<(), Status>> {
-        Box::pin(async { Ok(()) })
+        options: Value,
+    ) -> BoxFuture<'a, Result<Value, Status>> {
+        Box::pin(async { Ok(options) })
     }
 }
 
@@ -1553,4 +1553,13 @@ async fn a_websocket_stream_without_a_source_opens_and_closes() {
     client.read_to_end(&mut received).await.unwrap();
     assert_eq!(received, [0x82, 0, 0x88, 2, 3, 232]);
     serving.await.unwrap();
+}
+
+#[test]
+fn a_session_runs_what_admission_settled_on() {
+    let options = json!({"container": "side", "stdout": true, "command": ["ls", "-l /"]});
+    assert_eq!(
+        super::admitted_query("container=main&command=sh&stdin=true&timeout=5", &options),
+        "timeout=5&container=side&stdout=true&command=ls&command=-l+%2F"
+    );
 }

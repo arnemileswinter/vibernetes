@@ -93,14 +93,6 @@ meets that is not as in a kubeadm cluster:
   `numa-allocation-strategy` and `numa-score-weights`, and resource managers
   for pod-level resources (the pod resources API leaves a pod's own `cpu_ids`
   and `memory` empty).
-- Dual-stack: a cluster has one Service range and one pod range, of one
-  address family. A Service with `ipFamilyPolicy: RequireDualStack` is refused.
-- API Priority and Fairness: FlowSchemas and PriorityLevelConfigurations are
-  stored and validated, and nothing enforces them. Load is bounded by
-  `--max-requests-inflight` and `--max-mutating-requests-inflight` alone.
-- `hostUsers: false` is accepted and the node does not apply it: the pod runs
-  in the host's user namespace. Pod Security still relaxes its checks for such
-  a pod as upstream does.
 - cgroup v2 with the `cpu`, `memory` and `pids` controllers and the systemd
   cgroup driver are required: on another setup the node does not start.
 - Scheduler: without `--scheduler-config` one profile, `default-scheduler`,

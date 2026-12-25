@@ -9,7 +9,7 @@ use v8s_api::time::Time;
 
 use crate::framework::{Cycle, FitError};
 use crate::model::{NodeInfo, Pod, PodInfo, Snapshot};
-use crate::plugins::{Plugin, Rejection};
+use crate::plugins::{Plugin, Rejection, deferred_pod_scheduling};
 
 pub const NOT_ELIGIBLE_NEVER: &str = "not eligible due to preemptionPolicy=Never.";
 pub const NOT_ELIGIBLE_TERMINATING: &str =
@@ -181,6 +181,9 @@ fn dry_run(
         .collect();
     if potential.is_empty() {
         return Err(no_victims(cycle));
+    }
+    if cycle.pod.resize.is_some() {
+        deferred_pod_scheduling::wants_only_room(cycle.pod, node)?;
     }
     let mut cycle = cycle.clone();
     let mut node = node.clone();

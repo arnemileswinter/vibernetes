@@ -853,6 +853,46 @@ async fn a_resize_the_node_put_off_makes_room_and_is_handed_back() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_resize_beyond_the_node_evicts_nobody() {
+    let cluster = Cluster::start();
+    cluster.node("n1", "2").await;
+    for (name, priority) in [("low", 1), ("growing", 1000)] {
+        let spec = with(cpu("1"), json!({"priority": priority}));
+        cluster.pod(name, spec).await;
+        cluster.bound(name).await;
+    }
+    cluster
+        .patch(
+            "growing",
+            json!({
+                "spec": cpu("3"),
+                "status": {
+                    "conditions": [
+                        {"type": "PodResizePending", "status": "True", "reason": "Deferred"},
+                    ],
+                    "containerStatuses": [{"name": "c", "allocatedResources": {"cpu": "1"}}],
+                },
+            }),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+
+    assert_eq!(cluster.node_of("low").await, "n1");
+    let evaluated = cluster
+        .condition("growing", "SchedulerEvaluationCompleted")
+        .await;
+    assert!(evaluated.is_none());
+    let events = cluster.events().await;
+    assert!(events.iter().any(|(_, reason, name, note, _)| {
+        reason == "FailedScheduling"
+            && name == "growing"
+            && note
+                == "0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are \
+                    available: 1 Preemption is not helpful for pod resize."
+    }));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pod_that_never_preempts_stays_pending() {
     let cluster = Cluster::start();
     cluster.node("n1", "2").await;

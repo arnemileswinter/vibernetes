@@ -8,7 +8,13 @@ use crate::support::{full_pod, node, object, pod, requests, snapshot, with_pods}
 
 /// A pod on node `n` that has one CPU and wants `cpu`, which the node has put off.
 fn growing(name: &str, priority: i32, cpu: &str) -> Pod {
+    growing_on(name, priority, cpu, json!({}))
+}
+
+/// As [`growing`], on nodes with the labels of `selector` only.
+fn growing_on(name: &str, priority: i32, cpu: &str, selector: Value) -> Pod {
     let mut spec = requests(json!({"cpu": cpu}));
+    spec["nodeSelector"] = selector;
     spec["nodeName"] = "n".into();
     spec["priority"] = priority.into();
     let status = json!({
@@ -117,6 +123,36 @@ fn nobody_is_evicted_in_vain() {
     assert_eq!(
         outcome.message(),
         "preemption: 0/1 nodes are available: 1 No preemption victims found for pod resize."
+    );
+}
+
+#[test]
+fn nobody_is_evicted_where_the_node_would_still_refuse() {
+    let two = settled("two", 0, "2", json!({}));
+    let taint = |effect: &str| json!({"taints": [{"key": "k", "effect": effect}]});
+    let refused = |pod: &Pod, spec: Value| {
+        let cluster = snapshot(vec![machine(spec, &[pod, &two])]);
+        let (_, outcome) = attempt(pod, &cluster).unwrap();
+        match outcome {
+            Outcome::Preempt(_) => None,
+            other => Some(other.message()),
+        }
+    };
+    let pod = growing("p", 10, "3");
+    assert_eq!(
+        refused(&pod, taint("NoExecute")).as_deref(),
+        Some("preemption: 0/1 nodes are available: 1 node(s) had untolerated taint(s).")
+    );
+    // The pod may stay on a node that takes no new ones.
+    assert_eq!(refused(&pod, taint("NoSchedule")), None);
+
+    let moved = growing_on("p", 10, "3", json!({"zone": "gone"}));
+    assert_eq!(
+        refused(&moved, json!({})).as_deref(),
+        Some(
+            "preemption: 0/1 nodes are available: 1 node(s) didn't match Pod's node \
+             affinity/selector."
+        )
     );
 }
 

@@ -10,6 +10,7 @@
 mod decode;
 mod encode;
 mod stream;
+mod weigh;
 mod wire;
 
 use serde_json::Value;
@@ -19,6 +20,7 @@ use crate::schema::Tables;
 pub use decode::decode_message;
 pub use encode::encode_message;
 pub use stream::{ListBody, ListEncoder, read_frame, watch_frame};
+pub use weigh::weight;
 
 use wire::{LEN, Reader};
 
@@ -209,6 +211,6 @@ pub fn encode(object: &Value, schema: crate::schema::Schema<'_>) -> Result<Encod
 /// The body is malformed, names no kind in `tables`, or holds a value that
 /// has no JSON form.
 pub fn decode(body: &[u8], tables: &Tables) -> Result<Value, DecodeError> {
-    let elements = std::cell::Cell::new(decode::element_budget(body.len()));
-    decode::body(body, tables, decode::Bounds::new(&elements))
+    let budget = decode::Budget::of(body.len());
+    decode::body(body, tables, decode::Bounds::new(&budget))
 }

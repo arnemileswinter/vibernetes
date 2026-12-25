@@ -18,4 +18,5 @@ pub mod status;
 pub mod time;
 pub mod timezone;
 pub mod value;
+pub mod weight;
 pub mod zpages;

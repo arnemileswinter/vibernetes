@@ -11,6 +11,7 @@ use v8s_api::proto::{
     self, DecodeError, EncodeError, Envelope, ListEncoder, read_frame, watch_frame,
 };
 use v8s_api::schema::{OwnedSchema, Schema, Tables};
+use v8s_api::weight;
 
 const TESTDATA: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -660,6 +661,22 @@ fn a_packed_list_cannot_outgrow_its_input() {
         .as_array()
         .unwrap();
     assert_eq!(read.len(), 200_000);
+}
+
+#[test]
+fn a_body_weighs_at_least_what_its_json_does() {
+    for fixture in fixtures() {
+        let (name, json) = (&fixture.name, fixture.json.to_string());
+        let (weight, json) = (proto::weight(&fixture.pb), weight::of_json(json.as_bytes()));
+        assert!(weight >= json, "{name}: {weight} bytes for {json}");
+    }
+
+    // An element takes two bytes on the wire and a map as a value.
+    let volumes = field(2, &field(1, &[]).repeat(10_000));
+    assert!(proto::weight(&volumes) > 10_000 * 632);
+    // A packed list looks like a text and takes a value for each of its bytes.
+    assert!(proto::weight(&field(2, &field(14, &field(4, &[97; 60_000])))) > 60_000 * 32);
+    assert!(proto::weight(&[0xff; 100]) < 10_000);
 }
 
 #[test]

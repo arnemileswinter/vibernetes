@@ -11,6 +11,7 @@ use serde_json::{Map, Number, Value};
 use crate::gofmt::{FloatStyle, float, quote};
 use crate::status::field::Reported;
 use crate::value::{MAX_DEPTH, MAX_REQUEST_BODY, height};
+use crate::weight::Weight;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum YamlError {
@@ -87,6 +88,42 @@ pub fn documents(text: &[u8]) -> Result<impl Iterator<Item = Result<Document>>> 
         ended = !matches!(next, Some(Ok(_)));
         next
     }))
+}
+
+/// The bytes the first document of `text` takes as a value, as
+/// [`of_json`](crate::weight::of_json) tells them.
+#[must_use]
+pub fn weight(text: &[u8]) -> usize {
+    let mut weight = Weight::new();
+    let Ok(text) = std::str::from_utf8(text) else {
+        return weight.bytes;
+    };
+    for event in Parser::new_from_str(text) {
+        let Ok((event, _)) = event else { break };
+        match event {
+            Event::Alias(anchor) => {
+                weight.node();
+                weight.repeat(anchor);
+            }
+            Event::Scalar(text, _, anchor, _) => {
+                weight.node();
+                let start = weight.bytes;
+                weight.text(text.len());
+                weight.anchor(anchor, start);
+            }
+            Event::SequenceStart(anchor, _) | Event::MappingStart(anchor, _) => {
+                weight.node();
+                if !weight.open(matches!(event, Event::MappingStart(..))) {
+                    break;
+                }
+                weight.name_open(anchor);
+            }
+            Event::SequenceEnd | Event::MappingEnd => weight.close(),
+            Event::DocumentEnd => break,
+            _ => {}
+        }
+    }
+    weight.bytes
 }
 
 fn first(text: &[u8]) -> Result<Document> {

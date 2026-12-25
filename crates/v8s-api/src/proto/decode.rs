@@ -26,32 +26,45 @@ use crate::time::{MicroTime, Time};
 /// The message is malformed or holds a value that has no JSON form.
 pub fn decode_message(message: &[u8], schema: Schema<'_>) -> Result<Value, DecodeError> {
     let mut object = Map::new();
-    let elements = Cell::new(element_budget(message.len()));
-    struct_message(message, schema, &mut object, Bounds::new(&elements))?;
+    let budget = Budget::of(message.len());
+    struct_message(message, schema, &mut object, Bounds::new(&budget))?;
     Ok(Value::Object(object))
 }
 
-/// Elements the lists and maps of an input of `len` bytes may hold together: what the
-/// same number of bytes of JSON could spell, and room for a small message that is one
-/// packed list. A value takes many times the room of the byte it can be written in,
-/// so without a bound a packed list grows about thirtyfold when read.
-pub(super) fn element_budget(len: usize) -> usize {
-    len / 2 + SPARE_ELEMENTS
+/// The elements the lists and maps of one input may still hold together. A value takes
+/// many times the room of the byte it can be written in, so without a bound a packed list
+/// grows about thirtyfold when read.
+pub(super) struct Budget {
+    elements: Cell<usize>,
+    /// Those of packed lists.
+    packed: Cell<usize>,
 }
 
-const SPARE_ELEMENTS: usize = 1 << 16;
+/// The elements packed lists may have together: no type of the API has long ones.
+pub(super) const MAX_PACKED: usize = 1 << 16;
+
+impl Budget {
+    /// For an input of `len` bytes: what the same number of bytes of JSON could spell, and
+    /// room for a small message that is one packed list.
+    pub(super) fn of(len: usize) -> Self {
+        Self {
+            elements: Cell::new(len / 2 + MAX_PACKED),
+            packed: Cell::new(MAX_PACKED),
+        }
+    }
+}
 
 /// How deep a message is nested, and how many more elements the lists and maps of the
 /// input may hold.
 #[derive(Clone, Copy)]
 pub(super) struct Bounds<'b> {
     level: usize,
-    elements: &'b Cell<usize>,
+    budget: &'b Budget,
 }
 
 impl<'b> Bounds<'b> {
-    pub(super) fn new(elements: &'b Cell<usize>) -> Self {
-        Self { level: 0, elements }
+    pub(super) fn new(budget: &'b Budget) -> Self {
+        Self { level: 0, budget }
     }
 
     fn deeper(self) -> Self {
@@ -63,10 +76,20 @@ impl<'b> Bounds<'b> {
 
     /// Takes one element from what is left.
     fn element(self) -> Result<(), DecodeError> {
-        let left = self.elements.get().checked_sub(1);
-        self.elements.set(left.ok_or(DecodeError::Elements)?);
-        Ok(())
+        take(&self.budget.elements)
     }
+
+    /// Takes one element of a packed list.
+    fn packed(self) -> Result<(), DecodeError> {
+        take(&self.budget.packed)?;
+        self.element()
+    }
+}
+
+fn take(left: &Cell<usize>) -> Result<(), DecodeError> {
+    let rest = left.get().checked_sub(1);
+    left.set(rest.ok_or(DecodeError::Elements)?);
+    Ok(())
 }
 
 pub(super) fn body(body: &[u8], tables: &Tables, depth: Bounds<'_>) -> Result<Value, DecodeError> {
@@ -361,7 +384,7 @@ fn repeated(
         Some(scalar) if wire_type == LEN => {
             let mut packed = Reader::new(reader.bytes()?);
             while !packed.is_empty() {
-                depth.element()?;
+                depth.packed()?;
                 items.push(value(&mut packed, scalar, field, element, ty, depth)?);
             }
         }

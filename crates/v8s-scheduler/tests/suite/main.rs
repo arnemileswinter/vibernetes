@@ -14,6 +14,7 @@ mod end_to_end;
 mod fit_error;
 mod inter_pod_affinity;
 mod node_affinity;
+mod node_declared_features;
 mod node_ports;
 mod node_resources;
 mod node_volume_limits;

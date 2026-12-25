@@ -10,8 +10,9 @@ use crate::model::{NodeInfo, Pod, PodInfo, Snapshot};
 use crate::plugins::volume_binding::{PodClaims, PodVolumes};
 use crate::plugins::{
     Plugin, Rejection, dynamic_resources, image_locality, inter_pod_affinity, node_affinity,
-    node_name, node_ports, node_resources, node_unschedulable, node_volume_limits,
-    taint_toleration, topology_spread, volume_binding, volume_restrictions, volume_zone,
+    node_declared_features, node_name, node_ports, node_resources, node_unschedulable,
+    node_volume_limits, taint_toleration, topology_spread, volume_binding, volume_restrictions,
+    volume_zone,
 };
 
 pub const NO_NODES_AVAILABLE: &str = "no nodes available to schedule pods";
@@ -83,11 +84,10 @@ impl<'a> Cycle<'a> {
         volume_zone::filter(&self.zones, node)?;
         self.spread.filter(pod, node)?;
         self.affinity.filter(&pod.info, node, self.snapshot)?;
-        // Last: allocating devices is the costliest check.
-        match &self.devices {
-            Some(devices) => devices.filter(node),
-            None => Ok(()),
+        if let Some(devices) = &self.devices {
+            devices.filter(node)?;
         }
+        node_declared_features::filter(pod, node)
     }
 
     /// The pod's resource claims, if it has any.

@@ -10,6 +10,7 @@ use v8s_api::selector::labels::{LabelSelector, Selector, SelectorError};
 use v8s_api::time::Time;
 
 use crate::dra::extra_resources::PodShape;
+use crate::plugins::node_declared_features;
 use crate::resources::{PODS, PodRequests, Resources, pod_requests};
 use crate::view;
 use crate::volumes::Volumes;
@@ -596,6 +597,8 @@ pub struct Pod {
     /// What the node resources that devices take depend on; `None` for a pod that
     /// neither uses devices nor has such resources in its status.
     pub extra_resources: Option<Arc<PodShape>>,
+    /// The features a node must declare to run the pod.
+    pub required_features: Vec<&'static str>,
     pub scheduled_condition: Option<(Box<str>, Box<str>, Box<str>)>,
 }
 
@@ -734,6 +737,7 @@ impl Pod {
             .then(|| Arc::new(PodShape::of(pod))),
             device_requests,
             resource_claims,
+            required_features: node_declared_features::required(spec),
             scheduled_condition,
         })
     }

@@ -56,6 +56,35 @@ pub struct PodSpec {
     pub volumes: Vec<Volume>,
     #[serde(deserialize_with = "nullable")]
     pub resource_claims: Vec<PodResourceClaim>,
+    #[serde(deserialize_with = "nullable")]
+    pub ephemeral_containers: Vec<Container>,
+    #[serde(deserialize_with = "nullable")]
+    pub host_network: bool,
+    pub host_users: Option<bool>,
+    pub pod_network: Option<String>,
+    pub security_context: Option<SecurityContext>,
+}
+
+/// What the security contexts of a pod and of a container have in common, and the
+/// cgroup options that only a container has.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SecurityContext {
+    pub seccomp_profile: Option<SeccompProfile>,
+    pub cgroup_options: Option<CgroupOptions>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SeccompProfile {
+    #[serde(rename = "type", deserialize_with = "nullable")]
+    pub kind: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CgroupOptions {
+    pub mount_mode: Option<IgnoredAny>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -87,6 +116,26 @@ pub struct Container {
     #[serde(deserialize_with = "nullable")]
     pub resources: ResourceRequirements,
     pub restart_policy: Option<String>,
+    #[serde(deserialize_with = "nullable")]
+    pub restart_policy_rules: Vec<RestartRule>,
+    pub host_cgroup_namespace: Option<IgnoredAny>,
+    pub security_context: Option<SecurityContext>,
+    #[serde(deserialize_with = "nullable")]
+    pub volume_mounts: Vec<VolumeMount>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct RestartRule {
+    #[serde(deserialize_with = "nullable")]
+    pub action: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VolumeMount {
+    #[serde(deserialize_with = "nullable")]
+    pub bind_mount_options: Vec<IgnoredAny>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -275,6 +324,27 @@ pub struct Volume {
     pub aws_elastic_block_store: Option<AwsDisk>,
     pub iscsi: Option<IscsiDisk>,
     pub rbd: Option<RbdDisk>,
+    pub projected: Option<Projected>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Projected {
+    #[serde(deserialize_with = "nullable")]
+    pub sources: Vec<ProjectedSource>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProjectedSource {
+    pub pod_certificate: Option<PodCertificate>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PodCertificate {
+    #[serde(deserialize_with = "nullable")]
+    pub key_type: String,
 }
 
 #[derive(Debug, Default, Deserialize)]

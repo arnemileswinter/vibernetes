@@ -12,6 +12,7 @@ use v8s_api::time::Time;
 use crate::framework::resource::POD_CERTIFICATE_REQUESTS;
 use crate::framework::{Clock, Context, Informer, Informers, Shutdown};
 
+const COMPONENT: &str = "podcertificaterequest-cleaner-controller";
 const POLLING_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const LIFETIME_SECONDS: i64 = 15 * 60;
 
@@ -76,6 +77,7 @@ impl PodCertificateRequestCleaner {
             () = self.informers.wait_synced() => {}
             _ = shutdown.wait_for(|stop| *stop) => return,
         }
+        self.informers.begin(COMPONENT);
         loop {
             self.sweep().await;
             tokio::select! {

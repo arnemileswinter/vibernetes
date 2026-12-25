@@ -30,6 +30,7 @@ use crate::serviceaccount_token::{
     NAME_ANNOTATION, SECRET_FIELD_SELECTOR, SECRET_TYPE, SECRETS, UID_ANNOTATION,
 };
 
+const COMPONENT: &str = "legacy-serviceaccount-token-cleaner-controller";
 const SYNC_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const DAY_SECONDS: i64 = 24 * 60 * 60;
 /// How long a token is left unused before it is marked invalid, and how long it is left
@@ -307,6 +308,7 @@ impl LegacyServiceAccountTokenCleaner {
             () = self.informers.wait_synced() => {}
             _ = shutdown.wait_for(|stop| *stop) => return,
         }
+        self.informers.begin(COMPONENT);
         loop {
             if let Err(error) = self.sweep().await {
                 tracing::warn!(%error, "unable to look for unused service account tokens");

@@ -120,7 +120,7 @@ pub struct Settings {
 
 /// The controllers under the names kube-controller-manager's health checks have, with the
 /// control loops that are each of them here.
-pub const CONTROLLERS: [(&str, &[&str]); 40] = [
+pub const CONTROLLERS: [(&str, &[&str]); 43] = [
     (
         "serviceaccount-token-controller",
         &["serviceaccount-token-controller"],
@@ -172,6 +172,11 @@ pub const CONTROLLERS: [(&str, &[&str]); 40] = [
         "certificatesigningrequest-cleaner-controller",
         &["certificatesigningrequest-cleaner-controller"],
     ),
+    (
+        "podcertificaterequest-cleaner-controller",
+        &["podcertificaterequest-cleaner-controller"],
+    ),
+    ("ttl-controller", &["node-ttl"]),
     ("token-cleaner-controller", &["bootstrap-token-cleaner"]),
     ("node-ipam-controller", &["nodeipam"]),
     ("node-lifecycle-controller", &["node-lifecycle-controller"]),
@@ -210,6 +215,10 @@ pub const CONTROLLERS: [(&str, &[&str]); 40] = [
     (
         "resourceclaim-controller",
         &["resourceclaim", "resourceclaim-claims"],
+    ),
+    (
+        "legacy-serviceaccount-token-cleaner-controller",
+        &["legacy-serviceaccount-token-cleaner-controller"],
     ),
     (
         "validatingadmissionpolicy-status-controller",

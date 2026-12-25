@@ -1460,17 +1460,28 @@ impl Dialer for NoNetwork {
     }
 }
 
-#[test]
-fn the_standard_chain_runs_in_upstream_order() {
-    let chain = Chain::standard(Dependencies {
+fn standard(selection: PluginSelection) -> Result<Chain, ConfigurationError> {
+    Chain::standard(Dependencies {
         authorizer: authorizer(|_, _| true),
         quota: Arc::new(resource_quota::tests::Counting),
         dialer: Arc::new(NoNetwork),
         configuration: AdmissionConfiguration::default(),
-        allow_service_external_ips: false,
         default_tolerations: DefaultTolerationSeconds::default(),
+        selection,
     })
-    .unwrap();
+}
+
+fn selection(enable: &[&str], disable: &[&str]) -> PluginSelection {
+    let owned = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+    PluginSelection {
+        enable: owned(enable),
+        disable: owned(disable),
+    }
+}
+
+#[test]
+fn the_standard_chain_runs_in_upstream_order() {
+    let chain = standard(PluginSelection::default()).unwrap();
     assert_eq!(
         chain.names().collect::<Vec<_>>(),
         [
@@ -1502,6 +1513,50 @@ fn the_standard_chain_runs_in_upstream_order() {
             "ValidatingAdmissionWebhook",
             "ResourceQuota",
         ]
+    );
+}
+
+#[test]
+fn plugins_are_enabled_and_disabled_by_name() {
+    let names = |selection| -> Vec<&'static str> { standard(selection).unwrap().names().collect() };
+    let default = names(PluginSelection::default());
+
+    let chosen = names(selection(
+        &["AlwaysDeny", "AlwaysAdmit", "PodSecurity"],
+        &["DenyServiceExternalIPs", "PodGroupProtection"],
+    ));
+    let mut expected = default.clone();
+    expected.retain(|name| *name != "DenyServiceExternalIPs");
+    expected.push("AlwaysDeny");
+    assert_eq!(chosen, expected);
+
+    let refused = |selection| standard(selection).err().unwrap().to_string();
+    assert_eq!(
+        refused(selection(&["Foo"], &[])),
+        "enable-admission-plugins plugin \"Foo\" is unknown"
+    );
+    assert_eq!(
+        refused(selection(&[], &["podsecurity"])),
+        "disable-admission-plugins plugin \"podsecurity\" is unknown"
+    );
+    assert_eq!(
+        refused(selection(&["Priority"], &["Priority"])),
+        "[Priority] in enable-admission-plugins and disable-admission-plugins overlapped"
+    );
+}
+
+#[tokio::test]
+async fn always_deny_refuses_every_write() {
+    let f = Fixture::new(vec![Step::sync(AlwaysDeny)]).await;
+    let refused = f
+        .create(&PODS, Some("default"), pod("p"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 403);
+    assert!(
+        refused
+            .message
+            .ends_with("admission control is denying all modifications")
     );
 }
 

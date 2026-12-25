@@ -5,6 +5,7 @@
 //! calls both for every create, update and delete; handlers call them for connect
 //! requests. One plugin lives in one file named after it.
 
+mod always_deny;
 mod certificate_approval;
 mod certificate_signing;
 mod certificate_subject_restriction;
@@ -36,6 +37,7 @@ mod priority;
 mod resource_quota;
 mod runtime_class;
 mod service_account;
+mod standard;
 mod storage_object_in_use_protection;
 mod taint_nodes_by_condition;
 #[cfg(test)]
@@ -52,9 +54,7 @@ mod webhook_tests;
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 
-use tracing::warn;
 use v8s_api::client::DeleteOptions;
 use v8s_api::ident::{
     GroupResource, GroupVersionKind, GroupVersionResource, ResourceRef, ResourceScope,
@@ -64,6 +64,7 @@ use v8s_api::schema::{prune, prune_metadata};
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
+pub use self::always_deny::AlwaysDeny;
 pub use self::certificate_approval::CertificateApproval;
 pub use self::certificate_signing::CertificateSigning;
 pub use self::certificate_subject_restriction::CertificateSubjectRestriction;
@@ -91,6 +92,7 @@ pub use self::priority::Priority;
 pub use self::resource_quota::{Charge, QuotaEvaluator, ResourceList, ResourceQuota};
 pub use self::runtime_class::RuntimeClass;
 pub use self::service_account::ServiceAccount;
+pub use self::standard::{Dependencies, PluginSelection};
 pub use self::storage_object_in_use_protection::StorageObjectInUseProtection;
 pub use self::taint_nodes_by_condition::TaintNodesByCondition;
 pub use self::type_checking::{ExpressionWarning, check_types};
@@ -458,19 +460,6 @@ impl Step {
     }
 }
 
-/// What the built-in plugins need from the rest of the server.
-pub struct Dependencies {
-    pub authorizer: Arc<dyn Authorizer>,
-    pub quota: Arc<dyn QuotaEvaluator>,
-    /// Connects to admission webhooks.
-    pub dialer: Arc<dyn Dialer>,
-    /// What the operator set for single plugins.
-    pub configuration: AdmissionConfiguration,
-    /// Whether Services may gain `spec.externalIPs`.
-    pub allow_service_external_ips: bool,
-    pub default_tolerations: DefaultTolerationSeconds,
-}
-
 pub struct Chain {
     steps: Vec<Step>,
 }
@@ -479,70 +468,6 @@ impl Chain {
     #[must_use]
     pub fn new(steps: Vec<Step>) -> Self {
         Self { steps }
-    }
-
-    /// The built-in plugins in the order upstream runs them. The mutating phase and
-    /// the validating phase both walk this order.
-    ///
-    /// # Errors
-    /// When a plugin cannot be made from what the configuration holds for it.
-    pub fn standard(dependencies: Dependencies) -> Result<Self, ConfigurationError> {
-        let Dependencies {
-            authorizer,
-            quota,
-            dialer,
-            mut configuration,
-            allow_service_external_ips,
-            default_tolerations,
-        } = dependencies;
-        let pod_security = configuration
-            .take("PodSecurity", PodSecurityConfiguration::from_value)?
-            .unwrap_or_default();
-        for plugin in configuration.remaining() {
-            warn!(
-                plugin,
-                "the configuration of this admission plugin has no effect"
-            );
-        }
-        let webhooks = Arc::new(webhook_client::Client::new(dialer));
-        let mut steps = vec![
-            Step::sync(NamespaceLifecycle),
-            Step::sync(LimitRanger),
-            Step::sync(ServiceAccount),
-            Step::sync(NodeRestriction::new(Arc::clone(&authorizer))),
-            Step::sync(TaintNodesByCondition),
-            Step::sync(PodSecurity::new(pod_security)),
-            Step::sync(Priority),
-            Step::sync(default_tolerations),
-            Step::sync(DefaultStorageClass),
-            Step::sync(StorageObjectInUseProtection),
-            Step::sync(OwnerReferencesPermissionEnforcement::new(Arc::clone(
-                &authorizer,
-            ))),
-            Step::sync(PersistentVolumeClaimResize),
-            Step::sync(RuntimeClass),
-            Step::sync(CertificateApproval::new(Arc::clone(&authorizer))),
-            Step::sync(CertificateSigning::new(Arc::clone(&authorizer))),
-            Step::sync(ClusterTrustBundleAttest::new(Arc::clone(&authorizer))),
-            Step::sync(CertificateSubjectRestriction),
-            Step::sync(DefaultIngressClass),
-            Step::sync(DenyServiceExternalIPs),
-            Step::sync(PodTopologyLabels),
-            Step::sync(NodeDeclaredFeatureValidator),
-            Step::sync(PodResizeValidator),
-            Step::asynchronous(MutatingAdmissionPolicy::new(Arc::clone(&authorizer))),
-            Step::asynchronous(MutatingAdmissionWebhook::new(
-                Arc::clone(&webhooks),
-                Arc::clone(&authorizer),
-            )),
-            Step::asynchronous(ValidatingAdmissionPolicy::new(Arc::clone(&authorizer))),
-            Step::asynchronous(ValidatingAdmissionWebhook::new(webhooks, authorizer)),
-            Step::asynchronous(ResourceQuota::new(quota)),
-        ];
-        if allow_service_external_ips {
-            steps.retain(|step| step.name() != DenyServiceExternalIPs.name());
-        }
-        Ok(Self::new(steps))
     }
 
     /// The names of the plugins in the order they run.

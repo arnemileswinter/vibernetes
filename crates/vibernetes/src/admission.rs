@@ -12,19 +12,19 @@ use v8s_api::time::Time;
 use v8s_api::value::{Value, to_canonical_bytes};
 use v8s_apiserver::admission::{
     AdmissionConfiguration, BoxFuture, Chain, Charge, ConfigurationError, Connection,
-    DefaultTolerationSeconds, Dependencies, Dialer, Operation, QuotaEvaluator, ResourceList,
-    Target,
+    DefaultTolerationSeconds, Dependencies, Dialer, Operation, PluginSelection, QuotaEvaluator,
+    ResourceList, Target,
 };
 use v8s_apiserver::egress::{EndpointResolver, ServiceResolver};
 use v8s_apiserver::registry::{ListOptions, Registry};
 use v8s_controllers::resourcequota::evaluator::{ClaimLookup, Evaluator, LookupError, Quota};
 
 /// The chain of built-in plugins for `registry`, with what the `AdmissionConfiguration`
-/// file at `configuration` sets for them.
+/// file at `configuration` sets for them and as `selection` chooses among them.
 pub fn chain(
     registry: &Registry,
     configuration: Option<&Path>,
-    allow_service_external_ips: bool,
+    selection: PluginSelection,
     default_tolerations: DefaultTolerationSeconds,
 ) -> Result<Chain, ConfigurationError> {
     let configuration = configuration
@@ -36,8 +36,8 @@ pub fn chain(
         quota: Arc::new(Quotas(Arc::new(Stored(registry.clone())))),
         dialer: Arc::new(Endpoints(EndpointResolver::new(Arc::new(registry.clone())))),
         configuration,
-        allow_service_external_ips,
         default_tolerations,
+        selection,
     })
 }
 

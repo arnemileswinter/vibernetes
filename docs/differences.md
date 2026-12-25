@@ -77,8 +77,10 @@ meets that is not as in a kubeadm cluster:
   Custom, object and external metrics are read from `custom.metrics.k8s.io`
   and `external.metrics.k8s.io` when an extension API server is registered for
   them; none is shipped.
-- The admission plugin `PodGroupProtection` is absent from the chain. Upstream
-  it acts only with the feature gate `GenericWorkload`, which is off.
+- The admission plugins `PodGroupProtection` and
+  `AuthorizationConditionsEnforcer` can be named and do nothing. Upstream they
+  act only with the feature gates `GenericWorkload` and
+  `ConditionalAuthorization`, which are off.
 - CEL (admission policies, CRD validation rules) is checked for unknown names,
   functions and fields when the expression is stored. Types of values are
   checked when it runs, not before: an expression upstream rejects as ill-typed
@@ -118,16 +120,22 @@ meets that is not as in a kubeadm cluster:
 
 ## Admission
 
-The chain is fixed, in this order: NamespaceLifecycle, LimitRanger,
+The default chain is, in this order: NamespaceLifecycle, LimitRanger,
 ServiceAccount, NodeRestriction, TaintNodesByCondition, PodSecurity, Priority,
 DefaultTolerationSeconds, DefaultStorageClass, StorageObjectInUseProtection,
 OwnerReferencesPermissionEnforcement, PersistentVolumeClaimResize,
 RuntimeClass, CertificateApproval, CertificateSigning,
 ClusterTrustBundleAttest, CertificateSubjectRestriction, DefaultIngressClass,
-DenyServiceExternalIPs (unless `--allow-service-external-ips`),
+DenyServiceExternalIPs,
 PodTopologyLabels, NodeDeclaredFeatureValidator, PodResizeValidator,
 MutatingAdmissionPolicy, MutatingAdmissionWebhook, ValidatingAdmissionPolicy,
 ValidatingAdmissionWebhook, ResourceQuota.
+
+`--enable-admission-plugins` and `--disable-admission-plugins` change it as for
+kube-apiserver. NodeRestriction, OwnerReferencesPermissionEnforcement and
+DenyServiceExternalIPs run here by default, upstream only when enabled.
+Disabling a plugin that protects the cluster is a warning in the log at every
+start. `--allow-service-external-ips` disables DenyServiceExternalIPs.
 
 An `AdmissionConfiguration` file is read strictly for every plugin: an unknown
 or repeated field stops the server.
@@ -201,7 +209,6 @@ Upstream's own configuration files are read by `--authentication-config` and
 `--image-credential-provider-config`. In particular there is no equivalent of:
 
 - `--feature-gates`, `--runtime-config`
-- `--enable-admission-plugins`, `--disable-admission-plugins`
 - `--audit-webhook-*`, `--audit-log-mode`, `--audit-log-format` and the audit
   batching and truncation flags (the policy, path and rotation flags exist)
 - `--etcd-servers` and every other etcd flag

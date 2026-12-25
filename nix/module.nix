@@ -515,6 +515,19 @@ in
       '';
     };
 
+    enableAdmissionPlugins = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "AlwaysPullImages" ];
+      description = "Admission plugins a server runs besides the default ones.";
+    };
+
+    disableAdmissionPlugins = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Default admission plugins a server does not run.";
+    };
+
     wireguardPort = lib.mkOption {
       type = lib.types.port;
       default = 51820;
@@ -1066,6 +1079,8 @@ in
             ++ lib.optional cfg.disableAgent "--disable-agent"
             ++ lib.optional cfg.disableCoredns "--disable-coredns"
             ++ flag "admission-control-config-file" cfg.admissionControlConfigFile
+            ++ map (plugin: "--enable-admission-plugins=${plugin}") cfg.enableAdmissionPlugins
+            ++ map (plugin: "--disable-admission-plugins=${plugin}") cfg.disableAdmissionPlugins
             ++ (
               if cfg.snapshots.enable then
                 flag "snapshot-schedule" cfg.snapshots.schedule

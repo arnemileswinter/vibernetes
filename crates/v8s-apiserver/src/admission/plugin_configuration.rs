@@ -28,6 +28,10 @@ pub enum ConfigurationError {
     Invalid { path: PathBuf, reason: String },
     #[error("admission plugin {plugin:?}: {reason}")]
     Plugin { plugin: String, reason: String },
+    #[error("{flag}-admission-plugins plugin {plugin:?} is unknown")]
+    UnknownPlugin { flag: &'static str, plugin: String },
+    #[error("[{0}] in enable-admission-plugins and disable-admission-plugins overlapped")]
+    Overlap(String),
 }
 
 #[derive(Debug)]

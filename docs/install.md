@@ -94,6 +94,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `clusterPort` | server | `--cluster-port`, default 6444 |
 | `disableCoredns`, `corednsImage` | server | `--disable-coredns`, `--coredns-image` |
 | `admissionControlConfigFile` | server | `--admission-control-config-file` |
+| `enableAdmissionPlugins`, `disableAdmissionPlugins` | server | `--enable-admission-plugins`, `--disable-admission-plugins` (lists) |
 | `nodePortRange` | both | `--service-node-port-range` on a server; firewall |
 | `openFirewall`, `controlPlanePeers`, `podHostPorts` | both | firewall, below |
 | `resolvConf` | both | `--resolv-conf`; default: the first of `/etc/resolv.conf` and `/run/systemd/resolve/resolv.conf` that names no resolver on the machine itself; none found is a warning in the log and in the node's Ready condition, and no public resolver is put in its place |
@@ -308,6 +309,7 @@ turns its options into flags, which therefore count instead of a file named in
 | `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |
 | `--log-level` | `$V8S_LOG`, else `info` | `error`, `warn`, `info`, `debug` or `trace`; per target as `<target>=<level>`, parts separated by commas |
 | `--admission-control-config-file` | none | configuration of admission plugins, see [Admission plugins](#admission-plugins) |
+| `--enable-admission-plugins`, `--disable-admission-plugins` | none | plugins to add to or take from the default chain, by name and separated by commas; repeatable |
 | `--allow-service-external-ips` | off | let Services set `spec.externalIPs`; refused otherwise |
 | `--manifests-dir` | `<data-dir>/server/manifests` | directory of manifests the server applies, repeatable; see [Manifests](#manifests) |
 | `--disable-manifests` | off | apply no manifests |
@@ -374,6 +376,11 @@ jwt:
   [security.md](security.md#users-and-permissions-from-other-systems).
 
 ### Admission plugins
+
+[differences.md § Admission](differences.md#admission) lists the plugins that
+run by default. `--enable-admission-plugins` adds upstream's optional ones,
+`--disable-admission-plugins` takes plugins away. An unknown name, or one in
+both lists, stops the server.
 
 `--admission-control-config-file` names an `AdmissionConfiguration`, as for
 kube-apiserver. A plugin's configuration stands in it, or in a file named by

@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 use tracing::{info, warn};
 use v8s_api::time::Time;
-use v8s_apiserver::admission::DefaultTolerationSeconds;
+use v8s_apiserver::admission::{DefaultTolerationSeconds, PluginSelection};
 use v8s_apiserver::aggregator::Aggregator;
 use v8s_apiserver::aggregator::authentication::{self, AuthenticationInfo};
 use v8s_apiserver::authn::{
@@ -185,6 +185,10 @@ usage: vibernetes server [flags]
   --admission-control-config-file=<file>
                                     AdmissionConfiguration file: what admission plugins
                                     are told, such as PodSecurity its cluster defaults
+  --enable-admission-plugins=<name>[,<name>...]
+                                    admission plugins to run besides the default ones
+  --disable-admission-plugins=<name>[,<name>...]
+                                    default admission plugins not to run
   --allow-service-external-ips      let Services claim spec.externalIPs (default: refused)
   --default-not-ready-toleration-seconds=<n>
                                     how long a pod that does not say so itself stays
@@ -270,6 +274,7 @@ struct Options {
     anonymous_health_checks: bool,
     access: Access,
     admission_control_config_file: Option<PathBuf>,
+    admission_plugins: PluginSelection,
     allow_service_external_ips: bool,
     default_tolerations: DefaultTolerationSeconds,
     allow_pods_to_kubelet: bool,
@@ -336,6 +341,7 @@ impl Options {
             anonymous_health_checks: false,
             access: Access::default(),
             admission_control_config_file: None,
+            admission_plugins: PluginSelection::default(),
             allow_service_external_ips: false,
             default_tolerations: DefaultTolerationSeconds::default(),
             allow_pods_to_kubelet: false,
@@ -422,6 +428,12 @@ impl Options {
                 "admission-control-config-file" => {
                     options.admission_control_config_file = Some(flag.value()?.into());
                 }
+                "enable-admission-plugins" => {
+                    names(&flag.value()?, &mut options.admission_plugins.enable);
+                }
+                "disable-admission-plugins" => {
+                    names(&flag.value()?, &mut options.admission_plugins.disable);
+                }
                 "allow-service-external-ips" => {
                     options.allow_service_external_ips = flag.switch()?;
                 }
@@ -464,6 +476,14 @@ impl Options {
             }
             Ok(())
         })
+    }
+
+    fn admission_plugins(&self) -> PluginSelection {
+        let mut selection = self.admission_plugins.clone();
+        if self.allow_service_external_ips {
+            selection.disable.push("DenyServiceExternalIPs".to_owned());
+        }
+        selection
     }
 
     /// The address clients are told to reach the server at.
@@ -559,6 +579,12 @@ impl Options {
     fn cluster_cidrs(&self) -> Result<Vec<Cidr>, Error> {
         ranges(&self.cluster_cidrs, DEFAULT_CLUSTER_CIDR, "--cluster-cidr")
     }
+}
+
+/// Adds the names of a comma-separated list.
+fn names(list: &str, names: &mut Vec<String>) {
+    let given = list.split(',').map(str::trim).filter(|n| !n.is_empty());
+    names.extend(given.map(str::to_owned));
 }
 
 fn ranges(given: &[Cidr], default: &str, flag: &str) -> Result<Vec<Cidr>, Error> {
@@ -1070,7 +1096,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     registry.set_admission(Arc::new(admission::chain(
         &registry,
         options.admission_control_config_file.as_deref(),
-        options.allow_service_external_ips,
+        options.admission_plugins(),
         options.default_tolerations,
     )?));
 
@@ -1548,6 +1574,20 @@ mod tests {
             configured.unwrap().admission_control_config_file,
             Some("/etc/v8s/admission.yaml".into())
         );
+        assert_eq!(defaults.admission_plugins(), PluginSelection::default());
+        let chosen = parse(&[
+            "--enable-admission-plugins=AlwaysPullImages,EventRateLimit",
+            "--enable-admission-plugins=PodNodeSelector",
+            "--disable-admission-plugins=Priority",
+            "--allow-service-external-ips",
+        ])
+        .unwrap()
+        .admission_plugins();
+        assert_eq!(
+            chosen.enable,
+            ["AlwaysPullImages", "EventRateLimit", "PodNodeSelector"]
+        );
+        assert_eq!(chosen.disable, ["Priority", "DenyServiceExternalIPs"]);
         assert!(!defaults.anonymous_health_checks);
         let open = parse(&["--anonymous-health-checks"]).unwrap();
         assert!(open.anonymous_health_checks);

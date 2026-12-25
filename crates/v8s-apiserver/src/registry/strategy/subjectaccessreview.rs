@@ -191,7 +191,10 @@ pub(super) fn decide(authorizer: &dyn Authorizer, user: &UserInfo, object: &mut 
             path: "",
             namespace: text(resource, "/namespace"),
             api_group: text(resource, "/group"),
-            api_version: text(resource, "/version"),
+            api_version: match text(resource, "/version") {
+                "" => "*",
+                version => version,
+            },
             resource: text(resource, "/resource"),
             subresource: text(resource, "/subresource"),
             name: text(resource, "/name"),
@@ -459,6 +462,26 @@ mod tests {
                 ))
             });
             assert_eq!(status.get("evaluationError"), expected.as_ref());
+        }
+    }
+
+    #[test]
+    fn a_review_without_a_version_is_about_all_of_them() {
+        struct Version(&'static str);
+        impl Authorizer for Version {
+            fn authorize(&self, attributes: &Attributes<'_>) -> Authorization {
+                assert_eq!(attributes.api_version, self.0);
+                Authorization::no_opinion("")
+            }
+        }
+        for (resource, version) in [
+            (json!({}), "*"),
+            (json!({"version": ""}), "*"),
+            (json!({"version": "v1"}), "v1"),
+        ] {
+            let mut review = json!({"spec": {"resourceAttributes": resource}});
+            decide(&Version(version), &UserInfo::default(), &mut review);
+            assert_eq!(review["status"]["allowed"], false);
         }
     }
 }

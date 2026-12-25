@@ -98,6 +98,12 @@ enum Next {
     Wait(Duration),
 }
 
+/// How long stopping a pod with this grace may take: the runtime needs time of its own.
+fn time_to_kill(grace_seconds: i64) -> Duration {
+    let grace = u64::try_from(grace_seconds).unwrap_or(0);
+    Duration::from_secs(grace.saturating_add(grace / 2).max(10))
+}
+
 fn is_terminal(phase: Option<&str>) -> bool {
     matches!(phase, Some("Succeeded" | "Failed"))
 }
@@ -140,6 +146,8 @@ pub(crate) struct Worker<R> {
     /// Set when another part of the agent ordered the pod to terminate: the grace its
     /// containers get, and the message of its `DisruptionTarget` condition.
     kill_grace: Option<i64>,
+    /// When the containers should have stopped by, until an event told that they had not.
+    kill_deadline: Option<Instant>,
     disruption: Option<String>,
     delete_requested: bool,
     startup: Startup,
@@ -171,6 +179,7 @@ impl<R: Runtime> Worker<R> {
             published: None,
             failed: rejection.map(|r| (r.reason, format!("Pod was rejected: {}", r.message))),
             kill_grace: None,
+            kill_deadline: None,
             disruption: None,
             delete_requested: false,
             startup,
@@ -235,10 +244,22 @@ impl<R: Runtime> Worker<R> {
         let syncer = self.shared.syncer.clone();
         let kill = syncer.kill_pod(Some(pod), status, self.kill_grace);
         tokio::pin!(kill);
+        let overdue = tokio::time::sleep_until(self.kill_deadline.unwrap_or_else(Instant::now));
+        tokio::pin!(overdue);
         let grace = pod.metadata.deletion_grace_period_seconds;
         let mut watching = true;
         loop {
             tokio::select! {
+                biased;
+                () = &mut overdue, if self.kill_deadline.is_some() => {
+                    self.kill_deadline = None;
+                    self.shared.syncer.events.record(
+                        &pod_reference(pod, None),
+                        WARNING,
+                        "ExceededGracePeriod",
+                        "Container runtime did not kill the pod within specified grace period.",
+                    );
+                }
                 killed = &mut kill => {
                     if let Err(error) = &killed {
                         self.shared.syncer.events.record(
@@ -315,6 +336,7 @@ impl<R: Runtime> Worker<R> {
             if let Some(order) = shared.pods.take_order(pod_uid) {
                 self.failed = Some((order.reason, order.message));
                 self.kill_grace = Some(order.grace_seconds);
+                self.kill_deadline = Instant::now().checked_add(time_to_kill(order.grace_seconds));
                 self.disruption = order.disruption;
             }
             if self.deadline_in(pod).is_some_and(|left| left <= 0) {

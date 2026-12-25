@@ -2533,6 +2533,38 @@ async fn pod_ordered_to_terminate_fails_with_the_reason_given() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pod_the_runtime_does_not_stop_in_time_is_told_once() {
+    let cluster = Cluster::start();
+    let containers = json!({"containers": [{"name": "a"}]});
+    let created = cluster.create_pod("hog", containers).await;
+    cluster.wait_for("hog", "ready", is_ready).await;
+    for _ in 0..4 {
+        let error = RuntimeError::new(ErrorKind::Other, "stuck");
+        cluster.runtime.fail_next("StopContainer", error);
+    }
+    let began = cluster.clock.unix_seconds();
+    assert!(cluster.pods.terminate(
+        &created.metadata.uid.unwrap(),
+        Termination {
+            reason: "Evicted".to_owned(),
+            message: "low".to_owned(),
+            grace_seconds: 10,
+            disruption: None,
+        },
+    ));
+    let told = "Container runtime did not kill the pod within specified grace period.";
+    cluster.wait_for_event("ExceededGracePeriod", told).await;
+    assert!(cluster.clock.unix_seconds() - began >= 15);
+    cluster.wait_for_phase("hog", "Failed").await;
+    cluster
+        .wait_for("hog", "stopped", |p| exit_code(p, "a").is_some())
+        .await;
+    let events = cluster.events().await;
+    let told = events.iter().filter(|(r, _)| r == "ExceededGracePeriod");
+    assert_eq!(told.count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn pods_are_turned_away_while_the_node_is_under_pressure() {
     use crate::eviction::Pressure;
 

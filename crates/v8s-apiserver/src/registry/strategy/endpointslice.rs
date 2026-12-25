@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use v8s_api::meta::validation::{is_dns1123_label, is_dns1123_subdomain, is_label_value};
+use v8s_api::meta::validation::{is_dns1123_subdomain, is_label_value};
 use v8s_api::status::field::{BadValue, Error, ErrorList, Path};
 use v8s_api::value::Value;
 
@@ -12,40 +12,11 @@ use crate::registry::objectmeta::metadata;
 
 pub struct EndpointSlice;
 
-const ADDRESS_TYPES: [&str; 3] = ["FQDN", "IPv4", "IPv6"];
-const MAX_TOPOLOGY_LABELS: usize = 16;
+const ADDRESS_TYPES: [&str; 2] = ["IPv4", "IPv6"];
 const MAX_PORTS: usize = 20000;
 const MAX_ENDPOINTS: usize = 1000;
 const MAX_ADDRESSES: usize = 100;
 const MAX_HINTS: usize = 8;
-const HOSTNAME_LABEL: &str = "kubernetes.io/hostname";
-const ZONE_LABEL: &str = "topology.kubernetes.io/zone";
-
-fn fully_qualified_domain_name(path: &Path, name: &str) -> ErrorList {
-    if name.is_empty() {
-        return Error::required(path, "").into();
-    }
-    let name = name.strip_suffix('.').unwrap_or(name);
-    let found = is_dns1123_subdomain(name);
-    if !found.is_empty() {
-        return Error::invalid(path, name, found.join(",")).into();
-    }
-    if !name.contains('.') {
-        return Error::invalid(
-            path,
-            name,
-            "should be a domain with at least two segments separated by dots",
-        )
-        .into();
-    }
-    for label in name.split('.') {
-        let found = is_dns1123_label(label);
-        if !found.is_empty() {
-            return Error::invalid(path, label, found.join(",")).into();
-        }
-    }
-    ErrorList::new()
-}
 
 fn hints(hints: &Value, path: &Path) -> ErrorList {
     let mut errors = ErrorList::new();
@@ -111,7 +82,6 @@ fn endpoints(object: &Value) -> ErrorList {
                     }
                     errors.append(endpoint_ip(address, &path));
                 }
-                "FQDN" => errors.append(fully_qualified_domain_name(&path, address)),
                 _ => {}
             }
         }
@@ -120,23 +90,10 @@ fn endpoints(object: &Value) -> ErrorList {
                 errors.push(Error::invalid(&path.child("nodeName"), node, message));
             }
         }
-        let topology_path = path.child("deprecatedTopology");
-        let topology = access::map(endpoint, "deprecatedTopology");
-        if topology.len() > MAX_TOPOLOGY_LABELS {
-            errors.push(Error::too_many(
-                &topology_path,
-                topology.len(),
-                MAX_TOPOLOGY_LABELS,
-            ));
-        }
-        errors.append(apimachinery::labels(
-            access::string_map(endpoint, "deprecatedTopology"),
-            &topology_path,
-        ));
-        if topology.contains_key(ZONE_LABEL) {
-            errors.push(Error::internal(
-                &topology_path.key(ZONE_LABEL),
-                "reserved key was not removed in conversion",
+        if !access::map(endpoint, "deprecatedTopology").is_empty() {
+            errors.push(Error::forbidden(
+                &path.child("deprecatedTopology"),
+                "use nodeName and zone",
             ));
         }
         if let Some(hostname) = access::opt_string(endpoint, "hostname") {
@@ -198,17 +155,18 @@ fn declared(object: &Value, old: Option<&Value>) -> ErrorList {
     let path = Path::new("addressType");
     let address_type = access::string(object, "addressType");
     match old {
-        Some(old) if access::string(old, "addressType") == address_type => {}
-        Some(_) => errors.push(Error::invalid(
-            &path,
-            BadValue::Json(Value::Null),
-            IMMUTABLE,
-        )),
-        None if address_type.is_empty() => errors.push(Error::required(&path, "")),
-        None if !ADDRESS_TYPES.contains(&address_type) => {
+        Some(old) if access::string(old, "addressType") != address_type => {
+            errors.push(Error::invalid(
+                &path,
+                BadValue::Json(Value::Null),
+                IMMUTABLE,
+            ));
+        }
+        _ if address_type.is_empty() => errors.push(Error::required(&path, "")),
+        _ if !ADDRESS_TYPES.contains(&address_type) => {
             errors.push(Error::not_supported(&path, address_type, &ADDRESS_TYPES));
         }
-        None => {}
+        _ => {}
     }
     if old.is_some_and(|old| old.get("endpoints") == object.get("endpoints")) {
         return errors;
@@ -258,41 +216,6 @@ fn summary(items: &[String]) -> String {
         "<unset>".to_owned()
     } else {
         shown
-    }
-}
-
-/// Topology is not part of this version: the node name it used to carry moves to
-/// `nodeName` when the stored endpoints already named that node.
-fn drop_topology(object: &mut Value, old: Option<&Value>) {
-    if old.is_some_and(|old| old.get("endpoints") == object.get("endpoints")) {
-        return;
-    }
-    let previous: Vec<String> = old
-        .map(|old| access::list(old, "endpoints"))
-        .unwrap_or_default()
-        .iter()
-        .map(|endpoint| {
-            access::string(
-                access::field(endpoint, "deprecatedTopology").unwrap_or(&Value::Null),
-                HOSTNAME_LABEL,
-            )
-            .to_owned()
-        })
-        .filter(|name| !name.is_empty())
-        .collect();
-    for endpoint in access::list_mut(object, "endpoints") {
-        let node = endpoint
-            .get("deprecatedTopology")
-            .and_then(|topology| access::opt_string(topology, HOSTNAME_LABEL))
-            .map(str::to_owned);
-        if let Some(node) = node
-            && access::field(endpoint, "nodeName").is_none()
-            && previous.contains(&node)
-            && is_dns1123_subdomain(&node).is_empty()
-        {
-            set(endpoint, "nodeName", node);
-        }
-        remove(endpoint, "deprecatedTopology");
     }
 }
 
@@ -375,10 +298,6 @@ impl Strategy for EndpointSlice {
         Ok(())
     }
 
-    fn prepare_for_create(&self, _ctx: &Context<'_>, object: &mut Value) {
-        drop_topology(object, None);
-    }
-
     fn prepare_for_update(&self, _ctx: &Context<'_>, object: &mut Value, old: &Value) {
         let body = |object: &Value| {
             let mut body = object.clone();
@@ -400,7 +319,6 @@ impl Strategy for EndpointSlice {
                 set(metadata, "generation", generation + 1);
             }
         }
-        drop_topology(object, Some(old));
     }
 
     fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {
@@ -445,16 +363,6 @@ mod tests {
         let cases = [
             slice("IPv4", http(), addresses(&["10.1.2.3"])),
             slice("IPv6", http(), addresses(&["a00:100::4"])),
-            slice(
-                "FQDN",
-                http(),
-                addresses(&["foo.example.com", "example.com", "example.com."]),
-            ),
-            slice(
-                "FQDN",
-                json!([{"name": "", "protocol": "TCP"}]),
-                addresses(&["hyphens-are-good.example.com"]),
-            ),
             slice(
                 "IPv4",
                 json!([{"name": "tcp", "protocol": "TCP"}, {"name": "udp", "protocol": "UDP"}, {"name": "sctp", "protocol": "SCTP"}]),
@@ -572,6 +480,7 @@ mod tests {
             ),
             (slice("", http(), addresses(&["10.1.2.3"])), 1),
             (slice("other", http(), addresses(&["10.1.2.3"])), 1),
+            (slice("FQDN", http(), addresses(&["example.com"])), 1),
             (
                 slice("IPv4", http(), addresses(&["10.1.2.3", "a00:100::4"])),
                 1,
@@ -589,20 +498,6 @@ mod tests {
             ),
             (slice("IPv6", http(), addresses(&["ff02::1"])), 1),
             (slice("IPv6", http(), addresses(&["2001:db8:0:0::1"])), 1),
-            (
-                slice(
-                    "FQDN",
-                    http(),
-                    addresses(&[
-                        "foo.*",
-                        "FOO.example.com",
-                        "underscores_are_bad.example.com",
-                        "*.example.com",
-                    ]),
-                ),
-                4,
-            ),
-            (slice("FQDN", http(), addresses(&["example"])), 1),
             (
                 slice(
                     "IPv4",
@@ -639,15 +534,7 @@ mod tests {
                 slice(
                     "IPv4",
                     http(),
-                    json!([{"addresses": ["10.1.2.3"], "deprecatedTopology": {"--INVALID": "example.com"}}]),
-                ),
-                1,
-            ),
-            (
-                slice(
-                    "IPv4",
-                    http(),
-                    json!([{"addresses": ["10.1.2.3"], "deprecatedTopology": {"topology.kubernetes.io/zone": "zone1"}}]),
+                    json!([{"addresses": ["10.1.2.3"], "deprecatedTopology": {"kubernetes.io/hostname": "node-1"}}]),
                 ),
                 1,
             ),
@@ -681,32 +568,6 @@ mod tests {
         );
         let touched = slice("IPv4", http(), addresses(&["127.0.0.2"]));
         assert_eq!(validate(&touched, Some(&old)).len(), 1);
-    }
-
-    #[test]
-    fn topology_becomes_the_node_name_only_when_stored_endpoints_named_the_node() {
-        let with_topology = |node: &str| {
-            slice(
-                "IPv4",
-                http(),
-                json!([{"addresses": ["10.1.2.3"], "deprecatedTopology": {HOSTNAME_LABEL: node}}]),
-            )
-        };
-        let mut created = with_topology("node-1");
-        drop_topology(&mut created, None);
-        assert_eq!(created["endpoints"][0], json!({"addresses": ["10.1.2.3"]}));
-
-        let old = with_topology("node-1");
-        let mut updated = slice(
-            "IPv4",
-            http(),
-            json!([{"addresses": ["10.1.2.4"], "deprecatedTopology": {HOSTNAME_LABEL: "node-1"}}]),
-        );
-        drop_topology(&mut updated, Some(&old));
-        assert_eq!(
-            updated["endpoints"][0],
-            json!({"addresses": ["10.1.2.4"], "nodeName": "node-1"})
-        );
     }
 
     #[test]

@@ -384,7 +384,15 @@ impl<R: Runtime> PodManager<R> {
                 _ => None,
             })
             .collect();
-        let others: Vec<&Pod> = current.iter().map(AsRef::as_ref).collect();
+        let running: Vec<&Pod> = current.iter().map(AsRef::as_ref).collect();
+        // The room a critical pod waits for is taken, as far as others are concerned.
+        let reserved: Vec<&Pod> = self
+            .waiting_for_room
+            .values()
+            .map(|waiting| &*waiting.pod)
+            .filter(|waiting| uid(waiting) != uid(pod) && !preemption::outranks(pod, waiting))
+            .collect();
+        let others: Vec<&Pod> = running.iter().chain(&reserved).copied().collect();
         let facts = NodeFacts {
             node: &node,
             allocatable: &syncer.allocatable,
@@ -394,10 +402,10 @@ impl<R: Runtime> PodManager<R> {
         let admitted = admit(pod, &others, &facts);
         if make_room
             && admitted.is_err()
-            && let Some(victims) = preemption::victims(pod, &others, &facts)
+            && let Some(victims) = preemption::victims(pod, &running, &reserved, &facts)
         {
             let mut grace_seconds = 0;
-            for victim in victims.into_iter().map(|index| others[index]) {
+            for victim in victims.into_iter().map(|index| running[index]) {
                 let order = preemption::order(victim);
                 grace_seconds = grace_seconds.max(order.grace_seconds);
                 // A pod already told to stop is waited for and not told again.

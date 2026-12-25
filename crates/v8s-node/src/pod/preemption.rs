@@ -31,16 +31,24 @@ fn qos_rank(pod: &Pod) -> u8 {
     }
 }
 
-/// The pods among `others`, by index, to stop so that the node admits `pod`. `None`
-/// when the pod is not critical, when it is turned away for something other than
-/// resources, or when stopping every pod that gives way would not make room.
-pub(crate) fn victims(pod: &Pod, others: &[&Pod], facts: &NodeFacts<'_>) -> Option<Vec<usize>> {
+/// Whether the room reserved for `waiting`, a critical pod not admitted yet, is open
+/// to `pod`: only to a critical pod of a higher priority.
+pub(crate) fn outranks(pod: &Pod, waiting: &Pod) -> bool {
+    is_critical(pod) && priority(pod) > priority(waiting)
+}
+
+/// The pods among `others`, by index, to stop so that the node admits `pod` next to
+/// them and to `reserved`, the pods that hold room without running. `None` when the
+/// pod is not critical, when it is turned away for something other than resources, or
+/// when stopping every pod that gives way would not make room.
+pub(crate) fn victims(
+    pod: &Pod,
+    others: &[&Pod],
+    reserved: &[&Pod],
+    facts: &NodeFacts<'_>,
+) -> Option<Vec<usize>> {
     if !is_critical(pod) {
         return None;
-    }
-    match admit(pod, others, facts) {
-        Err(rejection) if rejection.reason.starts_with("OutOf") => {}
-        _ => return None,
     }
     let fits_without = |stopped: &[usize]| {
         let remaining: Vec<&Pod> = others
@@ -48,9 +56,15 @@ pub(crate) fn victims(pod: &Pod, others: &[&Pod], facts: &NodeFacts<'_>) -> Opti
             .enumerate()
             .filter(|(index, _)| !stopped.contains(index))
             .map(|(_, other)| *other)
+            .chain(reserved.iter().copied())
             .collect();
-        admit(pod, &remaining, facts).is_ok()
+        admit(pod, &remaining, facts)
     };
+    match fits_without(&[]) {
+        Err(rejection) if rejection.reason.starts_with("OutOf") => {}
+        _ => return None,
+    }
+    let fits_without = |stopped: &[usize]| fits_without(stopped).is_ok();
     let mut candidates: Vec<usize> = (0..others.len())
         .filter(|&index| preemptable(pod, others[index]))
         .collect();
@@ -126,7 +140,7 @@ mod tests {
             allowed_unsafe_sysctls: &[],
             kernel_release: "6.12.1-generic",
         };
-        victims(pod, others, &facts).map(|stopped| {
+        victims(pod, others, &[], &facts).map(|stopped| {
             stopped
                 .into_iter()
                 .map(|index| others[index].metadata.name.clone().unwrap())
@@ -162,6 +176,26 @@ mod tests {
         assert_eq!(chosen(&higher, &[&peer]), Some(vec!["peer".to_owned()]));
         // Room that no stopping makes is not made.
         assert_eq!(chosen(&pod("huge", 2_000_000_000, cpu("3")), &[&burstable]), None);
+    }
+
+    #[test]
+    fn reserved_room_is_not_made_twice() {
+        let node = Node::default();
+        let facts = NodeFacts {
+            node: &node,
+            allocatable: &ALLOCATABLE,
+            allowed_unsafe_sysctls: &[],
+            kernel_release: "6.12.1-generic",
+        };
+        let critical = pod("critical", 2_000_000_000, cpu("1"));
+        let waiting = pod("waiting", 2_000_000_000, cpu("1500m"));
+        let lesser = pod("lesser", 0, cpu("400m"));
+        // Next to what is reserved the pod fits only without the lesser pod.
+        assert_eq!(victims(&critical, &[&lesser], &[&waiting], &facts), Some(vec![0]));
+        assert_eq!(victims(&critical, &[&lesser], &[], &facts), None);
+        assert!(!outranks(&critical, &waiting));
+        assert!(outranks(&pod("higher", 2_000_001_000, cpu("1")), &waiting));
+        assert!(!outranks(&pod("plain", 0, cpu("1")), &waiting));
     }
 
     #[test]

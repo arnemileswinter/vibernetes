@@ -2309,3 +2309,36 @@ async fn critical_pod_without_room_to_make_is_turned_away() {
     assert_eq!(rejected.status.unwrap().reason.as_deref(), Some("OutOfcpu"));
     assert_eq!(phase(&cluster.pod("peer").await.unwrap()), "Running");
 }
+
+#[tokio::test(start_paused = true)]
+async fn room_made_for_a_critical_pod_is_kept_for_it() {
+    let cluster = Cluster::start();
+    let cpu = |amount: &str| json!({"requests": {"cpu": amount}});
+    cluster
+        .create_pod(
+            "lesser",
+            json!({"containers": [{"name": "a", "resources": cpu("2")}]}),
+        )
+        .await;
+    cluster.wait_for_phase("lesser", "Running").await;
+    cluster
+        .create_pod(
+            "critical",
+            json!({"priority": 2_000_000_000,
+                "containers": [{"name": "a", "resources": cpu("3")}]}),
+        )
+        .await;
+    // It would fit next to the pod that is being stopped, into the room of the one
+    // that waits.
+    cluster
+        .create_pod(
+            "late",
+            json!({"containers": [{"name": "a", "resources": cpu("1500m")}]}),
+        )
+        .await;
+    let rejected = cluster.wait_for_phase("late", "Failed").await;
+    assert_eq!(rejected.status.unwrap().reason.as_deref(), Some("OutOfcpu"));
+    cluster.wait_for_phase("critical", "Running").await;
+    let stopped = cluster.pod("lesser").await.unwrap();
+    assert_eq!(stopped.status.unwrap().reason.as_deref(), Some("Preempting"));
+}

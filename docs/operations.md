@@ -292,6 +292,15 @@ kubectl top nodes
 - `v8s_panics_total` on `/metrics` counts panics; one in a request ends that
   request only.
 
+## Memory
+
+The units set `MALLOC_TRIM_THRESHOLD_=131072`, which makes glibc return freed
+memory to the kernel (on the CRD conformance rung 20.5 MiB of anonymous memory
+instead of 55.7 MiB, for 3 % more CPU); set it yourself when you start a
+glibc-linked binary without them. The static package is linked against musl
+and uses its allocator, which does not read the variable; its memory has not
+been measured.
+
 ## Version
 
 `vibernetes version` prints `vibernetes <version> (commit <commit>),

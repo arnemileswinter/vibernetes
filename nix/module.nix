@@ -615,6 +615,9 @@ in
         RestartSec = 5;
         WorkingDirectory = cfg.dataDir;
         UMask = "0077";
+        # glibc gives freed memory back to the kernel from 128 KiB on, not from
+        # a threshold that grows with use.
+        Environment = "MALLOC_TRIM_THRESHOLD_=131072";
 
         # Pods live in their own cgroups and outlive a restart of the agent.
         Delegate = true;

@@ -25,6 +25,9 @@ After=network-online.target containerd.service
 
 [Service]
 EnvironmentFile=/etc/vibernetes/env
+# glibc gives freed memory back to the kernel from 128 KiB on, not from a
+# threshold that grows with use.
+Environment=MALLOC_TRIM_THRESHOLD_=131072
 ExecStart=/usr/local/bin/vibernetes $V8S_ROLE $V8S_FLAGS
 # Up once the role says so: a server when /readyz passes, an agent when it
 # has joined. A server waits for a majority of its peers for as long as it

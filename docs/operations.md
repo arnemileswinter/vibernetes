@@ -30,6 +30,20 @@ What a restart does:
   restart. Replicated servers keep them on disk.
 - A restart reissues every certificate the process holds, see
   [Certificates](#certificates).
+- A server start reconciles the default RBAC policy. Objects upstream defines
+  (`system:*`) get back the rules and subjects they lost and keep what was
+  added. Objects named `vibernetes:*` are made exactly what the policy says:
+  rules and subjects added to them are removed, and those the policy no longer
+  has are deleted. The annotation
+  `rbac.authorization.kubernetes.io/autoupdate: "false"` on an object that is
+  still in the policy keeps it as it is. Put grants of your own in objects of
+  your own, not in `vibernetes:*`.
+- The first upgraded server takes from the nodes' own identity what their proxy
+  and pod network read. An agent of the earlier version is then refused those
+  reads until it is restarted with the new binary, which gets its network
+  identity from the cluster at start: Pods on it keep running, but it follows no
+  further change of Services, NetworkPolicies or other nodes. Restart the agents
+  right after the servers.
 
 ## Backup and restore
 

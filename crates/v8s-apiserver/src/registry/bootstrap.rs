@@ -1,10 +1,13 @@
 //! Objects every cluster has from the start. Reconciled at each start: what is missing is
 //! created, and rules and subjects missing from the default RBAC policy are added back.
+//! The policy objects that are this distribution's own are made exact, and deleted once
+//! the policy drops them.
 //! Every step is idempotent, so several servers may run it at once.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use v8s_api::ident::{GroupVersionResource, ResourceScope};
+use v8s_api::client::DeleteOptions;
+use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
@@ -13,10 +16,26 @@ use crate::authz::bootstrap_policy::{
 };
 use crate::authz::rbac::API_GROUP as GROUP;
 
-use super::{Registry, UserInfo, WriteOptions, strategy, system_user};
+use super::{ListOptions, Registry, UserInfo, WriteOptions, strategy, system_user};
 
 /// Set to `false` on an RBAC object, it keeps the object as its administrator left it.
 const AUTOUPDATE: &str = "/metadata/annotations/rbac.authorization.kubernetes.io~1autoupdate";
+
+/// Marks an RBAC object as part of the default policy.
+const BOOTSTRAPPING: &str = "/metadata/labels/kubernetes.io~1bootstrapping";
+
+/// The prefix of the policy objects that are this distribution's own. Those are kept
+/// exactly as the policy has them and removed when the policy drops them; the objects
+/// upstream defines are only completed, as upstream does, so that what an administrator
+/// or the aggregation of roles added to them stays.
+const OWNED: &str = "vibernetes:";
+
+/// Objects of earlier policies, by resource and name: removed wherever they are found.
+const RETIRED: [(&str, &str); 3] = [
+    ("clusterroles", "vibernetes:pod-network"),
+    ("clusterrolebindings", "vibernetes:pod-network"),
+    ("clusterrolebindings", "vibernetes:node-proxier"),
+];
 
 /// The pre-shared key of the node-to-node mesh, in `kube-system`.
 const MESH_SECRET: &str = "vibernetes-mesh";
@@ -31,8 +50,9 @@ pub struct BootstrapError {
 
 impl Registry {
     /// Creates what is missing of the default namespaces, of the default RBAC policy and of
-    /// the objects the strategies name, and completes the policy objects that lost rules or
-    /// subjects.
+    /// the objects the strategies name, completes the policy objects that lost rules or
+    /// subjects, makes the policy objects that are this distribution's own exactly what the
+    /// policy says, and removes those the policy no longer has.
     ///
     /// # Errors
     /// When an object cannot be written.
@@ -86,10 +106,17 @@ impl Registry {
             };
             objects.push((resource, object));
         }
+        let mut policy = Vec::new();
         for (resource, object) in objects {
             let namespace = object
                 .pointer("/metadata/namespace")
                 .and_then(Value::as_str);
+            let name = object.pointer("/metadata/name").and_then(Value::as_str);
+            policy.push((
+                resource,
+                namespace.unwrap_or_default().to_owned(),
+                name.unwrap_or_default().to_owned(),
+            ));
             let scope = ResourceScope {
                 gvr: rbac(resource),
                 namespace: namespace.map(Into::into),
@@ -101,6 +128,12 @@ impl Registry {
                     status,
                 })?;
         }
+        self.retire(&user, &policy)
+            .await
+            .map_err(|status| BootstrapError {
+                what: "default RBAC policy, retired objects".to_owned(),
+                status,
+            })?;
         for wanted in strategy::bootstrap_objects(self) {
             let scope = ResourceScope {
                 gvr: wanted.gvr,
@@ -161,6 +194,47 @@ impl Registry {
         }
     }
 
+    /// Deletes the policy objects of this distribution that `policy` (resource, namespace,
+    /// name) does not hold any more.
+    async fn retire(
+        &self,
+        user: &UserInfo,
+        policy: &[(&'static str, String, String)],
+    ) -> Result<(), Status> {
+        for resource in ["clusterroles", "clusterrolebindings", "roles", "rolebindings"] {
+            let scope = ResourceScope {
+                gvr: GroupVersionResource::from_static(GROUP, "v1", resource),
+                namespace: None,
+            };
+            for item in self.list(&scope, &ListOptions::default())?.items {
+                let object: Value = serde_json::from_slice(&item).map_err(Status::internal_error)?;
+                let text = |pointer: &str| object.pointer(pointer).and_then(Value::as_str);
+                let name = text("/metadata/name").unwrap_or_default();
+                let namespace = text("/metadata/namespace").unwrap_or_default();
+                let owned = name.starts_with(OWNED) && text(BOOTSTRAPPING) == Some("rbac-defaults");
+                let retired = RETIRED.contains(&(resource, name));
+                let kept = policy
+                    .iter()
+                    .any(|(r, ns, n)| *r == resource && ns == namespace && n == name);
+                if kept || !(owned || retired) {
+                    continue;
+                }
+                let target = ResourceScope {
+                    gvr: scope.gvr.clone(),
+                    namespace: (!namespace.is_empty()).then(|| namespace.into()),
+                }
+                .object(name);
+                match self.delete(user, &target, &DeleteOptions::default()).await {
+                    Ok(_) => {}
+                    // Another server removed it first.
+                    Err(status) if status.is_not_found() => {}
+                    Err(status) => return Err(status),
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn ensure(
         &self,
         user: &UserInfo,
@@ -180,6 +254,9 @@ impl Registry {
             serde_json::from_slice(&self.get(&target)?).map_err(Status::internal_error)?;
         if live.pointer(AUTOUPDATE).and_then(Value::as_str) == Some("false") {
             return Ok(());
+        }
+        if name.is_some_and(|name| name.starts_with(OWNED)) {
+            return self.make_exact(user, &target, scope, expected, live).await;
         }
         let mut changed = false;
         for list in ["rules", "subjects"] {
@@ -205,6 +282,63 @@ impl Registry {
         let body = serde_json::to_vec(&live).map_err(Status::internal_error)?;
         match self.update(user, &target, &body, &options).await {
             // Another server completed the object first.
+            Err(status) if status.is_conflict() => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+}
+
+impl Registry {
+    /// Makes a policy object of this distribution what the policy says: no rule and no
+    /// subject more or less, and the label that marks it. A binding that refers to another
+    /// role is replaced, as the reference cannot be changed.
+    async fn make_exact(
+        &self,
+        user: &UserInfo,
+        target: &ResourceRef,
+        scope: &ResourceScope,
+        expected: &Value,
+        mut live: Value,
+    ) -> Result<(), Status> {
+        let options = WriteOptions::default();
+        if live.get("roleRef") != expected.get("roleRef") {
+            match self.delete(user, target, &DeleteOptions::default()).await {
+                Ok(_) => {}
+                Err(status) if status.is_not_found() => {}
+                Err(status) => return Err(status),
+            }
+            let body = serde_json::to_vec(expected).map_err(Status::internal_error)?;
+            return match self.create(user, scope, &body, &options).await {
+                Err(status) if status.is_already_exists() => Ok(()),
+                other => other.map(|_| ()),
+            };
+        }
+        let mut changed = false;
+        for field in ["rules", "subjects"] {
+            if live.get(field) == expected.get(field) {
+                continue;
+            }
+            match (expected.get(field), live.as_object_mut()) {
+                (Some(wanted), Some(object)) => {
+                    object.insert(field.to_owned(), wanted.clone());
+                }
+                (None, Some(object)) => {
+                    object.remove(field);
+                }
+                (_, None) => {}
+            }
+            changed = true;
+        }
+        if live.pointer(BOOTSTRAPPING).and_then(Value::as_str) != Some("rbac-defaults") {
+            live["metadata"]["labels"]["kubernetes.io/bootstrapping"] = "rbac-defaults".into();
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        let body = serde_json::to_vec(&live).map_err(Status::internal_error)?;
+        match self.update(user, target, &body, &options).await {
+            // Another server made it exact first.
             Err(status) if status.is_conflict() => Ok(()),
             other => other.map(|_| ()),
         }

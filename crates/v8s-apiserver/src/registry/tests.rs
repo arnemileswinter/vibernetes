@@ -1205,6 +1205,156 @@ async fn bootstrap_completes_the_default_policy_but_respects_opt_outs() {
 }
 
 #[tokio::test]
+async fn bootstrap_makes_its_own_policy_objects_exact_and_removes_the_retired() {
+    let f = fixture().await;
+    let rbac = |resource: &'static str| {
+        GroupVersionResource::from_static("rbac.authorization.k8s.io", "v1", resource)
+    };
+    let cluster = |resource: &'static str| ResourceScope::all(rbac(resource));
+    let system = |resource: &'static str| ResourceScope::namespaced(rbac(resource), "kube-system");
+    let options = WriteOptions::default();
+    let create = |scope: ResourceScope, body: Value| {
+        let f = &f;
+        let options = &options;
+        async move {
+            let body = serde_json::to_vec(&body).unwrap();
+            f.registry
+                .create(&f.user, &scope, &body, options)
+                .await
+                .unwrap();
+        }
+    };
+    let nodes = json!({
+        "apiGroup": "rbac.authorization.k8s.io", "kind": "Group", "name": "system:nodes",
+    });
+    let binding = |name: &str, role: &str| {
+        json!({
+            "metadata": {"name": name},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": role,
+            },
+            "subjects": [nodes.clone()],
+        })
+    };
+    let labelled = |name: &str| {
+        json!({
+            "metadata": {
+                "name": name,
+                "labels": {"kubernetes.io/bootstrapping": "rbac-defaults"},
+            },
+            "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}],
+        })
+    };
+
+    // What a cluster installed from an earlier policy still holds.
+    create(
+        cluster("clusterroles"),
+        json!({
+            "metadata": {"name": "vibernetes:pod-network"},
+            "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]}],
+        }),
+    )
+    .await;
+    create(
+        cluster("clusterrolebindings"),
+        binding("vibernetes:pod-network", "vibernetes:pod-network"),
+    )
+    .await;
+    create(
+        cluster("clusterrolebindings"),
+        binding("vibernetes:node-proxier", "system:node-proxier"),
+    )
+    .await;
+    // Dropped from the policy later, known by their label alone.
+    create(cluster("clusterroles"), labelled("vibernetes:dropped")).await;
+    create(system("roles"), labelled("vibernetes:dropped")).await;
+    // Not the policy's: another prefix, or the prefix without the label.
+    create(cluster("clusterroles"), labelled("example:mine")).await;
+    let mut unlabelled = labelled("vibernetes:mine");
+    unlabelled["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("labels");
+    create(cluster("clusterroles"), unlabelled).await;
+
+    let widen = |target: ResourceRef, field: &'static str, entry: Value, opt_out: bool| {
+        let f = &f;
+        let options = &options;
+        async move {
+            let mut object = parse(&f.registry.get(&target).unwrap());
+            object[field].as_array_mut().unwrap().push(entry);
+            if opt_out {
+                object["metadata"]["annotations"]["rbac.authorization.kubernetes.io/autoupdate"] =
+                    "false".into();
+            }
+            object["metadata"]
+                .as_object_mut()
+                .unwrap()
+                .remove("labels");
+            let body = serde_json::to_vec(&object).unwrap();
+            f.registry
+                .update(&f.user, &target, &body, options)
+                .await
+                .unwrap();
+        }
+    };
+    let mesh = system("rolebindings").object("vibernetes:mesh-secret");
+    let network = cluster("clusterroles").object("vibernetes:node-network");
+    let network_binding = cluster("clusterrolebindings").object("vibernetes:node-network");
+    let admins = cluster("clusterrolebindings").object("vibernetes:cluster-admins");
+    let secrets = json!({"apiGroups": [""], "resources": ["secrets"], "verbs": ["list"]});
+    let before = |target: &ResourceRef| parse(&f.registry.get(target).unwrap());
+    let (mesh_was, network_was, binding_was) =
+        (before(&mesh), before(&network), before(&network_binding));
+    widen(mesh.clone(), "subjects", nodes.clone(), false).await;
+    widen(network.clone(), "rules", secrets, false).await;
+    widen(network_binding.clone(), "subjects", nodes.clone(), false).await;
+    widen(admins.clone(), "subjects", nodes.clone(), true).await;
+
+    f.registry.bootstrap().await.unwrap();
+
+    for (scope, name) in [
+        (cluster("clusterroles"), "vibernetes:pod-network"),
+        (cluster("clusterrolebindings"), "vibernetes:pod-network"),
+        (cluster("clusterrolebindings"), "vibernetes:node-proxier"),
+        (cluster("clusterroles"), "vibernetes:dropped"),
+        (system("roles"), "vibernetes:dropped"),
+    ] {
+        let gone = f.registry.get(&scope.object(name)).unwrap_err();
+        assert!(gone.is_not_found(), "{} {name}", scope.gvr.resource);
+    }
+    for name in ["example:mine", "vibernetes:mine", "system:node-proxier"] {
+        assert!(
+            f.registry
+                .get(&cluster("clusterroles").object(name))
+                .is_ok(),
+            "{name}"
+        );
+    }
+    let after = |target: &ResourceRef| parse(&f.registry.get(target).unwrap());
+    assert_eq!(after(&mesh)["subjects"], mesh_was["subjects"]);
+    assert_eq!(after(&network)["rules"], network_was["rules"]);
+    assert_eq!(after(&network_binding)["subjects"], binding_was["subjects"]);
+    for target in [&mesh, &network, &network_binding] {
+        assert_eq!(
+            after(target)["metadata"]["labels"]["kubernetes.io/bootstrapping"],
+            "rbac-defaults"
+        );
+        assert!(!after(target).to_string().contains("system:nodes"));
+    }
+    assert!(
+        after(&admins)["subjects"]
+            .as_array()
+            .unwrap()
+            .contains(&nodes)
+    );
+
+    let revision = f.registry.revision();
+    f.registry.bootstrap().await.unwrap();
+    assert_eq!(f.registry.revision(), revision);
+}
+
+#[tokio::test]
 async fn event_selectors_span_the_names_of_both_groups() {
     let f = fixture().await;
     let events = GroupVersionResource::from_static("events.k8s.io", "v1", "events");

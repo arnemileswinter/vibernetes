@@ -1009,7 +1009,7 @@ mod tests {
         assert!(
             refused
                 .message
-                .contains("status.conditions[1]: Duplicate value: "),
+                .contains("status.conditions[1].type: Duplicate value: "),
             "{}",
             refused.message
         );

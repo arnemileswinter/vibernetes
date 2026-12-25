@@ -30,6 +30,7 @@ pub mod root_ca_publisher;
 pub mod serviceaccount;
 pub mod serviceaccount_token;
 pub mod statefulset;
+pub mod storage;
 pub mod tainteviction;
 pub mod ttlafterfinished;
 pub mod volume_expansion;

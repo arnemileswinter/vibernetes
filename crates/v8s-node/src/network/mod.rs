@@ -170,6 +170,8 @@ pub enum NetworkError {
     Nft(std::io::Error),
     #[error("host port {0} belongs to the node itself")]
     ReservedHostPort(u16),
+    #[error("host port {0} is in use on the node for the health checks of a Service")]
+    HealthCheckPort(u16),
     #[error("{0}")]
     Policy(String),
     #[error("the node's nftables table is gone and the network policies are not back yet")]
@@ -215,6 +217,13 @@ impl Dataplane {
     fn is_unloaded(&self) -> bool {
         self.loaded.is_none() && self.pod_cidrs.is_empty()
     }
+}
+
+fn tcp_ports(ports: &[HostPort]) -> impl Iterator<Item = u16> + '_ {
+    ports
+        .iter()
+        .filter(|port| port.protocol == Protocol::Tcp)
+        .map(|port| port.host_port)
 }
 
 const CONTROL_PORTS_NAMESPACE: &str = "kube-system";
@@ -427,7 +436,8 @@ impl PodNetwork {
     }
 
     /// Forwards the host ports of a sandbox to it, replacing what was forwarded to that
-    /// sandbox before. Refuses all of them when one belongs to the node itself.
+    /// sandbox before. Refuses all of them when one belongs to the node itself or is in
+    /// use for health checks.
     async fn set_host_ports(
         &self,
         sandbox_id: &str,
@@ -436,6 +446,10 @@ impl PodNetwork {
     ) -> Result<(), NetworkError> {
         if let Some(port) = self.reserved_host_port(&ports) {
             return Err(NetworkError::ReservedHostPort(port));
+        }
+        let checked = self.listeners.health_checks().borrow().clone();
+        if let Some(port) = tcp_ports(&ports).find(|port| checked.contains(port)) {
+            return Err(NetworkError::HealthCheckPort(port));
         }
         let mut dataplane = self.dataplane.lock().await;
         let entry = SandboxPorts {
@@ -522,11 +536,39 @@ impl PodNetwork {
         }
     }
 
+    /// Leaves the ports of health checks to them as Services come and go. A pod that had
+    /// one as host port before is no longer reached there.
+    async fn follow_health_checks(&self) {
+        let mut open = self.listeners.health_checks();
+        let mut before = BTreeSet::new();
+        loop {
+            let ports = open.borrow_and_update().clone();
+            let loaded = {
+                let mut dataplane = self.dataplane.lock().await;
+                for (sandbox, entry) in &dataplane.host_ports {
+                    let taken = |port: &u16| ports.contains(port) && !before.contains(port);
+                    for port in tcp_ports(&entry.ports).filter(taken) {
+                        tracing::warn!(%sandbox, port, "host port goes to a Service's health check");
+                    }
+                }
+                self.load(&mut dataplane, false).await
+            };
+            before = ports;
+            if let Err(error) = loaded {
+                tracing::warn!(%error, "host ports may still catch health checks of Services");
+                tokio::time::sleep(RETRY_AFTER).await;
+            } else if open.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Loads the table when it differs from what was loaded last or is gone, or always with
     /// `repair`.
     async fn load(&self, dataplane: &mut Dataplane, repair: bool) -> Result<(), NetworkError> {
         let look = self.owner.look();
         let lost = self.lost_tables(dataplane);
+        let health_checks = self.listeners.health_checks().borrow().clone();
         let mut families: Vec<Family> =
             self.config.cluster_cidrs.iter().map(Cidr::family).collect();
         families.sort_unstable();
@@ -544,6 +586,7 @@ impl PodNetwork {
                     control_udp: &dataplane.control_udp,
                     wireguard_port: self.config.wireguard_port,
                     runtime_streams: dataplane.runtime_streams,
+                    health_checks: &health_checks,
                     host_ports: dataplane
                         .host_ports_complete
                         .then_some(&dataplane.host_ports),
@@ -1000,6 +1043,7 @@ impl PodNetwork {
         tokio::join!(
             self.tables.follow(),
             self.keep_table(),
+            self.follow_health_checks(),
             self.policies.run(cluster.clone(), &*self.nft),
             self.follow_nodes(client, cluster, runtime),
         );

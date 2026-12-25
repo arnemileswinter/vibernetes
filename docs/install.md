@@ -227,7 +227,10 @@ that port go to containerd, all others to the pod. A session whose rule cannot b
 written fails instead of reaching the pod.
 
 Health-check node ports are taken from the node port range, one per Service
-that has one. Metrics and health of the API server are paths on 6443, of a node
+that has one. They win over host ports: a pod that asks for one in use runs
+without its host ports and gets `FailedHostPorts`, and a pod that has the number
+already is not reached there once the Service exists. An ordinary node port gives
+way to a host port. Metrics and health of the API server are paths on 6443, of a node
 on 10250. `--kubelet-healthz-port` adds a plaintext port: `/healthz` of the node
 agent on 127.0.0.1, which says that the process answers.
 

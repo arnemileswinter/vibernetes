@@ -256,6 +256,7 @@ struct Proxy {
     health_checks: HealthChecks,
     status: Arc<Status>,
     owner: Owner,
+    listeners: Arc<Listeners>,
     runtime_streams: watch::Receiver<Option<SocketAddr>>,
     client: Arc<dyn Client>,
     node_name: String,
@@ -513,7 +514,9 @@ impl Proxy {
             }
         });
         if ok {
-            for (service, port, error) in self.health_checks.sync(&health_checks).await {
+            let failures = self.health_checks.sync(&health_checks).await;
+            self.listeners.set_health_checks(self.health_checks.ports());
+            for (service, port, error) in failures {
                 let node = &self.node_name;
                 let note =
                     format!("node {node} failed to start the health check on port {port}: {error}");
@@ -649,6 +652,7 @@ pub(crate) async fn run_with(
         status,
         owner: config.tables.owner(Stage::Services),
         runtime_streams: config.listeners.runtime_streams(),
+        listeners: config.listeners,
         client: Arc::clone(&client),
         node_name: config.node_name.clone(),
         reported: BTreeSet::new(),

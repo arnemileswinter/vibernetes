@@ -1,5 +1,6 @@
 //! The loop end to end: a fake API on one side, a model kernel on the other.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -549,6 +550,27 @@ async fn the_port_of_the_runtime_is_given_free_when_it_becomes_known() {
         .set_runtime_streams("127.0.0.1:3001".parse().unwrap());
     settle().await;
     harness.flows(&[("after", EXTERNAL_CLIENT, NODE_IP, 3001, "", false)]);
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_ports_of_open_health_checks_are_told() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .unwrap()
+        .port();
+    let checked = svc(json!({
+        "type": "LoadBalancer",
+        "externalTrafficPolicy": "Local",
+        "healthCheckNodePort": port,
+    }));
+    let harness = Harness::start(std::slice::from_ref(&checked)).await;
+    let mut told = harness.listeners.health_checks();
+    settle().await;
+    assert_eq!(*told.borrow_and_update(), BTreeSet::from([port]));
+    harness.delete(&checked).await;
+    settle().await;
+    assert!(told.borrow_and_update().is_empty());
     harness.stop().await;
 }
 

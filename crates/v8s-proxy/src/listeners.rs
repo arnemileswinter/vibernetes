@@ -2,6 +2,7 @@
 //! The pod network and the service proxy share one [`Listeners`], so that the rules of
 //! neither lead away what belongs to the node.
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
 use tokio::sync::watch;
@@ -9,6 +10,7 @@ use tokio::sync::watch;
 #[derive(Debug, Default)]
 pub struct Listeners {
     runtime_streams: watch::Sender<Option<SocketAddr>>,
+    health_checks: watch::Sender<BTreeSet<u16>>,
 }
 
 impl Listeners {
@@ -25,5 +27,20 @@ impl Listeners {
     #[must_use]
     pub fn runtime_streams(&self) -> watch::Receiver<Option<SocketAddr>> {
         self.runtime_streams.subscribe()
+    }
+
+    /// Notes the TCP ports the health checks of Services are answered on, all of them.
+    pub fn set_health_checks(&self, ports: BTreeSet<u16>) {
+        self.health_checks.send_if_modified(|known| {
+            let modified = *known != ports;
+            *known = ports;
+            modified
+        });
+    }
+
+    /// The ports, and word of every change of them.
+    #[must_use]
+    pub fn health_checks(&self) -> watch::Receiver<BTreeSet<u16>> {
+        self.health_checks.subscribe()
     }
 }

@@ -184,6 +184,10 @@ async fn node() {
             set => set.unwrap(),
         }
     }
+    if let Ok(ports) = env::var("V8S_VM_HEALTH_CHECKS") {
+        let ports = ports.split(',').map(|port| port.parse().unwrap()).collect();
+        network.listeners().set_health_checks(ports);
+    }
     // The second pass must find everything in place.
     assert!(network.sync(&*client, &*runtime, &keys, &infos).await);
     if let Ok(seconds) = env::var("V8S_VM_RELEASE_AFTER") {

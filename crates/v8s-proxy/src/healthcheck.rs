@@ -2,7 +2,7 @@
 //! has endpoints of a service with `externalTrafficPolicy: Local`, and sends traffic only
 //! where the answer is yes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -117,8 +117,8 @@ impl HealthChecks {
         failures
     }
 
-    #[cfg(test)]
-    pub fn ports(&self) -> Vec<u16> {
+    /// The ports that are open.
+    pub fn ports(&self) -> BTreeSet<u16> {
         self.responders.values().map(|r| r.port).collect()
     }
 }
@@ -192,7 +192,7 @@ mod tests {
         wanted.get_mut(&service).unwrap().port = moved;
         wanted.get_mut(&service).unwrap().local_endpoints = 1;
         checks.sync(&wanted).await;
-        assert_eq!(checks.ports(), [moved]);
+        assert_eq!(checks.ports(), BTreeSet::from([moved]));
         assert!(get(moved).await.starts_with("HTTP/1.1 200 OK"));
         tokio::task::yield_now().await;
         assert!(
@@ -225,7 +225,7 @@ mod tests {
 
         drop(taken);
         assert!(checks.sync(&wanted).await.is_empty());
-        assert_eq!(checks.ports(), [port]);
+        assert_eq!(checks.ports(), BTreeSet::from([port]));
     }
 
     #[tokio::test(start_paused = true)]

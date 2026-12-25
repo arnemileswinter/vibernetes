@@ -22,7 +22,7 @@ use v8s_apiserver::crd::CustomResources;
 use v8s_apiserver::crd::webhook::WebhookConverters;
 use v8s_apiserver::discovery::Discovery;
 use v8s_apiserver::egress::{Direct, EndpointResolver};
-use v8s_apiserver::encryption::{Encryption, Rules};
+use v8s_apiserver::encryption::{Encryption, EncryptionError, Rules};
 use v8s_apiserver::handlers::{Api, Encodings};
 use v8s_apiserver::health::{self, HealthChecks, StartHook};
 use v8s_apiserver::inprocess::InProcess;
@@ -812,7 +812,11 @@ pub(crate) fn store_config_with(
     let keyring = Arc::new(keyring);
     let encryption = file
         .map(|file| Encryption::load(file, keyring.clone()))
-        .transpose()?;
+        .transpose()
+        .map_err(|error| match error {
+            EncryptionError::Plugin { .. } => error.into(),
+            _ => exit::unusable(error),
+        })?;
     let sealer: Arc<dyn Sealer> = match &encryption {
         Some(encryption) => encryption.sealer(),
         None => Arc::new(Rules::builtin(keyring)),
@@ -839,11 +843,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
     }
     let reload_encryption = options.encryption_provider_config_automatic_reload;
     if reload_encryption && options.encryption_provider_config.is_none() {
-        return Err(
+        return Err(exit::unusable(
             "--encryption-provider-config-automatic-reload must be set with \
-                    --encryption-provider-config"
-                .into(),
-        );
+             --encryption-provider-config",
+        ));
     }
     let dir = &options.data_dir;
     private::directory(dir)?;

@@ -2119,6 +2119,49 @@ async fn image_volumes_are_pulled_and_mounted_by_the_runtime() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn mounts_are_read_only_recursively_where_the_runtime_can() {
+    let cluster = Cluster::start();
+    let spec = |name: &str, mode: &str| {
+        json!({"containers": [{"name": name, "volumeMounts": [
+                {"name": "data", "mountPath": "/data", "readOnly": true,
+                 "recursiveReadOnly": mode}]}],
+            "volumes": [{"name": "data", "emptyDir": {}}]})
+    };
+    let recursive = |name: &str| {
+        let mounts = cluster.runtime.container_config(name).unwrap().mounts;
+        let data = mounts.iter().find(|m| m.container_path == "/data").unwrap();
+        assert!(data.readonly);
+        data.recursive_read_only
+    };
+    cluster
+        .create_pod("unable", spec("unable", "IfPossible"))
+        .await;
+    cluster.wait_for("unable", "ready", is_ready).await;
+    assert!(!recursive("unable"));
+    cluster
+        .create_pod("refused", spec("refused", "Enabled"))
+        .await;
+    cluster
+        .wait_for("refused", "waiting", |p| {
+            waiting_reason(p, "refused") == Some("CreateContainerConfigError")
+        })
+        .await;
+
+    cluster
+        .runtime
+        .set_runtime_handlers(vec![v1::RuntimeHandler {
+            name: String::new(),
+            features: Some(v1::RuntimeHandlerFeatures {
+                recursive_read_only_mounts: true,
+                ..Default::default()
+            }),
+        }]);
+    cluster.create_pod("able", spec("able", "IfPossible")).await;
+    cluster.wait_for("able", "ready", is_ready).await;
+    assert!(recursive("able"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn one_exit_can_restart_all_containers() {
     let cluster = Cluster::start();
     cluster.runtime.plan_exits("init", &[0, 0]);

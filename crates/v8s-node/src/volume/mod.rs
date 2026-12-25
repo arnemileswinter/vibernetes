@@ -15,6 +15,7 @@ mod nfs;
 mod pem;
 mod persistent;
 mod pod_certificate;
+pub(crate) mod recursive_read_only;
 mod san;
 pub(crate) mod selinux;
 mod trust_bundle;
@@ -128,6 +129,8 @@ pub(crate) enum VolumeError {
     NoToken(String),
     #[error("cannot find volume {volume:?} to mount into container {container:?}")]
     NotMounted { volume: String, container: String },
+    #[error("failed to resolve recursive read-only mode: {0}")]
+    RecursiveReadOnly(#[from] recursive_read_only::RecursiveReadOnlyError),
     #[error("mounting sub paths needs privileges this agent does not have")]
     SubPathUnprivileged,
 }
@@ -1071,7 +1074,8 @@ impl VolumeManager {
     /// The mounts that bring the pod's volumes into `container`. A mount with a sub path
     /// goes through a bind mount of exactly the directory or file the sub path resolved
     /// to inside the volume. `images` holds the pulled image of each image volume; the
-    /// runtime mounts those, sub path included.
+    /// runtime mounts those, sub path included. `recursive_read_only` tells whether the
+    /// runtime can make a mount read-only together with what is mounted below it.
     pub(crate) fn container_mounts(
         &self,
         pod: &Pod,
@@ -1079,6 +1083,7 @@ impl VolumeManager {
         env: &[(String, String)],
         volumes: &PodVolumes,
         images: &BTreeMap<String, v1::ImageSpec>,
+        recursive_read_only: bool,
     ) -> Result<Vec<v1::Mount>, VolumeError> {
         let uid = pod.metadata.uid.as_deref().unwrap_or_default();
         let mut mounts = Vec::new();
@@ -1112,13 +1117,14 @@ impl VolumeManager {
             if sub_path.split('/').any(|part| part == "..") {
                 return Err(VolumeError::SubPathBacksteps(sub_path));
             }
+            let recursive_read_only = recursive_read_only::resolve(mount, recursive_read_only)?;
             if let Some(image) = images.get(&mount.name) {
                 mounts.push(v1::Mount {
                     container_path: mount.mount_path.clone(),
                     image: Some(image.clone()),
                     image_sub_path: sub_path,
                     readonly: true,
-                    recursive_read_only: mount.recursive_read_only.as_deref() == Some("Enabled"),
+                    recursive_read_only,
                     ..v1::Mount::default()
                 });
                 continue;
@@ -1145,8 +1151,7 @@ impl VolumeManager {
                 host_path: host_path.to_string_lossy().into_owned(),
                 readonly: read_only,
                 propagation: propagation.into(),
-                recursive_read_only: read_only
-                    && mount.recursive_read_only.as_deref() == Some("Enabled"),
+                recursive_read_only,
                 selinux_relabel: volume.relabel && self.selinux.is_enabled(),
                 ..v1::Mount::default()
             });

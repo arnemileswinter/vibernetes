@@ -39,7 +39,7 @@ use crate::network::{NetworkError, PodNetwork};
 use crate::node::{Allocatable, RuntimeHealth};
 use crate::resource_managers::{NodeReserved, ResourceManagers};
 use crate::volume::csi::Sha256;
-use crate::volume::{PodVolumes, VolumeManager};
+use crate::volume::{PodVolumes, VolumeManager, recursive_read_only};
 use crate::{Clock, Config};
 
 const BACKOFF_INITIAL: Duration = Duration::from_secs(10);
@@ -632,6 +632,17 @@ impl<R: Runtime> Syncer<R> {
             .map_err(|error| SyncError(error.to_string()))
     }
 
+    /// Whether the runtime can make the pod's mounts read-only together with everything
+    /// mounted below them. It is asked only about a pod that has such mounts.
+    pub(crate) async fn recursive_read_only(&self, pod: &Pod) -> Result<bool, SyncError> {
+        if !recursive_read_only::wanted(pod) {
+            return Ok(false);
+        }
+        let handler = self.runtime_handler(pod).await?;
+        let handlers = self.runtime.runtime_handlers().await?;
+        Ok(recursive_read_only::supported(&handlers, &handler))
+    }
+
     async fn runtime_handler(&self, pod: &Pod) -> Result<String, SyncError> {
         let Some(class) = pod
             .spec
@@ -1066,9 +1077,20 @@ impl<R: Runtime> Syncer<R> {
             .filter(|r| r.state == State::Running)
             .map(|r| r.id.as_str());
         let image_volumes = self.image_volumes(pod, container, sandbox).await?;
+        let recursive_read_only = self
+            .recursive_read_only(pod)
+            .await
+            .map_err(|e| config_error(e.0))?;
         let volume_mounts = self
             .volumes
-            .container_mounts(pod, container, &env, volumes, &image_volumes)
+            .container_mounts(
+                pod,
+                container,
+                &env,
+                volumes,
+                &image_volumes,
+                recursive_read_only,
+            )
             .map_err(|e| config_error(e.to_string()))?;
         let devices = self
             .volumes

@@ -476,16 +476,19 @@ async fn mounts_carry_the_volume_into_the_container() {
     let volumes = node.volumes.set_up(&pod).await.unwrap();
     let container: Container = serde_json::from_value(json!({"name": "a", "volumeMounts": [
         {"name": "scratch", "mountPath": "/work"},
-        {"name": "scratch", "mountPath": "/ro", "readOnly": true, "recursiveReadOnly": "Enabled",
-         "mountPropagation": "HostToContainer"},
+        {"name": "scratch", "mountPath": "/ro", "readOnly": true, "recursiveReadOnly": "Enabled"},
         {"name": "settings", "mountPath": "/etc/settings"},
+        {"name": "scratch", "mountPath": "/shared", "readOnly": true,
+         "mountPropagation": "HostToContainer"},
+        {"name": "scratch", "mountPath": "/possible", "readOnly": true,
+         "recursiveReadOnly": "IfPossible"},
     ]}))
     .unwrap();
     let mounts = node
         .volumes
-        .container_mounts(&pod, &container, &[], &volumes, &BTreeMap::new())
+        .container_mounts(&pod, &container, &[], &volumes, &BTreeMap::new(), true)
         .unwrap();
-    assert_eq!(mounts.len(), 3);
+    assert_eq!(mounts.len(), 5);
     assert_eq!(mounts[0].container_path, "/work");
     assert_eq!(
         mounts[0].host_path,
@@ -497,12 +500,32 @@ async fn mounts_carry_the_volume_into_the_container() {
         i32::from(v1::MountPropagation::PropagationPrivate)
     );
     assert!(mounts[1].readonly && mounts[1].recursive_read_only);
-    assert_eq!(
-        mounts[1].propagation,
-        i32::from(v1::MountPropagation::PropagationHostToContainer)
-    );
     // Content from the API is read-only whatever the mount says.
     assert!(mounts[2].readonly);
+    assert!(mounts[3].readonly && !mounts[3].recursive_read_only);
+    assert_eq!(
+        mounts[3].propagation,
+        i32::from(v1::MountPropagation::PropagationHostToContainer)
+    );
+    assert!(mounts[4].readonly && mounts[4].recursive_read_only);
+
+    // On a runtime that cannot do it, only what is merely wished for is left out.
+    let error = node
+        .volumes
+        .container_mounts(&pod, &container, &[], &volumes, &BTreeMap::new(), false)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "failed to resolve recursive read-only mode: volume \"scratch\" requested recursive \
+         read-only mode, but it is not supported by the runtime"
+    );
+    let mut wishing = container.clone();
+    wishing.volume_mounts.as_mut().unwrap().remove(1);
+    let mounts = node
+        .volumes
+        .container_mounts(&pod, &wishing, &[], &volumes, &BTreeMap::new(), false)
+        .unwrap();
+    assert!(mounts[3].readonly && !mounts[3].recursive_read_only);
 
     let unknown: Container = serde_json::from_value(
         json!({"name": "a", "volumeMounts": [{"name": "nope", "mountPath": "/x"}]}),
@@ -510,7 +533,7 @@ async fn mounts_carry_the_volume_into_the_container() {
     .unwrap();
     let error = node
         .volumes
-        .container_mounts(&pod, &unknown, &[], &volumes, &BTreeMap::new())
+        .container_mounts(&pod, &unknown, &[], &volumes, &BTreeMap::new(), true)
         .unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -540,7 +563,7 @@ async fn the_runtime_relabels_what_belongs_to_the_pod() {
         node.volumes.selinux = Box::leak(Box::new(selinux));
         let mounts = node
             .volumes
-            .container_mounts(&pod, container, &[], &volumes, &BTreeMap::new())
+            .container_mounts(&pod, container, &[], &volumes, &BTreeMap::new(), true)
             .unwrap();
         let relabelled: Vec<bool> = mounts.iter().map(|m| m.selinux_relabel).collect();
         assert_eq!(relabelled, want);
@@ -558,9 +581,9 @@ async fn sub_path_mounts_need_privileges() {
     ]}))
     .unwrap();
     let env = [("POD_NAME".to_owned(), "p".to_owned())];
-    let mounts = node
-        .volumes
-        .container_mounts(&pod, &container, &env, &volumes, &BTreeMap::new());
+    let mounts =
+        node.volumes
+            .container_mounts(&pod, &container, &env, &volumes, &BTreeMap::new(), true);
     if !sys::is_root() {
         assert!(matches!(mounts, Err(VolumeError::SubPathUnprivileged)));
         return;
@@ -875,8 +898,14 @@ async fn devices_are_block_volumes_and_mounts_are_not() {
     ));
     let mounting = container(json!({"volumeMounts": [{"name": "raw", "mountPath": "/data"}]}));
     assert!(matches!(
-        node.volumes
-            .container_mounts(&Pod::default(), &mounting, &[], &volumes, &BTreeMap::new()),
+        node.volumes.container_mounts(
+            &Pod::default(),
+            &mounting,
+            &[],
+            &volumes,
+            &BTreeMap::new(),
+            true
+        ),
         Err(VolumeError::MountOfDevice { .. })
     ));
 }
@@ -1140,7 +1169,7 @@ async fn sub_paths_stay_inside_their_volume() {
     let mounts = |container: Value, env: &[(String, String)]| {
         let container: Container = serde_json::from_value(container).unwrap();
         node.volumes
-            .container_mounts(&pod, &container, env, &volumes, &BTreeMap::new())
+            .container_mounts(&pod, &container, env, &volumes, &BTreeMap::new(), true)
             .map(|_| ())
             .map_err(|error| error.to_string())
     };

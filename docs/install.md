@@ -94,7 +94,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `swapBehavior` | both | `--swap-behavior`; `NoSwap` (default) keeps the machine's swap from pods, `LimitedSwap` shares it among burstable pods |
 | `extraFlags` | both | further flags, appended; `extraArgs` is its former name and still accepted |
 
-`openFirewall` opens:
+`openFirewall` opens, for IPv4 and IPv6 alike:
 
 - UDP `wireguardPort`;
 - TCP 10250, not from pods unless `podsReachKubelet`;
@@ -118,9 +118,9 @@ ports and the TCP ports in `podHostPorts`, nothing else.
 
 | Port | Protocol | Listens on | Who connects | Flag |
 | --- | --- | --- | --- | --- |
-| 6443 | TCP, TLS 1.3 | servers, `--bind-address` (default `0.0.0.0`) | kubectl, agents, pods, extension API servers | `--secure-port` |
+| 6443 | TCP, TLS 1.3 | servers, `--bind-address` (default `::`, all addresses of both IP families) | kubectl, agents, pods, extension API servers | `--secure-port` |
 | 6444 | TCP, TLS 1.3 | servers started with `--cluster-init` or `--join`, `--bind-address` | the other servers | `--cluster-port` |
-| 10250 | TCP, TLS 1.3, client certificate | every node, all addresses; IPv4 only on a node without an IPv6 address | servers (logs, exec, port-forward, metrics every 15 s), metric scrapers on hosts, in pods only with `--allow-pods-to-kubelet` | none |
+| 10250 | TCP, TLS 1.3, client certificate | every node, all addresses of both IP families | servers (logs, exec, port-forward, metrics every 15 s), metric scrapers on hosts, in pods only with `--allow-pods-to-kubelet` | none |
 | 51820 | UDP, WireGuard | every node | every other node | `agent --wireguard-port`; none on a server |
 | 30000-32767 | TCP, UDP | every node | clients of NodePort and LoadBalancer Services | `server --service-node-port-range` |
 | health-check node ports | TCP, plain HTTP | every node, all addresses | external load balancers | none |
@@ -132,6 +132,10 @@ its sandbox fails with the port named.
 Health-check node ports are taken from the node port range, one per Service
 that has one. Metrics and health of the API server are paths on 6443, of a node
 on 10250; there is no separate plaintext port.
+
+`--bind-address=0.0.0.0` narrows the API and consensus listeners to IPv4, a
+specific address to that address. On a host without IPv6 the default is all
+IPv4 addresses. The listeners do not depend on `net.ipv6.bindv6only`.
 
 A server that cannot bind a port ends with a message that names the address
 and the flag: `cannot listen on <address> (--bind-address, --secure-port)`,

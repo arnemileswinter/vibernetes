@@ -89,7 +89,8 @@ const USAGE: &str = "\
 usage: vibernetes server [flags]
 
   --data-dir=<dir>                  state directory (default /var/lib/vibernetes)
-  --bind-address=<ip>               address to listen on (default 0.0.0.0)
+  --bind-address=<ip>               address to listen on (default ::, all addresses
+                                    of both IP families; 0.0.0.0 is IPv4 only)
   --secure-port=<port>              port to listen on (default 6443)
   --node-ip=<ip>[,<ip>]             address of this machine in the cluster, one or one of
                                     each IP family
@@ -218,7 +219,7 @@ impl Options {
     fn parse(args: impl Iterator<Item = String>) -> Result<Self, FlagError> {
         let mut options = Self {
             data_dir: PathBuf::from(flags::DATA_DIR),
-            bind_address: Ipv4Addr::UNSPECIFIED.into(),
+            bind_address: Ipv6Addr::UNSPECIFIED.into(),
             secure_port: 6443,
             node_ips: Vec::new(),
             advertise_address: None,
@@ -1088,7 +1089,7 @@ mod tests {
     fn defaults_and_the_test_harness_invocation() {
         let defaults = parse(&[]).unwrap();
         assert_eq!(defaults.secure_port, 6443);
-        assert_eq!(defaults.bind_address, IpAddr::from(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(defaults.bind_address, IpAddr::from(Ipv6Addr::UNSPECIFIED));
         assert_eq!(defaults.data_dir, PathBuf::from("/var/lib/vibernetes"));
         assert_eq!(defaults.max_requests_inflight, 400);
         assert_eq!(defaults.max_mutating_requests_inflight, 200);

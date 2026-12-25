@@ -3,7 +3,7 @@
 //! with; a server that is also a node runs it on its own.
 
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -358,13 +358,8 @@ pub async fn run(
     config.check_reserved(&machine)?;
     let mut settings = Settings::new(&config);
     settings.flags = crate::flags::given();
-    // The IPv6 wildcard takes IPv4 connections too, which a node of both families needs.
-    let unspecified = if options.node_ips.iter().any(IpAddr::is_ipv6) {
-        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    };
-    let kubelet_address = SocketAddr::new(unspecified, settings.port);
+    // The IPv6 wildcard: the listener takes connections of both families.
+    let kubelet_address = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), settings.port);
     let agent = Agent::new(
         client.clone(),
         runtime.clone(),

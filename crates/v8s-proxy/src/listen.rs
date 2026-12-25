@@ -1,18 +1,36 @@
 //! TCP listeners whose address families do not depend on the host's `bindv6only`.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 
 use tokio::net::{TcpListener, TcpSocket};
 
 /// Listens on `address`. On the unspecified IPv6 address the listener takes IPv4
-/// connections as well, whatever `net.ipv6.bindv6only` says; on any other IPv6 address
-/// it takes IPv6 only.
+/// connections as well, whatever `net.ipv6.bindv6only` says, and on a host without IPv6
+/// it listens on all IPv4 addresses instead; on any other IPv6 address it takes IPv6
+/// only.
 ///
 /// # Errors
 /// When the socket cannot be made, configured or bound. Must be called within a tokio
 /// runtime.
 pub fn listen(address: SocketAddr) -> io::Result<TcpListener> {
+    match on(address) {
+        Err(error) if address.ip().is_unspecified() && address.is_ipv6() && no_ipv6(&error) => {
+            on((Ipv4Addr::UNSPECIFIED, address.port()).into())
+        }
+        listener => listener,
+    }
+}
+
+/// Whether the host has no IPv6 at all: built without it, or switched off.
+fn no_ipv6(error: &io::Error) -> bool {
+    use rustix::io::Errno;
+    [Errno::AFNOSUPPORT, Errno::ADDRNOTAVAIL]
+        .iter()
+        .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()))
+}
+
+fn on(address: SocketAddr) -> io::Result<TcpListener> {
     let socket = match address {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(v6) => {
@@ -28,7 +46,7 @@ pub fn listen(address: SocketAddr) -> io::Result<TcpListener> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv6Addr;
 
     use tokio::net::TcpStream;
 

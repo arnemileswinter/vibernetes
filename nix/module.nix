@@ -394,7 +394,8 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Open what a node needs in the NixOS firewall:
+        Open what a node needs in the NixOS firewall, for IPv4 and IPv6
+        alike, since the binary listens on both:
 
         - UDP wireguardPort (51820): the mesh between the nodes
         - TCP 10250: the kubelet API, not from pods unless podsReachKubelet

@@ -94,7 +94,8 @@ What the rig expects of the binary:
 - `vibernetes server --node-ip=<ip> --tls-san=127.0.0.1 --token-file=<file>`
   and `vibernetes agent --server=https://server:6443 --node-ip=<ip>
   --token-file=<file>`; state in the working directory, `/var/lib/vibernetes`.
-- The server listens on `0.0.0.0:6443` and writes a cluster-admin kubeconfig to
+- The server listens on `[::]:6443`, both IP families, and writes a
+  cluster-admin kubeconfig to
   `/var/lib/vibernetes/admin.kubeconfig`. Its serving certificate is valid for
   `127.0.0.1`.
 - The node agent talks to containerd on `/run/containerd/containerd.sock` and

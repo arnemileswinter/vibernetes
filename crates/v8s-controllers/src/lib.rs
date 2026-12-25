@@ -43,5 +43,6 @@ pub mod storage;
 pub mod tainteviction;
 pub mod ttlafterfinished;
 pub mod vac_protection;
+pub mod validatingadmissionpolicy_status;
 pub mod volume_expansion;
 pub mod workloads;

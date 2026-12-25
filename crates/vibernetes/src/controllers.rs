@@ -47,6 +47,9 @@ use v8s_controllers::servicecidr::ServiceCidrController;
 use v8s_controllers::storage;
 use v8s_controllers::tainteviction::TaintEvictionController;
 use v8s_controllers::ttlafterfinished::TtlAfterFinishedController;
+use v8s_controllers::validatingadmissionpolicy_status::{
+    ExpressionWarning, TypeChecker, ValidatingAdmissionPolicyStatusController,
+};
 use v8s_controllers::workloads;
 use vibernetes::supervise::{self, Ended};
 
@@ -139,6 +142,21 @@ impl AggregatedApi for Extensions {
     }
 }
 
+/// Type checks policy expressions against the schemas the registry serves.
+struct PolicyTypes(Registry);
+
+impl TypeChecker for PolicyTypes {
+    fn check(&self, policy: &serde_json::Value) -> Vec<ExpressionWarning> {
+        v8s_apiserver::admission::check_types(self.0.catalog(), policy)
+            .into_iter()
+            .map(|found| ExpressionWarning {
+                field_ref: found.field_ref,
+                warning: found.warning,
+            })
+            .collect()
+    }
+}
+
 struct SecretTokens(Registry);
 
 impl TokenSigner for SecretTokens {
@@ -202,6 +220,10 @@ fn start(
         device_taints.rules(),
         device_taints,
         ClusterRoleAggregationController::new(&ctx),
+        ValidatingAdmissionPolicyStatusController::new(
+            &ctx,
+            Arc::new(PolicyTypes(registry.clone())),
+        ),
         HorizontalPodAutoscalerController::new(
             &ctx,
             discovery.clone(),

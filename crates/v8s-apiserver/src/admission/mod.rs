@@ -37,6 +37,7 @@ mod storage_object_in_use_protection;
 mod taint_nodes_by_condition;
 #[cfg(test)]
 mod tests;
+mod type_checking;
 mod validating_admission_policy;
 #[cfg(test)]
 mod validating_admission_policy_tests;
@@ -84,6 +85,7 @@ pub use self::runtime_class::RuntimeClass;
 pub use self::service_account::ServiceAccount;
 pub use self::storage_object_in_use_protection::StorageObjectInUseProtection;
 pub use self::taint_nodes_by_condition::TaintNodesByCondition;
+pub use self::type_checking::{ExpressionWarning, check_types};
 pub use self::validating_admission_policy::ValidatingAdmissionPolicy;
 pub use self::validating_admission_webhook::ValidatingAdmissionWebhook;
 pub use self::webhook_client::{Connection, Dialer, Target};

@@ -346,9 +346,11 @@ pub async fn run(
     config.check_reserved(&machine)?;
     let mut settings = Settings::new(&config);
     settings.flags = crate::flags::given();
-    let unspecified = match node_ip {
-        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    // The IPv6 wildcard takes IPv4 connections too, which a node of both families needs.
+    let unspecified = if options.node_ips.iter().any(IpAddr::is_ipv6) {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     };
     let kubelet_address = SocketAddr::new(unspecified, settings.port);
     let agent = Agent::new(

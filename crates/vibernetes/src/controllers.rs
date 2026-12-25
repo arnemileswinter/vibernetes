@@ -102,8 +102,9 @@ pub struct Settings {
     pub resource_metrics: ResourceMetrics,
     pub aggregator: Arc<Aggregator>,
     pub endpoint: Endpoint,
-    pub service_cidr: Cidr,
-    pub cluster_cidr: Cidr,
+    /// One range, or one of each IP family; the primary family first.
+    pub service_cidrs: Vec<Cidr>,
+    pub cluster_cidrs: Vec<Cidr>,
     /// The certificates clients in the cluster trust the API server by, as PEM.
     pub root_ca: Arc<str>,
     pub pki: Arc<Pki>,
@@ -593,16 +594,24 @@ fn start(
     let node_ipam = NodeIpamController::new(
         &ctx,
         &NodeIpamConfig {
-            cluster_cidrs: vec![settings.cluster_cidr],
+            cluster_cidrs: settings.cluster_cidrs.clone(),
             node_mask_size_ipv4: NODE_MASK_IPV4,
             node_mask_size_ipv6: NODE_MASK_IPV6,
         },
     )?;
-    let address_type = if settings.service_cidr.nth(0).is_some_and(|ip| ip.is_ipv6()) {
-        AddressType::IPv6
-    } else {
-        AddressType::IPv4
-    };
+    // A Service gets a slice per IP family it has, so every family that Services can
+    // have is one the controller writes.
+    let address_types: Vec<AddressType> = settings
+        .service_cidrs
+        .iter()
+        .map(|range| {
+            if range.is_ipv6() {
+                AddressType::IPv6
+            } else {
+                AddressType::IPv4
+            }
+        })
+        .collect();
     let quota = ResourceQuotaController::new(&ctx, discovery.clone());
     let root_ca_publisher = RootCaPublisher::new(&ctx, root_ca.subscribe());
     let resource_claims = ResourceClaimController::new(&ctx);
@@ -627,7 +636,7 @@ fn start(
             ))),
             HpaConfig::default(),
         ),
-        EndpointSliceController::new(&ctx, selectors.clone(), vec![address_type]),
+        EndpointSliceController::new(&ctx, selectors.clone(), address_types),
         EndpointSliceMirroringController::new(&ctx),
         NamespaceController::new(&ctx, discovery.clone()),
         node_ipam,

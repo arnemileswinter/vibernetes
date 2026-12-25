@@ -40,7 +40,7 @@ use v8s_apiserver::serve::{Limits, serve};
 use v8s_apiserver::streaming::{Streaming, renewable_kubelet_client};
 use v8s_apiserver::tls::Tls;
 use v8s_client::{JoinToken, Server};
-use v8s_controllers::cidr::{Cidr, CidrError};
+use v8s_controllers::cidr::Cidr;
 use v8s_controllers::kubernetes_service::{KubernetesService, KubernetesServiceConfig};
 use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::seal::{Keyring, SealingKey};
@@ -52,6 +52,7 @@ use vibernetes::member::{self, Member};
 use vibernetes::panics::critical;
 use vibernetes::supervise;
 
+use crate::address::PerFamily;
 use crate::flags::{self, FlagError};
 use crate::snapshot_schedule::{self, Schedule};
 use crate::{address, admission, cluster_dns, controllers, logging, node, private, renewal, token};
@@ -91,7 +92,8 @@ usage: vibernetes server [flags]
   --data-dir=<dir>                  state directory (default /var/lib/vibernetes)
   --bind-address=<ip>               address to listen on (default 0.0.0.0)
   --secure-port=<port>              port to listen on (default 6443)
-  --node-ip=<ip>                    address of this machine in the cluster
+  --node-ip=<ip>[,<ip>]             address of this machine in the cluster, one or one of
+                                    each IP family
   --node-name=<name>                name of the node this machine is (default: the host
                                     name)
   --cri-socket=<path>               socket of the container runtime
@@ -125,8 +127,11 @@ usage: vibernetes server [flags]
                                     credentials, for a load balancer
   --token-file=<file>               file holding a token nodes can join with for a day
                                     after the first start that sees it: <id>.<secret>
-  --service-cluster-ip-range=<cidr> addresses of Services (default 10.43.0.0/16)
-  --cluster-cidr=<cidr>             addresses of Pods (default 10.42.0.0/16)
+  --service-cluster-ip-range=<cidr>[,<cidr>]
+                                    addresses of Services, one range or one of each IP
+                                    family; the first is the primary family (default
+                                    10.43.0.0/16)
+  --cluster-cidr=<cidr>[,<cidr>]    addresses of Pods, likewise (default 10.42.0.0/16)
   --service-node-port-range=<a-b>   ports of NodePort Services (default 30000-32767)
   --cluster-domain=<domain>         DNS domain of the cluster (default cluster.local)
   --cluster-dns=<ip>                address of cluster DNS (default: the tenth address of
@@ -164,7 +169,7 @@ struct Options {
     data_dir: PathBuf,
     bind_address: IpAddr,
     secure_port: u16,
-    node_ip: Option<IpAddr>,
+    node_ips: Vec<IpAddr>,
     advertise_address: Option<IpAddr>,
     tls_sans: Vec<String>,
     token_file: Option<PathBuf>,
@@ -180,8 +185,8 @@ struct Options {
     max_parallel_image_pulls: Option<u32>,
     resolv_conf: Option<PathBuf>,
     disable_agent: bool,
-    service_cidr: Option<Cidr>,
-    cluster_cidr: Option<Cidr>,
+    service_cidrs: Vec<Cidr>,
+    cluster_cidrs: Vec<Cidr>,
     cluster_domain: String,
     node_ports: NodePorts,
     log_level: Option<String>,
@@ -213,7 +218,7 @@ impl Options {
             data_dir: PathBuf::from(flags::DATA_DIR),
             bind_address: Ipv4Addr::UNSPECIFIED.into(),
             secure_port: 6443,
-            node_ip: None,
+            node_ips: Vec::new(),
             advertise_address: None,
             tls_sans: Vec::new(),
             token_file: None,
@@ -229,8 +234,8 @@ impl Options {
             max_parallel_image_pulls: None,
             resolv_conf: None,
             disable_agent: false,
-            service_cidr: None,
-            cluster_cidr: None,
+            service_cidrs: Vec::new(),
+            cluster_cidrs: Vec::new(),
             cluster_domain: "cluster.local".to_owned(),
             node_ports: NodePorts::default(),
             log_level: None,
@@ -260,7 +265,9 @@ impl Options {
                 "data-dir" => options.data_dir = flag.value()?.into(),
                 "bind-address" => options.bind_address = flag.parse()?,
                 "secure-port" => options.secure_port = flag.parse()?,
-                "node-ip" => options.node_ip = Some(flag.parse()?),
+                "node-ip" => options
+                    .node_ips
+                    .extend(flag.parse::<PerFamily<IpAddr>>()?.0),
                 "advertise-address" => options.advertise_address = Some(flag.parse()?),
                 "tls-san" => options.tls_sans.push(flag.value()?),
                 "token-file" => options.token_file = Some(flag.value()?.into()),
@@ -286,8 +293,12 @@ impl Options {
                     options.image_credential_provider_bin_dir = Some(flag.value()?.into());
                 }
                 "disable-agent" => options.disable_agent = flag.switch()?,
-                "service-cluster-ip-range" => options.service_cidr = Some(flag.parse()?),
-                "cluster-cidr" => options.cluster_cidr = Some(flag.parse()?),
+                "service-cluster-ip-range" => options
+                    .service_cidrs
+                    .extend(flag.parse::<PerFamily<Cidr>>()?.0),
+                "cluster-cidr" => options
+                    .cluster_cidrs
+                    .extend(flag.parse::<PerFamily<Cidr>>()?.0),
                 "cluster-domain" => options.cluster_domain = flag.value()?,
                 "service-node-port-range" => options.node_ports = flag.parse()?,
                 "log-level" => options.log_level = Some(flag.value()?),
@@ -327,7 +338,7 @@ impl Options {
     /// The address clients are told to reach the server at.
     fn advertised(&self) -> IpAddr {
         self.advertise_address
-            .or(self.node_ip)
+            .or(self.node_ip())
             .or((!self.bind_address.is_unspecified()).then_some(self.bind_address))
             .unwrap_or(Ipv4Addr::LOCALHOST.into())
     }
@@ -356,15 +367,38 @@ impl Options {
         }))
     }
 
-    fn service_cidr(&self) -> Result<Cidr, CidrError> {
-        self.service_cidr
-            .map_or_else(|| DEFAULT_SERVICE_CIDR.parse(), Ok)
+    /// The machine's first address: the one of the cluster's primary IP family.
+    fn node_ip(&self) -> Option<IpAddr> {
+        self.node_ips.first().copied()
     }
 
-    fn cluster_cidr(&self) -> Result<Cidr, CidrError> {
-        self.cluster_cidr
-            .map_or_else(|| DEFAULT_CLUSTER_CIDR.parse(), Ok)
+    /// The Service ranges, the primary IP family first.
+    fn service_cidrs(&self) -> Result<Vec<Cidr>, Error> {
+        ranges(
+            &self.service_cidrs,
+            DEFAULT_SERVICE_CIDR,
+            "--service-cluster-ip-range",
+        )
     }
+
+    /// The pod ranges, the primary IP family first.
+    fn cluster_cidrs(&self) -> Result<Vec<Cidr>, Error> {
+        ranges(&self.cluster_cidrs, DEFAULT_CLUSTER_CIDR, "--cluster-cidr")
+    }
+}
+
+fn ranges(given: &[Cidr], default: &str, flag: &str) -> Result<Vec<Cidr>, Error> {
+    if given.is_empty() {
+        return Ok(vec![default.parse::<Cidr>()?]);
+    }
+    let is_ipv6: Vec<bool> = given.iter().map(Cidr::is_ipv6).collect();
+    address::one_per_family(&is_ipv6, flag)?;
+    Ok(given.to_vec())
+}
+
+fn listed(ranges: &[Cidr]) -> String {
+    let ranges: Vec<String> = ranges.iter().map(ToString::to_string).collect();
+    ranges.join(",")
 }
 
 /// The key Secrets are sealed with at rest, created on first start.
@@ -448,7 +482,7 @@ async fn own_node(
     options: &Options,
     pki: &Pki,
     registry: Registry,
-    cluster_cidr: Cidr,
+    cluster_cidrs: &[Cidr],
     dns: cluster_dns::Settings,
     now: SystemTime,
 ) -> Result<(), Error> {
@@ -459,7 +493,11 @@ async fn own_node(
         Some(name) => name.clone(),
         None => node::host_name()?,
     };
-    let node_ips = vec![options.node_ip.unwrap_or(options.advertised())];
+    let node_ips = if options.node_ips.is_empty() {
+        vec![options.advertised()]
+    } else {
+        options.node_ips.clone()
+    };
     // What containerd and the host read lies where an agent's does: under the data directory.
     let state_dir = options.data_dir.clone();
     let identity_dir = state_dir.join("agent");
@@ -500,7 +538,10 @@ async fn own_node(
             node_ips,
             state_dir,
             cri_socket: options.cri_socket.clone(),
-            cluster_cidrs: vec![cluster_cidr.to_string().parse()?],
+            cluster_cidrs: cluster_cidrs
+                .iter()
+                .map(|range| range.to_string().parse())
+                .collect::<Result<_, _>>()?,
             wireguard_port: None,
             cluster_port: Some(options.cluster_port),
             mtu: None,
@@ -551,11 +592,11 @@ pub(crate) fn store_config_with(keyring: Keyring) -> Config {
 async fn run(mut options: Options) -> Result<(), Error> {
     let anonymous_health_checks = options.anonymous_health_checks;
     let now = SystemTime::now();
-    let named = options.advertise_address.or(options.node_ip);
+    let named = options.advertise_address.or(options.node_ip());
     if named.is_none() && options.bind_address.is_unspecified() {
         let found = address::chosen(address::of_default_route(), "--node-ip")?;
         info!(address = %found, "this machine's address, from its default route");
-        options.node_ip = Some(found);
+        options.node_ips.push(found);
     }
     if options.cluster_init || options.join.is_some() {
         address::peer(options.advertised(), "--advertise-address")?;
@@ -577,7 +618,13 @@ async fn run(mut options: Options) -> Result<(), Error> {
         None => None,
     };
 
-    let (service_cidr, cluster_cidr) = (options.service_cidr()?, options.cluster_cidr()?);
+    if !options.node_ips.is_empty() {
+        let is_ipv6: Vec<bool> = options.node_ips.iter().map(IpAddr::is_ipv6).collect();
+        address::one_per_family(&is_ipv6, "--node-ip")?;
+    }
+    let (service_cidrs, cluster_cidrs) = (options.service_cidrs()?, options.cluster_cidrs()?);
+    // The `kubernetes` Service and cluster DNS have their address in the primary range.
+    let service_cidr = service_cidrs[0];
     // The first address of the range is the `kubernetes` Service.
     let service_ip = service_cidr
         .nth(1)
@@ -585,7 +632,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
 
     let mut dns_names = Vec::new();
     let mut ip_addresses = vec![options.advertised()];
-    ip_addresses.extend(options.node_ip);
+    ip_addresses.extend(options.node_ips.iter().copied());
     for san in &options.tls_sans {
         match san.parse() {
             Ok(ip) => ip_addresses.push(ip),
@@ -622,7 +669,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     api_server_names.extend(
         ip_addresses
             .iter()
-            .filter(|ip| **ip != options.advertised() && Some(**ip) != options.node_ip)
+            .filter(|ip| **ip != options.advertised() && !options.node_ips.contains(*ip))
             .map(ToString::to_string),
     );
     let pki = Arc::new(Pki::load_or_create(
@@ -674,8 +721,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
         }))
     });
     let registry = Registry::new(store.clone());
+    let service_ranges: Vec<String> = service_cidrs.iter().map(ToString::to_string).collect();
+    let service_ranges: Vec<&str> = service_ranges.iter().map(String::as_str).collect();
     registry.set_service_network(ServiceNetwork::new(
-        &[&service_cidr.to_string()],
+        &service_ranges,
         options.node_ports.0.clone(),
     )?);
     let (leadership, leading) = match &member {
@@ -820,8 +869,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let api = Arc::new(Observed::new(api, registry.clone()));
     info!(
         address = %listener.local_addr()?,
-        %service_cidr,
-        %cluster_cidr,
+        service_cidrs = %listed(&service_cidrs),
+        cluster_cidrs = %listed(&cluster_cidrs),
         "serving the Kubernetes API"
     );
 
@@ -867,7 +916,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         kubernetes.leave().await;
     };
 
-    let this_node = own_node(&options, &pki, registry.clone(), cluster_cidr, dns, now);
+    let this_node = own_node(&options, &pki, registry.clone(), &cluster_cidrs, dns, now);
 
     // Alone, this server always leads; in a replicated control plane the signal follows
     // the store, and the loops below run on one server at a time.
@@ -882,8 +931,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
         resource_metrics,
         aggregator: aggregator.clone(),
         endpoint,
-        service_cidr,
-        cluster_cidr,
+        service_cidrs,
+        cluster_cidrs: cluster_cidrs.clone(),
         root_ca: pki.server_ca().trust_pem().into(),
         pki: pki.clone(),
         api_server_names,
@@ -1053,9 +1102,9 @@ mod tests {
         assert!(!defaults.anonymous_health_checks);
         let open = parse(&["--anonymous-health-checks"]).unwrap();
         assert!(open.anonymous_health_checks);
-        let service_ip = defaults.service_cidr().unwrap().nth(1);
+        let service_ip = defaults.service_cidrs().unwrap()[0].nth(1);
         assert_eq!(service_ip, Some(IpAddr::from([10, 43, 0, 1])));
-        assert_eq!(defaults.cluster_cidr().unwrap().to_string(), "10.42.0.0/16");
+        assert_eq!(listed(&defaults.cluster_cidrs().unwrap()), "10.42.0.0/16");
 
         let harness = parse(&[
             "--node-ip=192.168.1.1",
@@ -1071,17 +1120,47 @@ mod tests {
     #[test]
     fn address_ranges_are_checked() {
         let options = parse(&["--service-cluster-ip-range=10.96.7.9/12"]).unwrap();
-        let service_cidr = options.service_cidr().unwrap();
+        let service_cidr = options.service_cidrs().unwrap()[0];
         assert_eq!(service_cidr.to_string(), "10.96.0.0/12");
         assert_eq!(service_cidr.nth(1), Some(IpAddr::from([10, 96, 0, 1])));
         let v6 = parse(&["--cluster-cidr", "fd00::/64"]).unwrap();
         assert_eq!(
-            v6.cluster_cidr().unwrap().nth(1).unwrap().to_string(),
+            v6.cluster_cidrs().unwrap()[0].nth(1).unwrap().to_string(),
             "fd00::1"
         );
         for bad in ["10.0.0.0", "10.0.0.0/33", "x/8"] {
             assert!(parse(&[&format!("--cluster-cidr={bad}")]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_cluster_of_both_families_takes_one_range_each() {
+        let dual = parse(&[
+            "--service-cluster-ip-range=10.43.0.0/16,fd00:43::/112",
+            "--cluster-cidr=fd00:42::/48",
+            "--cluster-cidr=10.42.0.0/16",
+            "--node-ip=192.168.1.1,fd00::1",
+        ])
+        .unwrap();
+        assert_eq!(
+            listed(&dual.service_cidrs().unwrap()),
+            "10.43.0.0/16,fd00:43::/112"
+        );
+        assert_eq!(
+            listed(&dual.cluster_cidrs().unwrap()),
+            "fd00:42::/48,10.42.0.0/16"
+        );
+        assert_eq!(dual.node_ips.len(), 2);
+        assert_eq!(dual.advertised(), IpAddr::from([192, 168, 1, 1]));
+
+        for bad in [
+            "10.43.0.0/16,10.44.0.0/16",
+            "10.43.0.0/16,fd00::/112,fd01::/112",
+        ] {
+            let options = parse(&[&format!("--service-cluster-ip-range={bad}")]).unwrap();
+            assert!(options.service_cidrs().is_err(), "{bad}");
+        }
+        assert!(parse(&["--cluster-cidr=10.42.0.0/16,x"]).is_err());
     }
 
     #[test]

@@ -17,6 +17,7 @@ use v8s_crypto::cert::CaPin;
 use v8s_node::network::Cidr;
 use v8s_node::{Policies, Reserved};
 
+use crate::address::PerFamily;
 use crate::flags::{self, FlagError};
 use crate::late_client::Late;
 use crate::{Error, address, cluster_dns, logging, node};
@@ -136,7 +137,9 @@ impl Options {
                 "ca-cert-hash" => options.pin = Some(flag.parse()?),
                 "ca-file" => options.ca_file = Some(flag.value()?.into()),
                 "node-name" => options.node_name = Some(flag.value()?),
-                "node-ip" => options.node_ips.push(flag.parse()?),
+                "node-ip" => options
+                    .node_ips
+                    .extend(flag.parse::<PerFamily<IpAddr>>()?.0),
                 "data-dir" => options.data_dir = Some(flag.value()?.into()),
                 "cri-socket" => options.cri_socket = Some(flag.value()?.into()),
                 "pod-manifest-path" => options.pod_manifest_path = Some(flag.value()?.into()),
@@ -155,7 +158,9 @@ impl Options {
                 "image-credential-provider-bin-dir" => {
                     options.image_credential_provider_bin_dir = Some(flag.value()?.into());
                 }
-                "cluster-cidr" => options.cluster_cidrs.push(flag.parse()?),
+                "cluster-cidr" => options
+                    .cluster_cidrs
+                    .extend(flag.parse::<PerFamily<Cidr>>()?.0),
                 "wireguard-port" => options.wireguard_port = Some(flag.parse()?),
                 "mtu" => options.mtu = Some(flag.parse()?),
                 "resolv-conf" => options.resolv_conf = Some(flag.value()?.into()),
@@ -312,6 +317,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
         info!(address = %found, "this machine's address, from its default route");
         options.node_ips.push(found);
     }
+    let is_ipv6: Vec<bool> = options.node_ips.iter().map(IpAddr::is_ipv6).collect();
+    address::one_per_family(&is_ipv6, "--node-ip")?;
     let node_name = match &options.node_name {
         Some(name) => name.clone(),
         None => node::host_name()?,
@@ -496,6 +503,13 @@ mod tests {
         .unwrap();
         assert_eq!(options.servers, ["https://server:6443"]);
         assert_eq!(options.node_ips.len(), 2);
+        let listed = parse(&[
+            "--node-ip=192.168.1.2,fd00::2",
+            "--cluster-cidr=10.42.0.0/16,fd00:42::/48",
+        ])
+        .unwrap();
+        assert_eq!(listed.node_ips, options.node_ips);
+        assert_eq!(listed.cluster_cidrs.len(), 2);
         assert_eq!(options.token_file, Some(PathBuf::from("/t")));
         assert!(options.pin.is_none() && options.ca_file.is_none());
     }

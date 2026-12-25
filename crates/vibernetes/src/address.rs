@@ -1,9 +1,38 @@
 //! The address a machine has in the cluster when none is given: that of the interface
 //! carrying the default route, IPv4 before IPv6.
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::str::FromStr;
 
 use crate::Error;
+
+/// The values of a flag that takes one per IP family, separated by commas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerFamily<T>(pub Vec<T>);
+
+impl<T: FromStr<Err: fmt::Display>> FromStr for PerFamily<T> {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        text.split(',')
+            .map(|part| part.trim().parse::<T>().map_err(|error| error.to_string()))
+            .collect::<Result<Vec<T>, String>>()
+            .map(Self)
+    }
+}
+
+/// Checks what `flag` was given, each value told by whether it is IPv6.
+///
+/// # Errors
+/// Unless there is one value, or two of different IP families.
+pub fn one_per_family(is_ipv6: &[bool], flag: &str) -> Result<(), Error> {
+    match is_ipv6 {
+        [_] => Ok(()),
+        [first, second] if first != second => Ok(()),
+        _ => Err(format!("{flag} takes one value, or two of different IP families").into()),
+    }
+}
 
 /// Why other machines cannot reach `ip`, if they cannot.
 pub fn unreachable(ip: IpAddr) -> Option<&'static str> {

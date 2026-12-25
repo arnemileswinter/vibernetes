@@ -1,0 +1,455 @@
+//! Taint eviction: deletes pods from nodes whose `NoExecute` taints they do not tolerate, at
+//! once or when the shortest matching `tolerationSeconds` has run out.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use k8s_openapi::api::core::v1::{Taint, Toleration};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+use v8s_api::client::cache::{Change, ObjectKey, Store, reflect};
+use v8s_api::client::{Client, DeleteOptions, ListWatch, ListWatchOptions, Object, WriteOptions};
+use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_api::status::Status;
+use v8s_api::time::Time;
+
+use crate::Now;
+
+const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
+const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
+
+const NO_EXECUTE: &str = "NoExecute";
+
+/// Attempts to delete one pod before giving up on it.
+const DELETE_RETRIES: u32 = 5;
+const DELETE_RETRY_PAUSE: Duration = Duration::from_millis(10);
+
+/// Changes a reflector may have produced that the loop has not handled yet.
+const CHANGE_BUFFER: usize = 256;
+
+/// Whether the toleration accepts the taint. The numeric comparison operators belong to a
+/// feature that is off, so a toleration using them matches nothing.
+pub(crate) fn tolerates(toleration: &Toleration, taint: &Taint) -> bool {
+    if toleration
+        .effect
+        .as_deref()
+        .is_some_and(|effect| !effect.is_empty() && effect != taint.effect)
+    {
+        return false;
+    }
+    if toleration
+        .key
+        .as_deref()
+        .is_some_and(|key| !key.is_empty() && key != taint.key)
+    {
+        return false;
+    }
+    match toleration.operator.as_deref() {
+        None | Some("" | "Equal") => {
+            toleration.value.as_deref().unwrap_or_default()
+                == taint.value.as_deref().unwrap_or_default()
+        }
+        Some("Exists") => true,
+        Some(_) => false,
+    }
+}
+
+fn no_execute(taints: &[Taint]) -> Vec<Taint> {
+    taints
+        .iter()
+        .filter(|taint| taint.effect == NO_EXECUTE)
+        .cloned()
+        .collect()
+}
+
+/// How long a pod may stay on a node with the given `NoExecute` taints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stay {
+    Forever,
+    /// Evict after this long; zero when a taint is not tolerated at all.
+    For(Duration),
+}
+
+/// The first toleration matching each taint decides: the shortest of their
+/// `tolerationSeconds` is how long the pod stays, none set means forever.
+fn stay(taints: &[Taint], tolerations: &[Toleration]) -> Stay {
+    let mut shortest: Option<i64> = None;
+    for taint in taints {
+        let Some(used) = tolerations.iter().find(|t| tolerates(t, taint)) else {
+            return Stay::For(Duration::ZERO);
+        };
+        if let Some(seconds) = used.toleration_seconds {
+            if seconds <= 0 {
+                return Stay::For(Duration::ZERO);
+            }
+            shortest = Some(shortest.map_or(seconds, |s| s.min(seconds)));
+        }
+    }
+    match shortest {
+        Some(seconds) => Stay::For(Duration::from_secs(seconds.unsigned_abs())),
+        None => Stay::Forever,
+    }
+}
+
+#[derive(Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct PodSpec {
+    #[serde(default)]
+    node_name: Option<String>,
+    #[serde(default)]
+    tolerations: Option<Vec<Toleration>>,
+}
+
+#[derive(Deserialize, Default)]
+struct Spec<T> {
+    #[serde(default)]
+    spec: T,
+}
+
+fn pod_spec(pod: &Object) -> PodSpec {
+    pod.decode::<Spec<PodSpec>>().unwrap_or_default().spec
+}
+
+#[derive(Deserialize, Default)]
+struct NodeSpec {
+    #[serde(default)]
+    taints: Option<Vec<Taint>>,
+}
+
+fn node_taints(node: &Object) -> Vec<Taint> {
+    let spec = node.decode::<Spec<NodeSpec>>().unwrap_or_default().spec;
+    no_execute(&spec.taints.unwrap_or_default())
+}
+
+/// Sets the pod's `DisruptionTarget` condition in `pod`. Returns whether that changed it.
+fn set_disruption_target(pod: &mut Value, reason: &str, message: &str, now: Time) -> bool {
+    let generation = pod["metadata"]["generation"].as_i64().unwrap_or(0);
+    let mut condition = json!({
+        "type": "DisruptionTarget",
+        "status": "True",
+        "reason": reason,
+        "message": message,
+        "lastTransitionTime": now.to_string(),
+    });
+    if generation != 0 {
+        condition["observedGeneration"] = generation.into();
+    }
+    if !pod["status"].is_object() {
+        pod["status"] = json!({});
+    }
+    let conditions = &mut pod["status"]["conditions"];
+    if !conditions.is_array() {
+        *conditions = json!([]);
+    }
+    let Some(conditions) = conditions.as_array_mut() else {
+        return false;
+    };
+    let Some(old) = conditions
+        .iter_mut()
+        .find(|c| c["type"] == "DisruptionTarget")
+    else {
+        conditions.push(condition);
+        return true;
+    };
+    if old["status"] == condition["status"] {
+        condition["lastTransitionTime"] = old["lastTransitionTime"].clone();
+    }
+    let same = ["status", "reason", "message", "observedGeneration"]
+        .iter()
+        .all(|field| old[*field] == condition[*field]);
+    if !same {
+        if !old["lastProbeTime"].is_null() {
+            condition["lastProbeTime"] = old["lastProbeTime"].clone();
+        }
+        *old = condition;
+    }
+    !same
+}
+
+struct Scheduled {
+    created_at: Instant,
+    fire_at: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    /// The `NoExecute` taints of each node that has any.
+    tainted: HashMap<Box<str>, Vec<Taint>>,
+    /// The pods assigned to each node. One entry per assigned pod.
+    by_node: HashMap<Box<str>, BTreeSet<ObjectKey>>,
+    /// Pending evictions. One entry per pod at most.
+    scheduled: HashMap<ObjectKey, Scheduled>,
+    timers: BTreeSet<(Instant, ObjectKey)>,
+}
+
+impl State {
+    fn cancel(&mut self, pod: &ObjectKey) -> bool {
+        match self.scheduled.remove(pod) {
+            Some(scheduled) => {
+                self.timers.remove(&(scheduled.fire_at, pod.clone()));
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn schedule(&mut self, pod: ObjectKey, created_at: Instant, fire_at: Instant) {
+        self.timers.insert((fire_at, pod.clone()));
+        self.scheduled.insert(
+            pod,
+            Scheduled {
+                created_at,
+                fire_at,
+            },
+        );
+    }
+
+    fn assign(&mut self, pod: &ObjectKey, old: Option<&str>, new: Option<&str>) {
+        if old == new {
+            return;
+        }
+        if let Some(node) = old
+            && let Some(pods) = self.by_node.get_mut(node)
+        {
+            pods.remove(pod);
+            if pods.is_empty() {
+                self.by_node.remove(node);
+            }
+        }
+        if let Some(node) = new {
+            self.by_node
+                .entry(node.into())
+                .or_default()
+                .insert(pod.clone());
+        }
+    }
+}
+
+pub struct TaintEvictionController {
+    client: Arc<dyn Client>,
+    now: Now,
+}
+
+impl TaintEvictionController {
+    #[must_use]
+    pub fn new(client: Arc<dyn Client>, now: Now) -> Self {
+        Self { client, now }
+    }
+
+    /// Runs until dropped.
+    pub async fn run(&self) {
+        let pods = Store::<ObjectKey>::default();
+        let nodes = Store::<ObjectKey>::default();
+        let (pod_changes, mut pod_changed) = mpsc::channel(CHANGE_BUFFER);
+        let (node_changes, mut node_changed) = mpsc::channel(CHANGE_BUFFER);
+        let watch = |gvr| {
+            ListWatch::new(
+                self.client.clone(),
+                ResourceScope::all(gvr),
+                ListWatchOptions::default(),
+            )
+        };
+        let reflecting = async {
+            tokio::join!(
+                reflect(watch(PODS), &pods, pod_changes),
+                reflect(watch(NODES), &nodes, node_changes),
+            );
+        };
+        let deciding = async {
+            let mut state = State::default();
+            loop {
+                let next = state.timers.first().map(|(fire_at, _)| *fire_at);
+                let timer = async {
+                    match next {
+                        Some(fire_at) => tokio::time::sleep_until(fire_at).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                // Taints first: a pod change is judged against what is known of its node.
+                tokio::select! {
+                    biased;
+                    Some(change) = node_changed.recv() => {
+                        self.node_changed(&mut state, &pods, &change).await;
+                    }
+                    Some(change) = pod_changed.recv() => {
+                        self.pod_changed(&mut state, &change).await;
+                    }
+                    () = timer => {
+                        if let Some((_, pod)) = state.timers.pop_first() {
+                            state.scheduled.remove(&pod);
+                            self.evict(&pod).await;
+                        }
+                    }
+                }
+            }
+        };
+        tokio::join!(reflecting, deciding);
+    }
+
+    fn record(pod: &ObjectKey, message: &str) {
+        tracing::info!(%pod, reason = "TaintManagerEviction", "{message} {pod}");
+    }
+
+    fn cancel(state: &mut State, pod: &ObjectKey) {
+        if state.cancel(pod) {
+            Self::record(pod, "Cancelling deletion of Pod");
+        }
+    }
+
+    async fn node_changed(
+        &self,
+        state: &mut State,
+        pods: &Store<ObjectKey>,
+        change: &Change<ObjectKey>,
+    ) {
+        let (name, taints) = match change {
+            Change::Deleted { key, .. } => {
+                state.tainted.remove(&key.name);
+                return;
+            }
+            Change::Added { key, new } => (&key.name, node_taints(new)),
+            Change::Updated { key, old, new } => {
+                let taints = node_taints(new);
+                if node_taints(old) == taints {
+                    return;
+                }
+                (&key.name, taints)
+            }
+        };
+        if taints.is_empty() {
+            state.tainted.remove(name);
+        } else {
+            state.tainted.insert(name.clone(), taints.clone());
+        }
+        let assigned: Vec<ObjectKey> = state
+            .by_node
+            .get(name)
+            .map(|pods| pods.iter().cloned().collect())
+            .unwrap_or_default();
+        if taints.is_empty() {
+            for pod in &assigned {
+                Self::cancel(state, pod);
+            }
+            return;
+        }
+        let now = Instant::now();
+        for key in assigned {
+            if let Some(pod) = pods.get(&key) {
+                let tolerations = pod_spec(&pod).tolerations.unwrap_or_default();
+                self.judge(state, key, &tolerations, &taints, now).await;
+            }
+        }
+    }
+
+    async fn pod_changed(&self, state: &mut State, change: &Change<ObjectKey>) {
+        let (key, old, new) = match change {
+            Change::Added { key, new } => (key, None, Some(pod_spec(new))),
+            Change::Updated { key, old, new } => (key, Some(pod_spec(old)), Some(pod_spec(new))),
+            Change::Deleted { key, old } => (key, Some(pod_spec(old)), None),
+        };
+        let node_of = |spec: &Option<PodSpec>| {
+            spec.as_ref()
+                .and_then(|s| s.node_name.clone())
+                .filter(|n| !n.is_empty())
+        };
+        let (old_node, new_node) = (node_of(&old), node_of(&new));
+        state.assign(key, old_node.as_deref(), new_node.as_deref());
+        let Some(new) = new else {
+            Self::cancel(state, key);
+            return;
+        };
+        if old.is_some_and(|old| old == new) {
+            return;
+        }
+        let Some(node) = new_node else {
+            return;
+        };
+        let Some(taints) = state.tainted.get(node.as_str()).cloned() else {
+            return;
+        };
+        let tolerations = new.tolerations.unwrap_or_default();
+        self.judge(state, key.clone(), &tolerations, &taints, Instant::now())
+            .await;
+    }
+
+    /// Decides the fate of one pod on a node with `taints`, which is not empty.
+    async fn judge(
+        &self,
+        state: &mut State,
+        pod: ObjectKey,
+        tolerations: &[Toleration],
+        taints: &[Taint],
+        now: Instant,
+    ) {
+        match stay(taints, tolerations) {
+            Stay::Forever => Self::cancel(state, &pod),
+            Stay::For(Duration::ZERO) => {
+                Self::cancel(state, &pod);
+                self.evict(&pod).await;
+            }
+            Stay::For(time) => {
+                let mut created_at = now;
+                if let Some(scheduled) = state.scheduled.get(&pod) {
+                    // An eviction already under way is never postponed.
+                    if scheduled.created_at < now {
+                        return;
+                    }
+                    created_at = scheduled.created_at;
+                    Self::cancel(state, &pod);
+                }
+                state.schedule(pod, created_at, now + time);
+            }
+        }
+    }
+
+    async fn evict(&self, pod: &ObjectKey) {
+        Self::record(pod, "Marking for deletion Pod");
+        let mut failure = None;
+        for _ in 0..DELETE_RETRIES {
+            match self.mark_and_delete(pod).await {
+                Ok(()) => return,
+                Err(status) if status.is_not_found() => return,
+                Err(status) => failure = Some(status),
+            }
+            tokio::time::sleep(DELETE_RETRY_PAUSE).await;
+        }
+        if let Some(error) = failure {
+            tracing::warn!(%pod, %error, "taint eviction failed");
+        }
+    }
+
+    async fn mark_and_delete(&self, pod: &ObjectKey) -> Result<(), Status> {
+        let target = ResourceRef::namespaced(PODS, &*pod.namespace, &*pod.name);
+        let current = self.client.get(&target).await?;
+        let mut value: Value = current
+            .decode()
+            .map_err(|e| Status::internal_error(format_args!("decoding pod: {e}")))?;
+        if set_disruption_target(
+            &mut value,
+            "DeletionByTaintManager",
+            "Taint manager: deleting due to NoExecute taint",
+            (self.now)(),
+        ) {
+            let body = serde_json::to_vec(&value)
+                .map_err(|e| Status::internal_error(format_args!("encoding pod: {e}")))?;
+            self.client
+                .update(
+                    &target.clone().subresource("status"),
+                    Bytes::from(body),
+                    &WriteOptions::default(),
+                )
+                .await?;
+        }
+        self.client
+            .delete(&target, &DeleteOptions::default())
+            .await
+            .map(drop)
+    }
+}
+
+#[cfg(test)]
+mod tests;

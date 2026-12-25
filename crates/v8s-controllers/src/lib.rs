@@ -17,6 +17,7 @@ pub mod resourcequota;
 pub mod root_ca_publisher;
 pub mod serviceaccount;
 pub mod serviceaccount_token;
+pub mod tainteviction;
 
 /// The wall clock controllers stamp objects with and measure object ages against.
 pub type Now = Arc<dyn Fn() -> Time + Send + Sync>;

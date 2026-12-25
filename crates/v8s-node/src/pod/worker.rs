@@ -468,6 +468,7 @@ impl<R: Runtime> Worker<R> {
             allocations: Some(&syncer.allocations),
             restarting_all,
         });
+        syncer.devices.update_status(pod, &mut status);
         syncer.dra.update_status(pod, &mut status);
         if let Some(message) = &self.disruption {
             let conditions = status.conditions.get_or_insert_default();

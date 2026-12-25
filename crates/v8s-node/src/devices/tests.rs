@@ -466,6 +466,68 @@ async fn containers_get_their_own_devices_and_what_the_plugin_says_they_need() {
 }
 
 #[tokio::test]
+async fn the_health_of_held_devices_is_told_in_the_pod_status() {
+    let mut node = Node::new();
+    let (pokes, mut poked) = mpsc::channel(8);
+    node.manager.poke_pods_through(pokes);
+    let (_plugin, lists) = node
+        .with_gpus(&["gpu-0", "gpu-1", "gpu-2"], FakePlugin::default())
+        .await;
+    let holder = pod(
+        "a",
+        &json!([]),
+        &json!([wants("main", 2), wants("none", 0)]),
+    );
+    let other = pod("b", &json!([]), &json!([wants("main", 1)]));
+    for pod in [&holder, &other] {
+        let admitted = node.manager.admit(pod, &["a"], &BTreeMap::new()).await;
+        admitted.unwrap();
+    }
+    let told = |node: &Node| {
+        let status = json!({"containerStatuses": [
+            {"name": "main", "image": "", "imageID": "", "ready": true, "restartCount": 0,
+             "allocatedResourcesStatus": [
+                {"name": GPU, "resources": []},
+                {"name": "claim:c", "resources": [{"resourceID": "x", "health": "Healthy"}]}]},
+            {"name": "none", "image": "", "imageID": "", "ready": true, "restartCount": 0}]});
+        let mut status: PodStatus = serde_json::from_value(status).unwrap();
+        node.manager.update_status(&holder, &mut status);
+        let mut containers = status.container_statuses.unwrap();
+        assert_eq!(containers.remove(1).allocated_resources_status, None);
+        serde_json::to_value(containers.remove(0).allocated_resources_status).unwrap()
+    };
+    let want = |first: &str, second: &str| {
+        json!([
+            {"name": "claim:c", "resources": [{"resourceID": "x", "health": "Healthy"}]},
+            {"name": GPU, "resources": [
+                {"resourceID": "gpu-0", "health": first},
+                {"resourceID": "gpu-1", "health": second}]}])
+    };
+    assert_eq!(told(&node), want("Healthy", "Healthy"));
+    assert!(poked.try_recv().is_err());
+
+    let list = |devices| v1beta1::ListAndWatchResponse { devices };
+    let ill = vec![
+        device("gpu-0", true, None),
+        device("gpu-1", false, None),
+        device("gpu-2", true, None),
+    ];
+    lists.send(list(ill)).await.unwrap();
+    assert_eq!(poked.recv().await.as_deref(), Some("a"));
+    assert_eq!(told(&node), want("Healthy", "Unhealthy"));
+
+    // A device the plugin no longer lists, and the plugin gone altogether.
+    let fewer = vec![device("gpu-0", true, None), device("gpu-2", true, None)];
+    lists.send(list(fewer)).await.unwrap();
+    assert_eq!(poked.recv().await.as_deref(), Some("a"));
+    assert_eq!(told(&node), want("Healthy", "Unknown"));
+    drop(lists);
+    let gone = [poked.recv().await.unwrap(), poked.recv().await.unwrap()];
+    assert_eq!(gone, ["a", "b"]);
+    assert_eq!(told(&node), want("Unhealthy", "Unknown"));
+}
+
+#[tokio::test]
 async fn a_container_without_its_devices_does_not_start() {
     let mut node = Node::new();
     let _plugged = node.with_gpus(&["gpu-0"], FakePlugin::default()).await;

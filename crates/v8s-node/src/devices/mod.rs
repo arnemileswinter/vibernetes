@@ -16,10 +16,11 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{Container, Pod};
+use k8s_openapi::api::core::v1::{Container, Pod, PodStatus, ResourceHealth, ResourceStatus};
+use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use tonic::{Request, Response, Status};
@@ -132,6 +133,16 @@ impl Device {
     }
 }
 
+/// A device's health as a pod's status tells it. Nothing is known of a device that its
+/// plugin does not list, or has not listed yet.
+fn health(device: Option<&Device>) -> &'static str {
+    match device {
+        Some(device) if device.healthy => "Healthy",
+        Some(_) => "Unhealthy",
+        None => "Unknown",
+    }
+}
+
 fn bit(node: i64) -> Mask {
     u32::try_from(node).map_or(0, topology_bit)
 }
@@ -167,6 +178,14 @@ impl State {
         self.allocations
             .iter()
             .find(|a| a.pod_uid == pod_uid && a.container == container && a.resource == resource)
+    }
+
+    fn health(&self, resource: &str, id: &str) -> &'static str {
+        health(
+            self.resources
+                .get(resource)
+                .and_then(|known| known.devices.get(id)),
+        )
     }
 
     // Healthy devices of the resource that no container holds, those on `nodes` first.
@@ -228,6 +247,7 @@ pub(crate) struct DeviceManager {
     /// Whether the sockets an earlier agent left were removed: those there later are
     /// of plugins that serve.
     swept: AtomicBool,
+    pokes: OnceLock<mpsc::Sender<String>>,
 }
 
 /// The plugin resources a container asks for, in whole devices.
@@ -300,7 +320,73 @@ impl DeviceManager {
             }),
             admitting: tokio::sync::Mutex::new(()),
             swept: AtomicBool::new(false),
+            pokes: OnceLock::new(),
         })
+    }
+
+    /// Names where to announce pods whose devices changed health.
+    pub(crate) fn poke_pods_through(&self, pokes: mpsc::Sender<String>) {
+        let _ = self.pokes.set(pokes);
+    }
+
+    /// Announces the pods that hold a device of the resource whose health is another
+    /// than it was `before`.
+    fn announce(&self, state: &State, resource: &str, before: &BTreeMap<String, Device>) {
+        let Some(pokes) = self.pokes.get() else {
+            return;
+        };
+        let holders: BTreeSet<&str> = state
+            .allocations
+            .iter()
+            .filter(|held| held.resource == resource)
+            .filter(|held| {
+                held.device_ids
+                    .iter()
+                    .any(|id| health(before.get(id)) != state.health(resource, id))
+            })
+            .map(|held| held.pod_uid.as_str())
+            .collect();
+        for pod_uid in holders {
+            // With the queue full, the pod's next sync tells of it.
+            let _ = pokes.try_send(pod_uid.to_owned());
+        }
+    }
+
+    /// Fills in, per container, the plugins' devices it holds with their health.
+    pub(crate) fn update_status(&self, pod: &Pod, status: &mut PodStatus) {
+        let state = self.state();
+        let of_pod: Vec<&Allocation> = state
+            .allocations
+            .iter()
+            .filter(|held| held.pod_uid == uid(pod))
+            .collect();
+        for container in status.container_statuses.iter_mut().flatten() {
+            for held in of_pod.iter().filter(|h| h.container == container.name) {
+                let mut devices: Vec<ResourceHealth> = held
+                    .device_ids
+                    .iter()
+                    .map(|id| ResourceHealth {
+                        resource_id: id.clone(),
+                        health: Some(state.health(&held.resource, id).to_owned()),
+                        message: None,
+                    })
+                    .collect();
+                devices.sort_by(|a, b| a.resource_id.cmp(&b.resource_id));
+                let told = container
+                    .allocated_resources_status
+                    .get_or_insert_with(Vec::new);
+                match told.iter_mut().find(|t| t.name == held.resource) {
+                    Some(earlier) => earlier.resources = Some(devices),
+                    None => told.push(ResourceStatus {
+                        name: held.resource.clone(),
+                        resources: Some(devices),
+                    }),
+                }
+            }
+            if let Some(told) = &mut container.allocated_resources_status {
+                told.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -454,7 +540,7 @@ impl DeviceManager {
         if known.generation != generation {
             return;
         }
-        known.devices = devices
+        let listed = devices
             .into_iter()
             .map(|device| {
                 let mut numa_nodes: Vec<i64> = device
@@ -475,6 +561,8 @@ impl DeviceManager {
                 )
             })
             .collect();
+        let before = std::mem::replace(&mut known.devices, listed);
+        self.announce(&state, resource, &before);
     }
 
     // The plugin's stream ended: its devices are unhealthy and none can be given out
@@ -486,9 +574,11 @@ impl DeviceManager {
         {
             known.plugin = None;
             known.stopped = Some(Instant::now());
+            let before = known.devices.clone();
             for device in known.devices.values_mut() {
                 device.healthy = false;
             }
+            self.announce(&state, resource, &before);
         }
     }
 

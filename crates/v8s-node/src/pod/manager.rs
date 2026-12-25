@@ -197,6 +197,7 @@ impl<R: Runtime> PodManager<R> {
         self.tasks.spawn(read_pods(pods, sender));
         let (changed, mut events) = mpsc::channel(UPDATE_QUEUE);
         syncer.dra.poke_pods_through(changed.clone());
+        syncer.devices.poke_pods_through(changed.clone());
         let connected = Arc::new(AtomicBool::new(false));
         self.tasks.spawn(read_events(
             syncer.runtime.clone(),

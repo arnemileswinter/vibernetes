@@ -67,6 +67,19 @@ pub(crate) fn mount_tmpfs(target: &Path, size_bytes: Option<u64>) -> io::Result<
     Ok(())
 }
 
+/// Mounts a filesystem at `target` whose files are made of huge pages of `page_bytes`.
+pub(crate) fn mount_hugetlbfs(target: &Path, page_bytes: u64) -> io::Result<()> {
+    let data = CString::new(format!("pagesize={page_bytes}")).map_err(io::Error::other)?;
+    rustix::mount::mount(
+        "nodev",
+        target,
+        "hugetlbfs",
+        MountFlags::NOSUID | MountFlags::NODEV,
+        Some(data.as_c_str()),
+    )?;
+    Ok(())
+}
+
 /// Changes how much the tmpfs mounted at `target` may hold. The kernel refuses a size
 /// below what it holds already.
 pub(crate) fn resize_tmpfs(target: &Path, size_bytes: u64) -> io::Result<()> {

@@ -8,6 +8,7 @@
 
 pub(crate) mod atomic_writer;
 pub(crate) mod csi;
+mod huge_pages;
 pub(crate) mod in_use;
 mod local;
 mod nfs;
@@ -89,6 +90,8 @@ pub(crate) enum VolumeError {
     Csi(#[from] csi::CsiError),
     #[error("{0}")]
     Claim(String),
+    #[error("{0}")]
+    Medium(String),
     #[error("mounting needs privileges this agent does not have")]
     MountUnprivileged,
     #[error("error SubPath `{0}` must not be an absolute path")]
@@ -792,9 +795,14 @@ impl VolumeManager {
             let path = volumes_dir
                 .join("kubernetes.io~empty-dir")
                 .join(&volume.name);
-            let in_memory = source.medium.as_deref() == Some("Memory") && sys::is_root();
-            // A reboot keeps the directory and loses the tmpfs that was mounted on it.
-            let unmounted = in_memory
+            let medium = source.medium.as_deref().unwrap_or_default();
+            let in_memory = medium == "Memory" && sys::is_root();
+            let huge_pages = huge_pages::page_size(medium, pod)?;
+            if huge_pages.is_some() && !sys::is_root() {
+                return Err(VolumeError::MountUnprivileged);
+            }
+            // A reboot keeps the directory and loses what was mounted on it.
+            let unmounted = (in_memory || huge_pages.is_some())
                 && path.is_dir()
                 && !sys::is_mount_point(&path).map_err(io_error("inspecting emptyDir"))?;
             if !path.is_dir() || unmounted {
@@ -802,6 +810,9 @@ impl VolumeManager {
                 if in_memory {
                     let size = self.memory_volume_size(pod, source.size_limit.as_ref());
                     sys::mount_tmpfs(&path, Some(size)).map_err(io_error("mounting tmpfs"))?;
+                }
+                if let Some(page) = huge_pages {
+                    sys::mount_hugetlbfs(&path, page).map_err(io_error("mounting hugetlbfs"))?;
                 }
                 std::fs::set_permissions(&path, PermissionsExt::from_mode(0o777))
                     .map_err(io_error("opening emptyDir to all users"))?;

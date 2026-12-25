@@ -170,7 +170,11 @@ async fn registers_with_labels_capacity_and_conditions() {
 
 #[tokio::test(start_paused = true)]
 async fn adopts_an_existing_node_and_restores_its_labels() {
-    let mut f = fixture(|_| {});
+    let mut f = fixture(|config| {
+        for (key, value) in [("topology.kubernetes.io/zone", "a"), ("role", "edge")] {
+            config.node_labels.insert(key.to_owned(), value.to_owned());
+        }
+    });
     let existing = serde_json::json!({
         "apiVersion": "v1", "kind": "Node",
         "metadata": {"name": "n1", "labels": {"kubernetes.io/hostname": "old", "keep": "me"}},
@@ -184,6 +188,8 @@ async fn adopts_an_existing_node_and_restores_its_labels() {
     let labels = node.metadata.labels.as_ref().unwrap();
     assert_eq!(labels["kubernetes.io/hostname"], "n1");
     assert_eq!(labels["keep"], "me");
+    assert_eq!(labels["topology.kubernetes.io/zone"], "a");
+    assert!(!labels.contains_key("role"), "set at registration only");
     assert_eq!(node.spec.unwrap().pod_cidr.as_deref(), Some("10.1.0.0/24"));
     assert!(!f.lifecycle.node_uid.is_empty());
 }

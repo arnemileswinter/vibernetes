@@ -30,6 +30,7 @@ use crate::cri::{self, Runtime, v1};
 use crate::devices::DeviceManager;
 use crate::events::{self, EventRecorder};
 use crate::eviction::{Pressure, Signal};
+use crate::flags::KUBELET_LABELS;
 use crate::network::PodNetwork;
 use crate::pod::declared_features;
 use crate::volume::in_use::VolumesInUse;
@@ -526,6 +527,11 @@ impl<R: Runtime> NodeLifecycle<R> {
                 address: ip.to_string(),
             })
             .collect();
+        let external = self.config.node_external_ips.iter();
+        addresses.extend(external.map(|ip| NodeAddress {
+            type_: "ExternalIP".to_owned(),
+            address: ip.to_string(),
+        }));
         addresses.push(NodeAddress {
             type_: "Hostname".to_owned(),
             address: self.config.hostname.clone(),
@@ -619,7 +625,8 @@ impl<R: Runtime> NodeLifecycle<R> {
     }
 
     /// Creates the Node object, or adopts the existing one of this name after restoring the
-    /// labels the agent owns.
+    /// well-known labels. Other configured labels and the taints are set only on a new
+    /// node: on one that exists they belong to whoever administers it.
     ///
     /// # Errors
     /// The `Status` of the request that failed; the caller retries.
@@ -660,7 +667,11 @@ impl<R: Runtime> NodeLifecycle<R> {
                 let mut value: Value = existing.decode().map_err(Status::internal_error)?;
                 let labels = &mut value["metadata"]["labels"];
                 let mut changed = false;
-                for (key, want) in self.default_labels() {
+                let well_known = self
+                    .default_labels()
+                    .into_iter()
+                    .filter(|(key, _)| KUBELET_LABELS.contains(&key.as_str()));
+                for (key, want) in well_known {
                     if labels.get(&key).and_then(Value::as_str) != Some(want.as_str()) {
                         labels[key] = Value::String(want);
                         changed = true;

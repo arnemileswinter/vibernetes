@@ -44,7 +44,7 @@ use v8s_controllers::kubernetes_service::{
 };
 use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::seal::{Keyring, SealingKey};
-use v8s_node::{Policies, Reserved};
+use v8s_node::{NodeFlags, Policies, Reserved};
 use v8s_store::{Backend, Config, Memory, Redb, Store};
 
 use vibernetes::backup;
@@ -214,6 +214,7 @@ struct Options {
     resource_managers: Policies,
     system_reserved: Reserved,
     kube_reserved: Reserved,
+    node_flags: NodeFlags,
     help: bool,
 }
 
@@ -264,6 +265,7 @@ impl Options {
             resource_managers: Policies::default(),
             system_reserved: Reserved::default(),
             kube_reserved: Reserved::default(),
+            node_flags: NodeFlags::default(),
             help: false,
         };
         flags::parse(args, |flag| {
@@ -332,6 +334,9 @@ impl Options {
                 "help" => options.help = flag.switch()?,
                 "system-reserved" => node::reserved_flag(&mut options.system_reserved, flag)?,
                 "kube-reserved" => node::reserved_flag(&mut options.kube_reserved, flag)?,
+                name if NodeFlags::FLAGS.contains(&name) => {
+                    node::node_flag(&mut options.node_flags, flag)?;
+                }
                 name if Policies::FLAGS.contains(&name) => {
                     node::resource_manager_flag(&mut options.resource_managers, flag)?;
                 }
@@ -581,6 +586,7 @@ async fn own_node(
             resource_managers: options.resource_managers.clone(),
             system_reserved: options.system_reserved,
             kube_reserved: options.kube_reserved,
+            flags: options.node_flags.clone(),
         },
     );
     let ended = tokio::select! {

@@ -1,6 +1,7 @@
 //! Keeps the node alive when memory, disk space, inodes or process ids run short: first by
 //! clearing away what nothing uses, then by evicting pods one at a time.
 
+mod flags;
 mod threshold;
 
 use std::collections::{BTreeMap, HashMap};
@@ -11,6 +12,7 @@ use k8s_openapi::api::core::v1::Pod;
 use tokio::time::Instant;
 use v8s_api::quantity::{Format, Quantity};
 
+pub(crate) use self::flags::EvictionFlags;
 pub use self::threshold::{Amount, EvictionConfig, Signal, Threshold};
 use self::threshold::{
     Observations, PressuresSeen, Ranking, Resource, by_eviction_priority, first_observed_at,
@@ -34,6 +36,8 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 const CLEANUP_POLL: Duration = Duration::from_secs(1);
 /// What a pod evicted for a hard threshold gets to stop.
 const IMMEDIATE_GRACE_SECONDS: i64 = 1;
+/// What the API gives a pod that names no grace period.
+const DEFAULT_GRACE_SECONDS: i64 = 30;
 pub(crate) const REASON: &str = "Evicted";
 
 /// The rejection of a pod that may not start under the node's current pressures.
@@ -417,10 +421,15 @@ impl<R: Runtime> EvictionManager<R> {
                 IMMEDIATE_GRACE_SECONDS
             } else {
                 let max = self.config.max_pod_grace_period_seconds;
-                pod.spec
+                let own = pod
+                    .spec
                     .as_ref()
-                    .and_then(|s| s.termination_grace_period_seconds)
-                    .map_or(max, |own| own.min(max))
+                    .and_then(|s| s.termination_grace_period_seconds);
+                if max < 0 {
+                    own.unwrap_or(DEFAULT_GRACE_SECONDS)
+                } else {
+                    own.map_or(max, |own| own.min(max))
+                }
             };
             let (message, annotations) =
                 eviction_message(resource, pod, summary.pod(uid(pod)), &met, &observations);

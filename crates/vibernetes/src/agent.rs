@@ -15,7 +15,7 @@ use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_client::{HttpClient, Join, JoinError, JoinToken, Joined, Server, load_kubeconfig};
 use v8s_crypto::cert::CaPin;
 use v8s_node::network::Cidr;
-use v8s_node::{Policies, Reserved};
+use v8s_node::{NodeFlags, Policies, Reserved};
 
 use crate::address::PerFamily;
 use crate::flags::{self, FlagError};
@@ -127,6 +127,7 @@ struct Options {
     resource_managers: Policies,
     system_reserved: Reserved,
     kube_reserved: Reserved,
+    node_flags: NodeFlags,
     help: bool,
 }
 
@@ -180,6 +181,9 @@ impl Options {
                 "help" => options.help = flag.switch()?,
                 "system-reserved" => node::reserved_flag(&mut options.system_reserved, flag)?,
                 "kube-reserved" => node::reserved_flag(&mut options.kube_reserved, flag)?,
+                name if NodeFlags::FLAGS.contains(&name) => {
+                    node::node_flag(&mut options.node_flags, flag)?;
+                }
                 name if Policies::FLAGS.contains(&name) => {
                     node::resource_manager_flag(&mut options.resource_managers, flag)?;
                 }
@@ -474,6 +478,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             resource_managers: options.resource_managers,
             system_reserved: options.system_reserved,
             kube_reserved: options.kube_reserved,
+            flags: options.node_flags,
         },
     );
     tokio::select! {
@@ -528,6 +533,9 @@ mod tests {
         assert_eq!(listed.cluster_cidrs.len(), 2);
         assert_eq!(options.token_file, Some(PathBuf::from("/t")));
         assert!(options.pin.is_none() && options.ca_file.is_none());
+        let shaped = parse(&["--node-label", "disk=ssd", "--max-pods=200"]).unwrap();
+        assert_ne!(shaped.node_flags, NodeFlags::default());
+        assert!(parse(&["--node-label=node-role.kubernetes.io/x="]).is_err());
     }
 
     #[tokio::test]

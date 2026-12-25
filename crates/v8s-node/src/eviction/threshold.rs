@@ -41,6 +41,21 @@ impl Signal {
         }
     }
 
+    /// Every signal, by its name.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        [
+            Self::MemoryAvailable,
+            Self::AllocatableMemoryAvailable,
+            Self::NodeFsAvailable,
+            Self::NodeFsInodesFree,
+            Self::ImageFsAvailable,
+            Self::ImageFsInodesFree,
+            Self::PidAvailable,
+        ]
+        .into_iter()
+        .find(|signal| signal.as_str() == name)
+    }
+
     pub(crate) fn resource(self) -> Resource {
         match self {
             Self::MemoryAvailable | Self::AllocatableMemoryAvailable => Resource::Memory,
@@ -167,7 +182,8 @@ pub struct EvictionConfig {
     pub thresholds: Vec<Threshold>,
     /// A pressure condition stays for this long after its threshold was last met.
     pub pressure_transition_period: Duration,
-    /// The longest a pod evicted for a soft threshold gets to stop.
+    /// The longest a pod evicted for a soft threshold gets to stop; as long as the pod
+    /// asks for when negative.
     pub max_pod_grace_period_seconds: i64,
 }
 

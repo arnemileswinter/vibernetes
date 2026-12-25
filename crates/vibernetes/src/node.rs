@@ -19,7 +19,7 @@ use v8s_node::kubelet_api::{KubeletApi, Settings, Tls};
 use v8s_node::metrics::Endpoints;
 use v8s_node::network::{ApiSecret, Cidr, NetworkConfig, PodNetwork};
 use v8s_node::node::Machine;
-use v8s_node::{Agent, Clock, Config, Policies, Reserved, SwapBehavior};
+use v8s_node::{Agent, Clock, Config, NodeFlags, Policies, Reserved, SwapBehavior};
 use v8s_proxy::ProxyConfig;
 
 use crate::flags::{Flag, FlagError};
@@ -79,6 +79,7 @@ pub struct Options {
     pub resource_managers: Policies,
     pub system_reserved: Reserved,
     pub kube_reserved: Reserved,
+    pub flags: NodeFlags,
     /// Called once, when the node is fit for pods for the first time: the container
     /// runtime answers and is checked and the pod network is configured.
     pub on_ready: Option<Box<dyn FnOnce() + Send>>,
@@ -105,8 +106,57 @@ async fn announce_when(ready: impl Future<Output = ()>, announce: impl FnOnce())
     announce();
 }
 
-/// Help for the flags [`resource_manager_flag`] and [`reserved_flag`] take.
+/// Help for the flags [`node_flag`], [`resource_manager_flag`] and [`reserved_flag`] take.
 pub const RESOURCE_MANAGER_USAGE: &str = "\
+How this node registers and what it lets pods use, under the kubelet's names:
+  --node-label=<key>=<value>[,...]
+                             label the node registers with; repeatable, also
+                             --node-labels. A node that exists keeps its labels, except
+                             for zone, region and instance type
+  --node-taint=<key>=<value>:<effect>[,...]
+                             taint the node registers with; repeatable, also
+                             --register-with-taints
+  --node-external-ip=<ip>[,...]
+                             address of this machine from outside; repeatable
+  --max-pods=<n>             pods this node takes (default 110); its share of the
+                             cluster's IPv4 addresses has room for 254
+  --pod-max-pids=<n>         processes per pod (default -1, not limited)
+  --allowed-unsafe-sysctls=<name>[,...]
+                             sysctls pods may set although others notice, or patterns
+                             ending in *
+  --eviction-hard=<signal><<value>[,...]
+                             evict at once below these, such as memory.available<100Mi
+                             or nodefs.available<5%; replaces the defaults
+  --eviction-soft=<signal><<value>[,...]
+                             evict below these once --eviction-soft-grace-period is over
+  --eviction-soft-grace-period=<signal>=<duration>[,...]
+  --eviction-minimum-reclaim=<signal>=<value>[,...]
+                             how much more than its threshold is freed; replaces the
+                             defaults
+  --eviction-max-pod-grace-period=<seconds>
+                             the longest a pod evicted by a soft threshold has to stop;
+                             negative for as long as it asks for (default 0)
+  --eviction-pressure-transition-period=<duration>
+                             how long a pressure condition outlasts its cause
+                             (default 5m)
+  --image-gc-high-threshold=<percent>
+  --image-gc-low-threshold=<percent>
+                             unused images go once the disk is fuller than the high
+                             one (default 85), until it is down to the low one (80)
+  --minimum-image-ttl-duration=<duration>
+                             an image stays at least this long (default 2m)
+  --maximum-image-ttl-duration=<duration>
+                             an image unused for this long goes (default 0, never)
+  --container-log-max-size=<quantity>
+                             size a container log is rotated at (default 10Mi)
+  --container-log-max-files=<n>
+                             files a container log takes (default 5)
+  --shutdown-grace-period=<duration>
+                             how long the machine's shutdown waits for pods (default
+                             30s); more than the unit's TimeoutStopSec has no effect
+  --shutdown-grace-period-critical-pods=<duration>
+                             the last part of it, for critical pods (default 10s)
+
 What of this node is kept from pods:
   --system-reserved=<resource>=<quantity>[,...]
   --kube-reserved=<resource>=<quantity>[,...]
@@ -138,6 +188,22 @@ Where containers of this node get CPUs, memory and devices from:
                              such as 0:memory=1Gi,hugepages-2Mi=64Mi; repeatable. With the
                              Static memory policy it must add up to what the node keeps
                              from pods";
+
+/// Takes one of the flags [`NodeFlags::FLAGS`] names.
+pub fn node_flag<I: Iterator<Item = String>>(
+    flags: &mut NodeFlags,
+    flag: Flag<'_, I>,
+) -> Result<(), FlagError> {
+    let name = flag.name().to_owned();
+    let value = flag.value()?;
+    flags
+        .set(&name, &value)
+        .map_err(|reason| FlagError::Invalid {
+            name,
+            value,
+            reason,
+        })
+}
 
 /// Takes one of the flags [`Policies::FLAGS`] names.
 pub fn resource_manager_flag<I: Iterator<Item = String>>(
@@ -294,6 +360,7 @@ pub async fn run(
     config.resource_managers = options.resource_managers;
     config.system_reserved = options.system_reserved;
     config.kube_reserved = options.kube_reserved;
+    options.flags.apply(&mut config)?;
     // A node that is not told how its pods resolve names uses what the cluster told it
     // last, so that it starts without the cluster; one that was never told asks, but
     // not for long.

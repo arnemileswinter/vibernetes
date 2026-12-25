@@ -172,10 +172,10 @@ is no equivalent of:
 - `--authorization-mode`, `--anonymous-auth`, OIDC and webhook authentication
   flags
 - `-v`, `--v`, `--logging-format` (the level is `--log-level`)
-- kubelet flags and KubeletConfiguration files: `--max-pods`,
-  `--eviction-hard`, `--node-labels`, `--register-with-taints` (the node agent
-  runs with upstream's defaults). The reservation flags and those of the CPU,
-  memory and topology managers exist
-  ([install.md § Node reservations and resource managers](install.md#node-reservations-and-resource-managers))
+- KubeletConfiguration files, and kubelet flags other than those for labels,
+  taints, pod and process limits, eviction, image collection, container logs,
+  shutdown, reservations and the CPU, memory and topology managers
+  ([install.md § Node registration and limits](install.md#node-registration-and-limits),
+  [install.md § Node reservations and resource managers](install.md#node-reservations-and-resource-managers))
 - kube-proxy flags, `--proxy-mode`
 - on a server: `--wireguard-port`, `--mtu` (agents have both)

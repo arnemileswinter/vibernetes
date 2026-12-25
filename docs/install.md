@@ -461,6 +461,39 @@ The server publishes address and domain in the ConfigMap
 and `agent --cluster-domain` override it on one node. The node must be able to
 pull the image.
 
+## Node registration and limits
+
+How a node registers and what it lets its pods use. The flags are the
+kubelet's, on `server` and `agent`, and concern that node only;
+`--node-label` and `--node-taint` are other names of `--node-labels` and
+`--register-with-taints`.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--node-label=<key>=<value>[,...]` | none | labels a new node registers with; repeatable |
+| `--node-taint=<key>=<value>:<effect>[,...]` | none | taints a new node registers with; repeatable |
+| `--node-external-ip=<ip>[,...]` | none | reported as the node's `ExternalIP`; repeatable |
+| `--max-pods=<n>` | 110 | pods the node takes; its `/24` of the pod range has 254 addresses |
+| `--pod-max-pids=<n>` | -1 | processes per pod, -1 for no limit |
+| `--allowed-unsafe-sysctls=<name>[,...]` | none | sysctls, or patterns ending in `*`, pods may set although they are not in the safe set |
+| `--eviction-hard=<signal><<value>[,...]` | `memory.available<100Mi`, and 5 % of space and inodes of `nodefs` and `imagefs` | evict at once; given, it replaces all of the defaults |
+| `--eviction-soft=<signal><<value>[,...]` | none | evict once the signal's `--eviction-soft-grace-period=<signal>=<duration>` is over, which it needs |
+| `--eviction-minimum-reclaim=<signal>=<value>[,...]` | 10 % of the space of `nodefs` and `imagefs` | how much more than the threshold is freed; given, it replaces the defaults |
+| `--eviction-max-pod-grace-period=<seconds>` | 0 | longest a pod evicted by a soft threshold has to stop; negative for as long as it asks for |
+| `--eviction-pressure-transition-period=<duration>` | `5m` | how long a pressure condition outlasts its cause |
+| `--image-gc-high-threshold`, `--image-gc-low-threshold` | 85, 80 | percent of disk usage at which unused images go, and down to which |
+| `--minimum-image-ttl-duration`, `--maximum-image-ttl-duration` | `2m`, never | how long an unused image stays at least and at most |
+| `--container-log-max-size`, `--container-log-max-files` | `10Mi`, 5 | when a container log is rotated, and into how many files |
+| `--shutdown-grace-period`, `--shutdown-grace-period-critical-pods` | `30s`, `10s` | how long the machine's shutdown waits for pods, and which last part of it is for critical ones; keep it below the unit's `TimeoutStopSec` |
+
+A node may not give itself every label: in the `kubernetes.io` and `k8s.io`
+namespaces only the well-known ones for zone, region and instance type and
+those below `kubelet.kubernetes.io` and `node.kubernetes.io`. The node refuses
+to start with others, `node-role.kubernetes.io/...` among them; set these with
+`kubectl label`. Labels and taints are applied when the node registers for the
+first time. On a node that exists they are the administrator's, except zone,
+region and instance type, which follow the flags at every start.
+
 ## Node reservations and resource managers
 
 What of a node is kept from pods, and where its containers get CPUs, memory and

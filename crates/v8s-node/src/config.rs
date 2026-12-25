@@ -74,6 +74,8 @@ pub struct Config {
     pub hostname: String,
     /// Reported as the node's internal addresses, the first one being the primary.
     pub node_ips: Vec<IpAddr>,
+    /// Reported as the node's external addresses.
+    pub node_external_ips: Vec<IpAddr>,
     /// The kubelet directory: `pods/<uid>` with volumes and managed files, `plugins` and
     /// `plugins_registry`. Its layout and its default path are what CSI drivers and their
     /// manifests expect of a node. Shares its filesystem with emptyDir volumes.
@@ -92,7 +94,7 @@ pub struct Config {
     pub kube_reserved: Reserved,
     /// What hard thresholds keep free is subtracted from allocatable like a reservation.
     pub eviction: EvictionConfig,
-    /// Labels set on the node in addition to the well-known ones.
+    /// Labels the node registers with in addition to the well-known ones.
     pub node_labels: BTreeMap<String, String>,
     pub register_with_taints: Vec<Taint>,
     /// Port of the kubelet API, announced in the node status.
@@ -211,6 +213,7 @@ impl Config {
             node_name: node_name.to_owned(),
             hostname: node_name.to_owned(),
             node_ips,
+            node_external_ips: Vec::new(),
             root_dir: PathBuf::from("/var/lib/kubelet"),
             pod_logs_dir: PathBuf::from("/var/log/pods"),
             cluster_dns: Vec::new(),

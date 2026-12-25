@@ -744,6 +744,34 @@ async fn a_node_the_cluster_does_not_know_any_more_joins_again_with_its_key() {
 }
 
 #[tokio::test]
+async fn the_key_a_node_serves_with_is_made_known_at_every_start() {
+    let cluster = Cluster::start(Decision::Sign).await;
+    let signer = "kubernetes.io/kubelet-serving";
+    for start in 1..=2 {
+        let token = (start == 1).then_some(TOKEN);
+        let joined = cluster.join(token, Some(cluster.pin())).run().await;
+        let rotation = joined.unwrap().rotation;
+        let mut serving = rotation.serving();
+        let running = tokio::spawn(rotation.run());
+        let certified = async {
+            while pending_or_signed(&cluster, signer).await < start {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            serving.wait_for(Option::is_some).await.unwrap();
+            while !cluster.state().join("serving.pem").exists() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let known = tokio::time::timeout(Duration::from_secs(30), certified).await;
+        known.expect("the key was not asked for");
+        running.abort();
+    }
+    let asked = keys_asked_for(&cluster, signer).await;
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0].1, asked[1].1);
+}
+
+#[tokio::test]
 async fn a_join_the_cluster_did_not_complete_goes_on_with_the_same_key() {
     // Expired when it is issued.
     let cluster = Cluster::start(Decision::SignBackdated(Duration::from_secs(700))).await;

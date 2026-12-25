@@ -156,7 +156,9 @@ Then make that directory the server's state directory and start the server.
   joined since asks for its name again by itself with the token in its
   `--token-file`, if the token is still good. One that renewed its certificate
   since is denied with `NodeKeyMismatch`: `vibernetes node allow <name>`, with
-  a good token on the node.
+  a good token on the node. When logs and exec of a node that is `Ready` fail
+  after a restore, restart its agent: the key it serves with is newer than the
+  snapshot, and the agent makes it known when it starts.
 
 Every server saves a snapshot by itself:
 

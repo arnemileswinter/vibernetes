@@ -855,12 +855,18 @@ impl Rotation {
         }
     }
 
-    /// The next certificate of a kind that is asked for as the node: again at once when the
-    /// node has a new client certificate to ask with.
-    async fn renew(&self, kind: Kind, renewed: &mut tokio::sync::watch::Receiver<()>) -> Issued {
+    /// The next certificate of a kind that is asked for as the node, over the key it
+    /// `held` or else a new one: again at once when the node has a new client certificate
+    /// to ask with.
+    async fn renew(
+        &self,
+        kind: Kind,
+        held: Option<Arc<PrivateKey>>,
+        renewed: &mut tokio::sync::watch::Receiver<()>,
+    ) -> Issued {
         let mut failures = 0u32;
         loop {
-            match request(&self.client, &self.dir, kind, &self.node, None).await {
+            match request(&self.client, &self.dir, kind, &self.node, held.clone()).await {
                 Ok(issued) => return issued,
                 Err(error) => {
                     failures += 1;
@@ -978,23 +984,26 @@ impl Rotation {
             .flatten()
             .filter(|stored| stored.is_valid_at(now()) && now() < stored.latest_renewal());
         let mut renewed = self.renewed.subscribe();
-        let mut current = match stored {
-            Some(stored) => stored,
-            None => self.renew(Kind::Serving, &mut renewed).await,
-        };
         let serve = |issued: &Issued| {
             self.serving.send_replace(Some(ServingCertificate {
                 chain: issued.chain.clone(),
                 key: issued.key.clone(),
             }));
         };
+        // A cluster that was restored from before the key was made sends nothing to the
+        // node, and does not say so: to ask for the key again makes it known.
+        let held = stored.map(|stored| {
+            serve(&stored);
+            stored.key
+        });
+        let mut current = self.renew(Kind::Serving, held, &mut renewed).await;
         serve(&current);
         let mut is_first = true;
         loop {
             self.is_due(Kind::Serving, &current, is_first, &mut renewed)
                 .await;
             is_first = false;
-            current = self.renew(Kind::Serving, &mut renewed).await;
+            current = self.renew(Kind::Serving, None, &mut renewed).await;
             tracing::info!("serving certificate renewed");
             serve(&current);
         }
@@ -1010,7 +1019,7 @@ impl Rotation {
                 () = turned_away(&self.network) => {}
             }
             is_first = false;
-            current = self.renew(Kind::Network, &mut renewed).await;
+            current = self.renew(Kind::Network, None, &mut renewed).await;
             self.network.set_credentials(current.credentials());
             tracing::info!("network client certificate renewed");
         }

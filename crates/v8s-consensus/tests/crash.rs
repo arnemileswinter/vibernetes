@@ -302,7 +302,12 @@ fn damage_is_reported_and_never_returned_as_data() {
                     assert_eq!(entry.payload, Payload::Command(payload(entry.index, 1)));
                 }
             }
-            Err(StorageError::Corrupt(_) | StorageError::Engine(_) | StorageError::Format) => {
+            Err(
+                StorageError::Corrupt(_)
+                | StorageError::Engine(_)
+                | StorageError::Format { .. }
+                | StorageError::State,
+            ) => {
                 detected += 1;
             }
         }

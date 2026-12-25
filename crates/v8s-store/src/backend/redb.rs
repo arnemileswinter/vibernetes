@@ -13,6 +13,10 @@ const KEYS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("keys");
 const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
 const CEILING: &str = "ceiling";
 const POSITION: &str = "position";
+const FORMAT: &str = "format";
+/// Version of the layout above. A later version of this code reads the files
+/// of this one; this one refuses a file of a later version.
+const VERSION: u64 = 1;
 const HEADER: usize = 24;
 /// redb caches pages in process memory, a gigabyte unless told otherwise.
 const CACHE_BYTES: usize = 4 << 20;
@@ -29,6 +33,24 @@ impl Redb {
             .set_cache_size(CACHE_BYTES)
             .create(path)
             .map_err(error)?;
+        let txn = db.begin_write().map_err(error)?;
+        {
+            let mut meta = txn.open_table(META).map_err(error)?;
+            let found = meta.get(FORMAT).map_err(error)?.map(|v| v.value());
+            match found {
+                None => {
+                    meta.insert(FORMAT, VERSION).map_err(error)?;
+                }
+                Some(version) if version <= VERSION => {}
+                Some(version) => {
+                    return Err(BackendError::new(format!(
+                        "the store is in format {version}, written by a later version of \
+                         vibernetes; this one reads up to format {VERSION}"
+                    )));
+                }
+            }
+        }
+        txn.commit().map_err(error)?;
         Ok(Self { db })
     }
 }
@@ -119,5 +141,46 @@ impl Backend for Redb {
         let mut txn = self.db.begin_write().map_err(error)?;
         txn.set_durability(Durability::Immediate).map_err(error)?;
         txn.commit().map_err(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "tests")]
+
+    use super::*;
+
+    fn stamp(path: &Path, version: u64) {
+        let db = Database::create(path).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(META)
+            .unwrap()
+            .insert(FORMAT, version)
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    #[test]
+    fn a_later_format_is_refused_and_an_earlier_one_is_read() {
+        let dir = std::env::temp_dir().join(format!("v8s-store-format-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fresh = dir.join("fresh");
+        drop(Redb::open(&fresh).unwrap());
+        drop(Redb::open(&fresh).unwrap());
+
+        let earlier = dir.join("earlier");
+        stamp(&earlier, VERSION - 1);
+        let mut opened = Redb::open(&earlier).unwrap();
+        assert_eq!(opened.load(&mut |_| {}).unwrap(), 0);
+        drop(opened);
+
+        let later = dir.join("later");
+        stamp(&later, VERSION + 1);
+        let refused = Redb::open(&later).err().unwrap().to_string();
+        assert!(refused.contains("format 2"), "{refused}");
+        assert!(refused.contains("later version"), "{refused}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

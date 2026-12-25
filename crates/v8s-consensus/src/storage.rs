@@ -46,8 +46,13 @@ pub enum StorageError {
     Engine(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("log entry {0} is damaged")]
     Corrupt(Index),
-    #[error("log storage holds data this version cannot read")]
-    Format,
+    #[error("the log's record of its own state is damaged")]
+    State,
+    #[error(
+        "the log is in format {found}, written by a later version of vibernetes; this one reads \
+         up to format {supported}"
+    )]
+    Format { found: u8, supported: u8 },
 }
 
 /// Keeps the log in memory. Clones share it, so a node opened on a clone

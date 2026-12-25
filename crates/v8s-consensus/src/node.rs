@@ -286,7 +286,9 @@ impl Node {
                 log_thread(log, &log_rx, &log_done);
             })
             .map_err(StartError::Thread)?;
-        let recovered: Recovered = loaded_rx.await.map_err(|_| StorageError::Format)??;
+        let recovered: Recovered = loaded_rx
+            .await
+            .map_err(|_| StorageError::Engine("log storage stopped".into()))??;
         let applied = machine.durable().await?;
         let id = options.core.id;
         let raft = Raft::new(options.core.clone(), recovered, applied, 0)?;

@@ -51,7 +51,7 @@ In-process callers use the same `registry` entry point as HTTP requests, each wi
 | `v8s-scheduler` | Pod placement | Touch the store directly |
 | `v8s-node` | CRI client, pod lifecycle, volumes, probes, node status, kubelet API, pod network | Depend on the apiserver crate |
 | `v8s-proxy` | Service dataplane in nftables | Depend on the apiserver crate |
-| `vibernetes` | CLI, configuration, wiring, process lifecycle; server membership and join, snapshot files, the cluster DNS addon | Contain Kubernetes API logic |
+| `vibernetes` | CLI, configuration, wiring, process lifecycle; server membership and join, snapshot files, the cluster DNS addon, the manifests of the server's directory | Contain Kubernetes API logic |
 
 `v8s-controllers`, `v8s-scheduler`, `v8s-node` and `v8s-proxy` depend on one `Client` trait defined in `v8s-api` (get, list, watch, create, update, patch, delete, subresources). The server implements it in-process over the registry; agents implement it over HTTP/2. No component can tell which one it has.
 

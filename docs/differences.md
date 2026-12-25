@@ -107,8 +107,9 @@ ValidatingAdmissionWebhook, ResourceQuota.
   port and no external address.
 - No StorageClass and no volume provisioner. CSI drivers can be installed.
 - No ingress controller.
-- No directory of manifests or Helm charts applied at start. The only addon is
-  CoreDNS.
+- No Helm controller. A directory of manifests is applied
+  ([install.md § Manifests](install.md#manifests)); the only addon that comes
+  with the server is CoreDNS.
 
 ## Service addresses
 

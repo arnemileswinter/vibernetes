@@ -69,7 +69,7 @@ use v8s_crypto::cert::TrustBundle;
 use vibernetes::supervise::{self, Ended};
 
 use crate::Error;
-use crate::certificates;
+use crate::{certificates, manifests};
 
 /// Keys of one controller worked on at a time.
 const WORKERS: usize = 5;
@@ -113,6 +113,8 @@ pub struct Settings {
     /// Names and addresses of the API alone; no node gets a serving certificate for one.
     pub api_server_names: Vec<String>,
     pub informer_sync: InformerSync,
+    /// None when the server applies no manifests.
+    pub manifests: Option<manifests::Settings>,
 }
 
 /// Whether the control loops of this server decide on the whole cluster state: false
@@ -861,6 +863,25 @@ fn start(
     spawn(&mut tasks, "certificates", async move {
         v8s_controllers::certificates::run(&certificates_ctx, certificates, stopped).await;
     });
+    if let Some(files) = settings.manifests.clone() {
+        let (registry, events) = (registry.clone(), ctx.recorder("manifests"));
+        let stopped = stop.clone();
+        // On its own: what lies in a file ends no other loop.
+        spawn(&mut tasks, "manifests", async move {
+            let until = stopped.clone();
+            let applying = supervise::restartable_until("manifests", until, move || {
+                let run = manifests::run(files.clone(), registry.clone(), events.clone());
+                let mut stopped = stopped.clone();
+                async move {
+                    tokio::select! {
+                        () = run => {}
+                        _ = stopped.wait_for(|stop| *stop) => {}
+                    }
+                }
+            });
+            let _ = applying.await;
+        });
+    }
     let stopped = stop.clone();
     spawn(
         &mut tasks,
@@ -1107,6 +1128,7 @@ mod tests {
             pki: Arc::new(pki),
             api_server_names: vec!["localhost".into()],
             informer_sync: InformerSync::new(leading, served),
+            manifests: None,
         }
     }
 

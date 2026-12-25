@@ -10,6 +10,7 @@ mod controllers;
 mod flags;
 mod late_client;
 mod logging;
+mod manifests;
 mod members;
 mod node;
 mod notify;

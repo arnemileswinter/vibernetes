@@ -206,6 +206,8 @@ kubeconfig for another address or another user.
 | `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |
 | `--log-level` | `$V8S_LOG`, else `info` | `error`, `warn`, `info`, `debug` or `trace`; per target as `<target>=<level>`, parts separated by commas |
 | `--allow-service-external-ips` | off | let Services set `spec.externalIPs`; refused otherwise |
+| `--manifests-dir` | `<data-dir>/server/manifests` | directory of manifests the server applies, repeatable; see [Manifests](#manifests) |
+| `--disable-manifests` | off | apply no manifests |
 | `--default-not-ready-toleration-seconds` | 300 | how long a pod that sets no toleration of its own stays bound to a node that is not ready |
 | `--default-unreachable-toleration-seconds` | 300 | the same for a node that is unreachable |
 | `--max-requests-inflight` | 400 | with the next, the requests served at once: the sum is what the priority levels share; both `0` lifts the bound |
@@ -507,6 +509,52 @@ to start with others, `node-role.kubernetes.io/...` among them; set these with
 first time. On a node that exists they are the administrator's, except zone,
 region and instance type, which follow the flags at every start.
 
+## Manifests
+
+The server that leads applies every file `*.yaml`, `*.yml` and `*.json` in
+`<data-dir>/server/manifests` and its subdirectories, by server-side apply with
+the field manager `vibernetes-manifests`. It looks at the directory every 15 s.
+
+- **Who may write there.** A manifest may hold any object, so a file there is
+  cluster-admin. Directories and files must belong to root (or the user the
+  server runs as) and must not be writable by group or others; anything else is
+  refused. Links are followed, and what they lead to must meet the same rule.
+- **Order.** Files go by path, objects by their place in the file. An object
+  that fails holds up no other; its file is applied again after 2 s, then after
+  twice as long each time, up to 60 s. An object may therefore stand before its
+  CustomResourceDefinition or its namespace. A file with a syntax error is not
+  applied at all.
+- **Change.** A changed file is applied again; so is every file when the server
+  starts or takes over leadership. The fields a file sets are its own: values
+  set by hand are overwritten then, fields the file does not name stay.
+- **Removal.** When a file is removed, or an object is taken out of it, the
+  server deletes the objects this file **created**; with a Namespace or a
+  CustomResourceDefinition go all objects in it. An object that existed before
+  the file named it stays. Objects a file created carry the annotation
+  `vibernetes.io/manifest`; remove it from an object to keep the object. k3s
+  leaves the objects of a removed file in place.
+- **While something cannot be read.** Nothing is deleted while any file or
+  directory is refused or has a syntax error, as that file may name the object.
+- **Skipping.** With a file `<name>.skip` beside it, `<name>` is ignored: not
+  applied, and nothing of it deleted.
+- **Failures** are in the server's log and Events of the namespace
+  `kube-system`: `kubectl get events -n default --field-selector
+  involvedObject.name=kube-system`. Of a Secret only the kind of failure is
+  told.
+- An object without a namespace goes to `default`. A `List` is taken apart.
+  Kinds that an extension API server serves cannot be applied from a file.
+
+On a replicated control plane **the directory of the leading server counts**, so
+keep the directories of all servers the same. Two servers never apply at the
+same time. A file only some servers have is applied when one of them leads, and
+the others leave its objects alone: a server deletes only what it created or
+took over from the same file itself. A server whose data directory was lost
+deletes nothing.
+
+`--manifests-dir=<dir>` names another directory and is repeatable; the default
+one is read only if it is named too. What came from a directory that is no
+longer named stays. `--disable-manifests` applies and deletes nothing.
+
 ## Node reservations and resource managers
 
 What of a node is kept from pods, and where its containers get CPUs, memory and
@@ -585,6 +633,8 @@ Server, under `--data-dir`:
 | `sealing.key` | key Secrets are sealed with at rest |
 | `pki/` | `server-ca.crt`, `server-ca.key`, `client-ca.crt`, `client-ca.key`, `front-proxy-ca.crt`, `front-proxy-ca.key`, `sa.key`; directory 0700, files 0600, looser modes are refused |
 | `admin.kubeconfig` | cluster-admin identity, rewritten at every start |
+| `server/manifests/` | manifests the server applies, see [Manifests](#manifests) |
+| `server/manifests.json` | which objects this server created from them |
 | `audit.log` | audit log and up to 3 rotated files of 64 MiB each |
 | `control/` | sockets `snapshot` and `member` talk to; owner only |
 | `consensus.redb`, `peer/` | replicated control plane only: log, server-to-server authority (`ca.crt`, `ca.key`) and this server's own key for the other servers (`server.key`) |

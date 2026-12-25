@@ -57,7 +57,9 @@ use crate::address::PerFamily;
 use crate::flags::{self, FlagError};
 use crate::snapshot_schedule::{self, Schedule};
 use crate::store_probe::Probe;
-use crate::{address, admission, cluster_dns, controllers, logging, node, private, renewal, token};
+use crate::{
+    address, admission, cluster_dns, controllers, logging, manifests, node, private, renewal, token,
+};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -147,6 +149,11 @@ usage: vibernetes server [flags]
                                     the Service range)
   --coredns-image=<image>           image of the CoreDNS addon
   --disable-coredns                 deploy no cluster DNS; bring your own at --cluster-dns
+  --manifests-dir=<dir>             directory of manifests the server applies while it leads,
+                                    again when they change, and whose objects it deletes
+                                    when they are gone; root's alone to write; repeatable
+                                    (default <data-dir>/server/manifests)
+  --disable-manifests               apply no manifests
   --allow-service-external-ips      let Services claim spec.externalIPs (default: refused)
   --default-not-ready-toleration-seconds=<n>
                                     how long a pod that does not say so itself stays
@@ -211,6 +218,8 @@ struct Options {
     cluster_dns: Option<IpAddr>,
     coredns_image: String,
     disable_coredns: bool,
+    manifests_dirs: Vec<PathBuf>,
+    disable_manifests: bool,
     anonymous_health_checks: bool,
     allow_service_external_ips: bool,
     default_tolerations: DefaultTolerationSeconds,
@@ -265,6 +274,8 @@ impl Options {
             cluster_dns: None,
             coredns_image: cluster_dns::DEFAULT_IMAGE.to_owned(),
             disable_coredns: false,
+            manifests_dirs: Vec::new(),
+            disable_manifests: false,
             anonymous_health_checks: false,
             allow_service_external_ips: false,
             default_tolerations: DefaultTolerationSeconds::default(),
@@ -335,6 +346,8 @@ impl Options {
                 "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
                 "coredns-image" => options.coredns_image = flag.value()?,
                 "disable-coredns" => options.disable_coredns = flag.switch()?,
+                "manifests-dir" => options.manifests_dirs.push(flag.value()?.into()),
+                "disable-manifests" => options.disable_manifests = flag.switch()?,
                 "anonymous-health-checks" => options.anonymous_health_checks = flag.switch()?,
                 "allow-pods-to-kubelet" => options.allow_pods_to_kubelet = flag.switch()?,
                 "allow-service-external-ips" => {
@@ -813,6 +826,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
     };
     let image = (!options.disable_coredns).then_some(options.coredns_image.as_str());
     registry.bootstrap_cluster_dns(image.is_some()).await?;
+    registry
+        .bootstrap_manifests(!options.disable_manifests)
+        .await?;
     let addons = InProcess::user(registry.clone(), "vibernetes:addons");
     cluster_dns::deploy(&addons, &dns, image).await?;
     set_expression_check(v8s_apiserver::admission::check_expression);
@@ -994,6 +1010,12 @@ async fn run(mut options: Options) -> Result<(), Error> {
         server: Server::parse(&own_url, None)?,
         trust: pki.server_ca().trust().clone(),
     };
+    let manifests = if options.disable_manifests {
+        None
+    } else {
+        let settings = manifests::Settings::new(dir, options.manifests_dirs.clone());
+        Some(settings.map_err(|e| format!("the directory of manifests: {e}"))?)
+    };
     let flow_objects = registry.clone();
     let settings = controllers::Settings {
         registry,
@@ -1006,6 +1028,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         pki: pki.clone(),
         api_server_names,
         informer_sync,
+        manifests,
     };
     let mut loops = tokio::spawn(critical(
         "control-loops",
@@ -1187,6 +1210,16 @@ mod tests {
         assert_eq!(harness.advertised(), IpAddr::from([192, 168, 1, 1]));
         assert_eq!(harness.tls_sans, ["127.0.0.1"]);
         assert_eq!(harness.token_file, Some(PathBuf::from("/t")));
+    }
+
+    #[test]
+    fn manifests_are_applied_unless_disabled() {
+        let defaults = parse(&[]).unwrap();
+        assert!(!defaults.disable_manifests && defaults.manifests_dirs.is_empty());
+        let named = parse(&["--manifests-dir=/a", "--manifests-dir", "/b"]).unwrap();
+        assert_eq!(named.manifests_dirs, [Path::new("/a"), Path::new("/b")]);
+        let disabled = parse(&["--disable-manifests"]).unwrap();
+        assert!(disabled.disable_manifests);
     }
 
     #[test]

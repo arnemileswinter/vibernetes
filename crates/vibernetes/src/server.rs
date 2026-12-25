@@ -366,6 +366,7 @@ const READINESS_POLL: Duration = Duration::from_millis(200);
 /// Runs once, when `/readyz` passes for the first time since the start.
 fn on_first_ready() {
     info!("ready: every readiness check passes");
+    crate::notify::ready();
 }
 
 /// Adds to readiness that the control loops of a leading server have read the cluster,

@@ -551,8 +551,14 @@ in
           ++ lib.optional (cfg.swapBehavior != "NoSwap") "--swap-behavior=${cfg.swapBehavior}"
           ++ cfg.extraFlags
         );
-        Restart = "on-failure";
-        RestartSec = 2;
+        # Up once the role says so: a server when /readyz passes, an agent
+        # when it has joined.
+        Type = "notify";
+        NotifyAccess = "main";
+        # A server waits for a majority of its peers for as long as it takes.
+        TimeoutStartSec = 0;
+        Restart = "always";
+        RestartSec = 5;
         WorkingDirectory = cfg.dataDir;
         UMask = "0077";
 

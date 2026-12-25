@@ -11,6 +11,7 @@ mod late_client;
 mod logging;
 mod members;
 mod node;
+mod notify;
 mod private;
 mod renewal;
 mod server;

@@ -330,6 +330,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
             told_apart = Some((given.clone(), given_network.clone()));
             client.fill(given);
             network_client.fill(given_network);
+            // No join to wait for: the node has its identities.
+            crate::notify::ready();
             (Box::pin(std::future::pending()), None)
         }
         None if options.network_kubeconfig.is_some() => {
@@ -366,6 +368,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
                 // The very clients of the join: the rotation renews their certificates.
                 client.fill(joined.client);
                 network_client.fill(joined.network_client);
+                // The node has its identities; what follows runs until the unit stops.
+                crate::notify::ready();
                 joined.rotation.run().await;
                 Ok(())
             };

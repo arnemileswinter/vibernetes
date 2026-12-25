@@ -26,8 +26,14 @@ After=network-online.target containerd.service
 [Service]
 EnvironmentFile=/etc/vibernetes/env
 ExecStart=/usr/local/bin/vibernetes $V8S_ROLE $V8S_FLAGS
-Restart=on-failure
-RestartSec=2
+# Up once the role says so: a server when /readyz passes, an agent when it
+# has joined. A server waits for a majority of its peers for as long as it
+# takes.
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=0
+Restart=always
+RestartSec=5
 StateDirectory=vibernetes kubelet
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/vibernetes

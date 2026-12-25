@@ -269,13 +269,24 @@ impl Aggregator {
         {
             return Ok(Some(merged.clone()));
         }
-        let mut merged: Value = serde_json::from_slice(&local()).map_err(Status::internal_error)?;
+        // Only what the extension API servers bring is built as values; the local
+        // document, megabytes of JSON, is extended as text.
+        let mut brought = Value::Object(serde_json::Map::new());
         for (group, document) in &remote {
             if let Ok(document) = serde_json::from_slice::<Value>(&document.body) {
-                openapi::merge_v2(&mut merged, &document, group);
+                openapi::merge_v2(&mut brought, &document, group);
             }
         }
-        let merged = Bytes::from(serde_json::to_vec(&merged).map_err(Status::internal_error)?);
+        let sections = ["paths", "definitions", "parameters"]
+            .into_iter()
+            .filter_map(|section| match brought.get_mut(section).map(Value::take) {
+                Some(Value::Object(entries)) => Some((section, entries)),
+                _ => None,
+            })
+            .collect();
+        let merged =
+            crate::openapi::with_members(&local(), sections).map_err(Status::internal_error)?;
+        let merged = Bytes::from(merged);
         self.remote().openapi_v2 = Some((inputs, merged.clone()));
         Ok(Some(merged))
     }

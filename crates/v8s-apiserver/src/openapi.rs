@@ -74,17 +74,16 @@ fn to_document(value: &Value) -> Arc<Document> {
     ))
 }
 
-/// The version 2 document `base` with `paths` and `definitions` added to its members
-/// of those names; what `base` already has stays. The text of `base` is copied, never
-/// built into a tree: the document of the built-in resources is megabytes of JSON, and
-/// this runs whenever the set of custom resources changed.
-fn with_members(
+/// The document `base` with the entries of each of `sections` added to its member of
+/// that name; what `base` already has stays. The text of `base` is copied, never built
+/// into a tree: the version 2 document of the built-in resources is megabytes of JSON,
+/// and this runs whenever the set of custom resources or extension API servers changed.
+pub(crate) fn with_members(
     base: &[u8],
-    paths: Map<String, Value>,
-    definitions: Map<String, Value>,
+    sections: Vec<(&str, Map<String, Value>)>,
 ) -> Result<Vec<u8>, serde_json::Error> {
     let members: BTreeMap<String, &RawValue> = serde_json::from_slice(base)?;
-    let mut added = [("paths", paths), ("definitions", definitions)];
+    let mut added = sections;
     let mut out = Vec::with_capacity(base.len() + base.len() / 8);
     out.push(b'{');
     for (index, (key, raw)) in members.iter().enumerate() {
@@ -118,6 +117,17 @@ fn with_members(
             serde_json::to_writer(&mut out, &value)?;
         }
         out.push(b'}');
+    }
+    for (name, extra) in added {
+        if extra.is_empty() || members.contains_key(name) {
+            continue;
+        }
+        if out.len() > 1 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, name)?;
+        out.push(b':');
+        serde_json::to_writer(&mut out, &extra)?;
     }
     out.push(b'}');
     Ok(out)
@@ -285,8 +295,8 @@ impl OpenApi {
         };
         let parts = custom.openapi(None, Flavor::V2)?;
         let built_in = Document::from_gzip(V2.1, V2.0).plain();
-        let merged =
-            with_members(&built_in, parts.paths, parts.schemas).map_err(Status::internal_error)?;
+        let sections = vec![("paths", parts.paths), ("definitions", parts.schemas)];
+        let merged = with_members(&built_in, sections).map_err(Status::internal_error)?;
         drop(built_in);
         let document = Arc::new(Document::compressed(&merged));
         drop(merged);
@@ -517,7 +527,13 @@ mod tests {
         let base = br#"{"swagger":"2.0","paths":{"/a":{"get":{}}},"definitions":{}, "info":{"title":"}"}}"#;
         let paths = members(json!({"/a": {"put": {}}, "/b": {"get": {"x": [1, "}"]}}}));
         let definitions = members(json!({"T": {"type": "object"}}));
-        let merged = with_members(base, paths, definitions).unwrap();
+        let sections = vec![
+            ("paths", paths),
+            ("definitions", definitions),
+            ("parameters", members(json!({"p": {"in": "query"}}))),
+            ("responses", Map::new()),
+        ];
+        let merged = with_members(base, sections).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&merged).unwrap(),
             json!({
@@ -525,9 +541,10 @@ mod tests {
                 "paths": {"/a": {"get": {}}, "/b": {"get": {"x": [1, "}"]}}},
                 "definitions": {"T": {"type": "object"}},
                 "info": {"title": "}"},
+                "parameters": {"p": {"in": "query"}},
             })
         );
-        assert!(with_members(b"[1]", Map::new(), Map::new()).is_err());
+        assert!(with_members(b"[1]", Vec::new()).is_err());
     }
 
     #[test]
@@ -535,7 +552,11 @@ mod tests {
         let built_in = Document::from_gzip(V2.1, V2.0).plain();
         let paths = members(json!({"/apis/example.com/v1/widgets": {"get": {}}}));
         let definitions = members(json!({"com.example.v1.Widget": {"type": "object"}}));
-        let merged = with_members(&built_in, paths.clone(), definitions.clone()).unwrap();
+        let sections = vec![
+            ("paths", paths.clone()),
+            ("definitions", definitions.clone()),
+        ];
+        let merged = with_members(&built_in, sections).unwrap();
         // Within a few bytes of what was added: nothing is rewritten.
         assert!(merged.len() < built_in.len() + 200);
 

@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 use super::action::{self, ActionResult, TlsConnector};
 use super::actions::{ProbeOutcome, ProbeView, is_restartable_init};
+use super::expansion::expand_command;
 use super::runtime_pod::{RuntimePod, State, uid};
 use crate::Clock;
 use crate::cri::Runtime;
@@ -218,7 +219,10 @@ impl<R: Runtime> ProbeManager<R> {
             _ => pod_host(),
         };
         if let Some(exec) = &probe.exec {
-            let command = exec.command.clone().unwrap_or_default();
+            let command = expand_command(
+                exec.command.as_deref().unwrap_or_default(),
+                target.container.env.as_deref().unwrap_or_default(),
+            );
             return action::exec(&*self.runtime, &target.container_id, command, timeout).await;
         }
         if let Some(http) = &probe.http_get {

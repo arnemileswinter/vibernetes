@@ -1,5 +1,7 @@
 //! `$(VAR)` references in container commands, arguments and environment values.
 
+use k8s_openapi::api::core::v1::EnvVar;
+
 /// Replaces every `$(NAME)` with what `lookup` returns for it; `$$` yields a literal `$`.
 ///
 /// `lookup` returns None for an unknown name; the reference then stays in the output as
@@ -44,6 +46,16 @@ pub(crate) fn expand(input: &str, lookup: &dyn Fn(&str) -> Option<String>) -> St
     }
     out.push_str(rest);
     out
+}
+
+/// Expands a command by the environment as the container's spec writes it: a variable
+/// whose value comes from elsewhere counts as empty.
+pub(crate) fn expand_command(command: &[String], env: &[EnvVar]) -> Vec<String> {
+    let lookup = |name: &str| {
+        let last = env.iter().rfind(|variable| variable.name == name)?;
+        Some(last.value.clone().unwrap_or_default())
+    };
+    command.iter().map(|word| expand(word, &lookup)).collect()
 }
 
 #[cfg(test)]
@@ -230,5 +242,29 @@ mod tests {
         for (name, input, expected) in cases {
             assert_eq!(expand(input, lookup), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn a_command_is_expanded_by_the_values_the_spec_writes() {
+        let env: Vec<EnvVar> = serde_json::from_value(serde_json::json!([
+            {"name": "FOO", "value": "old"},
+            {"name": "FOO", "value": "foo-value"},
+            {"name": "BAR", "value": "bar-value"},
+            {"name": "FIELD", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
+        ]))
+        .unwrap();
+        let expanded = |command: &[&str]| {
+            let command: Vec<String> = command.iter().map(ToString::to_string).collect();
+            expand_command(&command, &env)
+        };
+        assert!(expanded(&[]).is_empty());
+        assert_eq!(
+            expanded(&["echo", "$(FOO)", "$(BAR)"]),
+            ["echo", "foo-value", "bar-value"]
+        );
+        assert_eq!(
+            expanded(&["echo", "$(FOO)", "$(MISSING)", "$$(FOO)", "[$(FIELD)]"]),
+            ["echo", "foo-value", "$(MISSING)", "$(FOO)", "[]"]
+        );
     }
 }

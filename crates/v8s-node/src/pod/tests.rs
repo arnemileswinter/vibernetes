@@ -1166,6 +1166,34 @@ async fn readiness_and_startup_probes_gate_the_conditions() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn commands_of_probes_are_expanded_and_those_of_hooks_are_not() {
+    let cluster = Cluster::start();
+    cluster
+        .runtime
+        .set_exec(|_, command| ExecResult::exit(i32::from(command[1] != "8080")));
+    cluster
+        .create_pod(
+            "expanded",
+            json!({"containers": [{"name": "a", "env": [{"name": "PORT", "value": "8080"}],
+                "readinessProbe": {"exec": {"command": ["check", "$(PORT)"]}}}]}),
+        )
+        .await;
+    cluster.wait_for("expanded", "ready", is_ready).await;
+
+    cluster
+        .runtime
+        .set_exec(|_, command| ExecResult::exit(i32::from(command[1] != "$(PORT)")));
+    cluster
+        .create_pod(
+            "hooked",
+            json!({"containers": [{"name": "a", "env": [{"name": "PORT", "value": "8080"}],
+                "lifecycle": {"postStart": {"exec": {"command": ["setup", "$(PORT)"]}}}}]}),
+        )
+        .await;
+    cluster.wait_for("hooked", "ready", is_ready).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_post_start_hook_kills_the_container() {
     let cluster = Cluster::start();
     let attempts = Arc::new(AtomicU32::new(0));

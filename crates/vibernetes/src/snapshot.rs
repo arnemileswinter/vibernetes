@@ -34,6 +34,11 @@ and holds the sealing.key and pki/ of the cluster the backup is from. Start
                         made anew as well: those of before are refused
   --sealing-key=<file>  with --new-keys: the sealing.key the snapshot was
                         written with; it opens nothing afterwards
+  --encryption-provider-config=<file>
+                        the EncryptionConfiguration of the cluster the backup is
+                        from, if it had one; what a key management service sealed
+                        needs its plugin to run here. --new-keys leaves the keys
+                        in this file as they are: exchange them afterwards
   --cluster-init        restore as the first server of a replicated control
                         plane; the others join it anew with empty directories
   --node-ip=<ip>        with --cluster-init: address the other servers reach
@@ -48,6 +53,7 @@ struct Options {
     cluster_port: u16,
     new_keys: bool,
     sealing_key: Option<PathBuf>,
+    encryption_provider_config: Option<PathBuf>,
 }
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Options, Error> {
@@ -58,6 +64,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, Error> {
         cluster_port: v8s_consensus::net::DEFAULT_PORT,
         new_keys: false,
         sealing_key: None,
+        encryption_provider_config: None,
     };
     flags::parse(args, |flag| {
         match flag.name() {
@@ -67,6 +74,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, Error> {
             "cluster-port" => options.cluster_port = flag.parse()?,
             "new-keys" => options.new_keys = flag.switch()?,
             "sealing-key" => options.sealing_key = Some(flag.value()?.into()),
+            "encryption-provider-config" => {
+                options.encryption_provider_config = Some(flag.value()?.into());
+            }
             _ => return Err(flag.unknown()),
         }
         Ok(())
@@ -118,7 +128,7 @@ async fn restore(file: &Path, options: &Options) -> Result<(), Error> {
     }
     // What is restored is for the owner alone from the first byte, not from the next start.
     member::private_dir(dir)?;
-    let config = store_config(dir)?;
+    let (config, _) = store_config(dir, options.encryption_provider_config.as_deref()).await?;
     let backend = Box::new(Redb::open(&dir.join("store.redb"))?);
     if options.cluster_init {
         let address = SocketAddr::new(options.node_ip, options.cluster_port);
@@ -160,8 +170,9 @@ async fn restore_with_new_keys(file: &Path, options: &Options) -> Result<(), Err
     }
     member::private_dir(dir)?;
     let cluster = options.cluster_init;
-    let retired =
-        backup::restore_with_new_keys(file, old_key, dir, &store_config_with, cluster).await?;
+    let providers = options.encryption_provider_config.as_deref();
+    let config = |keys| -> Result<_, Error> { Ok(store_config_with(keys, providers)?.0) };
+    let retired = backup::restore_with_new_keys(file, old_key, dir, &config, cluster).await?;
     let work = dir.join(backup::REKEYING);
     if cluster {
         let address = SocketAddr::new(options.node_ip, options.cluster_port);
@@ -176,7 +187,7 @@ async fn restore_with_new_keys(file: &Path, options: &Options) -> Result<(), Err
         let image = std::fs::File::open(&image).map_err(|e| format!("{}: {e}", image.display()))?;
         let mut input = std::io::BufReader::new(image);
         let backend = Box::new(Redb::open(&dir.join("store.redb"))?);
-        let config = store_config(dir)?;
+        let (config, _) = store_config(dir, providers).await?;
         member::restore(&settings, &mut input, backend, config, SystemTime::now()).await?;
     } else {
         std::fs::rename(work.join(backup::REKEYED_STORE), dir.join("store.redb"))?;

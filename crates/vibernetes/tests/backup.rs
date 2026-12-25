@@ -315,11 +315,12 @@ async fn a_restore_with_new_keys_leaves_nothing_for_the_old_key_to_open() {
     std::fs::remove_file(to.0.join("sealing.key")).unwrap();
     let wrong = files.0.join("wrong.key");
     std::fs::write(&wrong, [9; 32]).unwrap();
-    let refused = backup::restore_with_new_keys(&file, &wrong, &to.0, &sealing, false).await;
+    let config = |keys| Ok::<_, Box<dyn std::error::Error + Send + Sync>>(sealing(keys));
+    let refused = backup::restore_with_new_keys(&file, &wrong, &to.0, &config, false).await;
     assert!(refused.is_err());
     assert!(!to.0.join("sealing.key").exists());
 
-    let count = backup::restore_with_new_keys(&file, &old_key, &to.0, &sealing, false)
+    let count = backup::restore_with_new_keys(&file, &old_key, &to.0, &config, false)
         .await
         .unwrap();
     assert_eq!(count, 1);

@@ -87,7 +87,8 @@ when those disks are not in trusted hands the keys are replaced as in
 
 ## Backup and restore
 
-A backup is three things: a snapshot file, `sealing.key` and `pki/`. The
+A backup is three things: a snapshot file, `sealing.key` and `pki/`, and with
+`--encryption-provider-config` that file and the service behind it too. The
 snapshot leaves the two out; Secrets in it stay sealed and are unreadable
 without `sealing.key`. No command copies the keys: copy them yourself, once,
 to a place as protected as the server. They do not change while the cluster
@@ -130,6 +131,10 @@ Then make that directory the server's state directory and start the server.
   `pki/sa.key`; it names the missing file.
 - The key files must be mode 0600: the server does not start on keys that
   group or others can read.
+- What an EncryptionConfiguration sealed is restored with the same
+  `--encryption-provider-config=<file>`, and with the KMS plugins in it
+  running. Without, the restore ends with the name of the first value, key or
+  provider it lacks.
 - A replicated control plane is restored on one server:
 
   ```sh
@@ -167,6 +172,71 @@ logged as `could not save a scheduled snapshot`.
 
 The snapshots lie on the disk of the data directory and are lost with it: copy
 them off the machine, or point `--snapshot-dir` at another disk.
+
+## Encryption at rest
+
+Secrets are sealed with `sealing.key` without any configuration. For other
+resources, other keys or a key management service, give every server
+`--encryption-provider-config=<file>` with an
+[EncryptionConfiguration](https://kubernetes.io/docs/tasks/administer-cluster/encrypt-data/):
+
+```yaml
+apiVersion: apiserver.config.k8s.io/v1
+kind: EncryptionConfiguration
+resources:
+  - resources: [secrets, configmaps]
+    providers:
+      - kms:
+          apiVersion: v2
+          name: vault
+          endpoint: unix:///run/kms/vault.sock
+      - identity: {}
+```
+
+- The first provider seals, all of them open. `identity` at the end lets
+  values be read that were stored in the clear before; leave it out once they
+  are migrated. Secrets sealed with `sealing.key` are always read.
+- The file holds or guards keys: owner root, mode 0600, never on the same
+  backup medium as the snapshots.
+- A KMS plugin is a unit of the machine that starts before `vibernetes`. It
+  cannot be a pod, not even a static one: pods start after the store is open.
+  The server waits 30 seconds for it and then ends with
+  `kmsv2 Provider <name> is not healthy`. While it runs, a plugin that is gone
+  shows as `kms-providers` on `/healthz` and `/readyz`; objects are still
+  read, and after three minutes writes of the resources it seals fail.
+- With `--encryption-provider-config-automatic-reload` a changed file is taken
+  up within a minute, if its plugins are healthy and it opens everything that
+  is stored. Otherwise the server logs why and keeps the one in use. Without
+  the flag, restart the server.
+
+To exchange a key in the file:
+
+1. Add the new key behind the old one, on every server. A server of a
+   replicated control plane has to open what another one seals.
+2. Put the new key first, on every server.
+3. Write everything anew, for each resource the entry names:
+
+   ```sh
+   kubectl create -f - <<EOF
+   apiVersion: storagemigration.k8s.io/v1
+   kind: StorageVersionMigration
+   metadata:
+     name: secrets
+   spec:
+     resource:
+       group: ""
+       resource: secrets
+   EOF
+   kubectl wait --for=condition=Succeeded storageversionmigration/secrets
+   ```
+
+4. Remove the old key, once every server has been up since the migration. A
+   server that needs it still says so, by the name of the key and of the value;
+   give it the old file back.
+
+When a KMS service exchanges its key, each server notices within a minute and
+seals with a new data key from then on; step 3 replaces the older ones. The
+log says how many values are not sealed with the key in use.
 
 ## Damaged files
 

@@ -162,6 +162,7 @@ refused at start; the cluster is set up anew.
 Every key, certificate and sealed value names its algorithm and key, and verification accepts sets (see [architecture.md § Cryptography](architecture.md#cryptography)).
 
 - **Key or CA:** add the new one to the set, issue and seal with it, let old artefacts expire or be resealed on write, remove the old one. For the server, client and front-proxy CA this is `vibernetes certificate rotate-ca` ([operations.md § Replacing an authority](operations.md#replacing-an-authority)).
+- **Keys of an EncryptionConfiguration:** the first provider of a resource seals, all of them open. A KMS v2 plugin wraps a data key for each key of its service; the wrapped key travels in the envelope, and the plugin sees neither names nor values. What was sealed before a key was exchanged is sealed anew when it is next written, or all of it by a StorageVersionMigration ([operations.md § Encryption at rest](operations.md#encryption-at-rest)).
 - **Algorithm:** add its identifier and implementation in `v8s-crypto`, then rotate as for a key. No other crate changes.
 - **Provider or library:** swap it inside `v8s-crypto` and adjust the wrappers in `deny.toml`.
 

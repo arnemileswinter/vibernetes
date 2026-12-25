@@ -22,7 +22,7 @@ use v8s_apiserver::crd::CustomResources;
 use v8s_apiserver::crd::webhook::WebhookConverters;
 use v8s_apiserver::discovery::Discovery;
 use v8s_apiserver::egress::{Direct, EndpointResolver};
-use v8s_apiserver::encryption::Rules;
+use v8s_apiserver::encryption::{Encryption, Rules};
 use v8s_apiserver::handlers::{Api, Encodings};
 use v8s_apiserver::health::{self, HealthChecks};
 use v8s_apiserver::inprocess::InProcess;
@@ -46,7 +46,7 @@ use v8s_controllers::kubernetes_service::{
 use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_node::{NodeFlags, Policies, Reserved};
-use v8s_store::{Backend, Config, Memory, Redb, Store};
+use v8s_store::{Backend, Config, Memory, Redb, Sealer, Store};
 
 use vibernetes::backup;
 use vibernetes::declared;
@@ -194,6 +194,12 @@ usage: vibernetes server [flags]
                                     answered 429; both 0 lifts the bound (default 400)
   --max-mutating-requests-inflight=<n>
                                     see above (default 200)
+  --encryption-provider-config=<file>
+                                    what stored objects are encrypted with, as an
+                                    EncryptionConfiguration of apiserver.config.k8s.io/v1
+                                    (default: Secrets, with <data-dir>/sealing.key)
+  --encryption-provider-config-automatic-reload
+                                    take up changes of that file within a minute
   --cluster-init                    start a control plane that further servers can join
   --join=<ip:port>                  join the control plane a server at this address is in
   --join-token-file=<file>          the join token, as `vibernetes member token` printed it.
@@ -261,6 +267,8 @@ struct Options {
     ephemeral_store: bool,
     max_requests_inflight: usize,
     max_mutating_requests_inflight: usize,
+    encryption_provider_config: Option<PathBuf>,
+    encryption_provider_config_automatic_reload: bool,
     cluster_init: bool,
     join: Option<String>,
     join_token_file: Option<PathBuf>,
@@ -322,6 +330,8 @@ impl Options {
             ephemeral_store: false,
             max_requests_inflight: 400,
             max_mutating_requests_inflight: 200,
+            encryption_provider_config: None,
+            encryption_provider_config_automatic_reload: false,
             cluster_init: false,
             join: None,
             join_token_file: None,
@@ -407,6 +417,12 @@ impl Options {
                 "max-requests-inflight" => options.max_requests_inflight = flag.parse()?,
                 "max-mutating-requests-inflight" => {
                     options.max_mutating_requests_inflight = flag.parse()?;
+                }
+                "encryption-provider-config" => {
+                    options.encryption_provider_config = Some(flag.value()?.into());
+                }
+                "encryption-provider-config-automatic-reload" => {
+                    options.encryption_provider_config_automatic_reload = flag.switch()?;
                 }
                 "cluster-init" => options.cluster_init = flag.switch()?,
                 "join" => options.join = Some(flag.value()?),
@@ -544,6 +560,7 @@ fn sealing_key(path: &Path) -> Result<SealingKey, Error> {
 }
 
 const READYZ: health::Endpoint = health::Endpoint::Readyz;
+const HEALTHZ: health::Endpoint = health::Endpoint::Healthz;
 /// How often a starting server looks whether it is ready.
 const READINESS_POLL: Duration = Duration::from_millis(200);
 
@@ -708,18 +725,38 @@ async fn own_node(
     })
 }
 
-/// How the store under `dir` is opened: what the registry keeps where, and
-/// the key its sealed values are sealed with.
-pub(crate) fn store_config(dir: &Path) -> Result<Config, Error> {
+/// How the store under `dir` is opened: what the registry keeps where, and what its values
+/// are sealed with. With a `file` that is what the file names, besides the key in `dir`;
+/// fails if a service the file relies on does not answer.
+pub(crate) async fn store_config(
+    dir: &Path,
+    file: Option<&Path>,
+) -> Result<(Config, Option<Encryption>), Error> {
     let keyring = Keyring::new(sealing_key(&dir.join("sealing.key"))?);
-    Ok(store_config_with(keyring))
+    let (config, encryption) = store_config_with(keyring, file)?;
+    if let Some(encryption) = &encryption {
+        encryption.ready().await?;
+    }
+    Ok((config, encryption))
 }
 
-pub(crate) fn store_config_with(keyring: Keyring) -> Config {
-    Registry::store_config(Config {
-        sealer: Some(Arc::new(Rules::builtin(Arc::new(keyring)))),
+pub(crate) fn store_config_with(
+    keyring: Keyring,
+    file: Option<&Path>,
+) -> Result<(Config, Option<Encryption>), Error> {
+    let keyring = Arc::new(keyring);
+    let encryption = file
+        .map(|file| Encryption::load(file, keyring.clone()))
+        .transpose()?;
+    let sealer: Arc<dyn Sealer> = match &encryption {
+        Some(encryption) => encryption.sealer(),
+        None => Arc::new(Rules::builtin(keyring)),
+    };
+    let config = Registry::store_config(Config {
+        sealer: Some(sealer),
         ..Config::default()
-    })
+    });
+    Ok((config, encryption))
 }
 
 async fn run(mut options: Options) -> Result<(), Error> {
@@ -734,6 +771,14 @@ async fn run(mut options: Options) -> Result<(), Error> {
     }
     if options.cluster_init || options.join.is_some() {
         address::peer(options.advertised(), "--advertise-address")?;
+    }
+    let reload_encryption = options.encryption_provider_config_automatic_reload;
+    if reload_encryption && options.encryption_provider_config.is_none() {
+        return Err(
+            "--encryption-provider-config-automatic-reload must be set with \
+                    --encryption-provider-config"
+                .into(),
+        );
     }
     let dir = &options.data_dir;
     private::directory(dir)?;
@@ -862,7 +907,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
     } else {
         Box::new(Redb::open(&dir.join("store.redb"))?)
     };
-    let config = store_config(dir)?;
+    let (config, encryption) =
+        store_config(dir, options.encryption_provider_config.as_deref()).await?;
+    let encryption = encryption.map(Arc::new);
     let (member, store) = match (prepared, &membership) {
         (Some(prepared), Some(settings)) => {
             let member = Member::start(prepared, settings, backend, config, now).await?;
@@ -1002,14 +1049,25 @@ async fn run(mut options: Options) -> Result<(), Error> {
     metrics.add(v8s_controllers::nodelifecycle::metrics::METRICS);
     metrics.add(v8s_scheduler::metrics::METRICS);
     metrics.add(v8s_apiserver::pki::METRICS);
+    metrics.add(v8s_apiserver::encryption::METRICS);
     // Set when the server is asked to stop: it is not ready from then on.
     let leaving = Arc::new(AtomicBool::new(false));
     let store_probe = Probe::new(store.clone());
     let health = health_checks(&store_probe, member.as_ref(), &leaving);
     let (ready_once, first_ready) = watch::channel(false);
     let informer_sync = controllers::InformerSync::new(leading.clone(), first_ready);
-    let health = with_informer_sync(health, &informer_sync);
     let (audit, _written_at_exit) = options.audit.open(dir)?;
+    let mut health = with_informer_sync(health, &informer_sync);
+    // Told to who asks, but no reason to leave the `kubernetes` Service: a service that is
+    // down is down for every server, and what is stored is still read.
+    if let Some(encryption) = &encryption
+        && (reload_encryption || encryption.uses_plugins())
+    {
+        let encryption = encryption.clone();
+        health.add("kms-providers", &[HEALTHZ, READYZ], move || {
+            encryption.check()
+        });
+    }
     let api = Api {
         authenticator: Chain::new(vec![
             Box::new(RequestHeader::new(front_proxy.clone())),
@@ -1216,6 +1274,12 @@ async fn run(mut options: Options) -> Result<(), Error> {
             in_use
         })
     };
+    let encryption = async {
+        match &encryption {
+            Some(encryption) => encryption.run(&store, reload_encryption).await,
+            None => std::future::pending().await,
+        }
+    };
     let mut this_node = std::pin::pin!(this_node);
     let mut node_ended = false;
     tokio::select! {
@@ -1235,6 +1299,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
         () = following_agent_tokens => {}
         never = remembering => match never {},
         () = store_probe.run() => {}
+        // Every server has its own disk, and finds out for itself what is stale there.
+        () = encryption => {}
         ended = &mut loops => {
             ended??;
             return Err("the control loops ended while the server runs".into());
@@ -1330,6 +1396,16 @@ mod tests {
             (7, 0)
         );
         assert_eq!(defaults.advertised(), IpAddr::from(Ipv4Addr::LOCALHOST));
+        assert_eq!(defaults.encryption_provider_config, None);
+        assert!(!defaults.encryption_provider_config_automatic_reload);
+        let encrypted = parse(&[
+            "--encryption-provider-config=/etc/encryption.yaml",
+            "--encryption-provider-config-automatic-reload",
+        ]);
+        let encrypted = encrypted.unwrap();
+        let file = Path::new("/etc/encryption.yaml");
+        assert_eq!(encrypted.encryption_provider_config.as_deref(), Some(file));
+        assert!(encrypted.encryption_provider_config_automatic_reload);
         assert!(!defaults.anonymous_health_checks);
         let open = parse(&["--anonymous-health-checks"]).unwrap();
         assert!(open.anonymous_health_checks);

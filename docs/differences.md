@@ -26,8 +26,21 @@ meets that is not as in a kubeadm cluster:
   and the client lists again.
 - A single server holds Events and Leases in memory and loses them at a
   restart; replicated servers keep them on disk.
-- Secrets are always encrypted at rest (XChaCha20-Poly1305, key in
-  `sealing.key`). There is no EncryptionConfiguration.
+- Secrets are encrypted at rest without any configuration (XChaCha20-Poly1305,
+  key in `sealing.key`). `--encryption-provider-config` takes upstream's
+  EncryptionConfiguration for other resources and other keys, with these
+  differences ([operations.md § Encryption at rest](operations.md#encryption-at-rest)):
+  - The keys of `aescbc`, `aesgcm` and `secretbox` are taken as they are, but
+    the cipher is always XChaCha20-Poly1305, under a key derived from them.
+    What upstream wrote to etcd is not read.
+  - `kms` is KMS v2. KMS v1 is refused, as upstream does without its feature
+    gate. An abstract socket (`unix:///@name`) is refused.
+  - Secrets are stored in the clear only if `identity` comes first in an entry
+    that names `secrets`; a wildcard keeps them sealed with `sealing.key`.
+  - A server that cannot open a stored value does not start, where upstream
+    serves everything else and fails the reads of that value. A changed file
+    is not taken up if it leaves a stored value unreadable.
+  - Two keys of one name and one provider must be the same key.
 
 ## APIs served
 
@@ -170,7 +183,6 @@ particular there is no equivalent of:
 - `--audit-webhook-*`, `--audit-log-mode`, `--audit-log-format` and the audit
   batching and truncation flags (the policy, path and rotation flags exist)
 - `--etcd-servers` and every other etcd flag
-- `--encryption-provider-config`
 - `--authorization-mode`, `--anonymous-auth`, OIDC and webhook authentication
   flags
 - `-v`, `--v`, `--logging-format` (the level is `--log-level`)

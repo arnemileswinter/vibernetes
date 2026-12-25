@@ -289,7 +289,7 @@ pub async fn restore_with_new_keys(
     file: &Path,
     old_key: &Path,
     dir: &Path,
-    config: &(dyn Fn(Keyring) -> Config + Sync),
+    config: &(dyn Fn(Keyring) -> Result<Config, Error> + Sync),
     image: bool,
 ) -> Result<usize, Error> {
     let old = Keyring::new(sealing_key(old_key, KEY)?);
@@ -310,7 +310,7 @@ pub async fn restore_with_new_keys(
     private_dir(&work)?;
     let path = work.join(REKEYED_STORE);
     let open = |keys: Keyring| -> Result<Store, Error> {
-        Ok(Store::open(Box::new(Redb::open(&path)?), config(keys))?)
+        Ok(Store::open(Box::new(Redb::open(&path)?), config(keys)?)?)
     };
     // A value names the key that sealed it, and a server knows its key by
     // one name only. So the new key first seals everything under a passing

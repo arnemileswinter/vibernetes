@@ -22,7 +22,7 @@ use bytes::Bytes;
 pub use backend::{Backend, BackendError, Batch, Memory, Record, Redb};
 pub use log::{Change, Dump, DumpEntry, LogBatch, LogSink};
 pub use seal::{SealError, Sealer};
-pub use store::{Config, OpenError, Page, Range, RangeError, Stats, Store};
+pub use store::{Config, Forward, OpenError, Page, Range, RangeError, Stats, Store};
 pub use watch::{Watch, WatchClosed, WatchError};
 pub use writer::{Expect, Op, TxnError};
 

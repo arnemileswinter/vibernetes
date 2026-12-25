@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -120,7 +122,16 @@ pub struct Page {
     pub remaining: u64,
 }
 
+/// Takes a transaction to the server that leads the log and returns what
+/// became of it there.
+pub type Forward = Arc<
+    dyn Fn(Vec<Op>) -> Pin<Box<dyn Future<Output = Result<Revision, TxnError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub(crate) struct Shared {
+    forward: OnceLock<Forward>,
     pub state: RwLock<State>,
     pub limits: Limits,
     pub volatile_max_bytes: usize,
@@ -162,6 +173,7 @@ impl Store {
     /// Blocks for the duration of the load.
     pub fn open(mut backend: Box<dyn Backend>, config: Config) -> Result<Self, OpenError> {
         let mut shared = Shared {
+            forward: OnceLock::new(),
             state: RwLock::new(State::new(BTreeMap::new(), 0)),
             limits: Limits {
                 ring_max_events: config.ring_max_events,
@@ -264,8 +276,28 @@ impl Store {
     }
 
     /// Commits `ops` atomically at one new revision and returns it. A
-    /// transaction that changes nothing returns the current revision.
+    /// transaction that changes nothing returns the current revision. While
+    /// the store follows a log, the transaction goes where [`Store::forward`]
+    /// takes it.
     pub async fn commit(&self, ops: Vec<Op>) -> Result<Revision, TxnError> {
+        let Some(forward) = self.shared.forward.get() else {
+            return self.commit_here(ops).await;
+        };
+        match self.commit_here(ops.clone()).await {
+            Err(TxnError::Following) => forward(ops).await,
+            outcome => outcome,
+        }
+    }
+
+    /// Sets where transactions go while this store follows a log; the first
+    /// call decides.
+    pub fn forward(&self, forward: Forward) {
+        let _ = self.shared.forward.set(forward);
+    }
+
+    /// [`Store::commit`] on this store or not at all: answers
+    /// [`TxnError::Following`] while it follows a log.
+    pub async fn commit_here(&self, ops: Vec<Op>) -> Result<Revision, TxnError> {
         let (reply, result) = oneshot::channel();
         self.send(Msg::Txn { ops, reply })?;
         result.await.unwrap_or(Err(TxnError::Closed))

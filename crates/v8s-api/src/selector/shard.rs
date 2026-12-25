@@ -202,9 +202,8 @@ impl<'a> Reader<'a> {
     }
 
     fn bound(&mut self, name: &'static str) -> Result<(u128, &'a str), ShardError> {
-        let quote = match self.0.chars().next() {
-            Some(quote @ ('\'' | '"')) => quote,
-            _ => return Err(self.unexpected("a string")),
+        let Some(quote @ ('\'' | '"')) = self.0.chars().next() else {
+            return Err(self.unexpected("a string"));
         };
         let text = self.0.get(1..).unwrap_or_default();
         let Some(len) = text.find(quote) else {

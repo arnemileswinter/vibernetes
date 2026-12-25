@@ -1,3 +1,6 @@
+#[cfg(test)]
+#[path = "../../v8s-store/src/backend/faulty_disk.rs"]
+mod faulty_disk;
 mod redb;
 
 use std::collections::BTreeMap;

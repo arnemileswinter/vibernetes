@@ -66,6 +66,10 @@ impl Redb {
         let db = std::panic::catch_unwind(opening)
             .map_err(|_| StorageError::Engine("the log file is damaged".into()))?
             .map_err(engine)?;
+        Self::on(db)
+    }
+
+    fn on(db: Database) -> Result<Self, StorageError> {
         // Every commit is in two phases, so that the newest one is whole
         // whenever the file says it is the newest. The repair after a kill
         // then refuses a damaged file instead of going back one commit, which
@@ -253,6 +257,8 @@ mod tests {
     #![allow(clippy::unwrap_used, reason = "tests")]
 
     use super::*;
+    use crate::entry::Membership;
+    use crate::storage::faulty_disk::{Fault, FaultyDisk};
 
     fn stamp(path: &Path, version: u8) {
         let db = Database::create(path).unwrap();
@@ -333,5 +339,135 @@ mod tests {
         assert!(lost.is_empty(), "opened without what was saved: {lost:?}");
         assert!(refused > 0, "no page mattered");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn on_disk(disk: &FaultyDisk) -> Redb {
+        let db = Database::builder().create_with_backend(disk.clone());
+        Redb::on(db.unwrap()).unwrap()
+    }
+
+    fn append(term: u64, indexes: std::ops::RangeInclusive<Index>) -> Save {
+        Save {
+            hard: Some(HardState {
+                term,
+                vote: Some(term),
+            }),
+            entries: indexes
+                .map(|index| Entry {
+                    index,
+                    term,
+                    payload: Payload::Command(Bytes::from(vec![term as u8; 900])),
+                })
+                .collect(),
+            ..Save::default()
+        }
+    }
+
+    fn meta(index: Index) -> SnapshotMeta {
+        SnapshotMeta {
+            index,
+            term: 2,
+            membership: Membership::default(),
+        }
+    }
+
+    fn holds(log: &mut Redb) -> (Recovered, Vec<Entry>) {
+        let found = log.load().unwrap();
+        let (first, last) = (found.floor.index + 1, Index::MAX);
+        let entries = log.read(first, last, usize::MAX).unwrap();
+        assert_eq!(entries.len(), found.entries.len());
+        (found, entries)
+    }
+
+    /// Every save a server makes, with every call to the disk failing in
+    /// every way: after a power cut the log is the one before the save or
+    /// the one after it, whole, and the latter if the save was acknowledged.
+    /// So it is with a save after the failed one, on a disk that works again.
+    #[test]
+    fn a_save_is_whole_or_absent_whichever_call_to_the_disk_fails() {
+        let before = || {
+            let disk = FaultyDisk::default();
+            let mut log = on_disk(&disk);
+            log.save(&append(1, 1..=20)).unwrap();
+            (disk, log)
+        };
+        let conflict = Save {
+            truncate_after: Some(17),
+            ..append(2, 18..=30)
+        };
+        let intent = Save {
+            intent: Some(Some(meta(90))),
+            ..Save::default()
+        };
+        let installed = Save {
+            truncate_after: Some(90),
+            floor: Some(meta(90)),
+            intent: Some(None),
+            ..Save::default()
+        };
+        let compacted = Save {
+            floor: Some(meta(12)),
+            ..Save::default()
+        };
+        for save in [append(2, 21..=24), conflict, intent, installed, compacted] {
+            let (disk, mut log) = before();
+            let old = holds(&mut log);
+            disk.arm(usize::MAX, Fault::Error);
+            log.save(&save).unwrap();
+            let new = holds(&mut log);
+            assert_ne!(old, new);
+            let calls = disk.calls();
+            for fault in [Fault::Error, Fault::LostSync, Fault::Full] {
+                let mut struck = 0;
+                for call in 1..=calls {
+                    let what = format!("{save:?}: {fault:?} at call {call} of {calls}");
+                    let (disk, mut log) = before();
+                    disk.arm(call, fault);
+                    let outcome = log.save(&save);
+                    struck += usize::from(disk.struck());
+                    let after = |seed| {
+                        let medium = FaultyDisk::holding(disk.power_cut(seed));
+                        holds(&mut on_disk(&medium))
+                    };
+                    for seed in 1..=6 {
+                        let found = after(seed);
+                        let whole = found == new || (outcome.is_err() && found == old);
+                        assert!(whole, "{what}: {outcome:?}, then {found:?}");
+                    }
+                    let vote = Save {
+                        hard: Some(HardState {
+                            term: 9,
+                            vote: Some(3),
+                        }),
+                        ..Save::default()
+                    };
+                    let again = log.save(&vote);
+                    for seed in 1..=6 {
+                        let kept = after(seed).0.hard == vote.hard.unwrap();
+                        assert!(again.is_err() || kept, "{what}, then {again:?}");
+                    }
+                }
+                // What does not make the file longer has room on a full disk.
+                assert!(struck > 0 || fault == Fault::Full, "{fault:?} never struck");
+            }
+        }
+    }
+
+    #[test]
+    fn a_log_on_a_full_disk_refuses_and_loses_nothing() {
+        let disk = FaultyDisk::default();
+        let mut log = on_disk(&disk);
+        disk.arm(200, Fault::Full);
+        let mut kept = 0;
+        while log.save(&append(1, kept + 1..=kept + 50)).is_ok() {
+            kept += 50;
+            assert!(kept < 100_000, "the disk is never full");
+        }
+        assert!(kept > 0);
+        // Restarted once there is room again.
+        let mut log = on_disk(&FaultyDisk::holding(disk.power_cut(1)));
+        let last = holds(&mut log).1.len() as Index;
+        assert!(last == kept || last == kept + 50, "{last} of {kept}");
+        log.save(&append(1, last + 1..=last + 50)).unwrap();
     }
 }

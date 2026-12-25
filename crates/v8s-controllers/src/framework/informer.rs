@@ -286,7 +286,9 @@ async fn keep_running(informer: Arc<Informer>, client: Arc<dyn Client>) {
         let resource = informer.gvr.to_string();
         match ended {
             Ok(()) => tracing::error!(resource, "an informer ended; starting it again"),
-            Err(error) => tracing::error!(resource, %error, "an informer panicked; starting it again"),
+            Err(error) => {
+                tracing::error!(resource, %error, "an informer panicked; starting it again");
+            }
         }
         super::metrics::worker_restarted(&resource);
         tokio::time::sleep(wait).await;

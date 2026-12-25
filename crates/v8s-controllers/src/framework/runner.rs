@@ -90,33 +90,35 @@ pub async fn run_workers(
     let mut wait = RESTART_MIN;
     let mut last_restart = Instant::now();
     loop {
-        tokio::select! {
+        let ended = tokio::select! {
             _ = shutdown.wait_for(|stop| *stop) => break,
-            Some(ended) = tasks.join_next() => {
-                match ended {
-                    Err(error) if error.is_panic() => {
-                        tracing::error!(controller = name, %error, "a worker panicked; starting another");
-                    }
-                    Err(error) => {
-                        tracing::error!(controller = name, %error, "a worker was cancelled; starting another");
-                    }
-                    Ok(()) => {
-                        tracing::error!(controller = name, "a worker ended while its queue is open; starting another");
-                    }
-                }
-                metrics::worker_restarted(name);
-                if last_restart.elapsed() >= RESTART_MAX {
-                    wait = RESTART_MIN;
-                }
-                tokio::select! {
-                    _ = shutdown.wait_for(|stop| *stop) => break,
-                    () = tokio::time::sleep(wait) => {}
-                }
-                wait = (wait * 2).min(RESTART_MAX);
-                last_restart = Instant::now();
-                tasks.spawn(work(controller.clone()));
+            Some(ended) = tasks.join_next() => ended,
+        };
+        match ended {
+            Err(error) if error.is_panic() => {
+                tracing::error!(controller = name, %error, "a worker panicked; starting another");
+            }
+            Err(error) => {
+                tracing::error!(controller = name, %error, "a worker was cancelled; starting another");
+            }
+            Ok(()) => {
+                tracing::error!(
+                    controller = name,
+                    "a worker ended while its queue is open; starting another"
+                );
             }
         }
+        metrics::worker_restarted(name);
+        if last_restart.elapsed() >= RESTART_MAX {
+            wait = RESTART_MIN;
+        }
+        tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => break,
+            () = tokio::time::sleep(wait) => {}
+        }
+        wait = (wait * 2).min(RESTART_MAX);
+        last_restart = Instant::now();
+        tasks.spawn(work(controller.clone()));
     }
     controller.queue().shut_down();
     while let Some(ended) = tasks.join_next().await {

@@ -692,17 +692,14 @@ async fn run(mut options: Options) -> Result<(), Error> {
     });
     let kubernetes = Arc::new(kubernetes);
     let (stop_registration, registration_stopped) = watch::channel(false);
-    let registration = supervise::restartable_until(
-        "kubernetes-service",
-        registration_stopped.clone(),
-        {
+    let registration =
+        supervise::restartable_until("kubernetes-service", registration_stopped.clone(), {
             let kubernetes = kubernetes.clone();
             move || {
                 let (kubernetes, stopped) = (kubernetes.clone(), registration_stopped.clone());
                 async move { kubernetes.run(stopped).await }
             }
-        },
-    );
+        });
     let stopping = async {
         node::terminated().await;
         info!("asked to stop: leaving the kubernetes Service, then draining connections");

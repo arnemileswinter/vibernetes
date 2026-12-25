@@ -323,10 +323,10 @@ pub(super) fn equivalent_versions<'a>(
 ) -> Vec<Arc<ResourceInfo>> {
     let mut versions: Vec<Arc<ResourceInfo>> = Vec::new();
     for criteria in criteria {
-        if let Some(Matched::Equivalent(version)) = criteria.narrows_to(request) {
-            if !versions.iter().any(|known| known.gvr == version.gvr) {
-                versions.push(version);
-            }
+        if let Some(Matched::Equivalent(version)) = criteria.narrows_to(request)
+            && !versions.iter().any(|known| known.gvr == version.gvr)
+        {
+            versions.push(version);
         }
     }
     versions

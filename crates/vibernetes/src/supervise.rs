@@ -42,7 +42,9 @@ async fn ended<T>(run: JoinHandle<T>) -> Result<T, JoinError> {
 fn report<T>(name: &'static str, ended: &Result<T, JoinError>, then: &'static str) {
     match ended {
         Ok(_) => error!(task = name, then, "a long-lived task ended"),
-        Err(cause) if cause.is_panic() => error!(task = name, %cause, then, "a long-lived task panicked"),
+        Err(cause) if cause.is_panic() => {
+            error!(task = name, %cause, then, "a long-lived task panicked");
+        }
         Err(cause) => error!(task = name, %cause, then, "a long-lived task was cancelled"),
     }
     v8s_apiserver::metrics::restarted(name);
@@ -151,7 +153,10 @@ where
 }
 
 /// As [`critical`], for a task that someone else started.
-pub fn critical_handle<T: Send + 'static>(name: &'static str, run: JoinHandle<T>) -> JoinHandle<()> {
+pub fn critical_handle<T: Send + 'static>(
+    name: &'static str,
+    run: JoinHandle<T>,
+) -> JoinHandle<()> {
     tokio::spawn(fatal_when_ended(name, run, exit))
 }
 

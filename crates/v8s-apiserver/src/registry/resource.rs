@@ -302,7 +302,7 @@ impl Catalog {
         };
         let shown = version(gvr)
             .and_then(|info| info.strategy.alias())
-            .map(|alias| alias.target());
+            .map(super::strategy::Alias::target);
         if let Some(target) = shown.as_ref().and_then(version) {
             found.push(Arc::clone(target));
         }

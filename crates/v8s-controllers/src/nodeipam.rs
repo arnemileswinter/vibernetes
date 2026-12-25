@@ -336,10 +336,10 @@ impl NodeIpamController {
         }
         allocator.primed = true;
         for node in self.nodes.list() {
-            if let Ok(cidrs) = pod_cidrs(&node) {
-                if let Err(error) = allocator.occupy(&node.meta.name, &cidrs) {
-                    tracing::warn!(node = %node.meta.name, %error, "the pod subnets of a node are not in the cluster's ranges; they are not reserved");
-                }
+            if let Ok(cidrs) = pod_cidrs(&node)
+                && let Err(error) = allocator.occupy(&node.meta.name, &cidrs)
+            {
+                tracing::warn!(node = %node.meta.name, %error, "the pod subnets of a node are not in the cluster's ranges; they are not reserved");
             }
         }
     }

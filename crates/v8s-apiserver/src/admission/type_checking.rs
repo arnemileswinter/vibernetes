@@ -152,10 +152,18 @@ mod tests {
     use super::*;
     use crate::admission::tests::Fixture;
 
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "the JSON built here borrows it"
+    )]
     fn policy(spec: Value) -> Value {
         json!({"metadata": {"name": "p"}, "spec": spec})
     }
 
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "the JSON built here borrows it"
+    )]
     fn of(resources: Value, validations: Value) -> Value {
         policy(json!({
             "matchConstraints": {"resourceRules": [{

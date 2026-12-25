@@ -265,7 +265,11 @@ fn start(
     spawn(&mut tasks, "endpoints", endpoints);
     let collector = GarbageCollector::new(&ctx, discovery).run(stop.clone());
     spawn(&mut tasks, "garbage-collector", collector);
-    spawn(&mut tasks, "resource-quota-monitor", quota.run(stop.clone()));
+    spawn(
+        &mut tasks,
+        "resource-quota-monitor",
+        quota.run(stop.clone()),
+    );
     let pod_gc = PodGcController::new(&ctx, PodGcConfig::default()).run(stop.clone());
     spawn(&mut tasks, "pod-garbage-collector", pod_gc);
     let lifecycle = NodeLifecycleController::new(&ctx, NodeLifecycleConfig::default());
@@ -276,7 +280,11 @@ fn start(
     spawn(&mut tasks, "root-ca-publisher-refresh", publisher);
     let signer = Arc::new(SecretTokens(registry.clone()));
     let tokens = ServiceAccountTokenController::new(&ctx, signer, root_ca.subscribe());
-    spawn(&mut tasks, "service-account-tokens", tokens.run(stop.clone()));
+    spawn(
+        &mut tasks,
+        "service-account-tokens",
+        tokens.run(stop.clone()),
+    );
 
     let scheduler: Arc<dyn Client> =
         Arc::new(InProcess::new(registry.clone(), "system:kube-scheduler"));
@@ -294,7 +302,11 @@ fn start(
         v8s_controllers::certificates::run(&certificates_ctx, certificates, stopped).await;
     });
     let stopped = stop.clone();
-    spawn(&mut tasks, "informers", async move { ctx.run(stopped).await });
+    spawn(
+        &mut tasks,
+        "informers",
+        async move { ctx.run(stopped).await },
+    );
     Ok(tasks)
 }
 
@@ -310,8 +322,14 @@ async fn stopped_within(tasks: &mut JoinSet<Ended>, deadline: Duration) -> bool 
     let all = async {
         while let Some(ended) = tasks.join_next().await {
             match ended {
-                Ok(Ended { name, panicked: true }) => {
-                    warn!(control_loop = name, "a control loop panicked while stopping");
+                Ok(Ended {
+                    name,
+                    panicked: true,
+                }) => {
+                    warn!(
+                        control_loop = name,
+                        "a control loop panicked while stopping"
+                    );
                 }
                 Ok(_) => {}
                 Err(error) => warn!(%error, "a control loop ended abnormally"),

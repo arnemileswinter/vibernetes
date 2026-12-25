@@ -96,6 +96,16 @@ pub(super) fn retried(name: &str) {
     RETRIES.with(&[name]).inc();
 }
 
+pub(super) fn worker_restarted(name: &str) {
+    WORKER_RESTARTS.with(&[name]).inc();
+}
+
+/// How often a worker or an informer of `name` was started again.
+#[must_use]
+pub fn worker_restarts(name: &str) -> u64 {
+    WORKER_RESTARTS.with(&[name]).get()
+}
+
 #[cfg(test)]
 mod tests {
     use v8s_metrics::{Format, Sample, missing, parse, render};
@@ -135,14 +145,4 @@ mod tests {
             .map(|sample| sample.value);
         assert_eq!(status, Some(0.0));
     }
-}
-
-pub(super) fn worker_restarted(name: &str) {
-    WORKER_RESTARTS.with(&[name]).inc();
-}
-
-/// How often a worker or an informer of `name` was started again.
-#[must_use]
-pub fn worker_restarts(name: &str) -> u64 {
-    WORKER_RESTARTS.with(&[name]).get()
 }

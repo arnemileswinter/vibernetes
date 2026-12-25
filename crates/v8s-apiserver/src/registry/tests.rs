@@ -1188,3 +1188,27 @@ async fn bootstrap_completes_the_default_policy_but_respects_opt_outs() {
     f.registry.bootstrap().await.unwrap();
     assert_eq!(f.registry.revision(), revision);
 }
+
+#[tokio::test]
+async fn event_selectors_span_the_names_of_both_groups() {
+    let f = fixture().await;
+    let events = GroupVersionResource::from_static("events.k8s.io", "v1", "events");
+    let new = json!({
+        "metadata": {"name": "new"},
+        "reportingController": "ctl",
+        "regarding": {"kind": "Pod"},
+    });
+    f.create(&events, new).await.unwrap();
+    for selector in [
+        "source=ctl",
+        "reportingComponent=ctl",
+        "involvedObject.kind=Pod",
+    ] {
+        let options = ListOptions {
+            field_selector: Some(selector.to_owned()),
+            ..ListOptions::default()
+        };
+        let found = f.registry.list(&scope(&events), &options).unwrap();
+        assert_eq!(found.items.len(), 1, "{selector}");
+    }
+}

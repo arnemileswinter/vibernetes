@@ -49,13 +49,33 @@ impl Strategy for Event {
         ]
     }
 
+    /// The two groups name the same things differently; a selector in the terms of one
+    /// finds the events written through the other.
     fn field(&self, object: &Value, name: &str) -> String {
+        let first = |paths: &[&str]| {
+            let found = paths.iter().map(|path| field_at(object, path));
+            found
+                .into_iter()
+                .find(|value| !value.is_empty())
+                .unwrap_or_default()
+        };
         match name {
-            "source" => field_at(object, "source.component"),
-            "reportingComponent" if object.get(name).is_none() => {
-                field_at(object, "source.component")
+            "source" => first(&[
+                "source.component",
+                "deprecatedSource.component",
+                "reportingComponent",
+                "reportingController",
+            ]),
+            "reportingComponent" | "reportingController" => {
+                first(&["reportingComponent", "reportingController"])
             }
-            _ => field_at(object, name),
+            _ => match name.split_once('.') {
+                Some(("involvedObject" | "regarding", part)) => first(&[
+                    &format!("involvedObject.{part}"),
+                    &format!("regarding.{part}"),
+                ]),
+                _ => field_at(object, name),
+            },
         }
     }
 }

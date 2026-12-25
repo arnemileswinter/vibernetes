@@ -3,22 +3,13 @@
 
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::time::Duration;
 
-use http::{Request, Response, StatusCode};
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use v8s_proxy::responder::{self, Response};
 
-use super::server::{Body, connection_task, query_pairs, text};
+use super::server::query_pairs;
 
-/// Connections served at once.
-const MAX_CONNECTIONS: usize = 16;
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(5);
 
 /// Serves `/healthz` on `port` of the loopback address. A port that is taken is asked for
@@ -27,58 +18,28 @@ pub async fn serve_healthz(port: u16) -> Infallible {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     loop {
         match TcpListener::bind(address).await {
-            Ok(listener) => accept(listener).await,
+            Ok(listener) => responder::serve(listener, respond).await,
             Err(error) => {
                 tracing::error!(%error, %address, "the plain health endpoint cannot start");
-                tokio::time::sleep(RETRY).await;
             }
         }
+        tokio::time::sleep(RETRY).await;
     }
 }
 
-async fn accept(listener: TcpListener) {
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    loop {
-        let (stream, remote) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                tracing::warn!(%error, "plain health endpoint: accept failed");
-                tokio::time::sleep(RETRY).await;
-                return;
-            }
-        };
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
-            continue;
-        };
-        connection_task(permit, remote, async move {
-            let service = service_fn(|request: Request<Incoming>| async move {
-                Ok::<_, Infallible>(answer(&request))
-            });
-            let served = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(HEADER_READ_TIMEOUT)
-                .serve_connection(TokioIo::new(stream), service);
-            if let Err(error) = served.await {
-                tracing::debug!(%error, "plain health endpoint: connection ended with error");
-            }
-        });
-    }
-}
-
-fn answer<B>(request: &Request<B>) -> Response<Body> {
-    match request.uri().path() {
+fn respond(path: &str, query: &str) -> Response {
+    match path {
         "/healthz" => {
-            let verbose = query_pairs(request.uri().query())
+            let verbose = query_pairs(Some(query))
                 .is_some_and(|pairs| pairs.iter().any(|(name, _)| name == "verbose"));
-            let body = if verbose {
+            Response::text(if verbose {
                 "[+]ping ok\nhealthz check passed\n"
             } else {
                 "ok"
-            };
-            text(StatusCode::OK, body)
+            })
         }
-        "/healthz/ping" => text(StatusCode::OK, "ok"),
-        _ => text(StatusCode::NOT_FOUND, "404 page not found\n"),
+        "/healthz/ping" => Response::text("ok"),
+        _ => Response::not_found(),
     }
 }
 
@@ -93,7 +54,7 @@ mod tests {
     async fn answers_without_credentials_and_tells_nothing_else() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(accept(listener));
+        tokio::spawn(responder::serve(listener, respond));
         for (path, status, body) in [
             ("/healthz", "200", "ok"),
             ("/healthz/ping", "200", "ok"),
@@ -119,5 +80,26 @@ mod tests {
                 "{path}: {response}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_check_is_answered_while_a_process_holds_idle_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(responder::serve(listener, respond));
+        let mut idle = Vec::new();
+        for _ in 0..100 {
+            idle.push(TcpStream::connect(address).await.unwrap());
+        }
+        let check = async {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            let request = b"GET /healthz HTTP/1.1\r\nHost: n\r\n\r\n";
+            stream.write_all(request).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        let response = tokio::time::timeout(Duration::from_millis(500), check).await;
+        assert!(response.unwrap().ends_with("\r\n\r\nok"));
     }
 }

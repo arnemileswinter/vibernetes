@@ -1,6 +1,12 @@
-//! What the plaintext health endpoints share: HTTP/1.1, one answer per connection, made
-//! from the path alone. Anyone who reaches the port may ask, so a connection that says
-//! nothing is dropped soon, and no address has more than its share of them.
+//! What the plaintext health endpoints of a node share: HTTP/1.1, one answer per
+//! connection, made from the path and the query alone. Anyone who reaches the port may
+//! ask, so a connection that says nothing is dropped soon, and no address has more than
+//! its share of them.
+//!
+//! Loopback addresses have no such share. All processes of the machine come from the same
+//! one, so it would let whoever holds idle connections there shut out the check of the
+//! service manager, and any process can take another of 127.0.0.0/8. There the time limit
+//! does it alone: a check waits until idle connections before it have run out of time.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
@@ -19,15 +25,20 @@ const MAX_PER_SOURCE: usize = 32;
 /// Those of one source at all listeners together, a part of [`MAX_IN_TOTAL`]; further
 /// ones are closed.
 const MAX_PER_SOURCE_IN_TOTAL: usize = 256;
-/// Those of all listeners together: with [`REQUEST_HEAD_MAX`] this bounds the memory,
-/// however many Services have health checks.
+/// Those of all listeners together, but for loopback: with [`REQUEST_HEAD_MAX`] this
+/// bounds the memory, however many Services have health checks.
 const MAX_IN_TOTAL: usize = 1024;
+/// Those from loopback addresses at all listeners together, apart from the others so that
+/// they take no place of a load balancer's.
+const MAX_LOOPBACK_IN_TOTAL: usize = 512;
 const _: () = assert!(MAX_PER_SOURCE_IN_TOTAL * 4 <= MAX_IN_TOTAL);
+const _: () = assert!(MAX_CONNECTIONS * 2 <= MAX_LOOPBACK_IN_TOTAL);
 const REQUEST_HEAD_MAX: usize = 4096;
 /// Time for the whole request head, and as much again for the answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
 static ALL_CONNECTIONS: Semaphore = Semaphore::const_new(MAX_IN_TOTAL);
+static LOOPBACK_CONNECTIONS: Semaphore = Semaphore::const_new(MAX_LOOPBACK_IN_TOTAL);
 static ALL_SOURCES: LazyLock<Sources> = LazyLock::new(Sources::default);
 
 /// Open connections by where they come from.
@@ -100,12 +111,21 @@ impl Response {
         }
     }
 
+    /// 200 with a text.
+    pub fn text(body: &str) -> Self {
+        Self::plain("200 OK", body)
+    }
+
     pub fn not_found() -> Self {
+        Self::plain("404 Not Found", "404 page not found\n")
+    }
+
+    fn plain(status: &'static str, body: &str) -> Self {
         Self {
-            status: "404 Not Found",
+            status,
             content_type: "text/plain; charset=utf-8",
             extra_header: None,
-            body: "404 page not found\n".to_owned(),
+            body: body.to_owned(),
         }
     }
 
@@ -133,13 +153,14 @@ impl Response {
     }
 }
 
-/// The method and the path of a request, both empty when it has none.
-fn target(head: &[u8]) -> (&str, &str) {
+/// The method, the path and the query of a request, each empty when it has none.
+fn target(head: &[u8]) -> (&str, &str, &str) {
     let line = head.split(|byte| *byte == b'\r').next().unwrap_or_default();
     let mut words = std::str::from_utf8(line).unwrap_or_default().split(' ');
     let method = words.next().unwrap_or_default();
     let target = words.next().unwrap_or_default();
-    (method, target.split('?').next().unwrap_or_default())
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    (method, path, query)
 }
 
 /// Reads a request head into `head` and returns its length, short of the whole when the
@@ -155,13 +176,13 @@ async fn read_head(stream: &mut TcpStream, head: &mut [u8]) -> usize {
     filled
 }
 
-async fn answer(mut stream: TcpStream, respond: impl Fn(&str) -> Response) {
+async fn answer(mut stream: TcpStream, respond: impl Fn(&str, &str) -> Response) {
     let mut head = [0u8; REQUEST_HEAD_MAX];
     let Ok(filled) = timeout(REQUEST_TIMEOUT, read_head(&mut stream, &mut head)).await else {
         return;
     };
-    let (method, path) = target(&head[..filled]);
-    let response = respond(path).render(method != "HEAD");
+    let (method, path, query) = target(&head[..filled]);
+    let response = respond(path, query).render(method != "HEAD");
     let _ = timeout(REQUEST_TIMEOUT, async {
         stream.write_all(response.as_bytes()).await?;
         stream.shutdown().await
@@ -169,10 +190,11 @@ async fn answer(mut stream: TcpStream, respond: impl Fn(&str) -> Response) {
     .await;
 }
 
-/// Answers what `listener` takes with what `respond` makes of the path, until dropped.
+/// Answers what `listener` takes with what `respond` makes of the path and the query, until
+/// dropped.
 pub async fn serve<F>(listener: TcpListener, respond: F)
 where
-    F: Fn(&str) -> Response + Send + Sync + 'static,
+    F: Fn(&str, &str) -> Response + Send + Sync + 'static,
 {
     let respond = Arc::new(respond);
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -185,20 +207,26 @@ where
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let Some(place) = sources.place(remote.ip(), MAX_PER_SOURCE) else {
-            continue;
-        };
-        let Some(place_in_all) = ALL_SOURCES.place(remote.ip(), MAX_PER_SOURCE_IN_TOTAL) else {
-            continue;
+        let address = remote.ip().to_canonical();
+        let (places, all) = if address.is_loopback() {
+            (None, &LOOPBACK_CONNECTIONS)
+        } else {
+            let Some(place) = sources.place(address, MAX_PER_SOURCE) else {
+                continue;
+            };
+            let Some(place_in_all) = ALL_SOURCES.place(address, MAX_PER_SOURCE_IN_TOTAL) else {
+                continue;
+            };
+            (Some((place, place_in_all)), &ALL_CONNECTIONS)
         };
         // Taken after a connection is there: a listener that waits for one needs none.
-        let Ok(one_of_all) = ALL_CONNECTIONS.acquire().await else {
+        let Ok(one_of_all) = all.acquire().await else {
             return;
         };
         let respond = Arc::clone(&respond);
         tokio::spawn(async move {
             answer(stream, &*respond).await;
-            drop((permit, place, place_in_all, one_of_all));
+            drop((permit, places, one_of_all));
         });
     }
 }
@@ -207,21 +235,12 @@ where
 mod tests {
     use std::net::SocketAddr;
 
-    use tokio::net::TcpSocket;
     use tokio::time::Instant;
 
     use super::*;
 
-    async fn connect(from: &str, to: SocketAddr) -> TcpStream {
-        let socket = TcpSocket::new_v4().unwrap();
-        socket
-            .bind(SocketAddr::new(from.parse().unwrap(), 0))
-            .unwrap();
-        socket.connect(to).await.unwrap()
-    }
-
-    async fn ask(from: &str, to: SocketAddr) -> String {
-        let mut stream = connect(from, to).await;
+    async fn ask(address: SocketAddr) -> String {
+        let mut stream = TcpStream::connect(address).await.unwrap();
         let mut answer = String::new();
         let _ = stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await;
         let _ = stream.read_to_string(&mut answer).await;
@@ -231,34 +250,40 @@ mod tests {
     async fn served() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, |_| Response::health(true, "{}".to_owned())));
+        tokio::spawn(serve(listener, |_, _| {
+            Response::health(true, "{}".to_owned())
+        }));
         address
     }
 
     #[tokio::test]
-    async fn idle_connections_of_one_address_do_not_keep_others_waiting() {
+    async fn idle_connections_from_loopback_do_not_shut_out_a_check_from_there() {
         let address = served().await;
-        let mut idle = Vec::new();
-        for _ in 0..3 * MAX_PER_SOURCE {
-            idle.push(connect("127.0.0.2", address).await);
-        }
         let began = Instant::now();
-        assert!(ask("127.0.0.1", address).await.starts_with("HTTP/1.1 200"));
+        let mut idle = Vec::new();
+        for _ in 0..2 * MAX_PER_SOURCE {
+            idle.push(TcpStream::connect(address).await.unwrap());
+        }
+        assert!(ask(address).await.starts_with("HTTP/1.1 200"));
         assert!(began.elapsed() < REQUEST_TIMEOUT / 2);
-        // Those over the share are closed at once, the others when their time is up.
+        // With every place taken the check waits until the time of the idle ones is up.
+        while idle.len() < MAX_CONNECTIONS + MAX_PER_SOURCE {
+            idle.push(TcpStream::connect(address).await.unwrap());
+        }
+        assert!(ask(address).await.starts_with("HTTP/1.1 200"));
+        assert!(began.elapsed() < REQUEST_TIMEOUT * 4);
         for stream in &mut idle {
             let mut answer = Vec::new();
             let _ = stream.read_to_end(&mut answer).await;
             assert!(answer.is_empty());
         }
         assert!(began.elapsed() < REQUEST_TIMEOUT * 5);
-        assert!(ask("127.0.0.2", address).await.starts_with("HTTP/1.1 200"));
     }
 
     #[tokio::test]
     async fn a_head_that_trickles_in_has_no_more_time_than_an_idle_connection() {
         let address = served().await;
-        let mut stream = connect("127.0.0.1", address).await;
+        let mut stream = TcpStream::connect(address).await.unwrap();
         let began = Instant::now();
         while stream.write_all(b"x").await.is_ok() {
             assert!(began.elapsed() < REQUEST_TIMEOUT * 5);
@@ -287,19 +312,22 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_its_method_and_path() {
+    fn a_request_is_its_method_path_and_query() {
         for (head, wanted) in [
             (
                 "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
-                ("GET", "/healthz"),
+                ("GET", "/healthz", ""),
             ),
-            ("HEAD /livez?verbose HTTP/1.0\r\n\r\n", ("HEAD", "/livez")),
-            ("GET", ("GET", "")),
-            ("", ("", "")),
+            (
+                "HEAD /livez?verbose HTTP/1.0\r\n\r\n",
+                ("HEAD", "/livez", "verbose"),
+            ),
+            ("GET", ("GET", "", "")),
+            ("", ("", "", "")),
         ] {
             assert_eq!(target(head.as_bytes()), wanted, "{head:?}");
         }
-        assert_eq!(target(b"\xff\xfe / HTTP/1.1\r\n\r\n"), ("", ""));
+        assert_eq!(target(b"\xff\xfe / HTTP/1.1\r\n\r\n"), ("", "", ""));
     }
 
     #[test]

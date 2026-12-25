@@ -111,7 +111,7 @@ pub async fn serve(address: SocketAddr, status: Arc<Status>) {
         match crate::listen::listen(address) {
             Ok(listener) => {
                 let status = Arc::clone(&status);
-                responder::serve(listener, move |path| respond(&status, path)).await;
+                responder::serve(listener, move |path, _| respond(&status, path)).await;
             }
             Err(error) => {
                 tracing::error!(%error, %address, "the proxy's health endpoint cannot start");

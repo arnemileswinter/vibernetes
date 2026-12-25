@@ -18,7 +18,7 @@ mod nft;
 mod plan;
 mod proxy;
 mod proxy_health;
-mod responder;
+pub mod responder;
 mod ruleset;
 mod status;
 mod tables;

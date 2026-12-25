@@ -99,7 +99,7 @@ impl HealthChecks {
             let respond = {
                 let (service, status) = (service.clone(), Arc::clone(&self.status));
                 let local_endpoints = Arc::clone(&local_endpoints);
-                move |_: &str| {
+                move |_: &str, _: &str| {
                     let local_endpoints = local_endpoints.load(Ordering::Relaxed);
                     response(&service, local_endpoints, status.health().healthy)
                 }

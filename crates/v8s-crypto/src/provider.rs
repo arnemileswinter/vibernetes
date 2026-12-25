@@ -254,6 +254,74 @@ pub(crate) fn verify_request_key(
         .is_ok()
 }
 
+const OID_ECDSA_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
+const OID_ML_DSA_44: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11];
+const OID_ML_DSA_65: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
+const OID_ML_DSA_87: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13];
+
+/// Whether `signature` is the signature a certification request carries: made over
+/// `message` by the key in `spki`, with the algorithm the request names by its object
+/// identifier.
+pub(crate) fn verify_request(
+    key_type: RequestKeyType,
+    spki: &[u8],
+    algorithm: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    use RequestKeyType as Key;
+    use aws_lc_rs::signature::{
+        ECDSA_P256_SHA512_ASN1, ECDSA_P384_SHA512_ASN1, ECDSA_P521_SHA256_ASN1,
+        ECDSA_P521_SHA384_ASN1, ECDSA_P521_SHA512_ASN1, ML_DSA_44, ML_DSA_65, ML_DSA_87,
+    };
+    let algorithm: &dyn VerificationAlgorithm = match (key_type, algorithm) {
+        (Key::Ed25519, OID_ED25519) => &ED25519,
+        (Key::EcdsaP256, OID_ECDSA_SHA256) => &ECDSA_P256_SHA256_ASN1,
+        (Key::EcdsaP256, OID_ECDSA_SHA384) => &ECDSA_P256_SHA384_ASN1,
+        (Key::EcdsaP256, OID_ECDSA_SHA512) => &ECDSA_P256_SHA512_ASN1,
+        (Key::EcdsaP384, OID_ECDSA_SHA256) => &ECDSA_P384_SHA256_ASN1,
+        (Key::EcdsaP384, OID_ECDSA_SHA384) => &ECDSA_P384_SHA384_ASN1,
+        (Key::EcdsaP384, OID_ECDSA_SHA512) => &ECDSA_P384_SHA512_ASN1,
+        (Key::EcdsaP521, OID_ECDSA_SHA256) => &ECDSA_P521_SHA256_ASN1,
+        (Key::EcdsaP521, OID_ECDSA_SHA384) => &ECDSA_P521_SHA384_ASN1,
+        (Key::EcdsaP521, OID_ECDSA_SHA512) => &ECDSA_P521_SHA512_ASN1,
+        (Key::Rsa3072 | Key::Rsa4096, OID_RSA_SHA256) => &RSA_PKCS1_2048_8192_SHA256,
+        (Key::Rsa3072 | Key::Rsa4096, OID_RSA_SHA384) => &RSA_PKCS1_2048_8192_SHA384,
+        (Key::Rsa3072 | Key::Rsa4096, OID_RSA_SHA512) => &RSA_PKCS1_2048_8192_SHA512,
+        (Key::MlDsa44, OID_ML_DSA_44) => &ML_DSA_44,
+        (Key::MlDsa65, OID_ML_DSA_65) => &ML_DSA_65,
+        (Key::MlDsa87, OID_ML_DSA_87) => &ML_DSA_87,
+        _ => return false,
+    };
+    UnparsedPublicKey::new(algorithm, spki)
+        .verify(message, signature)
+        .is_ok()
+}
+
+/// Whether `signature` is the bare signature of `message` by the key in `spki`: Ed25519
+/// as it is, ECDSA in ASN.1 form and RSA-PSS each over SHA-256.
+pub(crate) fn verify_possession(
+    key_type: RequestKeyType,
+    spki: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> bool {
+    use aws_lc_rs::signature::{ECDSA_P521_SHA256_ASN1, RSA_PSS_2048_8192_SHA256};
+    let algorithm: &dyn VerificationAlgorithm = match key_type {
+        RequestKeyType::Ed25519 => &ED25519,
+        RequestKeyType::EcdsaP256 => &ECDSA_P256_SHA256_ASN1,
+        RequestKeyType::EcdsaP384 => &ECDSA_P384_SHA256_ASN1,
+        RequestKeyType::EcdsaP521 => &ECDSA_P521_SHA256_ASN1,
+        RequestKeyType::Rsa3072 | RequestKeyType::Rsa4096 => &RSA_PSS_2048_8192_SHA256,
+        RequestKeyType::MlDsa44 | RequestKeyType::MlDsa65 | RequestKeyType::MlDsa87 => {
+            return false;
+        }
+    };
+    UnparsedPublicKey::new(algorithm, spki)
+        .verify(message, signature)
+        .is_ok()
+}
+
 const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const OID_ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];

@@ -2,8 +2,10 @@
 //! certification request (RFC 2986) that names no subject and asks for nothing, signed
 //! with a key generated for the purpose.
 
+mod possession;
 mod request;
 
+pub use self::possession::{KeyRefusal, RequestedKey, StubRequestError};
 pub use self::request::{
     CertificateRequest, CsrError, ExtendedKeyUsage, KeyUsage, RequestSubject, create,
 };

@@ -229,7 +229,7 @@ impl PublicKey {
 }
 
 /// Modulus and exponent of a DER `RSAPublicKey`, without leading zero octets.
-fn rsa_parameters(bits: &[u8]) -> Option<(&[u8], &[u8])> {
+pub(crate) fn rsa_parameters(bits: &[u8]) -> Option<(&[u8], &[u8])> {
     let mut outer = Reader::new(bits);
     let mut key = Reader::new(outer.expect(der::SEQUENCE).ok()?);
     let unsigned = |int: &'_ [u8]| -> usize { usize::from(int.first() == Some(&0)) };

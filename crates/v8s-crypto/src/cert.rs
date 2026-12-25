@@ -76,6 +76,23 @@ pub struct CertificateInfo {
     pub not_after: i64,
 }
 
+/// The names a certificate gives its subject besides the subject name itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubjectNames {
+    pub dns_names: Vec<String>,
+    pub email_addresses: Vec<String>,
+}
+
+/// Reads the subject alternative names. This verifies nothing.
+pub fn subject_names(certificate: &CertificateDer<'_>) -> Result<SubjectNames, CertError> {
+    let fields = der::parse_certificate(certificate).map_err(|_| CertError::Malformed)?;
+    let names = fields.names.ok_or(CertError::Malformed)?;
+    Ok(SubjectNames {
+        dns_names: names.dns_names,
+        email_addresses: names.email_addresses,
+    })
+}
+
 /// Reads subject and validity. This verifies nothing; use it on certificates
 /// a [`TrustBundle`] has accepted.
 pub fn inspect(certificate: &CertificateDer<'_>) -> Result<CertificateInfo, CertError> {
@@ -653,6 +670,9 @@ mod tests {
                 assert_eq!(info.common_name.as_deref(), Some("system:node:n1"));
                 assert_eq!(info.organizations, ["system:nodes"]);
                 assert_eq!((info.not_before, info.not_after), (NOW - 300, NOW + 3600));
+                let names = subject_names(&serving).unwrap();
+                assert_eq!(names.dns_names, dns);
+                assert!(names.email_addresses.is_empty());
                 let end_entity = EndEntityCert::try_from(&serving).unwrap();
                 for name in ["n1", "10.0.0.7", "fd00::7"] {
                     let name = ServerName::try_from(name).unwrap();

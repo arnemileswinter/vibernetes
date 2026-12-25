@@ -127,6 +127,8 @@ pub(crate) struct CertFields<'a> {
     pub(crate) spki: &'a [u8],
     /// The complete authority key identifier extension, if present.
     pub(crate) authority_key_identifier: Option<&'a [u8]>,
+    /// The subject alternative names; none if the extension is there but cannot be read.
+    pub(crate) names: Option<GeneralNames>,
 }
 
 pub(crate) fn parse_certificate(der: &[u8]) -> Result<CertFields<'_>, DerError> {
@@ -149,14 +151,23 @@ pub(crate) fn parse_certificate(der: &[u8]) -> Result<CertFields<'_>, DerError> 
     let (_, spki_body, spki) = tbs.element()?;
     let (_, key_bits) = parse_spki(spki_body)?;
     let mut authority_key_identifier = None;
+    let mut names = Some(GeneralNames::default());
     while !tbs.is_empty() {
         let (tag, value) = tbs.any()?;
         if tag == CONTEXT_3 {
             let mut extensions = Reader::new(Reader::new(value).expect(SEQUENCE)?);
             while !extensions.is_empty() {
                 let (_, body, whole) = extensions.element()?;
-                if Reader::new(body).expect(OID)? == OID_AUTHORITY_KEY_IDENTIFIER {
+                let mut extension = Reader::new(body);
+                let oid = extension.expect(OID)?;
+                if oid == OID_AUTHORITY_KEY_IDENTIFIER {
                     authority_key_identifier = Some(whole);
+                } else if oid == OID_SUBJECT_ALT_NAME {
+                    if extension.peek_tag() == Some(BOOLEAN) {
+                        extension.any()?;
+                    }
+                    let value = extension.expect(OCTET_STRING).ok();
+                    names = value.and_then(|value| parse_general_names(value).ok());
                 }
             }
         }
@@ -166,6 +177,7 @@ pub(crate) fn parse_certificate(der: &[u8]) -> Result<CertFields<'_>, DerError> 
         issuer,
         spki,
         authority_key_identifier,
+        names,
         common_name: subject.common_name,
         organizations: subject.organizations,
         uids: subject.uids,

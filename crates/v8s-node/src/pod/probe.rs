@@ -253,7 +253,15 @@ impl<R: Runtime> ProbeManager<R> {
                 return ActionResult::failure(format!("invalid port number: {}", grpc.port));
             };
             let service = grpc.service.as_deref().unwrap_or_default();
-            return action::grpc(&host, port, service, timeout).await;
+            let tls = if grpc.mode.as_deref() == Some("TLS") {
+                let Some(tls) = &self.tls else {
+                    return ActionResult::failure("this agent cannot speak TLS to containers");
+                };
+                Some(tls)
+            } else {
+                None
+            };
+            return action::grpc(&host, port, service, tls, timeout).await;
         }
         ActionResult::failure("probe has no action")
     }

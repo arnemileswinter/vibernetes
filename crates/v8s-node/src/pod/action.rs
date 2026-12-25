@@ -5,8 +5,10 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use hyper_util::rt::TokioIo;
 use k8s_openapi::api::core::v1::{Container, HTTPGetAction};
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -22,10 +24,14 @@ pub trait TlsStream: AsyncRead + AsyncWrite + Send + Unpin {}
 
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> TlsStream for T {}
 
-/// Wraps a connection to a container in TLS for `scheme: HTTPS` probes and hooks. The
-/// peer's certificate is not verified: the request goes to the pod's own address.
+/// Wraps a connection to a container in TLS for `scheme: HTTPS` probes and hooks and for
+/// `mode: TLS` gRPC probes. The peer's certificate is not verified: the request goes to
+/// the pod's own address.
 pub trait TlsConnector: Send + Sync {
     fn connect<'a>(&'a self, stream: TcpStream, server_name: &'a str) -> TlsConnecting<'a>;
+
+    /// Connects to a server that has to agree on speaking HTTP/2.
+    fn connect_http2<'a>(&'a self, stream: TcpStream, server_name: &'a str) -> TlsConnecting<'a>;
 }
 
 /// The pending result of [`TlsConnector::connect`].
@@ -479,19 +485,77 @@ mod health {
     pub(super) const SERVING: i32 = 1;
 }
 
-/// Asks the gRPC health service at `host:port` about `service`; success is `SERVING`.
-pub(crate) async fn grpc(host: &str, port: u16, service: &str, timeout: Duration) -> ActionResult {
+/// Dials the server of a gRPC probe and speaks TLS to it.
+struct TlsDialer {
+    host: String,
+    port: u16,
+    tls: Arc<dyn TlsConnector>,
+}
+
+impl tonic::codegen::Service<tonic::codegen::http::Uri> for TlsDialer {
+    type Response = TokioIo<Box<dyn TlsStream>>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: tonic::codegen::http::Uri) -> Self::Future {
+        let (host, port, tls) = (self.host.clone(), self.port, self.tls.clone());
+        Box::pin(async move {
+            let tcp = TcpStream::connect((host.as_str(), port)).await?;
+            Ok(TokioIo::new(tls.connect_http2(tcp, &host).await?))
+        })
+    }
+}
+
+/// The innermost cause of an error, which says what happened.
+fn root_cause(error: &dyn std::error::Error) -> String {
+    let mut cause = error;
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    cause.to_string()
+}
+
+/// Asks the gRPC health service at `host:port` about `service`, over TLS when given a
+/// connector; success is `SERVING`.
+pub(crate) async fn grpc(
+    host: &str,
+    port: u16,
+    service: &str,
+    tls: Option<&Arc<dyn TlsConnector>>,
+    timeout: Duration,
+) -> ActionResult {
+    let address = join_host_port(host, port);
+    let unreachable =
+        |cause: String| format!("error: failed to connect service at {address:?}: {cause}");
     let check = async {
-        let endpoint = tonic::transport::Endpoint::from_shared(format!(
-            "http://{}",
-            join_host_port(host, port)
-        ))
-        .map_err(|e| e.to_string())?
-        .user_agent("kube-probe/1.38")
-        .map_err(|e| e.to_string())?;
-        let channel = endpoint.connect().await.map_err(|e| e.to_string())?;
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .map_err(|e| e.to_string())?
+            .user_agent("kube-probe/1.38")
+            .map_err(|e| e.to_string())?;
+        let connected = match tls {
+            None => endpoint.connect().await,
+            Some(tls) => {
+                let origin = format!("https://{address}")
+                    .parse()
+                    .map_err(|e: tonic::codegen::http::uri::InvalidUri| e.to_string())?;
+                let dialer = TlsDialer {
+                    host: host.to_owned(),
+                    port,
+                    tls: tls.clone(),
+                };
+                endpoint.origin(origin).connect_with_connector(dialer).await
+            }
+        };
+        let channel = connected.map_err(|e| unreachable(root_cause(&e)))?;
         let mut client = tonic::client::Grpc::new(channel);
-        client.ready().await.map_err(|e| e.to_string())?;
+        client
+            .ready()
+            .await
+            .map_err(|e| unreachable(root_cause(&e)))?;
         let path =
             tonic::codegen::http::uri::PathAndQuery::from_static("/grpc.health.v1.Health/Check");
         let codec = tonic_prost::ProstCodec::<health::Request, health::Response>::default();
@@ -672,7 +736,10 @@ mod tests {
         )
         .await;
         assert!(!result.success);
-        assert!(!grpc("127.0.0.1", port, "", TIMEOUT).await.success);
+        let result = grpc("127.0.0.1", port, "", None, TIMEOUT).await;
+        assert!(!result.success);
+        let refused = format!("error: failed to connect service at \"127.0.0.1:{port}\": ");
+        assert!(result.output.starts_with(&refused), "{}", result.output);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1000,6 +1067,65 @@ mod tests {
                 .output
                 .starts_with(&format!("Get \"https://127.0.0.1:{plain_port}/healthz\": "))
         );
+    }
+
+    /// A server's connection as HTTP/2, answering every health check with `SERVING`.
+    async fn serve_health<S>(stream: S)
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        let service =
+            hyper::service::service_fn(|_: hyper::Request<hyper::body::Incoming>| async {
+                // One uncompressed message of two bytes: status = SERVING.
+                let body = http_body_util::Full::new(bytes::Bytes::from_static(&[
+                    0, 0, 0, 0, 2, 0x08, 0x01,
+                ]));
+                hyper::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "0")
+                    .body(body)
+            });
+        let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn grpc_probes_speak_tls_when_told_to() {
+        let tls: Arc<dyn TlsConnector> = Arc::new(crate::pod::probe_tls::ProbeTls::new().unwrap());
+        for (offers_http2, serves_tls) in [(true, true), (false, true), (false, false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let acceptor = serves_tls.then(|| {
+                let mut config = (**tls_acceptor().config()).clone();
+                config.alpn_protocols = if offers_http2 {
+                    vec![b"h2".to_vec()]
+                } else {
+                    Vec::new()
+                };
+                tokio_rustls::TlsAcceptor::from(Arc::new(config))
+            });
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        match acceptor {
+                            Some(acceptor) => {
+                                if let Ok(stream) = acceptor.accept(stream).await {
+                                    serve_health(stream).await;
+                                }
+                            }
+                            None => serve_health(stream).await,
+                        }
+                    });
+                }
+            });
+            let case = format!("http2: {offers_http2}, tls: {serves_tls}");
+            let result = grpc("127.0.0.1", port, "", Some(&tls), TIMEOUT).await;
+            assert_eq!(result.success, offers_http2, "{case}: {}", result.output);
+            let result = grpc("127.0.0.1", port, "", None, TIMEOUT).await;
+            assert_eq!(result.success, !serves_tls, "{case}: {}", result.output);
+        }
     }
 
     #[test]

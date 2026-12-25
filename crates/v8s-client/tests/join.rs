@@ -512,11 +512,16 @@ async fn certificates_are_renewed_before_they_expire() {
         .collect();
     // The network identity may have come due as well.
     assert!((2..=3).contains(&posts.len()), "{}", posts.len());
-    assert!(
-        renewals
-            .iter()
-            .all(|(peer, token, ..)| peer.as_deref() == Some("system:node:n1") && !token)
-    );
+    // Certificates are asked for as the node. The servers of the cluster are followed
+    // as the network identity, and nothing else is. None carries the token.
+    assert!(renewals.iter().all(|(peer, token, _, target)| {
+        let expected = if target.contains("/endpointslices") {
+            "system:node-network:n1"
+        } else {
+            "system:node:n1"
+        };
+        peer.as_deref() == Some(expected) && !token
+    }));
 
     let all = cluster
         .server

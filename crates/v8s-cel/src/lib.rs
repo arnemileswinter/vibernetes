@@ -8,6 +8,7 @@ mod cost;
 pub mod device;
 mod engine;
 mod error;
+mod escape;
 mod estimate;
 mod functions;
 mod inspect;
@@ -61,6 +62,7 @@ pub struct Env<'s> {
     libraries: Libraries,
     mutation: bool,
     bindings: bool,
+    escaped_names: bool,
 }
 
 impl<'s> Env<'s> {
@@ -122,6 +124,14 @@ impl<'s> Env<'s> {
         self
     }
 
+    /// Lets a field be named as Kubernetes escapes names that are not identifiers:
+    /// `x.example__dot__org` is `x["example.org"]`.
+    #[must_use]
+    pub const fn escaped_names(mut self, enabled: bool) -> Self {
+        self.escaped_names = enabled;
+        self
+    }
+
     fn declare(&mut self, name: &str, declared: Declared<'s>) {
         self.variables.retain(|(existing, _)| existing != name);
         self.variables.push((name.to_owned(), declared));
@@ -162,6 +172,9 @@ impl<'s> Env<'s> {
         let mut parsed = engine::Parser::new(self.bindings)
             .parse(source, MAX_DEPTH)
             .map_err(|message| CompileError { message })?;
+        if self.escaped_names {
+            escape::resolve(&mut parsed.root);
+        }
         let mut checker = Checker::new(&self.variables, self.libraries, self.mutation);
         let schema = checker.node(&mut parsed.root);
         if !checker.problems.is_empty() {

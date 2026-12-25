@@ -103,7 +103,7 @@ impl Cursor {
         if self.done {
             return Ok(None);
         }
-        let mut items = self.read()?;
+        let mut items = self.read().await?;
         convert::view_all(&*self.info.strategy, &mut items);
         let mut items = self.registry.served_form(&self.info, items).await?;
         if self.selection.defers() {
@@ -122,7 +122,7 @@ impl Cursor {
         Ok(Some(items))
     }
 
-    fn read(&mut self) -> Result<Vec<Bytes>, Status> {
+    async fn read(&mut self) -> Result<Vec<Bytes>, Status> {
         let store = self.registry.store();
         if self.single {
             let name = self.selection.name().unwrap_or_default();
@@ -173,6 +173,8 @@ impl Cursor {
             if more == 0 || items.len() == want {
                 break;
             }
+            // A selector can match nothing in a collection of any size.
+            tokio::task::yield_now().await;
         }
         self.taken = self.taken.saturating_add(items.len());
         self.done = self.more == 0 || (self.limit > 0 && self.taken >= self.limit);

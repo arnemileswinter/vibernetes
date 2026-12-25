@@ -2,11 +2,13 @@
 //! flight, how long one may take, and how much request body is buffered. Which of the
 //! requests in flight run and which wait is the dispatcher's, see [`crate::flowcontrol`].
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use http::Method;
 use http::header::{CONTENT_LENGTH, HeaderMap};
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::error::Elapsed;
 use tokio::time::timeout;
@@ -40,6 +42,23 @@ pub async fn within<F: Future>(limit: Duration, work: F) -> Result<F::Output, El
 /// Runs the work of one request to its end, with `limit` from now as its [`deadline`].
 pub async fn due_in<F: Future>(limit: Duration, work: F) -> F::Output {
     DEADLINE.scope(Instant::now() + limit, work).await
+}
+
+/// Runs the work of one request to its end. If it is `heavy`, the other tasks of the worker
+/// that runs it move to another thread each time it is run, so that they do not wait while
+/// a large object is read, validated and written.
+pub async fn apart<F: Future>(heavy: bool, mut work: Pin<&mut F>) -> F::Output {
+    std::future::poll_fn(|cx| {
+        let others = heavy
+            && Handle::try_current()
+                .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
+        if others {
+            tokio::task::block_in_place(|| work.as_mut().poll(cx))
+        } else {
+            work.as_mut().poll(cx)
+        }
+    })
+    .await
 }
 
 /// When the request this task serves has to be answered. Evaluations that cannot be
@@ -105,7 +124,20 @@ pub struct RequestLimits {
 /// Memory set aside for one request body until this is dropped.
 #[derive(Debug)]
 pub struct BodyBudget {
-    _permit: Option<OwnedSemaphorePermit>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+/// From this size on, the work on a body takes a worker for long.
+const LARGE_BODY: usize = 64 * 1024;
+
+impl BodyBudget {
+    /// Whether the body may be one to work on [`apart`].
+    #[must_use]
+    pub fn is_large(&self) -> bool {
+        self.permit
+            .as_ref()
+            .is_some_and(|permit| permit.num_permits() >= LARGE_BODY)
+    }
 }
 
 impl Default for RequestLimits {
@@ -183,12 +215,12 @@ impl RequestLimits {
     ) -> Result<BodyBudget, Status> {
         let bytes = body_bytes(method, headers);
         if bytes == 0 {
-            return Ok(BodyBudget { _permit: None });
+            return Ok(BodyBudget { permit: None });
         }
         let waiting = self.bodies.clone().acquire_many_owned(bytes);
         match timeout(self.request_timeout, waiting).await {
             Ok(Ok(permit)) => Ok(BodyBudget {
-                _permit: Some(permit),
+                permit: Some(permit),
             }),
             _ => Err(too_busy()),
         }
@@ -364,6 +396,36 @@ mod tests {
         assert_eq!(body_bytes(&Method::PUT, &headers), body_limit());
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
         assert_eq!(body_bytes(&Method::DELETE, &headers), 0);
+    }
+
+    /// With one worker, what waits for another task of it can only go on if that task
+    /// has moved to another thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn heavy_work_leaves_the_worker_to_others() {
+        tokio::spawn(async {
+            let (done, waiting) = std::sync::mpsc::channel();
+            tokio::spawn(async move { done.send(()) });
+            let work =
+                std::pin::pin!(
+                    async move { waiting.recv_timeout(Duration::from_secs(30)).is_ok() }
+                );
+            assert!(apart(true, work).await);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_bodies_are_told_from_small_ones() {
+        let limits = limits(0, 0);
+        let mut headers = HeaderMap::new();
+        for (length, large) in [("65535", false), ("65536", true)] {
+            headers.insert(CONTENT_LENGTH, HeaderValue::from_static(length));
+            let budget = limits.reserve_body(&Method::PUT, &headers).await.unwrap();
+            assert_eq!(budget.is_large(), large);
+            let work = std::pin::pin!(async { 1 });
+            assert_eq!(apart(budget.is_large(), work).await, 1);
+        }
     }
 
     #[tokio::test]

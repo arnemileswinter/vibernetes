@@ -1068,11 +1068,12 @@ impl Api {
                 self.local(&parts, body, &info, &user, &connection).await
             } else {
                 let work = async {
-                    let _body = self
+                    let budget = self
                         .limits
                         .reserve_body(&parts.method, &parts.headers)
                         .await?;
-                    self.local(&parts, body, &info, &user, &connection).await
+                    let work = std::pin::pin!(self.local(&parts, body, &info, &user, &connection));
+                    limits::apart(budget.is_large(), work).await
                 };
                 if is_read(&parts) {
                     limits::within(self.limits.request_timeout(), work)

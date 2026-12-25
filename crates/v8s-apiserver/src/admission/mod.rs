@@ -6,6 +6,7 @@
 //! requests. One plugin lives in one file named after it.
 
 mod always_deny;
+mod always_pull_images;
 mod certificate_approval;
 mod certificate_signing;
 mod certificate_subject_restriction;
@@ -17,12 +18,16 @@ mod default_toleration_seconds;
 mod deny_service_external_ips;
 mod equivalent;
 mod expression_check;
+mod extended_resource_toleration;
+mod limit_pod_hard_anti_affinity_topology;
 mod limit_ranger;
 mod matching;
 mod mutating_admission_policy;
 #[cfg(test)]
 mod mutating_admission_policy_tests;
 mod mutating_admission_webhook;
+mod namespace_auto_provision;
+mod namespace_exists;
 mod namespace_lifecycle;
 mod node_declared_feature_validator;
 mod node_restriction;
@@ -42,6 +47,7 @@ mod storage_object_in_use_protection;
 mod taint_nodes_by_condition;
 #[cfg(test)]
 mod tests;
+mod tolerations;
 mod type_checking;
 mod validating_admission_policy;
 #[cfg(test)]
@@ -65,6 +71,7 @@ use v8s_api::status::Status;
 use v8s_api::value::Value;
 
 pub use self::always_deny::AlwaysDeny;
+pub use self::always_pull_images::AlwaysPullImages;
 pub use self::certificate_approval::CertificateApproval;
 pub use self::certificate_signing::CertificateSigning;
 pub use self::certificate_subject_restriction::CertificateSubjectRestriction;
@@ -74,9 +81,13 @@ pub use self::default_storage_class::DefaultStorageClass;
 pub use self::default_toleration_seconds::DefaultTolerationSeconds;
 pub use self::deny_service_external_ips::DenyServiceExternalIPs;
 pub use self::expression_check::check_expression;
+pub use self::extended_resource_toleration::ExtendedResourceToleration;
+pub use self::limit_pod_hard_anti_affinity_topology::LimitPodHardAntiAffinityTopology;
 pub use self::limit_ranger::LimitRanger;
 pub use self::mutating_admission_policy::MutatingAdmissionPolicy;
 pub use self::mutating_admission_webhook::MutatingAdmissionWebhook;
+pub use self::namespace_auto_provision::NamespaceAutoProvision;
+pub use self::namespace_exists::NamespaceExists;
 pub use self::namespace_lifecycle::NamespaceLifecycle;
 pub use self::node_declared_feature_validator::NodeDeclaredFeatureValidator;
 pub use self::node_restriction::NodeRestriction;
@@ -168,6 +179,19 @@ impl Request<'_> {
     #[must_use]
     pub fn is_resource(&self, group: &str, resource: &str) -> bool {
         self.resource.group == group && self.resource.resource == resource
+    }
+
+    /// Whether the request is for something in a namespace, not for a namespace itself.
+    pub(super) fn is_in_namespace(&self) -> bool {
+        let is_namespace = self.kind.group.is_empty() && self.kind.kind == "Namespace";
+        !self.namespace.is_empty() && !is_namespace
+    }
+
+    /// Whether the request creates a pod or can change what one is made of.
+    pub(super) fn sets_pod_spec(&self) -> bool {
+        self.is_resource("", "pods")
+            && matches!(self.operation, Operation::Create | Operation::Update)
+            && matches!(self.subresource, "" | "dynamic")
     }
 
     /// Drops from `object` what the schema of its resource does not declare, as decoding

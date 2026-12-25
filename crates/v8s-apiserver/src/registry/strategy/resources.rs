@@ -83,7 +83,7 @@ pub(super) fn is_native(name: &str) -> bool {
     !name.contains('/') || name.contains(DEFAULT_NAMESPACE_PREFIX)
 }
 
-pub(super) fn is_extended(name: &str) -> bool {
+pub(crate) fn is_extended(name: &str) -> bool {
     !is_native(name)
         && !name.starts_with(REQUESTS_PREFIX)
         && is_qualified_name(&format!("{REQUESTS_PREFIX}{name}")).is_empty()

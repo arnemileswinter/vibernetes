@@ -2,7 +2,7 @@ use serde_json::json;
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
-use super::{Operation, Outcome, Plugin, Request};
+use super::{Outcome, Plugin, Request};
 
 const NOT_READY: &str = "node.kubernetes.io/not-ready";
 const UNREACHABLE: &str = "node.kubernetes.io/unreachable";
@@ -43,10 +43,7 @@ impl Plugin for DefaultTolerationSeconds {
         object: &mut Value,
         _outcome: &mut Outcome,
     ) -> Result<(), Status> {
-        if !request.is_resource("", "pods")
-            || !matches!(request.operation, Operation::Create | Operation::Update)
-            || !matches!(request.subresource, "" | "dynamic")
-        {
+        if !request.sets_pod_spec() {
             return Ok(());
         }
         let Some(spec) = object.get_mut("spec").and_then(Value::as_object_mut) else {

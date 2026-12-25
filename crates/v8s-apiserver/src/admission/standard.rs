@@ -5,15 +5,16 @@ use std::sync::Arc;
 use tracing::warn;
 
 use super::{
-    AdmissionConfiguration, AlwaysDeny, CertificateApproval, CertificateSigning,
+    AdmissionConfiguration, AlwaysDeny, AlwaysPullImages, CertificateApproval, CertificateSigning,
     CertificateSubjectRestriction, Chain, ClusterTrustBundleAttest, ConfigurationError,
     DefaultIngressClass, DefaultStorageClass, DefaultTolerationSeconds, DenyServiceExternalIPs,
-    Dialer, LimitRanger, MutatingAdmissionPolicy, MutatingAdmissionWebhook, NamespaceLifecycle,
-    NodeDeclaredFeatureValidator, NodeRestriction, OwnerReferencesPermissionEnforcement,
-    PersistentVolumeClaimResize, PodResizeValidator, PodSecurity, PodSecurityConfiguration,
-    PodTopologyLabels, Priority, QuotaEvaluator, ResourceQuota, RuntimeClass, ServiceAccount, Step,
-    StorageObjectInUseProtection, TaintNodesByCondition, ValidatingAdmissionPolicy,
-    ValidatingAdmissionWebhook, webhook_client,
+    Dialer, ExtendedResourceToleration, LimitPodHardAntiAffinityTopology, LimitRanger,
+    MutatingAdmissionPolicy, MutatingAdmissionWebhook, NamespaceAutoProvision, NamespaceExists,
+    NamespaceLifecycle, NodeDeclaredFeatureValidator, NodeRestriction,
+    OwnerReferencesPermissionEnforcement, PersistentVolumeClaimResize, PodResizeValidator,
+    PodSecurity, PodSecurityConfiguration, PodTopologyLabels, Priority, QuotaEvaluator,
+    ResourceQuota, RuntimeClass, ServiceAccount, Step, StorageObjectInUseProtection,
+    TaintNodesByCondition, ValidatingAdmissionPolicy, ValidatingAdmissionWebhook, webhook_client,
 };
 use crate::authz::Authorizer;
 
@@ -118,10 +119,19 @@ const fn idle(name: &'static str, unnamed: Unnamed) -> Builtin {
     }
 }
 
-static BUILTINS: [Builtin; 31] = [
+static BUILTINS: [Builtin; 36] = [
     idle("AlwaysAdmit", Rests),
+    plugin("NamespaceAutoProvision", Rests, |_| {
+        Ok(Step::asynchronous(NamespaceAutoProvision))
+    }),
     plugin("NamespaceLifecycle", Guards, |_| {
         Ok(Step::sync(NamespaceLifecycle))
+    }),
+    plugin("NamespaceExists", Rests, |_| {
+        Ok(Step::sync(NamespaceExists))
+    }),
+    plugin("LimitPodHardAntiAffinityTopology", Rests, |_| {
+        Ok(Step::sync(LimitPodHardAntiAffinityTopology))
     }),
     plugin("LimitRanger", Guards, |_| Ok(Step::sync(LimitRanger))),
     plugin("ServiceAccount", Guards, |_| Ok(Step::sync(ServiceAccount))),
@@ -130,6 +140,9 @@ static BUILTINS: [Builtin; 31] = [
     }),
     plugin("TaintNodesByCondition", Runs, |_| {
         Ok(Step::sync(TaintNodesByCondition))
+    }),
+    plugin("AlwaysPullImages", Rests, |_| {
+        Ok(Step::sync(AlwaysPullImages))
     }),
     plugin("PodSecurity", Guards, |parts| {
         let configuration = parts
@@ -141,6 +154,9 @@ static BUILTINS: [Builtin; 31] = [
     plugin("Priority", Runs, |_| Ok(Step::sync(Priority))),
     plugin("DefaultTolerationSeconds", Runs, |parts| {
         Ok(Step::sync(parts.default_tolerations))
+    }),
+    plugin("ExtendedResourceToleration", Rests, |_| {
+        Ok(Step::sync(ExtendedResourceToleration))
     }),
     plugin("DefaultStorageClass", Runs, |_| {
         Ok(Step::sync(DefaultStorageClass))

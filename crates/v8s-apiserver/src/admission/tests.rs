@@ -12,6 +12,7 @@ use crate::registry::WriteOptions;
 pub(super) static NAMESPACES: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "namespaces");
 pub(super) static PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
+static POD: GroupVersionKind = GroupVersionKind::from_static("", "v1", "Pod");
 pub(super) static CONFIGMAPS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "configmaps");
 
@@ -1590,4 +1591,237 @@ async fn services_gain_no_external_ips() {
         .await
         .unwrap_err();
     assert_eq!(refused.code, 403);
+}
+
+#[tokio::test]
+async fn images_are_always_pulled() {
+    let f = Fixture::new(vec![Step::sync(AlwaysPullImages)]).await;
+    let mut body = pod("p");
+    body["spec"]["initContainers"] = json!([
+        {"name": "i1", "image": "image"},
+        {"name": "i2", "image": "image", "imagePullPolicy": "Never"},
+    ]);
+    body["spec"]["containers"][0]["imagePullPolicy"] = "IfNotPresent".into();
+    body["spec"]["volumes"] = json!([
+        {"name": "v", "image": {"reference": "image", "pullPolicy": "Never"}},
+        {"name": "e", "emptyDir": {}},
+    ]);
+    let mut stored = f.create(&PODS, Some("default"), body).await.unwrap();
+    for policy in [
+        "/spec/initContainers/0/imagePullPolicy",
+        "/spec/initContainers/1/imagePullPolicy",
+        "/spec/containers/0/imagePullPolicy",
+        "/spec/volumes/0/image/pullPolicy",
+    ] {
+        assert_eq!(stored.pointer(policy).unwrap(), "Always", "{policy}");
+    }
+
+    stored["spec"]["containers"][0]["image"] = "other".into();
+    f.update(&PODS, Some("default"), stored).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_pull_policy_other_than_always_is_refused() {
+    let f = Fixture::new(vec![]).await;
+    let object = json!({
+        "metadata": {"name": "123"},
+        "spec": {
+            "initContainers": [
+                {"name": "init1", "image": "image"},
+                {"name": "init2", "image": "image", "imagePullPolicy": "Never"},
+                {"name": "init3", "image": "image", "imagePullPolicy": "Always"},
+            ],
+            "containers": [
+                {"name": "ctr1", "image": "image", "imagePullPolicy": "IfNotPresent"},
+                {"name": "ctr2", "image": "image", "imagePullPolicy": "Always"},
+            ],
+            "volumes": [
+                {"name": "volume1", "image": {"reference": "image", "pullPolicy": "Never"}},
+                {"name": "volume2", "image": {"reference": "image", "pullPolicy": "Always"}},
+            ],
+        },
+    });
+    let old = json!({
+        "metadata": {"name": "123"},
+        "spec": {
+            "containers": [
+                {"name": "ctr1", "image": "image", "imagePullPolicy": "IfNotPresent"},
+            ],
+        },
+    });
+    let request = |operation, subresource, old_object| Request {
+        registry: &f.registry,
+        operation,
+        user: &f.user,
+        resource: &PODS,
+        kind: &POD,
+        subresource,
+        namespace: "test",
+        name: "123",
+        old_object,
+        options: Options::None,
+        dry_run: false,
+    };
+    let check = |request: &Request<'_>, object: &Value| {
+        AlwaysPullImages.validate(request, object, &mut Outcome::default())
+    };
+
+    let refused = check(&request(Operation::Create, "", None), &object).unwrap_err();
+    assert_eq!(
+        refused.message,
+        "[pods \"123\" is forbidden: spec.initContainers[0].imagePullPolicy: Unsupported value: \
+         \"\": supported values: \"Always\", \
+         pods \"123\" is forbidden: spec.initContainers[1].imagePullPolicy: Unsupported value: \
+         \"Never\": supported values: \"Always\", \
+         pods \"123\" is forbidden: spec.containers[0].imagePullPolicy: Unsupported value: \
+         \"IfNotPresent\": supported values: \"Always\", \
+         pods \"123\" is forbidden: spec.volumes[0].image.pullPolicy: Unsupported value: \
+         \"Never\": supported values: \"Always\"]"
+    );
+    let ignored = request(Operation::Create, "exec", None);
+    assert_eq!(check(&ignored, &object), Ok(()));
+
+    let mut labelled = old.clone();
+    labelled["metadata"]["labels"] = json!({"a": "b"});
+    let update = request(Operation::Update, "", Some(&old));
+    assert_eq!(check(&update, &labelled), Ok(()));
+    labelled["spec"]["containers"][0]["image"] = "image2".into();
+    assert!(check(&update, &labelled).is_err());
+
+    let mut extended = old.clone();
+    extended["spec"]["containers"] = json!([
+        {"name": "ctr1", "image": "image", "imagePullPolicy": "IfNotPresent"},
+        {"name": "added", "image": "image", "imagePullPolicy": "IfNotPresent"},
+    ]);
+    let dynamic = request(Operation::Update, "dynamic", Some(&old));
+    let refused = check(&dynamic, &extended).unwrap_err();
+    assert!(refused.message.contains("spec.containers[1]"));
+    assert!(!refused.message.contains("spec.containers[0]"));
+    AlwaysPullImages
+        .admit(&dynamic, &mut extended, &mut Outcome::default())
+        .unwrap();
+    let policy = |index: usize| extended["spec"]["containers"][index]["imagePullPolicy"].clone();
+    assert_eq!(
+        (policy(0), policy(1)),
+        ("IfNotPresent".into(), "Always".into())
+    );
+}
+
+#[tokio::test]
+async fn hard_anti_affinity_reaches_no_further_than_the_node() {
+    let f = Fixture::new(vec![Step::sync(LimitPodHardAntiAffinityTopology)]).await;
+    let with_terms = |name: &str, kind: &str, terms: Value| {
+        let mut body = pod(name);
+        body["spec"]["affinity"] = json!({"podAntiAffinity": {kind: terms}});
+        body
+    };
+    let term = |key: &str| {
+        json!({
+            "labelSelector": {"matchLabels": {"security": "S2"}},
+            "topologyKey": key,
+        })
+    };
+    let required = "requiredDuringSchedulingIgnoredDuringExecution";
+    let hostname = term("kubernetes.io/hostname");
+    let zone = term("topology.kubernetes.io/zone");
+
+    let near = with_terms("near", required, json!([hostname, hostname]));
+    f.create(&PODS, Some("default"), near).await.unwrap();
+    let preferred = with_terms(
+        "preferred",
+        "preferredDuringSchedulingIgnoredDuringExecution",
+        json!([{"weight": 1, "podAffinityTerm": zone}]),
+    );
+    f.create(&PODS, Some("default"), preferred).await.unwrap();
+
+    let far = with_terms("far", required, json!([hostname, zone]));
+    let refused = f.create(&PODS, Some("default"), far).await.unwrap_err();
+    assert_eq!(refused.code, 403);
+    assert_eq!(
+        refused.message,
+        "pods \"far\" is forbidden: affinity.PodAntiAffinity.RequiredDuringScheduling has \
+         TopologyKey topology.kubernetes.io/zone but only key kubernetes.io/hostname is allowed"
+    );
+}
+
+#[tokio::test]
+async fn extended_resources_are_tolerated_as_taints() {
+    let f = Fixture::new(vec![Step::sync(ExtendedResourceToleration)]).await;
+    let requesting = |name: &str| json!({"requests": {name: "1"}, "limits": {name: "1"}});
+    let exists = |key: &str| json!({"key": key, "operator": "Exists", "effect": "NoSchedule"});
+    let tolerations = async |name: &str, first: Value, second: Value, present: Value| {
+        let mut body = pod(name);
+        body["spec"]["containers"][0]["resources"] = first;
+        body["spec"]["initContainers"] =
+            json!([{"name": "i", "image": "busybox", "resources": second}]);
+        body["spec"]["tolerations"] = present;
+        let stored = f.create(&PODS, Some("default"), body).await.unwrap();
+        stored["spec"]["tolerations"].clone()
+    };
+
+    let native = tolerations("native", requesting("cpu"), requesting("memory"), json!([]));
+    assert!(native.await.as_array().is_none_or(Vec::is_empty));
+
+    let other = json!({"key": "foo", "operator": "Equal", "value": "bar", "effect": "NoSchedule"});
+    let both = tolerations(
+        "both",
+        requesting("example.com/device-pq"),
+        requesting("example.com/device-ab"),
+        json!([other]),
+    );
+    assert_eq!(
+        both.await,
+        json!([
+            other,
+            exists("example.com/device-ab"),
+            exists("example.com/device-pq"),
+        ])
+    );
+
+    let present = tolerations(
+        "present",
+        requesting("example.com/device-ab"),
+        json!({}),
+        json!([exists("example.com/device-ab"), other]),
+    );
+    assert_eq!(
+        present.await,
+        json!([exists("example.com/device-ab"), other])
+    );
+}
+
+#[tokio::test]
+async fn missing_namespaces_are_provided_or_refused() {
+    let body = || json!({"metadata": {"name": "c"}});
+    let f = Fixture::new(vec![
+        Step::asynchronous(NamespaceAutoProvision),
+        Step::sync(NamespaceLifecycle),
+    ])
+    .await;
+    for _ in 0..2 {
+        f.create(
+            &CONFIGMAPS,
+            Some("fresh"),
+            json!({"metadata": {"generateName": "c-"}}),
+        )
+        .await
+        .unwrap();
+    }
+    let namespace = f
+        .registry
+        .get(&ResourceScope::all(NAMESPACES.clone()).object("fresh"));
+    assert!(namespace.is_ok());
+    let namespace = json!({"metadata": {"name": "other"}});
+    f.create(&NAMESPACES, None, namespace).await.unwrap();
+
+    let f = Fixture::new(vec![Step::sync(NamespaceExists)]).await;
+    f.create(&CONFIGMAPS, Some("default"), body())
+        .await
+        .unwrap();
+    let refused = f
+        .create(&CONFIGMAPS, Some("missing"), body())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, 404);
+    assert_eq!(refused.message, "namespaces \"missing\" not found");
 }

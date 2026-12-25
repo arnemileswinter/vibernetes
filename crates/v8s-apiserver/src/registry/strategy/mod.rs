@@ -99,6 +99,7 @@ use v8s_store::Op;
 
 pub(crate) use self::apimachinery::domain_prefixed_path;
 pub use self::pod::default_and_validate as default_and_validate_pod;
+pub(crate) use self::resources::is_extended;
 pub use self::service::{InvalidServiceNetwork, ServiceNetwork};
 pub use self::statefulset::set_defaults as default_stateful_set;
 use super::convert::Conversion;

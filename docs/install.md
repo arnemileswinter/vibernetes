@@ -380,7 +380,9 @@ jwt:
 [differences.md § Admission](differences.md#admission) lists the plugins that
 run by default. `--enable-admission-plugins` adds upstream's optional ones,
 `--disable-admission-plugins` takes plugins away. An unknown name, or one in
-both lists, stops the server.
+both lists, stops the server. The optional ones are `AlwaysPullImages`,
+`ExtendedResourceToleration`, `LimitPodHardAntiAffinityTopology`,
+`NamespaceAutoProvision`, `NamespaceExists`, `AlwaysAdmit` and `AlwaysDeny`.
 
 `--admission-control-config-file` names an `AdmissionConfiguration`, as for
 kube-apiserver. A plugin's configuration stands in it, or in a file named by

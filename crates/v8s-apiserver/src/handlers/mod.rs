@@ -157,6 +157,31 @@ fn warning(text: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(&quoted).ok()
 }
 
+/// Characters the warnings of one response may have, and each of them where all together
+/// have more: clients and proxies refuse a response with too large a head.
+const MAX_WARNING_CHARS: usize = 4 * 1024;
+const MAX_CUT_WARNING_CHARS: usize = 256;
+
+fn warning_headers(texts: &[String]) -> Vec<HeaderValue> {
+    let all: usize = texts.iter().map(|text| text.chars().count()).sum();
+    if all <= MAX_WARNING_CHARS {
+        return texts.iter().filter_map(|text| warning(text)).collect();
+    }
+    let mut written = 0;
+    let mut headers = Vec::new();
+    for text in texts {
+        if written >= MAX_WARNING_CHARS {
+            break;
+        }
+        let cut: String = text.chars().take(MAX_CUT_WARNING_CHARS).collect();
+        if let Some(header) = warning(&cut) {
+            written += cut.chars().count();
+            headers.push(header);
+        }
+    }
+    headers
+}
+
 fn resource_version(bytes: &[u8]) -> String {
     ObjectMeta::from_json(bytes)
         .map(|meta| meta.resource_version.into())
@@ -408,13 +433,10 @@ impl Rendering<'_> {
         } else {
             StatusCode::OK
         };
-        let mut response = self.object(code, written.object)?;
         for text in &written.warnings {
-            if let Some(value) = warning(text) {
-                response.headers_mut().append(&WARNING, value);
-            }
+            remarks::warn(text);
         }
-        Ok(response)
+        self.object(code, written.object)
     }
 
     /// An object that outlives its delete, for finalizers or a grace period, is the
@@ -857,7 +879,7 @@ impl Handler for Api {
         connection: Arc<ConnectionInfo>,
     ) -> Response<Body> {
         let (mut response, warnings) = remarks::collect(self.answer(request, connection)).await;
-        for value in warnings.iter().filter_map(|text| warning(text)) {
+        for value in warning_headers(&warnings) {
             response.headers_mut().append(&WARNING, value);
         }
         response
@@ -1371,5 +1393,22 @@ impl Api {
             }
             _ => self.resource(parts, body, info, user, connection).await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_warnings_are_cut_and_end() {
+        let whole = ["a".repeat(4000), "b\"".to_owned()];
+        let headers = warning_headers(&whole);
+        assert_eq!(headers.len(), 2);
+        assert_eq!((headers[0].len(), &headers[1]), (4008, "299 - \"b\\\"\""));
+
+        let headers = warning_headers(&vec!["a".repeat(5000); 100]);
+        assert_eq!(headers.len(), 16);
+        assert!(headers.iter().all(|header| header.len() == 256 + 8));
     }
 }

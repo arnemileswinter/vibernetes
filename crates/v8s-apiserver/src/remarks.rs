@@ -4,9 +4,13 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
+use v8s_api::status::field::Reported;
+
 #[derive(Default)]
 struct Remarks {
     warnings: Vec<String>,
+    /// What `warnings` still has room for.
+    reported: Reported,
     annotations: BTreeMap<String, String>,
 }
 
@@ -27,12 +31,14 @@ pub async fn collect<F: Future>(work: F) -> (F::Output, Vec<String>) {
         .await
 }
 
-/// Warns the client, once however often the same is said. Outside of a request, nobody.
+/// Warns the client, once however often the same is said, and of the first hundred things
+/// only. Outside of a request, nobody.
 pub fn warn(text: &str) {
     let _ = REMARKS.try_with(|remarks| {
-        let warnings = &mut remarks.borrow_mut().warnings;
-        if !warnings.iter().any(|warning| warning == text) {
-            warnings.push(text.to_owned());
+        let remarks = &mut *remarks.borrow_mut();
+        let known = remarks.warnings.iter().any(|warning| warning == text);
+        if !known && remarks.reported.take(text.len()) {
+            remarks.warnings.push(text.to_owned());
         }
     });
 }
@@ -58,6 +64,20 @@ pub fn annotations() -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn warnings_are_bounded() {
+        let ((), warnings) = collect(async {
+            for i in 0..1000 {
+                warn(&i.to_string());
+            }
+        })
+        .await;
+        assert_eq!(
+            (warnings.len(), &*warnings[99]),
+            (Reported::MAX_COUNT, "99")
+        );
+    }
 
     #[tokio::test]
     async fn remarks_belong_to_the_request_they_are_made_in() {

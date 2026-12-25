@@ -18,6 +18,7 @@ mod tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
@@ -104,6 +105,8 @@ pub(crate) struct Dra {
     cache: Mutex<ClaimInfoCache>,
     health: HealthCache,
     wipes: Mutex<HashMap<String, Wipe>>,
+    /// Whether the slices an earlier agent left were set to be deleted.
+    wipe_at_start_set: AtomicBool,
     /// Takes the uids of pods whose status is to be generated anew.
     pokes: OnceLock<mpsc::Sender<String>>,
 }
@@ -195,6 +198,7 @@ impl Dra {
             cache: Mutex::new(cache),
             health: HealthCache::load(root.join(health::FILE), clock),
             wipes: Mutex::new(HashMap::new()),
+            wipe_at_start_set: AtomicBool::new(false),
             pokes: OnceLock::new(),
         })
     }
@@ -639,13 +643,17 @@ impl Dra {
     }
 
     async fn watch_plugins(&self) {
-        self.wipes().insert(
-            ALL_DRIVERS.to_owned(),
-            Wipe {
-                due: Instant::now(),
-                retry: WIPE_RETRY_MIN,
-            },
-        );
+        // Once per agent: a watch that is started anew must not delete the slices of
+        // drivers that are running.
+        if !self.wipe_at_start_set.swap(true, Ordering::Relaxed) {
+            self.wipes().insert(
+                ALL_DRIVERS.to_owned(),
+                Wipe {
+                    due: Instant::now(),
+                    retry: WIPE_RETRY_MIN,
+                },
+            );
+        }
         loop {
             self.look_after_plugins().await;
             tokio::time::sleep(PROBE_PERIOD).await;

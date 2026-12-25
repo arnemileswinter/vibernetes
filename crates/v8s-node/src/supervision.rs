@@ -2,7 +2,11 @@
 //! by returning or by a panic, is counted and either started again or, when the node
 //! cannot do without it, ends the agent for the service manager to start afresh.
 
+use std::any::Any;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::task::{JoinError, JoinHandle};
@@ -54,8 +58,35 @@ pub(crate) fn restart_delay(times: u32) -> Duration {
         .min(RESTART_MAX)
 }
 
-/// Runs what `start` makes for ever: when it returns it is started again, after a pause
-/// that grows while it keeps ending early.
+/// A future that ends with the panic of the one it runs, where that would unwind.
+struct Caught<Fut>(Pin<Box<Fut>>);
+
+impl<Fut: Future> Future for Caught<Fut> {
+    type Output = Result<Fut::Output, Box<dyn Any + Send>>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        // What the future shares with others is behind locks that survive a panic of
+        // their holder; the future itself is not polled again.
+        let inner = &mut self.0;
+        match std::panic::catch_unwind(AssertUnwindSafe(|| inner.as_mut().poll(context))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
+            Err(panic) => Poll::Ready(Err(panic)),
+        }
+    }
+}
+
+fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("a panic without a message")
+}
+
+/// Runs what `start` makes for ever: when it returns or panics it is started again,
+/// after a pause that grows while it keeps ending early. What `start` makes must be
+/// fit to run more than once.
 pub(crate) async fn restarting<F, Fut>(name: &'static str, mut start: F)
 where
     F: FnMut() -> Fut,
@@ -64,7 +95,14 @@ where
     let mut times = 0;
     loop {
         let began = Instant::now();
-        start().await;
+        if let Err(panic) = Caught(Box::pin(start())).await {
+            PANICS.with(&[name]).inc();
+            tracing::error!(
+                task = name,
+                panic = panic_message(&*panic),
+                "a task of the agent crashed"
+            );
+        }
         restarted(name);
         times = if began.elapsed() >= RESTART_MAX {
             1
@@ -144,6 +182,25 @@ mod tests {
         // Started at 0 s, and again after pauses of 1, 2 and 4 seconds.
         assert_eq!(starts.load(Ordering::Relaxed), 4);
         assert_eq!(RESTARTS.with(&["test"]).get(), 4);
+        running.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_panics_is_started_again() {
+        let starts = Arc::new(AtomicU32::new(0));
+        let counted = starts.clone();
+        let running = tokio::spawn(restarting("panicking", move || {
+            let first = counted.fetch_add(1, Ordering::Relaxed) == 0;
+            async move {
+                assert!(!std::hint::black_box(first), "boom");
+                std::future::pending::<()>().await;
+            }
+        }));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(starts.load(Ordering::Relaxed), 2);
+        assert_eq!(PANICS.with(&["panicking"]).get(), 1);
+        assert_eq!(RESTARTS.with(&["panicking"]).get(), 1);
+        assert!(!running.is_finished());
         running.abort();
     }
 

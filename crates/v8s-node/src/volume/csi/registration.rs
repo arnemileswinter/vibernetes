@@ -211,6 +211,11 @@ where
     }
 }
 
+/// The sockets seen in the registry and what became of each. Kept outside the
+/// [`Registrar`] so that one started anew deregisters what vanished meanwhile.
+#[derive(Default)]
+pub(super) struct Sockets(tokio::sync::Mutex<HashMap<PathBuf, Socket>>);
+
 /// Watches the registry directory of one node.
 pub(super) struct Registrar<'a> {
     pub client: &'a dyn Client,
@@ -218,6 +223,7 @@ pub(super) struct Registrar<'a> {
     pub registry: &'a Path,
     pub drivers: &'a Drivers,
     pub handlers: &'a [&'a dyn PluginHandler],
+    pub sockets: &'a Sockets,
 }
 
 impl Registrar<'_> {
@@ -232,7 +238,7 @@ impl Registrar<'_> {
             tokio::time::sleep(retry).await;
             retry = (retry * 2).min(RETRY_MAX);
         }
-        let mut known = HashMap::new();
+        let mut known = self.sockets.0.lock().await;
         loop {
             self.scan(&mut known).await;
             tokio::time::sleep(POLL_PERIOD).await;

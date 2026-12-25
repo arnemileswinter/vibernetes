@@ -377,6 +377,7 @@ pub(crate) struct Csi {
     root: PathBuf,
     sha256: Option<Sha256>,
     drivers: Drivers,
+    sockets: registration::Sockets,
     in_use: Arc<VolumesInUse>,
     locks: Locks,
     /// By pod uid and volume name; an entry lives as long as the pod's volumes.
@@ -401,6 +402,7 @@ impl Csi {
             root,
             sha256,
             drivers: Drivers::default(),
+            sockets: registration::Sockets::default(),
             in_use,
             locks: Locks::default(),
             published: Mutex::new(HashMap::new()),
@@ -419,6 +421,7 @@ impl Csi {
             registry: &registry,
             drivers: &self.drivers,
             handlers,
+            sockets: &self.sockets,
         }
         .run()
         .await;

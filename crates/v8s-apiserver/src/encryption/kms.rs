@@ -146,13 +146,15 @@ enum Call {
     Unwrap(Box<Wrapped>, SyncSender<Result<Vec<u8>, String>>),
 }
 
+/// Unwrapped keys by what they were wrapped as, and when they were unwrapped.
+type OpenedKeys = HashMap<Vec<u8>, (Instant, Arc<DataKey>)>;
+
 /// One configured plugin. Its thread ends when this is dropped.
 pub(super) struct Plugin {
     settings: PluginSettings,
     calls: mpsc::Sender<Call>,
     state: Arc<Mutex<State>>,
-    /// Unwrapped keys, and when they were.
-    opened: Mutex<HashMap<Vec<u8>, (Instant, Arc<DataKey>)>>,
+    opened: Mutex<OpenedKeys>,
 }
 
 impl Plugin {

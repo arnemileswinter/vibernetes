@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{
-    Container, LifecycleHandler, ObjectReference, Pod, PodSpec, Volume,
-};
+use k8s_openapi::api::core::v1::{Container, LifecycleHandler, ObjectReference, Pod, PodSpec};
 use k8s_openapi::api::node::v1::RuntimeClass;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -774,19 +772,9 @@ impl<R: Runtime> Syncer<R> {
         self.limit_pod(pod, cgroup).await
     }
 
-    /// Removes the slice of a pod whose containers have stopped for good. What the pod
-    /// keeps in memory-backed volumes is accounted there until the volumes are gone.
-    pub(crate) async fn release_slice(&self, pod: &Pod) -> Result<(), SliceError> {
-        let spec = pod.spec.as_ref();
-        let in_memory = |volume: &Volume| {
-            let medium = volume.empty_dir.as_ref().and_then(|v| v.medium.as_deref());
-            medium.is_some_and(|medium| !medium.is_empty())
-        };
-        let volumes = spec.and_then(|spec| spec.volumes.as_ref());
-        if volumes.into_iter().flatten().any(in_memory) {
-            return Ok(());
-        }
-        self.slices.remove_pod(uid(pod)).await
+    /// Removes the slice of a pod whose containers and volumes are gone for good.
+    pub(crate) async fn release_slice(&self, pod_uid: &str) -> Result<(), SliceError> {
+        self.slices.remove_pod(pod_uid).await
     }
 
     async fn create_sandbox(&self, pod: &Pod, attempt: u32) -> Result<Sandbox, SyncError> {

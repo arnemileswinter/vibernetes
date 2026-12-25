@@ -505,11 +505,12 @@ impl<R: Runtime> Worker<R> {
                 }
             }
             Phase::Terminated => {
-                // The pod's persistent volumes are free for other pods and nodes.
+                // Other pods and nodes may have the persistent volumes, and the node the
+                // space of the others, however long the pod stays in the API.
                 if let Err(error) = syncer.volumes.release(pod_uid).await {
                     tracing::debug!(pod = %describe(pod), %error, "releasing volumes failed");
                     wait = RETRY;
-                } else if let Err(error) = syncer.release_slice(pod).await {
+                } else if let Err(error) = syncer.release_slice(pod_uid).await {
                     tracing::warn!(pod = %describe(pod), %error, "removing the pod's slice failed");
                     wait = RETRY;
                 }

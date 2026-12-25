@@ -392,7 +392,7 @@ async fn projected_token_is_replaced_when_the_node_has_a_new_identity() {
 }
 
 #[tokio::test]
-async fn empty_dir_lives_as_long_as_the_pod() {
+async fn empty_dir_lives_until_the_pod_has_stopped() {
     let node = Node::new();
     let pod = node
         .pod(json!([{"name": "scratch", "emptyDir": {}}, {"name": "cache", "emptyDir": {"sizeLimit": "1Mi"}}]))
@@ -410,9 +410,16 @@ async fn empty_dir_lives_as_long_as_the_pod() {
     let volumes = node.volumes.set_up(&pod).await.unwrap();
     assert_eq!(read(&volumes.by_name["scratch"], "kept"), "data");
 
+    // The volumes go when the pod has stopped, the rest of its directory with the pod.
     let uid = pod.metadata.uid.as_deref().unwrap();
+    let dir = node.root.join("pods").join(uid);
+    for _ in 0..2 {
+        node.volumes.release(uid).await.unwrap();
+        assert!(!dir.join("volumes").exists());
+        assert!(dir.exists());
+    }
     node.volumes.tear_down(uid).await.unwrap();
-    assert!(!node.root.join("pods").join(uid).exists());
+    assert!(!dir.exists());
     node.volumes.tear_down(uid).await.unwrap();
 }
 

@@ -2134,7 +2134,7 @@ async fn slices_go_with_their_pods() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_slice_of_a_completed_pod_goes_before_the_pod() {
+async fn slice_and_volumes_of_a_completed_pod_go_before_the_pod() {
     let cluster = Cluster::start();
     let spec = |medium: &str| {
         json!({"restartPolicy": "Never", "containers": [{"name": medium.to_lowercase() + "c"}],
@@ -2147,13 +2147,18 @@ async fn the_slice_of_a_completed_pod_goes_before_the_pod() {
         cluster.runtime.exit_container(container, 0);
         cluster.wait_for_phase(name, "Succeeded").await;
     }
-    wait_for_slice(&cgroup_dir(&cluster, &on_disk), false).await;
-    // The volume is still accounted to the pod.
-    let in_memory = cgroup_dir(&cluster, &in_memory);
-    tokio::time::sleep(Duration::from_secs(120)).await;
-    assert!(in_memory.exists());
-    cluster.delete_pod("memory", Some(0)).await;
-    wait_for_slice(&in_memory, false).await;
+    for pod in [on_disk, in_memory] {
+        wait_for_slice(&cgroup_dir(&cluster, &pod), false).await;
+        let uid = pod.metadata.uid.as_deref().unwrap();
+        let volumes = cluster
+            .config
+            .root_dir
+            .join("pods")
+            .join(uid)
+            .join("volumes");
+        assert!(!volumes.exists());
+    }
+    assert!(cluster.pod("memory").await.is_some());
 }
 
 #[tokio::test(start_paused = true)]

@@ -1313,28 +1313,28 @@ impl VolumeManager {
         Ok(devices)
     }
 
-    /// Gives back what the pod holds of volumes that outlive it: the mounts of sub paths
-    /// into them, then the volumes of CSI drivers, which are told to unpublish. Safe to
-    /// call again; a pod whose containers have stopped needs none of it any more.
+    /// Takes the volumes from a pod whose containers have stopped for good: the mounts of
+    /// sub paths, then the volumes of CSI drivers, which are told to unpublish, then all
+    /// others with what they hold. If anything fails nothing is deleted, because a delete
+    /// would reach through the mount. Safe to call again.
     pub(crate) async fn release(&self, pod_uid: &str) -> Result<(), VolumeError> {
         self.ready
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(pod_uid);
-        let sub_paths = pod_dir(&self.root_dir, pod_uid)
-            .map_err(io_error("finding sub paths"))?
-            .join("volume-subpaths");
+        let dir =
+            pod_dir(&self.root_dir, pod_uid).map_err(io_error("finding the pod's directory"))?;
+        let sub_paths = dir.join("volume-subpaths");
         if sub_paths.exists() {
             sys::unmount_below(&sub_paths).map_err(io_error("unmounting sub paths"))?;
         }
         // Before the CSI side, which ends by reporting that the pod uses nothing attached.
         self.san.tear_down_pod(pod_uid).await?;
-        Ok(self.csi.tear_down_pod(pod_uid).await?)
+        self.csi.tear_down_pod(pod_uid).await?;
+        remove_with_mounts(dir.join("volumes")).await
     }
 
-    /// Removes the pod's directory with all its volumes. Drivers unpublish theirs first;
-    /// then everything still mounted below the directory is unmounted. If either fails
-    /// nothing is deleted, because a delete would reach through the mount.
+    /// Removes the pod's directory with all its volumes.
     pub(crate) async fn tear_down(&self, pod_uid: &str) -> Result<(), VolumeError> {
         self.tokens
             .lock()
@@ -1347,13 +1347,21 @@ impl VolumeManager {
             return Ok(());
         }
         self.release(pod_uid).await?;
-        sys::unmount_below(&dir).map_err(io_error("unmounting the pod's volumes"))?;
-        // A pod can leave any number of files behind.
-        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir))
-            .await
-            .unwrap_or_else(|error| Err(std::io::Error::other(error)))
-            .map_err(io_error("removing the pod's directory"))
+        remove_with_mounts(dir).await
     }
+}
+
+/// Unmounts what is mounted below the directory, then removes it with its content.
+async fn remove_with_mounts(dir: PathBuf) -> Result<(), VolumeError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    sys::unmount_below(&dir).map_err(io_error("unmounting the pod's volumes"))?;
+    // A pod can leave any number of files behind.
+    tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir))
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+        .map_err(io_error("removing the pod's directory"))
 }
 
 /// The volume source this node has no support for, by its field name.

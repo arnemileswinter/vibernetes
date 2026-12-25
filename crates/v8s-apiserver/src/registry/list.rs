@@ -1,6 +1,7 @@
 //! List: selectors, pagination and the resource version rules.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -20,7 +21,7 @@ use super::resource::StrategyRef;
 use super::strategy::Strategy;
 use super::{Registry, convert, parse_resource_version};
 
-pub(super) const NOT_OLDER_THAN: &str = "NotOlderThan";
+const NOT_OLDER_THAN: &str = "NotOlderThan";
 const EXACT: &str = "Exact";
 /// Keys read per store call while a selector filters a page.
 const FILTER_BATCH: usize = 512;
@@ -410,7 +411,7 @@ pub fn inconsistent_continue(expired: &str) -> Option<String> {
     Some(encode_continue(-1, &token.start))
 }
 
-fn too_large(requested: u64, current: u64) -> Status {
+pub(super) fn too_large(requested: u64, current: u64) -> Status {
     let mut status = Status::timeout(
         &format!("Too large resource version: {requested}, current: {current}"),
         1,
@@ -428,67 +429,69 @@ fn too_large(requested: u64, current: u64) -> Status {
 /// Checks the combination of options as upstream validates `ListOptions`.
 pub(super) fn validate(options: &ListOptions, watch: bool) -> Result<(), Status> {
     let mut errors = ErrorList::new();
-    let version = options.resource_version.as_deref().unwrap_or_default();
     let version_match = options
         .resource_version_match
         .as_deref()
         .unwrap_or_default();
     let match_path = Path::new("resourceVersionMatch");
     let initial_path = Path::new("sendInitialEvents");
-    if !version_match.is_empty() {
-        if watch && options.send_initial_events.is_none() {
-            errors.push(Error::forbidden(
-                &match_path,
-                "resourceVersionMatch is forbidden for watch unless sendInitialEvents is provided",
-            ));
-        }
-        if version.is_empty() {
-            errors.push(Error::forbidden(
-                &match_path,
-                "resourceVersionMatch is forbidden unless resourceVersion is provided",
-            ));
-        }
-        if options
-            .continue_token
-            .as_deref()
-            .is_some_and(|c| !c.is_empty())
-        {
-            errors.push(Error::forbidden(
-                &match_path,
-                "resourceVersionMatch is forbidden when continue is provided",
-            ));
-        }
-        if !matches!(version_match, NOT_OLDER_THAN | EXACT) {
-            errors.push(Error::not_supported(
-                &match_path,
-                version_match,
-                &[EXACT, NOT_OLDER_THAN],
-            ));
-        }
-        if version_match == EXACT && version == "0" {
-            errors.push(Error::forbidden(
-                &match_path,
-                "resourceVersionMatch \"exact\" is forbidden for resourceVersion \"0\"",
-            ));
-        }
-    }
-    if let Some(send) = options.send_initial_events {
-        if !watch {
-            errors.push(Error::forbidden(
-                &initial_path,
-                "sendInitialEvents is forbidden for list",
-            ));
-        } else if version_match != NOT_OLDER_THAN {
+    if watch {
+        if options.send_initial_events.is_some() && version_match != NOT_OLDER_THAN {
             errors.push(Error::forbidden(
                 &match_path,
                 "sendInitialEvents requires setting resourceVersionMatch to NotOlderThan",
             ));
-        } else if send && !options.allow_watch_bookmarks {
+        }
+        if !version_match.is_empty() {
+            if options.send_initial_events.is_none() {
+                errors.push(Error::forbidden(
+                    &match_path,
+                    "resourceVersionMatch is forbidden for watch unless sendInitialEvents is provided",
+                ));
+            }
+            if version_match != NOT_OLDER_THAN {
+                errors.push(Error::not_supported(
+                    &match_path,
+                    version_match,
+                    &[NOT_OLDER_THAN],
+                ));
+            }
+        }
+    } else {
+        let version = options.resource_version.as_deref().unwrap_or_default();
+        if !version_match.is_empty() {
+            if version.is_empty() {
+                errors.push(Error::forbidden(
+                    &match_path,
+                    "resourceVersionMatch is forbidden unless resourceVersion is provided",
+                ));
+            }
+            if !matches!(version_match, NOT_OLDER_THAN | EXACT) {
+                errors.push(Error::not_supported(
+                    &match_path,
+                    version_match,
+                    &[EXACT, NOT_OLDER_THAN, ""],
+                ));
+            }
+            if version_match == EXACT && version == "0" {
+                errors.push(Error::forbidden(
+                    &match_path,
+                    "resourceVersionMatch \"exact\" is forbidden for resourceVersion \"0\"",
+                ));
+            }
+        }
+        if options.send_initial_events.is_some() {
             errors.push(Error::forbidden(
                 &initial_path,
-                "sendInitialEvents is forbidden for watch unless allowWatchBookmarks is set",
+                "sendInitialEvents is forbidden for list",
             ));
         }
+    }
+    if !version_match.is_empty() && continues(options).is_some() {
+        errors.push(Error::forbidden(
+            &match_path,
+            "resourceVersionMatch is forbidden when continue is provided",
+        ));
     }
     if options.limit.is_some_and(|limit| limit < 0) {
         errors.push(Error::invalid(
@@ -505,6 +508,50 @@ pub(super) fn validate(options: &ListOptions, watch: bool) -> Result<(), Status>
             "",
             &errors,
         ))
+    }
+}
+
+/// How long a read waits for this server to reach the revision the client has seen.
+const CATCH_UP: Duration = Duration::from_secs(3);
+
+impl Registry {
+    /// Returns once this server can answer a read that names `version`: with none, once
+    /// it holds every write acknowledged so far; with a revision, once it reached it. A
+    /// client that talks to several servers names revisions one of them has yet to see.
+    ///
+    /// # Errors
+    /// The server cannot vouch for its state, or does not reach the revision in time.
+    pub async fn freshen(&self, version: Option<&str>) -> Result<(), Status> {
+        let requested = match version.unwrap_or_default() {
+            "" => return self.linearize().await,
+            version => parse_resource_version(version)?,
+        };
+        if requested > self.revision() {
+            // Whatever a client has seen was agreed on before it asked.
+            let _ = tokio::time::timeout(CATCH_UP, self.linearize()).await;
+        }
+        let current = self.revision();
+        if requested > current {
+            return Err(too_large(requested, current));
+        }
+        Ok(())
+    }
+
+    /// [`Registry::freshen`] for a list or watch: a list that goes on from a continue
+    /// token reads at the revision of its first page.
+    ///
+    /// # Errors
+    /// As [`Registry::freshen`].
+    pub async fn freshen_for(&self, options: &ListOptions) -> Result<(), Status> {
+        let Some(token) = continues(options) else {
+            return self.freshen(options.resource_version.as_deref()).await;
+        };
+        match decode_continue(token).map(|token| u64::try_from(token.rv)) {
+            Ok(Ok(revision)) => self.freshen(Some(&revision.to_string())).await,
+            // A token without a revision reads what is there; a bad one is refused when
+            // the list is read.
+            _ => Ok(()),
+        }
     }
 }
 

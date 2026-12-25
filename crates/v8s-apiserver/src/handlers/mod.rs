@@ -647,9 +647,9 @@ impl Api {
 
         match verb {
             "get" if addressed => {
-                if query.first("resourceVersion").is_none_or(|v| v.is_empty()) {
-                    registry.linearize().await?;
-                }
+                registry
+                    .freshen(query.first("resourceVersion").as_deref())
+                    .await?;
                 let object = registry.get(&target())?;
                 let foreign = resource
                     .strategy
@@ -669,10 +669,7 @@ impl Api {
             }
             "list" => {
                 let options = query.list()?;
-                let current = |v: &Option<String>| v.as_deref().is_none_or(str::is_empty);
-                if current(&options.resource_version) && current(&options.continue_token) {
-                    registry.linearize().await?;
-                }
+                registry.freshen_for(&options).await?;
                 // The view is set before anything is read and the view's encodings are
                 // the only ones the response is built with, so no page escapes it.
                 let viewed = network_view(options.field_selector.as_deref());
@@ -720,6 +717,7 @@ impl Api {
                 let mut options = query.list()?;
                 options::pin_name(&mut options, &info.name)?;
                 let timeout = watch_timeout(query.timeout_seconds()?);
+                registry.freshen_for(&options).await?;
                 let mut watch = registry.watch(&scope, &options)?;
                 let mut encodings = self.encodings.clone();
                 if network_view(options.field_selector.as_deref()) {

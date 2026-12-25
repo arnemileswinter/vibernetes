@@ -38,7 +38,7 @@ use v8s_apiserver::registry::{Registry, Tokens};
 use v8s_apiserver::serve::{Limits, serve};
 use v8s_apiserver::tls::Tls;
 use v8s_crypto::alg::KeyType;
-use v8s_store::{Backend, BackendError, Batch, Config, Memory, Record, Store};
+use v8s_store::{Backend, BackendError, Batch, Config, Expect, Memory, Op, Record, Store};
 
 const TABLE: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
 const CONFIGMAPS: &str = "/api/v1/namespaces/default/configmaps";
@@ -649,6 +649,69 @@ async fn a_watch_granted_for_one_name_shows_no_other_object() {
     let mut events = Events::new(eve.send(Method::GET, named, &[], "").await);
     events.expect("ADDED", "hers").await;
     assert_eq!(events.next().await, None);
+}
+
+/// A server that follows the store's leader and is one write behind it until it asks
+/// whether it is up to date.
+async fn follower() -> Server {
+    let server = server().await;
+    let store = server.store.clone();
+    let behind = Arc::new(AtomicBool::new(true));
+    server.store.barrier(Arc::new(move || {
+        let store = store.clone();
+        let catches_up = behind.swap(false, Ordering::SeqCst);
+        Box::pin(async move {
+            if catches_up {
+                let value = json!({
+                    "kind": "ConfigMap",
+                    "apiVersion": "v1",
+                    "metadata": {"name": "late", "namespace": "default"},
+                });
+                let write = Op::Put {
+                    key: Bytes::from_static(b"/core/configmaps/default/late"),
+                    value: value.to_string().into(),
+                    revision_at: None,
+                    expect: Expect::Any,
+                    ttl: None,
+                };
+                store.commit(vec![write]).await?;
+            }
+            Ok(())
+        })
+    }));
+    server
+}
+
+#[tokio::test]
+async fn a_follower_answers_current_reads_with_what_was_acknowledged_before_them() {
+    let watch_list = "sendInitialEvents=true&resourceVersionMatch=NotOlderThan";
+    for query in [
+        "watch=1&timeoutSeconds=1".to_owned(),
+        format!("watch=1&timeoutSeconds=1&allowWatchBookmarks=true&{watch_list}"),
+    ] {
+        let server = follower().await;
+        let mut client = server.admin().await;
+        let path = format!("{CONFIGMAPS}?{query}");
+        let mut events = Events::new(client.send(Method::GET, &path, &[], "").await);
+        events.expect("ADDED", "late").await;
+    }
+
+    let server = follower().await;
+    let seen_elsewhere = server.store.revision() + 1;
+    let mut client = server.admin().await;
+    let path = format!("{CONFIGMAPS}?resourceVersion={seen_elsewhere}");
+    let list = client.get(&path).await;
+    assert_eq!(list.status, StatusCode::OK, "{:?}", list.body);
+    assert_eq!(list.json()["items"][0]["metadata"]["name"], "late");
+
+    let server = follower().await;
+    let seen_elsewhere = server.store.revision() + 1;
+    let mut client = server.admin().await;
+    let path = format!("{CONFIGMAPS}/late?resourceVersion={seen_elsewhere}");
+    assert_eq!(client.get(&path).await.status, StatusCode::OK);
+    let never = format!("{CONFIGMAPS}/late?resourceVersion={seen_elsewhere}0000");
+    let refused = client.get(&never).await;
+    assert_eq!(refused.status, StatusCode::GATEWAY_TIMEOUT);
 }
 
 #[tokio::test]

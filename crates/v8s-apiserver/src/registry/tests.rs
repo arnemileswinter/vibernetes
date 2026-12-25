@@ -1007,6 +1007,43 @@ async fn watch_list_ends_initial_events_with_a_bookmark() {
     );
 }
 
+#[tokio::test]
+async fn a_watch_list_needs_no_revision_and_can_leave_out_what_exists() {
+    let f = fixture().await;
+    f.configmap("a", json!({})).await;
+    let scope = scope(&CONFIGMAPS);
+    let options = |send, version: Option<&str>| ListOptions {
+        send_initial_events: Some(send),
+        resource_version_match: Some("NotOlderThan".into()),
+        resource_version: version.map(Into::into),
+        allow_watch_bookmarks: true,
+        ..ListOptions::default()
+    };
+    for version in [None, Some(""), Some("0"), Some("1")] {
+        let mut watch = f.registry.watch(&scope, &options(true, version)).unwrap();
+        assert_eq!(next(&mut watch).await, ("ADDED", "a".into()), "{version:?}");
+        assert_eq!(next(&mut watch).await.0, "BOOKMARK", "{version:?}");
+    }
+    let mut from_now: Vec<_> = [None, Some("0")]
+        .into_iter()
+        .map(|version| f.registry.watch(&scope, &options(false, version)).unwrap())
+        .collect();
+    f.configmap("b", json!({})).await;
+    for watch in &mut from_now {
+        assert_eq!(next(watch).await, ("ADDED", "b".into()));
+    }
+    let ahead = f
+        .registry
+        .watch(&scope, &options(true, Some("99999")))
+        .err()
+        .unwrap();
+    assert_eq!(ahead.code, 504);
+    assert_eq!(
+        ahead.details.unwrap().causes[0].cause_type,
+        "ResourceVersionTooLarge"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn idle_watch_gets_bookmarks_when_asked() {
     let f = fixture().await;

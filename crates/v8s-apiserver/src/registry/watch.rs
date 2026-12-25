@@ -11,7 +11,7 @@ use v8s_api::status::Status;
 use v8s_store::{Event, WatchError};
 
 use super::alias::Aliased;
-use super::list::{ListOptions, NOT_OLDER_THAN, Selection, validate};
+use super::list::{ListOptions, Selection, too_large, validate};
 use super::{Registry, convert, parse_resource_version};
 
 /// How often an idle watch that asked for bookmarks gets one.
@@ -239,29 +239,27 @@ impl Registry {
         let mut selection = Selection::parse(&info, options)?;
         selection.defer_converted_fields();
         let namespace = scope.namespace.as_deref().filter(|_| info.namespaced);
-        let version = options.resource_version.as_deref().unwrap_or_default();
-        let watch_list = options.send_initial_events == Some(true)
-            && options.resource_version_match.as_deref() == Some(NOT_OLDER_THAN);
+        let version = match options.resource_version.as_deref() {
+            None | Some("" | "0") => None,
+            Some(version) => Some(parse_resource_version(version)?),
+        };
+        // Without a revision to go on from, a watch starts with what exists unless it asks
+        // not to.
+        let with_initial = options.send_initial_events.unwrap_or(version.is_none());
 
         let mut initial = Vec::new();
         let mut initial_end = None;
-        let from = if watch_list || version.is_empty() || version == "0" {
-            if watch_list && !version.is_empty() {
-                let requested = parse_resource_version(version)?;
-                let current = self.revision();
-                if requested > current {
-                    return Err(Status::timeout(
-                        &format!("Too large resource version: {requested}, current: {current}"),
-                        1,
-                    ));
-                }
+        let from = if with_initial {
+            let current = self.revision();
+            if let Some(requested) = version.filter(|requested| *requested > current) {
+                return Err(too_large(requested, current));
             }
             let list = self.select(&info, namespace, &selection, &ListOptions::default())?;
             initial = list.items;
-            initial_end = watch_list.then_some(list.revision);
+            initial_end = options.allow_watch_bookmarks.then_some(list.revision);
             list.revision
         } else {
-            parse_resource_version(version)?
+            version.unwrap_or_else(|| self.revision())
         };
 
         let mut failed = None;
@@ -274,10 +272,7 @@ impl Registry {
                 None
             }
             Err(WatchError::FutureRevision { current }) => {
-                return Err(Status::timeout(
-                    &format!("Too large resource version: {from}, current: {current}"),
-                    1,
-                ));
+                return Err(too_large(from, current));
             }
             Err(WatchError::TooManyWatchers) => {
                 return Err(Status::too_many_requests("too many watches", 1));

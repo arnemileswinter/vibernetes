@@ -292,6 +292,12 @@ impl HorizontalPodAutoscalerController {
     fn changed(&self, change: &Change<ObjectKey>) {
         match change {
             Change::Added { key, .. } => self.enqueue(key),
+            // Another autoscaler under the same name starts without the history of the
+            // one it replaced.
+            Change::Updated { key, old, new } if old.meta.uid != new.meta.uid => {
+                lock(&self.histories).remove(key);
+                self.enqueue(key);
+            }
             Change::Updated { key, old, new } if old.meta.generation != new.meta.generation => {
                 self.enqueue(key);
             }
@@ -301,6 +307,7 @@ impl HorizontalPodAutoscalerController {
             Change::Deleted { key, .. } => {
                 self.queue.forget(key);
                 lock(&self.selectors).remove(key);
+                lock(&self.histories).remove(key);
             }
         }
     }
@@ -505,7 +512,7 @@ impl HorizontalPodAutoscalerController {
         lock(&self.histories)
             .entry(key.clone())
             .or_default()
-            .record_initial(current_replicas, now);
+            .record_initial(current_replicas, run.now);
 
         let min_replicas = spec.min_replicas.unwrap_or(1);
         let metric_specs = match spec.metrics.as_deref() {

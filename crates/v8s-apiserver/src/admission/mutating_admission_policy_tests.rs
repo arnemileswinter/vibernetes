@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use v8s_api::ident::{GroupVersionResource, ResourceRef};
 
-use super::tests::{CONFIGMAPS, Fixture, PODS, pod};
+use super::tests::{CONFIGMAPS, Fixture, GIVEN_UP, PODS, pod};
 use super::*;
 use crate::authz::{Attributes, Authorization, Authorizer};
 
@@ -218,6 +218,28 @@ async fn failures_refuse_unless_the_policy_ignores_them() {
             }
             Ok(_) => assert!(!refused),
         }
+    }
+}
+
+#[tokio::test]
+async fn an_evaluation_that_is_given_up_refuses_whatever_the_failure_policy() {
+    let nested = |inner: &str| format!("{}{inner}{}", "[".repeat(70), "]".repeat(70));
+    let too_deep = nested("variables.v");
+    for expression in [
+        format!("{GIVEN_UP} ? [JSONPatch{{op: 'remove', path: '/data'}}] : []"),
+        format!("[JSONPatch{{op: 'add', path: '/data', value: {too_deep}}}]"),
+    ] {
+        let f = fixture().await;
+        let spec = json!({
+            "failurePolicy": "Ignore",
+            "variables": [{"name": "v", "expression": nested("1")}],
+            "mutations": [json_patch(&expression)],
+        });
+        bind(&f, "heavy", "configmaps", spec).await;
+        let object = json!({"metadata": {"name": "a"}, "data": {}});
+        let refused = f.create(&CONFIGMAPS, Some("default"), object).await;
+        let message = refused.unwrap_err().message;
+        assert!(message.contains("denied request: "), "{message}");
     }
 }
 

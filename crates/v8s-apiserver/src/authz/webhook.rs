@@ -86,7 +86,7 @@ impl MatchCondition {
 }
 
 /// Whether the webhook is to be asked about `request`. A condition that is false decides
-/// before one that fails.
+/// before one that fails. One whose evaluation was given up is no reason not to ask.
 fn matches(conditions: &[MatchCondition], request: &Value) -> Result<bool, String> {
     if conditions.is_empty() {
         return Ok(true);
@@ -109,6 +109,7 @@ fn matches(conditions: &[MatchCondition], request: &Value) -> Result<bool, Strin
                     value.type_name()
                 )),
             },
+            Err(error) if error.is_unknown() => {}
             Err(error) => errors.push(format!(
                 "cel evaluation error: expression '{source}' resulted in error: {error}"
             )),

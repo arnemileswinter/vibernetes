@@ -26,7 +26,7 @@ use v8s_crypto::key::PrivateKey;
 use v8s_crypto::tls::{certified_key, server_config};
 
 use super::manifests::tests::Files;
-use super::tests::{CONFIGMAPS, Fixture, PODS, pod};
+use super::tests::{CONFIGMAPS, Fixture, GIVEN_UP, PODS, pod};
 use super::webhook::{Configurations, WebhookConfiguration};
 use super::webhook_client::{
     Backend, Client, Connection, Dialer, Endpoint, Identity, Target, WebhookUsers,
@@ -1049,6 +1049,16 @@ async fn match_conditions_decide_whether_a_webhook_is_called() {
         refused.message
     );
     assert_eq!(server.requests().len(), 1);
+
+    // One that is given up says nothing: the webhook is asked.
+    f.delete(&VALIDATING, None, "v").await.unwrap();
+    let endless = conditional("open.example.com", GIVEN_UP, "Ignore");
+    f.create(&VALIDATING, None, config("v", &[endless]))
+        .await
+        .unwrap();
+    let refused = create_map(&f, "c").await.unwrap_err();
+    assert!(refused.message.contains("refused"), "{}", refused.message);
+    assert_eq!(server.requests().len(), 2);
 }
 
 static AUTOSCALERS_V1: GroupVersionResource =

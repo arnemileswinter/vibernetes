@@ -7,12 +7,14 @@ use v8s_api::patch::json as json_patch;
 use v8s_api::status::Status;
 use v8s_api::time::Time;
 use v8s_api::value::{MAX_REQUEST_BODY, Value};
-use v8s_cel::{Budget, RUNTIME_BUDGET};
+use v8s_cel::{Budget, NotJson, RUNTIME_BUDGET};
 
 use super::equivalent::View;
 use super::manifests::Directory;
 use super::matching::{Criteria, Matched};
-use super::policy::{Binding, Expression, Inputs, Policies, Preamble, environment, with_bindings};
+use super::policy::{
+    Binding, Expression, Failure, Inputs, Policies, Preamble, environment, with_bindings,
+};
 use super::{AsyncPlugin, BoxFuture, Operation, Outcome, Request};
 use crate::authz::Authorizer;
 use crate::limits;
@@ -141,7 +143,7 @@ impl MutatingAdmissionPolicy {
         inputs: &mut Inputs<'_>,
         object: &Value,
         param: &Value,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<Value>, Failure> {
         if !policy.preamble.conditions.matches(inputs)? {
             return Ok(None);
         }
@@ -154,20 +156,23 @@ impl MutatingAdmissionPolicy {
             let variables = policy.preamble.lazy();
             let activation = inputs.activation(&params, Some(&variables), true);
             let evaluate = |expression: &Expression, budget: &mut Budget| {
-                expression
-                    .eval(&activation, budget)
-                    .map_err(|failure| failure.message().to_owned())?
-                    .to_json()
-                    .map_err(|e| format!("expression '{}': {e}", expression.source))
+                let value = expression.eval(&activation, budget)?;
+                value.to_json().map_err(|e| {
+                    let message = format!("expression '{}': {e}", expression.source);
+                    match e {
+                        NotJson::Kind(_) => Failure::Error(message),
+                        NotJson::TooLarge | NotJson::TooDeep => Failure::Unknown(message),
+                    }
+                })
             };
             current = match mutation {
                 Mutation::Apply(expression) => {
                     let mut patch = evaluate(expression, &mut budget)?;
                     if !patch.is_object() {
-                        return Err(format!(
+                        return Err(Failure::Error(format!(
                             "expression '{}' must evaluate to an object",
                             expression.source
-                        ));
+                        )));
                     }
                     let api_version = match request.kind.group.as_str() {
                         "" => request.kind.version.to_string(),
@@ -208,7 +213,9 @@ impl MutatingAdmissionPolicy {
                     json_patch::apply(&current, patch.to_string().as_bytes(), MAX_COPY_BYTES)
                         .map_err(|e| format!("JSON Patch: {e}"))?
                 }
-                Mutation::Unknown(kind) => return Err(format!("unsupported patch type {kind:?}")),
+                Mutation::Unknown(kind) => {
+                    return Err(format!("unsupported patch type {kind:?}").into());
+                }
             };
         }
         Ok(Some(current))
@@ -350,8 +357,9 @@ impl MutatingAdmissionPolicy {
                         *object = mutated;
                     }
                     Ok(None) => {}
+                    Err(Failure::Unknown(e)) => return Err(denied(object, e)),
                     Err(_) if policy.fail_open => {}
-                    Err(e) => return Err(denied(object, e)),
+                    Err(e) => return Err(denied(object, e.message().to_owned())),
                 }
                 inputs.set_object(object);
             }

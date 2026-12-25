@@ -19,6 +19,9 @@ pub enum EvalError {
     /// The expressions of the request together spent more than they may.
     #[error("running out of cost budget")]
     BudgetExhausted,
+    /// The expression did far more work than its cost says.
+    #[error("operation cancelled: work limit exceeded")]
+    WorkLimitExceeded,
     #[error("operation interrupted: deadline exceeded")]
     DeadlineExceeded,
     #[error("operation cancelled: memory limit exceeded")]
@@ -44,6 +47,13 @@ impl EvalError {
     #[must_use]
     pub const fn is_fatal(&self) -> bool {
         !matches!(self, Self::Failed(_) | Self::NoOverload)
+    }
+
+    /// Whether the evaluator gave up where upstream's would have gone on: what the
+    /// expression says is not known then.
+    #[must_use]
+    pub const fn is_unknown(&self) -> bool {
+        self.is_fatal() && !matches!(self, Self::CostLimitExceeded | Self::BudgetExhausted)
     }
 }
 

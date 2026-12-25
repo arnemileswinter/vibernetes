@@ -5,8 +5,10 @@
 
 use std::sync::Arc;
 
+use v8s_api::value::MAX_DEPTH;
 use v8s_cel::{
-    Activation, Budget, Env, EvalError, LazyVariables, List, ListKind, PER_CALL_LIMIT, Type, Value,
+    Activation, Budget, Env, EvalError, LazyVariables, List, ListKind, NotJson, PER_CALL_LIMIT,
+    Type, Value,
 };
 
 fn eval_with(text: &str, expression: &str) -> Result<Value, EvalError> {
@@ -53,7 +55,7 @@ fn a_list_that_shares_its_parts_is_walked_within_the_limit() {
         assert!(
             matches!(
                 eval(&doubled(body)),
-                Err(EvalError::CostLimitExceeded | EvalError::MemoryLimitExceeded)
+                Err(EvalError::WorkLimitExceeded | EvalError::MemoryLimitExceeded)
             ),
             "{body}"
         );
@@ -64,11 +66,13 @@ fn a_list_that_shares_its_parts_is_walked_within_the_limit() {
 fn a_list_that_shares_its_parts_leaves_an_evaluation_as_it_is() {
     let value = eval(&doubled("z")).expect("building it is cheap");
     assert!(!value.equals(&value));
-    let error = value.to_json().expect_err("too large");
-    assert_eq!(
-        error.to_string(),
-        "a value this large has no JSON representation"
-    );
+    assert_eq!(value.to_json(), Err(NotJson::TooLarge));
+    let nested = |levels| {
+        let list = |inner, _| Value::List(Arc::new(List::new(vec![inner], ListKind::Atomic)));
+        (0..levels).fold(Value::Int(1), list)
+    };
+    assert!(nested(MAX_DEPTH).to_json().is_ok());
+    assert_eq!(nested(MAX_DEPTH + 1).to_json(), Err(NotJson::TooDeep));
 }
 
 #[test]
@@ -113,15 +117,17 @@ fn a_pattern_is_bounded_in_size_and_in_the_text_it_goes_through() {
         "Illegal regex: error parsing regexp: invalid repeat count: `{15}`"
     );
     let long = format!("text.matches('{}')", "a{1000}".repeat(15));
-    assert_eq!(eval_with(&text, &long), Err(EvalError::CostLimitExceeded));
+    assert_eq!(eval_with(&text, &long), Err(EvalError::WorkLimitExceeded));
     // A match at each character, and each time a look at all of the rest for more.
     assert_eq!(
         eval_with(&text, "text.findAll('a(.*b)?').size() > 0"),
-        Err(EvalError::CostLimitExceeded)
+        Err(EvalError::WorkLimitExceeded)
     );
 
     for expression in [
         "text.matches('^a{1000}')",
+        // The search ends where no match can go on, however long the text is.
+        "!text.matches('^(a{1000}|b)a{1000}$')",
         "text.findAll('a').size() == 16000",
         "text.findAll('a+').size() == 1",
         "'ab'.findAll('x*') == ['', '', '']",
@@ -146,7 +152,7 @@ fn what_costs_nothing_is_counted_too() {
     ] {
         assert_eq!(
             eval(expression),
-            Err(EvalError::CostLimitExceeded),
+            Err(EvalError::WorkLimitExceeded),
             "{expression}"
         );
     }
@@ -165,7 +171,7 @@ fn the_expressions_of_a_request_share_its_steps() {
     );
     assert_eq!(
         program.eval(&activation, &mut budget),
-        Err(EvalError::BudgetExhausted)
+        Err(EvalError::WorkLimitExceeded)
     );
     assert!(budget.remaining() > 100, "neither cost much");
 }
@@ -191,7 +197,7 @@ fn comparing_and_adding_sets_is_counted() {
     for expression in ["set == set", "size(set + set) > 0"] {
         assert_eq!(
             set(large.clone(), expression),
-            Err(EvalError::CostLimitExceeded),
+            Err(EvalError::WorkLimitExceeded),
             "{expression}"
         );
     }

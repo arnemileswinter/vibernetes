@@ -47,13 +47,22 @@ pub(super) enum Failure {
     /// The request's expressions together spent more than they may.
     OutOfBudget,
     Error(String),
+    /// Its evaluation was given up. That is no error of the expression, so a
+    /// `failurePolicy` of `Ignore` does not cover it.
+    Unknown(String),
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Self::Error(error)
+    }
 }
 
 impl Failure {
     pub(super) fn message(&self) -> &str {
         match self {
             Self::OutOfBudget => OUT_OF_BUDGET,
-            Self::Error(message) => message,
+            Self::Error(message) | Self::Unknown(message) => message,
         }
     }
 }
@@ -87,10 +96,14 @@ impl Expression {
             .map_err(|e| Failure::Error(format!("compilation error: {e}")))?;
         program.eval(activation, budget).map_err(|e| match e {
             EvalError::BudgetExhausted => Failure::OutOfBudget,
-            other => Failure::Error(format!(
-                "expression '{}' resulted in error: {other}",
-                self.source
-            )),
+            other => {
+                let message = format!("expression '{}' resulted in error: {other}", self.source);
+                if other.is_unknown() {
+                    Failure::Unknown(message)
+                } else {
+                    Failure::Error(message)
+                }
+            }
         })
     }
 }
@@ -119,8 +132,8 @@ impl Conditions {
         )
     }
 
-    /// Whether every condition holds. A condition that is false decides before one
-    /// that fails.
+    /// Whether every condition holds, or may hold as far as is known. A condition that is
+    /// false decides before one that fails.
     pub(super) fn matches(&self, inputs: &Inputs<'_>) -> Result<bool, String> {
         if self.0.is_empty() {
             return Ok(true);
@@ -132,7 +145,7 @@ impl Conditions {
         for condition in &self.0 {
             match condition.eval(&activation, &mut budget) {
                 Ok(value) if value.as_bool() == Some(false) => return Ok(false),
-                Ok(_) => {}
+                Ok(_) | Err(Failure::Unknown(_)) => {}
                 Err(failure) => errors.push(failure.message().to_owned()),
             }
         }

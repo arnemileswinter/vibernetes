@@ -13,7 +13,7 @@ const POSIX_CLASSES: [&str; 14] = [
 
 /// Whether Go compiles it, except for Unicode classes nobody knows.
 pub(crate) fn is_valid(pattern: &str) -> bool {
-    parse(pattern).is_some() && regex::endless(pattern).is_ok()
+    parse(pattern).is_some() && regex::shape(pattern).is_ok()
 }
 
 fn split(text: &str) -> Option<(char, &str)> {

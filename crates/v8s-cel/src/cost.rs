@@ -117,12 +117,7 @@ impl<'a> Tracker<'a> {
     pub fn step(&mut self, steps: u64) -> Result<(), EvalError> {
         self.steps = self.steps.saturating_add(steps);
         if self.steps > self.step_limit {
-            let own = self.budget.per_call.saturating_mul(STEPS_PER_COST);
-            return Err(if self.step_limit < own {
-                EvalError::BudgetExhausted
-            } else {
-                EvalError::CostLimitExceeded
-            });
+            return Err(EvalError::WorkLimitExceeded);
         }
         self.watch_clock(steps)
     }

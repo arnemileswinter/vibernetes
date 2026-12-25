@@ -372,7 +372,7 @@ impl Rule {
                 ));
                 return;
             }
-            Err(error @ EvalError::CostLimitExceeded) => {
+            Err(error @ (EvalError::CostLimitExceeded | EvalError::WorkLimitExceeded)) => {
                 state.stopped = true;
                 state.errors.push(Error::invalid(
                     path,
@@ -424,7 +424,7 @@ impl Rule {
                 ));
                 return;
             }
-            Some((Err(EvalError::CostLimitExceeded), source)) => {
+            Some((Err(EvalError::CostLimitExceeded | EvalError::WorkLimitExceeded), source)) => {
                 state.stopped = true;
                 state.errors.push(Error::invalid(
                     &path,

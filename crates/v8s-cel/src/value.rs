@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use v8s_api::quantity::Quantity;
 use v8s_api::schema::{Kind, Schema};
+use v8s_api::value::MAX_DEPTH;
 
 use crate::cost::{Budget, MEMORY_LIMIT, PER_CALL_LIMIT, Tracker};
 use crate::error::EvalError;
@@ -221,17 +222,25 @@ impl FromIterator<(Key, Value)> for MapValue {
 
 /// A value has no JSON form.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0} has no JSON representation")]
-pub struct NotJson(String);
+pub enum NotJson {
+    #[error("{0} has no JSON representation")]
+    Kind(String),
+    /// Written out it would not fit into memory.
+    #[error("the value is too large for JSON")]
+    TooLarge,
+    #[error("the value nests deeper than {MAX_DEPTH} levels")]
+    TooDeep,
+}
 
 fn json_object<'v>(
     fields: impl Iterator<Item = (&'v Arc<str>, &'v Value)>,
+    levels: usize,
     left: &mut u64,
 ) -> Result<serde_json::Value, NotJson> {
     fields
         .map(|(name, value)| {
             *left = left.saturating_sub(name.len() as u64);
-            Ok((name.to_string(), value.json(left)?))
+            Ok((name.to_string(), value.json(levels, left)?))
         })
         .collect::<Result<_, NotJson>>()
         .map(serde_json::Value::Object)
@@ -331,19 +340,22 @@ impl Value {
     ///
     /// # Errors
     /// For values JSON cannot hold: optionals, types, non-finite numbers, maps with
-    /// keys that are not strings, the opaque library types, and a value that holds
-    /// others so many times over that it would not fit into memory written out.
+    /// keys that are not strings, the opaque library types, and a value that nests
+    /// deeper than an object may or holds others so many times over that it would not
+    /// fit into memory written out.
     pub fn to_json(&self) -> Result<serde_json::Value, NotJson> {
         let mut left = MEMORY_LIMIT;
-        self.json(&mut left)
+        self.json(MAX_DEPTH, &mut left)
     }
 
-    /// `left` is how many bytes the rest of the document may take.
-    fn json(&self, left: &mut u64) -> Result<serde_json::Value, NotJson> {
+    /// `levels` is how many may be below, `left` how many bytes the rest of the document
+    /// may take.
+    fn json(&self, levels: usize, left: &mut u64) -> Result<serde_json::Value, NotJson> {
         use serde_json::Value as J;
         *left = left
             .checked_sub(32 + self.bytes())
-            .ok_or_else(|| NotJson("a value this large".to_owned()))?;
+            .ok_or(NotJson::TooLarge)?;
+        let below = || levels.checked_sub(1).ok_or(NotJson::TooDeep);
         Ok(match self {
             Self::Null => J::Null,
             Self::Bool(b) => J::Bool(*b),
@@ -351,26 +363,27 @@ impl Value {
             Self::Uint(u) => J::from(*u),
             Self::Double(d) => serde_json::Number::from_f64(*d)
                 .map(J::Number)
-                .ok_or_else(|| NotJson(format!("{d}")))?,
+                .ok_or_else(|| NotJson::Kind(format!("{d}")))?,
             Self::String(s) => J::String(s.to_string()),
             Self::Bytes(b) => J::String(crate::functions::base64_encode(b)),
-            Self::List(items) => J::Array(
-                items
-                    .iter()
-                    .map(|item| item.json(left))
-                    .collect::<Result<_, _>>()?,
-            ),
+            Self::List(items) => {
+                let below = below()?;
+                let items = items.iter().map(|item| item.json(below, left));
+                J::Array(items.collect::<Result<_, _>>()?)
+            }
             Self::Map(entries) => {
                 if !entries.has_only_string_keys() {
-                    return Err(NotJson("a map with keys that are not strings".to_owned()));
+                    return Err(NotJson::Kind(
+                        "a map with keys that are not strings".to_owned(),
+                    ));
                 }
-                json_object(entries.strings(), left)?
+                json_object(entries.strings(), below()?, left)?
             }
-            Self::Object(object) => json_object(object.fields.iter(), left)?,
+            Self::Object(object) => json_object(object.fields.iter(), below()?, left)?,
             Self::Timestamp(t) => J::String(t.to_string()),
             Self::Duration(d) => J::String(d.to_string()),
             Self::Quantity(q) => J::String(q.to_string()),
-            other => return Err(NotJson(other.type_name().to_string())),
+            other => return Err(NotJson::Kind(other.type_name().to_string())),
         })
     }
 

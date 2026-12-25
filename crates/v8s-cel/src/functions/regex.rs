@@ -22,15 +22,22 @@ struct Pattern {
     regex: Regex,
     /// How many there are at most.
     states: usize,
-    /// It has a repetition without an upper bound.
+    shape: Shape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Shape {
+    /// It may repeat something without an upper bound.
     endless: bool,
+    /// It matches at the start of the text or not at all.
+    anchored: bool,
 }
 
 impl Pattern {
     fn compile(cx: &mut Cx<'_, '_>, pattern: &str) -> Result<Self> {
         let illegal = |why: String| EvalError::new(format!("Illegal regex: {why}"));
         cx.tracker.read(pattern.len() as u64)?;
-        let endless = endless(pattern).map_err(illegal)?;
+        let shape = shape(pattern).map_err(illegal)?;
         // The engine does not tell the size of a program: the limit it stays within does.
         let mut size = (pattern.len() + 4)
             .saturating_mul(STATE)
@@ -47,7 +54,7 @@ impl Pattern {
                     return Ok(Self {
                         regex,
                         states,
-                        endless,
+                        shape,
                     });
                 }
                 Err(error) if size == SIZE_LIMIT => return Err(illegal(error.to_string())),
@@ -59,6 +66,13 @@ impl Pattern {
     /// Counts a search through that many bytes, before it is made.
     fn search(&self, cx: &mut Cx<'_, '_>, bytes: usize) -> Result<()> {
         let each = self.states.div_ceil(STATES_PER_STEP);
+        // Without a start elsewhere the search ends with the longest match there can be,
+        // and that takes a state for each character.
+        let bytes = if self.shape.anchored && !self.shape.endless {
+            bytes.min(self.states)
+        } else {
+            bytes
+        };
         cx.tracker
             .step((bytes as u64).saturating_mul(each as u64).max(1))
     }
@@ -111,10 +125,12 @@ fn after_class(text: &str) -> &str {
     ""
 }
 
-/// Whether the pattern may repeat something without an upper bound. Fails where Go does:
-/// when repetitions within each other come to more than [`MAX_REPEAT`].
-pub(super) fn endless(pattern: &str) -> ::std::result::Result<bool, String> {
+/// Fails where Go does: when repetitions within each other come to more than
+/// [`MAX_REPEAT`].
+pub(super) fn shape(pattern: &str) -> ::std::result::Result<Shape, String> {
     let mut endless = false;
+    let after_anchor = pattern.strip_prefix('^');
+    let mut anchored = after_anchor.is_some_and(|rest| !rest.starts_with(['*', '?', '{']));
     // How often what stands before repeats something in it, and the most of that in this
     // group and in those around it.
     let (mut last, mut most, mut outer) = (1u32, 1u32, Vec::new());
@@ -132,6 +148,10 @@ pub(super) fn endless(pattern: &str) -> ::std::result::Result<bool, String> {
             ')' => {
                 last = most;
                 most = most.max(outer.pop().unwrap_or(1));
+            }
+            '|' => {
+                last = 1;
+                anchored &= !outer.is_empty();
             }
             '*' | '+' => endless = true,
             '?' => {}
@@ -155,7 +175,7 @@ pub(super) fn endless(pattern: &str) -> ::std::result::Result<bool, String> {
         }
         rest = next;
     }
-    Ok(endless)
+    Ok(Shape { endless, anchored })
 }
 
 pub(crate) fn is_match(cx: &mut Cx<'_, '_>, text: &str, pattern: &str) -> Result<bool> {
@@ -197,7 +217,7 @@ fn find_all(cx: &mut Cx<'_, '_>, args: &[Value]) -> Result {
         // Up to where a match ends, no search comes back to. Beyond, it may have looked
         // for a longer one: to the end of the text, or as far as its states reach.
         let beyond = text.len() - end;
-        let beyond = if pattern.endless {
+        let beyond = if pattern.shape.endless {
             beyond
         } else {
             beyond.min(pattern.states)
@@ -217,7 +237,7 @@ pub(crate) const FUNCTIONS: &[Function] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::endless;
+    use super::shape;
 
     #[test]
     fn repetitions_within_each_other_multiply() {
@@ -236,7 +256,8 @@ mod tests {
             ("a{2, }", true),
             (r"\Qa{2000}*\Eb", false),
         ] {
-            assert_eq!(endless(pattern), Ok(expected), "{pattern}");
+            let endless = shape(pattern).map(|shape| shape.endless);
+            assert_eq!(endless, Ok(expected), "{pattern}");
         }
         for (pattern, clause) in [
             ("a{1001}", "{1001}"),
@@ -247,7 +268,25 @@ mod tests {
             (r"\d{99999999999}", "{99999999999}"),
         ] {
             let error = format!("error parsing regexp: invalid repeat count: `{clause}`");
-            assert_eq!(endless(pattern), Err(error), "{pattern}");
+            assert_eq!(shape(pattern), Err(error), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_is_anchored_when_every_match_is_at_the_start() {
+        for (pattern, expected) in [
+            ("^a", true),
+            ("^(a|b)$", true),
+            (r"^a\|[|]b", true),
+            ("a^", false),
+            ("^a|b", false),
+            ("^(a)|b", false),
+            ("^*a", false),
+            ("^?a", false),
+            ("^{0,1}a", false),
+        ] {
+            let anchored = shape(pattern).map(|shape| shape.anchored);
+            assert_eq!(anchored, Ok(expected), "{pattern}");
         }
     }
 }

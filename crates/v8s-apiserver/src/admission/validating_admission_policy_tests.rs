@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 
 use super::manifests::tests::Files;
-use super::tests::{CONFIGMAPS, Fixture, PODS};
+use super::tests::{CONFIGMAPS, Fixture, GIVEN_UP, PODS};
 use super::*;
 use crate::authz::{Attributes, Authorization, Authorizer};
 use crate::registry::WriteOptions;
@@ -180,6 +180,26 @@ async fn the_failure_policy_ignores_errors_but_not_failed_validations() {
             .message
             .ends_with("failed expression: object.data.size == '1'")
     );
+}
+
+#[tokio::test]
+async fn an_evaluation_that_is_given_up_refuses_whatever_the_failure_policy() {
+    for spec in [
+        json!({"validations": [{"expression": GIVEN_UP}]}),
+        json!({
+            "matchConditions": [{"name": "c", "expression": GIVEN_UP}],
+            "validations": [{"expression": "false"}],
+        }),
+    ] {
+        let mut spec = spec;
+        spec["failurePolicy"] = "Ignore".into();
+        let f = bound(spec, json!({})).await;
+        let refused = f
+            .create(&CONFIGMAPS, Some("default"), map("a", json!({})))
+            .await
+            .unwrap_err();
+        assert!(refused.message.starts_with(DENIED), "{}", refused.message);
+    }
 }
 
 #[tokio::test]

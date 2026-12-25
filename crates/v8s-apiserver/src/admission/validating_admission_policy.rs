@@ -166,12 +166,12 @@ impl ValidatingAdmissionPolicy {
         inputs: &Inputs<'_>,
         param: &Value,
     ) -> (Vec<Denial>, Vec<(String, String)>) {
-        let error = |message: String, index| -> Vec<Denial> {
-            if policy.fail_open {
+        let error = |failure: Failure, index| -> Vec<Denial> {
+            if policy.fail_open && !matches!(failure, Failure::Unknown(_)) {
                 Vec::new()
             } else {
                 vec![Denial {
-                    message,
+                    message: failure.message().to_owned(),
                     reason: String::new(),
                     index,
                 }]
@@ -180,7 +180,7 @@ impl ValidatingAdmissionPolicy {
         match policy.preamble.conditions.matches(inputs) {
             Ok(true) => {}
             Ok(false) => return (Vec::new(), Vec::new()),
-            Err(message) => return (error(message, 0), Vec::new()),
+            Err(message) => return (error(message.into(), 0), Vec::new()),
         }
         let params = v8s_cel::Value::from_json(param);
         let variables = policy.preamble.lazy();
@@ -192,10 +192,7 @@ impl ValidatingAdmissionPolicy {
         for validation in &policy.validations {
             match validation.expression.eval(&with_authorizer, &mut budget) {
                 Err(Failure::OutOfBudget) => {
-                    return (
-                        error(Failure::OutOfBudget.message().to_owned(), 0),
-                        Vec::new(),
-                    );
+                    return (error(Failure::OutOfBudget, 0), Vec::new());
                 }
                 result => results.push(result),
             }
@@ -226,7 +223,7 @@ impl ValidatingAdmissionPolicy {
                         index,
                     });
                 }
-                Err(failure) => denials.extend(error(failure.message().to_owned(), index)),
+                Err(failure) => denials.extend(error(failure, index)),
             }
         }
 
@@ -252,7 +249,7 @@ impl ValidatingAdmissionPolicy {
                         index: 0,
                     }),
                 },
-                Err(failure) => denials.extend(error(failure.message().to_owned(), 0)),
+                Err(failure) => denials.extend(error(failure, 0)),
             }
         }
         (denials, annotations)

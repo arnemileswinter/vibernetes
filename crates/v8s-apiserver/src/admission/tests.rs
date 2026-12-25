@@ -17,6 +17,10 @@ static POD: GroupVersionKind = GroupVersionKind::from_static("", "v1", "Pod");
 pub(super) static CONFIGMAPS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "configmaps");
 
+/// An expression that is true and that nobody finds out about: it does more work than its
+/// cost shows.
+pub(super) const GIVEN_UP: &str = "lists.range(700000).sort().size() > 0";
+
 /// A registry with the default namespaces and the given plugins.
 pub(super) struct Fixture {
     pub registry: Registry,

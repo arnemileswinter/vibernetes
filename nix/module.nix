@@ -87,7 +87,7 @@ in
       example = "/run/secrets/vibernetes-token";
       description = ''
         File holding a node token, `<id>.<secret>`. On a server, agents can join
-        with this token for a day after each start. On an agent it is required
+        with this token for 24 hours from the first start that sees it. On an agent it is required
         and may carry the hash of the cluster's certificate authority after the
         token, as `vibernetes token create` prints it; otherwise set caCertHash.
         Keep it out of the Nix store.
@@ -287,7 +287,7 @@ in
       }
       {
         assertion = cfg.role == "agent" || cfg.wireguardPort == 51820;
-        message = "services.vibernetes.wireguardPort: the server role has no flag for the mesh port yet and listens on 51820.";
+        message = "services.vibernetes.wireguardPort: the server role has no flag for the mesh port and listens on 51820.";
       }
     ];
 

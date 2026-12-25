@@ -1,7 +1,7 @@
 //! The scheduler's I/O: watching pods, nodes and claims, running the decision for each
 //! pending pod, and writing the outcome back as a binding, a condition and an event.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -33,7 +33,8 @@ use crate::extender::{Interested, binder};
 use crate::framework::{Cycle, Decision, FitError, NoFit, Rng, place};
 use crate::metrics;
 use crate::model::{
-    DEFAULT_SCHEDULER_NAME, NodeInfo, Pod, PodInfo, RESIZE_EVALUATED, selector_or_nothing,
+    DEFAULT_SCHEDULER_NAME, ModelError, NodeInfo, Pod, PodInfo, RESIZE_EVALUATED,
+    selector_or_nothing,
 };
 use crate::plugins::dynamic_resources::{ExtendedClaim, Placement, Reservation, State};
 use crate::plugins::volume_binding::{self, PodVolumes, Progress};
@@ -142,6 +143,18 @@ impl Default for Config {
 /// Schedules the pods of the configured profiles until the future is dropped. All state is
 /// derived from the API, so dropping it at any point loses nothing.
 pub async fn run(client: Arc<dyn Client>, config: Config) {
+    let mut left_out = BTreeSet::new();
+    while let Err(HalfDone) = schedule(Arc::clone(&client), config.clone(), &mut left_out).await {
+        config.synced.send_replace(false);
+    }
+}
+
+/// Schedules from an empty model, without the objects whose UIDs are in `left_out`.
+async fn schedule(
+    client: Arc<dyn Client>,
+    config: Config,
+    left_out: &mut BTreeSet<Box<str>>,
+) -> Result<(), HalfDone> {
     let pods = Store::default();
     let nodes = Store::default();
     let storage: [Store<ObjectKey>; 7] = std::array::from_fn(|_| Store::default());
@@ -226,13 +239,14 @@ pub async fn run(client: Arc<dyn Client>, config: Config) {
         configuration,
         rng: Rng::new(config.seed),
         events: Recorder::new(Arc::clone(&client), config.instance),
+        left_out,
     };
     tokio::select! {
-        () = reflect(source(PODS), &pods, pod_tx) => {}
-        () = reflect(source(NODES), &nodes, node_tx) => {}
-        () = reflect_storage => {}
-        () = reflect_devices => {}
-        () = scheduler.run(pod_rx, node_rx, storage_rx, device_rx) => {}
+        () = reflect(source(PODS), &pods, pod_tx) => Ok(()),
+        () = reflect(source(NODES), &nodes, node_tx) => Ok(()),
+        () = reflect_storage => Ok(()),
+        () = reflect_devices => Ok(()),
+        ended = scheduler.run(pod_rx, node_rx, storage_rx, device_rx) => ended,
     }
 }
 
@@ -257,6 +271,18 @@ async fn next_storage_change<R: Copy>(changes: &mut Changes<R>) -> Option<(R, Ch
     })
     .await
 }
+
+/// A change somewhere in the cluster.
+enum Seen {
+    Node(Change<ObjectKey>),
+    Pod(Change<ObjectKey>),
+    Storage(Resource, Change<ObjectKey>),
+    Device(dra::Resource, Change<ObjectKey>),
+}
+
+/// A change broke off while the model took it in: that has to be built anew.
+#[derive(Debug)]
+struct HalfDone;
 
 /// A pod placed on a node that waits there for its volumes to be bound.
 struct Waiting {
@@ -433,9 +459,22 @@ async fn write_binding(client: &dyn Client, pod: &ObjectMeta, node: &str) -> Res
     }
 }
 
-/// Evaluates a pod. A panic is that pod's failure: the scheduler goes on with the others.
+/// Evaluates an object. A panic is a failure of that object alone: the scheduler goes on
+/// with the others.
 fn contained<T>(evaluate: impl FnOnce() -> T) -> Result<T, String> {
-    catch_unwind(AssertUnwindSafe(evaluate)).map_err(|_| "evaluating the pod panicked".to_owned())
+    catch_unwind(AssertUnwindSafe(evaluate)).map_err(|_| "the evaluation panicked".to_owned())
+}
+
+fn read<T>(
+    object: &Object,
+    decode: impl FnOnce(&Object) -> Result<T, ModelError>,
+) -> Result<T, String> {
+    let read = contained(|| {
+        #[cfg(test)]
+        tests::trip(object, "read");
+        decode(object)
+    })?;
+    read.map_err(|error| error.to_string())
 }
 
 /// What the pod does to its claims on the node it goes to, by the points at which the
@@ -496,6 +535,8 @@ struct Scheduler<'a> {
     queue: Queue,
     rng: Rng,
     events: Recorder,
+    /// The UIDs of the objects that could not be taken in.
+    left_out: &'a mut BTreeSet<Box<str>>,
 }
 
 impl<'a> Scheduler<'a> {
@@ -512,23 +553,23 @@ impl Scheduler<'_> {
         mut nodes: mpsc::Receiver<Change<ObjectKey>>,
         mut storage: StorageChanges,
         mut devices: Changes<dra::Resource>,
-    ) {
+    ) -> Result<(), HalfDone> {
         loop {
             // Decide on the freshest state there is: nodes before the pods on them.
             while let Ok(change) = nodes.try_recv() {
-                self.on_node(change);
+                self.take_in(Seen::Node(change))?;
             }
             while let Ok(change) = pods.try_recv() {
-                self.on_pod(change);
+                self.take_in(Seen::Pod(change))?;
             }
             for (resource, changes) in &mut storage {
                 while let Ok(change) = changes.try_recv() {
-                    self.on_storage(*resource, &change);
+                    self.take_in(Seen::Storage(*resource, change))?;
                 }
             }
             for (resource, changes) in &mut devices {
                 while let Ok(change) = changes.try_recv() {
-                    self.on_device(*resource, &change);
+                    self.take_in(Seen::Device(*resource, change))?;
                 }
             }
             // Clusters without the device API go on without it; only pods with claims wait.
@@ -554,7 +595,10 @@ impl Scheduler<'_> {
             if may_place && let Some((uid, key)) = self.queue.pop(Instant::now()) {
                 if let Err(error) = self.attempt(&uid, &key).await {
                     tracing::warn!(pod = %key, %error, "scheduling attempt failed");
-                    let pod = self.pods.get(&key).and_then(|pod| Pod::decode(&pod).ok());
+                    let pod = self
+                        .pods
+                        .get(&key)
+                        .and_then(|pod| read(&pod, Pod::decode).ok());
                     let profile = pod.as_ref().map_or(DEFAULT_SCHEDULER_NAME, Pod::scheduler);
                     metrics::failed(profile, self.queue.history(&uid).as_ref());
                     self.queue.done_error(&uid, Instant::now());
@@ -590,29 +634,67 @@ impl Scheduler<'_> {
                 }
             };
             tokio::select! {
-                Some(change) = nodes.recv() => self.on_node(change),
-                Some(change) = pods.recv() => self.on_pod(change),
+                Some(change) = nodes.recv() => self.take_in(Seen::Node(change))?,
+                Some(change) = pods.recv() => self.take_in(Seen::Pod(change))?,
                 Some((resource, change)) = next_storage_change(&mut storage) => {
-                    self.on_storage(resource, &change);
+                    self.take_in(Seen::Storage(resource, change))?;
                 }
                 Some((resource, change)) = next_storage_change(&mut devices) => {
-                    self.on_device(resource, &change);
+                    self.take_in(Seen::Device(resource, change))?;
                 }
                 Some(bound) = self.binds.join_next() => self.finish_bind(bound).await,
                 () = self.pods.wait_synced(), if !self.pods.has_synced() => {}
                 () = self.nodes.wait_synced(), if !self.nodes.has_synced() => {}
                 () = unsynced => {}
                 () = wake => {}
-                else => return,
+                else => return Ok(()),
             }
         }
+    }
+
+    /// Brings the model up to date with a change. An object that breaks this off stays out
+    /// until it is deleted, whatever becomes of it.
+    fn take_in(&mut self, seen: Seen) -> Result<(), HalfDone> {
+        let (Seen::Node(change)
+        | Seen::Pod(change)
+        | Seen::Storage(_, change)
+        | Seen::Device(_, change)) = &seen;
+        let object = match change {
+            Change::Added { new, .. } | Change::Updated { new, .. } => new.clone(),
+            Change::Deleted { old, .. } => {
+                if self.left_out.remove(&old.meta.uid) {
+                    return Ok(());
+                }
+                old.clone()
+            }
+        };
+        if self.left_out.contains(&object.meta.uid) {
+            return Ok(());
+        }
+        let taken = contained(|| {
+            match seen {
+                Seen::Node(change) => self.on_node(change),
+                Seen::Pod(change) => self.on_pod(change),
+                Seen::Storage(resource, change) => self.on_storage(resource, &change),
+                Seen::Device(resource, change) => self.on_device(resource, &change),
+            }
+            #[cfg(test)]
+            tests::trip(&object, "taken in");
+        });
+        taken.map_err(|error| {
+            let key = ObjectKey::of(&object);
+            tracing::error!(object = %key, %error, "leaving the object out and starting anew");
+            self.left_out.insert(object.meta.uid.clone());
+            HalfDone
+        })
     }
 
     fn on_storage(&mut self, resource: Resource, change: &Change<ObjectKey>) {
         let event = match change {
             Change::Added { new, .. } | Change::Updated { new, .. } => {
-                if let Err(error) = self.volumes.set(resource, new) {
+                if let Err(error) = read(new, |new| self.volumes.set(resource, new)) {
                     tracing::warn!(object = %ObjectKey::of(new), %error, "ignoring object");
+                    self.volumes.remove(resource, &new.meta);
                 }
                 match resource {
                     Resource::Claim => Some(ClusterEvent::ClaimChanged),
@@ -636,8 +718,9 @@ impl Scheduler<'_> {
     fn on_device(&mut self, resource: dra::Resource, change: &Change<ObjectKey>) {
         match change {
             Change::Added { new, .. } | Change::Updated { new, .. } => {
-                if let Err(error) = self.devices.set(resource, new) {
+                if let Err(error) = read(new, |new| self.devices.set(resource, new)) {
                     tracing::warn!(object = %ObjectKey::of(new), %error, "ignoring object");
+                    self.devices.remove(resource, &new.meta);
                 }
             }
             Change::Deleted { old, .. } => self.devices.remove(resource, &old.meta),
@@ -653,10 +736,11 @@ impl Scheduler<'_> {
         let now = Instant::now();
         match change {
             Change::Added { new, .. } | Change::Updated { new, .. } => {
-                let node = match NodeInfo::decode(&new) {
+                let node = match read(&new, NodeInfo::decode) {
                     Ok(node) => node,
                     Err(error) => {
                         tracing::warn!(node = %new.meta.name, %error, "ignoring node");
+                        self.cache.remove_node(&new.meta.name);
                         return;
                     }
                 };
@@ -719,7 +803,7 @@ impl Scheduler<'_> {
 
     fn pod_set(&mut self, old: Option<&Object>, new: &Object) {
         let now = Instant::now();
-        let pod = match Pod::decode(new) {
+        let pod = match read(new, Pod::decode) {
             Ok(pod) => pod,
             Err(error) => {
                 tracing::warn!(pod = %ObjectKey::of(new), %error, "ignoring pod");
@@ -768,7 +852,7 @@ impl Scheduler<'_> {
                 self.cache
                     .nominate(&pod.nominated_node_name, Arc::clone(&pod.info));
             } else if old.is_some_and(|old| {
-                Pod::decode(old).is_ok_and(|old| !old.nominated_node_name.is_empty())
+                read(old, Pod::decode).is_ok_and(|old| !old.nominated_node_name.is_empty())
             }) {
                 self.cache.clear_nomination(uid);
             }
@@ -776,7 +860,8 @@ impl Scheduler<'_> {
             // The claims made from a pod's templates are named in its status.
             let claims_named = pod.has_resource_claims
                 && old.is_some_and(|old| {
-                    Pod::decode(old).is_ok_and(|old| old.resource_claims != pod.resource_claims)
+                    read(old, Pod::decode)
+                        .is_ok_and(|old| old.resource_claims != pod.resource_claims)
                 });
             if !known || claims_named || old.is_none_or(|old| spec_or_labels_differ(old, new)) {
                 let gated = !pod.scheduling_gates.is_empty() && self.profile(&pod).holds_gated_pods;
@@ -899,7 +984,7 @@ impl Scheduler<'_> {
             self.queue.remove(uid);
             return Ok(());
         };
-        let mut pod = match Pod::decode(&object) {
+        let mut pod = match read(&object, Pod::decode) {
             Ok(pod) if self.is_ours(&pod) && pod.resize.is_some() => {
                 if let Err(reason) = self.attempt_resize(&pod, &object).await {
                     self.report_failure(&pod, &reason).await;
@@ -2268,12 +2353,73 @@ impl Scheduler<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::contained;
+    use v8s_api::client::fake::FakeClient;
+
+    use super::*;
+
+    /// Panics for an object whose label `panics` names the step.
+    pub(super) fn trip(object: &Object, step: &str) {
+        assert_ne!(object.meta.labels.get("panics"), Some(step), "a bug");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_that_panics_leaves_out_its_object() {
+        let client: Arc<dyn Client> = Arc::new(FakeClient::new());
+        let create = async |resource: &GroupVersionResource, object: Value| {
+            let scope = match object["kind"].as_str() {
+                Some("Pod") => ResourceScope::namespaced(resource.clone(), "default"),
+                _ => ResourceScope::all(resource.clone()),
+            };
+            let body = Bytes::from(object.to_string());
+            let created = client.create(&scope, body, &WriteOptions::default()).await;
+            created.expect("the object is created");
+        };
+        let node = |name: &str, panics: &str| {
+            json!({"apiVersion": "v1", "kind": "Node",
+                "metadata": {"name": name, "labels": {"panics": panics}},
+                "status": {"allocatable": {"cpu": "1", "memory": "8Gi", "pods": "10"}}})
+        };
+        let pod = |name: &str, panics: &str, node: Option<&str>| {
+            json!({"apiVersion": "v1", "kind": "Pod",
+                "metadata": {"name": name, "labels": {"panics": panics}},
+                "spec": {"nodeName": node, "containers":
+                    [{"name": "c", "resources": {"requests": {"cpu": "1"}}}]}})
+        };
+        create(&NODES, node("fine", "")).await;
+        let synced = watch::Sender::new(false);
+        let config = Config {
+            synced: synced.clone(),
+            ..Config::default()
+        };
+        let scheduler = tokio::spawn(run(Arc::clone(&client), config));
+        let mut ready = synced.subscribe();
+        ready.wait_for(|synced| *synced).await.expect("synced");
+
+        create(&NODES, node("unreadable", "read")).await;
+        create(&NODES, node("half", "taken in")).await;
+        create(&PODS, pod("unreadable", "read", None)).await;
+        // It would fill the one good node.
+        create(&PODS, pod("half", "taken in", Some("fine"))).await;
+        create(&PODS, pod("wanted", "", None)).await;
+        let target = ResourceRef::namespaced(PODS, "default", "wanted");
+        let mut placed = Value::Null;
+        for _ in 0..1000 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let pod = client.get(&target).await.expect("the pod exists");
+            let pod: Value = serde_json::from_slice(&pod.bytes).expect("JSON");
+            placed = pod["spec"]["nodeName"].clone();
+            if !placed.is_null() {
+                break;
+            }
+        }
+        scheduler.abort();
+        assert_eq!(placed, "fine");
+    }
 
     #[test]
     fn a_panic_ends_the_evaluation_of_one_pod() {
         assert_eq!(contained(|| 1), Ok(1));
         let broken = contained(|| -> u8 { panic!("a bug") });
-        assert_eq!(broken, Err("evaluating the pod panicked".to_owned()));
+        assert_eq!(broken, Err("the evaluation panicked".to_owned()));
     }
 }

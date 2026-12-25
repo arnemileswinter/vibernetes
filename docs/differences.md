@@ -55,8 +55,8 @@ meets that is not as in a kubeadm cluster:
   Custom, object and external metrics are read from `custom.metrics.k8s.io`
   and `external.metrics.k8s.io` when an extension API server is registered for
   them; none is shipped.
-- Admission plugins absent from the chain: `NodeDeclaredFeatureValidator`,
-  `PodResizeValidator`, `PodGroupProtection`.
+- The admission plugin `PodGroupProtection` is absent from the chain. Upstream
+  it acts only with the feature gate `GenericWorkload`, which is off.
 - CEL (admission policies, CRD validation rules) is checked for unknown names,
   functions and fields when the expression is stored. Types of values are
   checked when it runs, not before: an expression upstream rejects as ill-typed

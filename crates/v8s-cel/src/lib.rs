@@ -14,6 +14,7 @@ mod estimate;
 mod functions;
 mod inspect;
 mod interp;
+mod list;
 mod literals;
 mod overloads;
 mod reserved;
@@ -30,6 +31,7 @@ pub use crate::cost::{Budget, MATCH_CONDITIONS_BUDGET, PER_CALL_LIMIT, RUNTIME_B
 pub use crate::error::{CompileError, EvalError};
 pub use crate::functions::{AccessCheck, Authorizer, Decision, ResourceTarget, Target};
 pub use crate::interp::{Activation, LazyVariables};
+pub use crate::list::{List, ListKind};
 pub use crate::reserved::RESERVED;
 pub use crate::types::ResultType;
 pub use crate::value::{Key, MapValue, NotJson, ObjectValue, Value};

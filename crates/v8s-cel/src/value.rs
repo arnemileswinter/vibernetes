@@ -9,11 +9,13 @@ use std::sync::Arc;
 use v8s_api::quantity::Quantity;
 use v8s_api::schema::{Kind, Schema};
 
+use crate::error::EvalError;
 use crate::functions::authz::Authz;
 use crate::functions::cidr::Cidr;
 use crate::functions::format::Format;
 use crate::functions::semver::Semver;
 use crate::functions::url::Url;
+use crate::list::List;
 use crate::time::{Duration, Timestamp};
 
 /// A CEL value. Cheap to clone: aggregates are shared.
@@ -26,7 +28,7 @@ pub enum Value {
     Double(f64),
     String(Arc<str>),
     Bytes(Arc<[u8]>),
-    List(Arc<Vec<Value>>),
+    List(Arc<List>),
     Map(Arc<MapValue>),
     /// A constructed object: `Object{…}`, `Object.spec{…}`, `JSONPatch{…}`.
     Object(Arc<ObjectValue>),
@@ -228,7 +230,7 @@ impl Value {
     }
 
     pub(crate) fn list(items: Vec<Self>) -> Self {
-        Self::List(Arc::new(items))
+        Self::List(Arc::new(items.into()))
     }
 
     pub(crate) fn map(entries: MapValue) -> Self {
@@ -412,33 +414,48 @@ impl Value {
     }
 
     /// CEL equality with numbers compared across their types. Values of different kinds
-    /// are unequal rather than an error.
+    /// are unequal rather than an error, and so are those that cannot be compared.
     pub fn equals(&self, other: &Self) -> bool {
-        match (self, other) {
+        self.same(other).unwrap_or(false)
+    }
+
+    /// As [`Self::equals`], with the error of comparing sets of what is no scalar.
+    pub(crate) fn same(&self, other: &Self) -> Result<bool, EvalError> {
+        Ok(match (self, other) {
             (Self::Null, Self::Null) => true,
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::String(a), Self::String(b)) => a == b,
             (Self::Bytes(a), Self::Bytes(b)) => a == b,
-            (Self::List(a), Self::List(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.equals(y))
-            }
+            (Self::List(a), Self::List(b)) => a.same(b)?,
             (Self::Map(a), Self::Map(b)) => {
-                a.len() == b.len()
-                    && a.iter()
-                        .all(|(key, value)| b.get(&key).is_some_and(|o| value.equals(o)))
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                for (key, value) in a.iter() {
+                    match b.get(&key) {
+                        Some(other) if value.same(other)? => {}
+                        _ => return Ok(false),
+                    }
+                }
+                true
             }
             (Self::Object(a), Self::Object(b)) => {
-                a.type_name == b.type_name
-                    && a.fields.len() == b.fields.len()
-                    && a.fields
-                        .iter()
-                        .all(|(key, value)| b.fields.get(key).is_some_and(|o| value.equals(o)))
+                if a.type_name != b.type_name || a.fields.len() != b.fields.len() {
+                    return Ok(false);
+                }
+                for (key, value) in &a.fields {
+                    match b.fields.get(key) {
+                        Some(other) if value.same(other)? => {}
+                        _ => return Ok(false),
+                    }
+                }
+                true
             }
             (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
             (Self::Duration(a), Self::Duration(b)) => a == b,
             (Self::Optional(a), Self::Optional(b)) => match (a, b) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a.equals(b),
+                (Some(a), Some(b)) => a.same(b)?,
                 _ => false,
             },
             (Self::Type(a), Self::Type(b)) => a == b,
@@ -450,7 +467,7 @@ impl Value {
             (Self::Format(a), Self::Format(b)) => a == b,
             (Self::Authz(a), Self::Authz(b)) => a == b,
             _ => self.compare_numbers(other) == Some(Ordering::Equal),
-        }
+        })
     }
 
     fn compare_numbers(&self, other: &Self) -> Option<Ordering> {

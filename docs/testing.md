@@ -154,3 +154,13 @@ The binaries come from `$V8S_CONFORMANCE_BIN`, by default
 `kubectl`. `nix build .#conformance-tools` provides them pinned by hash: about
 195 MiB in the Nix store, plus 145 MiB of fetched archives until the next
 garbage collection.
+
+## Chaos
+
+`nix/tests/chaos [scenario…] --binary <vibernetes>` runs three control-plane
+servers as local processes on loopback ports (no root, no virtual machine),
+writes and watches through all of them, and breaks one thing per scenario:
+`leader-kill`, `follower-kill`, `partition`, `rolling-restart`, `corrupt-tail`,
+`all-down`. It prints one row per scenario (result, seconds until writes
+resumed, writes acknowledged and lost) and fails if an acknowledged write is
+gone, the servers disagree, a watch missed an event or two servers lead.

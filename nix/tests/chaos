@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""Deliberate failures against a three-server control plane on loopback.
+
+Starts three `vibernetes server --disable-agent` processes with data
+directories of their own, keeps writing and watching through all of them, and
+breaks things by scenario. Needs no root and no virtual machine. Prints one
+row per scenario and exits non-zero if one failed. See docs/testing.md.
+"""
+
+import argparse
+import base64
+import http.client
+import json
+import os
+import pathlib
+import re
+import shutil
+import signal
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+# A dead leader is noticed within the election timeout (at most 5 s) and
+# replaced within one more; a write in flight waits that long at most.
+FAILOVER_BOUND = 12.0
+PAUSE = 9.0
+CONTROLLER_BOUND = 30.0
+SETTLE = 60.0
+
+
+class Failed(Exception):
+    pass
+
+
+class Cluster:
+    def __init__(self, binary, root, base_port):
+        self.binary, self.root = binary, pathlib.Path(root)
+        shutil.rmtree(self.root, ignore_errors=True)
+        self.root.mkdir(parents=True)
+        self.ports = {n: (base_port + 10 * n, base_port + 10 * n + 1) for n in (1, 2, 3)}
+        self.procs, self.ctx = {}, {}
+
+    def dir(self, n):
+        return self.root / f"s{n}"
+
+    def log(self, n):
+        return self.root / f"s{n}.log"
+
+    def start(self, n, extra=()):
+        self.dir(n).mkdir(exist_ok=True)
+        api, peer = self.ports[n]
+        log = open(self.log(n), "ab")
+        self.procs[n] = subprocess.Popen(
+            [self.binary, "server", "--disable-agent", f"--data-dir={self.dir(n)}",
+             "--bind-address=127.0.0.1", f"--secure-port={api}", f"--cluster-port={peer}", *extra],
+            stdout=log, stderr=log)
+
+    def running(self, n):
+        return n in self.procs and self.procs[n].poll() is None
+
+    def signal(self, n, sig):
+        self.procs[n].send_signal(sig)
+        if sig in (signal.SIGKILL, signal.SIGTERM):
+            try:
+                self.procs[n].wait(60)
+            except subprocess.TimeoutExpired:
+                self.procs[n].kill()
+                self.procs[n].wait()
+                raise Failed(f"server {n} did not stop within 60 s of SIGTERM")
+
+    def credentials(self, n):
+        text = (self.dir(n) / "admin.kubeconfig").read_text()
+
+        def field(name):
+            return base64.b64decode(re.search(name + r":\s*(\S+)", text).group(1))
+
+        ctx = ssl.create_default_context(cadata=field("certificate-authority-data").decode())
+        with tempfile.NamedTemporaryFile(dir=self.root) as pem:
+            pem.write(field("client-certificate-data") + b"\n" + field("client-key-data"))
+            pem.flush()
+            ctx.load_cert_chain(pem.name)
+        self.ctx[n] = ctx
+
+    def connect(self, n, timeout):
+        return http.client.HTTPSConnection("127.0.0.1", self.ports[n][0], context=self.ctx[n], timeout=timeout)
+
+    def call(self, n, method, path, body=None, timeout=15):
+        conn = self.connect(n, timeout)
+        try:
+            conn.request(method, path, body=json.dumps(body) if body else None,
+                         headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def ready(self, n):
+        try:
+            return self.running(n) and self.call(n, "GET", "/readyz", timeout=3)[0] == 200
+        except (OSError, http.client.HTTPException):
+            return False
+
+    def wait(self, what, check, patience=120.0):
+        start = time.time()
+        while time.time() - start < patience:
+            if check():
+                return time.time() - start
+            time.sleep(0.1)
+        raise Failed(f"no {what} within {patience:.0f} s")
+
+    def last(self, n, pattern):
+        """The last match of `pattern` in the log of server `n` since its last start."""
+        found = None
+        for line in open(self.log(n), errors="replace"):
+            if "serving the Kubernetes API" in line:
+                found = None
+            match = re.search(pattern, line)
+            if match:
+                found = match
+        return found
+
+    def leaders(self):
+        out = []
+        for n in self.procs:
+            match = self.last(n, r"leadership of the control plane changed.*?leads\S*?(true|false)")
+            if self.running(n) and match and match.group(1) == "true":
+                out.append(n)
+        return out
+
+    def loops(self):
+        """Servers whose control loops run."""
+        out = []
+        for n in self.procs:
+            match = self.last(n, r"(control loops started|control loops stopped)")
+            if self.running(n) and match and "started" in match.group(1):
+                out.append(n)
+        return out
+
+    def form(self):
+        self.start(1, ["--cluster-init"])
+        self.wait("join token", lambda: (self.dir(1) / "join-token").exists() and (self.dir(1) / "admin.kubeconfig").exists())
+        self.credentials(1)
+        self.wait("server 1", lambda: self.ready(1))
+        for n in (2, 3):
+            self.start(n, [f"--join=127.0.0.1:{self.ports[1][1]}", f"--join-token-file={self.dir(1) / 'join-token'}"])
+            self.wait(f"server {n}", lambda: (self.dir(n) / "admin.kubeconfig").exists())
+            self.credentials(n)
+            self.wait(f"server {n}", lambda: self.ready(n))
+            self.wait(f"server {n} to vote", lambda: "joined the cluster as a voting member" in open(self.log(n), errors="replace").read())
+        self.wait("one leader", lambda: len(self.leaders()) == 1)
+
+    def restart(self, n):
+        self.start(n)
+        return self.wait(f"server {n} after its restart", lambda: self.ready(n))
+
+    def names(self, n):
+        status, body = self.call(n, "GET", "/api/v1/namespaces/default/configmaps", timeout=60)
+        if status != 200:
+            raise Failed(f"server {n} answers a list with {status}")
+        return {item["metadata"]["name"] for item in json.loads(body)["items"]}
+
+    def stop(self):
+        for n, proc in self.procs.items():
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGCONT)
+                proc.kill()
+                proc.wait()
+
+
+class Workload:
+    """Writes ConfigMaps through every reachable server and watches them."""
+
+    def __init__(self, cluster, rate):
+        self.c, self.rate = cluster, rate
+        self.lock = threading.Lock()
+        self.reachable = {1, 2, 3}
+        self.acked, self.unacked, self.latency = {}, {}, []
+        self.seen, self.resumes, self.relists = set(), 0, 0
+        self.watch_on = None
+        self.done = threading.Event()
+        self.threads = [threading.Thread(target=self.write, daemon=True), threading.Thread(target=self.watch, daemon=True)]
+
+    def start(self, watch_on):
+        self.watch_on = watch_on
+        self.version = json.loads(self.c.call(watch_on, "GET", "/api/v1/namespaces/default/configmaps")[1])["metadata"]["resourceVersion"]
+        for thread in self.threads:
+            thread.start()
+
+    def exclude(self, n):
+        with self.lock:
+            self.reachable.discard(n)
+
+    def include(self, n):
+        with self.lock:
+            self.reachable.add(n)
+
+    def write(self):
+        i = 0
+        while not self.done.is_set():
+            i += 1
+            with self.lock:
+                targets = sorted(self.reachable)
+            n = targets[i % len(targets)]
+            name = f"w{i:06d}"
+            began = time.time()
+            try:
+                status, _ = self.c.call(n, "POST", "/api/v1/namespaces/default/configmaps",
+                                        {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}}, timeout=20)
+            except (OSError, http.client.HTTPException):
+                status = 0
+            ended = time.time()
+            with self.lock:
+                if status == 201:
+                    self.acked[name] = (began, ended, n)
+                    self.latency.append(ended - began)
+                else:
+                    self.unacked[name] = (began, ended, n, status)
+            time.sleep(max(0.0, 1 / self.rate - (ended - began)))
+
+    def watch(self):
+        n = self.watch_on
+        while not self.done.is_set():
+            try:
+                conn = self.c.connect(n, 30)
+                conn.request("GET", f"/api/v1/namespaces/default/configmaps?watch=true&allowWatchBookmarks=true&resourceVersion={self.version}")
+                response = conn.getresponse()
+                if response.status != 200:
+                    raise OSError(response.status)
+                while not self.done.is_set():
+                    line = response.readline()
+                    if not line:
+                        break
+                    event = json.loads(line)
+                    if event["type"] == "ERROR":
+                        self.relists += 1
+                        self.done.wait(1)
+                        break
+                    self.version = event["object"]["metadata"]["resourceVersion"]
+                    if event["type"] == "ADDED":
+                        with self.lock:
+                            self.seen.add(event["object"]["metadata"]["name"])
+            except (OSError, http.client.HTTPException, ValueError):
+                pass
+            if self.done.is_set():
+                break
+            # Resume where the stream ended, on whichever server answers.
+            self.resumes += 1
+            with self.lock:
+                targets = sorted(self.reachable)
+            n = targets[self.resumes % len(targets)]
+            self.done.wait(0.2)
+
+    def first_ack_after(self, moment):
+        with self.lock:
+            later = [ended for (began, ended, _) in self.acked.values() if began >= moment]
+        return min(later) - moment if later else None
+
+    def finish(self):
+        """Stops, waits for the servers to agree, and returns (acked, lost, notes)."""
+        self.done.set()
+        self.threads[0].join()
+        notes = []
+        deadline = time.time() + SETTLE
+        while True:
+            sets = {n: self.c.names(n) for n in self.c.procs if self.c.running(n)}
+            if len({frozenset(s) for s in sets.values()}) == 1 or time.time() > deadline:
+                break
+            time.sleep(0.5)
+        if len({frozenset(s) for s in sets.values()}) != 1:
+            raise Failed(f"servers disagree after {SETTLE:.0f} s: {({n: len(s) for n, s in sets.items()})}")
+        held = next(iter(sets.values()))
+        lost = sorted(set(self.acked) - held)
+        deadline = time.time() + 10
+        while set(self.acked) - self.seen and time.time() < deadline:
+            time.sleep(0.2)
+        self.threads[1].join(1)
+        missed = set(self.acked) - self.seen
+        if missed:
+            raise Failed(f"the watch missed {len(missed)} acknowledged writes ({self.resumes} resumes, {self.relists} relists)")
+        if self.relists:
+            raise Failed(f"the watch could not resume from its revision {self.relists} times")
+        ambiguous = sum(1 for name in self.unacked if name in held)
+        notes.append(f"watch resumed {self.resumes}x")
+        if self.unacked:
+            notes.append(f"{len(self.unacked)} unacked, {ambiguous} of them took effect on all servers")
+        ordered = sorted(self.latency)
+        if ordered:
+            notes.append(f"p50 {ordered[len(ordered) // 2] * 1000:.0f} ms p99 {ordered[int(len(ordered) * 0.99)] * 1000:.0f} ms")
+        return len(self.acked), len(lost), notes
+
+
+def controllers_follow(c, tag):
+    """A new namespace gets its default ServiceAccount: the control loops run somewhere, once."""
+    via = next(n for n in c.procs if c.ready(n))
+    status, _ = c.call(via, "POST", "/api/v1/namespaces", {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": tag}})
+    if status != 201:
+        raise Failed(f"cannot create a namespace: {status}")
+    took = c.wait("default ServiceAccount from the control loops",
+                  lambda: c.call(via, "GET", f"/api/v1/namespaces/{tag}/serviceaccounts/default")[0] == 200, CONTROLLER_BOUND)
+    c.wait("exactly one server running the control loops", lambda: len(c.loops()) == 1 and c.loops() == c.leaders(), 30)
+    return took
+
+
+def leader_kill(c, w):
+    leader = c.leaders()[0]
+    w.start(watch_on=leader)
+    time.sleep(5)
+    w.exclude(leader)
+    killed = time.time()
+    c.signal(leader, signal.SIGKILL)
+    c.wait("acknowledged write after the kill", lambda: w.first_ack_after(killed) is not None, 60)
+    failover = w.first_ack_after(killed)
+    c.wait("new leader", lambda: len(c.leaders()) == 1, 30)
+    loops = controllers_follow(c, "after-leader-kill")
+    time.sleep(3)
+    back = c.restart(leader)
+    w.include(leader)
+    time.sleep(3)
+    if failover > FAILOVER_BOUND:
+        raise Failed(f"writes resumed after {failover:.1f} s, bound {FAILOVER_BOUND:.0f} s")
+    return failover, [f"control loops acted {loops:.1f} s after the namespace", f"old leader back in {back:.1f} s"]
+
+
+def follower_kill(c, w):
+    leader = c.leaders()[0]
+    follower = next(n for n in c.procs if n != leader)
+    w.start(watch_on=follower)
+    time.sleep(3)
+    w.exclude(follower)
+    c.signal(follower, signal.SIGKILL)
+    time.sleep(10)
+    if c.leaders() != [leader]:
+        raise Failed("leadership moved when a follower died")
+    back = c.restart(follower)
+    w.include(follower)
+    time.sleep(3)
+    return None, [f"follower back in {back:.1f} s"]
+
+
+def partition(c, w):
+    leader = c.leaders()[0]
+    w.start(watch_on=leader)
+    time.sleep(3)
+    paused = time.time()
+    c.signal(leader, signal.SIGSTOP)
+    w.exclude(leader)
+    c.wait("acknowledged write while the leader is cut off", lambda: w.first_ack_after(paused) is not None, 60)
+    failover = w.first_ack_after(paused)
+    time.sleep(max(0.0, PAUSE - (time.time() - paused)))
+    others = [n for n in c.leaders() if n != leader]
+    if len(others) != 1:
+        raise Failed(f"servers leading besides the cut-off one: {others}")
+    c.signal(leader, signal.SIGCONT)
+    w.include(leader)
+    c.wait("the stale leader to step down", lambda: c.leaders() == others, 30)
+    c.wait("the control loops to run once", lambda: c.loops() == others, 30)
+    time.sleep(3)
+    if failover > FAILOVER_BOUND:
+        raise Failed(f"writes resumed after {failover:.1f} s, bound {FAILOVER_BOUND:.0f} s")
+    return failover, [f"cut off for {PAUSE:.0f} s"]
+
+
+def rolling_restart(c, w):
+    w.start(watch_on=1)
+    time.sleep(3)
+    worst, notes = 0.0, []
+    for n in (1, 2, 3):
+        w.exclude(n)
+        stopped = time.time()
+        c.signal(n, signal.SIGTERM)
+        c.wait("acknowledged write during the restart", lambda: w.first_ack_after(stopped) is not None, 60)
+        worst = max(worst, w.first_ack_after(stopped))
+        notes.append(f"s{n} back in {c.restart(n):.1f} s")
+        w.include(n)
+        c.wait("one leader", lambda: len(c.leaders()) == 1, 30)
+        time.sleep(2)
+    if worst > FAILOVER_BOUND:
+        raise Failed(f"writes resumed after {worst:.1f} s, bound {FAILOVER_BOUND:.0f} s")
+    return worst, notes
+
+
+def corrupt_tail(c, w):
+    leader = c.leaders()[0]
+    victim = next(n for n in c.procs if n != leader)
+    w.start(watch_on=leader)
+    time.sleep(5)
+    w.exclude(victim)
+    c.signal(victim, signal.SIGKILL)
+    log = c.dir(victim) / "consensus.redb"
+    size = log.stat().st_size
+    with open(log, "r+b") as f:
+        f.seek(max(0, size - 8192))
+        f.write(os.urandom(min(size, 8192)))
+    c.start(victim)
+    try:
+        c.wait("the damaged server to serve or to give up", lambda: c.ready(victim) or not c.running(victim), 60)
+    except Failed:
+        raise Failed("the damaged server neither serves nor gives up")
+    if c.running(victim):
+        # It serves: then it must hold exactly what the others hold, which finish() checks.
+        w.include(victim)
+        time.sleep(3)
+        return None, ["damaged server repaired itself from the others and serves"]
+    del c.procs[victim]
+    time.sleep(2)
+    said = c.last(victim, "(?i)error.*")
+    return None, ["damaged server refuses to start" + (f": {said.group(0)[:80]}" if said else "")]
+
+
+def all_down(c, w):
+    w.start(watch_on=1)
+    time.sleep(5)
+    for n in (1, 2, 3):
+        w.exclude(n)
+    w.done.set()
+    w.threads[0].join()
+    before = set(w.acked)
+    for n in (1, 2, 3):
+        c.procs[n].send_signal(signal.SIGKILL)
+    for n in (1, 2, 3):
+        c.procs[n].wait()
+    began = time.time()
+    for n in (1, 2, 3):
+        c.start(n)
+    for n in (1, 2, 3):
+        c.wait(f"server {n} after the cold start", lambda: c.ready(n))
+    took = time.time() - began
+    c.wait("one leader", lambda: len(c.leaders()) == 1, 30)
+    for n in (1, 2, 3):
+        missing = before - c.names(n)
+        if missing:
+            raise Failed(f"server {n} lost {len(missing)} acknowledged writes in the cold start")
+    status, _ = c.call(2, "POST", "/api/v1/namespaces/default/configmaps",
+                       {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "after-cold-start"}})
+    if status != 201:
+        raise Failed(f"no write after the cold start: {status}")
+    w.seen |= before
+    return took, ["all three killed at once; column is seconds until all serve again"]
+
+
+SCENARIOS = {
+    "leader-kill": leader_kill,
+    "follower-kill": follower_kill,
+    "partition": partition,
+    "rolling-restart": rolling_restart,
+    "corrupt-tail": corrupt_tail,
+    "all-down": all_down,
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("scenarios", nargs="*", metavar="scenario", help=f"default: all of {', '.join(SCENARIOS)}")
+    parser.add_argument("--binary", default=os.environ.get("VIBERNETES", "vibernetes"))
+    parser.add_argument("--out", default=os.path.join(os.environ.get("V8S_STATE", tempfile.gettempdir()), "chaos"))
+    parser.add_argument("--rate", type=float, default=20.0, help="writes per second")
+    parser.add_argument("--base-port", type=int, default=17000)
+    args = parser.parse_args()
+    unknown = [s for s in args.scenarios if s not in SCENARIOS]
+    if unknown:
+        parser.error(f"unknown scenario {unknown[0]}")
+    rows, failed = [], False
+    for name in args.scenarios or SCENARIOS:
+        cluster = Cluster(args.binary, os.path.join(args.out, name), args.base_port)
+        acked = lost = "-"
+        failover, notes = None, []
+        try:
+            cluster.form()
+            workload = Workload(cluster, args.rate)
+            try:
+                failover, notes = SCENARIOS[name](cluster, workload)
+            finally:
+                workload.done.set()
+            acked, lost, more = workload.finish()
+            notes += more
+            result = "pass" if lost == 0 else "FAIL"
+            if lost:
+                notes.insert(0, f"{lost} acknowledged writes are gone")
+        except Failed as failure:
+            result, notes = "FAIL", [str(failure)] + notes
+        finally:
+            cluster.stop()
+        failed |= result != "pass"
+        rows.append((name, result, "-" if failover is None else f"{failover:.1f}", str(acked), str(lost), "; ".join(notes)))
+        print(f"{name}: {result}", file=sys.stderr, flush=True)
+    header = ("scenario", "result", "failover s", "acked", "lost", "notes")
+    widths = [max(len(row[i]) for row in rows + [header]) for i in range(5)]
+    for row in [header] + rows:
+        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)) + "  " + row[5])
+    print(f"logs and data directories: {args.out}")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1853,6 +1853,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "v8s-consensus"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "redb",
+ "rustls",
+ "rustls-pki-types",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "v8s-crypto",
+]
+
+[[package]]
 name = "v8s-controllers"
 version = "0.0.0"
 dependencies = [
@@ -1969,6 +1984,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "k8s-openapi",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror",
@@ -1978,6 +1994,7 @@ dependencies = [
  "v8s-api",
  "v8s-apiserver",
  "v8s-client",
+ "v8s-consensus",
  "v8s-controllers",
  "v8s-crypto",
  "v8s-node",

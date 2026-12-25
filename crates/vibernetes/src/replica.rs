@@ -23,12 +23,12 @@ const NO_TTL: u64 = u64::MAX;
 #[error("replicated data is malformed")]
 pub struct Malformed;
 
-fn put_bytes(out: &mut BytesMut, bytes: &[u8]) {
+pub(crate) fn put_bytes(out: &mut BytesMut, bytes: &[u8]) {
     out.put_u32_le(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
     out.put_slice(bytes);
 }
 
-fn take_bytes(input: &mut Bytes) -> Result<Bytes, Malformed> {
+pub(crate) fn take_bytes(input: &mut Bytes) -> Result<Bytes, Malformed> {
     let len = take_u32(input)? as usize;
     if input.len() < len {
         return Err(Malformed);
@@ -36,11 +36,11 @@ fn take_bytes(input: &mut Bytes) -> Result<Bytes, Malformed> {
     Ok(input.split_to(len))
 }
 
-fn take_u32(input: &mut Bytes) -> Result<u32, Malformed> {
+pub(crate) fn take_u32(input: &mut Bytes) -> Result<u32, Malformed> {
     input.try_get_u32_le().map_err(|_| Malformed)
 }
 
-fn take_u64(input: &mut Bytes) -> Result<u64, Malformed> {
+pub(crate) fn take_u64(input: &mut Bytes) -> Result<u64, Malformed> {
     input.try_get_u64_le().map_err(|_| Malformed)
 }
 

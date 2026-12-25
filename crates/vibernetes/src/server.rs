@@ -39,6 +39,8 @@ use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_store::{Backend, Config, Memory, Redb, Store};
 
+use vibernetes::member::{self, Member};
+
 use crate::flags::{self, FlagError};
 use crate::{admission, controllers, node, token};
 
@@ -65,7 +67,11 @@ usage: vibernetes server [flags]
   --service-cluster-ip-range=<cidr> addresses of Services (default 10.43.0.0/16)
   --cluster-cidr=<cidr>             addresses of Pods (default 10.42.0.0/16)
   --cluster-domain=<domain>         DNS domain of the cluster (default cluster.local)
-  --ephemeral-store                 keep all state in memory; it is lost on exit";
+  --ephemeral-store                 keep all state in memory; it is lost on exit
+  --cluster-init                    start a control plane that further servers can join
+  --join=<ip:port>                  join the control plane a server at this address is in
+  --join-token-file=<file>          the join token, <data-dir>/join-token of a member
+  --cluster-port=<port>             port for the other servers (default 6444)";
 
 const DEFAULT_SERVICE_CIDR: &str = "10.43.0.0/16";
 const DEFAULT_CLUSTER_CIDR: &str = "10.42.0.0/16";
@@ -86,6 +92,10 @@ struct Options {
     cluster_cidr: Option<Cidr>,
     cluster_domain: String,
     ephemeral_store: bool,
+    cluster_init: bool,
+    join: Option<String>,
+    join_token_file: Option<PathBuf>,
+    cluster_port: u16,
     help: bool,
 }
 
@@ -106,6 +116,10 @@ impl Options {
             cluster_cidr: None,
             cluster_domain: "cluster.local".to_owned(),
             ephemeral_store: false,
+            cluster_init: false,
+            join: None,
+            join_token_file: None,
+            cluster_port: v8s_consensus::net::DEFAULT_PORT,
             help: false,
         };
         flags::parse(args, |flag| {
@@ -124,6 +138,10 @@ impl Options {
                 "cluster-cidr" => options.cluster_cidr = Some(flag.parse()?),
                 "cluster-domain" => options.cluster_domain = flag.value()?,
                 "ephemeral-store" => options.ephemeral_store = flag.switch()?,
+                "cluster-init" => options.cluster_init = flag.switch()?,
+                "join" => options.join = Some(flag.value()?),
+                "join-token-file" => options.join_token_file = Some(flag.value()?.into()),
+                "cluster-port" => options.cluster_port = flag.parse()?,
                 "help" => options.help = flag.switch()?,
                 _ => return Err(flag.unknown()),
             }
@@ -138,6 +156,30 @@ impl Options {
             .or(self.node_ip)
             .or((!self.bind_address.is_unspecified()).then_some(self.bind_address))
             .unwrap_or(Ipv4Addr::LOCALHOST.into())
+    }
+
+    /// How this server takes part in a replicated control plane, if it does.
+    fn membership(&self) -> Result<Option<member::Settings>, Error> {
+        let mode = match (&self.join, &self.join_token_file, self.cluster_init) {
+            (Some(_), _, true) => return Err("--cluster-init and --join exclude each other".into()),
+            (Some(seed), Some(token), false) => member::Mode::Join {
+                seed: seed.clone(),
+                token: token.clone(),
+            },
+            (Some(_), None, false) => return Err("--join needs --join-token-file".into()),
+            (None, _, true) => member::Mode::Init,
+            (None, _, false) if member::is_member(&self.data_dir) => member::Mode::Resume,
+            (None, _, false) => return Ok(None),
+        };
+        if self.ephemeral_store {
+            return Err("a replicated control plane cannot keep its state in memory".into());
+        }
+        Ok(Some(member::Settings {
+            dir: self.data_dir.clone(),
+            listen: SocketAddr::new(self.bind_address, self.cluster_port),
+            advertise: SocketAddr::new(self.advertised(), self.cluster_port),
+            mode,
+        }))
     }
 
     fn service_cidr(&self) -> Result<Cidr, CidrError> {
@@ -236,6 +278,14 @@ async fn run(options: Options) -> Result<(), Error> {
         .map(JoinToken::read)
         .transpose()?;
 
+    // A joining server receives the authorities and the sealing key here,
+    // before anything below reads them.
+    let membership = options.membership()?;
+    let prepared = match &membership {
+        Some(settings) => Some(member::prepare(settings, now).await?),
+        None => None,
+    };
+
     let (service_cidr, cluster_cidr) = (options.service_cidr()?, options.cluster_cidr()?);
     // The first address of the range is the `kubernetes` Service.
     let service_ip = service_cidr
@@ -311,18 +361,33 @@ async fn run(options: Options) -> Result<(), Error> {
         Box::new(Redb::open(&dir.join("store.redb"))?)
     };
     let keyring = Keyring::new(sealing_key(&dir.join("sealing.key"))?);
-    let store = Store::open(
-        backend,
-        Registry::store_config(Config {
-            sealer: Some(Arc::new(KeyringSealer(keyring))),
-            ..Config::default()
-        }),
-    )?;
+    let config = Registry::store_config(Config {
+        sealer: Some(Arc::new(KeyringSealer(keyring))),
+        ..Config::default()
+    });
+    let (member, store) = match (prepared, &membership) {
+        (Some(prepared), Some(settings)) => {
+            let member = Member::start(prepared, settings, backend, config, now).await?;
+            let store = member.store.clone();
+            (Some(member), store)
+        }
+        _ => (None, Store::open(backend, config)?),
+    };
     let registry = Registry::new(store.clone());
     registry.set_service_network(ServiceNetwork::new(
         &[&service_cidr.to_string()],
         NODE_PORTS,
     )?);
+    let (leadership, leading) = match &member {
+        Some(member) => (None, member.leading.clone()),
+        None => {
+            let (leadership, leading) = watch::channel(true);
+            (Some(leadership), leading)
+        }
+    };
+    if let Some(member) = &member {
+        member.settled().await;
+    }
     registry.bootstrap().await?;
     if let Some(token) = &join_token {
         let system = InProcess::new(registry.clone(), "system:vibernetes-server");
@@ -423,9 +488,8 @@ async fn run(options: Options) -> Result<(), Error> {
 
     let this_node = own_node(&options, &pki, registry.clone(), cluster_cidr, now);
 
-    // This server always leads; with replicated control planes the signal follows the
-    // store, and the loops below run on one server at a time.
-    let (leadership, leading) = watch::channel(true);
+    // Alone, this server always leads; in a replicated control plane the signal follows
+    // the store, and the loops below run on one server at a time.
     let settings = controllers::Settings {
         registry,
         resource_metrics,
@@ -452,8 +516,15 @@ async fn run(options: Options) -> Result<(), Error> {
     info!("shutting down");
     scraping.abort();
     drop(leadership);
+    if let Some(member) = &member {
+        // Ends the leadership signal the loops wait on.
+        member.node.shutdown().await;
+    }
     loops.await??;
-    store.shutdown().await;
+    match member {
+        Some(member) => member.shutdown().await,
+        None => store.shutdown().await,
+    }
     Ok(())
 }
 
@@ -517,6 +588,41 @@ mod tests {
         for bad in ["10.0.0.0", "10.0.0.0/33", "x/8"] {
             assert!(parse(&[&format!("--cluster-cidr={bad}")]).is_err(), "{bad}");
         }
-        assert!(parse(&["--cluster-init"]).is_err());
+    }
+
+    #[test]
+    fn membership_follows_the_flags() {
+        let alone = parse(&["--data-dir=/nonexistent"]).unwrap();
+        assert!(alone.membership().unwrap().is_none());
+        let first = parse(&[
+            "--data-dir=/nonexistent",
+            "--cluster-init",
+            "--node-ip=10.0.0.1",
+        ])
+        .unwrap();
+        let settings = first.membership().unwrap().unwrap();
+        assert!(matches!(settings.mode, member::Mode::Init));
+        assert_eq!(settings.advertise.to_string(), "10.0.0.1:6444");
+        assert_eq!(settings.listen.to_string(), "0.0.0.0:6444");
+        let joining = parse(&[
+            "--join=10.0.0.1:6444",
+            "--join-token-file=/t",
+            "--cluster-port=7000",
+        ])
+        .unwrap();
+        let settings = joining.membership().unwrap().unwrap();
+        assert!(matches!(settings.mode, member::Mode::Join { .. }));
+        assert_eq!(settings.listen.port(), 7000);
+        for bad in [
+            &["--join=10.0.0.1:6444"][..],
+            &[
+                "--join=10.0.0.1:6444",
+                "--join-token-file=/t",
+                "--cluster-init",
+            ],
+            &["--cluster-init", "--ephemeral-store"],
+        ] {
+            assert!(parse(bad).unwrap().membership().is_err(), "{bad:?}");
+        }
     }
 }

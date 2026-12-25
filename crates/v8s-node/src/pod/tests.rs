@@ -999,6 +999,35 @@ async fn runtime_errors_show_as_waiting_reasons() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pod_whose_status_the_runtime_does_not_tell_says_so() {
+    let cluster = Cluster::start();
+    cluster
+        .create_pod("web", json!({"containers": [{"name": "a"}]}))
+        .await;
+    cluster.wait_for("web", "ready", is_ready).await;
+    let fail = |kind, message: &str| {
+        for _ in 0..3 {
+            let error = RuntimeError::new(kind, message);
+            cluster.runtime.fail_next("ContainerStatus", error);
+        }
+    };
+    fail(ErrorKind::Unavailable, "no runtime");
+    cluster
+        .patch_pod("web", json!({"metadata": {"annotations": {"a": "1"}}}))
+        .await;
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(!cluster.has_event("FailedSync", "").await);
+
+    fail(ErrorKind::Other, "shim is stuck");
+    cluster
+        .patch_pod("web", json!({"metadata": {"annotations": {"a": "2"}}}))
+        .await;
+    cluster
+        .wait_for_event("FailedSync", "error determining status: shim is stuck")
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn deleted_pod_is_stopped_gracefully_and_removed() {
     let cluster = Cluster::start();
     cluster.runtime.set_exec(|_, _| ExecResult::exit(0));

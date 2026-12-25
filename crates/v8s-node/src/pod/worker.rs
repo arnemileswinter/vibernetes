@@ -21,7 +21,7 @@ use super::static_pods;
 use super::status::{self, Inputs, StartFailure, is_owned_condition};
 use super::sync::{ORPHAN_GRACE_SECONDS, SyncError, Syncer};
 use crate::api;
-use crate::cri::Runtime;
+use crate::cri::{ErrorKind, Runtime};
 use crate::events::{WARNING, pod_reference};
 use crate::metrics::Startup;
 use crate::node::Alerts;
@@ -42,6 +42,29 @@ pub(crate) struct Shared<R> {
     pub runtime_name: String,
     /// What the kubelet API is shown of the pods.
     pub view: Arc<PodView>,
+}
+
+impl<R: Runtime> Shared<R> {
+    /// What the runtime holds of the pod. `None` when it does not say: then the pod can
+    /// only be looked at again later.
+    async fn fetch(&self, pod: &Pod) -> Option<RuntimePod> {
+        let syncer = &self.syncer;
+        match runtime_pod::fetch(&*syncer.runtime, uid(pod)).await {
+            Ok(runtime) => Some(runtime),
+            Err(error) => {
+                // A runtime that is gone is a matter of the node, not of each of its pods.
+                if error.kind != ErrorKind::Unavailable {
+                    syncer.events.record(
+                        &pod_reference(pod, None),
+                        WARNING,
+                        "FailedSync",
+                        format!("error determining status: {error}"),
+                    );
+                }
+                None
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -257,7 +280,7 @@ impl<R: Runtime> Worker<R> {
         // The pod runs with what it is granted, whatever it asks for meanwhile.
         let pod = &syncer.allocations.allocated_pod(update.pod());
         let pod_uid = uid(pod);
-        let Ok(mut runtime) = runtime_pod::fetch(&*syncer.runtime, pod_uid).await else {
+        let Some(mut runtime) = shared.fetch(pod).await else {
             return Next::Wait(RETRY);
         };
         shared.view.observe(pod, &runtime);
@@ -274,9 +297,9 @@ impl<R: Runtime> Worker<R> {
                     tracing::warn!(pod = %describe(pod), %error, "stopping removed pod failed");
                     return Next::Wait(RETRY);
                 }
-                match runtime_pod::fetch(&*syncer.runtime, pod_uid).await {
-                    Ok(fetched) => runtime = fetched,
-                    Err(_) => return Next::Wait(RETRY),
+                match shared.fetch(pod).await {
+                    Some(fetched) => runtime = fetched,
+                    None => return Next::Wait(RETRY),
                 }
             }
             if let Err(error) = syncer.dra.unprepare(pod).await {
@@ -434,9 +457,9 @@ impl<R: Runtime> Worker<R> {
             }
         }
 
-        match runtime_pod::fetch(&*syncer.runtime, pod_uid).await {
-            Ok(fetched) => runtime = fetched,
-            Err(_) => return Next::Wait(RETRY),
+        match shared.fetch(pod).await {
+            Some(fetched) => runtime = fetched,
+            None => return Next::Wait(RETRY),
         }
         shared.view.observe(pod, &runtime);
         match self.phase {

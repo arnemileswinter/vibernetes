@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, waitpid};
+use rustix::process::{Pid, Signal, WaitOptions, kill_process, kill_process_group, wait};
 use tokio::runtime::Runtime;
 use tracing::warn;
 
@@ -28,7 +28,7 @@ fn end() {
     let deadline = Instant::now() + LIMIT;
     loop {
         // Reaps what has ended; an error says that there are no children left.
-        while let Ok(Some(_)) = waitpid(None, WaitOptions::NOHANG) {}
+        while let Ok(Some(_)) = wait(WaitOptions::NOHANG) {}
         let left = running();
         if left.is_empty() {
             return;

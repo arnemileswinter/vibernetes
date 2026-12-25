@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::time::Time;
 
 const GROUP: &str = "config.k8s.io";
+const API_VERSION: &str = "config.k8s.io/v1beta1";
 const NOTICE: &str = "Warning: This endpoint is not meant to be machine parseable, has no formatting compatibility guarantees and is for debugging purposes only.";
 /// What the field for the Go version holds: there is none.
 const GO_VERSION: &str = "none: built with Rust";
@@ -32,8 +33,6 @@ pub struct Page {
     pub code: u16,
     pub content_type: &'static str,
     pub body: String,
-    /// What the client is to be warned of.
-    pub warning: Option<String>,
 }
 
 impl Page {
@@ -42,7 +41,6 @@ impl Page {
             code: 200,
             content_type: TEXT,
             body,
-            warning: None,
         }
     }
 
@@ -55,15 +53,9 @@ impl Page {
         }
     }
 
-    fn object(version: &str, page: &str, body: &Value) -> Self {
-        let warning = (version == "v1alpha1").then(|| {
-            format!(
-                "This version of the {page} endpoint is deprecated. Please use a newer version."
-            )
-        });
+    fn object(body: &Value) -> Self {
         Self {
             content_type: JSON,
-            warning,
             ..Self::text(body.to_string())
         }
     }
@@ -72,8 +64,7 @@ impl Page {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shape {
     Text,
-    /// An object of this version of the group.
-    Object(&'static str),
+    Object,
 }
 
 /// What the `Accept` header asks for of a page whose objects are of `kind`; `None`
@@ -96,12 +87,8 @@ fn shape(accept: Option<&str>, kind: &str) -> Option<Shape> {
                         _ => {}
                     }
                 }
-                if group == Some(GROUP) && object == Some(kind) {
-                    match version {
-                        Some("v1beta1") => return Some(Shape::Object("v1beta1")),
-                        Some("v1alpha1") => return Some(Shape::Object("v1alpha1")),
-                        _ => {}
-                    }
+                if (group, version, object) == (Some(GROUP), Some("v1beta1"), Some(kind)) {
+                    return Some(Shape::Object);
                 }
             }
             _ => {}
@@ -153,21 +140,17 @@ impl Component {
                 up % 60,
                 self.paths.join(" "),
             )),
-            Shape::Object(version) => Page::object(
-                version,
-                "statusz",
-                &json!({
-                    "kind": "Statusz",
-                    "apiVersion": format!("{GROUP}/{version}"),
-                    "metadata": {"name": self.name},
-                    "startTime": Time::from_unix(start).to_string(),
-                    "uptimeSeconds": up,
-                    "goVersion": GO_VERSION,
-                    "binaryVersion": binary,
-                    "emulationVersion": emulation,
-                    "paths": self.paths,
-                }),
-            ),
+            Shape::Object => Page::object(&json!({
+                "kind": "Statusz",
+                "apiVersion": API_VERSION,
+                "metadata": {"name": self.name},
+                "startTime": Time::from_unix(start).to_string(),
+                "uptimeSeconds": up,
+                "goVersion": GO_VERSION,
+                "binaryVersion": binary,
+                "emulationVersion": emulation,
+                "paths": self.paths,
+            })),
         }
     }
 
@@ -188,16 +171,12 @@ impl Component {
                 }
                 Page::text(page)
             }
-            Shape::Object(version) => Page::object(
-                version,
-                "flagz",
-                &json!({
-                    "kind": "Flagz",
-                    "apiVersion": format!("{GROUP}/{version}"),
-                    "metadata": {"name": self.name},
-                    "flags": flags,
-                }),
-            ),
+            Shape::Object => Page::object(&json!({
+                "kind": "Flagz",
+                "apiVersion": API_VERSION,
+                "metadata": {"name": self.name},
+                "flags": flags,
+            })),
         }
     }
 }
@@ -216,14 +195,14 @@ mod tests {
                 Some("application/json;v=v1beta1;g=config.k8s.io;as=Statusz"),
                 "Statusz"
             ),
-            Some(Shape::Object("v1beta1"))
+            Some(Shape::Object)
         );
         assert_eq!(
             shape(
-                Some("application/yaml, application/json; as=Flagz; g=config.k8s.io; v=v1alpha1"),
+                Some("application/yaml, application/json; as=Flagz; g=config.k8s.io; v=v1beta1"),
                 "Flagz"
             ),
-            Some(Shape::Object("v1alpha1"))
+            Some(Shape::Object)
         );
         assert_eq!(shape(Some("application/json"), "Statusz"), None);
         assert_eq!(
@@ -243,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn an_old_version_is_served_with_a_warning() {
+    fn only_the_current_version_is_served() {
         let component = Component {
             name: "apiserver",
             version: "v1.38.0",
@@ -251,19 +230,17 @@ mod tests {
         };
         let flags = BTreeMap::from([("bind-address".to_owned(), "::".to_owned())]);
         let accept = "application/json;v=v1alpha1;g=config.k8s.io;as=Flagz";
+        assert_eq!(component.flagz(&flags, Some(accept)).code, 406);
+        let accept = "application/json;v=v1beta1;g=config.k8s.io;as=Flagz";
         let page = component.flagz(&flags, Some(accept));
         assert_eq!((page.code, page.content_type), (200, JSON));
-        assert!(
-            page.warning
-                .unwrap()
-                .contains("flagz endpoint is deprecated")
-        );
         let object: Value = serde_json::from_str(&page.body).unwrap();
+        assert_eq!(object["apiVersion"], "config.k8s.io/v1beta1");
         assert_eq!(object["flags"]["bind-address"], "::");
         assert_eq!(object["metadata"]["name"], "apiserver");
 
         let page = component.statusz(SystemTime::now(), Some("application/json"));
-        assert_eq!((page.code, page.warning), (406, None));
+        assert_eq!(page.code, 406);
         let page = component.statusz(SystemTime::now(), None);
         assert!(
             page.body

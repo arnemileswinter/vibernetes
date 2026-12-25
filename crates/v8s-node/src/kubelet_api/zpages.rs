@@ -1,7 +1,6 @@
 //! `/statusz` and `/flagz` of the node agent.
 
-use http::header::WARNING;
-use http::{HeaderValue, Response, StatusCode};
+use http::{Response, StatusCode};
 use v8s_api::zpages::{Component, Page};
 
 use super::server::{Body, respond};
@@ -33,10 +32,5 @@ const PATHS: [&str; 15] = [
 
 pub(super) fn answer(page: Page) -> Response<Body> {
     let code = StatusCode::from_u16(page.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut response = respond(code, page.content_type, page.body);
-    let warning = page.warning.map(|text| format!("299 - \"{text}\""));
-    if let Some(warning) = warning.and_then(|text| HeaderValue::from_str(&text).ok()) {
-        response.headers_mut().insert(WARNING, warning);
-    }
-    response
+    respond(code, page.content_type, page.body)
 }

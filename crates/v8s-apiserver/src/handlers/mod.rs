@@ -593,11 +593,7 @@ impl Api {
         let accept = parts.headers.get(ACCEPT).and_then(|v| v.to_str().ok());
         if let Some(page) = self.process.respond(path, accept) {
             let code = StatusCode::from_u16(page.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            let mut response = response(code, page.content_type, full(page.body));
-            if let Some(text) = page.warning.as_deref().and_then(warning) {
-                response.headers_mut().append(&WARNING, text);
-            }
-            return Ok(response);
+            return Ok(response(code, page.content_type, full(page.body)));
         }
         let mut details = query::values(query.unwrap_or_default(), "includeRequestDetails");
         let details = details.next().is_some_and(|value| !value.is_empty());

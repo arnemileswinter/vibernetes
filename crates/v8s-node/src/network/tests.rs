@@ -31,11 +31,18 @@ impl Nft for SharedNft {
     }
 }
 
-struct FixedSecret(Result<Vec<u8>, String>);
+struct FixedSecret(Result<MeshSecret, String>);
 
 impl PresharedSecret for FixedSecret {
-    fn read(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + '_>> {
+    fn read(&self) -> Pin<Box<dyn Future<Output = Result<MeshSecret, String>> + Send + '_>> {
         Box::pin(std::future::ready(self.0.clone()))
+    }
+}
+
+fn secret(current: u8, next: Option<(u8, i64)>) -> MeshSecret {
+    MeshSecret {
+        current: vec![current; 32],
+        next: next.map(|(byte, not_before)| (vec![byte; 32], not_before)),
     }
 }
 
@@ -68,6 +75,7 @@ fn fixture(name: &str, configure: impl FnOnce(&mut NetworkConfig)) -> Fixture {
     );
     config.cni_conf_dir = dir.join("cni/net.d");
     config.key_file = dir.join("network/wireguard.key");
+    config.udp_flows = None;
     configure(&mut config);
     let kernel = FakeKernel::default();
     kernel.state().underlay_mtu = 1500;
@@ -331,7 +339,7 @@ async fn a_bogus_node_gets_no_tunnel_and_does_not_break_the_others() {
 #[tokio::test]
 async fn preshared_keys_are_derived_per_pair_or_the_mesh_stays_down() {
     let f = fixture("psk", |config| {
-        config.preshared_secret = Some(Arc::new(FixedSecret(Ok(vec![5; 32]))));
+        config.preshared_secret = Some(Arc::new(FixedSecret(Ok(secret(5, None)))));
     });
     f.node("n1", Some("10.42.0.0/24"), None).await;
     f.node("n2", Some("10.42.1.0/24"), Some(2)).await;
@@ -351,6 +359,23 @@ async fn preshared_keys_are_derived_per_pair_or_the_mesh_stays_down() {
         let expected = PresharedKey::derive(&[5; 32], &f.keys.1, &peer_key(2)).unwrap();
         assert!(expected.matches(&key_of(2)));
         assert_ne!(key_of(2), key_of(3));
+    }
+
+    // A successor is used from its time on, and the switch is scheduled until then.
+    for (not_before, byte, scheduled) in [(i64::MAX, 5, true), (0, 6, false)] {
+        let rotating = fixture("psk-rotating", |config| {
+            config.preshared_secret =
+                Some(Arc::new(FixedSecret(Ok(secret(5, Some((6, not_before)))))));
+        });
+        rotating.node("n1", Some("10.42.0.0/24"), None).await;
+        rotating.node("n2", Some("10.42.1.0/24"), Some(2)).await;
+        assert!(rotating.sync().await);
+        let expected = PresharedKey::derive(&[byte; 32], &rotating.keys.1, &peer_key(2)).unwrap();
+        assert!(expected.matches(&rotating.kernel.state().device.peers[0].preshared_key));
+        assert_eq!(
+            rotating.network.status().rekey_at,
+            scheduled.then_some(not_before)
+        );
     }
 
     let down = fixture("psk-down", |config| {
@@ -459,4 +484,51 @@ async fn follows_the_nodes_of_the_cluster() {
     tokio::time::sleep(REPAIR_PERIOD).await;
     assert_eq!(f.kernel.state().routes.len(), 1);
     task.abort();
+}
+
+#[derive(Default)]
+struct RecordedFlows(Mutex<Vec<(u16, SocketAddr)>>);
+
+impl UdpFlows for RecordedFlows {
+    fn forget(&self, host_port: u16, target: SocketAddr) -> std::io::Result<()> {
+        self.0.lock().unwrap().push((host_port, target));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn udp_flows_of_host_ports_that_are_gone_are_ended() {
+    let flows = Arc::new(RecordedFlows::default());
+    let recorded = flows.clone();
+    let f = fixture("udp-flows", move |config| {
+        config.udp_flows = Some(recorded);
+    });
+    f.node("n1", Some("10.42.0.0/24"), None).await;
+    assert!(f.sync().await);
+    let ip: IpAddr = "10.42.0.5".parse().unwrap();
+    let port = |protocol, host_port| HostPort {
+        protocol,
+        host_ip: None,
+        host_port,
+        container_port: 53,
+    };
+    let both = vec![
+        port(Protocol::Udp, 5353),
+        port(Protocol::Tcp, 5353),
+        port(Protocol::Udp, 5354),
+    ];
+    f.network.set_host_ports("s1", &[ip], both).await.unwrap();
+    assert!(flows.0.lock().unwrap().is_empty());
+
+    let one = vec![port(Protocol::Udp, 5353), port(Protocol::Tcp, 5353)];
+    f.network.set_host_ports("s1", &[ip], one).await.unwrap();
+    let target = SocketAddr::new(ip, 53);
+    assert_eq!(*flows.0.lock().unwrap(), [(5354, target)]);
+
+    // A pass that changes nothing ends nothing.
+    assert!(f.sync().await);
+    assert_eq!(flows.0.lock().unwrap().len(), 1);
+
+    f.network.remove_host_ports("s1").await.unwrap();
+    assert_eq!(*flows.0.lock().unwrap(), [(5354, target), (5353, target)]);
 }

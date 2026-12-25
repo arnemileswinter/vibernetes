@@ -37,14 +37,14 @@ pub struct Cidr {
     prefix: u8,
 }
 
-fn bits(address: IpAddr) -> u128 {
+pub(crate) fn bits(address: IpAddr) -> u128 {
     match address {
         IpAddr::V4(v4) => u128::from(u32::from(v4)),
         IpAddr::V6(v6) => u128::from(v6),
     }
 }
 
-fn address(family: Family, bits: u128) -> IpAddr {
+pub(crate) fn address(family: Family, bits: u128) -> IpAddr {
     match family {
         #[expect(clippy::cast_possible_truncation, reason = "IPv4 values fit 32 bits")]
         Family::V4 => IpAddr::V4(Ipv4Addr::from(bits as u32)),
@@ -112,6 +112,18 @@ impl Cidr {
     #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {
         self.contains_range(other) || other.contains_range(self)
+    }
+
+    /// The first and the last address of the range, as numbers.
+    pub(crate) fn bounds(&self) -> (u128, u128) {
+        let first = bits(self.address);
+        let host = u32::from(self.family().bits() - self.prefix);
+        let span = if host >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << host) - 1
+        };
+        (first, first | span)
     }
 
     /// The first address after the network address: the gateway `host-local` hands to pods

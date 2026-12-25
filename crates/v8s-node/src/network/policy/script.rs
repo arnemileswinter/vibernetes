@@ -1,0 +1,306 @@
+//! The policy ruleset as transactions for `nft -f -`. Only numbers, addresses and fixed
+//! words are written: sets and chains are named by their position, never after anything
+//! from the API.
+
+use std::fmt::Write as _;
+use std::net::IpAddr;
+
+use super::super::cidr::Family;
+use super::ruleset::{
+    Allow, Chain, Change, Element, ISOLATED_EGRESS, ISOLATED_INGRESS, PeerMatch, PortMatch,
+    Ruleset, SetKind,
+};
+
+pub(crate) const TABLE: &str = "inet v8s-policy";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Ingress,
+    Egress,
+}
+
+impl Direction {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Ingress => "ingress",
+            Self::Egress => "egress",
+        }
+    }
+
+    /// Where the pod a policy applies to is in a packet, and where the other end is.
+    const fn fields(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Ingress => ("daddr", "saddr"),
+            Self::Egress => ("saddr", "daddr"),
+        }
+    }
+}
+
+const fn ip(family: Family) -> (&'static str, &'static str) {
+    match family {
+        Family::V4 => ("ip", "v4"),
+        Family::V6 => ("ip6", "v6"),
+    }
+}
+
+fn element(out: &mut String, element: &Element) {
+    let _ = match element {
+        Element::Address(address) => write!(out, "{address}"),
+        Element::Port(address, port) => write!(out, "{address} . {port}"),
+    };
+}
+
+fn family_of(element: &Element) -> Family {
+    match element {
+        Element::Address(address) | Element::Port(address, _) => Family::of(address),
+    }
+}
+
+/// `add element` or `delete element` lines, one per family that has elements.
+fn elements(out: &mut String, verb: &str, set: usize, families: &[Family], items: &[&Element]) {
+    for family in families {
+        let mut items = items
+            .iter()
+            .filter(|item| family_of(item) == *family)
+            .peekable();
+        if items.peek().is_none() {
+            continue;
+        }
+        let _ = write!(
+            out,
+            "{verb} element {TABLE} set-{set}-{} {{ ",
+            ip(*family).1
+        );
+        for (i, item) in items.enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            element(out, item);
+        }
+        out.push_str(" }\n");
+    }
+}
+
+fn range<T: std::fmt::Display + PartialEq>(out: &mut String, first: &T, last: &T) {
+    let _ = if first == last {
+        write!(out, "{first}")
+    } else {
+        write!(out, "{first}-{last}")
+    };
+}
+
+impl Ruleset {
+    /// The rules of one allow: one per family when addresses are compared, else one.
+    fn allow(&self, out: &mut String, chain: &str, direction: Direction, allow: &Allow) {
+        let families = &self.structure.families;
+        let (_, other) = direction.fields();
+        let addressed = !matches!(
+            (&allow.peer, &allow.ports),
+            (PeerMatch::Any, PortMatch::Any | PortMatch::Numbered(..))
+        );
+        let passes: &[Option<Family>] = if addressed {
+            &[Some(Family::V4), Some(Family::V6)]
+        } else {
+            &[None]
+        };
+        for family in passes {
+            if family.is_some_and(|family| !families.contains(&family)) {
+                continue;
+            }
+            let (ip, suffix) = ip(family.unwrap_or(Family::V4));
+            let mut rule = format!("add rule {TABLE} {chain}");
+            match &allow.peer {
+                PeerMatch::Any => {}
+                PeerMatch::Set(set) => {
+                    let _ = write!(rule, " {ip} {other} @set-{set}-{suffix}");
+                }
+                PeerMatch::Ranges(ranges) => {
+                    let mut ranges = ranges
+                        .iter()
+                        .filter(|(first, _)| Some(Family::of(first)) == *family)
+                        .peekable();
+                    if ranges.peek().is_none() {
+                        continue;
+                    }
+                    let _ = write!(rule, " {ip} {other} {{ ");
+                    for (i, (first, last)) in ranges.enumerate() {
+                        if i > 0 {
+                            rule.push_str(", ");
+                        }
+                        range::<IpAddr>(&mut rule, first, last);
+                    }
+                    rule.push_str(" }");
+                }
+            }
+            match &allow.ports {
+                PortMatch::Any => {}
+                PortMatch::Numbered(protocol, ranges) => {
+                    let _ = write!(rule, " meta l4proto {}", protocol.nft());
+                    if ranges != &[(0, u16::MAX)] {
+                        rule.push_str(" th dport { ");
+                        for (i, (first, last)) in ranges.iter().enumerate() {
+                            if i > 0 {
+                                rule.push_str(", ");
+                            }
+                            range(&mut rule, first, last);
+                        }
+                        rule.push_str(" }");
+                    }
+                }
+                PortMatch::Named(set) => {
+                    // A set that is not one of ports cannot be matched: no rule.
+                    let Some(SetKind::Ports(protocol)) = self.structure.sets.get(*set) else {
+                        continue;
+                    };
+                    let _ = write!(
+                        rule,
+                        " meta l4proto {} {ip} daddr . th dport @set-{set}-{suffix}",
+                        protocol.nft()
+                    );
+                }
+            }
+            rule.push_str(" accept\n");
+            out.push_str(&rule);
+        }
+    }
+
+    fn chains(&self, out: &mut String, direction: Direction, chains: &[Chain]) {
+        let families = &self.structure.families;
+        let name = direction.name();
+        for (n, chain) in chains.iter().enumerate() {
+            let _ = writeln!(out, "add chain {TABLE} {name}-{n}");
+            for item in &chain.allows {
+                self.allow(out, &format!("{name}-{n}"), direction, item);
+            }
+        }
+        let (subject, _) = direction.fields();
+        let _ = writeln!(out, "add chain {TABLE} {name}");
+        for (n, chain) in chains.iter().enumerate() {
+            for family in families {
+                let (ip, suffix) = ip(*family);
+                let _ = writeln!(
+                    out,
+                    "add rule {TABLE} {name} {ip} {subject} @set-{}-{suffix} jump {name}-{n}",
+                    chain.subjects
+                );
+            }
+        }
+        let _ = writeln!(out, "add rule {TABLE} {name} drop");
+    }
+
+    /// The transaction that replaces whatever the table held with this ruleset.
+    pub(crate) fn script(&self) -> String {
+        let families = &self.structure.families;
+        let mut out = String::new();
+        // A table can only be deleted when it exists, and only a new one is empty.
+        let _ = writeln!(
+            out,
+            "add table {TABLE}\ndelete table {TABLE}\nadd table {TABLE}"
+        );
+        for (set, kind) in self.structure.sets.iter().enumerate() {
+            for family in families {
+                let address = match family {
+                    Family::V4 => "ipv4_addr",
+                    Family::V6 => "ipv6_addr",
+                };
+                let kind = match kind {
+                    SetKind::Addresses => "",
+                    SetKind::Ports(_) => " . inet_service",
+                };
+                let _ = writeln!(
+                    out,
+                    "add set {TABLE} set-{set}-{} {{ type {address}{kind}; }}",
+                    ip(*family).1
+                );
+            }
+        }
+        for (set, items) in self.elements.iter().enumerate() {
+            elements(
+                &mut out,
+                "add",
+                set,
+                families,
+                &items.iter().collect::<Vec<_>>(),
+            );
+        }
+        self.chains(&mut out, Direction::Ingress, &self.structure.ingress);
+        self.chains(&mut out, Direction::Egress, &self.structure.egress);
+        // A packet between two pods of this node passes both forward chains: accepting it
+        // in one leaves the other to judge it.
+        for (chain, hook, priority, direction, isolated) in [
+            (
+                "forward-egress",
+                "forward",
+                0,
+                Direction::Egress,
+                ISOLATED_EGRESS,
+            ),
+            (
+                "forward-ingress",
+                "forward",
+                1,
+                Direction::Ingress,
+                ISOLATED_INGRESS,
+            ),
+            (
+                "input-egress",
+                "input",
+                0,
+                Direction::Egress,
+                ISOLATED_EGRESS,
+            ),
+        ] {
+            let _ = writeln!(
+                out,
+                "add chain {TABLE} {chain} {{ type filter hook {hook} priority {priority}; policy accept; }}"
+            );
+            let _ = writeln!(
+                out,
+                "add rule {TABLE} {chain} ct state established,related accept"
+            );
+            if hook == "input" && families.contains(&Family::V6) {
+                // A pod finds its gateway, the node, by neighbour discovery.
+                let _ = writeln!(
+                    out,
+                    "add rule {TABLE} {chain} icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit }} accept"
+                );
+            }
+            let (subject, _) = direction.fields();
+            for family in families {
+                let (ip, suffix) = ip(*family);
+                let _ = writeln!(
+                    out,
+                    "add rule {TABLE} {chain} {ip} {subject} @set-{isolated}-{suffix} goto {}",
+                    direction.name()
+                );
+            }
+        }
+        out
+    }
+
+    /// The transaction for a change of elements; `None` when the change is not one.
+    pub(crate) fn update_script(&self, change: &Change) -> Option<String> {
+        let Change::Elements(changes) = change else {
+            return None;
+        };
+        let families = &self.structure.families;
+        let mut out = String::new();
+        for (set, removed, added) in changes {
+            elements(
+                &mut out,
+                "delete",
+                *set,
+                families,
+                &removed.iter().collect::<Vec<_>>(),
+            );
+            elements(
+                &mut out,
+                "add",
+                *set,
+                families,
+                &added.iter().collect::<Vec<_>>(),
+            );
+        }
+        Some(out)
+    }
+}

@@ -1,4 +1,6 @@
-use std::net::IpAddr;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
 
 use k8s_openapi::api::core::v1::PodSpec;
 
@@ -75,6 +77,46 @@ impl HostPort {
 pub(crate) struct SandboxPorts {
     pub pod_ips: Vec<IpAddr>,
     pub ports: Vec<HostPort>,
+}
+
+/// The connection tracking table, as far as host ports need it. A UDP flow has no end:
+/// while its client keeps sending, its entry keeps translating to the pod it was made
+/// for, whatever the rules say by then.
+pub trait UdpFlows: Send + Sync {
+    /// Deletes every tracked UDP flow that was sent to `host_port` of this node and is
+    /// translated to `target`.
+    ///
+    /// # Errors
+    /// When the table cannot be read or a flow cannot be deleted.
+    fn forget(&self, host_port: u16, target: SocketAddr) -> io::Result<()>;
+}
+
+/// The kernel's table, through the one conntrack codec in the tree.
+impl UdpFlows for v8s_proxy::UdpFlows {
+    fn forget(&self, host_port: u16, target: SocketAddr) -> io::Result<()> {
+        self.forget_translated(host_port, target).map(drop)
+    }
+}
+
+/// Every UDP host port with each pod address it leads to.
+pub(crate) fn udp_targets(
+    host_ports: &BTreeMap<String, SandboxPorts>,
+) -> BTreeSet<(u16, SocketAddr)> {
+    host_ports
+        .values()
+        .flat_map(|sandbox| {
+            sandbox
+                .ports
+                .iter()
+                .filter(|port| port.protocol == Protocol::Udp)
+                .flat_map(|port| {
+                    sandbox
+                        .pod_ips
+                        .iter()
+                        .map(|ip| (port.host_port, SocketAddr::new(*ip, port.container_port)))
+                })
+        })
+        .collect()
 }
 
 #[cfg(test)]

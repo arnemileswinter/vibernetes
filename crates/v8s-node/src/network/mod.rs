@@ -1,12 +1,12 @@
 //! The pod network of this node: the CNI configuration the runtime gives pods their
-//! interfaces from, the WireGuard mesh that carries pod traffic between nodes, and the
-//! agent's nftables table with masquerading and host ports.
+//! interfaces from, the WireGuard mesh that carries pod traffic between nodes, the agent's
+//! nftables table with masquerading and host ports, and NetworkPolicy enforcement.
 //!
 //! [`PodNetwork`] is the whole surface. [`PodNetwork::run`] keeps the node's kernel in line
 //! with the Node objects of the cluster; the rest of the agent asks it whether pods can be
 //! networked ([`PodNetwork::not_ready`]), which ranges its pods live in
-//! ([`PodNetwork::pod_cidrs`]) and has it forward host ports
-//! ([`PodNetwork::set_host_ports`], [`PodNetwork::remove_host_ports`]).
+//! ([`PodNetwork::pod_cidrs`]) and tells it of every sandbox before anything runs in it
+//! ([`PodNetwork::admit_sandbox`], [`PodNetwork::release_sandbox`]).
 
 mod cidr;
 mod conflist;
@@ -17,6 +17,7 @@ mod mtu;
 mod netlink;
 mod nft;
 mod peers;
+mod policy;
 mod secret;
 #[cfg(test)]
 mod tests;
@@ -24,11 +25,11 @@ mod tests;
 mod vm;
 mod wireguard;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use k8s_openapi::api::core::v1::Pod;
 use v8s_api::client::{
@@ -40,11 +41,12 @@ use v8s_crypto::wireguard::{PresharedKey, PrivateKey, PublicKey};
 pub use self::cidr::{Cidr, Family, ParseCidrError};
 use self::conflist::Conflist;
 use self::hostport::SandboxPorts;
-pub use self::hostport::{HostPort, Protocol};
+pub use self::hostport::{HostPort, Protocol, UdpFlows};
 use self::mesh::{Desired, Kernel, LinuxKernel};
 use self::nft::{Nft, NftCommand, Ruleset};
 use self::peers::{ENDPOINT_ANNOTATION, NodeInfo, Own, PUBLIC_KEY_ANNOTATION};
-pub use self::secret::{ApiSecret, PresharedSecret};
+use self::policy::Policies;
+pub use self::secret::{ApiSecret, MeshSecret, PresharedSecret};
 use self::wireguard::PeerConfig;
 use crate::api::{NODES, PODS};
 use crate::cri::{self, Runtime, v1};
@@ -53,6 +55,14 @@ use crate::cri::{self, Runtime, v1};
 const REPAIR_PERIOD: Duration = Duration::from_secs(30);
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 const SANDBOX_READY: i32 = 0;
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
+}
 
 /// What the pod network is told about its node and cluster.
 #[derive(Clone)]
@@ -75,6 +85,10 @@ pub struct NetworkConfig {
     pub mtu: Option<u32>,
     /// Hardens the tunnels with a preshared key per pair of nodes when set.
     pub preshared_secret: Option<Arc<dyn PresharedSecret>>,
+    /// Ends the tracked UDP flows of host ports that are no longer forwarded: the
+    /// kernel's unless replaced. Without it such a flow lasts for as long as its client
+    /// keeps sending.
+    pub udp_flows: Option<Arc<dyn UdpFlows>>,
 }
 
 impl NetworkConfig {
@@ -91,6 +105,7 @@ impl NetworkConfig {
             persistent_keepalive_seconds: 0,
             mtu: None,
             preshared_secret: None,
+            udp_flows: Some(Arc::new(v8s_proxy::UdpFlows)),
         }
     }
 }
@@ -132,6 +147,8 @@ pub enum NetworkError {
     #[error("loading the nftables table: {0}")]
     Nft(std::io::Error),
     #[error("{0}")]
+    Policy(String),
+    #[error("{0}")]
     PresharedSecret(String),
     #[error("{0}")]
     Mesh(String),
@@ -141,6 +158,8 @@ struct Status {
     not_ready: Option<String>,
     pod_cidrs: Vec<Cidr>,
     peers: Vec<PeerStatus>,
+    /// The Unix time at which the mesh secret's successor takes over.
+    rekey_at: Option<i64>,
 }
 
 /// The agent's nftables table as last loaded, and what goes into it.
@@ -151,6 +170,8 @@ struct Dataplane {
     /// the last agent are accounted for, the host port rules in the kernel stay as found.
     host_ports_complete: bool,
     loaded: Option<String>,
+    /// The UDP host ports in the kernel, each with the pod address it leads to.
+    loaded_udp: BTreeSet<(u16, SocketAddr)>,
 }
 
 /// See the [module documentation](self).
@@ -160,6 +181,7 @@ pub struct PodNetwork {
     kernel: Mutex<Box<dyn Kernel>>,
     status: Mutex<Status>,
     dataplane: tokio::sync::Mutex<Dataplane>,
+    policies: Policies,
 }
 
 impl PodNetwork {
@@ -174,7 +196,9 @@ impl PodNetwork {
     }
 
     fn with(config: NetworkConfig, kernel: Box<dyn Kernel>, nft: Box<dyn Nft>) -> Self {
+        let families = config.cluster_cidrs.iter().map(Cidr::family).collect();
         Self {
+            policies: Policies::new(&config.node_name, families),
             config,
             nft,
             kernel: Mutex::new(kernel),
@@ -182,12 +206,14 @@ impl PodNetwork {
                 not_ready: Some("the pod network is not configured yet".to_owned()),
                 pod_cidrs: Vec::new(),
                 peers: Vec::new(),
+                rekey_at: None,
             }),
             dataplane: tokio::sync::Mutex::new(Dataplane {
                 pod_cidrs: Vec::new(),
                 host_ports: BTreeMap::new(),
                 host_ports_complete: false,
                 loaded: None,
+                loaded_udp: BTreeSet::new(),
             }),
         }
     }
@@ -215,13 +241,40 @@ impl PodNetwork {
         self.status().peers.clone()
     }
 
-    /// Forwards the host ports of a sandbox to it, replacing what was forwarded to that
-    /// sandbox before. Call it for every sandbox that has an address, whether or not it
-    /// has host ports.
+    /// Takes a new sandbox into the pod network: puts the pod under the cluster's network
+    /// policies and forwards its host ports. Call it for every sandbox once it has its
+    /// addresses and before anything is started in it; a pod whose containers ran before
+    /// this returned was not under its policies for that time.
     ///
     /// # Errors
-    /// When the kernel refuses the rules; nothing changed then.
-    pub async fn set_host_ports(
+    /// When the policies are not known or the kernel refuses; the sandbox must not be used.
+    pub async fn admit_sandbox(
+        &self,
+        sandbox_id: &str,
+        pod: &Pod,
+        pod_ips: &[IpAddr],
+    ) -> Result<(), NetworkError> {
+        self.policies
+            .announce(&*self.nft, sandbox_id, pod, pod_ips)
+            .await
+            .map_err(|error| NetworkError::Policy(error.to_string()))?;
+        let ports = pod.spec.as_ref().map(HostPort::of_pod).unwrap_or_default();
+        self.set_host_ports(sandbox_id, pod_ips, ports).await
+    }
+
+    /// Forgets a sandbox that is going away.
+    ///
+    /// # Errors
+    /// When the kernel refuses the change; the sandbox is forgotten regardless and leaves
+    /// the kernel with the next change.
+    pub async fn release_sandbox(&self, sandbox_id: &str) -> Result<(), NetworkError> {
+        self.policies.withdraw(sandbox_id).await;
+        self.remove_host_ports(sandbox_id).await
+    }
+
+    /// Forwards the host ports of a sandbox to it, replacing what was forwarded to that
+    /// sandbox before.
+    async fn set_host_ports(
         &self,
         sandbox_id: &str,
         pod_ips: &[IpAddr],
@@ -247,12 +300,7 @@ impl PodNetwork {
         result
     }
 
-    /// Stops forwarding to a sandbox that is going away.
-    ///
-    /// # Errors
-    /// When the kernel refuses the change; the sandbox's ports are forgotten regardless and
-    /// leave the kernel with the next change.
-    pub async fn remove_host_ports(&self, sandbox_id: &str) -> Result<(), NetworkError> {
+    async fn remove_host_ports(&self, sandbox_id: &str) -> Result<(), NetworkError> {
         let mut dataplane = self.dataplane.lock().await;
         if dataplane.host_ports.remove(sandbox_id).is_none() {
             return Ok(());
@@ -289,6 +337,17 @@ impl PodNetwork {
         }
         self.nft.apply(&script).await.map_err(NetworkError::Nft)?;
         dataplane.loaded = Some(script);
+        if dataplane.host_ports_complete {
+            let forwarded = hostport::udp_targets(&dataplane.host_ports);
+            if let Some(flows) = &self.config.udp_flows {
+                for (host_port, target) in dataplane.loaded_udp.difference(&forwarded) {
+                    if let Err(error) = flows.forget(*host_port, *target) {
+                        tracing::warn!(host_port, %target, %error, "stale UDP flows not removed");
+                    }
+                }
+            }
+            dataplane.loaded_udp = forwarded;
+        }
         Ok(())
     }
 
@@ -472,6 +531,13 @@ impl PodNetwork {
             Some(source) => Some(source.read().await.map_err(NetworkError::PresharedSecret)?),
             None => None,
         };
+        let (secret, rekey_at) = match &secret {
+            Some(secret) => {
+                let (bytes, rekey_at) = secret.at(unix_now());
+                (Some(bytes), rekey_at)
+            }
+            None => (None, None),
+        };
         let set = peers::compute(
             &Own {
                 name: &self.config.node_name,
@@ -486,7 +552,7 @@ impl PodNetwork {
         }
         let mut wanted = Vec::with_capacity(set.peers.len());
         for peer in &set.peers {
-            let preshared_key = match &secret {
+            let preshared_key = match secret {
                 Some(secret) => Some(
                     PresharedKey::derive(secret, public_key, &peer.public_key)
                         .map_err(|error| NetworkError::PresharedSecret(error.to_string()))?,
@@ -534,6 +600,7 @@ impl PodNetwork {
         let mut status = self.status();
         status.pod_cidrs = pod_cidrs;
         status.peers = peers;
+        status.rekey_at = rekey_at;
         Ok(())
     }
 
@@ -568,10 +635,17 @@ impl PodNetwork {
         Ok((private, public))
     }
 
-    /// Builds the pod network and keeps it in line with the cluster's nodes until the
-    /// returned future is dropped. What it built stays in the kernel and serves the pods
-    /// that keep running.
+    /// Builds the pod network and keeps it in line with the cluster until the returned
+    /// future is dropped. What it built stays in the kernel and serves the pods that keep
+    /// running.
     pub async fn run<R: Runtime>(&self, client: Arc<dyn Client>, runtime: Arc<R>) {
+        tokio::join!(
+            self.policies.run(client.clone(), &*self.nft),
+            self.follow_nodes(client, runtime),
+        );
+    }
+
+    async fn follow_nodes<R: Runtime>(&self, client: Arc<dyn Client>, runtime: Arc<R>) {
         let keys = loop {
             match self.keys() {
                 Ok(keys) => break keys,
@@ -598,6 +672,16 @@ impl PodNetwork {
                     tokio::time::sleep(RETRY_AFTER).await;
                 } else {
                     std::future::pending::<()>().await;
+                }
+            };
+            let rekey_at = self.status().rekey_at;
+            let rekey = async {
+                match rekey_at {
+                    Some(at) => {
+                        let wait = u64::try_from(at - unix_now()).unwrap_or(0);
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                    }
+                    None => std::future::pending::<()>().await,
                 }
             };
             let changed = tokio::select! {
@@ -631,6 +715,7 @@ impl PodNetwork {
                 },
                 _ = repair.tick() => listed,
                 () = retry => true,
+                () = rekey => true,
             };
             if changed {
                 ready = self.sync(&*client, &*runtime, &keys, &nodes).await;

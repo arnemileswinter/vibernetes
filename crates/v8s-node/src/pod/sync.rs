@@ -32,7 +32,7 @@ use crate::api::RUNTIME_CLASSES;
 use crate::cri::{Runtime, RuntimeError, v1};
 use crate::dra::Dra;
 use crate::events::{EventRecorder, NORMAL, WARNING, pod_reference};
-use crate::network::{HostPort, PodNetwork};
+use crate::network::{NetworkError, PodNetwork};
 use crate::node::{Allocatable, RuntimeHealth};
 use crate::volume::csi::Sha256;
 use crate::volume::{PodVolumes, VolumeManager};
@@ -461,7 +461,7 @@ impl<R: Runtime> Syncer<R> {
 
     async fn remove_host_ports(&self, sandbox_id: &str) {
         if let Some(network) = &self.pod_network
-            && let Err(error) = network.remove_host_ports(sandbox_id).await
+            && let Err(error) = network.release_sandbox(sandbox_id).await
         {
             tracing::warn!(%error, sandbox = sandbox_id, "host ports still forwarded");
         }
@@ -651,17 +651,33 @@ impl<R: Runtime> Syncer<R> {
             pod_ips.push(network.ip);
             pod_ips.extend(network.additional_ips.into_iter().map(|ip| ip.ip));
         }
-        if let (Some(network), Some(spec)) = (&self.pod_network, &pod.spec) {
+        if let Some(network) = &self.pod_network {
             let ips: Vec<IpAddr> = pod_ips.iter().filter_map(|ip| ip.parse().ok()).collect();
-            let ports = HostPort::of_pod(spec);
-            if let Err(error) = network.set_host_ports(&id, &ips, ports).await {
-                let message = format!("Failed to forward host ports: {error}");
-                self.events.record(
-                    &pod_reference(pod, None),
-                    WARNING,
-                    "FailedHostPorts",
-                    &*message,
-                );
+            match network.admit_sandbox(&id, pod, &ips).await {
+                Ok(()) => {}
+                Err(error @ NetworkError::Policy(_)) => {
+                    // Nothing may run in a sandbox that is not under its network policies.
+                    let message = format!("Failed to apply network policies: {error}");
+                    self.events.record(
+                        &pod_reference(pod, None),
+                        WARNING,
+                        "FailedNetworkPolicy",
+                        &*message,
+                    );
+                    if let Err(error) = self.runtime.stop_pod_sandbox(&id).await {
+                        tracing::warn!(sandbox = %id, error = %error.message, "sandbox not stopped");
+                    }
+                    return Err(SyncError(message));
+                }
+                Err(error) => {
+                    let message = format!("Failed to forward host ports: {error}");
+                    self.events.record(
+                        &pod_reference(pod, None),
+                        WARNING,
+                        "FailedHostPorts",
+                        &*message,
+                    );
+                }
             }
         }
         Ok(Sandbox {

@@ -11,15 +11,43 @@ use crate::api::SECRETS;
 /// Shorter secrets are refused: the preshared keys are only as strong as this.
 const MIN_SECRET_LEN: usize = 32;
 
-/// Where the cluster-wide secret comes from that every pair of nodes derives its WireGuard
-/// preshared key from. Whoever can read it can undo the protection the preshared keys add,
-/// and nothing else.
-pub trait PresharedSecret: Send + Sync {
-    /// The secret, or why it cannot be had now. The mesh stays down until it can.
-    fn read(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + '_>>;
+/// The cluster-wide secret every pair of nodes derives its WireGuard preshared key from,
+/// and the one that replaces it.
+///
+/// A tunnel needs the same key at both ends, so the nodes change keys at one agreed time:
+/// the successor is published well before `not_before`, every node has read it by then,
+/// and each switches when its own clock reaches that time. A tunnel in use keeps its
+/// session across the switch; one that opens while two clocks disagree waits out the
+/// difference.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MeshSecret {
+    pub current: Vec<u8>,
+    /// The successor and the Unix time from which it is the one to use.
+    pub next: Option<(Vec<u8>, i64)>,
 }
 
-/// The secret as one key of a Secret object, read over the API.
+impl MeshSecret {
+    /// The secret to use at `now`, and when to ask again because the answer changes.
+    #[must_use]
+    pub fn at(&self, now: i64) -> (&[u8], Option<i64>) {
+        match &self.next {
+            Some((next, not_before)) if now >= *not_before => (next, None),
+            Some((_, not_before)) => (&self.current, Some(*not_before)),
+            None => (&self.current, None),
+        }
+    }
+}
+
+/// Where the mesh secret comes from. Whoever can read it can undo the protection the
+/// preshared keys add, and nothing else.
+pub trait PresharedSecret: Send + Sync {
+    /// The secret, or why it cannot be had now. The mesh stays down until it can.
+    fn read(&self) -> Pin<Box<dyn Future<Output = Result<MeshSecret, String>> + Send + '_>>;
+}
+
+/// The secret as keys of a Secret object, read over the API: `<key>` holds the secret, and
+/// during a change `<key>-next` its successor and `<key>-next-not-before` the Unix time,
+/// in decimal seconds, of the switch.
 pub struct ApiSecret {
     client: Arc<dyn Client>,
     target: ResourceRef,
@@ -38,7 +66,7 @@ impl ApiSecret {
 }
 
 impl PresharedSecret for ApiSecret {
-    fn read(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + '_>> {
+    fn read(&self) -> Pin<Box<dyn Future<Output = Result<MeshSecret, String>> + Send + '_>> {
         Box::pin(async move {
             let object = self
                 .client
@@ -48,17 +76,29 @@ impl PresharedSecret for ApiSecret {
             let secret: Secret = object
                 .decode()
                 .map_err(|_| "the mesh secret is not a Secret".to_owned())?;
-            let value = secret
-                .data
-                .and_then(|mut data| data.remove(&self.key))
-                .ok_or_else(|| format!("the mesh secret has no key {:?}", self.key))?
-                .0;
-            if value.len() < MIN_SECRET_LEN {
-                return Err(format!(
-                    "the mesh secret is shorter than {MIN_SECRET_LEN} bytes"
-                ));
-            }
-            Ok(value)
+            let mut data = secret.data.unwrap_or_default();
+            let mut value = |key: &str| data.remove(key).map(|value| value.0);
+            let long_enough = |value: Vec<u8>| {
+                if value.len() < MIN_SECRET_LEN {
+                    return Err(format!(
+                        "the mesh secret is shorter than {MIN_SECRET_LEN} bytes"
+                    ));
+                }
+                Ok(value)
+            };
+            let current = value(&self.key)
+                .ok_or_else(|| format!("the mesh secret has no key {:?}", self.key))
+                .and_then(long_enough)?;
+            let next = match value(&format!("{}-next", self.key)) {
+                Some(next) => {
+                    let not_before = value(&format!("{}-next-not-before", self.key))
+                        .and_then(|text| String::from_utf8(text).ok()?.trim().parse().ok())
+                        .ok_or("the mesh secret's successor has no time to start at")?;
+                    Some((long_enough(next)?, not_before))
+                }
+                None => None,
+            };
+            Ok(MeshSecret { current, next })
         })
     }
 }
@@ -75,6 +115,12 @@ mod tests {
     use super::*;
 
     async fn secret_with(key: &str, value: &[u8]) -> Result<Vec<u8>, String> {
+        secret_of(&[(key, value)])
+            .await
+            .map(|secret| secret.current)
+    }
+
+    async fn secret_of(entries: &[(&str, &[u8])]) -> Result<MeshSecret, String> {
         let client = Arc::new(FakeClient::new());
         let secret = Secret {
             metadata: ObjectMeta {
@@ -82,7 +128,12 @@ mod tests {
                 namespace: Some("kube-system".to_owned()),
                 ..ObjectMeta::default()
             },
-            data: Some([(key.to_owned(), ByteString(value.to_vec()))].into()),
+            data: Some(
+                entries
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), ByteString(value.to_vec())))
+                    .collect(),
+            ),
             ..Secret::default()
         };
         client
@@ -117,6 +168,38 @@ mod tests {
         let missing = ApiSecret::new(client, "kube-system", "mesh", "psk")
             .read()
             .await;
-        assert!(missing.unwrap_err().starts_with("reading the mesh secret"));
+        assert!(
+            missing
+                .err()
+                .unwrap()
+                .starts_with("reading the mesh secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successor_takes_over_at_its_time() {
+        let entries: [(&str, &[u8]); 3] = [
+            ("psk", &[7; 32]),
+            ("psk-next", &[8; 32]),
+            ("psk-next-not-before", b"1000\n"),
+        ];
+        let secret = secret_of(&entries).await.unwrap();
+        assert_eq!(secret.at(999), (&[7u8; 32][..], Some(1000)));
+        assert_eq!(secret.at(1000), (&[8u8; 32][..], None));
+        let alone = secret_of(&entries[..1]).await.unwrap();
+        assert_eq!(alone.at(5000), (&[7u8; 32][..], None));
+
+        assert!(
+            secret_of(&entries[..2])
+                .await
+                .err()
+                .unwrap()
+                .contains("no time")
+        );
+        let short: [(&str, &[u8]); 3] = [entries[0], ("psk-next", &[8; 31]), entries[2]];
+        assert!(secret_of(&short).await.err().unwrap().contains("shorter"));
+        let unreadable: [(&str, &[u8]); 3] =
+            [entries[0], entries[1], ("psk-next-not-before", b"soon")];
+        assert!(secret_of(&unreadable).await.is_err());
     }
 }

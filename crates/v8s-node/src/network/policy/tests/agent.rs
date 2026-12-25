@@ -1,0 +1,394 @@
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use bytes::Bytes;
+use k8s_openapi::api::core::v1::Pod;
+use serde_json::{Value, json};
+use v8s_api::client::fake::FakeClient;
+use v8s_api::client::{Client, DeleteOptions, WriteOptions};
+use v8s_api::ident::{ResourceRef, ResourceScope};
+
+use super::super::super::nft::{Applying, Nft};
+use super::super::{NAMESPACES, NETWORK_POLICIES, Policies, PolicyError};
+use super::*;
+use crate::api::PODS;
+
+#[derive(Default)]
+struct Recorded {
+    scripts: StdMutex<Vec<String>>,
+    fail: AtomicBool,
+}
+
+impl Nft for Recorded {
+    fn apply<'a>(&'a self, script: &'a str) -> Applying<'a> {
+        Box::pin(async move {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(std::io::Error::other("refused"));
+            }
+            self.scripts.lock().unwrap().push(script.to_owned());
+            Ok(())
+        })
+    }
+}
+
+impl Recorded {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut self.scripts.lock().unwrap())
+    }
+}
+
+struct Fixture {
+    client: Arc<FakeClient>,
+    nft: Arc<Recorded>,
+    policies: Arc<Policies>,
+}
+
+fn pod_object(namespace: &str, name: &str, app: &str, node: &str, ip: Option<&str>) -> Value {
+    json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"namespace": namespace, "name": name, "labels": {"app": app}},
+        "spec": {"nodeName": node, "containers": [{"name": "c", "image": "i"}]},
+        "status": ip.map_or(json!({}), |ip| json!({"podIPs": [{"ip": ip}]})),
+    })
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self {
+            client: Arc::new(FakeClient::new()),
+            nft: Arc::new(Recorded::default()),
+            policies: Arc::new(Policies::new("n1", vec![Family::V4])),
+        }
+    }
+
+    fn start(&self) -> tokio::task::JoinHandle<()> {
+        let (client, nft, policies) =
+            (self.client.clone(), self.nft.clone(), self.policies.clone());
+        tokio::spawn(async move { policies.run(client, &*nft).await })
+    }
+
+    async fn create(&self, resource: &v8s_api::ident::GroupVersionResource, object: &Value) {
+        let namespace = object["metadata"]["namespace"].as_str();
+        let scope = match namespace {
+            Some(namespace) => ResourceScope::namespaced(resource.clone(), namespace),
+            None => ResourceScope::all(resource.clone()),
+        };
+        self.client
+            .create(
+                &scope,
+                Bytes::from(object.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn namespace(&self, name: &str) {
+        let object = json!({"apiVersion": "v1", "kind": "Namespace",
+            "metadata": {"name": name, "labels": {"kubernetes.io/metadata.name": name}}});
+        self.create(&NAMESPACES, &object).await;
+    }
+
+    async fn policy(&self, namespace: &str, name: &str, spec: &Value) {
+        let object = json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"namespace": namespace, "name": name}, "spec": spec});
+        self.create(&NETWORK_POLICIES, &object).await;
+    }
+
+    async fn settle(&self) {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn allow_from(app: &str) -> Value {
+    json!({"podSelector": {"matchLabels": {"app": "web"}},
+        "ingress": [{"from": [{"podSelector": {"matchLabels": {"app": app}}}]}]})
+}
+
+#[tokio::test(start_paused = true)]
+async fn loads_everything_once_and_then_only_what_changes() {
+    let fixture = Fixture::new();
+    fixture.namespace("shop").await;
+    fixture.policy("shop", "web", &allow_from("client")).await;
+    fixture
+        .create(
+            &PODS,
+            &pod_object("shop", "web", "web", "n1", Some("10.42.0.2")),
+        )
+        .await;
+    fixture
+        .create(&PODS, &pod_object("shop", "pending", "client", "n2", None))
+        .await;
+    let running = fixture.start();
+    fixture.settle().await;
+    let scripts = fixture.nft.take();
+    assert_eq!(scripts.len(), 1, "{scripts:?}");
+    assert!(scripts[0].starts_with("add table inet v8s-policy\ndelete table inet v8s-policy\n"));
+    assert!(scripts[0].contains("add element inet v8s-policy set-0-v4 { 10.42.0.2 }\n"));
+    assert!(scripts[0].contains("add rule inet v8s-policy ingress-0 ip saddr @set-3-v4 accept\n"));
+
+    // A pod of another node that the policy lets in.
+    fixture
+        .create(
+            &PODS,
+            &pod_object("shop", "client", "client", "n2", Some("10.42.1.5")),
+        )
+        .await;
+    fixture.settle().await;
+    assert_eq!(
+        fixture.nft.take(),
+        ["add element inet v8s-policy set-3-v4 { 10.42.1.5 }\n"]
+    );
+
+    // An event that changes nothing policies look at.
+    fixture
+        .client
+        .patch(
+            &ResourceRef::namespaced(PODS, "shop".to_owned(), "client".to_owned()),
+            v8s_api::client::Patch::merge(r#"{"metadata":{"annotations":{"a":"b"}}}"#),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    fixture.settle().await;
+    assert!(fixture.nft.take().is_empty());
+
+    fixture
+        .client
+        .delete(
+            &ResourceRef::namespaced(PODS, "shop".to_owned(), "client".to_owned()),
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    fixture.settle().await;
+    assert_eq!(
+        fixture.nft.take(),
+        ["delete element inet v8s-policy set-3-v4 { 10.42.1.5 }\n"]
+    );
+
+    fixture
+        .policy("shop", "deny", &json!({"podSelector": {}}))
+        .await;
+    fixture.settle().await;
+    let scripts = fixture.nft.take();
+    assert_eq!(scripts.len(), 1);
+    assert!(scripts[0].starts_with("add table inet v8s-policy\ndelete table"));
+    assert!(scripts[0].contains("add chain inet v8s-policy ingress-1\n"));
+
+    // The table is loaded anew from time to time, whatever became of it.
+    tokio::time::sleep(REPAIR).await;
+    let scripts = fixture.nft.take();
+    assert_eq!(scripts.len(), 1);
+    assert!(scripts[0].starts_with("add table inet v8s-policy\ndelete table"));
+    running.abort();
+}
+
+const REPAIR: Duration = Duration::from_secs(61);
+
+fn typed(object: &Value) -> Pod {
+    serde_json::from_value(object.clone()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_pod_is_under_its_policies_before_it_is_announced_as_ready() {
+    let fixture = Fixture::new();
+    let web = typed(&pod_object("shop", "web", "web", "n1", None));
+    let ip: IpAddr = "10.42.0.7".parse().unwrap();
+
+    // Before the policies are known nothing is loaded, and no pod is let through.
+    let early = fixture
+        .policies
+        .announce(&*fixture.nft, "sandbox-0", &web, &[ip])
+        .await;
+    assert!(matches!(early, Err(PolicyError::NotSynced)));
+    assert!(fixture.nft.take().is_empty());
+
+    fixture.namespace("shop").await;
+    fixture.policy("shop", "web", &allow_from("client")).await;
+    let running = fixture.start();
+    fixture.settle().await;
+    assert_eq!(fixture.nft.take().len(), 1);
+
+    // The API does not know the pod's address; the sandbox's is enough.
+    fixture
+        .policies
+        .announce(&*fixture.nft, "sandbox-1", &web, &[ip])
+        .await
+        .unwrap();
+    let scripts = fixture.nft.take();
+    assert_eq!(scripts.len(), 1);
+    for set in [0, 2] {
+        assert!(
+            scripts[0].contains(&format!(
+                "add element inet v8s-policy set-{set}-v4 {{ 10.42.0.7 }}\n"
+            )),
+            "{scripts:?}"
+        );
+    }
+
+    // The same address arriving through the API changes nothing.
+    fixture
+        .create(
+            &PODS,
+            &pod_object("shop", "web", "web", "n1", Some("10.42.0.7")),
+        )
+        .await;
+    fixture.settle().await;
+    assert!(fixture.nft.take().is_empty());
+
+    // A kernel that refuses means the pod is not covered: it must not start.
+    fixture.nft.fail.store(true, Ordering::Relaxed);
+    let other = typed(&pod_object("shop", "web2", "web", "n1", None));
+    let refused = fixture
+        .policies
+        .announce(
+            &*fixture.nft,
+            "sandbox-2",
+            &other,
+            &["10.42.0.8".parse().unwrap()],
+        )
+        .await;
+    assert!(matches!(refused, Err(PolicyError::Nft(_))));
+    fixture.nft.fail.store(false, Ordering::Relaxed);
+
+    // A pod in the host network is the node.
+    let mut host = pod_object("shop", "host", "web", "n1", None);
+    host["spec"]["hostNetwork"] = json!(true);
+    fixture
+        .policies
+        .announce(
+            &*fixture.nft,
+            "sandbox-3",
+            &typed(&host),
+            &["192.168.1.1".parse().unwrap()],
+        )
+        .await
+        .unwrap();
+    assert!(fixture.nft.take().is_empty());
+
+    // The pod is deleted in the API while its sandbox still runs: it stays covered until
+    // the sandbox is gone.
+    fixture
+        .client
+        .delete(
+            &ResourceRef::namespaced(PODS, "shop".to_owned(), "web".to_owned()),
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    fixture.settle().await;
+    assert!(fixture.nft.take().is_empty());
+    fixture.policies.withdraw("sandbox-1").await;
+    fixture.settle().await;
+    let scripts = fixture.nft.take();
+    assert_eq!(scripts.len(), 1);
+    assert!(scripts[0].contains("delete element inet v8s-policy set-0-v4 { 10.42.0.7 }\n"));
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restarted_agent_leaves_the_table_alone_until_it_knows_everything() {
+    struct NoPolicies(Arc<FakeClient>);
+    impl Client for NoPolicies {
+        fn get<'a>(
+            &'a self,
+            target: &'a ResourceRef,
+        ) -> v8s_api::client::BoxFuture<'a, v8s_api::client::Result<v8s_api::client::Object>>
+        {
+            self.0.get(target)
+        }
+        fn list<'a>(
+            &'a self,
+            scope: &'a ResourceScope,
+            options: &'a v8s_api::client::ListOptions,
+        ) -> v8s_api::client::BoxFuture<'a, v8s_api::client::Result<v8s_api::client::ObjectList>>
+        {
+            if scope.gvr == NETWORK_POLICIES {
+                return Box::pin(std::future::ready(Err(
+                    v8s_api::status::Status::bad_request("down"),
+                )));
+            }
+            self.0.list(scope, options)
+        }
+        fn watch<'a>(
+            &'a self,
+            scope: &'a ResourceScope,
+            options: &'a v8s_api::client::WatchOptions,
+        ) -> v8s_api::client::BoxFuture<'a, v8s_api::client::Result<v8s_api::client::WatchStream>>
+        {
+            self.0.watch(scope, options)
+        }
+        fn create<'a>(
+            &'a self,
+            scope: &'a ResourceScope,
+            body: Bytes,
+            options: &'a WriteOptions,
+        ) -> v8s_api::client::BoxFuture<'a, v8s_api::client::Result<v8s_api::client::Object>>
+        {
+            self.0.create(scope, body, options)
+        }
+        fn create_subresource<'a>(
+            &'a self,
+            target: &'a ResourceRef,
+            body: Bytes,
+            options: &'a WriteOptions,
+        ) -> v8s_api::client::BoxFuture<'a, v8s_api::client::Result<Bytes>> {
+            self.0.create_subresource(target, body, options)
+        }
+        fn update<'a>(
+            &'a self,
+            target: &'a ResourceRef,
+            body: Bytes,
+            options: &'a WriteOptions,
+        ) -> v8s_api::client::BoxFuture<'a, v8s_api::client::Result<v8s_api::client::Object>>
+        {
+            self.0.update(target, body, options)
+        }
+        fn patch<'a>(
+            &'a self,
+            target: &'a ResourceRef,
+            patch: v8s_api::client::Patch,
+            options: &'a WriteOptions,
+        ) -> v8s_api::client::BoxFuture<'a, v8s_api::client::Result<v8s_api::client::Object>>
+        {
+            self.0.patch(target, patch, options)
+        }
+        fn delete<'a>(
+            &'a self,
+            target: &'a ResourceRef,
+            options: &'a DeleteOptions,
+        ) -> v8s_api::client::BoxFuture<'a, v8s_api::client::Result<Option<v8s_api::client::Object>>>
+        {
+            self.0.delete(target, options)
+        }
+        fn delete_collection<'a>(
+            &'a self,
+            scope: &'a ResourceScope,
+            selection: &'a v8s_api::client::ListOptions,
+            options: &'a DeleteOptions,
+        ) -> v8s_api::client::BoxFuture<'a, v8s_api::client::Result<()>> {
+            self.0.delete_collection(scope, selection, options)
+        }
+    }
+
+    let fixture = Fixture::new();
+    fixture.namespace("shop").await;
+    fixture
+        .create(
+            &PODS,
+            &pod_object("shop", "web", "web", "n1", Some("10.42.0.2")),
+        )
+        .await;
+    let (nft, policies) = (fixture.nft.clone(), fixture.policies.clone());
+    let client: Arc<dyn Client> = Arc::new(NoPolicies(fixture.client.clone()));
+    let running = tokio::spawn(async move { policies.run(client, &*nft).await });
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert!(
+        fixture.nft.take().is_empty(),
+        "pods and namespaces alone load nothing"
+    );
+    running.abort();
+}

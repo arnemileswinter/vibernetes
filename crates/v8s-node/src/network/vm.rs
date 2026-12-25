@@ -1,4 +1,4 @@
-//! The pod network against a real kernel. `nix/tests/pod-network` runs this on both
+//! The pod network against a real kernel. `nix/tests/network-check` runs this on both
 //! machines of the VM cluster, as root, and sends traffic through what it builds.
 
 use std::env;
@@ -14,8 +14,13 @@ use crate::cri::fake::FakeRuntime;
 struct EnvSecret(Vec<u8>);
 
 impl PresharedSecret for EnvSecret {
-    fn read(&self) -> std::pin::Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + '_>> {
-        Box::pin(std::future::ready(Ok(self.0.clone())))
+    fn read(
+        &self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<MeshSecret, String>> + Send + '_>> {
+        Box::pin(std::future::ready(Ok(MeshSecret {
+            current: self.0.clone(),
+            next: None,
+        })))
     }
 }
 
@@ -32,6 +37,7 @@ fn host_ports(spec: &str) -> Vec<(String, IpAddr, HostPort)> {
             let protocol = match fields[2] {
                 "tcp" => Protocol::Tcp,
                 "udp" => Protocol::Udp,
+                "sctp" => Protocol::Sctp,
                 other => panic!("protocol {other}"),
             };
             let port = HostPort {
@@ -47,14 +53,55 @@ fn host_ports(spec: &str) -> Vec<(String, IpAddr, HostPort)> {
         .collect()
 }
 
+/// Loads the policy table for the namespaces, pods and policies in a file, as the agent
+/// does when it starts, and leaves it in the kernel.
+async fn enforce(network: &PodNetwork, client: &Arc<FakeClient>, file: &str) {
+    let objects: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    for object in objects {
+        let resource = match object["kind"].as_str().unwrap() {
+            "Namespace" => policy::NAMESPACES,
+            "Pod" => PODS,
+            "NetworkPolicy" => policy::NETWORK_POLICIES,
+            other => panic!("kind {other}"),
+        };
+        let scope = match object["metadata"]["namespace"].as_str() {
+            Some(namespace) => ResourceScope::namespaced(resource, namespace),
+            None => ResourceScope::all(resource),
+        };
+        client
+            .create(
+                &scope,
+                Bytes::from(object.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let api: Arc<dyn Client> = client.clone();
+    let running = network.policies.run(api, &*network.nft);
+    let loaded = network.policies.loaded();
+    tokio::select! {
+        () = running => unreachable!(),
+        () = loaded => {}
+        () = tokio::time::sleep(Duration::from_secs(20)) => panic!("policies were not loaded"),
+    }
+    println!("policies-loaded-after={:?}", started.elapsed());
+}
+
 #[tokio::test]
 #[ignore = "changes the network of the machine it runs on"]
 async fn node() {
     let name = var("V8S_VM_NODE");
+    let cidrs = |name: &str| -> Vec<String> { var(name).split(',').map(str::to_owned).collect() };
     let mut config = NetworkConfig::new(
         &name,
         var("V8S_VM_NODE_IP").parse().unwrap(),
-        vec![var("V8S_VM_CLUSTER_CIDR").parse().unwrap()],
+        cidrs("V8S_VM_CLUSTER_CIDR")
+            .iter()
+            .map(|cidr| cidr.parse().unwrap())
+            .collect(),
     );
     config.key_file = PathBuf::from(var("V8S_VM_DIR")).join("wireguard.key");
     if let Ok(secret) = env::var("V8S_VM_SECRET") {
@@ -64,10 +111,10 @@ async fn node() {
     let keys = network.keys().unwrap();
     println!("public-key={}", keys.1);
 
-    let client = FakeClient::new();
+    let client = Arc::new(FakeClient::new());
     let mut nodes = vec![json!({
         "apiVersion": "v1", "kind": "Node", "metadata": {"name": name},
-        "spec": {"podCIDRs": [var("V8S_VM_POD_CIDR")]},
+        "spec": {"podCIDRs": cidrs("V8S_VM_POD_CIDR")},
     })];
     if let Ok(peer_key) = env::var("V8S_VM_PEER_KEY") {
         nodes.push(json!({
@@ -76,7 +123,7 @@ async fn node() {
                 PUBLIC_KEY_ANNOTATION: peer_key,
                 ENDPOINT_ANNOTATION: var("V8S_VM_PEER_ENDPOINT"),
             }},
-            "spec": {"podCIDRs": [var("V8S_VM_PEER_POD_CIDR")]},
+            "spec": {"podCIDRs": cidrs("V8S_VM_PEER_POD_CIDR")},
         }));
     }
     for node in nodes {
@@ -99,11 +146,14 @@ async fn node() {
         .iter()
         .map(|object| (object.meta.name.to_string(), NodeInfo::of(object)))
         .collect();
-    assert!(
-        network.sync(&client, &*runtime, &keys, &infos).await,
-        "{:?}",
-        network.not_ready()
-    );
+    let synced = network.sync(&*client, &*runtime, &keys, &infos).await;
+    if let Ok(expected) = env::var("V8S_VM_EXPECT_NOT_READY") {
+        let reason = network.not_ready().expect("the network is ready");
+        assert!(reason.contains(&expected), "{reason}");
+        println!("not-ready={reason}");
+        return;
+    }
+    assert!(synced, "{:?}", network.not_ready());
     for (sandbox, pod_ip, port) in host_ports(&env::var("V8S_VM_HOST_PORTS").unwrap_or_default()) {
         let mut ports = network
             .dataplane
@@ -120,7 +170,18 @@ async fn node() {
             .unwrap();
     }
     // The second pass must find everything in place.
-    assert!(network.sync(&client, &*runtime, &keys, &infos).await);
+    assert!(network.sync(&*client, &*runtime, &keys, &infos).await);
+    if let Ok(seconds) = env::var("V8S_VM_RELEASE_AFTER") {
+        tokio::time::sleep(Duration::from_secs(seconds.parse().unwrap())).await;
+        let forwarded = host_ports(&env::var("V8S_VM_HOST_PORTS").unwrap_or_default());
+        for (sandbox, _, _) in forwarded {
+            network.release_sandbox(&sandbox).await.unwrap();
+        }
+        println!("released");
+    }
+    if let Ok(file) = env::var("V8S_VM_OBJECTS") {
+        enforce(&network, &client, &file).await;
+    }
     for peer in network.peers() {
         println!(
             "peer={} endpoint={} handshake={} received={} sent={}",

@@ -1919,6 +1919,7 @@ dependencies = [
  "v8s-api",
  "v8s-crypto",
  "v8s-metrics",
+ "v8s-proxy",
 ]
 
 [[package]]

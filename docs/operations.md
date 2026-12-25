@@ -114,9 +114,27 @@ Then make that directory the server's state directory and start the server.
 - The snapshot holds the API state only: no container images, no volume
   contents, no node state.
 
-Nothing schedules snapshots: neither the binary, the NixOS module nor
-`dist/vibernetes.service`. Run `snapshot save` from a systemd timer or cron
-job of the server's user, and move the file off the machine.
+Every server saves a snapshot by itself:
+
+- at 00:00 and 12:00 UTC (`--snapshot-schedule="0 */12 * * *"`). The schedule
+  is five cron fields, minute hour day-of-month month day-of-week, in UTC,
+  each `*`, a number, `a-b`, a list with commas, or one of these with `/step`;
+  names of months or days and `@daily` are not read. A time that passes while
+  the server is down is not made up for.
+- into `<data-dir>/snapshots` (`--snapshot-dir`), as
+  `<YYYYMMDD>T<HHMMSS>Z.snap`, the same file `snapshot save` writes.
+- keeping the newest 5 (`--snapshot-retention`); older ones go only after a
+  new one is kept. Files with other names in the directory stay.
+- on every server of a replicated control plane, each into its own directory.
+- `--disable-snapshots` turns this off.
+
+`v8s_snapshot_last_success_timestamp_seconds` on `/metrics` is the time of the
+last scheduled snapshot of that server (0 before the first),
+`v8s_snapshot_failures_total` counts those it could not save; a failure is
+logged as `could not save a scheduled snapshot`.
+
+The snapshots lie on the disk of the data directory and are lost with it: copy
+them off the machine, or point `--snapshot-dir` at another disk.
 
 ## Damaged files
 

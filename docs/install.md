@@ -187,6 +187,10 @@ kubeconfig for another address or another user.
 | `--allow-service-external-ips` | off | let Services set `spec.externalIPs`; refused otherwise |
 | `--max-requests-inflight` | 400 | reading requests served at once; more get 429; `0` lifts the bound |
 | `--max-mutating-requests-inflight` | 200 | the same for writing requests |
+| `--snapshot-schedule` | `0 */12 * * *` | when the server saves a snapshot of its state: five cron fields in UTC ([operations.md § Backup and restore](operations.md#backup-and-restore)) |
+| `--snapshot-retention` | 5 | how many scheduled snapshots stay |
+| `--snapshot-dir` | `<data-dir>/snapshots` | where they go |
+| `--disable-snapshots` | off | save no snapshots on a schedule |
 | `--ephemeral-store` | off | all state in memory, lost on exit; excludes `--cluster-init` and `--join` |
 
 The cheapest cluster for a look at the API, without root or containerd:

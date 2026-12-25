@@ -11,7 +11,7 @@ mod tests;
 
 use std::future::Future;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use http::header::{ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
@@ -56,6 +56,32 @@ pub fn restarted(task: &str) {
 #[must_use]
 pub fn restarts(task: &str) -> u64 {
     RESTARTS.with(&[task]).get()
+}
+
+static SNAPSHOT_LAST_SUCCESS: GaugeVec<0> = GaugeVec::new(
+    "v8s_snapshot_last_success_timestamp_seconds",
+    "When this server last saved a scheduled snapshot, in seconds since 1970; 0 before the first.",
+    [],
+    1,
+    (),
+);
+static SNAPSHOT_FAILURES: CounterVec<0> = CounterVec::new(
+    "v8s_snapshot_failures_total",
+    "Counter of scheduled snapshots this server could not save.",
+    [],
+    1,
+    (),
+);
+
+/// Notes that this server saved a scheduled snapshot at `at`.
+pub fn snapshot_saved(at: SystemTime) {
+    let seconds = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+    SNAPSHOT_LAST_SUCCESS.get().set(seconds.as_secs_f64());
+}
+
+/// Counts a scheduled snapshot that this server could not save.
+pub fn snapshot_failed() {
+    SNAPSHOT_FAILURES.get().inc();
 }
 
 static AUTHORIZATION_ATTEMPTS: CounterVec<1> = CounterVec::new(
@@ -149,6 +175,8 @@ static FAMILIES: Group = Group(&[
     &AUTHORIZATION_ATTEMPTS,
     &PANICS,
     &RESTARTS,
+    &SNAPSHOT_LAST_SUCCESS,
+    &SNAPSHOT_FAILURES,
     &AUTHORIZATION_DURATION,
     &ADMISSION_STEP_DURATION,
     &ADMISSION_CONTROLLER_DURATION,

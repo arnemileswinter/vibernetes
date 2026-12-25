@@ -2,6 +2,7 @@
 //! server leads, the control loops.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -49,6 +50,7 @@ use vibernetes::panics::critical;
 use vibernetes::supervise;
 
 use crate::flags::{self, FlagError};
+use crate::snapshot_schedule::{self, Schedule};
 use crate::{address, admission, cluster_dns, controllers, logging, node, private, renewal, token};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -134,6 +136,12 @@ usage: vibernetes server [flags]
   --join=<ip:port>                  join the control plane a server at this address is in
   --join-token-file=<file>          the join token, <data-dir>/join-token of a member
   --cluster-port=<port>             port for the other servers (default 6444)
+  --snapshot-schedule=<cron>        when the server saves a snapshot of its state: minute
+                                    hour day-of-month month day-of-week, in UTC
+                                    (default \"0 */12 * * *\")
+  --snapshot-retention=<n>          how many of these snapshots stay (default 5)
+  --snapshot-dir=<dir>              where they go (default <data-dir>/snapshots)
+  --disable-snapshots               save no snapshots on a schedule
   --log-level=<level>               error, warn, info, debug or trace (default: $V8S_LOG,
                                     else info)";
 
@@ -180,6 +188,10 @@ struct Options {
     join: Option<String>,
     join_token_file: Option<PathBuf>,
     cluster_port: u16,
+    snapshot_schedule: Schedule,
+    snapshot_retention: NonZeroUsize,
+    snapshot_dir: Option<PathBuf>,
+    disable_snapshots: bool,
     help: bool,
 }
 
@@ -221,6 +233,10 @@ impl Options {
             join: None,
             join_token_file: None,
             cluster_port: v8s_consensus::net::DEFAULT_PORT,
+            snapshot_schedule: Schedule::default(),
+            snapshot_retention: snapshot_schedule::DEFAULT_RETENTION,
+            snapshot_dir: None,
+            disable_snapshots: false,
             help: false,
         };
         flags::parse(args, |flag| {
@@ -274,6 +290,10 @@ impl Options {
                 "join" => options.join = Some(flag.value()?),
                 "join-token-file" => options.join_token_file = Some(flag.value()?.into()),
                 "cluster-port" => options.cluster_port = flag.parse()?,
+                "snapshot-schedule" => options.snapshot_schedule = flag.parse()?,
+                "snapshot-retention" => options.snapshot_retention = flag.parse()?,
+                "snapshot-dir" => options.snapshot_dir = Some(flag.value()?.into()),
+                "disable-snapshots" => options.disable_snapshots = flag.switch()?,
                 "help" => options.help = flag.switch()?,
                 _ => return Err(flag.unknown()),
             }
@@ -608,6 +628,16 @@ async fn run(mut options: Options) -> Result<(), Error> {
     };
     private::databases(dir)?;
     let backups = backup::serve(dir, store.clone(), member.as_ref().map(|m| m.node.clone()))?;
+    // Every server saves its own snapshots; they are asked of the socket above.
+    let scheduled_snapshots = (!options.disable_snapshots).then(|| {
+        let directory = options.snapshot_dir.clone();
+        tokio::spawn(snapshot_schedule::run(snapshot_schedule::Settings {
+            data_dir: dir.clone(),
+            dir: directory.unwrap_or_else(|| dir.join(snapshot_schedule::DIRECTORY)),
+            schedule: options.snapshot_schedule.clone(),
+            retention: options.snapshot_retention,
+        }))
+    });
     let registry = Registry::new(store.clone());
     registry.set_service_network(ServiceNetwork::new(
         &[&service_cidr.to_string()],
@@ -893,6 +923,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
     }
     scraping.abort();
     backups.abort();
+    if let Some(scheduled) = &scheduled_snapshots {
+        scheduled.abort();
+    }
     drop(leadership);
     if let Some(member) = &member {
         // Ends the leadership signal the loops wait on.

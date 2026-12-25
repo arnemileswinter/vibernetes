@@ -15,6 +15,7 @@ mod private;
 mod renewal;
 mod server;
 mod snapshot;
+mod snapshot_schedule;
 mod token;
 
 use std::process::ExitCode;

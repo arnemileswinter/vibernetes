@@ -534,7 +534,7 @@ fn value_constraints_are_enforced() {
         errors(&schema, invalid),
         [
             r#"address: Invalid value: "10.0.0.256": address in body must be of type ipv4: "10.0.0.256""#,
-            r#"blob: Invalid value: "***": blob in body must be of type byte: "***""#,
+            r#"blob: Invalid value: "": blob in body must be of type byte: invalid base64"#,
             "count: Invalid value: 11: count in body should be a multiple of 2",
             "count: Invalid value: 11: count in body should be less than 10",
             r#"id: Invalid value: "nope": id in body must be of type uuid: "nope""#,

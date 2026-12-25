@@ -136,6 +136,14 @@ impl Validator<'_> {
             .push(Error::type_invalid(&self.at(name), value, detail));
     }
 
+    /// A byte field that is not base64. Its text is not repeated: it may be a secret
+    /// written where its encoding belongs.
+    fn not_base64(&mut self, name: &str) {
+        let detail = format!("{name} in body must be of type byte: invalid base64");
+        self.errors
+            .push(Error::type_invalid(&self.at(name), "", detail));
+    }
+
     fn passes(&self, value: &Value, schema: Schema<'_>, name: &str) -> Vec<Error> {
         let mut nested = Validator {
             base: self.base,
@@ -168,10 +176,11 @@ impl Validator<'_> {
                     Kind::Bytes => is_base64(text),
                     _ => true,
                 };
-                if !well_formed {
+                if !well_formed && kind == Kind::Bytes {
+                    self.not_base64(name);
+                } else if !well_formed {
                     let format = match kind {
                         Kind::Quantity => "quantity",
-                        Kind::Bytes => "byte",
                         _ => "date-time",
                     };
                     self.wrong_type(name, value, format, text);
@@ -244,7 +253,11 @@ impl Validator<'_> {
                     }
                 }
                 if let Some(format) = v.format().filter(|format| !format_accepts(format, text)) {
-                    self.wrong_type(name, value, format, text);
+                    if format == "byte" {
+                        self.not_base64(name);
+                    } else {
+                        self.wrong_type(name, value, format, text);
+                    }
                 }
             }
             Value::Number(number) => {

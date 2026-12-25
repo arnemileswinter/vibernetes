@@ -837,6 +837,20 @@ async fn a_write_that_creates_needs_the_right_to_create() {
 }
 
 #[tokio::test]
+async fn a_secret_value_that_is_not_base64_is_not_repeated() {
+    let server = server().await;
+    let mut client = server.admin().await;
+    let secrets = "/api/v1/namespaces/default/secrets";
+    let body = json!({"metadata": {"name": "plain"}, "data": {"password": "hunter2!"}});
+    let refused = client.post(secrets, &body).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{:?}", refused.body);
+    let text = String::from_utf8_lossy(&refused.body).into_owned();
+    assert!(!text.contains("hunter2"), "{text}");
+    assert!(text.contains("data.password"), "{text}");
+    assert!(text.contains("invalid base64"), "{text}");
+}
+
+#[tokio::test]
 async fn finalizers_gate_deletion() {
     let server = server().await;
     let mut client = server.admin().await;

@@ -1,6 +1,6 @@
-//! Feeds the pod workers: pods bound to this node from the API, container events from
-//! the runtime, and a periodic comparison of the two that also clears away what no pod
-//! claims any more.
+//! Feeds the pod workers: pods bound to this node from the API, static pods from the
+//! node's manifests, container events from the runtime, and a periodic comparison of the
+//! pods with the runtime that also clears away what no pod claims any more.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -10,20 +10,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
-use v8s_api::client::{ListWatch, ListWatchEvent, ListWatchOptions, Object};
+use v8s_api::client::{ListWatch, ListWatchEvent, ListWatchOptions, Object, WriteOptions};
 use v8s_api::ident::{ResourceRef, ResourceScope};
 
 use super::admission::{NodeFacts, Rejection, admit, asks_for_more};
 use super::allocation::Pending;
 use super::preemption;
+use super::publish;
 use super::resize;
 use super::resources::{QosClass, qos_class};
-use super::runtime_pod::{self, POD_UID_LABEL, uid};
+use super::runtime_pod::{self, POD_UID_LABEL, describe, name, namespace, uid};
+use super::static_pods::{self, Manifests};
 use super::sync::{ORPHAN_GRACE_SECONDS, Syncer};
 use super::worker::{PodUpdate, Shared, Worker};
 use crate::api::{NODES, PODS};
@@ -41,6 +44,10 @@ const UPDATE_QUEUE: usize = 64;
 const LIST_RETRY: Duration = Duration::from_secs(1);
 /// How often resource changes that found no room are tried again without another cause.
 const PENDING_RETRY: Duration = Duration::from_secs(180);
+/// How often the mirror pods are compared with the static pods without another cause,
+/// and how long one comparison may take.
+const MIRROR_RETRY: Duration = Duration::from_secs(30);
+const MIRROR_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Handle {
     updates: watch::Sender<PodUpdate>,
@@ -94,6 +101,12 @@ pub(crate) struct PodManager<R> {
     crashes: HashMap<String, u32>,
     /// Critical pods not admitted yet, by uid; bounded by the pods bound to the node.
     waiting_for_room: HashMap<String, WaitingForRoom>,
+    /// The static pods by uid, as the manifests describe them.
+    statics: HashMap<String, Arc<Pod>>,
+    /// Static pods that start once the earlier pod of their name has left the node.
+    waiting_statics: Vec<Arc<Pod>>,
+    /// The mirror pods of this node in the API, by namespace and name.
+    mirrors: HashMap<(String, String), Arc<Pod>>,
     tasks: JoinSet<Finished>,
 }
 
@@ -161,6 +174,9 @@ impl<R: Runtime> PodManager<R> {
             restarting: HashMap::new(),
             crashes: HashMap::new(),
             waiting_for_room: HashMap::new(),
+            statics: HashMap::new(),
+            waiting_statics: Vec::new(),
+            mirrors: HashMap::new(),
             tasks: JoinSet::new(),
         }
     }
@@ -182,7 +198,22 @@ impl<R: Runtime> PodManager<R> {
             changed,
             connected.clone(),
         ));
+        // Without a manifest directory the sender is kept and never used.
+        let (static_sender, mut static_updates) = mpsc::channel(1);
+        let _no_manifests = match &syncer.config.pod_manifest_path {
+            Some(dir) => {
+                let manifests = Manifests::new(dir.clone(), &syncer.config.node_name);
+                let clock = syncer.clock;
+                self.tasks.spawn(async move {
+                    static_pods::watch(manifests, clock, static_sender).await;
+                    Finished::Reader
+                });
+                None
+            }
+            None => Some(static_sender),
+        };
         let mut pending_retry = tokio::time::interval(PENDING_RETRY);
+        let mut mirror_retry = tokio::time::interval(MIRROR_RETRY);
         loop {
             let relist = if connected.load(Ordering::Relaxed) {
                 RELIST_WITH_EVENTS
@@ -202,13 +233,24 @@ impl<R: Runtime> PodManager<R> {
                         self.retry_pending().await;
                     }
                     Some(ListWatchEvent::Delete(object)) => {
-                        self.remove(&object.meta.uid);
-                        self.retry_waiting_for_room().await;
-                        self.retry_pending().await;
+                        let before = self.mirrors.len();
+                        self.mirrors.retain(|_, mirror| uid(mirror) != &*object.meta.uid);
+                        if self.mirrors.len() == before {
+                            self.remove(&object.meta.uid);
+                            self.retry_waiting_for_room().await;
+                            self.retry_pending().await;
+                        } else {
+                            self.reconcile_mirrors().await;
+                        }
                     }
                     None => return,
                 },
+                Some(pods) = static_updates.recv() => {
+                    self.replace_statics(pods).await;
+                    self.reconcile_mirrors().await;
+                }
                 _ = pending_retry.tick() => self.retry_pending().await,
+                _ = mirror_retry.tick() => self.reconcile_mirrors().await,
                 Some(uid) = events.recv() => {
                     if let Some(handle) = self.workers.get(&uid) {
                         handle.poke.notify_one();
@@ -223,6 +265,7 @@ impl<R: Runtime> PodManager<R> {
                         self.retry_pending().await;
                         self.shared.pods.remove(&uid);
                         self.retry_waiting_for_room().await;
+                        self.start_waiting_statics().await;
                     }
                     Ok(Finished::Room(uid)) => {
                         if let Some(waiting) = self.waiting_for_room.get(&uid) {
@@ -257,9 +300,13 @@ impl<R: Runtime> PodManager<R> {
     }
 
     async fn replace(&mut self, objects: &[Object]) {
-        let mut pods: Vec<Arc<Pod>> = objects
+        let (mirrors, mut pods): (Vec<Arc<Pod>>, Vec<Arc<Pod>>) = objects
             .iter()
             .filter_map(|o| o.decode().ok().map(Arc::new))
+            .partition(|pod| static_pods::is_mirror(pod));
+        self.mirrors = mirrors
+            .into_iter()
+            .map(|mirror| (static_pods::key(&mirror), mirror))
             .collect();
         pods.sort_by(|a, b| {
             let created = |p: &Pod| p.metadata.creation_timestamp.as_ref().map(|t| t.0);
@@ -269,7 +316,7 @@ impl<R: Runtime> PodManager<R> {
         let gone: Vec<String> = self
             .workers
             .keys()
-            .filter(|uid| !listed.contains(uid.as_str()))
+            .filter(|uid| !listed.contains(uid.as_str()) && !self.statics.contains_key(*uid))
             .cloned()
             .collect();
         for uid in gone {
@@ -290,10 +337,21 @@ impl<R: Runtime> PodManager<R> {
         }
         self.synced = true;
         self.shared.pods.mark_synced();
+        self.reconcile_mirrors().await;
     }
 
     async fn apply(&mut self, object: &Object) {
         match object.decode::<Pod>() {
+            Ok(pod) if static_pods::is_mirror(&pod) => {
+                let key = static_pods::key(&pod);
+                // The static pod it shows has a status to write into it.
+                let shown = self.statics.values().find(|p| static_pods::key(p) == key);
+                if let Some(handle) = shown.and_then(|p| self.workers.get(uid(p))) {
+                    handle.poke.notify_one();
+                }
+                self.mirrors.insert(key, Arc::new(pod));
+                self.reconcile_mirrors().await;
+            }
             Ok(pod) => self.dispatch(Arc::new(pod)).await,
             Err(error) => tracing::warn!(%error, "undecodable pod"),
         }
@@ -339,6 +397,116 @@ impl<R: Runtime> PodManager<R> {
         for pod in waiting {
             self.dispatch(pod).await;
         }
+    }
+
+    /// Makes `pods` the static pods of the node: those no manifest describes any more
+    /// are stopped, new ones start.
+    async fn replace_statics(&mut self, pods: Vec<Arc<Pod>>) {
+        let wanted: HashSet<&str> = pods.iter().map(|pod| uid(pod)).collect();
+        let gone: Vec<String> = self
+            .statics
+            .keys()
+            .filter(|uid| !wanted.contains(uid.as_str()))
+            .cloned()
+            .collect();
+        self.waiting_statics.retain(|pod| wanted.contains(uid(pod)));
+        for uid in gone {
+            self.statics.remove(&uid);
+            self.remove(&uid);
+        }
+        for pod in pods {
+            if self
+                .statics
+                .insert(uid(&pod).to_owned(), pod.clone())
+                .is_none()
+            {
+                self.waiting_statics.push(pod);
+            }
+        }
+        self.start_waiting_statics().await;
+    }
+
+    /// Starts the static pods whose name no other pod of the node holds any more: a
+    /// changed manifest is a new pod, and it follows the old one.
+    async fn start_waiting_statics(&mut self) {
+        for pod in std::mem::take(&mut self.waiting_statics) {
+            let key = static_pods::key(&pod);
+            let held = self.workers.iter().any(|(other, handle)| {
+                other != uid(&pod) && static_pods::key(handle.updates.borrow().pod()) == key
+            });
+            if held {
+                self.waiting_statics.push(pod);
+            } else {
+                self.dispatch(pod).await;
+            }
+        }
+    }
+
+    /// Makes the mirror pods in the API show the static pods: creates the missing ones
+    /// and removes those that show no static pod, an earlier manifest, or are being
+    /// deleted. What cannot be done now, without an API server or before the node has
+    /// registered, is done by a later call.
+    async fn reconcile_mirrors(&mut self) {
+        if self.statics.is_empty() && self.mirrors.is_empty() {
+            return;
+        }
+        let syncer = self.shared.syncer.clone();
+        let statics: HashMap<(String, String), Arc<Pod>> = self
+            .statics
+            .values()
+            .map(|pod| (static_pods::key(pod), pod.clone()))
+            .collect();
+        let stale: Vec<Arc<Pod>> = self
+            .mirrors
+            .iter()
+            .filter(|(key, mirror)| {
+                mirror.metadata.deletion_timestamp.is_some()
+                    || statics
+                        .get(*key)
+                        .is_none_or(|pod| !static_pods::is_mirror_of(mirror, pod))
+            })
+            .map(|(_, mirror)| mirror.clone())
+            .collect();
+        let missing: Vec<Arc<Pod>> = statics
+            .iter()
+            .filter(|(key, _)| !self.mirrors.contains_key(*key))
+            .map(|(_, pod)| pod.clone())
+            .collect();
+        let work = async {
+            for mirror in &stale {
+                if let Err(error) = publish::delete(&*syncer.client, mirror).await {
+                    tracing::debug!(pod = %describe(mirror), %error, "deleting mirror pod failed");
+                }
+            }
+            if missing.is_empty() {
+                return;
+            }
+            let node_name = syncer.config.node_name.as_str();
+            let target = ResourceRef::cluster(NODES, node_name);
+            // A mirror pod belongs to the node object, which has to exist first.
+            let Ok(node) = syncer.client.get(&target).await else {
+                return;
+            };
+            for pod in &missing {
+                let Some(body) = static_pods::mirror(pod, node_name, &node.meta.uid) else {
+                    continue;
+                };
+                let scope = ResourceScope::namespaced(PODS, namespace(pod));
+                let body = Bytes::from(body.to_string());
+                match syncer
+                    .client
+                    .create(&scope, body, &WriteOptions::default())
+                    .await
+                {
+                    Ok(_) => tracing::info!(pod = name(pod), "created mirror pod"),
+                    Err(error) if error.is_already_exists() => {}
+                    Err(error) => {
+                        tracing::warn!(pod = %describe(pod), %error, "creating mirror pod failed");
+                    }
+                }
+            }
+        };
+        let _ = tokio::time::timeout(MIRROR_TIMEOUT, work).await;
     }
 
     fn remove(&mut self, pod_uid: &str) {

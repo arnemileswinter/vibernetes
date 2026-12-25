@@ -87,6 +87,8 @@ pub struct Config {
     pub fail_swap_on: bool,
     /// What pods get of the swap of a machine the node does start on.
     pub swap_behavior: SwapBehavior,
+    /// The directory of static pod manifests; no static pods when unset.
+    pub pod_manifest_path: Option<PathBuf>,
 }
 
 impl Config {
@@ -125,6 +127,7 @@ impl Config {
             shutdown_grace_period_critical_pods: Duration::from_secs(10),
             fail_swap_on: false,
             swap_behavior: SwapBehavior::NoSwap,
+            pod_manifest_path: Some(PathBuf::from("/etc/kubernetes/manifests")),
         }
     }
 }

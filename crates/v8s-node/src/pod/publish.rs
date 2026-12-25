@@ -9,6 +9,7 @@ use v8s_api::status::Status;
 
 use super::directory::TERMINATION_BY_KUBELET;
 use super::runtime_pod::{name, namespace, uid};
+use super::static_pods;
 use super::status::is_owned_condition;
 use crate::api::PODS;
 
@@ -99,11 +100,23 @@ pub(crate) async fn publish(
             Err(error) if error.is_not_found() => return Ok(Published::Gone),
             Err(error) => return Err(error),
         };
-        if &*current.meta.uid != uid(pod) {
-            return Ok(Published::Gone);
-        }
         let mut object: Map<String, Value> = serde_json::from_slice(&current.bytes)
             .map_err(|e| Status::bad_request(format!("decoding pod: {e}")))?;
+        // A static pod's status goes into the mirror pod that shows it.
+        let is_it = match static_pods::config_hash(pod) {
+            Some(hash) => {
+                object
+                    .get("metadata")
+                    .and_then(|m| m.pointer("/annotations"))
+                    .and_then(|a| a.get(static_pods::CONFIG_MIRROR_ANNOTATION))
+                    .and_then(Value::as_str)
+                    == Some(hash)
+            }
+            None => &*current.meta.uid == uid(pod),
+        };
+        if !is_it {
+            return Ok(Published::Gone);
+        }
         let mut merged = match object.remove("status") {
             Some(Value::Object(map)) => map,
             _ => Map::new(),

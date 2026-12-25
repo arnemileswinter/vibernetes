@@ -92,6 +92,8 @@ usage: vibernetes server [flags]
                                     (default false: start, and warn)
   --swap-behavior=<name>            what pods get of the machine's swap: NoSwap
                                     (default) or LimitedSwap
+  --pod-manifest-path=<dir>         directory of static pod manifests (default
+                                    /etc/kubernetes/manifests); empty for none
   --disable-agent                   run the control plane only; this machine is no node
   --advertise-address=<ip>          address clients are told to use (default: --node-ip)
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
@@ -136,6 +138,7 @@ struct Options {
     cri_socket: PathBuf,
     fail_swap_on: bool,
     swap_behavior: v8s_node::SwapBehavior,
+    pod_manifest_path: Option<PathBuf>,
     disable_agent: bool,
     service_cidr: Option<Cidr>,
     cluster_cidr: Option<Cidr>,
@@ -170,6 +173,7 @@ impl Options {
             cri_socket: node::DEFAULT_CRI_SOCKET.into(),
             fail_swap_on: false,
             swap_behavior: v8s_node::SwapBehavior::NoSwap,
+            pod_manifest_path: None,
             disable_agent: false,
             service_cidr: None,
             cluster_cidr: None,
@@ -202,6 +206,7 @@ impl Options {
                 "cri-socket" => options.cri_socket = flag.value()?.into(),
                 "fail-swap-on" => options.fail_swap_on = flag.parse()?,
                 "swap-behavior" => options.swap_behavior = flag.parse()?,
+                "pod-manifest-path" => options.pod_manifest_path = Some(flag.value()?.into()),
                 "disable-agent" => options.disable_agent = flag.switch()?,
                 "service-cluster-ip-range" => options.service_cidr = Some(flag.parse()?),
                 "cluster-cidr" => options.cluster_cidr = Some(flag.parse()?),
@@ -398,6 +403,7 @@ async fn own_node(
                 client_trust: pki.cluster_ca().trust().clone(),
                 issued: Box::pin(std::future::ready(())),
             }),
+            pod_manifest_path: options.pod_manifest_path.clone(),
         },
     );
     let ended = tokio::select! {

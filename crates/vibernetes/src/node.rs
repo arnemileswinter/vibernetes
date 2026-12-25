@@ -48,6 +48,9 @@ pub struct Options {
     /// of one it starts on.
     pub fail_swap_on: bool,
     pub swap_behavior: SwapBehavior,
+    /// The directory of static pod manifests when it is not the default one; an empty
+    /// path turns static pods off.
+    pub pod_manifest_path: Option<PathBuf>,
 }
 
 /// The identity of the node's own API.
@@ -145,6 +148,9 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     }
     config.fail_swap_on = options.fail_swap_on;
     config.swap_behavior = options.swap_behavior;
+    if let Some(path) = options.pod_manifest_path {
+        config.pod_manifest_path = (!path.as_os_str().is_empty()).then_some(path);
+    }
     std::fs::create_dir_all(&config.root_dir)?;
     let machine = Machine::read(std::path::Path::new("/"), &config.root_dir)?;
     let settings = Settings::new(&config);

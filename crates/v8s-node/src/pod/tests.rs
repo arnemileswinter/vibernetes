@@ -24,7 +24,7 @@ use super::manager::PodManager;
 use super::probe::ProbeManager;
 use super::sync::Syncer;
 use super::worker::Shared;
-use crate::api::{CONFIGMAPS, EVENTS, PODS, SECRETS};
+use crate::api::{CONFIGMAPS, EVENTS, NODES, PODS, SECRETS};
 use crate::cri::fake::{EXIT_SIGKILL, EXIT_SIGTERM, ExecResult, FakeRuntime};
 use crate::cri::{ErrorKind, Runtime, RuntimeError, v1};
 use crate::events::EventRecorder;
@@ -193,6 +193,7 @@ impl Cluster {
         config.cgroup_root = root.join("cgroup");
         config.resolv_conf = PathBuf::new();
         config.cluster_dns = vec!["10.96.0.10".parse().unwrap()];
+        config.pod_manifest_path = Some(root.join("manifests"));
         let runtime = FakeRuntime::new(clock);
         runtime.add_local_image("busybox:1");
         runtime.add_local_image("busybox:2");
@@ -2341,4 +2342,72 @@ async fn room_made_for_a_critical_pod_is_kept_for_it() {
     cluster.wait_for_phase("critical", "Running").await;
     let stopped = cluster.pod("lesser").await.unwrap();
     assert_eq!(stopped.status.unwrap().reason.as_deref(), Some("Preempting"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn static_pod_runs_from_its_manifest_and_is_mirrored() {
+    const MIRROR: &str = "kubernetes.io/config.mirror";
+    let cluster = Cluster::start();
+    let manifests = cluster.root.join("manifests");
+    std::fs::create_dir_all(&manifests).unwrap();
+    let manifest = |image: &str| {
+        json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "static", "labels": {"tier": "node"}},
+            "spec": {"containers": [{"name": "main", "image": image}]}})
+        .to_string()
+    };
+    let hash = |pod: &Pod| pod.metadata.annotations.as_ref().unwrap()[MIRROR].clone();
+    std::fs::write(manifests.join("static.json"), manifest("busybox:1")).unwrap();
+
+    // The mirror pod waits for the node object; it belongs to it.
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(cluster.pod("static-n1").await.is_none());
+    let node = json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n1"}});
+    let node = cluster
+        .api
+        .create(
+            &ResourceScope::all(NODES),
+            Bytes::from(node.to_string()),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let first = cluster.wait_for_phase("static-n1", "Running").await;
+    assert_eq!(first.metadata.labels.as_ref().unwrap()["tier"], "node");
+    assert_eq!(first.spec.as_ref().unwrap().node_name.as_deref(), Some("n1"));
+    let owner = &first.metadata.owner_references.as_ref().unwrap()[0];
+    assert_eq!((owner.kind.as_str(), owner.name.as_str()), ("Node", "n1"));
+    assert_eq!(owner.uid, &*node.meta.uid);
+    assert_ne!(first.metadata.uid.as_deref(), Some(hash(&first).as_str()));
+
+    // A deleted mirror pod comes back; the pod itself is not touched.
+    cluster.delete_pod("static-n1", Some(0)).await;
+    let again = cluster
+        .wait_for("static-n1", "mirrored again", |p| {
+            p.metadata.uid != first.metadata.uid && phase(p) == "Running"
+        })
+        .await;
+    assert_eq!(hash(&again), hash(&first));
+    assert_eq!(restarts(&again, "main"), 0);
+
+    // A changed manifest is another pod: the old one stops, the new one is mirrored.
+    std::fs::write(manifests.join("static.json"), manifest("busybox:2")).unwrap();
+    let changed = cluster
+        .wait_for("static-n1", "the changed pod", |p| {
+            p.metadata.annotations.as_ref().unwrap()[MIRROR] != hash(&first)
+                && phase(p) == "Running"
+        })
+        .await;
+    assert_eq!(
+        changed.spec.as_ref().unwrap().containers[0].image.as_deref(),
+        Some("busybox:2")
+    );
+
+    // An API pod of the node runs next to it as before.
+    cluster.create_pod("plain", json!({"containers": [{"name": "a"}]})).await;
+    cluster.wait_for_phase("plain", "Running").await;
+
+    std::fs::remove_file(manifests.join("static.json")).unwrap();
+    cluster.wait_until_gone("static-n1").await;
+    assert_eq!(phase(&cluster.pod("plain").await.unwrap()), "Running");
 }

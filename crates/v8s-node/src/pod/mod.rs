@@ -22,6 +22,7 @@ pub(crate) mod resize;
 pub(crate) mod resources;
 pub(crate) mod runtime_pod;
 pub(crate) mod security;
+pub(crate) mod static_pods;
 pub(crate) mod status;
 pub(crate) mod sync;
 pub(crate) mod preemption;

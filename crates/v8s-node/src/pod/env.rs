@@ -232,7 +232,12 @@ pub(crate) async fn resolve(
     let pod = context.pod;
     let pod_namespace = namespace(pod);
     let links = pod.spec.as_ref().and_then(|s| s.enable_service_links) != Some(false);
-    let services = service_env(context.client, pod_namespace, links).await?;
+    let services = match service_env(context.client, pod_namespace, links).await {
+        Ok(services) => services,
+        // A static pod runs without an API server, and then without service variables.
+        Err(_) if super::static_pods::is_static(pod) => BTreeMap::new(),
+        Err(error) => return Err(error),
+    };
     let mut sources = Sources {
         client: context.client,
         namespace: pod_namespace,

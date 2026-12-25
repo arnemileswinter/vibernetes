@@ -16,6 +16,7 @@ use super::host::PodView;
 use super::probe::ProbeManager;
 use super::publish::{self, Published};
 use super::runtime_pod::{self, RuntimePod, State, describe, uid};
+use super::static_pods;
 use super::status::{self, Inputs, StartFailure, is_owned_condition};
 use super::sync::{ORPHAN_GRACE_SECONDS, SyncError, Syncer};
 use crate::api;
@@ -445,7 +446,8 @@ impl<R: Runtime> Worker<R> {
         );
         self.last_status = status;
 
-        if self.published.as_ref() != Some(&self.last_status) {
+        // A mirror pod may have been created anew since the last write.
+        if static_pods::is_static(pod) || self.published.as_ref() != Some(&self.last_status) {
             match publish::publish(&*syncer.client, pod, &self.last_status).await {
                 Ok(Published::Written) => self.published = Some(self.last_status.clone()),
                 // The removal arrives as an update of its own.

@@ -263,6 +263,17 @@ in
       '';
     };
 
+    podManifestPath = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/etc/vibernetes/manifests";
+      description = ''
+        Directory of static pod manifests: the node runs the pods described there,
+        with or without an API server. `null` keeps /etc/kubernetes/manifests; an
+        empty string turns static pods off.
+      '';
+    };
+
     extraFlags = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -453,6 +464,7 @@ in
           ++ flag "node-ip" cfg.nodeIp
           ++ flag "token-file" cfg.tokenFile
           ++ flag "cluster-dns" cfg.clusterDns
+          ++ flag "pod-manifest-path" cfg.podManifestPath
           ++ lib.optionals (cfg.role == "server") (
             [
               "--cluster-port=${toString cfg.clusterPort}"

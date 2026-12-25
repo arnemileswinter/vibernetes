@@ -12,7 +12,7 @@ use aws_lc_rs::signature::{
     ECDSA_P384_SHA384_FIXED_SIGNING, ED25519, EcdsaKeyPair, Ed25519KeyPair, KeyPair as _,
     RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256, RsaKeyPair, UnparsedPublicKey,
 };
-use aws_lc_rs::{digest, rsa};
+use aws_lc_rs::{agreement, digest, hkdf, rsa};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{cipher_suite, default_provider, kx_group};
 
@@ -29,6 +29,25 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(digest::digest(&digest::SHA256, data).as_ref());
     out
+}
+
+/// The X25519 public key of a private scalar.
+pub(crate) fn x25519_public(private: &[u8; 32]) -> Result<[u8; 32], Failed> {
+    let key =
+        agreement::PrivateKey::from_private_key(&agreement::X25519, private).map_err(|_| Failed)?;
+    let public = key.compute_public_key().map_err(|_| Failed)?;
+    public.as_ref().try_into().map_err(|_| Failed)
+}
+
+/// HKDF with SHA-256 (RFC 5869), 32 bytes of output.
+pub(crate) fn hkdf_sha256(secret: &[u8], salt: &[u8], info: &[&[u8]]) -> Result<[u8; 32], Failed> {
+    let mut out = [0u8; 32];
+    hkdf::Salt::new(hkdf::HKDF_SHA256, salt)
+        .extract(secret)
+        .expand(info, hkdf::HKDF_SHA256)
+        .and_then(|okm| okm.fill(&mut out))
+        .map_err(|_| Failed)?;
+    Ok(out)
 }
 
 /// A loaded private key.

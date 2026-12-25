@@ -14,3 +14,4 @@ mod provider;
 pub mod random;
 pub mod seal;
 pub mod tls;
+pub mod wireguard;

@@ -75,10 +75,17 @@ in
     };
 
     serverUrl = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
+      type = lib.types.nullOr (lib.types.either lib.types.str (lib.types.listOf lib.types.str));
       default = null;
-      example = "https://192.168.1.10:6443";
-      description = "URL of the API server an agent joins. Required for role `agent`.";
+      example = [
+        "https://192.168.1.10:6443"
+        "https://192.168.1.11:6443"
+      ];
+      description = ''
+        URL of the API server an agent joins, or several, tried in this order.
+        Required for role `agent`. Once joined, the agent learns the servers
+        of the cluster by itself.
+      '';
     };
 
     tokenFile = lib.mkOption {
@@ -340,7 +347,9 @@ in
         message = "services.vibernetes.join needs joinTokenFile.";
       }
       {
-        assertion = cfg.role != "agent" || (cfg.serverUrl != null && cfg.tokenFile != null);
+        assertion =
+          cfg.role != "agent"
+          || (cfg.serverUrl != null && cfg.serverUrl != [ ] && cfg.tokenFile != null);
         message = "services.vibernetes: role agent needs serverUrl and tokenFile.";
       }
       {
@@ -534,7 +543,7 @@ in
           )
           ++ lib.optionals (cfg.role == "agent") (
             [ "--wireguard-port=${toString cfg.wireguardPort}" ]
-            ++ flag "server" cfg.serverUrl
+            ++ lib.concatMap (flag "server") (lib.toList cfg.serverUrl)
             ++ flag "ca-cert-hash" cfg.caCertHash
           )
           ++ flag "resolv-conf" cfg.resolvConf

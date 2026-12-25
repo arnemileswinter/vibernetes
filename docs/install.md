@@ -73,7 +73,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `nodeIp` | both | `--node-ip`; a loopback address is refused |
 | `tokenFile` | both | `--token-file`; required for an agent; keep it out of the Nix store |
 | `clusterDns` | both | `--cluster-dns` |
-| `serverUrl`, `caCertHash` | agent | `--server` (required), `--ca-cert-hash` |
+| `serverUrl` (one URL or a list), `caCertHash` | agent | `--server` (required, repeatable), `--ca-cert-hash` |
 | `wireguardPort` | agent | `--wireguard-port`; on a server only 51820 is accepted |
 | `advertiseAddress`, `tlsSans` | server | `--advertise-address`, `--tls-san` |
 | `clusterInit`, `join`, `joinTokenFile` | server | `--cluster-init`, `--join`, `--join-token-file`; `join` needs `joinTokenFile` and excludes `clusterInit` |
@@ -330,6 +330,19 @@ token that server issued before.
   to is not reachable; a restart begins with `--server` and goes on with that
   file. Every connection is verified against the cluster's authority, whichever
   server it reaches.
+- How fast it turns: a server that refuses or closes connections is left at
+  once. A server that has vanished without closing is left when a request gets
+  no answer for 10 s; the other servers are then dialled together, each with
+  3 s to answer. The node's lease is renewed every 10 s and lasts 40 s, so
+  after the loss of a server the next renewal arrives at most 24 s after the
+  last one (10 s to the next renewal, 10 s without an answer, 3 s to connect,
+  under a second to repeat it), and the Node stays `Ready`. An idle connection
+  to a vanished server is noticed after 45 s by keepalive.
+- A server that accepts connections but answers `503` three times in a row is
+  left for the next one and tried last for 30 s.
+- A write that was on its way when the server was lost is not repeated, as it
+  may have been carried out; the caller sees one error and the next attempt
+  goes to another server.
 - The first join knows only what `--server` names. Repeat `--server` for
   several servers, or give a name that reaches a live one and add that name to
   every server with `--tls-san`.

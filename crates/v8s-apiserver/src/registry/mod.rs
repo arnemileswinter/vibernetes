@@ -8,6 +8,7 @@ mod decode;
 mod delete;
 mod list;
 mod objectmeta;
+mod patch;
 mod resource;
 pub mod strategy;
 #[cfg(test)]

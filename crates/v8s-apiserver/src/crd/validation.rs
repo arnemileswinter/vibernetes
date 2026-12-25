@@ -620,21 +620,27 @@ fn validate_version(
     errors
 }
 
+/// Whether a character is a letter, mark, number, punctuation, symbol or the ASCII space.
+fn is_printable(c: char) -> bool {
+    // Marks are escaped only where nothing stands before them.
+    matches!(c, '"' | '\'' | '\\') || format!("a{c}").escape_debug().eq(['a', c])
+}
+
 fn deprecation_warning_problems(version: &Version) -> Vec<String> {
     let Some(warning) = &version.deprecation_warning else {
         return Vec::new();
     };
-    let mut problems = Vec::new();
     if !version.deprecated {
-        problems.push("can only be set for deprecated versions".to_owned());
+        return vec!["can only be set for deprecated versions".to_owned()];
     }
+    let mut problems = Vec::new();
     if warning.len() > 256 {
         problems.push("must be <= 256 characters long".to_owned());
     }
     if warning.is_empty() {
         problems.push("must not be an empty string".to_owned());
     }
-    if let Some((i, _)) = warning.char_indices().find(|(_, c)| c.is_control()) {
+    if let Some((i, _)) = warning.char_indices().find(|(_, c)| !is_printable(*c)) {
         problems.push(format!(
             "must only contain printable UTF-8 characters; non-printable character found at \
              index {i}"
@@ -2066,6 +2072,55 @@ impl Walk<'_> {
                     found.observe(path, info.max_cost);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The table of upstream's `Test_validateDeprecationWarning` (v1.38), and characters
+    /// that are neither printable nor control characters.
+    #[test]
+    fn deprecation_warnings_are_short_printable_text() {
+        let problems = |deprecated: bool, warning: Option<&str>| {
+            deprecation_warning_problems(&Version {
+                deprecated,
+                deprecation_warning: warning.map(str::to_owned),
+                ..Version::default()
+            })
+        };
+        let long = "x".repeat(256);
+        let combined = "e\u{301}";
+        for valid in [
+            "Iñtërnâtiônàlizætiøn,💝🐹🌇⛔",
+            "\"it's\" \\ gone",
+            combined,
+            long.as_str(),
+        ] {
+            assert_eq!(problems(true, Some(valid)), [""; 0], "{valid:?}");
+        }
+        assert_eq!(problems(false, None), [""; 0]);
+        let undeprecated = "can only be set for deprecated versions";
+        assert_eq!(problems(false, Some("")), [undeprecated]);
+        assert_eq!(problems(true, Some("")), ["must not be an empty string"]);
+        let too_long = format!("{long}x");
+        assert_eq!(
+            problems(true, Some(&too_long)),
+            ["must be <= 256 characters long"]
+        );
+        for (text, index) in [
+            ("Test\tmessage", 4),
+            ("Test\u{0}message", 4),
+            ("a\u{a0}b", 1),
+            ("\u{200b}", 0),
+        ] {
+            let detail = format!(
+                "must only contain printable UTF-8 characters; non-printable character found at \
+                 index {index}"
+            );
+            assert_eq!(problems(true, Some(text)), [detail], "{text:?}");
         }
     }
 }

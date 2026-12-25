@@ -41,7 +41,12 @@ fn main() -> ExitCode {
         Some("snapshot") => snapshot::main(args),
         Some("member") => members::main(args),
         Some("version" | "--version") => {
-            println!("vibernetes {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "vibernetes {} (commit {}), Kubernetes {}",
+                v8s_apiserver::version::VERSION,
+                v8s_apiserver::version::GIT_COMMIT,
+                v8s_apiserver::version::KUBERNETES_VERSION,
+            );
             Ok(())
         }
         Some("help" | "--help" | "-h") | None => {

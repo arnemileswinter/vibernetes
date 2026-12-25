@@ -5,6 +5,19 @@ use serde::Serialize;
 /// The Kubernetes release whose API this server implements.
 pub const KUBERNETES_VERSION: &str = "v1.38.0";
 
+/// The commit the binary was built from, as the build was told in `V8S_COMMIT`; a commit
+/// of a tree with changes ends in `-dirty`.
+pub const GIT_COMMIT: &str = match option_env!("V8S_COMMIT") {
+    Some(commit) => commit,
+    None => "unknown",
+};
+
+/// The release of this distribution.
+pub const VERSION: &str = match option_env!("V8S_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Info {
@@ -33,8 +46,12 @@ pub fn document() -> String {
         min_compatibility_major: "1",
         min_compatibility_minor: "37",
         git_version: KUBERNETES_VERSION,
-        git_commit: "",
-        git_tree_state: "clean",
+        git_commit: GIT_COMMIT,
+        git_tree_state: if GIT_COMMIT.ends_with("-dirty") {
+            "dirty"
+        } else {
+            "clean"
+        },
         build_date: "1970-01-01T00:00:00Z",
         go_version: "",
         compiler: "rustc",
@@ -79,5 +96,6 @@ mod tests {
             ]
         );
         assert!(doc.contains("  \"gitVersion\": \"v1.38.0\",\n"));
+        assert!(doc.contains(&format!("  \"gitCommit\": \"{}\",\n", super::GIT_COMMIT)));
     }
 }

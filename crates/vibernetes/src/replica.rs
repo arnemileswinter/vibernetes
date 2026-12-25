@@ -379,6 +379,27 @@ pub fn replica(store: Store, staging: &Path) -> (Replica, Driver) {
     )
 }
 
+/// Makes what `store` holds the state a new log begins with, and returns the
+/// index that log goes on after. `volatile` are the prefixes of the keys a
+/// store without a log forgets when it is opened: what its file still has of
+/// them is from before.
+///
+/// The state gets a revision above every one the store ever handed out, so
+/// that a watch from before is told to list again. Until the log is there this
+/// may be repeated.
+pub async fn begin(store: &Store, volatile: &[Bytes]) -> Result<Index, TxnError> {
+    let mut dump = store.dump().await?;
+    dump.entries
+        .retain(|entry| !volatile.iter().any(|prefix| entry.key.starts_with(prefix)));
+    dump.revision = dump
+        .revision
+        .checked_add(1)
+        .ok_or(TxnError::RevisionsExhausted)?;
+    let index = store.durable_position().max(1);
+    store.install(dump, index).await?;
+    Ok(index)
+}
+
 pub struct Driver {
     store: Store,
     voided: Arc<AtomicU64>,

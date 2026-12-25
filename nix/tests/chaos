@@ -272,6 +272,7 @@ class Workload:
         self.seen, self.resumes, self.relists = set(), 0, 0
         self.latest, self.stale, self.reads, self.disorder = None, [], 0, []
         self.watch_on = None
+        self.writing, self.relists_expected = set(), 0
         self.done, self.closed = threading.Event(), threading.Event()
         # A writer per server: one that hangs holds up only its own.
         self.writers = [threading.Thread(target=self.write, args=(n,), daemon=True) for n in cluster.ids]
@@ -292,11 +293,21 @@ class Workload:
         with self.lock:
             self.reachable.add(n)
 
+    def pause(self, n):
+        """Excludes server `n` and returns once no write to it is on its way."""
+        self.exclude(n)
+        while True:
+            with self.lock:
+                if n not in self.writing:
+                    return
+            time.sleep(0.01)
+
     def write(self, n):
         i = 0
         while not self.done.is_set():
             with self.lock:
                 reachable = n in self.reachable
+                (self.writing.add if reachable else self.writing.discard)(n)
             if not reachable:
                 self.done.wait(0.1)
                 continue
@@ -343,6 +354,20 @@ class Workload:
         for thread in self.writers:
             thread.join()
 
+    def relist(self, n):
+        """What a client does when its revision is too old to watch from."""
+        self.relists += 1
+        status, body = self.c.call(n, "GET", "/api/v1/namespaces/default/configmaps", timeout=60)
+        if status != 200:
+            raise OSError(status)
+        listed = json.loads(body)
+        version = listed["metadata"]["resourceVersion"]
+        if int(version) < int(self.version):
+            self.disorder.append((self.version, version))
+        self.version = version
+        with self.lock:
+            self.seen.update(item["metadata"]["name"] for item in listed["items"])
+
     def watch(self):
         n = self.watch_on
         while not self.closed.is_set():
@@ -358,8 +383,7 @@ class Workload:
                         break
                     event = json.loads(line)
                     if event["type"] == "ERROR":
-                        self.relists += 1
-                        self.closed.wait(1)
+                        self.relist(n)
                         break
                     version = event["object"]["metadata"]["resourceVersion"]
                     if event["type"] != "BOOKMARK" and int(version) <= int(self.version):
@@ -420,8 +444,8 @@ class Workload:
         missed = set(self.acked) - self.seen
         if missed:
             raise Failed(f"the watch missed {len(missed)} acknowledged writes ({self.resumes} resumes, {self.relists} relists)")
-        if self.relists:
-            raise Failed(f"the watch could not resume from its revision {self.relists} times")
+        if self.relists > self.relists_expected:
+            raise Failed(f"the watch could not resume from its revision {self.relists - self.relists_expected} times")
         ambiguous = sum(1 for name in self.unacked if name in held)
         notes.append(f"watch resumed {self.resumes}x")
         notes.append(f"{self.reads} reads current")
@@ -692,6 +716,84 @@ def turned_away(c, seed, token, what):
         raise Failed(f"{what}: the machine that shows it exits {done.returncode}: {done.stderr.strip()[-200:]}")
     if (thief / "pki/server-ca.key").exists() or set(c.members(seed)) != before:
         raise Failed(f"{what} gave the machine that shows it something: the members are {c.members(seed)}")
+
+
+def grow_from_one(c, w):
+    """A server that began alone and was restored alone becomes the first of three, on the directory it has."""
+    def serve(*extra):
+        c.start(1, extra)
+        c.wait("server 1", lambda: (c.dir(1) / "admin.kubeconfig").exists())
+        c.credentials(1)
+        return c.wait("server 1", lambda: c.ready(1))
+
+    held = []
+
+    def stop():
+        held.append(c.held(1))
+        w.exclude(1)
+        c.signal(1, signal.SIGTERM)
+
+    serve()
+    w.exclude(2)
+    w.exclude(3)
+    w.start(watch_on=1)
+    time.sleep(5)
+    # What is acknowledged after the snapshot is lost with the disk, so nothing is.
+    w.pause(1)
+    snapshot = c.root / "state.snap"
+    c.run("snapshot", "save", snapshot, f"--data-dir={c.dir(1)}")
+    stop()
+    lost = c.root / "lost"
+    c.dir(1).rename(lost)
+    c.dir(1).mkdir(mode=0o700)
+    shutil.copy2(lost / "sealing.key", c.dir(1) / "sealing.key")
+    shutil.copytree(lost / "pki", c.dir(1) / "pki")
+    c.run("snapshot", "restore", snapshot, f"--data-dir={c.dir(1)}")
+    serve()
+    w.include(1)
+    time.sleep(5)
+    stop()
+    # Killed on the way, wherever that is: the next start does the rest.
+    for moment in (0.02, 0.05, 0.1, 0.2, 0.4):
+        c.start(1, ["--cluster-init"])
+        time.sleep(moment)
+        c.signal(1, signal.SIGKILL)
+    took = serve("--cluster-init")
+    w.include(1)
+    time.sleep(3)
+    c.join(2, 3)
+    w.include(2)
+    w.include(3)
+    time.sleep(3)
+    c.wait("the watch to catch up", lambda: w.latest in w.seen, 30)
+    # A server that is alone takes its watches along when it stops; one of three does not.
+    w.relists_expected = w.relists
+    w.exclude(1)
+    killed = time.time()
+    c.signal(1, signal.SIGKILL)
+    c.wait("acknowledged write after the kill", lambda: w.first_ack_after(killed) is not None, 60)
+    failover = w.first_ack_after(killed)
+    c.wait("new leader", lambda: len(c.leaders()) == 1, 30)
+    loops = controllers_follow(c, "after-growing")
+    now = c.held(2)
+    for then in held:
+        changed = [name for name, version in then.items() if now.get(name) != version]
+        if changed:
+            raise Failed(f"{len(changed)} objects from before are gone or have another revision, first {changed[0]}")
+        newest = max(map(int, then.values()))
+        back = [name for name, version in now.items() if name not in then and int(version) <= newest]
+        if back:
+            raise Failed(f"revisions went back: {back[0]} was written after revision {newest} and has {now[back[0]]}")
+    c.restart(1)
+    w.include(1)
+    time.sleep(3)
+    if failover > FAILOVER_BOUND:
+        raise Failed(f"writes resumed after {failover:.1f} s, bound {FAILOVER_BOUND:.0f} s")
+    return failover, [f"served as the first of several after {took:.1f} s", f"control loops acted {loops:.1f} s after the namespace"]
+
+
+# These form the control plane themselves.
+FORM_THEMSELVES = {"grow-from-one"}
 
 
 def rotate_after_removal(c, w):
@@ -1221,6 +1323,7 @@ SCENARIOS = {
     "member-replace": member_replace,
     "all-down": all_down,
     "restore": restore,
+    "grow-from-one": grow_from_one,
     "rotate-after-removal": rotate_after_removal,
     "removed-member-with-ca-key": removed_member_with_ca_key,
     "minority-survivor": minority_survivor,
@@ -1259,7 +1362,8 @@ def main():
         acked = lost = "-"
         failover, notes = None, []
         try:
-            cluster.form()
+            if name not in FORM_THEMSELVES:
+                cluster.form()
             workload = Workload(cluster, args.rate)
             try:
                 failover, notes = SCENARIOS[name](cluster, workload)

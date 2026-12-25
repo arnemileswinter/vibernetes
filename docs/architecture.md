@@ -103,6 +103,9 @@ kept with the file, apart from where the file is stored. `vibernetes snapshot re
 data directory that holds those keys, and refuses a file whose contents the holder of that sealing key did not write. A replicated
 control plane is restored on one server with `--cluster-init --node-ip=<ip>`: that server becomes the only member of a
 new cluster with the old state, and every other server joins it anew from an empty data directory.
+A single server started with `--cluster-init` founds a cluster on the state it has: the log begins after the index the store
+stands at, never at zero, so that a server that joins is sent the state and not only the log. The state gets a new revision
+in the same write that gives the store its index, and the log gets its identity last, so an interrupted start is repeated.
 The log file and the snapshot file carry a format version, and a server opens only the version it writes: data of another
 version is refused with a message that says so, and is carried over by a snapshot taken and restored with one version.
 

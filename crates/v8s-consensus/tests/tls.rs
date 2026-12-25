@@ -244,7 +244,7 @@ async fn server(
     let mut log = Memory::default();
     let net = match known {
         None => {
-            cluster::bootstrap(&mut log, identity, address.clone(), key).unwrap();
+            cluster::bootstrap(&mut log, identity, 0, address.clone(), key).unwrap();
             Net::new(tls, identity, address.clone(), Limits::default())
         }
         Some(known) => {

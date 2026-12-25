@@ -176,7 +176,7 @@ async fn server_at(
     };
     let mut log = Memory::default();
     if first {
-        cluster::bootstrap(&mut log, identity, address.clone(), key).unwrap();
+        cluster::bootstrap(&mut log, identity, 0, address.clone(), key).unwrap();
     } else {
         cluster::prepare_join(&mut log, identity).unwrap();
     }

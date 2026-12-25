@@ -561,15 +561,17 @@ pub struct Prepared {
     log: Redb,
     identity: Identity,
     peers: Peers,
+    /// Whether the cluster is still to be founded, on what the store holds.
+    founds: bool,
     seed: Option<String>,
     /// The members a server that is still joining was told of.
     known: Option<Membership>,
 }
 
-/// Makes the data directory that of a member: creates the cluster, or is let
-/// into one, or finds that it already is one. Run this before anything reads
-/// the authorities or the sealing key from the directory: a joining server
-/// receives them here.
+/// Makes the data directory that of a member: has [`Member::start`] found a
+/// cluster, or is let into one, or finds that it already is one. Run this
+/// before anything reads the authorities or the sealing key from the
+/// directory: a joining server receives them here.
 pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, Error> {
     let dir = &settings.dir;
     let mut log = Redb::open(&dir.join(LOG))?;
@@ -595,12 +597,17 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
             log,
             identity,
             peers,
+            founds: false,
             seed,
             known,
         });
     }
     match &settings.mode {
-        Mode::Resume => Err("this server is not a member of a replicated control plane".into()),
+        Mode::Resume => Err(
+            "this server never finished becoming a member of a replicated control plane: start \
+             it again with --cluster-init, or with --join"
+                .into(),
+        ),
         Mode::Init => {
             if let Some(file) = &settings.standing_token {
                 Standing::load(file, dir).map_err(JoinFailure::Token)?;
@@ -610,17 +617,11 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
                 node: random_id()?,
             };
             let peers = Peers::found(dir, now)?;
-            let advertise = settings.advertise.to_string();
-            cluster::bootstrap(&mut log, identity, advertise, peers.pin())?;
-            info!(
-                cluster = identity.cluster,
-                node = identity.node,
-                "created a cluster"
-            );
             Ok(Prepared {
                 log,
                 identity,
                 peers,
+                founds: true,
                 seed: None,
                 known: None,
             })
@@ -670,6 +671,7 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
                 log,
                 identity,
                 peers,
+                founds: false,
                 seed: Some(seed.clone()),
                 known: Some(members),
             })
@@ -1267,9 +1269,10 @@ impl Member {
         now: SystemTime,
     ) -> Result<Self, Error> {
         let Prepared {
-            log,
+            mut log,
             identity,
             peers,
+            founds,
             seed,
             known,
         } = prepared;
@@ -1313,6 +1316,7 @@ impl Member {
         }
 
         let (sink, proposals) = replica::sink();
+        let volatile = config.volatile_prefixes.clone();
         let store = Store::open(
             backend,
             Config {
@@ -1320,6 +1324,16 @@ impl Member {
                 ..config
             },
         )?;
+        if founds {
+            // The store first: a start that ends before the log is there does both again.
+            let begin = replica::begin(&store, &volatile).await?;
+            cluster::bootstrap(&mut log, identity, begin, advertise.clone(), own)?;
+            info!(
+                cluster = identity.cluster,
+                node = identity.node,
+                "created a cluster"
+            );
+        }
         let (machine, driver) = replica::replica(store.clone(), &settings.dir);
         let options = Options::new(CoreConfig::new(identity.node, random_id()?));
         let node = Node::start(options, Box::new(log), machine, net.clone()).await?;

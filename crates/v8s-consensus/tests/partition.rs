@@ -252,7 +252,7 @@ async fn server(wire: &Arc<Wire>, id: NodeId, first: bool) -> Server {
     };
     let mut log = Memory::default();
     if first {
-        cluster::bootstrap(&mut log, identity, address.clone(), pin(id)).unwrap();
+        cluster::bootstrap(&mut log, identity, 0, address.clone(), pin(id)).unwrap();
     } else {
         cluster::prepare_join(&mut log, identity).unwrap();
     }

@@ -6,7 +6,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use crate::core::{Change, HardState, Rejected, Save};
-use crate::entry::{Entry, KeyPin, Membership, NodeId, Payload, SnapshotMeta};
+use crate::entry::{Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta};
 use crate::machine::{InstallError, MachineError, StateMachine};
 use crate::snapshot::SnapshotError;
 use crate::storage::{Identity, LogStore, StorageError};
@@ -28,6 +28,11 @@ pub enum ClusterError {
     Uninitialized,
     #[error("the log has no term or index left to go on from")]
     Exhausted,
+    #[error(
+        "a restore into this directory did not finish, and its state may not be there: restore \
+         again into an empty one"
+    )]
+    Unfinished,
 }
 
 fn fresh(log: &mut dyn LogStore) -> Result<(), ClusterError> {
@@ -39,20 +44,32 @@ fn fresh(log: &mut dyn LogStore) -> Result<(), ClusterError> {
 
 /// Makes an empty log store the only member of a new cluster. `key` pins
 /// the key this server proves itself to later members with.
+///
+/// The log goes on after `begin`, the index the state machine durably stands
+/// at. That is zero only for one that holds nothing: a server that joins is
+/// sent the log from its first entry if there is one, and what the state
+/// machine held before is in none.
 pub fn bootstrap(
     log: &mut dyn LogStore,
     identity: Identity,
+    begin: Index,
     address: String,
     key: KeyPin,
 ) -> Result<(), ClusterError> {
     fresh(log)?;
-    let membership = Membership::single(identity.node, address, key);
+    if log.load()?.intent.is_some() {
+        return Err(ClusterError::Unfinished);
+    }
     let floor = SnapshotMeta {
-        index: 0,
-        term: 0,
-        membership,
+        index: begin,
+        term: begin.min(1),
+        membership: Membership::single(identity.node, address, key),
     };
     log.save(&Save {
+        hard: Some(HardState {
+            term: floor.term,
+            vote: None,
+        }),
         floor: Some(floor),
         ..Save::default()
     })?;

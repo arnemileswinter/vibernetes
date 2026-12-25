@@ -844,10 +844,8 @@ key of the cluster:
   a new one, which the log says. No restart is needed.
 - Each server needs its own `--node-ip`; the address is recorded in the member
   list.
-- Starting `--cluster-init` on the data directory of a running single server is
-  not covered by a test. The proven way from one server to three is
-  `snapshot save`, `snapshot restore --cluster-init`
-  ([operations.md § Backup and restore](operations.md#backup-and-restore)).
+- A server that ran alone becomes the first of several on the directory it has:
+  [From one server to several, and back](#from-one-server-to-several-and-back).
 - An agent that has joined learns the servers from the cluster (the endpoints
   of the `kubernetes` Service, read every 30 to 60 s), keeps them in
   `<data-dir>/agent/servers` and turns to the next one when the server it talks
@@ -874,6 +872,32 @@ key of the cluster:
   every server with `--tls-san`.
 - An agent started with `--kubeconfig` has the one server of that file and
   does not fail over.
+
+### From one server to several, and back
+
+Stop the single server and start it on the same data directory with
+`--cluster-init` and `--node-ip`. It makes its state the beginning of the
+control plane's log and serves again; the others join it as above. This works
+the same for a server that was restored from a snapshot. Take a snapshot first,
+as before every change of this kind.
+
+- Every object keeps its `resourceVersion`, and new ones are higher than any
+  before. As after every restart of a single server, watches from before get 410
+  and clients list again, and Events and Leases start empty.
+- If the server is stopped or crashes before it logs `created a cluster`, start
+  it with `--cluster-init` again: it starts over from the same state. Without
+  the flag it does not start, and says so.
+
+Back to one server: `member remove <id>` for every other server
+([Members](#members)). The one that is left is a control plane with a single
+member, which needs no other server to accept writes, and others can join it at
+any time. There is nothing more to do.
+
+To run it without a log as well, take a snapshot of it, stop it, and restore the
+snapshot into a new directory without `--cluster-init`
+([operations.md § Backup and restore](operations.md#backup-and-restore)). Do not
+delete `consensus.redb` instead: `store.redb` may lack the last writes, which are
+then only in the log.
 
 ### Members
 
@@ -908,9 +932,10 @@ running pods keep running.
 - The majority gone for good: restore the latest snapshot as a new cluster with
   `snapshot restore --cluster-init`
   ([operations.md § Backup and restore](operations.md#backup-and-restore)).
-  There is no command that forces a surviving minority to continue. Whether
-  `snapshot save` answers on a server without a majority is not tested; rely on
-  snapshots taken before.
+  Or make a surviving server the first of a new control plane with the state it
+  holds: [operations.md § Most servers lost](operations.md#most-servers-lost).
+  Whether `snapshot save` answers on a server without a majority is not tested;
+  rely on snapshots taken before.
 
 ## Cluster DNS
 

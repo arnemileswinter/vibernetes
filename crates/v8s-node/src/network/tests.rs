@@ -568,10 +568,15 @@ async fn nodes_and_servers_without_a_node_are_closed_to_pods_alike() {
     );
     assert!(script.contains("daddr @nodes tcp dport { 6444, 10250 } drop\n"));
 
+    // The server that left is open again; the nodes stay closed, this one now among them,
+    // since the first pass published its own tunnel endpoint.
     assert!(f.network.note_servers("kubernetes", None));
     assert!(f.sync().await);
-    assert!(
-        f.last_script()
-            .contains("add element ip v8s-node nodes { 192.168.1.2 }\n")
-    );
+    let script = f.last_script();
+    let nodes = script
+        .lines()
+        .find(|line| line.starts_with("add element ip v8s-node nodes "))
+        .unwrap_or_default();
+    assert!(nodes.contains("192.168.1.2"), "{script}");
+    assert!(!nodes.contains("192.168.1.9"), "{script}");
 }

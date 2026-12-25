@@ -1202,7 +1202,7 @@ mod tests {
         let settings = first.membership().unwrap().unwrap();
         assert!(matches!(settings.mode, member::Mode::Init));
         assert_eq!(settings.advertise.to_string(), "10.0.0.1:6444");
-        assert_eq!(settings.listen.to_string(), "0.0.0.0:6444");
+        assert_eq!(settings.listen.to_string(), "[::]:6444");
         let joining = parse(&[
             "--join=10.0.0.1:6444",
             "--join-token-file=/t",

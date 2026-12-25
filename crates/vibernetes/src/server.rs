@@ -53,7 +53,29 @@ use crate::{
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// The ports Services of type NodePort and LoadBalancer are given.
-const NODE_PORTS: std::ops::RangeInclusive<u16> = 30000..=32767;
+/// The ports Services of type NodePort are given, as `<first>-<last>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NodePorts(std::ops::RangeInclusive<u16>);
+
+impl Default for NodePorts {
+    fn default() -> Self {
+        Self(30000..=32767)
+    }
+}
+
+impl std::str::FromStr for NodePorts {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let range = text.split_once('-').and_then(|(first, last)| {
+            let (first, last) = (first.parse::<u16>().ok()?, last.parse::<u16>().ok()?);
+            (first > 0 && first <= last).then_some(first..=last)
+        });
+        range
+            .map(Self)
+            .ok_or_else(|| "expected <first>-<last>, two ports in rising order".to_owned())
+    }
+}
 
 const USAGE: &str = "\
 usage: vibernetes server [flags]
@@ -72,6 +94,7 @@ usage: vibernetes server [flags]
                                     after each start: <id>.<secret>
   --service-cluster-ip-range=<cidr> addresses of Services (default 10.43.0.0/16)
   --cluster-cidr=<cidr>             addresses of Pods (default 10.42.0.0/16)
+  --service-node-port-range=<a-b>   ports of NodePort Services (default 30000-32767)
   --cluster-domain=<domain>         DNS domain of the cluster (default cluster.local)
   --cluster-dns=<ip>                address of cluster DNS (default: the tenth address of
                                     the Service range)
@@ -105,6 +128,7 @@ struct Options {
     service_cidr: Option<Cidr>,
     cluster_cidr: Option<Cidr>,
     cluster_domain: String,
+    node_ports: NodePorts,
     log_level: Option<String>,
     cluster_dns: Option<IpAddr>,
     coredns_image: String,
@@ -133,6 +157,7 @@ impl Options {
             service_cidr: None,
             cluster_cidr: None,
             cluster_domain: "cluster.local".to_owned(),
+            node_ports: NodePorts::default(),
             log_level: None,
             cluster_dns: None,
             coredns_image: cluster_dns::DEFAULT_IMAGE.to_owned(),
@@ -159,6 +184,7 @@ impl Options {
                 "service-cluster-ip-range" => options.service_cidr = Some(flag.parse()?),
                 "cluster-cidr" => options.cluster_cidr = Some(flag.parse()?),
                 "cluster-domain" => options.cluster_domain = flag.value()?,
+                "service-node-port-range" => options.node_ports = flag.parse()?,
                 "log-level" => options.log_level = Some(flag.value()?),
                 "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
                 "coredns-image" => options.coredns_image = flag.value()?,
@@ -434,7 +460,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let registry = Registry::new(store.clone());
     registry.set_service_network(ServiceNetwork::new(
         &[&service_cidr.to_string()],
-        NODE_PORTS,
+        options.node_ports.0.clone(),
     )?);
     let (leadership, leading) = match &member {
         Some(member) => (None, member.leading.clone()),
@@ -684,6 +710,15 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_node_port_range_is_two_ports_in_rising_order() {
+        assert_eq!("30000-32767".parse(), Ok(NodePorts::default()));
+        assert_eq!("8000-8000".parse(), Ok(NodePorts(8000..=8000)));
+        for bad in ["", "30000", "0-10", "9-8", "1-70000", "a-b"] {
+            assert!(bad.parse::<NodePorts>().is_err(), "{bad:?}");
+        }
+    }
 
     fn parse(args: &[&str]) -> Result<Options, FlagError> {
         Options::parse(args.iter().map(ToString::to_string))

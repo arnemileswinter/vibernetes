@@ -2,26 +2,24 @@
 //! in its status conditions and then removes the `kubernetes` finalizer.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
 use k8s_openapi::api::core::v1::{Namespace, NamespaceCondition, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time as MetaTime;
 use k8s_openapi::jiff::Timestamp;
-use tokio::sync::mpsc;
-use v8s_api::client::cache::{Change, ObjectKey, Store, reflect};
+use v8s_api::client::cache::{Change, ObjectKey};
 use v8s_api::client::queue::{RateLimit, WorkQueue};
 use v8s_api::client::{
-    Client, DeleteOptions, ListOptions, ListWatch, ListWatchOptions, Object, PropagationPolicy,
-    WriteOptions,
+    BoxFuture, Client, DeleteOptions, ListOptions, Object, PropagationPolicy, WriteOptions,
 };
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 use v8s_api::time::Time;
 
-use crate::Now;
 use crate::discovery::{ApiResource, Discovery, Verbs};
+use crate::framework::{Clock, Context, Error, Reconciler};
 
 const NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
 const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
@@ -303,68 +301,66 @@ fn unsupported(status: &Status) -> bool {
 pub struct NamespaceController {
     client: Arc<dyn Client>,
     discovery: Arc<dyn Discovery>,
-    now: Now,
-    queue: WorkQueue<Box<str>>,
+    clock: Arc<dyn Clock>,
+    /// Namespace names, as keys without a namespace.
+    queue: WorkQueue<ObjectKey>,
+}
+
+impl Reconciler for NamespaceController {
+    fn name(&self) -> &'static str {
+        "namespace-controller"
+    }
+
+    fn queue(&self) -> &WorkQueue<ObjectKey> {
+        &self.queue
+    }
+
+    fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            match self.sync_namespace(&key.name).await {
+                Ok(()) => Ok(()),
+                Err(SyncError::ResourcesRemaining(estimate)) => {
+                    let wait = u64::try_from(estimate / 2 + 1).unwrap_or(1);
+                    self.queue.add_after(key.clone(), Duration::from_secs(wait));
+                    Ok(())
+                }
+                Err(error @ SyncError::Failed(_)) => Err(Error::Invalid(error.to_string())),
+            }
+        })
+    }
 }
 
 impl NamespaceController {
+    /// To be run with [`crate::framework::run_workers`].
     #[must_use]
-    pub fn new(client: Arc<dyn Client>, discovery: Arc<dyn Discovery>, now: Now) -> Self {
-        Self {
-            client,
+    pub fn new(ctx: &Context, discovery: Arc<dyn Discovery>) -> Arc<Self> {
+        let controller = Arc::new(Self {
+            client: ctx.client.clone(),
             discovery,
-            now,
+            clock: ctx.clock.clone(),
             queue: WorkQueue::new(RateLimit {
                 base: Duration::from_millis(5),
                 max: Duration::from_secs(60),
                 qps: 10.0,
                 burst: 100,
             }),
-        }
+        });
+        let weak: Weak<Self> = Arc::downgrade(&controller);
+        ctx.informers
+            .informer(&NAMESPACES)
+            .on_change(move |change| {
+                if let Change::Added { key, new } | Change::Updated { key, new, .. } = change
+                    && new.meta.is_deleting()
+                    && let Some(controller) = weak.upgrade()
+                {
+                    controller.queue.add_after(key.clone(), DELETION_GRACE);
+                }
+            });
+        controller
     }
 
-    /// Runs until dropped.
-    pub async fn run(&self) {
-        let store = Store::<ObjectKey>::default();
-        // One undelivered change per namespace is the most a healthy reflector produces
-        // between two polls of this loop.
-        let (changes, mut changed) = mpsc::channel(64);
-        let source = ListWatch::new(
-            self.client.clone(),
-            ResourceScope::all(NAMESPACES),
-            ListWatchOptions::default(),
-        );
-        let watch = async {
-            let reflecting = reflect(source, &store, changes);
-            let enqueueing = async {
-                while let Some(change) = changed.recv().await {
-                    if let Change::Added { new, .. } | Change::Updated { new, .. } = change
-                        && new.meta.is_deleting()
-                    {
-                        self.queue.add_after(new.meta.name.clone(), DELETION_GRACE);
-                    }
-                }
-            };
-            tokio::join!(reflecting, enqueueing);
-        };
-        let work = async {
-            while let Some(name) = self.queue.get().await {
-                match self.sync(&name).await {
-                    Ok(()) => self.queue.forget(&name),
-                    Err(SyncError::ResourcesRemaining(estimate)) => {
-                        let wait = u64::try_from(estimate / 2 + 1).unwrap_or(1);
-                        self.queue
-                            .add_after(name.clone(), Duration::from_secs(wait));
-                    }
-                    Err(error @ SyncError::Failed(_)) => {
-                        tracing::warn!(namespace = &*name, %error, "deletion of namespace failed");
-                        self.queue.add_rate_limited(name.clone());
-                    }
-                }
-                self.queue.done(&name);
-            }
-        };
-        tokio::join!(watch, work);
+    fn now(&self) -> Time {
+        Time::from_unix(self.clock.now().as_second())
     }
 
     async fn get(&self, name: &str) -> Result<Option<Namespace>, Status> {
@@ -416,7 +412,7 @@ impl NamespaceController {
         }
     }
 
-    async fn sync(&self, name: &str) -> Result<(), SyncError> {
+    async fn sync_namespace(&self, name: &str) -> Result<(), SyncError> {
         let Some(namespace) = self.get(name).await? else {
             return Ok(());
         };
@@ -513,7 +509,7 @@ impl NamespaceController {
             (!pods_remain).then_some(&totals),
         );
         let conditions = &mut namespace.status.get_or_insert_default().conditions;
-        if update_conditions(conditions.get_or_insert_default(), &failing, (self.now)()) {
+        if update_conditions(conditions.get_or_insert_default(), &failing, self.now()) {
             let target = ResourceRef::cluster(NAMESPACES, name.as_str()).subresource("status");
             let updated = match encode(namespace) {
                 Ok(body) => {
@@ -556,7 +552,7 @@ impl NamespaceController {
                 .map(decode)
                 .collect::<Result<_, _>>()
                 .map_err(none)?;
-            pod_termination_estimate(&pods, deleted_at, (self.now)())
+            pod_termination_estimate(&pods, deleted_at, self.now())
         } else {
             0
         };

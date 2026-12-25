@@ -8,6 +8,7 @@ use v8s_api::ident::GroupResource;
 
 use super::*;
 use crate::discovery::{Discovered, DiscoveryFailure};
+use crate::framework::run_workers;
 
 const CONFIGMAPS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "configmaps");
 const DEPLOYMENTS: GroupVersionResource =
@@ -228,22 +229,31 @@ fn standard_resources() -> Vec<ApiResource> {
 struct Fixture {
     api: Arc<Api>,
     clock: Arc<AtomicI64>,
-    controller: NamespaceController,
+    ctx: Arc<Context>,
+    controller: Arc<NamespaceController>,
+}
+
+struct TestClock(Arc<AtomicI64>);
+
+impl Clock for TestClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::from_second(self.0.load(Ordering::SeqCst)).unwrap()
+    }
 }
 
 fn fixture(discovered: Discovered) -> Fixture {
     let api = Api::new();
     let clock = Arc::new(AtomicI64::new(1000));
     api.fake.set_now(Time::from_unix(1000));
-    let now = clock.clone();
-    let controller = NamespaceController::new(
+    let ctx = Arc::new(Context::new(
         api.clone(),
-        Arc::new(Resources(Mutex::new(discovered))),
-        Arc::new(move || Time::from_unix(now.load(Ordering::SeqCst))),
-    );
+        Arc::new(TestClock(clock.clone())),
+    ));
+    let controller = NamespaceController::new(&ctx, Arc::new(Resources(Mutex::new(discovered))));
     Fixture {
         api,
         clock,
+        ctx,
         controller,
     }
 }
@@ -548,8 +558,8 @@ async fn an_active_namespace_is_left_alone() {
         .create(CONFIGMAPS, Some("n"), configmap("c", &[]))
         .await;
     let revision = f.api.fake.revision();
-    f.controller.sync("n").await.unwrap();
-    f.controller.sync("missing").await.unwrap();
+    f.controller.sync_namespace("n").await.unwrap();
+    f.controller.sync_namespace("missing").await.unwrap();
     assert_eq!(f.api.fake.revision(), revision);
 }
 
@@ -569,7 +579,7 @@ async fn a_deleted_namespace_is_emptied_and_finalized() {
         .await;
     f.api.delete_namespace("n").await;
 
-    f.controller.sync("n").await.unwrap();
+    f.controller.sync_namespace("n").await.unwrap();
 
     assert!(f.api.namespace("n").await.is_none());
     assert!(f.api.names(CONFIGMAPS, "n").await.is_empty());
@@ -592,7 +602,7 @@ async fn foreign_spec_finalizers_keep_the_namespace() {
         )
         .await;
     f.api.delete_namespace("n").await;
-    f.controller.sync("n").await.unwrap();
+    f.controller.sync_namespace("n").await.unwrap();
     let namespace = f.api.namespace("n").await.unwrap();
     assert_eq!(spec_finalizers(&namespace), ["example.com/hold"]);
     assert_eq!(
@@ -614,7 +624,7 @@ async fn pods_go_first_and_hold_everything_else_back() {
         .await;
     f.api.delete_namespace("n").await;
 
-    let error = f.controller.sync("n").await.unwrap_err();
+    let error = f.controller.sync_namespace("n").await.unwrap_err();
     assert!(matches!(
         error,
         SyncError::ResourcesRemaining(FINALIZER_ESTIMATE_SECONDS)
@@ -639,7 +649,7 @@ async fn pods_go_first_and_hold_everything_else_back() {
         )
         .await
         .unwrap();
-    f.controller.sync("n").await.unwrap();
+    f.controller.sync_namespace("n").await.unwrap();
     assert!(f.api.names(CONFIGMAPS, "n").await.is_empty());
     assert!(f.api.namespace("n").await.is_none());
 }
@@ -655,7 +665,7 @@ async fn remaining_content_with_finalizers_is_reported() {
     }
     f.api.delete_namespace("n").await;
 
-    let error = f.controller.sync("n").await.unwrap_err();
+    let error = f.controller.sync_namespace("n").await.unwrap_err();
     assert!(matches!(error, SyncError::ResourcesRemaining(15)));
     let namespace = f.api.namespace("n").await.unwrap();
     let remaining = find(&namespace, CONTENT_REMAINING);
@@ -685,11 +695,11 @@ async fn graceful_pods_are_waited_for_until_their_grace_has_passed() {
         .await;
     f.api.delete_namespace("n").await;
 
-    let error = f.controller.sync("n").await.unwrap_err();
+    let error = f.controller.sync_namespace("n").await.unwrap_err();
     assert!(matches!(error, SyncError::ResourcesRemaining(30)));
 
     f.clock.store(1030, Ordering::SeqCst);
-    let error = f.controller.sync("n").await.unwrap_err();
+    let error = f.controller.sync_namespace("n").await.unwrap_err();
     assert!(matches!(error, SyncError::ResourcesRemaining(15)));
 }
 
@@ -718,7 +728,7 @@ async fn resources_without_delete_collection_are_deleted_one_by_one() {
         .await;
     f.api.delete_namespace("n").await;
 
-    f.controller.sync("n").await.unwrap();
+    f.controller.sync_namespace("n").await.unwrap();
     assert!(f.api.names(CONFIGMAPS, "n").await.is_empty());
     assert!(f.api.names(WIDGETS, "n").await.is_empty());
     assert_eq!(f.api.names(DEPLOYMENTS, "n").await, ["d"]);
@@ -735,7 +745,7 @@ async fn a_failing_resource_blocks_finalization_and_is_reported() {
     f.api.delete_namespace("n").await;
     f.api.failing_lists.lock().unwrap().push(DEPLOYMENTS);
 
-    let error = f.controller.sync("n").await.unwrap_err();
+    let error = f.controller.sync_namespace("n").await.unwrap_err();
     assert!(matches!(error, SyncError::Failed(_)), "{error}");
     let namespace = f.api.namespace("n").await.unwrap();
     let failure = find(&namespace, CONTENT_FAILURE);
@@ -752,7 +762,7 @@ async fn a_failing_resource_blocks_finalization_and_is_reported() {
     assert!(f.api.names(CONFIGMAPS, "n").await.is_empty());
 
     f.api.failing_lists.lock().unwrap().clear();
-    f.controller.sync("n").await.unwrap();
+    f.controller.sync_namespace("n").await.unwrap();
     assert!(f.api.namespace("n").await.is_none());
 }
 
@@ -771,7 +781,7 @@ async fn partial_discovery_blocks_finalization_and_is_reported() {
         .await;
     f.api.delete_namespace("n").await;
 
-    let error = f.controller.sync("n").await.unwrap_err();
+    let error = f.controller.sync_namespace("n").await.unwrap_err();
     assert!(matches!(error, SyncError::Failed(_)));
     assert!(f.api.names(CONFIGMAPS, "n").await.is_empty());
     let namespace = f.api.namespace("n").await.unwrap();
@@ -791,7 +801,7 @@ async fn conflicts_are_retried_on_the_latest_namespace() {
     f.api.create_namespace("n").await;
     f.api.delete_namespace("n").await;
     f.api.conflicts.store(2, Ordering::SeqCst);
-    f.controller.sync("n").await.unwrap();
+    f.controller.sync_namespace("n").await.unwrap();
     assert!(f.api.namespace("n").await.is_none());
 }
 
@@ -803,7 +813,18 @@ async fn run_waits_out_the_grace_then_deletes() {
         .create(CONFIGMAPS, Some("n"), configmap("c", &["example.com/x"]))
         .await;
     let api = f.api.clone();
-    let running = tokio::spawn(async move { f.controller.run().await });
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let ctx = f.ctx.clone();
+    let feeding = tokio::spawn({
+        let stopped = stopped.clone();
+        async move { ctx.run(stopped).await }
+    });
+    let working = tokio::spawn(run_workers(
+        f.ctx.informers.clone(),
+        f.controller.clone(),
+        1,
+        stopped,
+    ));
 
     tokio::time::sleep(Duration::from_secs(1)).await;
     api.delete_namespace("n").await;
@@ -826,5 +847,7 @@ async fn run_waits_out_the_grace_then_deletes() {
         .unwrap();
     tokio::time::sleep(Duration::from_secs(9)).await;
     assert!(api.namespace("n").await.is_none());
-    running.abort();
+    stop.send_replace(true);
+    working.await.unwrap();
+    feeding.await.unwrap();
 }

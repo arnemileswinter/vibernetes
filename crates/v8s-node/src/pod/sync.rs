@@ -731,6 +731,63 @@ impl<R: Runtime> Syncer<R> {
         })
     }
 
+    /// Makes sure the images of the image volumes `container` mounts are on the node.
+    async fn image_volumes(
+        &self,
+        pod: &Pod,
+        container: &Container,
+        sandbox: &Sandbox,
+    ) -> Result<BTreeMap<String, v1::ImageSpec>, StartError> {
+        let mut images = BTreeMap::new();
+        let volumes = pod.spec.iter().flat_map(|s| s.volumes.iter().flatten());
+        for volume in volumes {
+            let Some(source) = &volume.image else {
+                continue;
+            };
+            let mounted = container
+                .volume_mounts
+                .iter()
+                .flatten()
+                .any(|mount| mount.name == volume.name);
+            if !mounted {
+                continue;
+            }
+            let reference = source.reference.as_deref().unwrap_or_default();
+            let present = self
+                .images
+                .ensure_reference(
+                    pod,
+                    reference,
+                    source.pull_policy.as_deref(),
+                    &pod_reference(pod, None),
+                    &sandbox.config,
+                )
+                .await
+                .map_err(|e| StartError::new(e.reason(), e.to_string()))?;
+            let handler = self
+                .runtime_handler(pod)
+                .await
+                .map_err(|e| StartError::new("CreateContainerConfigError", e.0))?;
+            images.insert(
+                volume.name.clone(),
+                v1::ImageSpec {
+                    image: present.reference,
+                    user_specified_image: reference.to_owned(),
+                    runtime_handler: handler,
+                    annotations: pod
+                        .metadata
+                        .annotations
+                        .clone()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect(),
+                    ..v1::ImageSpec::default()
+                },
+            );
+        }
+        Ok(images)
+    }
+
     #[expect(clippy::too_many_lines, reason = "one start, step by step")]
     async fn start_container(
         &self,
@@ -796,9 +853,10 @@ impl<R: Runtime> Syncer<R> {
             .and_then(|name| status.find(name))
             .filter(|r| r.state == State::Running)
             .map(|r| r.id.as_str());
+        let image_volumes = self.image_volumes(pod, container, sandbox).await?;
         let volume_mounts = self
             .volumes
-            .container_mounts(pod, container, &env, volumes)
+            .container_mounts(pod, container, &env, volumes, &image_volumes)
             .map_err(|e| config_error(e.to_string()))?;
         let devices = self
             .volumes

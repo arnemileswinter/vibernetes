@@ -1951,3 +1951,63 @@ async fn resize_policy_restarts_the_container() {
     assert_eq!(cluster.calls_of("UpdateContainerResources").len(), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn image_volumes_are_pulled_and_mounted_by_the_runtime() {
+    let cluster = Cluster::start();
+    cluster.runtime.add_registry_image("data:1", None, "");
+    cluster
+        .create_pod(
+            "vol",
+            json!({"containers": [
+                    {"name": "a", "volumeMounts": [
+                        {"name": "data", "mountPath": "/data", "subPath": "dir"},
+                        {"name": "local", "mountPath": "/local"}]},
+                    {"name": "b", "volumeMounts": [{"name": "absent", "mountPath": "/absent"}]},
+                    {"name": "c"}],
+                "volumes": [
+                    {"name": "data", "image": {"reference": "data:1"}},
+                    {"name": "local", "image": {"reference": "busybox:2", "pullPolicy": "Never"}},
+                    {"name": "absent", "image": {"reference": "nowhere:1"}},
+                    {"name": "unused", "image": {"reference": "nowhere:2"}}]}),
+        )
+        .await;
+    let pod = cluster
+        .wait_for("vol", "a and c running, b waiting for its image", |p| {
+            let running = |name| {
+                container(p, name)
+                    .and_then(|c| c.state.as_ref())
+                    .is_some_and(|s| s.running.is_some())
+            };
+            running("a") && running("c") && waiting_reason(p, "b").is_some()
+        })
+        .await;
+    assert!(matches!(
+        waiting_reason(&pod, "b"),
+        Some("ErrImagePull" | "ImagePullBackOff")
+    ));
+    let mounts = cluster.runtime.container_config("a").unwrap().mounts;
+    let mount = |path: &str| {
+        mounts
+            .iter()
+            .find(|m| m.container_path == path)
+            .unwrap()
+            .clone()
+    };
+    let data = mount("/data");
+    let image = data.image.unwrap();
+    assert_eq!(image.user_specified_image, "data:1");
+    assert!(!image.image.is_empty());
+    assert_eq!(data.image_sub_path, "dir");
+    assert!(data.readonly && data.host_path.is_empty());
+    let local = mount("/local");
+    assert_eq!(local.image.unwrap().user_specified_image, "busybox:2");
+    assert_eq!(local.image_sub_path, "");
+    assert_eq!(cluster.calls_of("PullImage data:1").len(), 1);
+    assert!(cluster.calls_of("PullImage nowhere:2").is_empty());
+    assert!(
+        cluster
+            .has_event("Failed", "Failed to pull image \"nowhere:1\"")
+            .await
+    );
+}
+

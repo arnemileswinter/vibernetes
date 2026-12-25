@@ -401,7 +401,7 @@ async fn mounts_carry_the_volume_into_the_container() {
     .unwrap();
     let mounts = node
         .volumes
-        .container_mounts(&pod, &container, &[], &volumes)
+        .container_mounts(&pod, &container, &[], &volumes, &BTreeMap::new())
         .unwrap();
     assert_eq!(mounts.len(), 3);
     assert_eq!(mounts[0].container_path, "/work");
@@ -428,7 +428,7 @@ async fn mounts_carry_the_volume_into_the_container() {
     .unwrap();
     let error = node
         .volumes
-        .container_mounts(&pod, &unknown, &[], &volumes)
+        .container_mounts(&pod, &unknown, &[], &volumes, &BTreeMap::new())
         .unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -449,7 +449,7 @@ async fn sub_path_mounts_need_privileges() {
     let env = [("POD_NAME".to_owned(), "p".to_owned())];
     let mounts = node
         .volumes
-        .container_mounts(&pod, &container, &env, &volumes);
+        .container_mounts(&pod, &container, &env, &volumes, &BTreeMap::new());
     if !sys::is_root() {
         assert!(matches!(mounts, Err(VolumeError::SubPathUnprivileged)));
         return;
@@ -702,7 +702,7 @@ async fn devices_are_block_volumes_and_mounts_are_not() {
     let mounting = container(json!({"volumeMounts": [{"name": "raw", "mountPath": "/data"}]}));
     assert!(matches!(
         node.volumes
-            .container_mounts(&Pod::default(), &mounting, &[], &volumes),
+            .container_mounts(&Pod::default(), &mounting, &[], &volumes, &BTreeMap::new()),
         Err(VolumeError::MountOfDevice { .. })
     ));
 }
@@ -874,3 +874,4 @@ fn credential_files_belong_to_the_user_that_reads_them() {
         );
     }
 }
+

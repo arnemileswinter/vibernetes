@@ -293,7 +293,25 @@ impl<R: Runtime> ImageManager<R> {
         object: &ObjectReference,
         sandbox_config: &v1::PodSandboxConfig,
     ) -> Result<PresentImage, ImageError> {
-        let requested = container.image.as_deref().unwrap_or_default();
+        self.ensure_reference(
+            pod,
+            container.image.as_deref().unwrap_or_default(),
+            container.image_pull_policy.as_deref(),
+            object,
+            sandbox_config,
+        )
+        .await
+    }
+
+    /// Ensures the image `requested` is on the node, pulling it when `policy` says so.
+    pub(crate) async fn ensure_reference(
+        &self,
+        pod: &Pod,
+        requested: &str,
+        policy: Option<&str>,
+        object: &ObjectReference,
+        sandbox_config: &v1::PodSandboxConfig,
+    ) -> Result<PresentImage, ImageError> {
         let fail = |error: ImageError, reason: &str| {
             self.events
                 .record(object, WARNING, reason, error.to_string());
@@ -309,7 +327,7 @@ impl<R: Runtime> ImageManager<R> {
             .inspect(&image)
             .await
             .map_err(|e| fail(e, "InspectFailed"))?;
-        let policy = match container.image_pull_policy.as_deref() {
+        let policy = match policy {
             Some(policy) if !policy.is_empty() => policy,
             _ if is_latest(&image) => "Always",
             _ => "IfNotPresent",

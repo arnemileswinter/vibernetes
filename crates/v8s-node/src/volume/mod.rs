@@ -636,6 +636,14 @@ impl VolumeManager {
             .and_then(|g| u32::try_from(g).ok());
         let volumes_dir = pod_dir(&self.root_dir, uid).join("volumes");
 
+        if volume.image.is_some() {
+            // The runtime mounts the image; nothing of it is on the node's side.
+            return Ok(MountedVolume {
+                path: PathBuf::new(),
+                read_only: true,
+                block: false,
+            });
+        }
         if let Some(source) = &volume.host_path {
             check_host_path(&source.path, source.type_.as_deref().unwrap_or_default())?;
             return Ok(MountedVolume {
@@ -758,13 +766,15 @@ impl VolumeManager {
 
     /// The mounts that bring the pod's volumes into `container`. A mount with a sub path
     /// goes through a bind mount of exactly the directory or file the sub path resolved
-    /// to inside the volume.
+    /// to inside the volume. `images` holds the pulled image of each image volume; the
+    /// runtime mounts those, sub path included.
     pub(crate) fn container_mounts(
         &self,
         pod: &Pod,
         container: &Container,
         env: &[(String, String)],
         volumes: &PodVolumes,
+        images: &BTreeMap<String, v1::ImageSpec>,
     ) -> Result<Vec<v1::Mount>, VolumeError> {
         let uid = pod.metadata.uid.as_deref().unwrap_or_default();
         let mut mounts = Vec::new();
@@ -792,6 +802,17 @@ impl VolumeManager {
                 }),
                 _ => String::new(),
             };
+            if let Some(image) = images.get(&mount.name) {
+                mounts.push(v1::Mount {
+                    container_path: mount.mount_path.clone(),
+                    image: Some(image.clone()),
+                    image_sub_path: sub_path,
+                    readonly: true,
+                    recursive_read_only: mount.recursive_read_only.as_deref() == Some("Enabled"),
+                    ..v1::Mount::default()
+                });
+                continue;
+            }
             let host_path = if sub_path.is_empty() {
                 volume.path.clone()
             } else {
@@ -902,7 +923,6 @@ fn unsupported_source(volume: &Volume) -> Option<&'static str> {
         ("gcePersistentDisk", volume.gce_persistent_disk.is_some()),
         ("gitRepo", volume.git_repo.is_some()),
         ("glusterfs", volume.glusterfs.is_some()),
-        ("image", volume.image.is_some()),
         ("iscsi", volume.iscsi.is_some()),
         (
             "photonPersistentDisk",

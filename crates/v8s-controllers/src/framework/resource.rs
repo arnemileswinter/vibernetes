@@ -35,6 +35,8 @@ pub static VOLUME_ATTACHMENTS: GroupVersionResource =
 pub static SECRETS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "secrets");
 pub static CERTIFICATE_SIGNING_REQUESTS: GroupVersionResource =
     GroupVersionResource::from_static("certificates.k8s.io", "v1", "certificatesigningrequests");
+pub static POD_CERTIFICATE_REQUESTS: GroupVersionResource =
+    GroupVersionResource::from_static("certificates.k8s.io", "v1", "podcertificaterequests");
 pub static SUBJECT_ACCESS_REVIEWS: GroupVersionResource =
     GroupVersionResource::from_static("authorization.k8s.io", "v1", "subjectaccessreviews");
 pub static RESOURCE_CLAIMS: GroupVersionResource =

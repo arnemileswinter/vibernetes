@@ -17,6 +17,7 @@ use crate::csrapproving::CsrApprovingController;
 use crate::csrcleaner::CsrCleanerController;
 use crate::csrsigning::CsrSigningController;
 use crate::framework::{Context, Reconciler, Shutdown, run_workers};
+use crate::podcertificaterequest_cleaner::PodCertificateRequestCleaner;
 
 pub const KUBE_APISERVER_CLIENT: &str = "kubernetes.io/kube-apiserver-client";
 pub const KUBE_APISERVER_CLIENT_KUBELET: &str = "kubernetes.io/kube-apiserver-client-kubelet";
@@ -101,7 +102,7 @@ pub struct Config {
     pub api_server_names: Vec<String>,
 }
 
-/// Runs approver, signer and the two cleaners until shutdown, beside [`Context::run`].
+/// Runs approver, signer and the cleaners until shutdown, beside [`Context::run`].
 pub async fn run(ctx: &Context, config: Config, shutdown: Shutdown) {
     let controllers: [Arc<dyn Reconciler>; 3] = [
         CsrApprovingController::new(ctx, config.pki.clone(), config.api_server_names),
@@ -109,6 +110,7 @@ pub async fn run(ctx: &Context, config: Config, shutdown: Shutdown) {
         BootstrapTokenCleaner::new(ctx),
     ];
     let cleaner = CsrCleanerController::new(ctx, config.pki);
+    let pod_requests = PodCertificateRequestCleaner::new(ctx);
     let mut tasks = JoinSet::new();
     for controller in controllers {
         tasks.spawn(run_workers(
@@ -118,7 +120,9 @@ pub async fn run(ctx: &Context, config: Config, shutdown: Shutdown) {
             shutdown.clone(),
         ));
     }
-    tasks.spawn(async move { cleaner.run(shutdown).await });
+    let stopped = shutdown.clone();
+    tasks.spawn(async move { cleaner.run(stopped).await });
+    tasks.spawn(async move { pod_requests.run(shutdown).await });
     while tasks.join_next().await.is_some() {}
 }
 

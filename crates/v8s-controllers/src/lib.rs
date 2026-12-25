@@ -28,6 +28,7 @@ pub mod nodeipam;
 pub mod nodelifecycle;
 pub mod nodettl;
 mod pod_claims;
+pub mod podcertificaterequest_cleaner;
 pub mod podgc;
 pub mod pv_binder;
 pub mod pv_protection;

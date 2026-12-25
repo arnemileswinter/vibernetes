@@ -94,9 +94,8 @@ impl Rendering {
     }
 
     fn transformed(&self, object: &Bytes) -> Result<Value, Status> {
-        let version = self.output.meta_version;
         if self.output.transform == Transform::PartialObjectMetadata {
-            return table::metadata(object, version);
+            return table::metadata(object);
         }
         let info = self.registry.resource(&self.resource)?;
         let now = crate::registry::now();
@@ -105,7 +104,6 @@ impl Rendering {
             std::slice::from_ref(object),
             &json!({}),
             self.include,
-            version,
             now,
         )
     }

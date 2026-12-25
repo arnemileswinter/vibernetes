@@ -174,20 +174,18 @@ struct Rendering<'a> {
 
 impl Rendering<'_> {
     fn object(&self, code: StatusCode, bytes: Bytes) -> Result<Response<Body>, Status> {
-        let version = self.output.meta_version;
         let value = match self.output.transform {
             Transform::None if self.output.protobuf() => {
                 return Ok(response(code, PROTOBUF, full(self.encodings.body(&bytes)?)));
             }
             Transform::None if !self.pretty => return Ok(response(code, JSON, full(bytes))),
             Transform::None => serde_json::from_slice(&bytes).map_err(Status::internal_error)?,
-            Transform::PartialObjectMetadata => table::metadata(&bytes, version)?,
+            Transform::PartialObjectMetadata => table::metadata(&bytes)?,
             Transform::Table => table::table(
                 self.resource,
                 std::slice::from_ref(&bytes),
                 &json!({"resourceVersion": resource_version(&bytes)}),
                 self.include,
-                version,
                 crate::registry::now(),
             )?,
         };
@@ -252,12 +250,8 @@ impl Rendering<'_> {
         first: Vec<Bytes>,
     ) -> Result<Response<Body>, Status> {
         let protobuf = self.output.protobuf();
-        let version = self.output.meta_version;
         // The items of a protobuf list are the objects, or their metadata alone.
-        let metadata = match self.output.transform {
-            Transform::PartialObjectMetadata => Some(version),
-            _ => None,
-        };
+        let metadata = self.output.transform == Transform::PartialObjectMetadata;
         if protobuf && matches!(self.output.transform, Transform::Table) {
             let mut items = first;
             while let Some(page) = cursor.next_page().await? {
@@ -266,19 +260,16 @@ impl Rendering<'_> {
             return self.list(items, &list_meta(&cursor));
         }
         let gvk = &self.resource.gvk;
-        let (group, list_version, kind) = match metadata {
-            Some(version) => (
-                "meta.k8s.io",
-                version,
-                "PartialObjectMetadataList".to_owned(),
-            ),
-            None => (&*gvk.group, &*gvk.version, format!("{}List", gvk.kind)),
+        let (group, version, kind) = if metadata {
+            ("meta.k8s.io", "v1", "PartialObjectMetadataList".to_owned())
+        } else {
+            (&*gvk.group, &*gvk.version, format!("{}List", gvk.kind))
         };
-        let list_api_version = v8s_api::ident::api_version(group, list_version);
+        let list_api_version = v8s_api::ident::api_version(group, version);
         let mut measure = if protobuf {
             let unacceptable = || Status::not_acceptable(&[JSON]);
             let schema = Tables::builtin()
-                .kind(group, list_version, &kind)
+                .kind(group, version, &kind)
                 .ok_or_else(unacceptable)?;
             Some(ListEncoder::new(schema).map_err(|_| unacceptable())?)
         } else {
@@ -329,24 +320,18 @@ impl Rendering<'_> {
             (None, Transform::PartialObjectMetadata) => {
                 let head = json!({
                     "kind": "PartialObjectMetadataList",
-                    "apiVersion": format!("meta.k8s.io/{version}"),
+                    "apiVersion": table::META_API_VERSION,
                     "metadata": meta,
                 });
                 let head = opening(&head, "items", self.pretty)?;
-                (
-                    Shape::Metadata { version },
-                    head,
-                    closing(self.pretty),
-                    JSON,
-                )
+                (Shape::Metadata, head, closing(self.pretty), JSON)
             }
             (None, Transform::Table) => {
-                let head = table::head(self.resource, &meta, version);
+                let head = table::head(self.resource, &meta);
                 let head = opening(&head, "rows", self.pretty)?;
                 let shape = Shape::Rows {
                     resource,
                     include: self.include,
-                    version,
                     now: crate::registry::now(),
                 };
                 (shape, head, closing(self.pretty), JSON)
@@ -367,7 +352,6 @@ impl Rendering<'_> {
     }
 
     fn list(&self, items: Vec<Bytes>, meta: &ListMeta) -> Result<Response<Body>, Status> {
-        let version = self.output.meta_version;
         let kind = self.resource.list_kind();
         let api_version = self.resource.gvk.api_version();
         let value = match self.output.transform {
@@ -406,13 +390,12 @@ impl Rendering<'_> {
                     "items": items,
                 })
             }
-            Transform::PartialObjectMetadata => table::metadata_list(&items, meta, version)?,
+            Transform::PartialObjectMetadata => table::metadata_list(&items, meta)?,
             Transform::Table => table::table(
                 self.resource,
                 &items,
                 &meta.to_value(),
                 self.include,
-                version,
                 crate::registry::now(),
             )?,
         };
@@ -1158,20 +1141,17 @@ impl Sent {
 enum Shape {
     /// The stored objects as they are.
     Stored,
-    Metadata {
-        version: &'static str,
-    },
+    Metadata,
     Rows {
         resource: Arc<ResourceInfo>,
         include: IncludeObject,
-        version: &'static str,
         now: Time,
     },
     /// The head of the list states `expected`, measured in a first reading.
     Protobuf {
         encodings: protobuf::Encodings,
-        /// The `meta.k8s.io` version of items that are the metadata of the objects.
-        metadata: Option<&'static str>,
+        /// Whether the items are the metadata of the objects.
+        metadata: bool,
         expected: Sent,
         sent: Sent,
     },
@@ -1182,16 +1162,12 @@ impl Shape {
         let value: Value = match self {
             Self::Stored if !pretty => return Ok(item.clone()),
             Self::Stored => serde_json::from_slice(item)?,
-            Self::Metadata { version } => {
-                table::metadata(item, version).map_err(|status| status.message)?
-            }
+            Self::Metadata => table::metadata(item).map_err(|status| status.message)?,
             Self::Rows {
                 resource,
                 include,
-                version,
                 now,
-            } => table::row(resource, item, *include, version, *now)
-                .map_err(|status| status.message)?,
+            } => table::row(resource, item, *include, *now).map_err(|status| status.message)?,
             Self::Protobuf {
                 encodings,
                 metadata,
@@ -1226,17 +1202,16 @@ impl Shape {
     }
 }
 
-/// The protobuf body of a list item: the object, or its metadata alone in `metadata`'s
-/// version.
+/// The protobuf body of a list item: the object, or its `metadata` alone.
 fn item_body(
     encodings: &protobuf::Encodings,
     item: &[u8],
-    metadata: Option<&str>,
+    metadata: bool,
 ) -> Result<Bytes, Status> {
-    match metadata {
-        Some(version) => protobuf::encode(&table::metadata(item, version)?),
-        None => encodings.body(item),
+    if metadata {
+        return protobuf::encode(&table::metadata(item)?);
     }
+    encodings.body(item)
 }
 
 /// `head` up to where the items of its list begin.

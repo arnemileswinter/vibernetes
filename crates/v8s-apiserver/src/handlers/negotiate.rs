@@ -28,15 +28,12 @@ pub(super) enum Transform {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Output {
     pub transform: Transform,
-    /// The `meta.k8s.io` version a transformed response is written in.
-    pub meta_version: &'static str,
     pub media_type: &'static str,
 }
 
 impl Output {
     pub const JSON: Self = Self {
         transform: Transform::None,
-        meta_version: "v1",
         media_type: JSON,
     };
 
@@ -112,7 +109,7 @@ pub(super) fn output(
         };
         let transform = match (clause.convert, clause.group, clause.version) {
             (None, None, None) => Transform::None,
-            (Some(kind), Some(META_GROUP), Some("v1" | "v1beta1")) if transforms => match kind {
+            (Some(kind), Some(META_GROUP), Some("v1")) if transforms => match kind {
                 "Table" => Transform::Table,
                 "PartialObjectMetadata" | "PartialObjectMetadataList" => {
                     Transform::PartialObjectMetadata
@@ -124,13 +121,8 @@ pub(super) fn output(
         if transform == Transform::Table && media_type == PROTOBUF {
             continue;
         }
-        let meta_version = match clause.version {
-            Some("v1beta1") => "v1beta1",
-            _ => "v1",
-        };
         return Ok(Output {
             transform,
-            meta_version,
             media_type,
         });
     }
@@ -210,8 +202,8 @@ mod tests {
             negotiate(preferred, true).unwrap().transform,
             Transform::Table
         );
-        let beta = "application/json;as=Table;v=v1beta1;g=meta.k8s.io";
-        assert_eq!(negotiate(beta, true).unwrap().meta_version, "v1beta1");
+        let beta = "application/json;as=Table;v=v1beta1;g=meta.k8s.io,application/json";
+        assert_eq!(negotiate(beta, true).unwrap(), Output::JSON);
     }
 
     #[test]
@@ -220,7 +212,7 @@ mod tests {
             ("application/vnd.kubernetes.protobuf", true),
             ("application/yaml", true),
             ("application/json;as=Table;v=v1;g=meta.k8s.io", false),
-            ("application/json;as=Table;v=v9;g=meta.k8s.io", true),
+            ("application/json;as=Table;v=v1beta1;g=meta.k8s.io", true),
             ("application/json;as=Scale;v=v1;g=autoscaling", true),
         ] {
             let refused = negotiate(accept, transforms).unwrap_err();

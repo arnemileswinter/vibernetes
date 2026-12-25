@@ -35,11 +35,6 @@
             "group": "meta.k8s.io",
             "kind": "Table",
             "version": "v1"
-          },
-          {
-            "group": "meta.k8s.io",
-            "kind": "Table",
-            "version": "v1beta1"
           }
         ]
       },
@@ -133,11 +128,6 @@
             "group": "meta.k8s.io",
             "kind": "PartialObjectMetadata",
             "version": "v1"
-          },
-          {
-            "group": "meta.k8s.io",
-            "kind": "PartialObjectMetadata",
-            "version": "v1beta1"
           }
         ]
       },
@@ -168,11 +158,6 @@
             "group": "meta.k8s.io",
             "kind": "PartialObjectMetadataList",
             "version": "v1"
-          },
-          {
-            "group": "meta.k8s.io",
-            "kind": "PartialObjectMetadataList",
-            "version": "v1beta1"
           }
         ]
       }

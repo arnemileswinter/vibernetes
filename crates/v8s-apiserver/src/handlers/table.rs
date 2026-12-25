@@ -64,32 +64,31 @@ fn parse(bytes: &[u8]) -> Result<Value, Status> {
     serde_json::from_slice(bytes).map_err(|e| Status::internal_error(format!("stored object: {e}")))
 }
 
-fn partial(object: &Value, meta_version: &str) -> Value {
+/// The version transformed responses are written in.
+pub(super) const META_API_VERSION: &str = "meta.k8s.io/v1";
+
+fn partial(object: &Value) -> Value {
     json!({
         "kind": "PartialObjectMetadata",
-        "apiVersion": format!("meta.k8s.io/{meta_version}"),
+        "apiVersion": META_API_VERSION,
         "metadata": object.get("metadata").cloned().unwrap_or_else(|| json!({})),
     })
 }
 
 /// One object as `PartialObjectMetadata`.
-pub(super) fn metadata(bytes: &[u8], meta_version: &str) -> Result<Value, Status> {
-    Ok(partial(&parse(bytes)?, meta_version))
+pub(super) fn metadata(bytes: &[u8]) -> Result<Value, Status> {
+    Ok(partial(&parse(bytes)?))
 }
 
 /// Objects as a `PartialObjectMetadataList`.
-pub(super) fn metadata_list(
-    items: &[Bytes],
-    meta: &ListMeta,
-    meta_version: &str,
-) -> Result<Value, Status> {
+pub(super) fn metadata_list(items: &[Bytes], meta: &ListMeta) -> Result<Value, Status> {
     let items = items
         .iter()
-        .map(|bytes| metadata(bytes, meta_version))
+        .map(|bytes| metadata(bytes))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({
         "kind": "PartialObjectMetadataList",
-        "apiVersion": format!("meta.k8s.io/{meta_version}"),
+        "apiVersion": META_API_VERSION,
         "metadata": meta.to_value(),
         "items": items,
     }))
@@ -148,14 +147,13 @@ fn scale_table(
     scale: Value,
     meta: &Value,
     include: IncludeObject,
-    meta_version: &str,
     now: Time,
 ) -> Value {
     let custom = info.strategy.custom_columns().is_some();
     let (columns, cells) = scale_columns(&scale, custom, now);
     let columns: Vec<Value> = columns.iter().map(definition).collect();
-    let mut table = envelope(&columns, meta, meta_version);
-    table["rows"] = vec![with_object(cells, scale, include, meta_version)].into();
+    let mut table = envelope(&columns, meta);
+    table["rows"] = vec![with_object(cells, scale, include)].into();
     table
 }
 
@@ -165,23 +163,22 @@ pub(super) fn table(
     items: &[Bytes],
     meta: &Value,
     include: IncludeObject,
-    meta_version: &str,
     now: Time,
 ) -> Result<Value, Status> {
     let rows = match items {
         [item] => {
             let object = parse(item)?;
             if object["kind"] == "Scale" && object["apiVersion"] == "autoscaling/v1" {
-                return Ok(scale_table(info, object, meta, include, meta_version, now));
+                return Ok(scale_table(info, object, meta, include, now));
             }
-            vec![object_row(info, object, include, meta_version, now)]
+            vec![object_row(info, object, include, now)]
         }
         items => items
             .iter()
-            .map(|bytes| row(info, bytes, include, meta_version, now))
+            .map(|bytes| row(info, bytes, include, now))
             .collect::<Result<Vec<_>, _>>()?,
     };
-    let mut table = head(info, meta, meta_version);
+    let mut table = head(info, meta);
     table["rows"] = rows.into();
     Ok(table)
 }
@@ -196,10 +193,10 @@ fn definition(column: &Column) -> Value {
     })
 }
 
-fn envelope(definitions: &[Value], meta: &Value, meta_version: &str) -> Value {
+fn envelope(definitions: &[Value], meta: &Value) -> Value {
     json!({
         "kind": "Table",
-        "apiVersion": format!("meta.k8s.io/{meta_version}"),
+        "apiVersion": META_API_VERSION,
         "metadata": meta,
         "columnDefinitions": definitions,
     })
@@ -207,7 +204,7 @@ fn envelope(definitions: &[Value], meta: &Value, meta_version: &str) -> Value {
 
 /// A `Table` of the resource without its rows: the columns are those of its strategy,
 /// or data of its definition.
-pub(super) fn head(info: &ResourceInfo, meta: &Value, meta_version: &str) -> Value {
+pub(super) fn head(info: &ResourceInfo, meta: &Value) -> Value {
     let definitions: Vec<Value> = match info.strategy.custom_columns() {
         Some(columns) => columns
             .iter()
@@ -223,16 +220,16 @@ pub(super) fn head(info: &ResourceInfo, meta: &Value, meta_version: &str) -> Val
             .collect(),
         None => info.strategy.columns().iter().map(definition).collect(),
     };
-    envelope(&definitions, meta, meta_version)
+    envelope(&definitions, meta)
 }
 
 /// A row with as much of its object as was asked for.
-fn with_object(cells: Value, object: Value, include: IncludeObject, meta_version: &str) -> Value {
+fn with_object(cells: Value, object: Value, include: IncludeObject) -> Value {
     let mut row = json!({});
     row["cells"] = cells;
     match include {
         IncludeObject::None => {}
-        IncludeObject::Metadata => row["object"] = partial(&object, meta_version),
+        IncludeObject::Metadata => row["object"] = partial(&object),
         IncludeObject::Object => row["object"] = object,
     }
     row
@@ -243,19 +240,12 @@ pub(super) fn row(
     info: &ResourceInfo,
     bytes: &[u8],
     include: IncludeObject,
-    meta_version: &str,
     now: Time,
 ) -> Result<Value, Status> {
-    Ok(object_row(info, parse(bytes)?, include, meta_version, now))
+    Ok(object_row(info, parse(bytes)?, include, now))
 }
 
-fn object_row(
-    info: &ResourceInfo,
-    object: Value,
-    include: IncludeObject,
-    meta_version: &str,
-    now: Time,
-) -> Value {
+fn object_row(info: &ResourceInfo, object: Value, include: IncludeObject, now: Time) -> Value {
     let name = || {
         object
             .pointer("/metadata/name")
@@ -284,7 +274,7 @@ fn object_row(
             })
             .collect()
     };
-    with_object(cells.into(), object, include, meta_version)
+    with_object(cells.into(), object, include)
 }
 
 #[cfg(test)]

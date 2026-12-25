@@ -274,7 +274,7 @@ mod tests {
             ("authorization.k8s.io", "v1", "SubjectAccessReview"),
             ("meta.k8s.io", "v1", "Table"),
             ("meta.k8s.io", "v1", "PartialObjectMetadata"),
-            ("meta.k8s.io", "v1beta1", "PartialObjectMetadataList"),
+            ("meta.k8s.io", "v1", "PartialObjectMetadataList"),
             ("apps", "v1", "DeploymentList"),
             ("apiextensions.k8s.io", "v1", "CustomResourceDefinition"),
             ("apiregistration.k8s.io", "v1", "APIService"),

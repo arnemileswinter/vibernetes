@@ -588,6 +588,10 @@ impl Reconciler for EndpointSliceMirroringController {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.endpoints]
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             let started = Instant::now();

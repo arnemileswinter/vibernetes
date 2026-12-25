@@ -491,6 +491,10 @@ impl Reconciler for CsrApprovingController {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.requests]
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(self.sync_request(key))
     }

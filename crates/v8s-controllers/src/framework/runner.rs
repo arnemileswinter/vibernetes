@@ -7,13 +7,22 @@ use v8s_api::client::BoxFuture;
 use v8s_api::client::cache::ObjectKey;
 use v8s_api::client::queue::WorkQueue;
 
-use super::{Error, Informers, Shutdown, metrics};
+use super::{Error, Informer, Informers, Shutdown, metrics};
+
+/// How often a controller looks at all of its objects, whatever the watches told. The first
+/// time comes up to as much later, by the controller's name, so that they do not all start at
+/// once.
+pub const RESYNC: Duration = Duration::from_secs(3600);
 
 /// A controller that works off a queue of object keys.
 pub trait Reconciler: Send + Sync + 'static {
     fn name(&self) -> &'static str;
 
     fn queue(&self) -> &WorkQueue<ObjectKey>;
+
+    /// The objects whose keys the queue takes. All of them are queued every [`RESYNC`], which
+    /// finds what no event announced; none for a controller that sees to that itself.
+    fn objects(&self) -> Vec<&Arc<Informer>>;
 
     /// Brings the world closer to what the object under `key` asks for. An error requeues the
     /// key with backoff.
@@ -88,6 +97,11 @@ async fn work(controller: Arc<dyn Reconciler>) {
 pub const RESTART_MIN: Duration = Duration::from_secs(1);
 pub const RESTART_MAX: Duration = Duration::from_secs(60);
 
+fn first_resync(name: &str) -> Duration {
+    let sum: u64 = name.bytes().map(|byte| u64::from(byte) * 37).sum();
+    RESYNC + Duration::from_secs(sum % RESYNC.as_secs())
+}
+
 /// Runs `workers` workers of a controller once the informers are filled, until shutdown; the
 /// workers finish the key they hold.
 pub async fn run_workers(
@@ -110,9 +124,17 @@ pub async fn run_workers(
     // controller keeps its workers, after a wait that grows while the panics keep coming.
     let mut wait = RESTART_MIN;
     let mut last_restart = Instant::now();
+    let mut resync = tokio::time::interval_at(Instant::now() + first_resync(name), RESYNC);
+    resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let ended = tokio::select! {
             _ = shutdown.wait_for(|stop| *stop) => break,
+            _ = resync.tick() => {
+                for object in controller.objects().iter().flat_map(|informer| informer.list()) {
+                    controller.queue().add(ObjectKey::of(&object));
+                }
+                continue;
+            }
             Some(ended) = tasks.join_next() => ended,
         };
         match ended {

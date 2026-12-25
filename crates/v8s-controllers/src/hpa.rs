@@ -1460,6 +1460,11 @@ impl Reconciler for HorizontalPodAutoscalerController {
 
     /// Never fails towards the queue: every autoscaler is evaluated again one sync period
     /// later, whatever came of this evaluation.
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        // Each autoscaler comes back after the sync period.
+        Vec::new()
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             let (deleted, result) = self.reconcile_key(key).await;

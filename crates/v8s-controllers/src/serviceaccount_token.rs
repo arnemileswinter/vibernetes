@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{Secret, ServiceAccount};
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use v8s_api::client::cache::{Change, ObjectKey, Store, reflect};
 use v8s_api::client::queue::WorkQueue;
 use v8s_api::client::{
@@ -16,7 +17,7 @@ use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::meta;
 use v8s_api::status::Status;
 
-use crate::framework::{Context, Informer, Informers, Shutdown, rewritten};
+use crate::framework::{Context, Informer, Informers, RESYNC, Shutdown, rewritten};
 use crate::serviceaccount::SERVICE_ACCOUNTS;
 
 pub(crate) const SECRETS: GroupVersionResource =
@@ -210,7 +211,14 @@ impl ServiceAccountTokenController {
         };
         let mut root_ca = self.root_ca.clone();
         let republishing = async {
-            while root_ca.changed().await.is_ok() {
+            let mut resync = tokio::time::interval_at(Instant::now() + RESYNC, RESYNC);
+            resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut followed = true;
+            loop {
+                tokio::select! {
+                    changed = root_ca.changed(), if followed => followed = changed.is_ok(),
+                    _ = resync.tick() => {}
+                }
                 for secret in self.secrets.list() {
                     self.queue.add(Work::Secret(ObjectKey::of(&secret)));
                 }

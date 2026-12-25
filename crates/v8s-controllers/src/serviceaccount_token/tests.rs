@@ -341,7 +341,7 @@ async fn the_running_controller_fills_and_removes_token_secrets() {
     let (root_ca, receiver) = watch::channel(Arc::from("ROOT CA"));
     let controller = ServiceAccountTokenController::new(&h.ctx, Arc::new(Signer), receiver);
     let (stop, stopped) = watch::channel(false);
-    let running = tokio::spawn(controller.run(stopped));
+    let running = tokio::spawn(controller.clone().run(stopped));
 
     let account = h
         .create(
@@ -377,6 +377,16 @@ async fn the_running_controller_fills_and_removes_token_secrets() {
     h.settle().await;
     assert!(h.try_get(&SECRETS, "n", "t").await.is_none());
     assert!(h.try_get(&SECRETS, "n", "opaque").await.is_some());
+
+    // A Secret in the cache that no event has queued.
+    let unannounced = json!({
+        "metadata": {"name": "unannounced", "annotations": {NAME_ANNOTATION: "nobody"}},
+        "type": "Opaque",
+    });
+    let unannounced = h.create(&SECRETS, "n", &unannounced).await;
+    controller.secrets.apply(unannounced);
+    h.advance(RESYNC).await;
+    assert!(h.try_get(&SECRETS, "n", "unannounced").await.is_none());
 
     stop.send_replace(true);
     running.await.unwrap();

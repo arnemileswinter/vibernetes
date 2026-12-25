@@ -111,6 +111,11 @@ impl Reconciler for VolumeExpansionController {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        // It writes nothing but an event about a claim that grew.
+        Vec::new()
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(self.sync_claim(key))
     }

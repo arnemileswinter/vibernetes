@@ -11,7 +11,7 @@ use v8s_api::ident::GroupVersionResource;
 use v8s_api::meta::ObjectMeta;
 use v8s_api::status::Status;
 
-use crate::framework::{Context, Error, EventRecorder, EventType, Owner, Reconciler};
+use crate::framework::{Context, Error, EventRecorder, EventType, Informer, Owner, Reconciler};
 use crate::servicecidr::IP_ADDRESSES;
 
 static SERVICE: GroupVersionResource = GroupVersionResource::from_static("", "v1", "services");
@@ -123,6 +123,11 @@ impl Reconciler for ServiceClaimsController {
 
     fn queue(&self) -> &WorkQueue<ObjectKey> {
         &self.queue
+    }
+
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        // All claims are looked at every [`INTERVAL`].
+        Vec::new()
     }
 
     fn sync<'a>(&'a self, _: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {

@@ -508,6 +508,10 @@ impl Reconciler for EndpointsController {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.services]
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move { Ok(self.sync_service(key).await?) })
     }

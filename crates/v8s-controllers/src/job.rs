@@ -890,6 +890,10 @@ impl Reconciler for JobController {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.jobs]
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(self.sync_job(key))
     }
@@ -911,6 +915,10 @@ impl Reconciler for OrphanPods {
     )]
     fn queue(&self) -> &WorkQueue<ObjectKey> {
         &self.0.orphan_queue
+    }
+
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.0.pods]
     }
 
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {

@@ -200,6 +200,10 @@ impl Reconciler for RootCaPublisher {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.namespaces]
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move { Ok(self.publish(&key.name).await?) })
     }

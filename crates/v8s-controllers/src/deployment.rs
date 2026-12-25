@@ -815,6 +815,10 @@ impl Reconciler for DeploymentController {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.deployments]
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             match self.sync_deployment(key).await {

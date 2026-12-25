@@ -812,6 +812,10 @@ impl Reconciler for PvBinder {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.claims, &self.volumes]
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             if key.namespace.is_empty() {

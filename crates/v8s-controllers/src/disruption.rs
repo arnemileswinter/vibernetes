@@ -813,6 +813,10 @@ impl Reconciler for DisruptionController {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.budgets]
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(self.sync_key(key))
     }
@@ -928,6 +932,10 @@ impl Reconciler for StaleDisruptionCleaner {
 
     fn queue(&self) -> &WorkQueue<ObjectKey> {
         &self.queue
+    }
+
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.pods]
     }
 
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {

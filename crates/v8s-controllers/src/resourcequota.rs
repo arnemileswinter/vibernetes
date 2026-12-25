@@ -201,6 +201,11 @@ impl Reconciler for ResourceQuotaController {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        // All quotas are counted anew every [`FULL_RESYNC`].
+        Vec::new()
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             self.sync_quota(key).await.map_err(|error| match error {

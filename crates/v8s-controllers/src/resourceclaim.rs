@@ -872,6 +872,10 @@ impl Reconciler for ResourceClaimController {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.pods]
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(self.sync_pod(key))
     }
@@ -888,6 +892,10 @@ impl Reconciler for ClaimLoop {
     )]
     fn queue(&self) -> &WorkQueue<ObjectKey> {
         &self.0.claim_queue
+    }
+
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.0.claims]
     }
 
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {

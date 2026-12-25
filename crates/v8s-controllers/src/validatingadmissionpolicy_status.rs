@@ -104,6 +104,10 @@ impl Reconciler for ValidatingAdmissionPolicyStatusController {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.policies]
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(self.sync_policy(key))
     }

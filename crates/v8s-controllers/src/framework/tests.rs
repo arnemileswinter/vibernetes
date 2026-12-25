@@ -102,6 +102,10 @@ impl Reconciler for OnePod {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.sets]
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             if self.fail_once.swap(0, Ordering::Relaxed) == 1 {
@@ -198,6 +202,32 @@ async fn a_reconciler_runs_from_changes_to_pods_and_events() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn what_no_event_announced_is_found_by_the_next_resync() {
+    let mut h = Harness::new();
+    // No handler queues anything.
+    let controller = Arc::new(OnePod {
+        sets: h.ctx.informers.informer(&REPLICA_SETS),
+        pods: h.ctx.informers.informer(&PODS),
+        queue: WorkQueue::default(),
+        pod_control: h.ctx.pod_control("one-pod", "one-pod"),
+        fail_once: AtomicUsize::new(0),
+    });
+    h.start(controller);
+    let set = json!({"apiVersion": "apps/v1", "kind": "ReplicaSet", "metadata": {"name": "web"}});
+    h.create(&REPLICA_SETS, "ns", &set).await;
+    h.advance(RESYNC / 2).await;
+    assert!(h.pods("ns").await.is_empty());
+
+    h.advance(RESYNC * 2).await;
+    let pods = h.pods("ns").await;
+    assert_eq!(pods.len(), 1);
+    h.delete(&PODS, "ns", &pods[0].meta.name).await;
+    h.advance(RESYNC).await;
+    assert_eq!(h.pods("ns").await.len(), 1, "and by the one after it");
+    h.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn repeated_events_are_counted_and_floods_are_cut() {
     let h = Harness::new();
     let set = h
@@ -279,6 +309,10 @@ impl Reconciler for PanicsOnce {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        Vec::new()
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             let first = {
@@ -326,6 +360,10 @@ impl Reconciler for Slow {
 
     fn queue(&self) -> &WorkQueue<ObjectKey> {
         &self.0
+    }
+
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        Vec::new()
     }
 
     fn sync<'a>(&'a self, _: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {

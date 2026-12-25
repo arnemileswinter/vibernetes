@@ -7,7 +7,7 @@
 //! per object.
 //!
 //! [`reflect`] keeps a store current from a [`ListWatch`] and reports each change on a
-//! bounded channel. There is no periodic resync: the store is correct after every event, and
+//! bounded channel. The store is correct after every event and resyncs nothing;
 //! a consumer that wants to revisit a key on a timer says so with
 //! [`WorkQueue::add_after`](super::queue::WorkQueue::add_after).
 

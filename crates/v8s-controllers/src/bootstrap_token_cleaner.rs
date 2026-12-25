@@ -66,6 +66,9 @@ impl BootstrapTokenCleaner {
         let Some(cached) = self.secrets.get_key(key) else {
             return Ok(());
         };
+        if &*key.namespace != NAMESPACE {
+            return Ok(());
+        }
         let secret: Secret = cached.decode()?;
         if secret.type_.as_deref() != Some(TOKEN_TYPE) {
             return Ok(());
@@ -100,6 +103,10 @@ impl Reconciler for BootstrapTokenCleaner {
 
     fn queue(&self) -> &WorkQueue<ObjectKey> {
         &self.queue
+    }
+
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.secrets]
     }
 
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {

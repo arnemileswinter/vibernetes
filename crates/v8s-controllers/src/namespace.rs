@@ -18,7 +18,7 @@ use v8s_api::status::Status;
 use v8s_api::time::Time;
 
 use crate::discovery::{ApiResource, Discovery, Verbs};
-use crate::framework::{Clock, Context, Error, Reconciler, rewritten};
+use crate::framework::{Clock, Context, Error, Informer, Reconciler, rewritten};
 
 const NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
 const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
@@ -298,6 +298,7 @@ pub struct NamespaceController {
     client: Arc<dyn Client>,
     discovery: Arc<dyn Discovery>,
     clock: Arc<dyn Clock>,
+    namespaces: Arc<Informer>,
     /// Namespace names, as keys without a namespace.
     queue: WorkQueue<ObjectKey>,
 }
@@ -309,6 +310,10 @@ impl Reconciler for NamespaceController {
 
     fn queue(&self) -> &WorkQueue<ObjectKey> {
         &self.queue
+    }
+
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.namespaces]
     }
 
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
@@ -335,6 +340,7 @@ impl NamespaceController {
             client: ctx.client_for("namespace-controller"),
             discovery,
             clock: ctx.clock.clone(),
+            namespaces: ctx.informers.informer(&NAMESPACES),
             queue: WorkQueue::new(RateLimit {
                 base: Duration::from_millis(5),
                 max: Duration::from_secs(60),
@@ -343,16 +349,14 @@ impl NamespaceController {
             }),
         });
         let weak: Weak<Self> = Arc::downgrade(&controller);
-        ctx.informers
-            .informer(&NAMESPACES)
-            .on_change(move |change| {
-                if let Change::Added { key, new } | Change::Updated { key, new, .. } = change
-                    && new.meta.is_deleting()
-                    && let Some(controller) = weak.upgrade()
-                {
-                    controller.queue.add_after(key.clone(), DELETION_GRACE);
-                }
-            });
+        controller.namespaces.on_change(move |change| {
+            if let Change::Added { key, new } | Change::Updated { key, new, .. } = change
+                && new.meta.is_deleting()
+                && let Some(controller) = weak.upgrade()
+            {
+                controller.queue.add_after(key.clone(), DELETION_GRACE);
+            }
+        });
         controller
     }
 

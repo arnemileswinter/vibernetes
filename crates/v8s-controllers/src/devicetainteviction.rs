@@ -959,6 +959,10 @@ impl Reconciler for DeviceTaintEvictionController {
         &self.queue
     }
 
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        vec![&self.pods]
+    }
+
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(self.sync_pod(key))
     }
@@ -975,6 +979,11 @@ impl Reconciler for RuleLoop {
     )]
     fn queue(&self) -> &WorkQueue<ObjectKey> {
         &self.0.rule_queue
+    }
+
+    fn objects(&self) -> Vec<&Arc<Informer>> {
+        // The status tells of evictions, and each of them queues its rule.
+        Vec::new()
     }
 
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {

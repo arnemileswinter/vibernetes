@@ -46,7 +46,7 @@ pub use self::pod::{
 pub use self::podcontrol::{PodControl, pod_from_template, slow_start_batch};
 pub use self::refmanager::{Owner, RefManager, is_controlled_by};
 pub use self::rewrite::rewritten;
-pub use self::runner::{Reconciler, run_workers};
+pub use self::runner::{RESYNC, Reconciler, run_workers};
 pub use self::selector::selector;
 pub use self::status::{pod_template, update_status};
 

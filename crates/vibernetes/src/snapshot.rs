@@ -41,6 +41,7 @@ and holds the sealing.key and pki/ of the cluster the backup is from. Start
                         in this file as they are: exchange them afterwards
   --cluster-init        restore as the first server of a replicated control
                         plane; the others join it anew with empty directories
+                        and new tokens (vibernetes member token)
   --node-ip=<ip>        with --cluster-init: address the other servers reach
                         this one at (default 127.0.0.1)
   --cluster-port=<port> with --cluster-init: port for the other servers
@@ -147,7 +148,14 @@ async fn restore(file: &Path, options: &Options) -> Result<(), Error> {
         let store = Store::open(backend, config)?;
         let restored = backup::restore(dir, file, &store).await;
         store.shutdown().await;
-        restored
+        restored?;
+        // Opened anew: a store that was given an image takes no writes of its own.
+        let (config, _) = store_config(dir, options.encryption_provider_config.as_deref()).await?;
+        let backend = Box::new(Redb::open(&dir.join("store.redb"))?);
+        let store = Store::open(backend, config)?;
+        let ended = member::end_admissions(&store).await;
+        store.shutdown().await;
+        ended
     }
 }
 
@@ -237,7 +245,62 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+    use v8s_apiserver::pki::write_private;
+    use v8s_store::{Expect, Op};
+
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_single_server_gets_no_join_token_of_the_snapshot() {
+        async fn open(dir: &Path) -> Store {
+            let (config, _) = store_config(dir, None).await.unwrap();
+            let backend = Redb::open(&dir.join("store.redb")).unwrap();
+            Store::open(Box::new(backend), config).unwrap()
+        }
+
+        let root = std::env::temp_dir().join(format!("v8s-restore-tokens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (from, to, file) = (root.join("from"), root.join("to"), root.join("state.snap"));
+        for dir in [&from, &to] {
+            member::private_dir(&dir.join("pki")).unwrap();
+            for key in KEYS {
+                write_private(&dir.join(key), &[7; 32]).unwrap();
+            }
+        }
+        let ended = ["token/00", "admitted/0000000000000001"]
+            .map(|name| Bytes::from(format!("vibernetes/join/{name}")));
+        // What an agent joins with stays.
+        let agents = Bytes::from_static(b"/core/secrets/kube-system/bootstrap-token-abcdef");
+        let store = open(&from).await;
+        for key in ended.iter().chain([&agents]) {
+            let put = Op::Put {
+                key: key.clone(),
+                value: Bytes::from_static(b"99999999999 00"),
+                revision_at: None,
+                expect: Expect::Absent,
+                ttl: None,
+            };
+            store.commit(vec![put]).await.unwrap();
+        }
+        let serving = backup::serve(&from, store.clone(), None).unwrap();
+        let (dir, target) = (from.clone(), file.clone());
+        tokio::task::spawn_blocking(move || backup::save(&dir, &target).unwrap())
+            .await
+            .unwrap();
+        serving.abort();
+        store.shutdown().await;
+
+        let options = parse([format!("--data-dir={}", to.display())].into_iter()).unwrap();
+        restore(&file, &options).await.unwrap();
+        let store = open(&to).await;
+        for key in &ended {
+            assert!(store.get(key).is_none(), "{key:?}");
+        }
+        assert!(store.get(&agents).is_some());
+        store.shutdown().await;
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn a_restore_with_new_keys_names_every_file_to_replace() {

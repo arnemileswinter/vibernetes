@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use v8s_apiserver::pki::retired::{self, Retired};
-use v8s_store::{Config, Dump, Expect, Op, Redb, Store};
+use v8s_store::{Config, Dump, Expect, Op, Range, Redb, Store};
 use vibernetes::backup;
 use vibernetes::declared;
 use vibernetes::member::{self, Member, Mode, Settings};
@@ -251,6 +251,80 @@ async fn a_member_restored_from_a_backup_leads_a_new_cluster_with_the_old_state(
     }
     fill_more(&resumed.store).await;
     resumed.shutdown().await;
+}
+
+/// The names of what is stored that lets servers in.
+fn admissions(store: &Store) -> Vec<Bytes> {
+    let joins = Range {
+        prefix: b"vibernetes/join/",
+        ..Range::default()
+    };
+    let kept = store.range(joins).unwrap().items;
+    kept.into_iter().map(|item| item.key).collect()
+}
+
+async fn new_token(dir: &Path) -> Result<String, String> {
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || member::ask(&dir, "token"))
+        .await
+        .unwrap()
+        .map_err(|error| error.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_join_token_of_a_snapshot_is_good_after_its_restore() {
+    let (from, files) = (Dir::new("tokens-from"), Dir::new("tokens-files"));
+    let member = start(&settings(&from.0, Mode::Init)).await;
+    new_token(&from.0).await.unwrap();
+    // One that was let in, and what an agent joins with.
+    let admitted = Bytes::from_static(b"vibernetes/join/admitted/0000000000000001");
+    let agents = Bytes::from_static(b"/core/secrets/kube-system/bootstrap-token-abcdef");
+    for key in [&admitted, &agents] {
+        let put = Op::Put {
+            key: key.clone(),
+            value: Bytes::from_static(b"99999999999 00"),
+            revision_at: None,
+            expect: Expect::Any,
+            ttl: None,
+        };
+        member.store.commit(vec![put]).await.unwrap();
+    }
+    assert_eq!(admissions(&member.store).len(), 2);
+    let serving = backup::serve(&from.0, member.store.clone(), Some(member.node.clone())).unwrap();
+    let file = files.0.join("state.snap");
+    save(&from.0, &file).await;
+    serving.abort();
+    member.shutdown().await;
+
+    let replicated = Dir::new("tokens-replicated");
+    let backend = Box::new(Redb::open(&replicated.0.join("store.redb")).unwrap());
+    let mut input = backup::open(&replicated.0, &file).unwrap();
+    member::restore(
+        &settings(&replicated.0, Mode::Init),
+        &mut input,
+        backend,
+        Config::default(),
+        SystemTime::now(),
+    )
+    .await
+    .unwrap();
+
+    let restored = start(&settings(&replicated.0, Mode::Resume)).await;
+    // It makes a token once those of the snapshot have ended.
+    let mut made = new_token(&replicated.0).await;
+    for _ in 0..500 {
+        if made.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        made = new_token(&replicated.0).await;
+    }
+    made.unwrap();
+    let kept = admissions(&restored.store);
+    assert_eq!(kept.len(), 1, "besides the new one: {kept:?}");
+    assert!(!kept.contains(&admitted));
+    assert!(restored.store.get(&agents).is_some());
+    restored.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

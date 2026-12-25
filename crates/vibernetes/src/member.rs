@@ -81,7 +81,8 @@ const MAX_TOKENS: usize = 16;
 const MAX_TOKEN_MEMBERS: usize = 64;
 /// Holds the address asked to let this server in until it is a voter.
 const JOINING: &str = "joining";
-/// Is there from a reset until the word of every token from before it has ended.
+/// Is there from a reset or a restore until the word of every token from before it has
+/// ended.
 const RESET: &str = "peer/reset";
 const TOKEN_PREFIX: &str = "v8s2";
 const AUTHORITY_YEARS: i64 = 10;
@@ -678,7 +679,8 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
 
 /// Makes the data directory that of the only member of a new cluster whose
 /// state is the snapshot in `input`. The members the snapshot was taken
-/// from are not part of it: they join anew, with empty directories.
+/// from are not part of it: they join anew, with empty directories and
+/// new tokens. Those of the snapshot may have been used since, or ended.
 pub async fn restore(
     settings: &Settings,
     input: &mut dyn Read,
@@ -696,6 +698,7 @@ pub async fn restore(
         node: random_id()?,
     };
     let own = Peers::found(dir, now)?.pin();
+    end_admissions_at_start(dir)?;
     let (sink, _proposals) = replica::sink();
     let store = Store::open(
         backend,
@@ -792,7 +795,7 @@ pub fn reset(dir: &Path, confirmed: bool) -> Result<String, Error> {
         said.push_str("Nothing was changed. Run again with --confirm to do it.\n");
         return Ok(said);
     }
-    write_private(&dir.join(RESET), b"")?;
+    end_admissions_at_start(dir)?;
     let alone = cluster::force_new_cluster(&mut log, random_id()?, own.address.clone(), key)?;
     for stale in [JOINING, KNOWN] {
         let _ = std::fs::remove_file(dir.join(stale));
@@ -960,15 +963,24 @@ async fn is_admitted(store: &Store, node: NodeId, key: KeyPin) -> bool {
     })
 }
 
-const AFTER_RESET: &str = "the join tokens from before the reset of this control plane are being \
-                           ended; ask again in a moment";
+const AFTER_RESET: &str = "the join tokens from before the reset or restore of this control plane \
+                           are being ended; ask again in a moment";
 
-/// Whether tokens from before a reset may still be in the state.
+/// Has the first start of a control plane on `dir`, whose state is about to become one of
+/// an earlier time or of servers that are gone, end every token and admission in it before
+/// it lets a server in.
+fn end_admissions_at_start(dir: &Path) -> Result<(), Error> {
+    let marker = dir.join(RESET);
+    marker.parent().map_or(Ok(()), private_dir)?;
+    Ok(write_private(&marker, b"")?)
+}
+
+/// Whether tokens from before a reset or a restore may still be in the state.
 fn is_reset(dir: &Path) -> bool {
     dir.join(RESET).try_exists().unwrap_or(true)
 }
 
-/// Ends what the servers that are gone may have let in, or made tokens for.
+/// Ends what [`end_admissions_at_start`] asked for.
 async fn finish_reset(store: Store, dir: PathBuf) {
     loop {
         let ended = match end_admissions(&store).await {
@@ -977,7 +989,9 @@ async fn finish_reset(store: Store, dir: PathBuf) {
         };
         match ended {
             Ok(()) => return,
-            Err(error) => warn!(%error, "cannot end the join tokens from before the reset yet"),
+            Err(error) => {
+                warn!(%error, "cannot end the join tokens from before the reset or restore yet")
+            }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -985,7 +999,10 @@ async fn finish_reset(store: Store, dir: PathBuf) {
 
 /// Takes back every word that lets a server which is no member yet ask to become one, and
 /// every token that would let in another.
-pub(crate) async fn end_admissions(store: &Store) -> Result<(), Error> {
+///
+/// # Errors
+/// The store does not take the writes.
+pub async fn end_admissions(store: &Store) -> Result<(), Error> {
     erase(store, JOINS).await
 }
 

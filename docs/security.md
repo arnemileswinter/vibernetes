@@ -415,8 +415,10 @@ and the pinned keys of the servers that were members when it was made; the new s
 to nobody else. Using the token deletes the digest and records the new server's id and key pin in one commit, so a token
 lets in one server, through any of the servers it names. At most 16 tokens wait at a time. No server takes a token that
 says it is good for longer than an hour from now. Removing a server ends every token that waits. A snapshot holds the
-digests that waited when it was taken: an ordinary restore brings back those whose hour is not over, one with `--new-keys`
-none.
+digests that waited when it was taken, also of tokens that were used or ended since: no restore brings them back. A
+control plane restored with `--cluster-init` ends them at its first start, and lets no server in until that is done. The
+bootstrap tokens agents join with (`vibernetes token create`) are Secrets and come back with an ordinary restore as they
+were, with `--new-keys` not at all.
 
 A standing token (`vibernetes member standing-token`, the same `--join-token-file` on every server) is for hosts declared
 before the control plane exists. Both servers prove over the TLS connection that they hold its 256-bit secret, bound to

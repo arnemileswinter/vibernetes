@@ -145,8 +145,9 @@ Then make that directory the server's state directory and start the server.
   `--node-ip` is the address the other servers reach this one at. Always give
   it: `restore` does not detect it and defaults to `127.0.0.1`.
   `--cluster-port` is its port (default 6444). The server becomes
-  the only member of a new cluster with a new join token. Every other server
-  joins anew from an empty data directory
+  the only member of a new cluster. Every join token of `vibernetes member
+  token` from before the restore has ended, used or not: make a new one on this
+  server for every other one, which joins anew from an empty data directory
   ([install.md § Three control-plane servers](install.md#three-control-plane-servers)).
 - The snapshot holds the API state only: no container images, no volume
   contents, no node state.

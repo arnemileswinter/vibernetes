@@ -611,6 +611,13 @@ def torn_write(c, w):
     return damage(c, w, tear)
 
 
+def rewritten(old, new):
+    """The join token `old` as its thief shows it to the control plane `new` is from: whom to
+    trust and whom to ask is no secret."""
+    kind, _, authority, pins = new.strip().split(".")
+    return f"{kind}.{old.strip().split('.')[1]}.{authority}.{pins}\n"
+
+
 def restore(c, w):
     w.start(watch_on=1)
     time.sleep(5)
@@ -621,6 +628,8 @@ def restore(c, w):
     time.sleep(1)
     follower = next(n for n in c.procs if n not in c.leaders())
     snapshot = c.root / "state.snap"
+    # Waits when the snapshot is taken, so that the snapshot holds its digest.
+    waiting = c.token(follower)
     c.run("snapshot", "save", snapshot, f"--data-dir={c.dir(follower)}")
     for n in c.ids:
         c.procs[n].send_signal(signal.SIGKILL)
@@ -646,6 +655,7 @@ def restore(c, w):
     c.credentials(1)
     c.wait("the restored server", lambda: c.ready(1))
     took = time.time() - began
+    turned_away(c, 1, rewritten(waiting, c.token(1)), "after the restore a token the snapshot held")
     c.join(*c.ids[1:])
     for n in c.ids:
         missing = before - c.names(n)
@@ -747,11 +757,9 @@ def rotate_after_removal(c, w):
     c.credentials(1)
     c.wait("the restored server", lambda: c.ready(1))
     took = time.time() - began
-    # Who has an old secret knows the new authority and the new pins too: neither is a secret.
-    kind, _, authority, pins = c.token(1).strip().split(".")
+    fresh = c.token(1)
     for what, token in (("a token the removed server made", minted[-1]), ("a token the snapshot held", waiting)):
-        secret = token.strip().split(".")[1]
-        turned_away(c, 1, f"{kind}.{secret}.{authority}.{pins}\n", f"after the restore {what}")
+        turned_away(c, 1, rewritten(token, fresh), f"after the restore {what}")
     c.join(*c.ids[1:])
     for name in ("sealing.key", "pki/server-ca.key", "pki/kubelet-ca.key", "pki/client-ca.key",
                  "pki/front-proxy-ca.key", "pki/sa.key", "peer/ca.key", "peer/server.key"):

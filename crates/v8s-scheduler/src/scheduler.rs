@@ -27,6 +27,7 @@ use crate::cache::Cache;
 use crate::dra;
 use crate::events::{EventType, Recorder, wall_clock};
 use crate::framework::{Cycle, Decision, FitError, NoFit, Rng, place};
+use crate::metrics;
 use crate::model::{DEFAULT_SCHEDULER_NAME, NodeInfo, Pod, selector_or_nothing};
 use crate::plugins::Plugin;
 use crate::plugins::dynamic_resources::{ExtendedClaim, Placement, Reservation};
@@ -448,10 +449,13 @@ impl Scheduler<'_> {
                 self.check_binding().await;
             }
             if synced && let Some((uid, key)) = self.queue.pop(Instant::now()) {
+                let attempt = metrics::Attempt::begin();
                 if let Err(error) = self.attempt(&uid, &key).await {
                     tracing::warn!(pod = %key, %error, "scheduling attempt failed");
+                    metrics::failed();
                     self.queue.done_error(&uid, Instant::now());
                 }
+                attempt.end(&self.queue.counts());
                 continue;
             }
             let wake = async {
@@ -787,7 +791,10 @@ impl Scheduler<'_> {
         if selects_namespaces || self.cache.needs_namespace_labels() {
             snapshot.namespace_labels = self.namespace_labels().await?;
         }
-        match place(&pod, &snapshot, &mut self.rng) {
+        let algorithm = Instant::now();
+        let decision = place(&pod, &snapshot, &mut self.rng);
+        metrics::placed(algorithm.elapsed());
+        match decision {
             Decision::Node(node) => {
                 let all_bound = volume_binding::all_bound(&pod.info, &snapshot.volumes);
                 let cycle = if all_bound && !uses_devices {
@@ -824,6 +831,9 @@ impl Scheduler<'_> {
                         Vec::new()
                     };
                     let outcome = preempt(&pod, &snapshot, cycle.as_ref(), &error, &budgets);
+                    if let Outcome::Preempt(candidate) = &outcome {
+                        metrics::preempting(candidate.victims.len());
+                    }
                     error.post_filter = outcome.message();
                     let stuck =
                         cycle
@@ -1569,6 +1579,7 @@ impl Scheduler<'_> {
             Ok(_) => {
                 // The claims show what was written; nothing is left to remember.
                 self.reserved.remove(uid);
+                metrics::scheduled(self.queue.history(uid, now));
                 self.queue.done_scheduled(uid);
                 self.cache.clear_nomination(uid);
                 self.queue
@@ -1607,6 +1618,7 @@ impl Scheduler<'_> {
             }
             Nomination::Set(node) => self.cache.nominate(node, Arc::clone(&pod.info)),
         }
+        metrics::unschedulable();
         self.queue
             .done_unschedulable(uid, error.plugins(), Instant::now());
         let message = error.to_string();

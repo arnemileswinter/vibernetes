@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use v8s_api::client::BoxFuture;
 use v8s_api::client::cache::ObjectKey;
 use v8s_api::client::queue::WorkQueue;
 
-use super::{Error, Informers, Shutdown};
+use super::{Error, Informers, Shutdown, metrics};
 
 /// A controller that works off a queue of object keys.
 pub trait Reconciler: Send + Sync + 'static {
@@ -20,15 +21,20 @@ pub trait Reconciler: Send + Sync + 'static {
 
 async fn work(controller: Arc<dyn Reconciler>) {
     let queue = controller.queue();
-    while let Some(key) = queue.get().await {
+    let name = controller.name();
+    while let Some((key, waited)) = queue.take().await {
+        metrics::taken(name, waited, queue.len());
+        let started = Instant::now();
         match controller.sync(&key).await {
             Ok(()) => queue.forget(&key),
             Err(error) => {
-                tracing::warn!(controller = controller.name(), %key, %error, "sync failed");
+                tracing::warn!(controller = name, %key, %error, "sync failed");
+                metrics::retried(name);
                 queue.add_rate_limited(key.clone());
             }
         }
         queue.done(&key);
+        metrics::worked(name, started.elapsed(), queue.len());
     }
 }
 

@@ -84,6 +84,8 @@ struct Entry {
     priority: i32,
     /// When the pod last entered the queue; the tie-break among equal priorities.
     queued: Instant,
+    /// When the pod first became schedulable.
+    first_queued: Instant,
     sequence: u64,
     attempts: u32,
     last_attempt: Instant,
@@ -200,6 +202,7 @@ impl Queue {
                     key,
                     priority,
                     queued: now,
+                    first_queued: now,
                     sequence: self.sequence,
                     attempts: 0,
                     last_attempt: now,
@@ -216,6 +219,9 @@ impl Queue {
                 if gated && !in_flight {
                     entry.place = Place::Gated;
                 } else if matches!(entry.place, Place::Gated | Place::Unschedulable { .. }) {
+                    if entry.place == Place::Gated {
+                        entry.first_queued = now;
+                    }
                     entry.place = Place::Active;
                     if entry.attempts > 0 && entry.backoff_until() > now {
                         entry.place = Place::Backoff;
@@ -276,6 +282,16 @@ impl Queue {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// How often the pod was tried and how long it has been schedulable.
+    #[must_use]
+    pub fn history(&self, uid: &str, now: Instant) -> Option<(u32, Duration)> {
+        let entry = self.pods.get(uid)?;
+        Some((
+            entry.attempts,
+            now.saturating_duration_since(entry.first_queued),
+        ))
     }
 
     /// The pod in flight was placed.

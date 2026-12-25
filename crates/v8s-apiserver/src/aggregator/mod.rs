@@ -38,6 +38,7 @@ use self::proxy::{Backend, MAX_API_SERVICES, Proxy};
 use crate::egress::ServiceResolver;
 use crate::pki::Identity;
 use crate::registry::{ListOptions, Registry, WatchEvent, WriteOptions, system_user};
+use crate::resource_metrics;
 use crate::serve::read_body;
 
 /// How often an available APIService is checked again, and an unavailable one.
@@ -375,6 +376,10 @@ impl Aggregator {
             .catalog()
             .iter()
             .map(|info| (info.gvr.group.to_string(), info.gvr.version.to_string()))
+            .chain([(
+                resource_metrics::GROUP.to_owned(),
+                resource_metrics::VERSION.to_owned(),
+            )])
             .collect();
         let desired = autoregister::desired(served.iter().map(|(g, v)| (g.as_str(), v.as_str())));
         if let Err(status) = autoregister::sync(&self.registry, &desired, &current, progress).await

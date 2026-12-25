@@ -10,6 +10,7 @@ mod events;
 mod expectations;
 mod history;
 mod informer;
+pub mod metrics;
 mod pod;
 mod podcontrol;
 mod refmanager;

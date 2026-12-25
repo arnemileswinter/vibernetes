@@ -8,6 +8,7 @@
 mod location;
 mod proxy;
 mod rewrite;
+mod scrape;
 mod splice;
 #[cfg(test)]
 mod tests;

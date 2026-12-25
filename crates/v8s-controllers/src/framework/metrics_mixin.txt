@@ -1,0 +1,8 @@
+# The metric families of the controllers that the rules and dashboards of kube-prometheus
+# query, with the labels upstream gives them.
+workqueue_adds_total name
+workqueue_depth name
+workqueue_queue_duration_seconds name
+workqueue_work_duration_seconds name
+workqueue_retries_total name
+leader_election_master_status name

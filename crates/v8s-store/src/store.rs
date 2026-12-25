@@ -100,6 +100,17 @@ pub struct Range<'a> {
     pub limit: usize,
 }
 
+/// What the store holds, for whoever reports on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stats {
+    pub revision: Revision,
+    pub keys: usize,
+    pub watchers: usize,
+    /// Events kept for watches that start in the past, and their size.
+    pub ring_events: usize,
+    pub ring_bytes: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct Page {
     pub items: Vec<KeyValue>,
@@ -354,6 +365,18 @@ impl Store {
 
     pub fn revision(&self) -> Revision {
         self.read().revision
+    }
+
+    pub fn stats(&self) -> Stats {
+        let state = self.read();
+        let (ring_events, ring_bytes) = state.ring_size();
+        Stats {
+            revision: state.revision,
+            keys: state.index.len(),
+            watchers: state.watchers.len(),
+            ring_events,
+            ring_bytes,
+        }
     }
 
     pub fn get(&self, key: &[u8]) -> Option<Value> {

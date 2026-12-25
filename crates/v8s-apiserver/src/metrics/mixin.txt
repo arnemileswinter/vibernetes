@@ -1,0 +1,32 @@
+# The metric families of the API server that the rules and dashboards of kube-prometheus
+# query, and those upstream's own alerts and SLOs are written against, each with the
+# labels upstream gives it.
+apiserver_request_total verb,dry_run,group,version,resource,subresource,scope,component,code
+apiserver_request_duration_seconds verb,dry_run,group,version,resource,subresource,scope,component
+apiserver_request_sli_duration_seconds verb,group,version,resource,subresource,scope,component
+apiserver_request_terminations_total verb,group,version,resource,subresource,scope,component,code
+apiserver_response_sizes verb,group,version,resource,subresource,scope,component
+apiserver_longrunning_requests verb,group,version,resource,subresource,scope,component
+apiserver_current_inflight_requests request_kind
+apiserver_client_certificate_expiration_seconds
+apiserver_storage_objects resource
+apiserver_admission_controller_admission_duration_seconds name,type,operation,rejected
+apiserver_admission_step_admission_duration_seconds type,operation,rejected
+apiserver_admission_webhook_admission_duration_seconds name,type,operation,rejected
+apiserver_admission_webhook_request_total name,type,operation,code,rejected
+apiserver_admission_webhook_rejection_count name,type,operation,error_type,rejection_code
+apiserver_admission_webhook_fail_open_count name,type
+authentication_attempts result
+authorization_attempts_total result
+authorization_duration_seconds result
+kubernetes_build_info major,minor,git_version,git_commit,git_tree_state,build_date,go_version,compiler,platform
+process_cpu_seconds_total
+process_resident_memory_bytes
+process_start_time_seconds
+
+# Queried by kube-prometheus and not provided:
+#   aggregator_unavailable_apiservice, aggregator_unavailable_apiservice_total: the
+#     aggregator does not report availability yet.
+#   rest_client_requests_total, rest_client_request_duration_seconds: the control loops
+#     call the registry in the process and make no HTTP requests.
+#   etcd_*: there is no etcd; the store reports as vibernetes_store_*.

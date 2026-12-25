@@ -208,7 +208,21 @@ impl Registry {
     /// The one place a write reaches the store. A server that is not the store leader
     /// forwards from here.
     async fn commit(&self, ops: Vec<Op>) -> Result<u64, TxnError> {
-        self.inner.store.commit(ops).await
+        crate::metrics::commit(self.inner.store.commit(ops)).await
+    }
+
+    /// Objects of a resource in the store.
+    #[must_use]
+    pub fn object_count(&self, resource: &ResourceInfo) -> u64 {
+        self.inner
+            .store
+            .count(resource.resource_prefix().as_bytes())
+            .0
+    }
+
+    #[must_use]
+    pub fn store_stats(&self) -> v8s_store::Stats {
+        self.inner.store.stats()
     }
 }
 

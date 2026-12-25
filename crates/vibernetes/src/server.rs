@@ -24,9 +24,11 @@ use v8s_apiserver::egress::{Direct, EndpointResolver};
 use v8s_apiserver::handlers::{Api, Encodings};
 use v8s_apiserver::health::HealthChecks;
 use v8s_apiserver::inprocess::InProcess;
+use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
 use v8s_apiserver::openapi::OpenApi;
 use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, Pki, PkiConfig, write_private};
 use v8s_apiserver::registry::{Registry, ServiceNetwork, Tokens};
+use v8s_apiserver::resource_metrics::{Kubelets, ResourceMetrics};
 use v8s_apiserver::sealer::KeyringSealer;
 use v8s_apiserver::serve::{Limits, serve};
 use v8s_apiserver::streaming::{Streaming, kubelet_client};
@@ -377,13 +379,28 @@ async fn run(options: Options) -> Result<(), Error> {
         let custom = Arc::clone(&custom);
         async move { custom.run().await }
     });
-    let api = Arc::new(Api {
+    let kubelet = kubelet_client(pki.cluster_ca().trust(), &pki.issue_kubelet_client(now)?)?;
+    let resource_metrics = ResourceMetrics::new(registry.clone());
+    let kubelets: Arc<dyn Kubelets> = Arc::new(Streaming::new(
+        registry.clone(),
+        kubelet.clone(),
+        Arc::new(Direct),
+    )?);
+    let scraping = tokio::spawn({
+        let resource_metrics = resource_metrics.clone();
+        async move { resource_metrics.run(kubelets).await }
+    });
+    let database = (!options.ephemeral_store).then(|| dir.join("store.redb"));
+    let mut metrics = Endpoint::new(registry.clone(), database);
+    metrics.add(v8s_controllers::framework::metrics::METRICS);
+    metrics.add(v8s_scheduler::metrics::METRICS);
+    let api = Api {
         authenticator: Chain::new(vec![
             Box::new(RequestHeader::new(front_proxy.clone())),
             Box::new(X509),
             Box::new(BearerToken::new(token_authenticators())),
         ]),
-        authorizer: Box::new(registry.authorizer()),
+        authorizer: Box::new(Authorized(registry.authorizer())),
         audit: Some(AuditLog::open(&AuditConfig::new(dir.join("audit.log")))?),
         discovery: Discovery::builtin(&address.to_string()).with_custom(Arc::clone(&custom)),
         openapi: OpenApi::new().with_custom(custom),
@@ -391,13 +408,12 @@ async fn run(options: Options) -> Result<(), Error> {
         aggregator: Some(aggregator.clone()),
         encodings: Encodings::default(),
         openid,
-        streaming: Some(Streaming::new(
-            registry.clone(),
-            kubelet_client(pki.cluster_ca().trust(), &pki.issue_kubelet_client(now)?)?,
-            Arc::new(Direct),
-        )?),
+        streaming: Some(Streaming::new(registry.clone(), kubelet, Arc::new(Direct))?),
+        metrics: Some(metrics),
+        resource_metrics: Some(resource_metrics.clone()),
         registry: registry.clone(),
-    });
+    };
+    let api = Arc::new(Observed::new(api, registry.clone()));
     info!(
         address = %listener.local_addr()?,
         %service_cidr,
@@ -412,6 +428,8 @@ async fn run(options: Options) -> Result<(), Error> {
     let (leadership, leading) = watch::channel(true);
     let settings = controllers::Settings {
         registry,
+        resource_metrics,
+        aggregator: aggregator.clone(),
         advertise_address: options.advertised(),
         secure_port: options.secure_port,
         service_cidr,
@@ -432,6 +450,7 @@ async fn run(options: Options) -> Result<(), Error> {
         }
     }
     info!("shutting down");
+    scraping.abort();
     drop(leadership);
     loops.await??;
     store.shutdown().await;

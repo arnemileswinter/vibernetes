@@ -27,6 +27,7 @@ tracing.workspace = true
 v8s-api = { path = "../v8s-api" }
 v8s-cel = { path = "../v8s-cel" }
 v8s-crypto = { path = "../v8s-crypto" }
+v8s-metrics = { path = "../v8s-metrics" }
 v8s-store = { path = "../v8s-store" }
 
 [build-dependencies]

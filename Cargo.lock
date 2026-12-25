@@ -1813,6 +1813,7 @@ dependencies = [
  "v8s-api",
  "v8s-cel",
  "v8s-crypto",
+ "v8s-metrics",
  "v8s-store",
 ]
 
@@ -1863,6 +1864,7 @@ dependencies = [
  "tokio",
  "tracing",
  "v8s-api",
+ "v8s-metrics",
 ]
 
 [[package]]
@@ -1916,6 +1918,7 @@ dependencies = [
  "tracing",
  "v8s-api",
  "v8s-crypto",
+ "v8s-metrics",
 ]
 
 [[package]]
@@ -1930,6 +1933,7 @@ dependencies = [
  "tokio",
  "tracing",
  "v8s-api",
+ "v8s-metrics",
 ]
 
 [[package]]
@@ -1944,6 +1948,7 @@ dependencies = [
  "tracing",
  "v8s-api",
  "v8s-cel",
+ "v8s-metrics",
 ]
 
 [[package]]

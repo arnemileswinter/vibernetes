@@ -1,0 +1,13 @@
+# The scheduler's metric families that the rules and dashboards of kube-prometheus query,
+# and the ones its own alerts are written against, with the labels upstream gives them.
+scheduler_schedule_attempts_total result,profile
+scheduler_scheduling_attempt_duration_seconds result,profile
+scheduler_scheduling_algorithm_duration_seconds
+scheduler_pod_scheduling_sli_duration_seconds attempts
+scheduler_pod_scheduling_attempts
+scheduler_pending_pods queue
+scheduler_preemption_attempts_total
+scheduler_preemption_victims
+
+# Queried by kube-prometheus and not provided:
+#   scheduler_volume_scheduling_duration_seconds: upstream no longer has it.

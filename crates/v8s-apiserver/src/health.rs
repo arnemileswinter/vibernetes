@@ -69,6 +69,18 @@ impl HealthChecks {
         });
     }
 
+    /// Runs every check: its name, the endpoint it belongs to and whether it passed.
+    pub fn results(&self) -> Vec<(&str, &'static str, bool)> {
+        let mut results = Vec::new();
+        for check in &self.checks {
+            let healthy = (check.probe)().is_ok();
+            for endpoint in &check.endpoints {
+                results.push((&*check.name, endpoint.name(), healthy));
+            }
+        }
+        results
+    }
+
     /// Answers a GET for `path`; `None` when the path is not a health path.
     pub fn respond(&self, path: &str, query: Option<&str>) -> Option<HealthResponse> {
         let mut segments = path.strip_prefix('/')?.splitn(2, '/');

@@ -116,7 +116,8 @@ impl<K> Ord for Waiting<K> {
 }
 
 struct State<K> {
-    queue: VecDeque<K>,
+    /// Keys with the time each was queued.
+    queue: VecDeque<(K, Instant)>,
     /// Keys that need processing: queued, or added while being processed.
     dirty: HashSet<K>,
     processing: HashSet<K>,
@@ -136,7 +137,7 @@ impl<K: Hash + Eq + Clone> State<K> {
         if self.processing.contains(&key) {
             return false;
         }
-        self.queue.push_back(key);
+        self.queue.push_back((key, Instant::now()));
         true
     }
 
@@ -247,18 +248,23 @@ impl<K: Hash + Eq + Clone> WorkQueue<K> {
     /// Waits for the next key. The caller must call [`WorkQueue::done`] with it when finished.
     /// Returns `None` once the queue is shut down and drained.
     pub async fn get(&self) -> Option<K> {
+        self.take().await.map(|(key, _)| key)
+    }
+
+    /// [`WorkQueue::get`], with how long the key was queued.
+    pub async fn take(&self) -> Option<(K, Duration)> {
         loop {
             let notified = self.changed.notified();
             let deadline = {
                 let mut state = self.lock();
                 let deadline = state.promote(Instant::now());
-                if let Some(key) = state.queue.pop_front() {
+                if let Some((key, queued)) = state.queue.pop_front() {
                     state.dirty.remove(&key);
                     state.processing.insert(key.clone());
                     if !state.queue.is_empty() {
                         self.changed.notify_one();
                     }
-                    return Some(key);
+                    return Some((key, queued.elapsed()));
                 }
                 if state.shut_down {
                     self.changed.notify_one();
@@ -280,7 +286,7 @@ impl<K: Hash + Eq + Clone> WorkQueue<K> {
         let mut state = self.lock();
         state.processing.remove(key);
         if state.dirty.contains(key) {
-            state.queue.push_back(key.clone());
+            state.queue.push_back((key.clone(), Instant::now()));
             drop(state);
             self.changed.notify_one();
         }

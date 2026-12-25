@@ -153,6 +153,10 @@ impl State {
             .collect()
     }
 
+    pub fn ring_size(&self) -> (usize, usize) {
+        (self.ring.len(), self.ring_bytes)
+    }
+
     pub fn count(&self, prefix: &[u8]) -> u64 {
         let range = self
             .index

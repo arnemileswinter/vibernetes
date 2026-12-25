@@ -12,6 +12,7 @@ use v8s_api::schema::{Group, GroupVersion, Resource, Tables};
 use crate::aggregator::Aggregator;
 use crate::crd::{CustomResources, Published};
 use crate::document::Document;
+use crate::resource_metrics::{GROUP, ResourceMetrics, VERSION};
 use crate::serve::Body;
 
 const JSON: &str = "application/json";
@@ -241,6 +242,13 @@ impl Discovery {
                 legacy.insert(path, document(&list));
             }
         }
+        let (mut group, resources, aggregated) = ResourceMetrics::discovery();
+        group_list.push(group.clone());
+        aggregated_groups.push(aggregated);
+        group["kind"] = "APIGroup".into();
+        group["apiVersion"] = "v1".into();
+        legacy.insert(format!("/apis/{GROUP}"), document(&group));
+        legacy.insert(format!("/apis/{GROUP}/{VERSION}"), document(&resources));
         legacy.insert(
             "/apis".to_owned(),
             document(&json!({"kind": "APIGroupList", "apiVersion": "v1", "groups": group_list})),
@@ -522,7 +530,9 @@ mod tests {
     #[tokio::test]
     async fn group_list_holds_the_stable_versions_of_upstream() {
         let discovery = Discovery::builtin("a:1");
-        let ours = body(&discovery, "/apis", None).await;
+        let mut ours = body(&discovery, "/apis", None).await;
+        let listed = ours["groups"].as_array_mut().unwrap();
+        listed.retain(|group| group["name"] != GROUP);
         let mut theirs = vendored("apis");
         let groups = theirs["groups"].as_array_mut().unwrap();
         groups.retain(|g| served(g["preferredVersion"]["version"].as_str().unwrap()));

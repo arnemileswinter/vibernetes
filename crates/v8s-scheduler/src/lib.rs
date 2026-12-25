@@ -9,6 +9,7 @@ mod cache;
 pub mod dra;
 mod events;
 pub mod framework;
+pub mod metrics;
 pub mod model;
 pub mod plugins;
 pub mod preemption;

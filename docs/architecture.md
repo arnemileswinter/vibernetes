@@ -41,6 +41,7 @@ In-process callers use the same `registry` entry point as HTTP requests, with a 
 |---|---|---|
 | `v8s-crypto` | Algorithm identifiers, key generation, signing and verification over key sets, certificate issuance and trust bundles, random, constant-time compare, the rustls provider and suite policy, `seal` | Do I/O or know Kubernetes |
 | `v8s-store` | Revisioned key-value state, compare-and-swap, range at a revision, watch, TTL, durability classes, encryption at rest | Know what a Kubernetes object is |
+| `v8s-metrics` | Metric families with a fixed number of series, the Prometheus text formats | Depend on another crate of the tree |
 | `v8s-api` | The type system: schema tables, object metadata, validation, pruning, defaulting hooks, selectors, quantities, patch, server-side apply, JSON⇄protobuf | Do I/O |
 | `v8s-apiserver` | TLS, authn, authz, admission, registry, CRDs, aggregation, discovery, OpenAPI, watch serving, PKI | Contain controller logic |
 | `v8s-controllers` | Built-in controllers | Touch the store directly |
@@ -68,7 +69,7 @@ v8s-store     v8s-crypto        v8s-api
                       └──────── vibernetes ────────┘
 ```
 
-`v8s-store`, `v8s-crypto` and `v8s-api` depend on no other crate of the tree.
+`v8s-store`, `v8s-crypto` and `v8s-api` depend on no other crate of the tree. `v8s-metrics` is a leaf that the apiserver and the component crates depend on; the three above do not, and report through plain values instead.
 
 ## Store
 
@@ -155,6 +156,14 @@ NetworkPolicy is not enforced.
 The service proxy owns one nftables table and replaces its content in a single transaction per sync: verdict maps from service IP and port to per-service chains, random endpoint selection, timeout sets for session affinity, mark-based masquerade, reject rules for services without endpoints, and conntrack cleanup for removed UDP endpoints.
 
 Cluster DNS is CoreDNS, deployed by the server as an ordinary addon behind the `kube-dns` Service.
+
+## Observability
+
+- A metric is a `static` family in `v8s-metrics`: found without a lock, limited to a fixed number of series, written as Prometheus text 0.0.4 or OpenMetrics as the scraper asks. Names and labels are upstream's wherever upstream has the metric, and checked against the families kube-prometheus queries; what has no upstream counterpart is named `vibernetes_*`. etcd metrics are not imitated.
+- API server, `/metrics` and `/metrics/slis`, authorized as those non-resource URLs: `apiserver_*`, authentication, authorization and admission, `vibernetes_store_*`, `process_*`, `kubernetes_build_info`, and from the control loops of the same process `workqueue_*`, `scheduler_*` and `leader_election_master_status`.
+- Kubelet API, authorized as `nodes/metrics` and `nodes/stats`: `/metrics` (`kubelet_*`, `kubeproxy_*`), `/metrics/resource`, `/metrics/cadvisor`, `/metrics/probes` and `/stats/summary`.
+- `metrics.k8s.io/v1beta1` is served by the API server itself, so `kubectl top` and the HorizontalPodAutoscaler need no metrics-server. Every server reads each kubelet's `/metrics/resource` every 15 s, keeps the last two readings of each container and states rates as metrics-server does. Servers scrape independently: the readings are small, any server answers, and a new leader's autoscaler has rates at once.
+- The HorizontalPodAutoscaler controller reads resource metrics from that store in the process, and custom and external metrics through the aggregated APIs when they are registered.
 
 ## External interfaces
 

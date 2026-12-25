@@ -45,6 +45,7 @@ use crate::registry::{
     Deleted, List, Registry, ResourceInfo, WriteOptions, Written, inconsistent_continue, not_served,
 };
 use crate::request_info::RequestInfo;
+use crate::resource_metrics::ResourceMetrics;
 use crate::serve::{Body, BodyError, ConnectionInfo, Handler, MAX_REQUEST_BODY, full, read_body};
 use crate::streaming::Streaming;
 use crate::version;
@@ -72,6 +73,10 @@ pub struct Api {
     /// Connections into the cluster; without it logs, exec, attach, port forwarding
     /// and the proxy subresources are not served.
     pub streaming: Option<Streaming>,
+    /// Without it `/metrics` is not served.
+    pub metrics: Option<crate::metrics::Endpoint>,
+    /// Without it `metrics.k8s.io` is not served.
+    pub resource_metrics: Option<ResourceMetrics>,
 }
 
 fn response(code: StatusCode, content_type: &'static str, body: Body) -> Response<Body> {
@@ -403,6 +408,10 @@ impl Api {
             };
             return Ok(response(code, TEXT, full(health.body)));
         }
+        let metrics = self.metrics.as_ref();
+        if let Some(found) = metrics.and_then(|m| m.respond(path, &parts.headers, &self.health)) {
+            return Ok(found);
+        }
         if let Some(found) =
             self.discovery
                 .respond(path, &parts.headers, self.aggregator.as_deref())
@@ -422,6 +431,11 @@ impl Api {
         info: &RequestInfo,
         user: &UserInfo,
     ) -> Result<Response<Body>, Status> {
+        if let Some(metrics) = &self.resource_metrics
+            && ResourceMetrics::serves(info)
+        {
+            return metrics.respond(parts, info);
+        }
         let registry = &self.registry;
         let query = Query(parts.uri.query().unwrap_or_default());
         let gvr = GroupVersionResource::new(

@@ -30,6 +30,7 @@ use crate::api::RUNTIME_CLASSES;
 use crate::cri::{Runtime, RuntimeError, v1};
 use crate::events::{EventRecorder, NORMAL, WARNING, pod_reference};
 use crate::node::{Allocatable, RuntimeHealth};
+use crate::volume::csi::Sha256;
 use crate::volume::{PodVolumes, VolumeManager};
 use crate::{Clock, Config};
 
@@ -154,6 +155,7 @@ impl<R: Runtime> Syncer<R> {
         node_memory_bytes: u64,
         health: Arc<RuntimeHealth>,
         tls: Option<Arc<dyn TlsConnector>>,
+        sha256: Option<Sha256>,
     ) -> Self {
         let dns = DnsConfigurer::new(
             config.cluster_dns.clone(),
@@ -167,8 +169,10 @@ impl<R: Runtime> Syncer<R> {
                 client.clone(),
                 clock,
                 config.root_dir.clone(),
+                &config.node_name,
                 config.node_ips.clone(),
                 allocatable,
+                sha256,
             ),
             runtime,
             client,
@@ -492,7 +496,7 @@ impl<R: Runtime> Syncer<R> {
                 }
             }
         }
-        if let Err(error) = self.volumes.tear_down(pod_uid) {
+        if let Err(error) = self.volumes.tear_down(pod_uid).await {
             tracing::warn!(%error, pod = pod_uid, "removing the pod's directory failed");
         }
     }
@@ -780,6 +784,10 @@ impl<R: Runtime> Syncer<R> {
             .volumes
             .container_mounts(pod, container, &env, volumes)
             .map_err(|e| config_error(e.to_string()))?;
+        let devices = self
+            .volumes
+            .container_devices(container, volumes)
+            .map_err(|e| config_error(e.to_string()))?;
         let config = generate::container_config(ContainerInputs {
             pod,
             container,
@@ -787,6 +795,7 @@ impl<R: Runtime> Syncer<R> {
             env,
             restart_count,
             volume_mounts,
+            devices,
             hosts_file: hosts_file.as_deref(),
             termination_log: Some(&termination_log),
             node_memory_bytes: self.node_memory_bytes,

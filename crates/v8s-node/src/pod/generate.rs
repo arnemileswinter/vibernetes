@@ -147,6 +147,8 @@ pub(crate) struct ContainerInputs<'a> {
     pub restart_count: u32,
     /// The mounts of the pod's volumes into this container.
     pub volume_mounts: Vec<v1::Mount>,
+    /// The block volumes of the pod this container uses as devices.
+    pub devices: Vec<v1::Device>,
     /// The pod's hosts file, when the agent manages one.
     pub hosts_file: Option<&'a Path>,
     /// The host file the container's termination message is written to.
@@ -266,6 +268,7 @@ pub(crate) fn container_config(
         args: expand_all(container.args.as_ref()),
         working_dir: container.working_dir.clone().unwrap_or_default(),
         mounts: mounts(&inputs),
+        devices: inputs.devices.clone(),
         labels,
         annotations,
         log_path: format!("{}/{}.log", container.name, inputs.restart_count),

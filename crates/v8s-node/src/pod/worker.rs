@@ -317,7 +317,13 @@ impl<R: Runtime> Worker<R> {
                     Some(false) => wait = RETRY,
                 }
             }
-            Phase::Terminated => {}
+            Phase::Terminated => {
+                // The pod's persistent volumes are free for other pods and nodes.
+                if let Err(error) = syncer.volumes.release(pod_uid).await {
+                    tracing::debug!(pod = %describe(pod), %error, "releasing volumes failed");
+                    wait = RETRY;
+                }
+            }
         }
 
         match runtime_pod::fetch(&*syncer.runtime, pod_uid).await {

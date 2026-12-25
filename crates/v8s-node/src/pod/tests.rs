@@ -302,6 +302,7 @@ impl Cluster {
             4 << 30,
             Arc::new(RuntimeHealth::default()),
             None,
+            None,
         ));
         let probes = Arc::new(ProbeManager::new(
             self.runtime.clone(),

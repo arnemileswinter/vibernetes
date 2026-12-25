@@ -11,6 +11,7 @@ use crate::pod::probe::ProbeManager;
 use crate::pod::security::validate_sysctl_patterns;
 use crate::pod::sync::Syncer;
 use crate::pod::worker::Shared;
+use crate::volume::csi::Sha256;
 use crate::{Clock, Config};
 
 /// The node agent: everything that makes this machine a node of the cluster.
@@ -21,6 +22,7 @@ pub struct Agent<R> {
     machine: Machine,
     clock: Clock,
     tls: Option<Arc<dyn TlsConnector>>,
+    sha256: Option<Sha256>,
 }
 
 impl<R: Runtime> Agent<R> {
@@ -39,7 +41,16 @@ impl<R: Runtime> Agent<R> {
             machine,
             clock,
             tls: None,
+            sha256: None,
         }
+    }
+
+    /// Enables CSI volumes, whose attachment names and staging directories are SHA-256
+    /// digests.
+    #[must_use]
+    pub fn with_sha256(mut self, sha256: Sha256) -> Self {
+        self.sha256 = Some(sha256);
+        self
     }
 
     /// Enables HTTPS probes and lifecycle hooks.
@@ -75,7 +86,10 @@ impl<R: Runtime> Agent<R> {
             self.machine.memory_bytes,
             health.clone(),
             self.tls.clone(),
+            self.sha256,
         ));
+        let csi = syncer.volumes.csi();
+        let volumes_in_use = syncer.volumes.in_use();
         let probes = Arc::new(ProbeManager::new(
             self.runtime.clone(),
             events.clone(),
@@ -98,7 +112,8 @@ impl<R: Runtime> Agent<R> {
             self.machine,
             health,
             events,
-        );
-        tokio::join!(write_events, node.run(), pods.run());
+        )
+        .with_volumes_in_use(volumes_in_use);
+        tokio::join!(write_events, node.run(), pods.run(), csi.run());
     }
 }

@@ -3,20 +3,26 @@
 //!
 //! Each volume lives in `<pod directory>/volumes/<kind>/<name>`. Content that comes from
 //! the API (config maps, secrets, downward API, projections, service account tokens) is
-//! written through the atomic writer and written again whenever it changed.
+//! written through the atomic writer and written again whenever it changed. Persistent
+//! volume claims lead to CSI drivers, NFS exports, local volumes or host paths.
 
 pub(crate) mod atomic_writer;
+pub(crate) mod csi;
+pub(crate) mod in_use;
+mod local;
+mod nfs;
+mod persistent;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
 use k8s_openapi::api::core::v1::{
-    ConfigMap, Container, DownwardAPIVolumeFile, KeyToPath, Pod, Secret,
+    ConfigMap, Container, DownwardAPIVolumeFile, KeyToPath, PersistentVolumeSpec, Pod, Secret,
     ServiceAccountTokenProjection, Volume,
 };
 use serde_json::{Value, json};
@@ -25,6 +31,8 @@ use v8s_api::ident::ResourceScope;
 use v8s_api::quantity::Quantity;
 
 use self::atomic_writer::{AtomicWriter, FileProjection};
+use self::csi::Csi;
+use self::in_use::VolumesInUse;
 use crate::api::{CONFIGMAPS, SECRETS, SERVICE_ACCOUNTS};
 use crate::cri::v1;
 use crate::node::Allocatable;
@@ -64,6 +72,20 @@ pub(crate) enum VolumeError {
     },
     #[error("this node does not support the volume's type")]
     Unsupported,
+    #[error("this node does not support {0} volumes")]
+    UnsupportedSource(&'static str),
+    #[error("{0}")]
+    Csi(#[from] csi::CsiError),
+    #[error("{0}")]
+    Claim(String),
+    #[error("mounting needs privileges this agent does not have")]
+    MountUnprivileged,
+    #[error(
+        "volume {volume:?} is a block device and cannot be mounted into container {container:?}"
+    )]
+    MountOfDevice { volume: String, container: String },
+    #[error("volume {volume:?} is a filesystem and cannot be a device of container {container:?}")]
+    DeviceOfMount { volume: String, container: String },
     #[error("the token request for service account {0:?} returned no token")]
     NoToken(String),
     #[error("cannot find volume {volume:?} to mount into container {container:?}")]
@@ -83,6 +105,8 @@ pub(crate) struct MountedVolume {
     pub path: PathBuf,
     /// The volume's content cannot be changed from inside a container.
     pub read_only: bool,
+    /// The path is a block device for containers to use raw.
+    pub block: bool,
 }
 
 /// The volumes of one pod after a setup.
@@ -103,8 +127,11 @@ pub(crate) struct VolumeManager {
     client: Arc<dyn Client>,
     clock: Clock,
     root_dir: PathBuf,
+    node_name: String,
     host_ips: Vec<IpAddr>,
     allocatable: Allocatable,
+    csi: Arc<Csi>,
+    in_use: Arc<VolumesInUse>,
     /// By pod uid, service account, audience and requested lifetime.
     tokens: Mutex<HashMap<(String, String, String, i64), Token>>,
 }
@@ -158,17 +185,40 @@ impl VolumeManager {
         client: Arc<dyn Client>,
         clock: Clock,
         root_dir: PathBuf,
+        node_name: &str,
         host_ips: Vec<IpAddr>,
         allocatable: Allocatable,
+        sha256: Option<csi::Sha256>,
     ) -> Self {
+        let in_use = Arc::new(VolumesInUse::default());
         Self {
+            csi: Arc::new(Csi::new(
+                client.clone(),
+                clock,
+                root_dir.clone(),
+                node_name,
+                sha256,
+                in_use.clone(),
+            )),
+            in_use,
             client,
             clock,
             root_dir,
+            node_name: node_name.to_owned(),
             host_ips,
             allocatable,
             tokens: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The CSI side of the node, whose driver registration the agent runs.
+    pub(crate) fn csi(&self) -> Arc<Csi> {
+        self.csi.clone()
+    }
+
+    /// The volumes the node status reports as in use.
+    pub(crate) fn in_use(&self) -> Arc<VolumesInUse> {
+        self.in_use.clone()
     }
 
     async fn config_map(
@@ -496,6 +546,48 @@ impl VolumeManager {
             return Ok(MountedVolume {
                 path: PathBuf::from(&source.path),
                 read_only: false,
+                block: false,
+            });
+        }
+        if let Some(source) = &volume.persistent_volume_claim {
+            let read_only = source.read_only == Some(true);
+            return self
+                .set_up_claim(pod, &source.claim_name, read_only, false, refresh_in)
+                .await;
+        }
+        if volume.ephemeral.is_some() {
+            let claim = format!(
+                "{}-{}",
+                pod.metadata.name.as_deref().unwrap_or_default(),
+                volume.name
+            );
+            return self
+                .set_up_claim(pod, &claim, false, true, refresh_in)
+                .await;
+        }
+        if volume.csi.is_some() {
+            let published = self.csi.set_up_inline(pod, volume).await?;
+            if let Some(wait) = published.refresh_in {
+                *refresh_in = Some(refresh_in.map_or(wait, |r| r.min(wait)));
+            }
+            return Ok(MountedVolume {
+                path: published.path,
+                read_only: false,
+                block: false,
+            });
+        }
+        if let Some(source) = &volume.nfs {
+            let path = volumes_dir.join(nfs::PLUGIN_DIR).join(&volume.name);
+            let options = if source.read_only == Some(true) {
+                vec!["ro".to_owned()]
+            } else {
+                Vec::new()
+            };
+            nfs::mount(&source.server, &source.path, options, &path).await?;
+            return Ok(MountedVolume {
+                path,
+                read_only: false,
+                block: false,
             });
         }
         if let Some(source) = &volume.empty_dir {
@@ -524,7 +616,11 @@ impl VolumeManager {
             return Ok(MountedVolume {
                 path,
                 read_only: false,
+                block: false,
             });
+        }
+        if let Some(source) = unsupported_source(volume) {
+            return Err(VolumeError::UnsupportedSource(source));
         }
         let Some((kind, payload, refresh)) = self.payload(pod, volume).await? else {
             return Err(VolumeError::Unsupported);
@@ -552,6 +648,7 @@ impl VolumeManager {
         Ok(MountedVolume {
             path,
             read_only: true,
+            block: false,
         })
     }
 
@@ -576,6 +673,12 @@ impl VolumeManager {
                         volume: mount.name.clone(),
                         container: container.name.clone(),
                     })?;
+            if volume.block {
+                return Err(VolumeError::MountOfDevice {
+                    volume: mount.name.clone(),
+                    container: container.name.clone(),
+                });
+            }
             let sub_path = match (&mount.sub_path, &mount.sub_path_expr) {
                 (Some(path), _) if !path.is_empty() => path.clone(),
                 (_, Some(expression)) if !expression.is_empty() => expand(expression, &|name| {
@@ -615,10 +718,54 @@ impl VolumeManager {
         Ok(mounts)
     }
 
-    /// Removes the pod's directory with all its volumes. Everything mounted below it is
-    /// unmounted first; if that fails nothing is deleted, because a delete would reach
-    /// through the mount.
-    pub(crate) fn tear_down(&self, pod_uid: &str) -> std::io::Result<()> {
+    /// The block devices `container` asks for, as the runtime is to create them.
+    pub(crate) fn container_devices(
+        &self,
+        container: &Container,
+        volumes: &PodVolumes,
+    ) -> Result<Vec<v1::Device>, VolumeError> {
+        let mut devices = Vec::new();
+        for device in container.volume_devices.iter().flatten() {
+            let volume =
+                volumes
+                    .by_name
+                    .get(&device.name)
+                    .ok_or_else(|| VolumeError::NotMounted {
+                        volume: device.name.clone(),
+                        container: container.name.clone(),
+                    })?;
+            if !volume.block {
+                return Err(VolumeError::DeviceOfMount {
+                    volume: device.name.clone(),
+                    container: container.name.clone(),
+                });
+            }
+            // The runtime wants the device itself, not a link to it.
+            let host_path = std::fs::canonicalize(&volume.path).unwrap_or(volume.path.clone());
+            devices.push(v1::Device {
+                container_path: device.device_path.clone(),
+                host_path: host_path.to_string_lossy().into_owned(),
+                permissions: if volume.read_only { "mr" } else { "mrw" }.to_owned(),
+            });
+        }
+        Ok(devices)
+    }
+
+    /// Gives back what the pod holds of volumes that outlive it: the mounts of sub paths
+    /// into them, then the volumes of CSI drivers, which are told to unpublish. Safe to
+    /// call again; a pod whose containers have stopped needs none of it any more.
+    pub(crate) async fn release(&self, pod_uid: &str) -> Result<(), VolumeError> {
+        let sub_paths = pod_dir(&self.root_dir, pod_uid).join("volume-subpaths");
+        if sub_paths.exists() {
+            sys::unmount_below(&sub_paths).map_err(io_error("unmounting sub paths"))?;
+        }
+        Ok(self.csi.tear_down_pod(pod_uid).await?)
+    }
+
+    /// Removes the pod's directory with all its volumes. Drivers unpublish theirs first;
+    /// then everything still mounted below the directory is unmounted. If either fails
+    /// nothing is deleted, because a delete would reach through the mount.
+    pub(crate) async fn tear_down(&self, pod_uid: &str) -> Result<(), VolumeError> {
         self.tokens
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -627,9 +774,76 @@ impl VolumeManager {
         if !dir.exists() {
             return Ok(());
         }
-        sys::unmount_below(&dir)?;
-        std::fs::remove_dir_all(dir)
+        self.release(pod_uid).await?;
+        sys::unmount_below(&dir).map_err(io_error("unmounting the pod's volumes"))?;
+        std::fs::remove_dir_all(dir).map_err(io_error("removing the pod's directory"))
     }
+}
+
+/// The volume source this node has no support for, by its field name.
+fn unsupported_source(volume: &Volume) -> Option<&'static str> {
+    [
+        (
+            "awsElasticBlockStore",
+            volume.aws_elastic_block_store.is_some(),
+        ),
+        ("azureDisk", volume.azure_disk.is_some()),
+        ("azureFile", volume.azure_file.is_some()),
+        ("cephfs", volume.cephfs.is_some()),
+        ("cinder", volume.cinder.is_some()),
+        ("fc", volume.fc.is_some()),
+        ("flexVolume", volume.flex_volume.is_some()),
+        ("flocker", volume.flocker.is_some()),
+        ("gcePersistentDisk", volume.gce_persistent_disk.is_some()),
+        ("gitRepo", volume.git_repo.is_some()),
+        ("glusterfs", volume.glusterfs.is_some()),
+        ("image", volume.image.is_some()),
+        ("iscsi", volume.iscsi.is_some()),
+        (
+            "photonPersistentDisk",
+            volume.photon_persistent_disk.is_some(),
+        ),
+        ("portworxVolume", volume.portworx_volume.is_some()),
+        ("quobyte", volume.quobyte.is_some()),
+        ("rbd", volume.rbd.is_some()),
+        ("scaleIO", volume.scale_io.is_some()),
+        ("storageos", volume.storageos.is_some()),
+        ("vsphereVolume", volume.vsphere_volume.is_some()),
+    ]
+    .into_iter()
+    .find_map(|(name, set)| set.then_some(name))
+}
+
+fn unsupported_persistent_source(spec: &PersistentVolumeSpec) -> &'static str {
+    [
+        (
+            "awsElasticBlockStore",
+            spec.aws_elastic_block_store.is_some(),
+        ),
+        ("azureDisk", spec.azure_disk.is_some()),
+        ("azureFile", spec.azure_file.is_some()),
+        ("cephfs", spec.cephfs.is_some()),
+        ("cinder", spec.cinder.is_some()),
+        ("fc", spec.fc.is_some()),
+        ("flexVolume", spec.flex_volume.is_some()),
+        ("flocker", spec.flocker.is_some()),
+        ("gcePersistentDisk", spec.gce_persistent_disk.is_some()),
+        ("glusterfs", spec.glusterfs.is_some()),
+        ("iscsi", spec.iscsi.is_some()),
+        (
+            "photonPersistentDisk",
+            spec.photon_persistent_disk.is_some(),
+        ),
+        ("portworxVolume", spec.portworx_volume.is_some()),
+        ("quobyte", spec.quobyte.is_some()),
+        ("rbd", spec.rbd.is_some()),
+        ("scaleIO", spec.scale_io.is_some()),
+        ("storageos", spec.storageos.is_some()),
+        ("vsphereVolume", spec.vsphere_volume.is_some()),
+    ]
+    .into_iter()
+    .find_map(|(name, set)| set.then_some(name))
+    .unwrap_or("this kind of persistent")
 }
 
 fn check_host_path(path: &str, type_: &str) -> Result<(), VolumeError> {
@@ -653,7 +867,23 @@ fn check_host_path(path: &str, type_: &str) -> Result<(), VolumeError> {
         }
         "Directory" if !Path::new(path).is_dir() => Err(mismatch("a directory")),
         "File" if !Path::new(path).is_file() => Err(mismatch("a file")),
-        "Socket" | "CharDevice" | "BlockDevice" if metadata.is_err() => Err(mismatch("present")),
+        "Socket" if !metadata.as_ref().is_ok_and(|m| m.file_type().is_socket()) => {
+            Err(mismatch("a socket"))
+        }
+        "CharDevice"
+            if !metadata
+                .as_ref()
+                .is_ok_and(|m| m.file_type().is_char_device()) =>
+        {
+            Err(mismatch("a character device"))
+        }
+        "BlockDevice"
+            if !metadata
+                .as_ref()
+                .is_ok_and(|m| m.file_type().is_block_device()) =>
+        {
+            Err(mismatch("a block device"))
+        }
         _ => Ok(()),
     }
 }

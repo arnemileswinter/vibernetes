@@ -23,6 +23,16 @@ pub(crate) const SERVICES: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "services");
 pub(crate) const RUNTIME_CLASSES: GroupVersionResource =
     GroupVersionResource::from_static("node.k8s.io", "v1", "runtimeclasses");
+pub(crate) const PERSISTENT_VOLUMES: GroupVersionResource =
+    GroupVersionResource::from_static("", "v1", "persistentvolumes");
+pub(crate) const PERSISTENT_VOLUME_CLAIMS: GroupVersionResource =
+    GroupVersionResource::from_static("", "v1", "persistentvolumeclaims");
+pub(crate) const CSI_DRIVERS: GroupVersionResource =
+    GroupVersionResource::from_static("storage.k8s.io", "v1", "csidrivers");
+pub(crate) const CSI_NODES: GroupVersionResource =
+    GroupVersionResource::from_static("storage.k8s.io", "v1", "csinodes");
+pub(crate) const VOLUME_ATTACHMENTS: GroupVersionResource =
+    GroupVersionResource::from_static("storage.k8s.io", "v1", "volumeattachments");
 pub(crate) const LEASES: GroupVersionResource =
     GroupVersionResource::from_static("coordination.k8s.io", "v1", "leases");
 

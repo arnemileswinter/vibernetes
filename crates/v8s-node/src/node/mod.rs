@@ -25,6 +25,7 @@ use crate::api::{self, LEASES, NODES};
 use crate::config::{Config, KUBERNETES_VERSION};
 use crate::cri::{self, Runtime, v1};
 use crate::events::{self, EventRecorder};
+use crate::volume::in_use::VolumesInUse;
 
 /// How often the node status is computed and the lease renewed.
 const UPDATE_PERIOD: Duration = Duration::from_secs(10);
@@ -160,6 +161,7 @@ pub struct NodeLifecycle<R> {
     runtime_version: String,
     node_uid: String,
     last_report: Option<Instant>,
+    volumes_in_use: Option<Arc<VolumesInUse>>,
 }
 
 impl<R: Runtime> NodeLifecycle<R> {
@@ -183,7 +185,15 @@ impl<R: Runtime> NodeLifecycle<R> {
             runtime_version: String::new(),
             node_uid: String::new(),
             last_report: None,
+            volumes_in_use: None,
         }
+    }
+
+    /// Reports these volumes as in use in the node status.
+    #[must_use]
+    pub(crate) fn with_volumes_in_use(mut self, volumes: Arc<VolumesInUse>) -> Self {
+        self.volumes_in_use = Some(volumes);
+        self
     }
 
     fn node_ref(&self) -> ResourceRef {
@@ -478,6 +488,16 @@ impl<R: Runtime> NodeLifecycle<R> {
         };
         after.append(owned);
         after.insert("conditions".to_owned(), Value::Array(merged));
+        // An empty list is absent from the status, so it is taken out by hand.
+        match self.volumes_in_use.as_ref().map(|volumes| volumes.names()) {
+            Some(names) if !names.is_empty() => {
+                after.insert("volumesInUse".to_owned(), names.into());
+            }
+            Some(_) => {
+                after.remove("volumesInUse");
+            }
+            None => {}
+        }
         let after = Value::Object(after);
 
         let report_due = self
@@ -555,8 +575,16 @@ impl<R: Runtime> NodeLifecycle<R> {
         let mut runtime_check = tokio::time::interval(RUNTIME_CHECK_PERIOD);
         let mut update = tokio::time::interval(UPDATE_PERIOD);
         let mut was_ready = false;
+        let volumes_in_use = self.volumes_in_use.clone();
+        let volumes_changed = async || match &volumes_in_use {
+            Some(volumes) => volumes.changed().await,
+            None => std::future::pending().await,
+        };
         loop {
             tokio::select! {
+                // The attach/detach controller acts on the list, so it is not left to
+                // the next period.
+                () = volumes_changed() => update.reset_immediately(),
                 _ = runtime_check.tick() => {
                     self.check_runtime().await;
                     // Readiness is announced at once, not at the next period.

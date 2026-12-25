@@ -1,0 +1,333 @@
+//! Persistent volume claims of a pod: from the claim to its bound volume and on to what
+//! backs the volume.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use k8s_openapi::api::core::v1::{
+    Node, NodeSelectorRequirement, NodeSelectorTerm, PersistentVolume, PersistentVolumeClaim, Pod,
+};
+use v8s_api::ident::{ResourceRef, ResourceScope};
+
+use super::{MountedVolume, VolumeError, VolumeManager, check_host_path, local, nfs};
+use crate::api::{NODES, PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES};
+use crate::pod::generate::pod_dir;
+
+fn requirement_matches(requirement: &NodeSelectorRequirement, value: Option<&str>) -> bool {
+    let values = requirement.values.as_deref().unwrap_or_default();
+    let number = |text: &str| text.parse::<i64>().ok();
+    let compare = |wanted: std::cmp::Ordering| {
+        matches!(
+            (value.and_then(number), values),
+            (Some(have), [limit]) if number(limit).is_some_and(|limit| have.cmp(&limit) == wanted)
+        )
+    };
+    match requirement.operator.as_str() {
+        "In" => value.is_some_and(|v| values.iter().any(|allowed| allowed == v)),
+        "NotIn" => !value.is_some_and(|v| values.iter().any(|denied| denied == v)),
+        "Exists" => value.is_some(),
+        "DoesNotExist" => value.is_none(),
+        "Gt" => compare(std::cmp::Ordering::Greater),
+        "Lt" => compare(std::cmp::Ordering::Less),
+        _ => false,
+    }
+}
+
+fn term_matches(
+    term: &NodeSelectorTerm,
+    node_name: &str,
+    labels: &BTreeMap<String, String>,
+) -> bool {
+    let expressions = term.match_expressions.as_deref().unwrap_or_default();
+    let fields = term.match_fields.as_deref().unwrap_or_default();
+    if expressions.is_empty() && fields.is_empty() {
+        return false;
+    }
+    expressions
+        .iter()
+        .all(|r| requirement_matches(r, labels.get(&r.key).map(String::as_str)))
+        && fields.iter().all(|r| {
+            let value = (r.key == "metadata.name").then_some(node_name);
+            requirement_matches(r, value)
+        })
+}
+
+/// Whether the volume may be used on the node with these labels.
+fn node_affinity_matches(
+    volume: &PersistentVolume,
+    node_name: &str,
+    labels: &BTreeMap<String, String>,
+) -> bool {
+    let Some(required) = volume
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.node_affinity.as_ref())
+        .and_then(|affinity| affinity.required.as_ref())
+    else {
+        return true;
+    };
+    required
+        .node_selector_terms
+        .iter()
+        .any(|term| term_matches(term, node_name, labels))
+}
+
+impl VolumeManager {
+    /// The claim and the volume it is bound to.
+    async fn bound_volume(
+        &self,
+        namespace: &str,
+        claim_name: &str,
+    ) -> Result<(PersistentVolumeClaim, PersistentVolume), VolumeError> {
+        let target =
+            ResourceScope::namespaced(PERSISTENT_VOLUME_CLAIMS, namespace).object(claim_name);
+        let object = match self.client.get(&target).await {
+            Ok(object) => object,
+            Err(status) if status.is_not_found() => {
+                return Err(VolumeError::SourceNotFound {
+                    kind: "persistentvolumeclaim",
+                    name: claim_name.to_owned(),
+                });
+            }
+            Err(status) => return Err(status.into()),
+        };
+        let unusable = |why: &str| {
+            VolumeError::Claim(format!(
+                "PersistentVolumeClaim {namespace}/{claim_name} {why}"
+            ))
+        };
+        if object.meta.is_deleting() {
+            return Err(unusable("is being deleted"));
+        }
+        let claim: PersistentVolumeClaim = object
+            .decode()
+            .map_err(|error| unusable(&format!("cannot be decoded: {error}")))?;
+        let phase = claim.status.as_ref().and_then(|s| s.phase.as_deref());
+        let volume_name = claim
+            .spec
+            .as_ref()
+            .and_then(|s| s.volume_name.as_deref())
+            .unwrap_or_default();
+        if phase != Some("Bound") || volume_name.is_empty() {
+            return Err(unusable("is not bound"));
+        }
+        let object = match self
+            .client
+            .get(&ResourceRef::cluster(PERSISTENT_VOLUMES, volume_name))
+            .await
+        {
+            Ok(object) => object,
+            Err(status) if status.is_not_found() => {
+                return Err(VolumeError::SourceNotFound {
+                    kind: "persistentvolume",
+                    name: volume_name.to_owned(),
+                });
+            }
+            Err(status) => return Err(status.into()),
+        };
+        let volume: PersistentVolume = object
+            .decode()
+            .map_err(|error| unusable(&format!("has a volume that cannot be decoded: {error}")))?;
+        let bound_to = volume
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.claim_ref.as_ref())
+            .and_then(|reference| reference.uid.as_deref());
+        if bound_to != claim.metadata.uid.as_deref() {
+            return Err(unusable(&format!(
+                "is bound to PersistentVolume {volume_name}, which is bound to another claim"
+            )));
+        }
+        Ok((claim, volume))
+    }
+
+    async fn check_node_affinity(&self, volume: &PersistentVolume) -> Result<(), VolumeError> {
+        let has_affinity = volume
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.node_affinity.is_some());
+        if !has_affinity {
+            return Ok(());
+        }
+        let node: Node = self
+            .client
+            .get(&ResourceRef::cluster(NODES, self.node_name.as_str()))
+            .await?
+            .decode()
+            .map_err(|error| VolumeError::Claim(format!("decoding the node: {error}")))?;
+        let labels = node.metadata.labels.unwrap_or_default();
+        if node_affinity_matches(volume, &self.node_name, &labels) {
+            return Ok(());
+        }
+        Err(VolumeError::Claim(format!(
+            "PersistentVolume {} has a node affinity that does not match this node",
+            volume.metadata.name.as_deref().unwrap_or_default()
+        )))
+    }
+
+    /// Makes the volume behind a claim of the pod ready. A claim `created_for_pod` backs
+    /// an ephemeral volume and has to be owned by the pod.
+    pub(super) async fn set_up_claim(
+        &self,
+        pod: &Pod,
+        claim_name: &str,
+        read_only: bool,
+        created_for_pod: bool,
+        refresh_in: &mut Option<Duration>,
+    ) -> Result<MountedVolume, VolumeError> {
+        let namespace = pod.metadata.namespace.as_deref().unwrap_or_default();
+        let (claim, volume) = self.bound_volume(namespace, claim_name).await?;
+        // A claim that merely has the name of the pod's ephemeral volume is not the pod's.
+        let owned = claim
+            .metadata
+            .owner_references
+            .iter()
+            .flatten()
+            .any(|owner| {
+                owner.controller == Some(true) && Some(&owner.uid) == pod.metadata.uid.as_ref()
+            });
+        if created_for_pod && !owned {
+            return Err(VolumeError::Claim(format!(
+                "PersistentVolumeClaim {namespace}/{claim_name} was not created for the pod"
+            )));
+        }
+        let name = volume.metadata.name.clone().unwrap_or_default();
+        let Some(spec) = volume.spec.as_ref() else {
+            return Err(VolumeError::UnsupportedSource("unknown"));
+        };
+        let block = spec.volume_mode.as_deref() == Some("Block");
+        let mounted = |path: PathBuf| MountedVolume {
+            path,
+            read_only,
+            block,
+        };
+        if spec.csi.is_some() {
+            let published = self
+                .csi
+                .set_up_persistent(pod, &volume, &claim, read_only)
+                .await?;
+            if let Some(wait) = published.refresh_in {
+                *refresh_in = Some(refresh_in.map_or(wait, |r| r.min(wait)));
+            }
+            return Ok(mounted(published.path));
+        }
+        self.check_node_affinity(&volume).await?;
+        if let Some(source) = &spec.host_path {
+            check_host_path(&source.path, source.type_.as_deref().unwrap_or_default())?;
+            return Ok(mounted(PathBuf::from(&source.path)));
+        }
+        if let Some(source) = &spec.local {
+            let fs_group = pod
+                .spec
+                .as_ref()
+                .and_then(|s| s.security_context.as_ref())
+                .filter(|_| !read_only);
+            local::set_up(
+                &source.path,
+                block,
+                spec.mount_options.as_deref().unwrap_or_default(),
+                fs_group,
+            )?;
+            return Ok(mounted(PathBuf::from(&source.path)));
+        }
+        if let Some(source) = &spec.nfs {
+            let uid = pod.metadata.uid.as_deref().unwrap_or_default();
+            let target = pod_dir(&self.root_dir, uid)
+                .join("volumes")
+                .join(nfs::PLUGIN_DIR)
+                .join(&name);
+            let mut options = spec.mount_options.clone().unwrap_or_default();
+            if read_only || source.read_only == Some(true) {
+                options.push("ro".to_owned());
+            }
+            nfs::mount(&source.server, &source.path, options, &target).await?;
+            return Ok(mounted(target));
+        }
+        Err(VolumeError::UnsupportedSource(
+            super::unsupported_persistent_source(spec),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn volume(terms: serde_json::Value) -> PersistentVolume {
+        let mut body = json!({"metadata": {"name": "pv"}});
+        body["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"] = terms;
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn node_affinity_of_a_volume() {
+        let labels = BTreeMap::from([
+            ("zone".to_owned(), "a".to_owned()),
+            ("disks".to_owned(), "4".to_owned()),
+        ]);
+        let expression = |key: &str, operator: &str, values: &[&str]| json!([{"matchExpressions": [{"key": key, "operator": operator, "values": values}]}]);
+        let cases = [
+            ("in", expression("zone", "In", &["a", "b"]), true),
+            (
+                "not among the values",
+                expression("zone", "In", &["b"]),
+                false,
+            ),
+            ("not in", expression("zone", "NotIn", &["b"]), true),
+            (
+                "not in, but it is",
+                expression("zone", "NotIn", &["a"]),
+                false,
+            ),
+            ("exists", expression("zone", "Exists", &[]), true),
+            ("missing label", expression("rack", "Exists", &[]), false),
+            (
+                "does not exist",
+                expression("rack", "DoesNotExist", &[]),
+                true,
+            ),
+            ("greater", expression("disks", "Gt", &["3"]), true),
+            ("not less", expression("disks", "Lt", &["3"]), false),
+            (
+                "the node's name",
+                json!([{"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["node-1"]}]}]),
+                true,
+            ),
+            (
+                "another node's name",
+                json!([{"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["node-2"]}]}]),
+                false,
+            ),
+            (
+                "any term suffices",
+                json!([
+                    {"matchExpressions": [{"key": "zone", "operator": "In", "values": ["b"]}]},
+                    {"matchExpressions": [{"key": "zone", "operator": "In", "values": ["a"]}]},
+                ]),
+                true,
+            ),
+            (
+                "all requirements of a term",
+                json!([{"matchExpressions": [
+                    {"key": "zone", "operator": "In", "values": ["a"]},
+                    {"key": "rack", "operator": "Exists"},
+                ]}]),
+                false,
+            ),
+            ("an empty term matches nothing", json!([{}]), false),
+        ];
+        for (name, terms, expected) in cases {
+            assert_eq!(
+                node_affinity_matches(&volume(terms), "node-1", &labels),
+                expected,
+                "{name}"
+            );
+        }
+        let unrestricted: PersistentVolume =
+            serde_json::from_value(json!({"metadata": {"name": "pv"}, "spec": {}})).unwrap();
+        assert!(node_affinity_matches(&unrestricted, "node-1", &labels));
+    }
+}

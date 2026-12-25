@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use serde_json::json;
 
 use super::*;
-use crate::api::PODS;
+use crate::api::{PERSISTENT_VOLUME_CLAIMS, PERSISTENT_VOLUMES, PODS};
 use crate::pod::tests::Api;
+use v8s_api::ident::ResourceRef;
 
 static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
@@ -42,8 +43,10 @@ impl Node {
             api.clone(),
             clock,
             root.clone(),
+            "node-1",
             vec!["192.168.1.7".parse().unwrap()],
             allocatable,
+            None,
         );
         Self {
             api,
@@ -194,8 +197,8 @@ async fn missing_sources_fail_unless_optional() {
             Some("secret \"absent\" not found"),
         ),
         (
-            json!({"nfs": {"server": "s", "path": "/"}}),
-            Some("this node does not support the volume's type"),
+            json!({"flocker": {}}),
+            Some("this node does not support flocker volumes"),
         ),
     ];
     for (index, (mut volume, want)) in cases.into_iter().enumerate() {
@@ -326,9 +329,9 @@ async fn empty_dir_lives_as_long_as_the_pod() {
     assert_eq!(read(&volumes.by_name["scratch"], "kept"), "data");
 
     let uid = pod.metadata.uid.as_deref().unwrap();
-    node.volumes.tear_down(uid).unwrap();
+    node.volumes.tear_down(uid).await.unwrap();
     assert!(!node.root.join("pods").join(uid).exists());
-    node.volumes.tear_down(uid).unwrap();
+    node.volumes.tear_down(uid).await.unwrap();
 }
 
 #[tokio::test]
@@ -349,6 +352,11 @@ async fn host_path_types_are_checked() {
         ("made/dir", "DirectoryOrCreate", true),
         ("made-file", "FileOrCreate", true),
         ("absent", "Socket", false),
+        ("file", "Socket", false),
+        ("dir", "BlockDevice", false),
+        ("file", "CharDevice", false),
+        ("/dev/null", "CharDevice", true),
+        ("/dev/null", "BlockDevice", false),
     ];
     for (path, type_, accepted) in cases {
         let pod = node
@@ -454,6 +462,243 @@ async fn sub_path_mounts_need_privileges() {
     assert_eq!(mounts[0].host_path, below.join("0").to_string_lossy());
     std::fs::write(scratch.join("p/logs/line"), "x").unwrap();
     assert!(below.join("0/line").is_file());
-    node.volumes.tear_down(uid).unwrap();
+    node.volumes.tear_down(uid).await.unwrap();
     assert!(!node.root.join("pods").join(uid).exists());
+}
+
+impl Node {
+    /// A claim named `name` bound to a volume of the same name with this source.
+    async fn bound_claim(&self, name: &str, volume_spec: Value) {
+        let claim = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+            "metadata": {"name": name, "namespace": "default"},
+            "spec": {"volumeName": name}, "status": {"phase": "Bound"}});
+        let scope = ResourceScope::namespaced(PERSISTENT_VOLUME_CLAIMS, "default");
+        let created = self
+            .api
+            .create(
+                &scope,
+                Bytes::from(claim.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut volume = json!({"apiVersion": "v1", "kind": "PersistentVolume",
+            "metadata": {"name": name}, "spec": volume_spec});
+        volume["spec"]["claimRef"] =
+            json!({"namespace": "default", "name": name, "uid": created.meta.uid.to_string()});
+        self.api
+            .create(
+                &ResourceScope::all(PERSISTENT_VOLUMES),
+                Bytes::from(volume.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn claim_error(&self, volumes: Value) -> String {
+        let pod = self.pod(volumes).await;
+        let target = ResourceScope::namespaced(PODS, "default").object("p");
+        let gone = v8s_api::client::DeleteOptions {
+            grace_period_seconds: Some(0),
+            ..Default::default()
+        };
+        self.api.delete(&target, &gone).await.unwrap();
+        self.volumes.set_up(&pod).await.unwrap_err().1.to_string()
+    }
+}
+
+#[tokio::test]
+async fn claims_lead_to_the_volumes_they_are_bound_to() {
+    let node = Node::new();
+    let dir = node.root.join("data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.to_string_lossy();
+    let this_node = json!({"apiVersion": "v1", "kind": "Node",
+        "metadata": {"name": "node-1", "labels": {"zone": "a"}}});
+    node.api
+        .create(
+            &ResourceScope::all(crate::api::NODES),
+            Bytes::from(this_node.to_string()),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let on_zone = |zone: &str| {
+        json!({"required": {"nodeSelectorTerms": [{"matchExpressions": [
+            {"key": "zone", "operator": "In", "values": [zone]}]}]}})
+    };
+    node.bound_claim(
+        "host",
+        json!({"hostPath": {"path": path, "type": "Directory"}}),
+    )
+    .await;
+    node.bound_claim(
+        "local",
+        json!({"local": {"path": path}, "nodeAffinity": on_zone("a")}),
+    )
+    .await;
+    node.bound_claim(
+        "elsewhere",
+        json!({"local": {"path": path}, "nodeAffinity": on_zone("b")}),
+    )
+    .await;
+    node.bound_claim(
+        "not-block",
+        json!({"local": {"path": path}, "volumeMode": "Block"}),
+    )
+    .await;
+    node.bound_claim(
+        "disk",
+        json!({"iscsi": {"targetPortal": "t", "iqn": "i", "lun": 0}}),
+    )
+    .await;
+    let claim = |name: &str| json!([{"name": "v", "persistentVolumeClaim": {"claimName": name}}]);
+
+    let pod = node
+        .pod(json!([
+            {"name": "host", "persistentVolumeClaim": {"claimName": "host", "readOnly": true}},
+            {"name": "local", "persistentVolumeClaim": {"claimName": "local"}},
+        ]))
+        .await;
+    let volumes = node.volumes.set_up(&pod).await.unwrap();
+    let mounted = |read_only| MountedVolume {
+        path: dir.clone(),
+        read_only,
+        block: false,
+    };
+    assert_eq!(volumes.by_name["host"], mounted(true));
+    assert_eq!(volumes.by_name["local"], mounted(false));
+    let target = ResourceScope::namespaced(PODS, "default").object("p");
+    let gone = v8s_api::client::DeleteOptions {
+        grace_period_seconds: Some(0),
+        ..Default::default()
+    };
+    node.api.delete(&target, &gone).await.unwrap();
+
+    assert!(
+        node.claim_error(claim("absent"))
+            .await
+            .contains("not found")
+    );
+    let error = node.claim_error(claim("elsewhere")).await;
+    assert!(
+        error.contains("node affinity that does not match"),
+        "{error}"
+    );
+    let error = node.claim_error(claim("not-block")).await;
+    assert!(error.contains("is not a block device"), "{error}");
+    assert_eq!(
+        node.claim_error(claim("disk")).await,
+        "this node does not support iscsi volumes"
+    );
+
+    let scope = ResourceScope::namespaced(PERSISTENT_VOLUME_CLAIMS, "default");
+    let pending = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+        "metadata": {"name": "pending", "namespace": "default"}, "status": {"phase": "Pending"}});
+    node.api
+        .create(
+            &scope,
+            Bytes::from(pending.to_string()),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let error = node.claim_error(claim("pending")).await;
+    assert!(error.contains("is not bound"), "{error}");
+
+    // A volume that was bound again to another claim is not this claim's any more.
+    let stolen = json!({"spec": {"claimRef": {"uid": "another"}}});
+    node.api
+        .patch(
+            &ResourceRef::cluster(PERSISTENT_VOLUMES, "host"),
+            v8s_api::client::Patch::merge(stolen.to_string()),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let error = node.claim_error(claim("host")).await;
+    assert!(error.contains("bound to another claim"), "{error}");
+
+    // The claim of an ephemeral volume has to be the one made for this pod.
+    node.bound_claim("p-scratch", json!({"hostPath": {"path": path}}))
+        .await;
+    let error = node
+        .claim_error(
+            json!([{"name": "scratch", "ephemeral": {"volumeClaimTemplate": {
+            "spec": {"accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}}}}}}]),
+        )
+        .await;
+    assert!(error.contains("was not created for the pod"), "{error}");
+}
+
+#[tokio::test]
+async fn volume_types_without_support_are_named() {
+    let node = Node::new();
+    let cases = [
+        ("iscsi", json!({"targetPortal": "t", "iqn": "i", "lun": 0})),
+        ("fc", json!({})),
+        ("rbd", json!({"monitors": ["m"], "image": "i"})),
+        ("cephfs", json!({"monitors": ["m"]})),
+        ("gitRepo", json!({"repository": "r"})),
+        ("flexVolume", json!({"driver": "d"})),
+        ("awsElasticBlockStore", json!({"volumeID": "v"})),
+    ];
+    for (source, body) in cases {
+        let error = node.claim_error(json!([{"name": "v", source: body}])).await;
+        assert_eq!(
+            error,
+            format!("this node does not support {source} volumes")
+        );
+    }
+}
+
+#[tokio::test]
+async fn devices_are_block_volumes_and_mounts_are_not() {
+    let node = Node::new();
+    let volume = |block| MountedVolume {
+        path: PathBuf::from("/dev/null"),
+        read_only: false,
+        block,
+    };
+    let volumes = PodVolumes {
+        by_name: BTreeMap::from([
+            ("raw".to_owned(), volume(true)),
+            ("fs".to_owned(), volume(false)),
+        ]),
+        ..PodVolumes::default()
+    };
+    let container = |mut body: Value| -> Container {
+        body["name"] = json!("a");
+        serde_json::from_value(body).unwrap()
+    };
+    let device = |name: &str| {
+        container(json!({"volumeDevices": [{"name": name, "devicePath": "/dev/xvda"}]}))
+    };
+
+    assert_eq!(
+        node.volumes
+            .container_devices(&device("raw"), &volumes)
+            .unwrap(),
+        [v1::Device {
+            container_path: "/dev/xvda".to_owned(),
+            host_path: "/dev/null".to_owned(),
+            permissions: "mrw".to_owned(),
+        }]
+    );
+    assert!(matches!(
+        node.volumes.container_devices(&device("fs"), &volumes),
+        Err(VolumeError::DeviceOfMount { .. })
+    ));
+    assert!(matches!(
+        node.volumes.container_devices(&device("absent"), &volumes),
+        Err(VolumeError::NotMounted { .. })
+    ));
+    let mounting = container(json!({"volumeMounts": [{"name": "raw", "mountPath": "/data"}]}));
+    assert!(matches!(
+        node.volumes
+            .container_mounts(&Pod::default(), &mounting, &[], &volumes),
+        Err(VolumeError::MountOfDevice { .. })
+    ));
 }

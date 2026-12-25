@@ -6,7 +6,7 @@ pub(crate) mod netlink;
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::os::unix::fs::{PermissionsExt, lchown};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown};
 use std::path::{Component, Path, PathBuf};
 
 use rustix::fs::{Mode, OFlags, ResolveFlags};
@@ -103,6 +103,46 @@ pub(crate) fn unmount_below(dir: &Path) -> io::Result<()> {
         ))),
         None => Ok(()),
     }
+}
+
+/// Whether something is mounted exactly at `path`.
+pub(crate) fn is_mount_point(path: &Path) -> io::Result<bool> {
+    let table = std::fs::read_to_string("/proc/self/mountinfo")?;
+    Ok(mount_points_below(&table, path)
+        .iter()
+        .any(|point| point == path))
+}
+
+/// Mounts `source` at `target` through the host's `mount` program, which finds the helper
+/// of filesystems the kernel cannot mount from a bare system call, such as NFS.
+pub(crate) fn mount_with_helper(
+    fs_type: &str,
+    source: &str,
+    target: &Path,
+    options: &[String],
+) -> io::Result<()> {
+    let mut command = std::process::Command::new("mount");
+    command.arg("-t").arg(fs_type);
+    if !options.is_empty() {
+        command.arg("-o").arg(options.join(","));
+    }
+    let output = command.arg(source).arg(target).output()?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "mount failed: {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    )))
+}
+
+/// Whether `dir` already belongs to the group `gid` the way [`set_group_ownership`]
+/// leaves a writable directory.
+pub(crate) fn group_owns(dir: &Path, gid: u32) -> bool {
+    std::fs::metadata(dir).is_ok_and(|metadata| {
+        metadata.gid() == gid && metadata.permissions().mode() & 0o2070 == 0o2070
+    })
 }
 
 fn open_in(root: &OwnedFd, path: &Path, flags: OFlags) -> io::Result<OwnedFd> {

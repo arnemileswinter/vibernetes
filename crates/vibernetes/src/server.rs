@@ -1145,8 +1145,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
             None => 0,
         },
     };
-    let (named, claiming) = identity::claim(registry.clone(), options.own_name()?, own).await;
     let consensus = member.as_ref().map(|member| member.node.clone());
+    let own_name = options.own_name()?;
+    let (named, claiming) =
+        identity::claim(registry.clone(), own_name, own, consensus.clone()).await;
     let node_socket = identity::serve(dir, registry.clone(), consensus)?;
     if let Some(token) = &join_token {
         let system = InProcess::user(registry.clone(), "vibernetes:join-token");

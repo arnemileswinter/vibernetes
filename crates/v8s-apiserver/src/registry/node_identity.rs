@@ -165,7 +165,8 @@ pub struct ServerNode {
 pub enum Claim {
     Held,
     /// Another machine has joined under the name, or it is revoked. The claim is
-    /// recorded; allowing the name gives it to the server.
+    /// recorded; allowing the name gives it to the server. Or it is the name of another
+    /// server that is a member, which keeps it.
     Taken,
 }
 
@@ -661,12 +662,17 @@ impl NodeIdentities<'_> {
     /// down. Of a name the server had before nothing is recorded any more, so that nobody
     /// joins under it while its Node is there; one that an operator had given to the server
     /// is revoked, so that what its earlier holder has stays worth nothing. Nor does the
-    /// server wait for another name any more.
+    /// server wait for another name any more. `servers` as for [`NodeIdentities::allow`].
     ///
     /// # Errors
     /// When a record cannot be read or written.
-    pub async fn claim(&self, name: &str, server: &ServerNode) -> Result<Claim, Status> {
-        let claim = self.take(name, server).await?;
+    pub async fn claim(
+        &self,
+        name: &str,
+        server: &ServerNode,
+        servers: &BTreeSet<u64>,
+    ) -> Result<Claim, Status> {
+        let claim = self.take(name, server, servers).await?;
         if claim == Claim::Held {
             for (other, record) in all(self.0.store()).map_err(Status::internal_error)? {
                 let given_up = |record| given_up(record, server.member);
@@ -685,10 +691,21 @@ impl NodeIdentities<'_> {
         Ok(claim)
     }
 
-    async fn take(&self, name: &str, server: &ServerNode) -> Result<Claim, Status> {
+    async fn take(
+        &self,
+        name: &str,
+        server: &ServerNode,
+        servers: &BTreeSet<u64>,
+    ) -> Result<Claim, Status> {
         self.change(name, Unreadable::Refuse, |record| {
             let before = record.clone();
             let mut record = record.unwrap_or_default();
+            if record.state == State::Server
+                && record.member != server.member
+                && servers.contains(&record.member)
+            {
+                return (None, Claim::Taken);
+            }
             record.serving = Some(hex(&server.serving));
             record.member = server.member;
             let claim = match record.state {
@@ -1042,7 +1059,10 @@ mod tests {
         let registry = registry();
         let nodes = registry.node_identities();
         let first = server(&["10.0.0.1", "api.example"], ONE);
-        assert_eq!(nodes.claim("s1", &first).await.unwrap(), Claim::Held);
+        assert_eq!(
+            nodes.claim("s1", &first, &NOBODY).await.unwrap(),
+            Claim::Held
+        );
         assert_eq!(
             refused(&registry, &joining("s1", ONE)).await,
             Some("NodeIsServer")
@@ -1058,7 +1078,10 @@ mod tests {
         );
         // Started again, under another address and with another key.
         let again = server(&["api.example"], TWO);
-        assert_eq!(nodes.claim("s1", &again).await.unwrap(), Claim::Held);
+        assert_eq!(
+            nodes.claim("s1", &again, &NOBODY).await.unwrap(),
+            Claim::Held
+        );
         assert_eq!(nodes.server_names().unwrap(), ["api.example", "s1"]);
         assert!(nodes.serves("s1", TWO).unwrap());
         assert!(!nodes.serves("s1", ONE).unwrap());
@@ -1074,20 +1097,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_servers_do_not_take_one_name_from_each_other() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        let first = server(&["10.0.0.1"], ONE);
+        let second = ServerNode {
+            member: 8,
+            ..server(&["10.0.0.2"], TWO)
+        };
+        let servers = BTreeSet::from([7, 8]);
+        let claim = nodes.claim("s1", &first, &servers).await;
+        assert_eq!(claim.unwrap(), Claim::Held);
+        let claim = nodes.claim("s1", &second, &servers).await;
+        assert_eq!(claim.unwrap(), Claim::Taken);
+        assert!(nodes.serves("s1", ONE).unwrap());
+        assert!(!nodes.serves("s1", TWO).unwrap());
+        // One that takes the place of a server that was removed has its name.
+        let claim = nodes.claim("s1", &second, &BTreeSet::from([8])).await;
+        assert_eq!(claim.unwrap(), Claim::Held);
+        assert!(nodes.serves("s1", TWO).unwrap());
+    }
+
+    #[tokio::test]
     async fn a_server_with_a_new_name_gives_the_old_one_up() {
         let registry = registry();
         let nodes = registry.node_identities();
         let (own, other) = (server(&["10.0.0.1"], ONE), server(&["10.0.0.2"], TWO));
         let other = ServerNode { member: 8, ..other };
-        assert_eq!(nodes.claim("old", &own).await.unwrap(), Claim::Held);
-        assert_eq!(nodes.claim("s2", &other).await.unwrap(), Claim::Held);
+        assert_eq!(
+            nodes.claim("old", &own, &NOBODY).await.unwrap(),
+            Claim::Held
+        );
+        assert_eq!(
+            nodes.claim("s2", &other, &NOBODY).await.unwrap(),
+            Claim::Held
+        );
         assert_eq!(refused(&registry, &joining("taken", ONE)).await, None);
 
         // As long as it does not have the new one, it keeps the old one.
-        assert_eq!(nodes.claim("taken", &own).await.unwrap(), Claim::Taken);
+        assert_eq!(
+            nodes.claim("taken", &own, &NOBODY).await.unwrap(),
+            Claim::Taken
+        );
         assert!(nodes.serves("old", ONE).unwrap());
 
-        assert_eq!(nodes.claim("new", &own).await.unwrap(), Claim::Held);
+        assert_eq!(
+            nodes.claim("new", &own, &NOBODY).await.unwrap(),
+            Claim::Held
+        );
         assert_eq!(
             nodes.server_names().unwrap(),
             ["10.0.0.1", "10.0.0.2", "new", "s2"]
@@ -1103,10 +1160,19 @@ mod tests {
 
         // What the machine has that lost the name to the server does not count again.
         assert_eq!(refused(&registry, &joining("given", ONE)).await, None);
-        assert_eq!(nodes.claim("given", &own).await.unwrap(), Claim::Taken);
+        assert_eq!(
+            nodes.claim("given", &own, &NOBODY).await.unwrap(),
+            Claim::Taken
+        );
         nodes.allow("given", &NOBODY).await.unwrap();
-        assert_eq!(nodes.claim("given", &own).await.unwrap(), Claim::Held);
-        assert_eq!(nodes.claim("new", &own).await.unwrap(), Claim::Held);
+        assert_eq!(
+            nodes.claim("given", &own, &NOBODY).await.unwrap(),
+            Claim::Held
+        );
+        assert_eq!(
+            nodes.claim("new", &own, &NOBODY).await.unwrap(),
+            Claim::Held
+        );
         assert!(nodes.is_withdrawn("given", now().unix()).unwrap());
         assert_eq!(
             refused(&registry, &joining("given", THREE)).await,
@@ -1131,7 +1197,7 @@ mod tests {
         assert_eq!(nodes.server_names().unwrap(), ["10.0.0.1", "s1"]);
         assert!(!nodes.serves("s1", ONE).unwrap());
         let own = server(&["10.0.0.1"], ONE);
-        assert_eq!(nodes.claim("s1", &own).await.unwrap(), Claim::Held);
+        assert_eq!(nodes.claim("s1", &own, &NOBODY).await.unwrap(), Claim::Held);
         assert!(nodes.serves("s1", ONE).unwrap());
     }
 
@@ -1146,7 +1212,10 @@ mod tests {
         };
         assert_eq!(refused(&registry, &serving).await, None);
         let own = server(&["10.0.0.2"], THREE);
-        assert_eq!(nodes.claim("s2", &own).await.unwrap(), Claim::Taken);
+        assert_eq!(
+            nodes.claim("s2", &own, &NOBODY).await.unwrap(),
+            Claim::Taken
+        );
         assert!(nodes.holds("s2", KeyRole::Client, ONE).unwrap());
         assert!(nodes.serves("s2", TWO).unwrap());
         assert!(!nodes.serves("s2", THREE).unwrap());
@@ -1157,7 +1226,7 @@ mod tests {
         );
         assert!(!nodes.holds("s2", KeyRole::Client, ONE).unwrap());
         assert!(nodes.serves("s2", THREE).unwrap());
-        assert_eq!(nodes.claim("s2", &own).await.unwrap(), Claim::Held);
+        assert_eq!(nodes.claim("s2", &own, &NOBODY).await.unwrap(), Claim::Held);
         // The machine that had the name does not pass for the server's node.
         assert!(!nodes.serves("s2", TWO).unwrap());
         assert!(nodes.serves("s2", THREE).unwrap());
@@ -1277,7 +1346,7 @@ mod tests {
             let kept = nodes.forget(name, &NOBODY).await;
             assert!(matches!(kept, Err(ChangeError::NotFree(_))), "{name}");
         }
-        nodes.claim("s1", &server(&[], ONE)).await.unwrap();
+        nodes.claim("s1", &server(&[], ONE), &NOBODY).await.unwrap();
         let kept = nodes.forget("s1", &BTreeSet::from([7])).await;
         assert!(matches!(kept, Err(ChangeError::Server(_))));
         nodes.forget("s1", &NOBODY).await.unwrap();
@@ -1295,7 +1364,7 @@ mod tests {
         let registry = registry();
         let nodes = registry.node_identities();
         let own = server(&["10.0.0.1"], ONE);
-        nodes.claim("s1", &own).await.unwrap();
+        nodes.claim("s1", &own, &NOBODY).await.unwrap();
         for name in ["n1", "n2"] {
             damage(&registry, name).await;
         }
@@ -1383,7 +1452,7 @@ mod tests {
         assert_eq!(refused(&registry, &joining("n1", ONE)).await, None);
         nodes.revoke("n2").await.unwrap();
         let own = server(&["10.0.0.1"], ONE);
-        nodes.claim("s1", &own).await.unwrap();
+        nodes.claim("s1", &own, &NOBODY).await.unwrap();
         nodes.start_over().await.unwrap();
         assert_eq!(
             states(&registry),

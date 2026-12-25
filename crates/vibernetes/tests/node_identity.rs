@@ -96,9 +96,15 @@ async fn fill(registry: &Registry) {
         State::Open
     );
     let one = server("10.0.0.1");
-    assert_eq!(nodes.claim("s1", &one).await.unwrap(), Claim::Held);
+    assert_eq!(
+        nodes.claim("s1", &one, &BTreeSet::new()).await.unwrap(),
+        Claim::Held
+    );
     let two = server("10.0.0.2");
-    assert_eq!(nodes.claim("s2", &two).await.unwrap(), Claim::Taken);
+    assert_eq!(
+        nodes.claim("s2", &two, &BTreeSet::new()).await.unwrap(),
+        Claim::Taken
+    );
 }
 
 /// Every name is whose [`fill`] made it.
@@ -293,7 +299,9 @@ async fn a_server_gets_its_taken_name_when_it_is_allowed_on_another() {
         member: second.node.status().await.unwrap().id,
         ..server("10.0.0.2")
     };
-    let (mut ours, claiming) = identity::claim(on_second.clone(), "s2".to_owned(), own).await;
+    let consensus = Some(second.node.clone());
+    let (mut ours, claiming) =
+        identity::claim(on_second.clone(), "s2".to_owned(), own, consensus).await;
     assert!(!*ours.borrow(), "the server took a name that is another's");
     assert!(holds(&on_second, "s2", 4));
 

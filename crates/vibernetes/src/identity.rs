@@ -162,7 +162,7 @@ async fn has_pods(registry: &Registry, node: &str) -> Result<bool, String> {
 /// attempt; what it returns turns true once the server may be the node, and the task
 /// looks every minute whether the record still says so.
 ///
-/// A name another machine holds stays with that machine until an operator allows it, and
+/// `node` as for [`serve`]. A name another machine holds stays with that machine until an operator allows it, and
 /// the server asks again until then. When the records cannot be read or written, the
 /// server is the node all the same, since it needs no certificate to be one, and asks
 /// again.
@@ -170,22 +170,23 @@ pub async fn claim(
     registry: Registry,
     name: String,
     server: ServerNode,
+    node: Option<Node>,
 ) -> (watch::Receiver<bool>, JoinHandle<()>) {
     let (ours, told) = watch::channel(false);
     let mut failures = 0;
-    if !attempt(&registry, &name, &server, &ours, failures).await {
+    if !attempt(&registry, &name, &server, node.as_ref(), &ours, failures).await {
         failures = 1;
     }
     let ours = Arc::new(ours);
     let claiming = supervise::restartable("node-name", move || {
         let (registry, name, server) = (registry.clone(), name.clone(), server.clone());
-        let ours = ours.clone();
+        let (node, ours) = (node.clone(), ours.clone());
         async move {
             let mut failures = failures;
             loop {
                 let pause = if failures == 0 { CONFIRM } else { RETRY };
                 tokio::time::sleep(pause).await;
-                if attempt(&registry, &name, &server, &ours, failures).await {
+                if attempt(&registry, &name, &server, node.as_ref(), &ours, failures).await {
                     if failures > 0 {
                         info!(node = name, "the node name of this server is its own now");
                     }
@@ -204,10 +205,18 @@ async fn attempt(
     registry: &Registry,
     name: &str,
     server: &ServerNode,
+    node: Option<&Node>,
     ours: &watch::Sender<bool>,
     failures: u32,
 ) -> bool {
-    let claim = registry.node_identities().claim(name, server).await;
+    let claim = match members(node).await {
+        Ok(servers) => {
+            let nodes = registry.node_identities();
+            let claim = nodes.claim(name, server, &servers).await;
+            claim.map_err(|status| status.to_string())
+        }
+        Err(error) => Err(error),
+    };
     let warns = failures.is_multiple_of(WARN_EVERY);
     match claim {
         Ok(Claim::Held) => {
@@ -218,17 +227,21 @@ async fn attempt(
             if warns {
                 warn!(
                     node = name,
-                    "another machine has joined under the node name of this server, or the name \
-                     is revoked: this server is no node until `vibernetes node allow {name}` \
-                     gives it the name. If you know of no such machine, a join token was misused: \
+                    "another machine has joined under the node name of this server, the name is \
+                     revoked, or it is that of another server of the control plane: this server \
+                     is no node until `vibernetes node allow {name}` gives it the name, or it is \
+                     started with a --node-name of its own. If you know of no such machine, a join token was misused: \
                      replace the tokens (docs/security.md)"
                 );
             }
             false
         }
-        Err(status) => {
+        Err(error) => {
             if warns {
-                warn!(node = name, %status, "cannot record the node name of this server");
+                warn!(
+                    node = name,
+                    error, "cannot record the node name of this server"
+                );
             }
             ours.send_replace(true);
             false
@@ -325,7 +338,7 @@ mod tests {
     async fn a_server_waits_for_a_name_another_machine_took() {
         let registry = registry();
         assert!(joins(&registry, "s1", 1).await);
-        let (mut ours, _) = claim(registry.clone(), "s1".into(), server(&["10.0.0.1"])).await;
+        let (mut ours, _) = claim(registry.clone(), "s1".into(), server(&["10.0.0.1"]), None).await;
         assert!(!*ours.borrow());
         assert_eq!(
             answer(&registry, "allow s1").await.unwrap(),
@@ -342,7 +355,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_server_that_runs_gets_a_lost_name_back() {
         let registry = registry();
-        let (ours, _) = claim(registry.clone(), "s1".into(), server(&["10.0.0.1"])).await;
+        let (ours, _) = claim(registry.clone(), "s1".into(), server(&["10.0.0.1"]), None).await;
         assert!(*ours.borrow());
         // Given free where nobody knew of the server.
         let nobody = BTreeSet::new();
@@ -363,7 +376,7 @@ mod tests {
     #[tokio::test]
     async fn a_server_has_a_free_name_at_once() {
         let registry = registry();
-        let (ours, _) = claim(registry.clone(), "s1".into(), server(&[])).await;
+        let (ours, _) = claim(registry.clone(), "s1".into(), server(&[]), None).await;
         assert!(*ours.borrow());
         assert!(!joins(&registry, "s1", 1).await);
     }

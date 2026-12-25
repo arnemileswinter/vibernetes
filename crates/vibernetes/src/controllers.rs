@@ -1766,7 +1766,10 @@ mod tests {
             serving: [0; 48],
             member: 0,
         };
-        let claimed = registry.node_identities().claim("s1", &server).await;
+        let claimed = registry
+            .node_identities()
+            .claim("s1", &server, &BTreeSet::new())
+            .await;
         claimed.unwrap();
         let admin = InProcess::new(registry.clone(), "system:test");
         let object = json!({"metadata": {"name": "s1"}});
@@ -1807,7 +1810,10 @@ mod tests {
         assert_eq!(squatted, denied("NodeIsServer"));
 
         // Nor when the server goes by another name and its former Node is still there.
-        let claimed = registry.node_identities().claim("s2", &server).await;
+        let claimed = registry
+            .node_identities()
+            .claim("s2", &server, &BTreeSet::new())
+            .await;
         assert_eq!(claimed.unwrap(), Claim::Held);
         let squatted = ask(bootstrapper(), "former", NODE_CLIENT, "s1", &thief).await;
         assert_eq!(squatted, denied("NodeExists"));

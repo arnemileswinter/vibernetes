@@ -105,6 +105,22 @@ impl Cluster {
         self.create(PODS, Some(NS), object).await;
     }
 
+    /// A pod with a claim of its own for one device of the class.
+    async fn pods_with_claims(&self, pods: &[(&str, &str)]) {
+        for (pod, claim) in pods {
+            self.pod_with_claim(pod, claim).await;
+        }
+    }
+
+    /// Has `n1` say that it applies what a pod's status says the pod's devices take.
+    async fn declare_extra_resources(&self) {
+        let target = ResourceRef::cluster(NODES, "n1").subresource("status");
+        let features = json!({"status": {"declaredFeatures": ["DRAExtraNodeAllocatableResources"]}});
+        let options = WriteOptions::default();
+        let patch = Patch::merge(features.to_string());
+        self.client.patch(&target, patch, &options).await.unwrap();
+    }
+
     async fn get(&self, resource: GroupVersionResource, name: &str) -> Value {
         let target = ResourceRef::namespaced(resource, NS, name);
         serde_json::from_slice(&self.client.get(&target).await.unwrap().bytes).unwrap()
@@ -324,5 +340,59 @@ async fn extended_resources_are_served_by_devices() {
     assert_eq!(
         claim["status"]["reservedFor"][0]["uid"],
         pod["metadata"]["uid"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_devices_take_of_the_node_is_written_and_counted() {
+    let device = json!({"nodeAllocatableResources": {"cpu": {"mapping": {"deviceMultiplier": "2"}}}});
+    let cluster = Cluster::start(3, device).await;
+    cluster.pod_with_claim("p", "c").await;
+    let why = cluster.not_scheduled("p", "Unschedulable").await;
+    assert!(
+        why.contains("node does not declare the DRAExtraNodeAllocatableResources feature"),
+        "{why}"
+    );
+    cluster.declare_extra_resources().await;
+    assert_eq!(cluster.bound("p").await, "n1");
+    assert_eq!(
+        cluster.get(PODS, "p").await["status"]["extraNodeAllocatableResources"],
+        json!([{"containerName": "", "requests": {"cpu": "2"}, "limits": {"cpu": "2"}}])
+    );
+    // The node has four CPUs: two devices take them all.
+    cluster.pods_with_claims(&[("q", "d")]).await;
+    assert_eq!(cluster.bound("q").await, "n1");
+    cluster.pods_with_claims(&[("r", "e")]).await;
+    let why = cluster.not_scheduled("r", "Unschedulable").await;
+    assert!(why.contains("Insufficient cpu"), "{why}");
+    assert!(cluster.get(PODS, "r").await["status"]["extraNodeAllocatableResources"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_devices_take_is_taken_back_when_the_pod_is_not_bound() {
+    let device = json!({
+        "bindingConditions": ["Attached"],
+        "bindingFailureConditions": ["AttachFailed"],
+        "nodeAllocatableResources": {"cpu": {"mapping": {"deviceMultiplier": "2"}}},
+    });
+    let cluster = Cluster::start(1, device).await;
+    cluster.declare_extra_resources().await;
+    cluster.pod_with_claim("p", "c").await;
+    let reserved = |claim: &Value| claim["status"]["reservedFor"].is_array();
+    cluster.eventually(CLAIMS, "c", reserved).await;
+    // The status says so before the claim has its devices.
+    assert_eq!(
+        cluster.get(PODS, "p").await["status"]["extraNodeAllocatableResources"][0]["requests"],
+        json!({"cpu": "2"})
+    );
+    let failed = json!({"devices": [{
+        "driver": DRIVER, "pool": "n1", "device": "gpu-0",
+        "conditions": [{"type": "AttachFailed", "status": "True", "reason": "NoCable"}],
+    }]});
+    cluster.patch_claim_status("c", failed).await;
+    cluster.not_scheduled("p", "SchedulerError").await;
+    assert_eq!(
+        cluster.get(PODS, "p").await["status"]["extraNodeAllocatableResources"],
+        json!([])
     );
 }

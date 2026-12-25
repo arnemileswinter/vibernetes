@@ -28,8 +28,9 @@ use crate::dra;
 use crate::events::{EventType, Recorder, wall_clock};
 use crate::framework::{Cycle, Decision, FitError, NoFit, Rng, place};
 use crate::metrics;
-use crate::model::{DEFAULT_SCHEDULER_NAME, NodeInfo, Pod, selector_or_nothing};
+use crate::model::{DEFAULT_SCHEDULER_NAME, NodeInfo, Pod, PodInfo, selector_or_nothing};
 use crate::plugins::Plugin;
+use crate::dra::extra_resources::Entry;
 use crate::plugins::dynamic_resources::{ExtendedClaim, Placement, Reservation};
 use crate::plugins::volume_binding::{self, PodVolumes, Progress, Scoring};
 use crate::preemption::{Candidate, DisruptionBudget, Outcome, preempt};
@@ -213,6 +214,7 @@ pub async fn run(client: Arc<dyn Client>, config: Config) {
         volumes: Volumes::new(config.volume_scoring),
         devices: dra::Resources::new(config.device_binding_timeout),
         reserved: BTreeMap::new(),
+        extra_resources: BTreeMap::new(),
         binding: BTreeMap::new(),
         device_binding_timeout: config.device_binding_timeout,
         waiting: BTreeMap::new(),
@@ -401,6 +403,9 @@ struct Scheduler<'a> {
     /// By pod UID, for pods with claims between placement and binding: each holds a
     /// place in the cache.
     reserved: BTreeMap<Box<str>, Vec<ReservedClaim>>,
+    /// By pod UID, for pods between placement and binding whose devices take resources
+    /// of the node: what the pod's status is to say, and whether it says so.
+    extra_resources: BTreeMap<Box<str>, (Vec<Entry>, bool)>,
     /// By pod UID; a subset of `reserved`.
     binding: BTreeMap<Box<str>, Binding>,
     device_binding_timeout: Duration,
@@ -819,7 +824,23 @@ impl Scheduler<'_> {
                     .and_then(|devices| devices.reserve(node).ok());
                 drop(cycle);
                 let node = node.name().to_owned();
-                self.reserve_claims(&pod, placement.unwrap_or_default());
+                let mut placement = placement.unwrap_or_default();
+                let entries = std::mem::take(&mut placement.extra_resources);
+                if let Some(shape) = pod.extra_resources.clone()
+                    && (!entries.is_empty() || shape.has_recorded())
+                {
+                    // The pod holds its place in the cache with what its devices take.
+                    let mut info = PodInfo::clone(&pod.info);
+                    let asked = &mut info.requests;
+                    let with_devices = shape.demand(&asked.requests, &entries);
+                    asked.non_zero_milli_cpu += with_devices.milli_cpu - asked.requests.milli_cpu;
+                    asked.non_zero_memory += with_devices.memory - asked.requests.memory;
+                    asked.requests = with_devices;
+                    pod.info = Arc::new(info);
+                    self.extra_resources
+                        .insert(pod.meta().uid.clone(), (entries, false));
+                }
+                self.reserve_claims(&pod, placement);
                 match volumes {
                     Some(volumes) => self.bind_volumes(pod, &node, volumes).await,
                     None => self.bind_devices(&pod, &node).await,
@@ -888,6 +909,13 @@ impl Scheduler<'_> {
                     }
                 }
                 drop(cycle);
+                // What an attempt that failed left in the pod's status counts against
+                // quota for as long as it stays.
+                if pod.extra_resources.as_ref().is_some_and(|s| s.has_recorded())
+                    && let Err(reason) = self.write_extra_resources(pod.meta(), &[]).await
+                {
+                    tracing::warn!(pod = %pod.meta().name, %reason, "clearing stale extra resources");
+                }
                 if let Some(candidate) = &preempted {
                     match self.evict(&pod, candidate).await {
                         Ok(()) => nomination = Nomination::Set(&candidate.node),
@@ -1160,6 +1188,46 @@ impl Scheduler<'_> {
             .map_err(|status| format!("update pod extended resource claim status: {status}"))
     }
 
+    /// Has the pod's status say what its devices take of the node; nothing, when
+    /// `entries` is empty. The patch names the pod's UID, so that it cannot land on
+    /// another pod of the same name.
+    async fn write_extra_resources(&self, pod: &ObjectMeta, entries: &[Entry]) -> Result<(), String> {
+        let entries: Vec<Value> = entries.iter().map(Entry::json).collect();
+        let patch = json!({
+            "metadata": {"uid": &*pod.uid},
+            "status": {"extraNodeAllocatableResources": entries},
+        });
+        let target =
+            ResourceRef::namespaced(PODS, &*pod.namespace, &*pod.name).subresource("status");
+        self.client
+            .patch(
+                &target,
+                Patch::merge(patch.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .map(drop)
+            .map_err(|status| format!("update pod extra node allocatable resources: {status}"))
+    }
+
+    // Writes what the pod's devices take of the node, or clears what an earlier
+    // attempt left, before anything is allocated: a quota may refuse it.
+    async fn record_extra_resources(&mut self, pod: &Pod) -> Result<(), String> {
+        let meta = pod.meta();
+        let Some((entries, _)) = self.extra_resources.get(&meta.uid) else {
+            return Ok(());
+        };
+        self.write_extra_resources(meta, entries).await?;
+        match self.extra_resources.get_mut(&meta.uid) {
+            Some((entries, _)) if entries.is_empty() => {
+                self.extra_resources.remove(&meta.uid);
+            }
+            Some((_, written)) => *written = true,
+            None => {}
+        }
+        Ok(())
+    }
+
     /// Deletes a claim made for extended resources, whatever it has allocated.
     async fn delete_claim(&mut self, namespace: &str, name: &str, uid: &str) -> Result<(), Status> {
         let target = ResourceRef::namespaced(CLAIMS, namespace, name);
@@ -1205,6 +1273,7 @@ impl Scheduler<'_> {
 
     // Gives up what the pod holds of its claims, as far as this scheduler remembers it.
     fn forget_claims(&mut self, pod_uid: &str) -> Vec<ReservedClaim> {
+        self.extra_resources.remove(pod_uid);
         let claims = self.reserved.remove(pod_uid).unwrap_or_default();
         for claim in claims.iter().filter(|claim| claim.allocation.is_some()) {
             self.devices.forget(&claim.uid);
@@ -1216,6 +1285,12 @@ impl Scheduler<'_> {
     /// devices stay allocated; the claims' controller frees those nobody uses.
     async fn unreserve_claims(&mut self, pod: &ObjectMeta) {
         self.binding.remove(&pod.uid);
+        let written = self.extra_resources.remove(&pod.uid);
+        if written.is_some_and(|(_, written)| written)
+            && let Err(reason) = self.write_extra_resources(pod, &[]).await
+        {
+            tracing::warn!(pod = %pod.name, %reason, "taking back the pod's extra resources");
+        }
         for claim in self.forget_claims(&pod.uid) {
             let outcome = if claim.extended.is_some() && !claim.name.is_empty() {
                 self.delete_claim(&claim.namespace, &claim.name, &claim.uid)
@@ -1416,10 +1491,13 @@ impl Scheduler<'_> {
     /// once or when the devices have met their binding conditions.
     async fn bind_devices(&mut self, pod: &Pod, node: &str) {
         let meta = pod.meta();
+        self.cache.assume(node, Arc::clone(&pod.info));
+        if let Err(reason) = self.record_extra_resources(pod).await {
+            return self.devices_failed(pod, &reason).await;
+        }
         let Some(mut claims) = self.reserved.remove(&meta.uid) else {
             return self.bind(pod, node).await;
         };
-        self.cache.assume(node, Arc::clone(&pod.info));
         let mut outcome = Ok(());
         for claim in &mut claims {
             if claim.name.is_empty() {
@@ -1586,6 +1664,7 @@ impl Scheduler<'_> {
             Ok(_) => {
                 // The claims show what was written; nothing is left to remember.
                 self.reserved.remove(uid);
+                self.extra_resources.remove(uid);
                 metrics::scheduled(self.queue.history(uid, now));
                 self.queue.done_scheduled(uid);
                 self.cache.clear_nomination(uid);

@@ -8,6 +8,7 @@
 
 mod dra_allocator;
 mod dra_end_to_end;
+mod dra_extra_resources;
 mod dynamic_resources;
 mod end_to_end;
 mod fit_error;

@@ -1,17 +1,20 @@
 //! Places pods by the devices their ResourceClaims ask for: a claim that is allocated
 //! ties the pod to the nodes its devices can be used on, one that is not gets devices
-//! allocated for the node under consideration.
+//! allocated for the node under consideration. Devices that take CPU, memory or other
+//! resources of their node count against what the node has left.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::dra::allocator::{AllocateError, Allocator, Node, OPTIONAL_NODE_OPERATIONS};
+use crate::dra::extra_resources::{self, Entry, NodeAllocatable, PodShape, Use, Users};
 use crate::dra::slice::{Slice, selector_matches};
 use crate::dra::{AllocatedState, Claim, ClaimSpec, Class, Resources, Selectors, api};
 use crate::model::{
     ContainerDeviceRequests, NodeInfo, Pod, ResourceClaimSource, is_device_resource,
 };
 use crate::plugins::{Plugin, Rejection};
+use crate::resources::Resources as Requests;
 
 /// Consumers a claim can be reserved for.
 const MAX_RESERVED_FOR: usize = 256;
@@ -41,6 +44,15 @@ pub struct State {
     extended: Option<Extended>,
     /// The resources of the pod that devices can stand in for.
     delegated: Vec<Box<str>>,
+    /// The slices with devices that take resources of their node; the rest of what
+    /// follows is only looked at when there are any.
+    taking: Vec<Arc<Slice>>,
+    pod: Option<Arc<PodShape>>,
+    pod_uid: Box<str>,
+    /// The pod's name for each of `claims`.
+    names: Vec<Box<str>>,
+    /// What the pod asks of its node as it is.
+    requests: Requests,
 }
 
 /// The pod's requests for extended resources, as far as devices may have to serve them.
@@ -84,6 +96,9 @@ pub struct ExtendedClaim {
 pub struct Placement {
     pub claims: Vec<Reservation>,
     pub extended: Option<ExtendedClaim>,
+    /// What the pod's status is to say its devices take of the node; empty when they
+    /// take nothing.
+    pub extra_resources: Vec<Entry>,
 }
 
 // What the container asks of the resource beyond what `reusable` requests provide.
@@ -300,6 +315,11 @@ pub fn pre_filter(pod: &Pod, resources: &Resources) -> Result<Option<State>, Rej
     });
     let allocating = !open.is_empty() || extended.is_some();
     Ok(Some(State {
+        taking: resources.slices_taking_node_resources(),
+        pod: pod.extra_resources.clone(),
+        pod_uid: meta.uid.clone(),
+        names: pod.resource_claims.iter().map(|c| c.name.clone()).collect(),
+        requests: pod.info.requests.requests.clone(),
         claims,
         open,
         allocated: if allocating {
@@ -471,8 +491,121 @@ impl State {
         }
     }
 
+    // What the allocated device takes of its node, if anything.
+    fn takes(&self, result: &api::DeviceRequestAllocationResult) -> Option<&NodeAllocatable> {
+        let slices = self.taking.iter();
+        slices
+            .filter(|slice| *slice.pool == *result.pool && *slice.driver == *result.driver)
+            .flat_map(|slice| slice.devices.iter())
+            .map(|device| (device, &*device.extra().node_allocatable))
+            .find(|(device, takes)| *device.name == *result.device && !takes.is_empty())
+            .map(|(_, takes)| takes)
+    }
+
+    // A claim with a device that stands for a resource of its node is one pod's: the
+    // node sets the resource aside for that pod alone.
+    fn unshared(&self) -> Result<(), Rejection> {
+        for claim in &self.claims {
+            let Some(allocation) = &claim.status.allocation else {
+                continue;
+            };
+            let results = allocation.devices.results.iter();
+            let mapped = results
+                .filter(|result| result.admin_access != Some(true))
+                .filter_map(|result| self.takes(result))
+                .any(|takes| takes.iter().any(|(_, taken)| taken.mapping.is_some()));
+            if mapped && claim.is_reserved_for_others(&self.pod_uid) {
+                return Err(unresolvable(format!(
+                    "node allocatable resource claim {} has a mapped device and cannot be \
+                     shared across pods",
+                    claim.meta.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    // What the pod's status is to say its devices take of the node, once the node is
+    // known to have it.
+    fn extra_resources(
+        &self,
+        node: &NodeInfo,
+        claims: &[Reservation],
+        extended: Option<&ExtendedClaim>,
+    ) -> Result<Vec<Entry>, Rejection> {
+        let Some(pod) = self.pod.as_ref().filter(|_| !self.taking.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let takes = |results: &[api::DeviceRequestAllocationResult]| {
+            let mut counted = results.iter().filter(|r| r.admin_access != Some(true));
+            counted.any(|result| self.takes(result).is_some())
+        };
+        // A claim the pod names twice is one claim.
+        let mut held: Vec<(&Claim, &api::AllocationResult, Vec<&str>, String)> = Vec::new();
+        for (reservation, name) in claims.iter().zip(&self.names) {
+            let claim = &*reservation.claim;
+            let allocation = reservation.allocation.as_ref();
+            let Some(allocation) = allocation.or(claim.status.allocation.as_ref()) else {
+                continue;
+            };
+            if !takes(&allocation.devices.results) {
+                continue;
+            }
+            match held.iter_mut().find(|(known, ..)| known.meta.uid == claim.meta.uid) {
+                Some((_, _, names, _)) => names.push(&**name),
+                None => {
+                    let label = format!("{}/{}", claim.meta.namespace, claim.meta.name);
+                    held.push((claim, allocation, vec![&**name], label));
+                }
+            }
+        }
+        let mut uses: Vec<Use<'_>> = held
+            .iter()
+            .map(|(claim, allocation, names, label)| Use {
+                uid: &claim.meta.uid,
+                claim: label,
+                results: &allocation.devices.results,
+                users: Users::Naming(names),
+            })
+            .collect();
+        let extended = extended.filter(|claim| takes(&claim.allocation.devices.results));
+        let mappings: Vec<(&str, &str)> = extended
+            .iter()
+            .flat_map(|claim| &claim.mappings)
+            .map(|mapping| (mapping.request.as_str(), &*mapping.container))
+            .collect();
+        if let Some(extended) = extended {
+            uses.push(Use {
+                uid: "",
+                claim: "<extended-resources>",
+                results: &extended.allocation.devices.results,
+                users: Users::Mapped(&mappings),
+            });
+        }
+        if uses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let declared = &node.declared_features;
+        if !declared.iter().any(|f| &**f == extra_resources::NODE_FEATURE) {
+            return Err(unresolvable(extra_resources::undeclared()));
+        }
+        let entries = extra_resources::entries(pod, &uses, |result| self.takes(result))
+            .map_err(unresolvable)?;
+        pod.covered(&entries).map_err(unresolvable)?;
+        let lacking = extra_resources::lacking(&pod.demand(&self.requests, &entries), node);
+        if lacking.is_empty() {
+            return Ok(entries);
+        }
+        Err(Rejection {
+            plugin: Plugin::DynamicResources,
+            unresolvable: lacking.iter().any(|(_, unresolvable)| *unresolvable),
+            reasons: lacking.into_iter().map(|(reason, _)| reason.into()).collect(),
+        })
+    }
+
     /// # Errors
-    /// When a claim's devices cannot be used on the node or cannot be allocated there.
+    /// When a claim's devices cannot be used on the node or cannot be allocated there,
+    /// or take more of the node than it has left.
     pub fn filter(&self, node: &NodeInfo) -> Result<(), Rejection> {
         self.reserve(node).map(drop)
     }
@@ -517,12 +650,13 @@ impl State {
     /// As [`State::filter`].
     pub fn reserve(&self, node: &NodeInfo) -> Result<Placement, Rejection> {
         let extended = self.extended_claim(node)?;
+        self.unshared()?;
         if self.unavailable(node).next().is_some() {
             return Err(unresolvable("resourceclaim not available on the node"));
         }
         let spec = extended.as_ref().map(|(spec, ..)| spec);
         let mut allocations = self.allocate(node, spec)?.into_iter();
-        let claims = self
+        let claims: Vec<Reservation> = self
             .claims
             .iter()
             .map(|claim| Reservation {
@@ -541,6 +675,11 @@ impl State {
                     mappings,
                     allocation,
                 });
-        Ok(Placement { claims, extended })
+        let extra_resources = self.extra_resources(node, &claims, extended.as_ref())?;
+        Ok(Placement {
+            claims,
+            extended,
+            extra_resources,
+        })
     }
 }

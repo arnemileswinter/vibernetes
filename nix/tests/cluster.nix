@@ -87,6 +87,7 @@ in
         extraArgs = [
           "--node-ip=${config.networking.primaryIPAddress}"
           "--tls-san=127.0.0.1"
+          "--tls-san=${config.networking.hostName}"
           "--token-file=${token}"
         ];
       };

@@ -14,6 +14,7 @@ use v8s_store::Range;
 use super::Registry;
 use crate::authn::LookupError;
 use crate::authz::bootstrap_policy::Policy;
+use crate::authz::configuration::Link;
 use crate::authz::node::NodeAuthorizer;
 use crate::authz::rbac::{Binding, PolicyRule, Rbac, RoleRef, RuleSource, Subject};
 use crate::authz::{Attributes, Authorization, Authorizer, Decision, PrivilegedGroup};
@@ -133,8 +134,25 @@ impl Registry {
         Ok(next)
     }
 
-    /// Authorizes by the privileged group, by what belongs to a node, and by the stored
-    /// RBAC policy.
+    /// Replaces the authorizers and their order, for every authorizer handed out.
+    pub fn set_authorizers(&self, chain: Vec<Link>) {
+        *self
+            .inner
+            .authorizers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = chain.into();
+    }
+
+    pub(super) fn authorizers(&self) -> Arc<[Link]> {
+        self.inner
+            .authorizers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Authorizes by the privileged group, then by the configured authorizers: unless
+    /// set otherwise what belongs to a node and the stored RBAC policy.
     #[must_use]
     pub fn authorizer(&self) -> RegistryAuthorizer {
         let node_rules = self.inner.node_rules.get_or_init(|| {
@@ -144,6 +162,7 @@ impl Registry {
                 .unwrap_or_default()
         });
         RegistryAuthorizer {
+            registry: self.clone(),
             node: NodeAuthorizer::new(self.clone(), node_rules.clone()),
             rbac: Rbac::new(self.clone()),
         }
@@ -175,20 +194,33 @@ impl RuleSource for Registry {
 }
 
 pub struct RegistryAuthorizer {
+    registry: Registry,
     node: NodeAuthorizer<Registry>,
     rbac: Rbac<Registry>,
 }
 
 impl Authorizer for RegistryAuthorizer {
     fn authorize(&self, attributes: &Attributes<'_>) -> Authorization {
-        let authorizers: [&dyn Authorizer; 3] = [&PrivilegedGroup, &self.node, &self.rbac];
-        let mut last = Authorization::no_opinion("");
-        for authorizer in authorizers {
-            last = authorizer.authorize(attributes);
-            if last.decision != Decision::NoOpinion {
-                break;
+        let privileged = PrivilegedGroup.authorize(attributes);
+        if privileged.decision != Decision::NoOpinion {
+            return privileged;
+        }
+        let chain = self.registry.authorizers();
+        let mut reasons = Vec::new();
+        for link in chain.iter() {
+            let authorization = match link {
+                Link::Node => self.node.authorize(attributes),
+                Link::Rbac => self.rbac.authorize(attributes),
+                Link::Webhook(webhook) => webhook.0.authorize(attributes),
+                Link::AlwaysDeny => Authorization::no_opinion("Everything is forbidden."),
+            };
+            if authorization.decision != Decision::NoOpinion {
+                return authorization;
+            }
+            if !authorization.reason.is_empty() {
+                reasons.push(authorization.reason);
             }
         }
-        last
+        Authorization::no_opinion(reasons.join("\n"))
     }
 }

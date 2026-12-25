@@ -10,6 +10,7 @@ mod engine;
 mod error;
 mod estimate;
 mod functions;
+mod inspect;
 mod interp;
 mod reserved;
 mod time;
@@ -162,7 +163,7 @@ impl<'s> Env<'s> {
             .parse(source, MAX_DEPTH)
             .map_err(|message| CompileError { message })?;
         let mut checker = Checker::new(&self.variables, self.libraries, self.mutation);
-        checker.node(&mut parsed.root);
+        let schema = checker.node(&mut parsed.root);
         if !checker.problems.is_empty() {
             let message = checker
                 .problems
@@ -186,8 +187,10 @@ impl<'s> Env<'s> {
             .variables
             .iter()
             .any(|(_, declared)| matches!(declared, Declared::Schema(_)));
+        let output = inspect::output(&parsed.root, schema);
         Ok(Program {
             typed,
+            output,
             root: parsed.root,
             libraries: self.libraries,
             max_cost,
@@ -200,6 +203,7 @@ impl<'s> Env<'s> {
 pub struct Program {
     /// Whether a schema names the fields of its values.
     typed: bool,
+    output: Option<&'static str>,
     root: Node,
     libraries: Libraries,
     max_cost: u64,
@@ -218,6 +222,19 @@ impl Program {
     #[must_use]
     pub const fn max_cost(&self) -> u64 {
         self.max_cost
+    }
+
+    /// The type of every result, as [`Value::type_name`] says it, where compiling the
+    /// expression already settles that.
+    #[must_use]
+    pub const fn output(&self) -> Option<&'static str> {
+        self.output
+    }
+
+    /// Whether the expression reads the field `variable.field`.
+    #[must_use]
+    pub fn reads(&self, variable: &str, field: &str) -> bool {
+        inspect::reads(&self.root, variable, field)
     }
 
     /// Evaluates against the bindings, spending from the budget. Runs on the caller's

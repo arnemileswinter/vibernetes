@@ -55,6 +55,7 @@ use vibernetes::panics::critical;
 use vibernetes::renewal;
 use vibernetes::supervise;
 
+use crate::access::Access;
 use crate::address::PerFamily;
 use crate::agent_token::{self, AgentTokenFile, GUESSABLE};
 use crate::flags::{self, FlagError};
@@ -144,6 +145,8 @@ usage: vibernetes server [flags]
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
   --anonymous-health-checks         answer /healthz, /livez, /readyz and /version without
                                     credentials, for a load balancer
+  --authorization-config=<file>     an AuthorizationConfiguration: the authorizers and
+                                    their order, webhooks among them (default: Node, RBAC)
   --token-file=<file>               file holding a token nodes can join with for a day
                                     after the first start that sees it: <id>.<secret>,
                                     as `vibernetes token generate` prints it; only such a
@@ -259,6 +262,7 @@ struct Options {
     manifests_dirs: Vec<PathBuf>,
     disable_manifests: bool,
     anonymous_health_checks: bool,
+    access: Access,
     allow_service_external_ips: bool,
     default_tolerations: DefaultTolerationSeconds,
     allow_pods_to_kubelet: bool,
@@ -322,6 +326,7 @@ impl Options {
             manifests_dirs: Vec::new(),
             disable_manifests: false,
             anonymous_health_checks: false,
+            access: Access::default(),
             allow_service_external_ips: false,
             default_tolerations: DefaultTolerationSeconds::default(),
             allow_pods_to_kubelet: false,
@@ -434,6 +439,7 @@ impl Options {
                 "disable-snapshots" => options.disable_snapshots = flag.switch()?,
                 "system-reserved" => node::reserved_flag(&mut options.system_reserved, flag)?,
                 "kube-reserved" => node::reserved_flag(&mut options.kube_reserved, flag)?,
+                name if Access::FLAGS.contains(&name) => options.access.take(flag)?,
                 name if NodeFlags::FLAGS.contains(&name) => {
                     node::node_flag(&mut options.node_flags, flag)?;
                 }
@@ -1009,6 +1015,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         })
     });
     let registry = Registry::new(store.clone());
+    options.access.authorize(&registry)?;
     let service_ranges: Vec<String> = service_cidrs.iter().map(ToString::to_string).collect();
     let service_ranges: Vec<&str> = service_ranges.iter().map(String::as_str).collect();
     let service_network = ServiceNetwork::new(&service_ranges, options.node_ports.0.clone())?;

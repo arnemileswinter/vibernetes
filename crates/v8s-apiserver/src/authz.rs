@@ -7,8 +7,10 @@ use crate::authn::UserInfo;
 use crate::request_info::RequestInfo;
 
 pub mod bootstrap_policy;
+pub mod configuration;
 pub mod node;
 pub mod rbac;
+mod webhook;
 
 /// The group whose members may do anything.
 pub const PRIVILEGED_GROUP: &str = "system:masters";

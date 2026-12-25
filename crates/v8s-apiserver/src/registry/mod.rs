@@ -24,7 +24,7 @@ mod tests;
 mod watch;
 mod write;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -50,6 +50,7 @@ use crate::admission::Chain;
 pub use crate::authn::UserInfo;
 use crate::authn::{AUTHENTICATED_GROUP, TokenAuthenticator, TokenIssuer};
 use crate::authz::PRIVILEGED_GROUP;
+use crate::authz::configuration::{Link, default_chain};
 use crate::authz::rbac::PolicyRule;
 
 /// The identity of one of the server's own components.
@@ -81,6 +82,7 @@ struct Inner {
     store: Store,
     catalog: Catalog,
     rules: rules::Rules,
+    authorizers: RwLock<Arc<[Link]>>,
     flows: flowcontrol::Flows,
     node_rules: OnceLock<Vec<PolicyRule>>,
     tokens: OnceLock<Tokens>,
@@ -106,6 +108,7 @@ impl Registry {
                 store,
                 catalog: Catalog::builtin(),
                 rules: rules::Rules::default(),
+                authorizers: RwLock::new(default_chain().into()),
                 flows: flowcontrol::Flows::default(),
                 node_rules: OnceLock::new(),
                 tokens: OnceLock::new(),

@@ -386,12 +386,17 @@ impl Client {
         server_name: &str,
     ) -> Result<Self, EgressError> {
         let identity = identity.map(|i| (vec![i.certificate.clone()], &i.private_key));
-        let mut config = match trust {
+        let config = match trust {
             ServerTrust::Bundle(bundle) => client_config(bundle, identity)?,
             ServerTrust::Unverified => {
                 insecure_client_config_without_server_verification(identity)?
             }
         };
+        Self::with_config(config, server_name)
+    }
+
+    /// A client with a TLS configuration of its own; it decides what is trusted.
+    pub fn with_config(mut config: ClientConfig, server_name: &str) -> Result<Self, EgressError> {
         let mut http1_only = config.clone();
         http1_only.alpn_protocols = vec![b"http/1.1".to_vec()];
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -465,6 +470,14 @@ impl Client {
             pooled.remove(&evicted);
         }
         pooled.insert(addr, sender);
+    }
+
+    /// Uses none of the connections kept so far for further requests.
+    pub fn disconnect(&self) {
+        self.pooled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Sends a request to `addr` and returns once the response head arrived; both bodies

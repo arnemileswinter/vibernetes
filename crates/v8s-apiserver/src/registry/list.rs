@@ -298,6 +298,9 @@ impl Registry {
     /// The `Status` an HTTP client would receive. For an expired continue token the
     /// answer should also carry [`inconsistent_continue`].
     pub fn list(&self, scope: &ResourceScope, options: &ListOptions) -> Result<List, Status> {
+        if let Some(alias) = self.aliased(&scope.gvr) {
+            return Ok(alias.list(self.list(&alias.scope(scope), options)?));
+        }
         let info = self.resource(&scope.gvr)?;
         validate(options, false)?;
         let selection = Selection::parse(info, options)?;

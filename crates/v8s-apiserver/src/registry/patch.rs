@@ -33,7 +33,13 @@ impl Registry {
         let ownership = Ownership::new(info, subresource);
         let resource = info.group_resource();
         let (field_manager, now) = (options.field_manager.as_deref(), now());
+        let alias = self.aliased(&target.gvr);
         let apply = |current: Option<&_>| {
+            let viewed = match (alias, current) {
+                (Some(alias), Some(stored)) => Some(alias.as_alias(Clone::clone(stored))),
+                _ => None,
+            };
+            let current = viewed.as_ref().or(current);
             let patch_options = PatchOptions {
                 resource: &resource,
                 name: &target.name,
@@ -45,11 +51,19 @@ impl Registry {
             };
             let outcome = patch(current, body, info.schema, &patch_options)?;
             Ok(Transformed {
-                object: outcome.object,
+                object: match alias {
+                    Some(alias) => alias.as_stored(outcome.object),
+                    None => outcome.object,
+                },
                 managed: content_type == APPLY_PATCH_YAML,
             })
         };
-        let mut written = self.transform(user, target, &apply, options).await?;
+        let stored = alias.map(|alias| alias.target(target));
+        let at = stored.as_ref().unwrap_or(target);
+        let mut written = self.transform(user, at, &apply, options).await?;
+        if let Some(alias) = alias {
+            written = alias.written(written);
+        }
         written.created &= content_type == APPLY_PATCH_YAML;
         Ok(written)
     }

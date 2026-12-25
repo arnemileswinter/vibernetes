@@ -1212,3 +1212,83 @@ async fn event_selectors_span_the_names_of_both_groups() {
         assert_eq!(found.items.len(), 1, "{selector}");
     }
 }
+
+#[tokio::test]
+async fn events_of_both_groups_are_the_same_objects() {
+    let f = fixture().await;
+    let grouped = GroupVersionResource::from_static("events.k8s.io", "v1", "events");
+    let core = GroupVersionResource::from_static("", "v1", "events");
+    let mut watch = f
+        .registry
+        .watch(&scope(&grouped), &ListOptions::default())
+        .unwrap();
+    let new = json!({
+        "apiVersion": "events.k8s.io/v1",
+        "kind": "Event",
+        "metadata": {"name": "e"},
+        "note": "said",
+        "reportingController": "ctl",
+        "regarding": {"kind": "Pod", "name": "p"},
+        "deprecatedCount": 2,
+    });
+    let created = f.create(&grouped, new).await.unwrap();
+    assert_eq!(created["apiVersion"], "events.k8s.io/v1");
+    assert_eq!(created["note"], "said");
+    assert!(created.get("message").is_none());
+
+    let seen = parse(&f.registry.get(&target(&core, "e")).unwrap());
+    assert_eq!(seen["apiVersion"], "v1");
+    assert_eq!(seen["message"], "said");
+    assert_eq!(seen["involvedObject"], json!({"kind": "Pod", "name": "p"}));
+    assert_eq!(seen["reportingComponent"], "ctl");
+    assert_eq!(seen["count"], 2);
+    assert!(seen.get("note").is_none());
+    assert_eq!(seen["metadata"]["uid"], created["metadata"]["uid"]);
+
+    let options = WriteOptions::default();
+    let patched = f
+        .registry
+        .patch(
+            &f.user,
+            &target(&core, "e"),
+            MERGE_PATCH,
+            br#"{"message":"core"}"#,
+            None,
+            &options,
+        )
+        .await
+        .unwrap();
+    assert_eq!(parse(&patched.object)["message"], "core");
+    let patched = f
+        .registry
+        .patch(
+            &f.user,
+            &target(&grouped, "e"),
+            MERGE_PATCH,
+            br#"{"note":"grouped"}"#,
+            None,
+            &options,
+        )
+        .await
+        .unwrap();
+    assert_eq!(parse(&patched.object)["note"], "grouped");
+    let listed = f
+        .registry
+        .list(&scope(&grouped), &ListOptions::default())
+        .unwrap();
+    assert_eq!(parse(&listed.items[0])["note"], "grouped");
+    assert_eq!(
+        parse(&f.registry.get(&target(&core, "e")).unwrap())["message"],
+        "grouped"
+    );
+
+    let WatchEvent::Added(added) = watch.next().await.unwrap() else {
+        panic!("expected the creation");
+    };
+    assert_eq!(parse(&added)["regarding"]["name"], "p");
+    f.registry
+        .delete(&f.user, &target(&grouped, "e"), &DeleteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(f.registry.get(&target(&core, "e")).unwrap_err().code, 404);
+}

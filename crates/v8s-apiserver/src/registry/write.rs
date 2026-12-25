@@ -238,6 +238,11 @@ impl Registry {
         body: &[u8],
         options: &WriteOptions,
     ) -> Result<Written, Status> {
+        if let Some(alias) = self.aliased(&scope.gvr) {
+            let (scope, body) = (alias.scope(scope), alias.inward(body));
+            let written = Box::pin(self.create(user, &scope, &body, options)).await?;
+            return Ok(alias.written(written));
+        }
         let info = self.resource(&scope.gvr)?;
         if !info.has_verb("create") {
             return Err(Status::method_not_supported(
@@ -444,6 +449,11 @@ impl Registry {
         body: &[u8],
         options: &WriteOptions,
     ) -> Result<Written, Status> {
+        if let Some(alias) = self.aliased(&target.gvr) {
+            let (target, body) = (alias.target(target), alias.inward(body));
+            let written = Box::pin(self.update(user, &target, &body, options)).await?;
+            return Ok(alias.written(written));
+        }
         let info = self.resource(&target.gvr)?;
         let subresource = target.subresource.as_deref();
         let Decoded { object, warnings } = if is_foreign(info.strategy, subresource) {

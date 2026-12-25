@@ -35,7 +35,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use v8s_api::ident::ResourceRef;
+use v8s_api::ident::{GroupVersionResource, ResourceRef};
 use v8s_api::meta::validation::{ValidateNameFn, name_is_dns_subdomain};
 use v8s_api::status::Status;
 use v8s_api::status::field::ErrorList;
@@ -133,7 +133,22 @@ pub const AGE_COLUMN: Column = Column::new(
 
 const DEFAULT_COLUMNS: [Column; 2] = [NAME_COLUMN, AGE_COLUMN];
 
+/// A resource whose objects are those of another resource in a different shape.
+pub trait Alias: Send + Sync {
+    /// The resource the objects live in.
+    fn target(&self) -> GroupVersionResource;
+    /// An object of the alias in the shape of the target.
+    fn as_target(&self, object: Value) -> Value;
+    /// An object of the target in the shape of the alias.
+    fn as_alias(&self, object: Value) -> Value;
+}
+
 pub trait Strategy: Send + Sync + 'static {
+    /// Set for a resource that stores nothing of its own; no other method is then asked.
+    fn alias(&self) -> Option<&'static dyn Alias> {
+        None
+    }
+
     /// How object names are checked.
     fn name_validator(&self) -> ValidateNameFn {
         name_is_dns_subdomain
@@ -301,7 +316,8 @@ pub fn field_at(object: &Value, path: &str) -> String {
 pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy {
     match (group, resource) {
         ("", "configmaps") => &configmap::ConfigMap,
-        ("", "events") | ("events.k8s.io", "events") => &event::Event,
+        ("", "events") => &event::Event,
+        ("events.k8s.io", "events") => &event::GroupEvent,
         ("", "limitranges") => &limitrange::LimitRange,
         ("", "namespaces") => &namespace::Namespace,
         ("", "nodes") => &node::Node,

@@ -3,6 +3,7 @@
 //! [`Registry`] is the one entry point for every read and write of an API object, for HTTP
 //! requests and in-process callers alike. Nothing else writes to the store.
 
+mod alias;
 mod bootstrap;
 mod decode;
 mod delete;
@@ -140,6 +141,9 @@ impl Registry {
     /// # Errors
     /// 404 when the resource or the object does not exist.
     pub fn get(&self, target: &ResourceRef) -> Result<Bytes, Status> {
+        if let Some(alias) = self.aliased(&target.gvr) {
+            return Ok(alias.outward(&self.get(&alias.target(target))?));
+        }
         let info = self.resource(&target.gvr)?;
         if let Some(subresource) = &target.subresource
             && !info.subresources.contains(&subresource.as_str())

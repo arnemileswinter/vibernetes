@@ -10,6 +10,7 @@ use v8s_api::meta::StoreEncoding;
 use v8s_api::status::Status;
 use v8s_store::{Event, WatchError};
 
+use super::alias::Aliased;
 use super::list::{ListOptions, NOT_OLDER_THAN, Selection, validate};
 use super::{Registry, parse_resource_version};
 
@@ -40,6 +41,8 @@ pub struct Watch {
     live: Option<v8s_store::Watch>,
     selection: Selection,
     next_bookmark: Option<Instant>,
+    /// Set when the objects are watched through an alias of their resource.
+    alias: Option<Aliased>,
 }
 
 /// `bytes` with `revision` as its resource version.
@@ -57,6 +60,19 @@ impl Watch {
     /// The next event; `None` when the watch is over and the client should watch again
     /// from the last revision it saw.
     pub async fn next(&mut self) -> Option<WatchEvent> {
+        let event = self.next_stored().await?;
+        let Some(alias) = self.alias else {
+            return Some(event);
+        };
+        Some(match event {
+            WatchEvent::Added(object) => WatchEvent::Added(alias.outward(&object)),
+            WatchEvent::Modified(object) => WatchEvent::Modified(alias.outward(&object)),
+            WatchEvent::Deleted(object) => WatchEvent::Deleted(alias.outward(&object)),
+            other => other,
+        })
+    }
+
+    async fn next_stored(&mut self) -> Option<WatchEvent> {
         if let Some(object) = self.initial.next() {
             return Some(WatchEvent::Added(object));
         }
@@ -139,6 +155,11 @@ impl Registry {
     /// The `Status` an HTTP client would receive before any event. A resource version
     /// that is too old is not such an error: it arrives as the stream's only event.
     pub fn watch(&self, scope: &ResourceScope, options: &ListOptions) -> Result<Watch, Status> {
+        if let Some(alias) = self.aliased(&scope.gvr) {
+            let mut watch = self.watch(&alias.scope(scope), options)?;
+            watch.alias = Some(alias);
+            return Ok(watch);
+        }
         let info = self.resource(&scope.gvr)?;
         validate(options, true)?;
         let selection = Selection::parse(info, options)?;
@@ -196,6 +217,7 @@ impl Registry {
             next_bookmark: options
                 .allow_watch_bookmarks
                 .then(|| Instant::now() + BOOKMARK_INTERVAL),
+            alias: None,
         })
     }
 }

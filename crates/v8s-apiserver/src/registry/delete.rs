@@ -61,6 +61,10 @@ impl Registry {
         target: &ResourceRef,
         options: &DeleteOptions,
     ) -> Result<Deleted, Status> {
+        if let Some(alias) = self.aliased(&target.gvr) {
+            let deleted = Box::pin(self.delete(user, &alias.target(target), options)).await?;
+            return Ok(alias.deleted(deleted));
+        }
         let info = self.resource(&target.gvr)?;
         let strategy = info.strategy;
         let resource = info.group_resource();
@@ -229,6 +233,11 @@ impl Registry {
         selection: &ListOptions,
         options: &DeleteOptions,
     ) -> Result<Vec<Bytes>, Status> {
+        if let Some(alias) = self.aliased(&scope.gvr) {
+            let scope = alias.scope(scope);
+            let deleted = Box::pin(self.delete_collection(user, &scope, selection, options));
+            return Ok(deleted.await?.iter().map(|o| alias.outward(o)).collect());
+        }
         let info = self.resource(&scope.gvr)?;
         if !info.has_verb("deletecollection") {
             return Err(Status::method_not_supported(

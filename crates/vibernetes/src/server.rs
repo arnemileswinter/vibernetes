@@ -162,6 +162,9 @@ usage: vibernetes server [flags]
                                     the same for a node that is unreachable (default 300)
   --allow-pods-to-kubelet           let pods of this node reach port 10250 of every node;
                                     the kubelet's own checks are then the only protection
+  --wireguard-port=<port>           UDP port of the node-to-node mesh (default 51820)
+  --mtu=<bytes>                     MTU of the pod network (default: derived from the
+                                    uplink)
   --ephemeral-store                 keep all state in memory; it is lost on exit
   --max-requests-inflight=<n>       with the next, the requests served at once; the
                                     priority levels share the sum, more wait or are
@@ -224,6 +227,8 @@ struct Options {
     allow_service_external_ips: bool,
     default_tolerations: DefaultTolerationSeconds,
     allow_pods_to_kubelet: bool,
+    wireguard_port: Option<u16>,
+    mtu: Option<u32>,
     ephemeral_store: bool,
     max_requests_inflight: usize,
     max_mutating_requests_inflight: usize,
@@ -280,6 +285,8 @@ impl Options {
             allow_service_external_ips: false,
             default_tolerations: DefaultTolerationSeconds::default(),
             allow_pods_to_kubelet: false,
+            wireguard_port: None,
+            mtu: None,
             ephemeral_store: false,
             max_requests_inflight: 400,
             max_mutating_requests_inflight: 200,
@@ -350,6 +357,8 @@ impl Options {
                 "disable-manifests" => options.disable_manifests = flag.switch()?,
                 "anonymous-health-checks" => options.anonymous_health_checks = flag.switch()?,
                 "allow-pods-to-kubelet" => options.allow_pods_to_kubelet = flag.switch()?,
+                "wireguard-port" => options.wireguard_port = Some(flag.parse()?),
+                "mtu" => options.mtu = Some(flag.parse()?),
                 "allow-service-external-ips" => {
                     options.allow_service_external_ips = flag.switch()?;
                 }
@@ -601,12 +610,12 @@ async fn own_node(
                 .iter()
                 .map(|range| range.to_string().parse())
                 .collect::<Result<_, _>>()?,
-            wireguard_port: None,
+            wireguard_port: options.wireguard_port,
             cluster_port: Some(options.cluster_port),
             api_port: options.secure_port,
             api_servers: vec![options.advertised()],
             pods_reach_kubelet: options.allow_pods_to_kubelet,
-            mtu: None,
+            mtu: options.mtu,
             fail_swap_on: options.fail_swap_on,
             swap_behavior: options.swap_behavior,
             resolv_conf: options.resolv_conf.clone(),
@@ -1232,6 +1241,15 @@ mod tests {
         let own = parse(&["--default-unreachable-toleration-seconds=0"]).unwrap();
         assert_eq!(own.default_tolerations.unreachable, 0);
         assert!(parse(&["--default-not-ready-toleration-seconds=5m"]).is_err());
+    }
+
+    #[test]
+    fn the_mesh_of_a_server_is_set_as_on_an_agent() {
+        let defaults = parse(&[]).unwrap();
+        assert_eq!((defaults.wireguard_port, defaults.mtu), (None, None));
+        let set = parse(&["--wireguard-port=51821", "--mtu", "1370"]).unwrap();
+        assert_eq!((set.wireguard_port, set.mtu), (Some(51821), Some(1370)));
+        assert!(parse(&["--wireguard-port=65536"]).is_err());
     }
 
     #[test]

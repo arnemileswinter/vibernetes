@@ -349,6 +349,16 @@ in
       description = "UDP port of the node-to-node WireGuard mesh. The same on every node.";
     };
 
+    mtu = lib.mkOption {
+      type = lib.types.nullOr lib.types.ints.positive;
+      default = null;
+      example = 1370;
+      description = ''
+        MTU of the pod network. Unset, the node derives it from its uplink;
+        set it where the path between the nodes takes less than the uplink.
+      '';
+    };
+
     clusterPort = lib.mkOption {
       type = lib.types.port;
       default = 6444;
@@ -635,10 +645,6 @@ in
         assertion = cfg.nodeIp == null || !(lib.hasPrefix "127." cfg.nodeIp || cfg.nodeIp == "::1");
         message = "services.vibernetes.nodeIp must not be a loopback address.";
       }
-      {
-        assertion = cfg.role == "agent" || cfg.wireguardPort == 51820;
-        message = "services.vibernetes.wireguardPort: the server role has no flag for the mesh port and listens on 51820.";
-      }
     ];
 
     environment.systemPackages = [ cfg.package ];
@@ -829,6 +835,8 @@ in
           ++ map (reserved: "--reserved-memory=${reserved}") cfg.reservedMemory
           ++ map (range: "--cluster-cidr=${range}") cfg.clusterCidr
           ++ lib.optional cfg.podsReachKubelet "--allow-pods-to-kubelet"
+          ++ [ "--wireguard-port=${toString cfg.wireguardPort}" ]
+          ++ flag "mtu" cfg.mtu
           ++ lib.optionals (cfg.role == "server") (
             [
               "--cluster-port=${toString cfg.clusterPort}"
@@ -852,9 +860,7 @@ in
             ++ flag "coredns-image" cfg.corednsImage
           )
           ++ lib.optionals (cfg.role == "agent") (
-            [ "--wireguard-port=${toString cfg.wireguardPort}" ]
-            ++ lib.concatMap (flag "server") (lib.toList cfg.serverUrl)
-            ++ flag "ca-cert-hash" cfg.caCertHash
+            lib.concatMap (flag "server") (lib.toList cfg.serverUrl) ++ flag "ca-cert-hash" cfg.caCertHash
           )
           ++ flag "resolv-conf" cfg.resolvConf
           ++ lib.optional cfg.failSwapOn "--fail-swap-on=true"

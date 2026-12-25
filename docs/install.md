@@ -83,7 +83,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `memoryManagerPolicy`, `reservedMemory` | both | `--memory-manager-policy`, `--reserved-memory` (one per list entry) |
 | `topologyManagerPolicy`, `topologyManagerPolicyOptions`, `topologyManagerScope` | both | `--topology-manager-policy`, `--topology-manager-policy-options`, `--topology-manager-scope` |
 | `serverUrl` (one URL or a list), `caCertHash` | agent | `--server` (required, repeatable), `--ca-cert-hash` |
-| `wireguardPort` | agent | `--wireguard-port`; on a server only 51820 is accepted |
+| `wireguardPort`, `mtu` | both | `--wireguard-port`, `--mtu` |
 | `advertiseAddress`, `tlsSans` | server | `--advertise-address`, `--tls-san` |
 | `clusterInit`, `join`, `joinTokenFile` | server | `--cluster-init`, `--join`, `--join-token-file`; `join` needs `joinTokenFile` and excludes `clusterInit` |
 | `clusterPort` | server | `--cluster-port`, default 6444 |
@@ -122,7 +122,7 @@ ports and the TCP ports in `podHostPorts`, nothing else.
 | 6443 | TCP, TLS 1.3 | servers, `--bind-address` (default `::`, all addresses of both IP families) | kubectl, agents, pods, extension API servers | `--secure-port` |
 | 6444 | TCP, TLS 1.3 | servers started with `--cluster-init` or `--join`, `--bind-address` | the other servers | `--cluster-port` |
 | 10250 | TCP, TLS 1.3, client certificate (or token with `--kubelet-token-auth`) | every node, all addresses of both IP families | servers (logs, exec, port-forward, metrics every 15 s), metric scrapers on hosts, in pods only with `--allow-pods-to-kubelet` | none |
-| 51820 | UDP, WireGuard | every node | every other node | `agent --wireguard-port`; none on a server |
+| 51820 | UDP, WireGuard | every node | every other node | `--wireguard-port`, the same on every node |
 | 30000-32767 | TCP, UDP | every node | clients of NodePort and LoadBalancer Services | `server --service-node-port-range` |
 | health-check node ports | TCP, plain HTTP | every node, all addresses | external load balancers | none |
 
@@ -201,6 +201,8 @@ kubeconfig for another address or another user.
 | `--allow-pods-to-kubelet` | off | pods of this node reach port 10250 of every node; see [security](security.md#what-pods-reach-on-nodes) |
 | `--kubelet-token-auth` | off | port 10250 of this node also takes bearer tokens; see [security](security.md#what-pods-reach-on-nodes) |
 | `--kubelet-healthz-port` | 0, off | port of 127.0.0.1 that answers `/healthz` without TLS or credentials; upstream's is 10248 |
+| `--wireguard-port` | 51820 | UDP port of the mesh; the same on every node |
+| `--mtu` | from the uplink | MTU of the pod network |
 | `--cluster-domain` | `cluster.local` | DNS domain |
 | `--token-file` | none | see [Adding an agent](#adding-an-agent) |
 | `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |

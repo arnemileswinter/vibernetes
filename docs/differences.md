@@ -176,4 +176,3 @@ is no equivalent of:
   ([install.md § Node registration and limits](install.md#node-registration-and-limits),
   [install.md § Node reservations and resource managers](install.md#node-reservations-and-resource-managers))
 - kube-proxy flags, `--proxy-mode`
-- on a server: `--wireguard-port`, `--mtu` (agents have both)

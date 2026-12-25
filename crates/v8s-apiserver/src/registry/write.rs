@@ -22,6 +22,7 @@ use super::{
 };
 use crate::admission::{Operation, Options, Outcome, Request};
 use crate::authz::{Attributes, Authorizer, forbidden_message};
+use crate::limits;
 use crate::settle::{settled, settled_with};
 
 /// Attempts to find a free generated name, as upstream, or to win a claim a strategy makes
@@ -548,6 +549,7 @@ impl Registry {
             };
             let mut ops = vec![put];
             ops.extend(effects.ops);
+            limits::in_time()?;
             match self.commit(ops).await {
                 Ok(revision) => {
                     return Ok(Written {
@@ -679,6 +681,7 @@ impl Registry {
             }
             chain.validate(&request, &body, &mut outcome).await?;
         }
+        limits::in_time()?;
         warnings.append(&mut outcome.warnings);
         let created = info
             .strategy
@@ -1073,6 +1076,7 @@ impl Registry {
             };
             let mut ops = vec![op];
             ops.extend(effects.ops);
+            limits::in_time()?;
             match self.commit(ops).await {
                 Ok(revision) => {
                     return Ok(Written {

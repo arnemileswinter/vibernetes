@@ -21,6 +21,7 @@ use super::{
     store_error, stored_meta,
 };
 use crate::admission::{Operation, Options, Outcome, Request};
+use crate::limits;
 
 const DELETE_ATTEMPTS: usize = 16;
 
@@ -265,6 +266,7 @@ impl Registry {
                 }
             };
             ops.insert(0, op);
+            limits::in_time()?;
             match self.commit(ops).await {
                 Ok(revision) => return Ok(deleted(revision)),
                 Err(TxnError::Conflict { op: 1.., .. }) => {}

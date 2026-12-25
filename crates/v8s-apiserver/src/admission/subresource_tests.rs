@@ -1,6 +1,7 @@
 //! What admission is told about a request comes from its path, whatever its body says.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use v8s_api::client::DeleteOptions;
@@ -10,6 +11,7 @@ use v8s_api::status::Status;
 
 use super::tests::{Fixture, NAMESPACES, PODS, csr, pod};
 use super::*;
+use crate::limits::due_in;
 use crate::registry::WriteOptions;
 
 const GROUP: &str = "admissionregistration.k8s.io";
@@ -384,4 +386,36 @@ async fn an_event_is_judged_in_the_group_it_is_written_through() {
         let refused = f.create(&EVENTS, Some("default"), other).await;
         assert_eq!(refused.unwrap_err().code, 400);
     }
+}
+
+#[tokio::test]
+async fn a_write_that_is_admitted_too_late_is_not_made() {
+    let f = fixture().await;
+    let namespace = Some("default");
+    f.create(&PODS, namespace, pod("a")).await.unwrap();
+    let account = json!({"metadata": {"name": "a"}});
+    f.create(&ACCOUNTS, namespace, account).await.unwrap();
+    let revision = f.registry.revision();
+
+    let named = json!({"metadata": {"name": "a"}});
+    let labelled = json!({"metadata": {"name": "a", "labels": {"b": "c"}}});
+    let bind = json!({"metadata": {"name": "a"}, "target": {"name": "n"}});
+    let late = async {
+        let ended = |answer: Result<Value, Status>| {
+            assert_eq!(answer.unwrap_err().code, 504);
+        };
+        ended(f.create(&PODS, namespace, pod("b")).await);
+        ended(f.update(&ACCOUNTS, namespace, labelled).await);
+        ended(f.delete(&PODS, namespace, "a").await.map(|()| Value::Null));
+        for (gvr, subresource, body) in [
+            (&PODS, "binding", &bind),
+            (&PODS, "eviction", &named),
+            (&ACCOUNTS, "token", &json!({})),
+        ] {
+            ended(post(&f, &target(gvr, "a", subresource), body).await);
+        }
+    };
+    due_in(Duration::ZERO, late).await;
+    assert_eq!(f.registry.revision(), revision);
+    f.delete(&PODS, namespace, "a").await.unwrap();
 }

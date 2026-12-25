@@ -52,6 +52,26 @@ pub fn deadline() -> Instant {
         .unwrap_or_else(|_| Instant::now() + DEFAULT_REQUEST_TIMEOUT)
 }
 
+/// What a request that takes too long is answered.
+#[must_use]
+pub fn timed_out() -> Status {
+    Status::timeout("request did not complete within the allotted timeout", 0)
+}
+
+/// Ends a write that has not been committed when the time of its request is up. The
+/// client is told that it did not complete, and what admission ignores as a failure may
+/// have failed for want of time alone.
+///
+/// # Errors
+/// The [`deadline`] has passed.
+pub fn in_time() -> Result<(), Status> {
+    if Instant::now() < deadline() {
+        Ok(())
+    } else {
+        Err(timed_out())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     /// With the next, the requests in flight: their sum is the seats the priority

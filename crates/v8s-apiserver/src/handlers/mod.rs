@@ -914,7 +914,7 @@ impl Api {
             .unwrap_or_default()
             .while_waited(self.limits.request_timeout(), deciding)
             .await
-            .unwrap_or_else(|| Err(Status::timeout(TIMED_OUT, 0)));
+            .unwrap_or_else(|| Err(limits::timed_out()));
         let nobody = UserInfo::default();
         let origin = Origin {
             info: &info,
@@ -1035,9 +1035,7 @@ impl Api {
                 tokio::time::timeout_at(deadline, response)
                     .await
                     .map(|response| response.map(|body| crate::serve::ending_by(body, deadline)))
-                    .map_err(|_| {
-                        Status::timeout("request did not complete within the allotted timeout", 0)
-                    })
+                    .map_err(|_| limits::timed_out())
             }
         } else {
             if audited.captures_response() {
@@ -1057,13 +1055,14 @@ impl Api {
                 if is_read(&parts) {
                     limits::within(self.limits.request_timeout(), work)
                         .await
-                        .unwrap_or_else(|_| Err(Status::timeout(TIMED_OUT, 0)))
+                        .unwrap_or_else(|_| Err(limits::timed_out()))
                 } else {
                     // A write is several steps (admission with side effects, allocations,
                     // the commit, what follows it): dropping it between two of them would
                     // leave them half done. It runs to its end, also when its client has
                     // been answered that it took too long or has gone; from then on it
-                    // no longer counts as in flight.
+                    // no longer counts as in flight. One that has yet to commit by then
+                    // ends there: see `limits::in_time`.
                     let answered = parts.extensions.get::<Answered>().cloned();
                     // Expressions it evaluates still end by the time a request has.
                     let work = limits::due_in(self.limits.request_timeout(), work);
@@ -1089,7 +1088,7 @@ impl Api {
                                 Err(status) => status.code,
                             };
                             tracing::warn!(%method, path, code, "a write ended after its client stopped waiting");
-                            let mut answer = error(&Status::timeout(TIMED_OUT, 0));
+                            let mut answer = error(&limits::timed_out());
                             classification.stamp(answer.headers_mut());
                             return answer;
                         }
@@ -1106,7 +1105,6 @@ impl Api {
     }
 }
 
-const TIMED_OUT: &str = "request did not complete within the allotted timeout";
 /// How long a write may go on without its client before that is said in the log.
 const PENDING_WRITE: Duration = Duration::from_secs(60);
 

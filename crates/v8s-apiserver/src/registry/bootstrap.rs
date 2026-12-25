@@ -52,6 +52,10 @@ impl Registry {
                 "clusterrolebindings",
                 bootstrap_policy::CLUSTER_ROLE_BINDINGS,
             ),
+            (
+                "clusterrolebindings",
+                bootstrap_policy::NODE_JOIN_CLUSTER_ROLE_BINDINGS,
+            ),
             ("roles", bootstrap_policy::NAMESPACE_ROLES),
             ("rolebindings", bootstrap_policy::NAMESPACE_ROLE_BINDINGS),
         ];

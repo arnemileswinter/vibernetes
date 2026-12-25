@@ -25,6 +25,11 @@ pub const ADMIN_CLUSTER_ROLE_BINDING: &str = r#"{"apiVersion":"rbac.authorizatio
 /// forwarding and the node proxy all arrive there under the server's own name.
 pub const KUBELET_CLIENT_CLUSTER_ROLE_BINDING: &str = r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"annotations":{"rbac.authorization.kubernetes.io/autoupdate":"true"},"labels":{"kubernetes.io/bootstrapping":"rbac-defaults"},"name":"vibernetes:kube-apiserver-kubelet-api-admin"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"system:kubelet-api-admin"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"system:kube-apiserver"}]}"#;
 
+/// What lets nodes join and keep their certificates: holders of a bootstrap token may
+/// file certificate signing requests and have a node client certificate approved, and
+/// nodes may have the renewal of their own approved. Nothing else is granted to a token.
+pub const NODE_JOIN_CLUSTER_ROLE_BINDINGS: &str = r#"{"items":[{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"annotations":{"rbac.authorization.kubernetes.io/autoupdate":"true"},"labels":{"kubernetes.io/bootstrapping":"rbac-defaults"},"name":"vibernetes:kubelet-bootstrap"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"system:node-bootstrapper"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:bootstrappers"}]},{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"annotations":{"rbac.authorization.kubernetes.io/autoupdate":"true"},"labels":{"kubernetes.io/bootstrapping":"rbac-defaults"},"name":"vibernetes:node-autoapprove-bootstrap"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"system:certificates.k8s.io:certificatesigningrequests:nodeclient"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:bootstrappers"}]},{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"annotations":{"rbac.authorization.kubernetes.io/autoupdate":"true"},"labels":{"kubernetes.io/bootstrapping":"rbac-defaults"},"name":"vibernetes:node-autoapprove-certificate-rotation"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"system:certificates.k8s.io:certificatesigningrequests:selfnodeclient"},"subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:nodes"}]}]}"#;
+
 #[derive(Debug, Error)]
 #[error("embedded RBAC policy: {0}")]
 pub struct PolicyError(#[from] serde_json::Error);
@@ -97,6 +102,11 @@ impl Policy {
         ] {
             cluster_role_bindings.push(serde_json::from_str::<Object>(extra)?.binding());
         }
+        cluster_role_bindings.extend(
+            list(NODE_JOIN_CLUSTER_ROLE_BINDINGS)?
+                .into_iter()
+                .map(Object::binding),
+        );
         let mut by_namespace: HashMap<String, Vec<Binding>> = HashMap::new();
         for binding in list(NAMESPACE_ROLE_BINDINGS)?
             .into_iter()
@@ -167,7 +177,7 @@ mod tests {
             .count();
         assert_eq!(cluster_roles, 32);
         assert_eq!(policy.roles.len() - cluster_roles, 7);
-        assert_eq!(policy.cluster_role_bindings.len(), 13 + 2);
+        assert_eq!(policy.cluster_role_bindings.len(), 13 + 2 + 3);
         assert_eq!(
             policy
                 .role_bindings
@@ -228,6 +238,78 @@ mod tests {
         );
         assert!(
             rbac.authorize(&resource(&admin, "impersonate", "", "users"))
+                .is_allowed()
+        );
+    }
+
+    #[test]
+    fn a_bootstrap_token_can_request_a_node_certificate_and_nothing_else() {
+        let rbac = Rbac::new(Policy::load().unwrap());
+        let csrs = "certificatesigningrequests";
+        let group = "certificates.k8s.io";
+        let token = user(
+            "system:bootstrap:abcdef",
+            &["system:bootstrappers", "system:authenticated"],
+        );
+        for verb in ["create", "get", "list", "watch"] {
+            assert!(
+                rbac.authorize(&resource(&token, verb, group, csrs))
+                    .is_allowed(),
+                "{verb}"
+            );
+        }
+        let subresource = |user, subresource| Attributes {
+            subresource,
+            ..resource(user, "create", group, csrs)
+        };
+        assert!(
+            rbac.authorize(&subresource(&token, "nodeclient"))
+                .is_allowed()
+        );
+        assert!(
+            !rbac
+                .authorize(&subresource(&token, "selfnodeclient"))
+                .is_allowed()
+        );
+        for (verb, group, resource_name) in [
+            ("update", group, csrs),
+            ("delete", group, csrs),
+            ("get", "", "secrets"),
+            ("list", "", "nodes"),
+            ("create", "", "nodes"),
+            ("list", "", "pods"),
+            ("get", "", "configmaps"),
+            ("create", "authorization.k8s.io", "subjectaccessreviews"),
+        ] {
+            let attributes = Attributes {
+                namespace: if resource_name == "nodes" {
+                    ""
+                } else {
+                    "kube-system"
+                },
+                ..resource(&token, verb, group, resource_name)
+            };
+            assert!(
+                !rbac.authorize(&attributes).is_allowed(),
+                "{verb} {resource_name}"
+            );
+        }
+        for approval in ["approval", "status"] {
+            let attributes = Attributes {
+                subresource: approval,
+                ..resource(&token, "update", group, csrs)
+            };
+            assert!(!rbac.authorize(&attributes).is_allowed(), "{approval}");
+        }
+
+        let node = user("system:node:n1", &["system:nodes", "system:authenticated"]);
+        assert!(
+            rbac.authorize(&subresource(&node, "selfnodeclient"))
+                .is_allowed()
+        );
+        assert!(
+            !rbac
+                .authorize(&subresource(&node, "nodeclient"))
                 .is_allowed()
         );
     }

@@ -15,6 +15,7 @@ use super::Request;
 use super::matching::{Criteria, Matched};
 use super::webhook::admission_request;
 use crate::authz::{Attributes, Authorizer};
+use crate::limits;
 use crate::registry::{ResourceInfo, UserInfo};
 
 static NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
@@ -119,7 +120,8 @@ impl Conditions {
         if self.0.is_empty() {
             return Ok(true);
         }
-        let mut budget = Budget::timed(v8s_cel::MATCH_CONDITIONS_BUDGET);
+        let mut budget =
+            Budget::new(v8s_cel::MATCH_CONDITIONS_BUDGET).with_deadline(limits::deadline());
         let activation = inputs.activation(&v8s_cel::Value::from_json(&Value::Null), None, true);
         let mut errors = Vec::new();
         for condition in &self.0 {

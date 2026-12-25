@@ -138,7 +138,7 @@ impl Device {
         .map(|(name, value)| (Key::String(Arc::from(name)), value))
         .collect();
         let activation = Activation::new().bind(DEVICE, Value::map(device));
-        let mut budget = Budget::timed(SELECTOR_COST_LIMIT);
+        let mut budget = Budget::new(SELECTOR_COST_LIMIT);
         match selector.eval(&activation, &mut budget)? {
             Value::Bool(matches) => Ok(matches),
             other => Err(EvalError::new(format!(

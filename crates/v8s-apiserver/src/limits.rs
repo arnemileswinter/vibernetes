@@ -2,11 +2,12 @@
 //! flight, how long one may take, and how much request body is buffered.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http::Method;
 use http::header::{CONTENT_LENGTH, HeaderMap};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::error::Elapsed;
 use tokio::time::timeout;
 use v8s_api::status::Status;
 
@@ -18,6 +19,38 @@ const RETRY_AFTER_SECONDS: i32 = 1;
 
 /// The group whose members are never refused for load, as upstream.
 const EXEMPT_GROUP: &str = "system:masters";
+
+/// The time a request has where no other is configured, and the time work has that
+/// serves no request.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+tokio::task_local! {
+    static DEADLINE: Instant;
+}
+
+/// Runs the work of one request, which has `limit` to produce its response. What the
+/// work does synchronously finds its end by [`deadline`].
+///
+/// # Errors
+/// The work took longer.
+pub async fn within<F: Future>(limit: Duration, work: F) -> Result<F::Output, Elapsed> {
+    timeout(limit, due_in(limit, work)).await
+}
+
+/// Runs the work of one request to its end, with `limit` from now as its [`deadline`].
+pub async fn due_in<F: Future>(limit: Duration, work: F) -> F::Output {
+    DEADLINE.scope(Instant::now() + limit, work).await
+}
+
+/// When the request this task serves has to be answered. Evaluations that cannot be
+/// cancelled, such as expressions, stop by it. Work that serves no request has the
+/// default time of one from now.
+#[must_use]
+pub fn deadline() -> Instant {
+    DEADLINE
+        .try_with(|deadline| *deadline)
+        .unwrap_or_else(|_| Instant::now() + DEFAULT_REQUEST_TIMEOUT)
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -36,7 +69,7 @@ impl Default for Config {
         Self {
             max_requests_inflight: 400,
             max_mutating_requests_inflight: 200,
-            request_timeout: Duration::from_secs(60),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_buffered_body_bytes: 64 * 1024 * 1024,
         }
     }

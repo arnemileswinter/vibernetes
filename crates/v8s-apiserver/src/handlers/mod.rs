@@ -931,7 +931,7 @@ impl Handler for Api {
                     self.local(&parts, body, &info, &user, &connection).await
                 };
                 if is_read(&parts) {
-                    tokio::time::timeout(self.limits.request_timeout(), work)
+                    limits::within(self.limits.request_timeout(), work)
                         .await
                         .unwrap_or_else(|_| Err(Status::timeout(TIMED_OUT, 0)))
                 } else {
@@ -941,6 +941,8 @@ impl Handler for Api {
                     // been answered that it took too long or has gone; from then on it
                     // no longer counts as in flight.
                     let answered = parts.extensions.get::<Answered>().cloned();
+                    // Expressions it evaluates still end by the time a request has.
+                    let work = limits::due_in(self.limits.request_timeout(), work);
                     let mut work = std::pin::pin!(work);
                     tokio::select! {
                         result = &mut work => result,

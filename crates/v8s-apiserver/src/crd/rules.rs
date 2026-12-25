@@ -7,6 +7,7 @@ use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_cel::{Activation, Budget, Env, EvalError, Program, RUNTIME_BUDGET, Type};
 
 use super::validation::{RuleChecker, RuleInfo};
+use crate::limits;
 
 fn env(kind: Type<'_>, old_self: bool) -> Env<'_> {
     let env = Env::new().variable("self", kind);
@@ -337,7 +338,7 @@ impl Rules {
     pub fn check(&self, schema: Schema<'_>, object: &Value, old: Option<&Value>) -> ErrorList {
         let mut errors = ErrorList::new();
         let mut state = Evaluation {
-            budget: Budget::timed(RUNTIME_BUDGET),
+            budget: Budget::new(RUNTIME_BUDGET).with_deadline(limits::deadline()),
             errors: &mut errors,
             stopped: false,
         };

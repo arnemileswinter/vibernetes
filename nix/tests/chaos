@@ -155,7 +155,8 @@ class Cluster:
 
     def join(self, *servers):
         for n in servers:
-            self.start(n, [f"--join=127.0.0.1:{self.ports[1][1]}", f"--join-token-file={self.dir(1) / 'join-token'}"])
+            seed = next(m for m in (1, 2, 3) if m != n and self.running(m))
+            self.start(n, [f"--join=127.0.0.1:{self.ports[seed][1]}", f"--join-token-file={self.dir(seed) / 'join-token'}"])
             self.wait(f"server {n}", lambda: (self.dir(n) / "admin.kubeconfig").exists())
             self.credentials(n)
             self.wait(f"server {n}", lambda: self.ready(n))

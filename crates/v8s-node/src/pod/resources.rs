@@ -91,27 +91,14 @@ pub(crate) fn container_resources(
     let mut resources = linux_resources(Some(cpu_request), cpu_limit, memory_limit);
     resources.oom_score_adj = oom_score_adjust(pod, container, node_memory_capacity_bytes);
     resources.hugepage_limits = hugepage_limits(limits(pod_level), limits(own));
-    // Swap goes by what the container's spec requests; what devices add to it counts
-    // only in whether the pod as a whole may swap.
-    let spec = spec_container.resources.as_ref();
-    let spec_limit = match amount(limits(spec), MEMORY).map_or(0, |q| q.value()) {
-        0 => amount(limits(pod_level), MEMORY).map_or(0, |q| q.value()),
-        own => own,
-    };
-    let spec_request = amount(requests(spec), MEMORY).map_or(spec_limit, |q| q.value());
-    let swap = if pod_may_swap(pod) {
-        crate::swap::limit_bytes(
-            pod,
-            spec_request,
-            spec_limit,
-            node_memory_capacity_bytes,
-            shared_swap_bytes,
-        )
-    } else {
-        0
-    };
+    let swap = swap_max(
+        pod,
+        spec_container,
+        node_memory_capacity_bytes,
+        shared_swap_bytes,
+    );
     for (key, value) in [
-        ("memory.swap.max", swap.to_string()),
+        ("memory.swap.max", swap),
         ("memory.min", "0".to_owned()),
         ("memory.low", "0".to_owned()),
     ] {
@@ -120,19 +107,42 @@ pub(crate) fn container_resources(
     resources
 }
 
-/// A pod that requests memory as a whole swaps only when that request, with what its
-/// devices add and without its overhead, is not also its limit.
-fn pod_may_swap(pod: &Pod) -> bool {
-    let declared = pod
+/// What `memory.swap.max` of the container is to hold. Swap goes by what the
+/// container's own spec requests of memory. In a pod that requests memory as a whole,
+/// the pod decides whether its containers swap: only when its request, with what its
+/// devices add and without its overhead, is not also its limit. A container of such a
+/// pod that names no memory of its own is then held by the pod's cgroup alone.
+fn swap_max(
+    pod: &Pod,
+    container: &Container,
+    node_memory_capacity_bytes: i64,
+    shared_swap_bytes: u64,
+) -> String {
+    let own = container.resources.as_ref();
+    let request = amount(requests(own), MEMORY).map_or(0, |q| q.value());
+    let limit = amount(limits(own), MEMORY).map_or(0, |q| q.value());
+    let pod_requests_memory = pod
         .spec
         .as_ref()
         .and_then(|s| amount(requests(s.resources.as_ref()), MEMORY))
         .is_some_and(|request| !request.is_zero());
-    if !declared {
-        return true;
+    if pod_requests_memory {
+        let whole = pod_requests(pod, false).memory.unwrap_or(0);
+        if whole <= 0 || whole == pod_limits(pod, false).memory.unwrap_or(0) {
+            return "0".to_owned();
+        }
+        if request == 0 && limit == 0 && crate::swap::allowed(pod, shared_swap_bytes) {
+            return "max".to_owned();
+        }
     }
-    let request = pod_requests(pod, false).memory.unwrap_or(0);
-    request > 0 && request != pod_limits(pod, false).memory.unwrap_or(0)
+    crate::swap::limit_bytes(
+        pod,
+        request,
+        limit,
+        node_memory_capacity_bytes,
+        shared_swap_bytes,
+    )
+    .to_string()
 }
 
 /// `(overhead, resources)` of the sandbox.
@@ -887,6 +897,39 @@ mod tests {
 
     fn oom_group() -> HashMap<String, String> {
         unified(&[("memory.oom.group", "1")])
+    }
+
+    #[test]
+    fn a_container_without_memory_of_its_own_swaps_as_its_pod_lets_it() {
+        const GI: i64 = 1 << 30;
+        let pod = |pod_level: serde_json::Value| -> Pod {
+            serde_json::from_value(serde_json::json!({
+                "metadata": {"name": "p", "uid": "swap-pod-level"},
+                "spec": {"resources": pod_level, "containers": [
+                    {"name": "bare"},
+                    {"name": "sized", "resources": {"requests": {"memory": "1Gi"}}},
+                ]},
+                "status": {"qosClass": "Burstable"},
+            }))
+            .unwrap()
+        };
+        let swap = |pod: &Pod, index: usize, shared: u64| {
+            let container = &pod.spec.as_ref().unwrap().containers[index];
+            swap_max(pod, container, 4 * GI, shared)
+        };
+        let burstable = pod(serde_json::json!({"requests": {"memory": "2Gi"}, "limits": {"memory": "3Gi"}}));
+        assert_eq!(swap(&burstable, 0, 4 << 30), "max");
+        assert_eq!(swap(&burstable, 1, 4 << 30), GI.to_string());
+        // A node that shares no swap gives none.
+        assert_eq!(swap(&burstable, 0, 0), "0");
+        // A pod whose request is its limit does not swap, nor do its containers.
+        let fixed = pod(serde_json::json!({"requests": {"memory": "2Gi"}, "limits": {"memory": "2Gi"}}));
+        assert_eq!(swap(&fixed, 0, 4 << 30), "0");
+        assert_eq!(swap(&fixed, 1, 4 << 30), "0");
+        // Without a request of the pod, a container that requests nothing gets nothing.
+        let plain = pod(serde_json::json!({}));
+        assert_eq!(swap(&plain, 0, 4 << 30), "0");
+        assert_eq!(swap(&plain, 1, 4 << 30), GI.to_string());
     }
 
     fn container_unified() -> HashMap<String, String> {

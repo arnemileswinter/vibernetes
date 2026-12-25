@@ -101,6 +101,12 @@ pub(crate) fn shared_bytes(config: &Config, machine_swap_bytes: u64) -> u64 {
     }
 }
 
+/// Whether the containers of the pod may swap at all on a node that shares
+/// `shared_swap_bytes` among its pods: only those of burstable pods that are not critical.
+pub(crate) fn allowed(pod: &Pod, shared_swap_bytes: u64) -> bool {
+    shared_swap_bytes != 0 && !is_critical(pod) && qos_class(pod) == QosClass::Burstable
+}
+
 /// How much swap a container may use: its share of `shared_swap_bytes` by the part of
 /// the node's memory it requests. None for a pod that is not burstable or is critical,
 /// and none for a container that requests no memory or as much as its limit.

@@ -25,6 +25,7 @@ use super::generate::pod_dir;
 use super::host::PodView;
 use super::manager::PodManager;
 use super::probe::ProbeManager;
+use super::runtime_pod::POD_UID_LABEL;
 use super::sync::Syncer;
 use super::worker::Shared;
 use crate::api::{CONFIGMAPS, EVENTS, NODES, PODS, SECRETS};
@@ -1609,6 +1610,79 @@ async fn restarted_agent_removes_pods_deleted_meanwhile() {
         .await;
     assert_eq!(cluster.runtime.containers_named("b").len(), 1);
     assert!(is_ready(&cluster.pod("stays").await.unwrap()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_between_two_workers_is_no_orphan() {
+    let cluster = Cluster::start();
+    let created = cluster
+        .create_pod("web", json!({"containers": [{"name": "a"}, {"name": "b"}]}))
+        .await;
+    cluster.wait_for("web", "ready", is_ready).await;
+    // The pause before the fifth new worker is longer than the runtime goes unlisted.
+    cluster.runtime.panic_next("CreateContainer", 5);
+    cluster.runtime.clear_calls();
+    cluster.runtime.exit_container("a", 1);
+    cluster
+        .wait_for("web", "restarted", |p| restarts(p, "a") == 1 && is_ready(p))
+        .await;
+    assert_eq!(cluster.calls_of("CreateContainer").len(), 6);
+    for method in ["StopContainer", "StopPodSandbox", "RemovePodSandbox"] {
+        assert_eq!(cluster.calls_of(method), Vec::<String>::new());
+    }
+    assert_eq!(restarts(&cluster.pod("web").await.unwrap(), "b"), 0);
+    assert!(cgroup_dir(&cluster, &created).exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pod_that_waits_for_room_is_no_orphan() {
+    let cluster = Cluster::start();
+    let cpu = |amount: &str| json!({"requests": {"cpu": amount}});
+    cluster.runtime.ignore_sigterm("a");
+    cluster
+        .create_pod(
+            "lesser",
+            json!({"terminationGracePeriodSeconds": 60,
+                "containers": [{"name": "a", "resources": cpu("3")}]}),
+        )
+        .await;
+    cluster.wait_for_phase("lesser", "Running").await;
+    let critical = cluster
+        .create_pod(
+            "critical",
+            json!({"priority": 2_000_000_000,
+                "containers": [{"name": "b", "resources": cpu("2")}]}),
+        )
+        .await;
+    // What an agent before this one has left of the pod.
+    let uid = critical.metadata.uid.clone().unwrap();
+    let dir = cluster.config.root_dir.join("pods").join(&uid);
+    std::fs::create_dir_all(&dir).unwrap();
+    let slice = cgroup_dir(&cluster, &critical);
+    std::fs::create_dir_all(&slice).unwrap();
+    let sandbox = v1::PodSandboxConfig {
+        metadata: Some(v1::PodSandboxMetadata {
+            name: "critical".to_owned(),
+            uid: uid.clone(),
+            namespace: "default".to_owned(),
+            attempt: 0,
+        }),
+        labels: [(POD_UID_LABEL.to_owned(), uid)].into(),
+        ..v1::PodSandboxConfig::default()
+    };
+    let sandbox = cluster
+        .runtime
+        .run_pod_sandbox(sandbox, String::new())
+        .await
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    assert_ne!(phase(&cluster.pod("critical").await.unwrap()), "Running");
+    let stopped = cluster.calls_of("StopPodSandbox");
+    assert!(!stopped.iter().any(|call| call.ends_with(&sandbox)));
+    assert!(dir.exists());
+    assert!(slice.exists());
+    cluster.wait_for_phase("critical", "Running").await;
 }
 
 #[tokio::test(start_paused = true)]

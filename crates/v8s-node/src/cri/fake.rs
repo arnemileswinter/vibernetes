@@ -80,6 +80,8 @@ struct State {
     exit_plans: HashMap<String, VecDeque<i32>>,
     ignore_sigterm: Vec<String>,
     failures: HashMap<&'static str, VecDeque<RuntimeError>>,
+    /// How many more calls of a method panic.
+    panics: HashMap<&'static str, u32>,
     calls: Vec<String>,
     subscribers: Vec<mpsc::Sender<Result<v1::ContainerEventResponse>>>,
     runtime_ready: bool,
@@ -113,6 +115,10 @@ impl State {
         } else {
             format!("{method} {detail}")
         });
+        if let Some(left) = self.panics.get_mut(method).filter(|left| **left > 0) {
+            *left -= 1;
+            panic!("{method} brings its caller down");
+        }
         match self.failures.get_mut(method).and_then(VecDeque::pop_front) {
             Some(error) => Err(error),
             None => Ok(()),
@@ -331,6 +337,11 @@ impl FakeRuntime {
             .entry(method)
             .or_default()
             .push_back(error);
+    }
+
+    /// The next `times` calls of `method` panic, and with them the task that makes them.
+    pub fn panic_next(&self, method: &'static str, times: u32) {
+        self.state().panics.insert(method, times);
     }
 
     /// Containers named `name` exit by themselves right after each start, with these codes

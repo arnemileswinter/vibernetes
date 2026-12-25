@@ -7,6 +7,8 @@
 
 mod access;
 mod apimachinery;
+mod certificatesigningrequest;
+mod clustertrustbundle;
 mod configmap;
 mod event;
 mod features;
@@ -28,8 +30,10 @@ mod selfsubjectaccessreview;
 mod selfsubjectreview;
 mod selfsubjectrulesreview;
 mod serviceaccount;
+mod signername;
 mod subjectaccessreview;
 mod tokenreview;
+mod x509;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -372,6 +376,10 @@ pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy
         ("authorization.k8s.io", "subjectaccessreviews") => {
             &subjectaccessreview::SubjectAccessReview { local: false }
         }
+        ("certificates.k8s.io", "certificatesigningrequests") => {
+            &certificatesigningrequest::CertificateSigningRequest
+        }
+        ("certificates.k8s.io", "clustertrustbundles") => &clustertrustbundle::ClusterTrustBundle,
         ("coordination.k8s.io", "leases") => &lease::Lease,
         ("networking.k8s.io", "ingressclasses") => &ingressclass::IngressClass,
         ("networking.k8s.io", "ingresses") => &ingress::Ingress,

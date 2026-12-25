@@ -43,7 +43,6 @@ pub(crate) fn restarted(task: &str) {
 
 /// Counts and reports a task of the kind `task` that ended although it should not
 /// have. `detail` says which one it was and goes to the log only.
-#[expect(dead_code, reason = "no stream reports its end through it yet")]
 pub(crate) fn ended(task: &str, detail: &str) {
     restarted(task);
     tracing::error!(task, detail, "a task of the agent ended");

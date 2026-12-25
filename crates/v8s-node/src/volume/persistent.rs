@@ -21,6 +21,8 @@ use crate::pod::generate::pod_dir;
 
 /// The finalizer that keeps a claim until no pod uses it any more.
 const PROTECTION: &str = "kubernetes.io/pvc-protection";
+/// The group that may use the volume.
+const GROUP: &str = "pv.beta.kubernetes.io/gid";
 
 fn requirement_matches(requirement: &NodeSelectorRequirement, value: Option<&str>) -> bool {
     let values = requirement.values.as_deref().unwrap_or_default();
@@ -226,6 +228,15 @@ impl VolumeManager {
             return Err(VolumeError::UnsupportedSource("unknown"));
         };
         crate::metrics::claim_bound(pod, claim_name, spec);
+        let group = volume
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(GROUP))
+            .and_then(|group| group.parse::<u32>().ok());
+        if let Some(group) = group {
+            volumes.groups.insert(volume_name.to_owned(), group);
+        }
         let block = spec.volume_mode.as_deref() == Some("Block");
         let mounted = |path: PathBuf, relabel: bool| MountedVolume {
             path,

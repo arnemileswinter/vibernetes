@@ -2119,6 +2119,47 @@ async fn image_volumes_are_pulled_and_mounted_by_the_runtime() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn containers_are_in_the_groups_of_their_volumes() {
+    let cluster = Cluster::start();
+    let claim = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
+        "metadata": {"name": "data", "namespace": "default"},
+        "spec": {"volumeName": "data"}, "status": {"phase": "Bound"}});
+    let claim = cluster
+        .create(crate::api::PERSISTENT_VOLUME_CLAIMS, claim)
+        .await;
+    let volume = json!({"apiVersion": "v1", "kind": "PersistentVolume",
+        "metadata": {"name": "data", "annotations": {"pv.beta.kubernetes.io/gid": "777"}},
+        "spec": {"hostPath": {"path": std::env::temp_dir()},
+            "claimRef": {"namespace": "default", "name": "data",
+                "uid": claim.meta.uid.to_string()}}});
+    cluster
+        .api
+        .create(
+            &ResourceScope::all(crate::api::PERSISTENT_VOLUMES),
+            Bytes::from(volume.to_string()),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    cluster
+        .create_pod(
+            "member",
+            json!({"securityContext": {"fsGroup": 7, "supplementalGroups": [8]},
+                "containers": [{"name": "a",
+                    "volumeMounts": [{"name": "data", "mountPath": "/data"}]}],
+                "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]}),
+        )
+        .await;
+    cluster.wait_for("member", "ready", is_ready).await;
+    let container = cluster.runtime.container_config("a").unwrap();
+    let context = container.linux.unwrap().security_context.unwrap();
+    assert_eq!(context.supplemental_groups, [7, 8, 777]);
+    let sandbox = cluster.runtime.sandbox_configs().remove(0);
+    let context = sandbox.linux.unwrap().security_context.unwrap();
+    assert_eq!(context.supplemental_groups, [7, 8, 777]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn mounts_are_read_only_recursively_where_the_runtime_can() {
     let cluster = Cluster::start();
     let spec = |name: &str, mode: &str| {

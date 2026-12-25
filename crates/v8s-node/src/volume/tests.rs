@@ -647,6 +647,42 @@ impl Node {
 }
 
 #[tokio::test]
+async fn volumes_name_the_groups_that_may_use_them() {
+    let node = Node::new();
+    let mut volumes = Vec::new();
+    for (index, group) in ["777", "555", "a", "", "-1", "777", "8"]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("v{index}");
+        node.annotated_claim(
+            &name,
+            json!({"hostPath": {"path": &node.root}}),
+            &json!({"pv.beta.kubernetes.io/gid": group}),
+        )
+        .await;
+        volumes.push(json!({"name": name, "persistentVolumeClaim": {"claimName": name}}));
+    }
+    let mut pod = node.pod(json!(volumes)).await;
+    assert!(node.volumes.extra_groups(&pod).is_empty());
+    node.volumes.set_up(&pod).await.unwrap();
+    assert_eq!(node.volumes.extra_groups(&pod), [8, 555, 777]);
+    pod.spec.as_mut().unwrap().security_context =
+        Some(serde_json::from_value(json!({"supplementalGroups": [555]})).unwrap());
+    assert_eq!(node.volumes.extra_groups(&pod), [8, 777]);
+
+    // They stay while the API server does not tell about the volumes.
+    let target = ResourceRef::cluster(PERSISTENT_VOLUMES, "v6");
+    node.api
+        .delete(&target, &v8s_api::client::DeleteOptions::default())
+        .await
+        .unwrap();
+    let kept = node.volumes.set_up(&pod).await.unwrap();
+    assert!(!kept.notices.is_empty());
+    assert_eq!(node.volumes.extra_groups(&pod), [8, 777]);
+}
+
+#[tokio::test]
 async fn claims_lead_to_the_volumes_they_are_bound_to() {
     let node = Node::new();
     let dir = node.root.join("data");

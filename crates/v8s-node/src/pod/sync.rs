@@ -687,6 +687,7 @@ impl<R: Runtime> Syncer<R> {
             dns: dns.config,
             hostname,
             logs_dir: &self.config.pod_logs_dir,
+            volume_groups: self.volumes.extra_groups(pod),
         })
         .map_err(|e| SyncError(e.to_string()))
     }
@@ -1120,6 +1121,7 @@ impl<R: Runtime> Syncer<R> {
             env,
             restart_count,
             volume_mounts,
+            volume_groups: self.volumes.extra_groups(pod),
             devices,
             cdi_devices,
             annotations: plugged.annotations,

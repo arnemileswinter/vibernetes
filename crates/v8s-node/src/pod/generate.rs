@@ -63,6 +63,8 @@ pub(crate) struct SandboxInputs<'a> {
     pub dns: v1::DnsConfig,
     pub hostname: String,
     pub logs_dir: &'a Path,
+    /// The groups the pod's volumes ask for.
+    pub volume_groups: Vec<i64>,
 }
 
 pub(crate) fn sandbox_config(
@@ -91,6 +93,10 @@ pub(crate) fn sandbox_config(
             host_ip: port.host_ip.clone().unwrap_or_default(),
         })
         .collect();
+    let mut security_context = sandbox_security_context(pod)?;
+    security_context
+        .supplemental_groups
+        .extend(inputs.volume_groups);
     let (overhead, resources) = sandbox_resources(pod);
     // The runtime's systemd driver takes the slice by name and derives its place in the
     // hierarchy from the name itself.
@@ -119,7 +125,7 @@ pub(crate) fn sandbox_config(
             .collect(),
         linux: Some(v1::LinuxPodSandboxConfig {
             cgroup_parent,
-            security_context: Some(sandbox_security_context(pod)?),
+            security_context: Some(security_context),
             sysctls: sandbox_sysctls(pod),
             overhead,
             resources,
@@ -149,6 +155,8 @@ pub(crate) struct ContainerInputs<'a> {
     pub restart_count: u32,
     /// The mounts of the pod's volumes into this container.
     pub volume_mounts: Vec<v1::Mount>,
+    /// The groups the pod's volumes ask for.
+    pub volume_groups: Vec<i64>,
     /// The block volumes of the pod this container uses as devices.
     pub devices: Vec<v1::Device>,
     /// The CDI devices its resource claims and device plugins give this container.
@@ -266,7 +274,7 @@ pub(crate) fn container_config(
             .entry(key.clone())
             .or_insert_with(|| value.clone());
     }
-    let security_context = container_security_context(
+    let mut security_context = container_security_context(
         pod,
         container,
         inputs.image.uid,
@@ -274,6 +282,9 @@ pub(crate) fn container_config(
         inputs.target_id,
         inputs.seccomp_default,
     )?;
+    security_context
+        .supplemental_groups
+        .extend(&inputs.volume_groups);
     Ok(v1::ContainerConfig {
         metadata: Some(v1::ContainerMetadata {
             name: container.name.clone(),

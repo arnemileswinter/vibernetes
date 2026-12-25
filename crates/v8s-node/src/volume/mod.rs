@@ -179,6 +179,8 @@ pub(crate) struct PodVolumes {
     pub refresh_in: Option<Duration>,
     /// What tells how full the volumes are, by volume name.
     metered: BTreeMap<String, Metered>,
+    /// The group a container has to be in to use a volume, by volume name.
+    groups: BTreeMap<String, u32>,
 }
 
 impl PodVolumes {
@@ -198,6 +200,7 @@ impl PodVolumes {
 struct Ready {
     mounted: MountedVolume,
     metered: Option<Metered>,
+    group: Option<u32>,
     /// How often in a row the volume could not be brought up to date.
     failures: u32,
 }
@@ -873,6 +876,9 @@ impl VolumeManager {
                     if let Some(metered) = &ready.metered {
                         volumes.metered.insert(name.clone(), metered.clone());
                     }
+                    if let Some(group) = ready.group {
+                        volumes.groups.insert(name.clone(), group);
+                    }
                     ready.mounted.clone()
                 }
             };
@@ -885,6 +891,7 @@ impl VolumeManager {
                 let ready = Ready {
                     mounted: mounted.clone(),
                     metered: volumes.metered.get(name).cloned(),
+                    group: volumes.groups.get(name).copied(),
                     failures: failures.get(name.as_str()).copied().unwrap_or_default(),
                 };
                 (name.clone(), ready)
@@ -895,6 +902,25 @@ impl VolumeManager {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(uid, ready);
         Ok(volumes)
+    }
+
+    /// The groups the pod's volumes ask for that the pod does not name itself. Its
+    /// containers get them as supplemental groups.
+    pub(crate) fn extra_groups(&self, pod: &Pod) -> Vec<i64> {
+        let ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+        let groups: BTreeSet<i64> = ready
+            .get(pod.metadata.uid.as_deref().unwrap_or_default())
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .filter_map(|ready| ready.group.map(i64::from))
+            .collect();
+        let context = pod.spec.as_ref().and_then(|s| s.security_context.as_ref());
+        let named = context.and_then(|context| context.supplemental_groups.as_deref());
+        let named = named.unwrap_or_default();
+        groups
+            .into_iter()
+            .filter(|group| !named.contains(group))
+            .collect()
     }
 
     async fn set_up_volume(

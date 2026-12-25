@@ -6,6 +6,7 @@
 //! returns a node or the reason there is none; [`preemption::preempt`] finds pods to evict.
 
 mod cache;
+pub mod dra;
 mod events;
 pub mod framework;
 pub mod model;

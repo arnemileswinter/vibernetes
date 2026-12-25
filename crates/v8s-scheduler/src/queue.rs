@@ -38,6 +38,9 @@ pub enum ClusterEvent {
     CapacityChanged,
     /// A volume was detached from a node.
     AttachmentRemoved,
+    /// A ResourceClaim, ResourceSlice, DeviceClass or DeviceTaintRule appeared, changed
+    /// or went away.
+    DevicesChanged,
 }
 
 impl ClusterEvent {
@@ -60,6 +63,7 @@ impl ClusterEvent {
             Self::CsiDriverChanged => &[Plugin::VolumeBinding, Plugin::NodeVolumeLimits],
             Self::CapacityChanged => &[Plugin::VolumeBinding],
             Self::AttachmentRemoved => &[Plugin::NodeVolumeLimits],
+            Self::DevicesChanged => &[Plugin::DynamicResources],
         };
         relevant.iter().any(|plugin| rejected_by.contains(plugin))
     }

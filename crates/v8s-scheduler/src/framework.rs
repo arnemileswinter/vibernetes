@@ -9,9 +9,9 @@ use std::sync::Arc;
 use crate::model::{NodeInfo, Pod, PodInfo, Snapshot};
 use crate::plugins::volume_binding::{PodClaims, PodVolumes};
 use crate::plugins::{
-    Plugin, Rejection, image_locality, inter_pod_affinity, node_affinity, node_name, node_ports,
-    node_resources, node_unschedulable, node_volume_limits, taint_toleration, topology_spread,
-    volume_binding, volume_restrictions, volume_zone,
+    Plugin, Rejection, dynamic_resources, image_locality, inter_pod_affinity, node_affinity,
+    node_name, node_ports, node_resources, node_unschedulable, node_volume_limits,
+    taint_toleration, topology_spread, volume_binding, volume_restrictions, volume_zone,
 };
 
 pub const NO_NODES_AVAILABLE: &str = "no nodes available to schedule pods";
@@ -27,6 +27,8 @@ pub struct Cycle<'a> {
     /// `None` for a pod without claims.
     claims: Option<PodClaims>,
     zones: Vec<volume_zone::Topology>,
+    /// `None` for a pod without resource claims.
+    devices: Option<dynamic_resources::State>,
     affinity: inter_pod_affinity::State,
     spread: topology_spread::State,
 }
@@ -39,12 +41,7 @@ impl<'a> Cycle<'a> {
         let restrictions = volume_restrictions::State::new(&pod.info, snapshot)?;
         let claims = volume_binding::pre_filter(&pod.info, &snapshot.volumes)?;
         let zones = volume_zone::pre_filter(&pod.info, &snapshot.volumes)?;
-        if pod.has_resource_claims {
-            return Err(Rejection::unresolvable(
-                Plugin::DynamicResources,
-                "pod has resource claims and dynamic resource allocation is not available",
-            ));
-        }
+        let devices = dynamic_resources::pre_filter(pod, &snapshot.devices)?;
         Ok(Self {
             pod,
             snapshot,
@@ -52,6 +49,7 @@ impl<'a> Cycle<'a> {
             restrictions,
             claims,
             zones,
+            devices,
             affinity: inter_pod_affinity::State::new(&pod.info, snapshot),
             spread: topology_spread::State::new(pod, snapshot),
         })
@@ -75,7 +73,8 @@ impl<'a> Cycle<'a> {
         taint_toleration::filter(pod, node)?;
         node_affinity::filter(pod, node)?;
         node_ports::filter(pod, node)?;
-        node_resources::filter(pod, node)?;
+        let delegated = self.devices.as_ref().map_or(&[][..], |d| d.delegated());
+        node_resources::filter(pod, node, delegated)?;
         self.restrictions.filter(&pod.info, node)?;
         node_volume_limits::filter(&pod.info, node, &self.snapshot.volumes)?;
         if let Some(claims) = &self.claims {
@@ -83,7 +82,18 @@ impl<'a> Cycle<'a> {
         }
         volume_zone::filter(&self.zones, node)?;
         self.spread.filter(pod, node)?;
-        self.affinity.filter(&pod.info, node, self.snapshot)
+        self.affinity.filter(&pod.info, node, self.snapshot)?;
+        // Last: allocating devices is the costliest check.
+        match &self.devices {
+            Some(devices) => devices.filter(node),
+            None => Ok(()),
+        }
+    }
+
+    /// The pod's resource claims, if it has any.
+    #[must_use]
+    pub fn devices(&self) -> Option<&dynamic_resources::State> {
+        self.devices.as_ref()
     }
 
     /// What placing the pod on `node` binds and provisions; `None` for a pod without
@@ -276,6 +286,7 @@ const WEIGHT_POD_TOPOLOGY_SPREAD: i64 = 2;
 const WEIGHT_INTER_POD_AFFINITY: i64 = 2;
 const WEIGHT_BALANCED_ALLOCATION: i64 = 1;
 const WEIGHT_IMAGE_LOCALITY: i64 = 1;
+const WEIGHT_DYNAMIC_RESOURCES: i64 = 2;
 
 /// The weighted sum of every score for each of the `feasible` nodes.
 #[must_use]
@@ -328,6 +339,12 @@ pub fn scores(cycle: &Cycle<'_>, feasible: &[&NodeInfo]) -> Vec<i64> {
         &per_node(&|node| image_locality::score(pod, node, snapshot)),
         WEIGHT_IMAGE_LOCALITY,
     );
+
+    if let Some(devices) = cycle.devices().filter(|devices| devices.scores()) {
+        let mut raw = per_node(&|node| devices.score(node));
+        crate::plugins::normalize(&mut raw, false);
+        add(&raw, WEIGHT_DYNAMIC_RESOURCES);
+    }
 
     let scoring = &snapshot.volumes.scoring;
     if cycle.claims.is_some() && scoring.shape.is_some() {

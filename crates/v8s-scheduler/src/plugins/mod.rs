@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
+pub mod dynamic_resources;
 pub mod image_locality;
 pub mod inter_pod_affinity;
 pub mod node_affinity;

@@ -475,6 +475,96 @@ impl SpreadConstraint {
     }
 }
 
+/// A ResourceClaim the pod uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceClaimRef {
+    /// The pod's name for the claim.
+    pub name: Box<str>,
+    pub source: ResourceClaimSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceClaimSource {
+    Claim(Box<str>),
+    /// The claim made for the pod from a template.
+    Generated(Box<str>),
+    /// The claim has not been made from its template yet.
+    Missing,
+    /// Neither a claim nor a template is named.
+    Unsupported,
+}
+
+impl ResourceClaimRef {
+    fn new(claim: &view::PodResourceClaim, statuses: &[view::PodResourceClaimStatus]) -> Self {
+        let source = match (
+            &claim.resource_claim_name,
+            &claim.resource_claim_template_name,
+        ) {
+            (Some(name), _) => ResourceClaimSource::Claim(name.as_str().into()),
+            (None, Some(_)) => statuses
+                .iter()
+                .find(|status| status.name == claim.name)
+                .and_then(|status| status.resource_claim_name.as_deref())
+                .map_or(ResourceClaimSource::Missing, |name| {
+                    ResourceClaimSource::Generated(name.into())
+                }),
+            (None, None) => ResourceClaimSource::Unsupported,
+        };
+        Self {
+            name: claim.name.as_str().into(),
+            source,
+        }
+    }
+}
+
+/// The requests of one container for resources that devices may stand in for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerDeviceRequests {
+    pub name: Box<str>,
+    /// An init container that ends before the pod's containers start.
+    pub short_lived: bool,
+    /// Resource, whole units, and the resource's place among the names of all the
+    /// container's requests.
+    pub requests: Vec<(Box<str>, i64, usize)>,
+}
+
+/// Whether devices can stand in for the resource: an extended resource, or the
+/// resource that every device class has.
+#[must_use]
+pub fn is_device_resource(name: &str) -> bool {
+    let native = !name.contains('/') || name.contains("kubernetes.io/");
+    name.starts_with(crate::dra::DEVICE_CLASS_RESOURCE_PREFIX)
+        || (!native && !name.starts_with("requests."))
+}
+
+impl ContainerDeviceRequests {
+    fn of(spec: &view::PodSpec) -> Vec<Self> {
+        let one = |container: &view::Container, init: bool| Self {
+            name: container.name.as_str().into(),
+            short_lived: init && container.restart_policy.as_deref() != Some("Always"),
+            requests: container
+                .resources
+                .requests
+                .iter()
+                .enumerate()
+                .filter(|(_, (name, _))| is_device_resource(name))
+                .filter_map(|(index, (name, quantity))| {
+                    let whole = quantity.milli_value() % 1000 == 0 && quantity.sign() > 0;
+                    whole.then(|| (name.as_str().into(), quantity.value(), index))
+                })
+                .collect(),
+        };
+        let init = spec.init_containers.iter().map(|c| one(c, true));
+        let all: Vec<Self> = init
+            .chain(spec.containers.iter().map(|c| one(c, false)))
+            .collect();
+        if all.iter().all(|container| container.requests.is_empty()) {
+            return Vec::new();
+        }
+        all
+    }
+}
+
 /// A pod that is to be placed: its cost plus everything that constrains where it may go.
 #[derive(Debug, Clone)]
 pub struct Pod {
@@ -496,6 +586,10 @@ pub struct Pod {
     pub images: Vec<Box<str>>,
     pub scheduling_gates: Vec<Box<str>>,
     pub has_resource_claims: bool,
+    pub resource_claims: Vec<ResourceClaimRef>,
+    /// What each init container and container, in that order, asks of resources that
+    /// devices may stand in for; empty when none asks.
+    pub device_requests: Vec<ContainerDeviceRequests>,
     pub scheduled_condition: Option<(Box<str>, Box<str>, Box<str>)>,
 }
 
@@ -613,6 +707,12 @@ impl Pod {
                 .map(|g| g.name.as_str().into())
                 .collect(),
             has_resource_claims: !spec.resource_claims.is_empty(),
+            device_requests: ContainerDeviceRequests::of(spec),
+            resource_claims: spec
+                .resource_claims
+                .iter()
+                .map(|claim| ResourceClaimRef::new(claim, &pod.status.resource_claim_statuses))
+                .collect(),
             scheduled_condition,
         })
     }
@@ -638,6 +738,8 @@ pub struct NodeInfo {
     pub allowed_pods: i64,
     /// Image name to size in bytes, sorted by name.
     pub images: Arc<[(Box<str>, i64)]>,
+    /// The features the node says it has.
+    pub declared_features: Arc<[Box<str>]>,
     pub pods: Vec<Arc<PodInfo>>,
     pub requested: Resources,
     pub non_zero_milli_cpu: i64,
@@ -677,6 +779,7 @@ impl NodeInfo {
                 .get(PODS)
                 .map_or(0, v8s_api::quantity::Quantity::value),
             images: images.into(),
+            declared_features: node.status.declared_features.clone().into(),
             pods: Vec::new(),
             requested: Resources::default(),
             non_zero_milli_cpu: 0,
@@ -743,6 +846,7 @@ pub struct Snapshot {
     /// By node name, the pending pods that preemption has made room for there.
     pub nominated: BTreeMap<Box<str>, Vec<Arc<PodInfo>>>,
     pub volumes: Volumes,
+    pub devices: crate::dra::Resources,
 }
 
 impl Snapshot {

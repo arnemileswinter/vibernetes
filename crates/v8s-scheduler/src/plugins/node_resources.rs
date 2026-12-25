@@ -17,7 +17,11 @@ pub struct Insufficient {
 }
 
 #[must_use]
-pub fn insufficient_resources(request: &Resources, node: &NodeInfo) -> Vec<Insufficient> {
+pub fn insufficient_resources(
+    request: &Resources,
+    node: &NodeInfo,
+    delegated: &[Box<str>],
+) -> Vec<Insufficient> {
     let mut lacking = Vec::new();
     if i64::try_from(node.pods.len()).unwrap_or(i64::MAX) >= node.allowed_pods {
         lacking.push(Insufficient {
@@ -55,6 +59,10 @@ pub fn insufficient_resources(request: &Resources, node: &NodeInfo) -> Vec<Insuf
         node.requested.ephemeral_storage,
     );
     for (name, wanted) in &request.scalar {
+        // Devices stand in for a resource the node does not have itself.
+        if delegated.contains(name) && node.allocatable.scalar(name) <= 0 {
+            continue;
+        }
         check(
             name,
             *wanted,
@@ -65,8 +73,9 @@ pub fn insufficient_resources(request: &Resources, node: &NodeInfo) -> Vec<Insuf
     lacking
 }
 
-pub fn filter(pod: &Pod, node: &NodeInfo) -> Result<(), Rejection> {
-    let lacking = insufficient_resources(&pod.info.requests.requests, node);
+/// `delegated` names the resources that devices can provide where the node has none.
+pub fn filter(pod: &Pod, node: &NodeInfo, delegated: &[Box<str>]) -> Result<(), Rejection> {
+    let lacking = insufficient_resources(&pod.info.requests.requests, node, delegated);
     if lacking.is_empty() {
         return Ok(());
     }

@@ -1,0 +1,328 @@
+//! The scheduler against the in-memory API, for pods with ResourceClaims: what it writes
+//! to the claims and when it binds.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use serde_json::{Value, json};
+use v8s_api::client::fake::FakeClient;
+use v8s_api::client::{Client, DeleteOptions, Patch, WriteOptions};
+use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_scheduler::{Config, run};
+
+const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
+const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
+const CLAIMS: GroupVersionResource =
+    GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceclaims");
+const SLICES: GroupVersionResource =
+    GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceslices");
+const CLASSES: GroupVersionResource =
+    GroupVersionResource::from_static("resource.k8s.io", "v1", "deviceclasses");
+const NS: &str = "default";
+const DRIVER: &str = "gpu.example.com";
+
+struct Cluster {
+    client: Arc<dyn Client>,
+    scheduler: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        self.scheduler.abort();
+    }
+}
+
+impl Cluster {
+    /// Nodes `n1` and `n2`, the class `gpu`, and on `n1` the devices `gpu-0`… with
+    /// these extra fields.
+    async fn start(devices: usize, device: Value) -> Self {
+        let client: Arc<dyn Client> = Arc::new(FakeClient::new());
+        let scheduler = tokio::spawn(run(Arc::clone(&client), Config::default()));
+        let cluster = Self { client, scheduler };
+        for name in ["n1", "n2"] {
+            let node = json!({
+                "apiVersion": "v1", "kind": "Node", "metadata": {"name": name},
+                "status": {"allocatable": {"cpu": "4", "memory": "8Gi", "pods": "10"}},
+            });
+            cluster.create(NODES, None, node).await;
+        }
+        let class = json!({
+            "apiVersion": "resource.k8s.io/v1", "kind": "DeviceClass",
+            "metadata": {"name": "gpu"}, "spec": {},
+        });
+        cluster.create(CLASSES, None, class).await;
+        let devices: Value = (0..devices)
+            .map(|index| {
+                let mut device = device.clone();
+                device["name"] = format!("gpu-{index}").into();
+                device
+            })
+            .collect();
+        let slice = json!({
+            "apiVersion": "resource.k8s.io/v1", "kind": "ResourceSlice",
+            "metadata": {"name": "n1-gpus"},
+            "spec": {
+                "driver": DRIVER, "nodeName": "n1", "devices": devices,
+                "pool": {"name": "n1", "generation": 1, "resourceSliceCount": 1},
+            },
+        });
+        cluster.create(SLICES, None, slice).await;
+        cluster
+    }
+
+    async fn create(&self, resource: GroupVersionResource, namespace: Option<&str>, object: Value) {
+        let scope = match namespace {
+            Some(namespace) => ResourceScope::namespaced(resource, namespace),
+            None => ResourceScope::all(resource),
+        };
+        let body = Bytes::from(object.to_string());
+        let options = WriteOptions::default();
+        self.client.create(&scope, body, &options).await.unwrap();
+    }
+
+    /// A claim for one device of the class and a pod that uses it.
+    async fn pod_with_claim(&self, pod: &str, claim: &str) {
+        let object = json!({
+            "apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaim",
+            "metadata": {"name": claim},
+            "spec": {"devices": {"requests": [
+                {"name": "gpu", "exactly": {"deviceClassName": "gpu"}},
+            ]}},
+        });
+        self.create(CLAIMS, Some(NS), object).await;
+        self.pod(pod, claim).await;
+    }
+
+    async fn pod(&self, pod: &str, claim: &str) {
+        let object = json!({
+            "apiVersion": "v1", "kind": "Pod", "metadata": {"name": pod},
+            "spec": {
+                "containers": [{"name": "c", "image": "img"}],
+                "resourceClaims": [{"name": "gpu", "resourceClaimName": claim}],
+            },
+        });
+        self.create(PODS, Some(NS), object).await;
+    }
+
+    async fn get(&self, resource: GroupVersionResource, name: &str) -> Value {
+        let target = ResourceRef::namespaced(resource, NS, name);
+        serde_json::from_slice(&self.client.get(&target).await.unwrap().bytes).unwrap()
+    }
+
+    async fn patch_claim_status(&self, name: &str, status: Value) {
+        let target = ResourceRef::namespaced(CLAIMS, NS, name).subresource("status");
+        let patch = Patch::merge(json!({"status": status}).to_string());
+        let options = WriteOptions::default();
+        self.client.patch(&target, patch, &options).await.unwrap();
+    }
+
+    /// Waits until `done` says so of the object.
+    async fn eventually(
+        &self,
+        resource: GroupVersionResource,
+        name: &str,
+        done: impl Fn(&Value) -> bool,
+    ) -> Value {
+        for _ in 0..8000 {
+            let object = self.get(resource.clone(), name).await;
+            if done(&object) {
+                return object;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{name} stays {}", self.get(resource, name).await);
+    }
+
+    async fn bound(&self, pod: &str) -> String {
+        let bound = |pod: &Value| pod["spec"]["nodeName"].is_string();
+        let pod = self.eventually(PODS, pod, bound).await;
+        pod["spec"]["nodeName"].as_str().unwrap().to_owned()
+    }
+
+    /// Waits until the pod is reported as not scheduled and returns why.
+    async fn not_scheduled(&self, pod: &str, reason: &str) -> String {
+        let condition = |pod: &Value| {
+            let conditions = pod["status"]["conditions"].as_array()?;
+            let condition = conditions.iter().find(|c| c["type"] == "PodScheduled")?;
+            (condition["reason"] == reason).then(|| condition["message"].clone())
+        };
+        let pod = self
+            .eventually(PODS, pod, |pod| condition(pod).is_some())
+            .await;
+        condition(&pod).unwrap().as_str().unwrap().to_owned()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_is_allocated_and_reserved_before_the_pod_is_bound() {
+    let cluster = Cluster::start(1, json!({})).await;
+    cluster.pod_with_claim("p", "c").await;
+    assert_eq!(cluster.bound("p").await, "n1");
+    let claim = cluster.get(CLAIMS, "c").await;
+    let pod = cluster.get(PODS, "p").await;
+    assert_eq!(
+        claim["metadata"]["finalizers"],
+        json!(["resource.kubernetes.io/delete-protection"])
+    );
+    let allocation = &claim["status"]["allocation"];
+    assert_eq!(
+        allocation["devices"]["results"],
+        json!([{"request": "gpu", "driver": DRIVER, "pool": "n1", "device": "gpu-0"}])
+    );
+    assert_eq!(
+        allocation["nodeSelector"]["nodeSelectorTerms"][0]["matchFields"],
+        json!([{"key": "metadata.name", "operator": "In", "values": ["n1"]}])
+    );
+    assert!(allocation["allocationTimestamp"].is_string());
+    assert_eq!(
+        claim["status"]["reservedFor"],
+        json!([{"resource": "pods", "name": "p", "uid": pod["metadata"]["uid"]}])
+    );
+
+    // A second pod may share the claim, and goes where its devices are.
+    cluster.pod("q", "c").await;
+    assert_eq!(cluster.bound("q").await, "n1");
+    let claim = cluster.get(CLAIMS, "c").await;
+    assert_eq!(claim["status"]["reservedFor"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_goes_to_one_claim_at_a_time() {
+    let cluster = Cluster::start(1, json!({})).await;
+    cluster.pod_with_claim("p", "c").await;
+    assert_eq!(cluster.bound("p").await, "n1");
+    cluster.pod_with_claim("q", "d").await;
+    assert_eq!(
+        cluster.not_scheduled("q", "Unschedulable").await,
+        "0/2 nodes are available: 2 cannot allocate all claims. preemption: 0/2 nodes are \
+         available: 2 Preemption is not helpful for scheduling."
+    );
+    // What the claim's controller does when its pod is gone.
+    let target = ResourceRef::namespaced(PODS, NS, "p");
+    let options = DeleteOptions::default();
+    cluster.client.delete(&target, &options).await.unwrap();
+    let freed = json!({"allocation": null, "reservedFor": null});
+    cluster.patch_claim_status("c", freed).await;
+    assert_eq!(cluster.bound("q").await, "n1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn pods_wait_for_the_binding_conditions_of_their_devices() {
+    let device = json!({
+        "bindingConditions": ["Attached"],
+        "bindingFailureConditions": ["AttachFailed"],
+        "bindsToNode": true,
+    });
+    let cluster = Cluster::start(1, device).await;
+    cluster.pod_with_claim("p", "c").await;
+    let reserved = |claim: &Value| claim["status"]["reservedFor"].is_array();
+    let claim = cluster.eventually(CLAIMS, "c", reserved).await;
+    let result = &claim["status"]["allocation"]["devices"]["results"][0];
+    assert_eq!(result["bindingConditions"], json!(["Attached"]));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(cluster.get(PODS, "p").await["spec"]["nodeName"].is_null());
+
+    let attached = json!({"devices": [{
+        "driver": DRIVER, "pool": "n1", "device": "gpu-0",
+        "conditions": [{"type": "Attached", "status": "True"}],
+    }]});
+    cluster.patch_claim_status("c", attached).await;
+    assert_eq!(cluster.bound("p").await, "n1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_that_fails_to_bind_sends_the_pod_back() {
+    let device = json!({
+        "bindingConditions": ["Attached"],
+        "bindingFailureConditions": ["AttachFailed"],
+    });
+    let cluster = Cluster::start(1, device).await;
+    cluster.pod_with_claim("p", "c").await;
+    let reserved = |claim: &Value| claim["status"]["reservedFor"].is_array();
+    cluster.eventually(CLAIMS, "c", reserved).await;
+    let failed = json!({"devices": [{
+        "driver": DRIVER, "pool": "n1", "device": "gpu-0",
+        "conditions": [{
+            "type": "AttachFailed", "status": "True", "reason": "NoCable", "message": "unplugged",
+        }],
+    }]});
+    cluster.patch_claim_status("c", failed).await;
+    assert_eq!(
+        cluster.not_scheduled("p", "SchedulerError").await,
+        "running PreBind plugin \"DynamicResources\": device binding failed: claim=c, \
+         reason=NoCable, message=\"unplugged\""
+    );
+    // The failed devices are given up, so that the next attempt can take others.
+    let released = |claim: &Value| claim["status"]["allocation"].is_null();
+    cluster.eventually(CLAIMS, "c", released).await;
+    assert!(cluster.get(PODS, "p").await["spec"]["nodeName"].is_null());
+}
+
+#[tokio::test(start_paused = true)]
+async fn devices_that_never_become_ready_time_out() {
+    let cluster = Cluster::start(1, json!({"bindingConditions": ["Attached"]})).await;
+    cluster.pod_with_claim("p", "c").await;
+    assert_eq!(
+        cluster.not_scheduled("p", "SchedulerError").await,
+        "running PreBind plugin \"DynamicResources\": device binding timeout"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn extended_resources_are_served_by_devices() {
+    let cluster = Cluster::start(2, json!({})).await;
+    let class = json!({
+        "apiVersion": "resource.k8s.io/v1", "kind": "DeviceClass",
+        "metadata": {"name": "accelerator"},
+        "spec": {"extendedResourceName": "example.com/gpu"},
+    });
+    cluster.create(CLASSES, None, class).await;
+    let pod = json!({
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"},
+        "spec": {"containers": [{
+            "name": "c", "image": "img",
+            "resources": {"requests": {"example.com/gpu": "2"}},
+        }]},
+    });
+    cluster.create(PODS, Some(NS), pod).await;
+    assert_eq!(cluster.bound("p").await, "n1");
+    let pod = cluster.get(PODS, "p").await;
+    let status = &pod["status"]["extendedResourceClaimStatus"];
+    assert_eq!(
+        status["requestMappings"],
+        json!([{
+            "containerName": "c", "resourceName": "example.com/gpu",
+            "requestName": "container-0-request-0",
+        }])
+    );
+    let name = status["resourceClaimName"].as_str().unwrap();
+    assert!(name.starts_with("p-extended-resources-"), "{name}");
+    let claim = cluster.get(CLAIMS, name).await;
+    let metadata = &claim["metadata"];
+    assert_eq!(
+        metadata["annotations"]["resource.kubernetes.io/extended-resource-claim"],
+        "true"
+    );
+    assert_eq!(
+        metadata["ownerReferences"][0]["uid"],
+        pod["metadata"]["uid"]
+    );
+    assert_eq!(
+        claim["spec"]["devices"]["requests"],
+        json!([{"name": "container-0-request-0", "exactly": {
+            "deviceClassName": "accelerator", "allocationMode": "ExactCount", "count": 2,
+        }}])
+    );
+    let devices: Vec<_> = claim["status"]["allocation"]["devices"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|result| result["device"].as_str().unwrap())
+        .collect();
+    assert_eq!(devices, ["gpu-0", "gpu-1"]);
+    assert_eq!(
+        claim["status"]["reservedFor"][0]["uid"],
+        pod["metadata"]["uid"]
+    );
+}

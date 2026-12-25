@@ -24,9 +24,12 @@ use v8s_api::selector::labels::{LabelSelector, LabelSelectorRequirement, Selecto
 use v8s_api::status::Status;
 
 use crate::cache::Cache;
+use crate::dra;
 use crate::events::{EventType, Recorder, wall_clock};
 use crate::framework::{Cycle, Decision, FitError, NoFit, Rng, place};
 use crate::model::{DEFAULT_SCHEDULER_NAME, NodeInfo, Pod, selector_or_nothing};
+use crate::plugins::Plugin;
+use crate::plugins::dynamic_resources::{ExtendedClaim, Placement, Reservation};
 use crate::plugins::volume_binding::{self, PodVolumes, Progress, Scoring};
 use crate::preemption::{Candidate, DisruptionBudget, Outcome, preempt};
 use crate::queue::{ClusterEvent, Queue};
@@ -66,6 +69,28 @@ const STORAGE: [(Resource, GroupVersionResource); 7] = [
         GroupVersionResource::from_static("storage.k8s.io", "v1", "volumeattachments"),
     ),
 ];
+const CLAIMS: GroupVersionResource =
+    GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceclaims");
+/// The device resources placement depends on.
+const DEVICES: [(dra::Resource, GroupVersionResource); 4] = [
+    (dra::Resource::Claim, CLAIMS),
+    (
+        dra::Resource::Slice,
+        GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceslices"),
+    ),
+    (
+        dra::Resource::Class,
+        GroupVersionResource::from_static("resource.k8s.io", "v1", "deviceclasses"),
+    ),
+    (
+        dra::Resource::TaintRule,
+        GroupVersionResource::from_static("resource.k8s.io", "v1", "devicetaintrules"),
+    ),
+];
+/// Keeps a claim from going away while its devices are allocated.
+const CLAIM_FINALIZER: &str = "resource.kubernetes.io/delete-protection";
+/// Attempts at a claim write that loses against concurrent writers.
+const CLAIM_ATTEMPTS: usize = 5;
 const NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
 const SERVICES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "services");
 const REPLICATION_CONTROLLERS: GroupVersionResource =
@@ -92,6 +117,8 @@ pub struct Config {
     /// How long a placed pod may wait for its volumes to be bound before it is placed anew.
     pub bind_timeout: Duration,
     pub volume_scoring: Scoring,
+    /// How long allocated devices may take to meet their binding conditions.
+    pub device_binding_timeout: Duration,
 }
 
 impl Default for Config {
@@ -101,6 +128,7 @@ impl Default for Config {
             instance: DEFAULT_SCHEDULER_NAME.to_owned(),
             bind_timeout: Duration::from_secs(600),
             volume_scoring: Scoring::default(),
+            device_binding_timeout: Duration::from_secs(600),
         }
     }
 }
@@ -148,13 +176,41 @@ pub async fn run(client: Arc<dyn Client>, config: Config) {
             reflector(s6),
         );
     };
+    let device_stores: [Store<ObjectKey>; 4] = std::array::from_fn(|_| Store::default());
+    let [(d0, r0), (d1, r1), (d2, r2), (d3, r3)] =
+        std::array::from_fn(|_| mpsc::channel(CHANGE_BUFFER));
+    let device_rx = [r0, r1, r2, r3]
+        .into_iter()
+        .zip(&DEVICES)
+        .map(|(rx, (resource, _))| (*resource, rx))
+        .collect();
+    let reflect_devices = async {
+        let reflector = |index: usize, sender| {
+            reflect(
+                source(DEVICES[index].1.clone()),
+                &device_stores[index],
+                sender,
+            )
+        };
+        tokio::join!(
+            reflector(0, d0),
+            reflector(1, d1),
+            reflector(2, d2),
+            reflector(3, d3),
+        );
+    };
     let mut scheduler = Scheduler {
         client: Arc::clone(&client),
         pods: &pods,
         nodes: &nodes,
         storage: &storage,
+        device_stores: &device_stores,
         cache: Cache::default(),
         volumes: Volumes::new(config.volume_scoring),
+        devices: dra::Resources::new(config.device_binding_timeout),
+        reserved: BTreeMap::new(),
+        binding: BTreeMap::new(),
+        device_binding_timeout: config.device_binding_timeout,
         waiting: BTreeMap::new(),
         bind_timeout: config.bind_timeout,
         queue: Queue::default(),
@@ -165,15 +221,15 @@ pub async fn run(client: Arc<dyn Client>, config: Config) {
         () = reflect(source(PODS), &pods, pod_tx) => {}
         () = reflect(source(NODES), &nodes, node_tx) => {}
         () = reflect_storage => {}
-        () = scheduler.run(pod_rx, node_rx, storage_rx) => {}
+        () = reflect_devices => {}
+        () = scheduler.run(pod_rx, node_rx, storage_rx, device_rx) => {}
     }
 }
 
-type StorageChanges = Vec<(Resource, mpsc::Receiver<Change<ObjectKey>>)>;
+type Changes<R> = Vec<(R, mpsc::Receiver<Change<ObjectKey>>)>;
+type StorageChanges = Changes<Resource>;
 
-async fn next_storage_change(
-    changes: &mut StorageChanges,
-) -> Option<(Resource, Change<ObjectKey>)> {
+async fn next_storage_change<R: Copy>(changes: &mut Changes<R>) -> Option<(R, Change<ObjectKey>)> {
     poll_fn(|cx| {
         let mut open = false;
         for (resource, receiver) in changes.iter_mut() {
@@ -197,6 +253,27 @@ struct Waiting {
     pod: Pod,
     node: Box<str>,
     volumes: PodVolumes,
+    deadline: Instant,
+}
+
+/// What a pod between its placement and its binding holds of one claim.
+struct ReservedClaim {
+    namespace: Box<str>,
+    name: Box<str>,
+    uid: Box<str>,
+    /// The devices this placement allocates; `None` for a claim that had its devices.
+    allocation: Option<dra::api::AllocationResult>,
+    /// The claim says that the pod uses it.
+    written: bool,
+    /// For the claim this placement makes for the pod's extended resources, which has
+    /// no name until it is made.
+    extended: Option<ExtendedClaim>,
+}
+
+/// A pod placed on a node whose devices have yet to meet their binding conditions.
+struct Binding {
+    pod: Pod,
+    node: Box<str>,
     deadline: Instant,
 }
 
@@ -312,8 +389,16 @@ struct Scheduler<'a> {
     pods: &'a Store<ObjectKey>,
     nodes: &'a Store<ObjectKey>,
     storage: &'a [Store<ObjectKey>],
+    device_stores: &'a [Store<ObjectKey>],
     cache: Cache,
     volumes: Volumes,
+    devices: dra::Resources,
+    /// By pod UID, for pods with claims between placement and binding: each holds a
+    /// place in the cache.
+    reserved: BTreeMap<Box<str>, Vec<ReservedClaim>>,
+    /// By pod UID; a subset of `reserved`.
+    binding: BTreeMap<Box<str>, Binding>,
+    device_binding_timeout: Duration,
     /// By pod UID. Each holds a place in the cache, so there are no more than pending pods.
     waiting: BTreeMap<Box<str>, Waiting>,
     bind_timeout: Duration,
@@ -328,6 +413,7 @@ impl Scheduler<'_> {
         mut pods: mpsc::Receiver<Change<ObjectKey>>,
         mut nodes: mpsc::Receiver<Change<ObjectKey>>,
         mut storage: StorageChanges,
+        mut devices: Changes<dra::Resource>,
     ) {
         loop {
             // Decide on the freshest state there is: nodes before the pods on them.
@@ -342,11 +428,24 @@ impl Scheduler<'_> {
                     self.on_storage(*resource, &change);
                 }
             }
+            for (resource, changes) in &mut devices {
+                while let Ok(change) = changes.try_recv() {
+                    self.on_device(*resource, &change);
+                }
+            }
+            // Clusters without the device API go on without it; only pods with claims wait.
+            let devices_synced = self.device_stores.iter().all(Store::has_synced);
+            if devices_synced != self.devices.synced {
+                self.devices.synced = devices_synced;
+                self.queue
+                    .cluster_changed(ClusterEvent::DevicesChanged, Instant::now());
+            }
             let synced = self.pods.has_synced()
                 && self.nodes.has_synced()
                 && self.storage.iter().all(Store::has_synced);
             if synced {
                 self.check_waiting().await;
+                self.check_binding().await;
             }
             if synced && let Some((uid, key)) = self.queue.pop(Instant::now()) {
                 if let Err(error) = self.attempt(&uid, &key).await {
@@ -356,7 +455,10 @@ impl Scheduler<'_> {
                 continue;
             }
             let wake = async {
-                let timeout = self.waiting.values().map(|w| w.deadline).min();
+                let volumes = self.waiting.values().map(|w| w.deadline);
+                let timeout = volumes
+                    .chain(self.binding.values().map(|b| b.deadline))
+                    .min();
                 let next = match (self.queue.next_wake(), timeout) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -370,6 +472,7 @@ impl Scheduler<'_> {
                 let waits = self
                     .storage
                     .iter()
+                    .chain(self.device_stores)
                     .filter(|store| !store.has_synced())
                     .map(Store::wait_synced);
                 match waits.into_iter().next() {
@@ -382,6 +485,9 @@ impl Scheduler<'_> {
                 Some(change) = pods.recv() => self.on_pod(change),
                 Some((resource, change)) = next_storage_change(&mut storage) => {
                     self.on_storage(resource, &change);
+                }
+                Some((resource, change)) = next_storage_change(&mut devices) => {
+                    self.on_device(resource, &change);
                 }
                 () = self.pods.wait_synced(), if !self.pods.has_synced() => {}
                 () = self.nodes.wait_synced(), if !self.nodes.has_synced() => {}
@@ -417,6 +523,19 @@ impl Scheduler<'_> {
         }
     }
 
+    fn on_device(&mut self, resource: dra::Resource, change: &Change<ObjectKey>) {
+        match change {
+            Change::Added { new, .. } | Change::Updated { new, .. } => {
+                if let Err(error) = self.devices.set(resource, new) {
+                    tracing::warn!(object = %ObjectKey::of(new), %error, "ignoring object");
+                }
+            }
+            Change::Deleted { old, .. } => self.devices.remove(resource, &old.meta),
+        }
+        self.queue
+            .cluster_changed(ClusterEvent::DevicesChanged, Instant::now());
+    }
+
     fn on_node(&mut self, change: Change<ObjectKey>) {
         let now = Instant::now();
         match change {
@@ -434,6 +553,7 @@ impl Scheduler<'_> {
                         || known.unschedulable != node.unschedulable
                         || known.allocatable != node.allocatable
                         || known.allowed_pods != node.allowed_pods
+                        || known.declared_features != node.declared_features
                 });
                 self.cache.set_node(node);
                 if changed {
@@ -470,6 +590,9 @@ impl Scheduler<'_> {
         if let Some(waiting) = self.waiting.remove(uid) {
             self.revert(&waiting.volumes);
         }
+        // The claims' own controller takes a pod that is gone out of their consumers.
+        self.binding.remove(uid);
+        self.forget_claims(uid);
         let held_room = self.cache.remove_pod(uid).is_some() | self.cache.clear_nomination(uid);
         if held_room {
             self.queue
@@ -519,7 +642,12 @@ impl Scheduler<'_> {
                 self.cache.clear_nomination(uid);
             }
             let known = self.queue.contains(uid);
-            if !known || old.is_none_or(|old| spec_or_labels_differ(old, new)) {
+            // The claims made from a pod's templates are named in its status.
+            let claims_named = pod.has_resource_claims
+                && old.is_some_and(|old| {
+                    Pod::decode(old).is_ok_and(|old| old.resource_claims != pod.resource_claims)
+                });
+            if !known || claims_named || old.is_none_or(|old| spec_or_labels_differ(old, new)) {
                 self.queue.upsert(
                     uid,
                     ObjectKey::of(new),
@@ -645,6 +773,12 @@ impl Scheduler<'_> {
         }
         let mut snapshot = self.cache.snapshot();
         snapshot.volumes = self.volumes.clone();
+        let uses_devices = pod.has_resource_claims || !pod.device_requests.is_empty();
+        if uses_devices {
+            self.devices.now = wall_clock().unix();
+            self.devices.seed = self.rng.next_u64();
+            snapshot.devices = self.devices.clone();
+        }
         let selects_namespaces = pod
             .info
             .affinity
@@ -655,17 +789,26 @@ impl Scheduler<'_> {
         }
         match place(&pod, &snapshot, &mut self.rng) {
             Decision::Node(node) => {
-                let volumes = if volume_binding::all_bound(&pod.info, &snapshot.volumes) {
+                let all_bound = volume_binding::all_bound(&pod.info, &snapshot.volumes);
+                let cycle = if all_bound && !uses_devices {
                     None
                 } else {
-                    Cycle::new(&pod, &snapshot)
-                        .ok()
-                        .and_then(|cycle| cycle.pod_volumes(node))
+                    Cycle::new(&pod, &snapshot).ok()
                 };
+                let volumes = cycle
+                    .as_ref()
+                    .filter(|_| !all_bound)
+                    .and_then(|cycle| cycle.pod_volumes(node));
+                let placement = cycle
+                    .as_ref()
+                    .and_then(|cycle| cycle.devices())
+                    .and_then(|devices| devices.reserve(node).ok());
+                drop(cycle);
                 let node = node.name().to_owned();
+                self.reserve_claims(&pod, placement.unwrap_or_default());
                 match volumes {
                     Some(volumes) => self.bind_volumes(pod, &node, volumes).await,
-                    None => self.bind(&pod, &node).await,
+                    None => self.bind_devices(&pod, &node).await,
                 }
                 Ok(())
             }
@@ -682,6 +825,45 @@ impl Scheduler<'_> {
                     };
                     let outcome = preempt(&pod, &snapshot, cycle.as_ref(), &error, &budgets);
                     error.post_filter = outcome.message();
+                    let stuck =
+                        cycle
+                            .as_ref()
+                            .and_then(|cycle| cycle.devices())
+                            .and_then(|devices| {
+                                let by_devices = |node: &&Arc<NodeInfo>| {
+                                    let rejection = error.rejections.get(node.name());
+                                    rejection
+                                        .or(error.absent.as_ref())
+                                        .is_some_and(|r| r.plugin == Plugin::DynamicResources)
+                                };
+                                let nodes = snapshot.nodes.iter().filter(by_devices);
+                                devices.to_deallocate(nodes.map(|node| &**node), uid)
+                            });
+                    let stale = cycle.as_ref().and_then(|cycle| cycle.devices());
+                    let stale = stale.and_then(|devices| devices.stale_extended()).cloned();
+                    if let Some(claim) = stuck.cloned() {
+                        match self.deallocate(&claim).await {
+                            Ok(()) => error
+                                .post_filter
+                                .insert_str(0, "deallocation of ResourceClaim completed, "),
+                            Err(status) => {
+                                tracing::warn!(claim = %claim.meta.name, %status, "deallocating");
+                            }
+                        }
+                    } else if let Some(claim) = stale {
+                        let meta = &claim.meta;
+                        match self
+                            .delete_claim(&meta.namespace, &meta.name, &meta.uid)
+                            .await
+                        {
+                            Ok(()) => error
+                                .post_filter
+                                .insert_str(0, "deletion of ResourceClaim completed, "),
+                            Err(status) => {
+                                tracing::warn!(claim = %meta.name, %status, "deleting");
+                            }
+                        }
+                    }
                     match outcome {
                         Outcome::NotEligible(_) => {}
                         Outcome::NoCandidate(_) => nomination = Nomination::Clear,
@@ -780,6 +962,7 @@ impl Scheduler<'_> {
 
     async fn volumes_failed(&mut self, pod: &Pod, reason: &str) {
         let uid = &*pod.meta().uid;
+        self.unreserve_claims(pod.meta()).await;
         self.cache.remove_pod(uid);
         self.queue
             .cluster_changed(ClusterEvent::AssignedPodRemoved, Instant::now());
@@ -824,9 +1007,511 @@ impl Scheduler<'_> {
                     self.volumes_failed(&waiting.pod, &format!("binding volumes: {reason}"))
                         .await;
                 }
-                _ => self.bind(&waiting.pod, &waiting.node).await,
+                _ => self.bind_devices(&waiting.pod, &waiting.node).await,
             }
         }
+    }
+
+    /// Counts the devices the placement allocates as taken.
+    fn reserve_claims(&mut self, pod: &Pod, placement: Placement) {
+        let meta = pod.meta();
+        let mut claims: Vec<ReservedClaim> = placement
+            .claims
+            .into_iter()
+            .map(|Reservation { claim, allocation }| ReservedClaim {
+                namespace: claim.meta.namespace.clone(),
+                name: claim.meta.name.clone(),
+                uid: claim.meta.uid.clone(),
+                allocation,
+                written: false,
+                extended: None,
+            })
+            .collect();
+        if let Some(extended) = placement.extended {
+            claims.push(ReservedClaim {
+                namespace: meta.namespace.clone(),
+                name: Box::default(),
+                // Stands in for the claim's UID until the claim is made.
+                uid: format!("extended-resources/{}", meta.uid).into(),
+                allocation: Some(extended.allocation.clone()),
+                written: false,
+                extended: Some(extended),
+            });
+        }
+        if claims.is_empty() {
+            return;
+        }
+        for claim in &claims {
+            if let Some(allocation) = &claim.allocation {
+                self.devices.assume(&claim.uid, allocation.clone());
+            }
+        }
+        self.reserved.insert(meta.uid.clone(), claims);
+    }
+
+    /// Makes the claim for the pod's extended resources.
+    async fn create_extended(
+        &mut self,
+        pod: &ObjectMeta,
+        claim: &mut ReservedClaim,
+    ) -> Result<(), String> {
+        let Some(extended) = &claim.extended else {
+            return Ok(());
+        };
+        let requests: Vec<Value> = extended
+            .requests
+            .iter()
+            .map(|request| {
+                json!({"name": request.name, "exactly": {
+                    "deviceClassName": &*request.class,
+                    "allocationMode": "ExactCount",
+                    "count": request.count,
+                }})
+            })
+            .collect();
+        let body = json!({
+            "apiVersion": "resource.k8s.io/v1",
+            "kind": "ResourceClaim",
+            "metadata": {
+                "namespace": &*pod.namespace,
+                "generateName": format!("{}-extended-resources-", pod.name),
+                "ownerReferences": [{
+                    "apiVersion": "v1", "kind": "Pod", "name": &*pod.name, "uid": &*pod.uid,
+                    "controller": true,
+                }],
+                "annotations": {"resource.kubernetes.io/extended-resource-claim": "true"},
+                "finalizers": [CLAIM_FINALIZER],
+            },
+            "spec": {"devices": {"requests": requests}},
+        });
+        let scope = ResourceScope::namespaced(CLAIMS, &*pod.namespace);
+        let created = self
+            .client
+            .create(
+                &scope,
+                Bytes::from(body.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .map_err(|status| format!("create claim for extended resources: {status}"))?;
+        self.devices.forget(&claim.uid);
+        if let Some(allocation) = &claim.allocation {
+            self.devices.assume(&created.meta.uid, allocation.clone());
+        }
+        if let Err(error) = self.devices.set(dra::Resource::Claim, &created) {
+            tracing::warn!(claim = %created.meta.name, %error, "reading a created claim");
+        }
+        claim.name = created.meta.name.clone();
+        claim.uid = created.meta.uid.clone();
+        Ok(())
+    }
+
+    /// Tells the pod which claim serves its extended resources.
+    async fn write_extended_status(
+        &self,
+        pod: &ObjectMeta,
+        claim: &ReservedClaim,
+    ) -> Result<(), String> {
+        let Some(extended) = &claim.extended else {
+            return Ok(());
+        };
+        let mappings: Vec<Value> = extended
+            .mappings
+            .iter()
+            .map(|mapping| {
+                json!({
+                    "containerName": &*mapping.container,
+                    "resourceName": &*mapping.resource,
+                    "requestName": mapping.request,
+                })
+            })
+            .collect();
+        let patch = json!({"status": {"extendedResourceClaimStatus": {
+            "resourceClaimName": &*claim.name,
+            "requestMappings": mappings,
+        }}});
+        let target =
+            ResourceRef::namespaced(PODS, &*pod.namespace, &*pod.name).subresource("status");
+        self.client
+            .patch(
+                &target,
+                Patch::merge(patch.to_string()),
+                &WriteOptions::default(),
+            )
+            .await
+            .map(drop)
+            .map_err(|status| format!("update pod extended resource claim status: {status}"))
+    }
+
+    /// Deletes a claim made for extended resources, whatever it has allocated.
+    async fn delete_claim(&mut self, namespace: &str, name: &str, uid: &str) -> Result<(), Status> {
+        let target = ResourceRef::namespaced(CLAIMS, namespace, name);
+        for _ in 0..CLAIM_ATTEMPTS {
+            let current = match self.client.get(&target).await {
+                Ok(current) if &*current.meta.uid == uid => current,
+                Ok(_) => return Ok(()),
+                Err(status) if status.is_not_found() => return Ok(()),
+                Err(status) => return Err(status),
+            };
+            let finalizers = &current.meta.finalizers;
+            if !finalizers.iter().any(|f| &**f == CLAIM_FINALIZER) {
+                break;
+            }
+            let others: Vec<&str> = finalizers
+                .iter()
+                .map(|f| &**f)
+                .filter(|f| *f != CLAIM_FINALIZER)
+                .collect();
+            let patch = json!({"metadata": {
+                "resourceVersion": &*current.meta.resource_version,
+                "finalizers": others,
+            }});
+            match self.patch_claim(&target, "", &patch).await {
+                Ok(_) => break,
+                Err(status) if status.is_conflict() => {}
+                Err(status) if status.is_not_found() => return Ok(()),
+                Err(status) => return Err(status),
+            }
+        }
+        let options = DeleteOptions {
+            preconditions: Preconditions {
+                uid: Some(uid.to_owned()),
+                resource_version: None,
+            },
+            ..DeleteOptions::default()
+        };
+        match self.client.delete(&target, &options).await {
+            Err(status) if !status.is_not_found() => Err(status),
+            _ => Ok(()),
+        }
+    }
+
+    // Gives up what the pod holds of its claims, as far as this scheduler remembers it.
+    fn forget_claims(&mut self, pod_uid: &str) -> Vec<ReservedClaim> {
+        let claims = self.reserved.remove(pod_uid).unwrap_or_default();
+        for claim in claims.iter().filter(|claim| claim.allocation.is_some()) {
+            self.devices.forget(&claim.uid);
+        }
+        claims
+    }
+
+    /// Takes the pod out of the consumers of the claims it was written into. The
+    /// devices stay allocated; the claims' controller frees those nobody uses.
+    async fn unreserve_claims(&mut self, pod: &ObjectMeta) {
+        self.binding.remove(&pod.uid);
+        for claim in self.forget_claims(&pod.uid) {
+            let outcome = if claim.extended.is_some() && !claim.name.is_empty() {
+                self.delete_claim(&claim.namespace, &claim.name, &claim.uid)
+                    .await
+            } else if claim.written {
+                self.remove_consumer(&claim, &pod.uid).await
+            } else {
+                Ok(())
+            };
+            if let Err(status) = outcome {
+                tracing::warn!(claim = %claim.name, %status, "taking the pod out of a claim");
+            }
+        }
+    }
+
+    async fn remove_consumer(
+        &mut self,
+        claim: &ReservedClaim,
+        pod_uid: &str,
+    ) -> Result<(), Status> {
+        let target = ResourceRef::namespaced(CLAIMS, &*claim.namespace, &*claim.name);
+        for _ in 0..CLAIM_ATTEMPTS {
+            let current = match self.client.get(&target).await {
+                Ok(current) if current.meta.uid == claim.uid => current,
+                Ok(_) => return Ok(()),
+                Err(status) if status.is_not_found() => return Ok(()),
+                Err(status) => return Err(status),
+            };
+            let Ok(known) = dra::Claim::decode(&current) else {
+                return Ok(());
+            };
+            if !known.is_reserved_for(pod_uid) {
+                return Ok(());
+            }
+            let others: Vec<_> = known
+                .status
+                .reserved_for
+                .iter()
+                .filter(|consumer| consumer.uid != pod_uid)
+                .collect();
+            let patch = json!({
+                "metadata": {"resourceVersion": &*current.meta.resource_version},
+                "status": {"reservedFor": others},
+            });
+            match self.patch_claim(&target, "status", &patch).await {
+                Err(status) if status.is_conflict() => {}
+                Err(status) if status.is_not_found() => return Ok(()),
+                other => return other.map(drop),
+            }
+        }
+        Ok(())
+    }
+
+    // Writes to a claim and takes in what the API answers.
+    async fn patch_claim(
+        &mut self,
+        target: &ResourceRef,
+        subresource: &'static str,
+        patch: &Value,
+    ) -> Result<Object, Status> {
+        let target = if subresource.is_empty() {
+            target.clone()
+        } else {
+            target.clone().subresource(subresource)
+        };
+        let written = self
+            .client
+            .patch(
+                &target,
+                Patch::merge(patch.to_string()),
+                &WriteOptions::default(),
+            )
+            .await?;
+        if let Err(error) = self.devices.set(dra::Resource::Claim, &written) {
+            tracing::warn!(claim = %written.meta.name, %error, "reading a written claim");
+        }
+        Ok(written)
+    }
+
+    /// Gives up the claim's devices, for a pod that they keep from being placed.
+    async fn deallocate(&mut self, claim: &dra::Claim) -> Result<(), Status> {
+        let meta = &claim.meta;
+        let target = ResourceRef::namespaced(CLAIMS, &*meta.namespace, &*meta.name);
+        let patch = json!({
+            "metadata": {"uid": &*meta.uid, "resourceVersion": &*meta.resource_version},
+            "status": {"allocation": null, "reservedFor": null, "devices": null},
+        });
+        self.patch_claim(&target, "status", &patch).await.map(drop)
+    }
+
+    /// Writes the allocation of one claim and the pod as its consumer.
+    async fn write_claim(&mut self, pod: &ObjectMeta, claim: &ReservedClaim) -> Result<(), String> {
+        let name = format!("{}/{}", claim.namespace, claim.name);
+        let target = ResourceRef::namespaced(CLAIMS, &*claim.namespace, &*claim.name);
+        let mut current = self
+            .devices
+            .claim(&claim.namespace, &claim.name)
+            .filter(|known| known.meta.uid == claim.uid)
+            .map(|known| dra::Claim::clone(known));
+        let mut failure = String::new();
+        for _ in 0..CLAIM_ATTEMPTS {
+            let known = match current.take() {
+                Some(known) => known,
+                None => {
+                    let fresh = self.client.get(&target).await.map_err(|status| {
+                        format!("get updated claim {name} after conflict: {status}")
+                    })?;
+                    dra::Claim::decode(&fresh).map_err(|error| format!("claim {name}: {error}"))?
+                }
+            };
+            if known.meta.is_deleting() || known.meta.uid != claim.uid {
+                return Err(format!("claim {name} got deleted in the meantime"));
+            }
+            let mut meta = Arc::clone(&known.meta);
+            if claim.allocation.is_some() {
+                if known.status.allocation.is_some() {
+                    return Err(format!(
+                        "claim {name} got allocated elsewhere in the meantime"
+                    ));
+                }
+                if !meta.finalizers.iter().any(|f| &**f == CLAIM_FINALIZER) {
+                    let mut finalizers: Vec<&str> = meta.finalizers.iter().map(|f| &**f).collect();
+                    finalizers.push(CLAIM_FINALIZER);
+                    let patch = json!({"metadata": {
+                        "resourceVersion": &*meta.resource_version,
+                        "finalizers": finalizers,
+                    }});
+                    match self.patch_claim(&target, "", &patch).await {
+                        Ok(written) => meta = written.meta,
+                        Err(status) if status.is_conflict() => {
+                            failure = format!("add finalizer to claim {name}: {status}");
+                            continue;
+                        }
+                        Err(status) => {
+                            return Err(format!("add finalizer to claim {name}: {status}"));
+                        }
+                    }
+                }
+            } else if known.status.allocation.is_none() {
+                return Err(format!(
+                    "claim {name} got deallocated elsewhere in the meantime"
+                ));
+            }
+            let now = wall_clock().time();
+            let mut status = Map::new();
+            match &claim.allocation {
+                Some(allocation) => {
+                    let mut allocation = allocation.clone();
+                    allocation.allocation_timestamp.get_or_insert(now);
+                    status.insert("allocation".to_owned(), json!(allocation));
+                }
+                None => {
+                    let stamped = known
+                        .status
+                        .allocation
+                        .as_ref()
+                        .is_some_and(|a| a.allocation_timestamp.is_some());
+                    if !stamped {
+                        status.insert("allocation".to_owned(), json!({"allocationTimestamp": now}));
+                    }
+                }
+            }
+            if !known.is_reserved_for(&pod.uid) {
+                let mut consumers = json!(known.status.reserved_for);
+                if let Some(consumers) = consumers.as_array_mut() {
+                    consumers.push(json!({
+                        "resource": "pods",
+                        "name": &*pod.name,
+                        "uid": &*pod.uid,
+                    }));
+                }
+                status.insert("reservedFor".to_owned(), consumers);
+            }
+            if status.is_empty() {
+                return Ok(());
+            }
+            let patch = json!({
+                "metadata": {"uid": &*meta.uid, "resourceVersion": &*meta.resource_version},
+                "status": status,
+            });
+            let what = if claim.allocation.is_some() {
+                "allocation and reservation"
+            } else {
+                "reservation"
+            };
+            match self.patch_claim(&target, "status", &patch).await {
+                Ok(_) => return Ok(()),
+                Err(status) if status.is_conflict() => {
+                    failure = format!("add {what} to claim {name}: {status}");
+                }
+                Err(status) => return Err(format!("add {what} to claim {name}: {status}")),
+            }
+        }
+        Err(failure)
+    }
+
+    /// Writes what the pod's placement means for its claims, then binds the pod, at
+    /// once or when the devices have met their binding conditions.
+    async fn bind_devices(&mut self, pod: &Pod, node: &str) {
+        let meta = pod.meta();
+        let Some(mut claims) = self.reserved.remove(&meta.uid) else {
+            return self.bind(pod, node).await;
+        };
+        self.cache.assume(node, Arc::clone(&pod.info));
+        let mut outcome = Ok(());
+        for claim in &mut claims {
+            if claim.name.is_empty() {
+                outcome = self.create_extended(meta, claim).await;
+            }
+            if outcome.is_ok() {
+                outcome = self.write_claim(meta, claim).await;
+            }
+            if outcome.is_ok() {
+                claim.written = true;
+                outcome = self.write_extended_status(meta, claim).await;
+            }
+            if outcome.is_err() {
+                break;
+            }
+        }
+        self.reserved.insert(meta.uid.clone(), claims);
+        if let Err(reason) = outcome {
+            return self.devices_failed(pod, &reason).await;
+        }
+        match self.binding_progress(&meta.uid) {
+            Progress::Bound => self.bind(pod, node).await,
+            Progress::Failed(reason) => self.devices_failed(pod, &reason).await,
+            Progress::Waiting => {
+                let note = format!("waiting for binding conditions for device on node {node}");
+                self.events
+                    .record(
+                        meta,
+                        None,
+                        EventType::Normal,
+                        "BindingConditionsPending",
+                        "Scheduling",
+                        &note,
+                    )
+                    .await;
+                self.binding.insert(
+                    meta.uid.clone(),
+                    Binding {
+                        pod: pod.clone(),
+                        node: node.into(),
+                        deadline: Instant::now() + self.device_binding_timeout,
+                    },
+                );
+            }
+        }
+    }
+
+    // Whether the devices of the pod's claims have met their binding conditions.
+    fn binding_progress(&self, pod_uid: &str) -> Progress {
+        let now = wall_clock().unix();
+        let mut progress = Progress::Bound;
+        for reserved in self.reserved.get(pod_uid).into_iter().flatten() {
+            let claim = self.devices.claim(&reserved.namespace, &reserved.name);
+            let Some(claim) = claim.filter(|claim| claim.meta.uid == reserved.uid) else {
+                return Progress::Failed(format!("claim {} got deleted", reserved.name));
+            };
+            match claim.ready_for_binding() {
+                Err(failed) => return Progress::Failed(failed.to_string()),
+                Ok(true) => {}
+                Ok(false) if claim.binding_timed_out(now, self.devices.binding_timeout) => {
+                    return Progress::Failed(format!(
+                        "device binding timeout: claim={}",
+                        reserved.name
+                    ));
+                }
+                Ok(false) => progress = Progress::Waiting,
+            }
+        }
+        progress
+    }
+
+    /// Binds the pods whose devices are ready and gives up on those whose devices will
+    /// not be.
+    async fn check_binding(&mut self) {
+        if self.binding.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let settled: Vec<(Box<str>, Progress)> = self
+            .binding
+            .iter()
+            .filter_map(|(uid, binding)| match self.binding_progress(uid) {
+                Progress::Waiting if binding.deadline <= now => Some((
+                    uid.clone(),
+                    Progress::Failed("device binding timeout".to_owned()),
+                )),
+                Progress::Waiting => None,
+                progress => Some((uid.clone(), progress)),
+            })
+            .collect();
+        for (uid, progress) in settled {
+            let Some(binding) = self.binding.remove(&uid) else {
+                continue;
+            };
+            match progress {
+                Progress::Failed(reason) => self.devices_failed(&binding.pod, &reason).await,
+                _ => self.bind(&binding.pod, &binding.node).await,
+            }
+        }
+    }
+
+    async fn devices_failed(&mut self, pod: &Pod, reason: &str) {
+        let uid = &*pod.meta().uid;
+        self.unreserve_claims(pod.meta()).await;
+        self.cache.remove_pod(uid);
+        self.queue
+            .cluster_changed(ClusterEvent::AssignedPodRemoved, Instant::now());
+        let message = format!("running PreBind plugin \"DynamicResources\": {reason}");
+        self.failed(pod.meta(), &message).await;
     }
 
     /// Reports an attempt that failed for a reason that is not the pod's and queues the
@@ -882,6 +1567,8 @@ impl Scheduler<'_> {
             .await;
         match bound {
             Ok(_) => {
+                // The claims show what was written; nothing is left to remember.
+                self.reserved.remove(uid);
                 self.queue.done_scheduled(uid);
                 self.cache.clear_nomination(uid);
                 self.queue
@@ -895,6 +1582,7 @@ impl Scheduler<'_> {
                     .await;
             }
             Err(status) => {
+                self.unreserve_claims(meta).await;
                 self.cache.remove_pod(uid);
                 self.queue
                     .cluster_changed(ClusterEvent::AssignedPodRemoved, now);

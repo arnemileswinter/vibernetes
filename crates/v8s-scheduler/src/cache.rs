@@ -152,6 +152,7 @@ impl Cache {
             namespace_labels: BTreeMap::new(),
             nominated: self.nominated.clone(),
             volumes: crate::volumes::Volumes::default(),
+            devices: crate::dra::Resources::default(),
         }
     }
 }

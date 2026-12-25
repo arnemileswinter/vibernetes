@@ -14,6 +14,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 tracing.workspace = true
 v8s-api = { path = "../v8s-api" }
+v8s-cel = { path = "../v8s-cel" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

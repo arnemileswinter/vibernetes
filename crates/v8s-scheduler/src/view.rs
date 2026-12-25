@@ -55,7 +55,24 @@ pub struct PodSpec {
     #[serde(deserialize_with = "nullable")]
     pub volumes: Vec<Volume>,
     #[serde(deserialize_with = "nullable")]
-    pub resource_claims: Vec<IgnoredAny>,
+    pub resource_claims: Vec<PodResourceClaim>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PodResourceClaim {
+    #[serde(deserialize_with = "nullable")]
+    pub name: String,
+    pub resource_claim_name: Option<String>,
+    pub resource_claim_template_name: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PodResourceClaimStatus {
+    #[serde(deserialize_with = "nullable")]
+    pub name: String,
+    pub resource_claim_name: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -295,6 +312,8 @@ pub struct PodStatus {
     #[serde(deserialize_with = "nullable")]
     pub nominated_node_name: String,
     #[serde(deserialize_with = "nullable")]
+    pub resource_claim_statuses: Vec<PodResourceClaimStatus>,
+    #[serde(deserialize_with = "nullable")]
     pub conditions: Vec<Condition>,
     pub start_time: Option<Time>,
     #[serde(deserialize_with = "nullable")]
@@ -364,6 +383,8 @@ pub struct NodeStatus {
     pub allocatable: ResourceList,
     #[serde(deserialize_with = "nullable")]
     pub images: Vec<ContainerImage>,
+    #[serde(deserialize_with = "nullable")]
+    pub declared_features: Vec<Box<str>>,
 }
 
 #[derive(Debug, Default, Deserialize)]

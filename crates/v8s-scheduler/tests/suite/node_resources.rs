@@ -1,9 +1,15 @@
 use serde_json::{Value, json};
+use v8s_scheduler::model::{NodeInfo, Pod};
+use v8s_scheduler::plugins::Rejection;
 use v8s_scheduler::plugins::node_resources::{
-    balanced_allocation_score, filter, least_allocated_score,
+    self, balanced_allocation_score, least_allocated_score,
 };
 
 use crate::support::{node, plain_node, pod, reasons, requests, with_pods};
+
+fn filter(pod: &Pod, node: &NodeInfo) -> Result<(), Rejection> {
+    node_resources::filter(pod, node, &[])
+}
 
 fn container(cpu: &str, memory: &str) -> Value {
     json!({"name": "c", "resources": {"requests": {"cpu": cpu, "memory": memory}}})

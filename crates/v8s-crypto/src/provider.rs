@@ -1,0 +1,146 @@
+//! The cryptographic library behind this crate. Nothing outside this file
+//! names it: replacing the library, or reordering what TLS offers, is a
+//! change to this file, the dependency features in `Cargo.toml` and the
+//! wrapper lists in `deny.toml`.
+
+use std::sync::Arc;
+
+use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::signature::{
+    ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED,
+    ECDSA_P384_SHA384_FIXED_SIGNING, ED25519, EcdsaKeyPair, Ed25519KeyPair, KeyPair as _,
+    RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256, RsaKeyPair, UnparsedPublicKey,
+};
+use aws_lc_rs::{digest, rsa};
+use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::{cipher_suite, default_provider, kx_group};
+
+use crate::alg::{KeyExchange, KeyType};
+
+/// The operation failed, or the library cannot handle the key type.
+pub(crate) struct Failed;
+
+pub(crate) fn random(buf: &mut [u8]) -> Result<(), Failed> {
+    SystemRandom::new().fill(buf).map_err(|_| Failed)
+}
+
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest::digest(&digest::SHA256, data).as_ref());
+    out
+}
+
+/// A loaded private key.
+pub(crate) enum Signer {
+    Ecdsa(EcdsaKeyPair),
+    Ed25519(Ed25519KeyPair),
+    Rsa(RsaKeyPair),
+}
+
+/// Generates a key and returns it as PKCS#8.
+pub(crate) fn generate(key_type: KeyType) -> Result<Vec<u8>, Failed> {
+    let rng = SystemRandom::new();
+    let pkcs8 = match key_type {
+        KeyType::EcdsaP384 => EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &rng)
+            .map(|d| d.as_ref().to_vec()),
+        KeyType::EcdsaP256 => EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .map(|d| d.as_ref().to_vec()),
+        KeyType::Ed25519 => Ed25519KeyPair::generate_pkcs8(&rng).map(|d| d.as_ref().to_vec()),
+        KeyType::Rsa2048 => RsaKeyPair::generate(rsa::KeySize::Rsa2048).and_then(|pair| {
+            let der: Pkcs8V1Der<'_> = pair.as_der()?;
+            Ok(der.as_ref().to_vec())
+        }),
+        KeyType::MlDsa65 | KeyType::MlDsa87 => return Err(Failed),
+    };
+    pkcs8.map_err(|_| Failed)
+}
+
+/// Loads a PKCS#8 key of `key_type`; returns it with its public key bits,
+/// the content of the `subjectPublicKey` bit string.
+pub(crate) fn load(key_type: KeyType, pkcs8: &[u8]) -> Result<(Signer, Vec<u8>), Failed> {
+    let ecdsa = |algorithm| {
+        let pair = EcdsaKeyPair::from_pkcs8(algorithm, pkcs8).map_err(|_| Failed)?;
+        let bits = pair.public_key().as_ref().to_vec();
+        Ok((Signer::Ecdsa(pair), bits))
+    };
+    match key_type {
+        KeyType::EcdsaP384 => ecdsa(&ECDSA_P384_SHA384_FIXED_SIGNING),
+        KeyType::EcdsaP256 => ecdsa(&ECDSA_P256_SHA256_FIXED_SIGNING),
+        KeyType::Ed25519 => {
+            let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8).map_err(|_| Failed)?;
+            let bits = pair.public_key().as_ref().to_vec();
+            Ok((Signer::Ed25519(pair), bits))
+        }
+        KeyType::Rsa2048 => {
+            let pair = RsaKeyPair::from_pkcs8(pkcs8).map_err(|_| Failed)?;
+            let bits = pair.public_key().as_ref().to_vec();
+            Ok((Signer::Rsa(pair), bits))
+        }
+        KeyType::MlDsa65 | KeyType::MlDsa87 => Err(Failed),
+    }
+}
+
+impl Signer {
+    /// Signs in the JOSE encoding of the key's algorithm.
+    pub(crate) fn sign(&self, message: &[u8]) -> Result<Vec<u8>, Failed> {
+        let rng = SystemRandom::new();
+        match self {
+            Self::Ecdsa(pair) => pair
+                .sign(&rng, message)
+                .map(|s| s.as_ref().to_vec())
+                .map_err(|_| Failed),
+            Self::Ed25519(pair) => Ok(pair.sign(message).as_ref().to_vec()),
+            Self::Rsa(pair) => {
+                let mut signature = vec![0u8; pair.public_modulus_len()];
+                pair.sign(&RSA_PKCS1_SHA256, &rng, message, &mut signature)
+                    .map_err(|_| Failed)?;
+                Ok(signature)
+            }
+        }
+    }
+}
+
+pub(crate) fn verify(key_type: KeyType, bits: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    match key_type {
+        KeyType::EcdsaP384 => {
+            UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, bits).verify(message, signature)
+        }
+        KeyType::EcdsaP256 => {
+            UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, bits).verify(message, signature)
+        }
+        KeyType::Ed25519 => UnparsedPublicKey::new(&ED25519, bits).verify(message, signature),
+        KeyType::Rsa2048 => {
+            UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, bits).verify(message, signature)
+        }
+        KeyType::MlDsa65 | KeyType::MlDsa87 => return false,
+    }
+    .is_ok()
+}
+
+/// Key exchange groups offered and accepted in TLS, most preferred first.
+pub(crate) const KEY_EXCHANGE: &[KeyExchange] = &[
+    KeyExchange::X25519MlKem768,
+    KeyExchange::X25519,
+    KeyExchange::Secp384r1,
+];
+
+/// The rustls provider. ChaCha20-Poly1305 leads: the target CPUs have no
+/// AES acceleration.
+pub(crate) fn tls() -> Arc<CryptoProvider> {
+    let mut provider = default_provider();
+    provider.cipher_suites = vec![
+        cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        cipher_suite::TLS13_AES_256_GCM_SHA384,
+        cipher_suite::TLS13_AES_128_GCM_SHA256,
+    ];
+    provider.kx_groups = KEY_EXCHANGE
+        .iter()
+        .map(|group| match group {
+            KeyExchange::X25519MlKem768 => kx_group::X25519MLKEM768,
+            KeyExchange::X25519 => kx_group::X25519,
+            KeyExchange::Secp384r1 => kx_group::SECP384R1,
+        })
+        .collect();
+    Arc::new(provider)
+}

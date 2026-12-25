@@ -71,7 +71,7 @@ pub(crate) fn copy_meta(object: &mut Value, from: &Value, key: &str) {
 fn random<const N: usize>() -> [u8; N] {
     let mut buf = [0u8; N];
     // The system generator does not fail on the supported platforms once the process runs.
-    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut buf);
+    let _ = v8s_crypto::random::fill(&mut buf);
     buf
 }
 

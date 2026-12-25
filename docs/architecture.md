@@ -39,7 +39,7 @@ In-process callers use the same `registry` entry point as HTTP requests, with a 
 
 | Crate | Owns | Must not |
 |---|---|---|
-| `v8s-crypto` | Algorithm identifiers, key generation, signing and verification over key sets, random, constant-time compare, the rustls provider and suite policy, `seal` | Do I/O or know Kubernetes |
+| `v8s-crypto` | Algorithm identifiers, key generation, signing and verification over key sets, certificate issuance and trust bundles, random, constant-time compare, the rustls provider and suite policy, `seal` | Do I/O or know Kubernetes |
 | `v8s-store` | Revisioned key-value state, compare-and-swap, range at a revision, watch, TTL, durability classes, encryption at rest | Know what a Kubernetes object is |
 | `v8s-api` | The type system: schema tables, object metadata, validation, pruning, defaulting hooks, selectors, quantities, patch, server-side apply, JSON⇄protobuf | Do I/O |
 | `v8s-apiserver` | TLS, authn, authz, admission, registry, CRDs, aggregation, discovery, OpenAPI, watch serving, PKI | Contain controller logic |
@@ -62,13 +62,13 @@ In-process callers use the same `registry` entry point as HTTP requests, with a 
 - The dependency direction is fixed and Cargo enforces it:
 
 ```
-v8s-store ◄── v8s-crypto        v8s-api
+v8s-store     v8s-crypto        v8s-api
       └───────────────┼────────────────────┤
                v8s-apiserver            ├── controllers, scheduler, node, proxy
                       └──────── vibernetes ────────┘
 ```
 
-`v8s-store` and `v8s-api` depend on no other crate of the tree. `v8s-crypto` depends on `v8s-store` only, to implement its sealing seam.
+`v8s-store`, `v8s-crypto` and `v8s-api` depend on no other crate of the tree.
 
 ## Store
 
@@ -109,19 +109,21 @@ The registry is generic over tables and strategies. Adding a resource means addi
 
 ## Security model
 
-- TLS 1.3 everywhere (rustls with ring; no OpenSSL). ChaCha20-Poly1305 is preferred because target CPUs have no AES acceleration. The only plaintext listeners are loopback health endpoints.
-- The server creates its own CA hierarchy on first start: cluster CA, front-proxy CA, service-account signing key. Keys are files readable by the service user only.
+- TLS 1.3 only (rustls; no OpenSSL). ChaCha20-Poly1305 is preferred because target CPUs have no AES acceleration. Key exchange prefers the hybrid X25519MLKEM768, then X25519, then secp384r1. The only plaintext listeners are loopback health endpoints.
+- The server creates its own CA hierarchy on first start: cluster CA, front-proxy CA, service-account signing key. Keys are files readable by the service user only. Leaf certificates are never stored: they live 90 days and are reissued on every start.
 - Authentication: client certificates, bound service-account tokens (with issuer discovery and JWKS), bootstrap tokens, front-proxy headers for aggregation. Anonymous requests reach health and discovery endpoints only.
 - Authorization: Node authorizer, then RBAC, deny by default. RBAC escalation and bind checks are enforced.
 - Admission: NodeRestriction, ServiceAccount, NamespaceLifecycle, LimitRanger, ResourceQuota, Pod Security, Priority, RuntimeClass, DefaultTolerationSeconds, then admission policies (CEL) and webhooks.
 - Nodes join with a short-lived bootstrap token and obtain client and serving certificates through the CertificateSigningRequest API; certificates rotate automatically.
-- There is no network-reachable implicit admin. The admin kubeconfig is written to a root-only file on the server.
+- There is no network-reachable implicit admin and no `system:masters` credential. The admin kubeconfig is written to a root-only file on the server; its certificate names the group `vibernetes:cluster-admins`, which a ClusterRoleBinding binds to `cluster-admin`, so the access is visible in RBAC and revocable there.
 - Request size, header size, connection count and watch count are limited. Audit logging never blocks a request.
 
 ## Cryptography
 
 - Every primitive lives behind `v8s-crypto`. No other crate depends on a crypto library; `deny.toml` enforces it.
-- Algorithms are identifiers in data, not types in signatures.
+- Algorithms are identifiers in data, not types in signatures. No code path assumes a key or signature size or an elliptic-curve key; identifiers for ML-DSA-65 and ML-DSA-87 are reserved.
+- Signatures default to ECDSA P-384 with SHA-384: CAs, certificates, service-account tokens (`ES384`). P-256, Ed25519 and RSA-2048 are named alternatives.
+- The provider is aws-lc-rs. Only `v8s-crypto/src/provider.rs` names it; `alg.rs` holds the identifiers and the preference orders.
 - `seal` is a versioned, self-describing AEAD envelope: format version, algorithm id, key id, ciphertext.
 - Every persisted or transmitted cryptographic artefact names its algorithm and its key. Verification and opening accept sets of keys and algorithms.
 - Algorithms, keys and CAs therefore rotate without a flag day: add the new one, verify both, reseal or reissue lazily, remove the old one.

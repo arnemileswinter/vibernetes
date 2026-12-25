@@ -1,53 +1,58 @@
 //! Cluster PKI: the certificate authorities and the service-account signing
-//! key are created on first start and kept as owner-only files. Leaf
+//! keys are created on first start and kept as owner-only files. Leaf
 //! certificates are never stored; they are issued anew on every start and
 //! re-issued while the process runs.
 //!
-//! All keys are ECDSA P-256: it is what every Kubernetes client verifies
-//! (Go `crypto/x509` and `crypto/tls`, JWKS consumers expecting `ES256`)
-//! and it is cheap on CPUs without AES or SHA acceleration.
+//! Files in the PKI directory, all PEM:
+//!
+//! - `ca.key`, `front-proxy-ca.key`: the PKCS#8 key of the issuing authority.
+//! - `ca.crt`, `front-proxy-ca.crt`: every trusted authority certificate. The
+//!   one belonging to the key issues; the others are still (or already)
+//!   trusted while an authority is replaced.
+//! - `sa.key`: PKCS#8 service-account keys. The first signs tokens; all verify.
+//!
+//! PKCS#8 names the algorithm of each key, so the files stay readable when
+//! the configured key type changes.
 
 use std::fs;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, PublicKeyData, SanType, SerialNumber, SignatureAlgorithm,
-};
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use thiserror::Error;
-use time::OffsetDateTime;
+use v8s_crypto::alg::KeyType;
+use v8s_crypto::cert::{CertError, CertificateAuthority, TrustBundle, Validity};
+use v8s_crypto::key::{KeyError, KeySet, PrivateKey, PublicKey};
+use v8s_crypto::random;
 
-use crate::der;
+pub use v8s_crypto::cert::{LeafSpec, Usage};
 
-/// Group of the administrator certificate. It carries no built-in power:
-/// [`crate::authz::bootstrap_policy`] binds it to `cluster-admin`, so access
-/// can be withdrawn by deleting that binding. `system:masters` bypasses
-/// authorization and can only be revoked by replacing the CA, so no
-/// credential for it is ever issued.
+/// Group of the administrator certificate. It carries no built-in power: the
+/// bootstrap policy binds it to `cluster-admin`, so access can be withdrawn
+/// by deleting that binding. `system:masters` bypasses authorization and can
+/// only be revoked by replacing the authority, so no credential for it is
+/// ever issued.
 pub const ADMIN_GROUP: &str = "vibernetes:cluster-admins";
 pub const ADMIN_USER: &str = "vibernetes-admin";
 /// Common name of the certificate the server presents to aggregated API servers.
 pub const FRONT_PROXY_CLIENT: &str = "front-proxy-client";
 
-const CA_VALIDITY: Duration = Duration::from_secs(10 * 365 * 86400);
+const CA_LIFETIME: Duration = Duration::from_secs(10 * 365 * 86400);
 /// Lifetime of the certificates the server issues to itself.
-pub const LEAF_VALIDITY: Duration = Duration::from_secs(90 * 86400);
+pub const LEAF_LIFETIME: Duration = Duration::from_secs(90 * 86400);
 /// Certificates are valid from slightly in the past to tolerate clock skew.
-const BACKDATE: Duration = Duration::from_secs(300);
+const BACKDATE: i64 = 300;
 
 const CLUSTER_CA: (&str, &str) = ("ca", "vibernetes-ca");
 const FRONT_PROXY_CA: (&str, &str) = ("front-proxy-ca", "vibernetes-front-proxy-ca");
-const SERVICE_ACCOUNT_KEY: &str = "sa.key";
+const SERVICE_ACCOUNT_KEYS: &str = "sa.key";
 
 #[derive(Debug, Error)]
 pub enum PkiError {
@@ -61,14 +66,12 @@ pub enum PkiError {
     Incomplete(PathBuf),
     #[error("{path}: {reason}")]
     Invalid { path: PathBuf, reason: &'static str },
-    #[error("certificate generation failed: {0}")]
-    Generate(#[from] rcgen::Error),
-    #[error("certificate parsing failed: {0}")]
-    Parse(#[from] der::DerError),
-    #[error("unsupported public key algorithm")]
-    UnsupportedKey,
-    #[error("invalid DNS name in certificate request: {0}")]
-    InvalidDnsName(String),
+    #[error("{path}: {source}")]
+    Key { path: PathBuf, source: KeyError },
+    #[error(transparent)]
+    Certificate(#[from] CertError),
+    #[error("key generation failed: {0}")]
+    Generate(#[from] KeyError),
     #[error("certificate authority has expired")]
     AuthorityExpired,
     #[error("system random generator failed")]
@@ -79,6 +82,8 @@ pub enum PkiError {
 pub struct PkiConfig {
     /// Directory for the authority keys; created owner-only.
     pub dir: PathBuf,
+    /// Type of every key generated from now on. Existing keys keep theirs.
+    pub key_type: KeyType,
     pub cluster_domain: String,
     /// Cluster IP of the `kubernetes` Service.
     pub service_ip: IpAddr,
@@ -87,63 +92,41 @@ pub struct PkiConfig {
     pub ip_addresses: Vec<IpAddr>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Usage {
-    Client,
-    Server,
+/// Client identity of a node agent, as the Node authorizer expects it;
+/// `node_user` is `system:node:<name>`.
+pub fn node_client(node_user: &str) -> LeafSpec<'_> {
+    client(node_user, Some("system:nodes"))
 }
 
-/// What a leaf certificate asserts.
-#[derive(Debug, Clone)]
-pub struct LeafSpec<'a> {
-    pub common_name: &'a str,
-    pub organization: Option<&'a str>,
-    pub usage: Usage,
-    pub dns_names: &'a [String],
-    pub ip_addresses: &'a [IpAddr],
-    pub validity: Duration,
+/// Serving certificate of a node agent's kubelet API.
+pub fn node_serving<'a>(
+    node_user: &'a str,
+    dns_names: &'a [String],
+    ip_addresses: &'a [IpAddr],
+) -> LeafSpec<'a> {
+    LeafSpec {
+        common_name: node_user,
+        organization: Some("system:nodes"),
+        usage: Usage::Server,
+        dns_names,
+        ip_addresses,
+    }
 }
 
-impl<'a> LeafSpec<'a> {
-    pub fn client(common_name: &'a str, organization: Option<&'a str>, validity: Duration) -> Self {
-        Self {
-            common_name,
-            organization,
-            usage: Usage::Client,
-            dns_names: &[],
-            ip_addresses: &[],
-            validity,
-        }
-    }
-
-    /// Client identity of a node agent, as the Node authorizer expects it:
-    /// `node_user` is `system:node:<name>`.
-    pub fn node_client(node_user: &'a str, validity: Duration) -> Self {
-        Self::client(node_user, Some("system:nodes"), validity)
-    }
-
-    /// Serving certificate of a node agent's kubelet API.
-    pub fn node_serving(
-        node_user: &'a str,
-        dns_names: &'a [String],
-        ip_addresses: &'a [IpAddr],
-        validity: Duration,
-    ) -> Self {
-        Self {
-            common_name: node_user,
-            organization: Some("system:nodes"),
-            usage: Usage::Server,
-            dns_names,
-            ip_addresses,
-            validity,
-        }
+fn client<'a>(common_name: &'a str, organization: Option<&'a str>) -> LeafSpec<'a> {
+    LeafSpec {
+        common_name,
+        organization,
+        usage: Usage::Client,
+        dns_names: &[],
+        ip_addresses: &[],
     }
 }
 
 /// A certificate with the private key generated for it.
 pub struct Identity {
     pub certificate: CertificateDer<'static>,
-    pub private_key: PrivatePkcs8KeyDer<'static>,
+    pub private_key: PrivateKey,
 }
 
 impl Identity {
@@ -152,65 +135,39 @@ impl Identity {
     }
 
     pub fn private_key_pem(&self) -> String {
-        pem_encode("PRIVATE KEY", self.private_key.secret_pkcs8_der())
+        private_key_pem(&self.private_key)
     }
 }
 
-pub struct Ca {
-    certificate: CertificateDer<'static>,
-    key: KeyPair,
-    common_name: &'static str,
-    not_after: i64,
+/// An issuing authority together with everything trusted in its role.
+pub struct Authority {
+    issuer: CertificateAuthority,
+    trust: TrustBundle,
 }
 
-impl Ca {
-    fn generate(common_name: &'static str, now: SystemTime) -> Result<Self, PkiError> {
-        let key = KeyPair::generate()?;
-        let mut params = Self::params(common_name);
-        params.serial_number = Some(random_serial()?);
-        let (not_before, not_after) = validity(now, CA_VALIDITY, i64::MAX)?;
-        params.not_before = not_before;
-        params.not_after = not_after;
-        let certificate = params.self_signed(&key)?.der().clone();
-        Ok(Self {
-            certificate,
-            key,
-            common_name,
-            not_after: not_after.unix_timestamp(),
-        })
-    }
-
-    fn params(common_name: &str) -> CertificateParams {
-        let mut params = CertificateParams::default();
-        params.distinguished_name = DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(DnType::CommonName, common_name);
-        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyCertSign,
-            KeyUsagePurpose::CrlSign,
-        ];
-        params
-    }
-
+impl Authority {
     fn load_or_create(
         dir: &Path,
-        (stem, common_name): (&str, &'static str),
+        (stem, common_name): (&str, &str),
+        key_type: KeyType,
         now: SystemTime,
     ) -> Result<Self, PkiError> {
         let cert_path = dir.join(format!("{stem}.crt"));
         let key_path = dir.join(format!("{stem}.key"));
         match (read_private(&key_path)?, read_private(&cert_path)?) {
             (None, None) => {
-                let ca = Self::generate(common_name, now)?;
+                let window = Validity {
+                    not_before: unix(now) - BACKDATE,
+                    not_after: expiry(now, CA_LIFETIME),
+                };
+                let (issuer, key) = CertificateAuthority::generate(key_type, common_name, window)?;
+                write_private(&key_path, private_key_pem(&key).as_bytes())?;
                 write_private(
-                    &key_path,
-                    pem_encode("PRIVATE KEY", ca.key.serialized_der()).as_bytes(),
+                    &cert_path,
+                    pem_encode("CERTIFICATE", issuer.certificate()).as_bytes(),
                 )?;
-                write_private(&cert_path, ca.certificate_pem().as_bytes())?;
-                Ok(ca)
+                let trust = TrustBundle::new([issuer.certificate().clone()])?;
+                Ok(Self { issuer, trust })
             }
             (Some(_), None) => Err(PkiError::Incomplete(key_path)),
             (None, Some(_)) => Err(PkiError::Incomplete(cert_path)),
@@ -219,215 +176,161 @@ impl Ca {
                     path: path.into(),
                     reason,
                 };
-                let key_der = PrivatePkcs8KeyDer::from_pem_slice(&key_pem)
-                    .map_err(|_| invalid(&key_path, "not a PKCS#8 PEM private key"))?;
-                let key = KeyPair::try_from(&key_der)
-                    .map_err(|_| invalid(&key_path, "unsupported private key"))?;
-                let certificate = CertificateDer::from_pem_slice(&cert_pem)
-                    .map_err(|_| invalid(&cert_path, "not a PEM certificate"))?;
-                let info = der::parse_certificate(&certificate)?;
-                if info.common_name.as_deref() != Some(common_name) {
-                    return Err(invalid(&cert_path, "unexpected subject"));
+                let mut keys = read_keys(&key_path, &key_pem)?;
+                if keys.len() != 1 {
+                    return Err(invalid(&key_path, "expected exactly one private key"));
                 }
-                if info.public_key != key.der_bytes() {
-                    return Err(invalid(
-                        &cert_path,
-                        "certificate does not match the private key",
-                    ));
+                let key = keys.remove(0);
+                let certificates = CertificateDer::pem_slice_iter(&cert_pem)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| invalid(&cert_path, "not PEM certificates"))?;
+                let mut issuer = None;
+                for certificate in &certificates {
+                    match CertificateAuthority::new(certificate.clone(), &key) {
+                        Ok(authority) => {
+                            issuer = Some(authority);
+                            break;
+                        }
+                        Err(CertError::KeyMismatch) => {}
+                        Err(e) => return Err(e.into()),
+                    }
                 }
-                if info.not_after <= unix(now) {
+                let issuer = issuer.ok_or_else(|| {
+                    invalid(&cert_path, "no certificate belongs to the private key")
+                })?;
+                if issuer.not_after() <= unix(now) {
                     return Err(PkiError::AuthorityExpired);
                 }
                 Ok(Self {
-                    certificate,
-                    key,
-                    common_name,
-                    not_after: info.not_after,
+                    issuer,
+                    trust: TrustBundle::new(certificates)?,
                 })
             }
         }
     }
 
+    /// The certificate of the issuing authority.
     pub fn certificate(&self) -> &CertificateDer<'static> {
-        &self.certificate
+        self.issuer.certificate()
     }
 
-    pub fn certificate_pem(&self) -> String {
-        pem_encode("CERTIFICATE", &self.certificate)
+    /// Every authority certificate trusted in this role.
+    pub fn trust(&self) -> &TrustBundle {
+        &self.trust
     }
 
-    /// Issues a certificate for a key held by someone else.
-    /// `public_key` is a DER `SubjectPublicKeyInfo`.
+    /// The trust bundle as concatenated PEM, as clients configure it.
+    pub fn trust_pem(&self) -> String {
+        self.trust
+            .certificates()
+            .iter()
+            .map(|c| pem_encode("CERTIFICATE", c))
+            .collect()
+    }
+
+    /// Issues a certificate for a key held by someone else, valid for
+    /// `lifetime` from `now` and never beyond the authority itself.
     pub fn issue(
         &self,
         spec: &LeafSpec<'_>,
-        public_key: &[u8],
+        public_key: &PublicKey,
+        lifetime: Duration,
         now: SystemTime,
     ) -> Result<CertificateDer<'static>, PkiError> {
-        self.sign(spec, &ForeignKey::from_spki(public_key)?, now)
+        if unix(now) >= self.issuer.not_after() {
+            return Err(PkiError::AuthorityExpired);
+        }
+        let window = Validity {
+            not_before: unix(now) - BACKDATE,
+            not_after: expiry(now, lifetime),
+        };
+        self.issuer
+            .issue(spec, public_key, window)
+            .map_err(|e| match e {
+                CertError::AuthorityExpired => PkiError::AuthorityExpired,
+                e => e.into(),
+            })
     }
 
-    /// Generates a key pair and issues a certificate for it.
+    /// Generates a key of `key_type` and issues a certificate for it.
     pub fn issue_with_key(
         &self,
         spec: &LeafSpec<'_>,
+        key_type: KeyType,
+        lifetime: Duration,
         now: SystemTime,
     ) -> Result<Identity, PkiError> {
-        let key = KeyPair::generate()?;
-        let certificate = self.sign(spec, &key, now)?;
+        let private_key = PrivateKey::generate(key_type)?;
+        let certificate = self.issue(spec, private_key.public_key(), lifetime, now)?;
         Ok(Identity {
             certificate,
-            private_key: PrivatePkcs8KeyDer::from(key.serialize_der()),
+            private_key,
         })
-    }
-
-    fn sign(
-        &self,
-        spec: &LeafSpec<'_>,
-        public_key: &impl PublicKeyData,
-        now: SystemTime,
-    ) -> Result<CertificateDer<'static>, PkiError> {
-        let mut params = CertificateParams::default();
-        params.serial_number = Some(random_serial()?);
-        let (not_before, not_after) = validity(now, spec.validity, self.not_after)?;
-        params.not_before = not_before;
-        params.not_after = not_after;
-        params.distinguished_name = DistinguishedName::new();
-        if let Some(organization) = spec.organization {
-            params
-                .distinguished_name
-                .push(DnType::OrganizationName, organization);
-        }
-        params
-            .distinguished_name
-            .push(DnType::CommonName, spec.common_name);
-        params.is_ca = IsCa::ExplicitNoCa;
-        params.use_authority_key_identifier_extension = true;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![match spec.usage {
-            Usage::Client => ExtendedKeyUsagePurpose::ClientAuth,
-            Usage::Server => ExtendedKeyUsagePurpose::ServerAuth,
-        }];
-        for name in spec.dns_names {
-            let name = name
-                .as_str()
-                .try_into()
-                .map_err(|_| PkiError::InvalidDnsName(name.clone()))?;
-            params.subject_alt_names.push(SanType::DnsName(name));
-        }
-        params
-            .subject_alt_names
-            .extend(spec.ip_addresses.iter().map(|ip| SanType::IpAddress(*ip)));
-        let issuer = Issuer::new(Self::params(self.common_name), &self.key);
-        Ok(params.signed_by(public_key, &issuer)?.der().clone())
-    }
-}
-
-/// A subject public key received from outside, for example from a signing request.
-struct ForeignKey {
-    algorithm: &'static SignatureAlgorithm,
-    key: Vec<u8>,
-}
-
-impl ForeignKey {
-    fn from_spki(spki: &[u8]) -> Result<Self, PkiError> {
-        const EC_P256: &[u8] = &[
-            0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48,
-            0xce, 0x3d, 0x03, 0x01, 0x07,
-        ];
-        const EC_P384: &[u8] = &[
-            0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04,
-            0x00, 0x22,
-        ];
-        const ED25519: &[u8] = &[0x06, 0x03, 0x2b, 0x65, 0x70];
-        const RSA: &[u8] = &[
-            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
-        ];
-        let (algorithm, key) = der::parse_spki_der(spki)?;
-        let algorithm = match algorithm {
-            EC_P256 => &rcgen::PKCS_ECDSA_P256_SHA256,
-            EC_P384 => &rcgen::PKCS_ECDSA_P384_SHA384,
-            ED25519 => &rcgen::PKCS_ED25519,
-            RSA => &rcgen::PKCS_RSA_SHA256,
-            _ => return Err(PkiError::UnsupportedKey),
-        };
-        Ok(Self {
-            algorithm,
-            key: key.to_vec(),
-        })
-    }
-}
-
-impl PublicKeyData for ForeignKey {
-    fn der_bytes(&self) -> &[u8] {
-        &self.key
-    }
-
-    fn algorithm(&self) -> &'static SignatureAlgorithm {
-        self.algorithm
     }
 }
 
 pub struct Pki {
     config: PkiConfig,
-    cluster_ca: Ca,
-    front_proxy_ca: Ca,
-    service_account_key: Vec<u8>,
+    cluster_ca: Authority,
+    front_proxy_ca: Authority,
+    service_account_keys: Vec<Arc<PrivateKey>>,
 }
 
 impl Pki {
     /// Loads the authorities from `config.dir`, creating whatever a first start lacks.
     pub fn load_or_create(config: PkiConfig, now: SystemTime) -> Result<Self, PkiError> {
         ensure_private_dir(&config.dir)?;
-        let cluster_ca = Ca::load_or_create(&config.dir, CLUSTER_CA, now)?;
-        let front_proxy_ca = Ca::load_or_create(&config.dir, FRONT_PROXY_CA, now)?;
-        let sa_path = config.dir.join(SERVICE_ACCOUNT_KEY);
-        let service_account_key = match read_private(&sa_path)? {
-            Some(pem) => PrivatePkcs8KeyDer::from_pem_slice(&pem)
-                .map_err(|_| PkiError::Invalid {
-                    path: sa_path.clone(),
-                    reason: "not a PKCS#8 PEM private key",
-                })?
-                .secret_pkcs8_der()
-                .to_vec(),
+        let cluster_ca = Authority::load_or_create(&config.dir, CLUSTER_CA, config.key_type, now)?;
+        let front_proxy_ca =
+            Authority::load_or_create(&config.dir, FRONT_PROXY_CA, config.key_type, now)?;
+        let sa_path = config.dir.join(SERVICE_ACCOUNT_KEYS);
+        let service_account_keys = match read_private(&sa_path)? {
+            Some(pem) => {
+                let keys = read_keys(&sa_path, &pem)?;
+                if keys.is_empty() {
+                    return Err(PkiError::Invalid {
+                        path: sa_path,
+                        reason: "no private key",
+                    });
+                }
+                keys.into_iter().map(Arc::new).collect()
+            }
             None => {
-                let rng = SystemRandom::new();
-                let key = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
-                    .map_err(|_| PkiError::Random)?;
-                write_private(&sa_path, pem_encode("PRIVATE KEY", key.as_ref()).as_bytes())?;
-                key.as_ref().to_vec()
+                let key = PrivateKey::generate(config.key_type)?;
+                write_private(&sa_path, private_key_pem(&key).as_bytes())?;
+                vec![Arc::new(key)]
             }
         };
-        EcdsaKeyPair::from_pkcs8(
-            &ECDSA_P256_SHA256_FIXED_SIGNING,
-            &service_account_key,
-            &SystemRandom::new(),
-        )
-        .map_err(|_| PkiError::Invalid {
-            path: sa_path,
-            reason: "not an ECDSA P-256 key",
-        })?;
         Ok(Self {
             config,
             cluster_ca,
             front_proxy_ca,
-            service_account_key,
+            service_account_keys,
         })
     }
 
     /// Signs client certificates and the serving certificates of server and nodes.
-    pub fn cluster_ca(&self) -> &Ca {
+    pub fn cluster_ca(&self) -> &Authority {
         &self.cluster_ca
     }
 
     /// Signs only the identity the server uses towards aggregated API servers.
-    pub fn front_proxy_ca(&self) -> &Ca {
+    pub fn front_proxy_ca(&self) -> &Authority {
         &self.front_proxy_ca
     }
 
-    /// PKCS#8 ECDSA P-256 key that signs service-account tokens.
-    pub fn service_account_key(&self) -> &[u8] {
-        &self.service_account_key
+    /// The key that signs service-account tokens.
+    pub fn service_account_signing_key(&self) -> Arc<PrivateKey> {
+        self.service_account_keys[0].clone()
+    }
+
+    /// Every key whose service-account tokens are accepted and published.
+    pub fn service_account_keys(&self) -> KeySet {
+        KeySet::new(
+            self.service_account_keys
+                .iter()
+                .map(|key| key.public_key().clone()),
+        )
     }
 
     pub fn issue_serving(&self, now: SystemTime) -> Result<Identity, PkiError> {
@@ -459,26 +362,27 @@ impl Pki {
             usage: Usage::Server,
             dns_names: &dns_names,
             ip_addresses: &ip_addresses,
-            validity: LEAF_VALIDITY,
         };
-        self.cluster_ca.issue_with_key(&spec, now)
+        self.cluster_ca
+            .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
     }
 
     pub fn issue_front_proxy_client(&self, now: SystemTime) -> Result<Identity, PkiError> {
-        self.front_proxy_ca.issue_with_key(
-            &LeafSpec::client(FRONT_PROXY_CLIENT, None, LEAF_VALIDITY),
-            now,
-        )
+        let spec = client(FRONT_PROXY_CLIENT, None);
+        self.front_proxy_ca
+            .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)
     }
 
     /// Issues an administrator certificate and wraps it in a kubeconfig for `server`
     /// (`https://host:port`). Store it with [`write_private`].
     pub fn admin_kubeconfig(&self, server: &str, now: SystemTime) -> Result<String, PkiError> {
-        let spec = LeafSpec::client(ADMIN_USER, Some(ADMIN_GROUP), LEAF_VALIDITY);
-        let admin = self.cluster_ca.issue_with_key(&spec, now)?;
+        let spec = client(ADMIN_USER, Some(ADMIN_GROUP));
+        let admin =
+            self.cluster_ca
+                .issue_with_key(&spec, self.config.key_type, LEAF_LIFETIME, now)?;
         Ok(kubeconfig(
             server,
-            &self.cluster_ca.certificate_pem(),
+            &self.cluster_ca.trust_pem(),
             &admin.certificate_pem(),
             &admin.private_key_pem(),
         ))
@@ -534,6 +438,25 @@ pub fn pem_encode(label: &str, der: &[u8]) -> String {
     pem
 }
 
+fn private_key_pem(key: &PrivateKey) -> String {
+    pem_encode("PRIVATE KEY", key.pkcs8().secret_pkcs8_der())
+}
+
+fn read_keys(path: &Path, pem: &[u8]) -> Result<Vec<PrivateKey>, PkiError> {
+    PrivatePkcs8KeyDer::pem_slice_iter(pem)
+        .map(|der| {
+            let der = der.map_err(|_| PkiError::Invalid {
+                path: path.into(),
+                reason: "not PKCS#8 PEM private keys",
+            })?;
+            PrivateKey::from_pkcs8(der.secret_pkcs8_der()).map_err(|source| PkiError::Key {
+                path: path.into(),
+                source,
+            })
+        })
+        .collect()
+}
+
 fn unix(time: SystemTime) -> i64 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
@@ -541,34 +464,8 @@ fn unix(time: SystemTime) -> i64 {
     }
 }
 
-/// Validity window starting just before `now`, ending no later than `limit`.
-fn validity(
-    now: SystemTime,
-    lifetime: Duration,
-    limit: i64,
-) -> Result<(OffsetDateTime, OffsetDateTime), PkiError> {
-    let now = unix(now);
-    if now >= limit {
-        return Err(PkiError::AuthorityExpired);
-    }
-    let lifetime = i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX);
-    let not_after = now.saturating_add(lifetime).min(limit);
-    let time =
-        |secs| OffsetDateTime::from_unix_timestamp(secs).map_err(|_| PkiError::AuthorityExpired);
-    Ok((
-        time(now - BACKDATE.as_secs().cast_signed())?,
-        time(not_after)?,
-    ))
-}
-
-fn random_serial() -> Result<SerialNumber, PkiError> {
-    let mut serial = [0u8; 16];
-    SystemRandom::new()
-        .fill(&mut serial)
-        .map_err(|_| PkiError::Random)?;
-    // Positive and without a leading zero octet.
-    serial[0] = (serial[0] & 0x7f) | 0x40;
-    Ok(SerialNumber::from_slice(&serial))
+fn expiry(now: SystemTime, lifetime: Duration) -> i64 {
+    unix(now).saturating_add(i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX))
 }
 
 fn io_error(path: &Path) -> impl FnOnce(io::Error) -> PkiError + '_ {
@@ -614,10 +511,7 @@ pub fn write_private(path: &Path, contents: &[u8]) -> Result<(), PkiError> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut suffix = [0u8; 8];
-    SystemRandom::new()
-        .fill(&mut suffix)
-        .map_err(|_| PkiError::Random)?;
+    let suffix: [u8; 8] = random::bytes().map_err(|_| PkiError::Random)?;
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(".tmp{:016x}", u64::from_ne_bytes(suffix)));
     let tmp = dir.join(tmp_name);
@@ -644,15 +538,13 @@ pub fn write_private(path: &Path, contents: &[u8]) -> Result<(), PkiError> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use rustls_pki_types::{ServerName, UnixTime};
-    use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
+    use v8s_crypto::cert::inspect;
 
     pub(crate) struct TempDir(pub PathBuf);
 
     impl TempDir {
         pub(crate) fn new() -> Self {
-            let mut id = [0u8; 8];
-            SystemRandom::new().fill(&mut id).unwrap();
+            let id: [u8; 8] = random::bytes().unwrap();
             let path = std::env::temp_dir().join(format!(
                 "v8s-apiserver-test-{:016x}",
                 u64::from_ne_bytes(id)
@@ -675,6 +567,7 @@ pub(crate) mod tests {
     fn config(dir: &TempDir) -> PkiConfig {
         PkiConfig {
             dir: dir.0.join("pki"),
+            key_type: KeyType::DEFAULT,
             cluster_domain: "cluster.local".into(),
             service_ip: "10.43.0.1".parse().unwrap(),
             dns_names: vec!["api.example.test".into(), "localhost".into()],
@@ -682,29 +575,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn verify(
-        cert: &CertificateDer<'_>,
-        ca: &Ca,
-        usage: KeyUsage,
-        at: SystemTime,
-    ) -> Result<(), webpki::Error> {
-        let anchor = anchor_from_trusted_cert(ca.certificate()).unwrap();
-        let ee = EndEntityCert::try_from(cert)?;
-        ee.verify_for_usage(
-            webpki::ALL_VERIFICATION_ALGS,
-            &[anchor],
-            &[],
-            UnixTime::since_unix_epoch(at.duration_since(UNIX_EPOCH).unwrap()),
-            usage,
-            None,
-            None,
-        )
-        .map(|_| ())
-    }
-
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
+
+    const HOUR: Duration = Duration::from_secs(3600);
 
     #[test]
     fn first_start_creates_owner_only_files_and_restart_keeps_them() {
@@ -739,97 +614,60 @@ pub(crate) mod tests {
             first.front_proxy_ca().certificate(),
             second.front_proxy_ca().certificate()
         );
-        assert_eq!(first.service_account_key(), second.service_account_key());
+        assert_eq!(first.service_account_keys(), second.service_account_keys());
         assert_ne!(
             first.cluster_ca().certificate(),
             first.front_proxy_ca().certificate()
         );
+        assert_eq!(
+            first.service_account_signing_key().key_type(),
+            KeyType::DEFAULT
+        );
     }
 
     #[test]
-    fn serving_certificate_chains_to_the_cluster_ca_and_names_the_service() {
+    fn serving_certificate_chains_to_the_cluster_ca_only() {
         let dir = TempDir::new();
         let pki = test_pki(&dir);
         let now = SystemTime::now();
-        let serving = pki.issue_serving(now).unwrap();
-        verify(
-            &serving.certificate,
-            pki.cluster_ca(),
-            KeyUsage::server_auth(),
-            now,
-        )
-        .unwrap();
+        let chain = [pki.issue_serving(now).unwrap().certificate];
+        pki.cluster_ca()
+            .trust()
+            .verify(&chain, Usage::Server, unix(now))
+            .unwrap();
         assert!(
-            verify(
-                &serving.certificate,
-                pki.front_proxy_ca(),
-                KeyUsage::server_auth(),
-                now
-            )
-            .is_err()
+            pki.front_proxy_ca()
+                .trust()
+                .verify(&chain, Usage::Server, unix(now))
+                .is_err()
         );
         assert!(
-            verify(
-                &serving.certificate,
-                pki.cluster_ca(),
-                KeyUsage::client_auth(),
-                now
-            )
-            .is_err()
+            pki.cluster_ca()
+                .trust()
+                .verify(&chain, Usage::Client, unix(now))
+                .is_err()
         );
-        let ee = EndEntityCert::try_from(&serving.certificate).unwrap();
-        for name in [
-            "localhost",
-            "kubernetes",
-            "kubernetes.default",
-            "kubernetes.default.svc",
-            "kubernetes.default.svc.cluster.local",
-            "api.example.test",
-            "127.0.0.1",
-            "::1",
-            "10.43.0.1",
-            "192.0.2.7",
-        ] {
-            let name = ServerName::try_from(name).unwrap();
-            ee.verify_is_valid_for_subject_name(&name).unwrap();
-        }
-        let other = ServerName::try_from("kubernetes.default.svc.other").unwrap();
-        assert!(ee.verify_is_valid_for_subject_name(&other).is_err());
-    }
-
-    #[test]
-    fn leaf_validity_is_short_and_bounded() {
-        let dir = TempDir::new();
-        let pki = test_pki(&dir);
-        let now = SystemTime::now();
-        let serving = pki.issue_serving(now).unwrap();
-        let info = der::parse_certificate(&serving.certificate).unwrap();
+        let info = inspect(&chain[0]).unwrap();
         assert_eq!(info.not_before, unix(now) - 300);
         assert_eq!(info.not_after, unix(now) + 90 * 86400);
-        assert!(
-            verify(
-                &serving.certificate,
-                pki.cluster_ca(),
-                KeyUsage::server_auth(),
-                now + LEAF_VALIDITY + BACKDATE
-            )
-            .is_err()
-        );
+    }
 
-        let long = LeafSpec::client("someone", None, Duration::from_secs(100 * 365 * 86400));
-        let cert = pki
-            .cluster_ca()
-            .issue_with_key(&long, now)
-            .unwrap()
-            .certificate;
-        let ca = der::parse_certificate(pki.cluster_ca().certificate()).unwrap();
-        assert_eq!(
-            der::parse_certificate(&cert).unwrap().not_after,
-            ca.not_after
-        );
+    #[test]
+    fn lifetimes_are_bounded_by_the_authority() {
+        let dir = TempDir::new();
+        let pki = test_pki(&dir);
+        let now = SystemTime::now();
+        let ca = inspect(pki.cluster_ca().certificate()).unwrap();
         assert_eq!(ca.not_after, unix(now) + 10 * 365 * 86400);
 
-        let after_ca = now + CA_VALIDITY + Duration::from_secs(1);
+        let century = Duration::from_secs(100 * 365 * 86400);
+        let long = pki
+            .cluster_ca()
+            .issue_with_key(&client("someone", None), KeyType::DEFAULT, century, now)
+            .unwrap();
+        assert_eq!(inspect(&long.certificate).unwrap().not_after, ca.not_after);
+
+        let after_ca = now + CA_LIFETIME + Duration::from_secs(1);
         assert!(matches!(
             pki.issue_serving(after_ca),
             Err(PkiError::AuthorityExpired)
@@ -841,24 +679,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn serial_numbers_differ() {
-        let dir = TempDir::new();
-        let pki = test_pki(&dir);
-        let now = SystemTime::now();
-        let a = pki.issue_front_proxy_client(now).unwrap().certificate;
-        let b = pki.issue_front_proxy_client(now).unwrap().certificate;
-        assert_ne!(a, b);
-    }
-
-    #[test]
     fn client_certificates_chain_to_their_own_authority_only() {
         let dir = TempDir::new();
         let pki = test_pki(&dir);
         let now = SystemTime::now();
-        let proxy = pki.issue_front_proxy_client(now).unwrap().certificate;
-        verify(&proxy, pki.front_proxy_ca(), KeyUsage::client_auth(), now).unwrap();
-        assert!(verify(&proxy, pki.cluster_ca(), KeyUsage::client_auth(), now).is_err());
-        let info = der::parse_certificate(&proxy).unwrap();
+        let proxy = [pki.issue_front_proxy_client(now).unwrap().certificate];
+        pki.front_proxy_ca()
+            .trust()
+            .verify(&proxy, Usage::Client, unix(now))
+            .unwrap();
+        assert!(
+            pki.cluster_ca()
+                .trust()
+                .verify(&proxy, Usage::Client, unix(now))
+                .is_err()
+        );
+        let info = inspect(&proxy[0]).unwrap();
         assert_eq!(info.common_name.as_deref(), Some(FRONT_PROXY_CLIENT));
         assert!(info.organizations.is_empty());
     }
@@ -880,18 +716,25 @@ pub(crate) mod tests {
         assert!(text.contains("    server: \"https://127.0.0.1:6443\"\n"));
         assert_eq!(
             field("certificate-authority-data"),
-            pki.cluster_ca().certificate_pem().as_bytes()
+            pki.cluster_ca().trust_pem().as_bytes()
         );
         let cert = CertificateDer::from_pem_slice(&field("client-certificate-data")).unwrap();
-        verify(&cert, pki.cluster_ca(), KeyUsage::client_auth(), now).unwrap();
-        let info = der::parse_certificate(&cert).unwrap();
+        pki.cluster_ca()
+            .trust()
+            .verify(std::slice::from_ref(&cert), Usage::Client, unix(now))
+            .unwrap();
+        let info = inspect(&cert).unwrap();
         assert_eq!(info.common_name.as_deref(), Some(ADMIN_USER));
         assert_eq!(info.organizations, [ADMIN_GROUP]);
-        let key = PrivatePkcs8KeyDer::from_pem_slice(&field("client-key-data")).unwrap();
-        assert_eq!(
-            KeyPair::try_from(&key).unwrap().der_bytes(),
-            info.public_key
-        );
+        let key = read_keys(Path::new("k"), &field("client-key-data"))
+            .unwrap()
+            .remove(0);
+        // The key in the kubeconfig is the one the certificate was issued for:
+        // as an authority the pair fails on its shape, not on a key mismatch.
+        assert!(matches!(
+            CertificateAuthority::new(cert, &key),
+            Err(CertError::UnusableAuthority)
+        ));
     }
 
     #[test]
@@ -899,54 +742,89 @@ pub(crate) mod tests {
         let dir = TempDir::new();
         let pki = test_pki(&dir);
         let now = SystemTime::now();
-        let node_key = KeyPair::generate().unwrap();
-        let spki = node_key.subject_public_key_info();
-        let validity = Duration::from_secs(86400);
+        for key_type in [KeyType::EcdsaP384, KeyType::EcdsaP256, KeyType::Ed25519] {
+            let node_key = PrivateKey::generate(key_type).unwrap();
+            let public = PublicKey::from_spki(node_key.public_key().spki()).unwrap();
 
-        let spec = LeafSpec::node_client("system:node:n1", validity);
-        let client = pki.cluster_ca().issue(&spec, &spki, now).unwrap();
-        verify(&client, pki.cluster_ca(), KeyUsage::client_auth(), now).unwrap();
-        let info = der::parse_certificate(&client).unwrap();
-        assert_eq!(info.common_name.as_deref(), Some("system:node:n1"));
-        assert_eq!(info.organizations, ["system:nodes"]);
-        assert_eq!(info.public_key, node_key.der_bytes());
-
-        let dns = ["n1".to_owned()];
-        let ips = ["192.0.2.10".parse().unwrap()];
-        let spec = LeafSpec::node_serving("system:node:n1", &dns, &ips, validity);
-        let serving = pki.cluster_ca().issue(&spec, &spki, now).unwrap();
-        verify(&serving, pki.cluster_ca(), KeyUsage::server_auth(), now).unwrap();
-        let ee = EndEntityCert::try_from(&serving).unwrap();
-        ee.verify_is_valid_for_subject_name(&ServerName::try_from("192.0.2.10").unwrap())
-            .unwrap();
-
-        for alg in [&rcgen::PKCS_ED25519, &rcgen::PKCS_ECDSA_P384_SHA384] {
-            let key = KeyPair::generate_for(alg).unwrap();
-            let spec = LeafSpec::node_client("system:node:n2", validity);
             let cert = pki
                 .cluster_ca()
-                .issue(&spec, &key.subject_public_key_info(), now)
+                .issue(&node_client("system:node:n1"), &public, HOUR, now)
                 .unwrap();
-            verify(&cert, pki.cluster_ca(), KeyUsage::client_auth(), now).unwrap();
-        }
+            pki.cluster_ca()
+                .trust()
+                .verify(std::slice::from_ref(&cert), Usage::Client, unix(now))
+                .unwrap();
+            let info = inspect(&cert).unwrap();
+            assert_eq!(info.common_name.as_deref(), Some("system:node:n1"));
+            assert_eq!(info.organizations, ["system:nodes"]);
 
-        let spec = LeafSpec::node_client("system:node:n1", validity);
-        assert!(matches!(
-            pki.cluster_ca().issue(&spec, &spki[1..], now),
-            Err(PkiError::Parse(_))
-        ));
-        let mut unknown = spki.clone();
-        unknown[10] ^= 1;
-        assert!(matches!(
-            pki.cluster_ca().issue(&spec, &unknown, now),
-            Err(PkiError::UnsupportedKey)
-        ));
-        let bad_dns = ["not a name\u{e9}".to_owned()];
-        let spec = LeafSpec::node_serving("system:node:n1", &bad_dns, &[], validity);
-        assert!(matches!(
-            pki.cluster_ca().issue(&spec, &spki, now),
-            Err(PkiError::InvalidDnsName(_))
-        ));
+            let dns = ["n1".to_owned()];
+            let ips = ["192.0.2.10".parse().unwrap()];
+            let spec = node_serving("system:node:n1", &dns, &ips);
+            let cert = pki.cluster_ca().issue(&spec, &public, HOUR, now).unwrap();
+            pki.cluster_ca()
+                .trust()
+                .verify(&[cert], Usage::Server, unix(now))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn rotation_keeps_old_authorities_and_keys_trusted() {
+        let dir = TempDir::new();
+        let old = test_pki(&dir);
+        let now = SystemTime::now();
+        let old_leaf = [old.issue_serving(now).unwrap().certificate];
+        let old_sa = old.service_account_signing_key().public_key().clone();
+        let pki_dir = dir.0.join("pki");
+
+        // Replace the cluster authority and the token key with Ed25519 ones,
+        // keeping the old certificate and key in the files.
+        let other_dir = TempDir::new();
+        let new = Pki::load_or_create(
+            PkiConfig {
+                dir: other_dir.0.join("pki"),
+                key_type: KeyType::Ed25519,
+                ..config(&dir)
+            },
+            now,
+        )
+        .unwrap();
+        fs::copy(other_dir.0.join("pki/ca.key"), pki_dir.join("ca.key")).unwrap();
+        let bundle = new.cluster_ca().trust_pem() + &old.cluster_ca().trust_pem();
+        write_private(&pki_dir.join("ca.crt"), bundle.as_bytes()).unwrap();
+        let keys = private_key_pem(&new.service_account_signing_key())
+            + &private_key_pem(&old.service_account_signing_key());
+        write_private(&pki_dir.join("sa.key"), keys.as_bytes()).unwrap();
+
+        let rotated = test_pki(&dir);
+        assert_eq!(
+            rotated.cluster_ca().certificate(),
+            new.cluster_ca().certificate()
+        );
+        assert_eq!(rotated.cluster_ca().trust().certificates().len(), 2);
+        let new_leaf = [rotated.issue_serving(now).unwrap().certificate];
+        for leaf in [&old_leaf, &new_leaf] {
+            rotated
+                .cluster_ca()
+                .trust()
+                .verify(leaf, Usage::Server, unix(now))
+                .unwrap();
+        }
+        assert!(
+            old.cluster_ca()
+                .trust()
+                .verify(&new_leaf, Usage::Server, unix(now))
+                .is_err()
+        );
+
+        assert_eq!(
+            rotated.service_account_signing_key().key_type(),
+            KeyType::Ed25519
+        );
+        let accepted = rotated.service_account_keys();
+        assert_eq!(accepted.iter().count(), 2);
+        assert!(accepted.iter().any(|key| *key == old_sa));
     }
 
     #[test]
@@ -955,60 +833,47 @@ pub(crate) mod tests {
         test_pki(&dir);
         let pki_dir = dir.0.join("pki");
         let key = pki_dir.join("ca.key");
+        let load = || {
+            Pki::load_or_create(config(&dir), SystemTime::now())
+                .err()
+                .unwrap()
+        };
 
         fs::set_permissions(&key, fs::Permissions::from_mode(0o640)).unwrap();
-        let err = Pki::load_or_create(config(&dir), SystemTime::now())
-            .err()
-            .unwrap();
-        assert!(matches!(err, PkiError::InsecurePermissions(p) if p == key));
+        assert!(matches!(load(), PkiError::InsecurePermissions(p) if p == key));
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
 
         fs::set_permissions(&pki_dir, fs::Permissions::from_mode(0o750)).unwrap();
-        let err = Pki::load_or_create(config(&dir), SystemTime::now())
-            .err()
-            .unwrap();
-        assert!(matches!(err, PkiError::InsecurePermissions(p) if p == pki_dir));
+        assert!(matches!(load(), PkiError::InsecurePermissions(p) if p == pki_dir));
         fs::set_permissions(&pki_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
         // A certificate that belongs to another key.
         let other = TempDir::new();
         test_pki(&other);
         fs::copy(other.0.join("pki/ca.crt"), pki_dir.join("ca.crt")).unwrap();
-        let err = Pki::load_or_create(config(&dir), SystemTime::now())
-            .err()
-            .unwrap();
-        assert!(
-            matches!(err, PkiError::Invalid { reason, .. } if reason.contains("does not match"))
-        );
+        assert!(matches!(load(), PkiError::Invalid { reason, .. } if reason.contains("belongs")));
 
-        fs::copy(
-            other.0.join("pki/front-proxy-ca.crt"),
-            pki_dir.join("ca.crt"),
-        )
-        .unwrap();
-        let err = Pki::load_or_create(config(&dir), SystemTime::now())
-            .err()
-            .unwrap();
+        fs::write(pki_dir.join("ca.crt"), "garbage").unwrap();
+        assert!(matches!(load(), PkiError::Invalid { reason, .. } if reason.contains("belongs")));
+
+        fs::remove_file(pki_dir.join("ca.crt")).unwrap();
+        assert!(matches!(load(), PkiError::Incomplete(p) if p == key));
+
+        fs::copy(other.0.join("pki/ca.crt"), pki_dir.join("ca.crt")).unwrap();
+        fs::copy(other.0.join("pki/ca.key"), &key).unwrap();
+        fs::write(pki_dir.join("sa.key"), "garbage").unwrap();
         assert!(matches!(
-            err,
+            load(),
             PkiError::Invalid {
-                reason: "unexpected subject",
+                reason: "no private key",
                 ..
             }
         ));
-
-        fs::remove_file(pki_dir.join("ca.crt")).unwrap();
-        let err = Pki::load_or_create(config(&dir), SystemTime::now())
-            .err()
-            .unwrap();
-        assert!(matches!(err, PkiError::Incomplete(p) if p == key));
-
-        fs::write(pki_dir.join("sa.key"), "garbage").unwrap();
-        fs::remove_file(&key).unwrap();
-        let err = Pki::load_or_create(config(&dir), SystemTime::now())
-            .err()
-            .unwrap();
-        assert!(matches!(err, PkiError::Invalid { reason, .. } if reason.contains("PKCS#8")));
+        let two_keys = fs::read_to_string(&key).unwrap().repeat(2);
+        fs::write(&key, two_keys).unwrap();
+        assert!(
+            matches!(load(), PkiError::Invalid { reason, .. } if reason.contains("exactly one"))
+        );
     }
 
     #[test]

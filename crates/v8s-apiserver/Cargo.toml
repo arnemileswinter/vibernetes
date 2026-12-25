@@ -14,15 +14,11 @@ http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-rcgen.workspace = true
-ring.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
-rustls-webpki.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-time.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 tracing.workspace = true
@@ -31,7 +27,8 @@ v8s-crypto = { path = "../v8s-crypto" }
 v8s-store = { path = "../v8s-store" }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "test-util"] }
+hyper = { workspace = true, features = ["client"] }
+tokio = { workspace = true, features = ["io-std", "macros", "rt-multi-thread", "signal", "test-util"] }
 
 [lints]
 workspace = true

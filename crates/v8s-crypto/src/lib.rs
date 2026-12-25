@@ -6,4 +6,11 @@
 //! algorithm or provider swap stays inside this crate. One file per concern.
 
 pub mod alg;
+pub mod cert;
+pub mod ct;
+mod der;
+pub mod key;
+mod provider;
+pub mod random;
 pub mod seal;
+pub mod tls;

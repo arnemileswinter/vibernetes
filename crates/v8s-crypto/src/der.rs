@@ -1,6 +1,6 @@
-//! Minimal DER reader for the few X.509 fields the server inspects itself:
-//! subject common name and organisations, validity and the public key.
-//! Signature and chain verification stay with webpki.
+//! Minimal DER reader and writer for the few structures read or built
+//! outside the certificate libraries: subject names, validity, public and
+//! private key wrappers. Signature and chain verification stay with webpki.
 
 use thiserror::Error;
 
@@ -14,14 +14,17 @@ pub enum DerError {
     InvalidTime,
 }
 
-const SEQUENCE: u8 = 0x30;
+pub(crate) const INTEGER: u8 = 0x02;
+pub(crate) const BIT_STRING: u8 = 0x03;
+pub(crate) const OCTET_STRING: u8 = 0x04;
+pub(crate) const SEQUENCE: u8 = 0x30;
 const SET: u8 = 0x31;
 const OID: u8 = 0x06;
-const BIT_STRING: u8 = 0x03;
 const CONTEXT_0: u8 = 0xa0;
 
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 const OID_ORGANIZATION: &[u8] = &[0x55, 0x04, 0x0a];
+const OID_USER_UID: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xc2, 0x53, 0x02];
 
 pub(crate) struct Reader<'a>(&'a [u8]);
 
@@ -87,18 +90,18 @@ impl<'a> Reader<'a> {
 }
 
 /// The certificate fields read outside of webpki.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CertInfo {
+pub(crate) struct CertFields<'a> {
     pub(crate) common_name: Option<String>,
     pub(crate) organizations: Vec<String>,
-    /// Seconds since the Unix epoch.
+    /// Values of the subject attribute 1.3.6.1.4.1.57683.2, a user's UID.
+    pub(crate) uids: Vec<String>,
     pub(crate) not_before: i64,
     pub(crate) not_after: i64,
     /// The `subjectPublicKey` bit string content, without the unused-bits octet.
-    pub(crate) public_key: Vec<u8>,
+    pub(crate) key_bits: &'a [u8],
 }
 
-pub(crate) fn parse_certificate(der: &[u8]) -> Result<CertInfo, DerError> {
+pub(crate) fn parse_certificate(der: &[u8]) -> Result<CertFields<'_>, DerError> {
     let mut outer = Reader::new(der);
     let mut cert = Reader::new(outer.expect(SEQUENCE)?);
     if !outer.is_empty() {
@@ -114,15 +117,46 @@ pub(crate) fn parse_certificate(der: &[u8]) -> Result<CertInfo, DerError> {
     let mut validity = Reader::new(tbs.expect(SEQUENCE)?);
     let not_before = parse_time(validity.any()?)?;
     let not_after = parse_time(validity.any()?)?;
-    let (common_name, organizations) = parse_name(tbs.expect(SEQUENCE)?)?;
-    let public_key = parse_spki(tbs.expect(SEQUENCE)?)?.1.to_vec();
-    Ok(CertInfo {
-        common_name,
-        organizations,
+    let subject = parse_name(tbs.expect(SEQUENCE)?)?;
+    let (_, key_bits) = parse_spki(tbs.expect(SEQUENCE)?)?;
+    Ok(CertFields {
+        common_name: subject.common_name,
+        organizations: subject.organizations,
+        uids: subject.uids,
         not_before,
         not_after,
-        public_key,
+        key_bits,
     })
+}
+
+/// Splits a PKCS#8 `PrivateKeyInfo` into its algorithm identifier body and key octets.
+pub(crate) fn parse_pkcs8(der: &[u8]) -> Result<(&[u8], &[u8]), DerError> {
+    let mut outer = Reader::new(der);
+    let mut info = Reader::new(outer.expect(SEQUENCE)?);
+    if !outer.is_empty() {
+        return Err(DerError::Malformed);
+    }
+    info.expect(INTEGER)?;
+    let algorithm = info.expect(SEQUENCE)?;
+    let key = info.expect(OCTET_STRING)?;
+    Ok((algorithm, key))
+}
+
+/// Encodes one element.
+pub(crate) fn encode(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(content.len() + 6);
+    out.push(tag);
+    let len = content.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let bytes = len.to_be_bytes();
+        let skip = bytes.iter().take_while(|b| **b == 0).count();
+        out.push(0x80 | (bytes.len() - skip) as u8);
+        out.extend_from_slice(&bytes[skip..]);
+    }
+    out.extend_from_slice(content);
+    out
 }
 
 /// Splits a `SubjectPublicKeyInfo` body into its algorithm identifier body and key bits.
@@ -147,9 +181,16 @@ pub(crate) fn parse_spki_der(der: &[u8]) -> Result<(&[u8], &[u8]), DerError> {
 }
 
 /// Returns the common name (the last one wins) and all organisations, in order.
-fn parse_name(name: &[u8]) -> Result<(Option<String>, Vec<String>), DerError> {
-    let mut common_name = None;
-    let mut organizations = Vec::new();
+/// The subject attributes identities are read from.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Subject {
+    common_name: Option<String>,
+    organizations: Vec<String>,
+    uids: Vec<String>,
+}
+
+fn parse_name(name: &[u8]) -> Result<Subject, DerError> {
+    let mut subject = Subject::default();
     let mut rdns = Reader::new(name);
     while !rdns.is_empty() {
         let mut set = Reader::new(rdns.expect(SET)?);
@@ -158,13 +199,15 @@ fn parse_name(name: &[u8]) -> Result<(Option<String>, Vec<String>), DerError> {
             let oid = attribute.expect(OID)?;
             let (tag, value) = attribute.any()?;
             if oid == OID_COMMON_NAME {
-                common_name = Some(parse_string(tag, value)?);
+                subject.common_name = Some(parse_string(tag, value)?);
             } else if oid == OID_ORGANIZATION {
-                organizations.push(parse_string(tag, value)?);
+                subject.organizations.push(parse_string(tag, value)?);
+            } else if oid == OID_USER_UID {
+                subject.uids.push(parse_string(tag, value)?);
             }
         }
     }
-    Ok((common_name, organizations))
+    Ok(subject)
 }
 
 fn parse_string(tag: u8, value: &[u8]) -> Result<String, DerError> {
@@ -268,6 +311,17 @@ mod tests {
     }
 
     #[test]
+    fn encode_round_trips() {
+        for len in [0usize, 1, 127, 128, 255, 256, 70_000] {
+            let content = vec![5u8; len];
+            let encoded = encode(OCTET_STRING, &content);
+            let mut reader = Reader::new(&encoded);
+            assert_eq!(reader.any(), Ok((OCTET_STRING, &content[..])));
+            assert!(reader.is_empty());
+        }
+    }
+
+    #[test]
     fn lengths() {
         assert_eq!(
             Reader::new(&[0x04, 0x02, 1, 2]).any(),
@@ -308,9 +362,11 @@ mod tests {
         name.extend(attr(OID_ORGANIZATION, 0x13, b"other"));
         name.extend(attr(&[0x55, 0x04, 0x06], 0x13, b"DE"));
         name.extend(attr(OID_COMMON_NAME, 0x1e, &[0, b'a', 0, b'b']));
-        let (cn, orgs) = parse_name(&name).unwrap();
-        assert_eq!(cn.as_deref(), Some("ab"));
-        assert_eq!(orgs, ["system:nodes", "other"]);
+        name.extend(attr(OID_USER_UID, 0x0c, b"1234"));
+        let subject = parse_name(&name).unwrap();
+        assert_eq!(subject.common_name.as_deref(), Some("ab"));
+        assert_eq!(subject.organizations, ["system:nodes", "other"]);
+        assert_eq!(subject.uids, ["1234"]);
         assert_eq!(
             parse_name(&attr(OID_COMMON_NAME, 0x14, b"t61")),
             Err(DerError::UnsupportedString)

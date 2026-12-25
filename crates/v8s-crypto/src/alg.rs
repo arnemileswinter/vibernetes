@@ -58,24 +58,48 @@ macro_rules! algorithms {
 algorithms!(
     /// Signature algorithms, identified by their JOSE `alg` name.
     SignatureAlgorithm, "signature", {
-        /// Ed25519.
-        EdDsa => "EdDSA",
+        /// ECDSA over P-384 with SHA-384.
+        Es384 => "ES384",
         /// ECDSA over P-256 with SHA-256.
         Es256 => "ES256",
+        /// Ed25519.
+        EdDsa => "EdDSA",
         /// RSASSA-PKCS1-v1_5 with SHA-256.
         Rs256 => "RS256",
+        /// ML-DSA-65 (FIPS 204). Reserved: no key of this type can be used yet.
+        MlDsa65 => "ML-DSA-65",
+        /// ML-DSA-87 (FIPS 204). Reserved: no key of this type can be used yet.
+        MlDsa87 => "ML-DSA-87",
     }
 );
 
 algorithms!(
     /// Asymmetric key types.
     KeyType, "key", {
-        /// Ed25519.
-        Ed25519 => "ed25519",
+        /// ECDSA over P-384.
+        EcdsaP384 => "ecdsa-p384",
         /// ECDSA over P-256.
         EcdsaP256 => "ecdsa-p256",
+        /// Ed25519.
+        Ed25519 => "ed25519",
         /// RSA with a 2048-bit modulus.
         Rsa2048 => "rsa-2048",
+        /// ML-DSA-65. Reserved.
+        MlDsa65 => "ml-dsa-65",
+        /// ML-DSA-87. Reserved.
+        MlDsa87 => "ml-dsa-87",
+    }
+);
+
+algorithms!(
+    /// TLS key exchange groups, identified by their IANA name.
+    KeyExchange, "key exchange", {
+        /// X25519 combined with ML-KEM-768.
+        X25519MlKem768 => "X25519MLKEM768",
+        /// X25519.
+        X25519 => "x25519",
+        /// ECDH over P-384.
+        Secp384r1 => "secp384r1",
     }
 );
 
@@ -88,13 +112,20 @@ algorithms!(
 );
 
 impl KeyType {
+    /// The type of newly generated keys: certificate authorities, leaf
+    /// certificates and token signing keys.
+    pub const DEFAULT: Self = Self::EcdsaP384;
+
     /// The signature algorithm a key of this type signs with.
     #[must_use]
     pub const fn signature_algorithm(self) -> SignatureAlgorithm {
         match self {
-            Self::Ed25519 => SignatureAlgorithm::EdDsa,
+            Self::EcdsaP384 => SignatureAlgorithm::Es384,
             Self::EcdsaP256 => SignatureAlgorithm::Es256,
+            Self::Ed25519 => SignatureAlgorithm::EdDsa,
             Self::Rsa2048 => SignatureAlgorithm::Rs256,
+            Self::MlDsa65 => SignatureAlgorithm::MlDsa65,
+            Self::MlDsa87 => SignatureAlgorithm::MlDsa87,
         }
     }
 }
@@ -111,6 +142,9 @@ mod tests {
         for key in KeyType::ALL {
             assert_eq!(key.to_string().parse::<KeyType>().unwrap(), *key);
         }
+        for group in KeyExchange::ALL {
+            assert_eq!(group.id().parse::<KeyExchange>().unwrap(), *group);
+        }
         for aead in Aead::ALL {
             assert_eq!(aead.id().parse::<Aead>().unwrap(), *aead);
         }
@@ -123,14 +157,12 @@ mod tests {
     }
 
     #[test]
-    fn key_types_map_to_their_signature_algorithm() {
-        assert_eq!(
-            KeyType::Ed25519.signature_algorithm(),
-            SignatureAlgorithm::EdDsa
-        );
-        assert_eq!(
-            KeyType::EcdsaP256.signature_algorithm(),
-            SignatureAlgorithm::Es256
-        );
+    fn every_key_type_has_its_own_signature_algorithm() {
+        let algorithms: Vec<_> = KeyType::ALL
+            .iter()
+            .map(|k| k.signature_algorithm())
+            .collect();
+        assert_eq!(algorithms, SignatureAlgorithm::ALL);
+        assert_eq!(KeyType::DEFAULT.signature_algorithm().id(), "ES384");
     }
 }

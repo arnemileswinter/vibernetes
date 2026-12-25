@@ -113,7 +113,10 @@ fn read(path: &Path) -> Result<Vec<u8>, Error> {
 
 /// A directory for keys: nobody but the owner enters it, also where it
 /// was there before with a wider mode.
-pub(crate) fn private_dir(path: &Path) -> Result<(), Error> {
+///
+/// # Errors
+/// The directory cannot be made or its mode cannot be set.
+pub fn private_dir(path: &Path) -> Result<(), Error> {
     let named = |e: std::io::Error| format!("{}: {e}", path.display());
     std::fs::DirBuilder::new()
         .recursive(true)

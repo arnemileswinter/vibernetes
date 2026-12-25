@@ -112,6 +112,8 @@ async fn restore(file: &Path, options: &Options) -> Result<(), Error> {
         )
         .into());
     }
+    // What is restored is for the owner alone from the first byte, not from the next start.
+    member::private_dir(dir)?;
     let config = store_config(dir)?;
     let backend = Box::new(Redb::open(&dir.join("store.redb"))?);
     if options.cluster_init {
@@ -152,7 +154,7 @@ async fn restore_with_new_keys(file: &Path, options: &Options) -> Result<(), Err
         )
         .into());
     }
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    member::private_dir(dir)?;
     let cluster = options.cluster_init;
     backup::restore_with_new_keys(file, old_key, dir, &store_config_with, cluster).await?;
     let work = dir.join(backup::REKEYING);
@@ -211,6 +213,24 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_restored_directory_is_for_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("v8s-restore-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        member::private_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let below = dir.join("new").join("deeper");
+        member::private_dir(&below).unwrap();
+        let mode = std::fs::metadata(&below).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_restore_needs_every_key_of_the_backed_up_cluster() {

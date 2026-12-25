@@ -4,6 +4,7 @@
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -26,6 +27,8 @@ use crate::{Error, cluster_dns};
 
 pub const DEFAULT_CRI_SOCKET: &str = "/run/containerd/containerd.sock";
 pub const DEFAULT_CLUSTER_CIDR: &str = "10.42.0.0/16";
+/// The mode of the kubelet's root directory, as upstream.
+const KUBELET_ROOT_MODE: u32 = 0o750;
 
 pub struct Options {
     pub node_name: String,
@@ -239,7 +242,13 @@ pub async fn run(
             }
         }
     };
-    std::fs::create_dir_all(&config.root_dir)?;
+    // Secrets are mounted from below here: the mode is set, not left to the umask.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(KUBELET_ROOT_MODE)
+        .create(&config.root_dir)?;
+    let mode = std::fs::Permissions::from_mode(KUBELET_ROOT_MODE);
+    std::fs::set_permissions(&config.root_dir, mode)?;
     let machine = Machine::read(std::path::Path::new("/"), &config.root_dir)?;
     let mut settings = Settings::new(&config);
     settings.flags = crate::flags::given();

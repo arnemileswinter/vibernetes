@@ -1526,7 +1526,7 @@ async fn rig_with(caller: Option<&'static str>, tls: Option<Tls>) -> Rig {
             let (stream, _) = listener.accept().await.unwrap();
             let peer = match caller {
                 Some(caller) => Peer::Known(Arc::new(user(caller))),
-                None => Peer::Unproven(Mutex::new(None)),
+                None => Peer::Unproven(None),
             };
             tokio::spawn(api.clone().connection(stream, peer));
         }
@@ -1735,8 +1735,19 @@ async fn a_token_is_reviewed_again_after_a_while_and_fails_closed() {
     assert!(down.user("good").await.is_none());
 }
 
-#[tokio::test]
-async fn a_certificate_is_required_unless_tokens_are_taken() {
+/// A node with a serving certificate, and the one client it knows.
+struct Certified {
+    _files: TempDir,
+    certificate: PathBuf,
+    key: PathBuf,
+    trust: v8s_crypto::cert::TrustBundle,
+    client: (
+        rustls_pki_types::CertificateDer<'static>,
+        v8s_crypto::key::PrivateKey,
+    ),
+}
+
+fn certified() -> Certified {
     use base64::Engine;
     use v8s_crypto::alg::KeyType;
     use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
@@ -1778,7 +1789,24 @@ async fn a_certificate_is_required_unless_tokens_are_taken() {
     let private = std::os::unix::fs::PermissionsExt::from_mode(0o600);
     std::fs::set_permissions(&key, private).unwrap();
 
-    let client = issue("apiserver", Usage::Client);
+    Certified {
+        client: issue("apiserver", Usage::Client),
+        _files: files,
+        certificate,
+        key,
+        trust,
+    }
+}
+
+#[tokio::test]
+async fn a_certificate_is_required_unless_tokens_are_taken() {
+    let Certified {
+        _files,
+        certificate,
+        key,
+        trust,
+        client,
+    } = certified();
     for tokens in [false, true] {
         let tls = Tls::new(certificate.clone(), key.clone(), &trust, !tokens).unwrap();
         // A caller stands for tokens not being taken; TLS decides who it is.
@@ -1807,6 +1835,32 @@ async fn a_certificate_is_required_unless_tokens_are_taken() {
         let refused = tokens.then(|| "HTTP/1.1 401 Unauthorized".to_owned());
         assert_eq!(answer(None, "").await, refused);
     }
+}
+
+#[tokio::test]
+async fn silent_connections_do_not_keep_a_known_caller_out() {
+    let node = certified();
+    let tls = Tls::new(node.certificate, node.key, &node.trust, true).unwrap();
+    let rig = rig_with(Some("nobody"), Some(tls)).await;
+    let mut silent = Vec::new();
+    for _ in 0..150 {
+        silent.push(TcpStream::connect(rig.address).await.unwrap());
+    }
+    let identity = Some((vec![node.client.0.clone()], &node.client.1));
+    let config = v8s_crypto::tls::client_config(&node.trust, identity).unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let asking = async {
+        let stream = TcpStream::connect(rig.address).await.unwrap();
+        let name = rustls_pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        let mut stream = connector.connect(name, stream).await.unwrap();
+        stream
+            .write_all(b"GET /pods HTTP/1.1\r\nHost: n\r\n\r\n")
+            .await
+            .unwrap();
+        read_head(&mut stream).await.0
+    };
+    let answer = tokio::time::timeout(Duration::from_secs(1), asking).await;
+    assert_eq!(answer.unwrap(), "HTTP/1.1 200 OK");
 }
 
 #[tokio::test]

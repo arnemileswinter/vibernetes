@@ -616,6 +616,9 @@ kubectl top nodes
   the address with the most. So a flood without credentials does not keep
   clients out, and clients behind one load balancer or node address do not
   hold each other up.
+- The kubelet port holds 128 connections of authenticated callers, shared in
+  the same way, and 256 of others, 128 per address or /64. One that proves
+  nothing is closed after 10 s.
 - `vibernetes_nftables_table_recoveries_total{table}` on a node's `/metrics`
   counts how often another program deleted a table of the node and the node
   wrote it again; each time is also a warning in the log. NetworkPolicies and

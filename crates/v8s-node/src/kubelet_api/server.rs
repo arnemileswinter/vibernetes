@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Shutdown, SocketAddr};
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::pin::{Pin, pin};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,11 +22,12 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use tokio_rustls::TlsAcceptor;
 use v8s_api::client::Client;
+use v8s_api::connections::{Bounds, Gate, Place};
 
 use super::auth::{Authorizer, Decision, User, subresources, verb};
 use super::exec::{self, Streams};
@@ -43,55 +45,22 @@ use crate::cri::v1;
 use crate::metrics::Endpoints;
 use crate::supervision;
 
-/// Connections served at once, handshakes included.
-const MAX_CONNECTIONS: usize = 128;
-/// Connections of one source address that have not finished their handshake, in
-/// which the peer proves who it is.
-const MAX_HANDSHAKES_PER_ADDRESS: usize = 8;
-
-/// The handshakes in progress per source address.
-#[derive(Default, Clone)]
-struct Handshakes(Arc<Mutex<HashMap<IpAddr, usize>>>);
-
-pub(crate) struct Handshake {
-    address: IpAddr,
-    open: Handshakes,
-}
-
-impl Handshakes {
-    /// Counts one more handshake of `address`, unless it has its share already.
-    fn begin(&self, address: IpAddr) -> Option<Handshake> {
-        let mut open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = open.entry(address).or_insert(0);
-        if *count >= MAX_HANDSHAKES_PER_ADDRESS {
-            return None;
-        }
-        *count += 1;
-        Some(Handshake {
-            address,
-            open: self.clone(),
-        })
-    }
-}
-
-impl Drop for Handshake {
-    fn drop(&mut self) {
-        let mut open = self.open.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = open.get_mut(&self.address) {
-            *count -= 1;
-            if *count == 0 {
-                open.remove(&self.address);
-            }
-        }
-    }
-}
+const BOUNDS: Bounds = Bounds {
+    unproven: 256,
+    // The API server opens one for each log, exec and scrape, all from one address.
+    unproven_per_source: 128,
+    proven: 128,
+    nodes: 0,
+    local: 0,
+    is_local: |_| false,
+};
 
 /// The other end of a connection.
 pub(crate) enum Peer {
     Known(Arc<User>),
     /// Showed no certificate, so each request has to carry a token. The connection counts
-    /// as one of its address's handshakes until the first token that is good.
-    Unproven(Mutex<Option<Handshake>>),
+    /// for its address until the first token that is good.
+    Unproven(Option<Arc<Place>>),
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -101,6 +70,8 @@ pub(super) const CONNECTION_TASK: &str = "kubelet API connection";
 pub(super) const REQUEST_TASK: &str = "kubelet API request";
 pub(super) const STREAM_TASK: &str = "kubelet API stream";
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// The same, and the time between two requests, for who has yet to show a good token.
+const UNPROVEN_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// How often the serving certificate's files are looked at.
 const CERTIFICATE_CHECK: Duration = Duration::from_secs(30);
@@ -201,6 +172,13 @@ pub(super) fn respond(
 
 pub(super) fn text(status: StatusCode, message: impl Into<String>) -> Response<Body> {
     respond(status, "text/plain; charset=utf-8", message.into())
+}
+
+fn closing(mut response: Response<Body>) -> Response<Body> {
+    response
+        .headers_mut()
+        .insert(CONNECTION, HeaderValue::from_static("close"));
+    response
 }
 
 fn switching(headers: HeaderMap) -> Response<Body> {
@@ -481,16 +459,23 @@ fn route(path: &str) -> Option<(Route<'_>, &'static [Method])> {
     })
 }
 
+fn admit(gate: &Gate, stream: &TcpStream, peer: IpAddr) -> Option<Place> {
+    let socket = stream.as_fd().try_clone_to_owned().ok()?;
+    let socket = std::net::TcpStream::from(socket);
+    gate.admit(peer, move || {
+        let _ = socket.shutdown(Shutdown::Both);
+    })
+}
+
 /// Runs what serves one connection as a task of its own. The connection's place among
-/// the bounded ones is given back however the task ends: the permit lives and dies
-/// with it.
+/// the bounded ones is given back however the task ends: it lives and dies with it.
 pub(crate) fn connection_task(
-    permit: OwnedSemaphorePermit,
+    place: impl Send + 'static,
     remote: SocketAddr,
     serving: impl Future<Output = ()> + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
     supervision::spawn_watched(CONNECTION_TASK, remote.to_string(), async move {
-        let _permit = permit;
+        let _place = place;
         serving.await;
     })
 }
@@ -561,8 +546,7 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         tls: Tls,
         shutdown: impl Future<Output = ()>,
     ) {
-        let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        let handshakes = Handshakes::default();
+        let gate = Gate::new(BOUNDS);
         let mut shutdown = pin!(shutdown);
         let mut certificate_check = interval(CERTIFICATE_CHECK);
         certificate_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -582,16 +566,13 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
                     }
                 },
             };
-            // The loop never waits for room: a peer beyond the bounds is closed at once.
-            let Ok(permit) = permits.clone().try_acquire_owned() else {
-                continue;
-            };
-            let Some(handshake) = handshakes.begin(remote.ip()) else {
+            // The loop never waits for room: the connection that makes it is closed at once.
+            let Some(place) = admit(&gate, &stream, remote.ip()).map(Arc::new) else {
                 continue;
             };
             let acceptor = TlsAcceptor::from(tls.config());
             let api = self.clone();
-            connection_task(permit, remote, async move {
+            connection_task(place.clone(), remote, async move {
                 let _ = stream.set_nodelay(true);
                 let accepted = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
                 let Ok(Ok(stream)) = accepted else {
@@ -600,11 +581,14 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
                 let certificates = stream.get_ref().1.peer_certificates();
                 let peer = match peer(certificates) {
                     Some(user) => {
-                        drop(handshake);
+                        if let Err(error) = place.prove(&user.name, false) {
+                            tracing::warn!(%remote, %error, "kubelet API: connection refused");
+                            return;
+                        }
                         Peer::Known(Arc::new(user))
                     }
                     None if certificates.is_none() && api.authenticator.is_some() => {
-                        Peer::Unproven(Mutex::new(Some(handshake)))
+                        Peer::Unproven(Some(place))
                     }
                     None => {
                         tracing::info!(%remote, "kubelet API: no certificate that names a user");
@@ -621,6 +605,10 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let header_read_timeout = match &peer {
+            Peer::Known(_) => HEADER_READ_TIMEOUT,
+            Peer::Unproven(_) => UNPROVEN_HEADER_READ_TIMEOUT,
+        };
         let peer = Arc::new(peer);
         let service = service_fn(move |request: Request<Incoming>| {
             let api = self.clone();
@@ -643,7 +631,7 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         });
         let served = http1::Builder::new()
             .timer(TokioTimer::new())
-            .header_read_timeout(HEADER_READ_TIMEOUT)
+            .header_read_timeout(header_read_timeout)
             .max_buf_size(MAX_HEADER_BYTES)
             .serve_connection(TokioIo::new(io), service)
             .with_upgrades();
@@ -654,29 +642,27 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
 
     /// Who sends the request with these headers, which lose the token they carry.
     async fn caller(&self, peer: &Peer, headers: &mut HeaderMap) -> Option<Arc<User>> {
-        let handshake = match peer {
-            Peer::Known(user) => return Some(user.clone()),
-            Peer::Unproven(handshake) => handshake,
-        };
-        let authenticator = self.authenticator.as_ref()?;
-        let token = token::take(headers)?;
-        let user = authenticator.user(&token).await?;
-        handshake
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        Some(user)
+        match peer {
+            Peer::Known(user) => Some(user.clone()),
+            Peer::Unproven(_) => {
+                let authenticator = self.authenticator.as_ref()?;
+                authenticator.user(&token::take(headers)?).await
+            }
+        }
     }
 
     async fn handle(&self, peer: &Peer, mut request: Request<Incoming>) -> Response<Body> {
         let Some(user) = self.caller(peer, request.headers_mut()).await else {
-            let mut response = text(StatusCode::UNAUTHORIZED, "Unauthorized");
             // The place of the connection is for those who prove who they are.
-            response
-                .headers_mut()
-                .insert(CONNECTION, HeaderValue::from_static("close"));
-            return response;
+            return closing(text(StatusCode::UNAUTHORIZED, "Unauthorized"));
         };
+        if let Peer::Unproven(Some(place)) = peer
+            && let Err(error) = place.prove(&user.name, false)
+        {
+            tracing::warn!(user = user.name, %error, "kubelet API: connection refused");
+            let refusal = "Too many connections are open, please try again later.";
+            return closing(text(StatusCode::TOO_MANY_REQUESTS, refusal));
+        }
         let user = &*user;
         let path = request.uri().path().to_owned();
         let method = request.method().clone();
@@ -1218,24 +1204,4 @@ fn now() -> Timestamp {
         .unwrap_or_default();
     let seconds = i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX);
     Timestamp::from_second(seconds).unwrap_or(Timestamp::MAX)
-}
-
-#[cfg(test)]
-mod handshake_tests {
-    use super::*;
-
-    #[test]
-    fn one_address_holds_only_its_share_of_handshakes() {
-        let handshakes = Handshakes::default();
-        let (noisy, other) = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
-        let mut held: Vec<_> = (0..MAX_HANDSHAKES_PER_ADDRESS)
-            .map(|_| handshakes.begin(noisy).unwrap())
-            .collect();
-        assert!(handshakes.begin(noisy).is_none());
-        assert!(handshakes.begin(other).is_some());
-        held.pop();
-        assert!(handshakes.begin(noisy).is_some());
-        drop(held);
-        assert!(handshakes.0.lock().unwrap().is_empty());
-    }
 }

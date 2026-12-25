@@ -36,6 +36,17 @@ pub enum YamlError {
 
 type Result<T> = std::result::Result<T, YamlError>;
 
+/// One document of a YAML text.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Document {
+    /// The document as a JSON value; `null` if it is empty.
+    pub value: Value,
+    /// The map keys that occur again in their map, each as
+    /// `line N: key "k" already set in map` with the line of the later value: what strict
+    /// decoding reports.
+    pub duplicate_keys: Vec<String>,
+}
+
 /// The first document of `text` as a JSON value; `null` if there is none.
 ///
 /// # Errors
@@ -44,40 +55,53 @@ type Result<T> = std::result::Result<T, YamlError>;
 /// document plausibly needs, or holds what JSON cannot: a map key that is
 /// not a string, integer or boolean, or a number that is not finite.
 pub fn to_value(text: &[u8]) -> Result<Value> {
-    read(text).map(|(value, _)| value)
+    first(text).map(|document| document.value)
 }
 
-/// The map keys of the first document that occur again in their map, each
-/// as `line N: key "k" already set in map` with the line of the later
-/// value: what strict decoding reports. Empty for text [`to_value`] refuses.
+/// The [`Document::duplicate_keys`] of the first document. Empty for text [`to_value`]
+/// refuses.
 #[must_use]
 pub fn duplicate_keys(text: &[u8]) -> Vec<String> {
-    read(text)
-        .map(|(_, duplicates)| duplicates)
+    first(text)
+        .map(|document| document.duplicate_keys)
         .unwrap_or_default()
 }
 
-fn read(text: &[u8]) -> Result<(Value, Vec<String>)> {
+/// Every document of `text`, read one at a time. Ends after the first that cannot be read,
+/// for the reasons of [`to_value`].
+///
+/// # Errors
+///
+/// The text is not UTF-8.
+pub fn documents(text: &[u8]) -> Result<impl Iterator<Item = Result<Document>>> {
+    let mut reader = reader(text)?;
+    let mut ended = false;
+    Ok(std::iter::from_fn(move || {
+        if ended {
+            return None;
+        }
+        let next = reader.document().transpose();
+        ended = !matches!(next, Some(Ok(_)));
+        next
+    }))
+}
+
+fn first(text: &[u8]) -> Result<Document> {
+    Ok(reader(text)?.document()?.unwrap_or_default())
+}
+
+type Next<'t> = std::result::Result<(Event<'t>, Span), ScanError>;
+
+fn reader(text: &[u8]) -> Result<Reader<impl Iterator<Item = Next<'_>>>> {
     let text = std::str::from_utf8(text).map_err(|_| YamlError::NotUtf8)?;
-    let mut reader = Reader {
+    Ok(Reader {
         events: Parser::new_from_str(text),
         anchors: BTreeMap::new(),
         decoded: 0,
         aliased: 0,
         line: 0,
         duplicates: Vec::new(),
-    };
-    loop {
-        match reader.next()? {
-            Event::StreamStart | Event::Nothing => {}
-            Event::DocumentStart(_) => {
-                let first = reader.next()?;
-                let value = reader.node(first, 0)?.0;
-                return Ok((value, reader.duplicates));
-            }
-            _ => return Ok((Value::Null, Vec::new())),
-        }
-    }
+    })
 }
 
 struct Reader<I> {
@@ -110,7 +134,27 @@ fn excessive(aliased: usize, decoded: usize) -> bool {
     aliased.saturating_mul(1000) > allowed.saturating_mul(decoded)
 }
 
-impl<'t, I: Iterator<Item = std::result::Result<(Event<'t>, Span), ScanError>>> Reader<I> {
+impl<'t, I: Iterator<Item = Next<'t>>> Reader<I> {
+    /// The next document, `None` after the last. Anchors do not reach across documents.
+    fn document(&mut self) -> Result<Option<Document>> {
+        self.anchors.clear();
+        (self.decoded, self.aliased) = (0, 0);
+        loop {
+            match self.next()? {
+                Event::StreamStart | Event::Nothing | Event::DocumentEnd => {}
+                Event::DocumentStart(_) => {
+                    let first = self.next()?;
+                    let value = self.node(first, 0)?.0;
+                    return Ok(Some(Document {
+                        value,
+                        duplicate_keys: std::mem::take(&mut self.duplicates),
+                    }));
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
     fn next(&mut self) -> Result<Event<'t>> {
         match self.events.next() {
             Some(Ok((event, span))) => {
@@ -429,6 +473,41 @@ z: -9223372036854775809
             read("{\"a\": [1, \"x\", {\"b\": null}]}"),
             json!({"a": [1, "x", {"b": null}]})
         );
+    }
+
+    #[test]
+    fn documents_are_read_one_after_the_other() {
+        let all = |text: &str| {
+            let documents = documents(text.as_bytes()).unwrap();
+            documents.collect::<Vec<Result<Document>>>()
+        };
+        let values = |text: &str| {
+            let documents = all(text).into_iter();
+            documents.map(|d| d.unwrap().value).collect::<Vec<_>>()
+        };
+        assert_eq!(values(""), [] as [Value; 0]);
+        assert_eq!(
+            values("# first\n---\na: 1\n---\n---\nb: 2\n...\n---\n- c\n"),
+            [json!({"a": 1}), Value::Null, json!({"b": 2}), json!(["c"])]
+        );
+        assert_eq!(values("{\"a\": 1}"), [json!({"a": 1})]);
+
+        let read = all("a: 1\na: 2\n---\na: 1\n");
+        assert_eq!(read[0].as_ref().unwrap().duplicate_keys.len(), 1);
+        assert!(read[1].as_ref().unwrap().duplicate_keys.is_empty());
+
+        let broken = all("a: 1\n---\nb: [\n---\nc: 1\n");
+        assert_eq!(broken.len(), 2);
+        assert!(broken[0].is_ok() && broken[1].is_err());
+        assert_eq!(
+            all("a: &x 1\n---\nb: *x\n")[1]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .get(..5),
+            Some("yaml:")
+        );
+        assert!(documents(&[0xff]).is_err());
     }
 
     #[test]

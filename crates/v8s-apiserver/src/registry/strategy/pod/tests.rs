@@ -834,6 +834,17 @@ fn pod_from_outside_the_api_gets_the_defaults_and_checks_of_a_create() {
     assert!(problem.contains("spec.containers[0].name"), "{problem}");
     assert!(problem.contains("spec.containers[0].image"), "{problem}");
 
+    for hook in ["postStart", "preStop"] {
+        let mut hooked = pod(serde_json::json!({
+            "name": "main",
+            "image": "busybox:1",
+            "lifecycle": {hook: {"tcpSocket": {"port": 80}}},
+        }));
+        let problem = default_and_validate(&mut hooked).unwrap_err();
+        let field = format!("spec.containers[0].lifecycle.{hook}.tcpSocket");
+        assert!(problem.contains(&field), "{problem}");
+    }
+
     let mut unnamed = pod(serde_json::json!({"name": "main", "image": "busybox:1"}));
     unnamed["metadata"]["name"] = serde_json::json!("Not_A_Name");
     let problem = default_and_validate(&mut unnamed).unwrap_err();

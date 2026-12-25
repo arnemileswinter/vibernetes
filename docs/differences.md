@@ -92,7 +92,7 @@ exception for objects already stored.
 | Annotation `volume.beta.kubernetes.io/storage-class` | refused |
 | Annotation `storageclass.beta.kubernetes.io/is-default-class` | no effect, with a warning |
 | AppArmor and seccomp annotations | refused, by the node too. Pod Security still reads them |
-| `tcpSocket` in lifecycle hooks | refused |
+| `tcpSocket` in lifecycle hooks | refused, in static pods too |
 | Node `spec.configSource`, `spec.externalID`, `status.config` | refused |
 | ServiceAccount annotation `kubernetes.io/enforce-mountable-secrets` | refused; the list `secrets` has no effect |
 | IP addresses and CIDRs with leading zeros | refused, also in an update of an object that has one |

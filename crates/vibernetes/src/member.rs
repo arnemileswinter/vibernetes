@@ -75,6 +75,8 @@ const KNOWN: &str = "peer/members";
 const JOINS: &[u8] = b"vibernetes/join/";
 const TOKENS: &[u8] = b"vibernetes/join/token/";
 const ADMITTED: &[u8] = b"vibernetes/join/admitted/";
+/// Written after a removal, for its place in the order of the writes alone.
+const REMOVED: &[u8] = b"vibernetes/join/removed";
 const MAX_TOKENS: usize = 16;
 const MAX_TOKEN_MEMBERS: usize = 64;
 /// Holds the address asked to let this server in until it is a voter.
@@ -987,6 +989,21 @@ pub(crate) async fn end_admissions(store: &Store) -> Result<(), Error> {
     erase(store, JOINS).await
 }
 
+/// [`end_admissions`] once a server is removed, also for writes of it that still wait on
+/// the leader. No read waits for those, since they were not acknowledged; a write of our
+/// own is committed after them.
+async fn end_admissions_after_removal(store: &Store) -> Result<(), Error> {
+    let marker = Op::Put {
+        key: Bytes::from_static(REMOVED),
+        value: Bytes::from_static(b"0"),
+        revision_at: None,
+        expect: Expect::Any,
+        ttl: None,
+    };
+    store.commit(vec![marker]).await?;
+    end_admissions(store).await
+}
+
 async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result<String, String> {
     if request == "token" {
         let token = Token::issue(node, store, dir).await;
@@ -1026,7 +1043,7 @@ async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result
     }
     match node.remove(id).await {
         // Once more: until now the removed server could write.
-        Ok(()) => match end_admissions(store).await {
+        Ok(()) => match end_admissions_after_removal(store).await {
             Ok(()) => Ok(format!("removed {id:016x}\n")),
             Err(error) => Err(format!(
                 "removed {id:016x}, but the join tokens it may have made since are still good \
@@ -1423,7 +1440,34 @@ impl Member {
 
 #[cfg(test)]
 mod tests {
+    use v8s_store::Memory;
+
     use super::*;
+
+    #[tokio::test]
+    async fn what_waits_to_be_written_at_a_removal_is_ended_too() {
+        let store = Store::open(Box::new(Memory::new()), Config::default()).unwrap();
+        for round in 0..100 {
+            let late = Op::Put {
+                key: Token::stored(&[round]),
+                value: end_from(unix(SystemTime::now())).to_string().into(),
+                revision_at: None,
+                expect: Expect::Any,
+                ttl: None,
+            };
+            // The first is sent and not answered yet when the second begins.
+            let (written, ended) = tokio::join!(
+                biased;
+                store.commit(vec![late]),
+                end_admissions_after_removal(&store)
+            );
+            written.unwrap();
+            ended.unwrap();
+            let kept = store.range(Range::default()).unwrap().items;
+            assert!(kept.is_empty(), "round {round}: {kept:?}");
+        }
+        store.shutdown().await;
+    }
 
     #[test]
     fn a_join_token_survives_its_file_and_nothing_else_passes_for_one() {

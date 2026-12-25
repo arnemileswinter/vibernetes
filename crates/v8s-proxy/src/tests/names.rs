@@ -121,7 +121,6 @@ fn hostile_strings_in_any_field_cannot_reach_the_script() {
                 json!({
                     "type": "LoadBalancer",
                     "clusterIP": "172.30.0.41",
-                    "externalIPs": [hostile, "192.168.99.22"],
                     "loadBalancerSourceRanges": [hostile, "203.0.113.0/25"],
                     "sessionAffinity": "ClientIP",
                     "ports": [
@@ -158,14 +157,6 @@ fn hostile_strings_in_any_field_cannot_reach_the_script() {
                     80,
                     "10.180.0.1:80, 10.180.0.2:80",
                     false,
-                ),
-                (
-                    "external IP",
-                    EXTERNAL_CLIENT,
-                    "192.168.99.22",
-                    80,
-                    "10.180.0.1:80, 10.180.0.2:80",
-                    true,
                 ),
                 (
                     "blocked",

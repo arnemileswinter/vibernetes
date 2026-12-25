@@ -43,11 +43,13 @@ fn every_shape(family: Family) -> Fixture {
                     "type": "LoadBalancer",
                     "externalTrafficPolicy": "Local",
                     "clusterIP": cluster(2),
-                    "externalIPs": [addr("192.168.99.22", "2001:db8:99::22")],
                     "healthCheckNodePort": 30000,
                     "ports": [tcp("p80", 80, 3001)],
                 }),
-                &[&addr("1.2.3.4", "2001:db8:1234::4")],
+                &[
+                    &addr("1.2.3.4", "2001:db8:1234::4"),
+                    &addr("192.168.99.22", "2001:db8:99::22"),
+                ],
             ),
             service(
                 "ns3",
@@ -59,12 +61,11 @@ fn every_shape(family: Family) -> Fixture {
                 "ns4",
                 "svc4",
                 json!({
-                    "type": "NodePort",
+                    "type": "LoadBalancer",
                     "clusterIP": cluster(4),
-                    "externalIPs": [addr("192.168.99.33", "2001:db8:99::33")],
                     "ports": [tcp("p80", 80, 0)],
                 }),
-                &[],
+                &[&addr("192.168.99.33", "2001:db8:99::33")],
             ),
             // Cluster policy, source ranges and session affinity.
             service(

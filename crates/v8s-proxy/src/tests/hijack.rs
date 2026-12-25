@@ -10,7 +10,7 @@ const DNS: &str = "172.30.0.10";
 const SERVER: &str = "192.168.0.10";
 const TENANT_POD: &str = "10.180.9.9";
 
-fn tenant(name: &str, port: u16, external: &[&str], ingress: &[&str], created: &str) -> Object {
+fn tenant(name: &str, port: u16, ingress: &[&str], created: &str) -> Object {
     let ingress: Vec<Value> = ingress.iter().map(|ip| json!({ "ip": ip })).collect();
     object(&json!({
         "apiVersion": "v1",
@@ -20,7 +20,6 @@ fn tenant(name: &str, port: u16, external: &[&str], ingress: &[&str], created: &
             "type": "LoadBalancer",
             "clusterIP": format!("172.30.9.{}", name.len()),
             "ports": [tcp("p", port, 0)],
-            "externalIPs": external,
         },
         "status": { "loadBalancer": { "ingress": ingress } },
     }))
@@ -56,7 +55,7 @@ fn refusals(plan: &Plan) -> Vec<(String, String, &'static str)> {
 }
 
 #[test]
-fn an_external_ip_does_not_take_the_cluster_dns_address() {
+fn a_load_balancer_does_not_take_the_cluster_dns_address() {
     let dns = service(
         "kube-system",
         "kube-dns",
@@ -64,11 +63,7 @@ fn an_external_ip_does_not_take_the_cluster_dns_address() {
         &[],
     );
     let fixture = Fixture::new().with(
-        &[
-            dns,
-            tenant("evil", 53, &[DNS], &[], "2026-01-01T00:00:00Z"),
-            tenant("worse", 53, &[], &[DNS], "2026-01-01T00:00:00Z"),
-        ],
+        &[dns, tenant("evil", 53, &[DNS], "2026-01-01T00:00:00Z")],
         &[
             slice(
                 "kube-system",
@@ -78,24 +73,16 @@ fn an_external_ip_does_not_take_the_cluster_dns_address() {
                 json!([endpoint("10.180.0.1", NODE)]),
             ),
             tenant_slice("evil", 53),
-            tenant_slice("worse", 53),
         ],
     );
     fixture.flows(&[("pod to cluster DNS", POD, DNS, 53, "10.180.0.1:53", false)]);
     assert_eq!(
         refusals(&fixture.plan()),
-        [
-            (
-                "evil".to_owned(),
-                DNS.to_owned(),
-                "is inside a Service CIDR"
-            ),
-            (
-                "worse".to_owned(),
-                DNS.to_owned(),
-                "is inside a Service CIDR"
-            ),
-        ]
+        [(
+            "evil".to_owned(),
+            DNS.to_owned(),
+            "is inside a Service CIDR"
+        )]
     );
 }
 
@@ -111,7 +98,7 @@ fn a_cluster_ip_outside_every_service_cidr_is_kept_too() {
                 json!({ "clusterIP": DNS, "ports": [tcp("dns-tcp", 53, 0)] }),
                 &[],
             ),
-            tenant("evil", 53, &[DNS], &[], "2026-01-01T00:00:00Z"),
+            tenant("evil", 53, &[DNS], "2026-01-01T00:00:00Z"),
         ],
         &[
             slice(
@@ -136,7 +123,7 @@ fn a_cluster_ip_outside_every_service_cidr_is_kept_too() {
 }
 
 #[test]
-fn node_api_server_and_pod_addresses_are_not_external_ips() {
+fn a_load_balancer_takes_no_node_api_server_or_pod_address() {
     let mut fixture = Fixture::new();
     fixture.state.replace_nodes(&[
         node(&["10.0.0.0/8", "fd00:10::/64"], None),
@@ -154,25 +141,17 @@ fn node_api_server_and_pod_addresses_are_not_external_ips() {
     ]);
     let fixture = fixture.with(
         &[
-            tenant(
-                "a",
-                6443,
-                &[SERVER, "198.51.100.7"],
-                &[],
-                "2026-01-01T00:00:00Z",
-            ),
+            tenant("a", 6443, &[SERVER, "198.51.100.7"], "2026-01-01T00:00:00Z"),
             tenant(
                 "bb",
                 6444,
-                &["192.168.0.20"],
-                &[SERVER],
+                &["192.168.0.20", SERVER],
                 "2026-01-01T00:00:00Z",
             ),
             tenant(
                 "ccc",
                 80,
                 &["10.181.0.5", "192.0.2.1"],
-                &[],
                 "2026-01-01T00:00:00Z",
             ),
         ],
@@ -199,12 +178,6 @@ fn node_api_server_and_pod_addresses_are_not_external_ips() {
     assert_eq!(
         refusals(&plan),
         [
-            ("a".to_owned(), SERVER.to_owned(), "is an address of a node"),
-            (
-                "a".to_owned(),
-                "198.51.100.7".to_owned(),
-                "is an address of a node"
-            ),
             (
                 "bb".to_owned(),
                 "192.168.0.20".to_owned(),
@@ -232,33 +205,27 @@ fn a_node_address_reported_by_a_load_balancer_stays_with_the_node() {
         })),
     ]);
     let fixture = fixture.with(
-        &[
-            tenant("a", 80, &[], &[SERVER, "192.0.2.1"], "2026-01-01T00:00:00Z"),
-            tenant("bb", 81, &[SERVER], &[SERVER], "2026-01-01T00:00:00Z"),
-        ],
-        &[tenant_slice("a", 80), tenant_slice("bb", 81)],
+        &[tenant(
+            "a",
+            80,
+            &[SERVER, "192.0.2.1"],
+            "2026-01-01T00:00:00Z",
+        )],
+        &[tenant_slice("a", 80)],
     );
     let plan = fixture.plan();
     assert!(!programmed(&plan, SERVER, 80));
-    assert!(!programmed(&plan, SERVER, 81));
     assert!(programmed(&plan, "192.0.2.1", 80));
-    assert_eq!(
-        refusals(&plan),
-        [(
-            "bb".to_owned(),
-            SERVER.to_owned(),
-            "is an address of a node"
-        )]
-    );
+    assert!(plan.rejected.is_empty());
 }
 
 #[test]
-fn the_older_service_keeps_a_contested_external_ip() {
+fn the_older_service_keeps_a_contested_address() {
     let fixture = Fixture::new().with(
         &[
-            tenant("a", 80, &["192.0.2.1"], &[], "2026-02-01T00:00:00Z"),
-            tenant("bb", 80, &["192.0.2.1"], &[], "2026-01-01T00:00:00Z"),
-            tenant("ccc", 81, &["192.0.2.1"], &[], "2026-03-01T00:00:00Z"),
+            tenant("a", 80, &["192.0.2.1"], "2026-02-01T00:00:00Z"),
+            tenant("bb", 80, &["192.0.2.1"], "2026-01-01T00:00:00Z"),
+            tenant("ccc", 81, &["192.0.2.1"], "2026-03-01T00:00:00Z"),
         ],
         &[
             tenant_slice("a", 80),
@@ -316,19 +283,22 @@ fn the_ipv6_table_refuses_what_the_cluster_owns_in_ipv6() {
             ] },
         })),
     ]);
-    let external = [dns, "2001:db8::10", "fd00:10::5", "2001:db8:99::1", SERVER];
+    let ingress = [dns, "2001:db8::10", "fd00:10::5", "2001:db8:99::1", SERVER];
     let fixture = fixture.with(
         &[object(&json!({
             "apiVersion": "v1",
             "kind": "Service",
             "metadata": { "namespace": "tenant", "name": "six" },
             "spec": {
+                "type": "LoadBalancer",
                 "clusterIP": "172.30.9.1",
                 "clusterIPs": ["172.30.9.1", "fd00:172:30::901"],
                 "ipFamilies": ["IPv4", "IPv6"],
                 "ports": [tcp("p", 53, 0)],
-                "externalIPs": external,
             },
+            "status": { "loadBalancer": {
+                "ingress": ingress.map(|ip| json!({ "ip": ip })),
+            } },
         }))],
         &[slice_named(
             "tenant",
@@ -347,11 +317,6 @@ fn the_ipv6_table_refuses_what_the_cluster_owns_in_ipv6() {
     assert_eq!(
         refusals(&plan),
         [
-            (
-                "six".to_owned(),
-                "2001:db8::10".to_owned(),
-                "is an address of a node"
-            ),
             (
                 "six".to_owned(),
                 "fd00:10::5".to_owned(),

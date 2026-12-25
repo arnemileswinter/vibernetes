@@ -47,7 +47,7 @@ pub struct Plan {
     pub no_local_endpoints_external: u64,
     pub service_ports: usize,
     pub endpoints: usize,
-    /// Addresses and node ports the table does not answer for.
+    /// Load balancer addresses and node ports the table does not answer for.
     pub rejected: BTreeSet<Rejected>,
 }
 
@@ -61,7 +61,7 @@ pub struct Rejected {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Wanted {
-    /// An external or load balancer address.
+    /// A load balancer address.
     Address(IpAddr),
     /// A node port, that of the health checks included.
     NodePort(u16),
@@ -71,8 +71,8 @@ pub enum Wanted {
 
 const NODE_ADDRESS: &str = "is an address of a node";
 
-/// Why no service may take `ip` as external or load balancer address: it belongs to the
-/// cluster itself.
+/// Why no service may take `ip` as load balancer address: it belongs to the cluster
+/// itself.
 fn reserved(state: &State, ip: IpAddr) -> Option<&'static str> {
     let within = |nets: &[Cidr]| nets.iter().any(|net| net.contains(ip));
     if state.service_cidrs.values().any(|nets| within(&nets[..])) {
@@ -106,24 +106,20 @@ fn reserved(state: &State, ip: IpAddr) -> Option<&'static str> {
 
 type Frontend = (IpAddr, Protocol, u16);
 
-/// Which service answers for each external or load balancer address and port. Of two
-/// services that ask for the same one, the older wins, then the one that sorts first.
+/// Which service answers for each load balancer address and port. Of two services that
+/// ask for the same one, the older wins, then the one that sorts first.
 fn owners(family: Family, state: &State) -> (BTreeMap<Frontend, &ServiceName>, BTreeSet<Rejected>) {
     let mut order: Vec<(&ServiceName, &Service)> = state.services.iter().collect();
     order.sort_by_key(|(name, service)| (service.created, *name));
     let mut owners: BTreeMap<Frontend, &ServiceName> = BTreeMap::new();
     let mut rejected = BTreeSet::new();
     for (name, service) in order {
-        let external = service.external_ips.iter().map(|ip| (*ip, false));
-        let ingress = service.load_balancer_ips.iter().map(|ip| (*ip, true));
-        let addresses = external
-            .chain(ingress)
-            .filter(|(ip, _)| Family::of(ip) == family);
-        for (address, is_ingress) in addresses {
+        let addresses = service.load_balancer_ips.iter().copied();
+        for address in addresses.filter(|ip| Family::of(ip) == family) {
             if let Some(reason) = reserved(state, address) {
                 // A load balancer that listens on the nodes themselves reports their
                 // addresses; its own host ports answer there, not the proxy.
-                if is_ingress && reason == NODE_ADDRESS {
+                if reason == NODE_ADDRESS {
                     continue;
                 }
                 rejected.insert(Rejected {
@@ -568,10 +564,8 @@ impl Builder<'_> {
                 .filter(|ip| owners.get(&(*ip, protocol, port.port)) == Some(&name))
                 .collect()
         };
-        let external_ips = of_family(&service.external_ips);
         let load_balancer_ips = of_family(&service.load_balancer_ips);
-        let externally_accessible =
-            node_port != 0 || !load_balancer_ips.is_empty() || !external_ips.is_empty();
+        let externally_accessible = node_port != 0 || !load_balancer_ips.is_empty();
         let external_policy_local = service.external_policy_local;
         let internal_policy_local = service.internal_policy_local;
         let uses_cluster_endpoints = !internal_policy_local || externally_accessible;
@@ -666,7 +660,7 @@ impl Builder<'_> {
         let uses_firewall_chain = !load_balancer_ips.is_empty()
             && !source_ranges.is_empty()
             && !source_ranges.iter().any(Cidr::is_zero);
-        for ip in external_ips.iter().chain(&load_balancer_ips) {
+        for ip in &load_balancer_ips {
             let key = Key::Dest(*ip, protocol, port.port);
             if has_endpoints {
                 self.map(
@@ -810,11 +804,7 @@ impl Builder<'_> {
                 .filter(|endpoint| endpoint.serving)
                 .map(|endpoint| endpoint.addr)
                 .collect();
-            for ip in [cluster_ip]
-                .iter()
-                .chain(&load_balancer_ips)
-                .chain(&external_ips)
-            {
+            for ip in [cluster_ip].iter().chain(&load_balancer_ips) {
                 addresses.insert(SocketAddr::new(*ip, port.port), serving.clone());
             }
             if node_port != 0 {

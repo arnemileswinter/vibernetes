@@ -15,7 +15,6 @@ fn no_endpoints_reject_on_every_address() {
             json!({
                 "type": "LoadBalancer",
                 "clusterIP": "172.30.0.41",
-                "externalIPs": [EXTERNAL_IP],
                 "ports": [tcp("p80", 80, 3001)],
             }),
             &["1.2.3.4"],
@@ -24,14 +23,6 @@ fn no_endpoints_reject_on_every_address() {
     );
     fixture.flows(&[
         ("pod to cluster IP", POD, "172.30.0.41", 80, "REJECT", false),
-        (
-            "external to external IP",
-            EXTERNAL_CLIENT,
-            EXTERNAL_IP,
-            80,
-            "REJECT",
-            false,
-        ),
         ("pod to node port", POD, NODE_IP, 3001, "REJECT", false),
         (
             "external to node port",
@@ -537,6 +528,25 @@ fn a_node_port_without_endpoints_does_not_refuse_the_runtime_its_port() {
     served.flows(&[("from outside", EXTERNAL_CLIENT, NODE_IP, 3001, both, true)]);
 }
 
+#[test]
+fn the_external_ips_of_a_service_are_not_answered_for() {
+    let (_, slices) = node_port_service();
+    let claiming = service(
+        "ns1",
+        "svc1",
+        json!({
+            "clusterIP": "172.30.0.41",
+            "externalIPs": ["192.0.2.1"],
+            "ports": [tcp("p80", 80, 0)],
+        }),
+        &[],
+    );
+    Fixture::new().with(&[claiming], &slices).flows(&[
+        ("from outside", EXTERNAL_CLIENT, "192.0.2.1", 80, "", false),
+        ("from a pod", POD, "192.0.2.1", 80, "", false),
+    ]);
+}
+
 fn external_policy(policy: &str) -> Fixture {
     Fixture::new().with(
         &[service(
@@ -546,7 +556,6 @@ fn external_policy(policy: &str) -> Fixture {
                 "type": "LoadBalancer",
                 "externalTrafficPolicy": policy,
                 "clusterIP": "172.30.0.41",
-                "externalIPs": [EXTERNAL_IP],
                 "ports": [tcp("p80", 80, 3001)],
                 "healthCheckNodePort": 30000,
             }),
@@ -569,15 +578,6 @@ fn external_traffic_policy_local_keeps_the_client_address() {
     let local = "10.180.2.1:80";
     fixture.flows(&[
         ("pod to cluster IP", POD, "172.30.0.41", 80, both, false),
-        ("pod to external IP", POD, EXTERNAL_IP, 80, both, false),
-        (
-            "external to external IP",
-            EXTERNAL_CLIENT,
-            EXTERNAL_IP,
-            80,
-            local,
-            false,
-        ),
         ("pod to LB", POD, "1.2.3.4", 80, both, false),
         (
             "external to LB",
@@ -619,15 +619,6 @@ fn external_traffic_policy_cluster_masquerades() {
     let both = "10.180.0.1:80, 10.180.2.1:80";
     fixture.flows(&[
         ("pod to cluster IP", POD, "172.30.0.41", 80, both, false),
-        ("pod to external IP", POD, EXTERNAL_IP, 80, both, true),
-        (
-            "external to external IP",
-            EXTERNAL_CLIENT,
-            EXTERNAL_IP,
-            80,
-            both,
-            true,
-        ),
         ("pod to LB", POD, "1.2.3.4", 80, both, true),
         ("external to LB", EXTERNAL_CLIENT, "1.2.3.4", 80, both, true),
         ("pod to node port", POD, NODE_IP, 3001, both, true),
@@ -654,7 +645,6 @@ fn external_policy_local_without_local_endpoints_drops_external_traffic_only() {
                 "type": "LoadBalancer",
                 "externalTrafficPolicy": "Local",
                 "clusterIP": "172.30.0.42",
-                "externalIPs": ["192.168.99.22"],
                 "ports": [tcp("p80", 80, 3001)],
                 "healthCheckNodePort": 30000,
             }),
@@ -683,14 +673,6 @@ fn external_policy_local_without_local_endpoints_drops_external_traffic_only() {
             "external to LB",
             EXTERNAL_CLIENT,
             "1.2.3.4",
-            80,
-            "DROP",
-            false,
-        ),
-        (
-            "external to external IP",
-            EXTERNAL_CLIENT,
-            "192.168.99.22",
             80,
             "DROP",
             false,
@@ -1415,14 +1397,13 @@ fn ipv6_services_get_an_ipv6_table() {
                 "ns1",
                 "svc1",
                 json!({
-                    "type": "NodePort",
+                    "type": "LoadBalancer",
                     "clusterIP": "172.30.0.41",
                     "clusterIPs": ["172.30.0.41", "fd00:172:30::41"],
                     "ipFamilies": ["IPv4", "IPv6"],
-                    "externalIPs": ["192.168.99.22", "2001:db8:99::22"],
                     "ports": [tcp("p80", 80, 3001)],
                 }),
-                &[],
+                &["192.168.99.22", "2001:db8:99::22"],
             ),
             service(
                 "ns1",
@@ -1473,7 +1454,7 @@ fn ipv6_services_get_an_ipv6_table() {
             true,
         ),
         (
-            "external to external IP",
+            "external to load balancer",
             "2600:5200::1",
             "2001:db8:99::22",
             80,

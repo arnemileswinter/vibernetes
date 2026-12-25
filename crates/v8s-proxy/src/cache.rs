@@ -47,7 +47,6 @@ pub struct Service {
     /// At most one per family.
     pub cluster_ips: Box<[IpAddr]>,
     pub ports: Box<[ServicePort]>,
-    pub external_ips: Box<[IpAddr]>,
     /// Load balancer ingress addresses that the node itself must answer for.
     pub load_balancer_ips: Box<[IpAddr]>,
     pub source_ranges: Box<[Cidr]>,
@@ -144,8 +143,6 @@ struct RawServiceSpec<'a> {
     ip_families: Option<Vec<Cow<'a, str>>>,
     #[serde(borrow)]
     ports: Option<Vec<RawPort<'a>>>,
-    #[serde(borrow, rename = "externalIPs")]
-    external_ips: Option<Vec<Cow<'a, str>>>,
     #[serde(borrow)]
     load_balancer_source_ranges: Option<Vec<Cow<'a, str>>>,
     #[serde(borrow)]
@@ -313,14 +310,6 @@ fn port_number(n: Option<i64>) -> u16 {
     n.and_then(|n| u16::try_from(n).ok()).unwrap_or(0)
 }
 
-fn ips(strings: Option<Vec<Cow<'_, str>>>) -> Box<[IpAddr]> {
-    strings
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|s| s.trim().parse().ok())
-        .collect()
-}
-
 fn cidrs(strings: Option<Vec<Cow<'_, str>>>) -> Box<[Cidr]> {
     strings
         .unwrap_or_default()
@@ -382,9 +371,7 @@ fn service(object: &Object) -> Option<Service> {
             })
         })
         .collect();
-    let external_ips = ips(spec.external_ips);
-    let externally_accessible = matches!(service_type, "LoadBalancer" | "NodePort")
-        || (service_type == "ClusterIP" && !external_ips.is_empty());
+    let externally_accessible = matches!(service_type, "LoadBalancer" | "NodePort");
     let external_policy_local =
         externally_accessible && spec.external_traffic_policy.as_deref() == Some("Local");
     let load_balancer_ips = raw
@@ -400,7 +387,6 @@ fn service(object: &Object) -> Option<Service> {
     Some(Service {
         cluster_ips,
         ports,
-        external_ips,
         load_balancer_ips,
         source_ranges: cidrs(spec.load_balancer_source_ranges),
         affinity_timeout: (spec.session_affinity.as_deref() == Some("ClientIP")).then(|| {

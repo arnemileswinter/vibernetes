@@ -884,10 +884,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let registry = Registry::new(store.clone());
     let service_ranges: Vec<String> = service_cidrs.iter().map(ToString::to_string).collect();
     let service_ranges: Vec<&str> = service_ranges.iter().map(String::as_str).collect();
-    registry.set_service_network(ServiceNetwork::new(
-        &service_ranges,
-        options.node_ports.0.clone(),
-    )?);
+    let service_network = ServiceNetwork::new(&service_ranges, options.node_ports.0.clone())?;
+    registry.set_service_network(service_network.with_cluster_dns(dns.address));
     let (leadership, leading) = match &member {
         Some(member) => (None, member.leading.clone()),
         None => {

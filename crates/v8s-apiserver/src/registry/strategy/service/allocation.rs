@@ -35,6 +35,8 @@ static IP_ADDRESSES: GroupVersionResource =
     GroupVersionResource::from_static("networking.k8s.io", "v1", "ipaddresses");
 
 const DEFAULT_SERVICE_CIDR: &str = "kubernetes";
+/// Where cluster DNS runs.
+const DNS_NAMESPACE: &str = "kube-system";
 const NODE_PORT_PREFIX: &str = "/core/servicenodeports/";
 const SINGLE_STACK: &str = "SingleStack";
 const REQUIRE_DUAL_STACK: &str = "RequireDualStack";
@@ -53,6 +55,7 @@ pub struct ServiceNetwork {
     /// One range per IP family; the first is the cluster's primary family.
     cluster_ip_ranges: Vec<Cidr>,
     node_ports: RangeInclusive<u16>,
+    cluster_dns: Option<IpAddr>,
 }
 
 impl Default for ServiceNetwork {
@@ -60,6 +63,7 @@ impl Default for ServiceNetwork {
         Self {
             cluster_ip_ranges: vec![Cidr::containing(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 24)],
             node_ports: 30000..=32767,
+            cluster_dns: None,
         }
     }
 }
@@ -106,7 +110,16 @@ impl ServiceNetwork {
         Ok(Self {
             cluster_ip_ranges: ranges,
             node_ports,
+            cluster_dns: None,
         })
+    }
+
+    /// Keeps `address`, at which every pod asks for names, for a Service in
+    /// `kube-system` that asks for it: whoever else had it could answer every pod.
+    #[must_use]
+    pub fn with_cluster_dns(mut self, address: Option<IpAddr>) -> Self {
+        self.cluster_dns = address;
+        self
     }
 
     fn families(&self) -> Vec<Family> {
@@ -549,6 +562,11 @@ impl Plan<'_> {
                 .is_ok_and(|key| self.ctx.registry.store().get(&key).is_none())
     }
 
+    /// Whether `ip` is the address of cluster DNS and `service` is not one that may have it.
+    fn is_kept_from(&self, service: &Value, ip: IpAddr) -> bool {
+        self.network().cluster_dns == Some(ip) && meta_str(service, "namespace") != DNS_NAMESPACE
+    }
+
     /// Claims the address asked for, or a free one of the family when `wanted` is empty.
     fn allocate_ip(
         &mut self,
@@ -559,10 +577,11 @@ impl Plan<'_> {
     ) -> Result<String, Status> {
         let pools = self.pools()?;
         if wanted.is_empty() {
+            let dns = self.network().cluster_dns;
             let found = pools
                 .iter()
                 .filter(|pool| pool.family == family)
-                .find_map(|pool| pool.next(&|ip| self.ip_is_free(ip)));
+                .find_map(|pool| pool.next(&|ip| dns != Some(ip) && self.ip_is_free(ip)));
             let Some(ip) = found else {
                 return Err(Status::internal_error(format!(
                     "failed to allocate a serviceIP for Service {:?}: range is full",
@@ -583,7 +602,9 @@ impl Plan<'_> {
                 "the provided IP ({ip}) is not in the valid range. The range of valid IPs is {}",
                 pool.cidr
             )),
-            Some(_) if !self.ip_is_free(ip) => Some("provided IP is already allocated".to_owned()),
+            Some(_) if self.is_kept_from(service, ip) || !self.ip_is_free(ip) => {
+                Some("provided IP is already allocated".to_owned())
+            }
             Some(_) => None,
         };
         if let Some(reason) = refused {

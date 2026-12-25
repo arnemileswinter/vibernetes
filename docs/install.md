@@ -647,7 +647,7 @@ such a node it waits until the dead one is back or its Node object is deleted.
 | `--cluster-dns=<ip>` | tenth address of the Service range (`10.43.0.10`) | address pods resolve at; `none` for a cluster without DNS, whose pods resolve as their node does (needs `--disable-coredns`) |
 | `--cluster-domain=<domain>` | `cluster.local` | DNS domain |
 | `--coredns-image=<image>` | `registry.k8s.io/coredns/coredns:v1.15.0` | image of the addon |
-| `--disable-coredns` | off | deploy no DNS; run your own at `--cluster-dns`, which nodes are told also when nothing answers there |
+| `--disable-coredns` | off | deploy no DNS; run your own at `--cluster-dns`, which nodes are told also when nothing answers there. In the Service range that takes a Service in `kube-system`; no other gets the address |
 
 To run your own DNS, start every server with `--disable-coredns` and give your
 DNS Service the address of `--cluster-dns` as its `clusterIP`. The server

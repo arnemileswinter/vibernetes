@@ -1323,6 +1323,44 @@ async fn a_cluster_ip_service_is_defaulted_and_gets_an_address() {
 }
 
 #[tokio::test]
+async fn the_address_of_cluster_dns_is_only_for_the_namespace_it_runs_in() {
+    let dns = "10.0.0.2";
+    let network = ServiceNetwork::new(&["10.0.0.0/29"], 30000..=30063)
+        .unwrap()
+        .with_cluster_dns(Some(dns.parse().unwrap()));
+    let f = fixture_with(network).await;
+    let wanted = |name: &str| service(name, json!({"ports": one_port(), "clusterIP": dns}));
+    let refused = f.create(wanted("tenant")).await.unwrap_err();
+    assert_eq!(
+        refused.message,
+        "Service \"tenant\" is invalid: spec.clusterIPs: Invalid value: [\"10.0.0.2\"]: failed \
+         to allocate IP 10.0.0.2: provided IP is already allocated"
+    );
+    // A Service that names no address does not get it either, not even as the last one.
+    let mut last = None;
+    for n in 0..8 {
+        let any = service(&format!("any-{n}"), json!({"ports": one_port()}));
+        match f.create(any).await {
+            Ok(created) => assert_ne!(created["spec"]["clusterIP"], dns),
+            Err(full) => last = Some(full),
+        }
+    }
+    assert!(last.unwrap().message.contains("range is full"));
+
+    let created = f
+        .registry
+        .create(
+            &f.user,
+            &ResourceScope::namespaced(SERVICES.clone(), "kube-system"),
+            wanted("kube-dns").to_string().as_bytes(),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(parse(&created.object)["spec"]["clusterIP"], dns);
+}
+
+#[tokio::test]
 async fn a_requested_address_is_taken_once_and_only_from_the_range() {
     let f = fixture().await;
     let wanted =

@@ -113,6 +113,9 @@ ValidatingAdmissionWebhook, ResourceQuota.
 
 ## Service addresses
 
+- Only a Service in `kube-system` gets the cluster DNS address, and only when it
+  asks for it. Any other is told that the address is allocated, also when no
+  Service has it; upstream gives it to the first that asks.
 - `spec.externalIPs` is refused on create, and on an update that adds one,
   unless the server runs with `--allow-service-external-ips`. Upstream allows
   it by default.

@@ -57,11 +57,21 @@ fn entry(index: Index, record: &[u8]) -> Result<Entry, StorageError> {
 
 impl Redb {
     pub fn open(path: &Path) -> Result<Self, StorageError> {
-        let db = Database::builder()
-            .set_cache_size(CACHE_BYTES)
-            .create(path)
+        // The engine trusts a file whose commits were in two phases, and
+        // gives up on a damaged page of its own tables by panicking: that
+        // is a refusal like any other.
+        let opening = std::panic::AssertUnwindSafe(|| {
+            Database::builder().set_cache_size(CACHE_BYTES).create(path)
+        });
+        let db = std::panic::catch_unwind(opening)
+            .map_err(|_| StorageError::Engine("the log file is damaged".into()))?
             .map_err(engine)?;
-        let txn = db.begin_write().map_err(engine)?;
+        // Every commit is in two phases, so that the newest one is whole
+        // whenever the file says it is the newest. The repair after a kill
+        // then refuses a damaged file instead of going back one commit, which
+        // would take back entries, a term or a vote that others rely on.
+        let mut txn = db.begin_write().map_err(engine)?;
+        txn.set_two_phase_commit(true);
         {
             txn.open_table(ENTRIES).map_err(engine)?;
             let mut meta = txn.open_table(META).map_err(engine)?;
@@ -119,6 +129,7 @@ impl LogStore for Redb {
         body.u64(identity.node);
         let mut txn = self.db.begin_write().map_err(engine)?;
         txn.set_durability(Durability::Immediate).map_err(engine)?;
+        txn.set_two_phase_commit(true);
         txn.open_table(META)
             .map_err(engine)?
             .insert(IDENTITY, &checked(&body.0)[..])
@@ -164,6 +175,7 @@ impl LogStore for Redb {
     fn save(&mut self, save: &Save) -> Result<(), StorageError> {
         let mut txn = self.db.begin_write().map_err(engine)?;
         txn.set_durability(Durability::Immediate).map_err(engine)?;
+        txn.set_two_phase_commit(true);
         {
             let mut entries = txn.open_table(ENTRIES).map_err(engine)?;
             let mut meta = txn.open_table(META).map_err(engine)?;
@@ -273,6 +285,55 @@ mod tests {
             }
         ));
         assert!(refused.to_string().contains("later version"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server that was killed is opened by a repair that would rather
+    /// go back one commit than give up. A log must not: what it saved, it
+    /// promised to others.
+    #[test]
+    fn a_garbled_page_is_refused_or_costs_nothing_that_was_saved() {
+        let dir = std::env::temp_dir().join(format!("v8s-log-garbled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log");
+        let mut log = Redb::open(&path).unwrap();
+        for index in 1..=40u64 {
+            let entry = Entry {
+                index,
+                term: index,
+                payload: Payload::Command(Bytes::from(vec![7; 3000])),
+            };
+            log.save(&Save {
+                hard: Some(HardState {
+                    term: index,
+                    vote: Some(index),
+                }),
+                entries: vec![entry],
+                ..Save::default()
+            })
+            .unwrap();
+        }
+        let saved = log.load().unwrap();
+        assert_eq!(saved.entries.len(), 40);
+        // The file as a kill leaves it: read while the store is open.
+        let bytes = std::fs::read(&path).unwrap();
+        let copy = dir.join("copy");
+        let (mut refused, mut lost) = (0, Vec::new());
+        for page in 0..bytes.len() / 4096 {
+            let mut damaged = bytes.clone();
+            for byte in &mut damaged[page * 4096..(page + 1) * 4096] {
+                *byte = !*byte;
+            }
+            std::fs::write(&copy, &damaged).unwrap();
+            match Redb::open(&copy).and_then(|mut log| log.load()) {
+                Ok(found) if found == saved => {}
+                Ok(found) => lost.push((page, found.entries.len(), found.hard)),
+                Err(_) => refused += 1,
+            }
+        }
+        assert!(lost.is_empty(), "opened without what was saved: {lost:?}");
+        assert!(refused > 0, "no page mattered");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

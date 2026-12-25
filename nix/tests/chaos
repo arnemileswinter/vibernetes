@@ -482,8 +482,17 @@ def rolling_restart(c, w):
     return worst, notes
 
 
+REFUSAL = "(?i)(storage|store|damaged|corrupt)"
+
+
 def damage(c, w, break_files):
-    """Kills a follower, damages its files, and expects it to repair itself or to refuse."""
+    """Kills a follower and damages its files.
+
+    The server then refuses to start, naming its storage, or starts with everything it had
+    acknowledged: it never starts on an earlier state of its log. Which pages a damage hits
+    is chance, so that last part is proven page by page in the storage tests of v8s-consensus
+    and v8s-store; here a file that was cut must be refused, and a refusal must be about storage.
+    """
     leader = c.leaders()[0]
     victim = next(n for n in c.procs if n != leader)
     w.start(watch_on=leader)
@@ -497,12 +506,17 @@ def damage(c, w, break_files):
         if time.time() > patience:
             raise Failed("the damaged server neither serves nor gives up")
         time.sleep(0.1)
+    cut = any(" cut at " in note for note in notes)
     if c.running(victim):
+        if cut:
+            raise Failed("a server started on a file that was cut short")
         # It serves: then it must come to hold exactly what the others hold, which finish() checks.
         w.include(victim)
         time.sleep(3)
         return None, notes + ["damaged server serves again and agrees with the others"]
     said = c.last(victim, "(?i)(error|vibernetes:).*")
+    if not said or not re.search(REFUSAL, said.group(0)):
+        raise Failed(f"the damaged server stopped without naming its storage: {said.group(0)[:160] if said else 'nothing said'}")
     del c.procs[victim]
     time.sleep(2)
     return None, notes + ["damaged server refuses to start" + (f": {said.group(0)[:100]}" if said else "")]

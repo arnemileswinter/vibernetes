@@ -292,13 +292,22 @@ async fn forwarded<C: Channel>(
 }
 
 /// Asks consensus whether this server is up to date, for as long as a
-/// client may reasonably wait: a server cut off from the majority, leader
-/// or not, gets no answer and serves no read that claims to be current.
+/// client may reasonably wait, which is long enough for another leader to be
+/// elected: a server cut off from the majority, leader or not, gets no
+/// answer and serves no read that claims to be current.
 pub fn barrier(node: Node) -> Barrier {
     Arc::new(move || {
         let node = node.clone();
         Box::pin(async move {
-            match tokio::time::timeout(PATIENCE, node.read_barrier()).await {
+            let confirmed = async {
+                loop {
+                    match node.read_barrier().await {
+                        Err(ReadError::NoLeader) => tokio::time::sleep(RETRY).await,
+                        answer => return answer,
+                    }
+                }
+            };
+            match tokio::time::timeout(PATIENCE, confirmed).await {
                 Ok(Ok(_)) => Ok(()),
                 Ok(Err(ReadError::Busy)) => Err(TxnError::Overloaded),
                 Ok(Err(ReadError::Stopped)) => Err(TxnError::Closed),
@@ -315,6 +324,15 @@ pub fn forward<C: Channel>(store: Store, node: Node, net: Arc<Net<C>>) -> Forwar
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use v8s_consensus::core::{Change, Config as CoreConfig};
+    use v8s_consensus::{
+        KeyPin, Member, Membership, Message, NodeId, Options, Reply, SnapshotMeta, Transport,
+        TransportError,
+    };
+
     use super::*;
 
     #[test]
@@ -387,5 +405,75 @@ mod tests {
         let closed = decode_outcome(encode_outcome(&Err(TxnError::Closed))).unwrap();
         assert!(matches!(closed, Err(TxnError::Following)));
         assert!(decode_outcome(Bytes::from_static(&[77])).is_err());
+    }
+
+    #[derive(Default)]
+    struct Hub(Mutex<BTreeMap<NodeId, Node>>);
+
+    struct Link(Arc<Hub>, NodeId);
+
+    impl Transport for Link {
+        fn send(&self, to: NodeId, message: Message) {
+            if let Some(node) = self.0.0.lock().unwrap().get(&to).cloned() {
+                let from = self.1;
+                tokio::spawn(async move { node.receive(from, message).await });
+            }
+        }
+
+        fn set_members(&self, _: &Membership) {}
+
+        async fn request(&self, _: &str, _: Change) -> Result<Reply, TransportError> {
+            Err(TransportError::Timeout)
+        }
+    }
+
+    /// One of two servers, on a store and a log in memory.
+    async fn one_of_two(hub: &Arc<Hub>, id: NodeId) -> Node {
+        let members = (1..=2).map(|id| {
+            let member = Member {
+                address: id.to_string(),
+                voter: true,
+                key: KeyPin([id as u8; 48]),
+            };
+            (id, member)
+        });
+        let log = v8s_consensus::Memory::new(SnapshotMeta {
+            index: 0,
+            term: 0,
+            membership: Membership {
+                members: members.collect(),
+            },
+        });
+        let (sink, proposals) = crate::replica::sink();
+        let config = v8s_store::Config {
+            log: Some(sink),
+            ..v8s_store::Config::default()
+        };
+        let store = Store::open(Box::new(v8s_store::Memory::new()), config).unwrap();
+        let (machine, driver) = crate::replica::replica(store, &std::env::temp_dir());
+        let options = Options::new(CoreConfig::new(id, id));
+        let link = Arc::new(Link(hub.clone(), id));
+        let node = Node::start(options, Box::new(log), machine, link)
+            .await
+            .unwrap();
+        hub.0.lock().unwrap().insert(id, node.clone());
+        tokio::spawn(crate::replica::drive(driver, node.clone(), proposals));
+        node
+    }
+
+    #[tokio::test]
+    async fn a_read_waits_for_a_leader_and_not_for_ever() {
+        let hub = Arc::new(Hub::default());
+        let first = one_of_two(&hub, 1).await;
+        // Without the other one there is no majority and no leader.
+        assert_eq!(first.read_barrier().await, Err(ReadError::NoLeader));
+        let began = Instant::now();
+        let cut_off = barrier(first.clone())().await;
+        assert!(matches!(cut_off, Err(TxnError::Following)));
+        assert!(began.elapsed() >= PATIENCE);
+
+        let waiting = tokio::spawn(barrier(first)());
+        one_of_two(&hub, 2).await;
+        assert!(waiting.await.unwrap().is_ok());
     }
 }

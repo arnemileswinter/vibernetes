@@ -62,11 +62,6 @@ impl P {
         self
     }
 
-    fn generation(mut self, generation: &str) -> Self {
-        self.0["metadata"]["labels"] = json!({"pod-template-generation": generation});
-        self
-    }
-
     fn build(self) -> Pod {
         serde_json::from_value(self.0).unwrap()
     }
@@ -86,7 +81,6 @@ fn node_pods(nodes: &[(&str, &[P])]) -> NodePods {
 fn revision(min_ready_seconds: i32) -> Revision<'static> {
     Revision {
         hash: HASH,
-        template_generation: None,
         min_ready_seconds,
         now: now(),
     }
@@ -596,25 +590,6 @@ fn a_rolling_update_deletes_old_pods_within_max_unavailable() {
 
     let done: [(&str, &[P]); 2] = [("n0", &[new("p0")]), ("n1", &[new("p1")])];
     assert_eq!(update(&done, (0, 1), 0, &[]), deletes(&[]));
-}
-
-#[test]
-fn pods_of_the_template_generation_count_as_updated() {
-    let node_pods = node_pods(&[
-        ("n0", &[p("p0", "old").generation("4").ready()]),
-        ("n1", &[p("p1", "old").generation("3").ready()]),
-    ]);
-    let revision = Revision {
-        template_generation: Some(4),
-        ..revision(0)
-    };
-    let limits = Limits {
-        max_surge: 0,
-        max_unavailable: 2,
-        desired: 2,
-    };
-    let plan = rolling_update(&node_pods, limits, &revision, &|_| Some(true)).unwrap();
-    assert_eq!(plan, deletes(&["p1"]));
 }
 
 #[test]

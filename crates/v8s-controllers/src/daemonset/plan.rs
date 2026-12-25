@@ -118,14 +118,13 @@ impl UpdateStrategy {
 pub(super) struct Revision<'a> {
     /// Names the current revision on its pods.
     pub(super) hash: &'a str,
-    pub(super) template_generation: Option<i64>,
     pub(super) min_ready_seconds: i32,
     pub(super) now: Timestamp,
 }
 
 impl Revision<'_> {
     fn is_updated(&self, pod: &Pod) -> bool {
-        is_pod_updated(pod, self.hash, self.template_generation)
+        is_pod_updated(pod, self.hash)
     }
 
     fn is_available(&self, pod: &Pod) -> bool {

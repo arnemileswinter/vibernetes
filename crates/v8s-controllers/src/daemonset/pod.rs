@@ -14,9 +14,6 @@ use crate::framework::Error;
 
 /// Names the revision a pod was made from.
 pub(super) const UNIQUE_LABEL: &str = "controller-revision-hash";
-/// The way pods named their revision before revisions had hashes.
-pub(super) const TEMPLATE_GENERATION_LABEL: &str = "pod-template-generation";
-pub(super) const TEMPLATE_GENERATION_ANNOTATION: &str = "deprecated.daemonset.template.generation";
 
 const NAME_FIELD: &str = "metadata.name";
 const NO_EXECUTE: &str = "NoExecute";
@@ -97,14 +94,11 @@ fn add_daemon_tolerations(spec: &mut Value) {
 }
 
 /// The template daemon pods are created from: the DaemonSet's, with the daemon tolerations
-/// and the labels that name the revision.
-pub(super) fn pod_template(template: &Value, generation: Option<i64>, hash: &str) -> Value {
+/// and the label that names the revision.
+pub(super) fn pod_template(template: &Value, hash: &str) -> Value {
     let mut template = template.clone();
     add_daemon_tolerations(child(&mut template, "spec"));
     let labels = object(child(child(&mut template, "metadata"), "labels"));
-    if let Some(generation) = generation {
-        labels[TEMPLATE_GENERATION_LABEL] = generation.to_string().into();
-    }
     if !hash.is_empty() {
         labels[UNIQUE_LABEL] = hash.into();
     }
@@ -147,21 +141,11 @@ pub(super) fn target_node_name(pod: &Pod) -> Option<&str> {
     }
 }
 
-/// Whether the pod was made from the revision `hash` names or, for pods older than hashes,
-/// from the template generation.
-pub(super) fn is_pod_updated(pod: &Pod, hash: &str, generation: Option<i64>) -> bool {
-    let label = |key: &str| {
-        pod.metadata
-            .labels
-            .as_ref()
-            .and_then(|labels| labels.get(key))
-            .map(String::as_str)
-    };
-    let generation_matches = generation.is_some_and(|generation| {
-        label(TEMPLATE_GENERATION_LABEL) == Some(generation.to_string().as_str())
-    });
-    let hash_matches = !hash.is_empty() && label(UNIQUE_LABEL) == Some(hash);
-    hash_matches || generation_matches
+/// Whether the pod was made from the revision `hash` names.
+pub(super) fn is_pod_updated(pod: &Pod, hash: &str) -> bool {
+    let labels = pod.metadata.labels.as_ref();
+    let label = labels.and_then(|labels| labels.get(UNIQUE_LABEL));
+    !hash.is_empty() && label.is_some_and(|label| label == hash)
 }
 
 /// What the controller reads of a node.

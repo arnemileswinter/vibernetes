@@ -7,103 +7,39 @@ fn pod(value: Value) -> Pod {
 }
 
 #[test]
-fn a_pod_is_updated_when_its_hash_or_generation_label_matches() {
+fn a_pod_is_updated_when_its_hash_label_matches() {
     let hash = "55555";
-    let both = json!({"pod-template-generation": "12345", "controller-revision-hash": hash});
-    let no_hash = json!({"pod-template-generation": "12345"});
+    let labels = json!({"pod-template-generation": "12345", "controller-revision-hash": hash});
     let cases = [
+        ("hash matches", labels.clone(), hash, true),
+        ("hash does not match", labels.clone(), "55555123", false),
+        ("no hash", labels, "", false),
         (
-            "generation and hash match",
-            Some(12345),
-            both.clone(),
+            "no hash label",
+            json!({"pod-template-generation": "12345"}),
             hash,
-            true,
-        ),
-        (
-            "generation matches, hash does not",
-            Some(12345),
-            both.clone(),
-            "55555123",
-            true,
-        ),
-        (
-            "generation matches, no hash label",
-            Some(12345),
-            no_hash.clone(),
-            hash,
-            true,
-        ),
-        (
-            "generation matches, no hash label, no hash",
-            Some(12345),
-            no_hash,
-            "",
-            true,
-        ),
-        (
-            "generation matches, hash label, no hash",
-            Some(12345),
-            both.clone(),
-            "",
-            true,
-        ),
-        (
-            "generation does not match, hash does",
-            Some(12350),
-            both.clone(),
-            hash,
-            true,
-        ),
-        (
-            "neither matches",
-            Some(12350),
-            both.clone(),
-            "55555123",
             false,
         ),
-        (
-            "no generation, hash matches",
-            None,
-            both.clone(),
-            hash,
-            true,
-        ),
-        (
-            "no generation, hash does not match",
-            None,
-            both,
-            "55555123",
-            false,
-        ),
-        ("empty labels, no hash", Some(12345), json!({}), "", false),
-        ("empty labels", Some(12345), json!({}), hash, false),
-        ("no labels", Some(12345), Value::Null, hash, false),
+        ("empty labels, no hash", json!({}), "", false),
+        ("empty labels", json!({}), hash, false),
+        ("no labels", Value::Null, hash, false),
     ];
-    for (name, generation, labels, hash, want) in cases {
+    for (name, labels, hash, want) in cases {
         let pod = pod(json!({"metadata": {"name": "pod1", "labels": labels}}));
-        assert_eq!(is_pod_updated(&pod, hash, generation), want, "{name}");
+        assert_eq!(is_pod_updated(&pod, hash), want, "{name}");
     }
 }
 
 #[test]
-fn the_pod_template_carries_revision_labels_and_daemon_tolerations() {
-    let empty = json!({});
-    let template = pod_template(&empty, Some(1), "");
-    assert_eq!(
-        template["metadata"]["labels"],
-        json!({"pod-template-generation": "1"})
-    );
-    let template = pod_template(&empty, Some(2), "3242341807");
-    assert_eq!(
-        template["metadata"]["labels"],
-        json!({"pod-template-generation": "2", "controller-revision-hash": "3242341807"})
-    );
+fn the_pod_template_carries_the_revision_label_and_daemon_tolerations() {
+    let template = pod_template(&json!({}), "");
+    assert_eq!(template["metadata"]["labels"], json!({}));
 
     let source = json!({
         "metadata": {"labels": {"app": "agent"}},
         "spec": {"containers": [{"name": "c", "image": "i"}], "futureField": 1},
     });
-    let template = pod_template(&source, None, "abc");
+    let template = pod_template(&source, "abc");
     assert_eq!(
         template,
         json!({
@@ -143,7 +79,7 @@ fn daemon_tolerations_join_the_template_s_own() {
         "hostNetwork": true,
         "tolerations": [own, limited, present, other_operator],
     }});
-    let template = pod_template(&source, None, "");
+    let template = pod_template(&source, "");
     assert_eq!(
         template["spec"]["tolerations"],
         json!([
@@ -557,7 +493,7 @@ fn node_should_run_daemon_pod() {
         ),
     ];
     for (name, spec, taints, want) in cases {
-        let template = pod_template(&json!({"spec": spec}), None, "hash");
+        let template = pod_template(&json!({"spec": spec}), "hash");
         let placement = Placement::of(&template).unwrap();
         assert_eq!(
             placement.node_should_run(&node(&node_labels, taints)),

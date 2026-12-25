@@ -131,15 +131,6 @@ impl DaemonSet {
         &self.object.meta.namespace
     }
 
-    /// The generation of the template as DaemonSets counted it before revisions had hashes.
-    fn template_generation(&self) -> Option<i64> {
-        self.annotations
-            .get(pod::TEMPLATE_GENERATION_ANNOTATION)?
-            .as_str()?
-            .parse()
-            .ok()
-    }
-
     fn strategy(&self) -> UpdateStrategy {
         self.spec.update_strategy.clone().unwrap_or_default()
     }
@@ -174,7 +165,6 @@ impl Sync<'_> {
     fn revision(&self, now: Timestamp) -> Revision<'_> {
         Revision {
             hash: &self.hash,
-            template_generation: self.set.template_generation(),
             min_ready_seconds: self.set.min_ready_seconds(),
             now,
         }
@@ -879,7 +869,7 @@ impl DaemonSetController {
 
         let (current, old) = self.construct_history(&set).await?;
         let hash = revision::hash(&current).to_owned();
-        let pod_template = pod::pod_template(&set.spec.template, set.template_generation(), &hash);
+        let pod_template = pod::pod_template(&set.spec.template, &hash);
         let placement = Placement::of(&pod_template)?;
         let sync = Sync {
             set: &set,

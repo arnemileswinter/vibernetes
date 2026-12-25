@@ -1096,23 +1096,6 @@ async fn a_set_selecting_everything_or_being_deleted_is_left_alone() {
     h.stop().await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_template_generation_annotation_labels_pods() {
-    let h = start(&["node-1"]).await;
-    let mut set = daemon_set(V1);
-    set["metadata"]["annotations"] = json!({"deprecated.daemonset.template.generation": "4"});
-    h.create(&DAEMON_SETS, NS, &set).await;
-    converge(&h).await;
-    let pod = pods(&h).await.remove(0);
-    assert_eq!(pod["metadata"]["labels"]["pod-template-generation"], "4");
-    let revision = revisions(&h).await.remove(0);
-    assert_eq!(
-        revision["metadata"]["annotations"],
-        json!({"deprecated.daemonset.template.generation": "4"})
-    );
-    h.stop().await;
-}
-
 #[test]
 fn status_fields_the_api_omits_when_zero_are_removed() {
     let counts = Counts {

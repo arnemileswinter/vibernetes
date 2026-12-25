@@ -4,6 +4,8 @@
 //! ResourceQuota admission plugin charge the same amounts by construction.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
 
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
@@ -37,6 +39,7 @@ const RESOURCE_CLAIMS: &str = "resourceclaims";
 const RESOURCE_GROUP: &str = "resource.k8s.io";
 /// What follows a device class in the name its devices are charged under.
 const DEVICES_PER_CLASS_SUFFIX: &str = ".deviceclass.resource.k8s.io/devices";
+const EXTENDED_RESOURCE_CLAIM_ANNOTATION: &str = "resource.kubernetes.io/extended-resource-claim";
 /// The most devices one request can be allocated, charged for a request that asks for all.
 const ALLOCATION_RESULTS_MAX_SIZE: i64 = 32;
 const STORAGE_CLASS_SUFFIX: &str = ".storageclass.storage.k8s.io/";
@@ -309,6 +312,115 @@ impl Quota {
     }
 }
 
+/// What the charge of a ResourceClaim depends on beyond the claim: the device classes,
+/// which may give their devices an extended resource name, and the pod a claim for
+/// extended resources was made for, which is charged the same devices as requests.
+pub trait ClaimLookup: Send + Sync {
+    /// Every DeviceClass, as JSON.
+    fn device_classes(&self) -> Vec<Vec<u8>>;
+    /// The pod of this name, as JSON.
+    fn pod(&self, namespace: &str, name: &str) -> Option<Vec<u8>>;
+    /// The ResourceClaims of the namespace, as JSON.
+    fn claims(&self, namespace: &str) -> Vec<Vec<u8>>;
+}
+
+/// The lookup of an evaluator, if it has one. Evaluators compare by what they charge.
+#[derive(Clone, Default)]
+struct Lookup(Option<Arc<dyn ClaimLookup>>);
+
+impl fmt::Debug for Lookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() { "Lookup" } else { "None" })
+    }
+}
+
+impl PartialEq for Lookup {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_some() == other.0.is_some()
+    }
+}
+
+impl Eq for Lookup {}
+
+impl Lookup {
+    fn classes(&self) -> Vec<serde_json::Value> {
+        let classes = self.0.iter().flat_map(|lookup| lookup.device_classes());
+        classes
+            .filter_map(|class| serde_json::from_slice(&class).ok())
+            .collect()
+    }
+
+    /// The extended resource name the class gives its devices, if it names one.
+    fn extended_resource(&self, class: &str) -> Option<String> {
+        self.classes()
+            .iter()
+            .find(|found| found["metadata"]["name"] == class)
+            .and_then(|found| found["spec"]["extendedResourceName"].as_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Whether devices of some class go by this extended resource name: the name a class
+    /// gives, or the implicit name of a class that exists.
+    fn has_extended_resource(&self, resource: &str) -> bool {
+        let implicit = resource.strip_prefix(DEVICE_CLASS_PREFIX);
+        self.classes().iter().any(|class| match implicit {
+            Some(name) => class["metadata"]["name"] == name,
+            None => class["spec"]["extendedResourceName"] == resource,
+        })
+    }
+
+    /// What the pod is charged that `claim` was made for, if the claim carries the pod's
+    /// extended resources and is the one the pod counts: the pod names it, or, while the
+    /// pod names none, it is the oldest such claim of the pod.
+    fn pod_usage(&self, claim: &serde_json::Value, now: Time) -> Option<ResourceList> {
+        let lookup = self.0.as_ref()?;
+        let owner = extended_claim_owner(claim)?;
+        let namespace = claim["metadata"]["namespace"].as_str()?;
+        let pod = lookup.pod(namespace, owner["name"].as_str()?)?;
+        let fields: serde_json::Value = serde_json::from_slice(&pod).ok()?;
+        if fields["metadata"]["uid"] != owner["uid"] {
+            return None;
+        }
+        let name = &claim["metadata"]["name"];
+        let created = |claim: &serde_json::Value| {
+            let at = claim["metadata"]["creationTimestamp"].as_str();
+            at.and_then(|at| at.parse::<Time>().ok())
+        };
+        match &fields["status"]["extendedResourceClaimStatus"] {
+            serde_json::Value::Null => {
+                let older = lookup.claims(namespace).iter().any(|other| {
+                    let Ok(other) = serde_json::from_slice::<serde_json::Value>(other) else {
+                        return false;
+                    };
+                    let same_pod = extended_claim_owner(&other)
+                        .is_some_and(|other| other["uid"] == owner["uid"]);
+                    same_pod
+                        && (created(&other), other["metadata"]["name"].as_str())
+                            < (created(claim), name.as_str())
+                });
+                if older {
+                    return None;
+                }
+            }
+            status if status["resourceClaimName"] != *name => return None,
+            _ => {}
+        }
+        Some(pod_usage(&decode(&pod).ok()?, now))
+    }
+}
+
+/// The reference to the pod that controls a claim made for the pod's extended resources.
+fn extended_claim_owner(claim: &serde_json::Value) -> Option<&serde_json::Value> {
+    let metadata = &claim["metadata"];
+    if metadata["annotations"][EXTENDED_RESOURCE_CLAIM_ANNOTATION] != "true" {
+        return None;
+    }
+    let owners = metadata["ownerReferences"].as_array()?;
+    let controller = owners.iter().find(|owner| owner["controller"] == true)?;
+    (controller["kind"] == "Pod" && controller["apiVersion"] == "v1").then_some(controller)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Pods,
@@ -326,6 +438,7 @@ pub struct Evaluator {
     kind: Kind,
     /// The names an object of the resource is always charged one of.
     counts: Vec<String>,
+    lookup: Lookup,
 }
 
 impl Evaluator {
@@ -347,7 +460,61 @@ impl Evaluator {
             resource: resource.clone(),
             kind,
             counts,
+            lookup: Lookup::default(),
         }
+    }
+
+    /// The evaluator charging ResourceClaims also by the extended resource names of
+    /// their device classes. Without a lookup they are charged per device class only.
+    #[must_use]
+    pub fn with_claim_lookup(mut self, lookup: Arc<dyn ClaimLookup>) -> Self {
+        self.lookup = Lookup(Some(lookup));
+        self
+    }
+
+    /// Whether ResourceClaims are charged under the quota name of an extended resource:
+    /// `requests.` and the implicit name of a class that also gives an explicit one, or
+    /// `requests.` and a name devices of some class go by.
+    fn charges_extended_resource(&self, name: &str) -> bool {
+        let Some(requested) = name.strip_prefix(REQUESTS_PREFIX) else {
+            return false;
+        };
+        if let Some(class) = requested.strip_prefix(DEVICE_CLASS_PREFIX)
+            && self.lookup.extended_resource(class).is_some()
+        {
+            return true;
+        }
+        is_extended_resource_name_for_quota(name) && self.lookup.has_extended_resource(requested)
+    }
+
+    /// What the devices of a claim are charged as extended resources, beyond what the
+    /// pod the claim was made for is charged for the same names already.
+    fn extended_usage(&self, devices: &ResourceList, pod: Option<ResourceList>) -> ResourceList {
+        let mut extended = ResourceList::new();
+        if self.lookup.0.is_none() {
+            return extended;
+        }
+        for (name, quantity) in devices {
+            let Some(class) = name.strip_suffix(DEVICES_PER_CLASS_SUFFIX) else {
+                continue;
+            };
+            if class.is_empty() {
+                continue;
+            }
+            let implicit = format!("{REQUESTS_PREFIX}{DEVICE_CLASS_PREFIX}{class}");
+            extended.insert(implicit, quantity.clone());
+            if let Some(resource) = self.lookup.extended_resource(class) {
+                extended.insert(format!("{REQUESTS_PREFIX}{resource}"), quantity.clone());
+            }
+        }
+        let beyond_pod = subtract(
+            &extended,
+            &mask(&pod.unwrap_or_default(), &resource_names(&extended)),
+        );
+        beyond_pod
+            .into_iter()
+            .filter(|(_, quantity)| quantity.sign() > 0)
+            .collect()
     }
 
     #[must_use]
@@ -362,7 +529,11 @@ impl Evaluator {
             Kind::ObjectCount => intersection(names, &self.counts),
             Kind::ResourceClaims => names
                 .iter()
-                .filter(|name| **name == self.counts[0] || name.ends_with(DEVICES_PER_CLASS_SUFFIX))
+                .filter(|name| {
+                    **name == self.counts[0]
+                        || name.ends_with(DEVICES_PER_CLASS_SUFFIX)
+                        || self.charges_extended_resource(name)
+                })
                 .cloned()
                 .collect(),
             Kind::Services => {
@@ -434,7 +605,13 @@ impl Evaluator {
                 &decode(object)?,
                 &annotations(object).map_err(|e| EvaluatorError::Decode(e.to_string()))?,
             )),
-            Kind::ResourceClaims => Ok(add(&self.count_usage(), &device_usage(&decode(object)?))),
+            Kind::ResourceClaims => {
+                let claim: serde_json::Value = decode(object)?;
+                let mut devices = device_usage(&claim);
+                let extended = self.extended_usage(&devices, self.lookup.pod_usage(&claim, now));
+                devices.extend(extended);
+                Ok(add(&self.count_usage(), &devices))
+            }
             Kind::ObjectCount => Ok(self.count_usage()),
         }
     }
@@ -611,9 +788,13 @@ impl Evaluator {
 }
 
 /// The resources a quota's hard names can be charged by: the fixed evaluators plus whatever
-/// `count/<resource>.<group>` names say.
+/// `count/<resource>.<group>` names say. With a lookup, ResourceClaims are among them for
+/// the extended resource names of device classes.
 #[must_use]
-pub fn limited_resources(hard: &[String]) -> BTreeSet<GroupResource> {
+pub fn limited_resources(
+    hard: &[String],
+    lookup: Option<&Arc<dyn ClaimLookup>>,
+) -> BTreeSet<GroupResource> {
     let fixed = [PODS, SERVICES, PERSISTENT_VOLUME_CLAIMS]
         .into_iter()
         .chain(COUNT_ALIASES)
@@ -627,9 +808,9 @@ pub fn limited_resources(hard: &[String]) -> BTreeSet<GroupResource> {
     fixed
         .chain(counted)
         .filter(|resource| {
-            !Evaluator::for_resource(resource)
-                .matching_resources(hard)
-                .is_empty()
+            let mut evaluator = Evaluator::for_resource(resource);
+            evaluator.lookup = Lookup(lookup.cloned());
+            !evaluator.matching_resources(hard).is_empty()
         })
         .collect()
 }

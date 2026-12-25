@@ -25,14 +25,19 @@ use v8s_api::time::Time;
 use v8s_api::value::Value;
 
 use self::evaluator::{
-    Evaluator, EvaluatorError, Quota, QuotaStatus, ResourceList, ScopeRequirement, add, difference,
-    equals, intersection, limited_resources, mask, resource_names,
+    ClaimLookup, Evaluator, EvaluatorError, Quota, QuotaStatus, ResourceList, ScopeRequirement,
+    add, difference, equals, intersection, limited_resources, mask, resource_names,
 };
 use crate::discovery::{ApiResource, Discovery, Verbs};
 use crate::framework::{Clock, Context, Error, Informer, Informers, Reconciler, Shutdown};
 
 static RESOURCE_QUOTAS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "resourcequotas");
+static PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
+static DEVICE_CLASSES: GroupVersionResource =
+    GroupVersionResource::from_static("resource.k8s.io", "v1", "deviceclasses");
+static RESOURCE_CLAIMS: GroupVersionResource =
+    GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceclaims");
 
 /// How often every quota is recalculated whatever happened. Usage that ends with the passing
 /// of time alone, a deleted pod outliving its grace period, is only noticed here.
@@ -142,6 +147,31 @@ fn hard_changed(old: &Object, new: &Object) -> bool {
     }
 }
 
+/// What charging ResourceClaims looks up, from the shared caches.
+struct CachedClaims {
+    classes: Arc<Informer>,
+    pods: Arc<Informer>,
+    claims: Arc<Informer>,
+}
+
+fn bytes_of(objects: Vec<Object>) -> Vec<Vec<u8>> {
+    objects.iter().map(|object| object.bytes.to_vec()).collect()
+}
+
+impl ClaimLookup for CachedClaims {
+    fn device_classes(&self) -> Vec<Vec<u8>> {
+        bytes_of(self.classes.list())
+    }
+
+    fn pod(&self, namespace: &str, name: &str) -> Option<Vec<u8>> {
+        self.pods.get(namespace, name).map(|pod| pod.bytes.to_vec())
+    }
+
+    fn claims(&self, namespace: &str) -> Vec<Vec<u8>> {
+        bytes_of(self.claims.in_namespace(namespace))
+    }
+}
+
 pub struct ResourceQuotaController {
     client: Arc<dyn Client>,
     discovery: Arc<dyn Discovery>,
@@ -149,6 +179,7 @@ pub struct ResourceQuotaController {
     informers: Arc<Informers>,
     /// Informers of what extension API servers serve, fed as this controller's account.
     own_informers: Arc<Informers>,
+    claim_lookup: Arc<dyn ClaimLookup>,
     queue: WorkQueue<ObjectKey>,
     quotas: Arc<Informer>,
     /// The resources charged by content whose shared cache reports to this controller: at
@@ -185,6 +216,11 @@ impl ResourceQuotaController {
         let client = ctx.client_for("resourcequota-controller");
         let controller = Arc::new(Self {
             own_informers: Arc::new(Informers::new(client.clone())),
+            claim_lookup: Arc::new(CachedClaims {
+                classes: ctx.informers.informer(&DEVICE_CLASSES),
+                pods: ctx.informers.informer(&PODS),
+                claims: ctx.informers.informer(&RESOURCE_CLAIMS),
+            }),
             client,
             discovery,
             clock: ctx.clock.clone(),
@@ -224,6 +260,11 @@ impl ResourceQuotaController {
             ((), (), ()) = async { tokio::join!(resyncing, monitoring, own_informers) } => {}
             _ = shutdown.wait_for(|stop| *stop) => {}
         }
+    }
+
+    fn evaluator(&self, resource: &ApiResource) -> Evaluator {
+        Evaluator::for_resource(&resource.gvr.group_resource())
+            .with_claim_lookup(self.claim_lookup.clone())
     }
 
     fn quota_changed(&self, change: &Change<ObjectKey>) {
@@ -269,7 +310,7 @@ impl ResourceQuotaController {
                 .flat_map(BTreeMap::keys)
                 .cloned()
                 .collect();
-            limited.extend(limited_resources(&names));
+            limited.extend(limited_resources(&names, Some(&self.claim_lookup)));
         }
         if limited.is_empty() {
             return Vec::new();
@@ -293,7 +334,7 @@ impl ResourceQuotaController {
         if !new {
             return;
         }
-        let evaluator = Evaluator::for_resource(&resource.gvr.group_resource());
+        let evaluator = self.evaluator(resource);
         let weak = Arc::downgrade(self);
         let informers = if self.discovery.is_remote(&resource.gvr) {
             &self.own_informers
@@ -367,7 +408,7 @@ impl ResourceQuotaController {
     }
 
     async fn monitor(self: Arc<Self>, resource: ApiResource) {
-        let evaluator = Evaluator::for_resource(&resource.gvr.group_resource());
+        let evaluator = self.evaluator(&resource);
         let mut source = ListWatch::new(
             self.client.clone(),
             ResourceScope::all(resource.gvr.clone()),
@@ -424,7 +465,7 @@ impl ResourceQuotaController {
         for resource in self.limited(std::slice::from_ref(&quota)) {
             let scope = ResourceScope::namespaced(resource.gvr.clone(), &*key.namespace);
             listed.push(Listed {
-                evaluator: Evaluator::for_resource(&resource.gvr.group_resource()),
+                evaluator: self.evaluator(&resource),
                 objects: self.list(&scope).await.map_err(|e| e.message),
             });
         }

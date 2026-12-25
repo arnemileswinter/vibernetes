@@ -1034,7 +1034,7 @@ fn object_counts() {
 #[test]
 fn limited_resources_follow_the_hard_names() {
     let limited = |hard: &[&str]| -> Vec<String> {
-        limited_resources(&names(hard))
+        limited_resources(&names(hard), None)
             .iter()
             .map(ToString::to_string)
             .collect()
@@ -1248,7 +1248,7 @@ fn a_quota_on_a_device_class_limits_resource_claims() {
             "count/resourceclaims.resource.k8s.io",
         ])
     );
-    let limited = limited_resources(&names(&["gpu.deviceclass.resource.k8s.io/devices"]));
+    let limited = limited_resources(&names(&["gpu.deviceclass.resource.k8s.io/devices"]), None);
     assert!(limited.contains(&GroupResource::new("resource.k8s.io", "resourceclaims")));
     assert!(
         pods()
@@ -1268,4 +1268,176 @@ fn a_quota_on_a_device_class_limits_resource_claims() {
     let (within, over) = less_than_or_equal(&used, quota.status.hard.as_ref().unwrap());
     assert!(!within);
     assert_eq!(over, names(&["gpu.deviceclass.resource.k8s.io/devices"]));
+}
+
+/// A cluster with the device class `gpu`, whose devices go by `example.com/gpu`, the
+/// class `plain` without such a name, and the given pods and claims in `default`.
+#[derive(Default)]
+struct Cluster {
+    pods: Vec<Value>,
+    claims: Vec<Value>,
+}
+
+impl ClaimLookup for Cluster {
+    fn device_classes(&self) -> Vec<Vec<u8>> {
+        vec![
+            bytes(&json!({
+                "metadata": {"name": "gpu"},
+                "spec": {"extendedResourceName": "example.com/gpu"},
+            })),
+            bytes(&json!({"metadata": {"name": "plain"}, "spec": {}})),
+        ]
+    }
+
+    fn pod(&self, _namespace: &str, name: &str) -> Option<Vec<u8>> {
+        let pod = self.pods.iter().find(|pod| pod["metadata"]["name"] == name);
+        pod.map(bytes)
+    }
+
+    fn claims(&self, _namespace: &str) -> Vec<Vec<u8>> {
+        self.claims.iter().map(bytes).collect()
+    }
+}
+
+fn claims_in(cluster: Cluster) -> Evaluator {
+    evaluator("resource.k8s.io", "resourceclaims").with_claim_lookup(Arc::new(cluster))
+}
+
+/// A claim for `count` devices of `class`, made for the extended resources of the pod
+/// `owner` if one is named.
+fn claim_for(name: &str, class: &str, count: i64, owner: Option<&str>, created: &str) -> Value {
+    let mut claim = device_claim(json!([{"name": "a", "exactly": {
+        "deviceClassName": class, "allocationMode": "ExactCount", "count": count,
+    }}]));
+    claim["metadata"] = json!({
+        "name": name, "namespace": "default", "creationTimestamp": created,
+    });
+    if let Some(owner) = owner {
+        claim["metadata"]["annotations"] =
+            json!({"resource.kubernetes.io/extended-resource-claim": "true"});
+        claim["metadata"]["ownerReferences"] = json!([{
+            "apiVersion": "v1", "kind": "Pod", "name": owner, "uid": format!("uid-{owner}"),
+            "controller": true,
+        }]);
+    }
+    claim
+}
+
+/// A running pod asking for `count` of `example.com/gpu`.
+fn gpu_pod(name: &str, count: i64, claim: Option<&str>) -> Value {
+    let quantity = count.to_string();
+    let mut pod = json!({
+        "metadata": {"name": name, "namespace": "default", "uid": format!("uid-{name}")},
+        "spec": {"containers": [{
+            "name": "c",
+            "resources": {
+                "requests": {"example.com/gpu": quantity},
+                "limits": {"example.com/gpu": quantity},
+            },
+        }]},
+        "status": {"phase": "Running"},
+    });
+    if let Some(claim) = claim {
+        pod["status"]["extendedResourceClaimStatus"] = json!({"resourceClaimName": claim});
+    }
+    pod
+}
+
+#[test]
+fn quota_names_of_extended_resources_limit_resource_claims() {
+    let claims = claims_in(Cluster::default());
+    let hard = names(&[
+        "requests.example.com/gpu",
+        "requests.deviceclass.resource.kubernetes.io/gpu",
+        "requests.deviceclass.resource.kubernetes.io/plain",
+        "requests.deviceclass.resource.kubernetes.io/absent",
+        "requests.example.com/unknown",
+        "requests.cpu",
+    ]);
+    assert_eq!(
+        claims.matching_resources(&hard),
+        names(&[
+            "requests.example.com/gpu",
+            "requests.deviceclass.resource.kubernetes.io/gpu",
+            "requests.deviceclass.resource.kubernetes.io/plain",
+        ])
+    );
+    let lookup: Arc<dyn ClaimLookup> = Arc::new(Cluster::default());
+    let resource_claims = GroupResource::new("resource.k8s.io", "resourceclaims");
+    let hard = names(&["requests.example.com/gpu"]);
+    assert!(limited_resources(&hard, Some(&lookup)).contains(&resource_claims));
+    assert!(!limited_resources(&hard, None).contains(&resource_claims));
+    let without = evaluator("resource.k8s.io", "resourceclaims");
+    assert!(without.matching_resources(&hard).is_empty());
+}
+
+#[test]
+fn a_claim_is_charged_the_extended_resources_of_its_classes() {
+    let claims = claims_in(Cluster::default());
+    assert_usage(
+        "a class with an extended resource name",
+        &usage(
+            &claims,
+            &claim_for("a", "gpu", 2, None, "2026-01-01T00:00:00Z"),
+        ),
+        &[
+            ("count/resourceclaims.resource.k8s.io", "1"),
+            ("gpu.deviceclass.resource.k8s.io/devices", "2"),
+            ("requests.deviceclass.resource.kubernetes.io/gpu", "2"),
+            ("requests.example.com/gpu", "2"),
+        ],
+    );
+    assert_usage(
+        "a class without one",
+        &usage(
+            &claims,
+            &claim_for("a", "plain", 1, None, "2026-01-01T00:00:00Z"),
+        ),
+        &[
+            ("count/resourceclaims.resource.k8s.io", "1"),
+            ("plain.deviceclass.resource.k8s.io/devices", "1"),
+            ("requests.deviceclass.resource.kubernetes.io/plain", "1"),
+        ],
+    );
+}
+
+#[test]
+fn what_the_pod_is_charged_is_not_charged_to_its_claim_again() {
+    let first = claim_for("first", "gpu", 2, Some("p"), "2026-01-01T00:00:00Z");
+    let second = claim_for("second", "gpu", 2, Some("p"), "2026-01-01T00:00:05Z");
+    let cluster = |pod: Value| Cluster {
+        pods: vec![pod],
+        claims: vec![first.clone(), second.clone()],
+    };
+    let per_class: Expected = vec![
+        ("count/resourceclaims.resource.k8s.io", "1"),
+        ("gpu.deviceclass.resource.k8s.io/devices", "2"),
+        ("requests.deviceclass.resource.kubernetes.io/gpu", "2"),
+    ];
+    let in_full: Expected = [per_class.clone(), vec![("requests.example.com/gpu", "2")]].concat();
+
+    let named = claims_in(cluster(gpu_pod("p", 2, Some("first"))));
+    assert_usage(
+        "the claim the pod names",
+        &usage(&named, &first),
+        &per_class,
+    );
+    assert_usage(
+        "another claim of the pod",
+        &usage(&named, &second),
+        &in_full,
+    );
+
+    let unnamed = claims_in(cluster(gpu_pod("p", 2, None)));
+    assert_usage("the oldest claim", &usage(&unnamed, &first), &per_class);
+    assert_usage("a later claim", &usage(&unnamed, &second), &in_full);
+
+    let smaller = claims_in(cluster(gpu_pod("p", 1, Some("first"))));
+    let rest: Expected = [per_class.clone(), vec![("requests.example.com/gpu", "1")]].concat();
+    assert_usage("beyond what the pod asks", &usage(&smaller, &first), &rest);
+
+    let mut replaced = gpu_pod("p", 2, Some("first"));
+    replaced["metadata"]["uid"] = json!("another");
+    let stranger = claims_in(cluster(replaced));
+    assert_usage("a pod of another uid", &usage(&stranger, &first), &in_full);
 }

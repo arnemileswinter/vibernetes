@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::net::TcpStream;
-use v8s_api::ident::GroupResource;
+use v8s_api::ident::{GroupResource, GroupVersionResource, ResourceScope};
 use v8s_api::time::Time;
 use v8s_api::value::{Value, to_canonical_bytes};
 use v8s_apiserver::admission::{
@@ -14,22 +14,64 @@ use v8s_apiserver::admission::{
     PodSecurityConfiguration, QuotaEvaluator, ResourceList, Target,
 };
 use v8s_apiserver::egress::{EndpointResolver, ServiceResolver};
-use v8s_apiserver::registry::Registry;
-use v8s_controllers::resourcequota::evaluator::{Evaluator, Quota};
+use v8s_apiserver::registry::{ListOptions, Registry};
+use v8s_controllers::resourcequota::evaluator::{ClaimLookup, Evaluator, Quota};
 
 /// The chain of built-in plugins for `registry`.
 pub fn chain(registry: &Registry, allow_service_external_ips: bool) -> Chain {
     Chain::standard(Dependencies {
         authorizer: Arc::new(registry.authorizer()),
-        quota: Arc::new(Quotas),
+        quota: Arc::new(Quotas(Arc::new(Stored(registry.clone())))),
         dialer: Arc::new(Endpoints(EndpointResolver::new(Arc::new(registry.clone())))),
         pod_security: PodSecurityConfiguration::default(),
         allow_service_external_ips,
     })
 }
 
+/// What charging a ResourceClaim looks up, as stored now.
+struct Stored(Registry);
+
+impl Stored {
+    fn list(&self, resource: GroupVersionResource, namespace: Option<&str>) -> Vec<Vec<u8>> {
+        let scope = ResourceScope {
+            gvr: resource,
+            namespace: namespace.map(Into::into),
+        };
+        let listed = self.0.list(&scope, &ListOptions::default());
+        let items = listed.map(|list| list.items).unwrap_or_default();
+        items.iter().map(|item| item.to_vec()).collect()
+    }
+}
+
+impl ClaimLookup for Stored {
+    fn device_classes(&self) -> Vec<Vec<u8>> {
+        let classes = GroupVersionResource::from_static("resource.k8s.io", "v1", "deviceclasses");
+        self.list(classes, None)
+    }
+
+    fn pod(&self, namespace: &str, name: &str) -> Option<Vec<u8>> {
+        let scope = ResourceScope {
+            gvr: GroupVersionResource::from_static("", "v1", "pods"),
+            namespace: Some(namespace.into()),
+        };
+        let pod = self.0.get(&scope.object(name)).ok()?;
+        Some(pod.to_vec())
+    }
+
+    fn claims(&self, namespace: &str) -> Vec<Vec<u8>> {
+        let claims = GroupVersionResource::from_static("resource.k8s.io", "v1", "resourceclaims");
+        self.list(claims, Some(namespace))
+    }
+}
+
 /// Charges writes as the ResourceQuota controller measures what is stored.
-struct Quotas;
+struct Quotas(Arc<dyn ClaimLookup>);
+
+impl Quotas {
+    fn evaluator(&self, resource: &GroupResource) -> Evaluator {
+        Evaluator::for_resource(resource).with_claim_lookup(self.0.clone())
+    }
+}
 
 fn now() -> Time {
     let seconds = SystemTime::now()
@@ -71,7 +113,7 @@ impl QuotaEvaluator for Quotas {
     }
 
     fn usage(&self, resource: &GroupResource, object: &Value) -> Result<ResourceList, String> {
-        Evaluator::for_resource(resource)
+        self.evaluator(resource)
             .usage(&to_canonical_bytes(object), now())
             .map_err(|e| e.to_string())
     }
@@ -83,13 +125,13 @@ impl QuotaEvaluator for Quotas {
         object: &Value,
     ) -> Result<bool, String> {
         let quota = Quota::from_json(&to_canonical_bytes(quota)).map_err(|e| e.to_string())?;
-        Evaluator::for_resource(resource)
+        self.evaluator(resource)
             .matches(&quota, &to_canonical_bytes(object))
             .map_err(|e| e.to_string())
     }
 
     fn matching_resources(&self, resource: &GroupResource, names: &[String]) -> Vec<String> {
-        Evaluator::for_resource(resource).matching_resources(names)
+        self.evaluator(resource).matching_resources(names)
     }
 
     fn constraints(
@@ -98,7 +140,7 @@ impl QuotaEvaluator for Quotas {
         required: &[String],
         object: &Value,
     ) -> Result<(), String> {
-        Evaluator::for_resource(resource)
+        self.evaluator(resource)
             .constraints(required, &to_canonical_bytes(object))
             .map_err(|e| e.to_string())
     }

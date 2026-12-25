@@ -1,0 +1,348 @@
+//! `vibernetes server`: one control plane. Store, registry and API endpoint.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
+use tracing::{info, warn};
+use v8s_apiserver::audit::{AuditConfig, AuditLog};
+use v8s_apiserver::authn::{
+    BearerToken, BootstrapTokenAuthenticator, Chain, JWKS_PATH, OpenIdMetadata, RequestHeader,
+    RequestHeaderConfig, TokenAuthenticator, TokenIssuer, TokenVerifier, X509,
+};
+use v8s_apiserver::discovery::Discovery;
+use v8s_apiserver::handlers::Api;
+use v8s_apiserver::health::HealthChecks;
+use v8s_apiserver::openapi::OpenApi;
+use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, Pki, PkiConfig, write_private};
+use v8s_apiserver::registry::{Registry, Tokens};
+use v8s_apiserver::sealer::KeyringSealer;
+use v8s_apiserver::serve::{Limits, serve};
+use v8s_apiserver::tls::Tls;
+use v8s_crypto::alg::{Aead, KeyType};
+use v8s_crypto::seal::{Keyring, SealingKey};
+use v8s_store::{Backend, Config, Memory, Redb, Store};
+
+use crate::flags::{self, FlagError};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+const USAGE: &str = "\
+usage: vibernetes server [flags]
+
+  --data-dir=<dir>                  state directory (default: the working directory)
+  --bind-address=<ip>               address to listen on (default 0.0.0.0)
+  --secure-port=<port>              port to listen on (default 6443)
+  --node-ip=<ip>                    address of this machine in the cluster
+  --advertise-address=<ip>          address clients are told to use (default: --node-ip)
+  --tls-san=<name|ip>               further name in the serving certificate; repeatable
+  --token-file=<file>               file holding the token nodes join with
+  --service-cluster-ip-range=<cidr> addresses of Services (default 10.43.0.0/16)
+  --cluster-cidr=<cidr>             addresses of Pods (default 10.42.0.0/16)
+  --cluster-domain=<domain>         DNS domain of the cluster (default cluster.local)
+  --ephemeral-store                 keep all state in memory; it is lost on exit";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cidr {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl std::str::FromStr for Cidr {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (address, prefix) = text.split_once('/').ok_or("expected <address>/<prefix>")?;
+        let address: IpAddr = address.parse().map_err(|_| "invalid address")?;
+        let prefix: u8 = prefix.parse().map_err(|_| "invalid prefix length")?;
+        let network = match address {
+            IpAddr::V4(v4) if prefix <= 32 => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+                IpAddr::V4((u32::from(v4) & mask).into())
+            }
+            IpAddr::V6(v6) if prefix <= 128 => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+                IpAddr::V6((u128::from(v6) & mask).into())
+            }
+            _ => return Err("prefix length out of range".to_owned()),
+        };
+        Ok(Self { network, prefix })
+    }
+}
+
+impl std::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix)
+    }
+}
+
+impl Cidr {
+    /// The first usable address: the cluster IP of the `kubernetes` Service.
+    fn first(self) -> IpAddr {
+        match self.network {
+            IpAddr::V4(v4) => IpAddr::V4((u32::from(v4) | 1).into()),
+            IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) | 1).into()),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Options {
+    data_dir: PathBuf,
+    bind_address: IpAddr,
+    secure_port: u16,
+    node_ip: Option<IpAddr>,
+    advertise_address: Option<IpAddr>,
+    tls_sans: Vec<String>,
+    token_file: Option<PathBuf>,
+    service_cidr: Cidr,
+    cluster_cidr: Cidr,
+    cluster_domain: String,
+    ephemeral_store: bool,
+    help: bool,
+}
+
+impl Options {
+    fn parse(args: impl Iterator<Item = String>) -> Result<Self, FlagError> {
+        let mut options = Self {
+            data_dir: PathBuf::from("."),
+            bind_address: Ipv4Addr::UNSPECIFIED.into(),
+            secure_port: 6443,
+            node_ip: None,
+            advertise_address: None,
+            tls_sans: Vec::new(),
+            token_file: None,
+            service_cidr: Cidr {
+                network: Ipv4Addr::new(10, 43, 0, 0).into(),
+                prefix: 16,
+            },
+            cluster_cidr: Cidr {
+                network: Ipv4Addr::new(10, 42, 0, 0).into(),
+                prefix: 16,
+            },
+            cluster_domain: "cluster.local".to_owned(),
+            ephemeral_store: false,
+            help: false,
+        };
+        flags::parse(args, |flag| {
+            match flag.name() {
+                "data-dir" => options.data_dir = flag.value()?.into(),
+                "bind-address" => options.bind_address = flag.parse()?,
+                "secure-port" => options.secure_port = flag.parse()?,
+                "node-ip" => options.node_ip = Some(flag.parse()?),
+                "advertise-address" => options.advertise_address = Some(flag.parse()?),
+                "tls-san" => options.tls_sans.push(flag.value()?),
+                "token-file" => options.token_file = Some(flag.value()?.into()),
+                "service-cluster-ip-range" => options.service_cidr = flag.parse()?,
+                "cluster-cidr" => options.cluster_cidr = flag.parse()?,
+                "cluster-domain" => options.cluster_domain = flag.value()?,
+                "ephemeral-store" => options.ephemeral_store = flag.switch()?,
+                "help" => options.help = flag.switch()?,
+                _ => return Err(flag.unknown()),
+            }
+            Ok(())
+        })?;
+        Ok(options)
+    }
+
+    /// The address clients are told to reach the server at.
+    fn advertised(&self) -> IpAddr {
+        self.advertise_address
+            .or(self.node_ip)
+            .or((!self.bind_address.is_unspecified()).then_some(self.bind_address))
+            .unwrap_or(Ipv4Addr::LOCALHOST.into())
+    }
+}
+
+/// The key Secrets are sealed with at rest, created on first start.
+fn sealing_key(path: &Path) -> Result<SealingKey, Error> {
+    let secret = match std::fs::read(path) {
+        Ok(secret) => secret,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let secret = v8s_crypto::random::bytes::<32>()?;
+            write_private(path, &secret)?;
+            secret.to_vec()
+        }
+        Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+    };
+    Ok(SealingKey::new("1", Aead::XChaCha20Poly1305, &secret)?)
+}
+
+async fn terminated() {
+    let (Ok(mut interrupt), Ok(mut terminate)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+async fn run(options: Options) -> Result<(), Error> {
+    let now = SystemTime::now();
+    let dir = &options.data_dir;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if let Some(file) = &options.token_file {
+        std::fs::metadata(file).map_err(|e| format!("--token-file {}: {e}", file.display()))?;
+    }
+
+    let mut dns_names = Vec::new();
+    let mut ip_addresses = vec![options.advertised()];
+    ip_addresses.extend(options.node_ip);
+    for san in &options.tls_sans {
+        match san.parse() {
+            Ok(ip) => ip_addresses.push(ip),
+            Err(_) => dns_names.push(san.clone()),
+        }
+    }
+    let pki = Pki::load_or_create(
+        PkiConfig {
+            dir: dir.join("pki"),
+            key_type: KeyType::DEFAULT,
+            cluster_domain: options.cluster_domain.clone(),
+            service_ip: options.service_cidr.first(),
+            dns_names,
+            ip_addresses,
+        },
+        now,
+    )?;
+    let kubeconfig =
+        pki.admin_kubeconfig(&format!("https://127.0.0.1:{}", options.secure_port), now)?;
+    write_private(&dir.join("admin.kubeconfig"), kubeconfig.as_bytes())?;
+    let tls = Arc::new(Tls::new(
+        &pki.issue_serving(now)?,
+        pki.cluster_ca().trust(),
+        pki.front_proxy_ca().trust(),
+    )?);
+
+    let backend: Box<dyn Backend> = if options.ephemeral_store {
+        warn!("all state is kept in memory and lost on exit");
+        Box::new(Memory::new())
+    } else {
+        Box::new(Redb::open(&dir.join("store.redb"))?)
+    };
+    let keyring = Keyring::new(sealing_key(&dir.join("sealing.key"))?);
+    let store = Store::open(
+        backend,
+        Registry::store_config(Config {
+            sealer: Some(Arc::new(KeyringSealer(keyring))),
+            ..Config::default()
+        }),
+    )?;
+    let registry = Registry::new(store.clone());
+    registry.bootstrap().await?;
+
+    let listener =
+        TcpListener::bind(SocketAddr::new(options.bind_address, options.secure_port)).await?;
+    let address = SocketAddr::new(options.advertised(), options.secure_port);
+    let issuer = format!("https://kubernetes.default.svc.{}", options.cluster_domain);
+    let keys = pki.service_account_keys();
+    let openid = OpenIdMetadata::new(&issuer, &format!("https://{address}{JWKS_PATH}"), &keys)?;
+    let token_authenticators = || -> Vec<Box<dyn TokenAuthenticator>> {
+        let audiences = vec![issuer.clone()];
+        vec![
+            Box::new(TokenVerifier::new(
+                issuer.clone(),
+                keys.clone(),
+                audiences,
+                registry.clone(),
+            )),
+            Box::new(BootstrapTokenAuthenticator::new(registry.clone())),
+        ]
+    };
+    registry.set_tokens(Tokens {
+        authenticators: token_authenticators(),
+        audiences: vec![issuer.clone()],
+        issuer: TokenIssuer::new(issuer.clone(), pki.service_account_signing_key()),
+    });
+    let front_proxy = RequestHeaderConfig::new(vec![FRONT_PROXY_CLIENT.to_owned()]);
+    let api = Arc::new(Api {
+        authenticator: Chain::new(vec![
+            Box::new(RequestHeader::new(front_proxy)),
+            Box::new(X509),
+            Box::new(BearerToken::new(token_authenticators())),
+        ]),
+        authorizer: Box::new(registry.authorizer()),
+        audit: Some(AuditLog::open(&AuditConfig::new(dir.join("audit.log")))?),
+        discovery: Discovery::builtin(&address.to_string()),
+        openapi: OpenApi::new(),
+        health: HealthChecks::default(),
+        openid,
+        registry: registry.clone(),
+    });
+    info!(
+        address = %listener.local_addr()?,
+        service_cidr = %options.service_cidr,
+        cluster_cidr = %options.cluster_cidr,
+        "serving the Kubernetes API"
+    );
+
+    serve(listener, tls, Limits::default(), api, terminated()).await?;
+    info!("shutting down");
+    store.shutdown().await;
+    Ok(())
+}
+
+pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
+    let options = Options::parse(args).map_err(|e| format!("{e}\n{USAGE}"))?;
+    if options.help {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(options))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options, FlagError> {
+        Options::parse(args.iter().map(ToString::to_string))
+    }
+
+    #[test]
+    fn defaults_and_the_test_harness_invocation() {
+        let defaults = parse(&[]).unwrap();
+        assert_eq!(defaults.secure_port, 6443);
+        assert_eq!(defaults.bind_address, IpAddr::from(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(defaults.data_dir, PathBuf::from("."));
+        assert_eq!(defaults.advertised(), IpAddr::from(Ipv4Addr::LOCALHOST));
+        assert_eq!(defaults.service_cidr.first(), IpAddr::from([10, 43, 0, 1]));
+
+        let harness = parse(&[
+            "--node-ip=192.168.1.1",
+            "--tls-san=127.0.0.1",
+            "--token-file=/t",
+        ])
+        .unwrap();
+        assert_eq!(harness.advertised(), IpAddr::from([192, 168, 1, 1]));
+        assert_eq!(harness.tls_sans, ["127.0.0.1"]);
+        assert_eq!(harness.token_file, Some(PathBuf::from("/t")));
+    }
+
+    #[test]
+    fn address_ranges_are_checked() {
+        let options = parse(&["--service-cluster-ip-range=10.96.7.9/12"]).unwrap();
+        assert_eq!(options.service_cidr.to_string(), "10.96.0.0/12");
+        assert_eq!(options.service_cidr.first(), IpAddr::from([10, 96, 0, 1]));
+        let v6 = parse(&["--cluster-cidr", "fd00::/64"]).unwrap();
+        assert_eq!(v6.cluster_cidr.first().to_string(), "fd00::1");
+        for bad in ["10.0.0.0", "10.0.0.0/33", "x/8"] {
+            assert!(parse(&[&format!("--cluster-cidr={bad}")]).is_err(), "{bad}");
+        }
+        assert!(parse(&["--cluster-init"]).is_err());
+    }
+}

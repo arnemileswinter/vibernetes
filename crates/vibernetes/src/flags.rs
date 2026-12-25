@@ -1,0 +1,135 @@
+//! Command-line flags: `--name=value`, `--name value`, or a bare `--name` for a switch.
+
+use std::str::FromStr;
+
+use thiserror::Error;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FlagError {
+    #[error("unexpected argument {0:?}")]
+    Positional(String),
+    #[error("unknown flag --{0}")]
+    Unknown(String),
+    #[error("flag --{0} needs a value")]
+    MissingValue(String),
+    #[error("flag --{0} takes no value")]
+    UnexpectedValue(String),
+    #[error("flag --{name}: invalid value {value:?}: {reason}")]
+    Invalid {
+        name: String,
+        value: String,
+        reason: String,
+    },
+}
+
+/// One flag as it is being read; the handler says whether it takes a value.
+pub struct Flag<'a, I> {
+    name: String,
+    inline: Option<String>,
+    rest: &'a mut I,
+}
+
+impl<I: Iterator<Item = String>> Flag<'_, I> {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn value(self) -> Result<String, FlagError> {
+        match self.inline.or_else(|| self.rest.next()) {
+            Some(value) => Ok(value),
+            None => Err(FlagError::MissingValue(self.name)),
+        }
+    }
+
+    pub fn parse<T: FromStr<Err: std::fmt::Display>>(self) -> Result<T, FlagError> {
+        let name = self.name.clone();
+        let value = self.value()?;
+        value.parse().map_err(|e: T::Err| FlagError::Invalid {
+            name,
+            reason: e.to_string(),
+            value,
+        })
+    }
+
+    pub fn switch(self) -> Result<bool, FlagError> {
+        match self.inline.as_deref() {
+            None | Some("true") => Ok(true),
+            Some("false") => Ok(false),
+            Some(_) => Err(FlagError::UnexpectedValue(self.name)),
+        }
+    }
+
+    pub fn unknown(self) -> FlagError {
+        FlagError::Unknown(self.name)
+    }
+}
+
+/// Calls `handle` for each flag of `args`.
+pub fn parse<I: Iterator<Item = String>>(
+    mut args: I,
+    mut handle: impl FnMut(Flag<'_, I>) -> Result<(), FlagError>,
+) -> Result<(), FlagError> {
+    while let Some(arg) = args.next() {
+        let Some(flag) = arg.strip_prefix("--").filter(|flag| !flag.is_empty()) else {
+            return Err(FlagError::Positional(arg));
+        };
+        let (name, inline) = match flag.split_once('=') {
+            Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
+            None => (flag.to_owned(), None),
+        };
+        handle(Flag {
+            name,
+            inline,
+            rest: &mut args,
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(args: &[&str]) -> Result<(u16, Vec<String>, bool), FlagError> {
+        let (mut port, mut names, mut on) = (0, Vec::new(), false);
+        parse(args.iter().map(ToString::to_string), |flag| {
+            match flag.name() {
+                "port" => port = flag.parse()?,
+                "name" => names.push(flag.value()?),
+                "on" => on = flag.switch()?,
+                _ => return Err(flag.unknown()),
+            }
+            Ok(())
+        })?;
+        Ok((port, names, on))
+    }
+
+    #[test]
+    fn values_follow_an_equals_sign_or_a_space() {
+        let read = read(&["--port=1", "--name", "a", "--name=b=c", "--on"]).unwrap();
+        assert_eq!(read, (1, vec!["a".to_owned(), "b=c".to_owned()], true));
+        assert_eq!(read_on("--on=false"), Ok(false));
+    }
+
+    fn read_on(arg: &str) -> Result<bool, FlagError> {
+        read(&[arg]).map(|(_, _, on)| on)
+    }
+
+    #[test]
+    fn mistakes_are_named() {
+        assert_eq!(read(&["--nope"]), Err(FlagError::Unknown("nope".into())));
+        assert_eq!(read(&["x"]), Err(FlagError::Positional("x".into())));
+        assert_eq!(
+            read(&["--name"]),
+            Err(FlagError::MissingValue("name".into()))
+        );
+        assert_eq!(
+            read_on("--on=maybe"),
+            Err(FlagError::UnexpectedValue("on".into()))
+        );
+        assert!(matches!(
+            read(&["--port=x"]),
+            Err(FlagError::Invalid { .. })
+        ));
+    }
+}

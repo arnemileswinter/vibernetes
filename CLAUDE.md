@@ -105,6 +105,9 @@ cargo deny check
 nix flake check --no-build # evaluates package, checks, module
 ```
 
+Logging is `tracing`; the binary installs the one subscriber (`tracing-subscriber`,
+plain text on stderr). Library crates only emit events.
+
 Machine constraints:
 
 - Use the shared target dir the dev shell exports (`CARGO_TARGET_DIR`,

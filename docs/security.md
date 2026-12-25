@@ -204,6 +204,7 @@ stops for it:
    snapshot against the old sealing key, makes a new sealing key, seals every sealed value with it, and founds a new control
    plane with a new peer authority and a new key of this server. The first start makes the cluster authorities and the service-account
    signing key anew. The old sealing key opens nothing in the restored state.
+   The restored state holds no token a node could join with (`vibernetes token create`).
    It lists in `pki/retired` the digests of the server authorities and of the tokens from files that the old control plane
    had in use. Every server of the new one has that list, refuses what is in it and names the file to replace. A file that
    was handed out and never used is not in the list, nor is anything in a snapshot of a version that kept no such digests.
@@ -214,7 +215,7 @@ What follows from new keys: every node joins again (its certificate and the auth
 kubeconfigs are issued again, and service account tokens signed with the old key are refused until pods have new ones.
 
 What is not replaced: the contents of the state. The removed server held a copy of it and the key to its Secrets, so every
-credential stored there (bootstrap tokens, registry and application passwords, keys in Secrets) is known to it and is
+credential stored there (registry and application passwords, keys in Secrets) is known to it and is
 changed by its owner. Objects that embed the old authority (kubeconfigs in Secrets, `caBundle` fields) keep it until
 rewritten. There is no replacement of these keys in a running control plane.
 

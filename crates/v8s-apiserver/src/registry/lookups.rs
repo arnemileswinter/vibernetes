@@ -10,7 +10,7 @@ use v8s_api::ident::GroupResource;
 use v8s_api::legacy_token::{INVALID_SINCE_LABEL, LAST_USED_LABEL};
 use v8s_api::status::Status;
 
-use super::{Registry, stored_meta};
+use super::{Catalog, Registry, stored_meta};
 use crate::authn::{
     Binding, BootstrapToken, BootstrapTokens, BoundKind, LiveObject, LookupError, ObjectRef,
     ServiceAccountLookup, TokenSecret, TokenSpec,
@@ -21,6 +21,13 @@ const BOOTSTRAP_NAME_PREFIX: &str = "bootstrap-token-";
 const BOOTSTRAP_TYPE: &str = "bootstrap.kubernetes.io/token";
 
 impl Registry {
+    /// What the store keys of all bootstrap token Secrets begin with.
+    #[must_use]
+    pub fn bootstrap_token_keys() -> Option<Bytes> {
+        let secrets = Catalog::builtin().served("", "secrets")?;
+        Some(secrets.key(Some(BOOTSTRAP_NAMESPACE), BOOTSTRAP_NAME_PREFIX))
+    }
+
     /// The stored bytes of a core or grouped object, by resource name.
     pub(super) fn stored(
         &self,

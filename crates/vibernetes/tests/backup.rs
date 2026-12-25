@@ -296,6 +296,15 @@ async fn a_restore_with_new_keys_leaves_nothing_for_the_old_key_to_open() {
     let remembering = declared::remember(&store, || vec![handed_out.clone()]);
     let _ = tokio::time::timeout(Duration::from_secs(1), remembering).await;
     let original = store.dump().await.unwrap();
+    let token = Bytes::from_static(b"/core/secrets/kube-system/bootstrap-token-abcdef");
+    let put = Op::Put {
+        key: token.clone(),
+        value: Bytes::from_static(b"{}"),
+        revision_at: None,
+        expect: Expect::Any,
+        ttl: None,
+    };
+    store.commit(vec![put]).await.unwrap();
     let serving = backup::serve(&from.0, store.clone(), None).unwrap();
     let file = files.0.join("state.snap");
     save(&from.0, &file).await;
@@ -320,6 +329,8 @@ async fn a_restore_with_new_keys_leaves_nothing_for_the_old_key_to_open() {
     assert_ne!(std::fs::read(&new_key).unwrap(), [7; 32]);
     let rekeyed = to.0.join(backup::REKEYING).join(backup::REKEYED_STORE);
     let restored = at(&rekeyed, key(&new_key)).unwrap();
+    // A token a node could join with does not come along.
+    assert!(restored.get(&token).is_none());
     // What is sealed reads differently under the new key; the keys and revisions stay.
     let dump = restored.dump().await.unwrap();
     assert_eq!(dump.entries.len(), original.entries.len());

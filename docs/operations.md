@@ -205,6 +205,12 @@ The join token of control-plane servers is single-use and good for an hour;
 - `--log-level=<level>` on `server` and `agent` sets the level: `error`,
   `warn`, `info`, `debug` or `trace`. Without the flag the environment variable
   `V8S_LOG` does; without both it is `info`. There is no JSON format.
+- Both also take `<target>=<level>` and several parts with commas between:
+  `V8S_LOG=warn,v8s_store=debug,v8s_consensus::net=trace`. A target is a
+  crate (`v8s_apiserver`, `v8s_store`, `v8s_consensus`, `v8s_controllers`,
+  `v8s_scheduler`, `v8s_node`, `v8s_proxy`, `vibernetes`) or a module path
+  below one, and covers everything under it; what no part names logs at the
+  general level.
 - Audit log: `<data-dir>/audit.log`, one `audit.k8s.io/v1` Event per line at
   level Metadata, always on. It rotates at 64 MiB and keeps 3 older files, so
   up to 256 MiB. No flag changes path, size or policy.

@@ -183,7 +183,7 @@ kubeconfig for another address or another user.
 | `--cluster-domain` | `cluster.local` | DNS domain |
 | `--token-file` | none | see [Adding an agent](#adding-an-agent) |
 | `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |
-| `--log-level` | `$V8S_LOG`, else `info` | `error`, `warn`, `info`, `debug` or `trace` |
+| `--log-level` | `$V8S_LOG`, else `info` | `error`, `warn`, `info`, `debug` or `trace`; per target as `<target>=<level>`, parts separated by commas |
 | `--allow-service-external-ips` | off | let Services set `spec.externalIPs`; refused otherwise |
 | `--max-requests-inflight` | 400 | reading requests served at once; more get 429; `0` lifts the bound |
 | `--max-mutating-requests-inflight` | 200 | the same for writing requests |

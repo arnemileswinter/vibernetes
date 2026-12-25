@@ -1359,6 +1359,22 @@ async fn a_resource_registered_at_run_time_is_served_like_a_built_in_one() {
 }
 
 #[tokio::test]
+async fn bootstrap_makes_the_mesh_secret_once() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
+    let f = fixture().await;
+    let secrets = GroupVersionResource::from_static("", "v1", "secrets");
+    let mesh = ResourceScope::namespaced(secrets, "kube-system").object("vibernetes-mesh");
+    let first = f.get(&mesh).unwrap();
+    let key = STANDARD.decode(first["data"]["psk"].as_str().unwrap()).unwrap();
+    assert_eq!(key.len(), 32);
+    assert_ne!(key, [0; 32]);
+    f.registry.bootstrap().await.unwrap();
+    assert_eq!(f.get(&mesh).unwrap()["data"]["psk"], first["data"]["psk"]);
+}
+
+#[tokio::test]
 async fn bootstrap_creates_the_objects_strategies_name() {
     let f = fixture().await;
     let classes = GroupVersionResource::from_static("scheduling.k8s.io", "v1", "priorityclasses");

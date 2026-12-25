@@ -2,6 +2,8 @@
 //! created, and rules and subjects missing from the default RBAC policy are added back.
 //! Every step is idempotent, so several servers may run it at once.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::status::Status;
 use v8s_api::value::Value;
@@ -16,6 +18,8 @@ use super::{Registry, UserInfo, WriteOptions, strategy, system_user};
 /// Set to `false` on an RBAC object, it keeps the object as its administrator left it.
 const AUTOUPDATE: &str = "/metadata/annotations/rbac.authorization.kubernetes.io~1autoupdate";
 
+/// The pre-shared key of the node-to-node mesh, in `kube-system`.
+const MESH_SECRET: &str = "vibernetes-mesh";
 const NAMESPACES: [&str; 4] = ["default", "kube-system", "kube-public", "kube-node-lease"];
 
 #[derive(Debug, thiserror::Error)]
@@ -124,7 +128,44 @@ impl Registry {
                     status,
                 })?;
         }
-        Ok(())
+        self.ensure_mesh_secret(&user)
+            .await
+            .map_err(|status| BootstrapError {
+                what: format!("secret {MESH_SECRET}"),
+                status,
+            })
+    }
+
+    /// Creates the secret the nodes key their mesh with, unless there is one. Rotating it
+    /// is the operator's: the nodes follow `psk-next`.
+    async fn ensure_mesh_secret(&self, user: &UserInfo) -> Result<(), Status> {
+        let scope = ResourceScope {
+            gvr: GroupVersionResource::from_static("", "v1", "secrets"),
+            namespace: Some("kube-system".into()),
+        };
+        match self.get(&scope.object(MESH_SECRET)) {
+            Ok(_) => return Ok(()),
+            Err(status) if status.code == 404 => {}
+            Err(status) => return Err(status),
+        }
+        let key: [u8; 32] = v8s_crypto::random::bytes().map_err(Status::internal_error)?;
+        let secret = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": MESH_SECRET, "namespace": "kube-system"},
+            "type": "Opaque",
+            "data": {"psk": STANDARD.encode(key)},
+        });
+        let body = serde_json::to_vec(&secret).map_err(Status::internal_error)?;
+        match self
+            .create(user, &scope, &body, &WriteOptions::default())
+            .await
+        {
+            Ok(_) => Ok(()),
+            // Another server of the cluster was first; its secret is the one.
+            Err(status) if status.is_already_exists() => Ok(()),
+            Err(status) => Err(status),
+        }
     }
 
     async fn ensure(

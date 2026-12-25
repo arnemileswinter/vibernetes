@@ -31,7 +31,7 @@ pub(crate) use self::defaults::{set_pod_defaults, set_template_defaults};
 pub(crate) use self::options::node_selector_has_invalid_label_value;
 pub(crate) use self::scheduling::{
     validate_affinity, validate_node_selector, validate_only_added_tolerations,
-    validate_only_deleted_scheduling_gates, validate_tolerations,
+    validate_only_deleted_scheduling_gates, validate_tolerations, validate_topology_selector_term,
 };
 pub(crate) use self::security::{
     validate_app_armor_annotations_and_fields_match_on_create,

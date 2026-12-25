@@ -341,7 +341,6 @@ pub(crate) fn validate_node_selector(
 }
 
 /// Validates a `TopologySelectorTerm` and returns the values each of its keys admits.
-#[expect(dead_code, reason = "for StorageClass allowedTopologies")]
 pub(crate) fn validate_topology_selector_term<'a>(
     term: &'a Value,
     path: &Path,

@@ -12,6 +12,9 @@ mod certificatesigningrequest;
 mod clustertrustbundle;
 mod conditions;
 mod configmap;
+mod csidriver;
+mod csinode;
+mod csistoragecapacity;
 mod controllerrevision;
 mod cronjob;
 mod daemonset;
@@ -62,10 +65,13 @@ mod serviceaccount;
 mod servicecidr;
 mod signername;
 mod statefulset;
+mod storageclass;
 mod storageversionmigration;
 mod subjectaccessreview;
 mod tokenreview;
 mod validatingadmissionpolicy;
+mod volumeattachment;
+mod volumeattributesclass;
 mod validatingadmissionpolicybinding;
 mod validatingwebhookconfiguration;
 mod webhookconfiguration;
@@ -473,6 +479,14 @@ fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy {
         ("flowcontrol.apiserver.k8s.io", "flowschemas") => &flowschema::FlowSchema,
         ("flowcontrol.apiserver.k8s.io", "prioritylevelconfigurations") => {
             &prioritylevelconfiguration::PriorityLevelConfiguration
+        }
+        ("storage.k8s.io", "csidrivers") => &csidriver::CsiDriver,
+        ("storage.k8s.io", "csinodes") => &csinode::CsiNode,
+        ("storage.k8s.io", "csistoragecapacities") => &csistoragecapacity::CsiStorageCapacity,
+        ("storage.k8s.io", "storageclasses") => &storageclass::StorageClass,
+        ("storage.k8s.io", "volumeattachments") => &volumeattachment::VolumeAttachment,
+        ("storage.k8s.io", "volumeattributesclasses") => {
+            &volumeattributesclass::VolumeAttributesClass
         }
         ("storagemigration.k8s.io", "storageversionmigrations") => {
             &storageversionmigration::StorageVersionMigration

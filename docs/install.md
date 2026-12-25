@@ -73,6 +73,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `nodeIp` | both | `--node-ip`; a loopback address is refused |
 | `tokenFile` | both | `--token-file`; required for an agent; keep it out of the Nix store |
 | `clusterDns` | both | `--cluster-dns` |
+| `systemReserved`, `kubeReserved` | both | `--system-reserved`, `--kube-reserved` |
 | `cpuManagerPolicy`, `cpuManagerPolicyOptions`, `reservedCpus` | both | `--cpu-manager-policy`, `--cpu-manager-policy-options`, `--reserved-cpus` |
 | `memoryManagerPolicy`, `reservedMemory` | both | `--memory-manager-policy`, `--reserved-memory` (one per list entry) |
 | `topologyManagerPolicy`, `topologyManagerPolicyOptions`, `topologyManagerScope` | both | `--topology-manager-policy`, `--topology-manager-policy-options`, `--topology-manager-scope` |
@@ -410,14 +411,16 @@ The server publishes address and domain in the ConfigMap
 and `agent --cluster-domain` override it on one node. The node must be able to
 pull the image.
 
-## Resource managers
+## Node reservations and resource managers
 
-Where the containers of a node get CPUs, memory and devices from. Nothing is
-pinned unless configured. The flags are the kubelet's, on `server` and `agent`,
-and concern that node only.
+What of a node is kept from pods, and where its containers get CPUs, memory and
+devices from. Nothing is reserved or pinned unless configured. The flags are
+the kubelet's, on `server` and `agent`, and concern that node only.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
+| `--system-reserved=<resource>=<quantity>[,...]` | none | `cpu`, `memory`, `ephemeral-storage` and `pid` kept for the system; repeatable |
+| `--kube-reserved=<resource>=<quantity>[,...]` | none | the same, kept for the node's own services; both add up |
 | `--cpu-manager-policy=<policy>` | `none` | `static`: containers of Guaranteed pods that ask for whole CPUs get them for themselves |
 | `--cpu-manager-policy-options=<name>=<value>[,...]` | none | `full-pcpus-only`, `distribute-cpus-across-numa`, `strict-cpu-reservation`, `prefer-align-cpus-by-uncorecache` |
 | `--reserved-cpus=<list>` | none | CPUs of the system, such as `0-1`; the static CPU policy needs them |
@@ -427,9 +430,17 @@ and concern that node only.
 | `--topology-manager-policy-options=<name>=<value>[,...]` | none | `prefer-closest-numa-nodes`, `max-allowable-numa-nodes` (8 or more) |
 | `--topology-manager-scope=<scope>` | `container` | `pod`: one choice of NUMA nodes for all containers of a pod |
 
+Reserved CPU, memory and storage are taken off the node's allocatable, memory
+and storage together with what eviction keeps free (100Mi of memory). All pods
+together are bound to the machine's memory and process IDs less what is
+reserved of them. A node of which more is reserved than it has does not start.
+
 With `--memory-manager-policy=Static` the memory reserved node by node must add
-up to what the node keeps from pods. That is 100Mi, the hard eviction
-threshold, so a node with one NUMA node takes `--reserved-memory=0:memory=100Mi`.
+up to what the node keeps from pods: the memory of `--system-reserved` and
+`--kube-reserved` plus the 100Mi of eviction. Without reservations a node with
+one NUMA node takes `--reserved-memory=0:memory=100Mi`. Huge pages cannot be
+reserved for the node as a whole, as with the kubelet, so huge pages in
+`--reserved-memory` have nothing to add up to and are refused.
 
 A configuration the machine cannot honour does not stop the node: every pod is
 refused with `UnexpectedAdmissionError` and the reason, until it is put right.

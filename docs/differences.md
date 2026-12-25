@@ -167,9 +167,9 @@ is no equivalent of:
   flags
 - `-v`, `--v`, `--logging-format` (the level is `--log-level`)
 - kubelet flags and KubeletConfiguration files: `--max-pods`,
-  `--eviction-hard`, `--system-reserved`, `--node-labels`,
-  `--register-with-taints` (the node agent runs with upstream's defaults).
-  The flags of the CPU, memory and topology managers exist
-  ([install.md § Resource managers](install.md#resource-managers))
+  `--eviction-hard`, `--node-labels`, `--register-with-taints` (the node agent
+  runs with upstream's defaults). The reservation flags and those of the CPU,
+  memory and topology managers exist
+  ([install.md § Node reservations and resource managers](install.md#node-reservations-and-resource-managers))
 - kube-proxy flags, `--proxy-mode`
 - on a server: `--wireguard-port`, `--mtu` (agents have both)

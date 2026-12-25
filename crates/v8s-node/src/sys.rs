@@ -280,6 +280,45 @@ pub(crate) fn group_owns(dir: &Path, gid: u32) -> bool {
     })
 }
 
+fn directories_in(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type() == rustix::fs::FileType::Directory && name != c"." && name != c".." {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// Removes `dir` and the directories below it, the deepest first, up to the first that
+/// cannot be removed. Whoever made them may have nested them deeper than a path can name
+/// or a process can open at once, so this goes one name at a time and holds two open.
+///
+/// This blocks for as long as there are directories; call it off the async runtime.
+pub(crate) fn remove_directories(dir: &Path) -> io::Result<()> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut current = rustix::fs::open(dir, flags, Mode::empty())?;
+    let mut left = directories_in(&current)?;
+    // The names that lead from `dir` to `current`, each with those left beside it.
+    let mut above: Vec<(CString, Vec<CString>)> = Vec::new();
+    loop {
+        if let Some(name) = left.pop() {
+            current = rustix::fs::openat(&current, &name, flags, Mode::empty())?;
+            above.push((name, std::mem::take(&mut left)));
+            left = directories_in(&current)?;
+        } else if let Some((name, beside)) = above.pop() {
+            current = rustix::fs::openat(&current, c"..", flags, Mode::empty())?;
+            rustix::fs::unlinkat(&current, &name, rustix::fs::AtFlags::REMOVEDIR)?;
+            left = beside;
+        } else {
+            break;
+        }
+    }
+    std::fs::remove_dir(dir)
+}
+
 fn open_in(root: &OwnedFd, path: &Path, flags: OFlags) -> io::Result<OwnedFd> {
     let path = if path.as_os_str().is_empty() {
         Path::new(".")
@@ -447,6 +486,31 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    #[test]
+    fn directories_go_however_deep_they_nest() {
+        let root = std::env::temp_dir().join(format!("v8s-sys-deep-{}", std::process::id()));
+        let _ = remove_directories(&root);
+        std::fs::create_dir_all(root.join("beside/below")).unwrap();
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let mut deepest = rustix::fs::open(&root, flags, Mode::empty()).unwrap();
+        let name = "n".repeat(100);
+        for _ in 0..2_000 {
+            rustix::fs::mkdirat(&deepest, &name, Mode::RWXU).unwrap();
+            deepest = rustix::fs::openat(&deepest, &name, flags, Mode::empty()).unwrap();
+        }
+        // What is not empty stays, with those above it.
+        std::fs::write(root.join("beside/file"), "").unwrap();
+        remove_directories(&root).unwrap_err();
+        assert!(root.join("beside/file").exists());
+        std::fs::remove_file(root.join("beside/file")).unwrap();
+        remove_directories(&root).unwrap();
+        assert!(!root.exists());
+        assert_eq!(
+            remove_directories(&root).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 
     #[test]
     fn command_that_does_not_finish_is_killed_with_what_it_started() {

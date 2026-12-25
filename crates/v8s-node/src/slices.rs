@@ -16,6 +16,7 @@ use tokio::time::Instant;
 
 use crate::pod::resources::hugepage_size_name;
 use crate::stats::PODS_CGROUP;
+use crate::sys;
 use crate::systemd::{Property, ServiceManager, Systemd, SystemdError, Value};
 
 pub(crate) const BURSTABLE: &str = "kubepods.slice/kubepods-burstable.slice";
@@ -213,8 +214,8 @@ pub(crate) enum SliceError {
     Kill(io::Error),
     #[error("processes still run in it although they were killed")]
     Populated,
-    #[error("the cgroup outlasts its slice")]
-    NotRemoved,
+    #[error("the cgroup outlasts its slice: {0}")]
+    NotRemoved(io::Error),
 }
 
 /// The slice of a pod found on the machine.
@@ -280,14 +281,25 @@ fn is_populated(cgroup: &Path) -> bool {
         .is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
 }
 
-/// Removes the cgroups below `dir` and itself, as far as no process is in them.
-fn remove_cgroups(dir: &Path) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            remove_cgroups(&entry.path());
+/// Removes the cgroup at `dir` with those below it. The processes in them may take a
+/// moment to be gone.
+async fn remove_cgroups(dir: &Path) -> Result<(), SliceError> {
+    let deadline = Instant::now() + GONE_WITHIN;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        let all = dir.to_path_buf();
+        let removed = tokio::task::spawn_blocking(move || sys::remove_directories(&all)).await;
+        let removed = removed.unwrap_or_else(|error| Err(io::Error::other(error)));
+        match removed {
+            _ if !dir.exists() => return Ok(()),
+            Err(error) if Instant::now() >= deadline => {
+                return Err(SliceError::NotRemoved(error));
+            }
+            _ => {}
         }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(LONGEST_POLL);
     }
-    let _ = std::fs::remove_dir(dir);
 }
 
 /// The slices below the cgroup hierarchy at `root`. Paths are relative to it.
@@ -461,12 +473,7 @@ impl Slices {
             Err(error) if !error.is_no_such_unit() => return Err(error.into()),
             _ => {}
         }
-        poll(GONE_WITHIN, || {
-            remove_cgroups(&dir);
-            (!dir.exists()).then_some(())
-        })
-        .await
-        .ok_or(SliceError::NotRemoved)
+        remove_cgroups(&dir).await
     }
 
     /// The slices of pods there are, whether or not anybody knows the pods.

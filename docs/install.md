@@ -73,6 +73,9 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `nodeIp` | both | `--node-ip`; a loopback address is refused |
 | `tokenFile` | both | `--token-file`; required for an agent; keep it out of the Nix store |
 | `clusterDns` | both | `--cluster-dns` |
+| `cpuManagerPolicy`, `cpuManagerPolicyOptions`, `reservedCpus` | both | `--cpu-manager-policy`, `--cpu-manager-policy-options`, `--reserved-cpus` |
+| `memoryManagerPolicy`, `reservedMemory` | both | `--memory-manager-policy`, `--reserved-memory` (one per list entry) |
+| `topologyManagerPolicy`, `topologyManagerPolicyOptions`, `topologyManagerScope` | both | `--topology-manager-policy`, `--topology-manager-policy-options`, `--topology-manager-scope` |
 | `serverUrl` (one URL or a list), `caCertHash` | agent | `--server` (required, repeatable), `--ca-cert-hash` |
 | `wireguardPort` | agent | `--wireguard-port`; on a server only 51820 is accepted |
 | `advertiseAddress`, `tlsSans` | server | `--advertise-address`, `--tls-san` |
@@ -406,6 +409,37 @@ The server publishes address and domain in the ConfigMap
 `kube-system/kubelet-config`; agents read it at start. `agent --cluster-dns`
 and `agent --cluster-domain` override it on one node. The node must be able to
 pull the image.
+
+## Resource managers
+
+Where the containers of a node get CPUs, memory and devices from. Nothing is
+pinned unless configured. The flags are the kubelet's, on `server` and `agent`,
+and concern that node only.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--cpu-manager-policy=<policy>` | `none` | `static`: containers of Guaranteed pods that ask for whole CPUs get them for themselves |
+| `--cpu-manager-policy-options=<name>=<value>[,...]` | none | `full-pcpus-only`, `distribute-cpus-across-numa`, `strict-cpu-reservation`, `prefer-align-cpus-by-uncorecache` |
+| `--reserved-cpus=<list>` | none | CPUs of the system, such as `0-1`; the static CPU policy needs them |
+| `--memory-manager-policy=<policy>` | `None` | `Static`: memory and huge pages of Guaranteed pods are set aside on NUMA nodes |
+| `--reserved-memory=<node>:<type>=<quantity>[,...][;...]` | none | memory or huge pages of a NUMA node that are the system's; repeatable |
+| `--topology-manager-policy=<policy>` | `none` | `best-effort`, `restricted` or `single-numa-node`: how far CPUs, memory and devices must share NUMA nodes |
+| `--topology-manager-policy-options=<name>=<value>[,...]` | none | `prefer-closest-numa-nodes`, `max-allowable-numa-nodes` (8 or more) |
+| `--topology-manager-scope=<scope>` | `container` | `pod`: one choice of NUMA nodes for all containers of a pod |
+
+With `--memory-manager-policy=Static` the memory reserved node by node must add
+up to what the node keeps from pods. That is 100Mi, the hard eviction
+threshold, so a node with one NUMA node takes `--reserved-memory=0:memory=100Mi`.
+
+A configuration the machine cannot honour does not stop the node: every pod is
+refused with `UnexpectedAdmissionError` and the reason, until it is put right.
+Options behind alpha feature gates upstream (`align-by-socket`,
+`distribute-cpus-across-cores`, `numa-allocation-strategy`,
+`numa-score-weights`) are refused at start.
+
+Device plugins register at `/var/lib/kubelet/device-plugins/kubelet.sock`, and
+the pod resources API is served at
+`/var/lib/kubelet/pod-resources/kubelet.sock`, as with the kubelet.
 
 ## NetworkPolicy
 

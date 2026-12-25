@@ -65,14 +65,17 @@ meets that is not as in a kubeadm cluster:
   gives a value no type (int-or-string, preserved unknown fields, results of
   functions without a declared result type): such a rule can be accepted here
   where upstream refuses it, and the runtime cost budget is what bounds it.
-- Feature gates: none can be set.
+- Feature gates: none can be set. What upstream keeps behind a gate that is off
+  by default is absent, among it the CPU manager options `align-by-socket` and
+  `distribute-cpus-across-cores`, the topology manager options
+  `numa-allocation-strategy` and `numa-score-weights`, and resource managers
+  for pod-level resources (the pod resources API leaves a pod's own `cpu_ids`
+  and `memory` empty).
 - Dual-stack: a cluster has one Service range and one pod range, of one
   address family. A Service with `ipFamilyPolicy: RequireDualStack` is refused.
 - API Priority and Fairness: FlowSchemas and PriorityLevelConfigurations are
   stored and validated, and nothing enforces them. Load is bounded by
   `--max-requests-inflight` and `--max-mutating-requests-inflight` alone.
-- Node agent: no device plugins, no CPU, memory or topology manager, no
-  pod-resources API, no static pods, no image credential providers.
 - `hostUsers: false` is accepted and the node does not apply it: the pod runs
   in the host's user namespace. Pod Security still relaxes its checks for such
   a pod as upstream does.
@@ -144,6 +147,8 @@ ValidatingAdmissionWebhook, ResourceQuota.
 | Request limits | `--max-requests-inflight`, `--max-mutating-requests-inflight`; 60 s request timeout, fixed |
 | Host ports | 6443, 10250, the WireGuard port and the server-to-server port cannot be host ports of pods |
 | API Priority and Fairness | always on; seats are divided anew every 10 s by the demand of the last period; FlowSchema `vibernetes-cluster-admins` exempts the admin group |
+| Resource manager state | `cpu-assignments.json`, `memory-assignments.json` and `device-plugins/device-allocations.json` under `/var/lib/kubelet`, in a format of their own; the kubelet's `cpu_manager_state`, `memory_manager_state` and `kubelet_internal_checkpoint` are neither read nor written |
+| Resource manager misconfiguration | the node starts and refuses every pod with the reason; the kubelet does not start |
 | Logs | plain text, level by `--log-level` or `V8S_LOG` |
 
 ## Flags that do not exist
@@ -163,6 +168,8 @@ is no equivalent of:
 - `-v`, `--v`, `--logging-format` (the level is `--log-level`)
 - kubelet flags and KubeletConfiguration files: `--max-pods`,
   `--eviction-hard`, `--system-reserved`, `--node-labels`,
-  `--register-with-taints` (the node agent runs with upstream's defaults)
+  `--register-with-taints` (the node agent runs with upstream's defaults).
+  The flags of the CPU, memory and topology managers exist
+  ([install.md § Resource managers](install.md#resource-managers))
 - kube-proxy flags, `--proxy-mode`
 - on a server: `--wireguard-port`, `--mtu` (agents have both)

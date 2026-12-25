@@ -162,10 +162,10 @@ async fn has_pods(registry: &Registry, node: &str) -> Result<bool, String> {
 /// attempt; what it returns turns true once the server may be the node, and the task
 /// looks every minute whether the record still says so.
 ///
-/// `node` as for [`serve`]. A name another machine holds stays with that machine until an operator allows it, and
-/// the server asks again until then. When the records cannot be read or written, the
-/// server is the node all the same, since it needs no certificate to be one, and asks
-/// again.
+/// `node` as for [`serve`]. A name another machine holds stays with that machine until an
+/// operator allows it, and the server asks again until then. When the records cannot be
+/// read or written, the server is the node all the same, since it needs no certificate to
+/// be one, and asks again.
 pub async fn claim(
     registry: Registry,
     name: String,
@@ -230,8 +230,8 @@ async fn attempt(
                     "another machine has joined under the node name of this server, the name is \
                      revoked, or it is that of another server of the control plane: this server \
                      is no node until `vibernetes node allow {name}` gives it the name, or it is \
-                     started with a --node-name of its own. If you know of no such machine, a join token was misused: \
-                     replace the tokens (docs/security.md)"
+                     started with a --node-name of its own. If you know of no such machine, a \
+                     join token was misused: replace the tokens (docs/security.md)"
                 );
             }
             false

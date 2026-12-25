@@ -441,13 +441,16 @@ impl NodeIdentities<'_> {
         Ok(records.len() >= MAX_NEW)
     }
 
-    /// Drops records that say nothing any more: every certificate has ended, and there is
-    /// no Node. Where nodes come and go under ever new names they would only grow.
+    /// Drops records that say nothing any more: every certificate has ended, there is no
+    /// Node, and the name does not count as a new one, which one with a certificate for
+    /// minutes would otherwise soon not do. Where nodes come and go under ever new names
+    /// the records would only grow.
     async fn drop_ended(&self) -> Result<(), Status> {
         let now = now().unix();
         let ended = |record: &Record| {
             record.state == State::Bound
                 && record.keys.iter().all(|key| key.until < now)
+                && record.taken <= now - NEW_FOR
                 && record.since < now - CHANGE_KEPT
         };
         let records = all(self.0.store()).map_err(Status::internal_error)?;
@@ -1381,9 +1384,12 @@ mod tests {
         let registry = registry();
         let nodes = registry.node_identities();
         register(&registry, "off", true).await;
-        for name in ["gone", "off", "young", "changed"] {
+        for name in ["gone", "off", "young", "changed", "brief"] {
             assert_eq!(refused(&registry, &joining(name, ONE)).await, None);
             let mut record = nodes.record(name).unwrap().unwrap();
+            if name != "brief" {
+                record.taken -= NEW_FOR;
+            }
             if name != "young" {
                 record.keys[0].until = now().unix() - 1;
             }
@@ -1398,7 +1404,10 @@ mod tests {
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        assert_eq!(names, ["changed", "next", "off", "revoked", "young"]);
+        assert_eq!(
+            names,
+            ["brief", "changed", "next", "off", "revoked", "young"]
+        );
     }
 
     #[tokio::test]

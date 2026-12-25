@@ -206,14 +206,14 @@ API, with everything it is reached under, and looks every minute whether it stil
 has it. While it is a member of the control plane, `node revoke` and `node allow`
 of its name are refused. A server that is started with another `--node-name`
 gives its former name up: while the Node of that name exists nobody joins under
-it (`NodeExists`), and a name the server had from `node allow` is revoked. No machine joins under the name
-(`NodeIsServer`), on whichever server, and no node gets a serving certificate
-for any of the names and addresses. If another machine has joined under the
+it (`NodeExists`), and a name the server had from `node allow` is revoked. No
+machine joins under the name (`NodeIsServer`), on whichever server, and no node
+gets a serving certificate for any of the names and addresses. If another machine has joined under the
 name before the server's first start, the control plane runs and the server is
 no node: it warns every five minutes until `vibernetes node allow <name>` gives
 it the name. Of two servers started under one name the second is no node: give it
-a `--node-name` of its own. Join a server before anybody has a token that is good for its
-name.
+a `--node-name` of its own. Join a server before anybody has a token that is good
+for its name.
 
 The name of a node that has not joined yet is free. Whoever has a token that is
 good for it can take it first, and the real machine is then denied. A token

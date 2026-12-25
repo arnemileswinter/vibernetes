@@ -343,9 +343,10 @@ async fn http2_header_list_limit() {
 }
 
 #[tokio::test]
-async fn connections_beyond_the_limit_wait() {
+async fn connections_beyond_the_limit_are_closed_at_once() {
     let limits = Limits {
         max_connections: 1,
+        reserved_connections: 0,
         ..Limits::default()
     };
     let server = start(limits).await;
@@ -353,20 +354,39 @@ async fn connections_beyond_the_limit_wait() {
     let mut first = connect(server.addr, config.clone()).await.unwrap();
     h1(&mut first, "GET /whoami HTTP/1.1\r\nHost: x\r\n\r\n").await;
 
-    let second = connect(server.addr, config.clone());
-    tokio::pin!(second);
-    assert!(
-        timeout(Duration::from_millis(300), &mut second)
-            .await
-            .is_err()
-    );
-    drop(first);
-    let mut second = timeout(Duration::from_secs(5), second)
+    let refused = timeout(Duration::from_secs(5), connect(server.addr, config.clone()))
         .await
-        .unwrap()
         .unwrap();
+    assert!(refused.is_err());
+
+    drop(first);
+    let mut second = None;
+    for _ in 0..50 {
+        if let Ok(stream) = connect(server.addr, config.clone()).await {
+            second = Some(stream);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut second = second.unwrap();
     let response = h1(&mut second, "GET /whoami HTTP/1.1\r\nHost: x\r\n\r\n").await;
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+}
+
+#[tokio::test]
+async fn idle_connections_are_closed() {
+    let limits = Limits {
+        idle_timeout: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let server = start(limits).await;
+    let config = client_config(&server.pki, None, &["http/1.1"]);
+    let mut stream = connect(server.addr, config).await.unwrap();
+    let response = h1(&mut stream, "GET /whoami HTTP/1.1\r\nHost: x\r\n\r\n").await;
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    let mut rest = Vec::new();
+    let closed = timeout(Duration::from_secs(5), stream.read_to_end(&mut rest)).await;
+    assert!(closed.is_ok());
 }
 
 #[tokio::test]

@@ -1,19 +1,21 @@
-//! The HTTPS listener: accepts connections up to a bound, terminates TLS,
+//! The HTTPS listener: accepts connections, sheds those beyond its bounds, terminates TLS,
 //! and hands HTTP/2 and HTTP/1.1 requests to a [`Handler`].
 
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::{Pin, pin};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::{Request, Response};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Empty, Full, LengthLimitError, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Frame, Incoming, SizeHint};
 use hyper::server::conn::{http1, http2};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -84,7 +86,7 @@ pub struct ConnectionInfo {
     pub remote_addr: SocketAddr,
     pub peer_certificate: Option<PeerCertificate>,
     phases: watch::Receiver<Phase>,
-    _permit: OwnedSemaphorePermit,
+    _slot: Slot,
 }
 
 impl ConnectionInfo {
@@ -109,14 +111,27 @@ pub trait Handler: Send + Sync + 'static {
 /// before it is authenticated is limited here.
 #[derive(Debug, Clone)]
 pub struct Limits {
-    /// Open connections, handshakes included. Further peers wait in the accept queue.
+    /// Open connections, handshakes included. Further peers are closed at once.
     pub max_connections: usize,
+    /// Open connections of one source address; loopback is not capped.
+    pub max_connections_per_address: usize,
+    /// The part of `max_connections` only loopback peers may use, so that the
+    /// components on this machine still reach the server when it is full.
+    pub reserved_connections: usize,
+    /// A connection without a request in flight for this long is closed.
+    pub idle_timeout: Duration,
     pub handshake_timeout: Duration,
     /// Time allowed for the header block of an HTTP/1.1 request.
     pub header_read_timeout: Duration,
     /// Header block size, both protocols.
     pub max_header_bytes: u32,
     pub max_concurrent_streams: u32,
+    /// HTTP/2 streams a peer reset before they were handed to the handler; more
+    /// close the connection (rapid reset).
+    pub max_pending_reset_streams: usize,
+    /// HTTP/2 streams this server reset for a peer's protocol errors; more close
+    /// the connection.
+    pub max_error_reset_streams: usize,
     /// HTTP/2 flow-control window per stream: unread request body the server buffers.
     pub stream_window: u32,
     pub connection_window: u32,
@@ -134,10 +149,15 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_connections: 512,
+            max_connections_per_address: 128,
+            reserved_connections: 64,
+            idle_timeout: Duration::from_secs(300),
             handshake_timeout: Duration::from_secs(10),
             header_read_timeout: Duration::from_secs(32),
             max_header_bytes: 64 * 1024,
             max_concurrent_streams: 100,
+            max_pending_reset_streams: 20,
+            max_error_reset_streams: 128,
             stream_window: 64 * 1024,
             connection_window: 1024 * 1024,
             max_send_buffer: 64 * 1024,
@@ -157,22 +177,13 @@ pub async fn serve<H: Handler>(
     handler: Arc<H>,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    let max_connections =
-        u32::try_from(limits.max_connections).unwrap_or(Semaphore::MAX_PERMITS as u32);
-    let permits = Arc::new(Semaphore::new(max_connections as usize));
+    let gate = Gate::new(&limits);
     let acceptor = TlsAcceptor::from(tls.config());
     let (phase, phases) = watch::channel(Phase::Serving);
     let limits = Arc::new(limits);
     let mut shutdown = pin!(shutdown);
 
     loop {
-        let permit = tokio::select! {
-            () = &mut shutdown => break,
-            permit = permits.clone().acquire_owned() => match permit {
-                Ok(permit) => permit,
-                Err(_) => break,
-            },
-        };
         let (stream, remote_addr) = tokio::select! {
             () = &mut shutdown => break,
             accepted = listener.accept() => match accepted {
@@ -185,6 +196,11 @@ pub async fn serve<H: Handler>(
                 }
             },
         };
+        // The loop never waits for room: a peer beyond the bounds is closed at once.
+        let Some(slot) = gate.admit(remote_addr.ip()) else {
+            tracing::debug!(%remote_addr, "closing connection: too many connections");
+            continue;
+        };
         let connection = Connection {
             acceptor: acceptor.clone(),
             tls: tls.clone(),
@@ -192,19 +208,180 @@ pub async fn serve<H: Handler>(
             handler: handler.clone(),
             phases: phases.clone(),
         };
-        tokio::spawn(connection.run(stream, remote_addr, permit));
+        tokio::spawn(connection.run(stream, remote_addr, slot));
     }
 
     drop(listener);
     let _ = phase.send(Phase::Draining);
     // Every connection holds one permit until its last user is gone.
-    if timeout(limits.shutdown_grace, permits.acquire_many(max_connections))
-        .await
-        .is_err()
-    {
+    if timeout(limits.shutdown_grace, gate.emptied()).await.is_err() {
         let _ = phase.send(Phase::Closed);
     }
     Ok(())
+}
+
+/// Decides which connections are kept: a bound on all of them, with a part held
+/// back for loopback peers, and a bound per source address.
+#[derive(Debug)]
+struct Gate {
+    permits: Arc<Semaphore>,
+    capacity: u32,
+    reserved: usize,
+    per_address: usize,
+    addresses: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+/// One admitted connection; dropping it makes room.
+#[derive(Debug)]
+struct Slot {
+    _permit: OwnedSemaphorePermit,
+    _address: Option<AddressSlot>,
+}
+
+#[derive(Debug)]
+struct AddressSlot {
+    address: IpAddr,
+    addresses: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+impl Drop for AddressSlot {
+    fn drop(&mut self) {
+        let mut addresses = self
+            .addresses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(open) = addresses.get_mut(&self.address) {
+            *open -= 1;
+            if *open == 0 {
+                addresses.remove(&self.address);
+            }
+        }
+    }
+}
+
+impl Gate {
+    fn new(limits: &Limits) -> Self {
+        let capacity =
+            u32::try_from(limits.max_connections).unwrap_or(Semaphore::MAX_PERMITS as u32);
+        Self {
+            permits: Arc::new(Semaphore::new(capacity as usize)),
+            capacity,
+            reserved: limits.reserved_connections.min(capacity as usize),
+            per_address: limits.max_connections_per_address,
+            addresses: Arc::default(),
+        }
+    }
+
+    fn admit(&self, peer: IpAddr) -> Option<Slot> {
+        let local = is_loopback(peer);
+        if !local && self.permits.available_permits() <= self.reserved {
+            return None;
+        }
+        let permit = self.permits.clone().try_acquire_owned().ok()?;
+        let address = if local {
+            None
+        } else {
+            let mut addresses = self
+                .addresses
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let open = addresses.entry(peer).or_insert(0);
+            if *open >= self.per_address {
+                if *open == 0 {
+                    addresses.remove(&peer);
+                }
+                return None;
+            }
+            *open += 1;
+            Some(AddressSlot {
+                address: peer,
+                addresses: self.addresses.clone(),
+            })
+        };
+        Some(Slot {
+            _permit: permit,
+            _address: address,
+        })
+    }
+
+    /// Resolves once no admitted connection is left.
+    async fn emptied(&self) {
+        let _ = self.permits.acquire_many(self.capacity).await;
+    }
+}
+
+fn is_loopback(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Counts the requests of a connection that are not finished: the handler has
+/// not answered, or the response body is not written out.
+#[derive(Debug, Clone)]
+struct Activity(watch::Sender<usize>);
+
+#[derive(Debug)]
+struct Busy(watch::Sender<usize>);
+
+impl Activity {
+    fn begin(&self) -> Busy {
+        self.0.send_modify(|open| *open += 1);
+        Busy(self.0.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.send_modify(|open| *open = open.saturating_sub(1));
+    }
+}
+
+/// Resolves once no request was in flight for `limit`.
+async fn idle(mut open: watch::Receiver<usize>, limit: Duration) {
+    loop {
+        let quiet = *open.borrow_and_update() == 0;
+        let changed = if quiet {
+            match timeout(limit, open.changed()).await {
+                Ok(changed) => changed,
+                Err(_) => return,
+            }
+        } else {
+            open.changed().await
+        };
+        if changed.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+/// A response body that keeps its request counted until it is written out.
+struct Counted {
+    inner: Body,
+    _busy: Busy,
+}
+
+impl hyper::body::Body for Counted {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        hyper::body::Body::poll_frame(Pin::new(&mut self.inner), cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        hyper::body::Body::is_end_stream(&self.inner)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        hyper::body::Body::size_hint(&self.inner)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -224,16 +401,19 @@ struct Connection<H> {
     phases: watch::Receiver<Phase>,
 }
 
-/// Drives a hyper connection; `drain` is its `graceful_shutdown`.
+/// Drives a hyper connection; `drain` is its `graceful_shutdown`, called when
+/// the server drains or the connection went `idle`.
 async fn drive<C: Future<Output = hyper::Result<()>>>(
     connection: C,
     drain: impl FnOnce(Pin<&mut C>),
     mut phases: watch::Receiver<Phase>,
+    idle: impl Future<Output = ()>,
 ) -> hyper::Result<()> {
     let mut connection = pin!(connection);
     tokio::select! {
         result = connection.as_mut() => return result,
         _ = phases.wait_for(|phase| *phase >= Phase::Draining) => {}
+        () = idle => {}
     }
     drain(connection.as_mut());
     tokio::select! {
@@ -284,7 +464,7 @@ async fn contained<H: Handler>(
 }
 
 impl<H: Handler> Connection<H> {
-    async fn run(self, stream: TcpStream, remote_addr: SocketAddr, permit: OwnedSemaphorePermit) {
+    async fn run(self, stream: TcpStream, remote_addr: SocketAddr, slot: Slot) {
         let _ = stream.set_nodelay(true);
         let Ok(Ok(stream)) =
             timeout(self.limits.handshake_timeout, self.acceptor.accept(stream)).await
@@ -305,13 +485,24 @@ impl<H: Handler> Connection<H> {
             remote_addr,
             peer_certificate,
             phases: self.phases.clone(),
-            _permit: permit,
+            _slot: slot,
         });
+        let (activity, open) = watch::channel(0);
+        let activity = Activity(activity);
+        let idle = idle(open, self.limits.idle_timeout);
         let handler = self.handler;
         let service = service_fn(move |request: Request<Incoming>| {
             let handler = handler.clone();
             let info = info.clone();
-            async move { Ok::<_, Infallible>(contained(handler, request, info).await) }
+            let busy = activity.begin();
+            async move {
+                let response = contained(handler, request, info).await;
+                let response = response.map(|inner| {
+                    let counted = Counted { inner, _busy: busy };
+                    BoxBody::new(counted)
+                });
+                Ok::<_, Infallible>(response)
+            }
         });
         let io = TokioIo::new(stream);
         let limits = &self.limits;
@@ -320,6 +511,8 @@ impl<H: Handler> Connection<H> {
             let connection = http2::Builder::new(TokioExecutor::new())
                 .timer(TokioTimer::new())
                 .max_concurrent_streams(limits.max_concurrent_streams)
+                .max_pending_accept_reset_streams(limits.max_pending_reset_streams)
+                .max_local_error_reset_streams(limits.max_error_reset_streams)
                 .initial_stream_window_size(limits.stream_window)
                 .initial_connection_window_size(limits.connection_window)
                 .adaptive_window(false)
@@ -332,6 +525,7 @@ impl<H: Handler> Connection<H> {
                 connection,
                 http2::Connection::graceful_shutdown,
                 self.phases,
+                idle,
             )
             .await
         } else {
@@ -346,11 +540,73 @@ impl<H: Handler> Connection<H> {
                 connection,
                 http1::UpgradeableConnection::graceful_shutdown,
                 self.phases,
+                idle,
             )
             .await
         };
         if let Err(error) = result {
             tracing::debug!(%remote_addr, %error, "connection ended with error");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gate(max: usize, per_address: usize, reserved: usize) -> Gate {
+        Gate::new(&Limits {
+            max_connections: max,
+            max_connections_per_address: per_address,
+            reserved_connections: reserved,
+            ..Limits::default()
+        })
+    }
+
+    #[test]
+    fn one_address_cannot_take_more_than_its_share() {
+        let gate = gate(8, 2, 0);
+        let (noisy, other) = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
+        let first = gate.admit(noisy).unwrap();
+        let _second = gate.admit(noisy).unwrap();
+        assert!(gate.admit(noisy).is_none());
+        assert!(gate.admit(other).is_some());
+        drop(first);
+        assert!(gate.admit(noisy).is_some());
+    }
+
+    #[test]
+    fn the_reserve_is_left_to_loopback_peers() {
+        let gate = gate(3, 8, 2);
+        let (remote, local) = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([127, 0, 0, 1]));
+        let _held = gate.admit(remote).unwrap();
+        assert!(gate.admit(remote).is_none());
+        let _a = gate.admit(local).unwrap();
+        let _b = gate.admit(local).unwrap();
+        assert!(gate.admit(local).is_none());
+        assert!(gate.addresses.lock().unwrap().contains_key(&remote));
+    }
+
+    #[test]
+    fn a_closed_connection_leaves_no_trace_of_its_address() {
+        let gate = gate(2, 1, 0);
+        let remote = IpAddr::from([10, 0, 0, 1]);
+        drop(gate.admit(remote));
+        assert!(gate.addresses.lock().unwrap().is_empty());
+        assert_eq!(gate.permits.available_permits(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_is_measured_from_the_last_request() {
+        let (sender, open) = watch::channel(0);
+        let activity = Activity(sender);
+        let mut idle = pin!(idle(open, Duration::from_secs(10)));
+        let busy = activity.begin();
+        assert!(timeout(Duration::from_secs(60), &mut idle).await.is_err());
+        drop(busy);
+        assert!(timeout(Duration::from_secs(9), &mut idle).await.is_err());
+        drop(activity.begin());
+        assert!(timeout(Duration::from_secs(9), &mut idle).await.is_err());
+        assert!(timeout(Duration::from_secs(2), &mut idle).await.is_ok());
     }
 }

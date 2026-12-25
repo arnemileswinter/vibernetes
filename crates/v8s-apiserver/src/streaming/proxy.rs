@@ -86,7 +86,7 @@ impl Forward<'_> {
 }
 
 /// Whether the comma-separated values of header `name` include `token`.
-fn has_token(headers: &HeaderMap, name: &HeaderName, token: &str) -> bool {
+pub(super) fn has_token(headers: &HeaderMap, name: &HeaderName, token: &str) -> bool {
     headers
         .get_all(name)
         .iter()

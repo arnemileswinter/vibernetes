@@ -1460,3 +1460,76 @@ async fn the_node_proxy_reaches_the_kubelet_as_the_server() {
     );
     assert!(!seen.headers.contains_key("authorization"));
 }
+
+#[test]
+fn websocket_handshake_for_a_byte_stream() {
+    use super::websocket::{Encoding, accept_key, is_request, negotiate};
+
+    let mut headers = http::HeaderMap::new();
+    assert!(!is_request(&headers));
+    headers.insert("connection", "keep-alive, Upgrade".parse().unwrap());
+    headers.insert("upgrade", "WebSocket".parse().unwrap());
+    assert!(is_request(&headers));
+    assert!(accept_key(&headers).is_err());
+    headers.insert(
+        "sec-websocket-key",
+        "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
+    );
+    assert_eq!(
+        accept_key(&headers).unwrap(),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+
+    assert_eq!(negotiate(&headers).unwrap(), (None, Encoding::Binary));
+    headers.insert(
+        "sec-websocket-protocol",
+        "other, binary.k8s.io".parse().unwrap(),
+    );
+    assert_eq!(
+        negotiate(&headers).unwrap(),
+        (Some("binary.k8s.io"), Encoding::Binary)
+    );
+    headers.insert(
+        "sec-websocket-protocol",
+        "base64.binary.k8s.io".parse().unwrap(),
+    );
+    assert_eq!(
+        negotiate(&headers).unwrap(),
+        (Some("base64.binary.k8s.io"), Encoding::Base64)
+    );
+    headers.insert(
+        "sec-websocket-protocol",
+        "v5.channel.k8s.io".parse().unwrap(),
+    );
+    assert!(negotiate(&headers).is_err());
+}
+
+#[test]
+fn websocket_messages_of_a_byte_stream() {
+    use super::websocket::{Encoding, message};
+
+    assert_eq!(
+        &message(Encoding::Binary, b"hi\n")[..],
+        [0x82, 3, b'h', b'i', b'\n']
+    );
+    assert_eq!(&message(Encoding::Base64, b"hi\n")[..], b"\x81\x04aGkK");
+    let long = message(Encoding::Binary, &[7; 300]);
+    assert_eq!(long[..4], [0x82, 126, 1, 44]);
+    assert_eq!(long.len(), 304);
+}
+
+#[tokio::test]
+async fn a_websocket_stream_without_a_source_opens_and_closes() {
+    use tokio::io::AsyncReadExt;
+
+    let (mut client, served) = tokio::io::duplex(1024);
+    let serving = tokio::spawn(super::websocket::serve(
+        served,
+        None,
+        super::websocket::Encoding::Binary,
+    ));
+    let mut received = Vec::new();
+    client.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, [0x82, 0, 0x88, 2, 3, 232]);
+    serving.await.unwrap();
+}

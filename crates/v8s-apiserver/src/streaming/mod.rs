@@ -2,14 +2,16 @@
 //! and port forwarding through the kubelet of the pod's node, and the proxy to pods,
 //! Services and nodes.
 //!
-//! The server translates nothing: a kubelet speaks every streaming protocol a client
-//! may ask for, so an upgraded connection is passed through byte for byte.
+//! The server translates no session: a kubelet speaks every streaming protocol a client
+//! may ask for, so an upgraded connection is passed through byte for byte. Only a log
+//! asked for over WebSocket is framed here, since a kubelet serves logs as a plain body.
 
 mod location;
 mod proxy;
 mod rewrite;
 mod scrape;
 mod splice;
+mod websocket;
 #[cfg(test)]
 mod tests;
 
@@ -480,7 +482,7 @@ impl Streaming {
                 if parts.method != Method::GET {
                     return Err(method_not_supported(info));
                 }
-                return self.log(info, query).await;
+                return self.log(parts, info, query, hold).await;
             }
             ("pods", "proxy") => self.proxy(parts, 7, |objects| {
                 location::pod_proxy(objects, &info.namespace, &info.name)
@@ -590,7 +592,14 @@ impl Streaming {
         })
     }
 
-    async fn log(&self, info: &RequestInfo, query: &str) -> Result<Response<Body>, Status> {
+    async fn log(
+        &self,
+        parts: &Parts,
+        info: &RequestInfo,
+        query: &str,
+        hold: impl Send + 'static,
+    ) -> Result<Response<Body>, Status> {
+        let websocket = websocket::is_request(&parts.headers);
         let options = log_options(query, &info.name)?;
         let pod = self
             .objects
@@ -602,6 +611,9 @@ impl Streaming {
             .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         // A pod that runs nowhere has written nothing.
         let Some(backend) = location::kubelet_of(&*self.objects, &pod)? else {
+            if websocket {
+                return websocket::answer(parts, None, hold);
+            }
             return Ok(answer);
         };
         let mut target = format!(
@@ -625,6 +637,9 @@ impl Streaming {
             .await
             .map_err(Status::internal_error)?;
         let status = response.status();
+        if status.is_success() && websocket {
+            return websocket::answer(parts, Some(response.into_body()), hold);
+        }
         if status.is_success() {
             // Each chunk goes out as it arrives, so that a followed log is live.
             *answer.body_mut() = response.into_body().map_err(BoxError::from).boxed();

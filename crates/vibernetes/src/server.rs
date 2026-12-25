@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
+use v8s_api::ident::{GroupVersionResource, ResourceRef};
 use v8s_apiserver::aggregator::Aggregator;
 use v8s_apiserver::aggregator::authentication::{self, AuthenticationInfo};
 use v8s_apiserver::audit::{AuditConfig, AuditLog};
@@ -257,6 +258,45 @@ fn sealing_key(path: &Path) -> Result<SealingKey, Error> {
         Err(error) => return Err(format!("{}: {error}", path.display()).into()),
     };
     Ok(SealingKey::new("1", Aead::XChaCha20Poly1305, &secret)?)
+}
+
+/// What `/livez`, `/readyz` and `/healthz` look at, under the names upstream tools know.
+/// Alive is a process that answers; ready is one whose store answers, that knows a leader
+/// when the control plane is replicated, and that was not asked to stop.
+fn health_checks(
+    registry: &Registry,
+    member: Option<&Member>,
+    leaving: &Arc<AtomicBool>,
+) -> HealthChecks {
+    use v8s_apiserver::health::Endpoint::{Healthz, Livez, Readyz};
+
+    let mut health = HealthChecks::default();
+    health.add("log", &[Healthz, Livez, Readyz], || Ok(()));
+    let stored = registry.clone();
+    health.add("etcd", &[Healthz, Livez, Readyz], move || {
+        let namespaces = GroupVersionResource::from_static("", "v1", "namespaces");
+        let default = ResourceRef::cluster(namespaces, "default");
+        match stored.get(&default) {
+            Ok(_) => Ok(()),
+            Err(status) => Err(format!("the store does not answer: {}", status.message)),
+        }
+    });
+    if let Some(member) = member {
+        let leadership = member.node.leadership();
+        health.add("leader", &[Readyz], move || match leadership.borrow().leader {
+            Some(_) => Ok(()),
+            None => Err("the control plane has no leader".to_owned()),
+        });
+    }
+    let leaving = leaving.clone();
+    health.add("shutdown", &[Readyz], move || {
+        if leaving.load(std::sync::atomic::Ordering::Relaxed) {
+            Err("the server is stopping".to_owned())
+        } else {
+            Ok(())
+        }
+    });
+    health
 }
 
 /// The node this machine is, on the server's own registry: no join, no connection. Without
@@ -562,6 +602,9 @@ async fn run(mut options: Options) -> Result<(), Error> {
     metrics.add(v8s_controllers::framework::metrics::METRICS);
     metrics.add(v8s_scheduler::metrics::METRICS);
     metrics.add(v8s_apiserver::pki::METRICS);
+    // Set when the server is asked to stop: it is not ready from then on.
+    let leaving = Arc::new(AtomicBool::new(false));
+    let health = health_checks(&registry, member.as_ref(), &leaving);
     let api = Api {
         authenticator: Chain::new(vec![
             Box::new(RequestHeader::new(front_proxy.clone())),
@@ -572,7 +615,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         audit: Some(AuditLog::open(&AuditConfig::new(dir.join("audit.log")))?),
         discovery: Discovery::builtin(&address.to_string()).with_custom(Arc::clone(&custom)),
         openapi: OpenApi::new().with_custom(custom),
-        health: HealthChecks::default(),
+        health,
         aggregator: Some(aggregator.clone()),
         encodings: Encodings::default(),
         openid,
@@ -591,7 +634,6 @@ async fn run(mut options: Options) -> Result<(), Error> {
 
     // Asked to stop, the server first takes itself out of the `kubernetes` Service, so
     // that clients are sent elsewhere, and only then stops accepting.
-    let leaving = Arc::new(AtomicBool::new(false));
     let leave = KubernetesService::new(
         Arc::new(InProcess::new(registry.clone(), "system:apiserver")),
         KubernetesServiceConfig {

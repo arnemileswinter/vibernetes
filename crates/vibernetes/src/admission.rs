@@ -62,6 +62,9 @@ impl QuotaEvaluator for Quotas {
             ("services" | "persistentvolumeclaims", "") if charge.resource.group.is_empty() => {
                 created || updated
             }
+            ("resourceclaims", "") if charge.resource.group == "resource.k8s.io" => {
+                created || updated
+            }
             (_, "") => created,
             _ => false,
         }

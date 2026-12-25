@@ -33,6 +33,12 @@ const LIMITS_PREFIX: &str = "limits.";
 const HUGE_PAGES_PREFIX: &str = "hugepages-";
 const REQUESTS_HUGE_PAGES_PREFIX: &str = "requests.hugepages-";
 const DEVICE_CLASS_PREFIX: &str = "deviceclass.resource.kubernetes.io/";
+const RESOURCE_CLAIMS: &str = "resourceclaims";
+const RESOURCE_GROUP: &str = "resource.k8s.io";
+/// What follows a device class in the name its devices are charged under.
+const DEVICES_PER_CLASS_SUFFIX: &str = ".deviceclass.resource.k8s.io/devices";
+/// The most devices one request can be allocated, charged for a request that asks for all.
+const ALLOCATION_RESULTS_MAX_SIZE: i64 = 32;
 const STORAGE_CLASS_SUFFIX: &str = ".storageclass.storage.k8s.io/";
 const STORAGE_CLASS_ANNOTATION: &str = "volume.beta.kubernetes.io/storage-class";
 
@@ -308,6 +314,7 @@ enum Kind {
     Pods,
     Services,
     PersistentVolumeClaims,
+    ResourceClaims,
     ObjectCount,
 }
 
@@ -329,6 +336,7 @@ impl Evaluator {
             PODS if core => Kind::Pods,
             SERVICES if core => Kind::Services,
             PERSISTENT_VOLUME_CLAIMS if core => Kind::PersistentVolumeClaims,
+            RESOURCE_CLAIMS if resource.group == RESOURCE_GROUP => Kind::ResourceClaims,
             _ => Kind::ObjectCount,
         };
         let mut counts = vec![object_count_name(resource)];
@@ -352,6 +360,11 @@ impl Evaluator {
     pub fn matching_resources(&self, names: &[String]) -> Vec<String> {
         match self.kind {
             Kind::ObjectCount => intersection(names, &self.counts),
+            Kind::ResourceClaims => names
+                .iter()
+                .filter(|name| **name == self.counts[0] || name.ends_with(DEVICES_PER_CLASS_SUFFIX))
+                .cloned()
+                .collect(),
             Kind::Services => {
                 let own = [
                     self.counts[0].as_str(),
@@ -421,6 +434,7 @@ impl Evaluator {
                 &decode(object)?,
                 &annotations(object).map_err(|e| EvaluatorError::Decode(e.to_string()))?,
             )),
+            Kind::ResourceClaims => Ok(add(&self.count_usage(), &device_usage(&decode(object)?))),
             Kind::ObjectCount => Ok(self.count_usage()),
         }
     }
@@ -450,7 +464,7 @@ impl Evaluator {
         match self.kind {
             Kind::Pods => pod_matches_scope(scope, &decode(object)?),
             Kind::PersistentVolumeClaims => claim_matches_scope(scope, &decode(object)?),
-            Kind::Services | Kind::ObjectCount => Ok(false),
+            Kind::Services | Kind::ResourceClaims | Kind::ObjectCount => Ok(false),
         }
     }
 
@@ -558,7 +572,8 @@ impl Evaluator {
     #[must_use]
     pub fn requires_replenish(&self, old: &[u8], new: &[u8], now: Time) -> bool {
         match self.kind {
-            Kind::ObjectCount => false,
+            // The devices a claim asks for never change.
+            Kind::ObjectCount | Kind::ResourceClaims => false,
             Kind::Services => {
                 let quota_type = |bytes| {
                     decode::<Service>(bytes).map(|service| match service.spec.type_.as_str() {
@@ -602,7 +617,8 @@ pub fn limited_resources(hard: &[String]) -> BTreeSet<GroupResource> {
     let fixed = [PODS, SERVICES, PERSISTENT_VOLUME_CLAIMS]
         .into_iter()
         .chain(COUNT_ALIASES)
-        .map(|resource| GroupResource::new("", resource));
+        .map(|resource| GroupResource::new("", resource))
+        .chain([GroupResource::new(RESOURCE_GROUP, RESOURCE_CLAIMS)]);
     let counted = hard.iter().filter_map(|name| {
         let counted = name.strip_prefix("count/")?;
         let (resource, group) = counted.split_once('.').unwrap_or((counted, ""));
@@ -616,6 +632,41 @@ pub fn limited_resources(hard: &[String]) -> BTreeSet<GroupResource> {
                 .is_empty()
         })
         .collect()
+}
+
+/// The devices a ResourceClaim asks for, per device class. A request with alternatives is
+/// charged the most any of them asks of a class; a request for all devices is charged the
+/// most it can be allocated.
+fn device_usage(claim: &serde_json::Value) -> ResourceList {
+    let list = |value: &serde_json::Value| value.as_array().cloned().unwrap_or_default();
+    let asked = |request: &serde_json::Value| {
+        let class = request["deviceClassName"].as_str().unwrap_or_default();
+        let devices = match request["allocationMode"].as_str() {
+            Some("ExactCount") => request["count"].as_i64().unwrap_or_default(),
+            Some("All") => ALLOCATION_RESULTS_MAX_SIZE,
+            _ => 0,
+        };
+        (format!("{class}{DEVICES_PER_CLASS_SUFFIX}"), devices)
+    };
+    let mut used = ResourceList::new();
+    for request in list(&claim["spec"]["devices"]["requests"]) {
+        let mut most: BTreeMap<String, i64> = BTreeMap::new();
+        let alternatives = list(&request["firstAvailable"]);
+        if alternatives.is_empty() && request["exactly"].is_object() {
+            most.extend([asked(&request["exactly"])]);
+        }
+        for alternative in &alternatives {
+            let (name, devices) = asked(alternative);
+            let highest = most.entry(name).or_default();
+            *highest = devices.max(*highest);
+        }
+        let charged: ResourceList = most
+            .into_iter()
+            .map(|(name, devices)| (name, Quantity::new(devices, Format::DecimalSI)))
+            .collect();
+        used = add(&used, &charged);
+    }
+    used
 }
 
 fn is_native_resource(name: &str) -> bool {

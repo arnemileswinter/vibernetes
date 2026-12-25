@@ -1176,3 +1176,96 @@ fn resource_list_arithmetic() {
         "count/deployments.apps"
     );
 }
+
+fn device_claim(requests: Value) -> Value {
+    json!({
+        "apiVersion": "resource.k8s.io/v1",
+        "kind": "ResourceClaim",
+        "metadata": {"name": "claim", "namespace": "default"},
+        "spec": {"devices": {"requests": requests}},
+    })
+}
+
+#[test]
+fn a_resource_claim_is_charged_its_devices_per_class() {
+    let claims = evaluator("resource.k8s.io", "resourceclaims");
+    let exact = |class: &str, count: i64| json!({"deviceClassName": class, "allocationMode": "ExactCount", "count": count});
+    let all = |class: &str| json!({"deviceClassName": class, "allocationMode": "All"});
+
+    let two_requests = device_claim(json!([
+        {"name": "a", "exactly": exact("gpu", 2)},
+        {"name": "b", "exactly": exact("gpu", 1)},
+        {"name": "c", "exactly": exact("nic", 1)},
+    ]));
+    assert_usage(
+        "exact counts add up per class",
+        &usage(&claims, &two_requests),
+        &[
+            ("count/resourceclaims.resource.k8s.io", "1"),
+            ("gpu.deviceclass.resource.k8s.io/devices", "3"),
+            ("nic.deviceclass.resource.k8s.io/devices", "1"),
+        ],
+    );
+
+    let everything = device_claim(json!([{"name": "a", "exactly": all("gpu")}]));
+    assert_usage(
+        "all devices are charged the most a request can get",
+        &usage(&claims, &everything),
+        &[
+            ("count/resourceclaims.resource.k8s.io", "1"),
+            ("gpu.deviceclass.resource.k8s.io/devices", "32"),
+        ],
+    );
+
+    let alternatives = device_claim(json!([{"name": "a", "firstAvailable": [
+        {"name": "big", "deviceClassName": "gpu", "allocationMode": "ExactCount", "count": 4},
+        {"name": "small", "deviceClassName": "gpu", "allocationMode": "ExactCount", "count": 1},
+        {"name": "other", "deviceClassName": "fpga", "allocationMode": "ExactCount", "count": 2},
+    ]}]));
+    assert_usage(
+        "alternatives are charged the most asked of each class",
+        &usage(&claims, &alternatives),
+        &[
+            ("count/resourceclaims.resource.k8s.io", "1"),
+            ("gpu.deviceclass.resource.k8s.io/devices", "4"),
+            ("fpga.deviceclass.resource.k8s.io/devices", "2"),
+        ],
+    );
+}
+
+#[test]
+fn a_quota_on_a_device_class_limits_resource_claims() {
+    let claims = evaluator("resource.k8s.io", "resourceclaims");
+    let hard = names(&[
+        "pods",
+        "gpu.deviceclass.resource.k8s.io/devices",
+        "count/resourceclaims.resource.k8s.io",
+    ]);
+    assert_eq!(
+        claims.matching_resources(&hard),
+        names(&[
+            "gpu.deviceclass.resource.k8s.io/devices",
+            "count/resourceclaims.resource.k8s.io",
+        ])
+    );
+    let limited = limited_resources(&names(&["gpu.deviceclass.resource.k8s.io/devices"]));
+    assert!(limited.contains(&GroupResource::new("resource.k8s.io", "resourceclaims")));
+    assert!(
+        pods()
+            .matching_resources(&names(&["gpu.deviceclass.resource.k8s.io/devices"]))
+            .is_empty()
+    );
+
+    let quota = Quota::from_json(&bytes(&json!({
+        "status": {"hard": {"gpu.deviceclass.resource.k8s.io/devices": "2"}},
+    })))
+    .unwrap();
+    let claim = device_claim(json!([{"name": "a", "exactly": {
+        "deviceClassName": "gpu", "allocationMode": "ExactCount", "count": 3,
+    }}]));
+    assert!(claims.matches(&quota, &bytes(&claim)).unwrap());
+    let used = usage(&claims, &claim);
+    let (within, over) = less_than_or_equal(&used, quota.status.hard.as_ref().unwrap());
+    assert!(!within);
+    assert_eq!(over, names(&["gpu.deviceclass.resource.k8s.io/devices"]));
+}

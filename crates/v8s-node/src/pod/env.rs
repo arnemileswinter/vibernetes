@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use k8s_openapi::api::core::v1::{ConfigMap, Container, Pod, Secret, Service};
 use v8s_api::client::{Client, ListOptions};
@@ -308,7 +308,11 @@ pub(crate) async fn resolve(
                     .by_name
                     .get(&reference.volume_name)
                     .ok_or_else(|| EnvError::FileVolume(reference.volume_name.clone()))?;
-                let content = match sys::read_beneath(&volume.path, Path::new(&reference.path)) {
+                let (root, file) = (volume.path.clone(), PathBuf::from(&reference.path));
+                let read = tokio::task::spawn_blocking(move || sys::read_beneath(&root, &file))
+                    .await
+                    .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+                let content = match read {
                     Ok(content) => String::from_utf8_lossy(&content).into_owned(),
                     Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => {
                         continue;

@@ -185,17 +185,65 @@ fn open_in(root: &OwnedFd, path: &Path, flags: OFlags) -> io::Result<OwnedFd> {
     )?)
 }
 
-/// Reads the file `sub_path` below `root`; no symbolic link, `..` or absolute component
-/// leads out of `root`. Files are read up to one mebibyte.
+/// Reads the regular file `sub_path` below `root`; no symbolic link, `..` or absolute
+/// component leads out of `root`. Anything else there (a FIFO, a device, a socket, a
+/// directory) is an error and is never opened for reading: opening one can block
+/// forever. Files are read up to one mebibyte.
+///
+/// This blocks on the disk; call it off the async runtime.
 pub(crate) fn read_beneath(root: &Path, sub_path: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read;
     const LIMIT: u64 = 1 << 20;
     let root: OwnedFd = std::fs::File::open(root)?.into();
     let found = open_in(&root, sub_path, OFlags::empty())?;
+    if rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&found)?.st_mode)
+        != rustix::fs::FileType::RegularFile
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    // The descriptor pins what was checked; opening it again cannot reach another file.
+    // Not blocking covers a file replaced by a FIFO on a filesystem that reuses inodes.
+    let file = std::fs::File::from(rustix::fs::open(
+        descriptor_path(&found),
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut content = Vec::new();
-    std::fs::File::open(descriptor_path(&found))?
-        .take(LIMIT)
-        .read_to_end(&mut content)?;
+    file.take(LIMIT).read_to_end(&mut content)?;
+    Ok(content)
+}
+
+/// Reads at most `limit` bytes of the regular file at `path`, its end when `tail` is set
+/// and its start otherwise. A symbolic link in the last component is not followed, and
+/// what is not a regular file is not read: a pod has its hands on these files.
+pub(crate) fn read_regular(path: &Path, limit: u64, tail: bool) -> io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::from(rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if tail && metadata.len() > limit {
+        file.seek(SeekFrom::Start(metadata.len() - limit))?;
+    }
+    let mut content = Vec::new();
+    file.take(limit).read_to_end(&mut content)?;
     Ok(content)
 }
 
@@ -295,6 +343,25 @@ mod tests {
         assert_eq!(read_beneath(&root, Path::new("inside")).unwrap(), b"in");
         assert!(read_beneath(&root, Path::new("link")).is_err());
         assert!(read_beneath(&root, Path::new("../outside")).is_err());
+        assert_eq!(read_regular(&root.join("inside"), 1, false).unwrap(), b"i");
+        assert_eq!(read_regular(&root.join("inside"), 1, true).unwrap(), b"n");
+        assert!(read_regular(&root.join("link"), 9, false).is_err());
+        // A FIFO without a writer would block a plain open for ever.
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            root.join("pipe"),
+            rustix::fs::FileType::Fifo,
+            Mode::from_raw_mode(0o644),
+            0,
+        )
+        .unwrap();
+        symlink("pipe", root.join("to-pipe")).unwrap();
+        for name in ["pipe", "to-pipe", "."] {
+            let error = read_beneath(&root, Path::new(name)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
+        }
+        let error = read_regular(&root.join("pipe"), 9, false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,12 +1,14 @@
 //! What the runtime holds for one pod: its sandboxes and containers, newest first.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use k8s_openapi::api::core::v1::{Container, Pod};
 
 use super::resources::{quota_to_milli_cpu, shares_to_milli_cpu};
 use crate::cri::v1::{ContainerState, PodSandboxState};
 use crate::cri::{self, Runtime, v1};
+use crate::sys;
 
 pub(crate) const POD_NAME_LABEL: &str = "io.kubernetes.pod.name";
 pub(crate) const POD_NAMESPACE_LABEL: &str = "io.kubernetes.pod.namespace";
@@ -26,6 +28,8 @@ const MAX_TERMINATION_MESSAGE_BYTES: u64 = 4096;
 /// The log tail used as termination message is at most this long.
 const MAX_TERMINATION_LOG_BYTES: usize = 2048;
 const MAX_TERMINATION_LOG_LINES: usize = 80;
+/// How much of the end of a log file is read to find that tail.
+const LOG_TAIL_READ_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
@@ -111,22 +115,18 @@ fn pod_filter(uid: &str) -> HashMap<String, String> {
     HashMap::from([(POD_UID_LABEL.to_owned(), uid.to_owned())])
 }
 
-fn read_at_most(path: &str, limit: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut data = Vec::new();
-    std::fs::File::open(path)?
-        .take(limit)
-        .read_to_end(&mut data)?;
-    Ok(data)
-}
-
 /// The last lines of a CRI log file, without the per-line prefix.
 fn log_tail(path: &str) -> String {
-    let Ok(data) = std::fs::read(path) else {
+    let Ok(data) = sys::read_regular(Path::new(path), LOG_TAIL_READ_BYTES, true) else {
         return String::new();
     };
     let text = String::from_utf8_lossy(&data);
-    let lines: Vec<&str> = text.lines().collect();
+    let mut lines: Vec<&str> = text.lines().collect();
+    // A read that starts inside the file starts inside a line.
+    if u64::try_from(data.len()).is_ok_and(|read| read == LOG_TAIL_READ_BYTES) && !lines.is_empty()
+    {
+        lines.remove(0);
+    }
     let mut tail = String::new();
     for line in &lines[lines.len().saturating_sub(MAX_TERMINATION_LOG_LINES)..] {
         // `<time> <stream> <P|F> <content>`
@@ -171,7 +171,11 @@ fn termination_message(status: &v1::ContainerStatus) -> String {
         .find(|m| !path.is_empty() && m.container_path == path);
     let (message, check_logs) = match mount {
         None => (String::new(), fallback),
-        Some(mount) => match read_at_most(&mount.host_path, MAX_TERMINATION_MESSAGE_BYTES) {
+        Some(mount) => match sys::read_regular(
+            Path::new(&mount.host_path),
+            MAX_TERMINATION_MESSAGE_BYTES,
+            false,
+        ) {
             Ok(data) => {
                 let empty = data.is_empty();
                 (

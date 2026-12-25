@@ -60,6 +60,23 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Options, Error> {
     Ok(options)
 }
 
+/// What a restored store cannot be used without and a start would otherwise make anew:
+/// the key its secrets are sealed with, the authorities every certificate in it and on
+/// the nodes chains to, and the keys its service account tokens are signed with.
+const KEYS: [&str; 6] = [
+    "sealing.key",
+    "pki/ca.crt",
+    "pki/ca.key",
+    "pki/front-proxy-ca.crt",
+    "pki/front-proxy-ca.key",
+    "pki/sa.key",
+];
+
+/// The first of [`KEYS`] that `dir` does not hold.
+fn missing_keys(dir: &Path) -> Option<&'static str> {
+    KEYS.into_iter().find(|file| !dir.join(file).is_file())
+}
+
 async fn restore(file: &Path, options: &Options) -> Result<(), Error> {
     let dir = &options.data_dir;
     for state in ["store.redb", "consensus.redb"] {
@@ -71,9 +88,11 @@ async fn restore(file: &Path, options: &Options) -> Result<(), Error> {
             .into());
         }
     }
-    if !dir.join("sealing.key").exists() {
+    if let Some(missing) = missing_keys(dir) {
         return Err(format!(
-            "{} lacks sealing.key; copy it and pki/ from the backed-up cluster first",
+            "{} lacks {missing}; copy sealing.key and pki/ from the backed-up cluster first: \
+             without them the next start would make new ones, and nothing restored would be \
+             readable or trusted",
             dir.display()
         )
         .into());
@@ -128,4 +147,22 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
         file.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restore_needs_every_key_of_the_backed_up_cluster() {
+        let dir = std::env::temp_dir().join(format!("v8s-restore-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("pki")).unwrap();
+        assert_eq!(missing_keys(&dir), Some("sealing.key"));
+        for (i, file) in KEYS.iter().enumerate() {
+            std::fs::write(dir.join(file), b"x").unwrap();
+            assert_eq!(missing_keys(&dir), KEYS.get(i + 1).copied());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -482,7 +482,7 @@ fn check_status(status: &proto::StatusResponse) -> Result<(), String> {
     if status.healthz != "ok" {
         return Err(format!("got unexpected healthz status: {}", status.healthz));
     }
-    if !matches!(&*status.version, "v2" | "v2beta1") {
+    if status.version != "v2" {
         return Err(format!(
             "expected KMSv2 API version v2, got {}",
             status.version
@@ -772,9 +772,10 @@ mod tests {
                 key_id: key_id.into(),
             })
         };
-        assert!(status("v2", "ok", "k").is_ok() && status("v2beta1", "ok", "k").is_ok());
+        assert!(status("v2", "ok", "k").is_ok());
         for (version, healthz, key_id) in [
             ("v1", "ok", "k"),
+            ("v2beta1", "ok", "k"),
             ("v2", "", "k"),
             ("v2", "ok", ""),
             ("v2", "ok", &*"k".repeat(MAX_KEY_ID + 1)),

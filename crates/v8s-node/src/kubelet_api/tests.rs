@@ -1310,6 +1310,7 @@ async fn rig(caller: &'static str) -> Rig {
         allowed: vec![
             ("apiserver", "get", "proxy"),
             ("apiserver", "create", "proxy"),
+            ("apiserver", "get", "metrics"),
         ],
         ..Reviews::default()
     });
@@ -1319,6 +1320,8 @@ async fn rig(caller: &'static str) -> Rig {
         logs: logs.0.clone(),
     });
     let api = KubeletApi::new(host, runtime.clone(), reviews, settings);
+    let source = Arc::new(crate::metrics::tests::Fixed::default());
+    api.serve_metrics(Arc::new(crate::metrics::Endpoints::new("node-a", source)));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -1720,4 +1723,41 @@ async fn the_older_websocket_port_forward_names_its_ports() {
     );
     let (_, status, _) = upgrade_at(rig.address, "/portForward/default/web", &protocols).await;
     assert_eq!(status, "HTTP/1.1 400 Bad Request");
+}
+
+#[tokio::test]
+async fn metrics_are_served_to_whoever_may_read_node_metrics() {
+    let rig = rig("apiserver").await;
+    let (status, body) = fetch(&rig, "GET", "/metrics").await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(
+        body.contains("kubelet_node_name{node=\"node-a\"} 1\n"),
+        "{body}"
+    );
+    let (status, body) = fetch(&rig, "GET", "/metrics/resource").await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert!(body.contains("\nscrape_error 0\n"), "{body}");
+    for target in ["/metrics/cadvisor", "/metrics/probes"] {
+        assert_eq!(
+            fetch(&rig, "GET", target).await.0,
+            "HTTP/1.1 200 OK",
+            "{target}"
+        );
+    }
+    assert!(fetch(&rig, "POST", "/metrics").await.0.contains("403"));
+    assert!(
+        fetch(&rig, "GET", "/metrics/nothing")
+            .await
+            .0
+            .contains("404")
+    );
+
+    let stranger = self::rig("stranger").await;
+    for target in ["/metrics", "/metrics/resource", "/stats/summary"] {
+        assert_eq!(
+            fetch(&stranger, "GET", target).await.0,
+            "HTTP/1.1 403 Forbidden",
+            "{target}"
+        );
+    }
 }

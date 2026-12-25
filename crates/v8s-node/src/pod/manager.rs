@@ -189,7 +189,7 @@ impl<R: Runtime> PodManager<R> {
                     Ok(Finished::Reader) | Err(_) => {}
                 },
                 () = tokio::time::sleep(relist) => {
-                    self.compare_with_runtime().await;
+                    crate::metrics::relist(self.compare_with_runtime()).await;
                 }
             }
         }

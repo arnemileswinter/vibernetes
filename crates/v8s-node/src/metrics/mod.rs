@@ -1,0 +1,194 @@
+//! What the node tells scrapers, under the metric names of the upstream kubelet:
+//! `/metrics`, `/metrics/resource`, `/metrics/cadvisor`, `/metrics/probes` and the
+//! `/stats/summary` document they are derived from.
+//!
+//! Public surface: [`Endpoints`], which the kubelet API serves, and [`Source`], through
+//! which it reads the node. The rest of the agent reports through the functions of this
+//! module (`runtime_operation`, `relist`, `pod_worker`, `probed`, `probes_forget`).
+//!
+//! Usage figures are those of the stats summary and nothing else; what the summary does
+//! not carry is not exposed.
+
+mod cadvisor;
+mod kubelet;
+mod probes;
+mod resource;
+mod summary;
+#[cfg(test)]
+pub(crate) mod tests;
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use k8s_openapi::api::core::v1::Pod;
+use v8s_api::client::BoxFuture;
+use v8s_metrics::{Collect, Encoder, Format};
+
+pub(crate) use self::kubelet::{pod_worker, relist, runtime_operation};
+pub(crate) use self::probes::{forget as probes_forget, probed};
+use self::summary::Summary;
+use crate::cri::{Runtime, v1};
+
+/// Pods with a ready sandbox and containers by runtime state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RuntimeCounts {
+    pub running_pods: u64,
+    pub created: u64,
+    pub running: u64,
+    pub exited: u64,
+    pub unknown: u64,
+}
+
+impl RuntimeCounts {
+    /// Asks the runtime; `None` when it does not answer.
+    pub async fn of<R: Runtime>(runtime: &R) -> Option<Self> {
+        let sandboxes = runtime.list_pod_sandbox(None).await.ok()?;
+        let containers = runtime.list_containers(None).await.ok()?;
+        let ready = i32::from(v1::PodSandboxState::SandboxReady);
+        let mut counts = Self {
+            running_pods: sandboxes
+                .iter()
+                .filter(|sandbox| sandbox.state == ready)
+                .count() as u64,
+            ..Self::default()
+        };
+        for container in containers {
+            match v1::ContainerState::try_from(container.state) {
+                Ok(v1::ContainerState::ContainerCreated) => counts.created += 1,
+                Ok(v1::ContainerState::ContainerRunning) => counts.running += 1,
+                Ok(v1::ContainerState::ContainerExited) => counts.exited += 1,
+                _ => counts.unknown += 1,
+            }
+        }
+        Some(counts)
+    }
+}
+
+/// What the endpoints read the node through.
+pub trait Source: Send + Sync + 'static {
+    /// The stats summary of the node and its pods, as the JSON of the kubelet's Summary
+    /// API (`stats.v1alpha1`), or why there is none.
+    fn summary(&self) -> BoxFuture<'_, Result<Bytes, String>>;
+
+    fn runtime_counts(&self) -> BoxFuture<'_, Option<RuntimeCounts>>;
+}
+
+/// What a metrics path answers with.
+pub(crate) struct Answer {
+    pub ok: bool,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+/// The metrics and stats endpoints of one node.
+pub struct Endpoints {
+    node_name: String,
+    source: Arc<dyn Source>,
+    collectors: Vec<Box<dyn Collect + Send>>,
+}
+
+impl Endpoints {
+    #[must_use]
+    pub fn new(node_name: &str, source: Arc<dyn Source>) -> Self {
+        Self {
+            node_name: node_name.to_owned(),
+            source,
+            collectors: Vec::new(),
+        }
+    }
+
+    /// Exposes on `/metrics` what another component of the agent collects, such as the
+    /// service proxy.
+    pub fn add(&mut self, collector: impl Collect + Send + 'static) {
+        self.collectors.push(Box::new(collector));
+    }
+
+    /// As [`Self::add`], for a collector its component keeps using.
+    pub fn add_shared(&mut self, collector: Arc<dyn Collect + Send + Sync>) {
+        self.add(move |out: &mut Encoder| collector.collect(out));
+    }
+
+    /// Whether `path` is one of the endpoints.
+    pub(crate) fn serves(path: &str) -> bool {
+        matches!(
+            path.strip_suffix('/').unwrap_or(path),
+            "/metrics"
+                | "/metrics/resource"
+                | "/metrics/cadvisor"
+                | "/metrics/probes"
+                | "/stats/summary"
+        )
+    }
+
+    /// Answers a GET the caller has authorized. `pods` are the pods bound to the node as
+    /// the JSON of their API objects; `accept` is the request's `Accept` header.
+    pub(crate) async fn respond(&self, path: &str, accept: Option<&str>, pods: &[Bytes]) -> Answer {
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if path == "/stats/summary" {
+            return match self.source.summary().await {
+                Ok(summary) => Answer {
+                    ok: true,
+                    content_type: "application/json",
+                    body: summary.into(),
+                },
+                Err(reason) => Answer {
+                    ok: false,
+                    content_type: "text/plain; charset=utf-8",
+                    body: format!("Internal Error: {reason}").into_bytes(),
+                },
+            };
+        }
+        let mut out = Encoder::new(Format::negotiate(accept));
+        let content_type = out.format().content_type();
+        match path {
+            "/metrics/probes" => probes::write(&mut out),
+            "/metrics/resource" => resource::write(self.summary().await.as_ref(), &mut out),
+            "/metrics/cadvisor" => {
+                if let Some(summary) = self.summary().await {
+                    cadvisor::write(&summary, &decode(pods), &mut out);
+                }
+            }
+            _ => {
+                kubelet::write(
+                    &self.node_name,
+                    self.source.runtime_counts().await,
+                    &mut out,
+                );
+                if let Some(summary) = self.summary().await {
+                    kubelet::write_volumes(&summary, &decode(pods), &mut out);
+                }
+                for collector in &self.collectors {
+                    out.collect(&**collector);
+                }
+            }
+        }
+        Answer {
+            ok: true,
+            content_type,
+            body: out.finish().into_bytes(),
+        }
+    }
+
+    async fn summary(&self) -> Option<Summary> {
+        let bytes = match self.source.summary().await {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                tracing::warn!(%reason, "metrics: no stats summary");
+                return None;
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(summary) => Some(summary),
+            Err(error) => {
+                tracing::warn!(%error, "metrics: unreadable stats summary");
+                None
+            }
+        }
+    }
+}
+
+fn decode(pods: &[Bytes]) -> Vec<Pod> {
+    pods.iter()
+        .filter_map(|pod| serde_json::from_slice(pod).ok())
+        .collect()
+}

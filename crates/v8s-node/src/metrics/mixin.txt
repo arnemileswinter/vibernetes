@@ -1,0 +1,67 @@
+# Metric families the kube-prometheus mixin (rules and dashboards) reads from a node,
+# each with the labels the upstream component puts on it. Lines are `name label,label`;
+# a histogram is listed by its base name. The test in this module fails when a family
+# listed under "provided" is missing from the endpoints or carries other labels.
+
+# provided: /metrics/cadvisor
+container_cpu_usage_seconds_total container,cpu,id,image,name,namespace,pod
+container_memory_rss container,id,image,name,namespace,pod
+container_memory_working_set_bytes container,id,image,name,namespace,pod
+container_network_receive_bytes_total container,id,image,interface,name,namespace,pod
+container_network_transmit_bytes_total container,id,image,interface,name,namespace,pod
+
+# provided: /metrics
+kubelet_node_name node
+kubelet_pleg_relist_duration_seconds
+kubelet_pleg_relist_interval_seconds
+kubelet_pod_worker_duration_seconds operation_type
+kubelet_running_containers container_state
+kubelet_running_pods
+kubelet_runtime_operations_duration_seconds operation_type
+kubelet_runtime_operations_errors_total operation_type
+kubelet_runtime_operations_total operation_type
+kubelet_volume_stats_available_bytes namespace,persistentvolumeclaim
+kubelet_volume_stats_capacity_bytes namespace,persistentvolumeclaim
+kubelet_volume_stats_inodes namespace,persistentvolumeclaim
+kubelet_volume_stats_inodes_free namespace,persistentvolumeclaim
+kubelet_volume_stats_inodes_used namespace,persistentvolumeclaim
+kubelet_volume_stats_used_bytes namespace,persistentvolumeclaim
+kubernetes_build_info build_date,compiler,git_commit,git_tree_state,git_version,go_version,major,minor,platform
+process_cpu_seconds_total
+process_resident_memory_bytes
+process_start_time_seconds
+
+# not provided: the stats summary does not carry the figure
+#   container_cpu_cfs_periods_total
+#   container_cpu_cfs_throttled_periods_total
+#   container_fs_reads_bytes_total
+#   container_fs_reads_total
+#   container_fs_writes_bytes_total
+#   container_fs_writes_total
+#   container_memory_cache
+#   container_memory_swap
+#   container_network_receive_packets_dropped_total
+#   container_network_receive_packets_total
+#   container_network_transmit_packets_dropped_total
+#   container_network_transmit_packets_total
+#   container_pressure_cpu_stalled_seconds_total
+#   container_pressure_cpu_waiting_seconds_total
+#   container_pressure_io_stalled_seconds_total
+#   container_pressure_io_waiting_seconds_total
+#   container_pressure_memory_stalled_seconds_total
+#   container_pressure_memory_waiting_seconds_total
+# not provided: nothing in the agent reports it yet
+#   kubelet_certificate_manager_client_expiration_renew_errors
+#   kubelet_certificate_manager_client_ttl_seconds
+#   kubelet_certificate_manager_server_ttl_seconds
+#   kubelet_cgroup_manager_duration_seconds
+#   kubelet_evictions
+#   kubelet_node_config_error
+#   kubelet_pod_start_duration_seconds
+#   kubelet_server_expiration_renew_errors
+#   kubeproxy_network_programming_duration_seconds
+#   rest_client_request_duration_seconds
+#   rest_client_requests_total
+#   storage_operation_duration_seconds
+#   storage_operation_errors_total
+#   volume_manager_total_volumes

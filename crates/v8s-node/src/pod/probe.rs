@@ -177,6 +177,7 @@ impl<R: Runtime> ProbeManager<R> {
 
     /// Stops every probe of the pod.
     pub(crate) fn forget(&self, pod_uid: &str) {
+        crate::metrics::probes_forget(pod_uid);
         self.entries().retain(|_, entry| {
             let keep = entry.pod_uid != pod_uid;
             if !keep {
@@ -276,6 +277,8 @@ impl<R: Runtime> ProbeManager<R> {
                 continue;
             }
             let result = self.probe_once(&target, timeout).await;
+            let container = &target.container.name;
+            crate::metrics::probed(&target.pod, container, target.kind.title(), result.success);
             if last == Some(result.success) {
                 streak += 1;
             } else {

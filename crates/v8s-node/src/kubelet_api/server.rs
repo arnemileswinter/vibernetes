@@ -3,14 +3,14 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::header::{
-    ALLOW, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_PROTOCOL,
-    TRANSFER_ENCODING, UPGRADE,
+    ACCEPT, ALLOW, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, SEC_WEBSOCKET_ACCEPT,
+    SEC_WEBSOCKET_PROTOCOL, TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::{Frame, Incoming, SizeHint};
@@ -34,6 +34,7 @@ use super::upstream::{self, Answer};
 use super::websocket::has_token;
 use super::{ContainerInstances, LookupError, PodHost, StreamingRuntime, logs, tunnel, websocket};
 use crate::cri::v1;
+use crate::metrics::Endpoints;
 
 /// Connections served at once, handshakes included.
 const MAX_CONNECTIONS: usize = 128;
@@ -334,6 +335,7 @@ enum Route<'a> {
     Health,
     Pods,
     Configz,
+    Metrics,
     Logs([&'a str; 3]),
     Exec([&'a str; 3], Option<&'a str>),
     Attach([&'a str; 3], Option<&'a str>),
@@ -344,6 +346,9 @@ enum Route<'a> {
 fn route(path: &str) -> Option<(Route<'_>, &'static [Method])> {
     const GET: &[Method] = &[Method::GET];
     const STREAM: &[Method] = &[Method::GET, Method::POST];
+    if Endpoints::serves(path) {
+        return Some((Route::Metrics, GET));
+    }
     let path = path.strip_prefix('/')?;
     let segments: Vec<&str> = path.strip_suffix('/').unwrap_or(path).split('/').collect();
     let names = |names: &[&str]| names.iter().all(|name| valid_name(name));
@@ -382,6 +387,7 @@ pub struct KubeletApi<H, R> {
     runtime: Arc<R>,
     authorizer: Authorizer,
     settings: Settings,
+    metrics: OnceLock<Arc<Endpoints>>,
 }
 
 impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
@@ -398,7 +404,13 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
             runtime,
             authorizer: Authorizer::new(client, &settings.node_name),
             settings,
+            metrics: OnceLock::new(),
         })
+    }
+
+    /// Serves the metrics and stats endpoints from now on; the first call decides.
+    pub fn serve_metrics(&self, endpoints: Arc<Endpoints>) {
+        let _ = self.metrics.set(endpoints);
     }
 
     /// Serves on `listener` until `shutdown` resolves. Sessions in flight end with the
@@ -532,6 +544,7 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
             },
             Route::Pods => self.pods(),
             Route::Configz => self.configz(),
+            Route::Metrics => self.metrics(&path, request.headers()).await,
             Route::Logs(names) => self.logs(names, request.uri().query()).await,
             Route::Exec(names, uid) => self.exec(names, uid, request).await,
             Route::Attach(names, uid) => self.attach(names, uid, request).await,
@@ -552,6 +565,20 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         }
         list.extend_from_slice(b"]}");
         respond(StatusCode::OK, "application/json", list)
+    }
+
+    async fn metrics(&self, path: &str, headers: &HeaderMap) -> Response<Body> {
+        let Some(endpoints) = self.metrics.get() else {
+            return text(StatusCode::NOT_FOUND, "404 page not found\n");
+        };
+        let accept = headers.get(ACCEPT).and_then(|accept| accept.to_str().ok());
+        let answer = endpoints.respond(path, accept, &self.host.pods()).await;
+        let status = if answer.ok {
+            StatusCode::OK
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        respond(status, answer.content_type, answer.body)
     }
 
     fn configz(&self) -> Response<Body> {

@@ -68,7 +68,8 @@ where
 {
     let mut request = Request::new(message);
     request.set_timeout(deadline);
-    match tokio::time::timeout(deadline, rpc(request)).await {
+    let call = tokio::time::timeout(deadline, rpc(request));
+    match crate::metrics::runtime_operation::<M, _, _, _>(call).await {
         Ok(response) => Ok(response?.into_inner()),
         Err(_) => Err(RuntimeError::new(
             ErrorKind::DeadlineExceeded,

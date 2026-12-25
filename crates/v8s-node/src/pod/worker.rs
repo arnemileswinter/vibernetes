@@ -147,7 +147,7 @@ impl<R: Runtime> Worker<R> {
         let pod_uid = uid(self.updates.borrow().pod()).to_owned();
         'pod: loop {
             let update = self.updates.borrow_and_update().clone();
-            let wait = match self.step(&update).await {
+            let wait = match crate::metrics::pod_worker(self.step(&update)).await {
                 Next::Done => break,
                 Next::Again => continue,
                 Next::Wait(wait) => wait,

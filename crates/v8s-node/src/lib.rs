@@ -12,6 +12,7 @@ mod eviction;
 mod image_gc;
 pub mod kubelet_api;
 mod log_rotation;
+pub mod metrics;
 pub mod network;
 pub mod node;
 mod pod;

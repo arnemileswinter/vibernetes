@@ -9,6 +9,7 @@ mod cache;
 mod conntrack;
 mod endpoints;
 mod healthcheck;
+mod metrics;
 mod nft;
 mod plan;
 mod proxy;

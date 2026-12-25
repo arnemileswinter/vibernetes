@@ -671,15 +671,33 @@ def rotate_after_removal(c, w):
     w.start(watch_on=leader)
     time.sleep(3)
     w.exclude(gone)
-    # Whoever has the server makes a token of its own before anybody notices.
-    minted = c.token(gone)
-    c.signal(gone, signal.SIGKILL)
     address = f"{HOST}:{c.ports[gone][1]}"
     identity, _ = c.members(via)[address]
+    # Whoever has the server makes tokens of its own on it until the moment it is removed. The
+    # servers keep no more than 16 that wait.
+    minted, removed = [c.token(gone)], threading.Event()
+
+    def mint():
+        while not removed.is_set() and len(minted) < 14:
+            try:
+                minted.append(c.run("member", "token", f"--data-dir={c.dir(gone)}"))
+            except Failed:
+                pass
+            removed.wait(0.05)
+
+    minting = threading.Thread(target=mint, daemon=True)
+    minting.start()
+    # Asked of a server that follows and may not have heard of the last ones.
+    time.sleep(0.3)
     c.run("member", "remove", identity, f"--data-dir={c.dir(via)}")
-    time.sleep(2)
-    for seed in (leader, via):
-        turned_away(c, seed, minted, "a token the removed server made")
+    removed.set()
+    c.signal(gone, signal.SIGKILL)
+    minting.join()
+    if address in c.members(via):
+        raise Failed("the removed server is still listed")
+    for token in minted:
+        turned_away(c, via, token, "a token the removed server made")
+    turned_away(c, leader, minted[-1], "the last token the removed server made")
     # One that waits when the snapshot is taken, so that the snapshot holds its digest.
     waiting = c.token(via)
     w.stop_writing()
@@ -710,7 +728,7 @@ def rotate_after_removal(c, w):
     took = time.time() - began
     # Who has an old secret knows the new authority and the new pins too: neither is a secret.
     kind, _, authority, pins = c.token(1).strip().split(".")
-    for what, token in (("a token the removed server made", minted), ("a token the snapshot held", waiting)):
+    for what, token in (("a token the removed server made", minted[-1]), ("a token the snapshot held", waiting)):
         secret = token.strip().split(".")[1]
         turned_away(c, 1, f"{kind}.{secret}.{authority}.{pins}\n", f"after the restore {what}")
     c.join(2, 3)

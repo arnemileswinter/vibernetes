@@ -78,6 +78,7 @@ const CERTIFICATE_DAYS: i64 = 365;
 const CONTROL: &str = "control/members.sock";
 const CONTROL_REQUEST: u64 = 64;
 const JOIN_PATIENCE: Duration = Duration::from_secs(3600);
+const JOIN_PAUSE: Duration = Duration::from_secs(10);
 /// How long a join token lets a server in; it does so once.
 const TOKEN_LIFE: Duration = Duration::from_secs(3600);
 
@@ -1146,15 +1147,21 @@ impl Member {
             let id = identity.node;
             let joining = settings.dir.join(JOINING);
             let told = settings.dir.join(KNOWN);
-            let net = net.clone();
-            tasks.push(tokio::spawn(async move {
-                match cluster::join(&*net, id, &advertise, own, &[seed], JOIN_PATIENCE).await {
-                    Ok(()) => {
-                        let _ = std::fs::remove_file(joining);
-                        let _ = std::fs::remove_file(told);
-                        info!("joined the cluster as a voting member");
+            let joining = Arc::new((net.clone(), advertise, [seed], joining, told));
+            tasks.push(supervise::restartable("join", move || {
+                let joining = joining.clone();
+                async move {
+                    let (net, advertise, seeds, joining, told) = &*joining;
+                    while let Err(error) =
+                        cluster::join(&**net, id, advertise, own, seeds, JOIN_PATIENCE).await
+                    {
+                        warn!(%error, "not a voting member yet; trying again");
+                        tokio::time::sleep(JOIN_PAUSE).await;
                     }
-                    Err(error) => warn!(%error, "not a voting member yet; restart to try again"),
+                    let _ = std::fs::remove_file(joining);
+                    let _ = std::fs::remove_file(told);
+                    info!("joined the cluster as a voting member");
+                    std::future::pending::<()>().await;
                 }
             }));
         }

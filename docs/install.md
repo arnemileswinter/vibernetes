@@ -378,8 +378,8 @@ Every further server needs a token of its own.
 - A server that has joined is a member by its data directory: later starts
   need neither `--cluster-init` nor `--join`, and repeating them does no harm.
 - A joining server that is not a voting member within an hour logs
-  `not a voting member yet; restart to try again` and keeps running as a
-  non-member. Restart it.
+  `not a voting member yet; trying again` with the last answer it got, and goes
+  on trying.
 - Each server needs its own `--node-ip`; the address is recorded in the member
   list.
 - Starting `--cluster-init` on the data directory of a running single server is

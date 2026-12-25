@@ -36,6 +36,7 @@ struct Entry {
 pub(crate) struct PodDirectory {
     entries: Mutex<HashMap<String, Entry>>,
     synced: AtomicBool,
+    changed: Notify,
 }
 
 fn is_terminal(pod: &Pod) -> bool {
@@ -54,7 +55,14 @@ impl PodDirectory {
     pub(crate) fn put(&self, uid: &str, pod: Arc<Pod>, poke: &Arc<Notify>) {
         let mut entries = self.lock();
         match entries.get_mut(uid) {
-            Some(entry) => entry.pod = pod,
+            Some(entry) => {
+                let same =
+                    entry.pod.spec == pod.spec && is_terminal(&entry.pod) == is_terminal(&pod);
+                entry.pod = pod;
+                if same {
+                    return;
+                }
+            }
             None => {
                 entries.insert(
                     uid.to_owned(),
@@ -67,10 +75,19 @@ impl PodDirectory {
                 );
             }
         }
+        self.changed.notify_one();
     }
 
     pub(crate) fn remove(&self, uid: &str) {
-        self.lock().remove(uid);
+        if self.lock().remove(uid).is_some() {
+            self.changed.notify_one();
+        }
+    }
+
+    /// Waits until [`Self::active`] lists other pods, or one with another spec, than when
+    /// this was last waited for. For one waiter alone.
+    pub(crate) async fn changed(&self) {
+        self.changed.notified().await;
     }
 
     /// Whether the pod has finished; `None` when the node does not know the pod.
@@ -111,6 +128,7 @@ impl PodDirectory {
         entry.ordered = Some(termination);
         entry.terminating = true;
         entry.poke.notify_one();
+        self.changed.notify_one();
         true
     }
 
@@ -145,5 +163,46 @@ mod tests {
         assert_eq!(directory.is_finished("u1"), Some(false));
         directory.remove("u1");
         assert_eq!(directory.is_finished("u1"), None);
+    }
+
+    #[tokio::test]
+    async fn a_change_is_told_when_it_concerns_the_active_pods() {
+        let directory = PodDirectory::default();
+        let poke = Arc::new(Notify::new());
+        let told = async || {
+            tokio::select! {
+                biased;
+                () = directory.changed() => true,
+                () = std::future::ready(()) => false,
+            }
+        };
+        let pod = |node: &str, phase: &str| -> Arc<Pod> {
+            let pod = serde_json::json!({"metadata": {"name": "a"}, "status": {"phase": phase},
+                "spec": {"nodeName": node, "containers": []}});
+            Arc::new(serde_json::from_value(pod).unwrap())
+        };
+        assert!(!told().await);
+        directory.put("u1", pod("n1", "Pending"), &poke);
+        directory.put("u2", pod("n1", "Pending"), &poke);
+        assert!(told().await);
+        assert!(!told().await, "two changes are told as one");
+        directory.put("u1", pod("n1", "Running"), &poke);
+        assert!(!told().await);
+        directory.put("u1", pod("n2", "Running"), &poke);
+        assert!(told().await);
+        directory.put("u1", pod("n2", "Succeeded"), &poke);
+        assert!(told().await);
+        let order = Termination {
+            reason: "Evicted".to_owned(),
+            message: "low".to_owned(),
+            grace_seconds: 1,
+            disruption: None,
+        };
+        assert!(directory.terminate("u2", order));
+        assert!(told().await);
+        directory.remove("u2");
+        assert!(told().await);
+        directory.remove("u2");
+        assert!(!told().await);
     }
 }

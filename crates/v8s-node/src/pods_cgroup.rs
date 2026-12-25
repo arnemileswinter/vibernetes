@@ -17,7 +17,10 @@ use crate::pod::resources::{QosClass, cpu_request_millis, cpu_weight_of, qos_cla
 use crate::slices::{BEST_EFFORT, BURSTABLE, Limits, Slices};
 use crate::stats::PODS_CGROUP;
 
+/// How often the limits are checked when no pod comes, goes or changes.
 pub(crate) const PERIOD: Duration = Duration::from_secs(60);
+/// Pods that change within this time of each other are taken into account together.
+const SETTLE: Duration = Duration::from_secs(1);
 
 /// How long apart the runtime is asked for its cgroup driver while it cannot be reached.
 const DRIVER_RETRY: Duration = Duration::from_secs(2);
@@ -245,7 +248,8 @@ impl PodsCgroup {
     pub(crate) async fn run(mut self) {
         loop {
             self.enforce().await;
-            tokio::time::sleep(PERIOD).await;
+            tokio::time::sleep(SETTLE).await;
+            let _ = tokio::time::timeout(PERIOD, self.pods.changed()).await;
         }
     }
 }
@@ -313,17 +317,8 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn pods_are_bounded_by_the_machine_less_the_reservations() {
-        let root = std::env::temp_dir().join(format!("v8s-pods-cgroup-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let ip: IpAddr = "192.168.1.7".parse().unwrap();
-        let mut config = Config::new("n1", vec![ip]);
-        config.system_reserved.memory_bytes = 100 << 20;
-        config.kube_reserved.memory_bytes = 50 << 20;
-        config.system_reserved.cpu_millis = 500;
-        config.kube_reserved.pids = 1000;
-        let machine = Machine {
+    fn machine() -> Machine {
+        Machine {
             cpus: 2,
             memory_bytes: 1 << 30,
             ephemeral_storage_bytes: 0,
@@ -334,16 +329,85 @@ mod tests {
             os_image: String::new(),
             hugepages: Vec::new(),
             swap_bytes: 0,
-        };
+        }
+    }
+
+    fn burstable(name: &str, cpu_millis: u32) -> Arc<Pod> {
+        let pod = json!({
+            "metadata": {"name": name, "namespace": "default", "uid": name},
+            "spec": {"containers": [{"name": "c", "image": "i",
+                "resources": {"requests": {"cpu": format!("{cpu_millis}m")}}}]},
+        });
+        Arc::new(serde_json::from_value(pod).unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_weight_of_burstable_pods_follows_them() {
+        let root = std::env::temp_dir().join(format!("v8s-pods-weight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ip: IpAddr = "192.168.1.7".parse().unwrap();
+        let config = Config::new("n1", vec![ip]);
         let pods = Arc::new(PodDirectory::default());
-        for (name, cpu) in [("a", "250m"), ("b", "750m")] {
-            let pod: Pod = serde_json::from_value(json!({
-                "metadata": {"name": name, "namespace": "default", "uid": name},
-                "spec": {"containers": [{"name": "c", "image": "i",
-                    "resources": {"requests": {"cpu": cpu}}}]},
-            }))
-            .unwrap();
-            pods.put(name, Arc::new(pod), &Arc::new(Notify::new()));
+        let systemd = FakeSystemd::new(root.clone());
+        let slices = Arc::new(Slices::managed_by(root.clone(), systemd.clone()));
+        let clock = crate::Clock::starting_at(1_000);
+        let (events, _events) = EventRecorder::new(Arc::new(FakeClient::new()), clock, "n1");
+        let cgroup = PodsCgroup::new(slices, pods.clone(), events, &config, &machine());
+        let poke = Arc::new(Notify::new());
+        let has_weight_of = |cpu_millis: i64| {
+            let weight = std::fs::read_to_string(root.join(BURSTABLE).join("cpu.weight")).unwrap();
+            assert_eq!(weight, cpu_weight_of(cpu_millis).to_string());
+        };
+        let settled = || tokio::time::sleep(2 * SETTLE);
+        let changes = async {
+            settled().await;
+            let start = tokio::time::Instant::now();
+            pods.put("a", burstable("a", 1000), &poke);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            has_weight_of(1000);
+            settled().await;
+
+            let said = systemd.calls().len();
+            for index in 0..110 {
+                let name = format!("p{index}");
+                pods.put(&name, burstable(&name, 100), &poke);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            settled().await;
+            has_weight_of(12_000);
+            let mut said = systemd.calls().split_off(said);
+            said.retain(|call| call.starts_with("SetUnitProperties"));
+            assert!(said.len() <= 2, "{said:?}");
+
+            pods.put("a", burstable("a", 2000), &poke);
+            settled().await;
+            has_weight_of(13_000);
+            pods.remove("a");
+            settled().await;
+            has_weight_of(11_000);
+            assert!(start.elapsed() < PERIOD);
+        };
+        tokio::select! {
+            () = cgroup.run() => {}
+            () = changes => {}
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pods_are_bounded_by_the_machine_less_the_reservations() {
+        let root = std::env::temp_dir().join(format!("v8s-pods-cgroup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ip: IpAddr = "192.168.1.7".parse().unwrap();
+        let mut config = Config::new("n1", vec![ip]);
+        config.system_reserved.memory_bytes = 100 << 20;
+        config.kube_reserved.memory_bytes = 50 << 20;
+        config.system_reserved.cpu_millis = 500;
+        config.kube_reserved.pids = 1000;
+        let machine = machine();
+        let pods = Arc::new(PodDirectory::default());
+        for (name, cpu) in [("a", 250), ("b", 750)] {
+            pods.put(name, burstable(name, cpu), &Arc::new(Notify::new()));
         }
         let systemd = FakeSystemd::new(root.clone());
         let slices = Arc::new(Slices::managed_by(root.clone(), systemd.clone()));

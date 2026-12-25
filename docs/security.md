@@ -143,13 +143,16 @@ None of this is on unless configured
 - **A token webhook** is trusted like the client CA: it may name any user and
   group, `system:masters` among them, as upstream. An answer holds for the
   cache time, so a revoked token works that much longer.
-- **What a token webhook sees.** Not every token nobody here accepts, as
-  upstream: one that names this cluster or a configured issuer as its issuer,
-  and one with the form of a bootstrap token, is never sent to it.
+- **What a token webhook sees.** Upstream sends it every token that no
+  authenticator before it accepted. Here one that names this cluster or a
+  configured issuer as its issuer, and one with the form of a bootstrap token,
+  is never sent to it, also when it is refused.
 - **An authorization file** replaces the chain Node, RBAC. A webhook in it can
   allow what RBAC does not, and with `failurePolicy: NoOpinion` its failure
-  passes the decision on to the next authorizer. `system:masters` stays ahead of
-  every configured authorizer. Reloading cannot take `Node` or `RBAC` out.
+  passes the decision on to the next authorizer. That a webhook was not asked
+  because too many calls are waiting is no such failure: the request is denied.
+  `system:masters` stays ahead of every configured authorizer. Reloading cannot
+  take `Node` or `RBAC` out.
 - Webhooks and issuers are reached over TLS 1.3 only, and redirects are not
   followed.
 

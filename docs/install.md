@@ -76,7 +76,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `slice.enable`, `slice.cpuWeight`, `slice.ioWeight`, `slice.memoryLow` | both | run the unit in `vibernetes.slice` beside the pods, with these shares; see [One small machine](#one-small-machine) |
 | `dataDir` | both | `--data-dir`, default `/var/lib/vibernetes` |
 | `nodeIp` | both | `--node-ip`; a loopback address is refused |
-| `tokenFile` | both | `--token-file`; required for an agent; keep it out of the Nix store |
+| `tokenFile` | both | `--token-file`; an agent needs it to join; keep it out of the Nix store |
 | `clusterDns` | both | `--cluster-dns` |
 | `clusterCidr` | both | `--cluster-cidr`, a list: one range or one of each IP family |
 | `routerAdvertisementsOn` | both | uplink interfaces that keep accepting IPv6 router advertisements, see [IPv4 and IPv6](#ipv4-and-ipv6) |
@@ -601,7 +601,8 @@ the agent does not join.
 The agent files a CertificateSigningRequest for a client and a serving
 certificate, which the server approves and signs, and keeps them under
 `<data-dir>/agent`. Once joined it needs `--server` and `--node-ip` but no
-token, unless its certificate expires while it is off. The node name belongs to
+token, unless its certificate expires while it is off: a `--token-file` that is
+gone or of no use is a warning in its log then. The node name belongs to
 the keys in that directory from then on
 ([security.md § Node identity](security.md#node-identity)).
 

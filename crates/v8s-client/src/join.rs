@@ -229,6 +229,18 @@ pub struct Joined {
     pub authority_file: PathBuf,
 }
 
+/// Whether `dir` holds a certificate that is valid now for the node `node_name`, which
+/// then needs no token to come back.
+#[must_use]
+pub fn is_joined(dir: &Path, node_name: &str) -> bool {
+    let node = Node {
+        name: node_name.to_owned(),
+        ip_addresses: Vec::new(),
+    };
+    let stored = identity::load(dir, Kind::Client, &node);
+    matches!(stored, Ok(Some(stored)) if stored.is_valid_at(identity::now()))
+}
+
 /// Obtains the certificate of the pinned authority from the server. Only a handshake
 /// takes place; no request is sent.
 async fn discover(server: &Server, pin: &CaPin) -> Result<CertificateDer<'static>, JoinError> {

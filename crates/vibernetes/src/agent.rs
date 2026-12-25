@@ -13,7 +13,7 @@ use tracing::{info, warn};
 use v8s_api::client::{Client, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_client::{
-    HttpClient, Join, JoinError, JoinToken, Joined, Server, TokenNodes, load_kubeconfig,
+    HttpClient, Join, JoinError, JoinToken, Joined, Server, TokenNodes, is_joined, load_kubeconfig,
 };
 use v8s_crypto::cert::CaPin;
 use v8s_node::network::Cidr;
@@ -311,6 +311,27 @@ struct JoinSettings {
     ca_file: Option<PathBuf>,
 }
 
+impl JoinSettings {
+    /// The token of `--token-file`, which has to be one for the node.
+    fn token(&self, node_name: &str) -> Result<Option<JoinToken>, Error> {
+        let Some(file) = &self.token_file else {
+            return Ok(None);
+        };
+        let token = JoinToken::read(file).map_err(|error| format!("--token-file: {error}"))?;
+        let nodes = token.nodes.as_ref();
+        if let Some(names) = nodes.and_then(TokenNodes::names)
+            && !names.iter().any(|name| name == node_name)
+        {
+            return Err(format!(
+                "--token-file: the token is for node {}, and this machine is node {node_name}",
+                names.join(", ")
+            )
+            .into());
+        }
+        Ok(Some(token))
+    }
+}
+
 async fn join(settings: &JoinSettings, node_name: &str, dir: PathBuf) -> Result<Joined, Error> {
     if settings.servers.is_empty() {
         return Err(exit::unusable("--server is required"));
@@ -323,21 +344,18 @@ async fn join(settings: &JoinSettings, node_name: &str, dir: PathBuf) -> Result<
         .map_err(|error| exit::unusable(format!("--server: {error}")))?;
     let mut attempt = 0u32;
     loop {
-        let token = settings
-            .token_file
-            .as_deref()
-            .map(JoinToken::read)
-            .transpose()
-            .map_err(|error| exit::unusable(format!("--token-file: {error}")))?;
-        let nodes = token.as_ref().and_then(|token| token.nodes.as_ref());
-        if let Some(names) = nodes.and_then(TokenNodes::names)
-            && !names.iter().any(|name| name == node_name)
-        {
-            return Err(exit::unusable(format!(
-                "--token-file: the token is for node {}, and this machine is node {node_name}",
-                names.join(", ")
-            )));
-        }
+        let token = match settings.token(node_name) {
+            Ok(token) => token,
+            Err(error) if is_joined(&dir, node_name) => {
+                warn!(
+                    %error,
+                    "this node has joined and starts without a token; it needs one again should \
+                     the cluster no longer take its certificate"
+                );
+                None
+            }
+            Err(error) => return Err(exit::unusable(error)),
+        };
         let join = Join {
             servers: servers.clone(),
             node_name: node_name.to_owned(),
@@ -647,11 +665,8 @@ mod tests {
 
     const TOKEN: &str = "abcdef.q7x2m9k4w8r5t1zp";
 
-    /// Serves the API with its default policy, and no control loops, to machines that come
-    /// with one of `tokens`; what a machine is to join it with.
-    async fn serving(dir: &Path, registry: &Registry, tokens: AgentTokens) -> JoinSettings {
-        let now = std::time::SystemTime::now();
-        let pki = Pki::load_or_create(
+    fn pki(dir: &Path) -> Pki {
+        Pki::load_or_create(
             PkiConfig {
                 dir: dir.join("pki"),
                 key_type: v8s_crypto::alg::KeyType::DEFAULT,
@@ -660,9 +675,16 @@ mod tests {
                 dns_names: vec!["localhost".into()],
                 ip_addresses: Vec::new(),
             },
-            now,
+            std::time::SystemTime::now(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// Serves the API with its default policy, and no control loops, to machines that come
+    /// with one of `tokens`; what a machine is to join it with.
+    async fn serving(dir: &Path, registry: &Registry, tokens: AgentTokens) -> JoinSettings {
+        let now = std::time::SystemTime::now();
+        let pki = pki(dir);
         let tls = Tls::new(
             &pki.issue_serving(now).unwrap(),
             pki.server_ca().trust(),
@@ -778,6 +800,72 @@ mod tests {
         );
         assert!(!scratch.0.join("agent/client.pem").exists());
         denying.abort();
+    }
+
+    #[tokio::test]
+    async fn a_node_that_has_joined_starts_without_its_token() {
+        let dir = std::env::temp_dir().join(format!("v8s-no-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = Scratch(dir);
+        let agent = scratch.0.join("agent");
+        let pki = pki(&scratch.0);
+        let token = scratch.0.join("token");
+        // Nobody answers there: the node starts from what it has.
+        let settings = JoinSettings {
+            servers: vec!["https://127.0.0.1:1".into()],
+            node_ips: vec!["192.0.2.7".parse().unwrap()],
+            token_file: Some(token.clone()),
+            pin: None,
+            ca_file: Some(scratch.0.join("pki/server-ca.crt")),
+        };
+        let start = async || {
+            let joining = join(&settings, "n1", agent.clone());
+            tokio::time::timeout(Duration::from_secs(60), joining).await
+        };
+        let without = start().await.unwrap().err().unwrap();
+        assert_eq!(exit::code(&without), 2, "{without}");
+
+        std::fs::create_dir(&agent).unwrap();
+        let owner_only = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&agent, owner_only).unwrap();
+        let lifetime = Duration::from_secs(3600);
+        for (user, group, file) in [
+            ("system:node:n1", "system:nodes", "client.pem"),
+            (
+                "system:node-network:n1",
+                "system:node-networks",
+                "network.pem",
+            ),
+        ] {
+            let spec = v8s_crypto::cert::LeafSpec {
+                common_name: user,
+                organization: Some(group),
+                usage: v8s_crypto::cert::Usage::Client,
+                dns_names: &[],
+                ip_addresses: &[],
+            };
+            let key_type = v8s_crypto::alg::KeyType::DEFAULT;
+            let now = std::time::SystemTime::now();
+            let issued = pki
+                .client_ca()
+                .issue_with_key(&spec, key_type, lifetime, now);
+            let issued = issued.unwrap();
+            let pem = issued.private_key_pem() + &issued.certificate_pem();
+            write_private(&agent.join(file), pem.as_bytes()).unwrap();
+        }
+        let authorities = pki.client_ca().trust_pem();
+        write_private(&agent.join("client-ca.crt"), authorities.as_bytes()).unwrap();
+        assert!(start().await.unwrap().is_ok(), "without a file");
+        for useless in ["", "no token", "abcdef.q7x2m9k4w8r5t1zp node=n2"] {
+            write_private(&token, useless.as_bytes()).unwrap();
+            assert!(start().await.unwrap().is_ok(), "{useless:?}");
+        }
+        // One that has not joined says what is wrong with it.
+        std::fs::remove_dir_all(&agent).unwrap();
+        let another = start().await.unwrap().err().unwrap();
+        assert_eq!(exit::code(&another), 2);
+        assert!(another.to_string().contains("is for node n2"), "{another}");
     }
 
     #[tokio::test]

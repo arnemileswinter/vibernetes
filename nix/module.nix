@@ -230,9 +230,11 @@ in
       example = "/run/secrets/vibernetes-token";
       description = ''
         File holding a node token, `<id>.<secret>`. On a server, agents can join
-        with this token for 24 hours from the first start that sees it. On an agent it is required
-        and may carry the hash of the cluster's certificate authority after the
-        token, as `vibernetes token create` prints it; otherwise set caCertHash.
+        with this token for 24 hours from the first start that sees it. An agent
+        needs it to join, and again when the cluster no longer takes its
+        certificate; in between it starts without. An agent's file may carry
+        the hash of the cluster's certificate authority after the token, as
+        `vibernetes token create` prints it; otherwise set caCertHash.
         Keep it out of the Nix store.
       '';
     };
@@ -823,9 +825,8 @@ in
         message = "services.vibernetes.clusterDns = \"none\" needs disableCoredns.";
       }
       {
-        assertion =
-          cfg.role != "agent" || (cfg.serverUrl != null && cfg.serverUrl != [ ] && cfg.tokenFile != null);
-        message = "services.vibernetes: role agent needs serverUrl and tokenFile.";
+        assertion = cfg.role != "agent" || (cfg.serverUrl != null && cfg.serverUrl != [ ]);
+        message = "services.vibernetes: role agent needs serverUrl.";
       }
       {
         assertion =

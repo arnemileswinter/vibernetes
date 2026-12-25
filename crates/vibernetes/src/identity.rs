@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -157,6 +158,14 @@ async fn has_pods(registry: &Registry, node: &str) -> Result<bool, String> {
         .is_empty())
 }
 
+/// What the records said last of the node name of this server.
+struct Standing {
+    ours: watch::Sender<bool>,
+    /// Whether another machine had the name when it was last asked for: no error after
+    /// that makes this server the node beside it.
+    is_taken: AtomicBool,
+}
+
 /// Makes `name` the node name of this `server`: no other machine joins under it, and no
 /// node serves under any name the server is reached under. Returns after the first
 /// attempt; what it returns turns true once the server may be the node, and the task
@@ -165,7 +174,7 @@ async fn has_pods(registry: &Registry, node: &str) -> Result<bool, String> {
 /// `node` as for [`serve`]. A name another machine holds stays with that machine until an
 /// operator allows it, and the server asks again until then. When the records cannot be
 /// read or written, the server is the node all the same, since it needs no certificate to
-/// be one, and asks again.
+/// be one, and asks again; but not once it was told that the name is another's.
 pub async fn claim(
     registry: Registry,
     name: String,
@@ -173,20 +182,41 @@ pub async fn claim(
     node: Option<Node>,
 ) -> (watch::Receiver<bool>, JoinHandle<()>) {
     let (ours, told) = watch::channel(false);
+    let standing = Arc::new(Standing {
+        ours,
+        is_taken: AtomicBool::new(false),
+    });
     let mut failures = 0;
-    if !attempt(&registry, &name, &server, node.as_ref(), &ours, failures).await {
+    if !attempt(
+        &registry,
+        &name,
+        &server,
+        node.as_ref(),
+        &standing,
+        failures,
+    )
+    .await
+    {
         failures = 1;
     }
-    let ours = Arc::new(ours);
     let claiming = supervise::restartable("node-name", move || {
         let (registry, name, server) = (registry.clone(), name.clone(), server.clone());
-        let (node, ours) = (node.clone(), ours.clone());
+        let (node, standing) = (node.clone(), standing.clone());
         async move {
             let mut failures = failures;
             loop {
                 let pause = if failures == 0 { CONFIRM } else { RETRY };
                 tokio::time::sleep(pause).await;
-                if attempt(&registry, &name, &server, node.as_ref(), &ours, failures).await {
+                if attempt(
+                    &registry,
+                    &name,
+                    &server,
+                    node.as_ref(),
+                    &standing,
+                    failures,
+                )
+                .await
+                {
                     if failures > 0 {
                         info!(node = name, "the node name of this server is its own now");
                     }
@@ -206,7 +236,7 @@ async fn attempt(
     name: &str,
     server: &ServerNode,
     node: Option<&Node>,
-    ours: &watch::Sender<bool>,
+    standing: &Standing,
     failures: u32,
 ) -> bool {
     let claim = match members(node).await {
@@ -220,10 +250,12 @@ async fn attempt(
     let warns = failures.is_multiple_of(WARN_EVERY);
     match claim {
         Ok(Claim::Held) => {
-            ours.send_replace(true);
+            standing.is_taken.store(false, Ordering::Relaxed);
+            standing.ours.send_replace(true);
             true
         }
         Ok(Claim::Taken) => {
+            standing.is_taken.store(true, Ordering::Relaxed);
             if warns {
                 warn!(
                     node = name,
@@ -243,7 +275,9 @@ async fn attempt(
                     error, "cannot record the node name of this server"
                 );
             }
-            ours.send_replace(true);
+            if !standing.is_taken.load(Ordering::Relaxed) {
+                standing.ours.send_replace(true);
+            }
             false
         }
     }
@@ -253,7 +287,7 @@ async fn attempt(
 mod tests {
     use v8s_api::client::{DeleteOptions, WriteOptions};
     use v8s_apiserver::registry::node_identity::{KeyRequest, KeyRole, Verdict};
-    use v8s_store::{Config, Memory, Store};
+    use v8s_store::{Config, Memory, Store, TxnError};
 
     use super::*;
 
@@ -351,6 +385,39 @@ mod tests {
             assert!(answer(&registry, taken).await.is_err(), "{taken}");
         }
         assert!(!joins(&registry, "s1", 1).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_cannot_ask_goes_by_the_last_answer() {
+        let config = Registry::store_config(Config::default());
+        let store = Store::open(Box::new(Memory::new()), config).unwrap();
+        let leaderless = Arc::new(AtomicBool::new(false));
+        let is_leaderless = leaderless.clone();
+        store.barrier(Arc::new(move || {
+            let fails = is_leaderless.load(Ordering::Relaxed);
+            Box::pin(async move { if fails { Err(TxnError::Closed) } else { Ok(()) } })
+        }));
+        let registry = Registry::new(store);
+        assert!(joins(&registry, "s1", 1).await);
+        let (mut ours, _) = claim(registry.clone(), "s1".into(), server(&["10.0.0.1"]), None).await;
+        assert!(!*ours.borrow());
+
+        // The name is another machine's, whether or not somebody can say so now.
+        leaderless.store(true, Ordering::Relaxed);
+        tokio::time::sleep(RETRY * 10).await;
+        assert!(!*ours.borrow(), "two machines are the node s1");
+
+        // Another server, to which nothing was said yet.
+        let other = ServerNode {
+            member: 9,
+            ..server(&["10.0.0.2"])
+        };
+        let (unknown, _) = claim(registry.clone(), "s2".into(), other, None).await;
+        assert!(*unknown.borrow());
+
+        leaderless.store(false, Ordering::Relaxed);
+        answer(&registry, "allow s1").await.unwrap();
+        ours.wait_for(|ours| *ours).await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

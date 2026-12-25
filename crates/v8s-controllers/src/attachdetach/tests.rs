@@ -448,6 +448,141 @@ async fn attachments_of_others_are_left_alone() {
     harness.stop().await;
 }
 
+const DISK: &str = "kubernetes.io/iscsi/192.0.2.7:iqn.2024-01.example:disks:1";
+
+/// A claim bound to an iSCSI volume of the same name.
+async fn iscsi_volume(harness: &Harness, name: &str, access_modes: &[&str]) {
+    volume(harness, name, access_modes).await;
+    let source = json!({"spec": {"csi": null, "iscsi": {
+        "targetPortal": "192.0.2.7", "iqn": "iqn.2024-01.example:disks", "lun": 1}}});
+    harness.patch(&PERSISTENT_VOLUMES, "", name, &source).await;
+}
+
+fn granted() -> Value {
+    json!([{"name": DISK, "devicePath": ""}])
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disk_of_a_storage_network_goes_to_one_node_at_a_time() {
+    let harness = start().await;
+    node(&harness, "n1", true).await;
+    node(&harness, "n2", true).await;
+    iscsi_volume(&harness, "pv", &["ReadWriteOnce"]).await;
+    pod(&harness, "p1", "n1", "pv").await;
+    harness.settle().await;
+    assert_eq!(reported(&harness, "n1").await, granted());
+    assert!(attachments(&harness).await.is_empty());
+
+    node_status(&harness, "n1", &json!({"volumesInUse": [DISK]})).await;
+    pod(&harness, "p2", "n2", "pv").await;
+    harness.settle().await;
+    assert!(reported(&harness, "n2").await.is_null());
+    let messages: Vec<String> = harness
+        .events()
+        .await
+        .into_iter()
+        .map(|(_, message)| message)
+        .collect();
+    let refused = "Multi-Attach error for volume \"pv\" Volume is already used by pod(s) p1";
+    assert!(messages.iter().any(|m| m == refused), "{messages:?}");
+
+    // The pod is gone, its mount is not.
+    harness.delete(&PODS, "default", "p1").await;
+    harness.settle().await;
+    assert_eq!(reported(&harness, "n1").await, granted());
+    assert!(reported(&harness, "n2").await.is_null());
+
+    node_status(&harness, "n1", &json!({"volumesInUse": null})).await;
+    harness.settle().await;
+    assert!(reported(&harness, "n1").await.is_null());
+    assert_eq!(reported(&harness, "n2").await, granted());
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_keeps_its_disks_when_the_controller_starts_again() {
+    let mut harness = Harness::new();
+    for name in ["n1", "n2"] {
+        node(&harness, name, true).await;
+    }
+    let status = json!({"volumesInUse": [DISK], "volumesAttached": granted()});
+    node_status(&harness, "n1", &status).await;
+    iscsi_volume(&harness, "pv", &["ReadWriteOnce"]).await;
+    pod(&harness, "p2", "n2", "pv").await;
+    harness.start(AttachDetachController::new(&harness.ctx, fake_sha256));
+    harness.settle().await;
+    assert_eq!(reported(&harness, "n1").await, granted());
+    assert!(reported(&harness, "n2").await.is_null());
+
+    // A node that does not exist any more uses nothing.
+    harness.delete(&NODES, "", "n1").await;
+    harness.settle().await;
+    assert_eq!(reported(&harness, "n2").await, granted());
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unready_node_loses_a_disk_after_the_wait() {
+    let harness = start().await;
+    node(&harness, "n1", false).await;
+    iscsi_volume(&harness, "pv", &["ReadWriteOnce"]).await;
+    pod(&harness, "p1", "n1", "pv").await;
+    harness.settle().await;
+    node_status(&harness, "n1", &json!({"volumesInUse": [DISK]})).await;
+    harness.settle().await;
+    harness.delete(&PODS, "default", "p1").await;
+    harness
+        .advance(MAX_WAIT_FOR_UNMOUNT - Duration::from_secs(30))
+        .await;
+    assert_eq!(reported(&harness, "n1").await, granted());
+    harness.advance(Duration::from_secs(60)).await;
+    assert!(reported(&harness, "n1").await.is_null());
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn disks_that_are_shared_or_named_by_the_pod_go_to_every_node() {
+    let harness = start().await;
+    let source = json!({"targetPortal": "192.0.2.7", "iqn": "iqn.2024-01.example:disks", "lun": 1});
+    iscsi_volume(&harness, "pv", &["ReadOnlyMany"]).await;
+    for name in ["n1", "n2"] {
+        node(&harness, name, true).await;
+        pod(&harness, name, name, "pv").await;
+    }
+    for name in ["n3", "n4"] {
+        node(&harness, name, true).await;
+        let pod = json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "namespace": "default"},
+            "spec": {"nodeName": name, "volumes": [{"name": "data", "iscsi": source}]},
+            "status": {"phase": "Running"},
+        });
+        harness.create(&PODS, "default", &pod).await;
+    }
+    harness.settle().await;
+    for name in ["n1", "n2", "n3", "n4"] {
+        assert_eq!(reported(&harness, name).await, granted(), "{name}");
+    }
+    harness.stop().await;
+}
+
+#[test]
+fn disks_have_the_names_nodes_give_them() {
+    let fc = |source: Value| {
+        let fc: Fc = serde_json::from_value(source).unwrap();
+        disk_name(None, Some(&fc))
+    };
+    assert_eq!(
+        fc(json!({"targetWWNs": ["50060e80", "50060e81"], "lun": 2})).unwrap(),
+        "kubernetes.io/fc/[50060e80 50060e81]:2"
+    );
+    assert_eq!(
+        fc(json!({"wwids": ["3600 508b"]})).unwrap(),
+        "kubernetes.io/fc/[3600 508b]"
+    );
+    assert_eq!(fc(json!({"targetWWNs": ["50060e80"]})), None);
+}
+
 #[test]
 fn names_follow_the_csi_convention() {
     assert_eq!(unique_volume_name("d", "h"), "kubernetes.io/csi/d^h");

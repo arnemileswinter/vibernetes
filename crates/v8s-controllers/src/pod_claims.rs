@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use v8s_api::client::Object;
 
+use crate::attachdetach::san::{Fc, Iscsi};
 use crate::framework::Informer;
 
 fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
@@ -39,6 +40,10 @@ pub(crate) struct Volume {
     pub(crate) persistent_volume_claim: Option<ClaimSource>,
     #[serde(default)]
     pub(crate) ephemeral: Option<IgnoredAny>,
+    #[serde(default)]
+    pub(crate) iscsi: Option<Iscsi>,
+    #[serde(default)]
+    pub(crate) fc: Option<Fc>,
 }
 
 #[derive(Deserialize, Default)]

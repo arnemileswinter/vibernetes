@@ -8,6 +8,9 @@
 //! VolumeAttachment is deleted, so the node does not start to mount what is about to go.
 //!
 //! The controller keeps no record of its own: the VolumeAttachments are the actual state.
+//! For disks of a storage network, which have none, `volumesAttached` itself is.
+
+pub(crate) mod san;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -29,6 +32,8 @@ use crate::framework::{
     Clock, Context, Error, EventRecorder, EventType, Informer, Owner, Reconciler,
 };
 use crate::pod_claims::PodVolumes;
+
+use self::san::{Fc, Granted, Iscsi, unique_name as disk_name};
 
 /// How long a volume that is no longer wanted may stay mounted on an unready node before it
 /// is detached regardless.
@@ -67,7 +72,7 @@ struct Condition {
     status: String,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, PartialEq)]
 struct AttachedVolume {
     #[serde(default, deserialize_with = "nullable")]
     name: String,
@@ -122,6 +127,8 @@ impl Node {
             || self.ready() != other.ready()
             || self.out_of_service() != other.out_of_service()
             || self.status.volumes_in_use != other.status.volumes_in_use
+            // What was written here is compared again once it has arrived here.
+            || self.status.volumes_attached != other.status.volumes_attached
     }
 }
 
@@ -193,6 +200,10 @@ struct VolumeSpec {
     access_modes: Vec<String>,
     #[serde(default)]
     csi: Option<CsiSource>,
+    #[serde(default)]
+    iscsi: Option<Iscsi>,
+    #[serde(default)]
+    fc: Option<Fc>,
 }
 
 #[derive(Deserialize, Default)]
@@ -256,11 +267,32 @@ pub fn unique_volume_name(driver: &str, volume_handle: &str) -> String {
 /// A volume some pod on the node needs attached.
 struct Wanted {
     volume: String,
+    /// Empty for a disk of a storage network.
     driver: String,
     unique_name: String,
     /// Its access modes let one node at a time use it.
     exclusive: bool,
     pods: Vec<Object>,
+}
+
+fn want_disk(
+    disks: &mut BTreeMap<String, Wanted>,
+    unique_name: String,
+    volume: String,
+    exclusive: bool,
+    pod: &Object,
+) {
+    disks
+        .entry(unique_name.clone())
+        .or_insert_with(|| Wanted {
+            volume,
+            driver: String::new(),
+            unique_name,
+            exclusive,
+            pods: Vec::new(),
+        })
+        .pods
+        .push(pod.clone());
 }
 
 pub struct AttachDetachController {
@@ -282,6 +314,16 @@ pub struct AttachDetachController {
     /// VolumeAttachments created here whose success has not been announced yet; each leaves
     /// when it is, or with its VolumeAttachment.
     unannounced: Mutex<BTreeSet<(String, String)>>,
+    /// Held while a node is given a disk, so that no two get the same.
+    granted: tokio::sync::Mutex<Granted>,
+}
+
+/// What a node may keep of its disks, and what it is to lose, each with whether the node
+/// has to confirm that it does not use it.
+#[derive(Default)]
+struct Disks {
+    keep: BTreeSet<String>,
+    lose: Vec<(String, bool)>,
 }
 
 fn node_key(name: &str) -> ObjectKey {
@@ -290,8 +332,11 @@ fn node_key(name: &str) -> ObjectKey {
 
 fn pod_node(object: &Object) -> Option<String> {
     let pod: PodVolumes = object.decode().ok()?;
-    let uses_claims = pod.claims(&object.meta.name).next().is_some();
-    (uses_claims && !pod.spec.node_name.is_empty()).then_some(pod.spec.node_name)
+    let uses_disks =
+        |volume: &crate::pod_claims::Volume| volume.iscsi.is_some() || volume.fc.is_some();
+    let attachable =
+        pod.claims(&object.meta.name).next().is_some() || pod.spec.volumes.iter().any(uses_disks);
+    (attachable && !pod.spec.node_name.is_empty()).then_some(pod.spec.node_name)
 }
 
 impl AttachDetachController {
@@ -311,6 +356,7 @@ impl AttachDetachController {
             queue: WorkQueue::default(),
             detach_requested: Mutex::default(),
             unannounced: Mutex::default(),
+            granted: tokio::sync::Mutex::default(),
         });
         let on = |informer: &Informer, handler: fn(&Self, &Change<ObjectKey>)| {
             let weak: Weak<Self> = Arc::downgrade(&controller);
@@ -398,9 +444,9 @@ impl AttachDetachController {
             .unwrap_or(true)
     }
 
-    fn csi_volume(&self, name: &str) -> Option<(CsiSource, Vec<String>)> {
+    fn volume(&self, name: &str) -> Option<VolumeSpec> {
         let volume: Volume = self.volumes.get("", name)?.decode().ok()?;
-        Some((volume.spec.csi?, volume.spec.access_modes))
+        Some(volume.spec)
     }
 
     /// The bound volume of a claim, by name.
@@ -410,9 +456,11 @@ impl AttachDetachController {
             .then_some(claim.spec.volume_name)
     }
 
-    /// The volumes the pods of a node need attached, by VolumeAttachment name.
-    fn wanted(&self, node: &str) -> BTreeMap<String, Wanted> {
+    /// The volumes the pods of a node need attached, by VolumeAttachment name, and the
+    /// disks of a storage network they need, by unique name.
+    fn wanted(&self, node: &str) -> (BTreeMap<String, Wanted>, BTreeMap<String, Wanted>) {
         let mut wanted: BTreeMap<String, Wanted> = BTreeMap::new();
+        let mut disks: BTreeMap<String, Wanted> = BTreeMap::new();
         for object in self.pods.list() {
             let Ok(pod) = object.decode::<PodVolumes>() else {
                 continue;
@@ -424,17 +472,22 @@ impl AttachDetachController {
                 let Some(volume) = self.claimed_volume(&object.meta.namespace, &claim) else {
                     continue;
                 };
-                let Some((csi, access_modes)) = self.csi_volume(&volume) else {
+                let Some(spec) = self.volume(&volume) else {
                     continue;
                 };
-                if !self.attach_required(&csi.driver) {
-                    continue;
-                }
-                let name = attachment_name(self.sha256, &csi.volume_handle, &csi.driver, node);
-                let shared = access_modes.is_empty()
-                    || access_modes
+                let shared = spec.access_modes.is_empty()
+                    || spec
+                        .access_modes
                         .iter()
                         .any(|mode| mode == "ReadWriteMany" || mode == "ReadOnlyMany");
+                if let Some(unique_name) = disk_name(spec.iscsi.as_ref(), spec.fc.as_ref()) {
+                    want_disk(&mut disks, unique_name, volume, !shared, &object);
+                    continue;
+                }
+                let Some(csi) = spec.csi.filter(|csi| self.attach_required(&csi.driver)) else {
+                    continue;
+                };
+                let name = attachment_name(self.sha256, &csi.volume_handle, &csi.driver, node);
                 wanted
                     .entry(name)
                     .or_insert_with(|| Wanted {
@@ -447,8 +500,14 @@ impl AttachDetachController {
                     .pods
                     .push(object.clone());
             }
+            for volume in &pod.spec.volumes {
+                if let Some(unique_name) = disk_name(volume.iscsi.as_ref(), volume.fc.as_ref()) {
+                    // Nothing says that several nodes may not use it.
+                    want_disk(&mut disks, unique_name, volume.name.clone(), false, &object);
+                }
+            }
         }
-        wanted
+        (wanted, disks)
     }
 
     fn pod_events(&self, pods: &[Object], event_type: EventType, reason: &str, message: &str) {
@@ -467,10 +526,8 @@ impl AttachDetachController {
         &self,
         node: &str,
         current: &Node,
-        mut attached: Vec<String>,
+        attached: &[String],
     ) -> Result<(), Error> {
-        attached.sort_unstable();
-        attached.dedup();
         let mut reported: Vec<&str> = current
             .status
             .volumes_attached
@@ -481,6 +538,10 @@ impl AttachDetachController {
         if reported == attached {
             return Ok(());
         }
+        self.write_attached(node, attached).await
+    }
+
+    async fn write_attached(&self, node: &str, attached: &[String]) -> Result<(), Error> {
         let volumes = if attached.is_empty() {
             json!(null)
         } else {
@@ -513,6 +574,135 @@ impl AttachDetachController {
             Err(status) if status.is_not_found() => Ok(false),
             Err(status) => Err(status.into()),
         }
+    }
+
+    /// Whether a volume no pod of the node wants any more can go now, and if so, whether
+    /// the node has to confirm that it does not use it. `attachment` names it among the
+    /// requests of the node.
+    fn may_detach(
+        &self,
+        name: &str,
+        node: Option<&Node>,
+        attachment: &str,
+        unique_name: Option<&str>,
+    ) -> Option<bool> {
+        let now = self.clock.now();
+        let id = (name.to_owned(), attachment.to_owned());
+        let in_use = node
+            .zip(unique_name)
+            .is_some_and(|(node, unique_name)| node.status.volumes_in_use.contains(unique_name));
+        let requested = *self.lock_requests().entry(id).or_insert(now);
+        let waited = Duration::try_from(now.duration_since(requested)).unwrap_or_default();
+        let expired = waited > MAX_WAIT_FOR_UNMOUNT;
+        let unready = node.is_none_or(|node| !node.ready());
+        let out_of_service = node.is_some_and(Node::out_of_service);
+        if in_use && !(unready && expired) && !out_of_service {
+            if !expired {
+                let left = MAX_WAIT_FOR_UNMOUNT.saturating_sub(waited);
+                self.queue
+                    .add_after(node_key(name), left + Duration::from_secs(1));
+            }
+            return None;
+        }
+        Some(!expired && !out_of_service)
+    }
+
+    /// Brings `granted` up to the nodes that exist.
+    fn learn_granted(&self, granted: &mut Granted) {
+        if granted.forget(|node| self.nodes.get("", node).is_some()) {
+            self.enqueue_all_nodes();
+        }
+        for object in self.nodes.list() {
+            if granted.knows(&object.meta.name) {
+                continue;
+            }
+            let node: Node = object.decode().unwrap_or_default();
+            let attached = node.status.volumes_attached.iter().map(|v| &*v.name);
+            granted.learn(&object.meta.name, attached);
+        }
+    }
+
+    /// Decides on the disks of a node: it gets those its pods want, except one for a
+    /// single node that another has.
+    fn decide_disks(
+        &self,
+        name: &str,
+        node: &Node,
+        wanted: &BTreeMap<String, Wanted>,
+        granted: &Granted,
+    ) -> Disks {
+        let mut disks = Disks::default();
+        let current = granted.on(name);
+        for (disk, wanted) in wanted {
+            self.lock_requests()
+                .remove(&(name.to_owned(), disk.clone()));
+            if wanted.exclusive && !current.contains(disk) {
+                let elsewhere = granted.elsewhere(name, disk);
+                if !elsewhere.is_empty() {
+                    self.multi_attach_error(name, wanted, &elsewhere);
+                    continue;
+                }
+            }
+            disks.keep.insert(disk.clone());
+        }
+        for disk in current {
+            if wanted.contains_key(&disk) {
+                continue;
+            }
+            match self.may_detach(name, Some(node), &disk, Some(&disk)) {
+                Some(verify) => disks.lose.push((disk, verify)),
+                None => {
+                    disks.keep.insert(disk);
+                }
+            }
+        }
+        disks
+    }
+
+    /// Writes down what the node may use now that its status says so. A disk the node
+    /// turned out to use while it was taken away is given back.
+    async fn settle_disks(
+        &self,
+        name: &str,
+        disks: Disks,
+        wanted: &BTreeMap<String, Wanted>,
+        mut attached: Vec<String>,
+        granted: &mut Granted,
+    ) -> Result<(), Error> {
+        let before = granted.on(name);
+        for disk in disks.keep.difference(&before) {
+            if let Some(wanted) = wanted.get(disk) {
+                let message = format!(
+                    "AttachVolume.Attach succeeded for volume \"{}\" ",
+                    wanted.volume
+                );
+                self.pod_events(
+                    &wanted.pods,
+                    EventType::Normal,
+                    "SuccessfulAttachVolume",
+                    &message,
+                );
+            }
+        }
+        let mut keep = disks.keep;
+        let mut lost = false;
+        for (disk, verify) in disks.lose {
+            if verify && self.still_in_use(name, &disk).await? {
+                attached.push(disk.clone());
+                attached.sort_unstable();
+                self.write_attached(name, &attached).await?;
+                keep.insert(disk);
+            } else {
+                self.lock_requests().remove(&(name.to_owned(), disk));
+                lost = true;
+            }
+        }
+        granted.set(name, keep);
+        if lost {
+            // Another node may have waited for it.
+            self.enqueue_all_nodes();
+        }
+        Ok(())
     }
 
     fn multi_attach_error(&self, node: &str, wanted: &Wanted, elsewhere: &BTreeSet<String>) {
@@ -581,12 +771,11 @@ impl AttachDetachController {
             Some(object) => Some(object.decode::<Node>()?),
             None => None,
         };
-        let mut wanted = match &node {
+        let (mut wanted, wanted_disks) = match &node {
             Some(node) if node.managed() => self.wanted(name),
-            _ => BTreeMap::new(),
+            _ => Default::default(),
         };
         let all = own_attachments(&self.attachments);
-        let now = self.clock.now();
         let id = |attachment: &Object| (name.to_owned(), attachment.meta.name.to_string());
 
         let mut attached = Vec::new();
@@ -628,41 +817,49 @@ impl AttachDetachController {
                 continue;
             }
             let unique_name = self
-                .csi_volume(&attachment.spec.source.persistent_volume_name)
-                .map(|(csi, _)| unique_volume_name(&csi.driver, &csi.volume_handle));
-            let in_use = match (&node, &unique_name) {
-                (Some(node), Some(unique_name)) => node.status.volumes_in_use.contains(unique_name),
-                _ => false,
-            };
-            let requested = *self.lock_requests().entry(id(object)).or_insert(now);
-            let waited = Duration::try_from(now.duration_since(requested)).unwrap_or_default();
-            let expired = waited > MAX_WAIT_FOR_UNMOUNT;
-            let unready = node.as_ref().is_none_or(|node| !node.ready());
-            let out_of_service = node.as_ref().is_some_and(Node::out_of_service);
-            if in_use && !(unready && expired) && !out_of_service {
-                if attachment.status.attached
-                    && let Some(unique_name) = unique_name
-                {
-                    attached.push(unique_name);
-                }
-                if !expired {
-                    let left = MAX_WAIT_FOR_UNMOUNT.saturating_sub(waited);
-                    self.queue
-                        .add_after(node_key(name), left + Duration::from_secs(1));
-                }
-                continue;
+                .volume(&attachment.spec.source.persistent_volume_name)
+                .and_then(|spec| spec.csi)
+                .map(|csi| unique_volume_name(&csi.driver, &csi.volume_handle));
+            let may_detach = self.may_detach(
+                name,
+                node.as_ref(),
+                &object.meta.name,
+                unique_name.as_deref(),
+            );
+            match may_detach {
+                Some(verify) => detach.push((object, unique_name.filter(|_| verify))),
+                None if attachment.status.attached => attached.extend(unique_name),
+                None => {}
             }
-            let verify = !expired && !out_of_service;
-            detach.push((object, unique_name.filter(|_| verify)));
         }
+
+        let mut granted = self.granted.lock().await;
+        self.learn_granted(&mut granted);
+        let disks = match node.as_ref().filter(|node| node.managed()) {
+            Some(node) => self.decide_disks(name, node, &wanted_disks, &granted),
+            None => Disks::default(),
+        };
+        attached.extend(disks.keep.iter().cloned());
+        present.extend(disks.keep.iter().cloned());
+        present.extend(disks.lose.iter().map(|(disk, _)| disk.clone()));
         self.lock_requests()
             .retain(|(node, attachment), _| node != name || present.contains(attachment));
         self.lock_unannounced()
             .retain(|(node, attachment)| node != name || present.contains(attachment));
 
         if let Some(node) = node.as_ref().filter(|node| node.managed()) {
-            self.report_attached(name, node, attached).await?;
+            attached.sort_unstable();
+            attached.dedup();
+            if disks.lose.is_empty() {
+                self.report_attached(name, node, &attached).await?;
+            } else {
+                // The status seen here may be older than the one that lists the disk.
+                self.write_attached(name, &attached).await?;
+            }
+            self.settle_disks(name, disks, &wanted_disks, attached, &mut granted)
+                .await?;
         }
+        drop(granted);
 
         let mut busy = None;
         for (object, verify) in detach {

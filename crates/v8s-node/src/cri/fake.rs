@@ -211,7 +211,6 @@ impl State {
                     )
                 })
                 .unwrap_or_default(),
-            ..v1::ContainerStatus::default()
         })
     }
 

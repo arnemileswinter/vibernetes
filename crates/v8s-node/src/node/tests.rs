@@ -300,7 +300,7 @@ async fn a_reboot_and_a_cordon_are_told_once() {
         "Node n1 has been rebooted, boot id: boot".to_owned(),
         Some(1),
     );
-    assert_eq!(told(&f).await, [reboot.clone()]);
+    assert_eq!(told(&f).await, std::slice::from_ref(&reboot));
 
     let status_is = |reason: &str| {
         let message = format!("Node n1 status is now: {reason}");

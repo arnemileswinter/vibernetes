@@ -174,7 +174,7 @@ pub(crate) async fn run(passed: Option<&OwnedFd>, events: &EventRecorder, node_n
         tracing::error!(%error, "the kernel log cannot be read; system OOMs go unreported");
     }
     // Reading again from the start would tell of the same kills once more.
-    std::future::pending().await
+    std::future::pending::<()>().await;
 }
 
 #[cfg(test)]

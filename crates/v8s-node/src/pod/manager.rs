@@ -184,7 +184,7 @@ async fn next_change(identity: &mut Option<watch::Receiver<()>>) {
     {
         return;
     }
-    std::future::pending().await
+    std::future::pending::<()>().await;
 }
 
 impl<R: Runtime> PodManager<R> {

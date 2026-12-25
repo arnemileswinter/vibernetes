@@ -735,7 +735,7 @@ fn linux_resources(
 pub(crate) fn hugepage_size_name(mut size: u64) -> Option<String> {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut unit = 0;
-    while size % 1024 == 0 && unit < UNITS.len() - 1 {
+    while size.is_multiple_of(1024) && unit < UNITS.len() - 1 {
         size /= 1024;
         unit += 1;
     }

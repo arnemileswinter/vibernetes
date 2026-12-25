@@ -92,12 +92,15 @@ fn reviewed(review: &Value) -> Option<User> {
     })
 }
 
+/// Users by the digest of their token, and when they are to be asked about again.
+type Remembered = HashMap<[u8; 32], (Arc<User>, Instant)>;
+
 pub(crate) struct Authenticator {
     client: Arc<dyn Client>,
     /// Goes into the digest a token is remembered by, so that the memory of the process
     /// holds nothing a token can be looked up with. Nothing is remembered without it.
     salt: Option<[u8; 32]>,
-    cache: Mutex<HashMap<[u8; 32], (Arc<User>, Instant)>>,
+    cache: Mutex<Remembered>,
 }
 
 impl Authenticator {

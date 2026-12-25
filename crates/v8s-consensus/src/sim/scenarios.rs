@@ -214,3 +214,24 @@ fn slow_flash_does_not_make_leaders_flap() {
         assert!(stats.committed > 0, "{stats:?}");
     }
 }
+
+/// Two servers of a new cluster ask for votes at about the same time, and
+/// each learns only from its first sync how slow its disk is. The one that
+/// loses must not ask again while the votes for the other are being written:
+/// it would depose the leader that has just been elected.
+#[test]
+fn a_rival_on_slow_flash_waits_out_the_first_election() {
+    for seed in [26, 149, 511] {
+        let stats = World::new(Options {
+            chaos_ms: 40_000,
+            faults: Faults {
+                steady_disk_ms: 2000,
+                ..Faults::default()
+            },
+            ..base(seed)
+        })
+        .run()
+        .unwrap();
+        assert_eq!(stats.chaos_terms, 1, "seed {seed}: {stats:?}");
+    }
+}

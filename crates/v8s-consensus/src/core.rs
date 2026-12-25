@@ -703,9 +703,13 @@ impl Raft {
         };
         self.saves_done = generation;
         self.persisted = self.persisted.max(ticket.last);
-        self.slow_ms = now
-            .saturating_sub(ticket.started)
-            .max(self.slow_ms - self.slow_ms / 8);
+        let took = now.saturating_sub(ticket.started);
+        // The wait that is running was chosen for a faster disk.
+        let slower = took.saturating_sub(self.slow_ms);
+        self.election_deadline = self
+            .election_deadline
+            .saturating_add(slower.saturating_mul(3));
+        self.slow_ms = took.max(self.slow_ms - self.slow_ms / 8);
         while self
             .held
             .front()

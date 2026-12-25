@@ -25,19 +25,46 @@ const MAX_DEFAULT_BYTES: usize = 2 * MAX_REQUEST_BODY;
 ///
 /// A default is repeated in every element that lacks it. An object that this makes larger
 /// than any that can be stored is left without the rest of its defaults.
-pub fn apply_defaults(value: &mut Value, schema: Schema<'_>) {
-    fill(value, schema, &mut { MAX_DEFAULT_BYTES });
+///
+/// # Errors
+/// Not every default had room.
+pub fn apply_defaults(value: &mut Value, schema: Schema<'_>) -> Result<(), DefaultsTooLarge> {
+    let mut room = Room {
+        bytes: MAX_DEFAULT_BYTES,
+        exceeded: false,
+    };
+    fill(value, schema, &mut room);
+    if room.exceeded {
+        Err(DefaultsTooLarge)
+    } else {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the defaults of the object take more than {MAX_DEFAULT_BYTES} bytes")]
+pub struct DefaultsTooLarge;
+
+/// The room defaults have left.
+struct Room {
+    bytes: usize,
+    exceeded: bool,
 }
 
 /// The value of `default`, for a member called `name`, if there is `room` for it.
-fn charged(default: Option<&str>, name: &str, room: &mut usize) -> Option<Value> {
+fn charged(default: Option<&str>, name: &str, room: &mut Room) -> Option<Value> {
     let text = default?;
     // The name comes with quotes and a colon.
-    *room = room.checked_sub(name.len() + 3 + text.len())?;
-    parse(Some(text))
+    if let Some(left) = room.bytes.checked_sub(name.len() + 3 + text.len()) {
+        room.bytes = left;
+        parse(Some(text))
+    } else {
+        room.exceeded = true;
+        None
+    }
 }
 
-fn fill(value: &mut Value, schema: Schema<'_>, room: &mut usize) {
+fn fill(value: &mut Value, schema: Schema<'_>, room: &mut Room) {
     match value {
         Value::Object(object) => {
             for field in schema.fields() {
@@ -67,7 +94,7 @@ fn fill(value: &mut Value, schema: Schema<'_>, room: &mut usize) {
     }
 }
 
-fn default_item(child: &mut Value, parent: Schema<'_>, schema: Schema<'_>, room: &mut usize) {
+fn default_item(child: &mut Value, parent: Schema<'_>, schema: Schema<'_>, room: &mut Room) {
     if non_nullable_null(child, Some(schema))
         && let Some(default) = charged(parent.item_default(), "", room)
     {

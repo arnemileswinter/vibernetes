@@ -1058,6 +1058,29 @@ async fn custom_resources_are_pruned_defaulted_and_validated() {
 }
 
 #[tokio::test]
+async fn an_object_with_too_large_defaults_is_refused() {
+    let f = fixture().await;
+    let mut crd = widgets_crd();
+    crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["parts"] = json!({
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {"note": {"type": "string", "default": "n".repeat(1024)}},
+        },
+    });
+    f.define(&crd).await;
+    let widget = |name: &str, parts: usize| json!({"metadata": {"name": name}, "spec": {"parts": vec![json!({}); parts]}});
+    let mut small = f.create(&widgets(), &widget("w", 10)).await.unwrap();
+    assert_eq!(small["spec"]["parts"][9]["note"], "n".repeat(1024));
+
+    let refused = f.create(&widgets(), &widget("x", 10_000)).await;
+    assert_eq!(refused.unwrap_err().code, 413);
+    small["spec"]["parts"] = vec![json!({}); 10_000].into();
+    let refused = f.update(&widgets().object("w"), &small).await;
+    assert_eq!(refused.unwrap_err().code, 413);
+}
+
+#[tokio::test]
 async fn status_is_written_through_its_subresource_only() {
     let f = fixture().await;
     f.define(&widgets_crd()).await;

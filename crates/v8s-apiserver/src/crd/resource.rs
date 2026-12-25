@@ -400,16 +400,6 @@ impl CustomResource {
         served
     }
 
-    fn drop_status_and_default(&self, object: &mut Value, keep_status: bool) {
-        if self.has_status
-            && !keep_status
-            && let Some(top) = object.as_object_mut()
-        {
-            top.remove("status");
-        }
-        apply_defaults(object, self.schema.root());
-    }
-
     fn schema_of(&self, target: Target) -> &OwnedSchema {
         match target {
             Target::Served => &self.schema,
@@ -532,6 +522,13 @@ impl CustomResource {
     }
 }
 
+/// For an object that is stored: it can be read also where its defaults are too large.
+fn default_as_far_as_possible(object: &mut Value, schema: &OwnedSchema) {
+    if let Err(error) = apply_defaults(object, schema.root()) {
+        tracing::debug!(%error, "an object is shown without some of its defaults");
+    }
+}
+
 fn api_version_of(object: &Value) -> &str {
     object
         .get("apiVersion")
@@ -559,7 +556,7 @@ impl Conversion for CustomResource {
             prune(object, self.schema_of(target).root(), true);
         }
         if target == Target::Served {
-            apply_defaults(object, self.schema.root());
+            default_as_far_as_possible(object, &self.schema);
         }
         true
     }
@@ -590,7 +587,7 @@ impl Conversion for CustomResource {
                 self.accept_converted(converted, original, wanted)?;
                 prune(converted, self.schema_of(target).root(), true);
                 if target == Target::Served {
-                    apply_defaults(converted, self.schema.root());
+                    default_as_far_as_possible(converted, &self.schema);
                 }
             }
             Ok(converted)
@@ -630,12 +627,20 @@ impl Strategy for CustomResource {
         Some(self)
     }
 
-    fn prepare_for_create(&self, _ctx: &Context<'_>, object: &mut Value) {
-        self.drop_status_and_default(object, false);
-    }
-
-    fn prepare_for_update(&self, _ctx: &Context<'_>, object: &mut Value, _old: &Value) {
-        self.drop_status_and_default(object, true);
+    fn begin(
+        &self,
+        _ctx: &Context<'_>,
+        object: &mut Value,
+        old: Option<&Value>,
+    ) -> Result<(), Status> {
+        if self.has_status
+            && old.is_none()
+            && let Some(top) = object.as_object_mut()
+        {
+            top.remove("status");
+        }
+        apply_defaults(object, self.schema.root())
+            .map_err(|error| Status::request_entity_too_large(&error.to_string()))
     }
 
     fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {

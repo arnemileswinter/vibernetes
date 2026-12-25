@@ -284,7 +284,7 @@ fn prune_keeps_type_and_object_meta_of_embedded_resources() {
 fn assert_defaulted(schema: Value, input: Value, expected: Value) {
     let table = table(schema);
     let mut value = input;
-    apply_defaults(&mut value, table.root());
+    apply_defaults(&mut value, table.root()).unwrap();
     assert_eq!(value, expected);
 }
 
@@ -312,7 +312,7 @@ fn defaults_of_many_elements_are_bounded() {
 
     // A gigabyte, were each element given its own.
     let mut value = elements(1 << 20);
-    apply_defaults(&mut value, table(schema).root());
+    assert!(apply_defaults(&mut value, table(schema).root()).is_err());
     let size = serde_json::to_vec(&value).unwrap().len();
     assert!((6 << 20..12 << 20).contains(&size), "{size}");
 }

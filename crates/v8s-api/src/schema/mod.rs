@@ -23,7 +23,7 @@ use serde_json::Value;
 pub use builder::SchemaError;
 pub use builtin::{Group, GroupVersion, Resource};
 pub use correlate::Correlated;
-pub use default::{apply_defaults, prune_nulls};
+pub use default::{DefaultsTooLarge, apply_defaults, prune_nulls};
 pub use format::known_format;
 pub use prune::{prune, prune_metadata};
 pub use strict::{StrictError, strict_errors};

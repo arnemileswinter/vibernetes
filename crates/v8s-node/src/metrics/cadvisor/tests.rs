@@ -1,0 +1,460 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use v8s_metrics::Format;
+
+use super::machine::MachineFacts;
+use super::scan::{Files, Owner};
+use super::{Cgroups, Scanner};
+use crate::cri::fake::FakeRuntime;
+use crate::cri::{Runtime, v1};
+use crate::metrics::tests::{find, pod, samples};
+use crate::node::Machine;
+use crate::pod::resources::pod_cgroup_path;
+use crate::stats::RUNTIME_CGROUP;
+use crate::{Clock, Config};
+
+const TIME_MS: i64 = 1_767_323_045_000;
+const LIMITED: &str = "container_cpu_cfs_periods_total";
+
+/// The files of a machine with one pod, below a directory of its own.
+struct Tree {
+    root: PathBuf,
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Tree {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "v8s-cadvisor-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let tree = Self {
+            root: std::env::temp_dir().join(name),
+        };
+        let _ = std::fs::remove_dir_all(&tree.root);
+        tree.write("cgroup/cpu.stat", "usage_usec 9000000\n");
+        tree.write(
+            "cgroup/memory.stat",
+            "anon 100\nfile 50\ninactive_file 20\n",
+        );
+        tree.write("cgroup/cgroup.procs", "1\n2\n");
+        tree.write("proc/meminfo", "SwapTotal: 8 kB\nSwapFree: 5 kB\n");
+        tree.write("proc/stat", "cpu 1 2 3\nbtime 1000\n");
+        tree.write("proc/self/cgroup", "0::/system.slice/agent.service\n");
+        tree.write(
+            "cgroup/system.slice/agent.service/cpu.stat",
+            "usage_usec 7\n",
+        );
+        tree.write(
+            "cgroup/system.slice/other.service/cpu.stat",
+            "usage_usec 7\n",
+        );
+        tree.write(
+            "proc/self/mountinfo",
+            &format!(
+                "1 0 8:1 / {root} rw - ext4 /dev/sda1 rw\n\
+                 2 1 8:1 / {root}/proc rw - ext4 /dev/sda1 rw\n\
+                 3 1 0:9 / {root}/state/pods/x rw - tmpfs tmpfs rw\n\
+                 4 1 0:8 / {root}/cgroup rw - tmpfs tmpfs rw\n\
+                 5 1 0:7 / {root}/nfs rw - nfs4 server:/x rw\n",
+                root = tree.root.display()
+            ),
+        );
+        tree.write(
+            "proc/diskstats",
+            "8 0 sda 10 1 2 3000 4 5 6 7000 0 8000 9000\n\
+             8 1 sda1 11 1 2 3000 4 5 6 7000 2 8000 9000 0 0 0 0\n",
+        );
+        let network = |name: &str| {
+            format!(
+                "Inter-| Receive | Transmit\n face |bytes packets| bytes\n\
+                 lo: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n\
+                 {name}: 10 2 1 3 0 0 0 0 20 4 5 6 0 0 0 0\n\
+                 veth12: 7 7 0 0 0 0 0 0 7 7 0 0 0 0 0 0\n"
+            )
+        };
+        tree.write("proc/1/net/dev", &network("  ens3"));
+        tree.write("proc/1/limits", "Max open files 1024 4096 files\n");
+        tree.write("proc/70/net/dev", &network("  eth0"));
+
+        let pod = tree.pod();
+        tree.write(&format!("{pod}/cpu.stat"), "usage_usec 3000000\n");
+        tree.write(&format!("{pod}/pids.current"), "5\n");
+        let sandbox = format!("{pod}/cri-containerd-box.scope");
+        tree.write(&format!("{sandbox}/cgroup.procs"), "70\n");
+        let app = format!("{pod}/cri-containerd-abc.scope");
+        for (file, content) in [
+            ("cgroup.procs", "71\n72\n"),
+            (
+                "cpu.stat",
+                "usage_usec 2500000\nuser_usec 2000000\nsystem_usec 500000\n\
+                 nr_periods 10\nnr_throttled 4\nthrottled_usec 1500000\n",
+            ),
+            ("cpu.max", "50000 100000\n"),
+            ("cpu.weight", "20\n"),
+            (
+                "cpu.pressure",
+                "some avg10=0 avg60=0 avg300=0 total=250000\n",
+            ),
+            ("memory.pressure", "some avg10=0 avg60=0 avg300=0 total=1\n"),
+            (
+                "io.pressure",
+                "full avg10=0 avg60=0 avg300=0 total=2000000\n",
+            ),
+            (
+                "memory.stat",
+                "anon 50\nfile 90\ninactive_file 40\npgfault 6\npgmajfault 1\n",
+            ),
+            ("memory.current", "250\n"),
+            ("memory.max", "1000\n"),
+            ("memory.swap.max", "max\n"),
+            ("memory.swap.current", "12\n"),
+            ("memory.events", "max 3\noom_kill 1\n"),
+            ("memory.events.local", "oom_kill 1\n"),
+            ("io.stat", "8:0 rbytes=100 wbytes=200 rios=3 wios=4\n"),
+            ("pids.current", "9\n"),
+            ("pids.max", "64\n"),
+        ] {
+            tree.write(&format!("{app}/{file}"), content);
+        }
+        tree.write(
+            "proc/71/limits",
+            "Limit Soft Hard\nMax open files unlimited 1 files\n",
+        );
+        tree.write("proc/71/fd/0", "");
+        std::os::unix::fs::symlink("socket:[1]", tree.root.join("proc/71/fd/1")).unwrap();
+        tree
+    }
+
+    fn write(&self, path: &str, content: &str) {
+        let path = self.root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn pod(&self) -> String {
+        format!("cgroup/{}", pod_cgroup_path(&pod()).display())
+    }
+
+    fn files(&self) -> Files {
+        Files {
+            cgroup_root: self.root.join("cgroup"),
+            proc: self.root.join("proc"),
+            root_dir: self.root.join("state"),
+            machine: Arc::new(MachineFacts::read(&machine(), &self.root)),
+        }
+    }
+}
+
+fn machine() -> Machine {
+    Machine {
+        cpus: 4,
+        memory_bytes: 4096,
+        ephemeral_storage_bytes: 0,
+        machine_id: "m".to_owned(),
+        system_uuid: "s".to_owned(),
+        boot_id: "b".to_owned(),
+        kernel_version: "6.12".to_owned(),
+        os_image: "Linux".to_owned(),
+        hugepages: Vec::new(),
+        swap_bytes: 8192,
+    }
+}
+
+fn owners() -> HashMap<String, Owner> {
+    let owner = |container: &str, id: &str| Owner {
+        namespace: "default".to_owned(),
+        pod: "web".to_owned(),
+        container: container.to_owned(),
+        image: "sha256:1".to_owned(),
+        id: id.to_owned(),
+        created_nanos: 1_767_322_800_000_000_000,
+        sandbox: container.is_empty(),
+    };
+    HashMap::from([
+        ("abc".to_owned(), owner("app", "abc")),
+        ("box".to_owned(), owner("", "box")),
+    ])
+}
+
+/// What a scrape of a machine that runs the pod of the other tests finds.
+pub(in crate::metrics) fn cgroups() -> Cgroups {
+    Tree::new().files().read(Some(&owners()), TIME_MS)
+}
+
+fn document(cgroups: Cgroups) -> String {
+    cgroups.write(&[pod()], Format::Text)
+}
+
+#[test]
+fn a_container_has_every_figure_of_its_cgroup() {
+    let text = document(cgroups());
+    let samples = samples(&text);
+    let id = format!(
+        "/{}/cri-containerd-abc.scope",
+        pod_cgroup_path(&pod()).display()
+    );
+    let app = [
+        ("container", "app"),
+        ("id", &*id),
+        ("image", "docker.io/library/nginx:1"),
+        ("name", "abc"),
+        ("namespace", "default"),
+        ("pod", "web"),
+    ];
+    for (name, value) in [
+        ("container_cpu_usage_seconds_total", 2.5),
+        ("container_cpu_user_seconds_total", 2.0),
+        ("container_cpu_system_seconds_total", 0.5),
+        ("container_cpu_cfs_periods_total", 10.0),
+        ("container_cpu_cfs_throttled_periods_total", 4.0),
+        ("container_cpu_cfs_throttled_seconds_total", 1.5),
+        ("container_memory_cache", 90.0),
+        ("container_memory_rss", 50.0),
+        ("container_memory_swap", 12.0),
+        ("container_memory_usage_bytes", 250.0),
+        ("container_memory_working_set_bytes", 210.0),
+        ("container_memory_events_max_total", 3.0),
+        ("container_oom_events_total", 1.0),
+        ("container_pressure_cpu_waiting_seconds_total", 0.25),
+        ("container_pressure_io_stalled_seconds_total", 2.0),
+        ("container_processes", 2.0),
+        ("container_file_descriptors", 2.0),
+        ("container_sockets", 1.0),
+        ("container_threads", 9.0),
+        ("container_threads_max", 64.0),
+        ("container_ulimits_soft", -1.0),
+    ] {
+        let sample = find(&samples, name, &app);
+        assert_eq!(
+            (sample.value, sample.timestamp_ms),
+            (value, Some(TIME_MS)),
+            "{name}"
+        );
+    }
+    for (name, value) in [
+        ("container_creation_time_seconds", 1_767_322_800.0),
+        ("container_spec_cpu_quota", 50_000.0),
+        ("container_spec_cpu_period", 100_000.0),
+        ("container_spec_cpu_shares", 500.0),
+        ("container_spec_memory_limit_bytes", 1000.0),
+        ("container_spec_memory_swap_limit_bytes", 0.0),
+    ] {
+        let sample = find(&samples, name, &app);
+        assert_eq!((sample.value, sample.timestamp_ms), (value, None), "{name}");
+    }
+    let fault = [
+        ("failure_type", "pgmajfault"),
+        ("scope", "container"),
+        app[0],
+    ];
+    assert_eq!(
+        find(&samples, "container_memory_failures_total", &fault).value,
+        1.0
+    );
+    let disk = [("device", "/dev/sda"), app[0]];
+    assert_eq!(
+        find(&samples, "container_fs_writes_bytes_total", &disk).value,
+        200.0
+    );
+    let written = [
+        ("operation", "Write"),
+        ("major", "8"),
+        ("minor", "0"),
+        app[0],
+    ];
+    assert_eq!(
+        find(&samples, "container_blkio_device_usage_total", &written).value,
+        200.0
+    );
+    assert_eq!(
+        samples.iter().filter(|s| s.name == LIMITED).count(),
+        1,
+        "only cgroups with a quota are throttled"
+    );
+    assert!(!text.contains("io_cost"), "no family without a sample");
+}
+
+#[test]
+fn a_pod_is_named_by_its_cgroup_and_its_sandbox_has_the_network() {
+    let text = document(cgroups());
+    let samples = samples(&text);
+    let id = format!("/{}", pod_cgroup_path(&pod()).display());
+    let whole = [
+        ("container", ""),
+        ("id", &*id),
+        ("namespace", "default"),
+        ("pod", "web"),
+    ];
+    assert_eq!(
+        find(&samples, "container_cpu_usage_seconds_total", &whole).value,
+        3.0
+    );
+    assert_eq!(find(&samples, "container_threads", &whole).value, 5.0);
+    let eth0 = [
+        ("container", ""),
+        ("interface", "eth0"),
+        ("name", "box"),
+        ("namespace", "default"),
+        ("pod", "web"),
+    ];
+    for (name, value) in [
+        ("container_network_receive_bytes_total", 10.0),
+        ("container_network_receive_packets_total", 2.0),
+        ("container_network_receive_errors_total", 1.0),
+        ("container_network_receive_packets_dropped_total", 3.0),
+        ("container_network_transmit_bytes_total", 20.0),
+        ("container_network_transmit_packets_total", 4.0),
+        ("container_network_transmit_errors_total", 5.0),
+        ("container_network_transmit_packets_dropped_total", 6.0),
+    ] {
+        assert_eq!(find(&samples, name, &eth0).value, value, "{name}");
+    }
+    let received = "container_network_receive_bytes_total";
+    let interfaces: Vec<_> = samples
+        .iter()
+        .filter(|s| s.name == received)
+        .filter_map(|s| s.label("interface"))
+        .collect();
+    assert_eq!(
+        interfaces,
+        ["ens3", "eth0"],
+        "neither loopback nor host ends"
+    );
+}
+
+#[test]
+fn the_machine_is_the_root_cgroup() {
+    let tree = Tree::new();
+    let text = document(tree.files().read(Some(&owners()), TIME_MS));
+    let samples = samples(&text);
+    let root = [("id", "/"), ("container", ""), ("pod", "")];
+    for (name, value) in [
+        ("container_cpu_usage_seconds_total", 9.0),
+        ("container_memory_usage_bytes", 150.0),
+        ("container_memory_working_set_bytes", 130.0),
+        ("container_memory_swap", 3.0 * 1024.0),
+        ("container_spec_memory_limit_bytes", 4096.0),
+        ("container_threads", 2.0),
+        ("container_ulimits_soft", 1024.0),
+    ] {
+        assert_eq!(find(&samples, name, &root).value, value, "{name}");
+    }
+    let disk = [("id", "/"), ("device", "/dev/sda1")];
+    assert_eq!(
+        find(&samples, "container_fs_reads_total", &disk).value,
+        11.0
+    );
+    assert_eq!(
+        find(&samples, "container_fs_read_seconds_total", &disk).value,
+        3.0
+    );
+    assert!(find(&samples, "container_fs_limit_bytes", &disk).value > 0.0);
+    let mut devices: Vec<_> = samples
+        .iter()
+        .filter(|s| s.name == "container_fs_limit_bytes")
+        .filter_map(|s| s.label("device"))
+        .collect();
+    devices.sort_unstable();
+    let own = tree.root.join("cgroup");
+    let mut expected = ["/dev/sda1", own.to_str().unwrap()];
+    expected.sort_unstable();
+    assert_eq!(devices, expected);
+
+    let labels = [("boot_id", "b"), ("machine_id", "m"), ("system_uuid", "s")];
+    assert_eq!(find(&samples, "machine_cpu_cores", &labels).value, 4.0);
+    assert_eq!(
+        find(&samples, "machine_memory_bytes", &labels).value,
+        4096.0
+    );
+    let version = [("kernelVersion", "6.12"), ("osVersion", "Linux")];
+    assert_eq!(find(&samples, "cadvisor_version_info", &version).value, 1.0);
+
+    let units: Vec<_> = samples
+        .iter()
+        .filter(|s| s.name == "container_processes")
+        .filter_map(|s| s.label("id"))
+        .filter(|id| id.starts_with("/system.slice"))
+        .collect();
+    assert_eq!(units, ["/system.slice/agent.service"]);
+}
+
+#[test]
+fn containers_nobody_can_name_are_left_out() {
+    let text = document(Tree::new().files().read(None, TIME_MS));
+    let samples = samples(&text);
+    assert_eq!(find(&samples, "container_scrape_error", &[]).value, 1.0);
+    assert!(!text.contains(".scope"));
+    let text = document(cgroups());
+    assert!(text.contains("container_scrape_error 0"));
+}
+
+#[tokio::test]
+async fn the_runtime_names_containers_and_the_image_of_sandboxes() {
+    let tree = Tree::new();
+    let clock = Clock::starting_at(1_000);
+    let runtime = FakeRuntime::new(clock);
+    let mut config = Config::new("n1", Vec::new());
+    config.cgroup_root = tree.root.join("cgroup");
+    let scanner = Scanner::new(&config, &machine(), clock);
+    let labels = HashMap::from([
+        ("io.kubernetes.pod.name".to_owned(), "web".to_owned()),
+        (
+            "io.kubernetes.pod.namespace".to_owned(),
+            "default".to_owned(),
+        ),
+    ]);
+    let sandbox = v1::PodSandboxConfig {
+        labels,
+        ..v1::PodSandboxConfig::default()
+    };
+    let id = runtime
+        .run_pod_sandbox(sandbox, String::new())
+        .await
+        .unwrap();
+    runtime.set_image(
+        "pause",
+        v1::Image {
+            repo_tags: vec!["registry.k8s.io/pause:3.10".to_owned()],
+            pinned: true,
+            ..v1::Image::default()
+        },
+    );
+    tree.write(
+        &format!("{}/cri-containerd-{id}.scope/cpu.stat", tree.pod()),
+        "usage_usec 5\n",
+    );
+    tree.write(
+        &format!("cgroup/{RUNTIME_CGROUP}/cpu.stat"),
+        "usage_usec 5\n",
+    );
+    let text = document(scanner.scan(&*runtime).await);
+    let samples = samples(&text);
+    let labels = [
+        ("image", "registry.k8s.io/pause:3.10"),
+        ("name", &*id),
+        ("namespace", "default"),
+        ("pod", "web"),
+    ];
+    find(&samples, "container_cpu_usage_seconds_total", &labels);
+    let unit = format!("/{RUNTIME_CGROUP}");
+    find(&samples, "container_processes", &[("id", &*unit)]);
+}
+
+#[test]
+fn a_missing_cgroup_directory_is_an_empty_document() {
+    let mut files = Tree::new().files();
+    files.cgroup_root = Path::new("/nonexistent").to_path_buf();
+    let text = document(files.read(Some(&HashMap::new()), TIME_MS));
+    assert!(!text.contains("container_cpu_usage_seconds_total"));
+}

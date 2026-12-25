@@ -10,7 +10,7 @@ use crate::events::EventRecorder;
 use crate::eviction::EvictionManager;
 use crate::image_gc::ImageGc;
 use crate::log_rotation::LogRotator;
-use crate::metrics::{RuntimeCounts, Source};
+use crate::metrics::{Cgroups, RuntimeCounts, Scanner, Source};
 use crate::network::PodNetwork;
 use crate::node::{Alerts, Allocatable, Machine, NodeLifecycle, RuntimeHealth};
 use crate::pod::action::TlsConnector;
@@ -35,6 +35,7 @@ use crate::{Clock, Config};
 /// The node agent: everything that makes this machine a node of the cluster.
 struct NodeSource<R> {
     stats: StatsProvider<R>,
+    cgroups: Scanner,
     pods: Arc<PodDirectory>,
     runtime: Arc<R>,
 }
@@ -51,6 +52,10 @@ impl<R: Runtime> Source for NodeSource<R> {
 
     fn runtime_counts(&self) -> BoxFuture<'_, Option<RuntimeCounts>> {
         Box::pin(RuntimeCounts::of(&*self.runtime))
+    }
+
+    fn cgroups(&self) -> BoxFuture<'_, Cgroups> {
+        Box::pin(self.cgroups.scan(&*self.runtime))
     }
 }
 
@@ -108,6 +113,7 @@ impl<R: Runtime> Agent<R> {
                 &self.config,
                 &self.machine,
             ),
+            cgroups: Scanner::new(&self.config, &self.machine, self.clock),
             pods: self.pods.clone(),
             runtime: self.runtime.clone(),
         })

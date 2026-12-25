@@ -4,11 +4,29 @@
 # listed under "provided" is missing from the endpoints or carries other labels.
 
 # provided: /metrics/cadvisor
+container_cpu_cfs_periods_total container,id,image,name,namespace,pod
+container_cpu_cfs_throttled_periods_total container,id,image,name,namespace,pod
 container_cpu_usage_seconds_total container,cpu,id,image,name,namespace,pod
+container_fs_reads_bytes_total container,device,id,image,name,namespace,pod
+container_fs_reads_total container,device,id,image,name,namespace,pod
+container_fs_writes_bytes_total container,device,id,image,name,namespace,pod
+container_fs_writes_total container,device,id,image,name,namespace,pod
+container_memory_cache container,id,image,name,namespace,pod
 container_memory_rss container,id,image,name,namespace,pod
+container_memory_swap container,id,image,name,namespace,pod
 container_memory_working_set_bytes container,id,image,name,namespace,pod
 container_network_receive_bytes_total container,id,image,interface,name,namespace,pod
+container_network_receive_packets_dropped_total container,id,image,interface,name,namespace,pod
+container_network_receive_packets_total container,id,image,interface,name,namespace,pod
 container_network_transmit_bytes_total container,id,image,interface,name,namespace,pod
+container_network_transmit_packets_dropped_total container,id,image,interface,name,namespace,pod
+container_network_transmit_packets_total container,id,image,interface,name,namespace,pod
+container_pressure_cpu_stalled_seconds_total container,id,image,name,namespace,pod
+container_pressure_cpu_waiting_seconds_total container,id,image,name,namespace,pod
+container_pressure_io_stalled_seconds_total container,id,image,name,namespace,pod
+container_pressure_io_waiting_seconds_total container,id,image,name,namespace,pod
+container_pressure_memory_stalled_seconds_total container,id,image,name,namespace,pod
+container_pressure_memory_waiting_seconds_total container,id,image,name,namespace,pod
 
 # provided: /metrics
 kubelet_node_name node
@@ -31,25 +49,6 @@ process_cpu_seconds_total
 process_resident_memory_bytes
 process_start_time_seconds
 
-# not provided: the stats summary does not carry the figure
-#   container_cpu_cfs_periods_total
-#   container_cpu_cfs_throttled_periods_total
-#   container_fs_reads_bytes_total
-#   container_fs_reads_total
-#   container_fs_writes_bytes_total
-#   container_fs_writes_total
-#   container_memory_cache
-#   container_memory_swap
-#   container_network_receive_packets_dropped_total
-#   container_network_receive_packets_total
-#   container_network_transmit_packets_dropped_total
-#   container_network_transmit_packets_total
-#   container_pressure_cpu_stalled_seconds_total
-#   container_pressure_cpu_waiting_seconds_total
-#   container_pressure_io_stalled_seconds_total
-#   container_pressure_io_waiting_seconds_total
-#   container_pressure_memory_stalled_seconds_total
-#   container_pressure_memory_waiting_seconds_total
 # not provided: nothing in the agent reports it yet
 #   kubelet_certificate_manager_client_expiration_renew_errors
 #   kubelet_certificate_manager_client_ttl_seconds

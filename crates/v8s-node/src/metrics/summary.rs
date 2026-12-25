@@ -43,7 +43,6 @@ pub(super) struct Pod {
     pub cpu: Option<Cpu>,
     pub memory: Option<Memory>,
     pub swap: Option<Swap>,
-    pub network: Option<Network>,
     #[serde(rename = "volume", default)]
     pub volumes: Vec<Volume>,
 }
@@ -73,9 +72,7 @@ pub(super) struct Cpu {
 pub(super) struct Memory {
     #[serde(default, deserialize_with = "millis")]
     pub time: i64,
-    pub usage_bytes: Option<u64>,
     pub working_set_bytes: Option<u64>,
-    pub rss_bytes: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -95,28 +92,6 @@ pub(super) struct Fs {
     pub inodes_free: Option<u64>,
     pub inodes: Option<u64>,
     pub inodes_used: Option<u64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Interface {
-    #[serde(default)]
-    pub name: String,
-    pub rx_bytes: Option<u64>,
-    pub rx_errors: Option<u64>,
-    pub tx_bytes: Option<u64>,
-    pub tx_errors: Option<u64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub(super) struct Network {
-    #[serde(default, deserialize_with = "millis")]
-    pub time: i64,
-    /// The default interface, which the document also lists among `interfaces`.
-    #[serde(flatten)]
-    pub default: Interface,
-    #[serde(default)]
-    pub interfaces: Vec<Interface>,
 }
 
 #[derive(Debug, Default, Deserialize)]

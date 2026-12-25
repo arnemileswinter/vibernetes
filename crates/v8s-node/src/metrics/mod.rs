@@ -6,8 +6,9 @@
 //! which it reads the node. The rest of the agent reports through the functions of this
 //! module (`runtime_operation`, `relist`, `pod_worker`, `probed`, `probes_forget`).
 //!
-//! Usage figures are those of the stats summary and nothing else; what the summary does
-//! not carry is not exposed.
+//! The usage figures of `/metrics/resource` and the volumes are those of the stats
+//! summary; `/metrics/cadvisor` reads the cgroups themselves. Nothing is kept from one
+//! scrape to the next.
 
 mod cadvisor;
 mod kubelet;
@@ -24,6 +25,8 @@ use k8s_openapi::api::core::v1::Pod;
 use v8s_api::client::BoxFuture;
 use v8s_metrics::{Collect, Encoder, Format};
 
+pub use self::cadvisor::Cgroups;
+pub(crate) use self::cadvisor::Scanner;
 pub(crate) use self::kubelet::{pod_worker, relist, runtime_operation, volume_resize_requested};
 pub(crate) use self::probes::{forget as probes_forget, probed};
 use self::summary::Summary;
@@ -71,6 +74,9 @@ pub trait Source: Send + Sync + 'static {
     fn summary(&self) -> BoxFuture<'_, Result<Bytes, String>>;
 
     fn runtime_counts(&self) -> BoxFuture<'_, Option<RuntimeCounts>>;
+
+    /// The cgroups of the machine and its pods as they are now.
+    fn cgroups(&self) -> BoxFuture<'_, Cgroups>;
 }
 
 /// What a metrics path answers with.
@@ -138,16 +144,20 @@ impl Endpoints {
                 },
             };
         }
-        let mut out = Encoder::new(Format::negotiate(accept));
-        let content_type = out.format().content_type();
+        let format = Format::negotiate(accept);
+        let content_type = format.content_type();
+        if path == "/metrics/cadvisor" {
+            let cgroups = self.source.cgroups().await;
+            return Answer {
+                ok: true,
+                content_type,
+                body: cgroups.write(&decode(pods), format).into_bytes(),
+            };
+        }
+        let mut out = Encoder::new(format);
         match path {
             "/metrics/probes" => probes::write(&mut out),
             "/metrics/resource" => resource::write(self.summary().await.as_ref(), &mut out),
-            "/metrics/cadvisor" => {
-                if let Some(summary) = self.summary().await {
-                    cadvisor::write(&summary, &decode(pods), &mut out);
-                }
-            }
             _ => {
                 kubelet::write(
                     &self.node_name,

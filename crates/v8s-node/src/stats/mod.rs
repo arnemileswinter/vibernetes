@@ -5,6 +5,7 @@
 //! directly; what only the runtime knows (containers, their writable layers, pod network
 //! interfaces, the image filesystem) comes from CRI; directories are measured on disk.
 
+pub(crate) mod cgroup;
 mod disk;
 
 use std::collections::HashMap;
@@ -27,6 +28,8 @@ use crate::{Clock, Config, api, sys};
 
 /// The cgroup that holds every pod.
 pub(crate) const PODS_CGROUP: &str = "kubepods.slice";
+/// The unit of the container runtime, which the agent's own unit requires.
+pub(crate) const RUNTIME_CGROUP: &str = "system.slice/containerd.service";
 /// Name of the system container that reports the cgroup of all pods.
 pub(crate) const PODS_CONTAINER: &str = "pods";
 /// Directory sizes are measured again once they are this old.
@@ -248,72 +251,12 @@ pub(crate) struct VolumeStats {
     pub fs: FsStats,
 }
 
-/// The lines of a `key value` file such as `memory.stat`.
-fn keyed(content: &str) -> HashMap<&str, u64> {
-    content
-        .lines()
-        .filter_map(|line| {
-            let (key, value) = line.split_once(' ')?;
-            Some((key, value.trim().parse().ok()?))
-        })
-        .collect()
-}
-
-fn read_number(path: &Path) -> Option<u64> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-/// CPU and memory of one cgroup. The root cgroup has no `memory.current`; its usage is
-/// what its `memory.stat` accounts as anonymous and file pages.
-struct CgroupUsage {
-    cpu_nanos: Option<u64>,
-    memory: Option<CgroupMemory>,
-    pids: Option<u64>,
-}
-
-struct CgroupMemory {
-    usage: u64,
-    working_set: u64,
-    rss: u64,
-    page_faults: u64,
-    major_page_faults: u64,
-    /// `None` when the cgroup is not limited.
-    limit: Option<u64>,
-}
-
-fn read_cgroup(dir: &Path) -> CgroupUsage {
-    let cpu_nanos = std::fs::read_to_string(dir.join("cpu.stat"))
-        .ok()
-        .and_then(|stat| keyed(&stat).get("usage_usec").map(|usec| usec * 1000));
-    let memory = std::fs::read_to_string(dir.join("memory.stat"))
-        .ok()
-        .map(|stat| {
-            let stat = keyed(&stat);
-            let field = |name: &str| stat.get(name).copied().unwrap_or(0);
-            let usage = read_number(&dir.join("memory.current"))
-                .unwrap_or_else(|| field("anon") + field("file"));
-            CgroupMemory {
-                usage,
-                working_set: usage.saturating_sub(field("inactive_file")),
-                rss: field("anon"),
-                page_faults: field("pgfault"),
-                major_page_faults: field("pgmajfault"),
-                limit: read_number(&dir.join("memory.max")),
-            }
-        });
-    CgroupUsage {
-        cpu_nanos,
-        memory,
-        pids: read_number(&dir.join("pids.current")),
-    }
-}
-
 /// The smaller of the kernel's limits on process ids and on threads, and the number of
 /// tasks that exist, from the files of `/proc`.
 fn rlimit(proc: &Path, time: Time) -> RlimitStats {
     let max_pid = ["sys/kernel/pid_max", "sys/kernel/threads-max"]
         .iter()
-        .filter_map(|file| read_number(&proc.join(file)))
+        .filter_map(|file| cgroup::number(&proc.join(file)))
         .min()
         .and_then(|max| i64::try_from(max).ok());
     let running_processes =
@@ -396,8 +339,8 @@ impl<R: Runtime> StatsProvider<R> {
         api::time_from_nanos(self.clock.unix_nanos())
     }
 
-    fn cpu(&self, key: &str, usage_nanos: Option<u64>, keep: &mut Vec<String>) -> Option<CpuStats> {
-        let usage = usage_nanos?;
+    fn cpu(&self, key: &str, dir: &Path, keep: &mut Vec<String>) -> Option<CpuStats> {
+        let usage = cgroup::cpu(dir)?.usage_nanos;
         let now = self.clock.unix_nanos();
         keep.push(key.to_owned());
         let previous = self
@@ -417,15 +360,15 @@ impl<R: Runtime> StatsProvider<R> {
         })
     }
 
-    fn memory(&self, memory: Option<CgroupMemory>) -> Option<MemoryStats> {
-        let memory = memory?;
+    fn memory(&self, dir: &Path) -> Option<MemoryStats> {
+        let memory = cgroup::memory(dir)?;
         let limit = memory.limit.unwrap_or(self.memory_capacity);
         Some(MemoryStats {
             time: self.now(),
             available_bytes: Some(limit.saturating_sub(memory.working_set)),
             usage_bytes: Some(memory.usage),
             working_set_bytes: Some(memory.working_set),
-            rss_bytes: Some(memory.rss),
+            rss_bytes: Some(memory.anon),
             page_faults: Some(memory.page_faults),
             major_page_faults: Some(memory.major_page_faults),
         })
@@ -589,7 +532,7 @@ impl<R: Runtime> StatsProvider<R> {
     ) -> PodStats {
         let pod_uid = uid(pod);
         let time = self.now();
-        let cgroup = read_cgroup(&self.cgroup_root.join(pod_cgroup_path(pod)));
+        let cgroup = self.cgroup_root.join(pod_cgroup_path(pod));
         let disk = self.pod_disk(pod).await;
         let containers: Vec<ContainerStats> = sandbox
             .iter()
@@ -626,8 +569,7 @@ impl<R: Runtime> StatsProvider<R> {
                     .unwrap_or_default(),
                 interfaces: network.interfaces.iter().map(interface).collect(),
             });
-        let process_count = cgroup
-            .pids
+        let process_count = cgroup::number(&cgroup.join("pids.current"))
             .or_else(|| value(sandbox?.process.as_ref()?.process_count.as_ref()));
         PodStats {
             pod_ref: PodReference {
@@ -637,8 +579,8 @@ impl<R: Runtime> StatsProvider<R> {
             },
             start_time: pod.status.as_ref().and_then(|s| s.start_time.clone()),
             containers,
-            cpu: self.cpu(pod_uid, cgroup.cpu_nanos, keep),
-            memory: self.memory(cgroup.memory),
+            cpu: self.cpu(pod_uid, &cgroup, keep),
+            memory: self.memory(&cgroup),
             network,
             volumes,
             ephemeral_storage: Some(FsStats::of_usage(
@@ -685,19 +627,18 @@ impl<R: Runtime> StatsProvider<R> {
                 .and_then(|s| s.linux.as_ref())
         };
 
-        let root = read_cgroup(&self.cgroup_root);
-        let all_pods = read_cgroup(&self.cgroup_root.join(PODS_CGROUP));
+        let all_pods = self.cgroup_root.join(PODS_CGROUP);
         let image_fs = self.image_fs_stats(&filesystems, image_usage.as_ref());
         let node = NodeStats {
             node_name: self.node_name.clone(),
             system_containers: vec![ContainerStats {
                 name: PODS_CONTAINER.to_owned(),
-                cpu: self.cpu(PODS_CGROUP, all_pods.cpu_nanos, &mut keep),
-                memory: self.memory(all_pods.memory),
+                cpu: self.cpu(PODS_CGROUP, &all_pods, &mut keep),
+                memory: self.memory(&all_pods),
                 ..ContainerStats::default()
             }],
-            cpu: self.cpu("", root.cpu_nanos, &mut keep),
-            memory: self.memory(root.memory),
+            cpu: self.cpu("", &self.cgroup_root, &mut keep),
+            memory: self.memory(&self.cgroup_root),
             fs: filesystems
                 .node
                 .as_ref()

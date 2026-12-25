@@ -8,7 +8,7 @@ use v8s_metrics::{Sample, parse};
 
 use super::kubelet::{pod_worker, relist, runtime_operation};
 use super::probes::{forget, probed};
-use super::{Endpoints, RuntimeCounts, Source};
+use super::{Cgroups, Endpoints, RuntimeCounts, Source};
 use crate::cri::v1;
 
 const SUMMARY: &str = r#"{
@@ -70,6 +70,10 @@ impl Source for Fixed {
         Box::pin(async move { summary })
     }
 
+    fn cgroups(&self) -> BoxFuture<'_, Cgroups> {
+        Box::pin(async { super::cadvisor::tests::cgroups() })
+    }
+
     fn runtime_counts(&self) -> BoxFuture<'_, Option<RuntimeCounts>> {
         Box::pin(async {
             Some(RuntimeCounts {
@@ -82,11 +86,11 @@ impl Source for Fixed {
     }
 }
 
-fn endpoints() -> Endpoints {
+pub(super) fn endpoints() -> Endpoints {
     Endpoints::new("node-a", Arc::new(Fixed::default()))
 }
 
-async fn text(endpoints: &Endpoints, path: &str) -> String {
+pub(super) async fn text(endpoints: &Endpoints, path: &str) -> String {
     let answer = endpoints
         .respond(path, None, &[Bytes::from_static(POD.as_bytes())])
         .await;
@@ -98,18 +102,22 @@ async fn text(endpoints: &Endpoints, path: &str) -> String {
     String::from_utf8(answer.body).unwrap()
 }
 
-fn samples(text: &str) -> Vec<Sample<'_>> {
+pub(super) fn samples(text: &str) -> Vec<Sample<'_>> {
     parse(text).collect::<Result<_, _>>().unwrap()
 }
 
-fn find<'a>(samples: &'a [Sample<'a>], name: &str, labels: &[(&str, &str)]) -> &'a Sample<'a> {
+pub(super) fn find<'a>(
+    samples: &'a [Sample<'a>],
+    name: &str,
+    labels: &[(&str, &str)],
+) -> &'a Sample<'a> {
     samples
         .iter()
         .find(|s| s.name == name && labels.iter().all(|(k, v)| s.label(k) == Some(*v)))
         .unwrap_or_else(|| panic!("no {name} {labels:?}"))
 }
 
-fn pod() -> Pod {
+pub(super) fn pod() -> Pod {
     serde_json::from_str(POD).unwrap()
 }
 
@@ -206,92 +214,6 @@ async fn the_summary_is_served_as_the_source_gives_it() {
     assert!(answer.ok);
     assert_eq!(answer.content_type, "application/json");
     assert_eq!(answer.body, SUMMARY.as_bytes());
-}
-
-#[tokio::test]
-async fn cadvisor_metrics_name_the_cgroup_the_image_and_the_runtime_id() {
-    let text = text(&endpoints(), "/metrics/cadvisor").await;
-    let samples = samples(&text);
-    let app = [
-        ("container", "app"),
-        ("image", "docker.io/library/nginx:1"),
-        ("name", "abc"),
-        ("namespace", "default"),
-        ("pod", "web"),
-    ];
-    let cpu = find(&samples, "container_cpu_usage_seconds_total", &app);
-    assert_eq!(
-        (cpu.value, cpu.label("cpu"), cpu.timestamp_ms),
-        (2.5, Some("total"), Some(1_767_323_047_250))
-    );
-    assert_eq!(
-        find(&samples, "container_memory_working_set_bytes", &app).value,
-        200.0
-    );
-    assert_eq!(find(&samples, "container_memory_rss", &app).value, 50.0);
-    assert_eq!(
-        find(&samples, "container_memory_usage_bytes", &app).value,
-        250.0
-    );
-    assert_eq!(
-        find(&samples, "container_start_time_seconds", &app).value,
-        1_767_322_800.0
-    );
-
-    let node = [("id", "/"), ("container", ""), ("pod", ""), ("image", "")];
-    assert_eq!(
-        find(&samples, "container_cpu_usage_seconds_total", &node).value,
-        12.5
-    );
-    assert_eq!(
-        find(&samples, "container_memory_working_set_bytes", &node).value,
-        4096.0
-    );
-
-    let whole_pod = [
-        ("container", ""),
-        ("image", ""),
-        ("namespace", "default"),
-        ("pod", "web"),
-    ];
-    let pod_cpu = find(&samples, "container_cpu_usage_seconds_total", &whole_pod);
-    assert_eq!(pod_cpu.value, 3.0);
-    let cgroup = pod_cpu.label("id").unwrap();
-    assert!(
-        cgroup.starts_with('/') && cgroup.contains("uid"),
-        "{cgroup}"
-    );
-
-    let eth0 = [
-        ("interface", "eth0"),
-        ("namespace", "default"),
-        ("pod", "web"),
-        ("id", cgroup),
-    ];
-    assert_eq!(
-        find(&samples, "container_network_receive_bytes_total", &eth0).value,
-        10.0
-    );
-    assert_eq!(
-        find(&samples, "container_network_transmit_bytes_total", &eth0).value,
-        20.0
-    );
-    assert_eq!(
-        find(&samples, "container_network_receive_errors_total", &eth0).value,
-        1.0
-    );
-    // The summary gave no transmit errors: there is no sample, not a zero.
-    assert!(
-        !samples
-            .iter()
-            .any(|s| s.name == "container_network_transmit_errors_total")
-    );
-    // A container without figures has no series.
-    assert!(
-        !samples
-            .iter()
-            .any(|s| s.label("container") == Some("starting"))
-    );
 }
 
 #[tokio::test]
@@ -544,5 +466,5 @@ async fn every_family_the_dashboards_read_is_exposed_with_the_upstream_labels() 
         assert_eq!(exposed.get(name), Some(&labels), "{name}");
         checked += 1;
     }
-    assert_eq!(checked, 24);
+    assert_eq!(checked, 42);
 }

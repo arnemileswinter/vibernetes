@@ -1065,7 +1065,13 @@ async fn run(mut options: Options) -> Result<(), Error> {
         .as_ref()
         .map(AgentTokenFile::accepted)
         .unwrap_or_default();
-    let others = options.access.token_authenticators(&issuer)?;
+    let internal = service_cidrs
+        .iter()
+        .chain(&cluster_cidrs)
+        .copied()
+        .chain([Cidr::host(address.ip())])
+        .collect();
+    let others = options.access.token_authenticators(&issuer, internal)?;
     let token_authenticators = || -> Vec<Box<dyn TokenAuthenticator>> {
         let audiences = vec![issuer.clone()];
         let mut authenticators: Vec<Box<dyn TokenAuthenticator>> = vec![

@@ -129,9 +129,17 @@ None of this is on unless configured
   leeway, `nbf` five minutes. A token whose user name or group starts with
   `system:` or `vibernetes:` is refused as a whole, whether claims, prefixes or
   expressions make it so; upstream leaves that to the validation rules.
-- **Withdrawn keys.** The keys of an issuer are fetched every ten minutes, and
-  earlier for a token none of them verifies. If the issuer cannot be reached,
-  the last ones stay good.
+- **Withdrawn keys.** The keys of a configured issuer are fetched every ten
+  minutes, and earlier for a token none of them verifies. While the issuer
+  cannot be reached the last ones stay good, for as long as that lasts. The
+  keys of an issuer that only the source of a claim named are dropped after ten
+  minutes.
+- **Groups from elsewhere.** A verified token can name a source for its groups
+  instead of holding them. The source and its issuer must not be on this
+  machine, at a link-local address or in the Service and pod ranges, unless
+  the configuration names that host as an issuer or its `discoveryURL`.
+  Addresses of nodes other than this server's are not known here and not
+  refused.
 - **A token webhook** is trusted like the client CA: it may name any user and
   group, `system:masters` among them, as upstream. An answer holds for the
   cache time, so a revoked token works that much longer.

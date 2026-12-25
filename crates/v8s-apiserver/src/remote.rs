@@ -2,6 +2,7 @@
 //! webhooks that authenticate and authorize, and token issuers.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -12,7 +13,7 @@ use rustls::ClientConfig;
 use thiserror::Error;
 use tokio::sync::Semaphore;
 
-use crate::egress::{Client, EgressError, ResolveError, lookup_host};
+use crate::egress::{Client, EgressError, Outside, ResolveError, lookup_host};
 use crate::serve::{empty, full};
 
 const MAX_RESPONSE_BYTES: usize = 3 * 1024 * 1024;
@@ -95,6 +96,8 @@ pub(crate) struct Remote {
     port: u16,
     path: String,
     bearer: Option<Bearer>,
+    /// What the host has to be, if somebody else than the configuration named it.
+    outside: Option<Arc<Outside>>,
     calls: Semaphore,
 }
 
@@ -127,6 +130,7 @@ impl Remote {
                 .map_or("/", http::uri::PathAndQuery::as_str)
                 .to_owned(),
             bearer: None,
+            outside: None,
             calls: Semaphore::new(MAX_CONCURRENT_CALLS),
         })
     }
@@ -134,6 +138,12 @@ impl Remote {
     #[must_use]
     pub fn with_bearer(mut self, bearer: Option<Bearer>) -> Self {
         self.bearer = bearer;
+        self
+    }
+
+    #[must_use]
+    pub fn confined_to(mut self, outside: Option<Arc<Outside>>) -> Self {
+        self.outside = outside;
         self
     }
 
@@ -172,7 +182,10 @@ impl Remote {
         let request = request
             .body(body.map_or_else(empty, full))
             .map_err(|_| CallError::Request)?;
-        let address = lookup_host(&self.host, self.port).await?;
+        let address = match &self.outside {
+            Some(outside) => outside.lookup(&self.host, self.port).await?,
+            None => lookup_host(&self.host, self.port).await?,
+        };
         let response = self.client.send(address, request).await?;
         let status = response.status();
         if !status.is_success() {

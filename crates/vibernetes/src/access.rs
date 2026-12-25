@@ -6,12 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use thiserror::Error;
+use v8s_api::cidr::Cidr;
 use v8s_api::time;
 use v8s_apiserver::authn::{
     AuthenticationConfig, InvalidWebhook, JwtAuthenticators, OidcFlags, TokenAuthenticator,
     WebhookTokenAuthenticator, WebhookTokenConfig,
 };
 use v8s_apiserver::authz::configuration::{AuthorizationConfig, ConfigError};
+use v8s_apiserver::egress::Outside;
 use v8s_apiserver::registry::Registry;
 use vibernetes::supervise;
 
@@ -138,27 +140,30 @@ impl Access {
     fn jwt_authenticators(
         &self,
         issuer: &str,
+        outside: Outside,
     ) -> Result<Option<Arc<JwtAuthenticators>>, InvalidAccess> {
-        let from_flags = JwtAuthenticators::from_flags(&self.oidc, issuer)?;
+        let from_flags = JwtAuthenticators::from_flags(&self.oidc, issuer, &outside)?;
         let Some(path) = &self.authentication_config else {
             return Ok(from_flags);
         };
         if from_flags.is_some() {
             return Err(InvalidAccess::TwoSourcesOfIssuers);
         }
-        let (config, authenticators) = AuthenticationConfig::open(path, issuer)?;
+        let (config, authenticators) = AuthenticationConfig::open(path, issuer, outside)?;
         supervise::critical("authentication-config", config.follow());
         Ok(Some(authenticators))
     }
 
     /// The authenticators for tokens the server did not issue itself. `issuer` names the
-    /// server as the issuer and the audience of its own.
+    /// server as the issuer and the audience of its own; `internal` are the networks
+    /// that nothing in a token may lead to.
     pub fn token_authenticators(
         &self,
         issuer: &str,
+        internal: Vec<Cidr>,
     ) -> Result<Vec<Arc<dyn TokenAuthenticator>>, InvalidAccess> {
         let mut authenticators: Vec<Arc<dyn TokenAuthenticator>> = Vec::new();
-        if let Some(issuers) = self.jwt_authenticators(issuer)? {
+        if let Some(issuers) = self.jwt_authenticators(issuer, Outside::new(internal))? {
             authenticators.push(issuers);
         }
         if let Some(kubeconfig) = &self.token_webhook {

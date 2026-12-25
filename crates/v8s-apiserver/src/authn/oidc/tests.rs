@@ -119,7 +119,8 @@ impl TestIssuer {
 
     async fn authenticators(&self, fields: Value) -> Arc<JwtAuthenticators> {
         let path = temporary(&self.configuration(fields));
-        let (_, authenticators) = AuthenticationConfig::open(&path, "https://own").unwrap();
+        let (_, authenticators) =
+            AuthenticationConfig::open(&path, "https://own", Outside::default()).unwrap();
         assert!(discovered(&authenticators.set(), Duration::from_secs(20)).await);
         authenticators
     }
@@ -526,6 +527,62 @@ async fn groups_from_their_source() {
 }
 
 #[tokio::test]
+async fn what_a_claim_names_is_outside() {
+    let issuer = TestIssuer::start().await;
+    let authenticators = issuer.authenticators(distributed()).await;
+    let port = issuer.server.url.rsplit(':').next().unwrap();
+    let inside = format!("https://localhost:{port}");
+    let refusal = async |endpoint: String, access_token: &str| {
+        let token = issuer.token(json!({
+            "_claim_names": {"groups": "src1"},
+            "_claim_sources": {"src1": {"endpoint": endpoint, "access_token": access_token}},
+        }));
+        let refusal = authenticate(&authenticators, &token).await.unwrap_err();
+        for detail in [
+            "lookup",
+            "dial",
+            "allowed",
+            "certificate",
+            "127.0.0.1",
+            "status",
+        ] {
+            assert!(!refusal.contains(detail), "{refusal}");
+        }
+        refusal
+    };
+    let unreachable = refusal(format!("{inside}{GROUPS}"), "a").await;
+    assert!(unreachable.contains("no usable response"), "{unreachable}");
+    let known = format!("{}{GROUPS}", issuer.server.url);
+    assert_eq!(refusal(known.clone(), "b").await, unreachable);
+    issuer.put(GROUPS, Value::String(issuer.token(json!({"iss": inside}))));
+    let undiscovered = refusal(known, "c").await;
+    assert!(
+        undiscovered.contains("cannot be discovered"),
+        "{undiscovered}"
+    );
+}
+
+#[tokio::test]
+async fn the_keys_of_an_issuer_a_claim_names_do_not_hold_for_ever() {
+    let issuer = TestIssuer::start().await;
+    let authenticators = issuer.authenticators(distributed()).await;
+    let answer = issuer.token(json!({"groups": ["a"]}));
+    issuer.put(GROUPS, Value::String(answer));
+    let endpoint = format!("{}{GROUPS}", issuer.server.url);
+    let fetches = async |access_token: &str| {
+        let token = issuer.token(json!({
+            "_claim_names": {"groups": "src1"},
+            "_claim_sources": {"src1": {"endpoint": endpoint, "access_token": access_token}},
+        }));
+        assert!(authenticate(&authenticators, &token).await.is_ok());
+        issuer.fetches()
+    };
+    let first = fetches("a").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(fetches("b").await, first + 1);
+}
+
+#[tokio::test]
 async fn an_issuer_that_cannot_be_discovered() {
     let issuer = TestIssuer::start().await;
     issuer.put(
@@ -533,7 +590,8 @@ async fn an_issuer_that_cannot_be_discovered() {
         json!({"issuer": "https://other", "jwks_uri": format!("{}/keys", issuer.server.url)}),
     );
     let path = temporary(&issuer.configuration(json!({})));
-    let (_, authenticators) = AuthenticationConfig::open(&path, "https://own").unwrap();
+    let (_, authenticators) =
+        AuthenticationConfig::open(&path, "https://own", Outside::default()).unwrap();
     assert!(!discovered(&authenticators.set(), Duration::from_millis(500)).await);
     let refusal = authenticate(&authenticators, &issuer.token(json!({}))).await;
     assert_eq!(
@@ -567,7 +625,8 @@ async fn a_reload_goes_on_until_its_issuers_are_discovered() {
     let well_known = "/.well-known/openid-configuration";
     let discovery = new.documents.lock().unwrap().remove(well_known).unwrap();
     let path = temporary(&old.configuration(json!({})));
-    let (config, authenticators) = AuthenticationConfig::open(&path, "https://own").unwrap();
+    let (config, authenticators) =
+        AuthenticationConfig::open(&path, "https://own", Outside::default()).unwrap();
     let task = tokio::spawn(config.follow());
     let known = async |issuer: &TestIssuer| {
         let token = issuer.token(json!({}));
@@ -610,7 +669,7 @@ async fn the_issuer_of_the_flags() {
         ..OidcFlags::default()
     };
     let open = async |flags: &OidcFlags| {
-        let opened = JwtAuthenticators::from_flags(flags, "https://own")
+        let opened = JwtAuthenticators::from_flags(flags, "https://own", &Outside::default())
             .unwrap()
             .unwrap();
         assert!(discovered(&opened.set(), Duration::from_secs(20)).await);
@@ -629,7 +688,7 @@ async fn the_issuer_of_the_flags() {
     let refusal = authenticate(&*open(&default_algorithm).await, &token).await;
     assert!(refusal.unwrap_err().contains("unsupported algorithm"));
     assert!(
-        JwtAuthenticators::from_flags(&OidcFlags::default(), "https://own")
+        JwtAuthenticators::from_flags(&OidcFlags::default(), "https://own", &Outside::default())
             .unwrap()
             .is_none()
     );

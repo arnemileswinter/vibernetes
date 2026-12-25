@@ -23,6 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+use v8s_api::cidr::Cidr;
 use v8s_api::client::BoxFuture;
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_crypto::cert::TrustBundle;
@@ -330,6 +331,62 @@ pub async fn lookup_host(host: &str, port: u16) -> Result<SocketAddr, ResolveErr
         .ok_or_else(|| ResolveError::Lookup(format!("lookup {host}: no such host")))
 }
 
+/// Where requests may go whose target the configuration does not name itself: not to this
+/// machine, not to link-local addresses and not into the cluster.
+#[derive(Debug, Clone, Default)]
+pub struct Outside {
+    internal: Vec<Cidr>,
+    /// Hosts the configuration names after all.
+    allowed: Vec<String>,
+}
+
+impl Outside {
+    /// `internal` are the networks of the cluster.
+    #[must_use]
+    pub fn new(internal: Vec<Cidr>) -> Self {
+        Self {
+            internal,
+            allowed: Vec::new(),
+        }
+    }
+
+    /// Lets requests also go to `hosts`, wherever they are.
+    #[must_use]
+    pub(crate) fn allowing(mut self, hosts: impl IntoIterator<Item = String>) -> Self {
+        self.allowed.extend(hosts);
+        self
+    }
+
+    fn permits(&self, address: IpAddr) -> bool {
+        let address = address.to_canonical();
+        is_global_unicast(address) && !self.internal.iter().any(|net| net.contains(address))
+    }
+
+    /// As [`lookup_host`]; a host with any address that is not permitted is refused. The
+    /// address returned is the one checked.
+    pub(crate) async fn lookup(&self, host: &str, port: u16) -> Result<SocketAddr, ResolveError> {
+        if self
+            .allowed
+            .iter()
+            .any(|one| one.eq_ignore_ascii_case(host))
+        {
+            return lookup_host(host, port).await;
+        }
+        let failed = |problem: &str| ResolveError::Lookup(format!("lookup {host}: {problem}"));
+        let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| failed(&e.to_string()))?
+            .collect();
+        if !addresses.iter().all(|to| self.permits(to.ip())) {
+            return Err(failed("address not allowed"));
+        }
+        addresses
+            .first()
+            .copied()
+            .ok_or_else(|| failed("no such host"))
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum EgressError {
     #[error("unable to load root certificates: CA bundle is not valid PEM")]
@@ -593,6 +650,30 @@ mod tests {
     ) -> Result<SocketAddr, ResolveError> {
         let port = ServicePort::Number(port);
         pick_endpoint("api", service, slices, port, |_| offset, |_| true)
+    }
+
+    #[tokio::test]
+    async fn outside_is_neither_here_nor_in_the_cluster() {
+        let internal: [Cidr; 2] = ["10.43.0.0/16", "fd00:43::/112"].map(|net| net.parse().unwrap());
+        let outside = Outside::new(internal.to_vec());
+        for inside in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "169.254.169.254",
+            "fe80::1",
+            "10.43.0.1",
+            "::ffff:10.43.0.1",
+            "fd00:43::1",
+        ] {
+            assert!(outside.lookup(inside, 443).await.is_err(), "{inside}");
+            let allowing = outside.clone().allowing([inside.to_owned()]);
+            assert!(allowing.lookup(inside, 443).await.is_ok(), "{inside}");
+        }
+        for address in ["192.0.2.1", "10.44.0.1", "2001:db8::1"] {
+            assert!(outside.lookup(address, 443).await.is_ok(), "{address}");
+        }
     }
 
     #[test]

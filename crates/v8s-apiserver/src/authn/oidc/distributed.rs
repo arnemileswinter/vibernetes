@@ -7,13 +7,13 @@ use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::Mutex;
 use v8s_crypto::cert::TrustBundle;
 use v8s_crypto::mac::Fingerprints;
 use v8s_crypto::random::RandomError;
 
 use super::provider::{Provider, get, is_signed};
 use super::token::{Candidate, Claims, Requirements};
+use crate::egress::Outside;
 use crate::expiring::Expiring;
 use crate::remote::{Bearer, bearer};
 
@@ -23,6 +23,9 @@ const MAX_CACHED_CLAIMS: usize = 1024;
 const MAX_CACHED_BYTES: usize = 16 * 1024;
 /// How long a claim holds before its source is asked again.
 const CACHE_TTL: Duration = Duration::from_secs(10);
+/// How long the keys of an issuer hold that only a claim named, so that one it withdrew
+/// stops being good.
+const ISSUER_TTL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 * 60 });
 
 /// An entry of `_claim_sources`.
 #[derive(Clone, Default, Deserialize)]
@@ -68,34 +71,43 @@ pub(super) fn source(claims: &Claims, claim: &str) -> Result<Option<Source>, Str
 pub(super) struct Resolver {
     trust: TrustBundle,
     requirements: Requirements,
-    /// The issuers of claims met so far.
-    issuers: Mutex<HashMap<String, Arc<Provider>>>,
+    outside: Arc<Outside>,
+    /// The issuers of claims met lately.
+    issuers: Expiring<String, Arc<Provider>>,
     fingerprints: Fingerprints,
     resolved: Expiring<[u8; 32], Value>,
 }
 
 impl Resolver {
-    pub fn new(trust: TrustBundle, requirements: Requirements) -> Result<Self, RandomError> {
+    /// Claims may only be had from `outside`.
+    pub fn new(
+        trust: TrustBundle,
+        requirements: Requirements,
+        outside: Outside,
+    ) -> Result<Self, RandomError> {
         Ok(Self {
             trust,
             requirements,
-            issuers: Mutex::new(HashMap::new()),
+            outside: Arc::new(outside),
+            issuers: Expiring::new(MAX_ISSUERS),
             fingerprints: Fingerprints::new()?,
             resolved: Expiring::new(MAX_CACHED_CLAIMS),
         })
     }
 
     async fn issuer(&self, name: &str) -> Result<Arc<Provider>, String> {
-        if let Some(known) = self.issuers.lock().await.get(name) {
-            return Ok(Arc::clone(known));
+        if let Some(known) = self.issuers.get(name) {
+            return Ok(known);
         }
-        let provider = Arc::new(Provider::new(name, None, self.trust.clone()));
-        provider.initialize().await?;
-        let mut issuers = self.issuers.lock().await;
-        if issuers.len() >= MAX_ISSUERS {
-            issuers.clear();
-        }
-        issuers.insert(name.to_owned(), Arc::clone(&provider));
+        let outside = Some(Arc::clone(&self.outside));
+        let provider = Provider::new(name, None, self.trust.clone(), outside);
+        provider.initialize().await.map_err(|error| {
+            tracing::warn!(issuer = name, %error, "the issuer of a claim cannot be discovered");
+            "its issuer cannot be discovered".to_owned()
+        })?;
+        let provider = Arc::new(provider);
+        self.issuers
+            .put(name.to_owned(), Arc::clone(&provider), ISSUER_TTL);
         Ok(provider)
     }
 
@@ -116,7 +128,8 @@ impl Resolver {
                 bearer(token).map_err(|e| failed(format!("the access token {e}")))?,
             )),
         };
-        let response = get(&source.url, &self.trust, caller)
+        let outside = Some(Arc::clone(&self.outside));
+        let response = get(&source.url, &self.trust, caller, outside)
             .await
             .map_err(failed)?;
         let token = std::str::from_utf8(&response)

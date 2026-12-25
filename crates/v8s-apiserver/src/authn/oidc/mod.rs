@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
+use http::Uri;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 
@@ -23,6 +24,7 @@ use self::provider::{Provider, is_signed};
 use self::token::{Candidate, Requirements};
 use super::{AuthnError, TokenAuthenticator, UserInfo, jwt};
 use crate::config_file::{ConfigError, Watched};
+use crate::egress::Outside;
 use crate::settle::Asker;
 
 pub use self::configuration::OidcFlags;
@@ -39,6 +41,11 @@ fn refused(reason: &str) -> AuthnError {
     AuthnError::Refused(format!("oidc: {reason}"))
 }
 
+fn host(url: &str) -> Option<String> {
+    let host = url.parse::<Uri>().ok()?.host()?.to_owned();
+    Some(host.trim_matches(['[', ']']).to_owned())
+}
+
 /// Authenticates the tokens of one issuer.
 struct JwtAuthenticator {
     issuer: String,
@@ -50,7 +57,7 @@ struct JwtAuthenticator {
 }
 
 impl JwtAuthenticator {
-    fn new(issuer: Issuer) -> Result<Self, ConfigError> {
+    fn new(issuer: Issuer, outside: &Outside) -> Result<Self, ConfigError> {
         let Issuer {
             url,
             discovery_url,
@@ -58,12 +65,18 @@ impl JwtAuthenticator {
             requirements,
             mapping,
         } = issuer;
-        let provider = Provider::new(&url, discovery_url.as_deref(), trust.clone());
-        let resolver =
-            Resolver::new(trust, requirements.clone()).map_err(|e| ConfigError::Setup {
+        let provider = Provider::new(&url, discovery_url.as_deref(), trust.clone(), None);
+        // What the configuration names itself may be anywhere.
+        let named = [Some(url.as_str()), discovery_url.as_deref()];
+        let outside = outside
+            .clone()
+            .allowing(named.into_iter().flatten().filter_map(host));
+        let resolver = Resolver::new(trust, requirements.clone(), outside).map_err(|e| {
+            ConfigError::Setup {
                 what: url.clone(),
                 reason: e.to_string(),
-            })?;
+            }
+        })?;
         Ok(Self {
             issuer: url,
             requirements,
@@ -171,10 +184,10 @@ impl Followed {
 
 type Set = Arc<[Arc<Followed>]>;
 
-fn follow(issuers: Vec<Issuer>) -> Result<Set, ConfigError> {
+fn follow(issuers: Vec<Issuer>, outside: &Outside) -> Result<Set, ConfigError> {
     let authenticators = issuers
         .into_iter()
-        .map(|issuer| JwtAuthenticator::new(issuer).map(Arc::new))
+        .map(|issuer| JwtAuthenticator::new(issuer, outside).map(Arc::new))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(authenticators
         .into_iter()
@@ -206,18 +219,20 @@ pub struct JwtAuthenticators(RwLock<Set>);
 
 impl JwtAuthenticators {
     /// The issuer of the `--oidc-*` flags, `None` when none was given. `own_issuer` is
-    /// that of the server's own tokens.
+    /// that of the server's own tokens. A token may name a source for its groups; `outside`
+    /// says where one may be that is not at the issuer itself.
     ///
     /// # Errors
     /// When the flags describe no usable issuer.
     pub fn from_flags(
         flags: &OidcFlags,
         own_issuer: &str,
+        outside: &Outside,
     ) -> Result<Option<Arc<Self>>, ConfigError> {
         let Some(issuer) = flags.issuer(&[own_issuer.to_owned()])? else {
             return Ok(None);
         };
-        let set = follow(vec![issuer])?;
+        let set = follow(vec![issuer], outside)?;
         Ok(Some(Arc::new(Self(RwLock::new(set)))))
     }
 
@@ -277,25 +292,28 @@ impl TokenAuthenticator for JwtAuthenticators {
 pub struct AuthenticationConfig {
     file: Watched,
     disallowed: Vec<String>,
+    outside: Outside,
     current: Arc<JwtAuthenticators>,
 }
 
 impl AuthenticationConfig {
-    /// `own_issuer` is that of the server's own tokens.
+    /// `own_issuer` and `outside` are as for [`JwtAuthenticators::from_flags`].
     ///
     /// # Errors
     /// When the file cannot be read or does not hold a valid configuration.
     pub fn open(
         path: &Path,
         own_issuer: &str,
+        outside: Outside,
     ) -> Result<(Self, Arc<JwtAuthenticators>), ConfigError> {
         let file = Watched::open(path)?;
         let disallowed = vec![own_issuer.to_owned()];
-        let set = follow(configuration::parse(file.content(), &disallowed)?)?;
+        let set = follow(configuration::parse(file.content(), &disallowed)?, &outside)?;
         let current = Arc::new(JwtAuthenticators(RwLock::new(set)));
         let config = Self {
             file,
             disallowed,
+            outside,
             current: Arc::clone(&current),
         };
         Ok((config, current))
@@ -310,7 +328,8 @@ impl AuthenticationConfig {
                 content = self.file.changed() => content,
                 () = self.current.adopt(&next) => return,
             };
-            match configuration::parse(content, &self.disallowed).and_then(follow) {
+            let parsed = configuration::parse(content, &self.disallowed);
+            match parsed.and_then(|issuers| follow(issuers, &self.outside)) {
                 Ok(parsed) => next = parsed,
                 Err(error) => {
                     tracing::error!(%error, "the authentication configuration is not reloaded");

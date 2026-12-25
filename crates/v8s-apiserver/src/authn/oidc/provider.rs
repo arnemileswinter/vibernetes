@@ -11,6 +11,7 @@ use v8s_crypto::cert::TrustBundle;
 use v8s_crypto::issuer_key::IssuerKey;
 
 use super::super::jwt::Unverified;
+use crate::egress::Outside;
 use crate::remote::{Bearer, Remote};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -27,15 +28,23 @@ const MAX_WAITING: usize = 64;
 
 const WELL_KNOWN: &str = "/.well-known/openid-configuration";
 
-/// The GET of a URL an issuer named, trusting `trust`.
+/// The GET of a URL an issuer named, trusting `trust`. Why it failed is only logged: the
+/// error can reach whoever sent the token, and says nothing about the network here.
 pub(super) async fn get(
     url: &str,
     trust: &TrustBundle,
     bearer: Option<Bearer>,
+    outside: Option<Arc<Outside>>,
 ) -> Result<bytes::Bytes, String> {
     let tls = v8s_crypto::tls::client_config(trust, None).map_err(|e| e.to_string())?;
-    let remote = Remote::new(url, tls, None)?.with_bearer(bearer);
-    remote.get(TIMEOUT).await.map_err(|e| e.to_string())
+    let remote = Remote::new(url, tls, None)?
+        .with_bearer(bearer)
+        .confined_to(outside);
+    remote.get(TIMEOUT).await.map_err(|error| {
+        let url = url.split('?').next();
+        tracing::warn!(url, %error, "a document of a token issuer cannot be fetched");
+        "there was no usable response".to_owned()
+    })
 }
 
 #[derive(Default)]
@@ -64,6 +73,8 @@ pub(super) struct Provider {
     issuer: String,
     discovery_url: String,
     trust: TrustBundle,
+    /// Set for an issuer the configuration does not name.
+    outside: Option<Arc<Outside>>,
     keys: RwLock<Keys>,
     fetches: Mutex<Fetches>,
     /// Held while keys are fetched.
@@ -72,7 +83,12 @@ pub(super) struct Provider {
 }
 
 impl Provider {
-    pub fn new(issuer: &str, discovery_url: Option<&str>, trust: TrustBundle) -> Self {
+    pub fn new(
+        issuer: &str,
+        discovery_url: Option<&str>,
+        trust: TrustBundle,
+        outside: Option<Arc<Outside>>,
+    ) -> Self {
         let discovery_url = discovery_url.map_or_else(
             || format!("{}{WELL_KNOWN}", issuer.trim_end_matches('/')),
             str::to_owned,
@@ -81,6 +97,7 @@ impl Provider {
             issuer: issuer.to_owned(),
             discovery_url,
             trust,
+            outside,
             keys: RwLock::new(Keys::default()),
             fetches: Mutex::new(Fetches {
                 left: FETCH_BURST,
@@ -99,9 +116,13 @@ impl Provider {
         (keys.generation > 0).then(|| (keys.generation, Arc::clone(&keys.known)))
     }
 
+    async fn get(&self, url: &str) -> Result<bytes::Bytes, String> {
+        get(url, &self.trust, None, self.outside.clone()).await
+    }
+
     /// Finds out where the issuer publishes its keys and fetches them.
     pub async fn initialize(&self) -> Result<(), String> {
-        let document = get(&self.discovery_url, &self.trust, None).await?;
+        let document = self.get(&self.discovery_url).await?;
         let document: Value = serde_json::from_slice(&document)
             .map_err(|_| "the discovery document is not JSON".to_owned())?;
         let member = |name: &str| document.get(name).and_then(Value::as_str);
@@ -140,7 +161,7 @@ impl Provider {
             .url
             .clone()
             .ok_or_else(|| "authenticator not initialized".to_owned())?;
-        let document = get(&url, &self.trust, None).await?;
+        let document = self.get(&url).await?;
         let document: Value =
             serde_json::from_slice(&document).map_err(|_| "the keys are not JSON".to_owned())?;
         let published = document
@@ -237,7 +258,7 @@ mod tests {
     #[tokio::test]
     async fn only_so_many_wait() {
         let trust = TrustBundle::new([]).unwrap();
-        let provider = Provider::new("https://issuer.example", None, trust);
+        let provider = Provider::new("https://issuer.example", None, trust, None);
         let all = provider.waiting.acquire_many(64).await.unwrap();
         let refusal = provider.newer(0).await.unwrap_err();
         assert!(refusal.contains("too many requests wait"), "{refusal}");

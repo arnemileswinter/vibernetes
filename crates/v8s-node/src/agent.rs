@@ -137,12 +137,13 @@ impl<R: Runtime> Agent<R> {
     }
 
     /// Checks that the machine and the container runtime place pods in cgroups the way
-    /// this agent limits them. To be called before [`Agent::run`].
+    /// this agent limits them. To be called before [`Agent::run`], which checks again
+    /// and starts no pod before a runtime that could not be reached here has answered.
     ///
     /// # Errors
     /// When pods would run without the limits of their specs.
     pub async fn check_cgroups(&self) -> Result<(), CgroupSetupError> {
-        pods_cgroup::check_setup(&*self.runtime, &self.config.cgroup_root).await
+        pods_cgroup::check_setup_now(&*self.runtime, &self.config.cgroup_root).await
     }
 
     /// Runs the agent until the returned future is dropped. Containers keep running when it
@@ -188,6 +189,23 @@ impl<R: Runtime> Agent<R> {
         );
         syncer.pod_network.clone_from(&self.pod_network);
         let syncer = Arc::new(syncer);
+        health.await_cgroup_check();
+        let cgroups_checked = {
+            let (runtime, health) = (self.runtime.clone(), health.clone());
+            let cgroup_root = self.config.cgroup_root.clone();
+            async move {
+                match pods_cgroup::check_setup(&*runtime, &cgroup_root).await {
+                    Ok(()) => {
+                        health.cgroups_checked();
+                        true
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "no pod is started on this node");
+                        false
+                    }
+                }
+            }
+        };
         let network = {
             let (client, runtime) = (self.client.clone(), self.runtime.clone());
             let pod_network = self.pod_network;
@@ -281,7 +299,7 @@ impl<R: Runtime> Agent<R> {
         };
         let ended = tokio::select! {
             () = node.run() => "node status and lease",
-            () = pods.run() => "pod sync loop",
+            () = async { if cgroups_checked.await { pods.run().await } } => "pod sync loop",
             () = write_events => "event writer",
             () = eviction.run() => "eviction manager",
             () = log_rotator.run() => "log rotation",

@@ -50,6 +50,7 @@ const STATUS_UPDATE_RETRIES: usize = 5;
 pub(crate) struct RuntimeHealth {
     health: Mutex<Health>,
     pod_network: Option<Arc<PodNetwork>>,
+    cgroups_unchecked: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -76,7 +77,17 @@ impl RuntimeHealth {
         Self {
             health: Mutex::default(),
             pod_network,
+            cgroups_unchecked: AtomicBool::new(false),
         }
+    }
+
+    /// From now on the runtime counts as not ready until [`Self::cgroups_checked`].
+    pub(crate) fn await_cgroup_check(&self) {
+        self.cgroups_unchecked.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn cgroups_checked(&self) {
+        self.cgroups_unchecked.store(false, Ordering::Relaxed);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Health> {
@@ -98,7 +109,13 @@ impl RuntimeHealth {
             Some(at) if at.elapsed() >= RUNTIME_DOWN_AFTER => {
                 Some("container runtime is down".to_owned())
             }
-            Some(_) => health.runtime_error.clone(),
+            Some(_) => health.runtime_error.clone().or_else(|| {
+                self.cgroups_unchecked.load(Ordering::Relaxed).then(|| {
+                    "the cgroup driver of the container runtime is not checked yet; no pod is \
+                     started before"
+                        .to_owned()
+                })
+            }),
         }
     }
 

@@ -18,9 +18,7 @@ pub(crate) const PERIOD: Duration = Duration::from_secs(60);
 const BURSTABLE: &str = "kubepods-burstable.slice";
 const BEST_EFFORT: &str = "kubepods-besteffort.slice";
 
-/// How often and how long apart the runtime is asked for its cgroup driver while it
-/// cannot be reached.
-const DRIVER_ATTEMPTS: u32 = 30;
+/// How long apart the runtime is asked for its cgroup driver while it cannot be reached.
 const DRIVER_RETRY: Duration = Duration::from_secs(2);
 
 /// Why pods on this machine would not get the limits their specs ask for.
@@ -42,47 +40,73 @@ pub enum CgroupSetupError {
     Runtime(String),
 }
 
+/// Whether the machine has the unified cgroup hierarchy at `cgroup_root`.
+fn check_hierarchy(cgroup_root: &Path) -> Result<(), CgroupSetupError> {
+    if cgroup_root.join("cgroup.controllers").is_file() {
+        Ok(())
+    } else {
+        Err(CgroupSetupError::NotUnified(cgroup_root.to_path_buf()))
+    }
+}
+
+/// Whether the runtime places containers through systemd, as the names of the pod
+/// cgroups assume; `None` while the runtime cannot be reached. A runtime too old to
+/// tell is taken to use systemd.
+async fn check_driver<R: Runtime>(runtime: &R) -> Option<Result<(), CgroupSetupError>> {
+    match runtime.runtime_config().await {
+        Ok(config) => {
+            let Some(linux) = config.linux else {
+                return Some(Err(CgroupSetupError::NoDriver));
+            };
+            Some(match v1::CgroupDriver::try_from(linux.cgroup_driver) {
+                Ok(v1::CgroupDriver::Systemd) => Ok(()),
+                Ok(v1::CgroupDriver::Cgroupfs) => Err(CgroupSetupError::CgroupfsDriver),
+                Err(_) => Err(CgroupSetupError::NoDriver),
+            })
+        }
+        Err(error) if error.kind == ErrorKind::Unimplemented => {
+            tracing::warn!(
+                "the container runtime cannot tell its cgroup driver; systemd is assumed"
+            );
+            Some(Ok(()))
+        }
+        Err(error)
+            if matches!(
+                error.kind,
+                ErrorKind::Unavailable | ErrorKind::DeadlineExceeded
+            ) =>
+        {
+            tracing::warn!(%error, "the container runtime does not tell its cgroup driver yet");
+            None
+        }
+        Err(error) => Some(Err(CgroupSetupError::Runtime(error.message))),
+    }
+}
+
+/// Checks what can be checked right now of [`check_setup`]: a runtime that cannot be
+/// reached is not held against the setup here, and is not cleared either.
+pub(crate) async fn check_setup_now<R: Runtime>(
+    runtime: &R,
+    cgroup_root: &Path,
+) -> Result<(), CgroupSetupError> {
+    check_hierarchy(cgroup_root)?;
+    check_driver(runtime).await.unwrap_or(Ok(()))
+}
+
 /// Checks that pod limits can take effect: the machine has the unified cgroup hierarchy
-/// at `cgroup_root` and the runtime places containers through systemd, as the names of
-/// the pod cgroups assume. A runtime that is not up yet is waited for; one that still
-/// does not answer, or is too old to tell, is not held against the setup.
+/// at `cgroup_root` and the runtime places containers through systemd. Returns only
+/// once the runtime has answered, however long that takes.
 pub(crate) async fn check_setup<R: Runtime>(
     runtime: &R,
     cgroup_root: &Path,
 ) -> Result<(), CgroupSetupError> {
-    if !cgroup_root.join("cgroup.controllers").is_file() {
-        return Err(CgroupSetupError::NotUnified(cgroup_root.to_path_buf()));
-    }
-    for attempt in 1..=DRIVER_ATTEMPTS {
-        match runtime.runtime_config().await {
-            Ok(config) => {
-                let Some(linux) = config.linux else {
-                    return Err(CgroupSetupError::NoDriver);
-                };
-                return match v1::CgroupDriver::try_from(linux.cgroup_driver) {
-                    Ok(v1::CgroupDriver::Systemd) => Ok(()),
-                    Ok(v1::CgroupDriver::Cgroupfs) => Err(CgroupSetupError::CgroupfsDriver),
-                    Err(_) => Err(CgroupSetupError::NoDriver),
-                };
-            }
-            Err(error) if error.kind == ErrorKind::Unimplemented => {
-                tracing::warn!("the container runtime cannot tell its cgroup driver; systemd is assumed");
-                return Ok(());
-            }
-            Err(error)
-                if matches!(
-                    error.kind,
-                    ErrorKind::Unavailable | ErrorKind::DeadlineExceeded
-                ) =>
-            {
-                tracing::warn!(%error, attempt, "waiting for the container runtime to tell its cgroup driver");
-                tokio::time::sleep(DRIVER_RETRY).await;
-            }
-            Err(error) => return Err(CgroupSetupError::Runtime(error.message)),
+    check_hierarchy(cgroup_root)?;
+    loop {
+        if let Some(checked) = check_driver(runtime).await {
+            return checked;
         }
+        tokio::time::sleep(DRIVER_RETRY).await;
     }
-    tracing::warn!("the container runtime did not answer; its cgroup driver is unchecked");
-    Ok(())
 }
 
 pub(crate) struct PodsCgroup {
@@ -177,7 +201,12 @@ mod tests {
         std::fs::write(root.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
         assert_eq!(check_setup(&*runtime, &root).await, Ok(()));
 
-        // A runtime that is still starting is waited for.
+        // A runtime that is still starting is waited for, and passes nothing meanwhile.
+        runtime.fail_next(
+            "RuntimeConfig",
+            RuntimeError::new(ErrorKind::Unavailable, "not up"),
+        );
+        assert_eq!(check_driver(&*runtime).await, None);
         runtime.fail_next(
             "RuntimeConfig",
             RuntimeError::new(ErrorKind::Unavailable, "not up"),

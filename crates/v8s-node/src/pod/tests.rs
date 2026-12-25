@@ -233,7 +233,10 @@ impl Cluster {
             self.clock,
             allocatable,
             4 << 30,
-            Arc::new(RuntimeHealth::default()),
+            Arc::new(RuntimeHealth::with_pod_network(
+                None,
+                self.config.cluster_dns.clone(),
+            )),
             None,
             None,
         );
@@ -2512,6 +2515,38 @@ async fn static_pod_runs_from_its_manifest_and_is_mirrored() {
     std::fs::remove_file(manifests.join("static.json")).unwrap();
     cluster.wait_until_gone("static-n1").await;
     assert_eq!(phase(&cluster.pod("plain").await.unwrap()), "Running");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_static_pod_in_the_hosts_network_does_not_wait_for_the_clusters_dns() {
+    let cluster = Cluster::start();
+    cluster.config.cluster_dns.await_settings();
+    let node = json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n1"}});
+    cluster
+        .api
+        .create(
+            &ResourceScope::all(NODES),
+            Bytes::from(node.to_string()),
+            &WriteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let manifests = cluster.root.join("manifests");
+    std::fs::create_dir_all(&manifests).unwrap();
+    for (name, host_network) in [("address", true), ("other", false)] {
+        let manifest = json!({"apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name},
+            "spec": {"hostNetwork": host_network, "dnsPolicy": "ClusterFirst",
+                "containers": [{"name": "main", "image": "busybox:1"}]}});
+        let file = manifests.join(format!("{name}.json"));
+        std::fs::write(file, manifest.to_string()).unwrap();
+    }
+    cluster.wait_for_phase("address-n1", "Running").await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(phase(&cluster.pod("other-n1").await.unwrap()), "Pending");
+
+    cluster.config.cluster_dns.set(crate::ClusterDns::default());
+    cluster.wait_for_phase("other-n1", "Running").await;
 }
 
 #[tokio::test(start_paused = true)]

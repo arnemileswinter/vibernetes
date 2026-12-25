@@ -659,9 +659,12 @@ ConfigMap `kube-system/kubelet-config` at every start. `agent --cluster-dns`
 and `agent --cluster-domain` override it on one node. The node must be able to
 pull the image.
 
-- An agent that joins for the first time runs no pods, static ones included,
-  until it has read these settings, because a pod keeps those it was made
-  with. Until then it logs the reason every 30 seconds.
+- An agent that joins for the first time holds pods back until it has read
+  these settings, because a pod keeps those it was made with. Until then it
+  logs the reason every 30 seconds and its node is not ready. Only pods in the
+  host's network run, unless their DNS policy is `ClusterFirstWithHostNet`: they
+  resolve as the node does. So a static pod that gives the API its address, such
+  as keepalived or kube-vip, starts before the node has joined through it.
 - An agent that was told once keeps the settings in
   `<data-dir>/agent/cluster-dns.json`. When it starts while no server answers,
   it starts with those: existing pods are taken up and static pods run.

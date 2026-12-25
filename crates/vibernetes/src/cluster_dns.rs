@@ -384,7 +384,7 @@ pub async fn first_told(
             }
             Err(reason) => {
                 if *waiting.borrow() != reason {
-                    warn!("no pods are run yet: {reason}");
+                    warn!("only pods in the host's network are run yet: {reason}");
                     waiting.send_replace(reason);
                 }
             }

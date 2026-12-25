@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use k8s_openapi::api::core::v1::{Pod, PodDNSConfig, PodDNSConfigOption};
 use v8s_api::meta::validation::DNS1123_SUBDOMAIN_MAX_LENGTH;
 
-use crate::SharedClusterDns;
 use crate::cri::v1::DnsConfig;
+use crate::{ClusterDns, SharedClusterDns};
 
 const MAX_NAMESERVERS: usize = 3;
 const MAX_SEARCH_PATHS: usize = 32;
@@ -36,6 +36,10 @@ pub(crate) enum DnsError {
     Parse(#[from] ResolvConfError),
     #[error("the pod is to resolve names as its node does, and the node cannot tell it how. {0}")]
     NoHostResolver(String),
+    #[error(
+        "the pod is to resolve names through the cluster, whose DNS settings are not known yet"
+    )]
+    NotKnownYet,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -85,8 +89,6 @@ impl DnsConfigurer {
     pub(crate) fn pod_dns(&self, pod: &Pod) -> Result<PodDns, DnsError> {
         let mut warnings = Vec::new();
         let mut config = self.host_dns()?;
-        let cluster = self.cluster.get();
-
         let spec = pod.spec.as_ref();
         let host_network = spec.and_then(|s| s.host_network).unwrap_or(false);
         let policy = spec
@@ -96,6 +98,11 @@ impl DnsConfigurer {
             tracing::error!(policy, "invalid dnsPolicy, using ClusterFirst");
             PodDnsType::Cluster
         });
+        let cluster = match self.cluster.known() {
+            Some(cluster) => cluster,
+            None if dns_type == PodDnsType::Cluster => return Err(DnsError::NotKnownYet),
+            None => ClusterDns::default(),
+        };
         if dns_type == PodDnsType::Cluster && cluster.servers.is_empty() {
             let meta = &pod.metadata;
             warnings.push((
@@ -368,7 +375,6 @@ mod tests {
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
     use super::*;
-    use crate::ClusterDns;
 
     const HOST_NAMESERVER: &str = "8.8.8.8";
     const HOST_DOMAIN: &str = "host.domain";
@@ -1183,6 +1189,24 @@ mod tests {
             ])
         );
         assert_eq!(cluster_first_searches("", host.clone(), "testNS"), host);
+    }
+
+    #[test]
+    fn only_pods_that_resolve_through_the_cluster_wait_for_its_settings() {
+        let settings = SharedClusterDns::default();
+        settings.await_settings();
+        let configurer = DnsConfigurer::new(settings.clone(), PathBuf::new());
+        let waits = |policy: &str, host_network: bool| {
+            let made = configurer.pod_dns(&pod("testNS", policy, host_network, None));
+            matches!(made, Err(DnsError::NotKnownYet))
+        };
+        assert!(waits("ClusterFirst", false));
+        assert!(waits("ClusterFirstWithHostNet", true));
+        for policy in ["ClusterFirst", "Default", "None"] {
+            assert!(!waits(policy, true), "{policy}");
+        }
+        settings.set(ClusterDns::default());
+        assert!(!waits("ClusterFirst", false));
     }
 
     #[test]

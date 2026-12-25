@@ -96,6 +96,10 @@ impl<R: Runtime> Agent<R> {
             client,
             runtime,
             pod_view: Arc::new(PodView::new(config.pod_logs_dir.clone())),
+            health: Arc::new(RuntimeHealth::with_pod_network(
+                None,
+                config.cluster_dns.clone(),
+            )),
             config: Arc::new(config),
             machine,
             clock,
@@ -104,7 +108,6 @@ impl<R: Runtime> Agent<R> {
             pod_network: None,
             pods: Arc::new(PodDirectory::default()),
             alerts: Arc::new(Alerts::default()),
-            health: Arc::new(RuntimeHealth::default()),
             volume_usage: Arc::new(VolumeUsage::default()),
         }
     }
@@ -127,8 +130,8 @@ impl<R: Runtime> Agent<R> {
     }
 
     /// Resolves once the running agent has found the node fit for pods for the first
-    /// time: the container runtime answers and is checked, and the pod network is
-    /// configured. For telling a service manager that the start is over.
+    /// time: the container runtime answers and is checked, the pod network is
+    /// configured and the cluster's DNS settings are known. For telling a service manager that the start is over.
     pub fn ready(&self) -> impl Future<Output = ()> + Send + 'static {
         let alerts = self.alerts.clone();
         async move { alerts.first_ready().await }
@@ -151,7 +154,10 @@ impl<R: Runtime> Agent<R> {
     /// networked, and host ports follow the sandboxes.
     #[must_use]
     pub fn with_pod_network(mut self, pod_network: Arc<PodNetwork>) -> Self {
-        self.health = Arc::new(RuntimeHealth::with_pod_network(Some(pod_network.clone())));
+        self.health = Arc::new(RuntimeHealth::with_pod_network(
+            Some(pod_network.clone()),
+            self.config.cluster_dns.clone(),
+        ));
         self.pod_network = Some(pod_network);
         self
     }

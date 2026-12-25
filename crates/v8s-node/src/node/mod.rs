@@ -25,6 +25,7 @@ use v8s_api::status::Status;
 pub use self::machine::{Machine, architecture};
 use crate::Clock;
 use crate::api::{self, LEASES, NODES};
+use crate::cluster_dns::SharedClusterDns;
 use crate::config::{Config, KUBERNETES_VERSION};
 use crate::cri::{self, Runtime, v1};
 use crate::devices::DeviceManager;
@@ -56,6 +57,7 @@ const STATUS_UPDATE_RETRIES: usize = 5;
 pub(crate) struct RuntimeHealth {
     health: Mutex<Health>,
     pod_network: Option<Arc<PodNetwork>>,
+    cluster_dns: SharedClusterDns,
     cgroups_unchecked: AtomicBool,
 }
 
@@ -80,11 +82,16 @@ fn condition_error(status: &v1::RuntimeStatus, name: &str, what: &str) -> Option
 }
 
 impl RuntimeHealth {
-    /// Health that also asks the node's own pod network whether pods can be networked.
-    pub(crate) fn with_pod_network(pod_network: Option<Arc<PodNetwork>>) -> Self {
+    /// Health that also asks the node's own pod network whether pods can be networked, and
+    /// `cluster_dns` whether they can be told how to resolve names.
+    pub(crate) fn with_pod_network(
+        pod_network: Option<Arc<PodNetwork>>,
+        cluster_dns: SharedClusterDns,
+    ) -> Self {
         Self {
             health: Mutex::default(),
             pod_network,
+            cluster_dns,
             cgroups_unchecked: AtomicBool::new(false),
         }
     }
@@ -136,7 +143,12 @@ impl RuntimeHealth {
 
     pub(crate) fn network_error(&self) -> Option<String> {
         let runtime = self.lock().network_error.clone();
-        runtime.or_else(|| self.pod_network.as_ref()?.not_ready())
+        runtime
+            .or_else(|| self.pod_network.as_ref()?.not_ready())
+            .or_else(|| {
+                let unknown = self.cluster_dns.known().is_none();
+                unknown.then(|| "the cluster's DNS settings are not known yet".to_owned())
+            })
     }
 
     /// Everything that keeps the node from running pods, for the one who operates it;

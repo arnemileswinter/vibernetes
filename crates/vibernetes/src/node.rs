@@ -96,8 +96,8 @@ pub struct Options {
 /// How often a node that is not fit for pods yet says so.
 const NOT_READY_REMINDER: Duration = Duration::from_secs(30);
 
-const NOT_JOINED: &str = "it has not joined the cluster yet, and starts its first pods once it \
-                          knows the cluster's DNS settings";
+const NOT_JOINED: &str = "it has not joined the cluster yet; until it knows the cluster's DNS \
+                          settings it runs only pods in the host's network";
 
 /// What the node waits for of the cluster, `joining`, which is empty when that is nothing,
 /// and what keeps it from running pods itself.
@@ -486,32 +486,37 @@ pub async fn run(
     };
     // A node that is not told how its pods resolve names uses what the cluster told it
     // last, so that it starts without the cluster and takes up its pods. One that was never
-    // told has no pods of the cluster yet, and joins and asks before it runs any: a pod
-    // keeps the settings it was made with.
+    // told has no pods of the cluster yet. Until it is, it runs only pods that need no such
+    // settings, as a pod keeps those it was made with: a static pod in the host's network may
+    // be what gives the cluster's API its address, and the node joins through that.
     let told = options.state_dir.join("agent/cluster-dns.json");
     let asks = options.cluster_dns.is_none();
-    let dns = match options.cluster_dns {
-        Some(dns) => dns,
-        None => match cluster_dns::remembered(&told) {
-            Some(dns) => dns,
-            None => {
-                waiting.send_replace(NOT_JOINED.to_owned());
-                options.joined.await;
-                cluster_dns::first_told(&*client, &told, &waiting).await?
-            }
-        },
-    };
-    waiting.send_replace(String::new());
-    if dns.address.is_none() {
-        info!("the cluster has no DNS: pods resolve as the node does");
-    }
-    pod_dns.set(cluster_dns::for_pods(&dns));
-    let following_dns = async {
-        if asks {
-            cluster_dns::follow(&*client, &told, &pod_dns).await
-        } else {
-            std::future::pending().await
+    let known = options
+        .cluster_dns
+        .or_else(|| cluster_dns::remembered(&told));
+    let use_dns = |dns: &cluster_dns::Settings| {
+        if dns.address.is_none() {
+            info!("the cluster has no DNS: pods resolve as the node does");
         }
+        pod_dns.set(cluster_dns::for_pods(dns));
+    };
+    match &known {
+        Some(dns) => use_dns(dns),
+        None => {
+            waiting.send_replace(NOT_JOINED.to_owned());
+            pod_dns.await_settings();
+        }
+    }
+    let following_dns = async {
+        if known.is_none() {
+            options.joined.await;
+            use_dns(&cluster_dns::first_told(&*client, &told, &waiting).await?);
+            waiting.send_replace(String::new());
+        }
+        if asks {
+            match cluster_dns::follow(&*client, &told, &pod_dns).await {}
+        }
+        std::future::pending::<Result<(), Error>>().await
     };
     let running = async {
         tokio::select! {
@@ -531,7 +536,7 @@ pub async fn run(
                 Err(Error::from("the kubelet API listener ended"))
             }
             never = healthz => match never {},
-            never = following_dns => match never {},
+            ended = following_dns => ended,
         }
     };
     let mut running = std::pin::pin!(running);

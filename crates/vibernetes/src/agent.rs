@@ -421,6 +421,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
         .iter()
         .filter_map(|server| server.host().parse().ok())
         .collect();
+    // Every server of a cluster serves the API at the same port.
+    let api_port = named_servers.first().map_or(6443, Server::port);
 
     let mut cluster_cidrs = options.cluster_cidrs;
     if cluster_cidrs.is_empty() {
@@ -452,6 +454,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             cluster_cidrs,
             wireguard_port: options.wireguard_port,
             cluster_port: None,
+            api_port,
             api_servers,
             pods_reach_kubelet: options.allow_pods_to_kubelet,
             mtu: options.mtu,

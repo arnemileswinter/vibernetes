@@ -44,6 +44,8 @@ pub struct Options {
     pub wireguard_port: Option<u16>,
     /// The consensus port, when this machine has one other than the default.
     pub cluster_port: Option<u16>,
+    /// The port the API is served at: this server's, or that of the server an agent joined.
+    pub api_port: u16,
     /// Addresses of API servers this machine knows before the cluster names any.
     pub api_servers: Vec<IpAddr>,
     /// Leaves the kubelet port of every node open to pods.
@@ -247,6 +249,9 @@ pub async fn run(
         network.closed_to_pods = vec![port, KUBELET_PORT];
     }
     network.api_servers = options.api_servers;
+    // No pod takes a port of the node's own services as a host port, wherever they were put.
+    network.reserved_host_ports = vec![options.api_port, KUBELET_PORT];
+    network.reserved_host_ports.extend(options.cluster_port);
     if options.pods_reach_kubelet {
         network.closed_to_pods.retain(|port| *port != KUBELET_PORT);
     }

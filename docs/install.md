@@ -124,6 +124,10 @@ ports and the TCP ports in `podHostPorts`, nothing else.
 | 30000-32767 | TCP, UDP | every node | clients of NodePort and LoadBalancer Services | `server --service-node-port-range` |
 | health-check node ports | TCP, plain HTTP | every node, all addresses | external load balancers | none |
 
+A pod cannot take the API, consensus, kubelet or WireGuard port of its node as a
+host port, whatever numbers the flags give them: such a pod is not started and
+its sandbox fails with the port named.
+
 Health-check node ports are taken from the node port range, one per Service
 that has one. Metrics and health of the API server are paths on 6443, of a node
 on 10250; there is no separate plaintext port.

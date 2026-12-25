@@ -7,9 +7,11 @@ use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::{Node, Pod};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use v8s_api::client::{ListWatch, ListWatchEvent, ListWatchOptions, Object};
@@ -20,13 +22,14 @@ use super::runtime_pod::{self, POD_UID_LABEL, uid};
 use super::sync::{ORPHAN_GRACE_SECONDS, Syncer};
 use super::worker::{PodUpdate, Shared, Worker};
 use crate::api::{NODES, PODS};
-use crate::cri::{ContainerEvents, Runtime};
+use crate::cri::Runtime;
 use crate::events::{WARNING, pod_reference};
 
 /// How often the runtime's containers are compared with what the workers know, while
 /// the runtime's event stream is connected and while it is not.
 const RELIST_WITH_EVENTS: Duration = Duration::from_secs(10);
 const RELIST_WITHOUT_EVENTS: Duration = Duration::from_secs(2);
+const EVENT_RETRY: Duration = Duration::from_secs(10);
 /// Pod changes waiting to be dispatched; the reader of the API stops reading beyond.
 const UPDATE_QUEUE: usize = 64;
 const LIST_RETRY: Duration = Duration::from_secs(1);
@@ -61,6 +64,35 @@ fn is_terminal(pod: &Pod) -> bool {
         pod.status.as_ref().and_then(|s| s.phase.as_deref()),
         Some("Succeeded" | "Failed")
     )
+}
+
+/// Passes on the uid of every pod the runtime reports a change for. A full queue loses
+/// nothing: the periodic comparison with the runtime finds what an event would have told.
+async fn read_events<R: Runtime>(
+    runtime: Arc<R>,
+    changed: mpsc::Sender<String>,
+    connected: Arc<AtomicBool>,
+) -> Finished {
+    loop {
+        if let Ok(mut events) = runtime.container_events().await {
+            connected.store(true, Ordering::Relaxed);
+            while let Some(Ok(event)) = poll_fn(|context| events.as_mut().poll_next(context)).await
+            {
+                let uid = event
+                    .pod_sandbox_status
+                    .and_then(|s| s.metadata)
+                    .map(|m| m.uid);
+                if let Some(uid) = uid {
+                    match changed.try_send(uid) {
+                        Err(TrySendError::Closed(_)) => return Finished::Reader,
+                        Err(TrySendError::Full(_)) | Ok(()) => {}
+                    }
+                }
+            }
+            connected.store(false, Ordering::Relaxed);
+        }
+        tokio::time::sleep(EVENT_RETRY).await;
+    }
 }
 
 async fn read_pods(mut pods: ListWatch, updates: mpsc::Sender<ListWatchEvent>) -> Finished {
@@ -101,9 +133,15 @@ impl<R: Runtime> PodManager<R> {
         let pods = ListWatch::new(syncer.client.clone(), ResourceScope::all(PODS), options);
         let (sender, mut updates) = mpsc::channel(UPDATE_QUEUE);
         self.tasks.spawn(read_pods(pods, sender));
-        let mut events = syncer.runtime.container_events().await.ok();
+        let (changed, mut events) = mpsc::channel(UPDATE_QUEUE);
+        let connected = Arc::new(AtomicBool::new(false));
+        self.tasks.spawn(read_events(
+            syncer.runtime.clone(),
+            changed,
+            connected.clone(),
+        ));
         loop {
-            let relist = if events.is_some() {
+            let relist = if connected.load(Ordering::Relaxed) {
                 RELIST_WITH_EVENTS
             } else {
                 RELIST_WITHOUT_EVENTS
@@ -117,19 +155,11 @@ impl<R: Runtime> PodManager<R> {
                     }
                     None => return,
                 },
-                event = next_event(&mut events) => match event {
-                    Some(Ok(event)) => {
-                        let uid = event
-                            .pod_sandbox_status
-                            .as_ref()
-                            .and_then(|s| s.metadata.as_ref())
-                            .map(|m| m.uid.as_str());
-                        if let Some(handle) = uid.and_then(|uid| self.workers.get(uid)) {
-                            handle.poke.notify_one();
-                        }
+                Some(uid) = events.recv() => {
+                    if let Some(handle) = self.workers.get(&uid) {
+                        handle.poke.notify_one();
                     }
-                    Some(Err(_)) | None => events = None,
-                },
+                }
                 Some(finished) = self.tasks.join_next() => match finished {
                     Ok(Finished::Worker(uid)) => {
                         self.workers.remove(&uid);
@@ -141,9 +171,6 @@ impl<R: Runtime> PodManager<R> {
                     Ok(Finished::Reader) | Err(_) => {}
                 },
                 () = tokio::time::sleep(relist) => {
-                    if events.is_none() {
-                        events = syncer.runtime.container_events().await.ok();
-                    }
                     self.compare_with_runtime().await;
                 }
             }
@@ -301,15 +328,6 @@ impl<R: Runtime> PodManager<R> {
                 });
             }
         }
-    }
-}
-
-async fn next_event(
-    events: &mut Option<ContainerEvents>,
-) -> Option<crate::cri::Result<crate::cri::v1::ContainerEventResponse>> {
-    match events {
-        Some(stream) => poll_fn(|cx| stream.as_mut().poll_next(cx)).await,
-        None => std::future::pending().await,
     }
 }
 

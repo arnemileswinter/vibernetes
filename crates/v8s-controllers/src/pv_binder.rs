@@ -43,7 +43,6 @@ use crate::pod_claims::pods_using_claim;
 const RESYNC: Duration = Duration::from_secs(15);
 
 const DEFAULT_CLASS: &str = "storageclass.kubernetes.io/is-default-class";
-const BETA_DEFAULT_CLASS: &str = "storageclass.beta.kubernetes.io/is-default-class";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -292,10 +291,8 @@ impl PvBinder {
             .list()
             .into_iter()
             .filter(|class| {
-                v8s_api::meta::annotations(&class.bytes).is_ok_and(|annotations| {
-                    annotations.get(DEFAULT_CLASS) == Some("true")
-                        || annotations.get(BETA_DEFAULT_CLASS) == Some("true")
-                })
+                v8s_api::meta::annotations(&class.bytes)
+                    .is_ok_and(|annotations| annotations.get(DEFAULT_CLASS) == Some("true"))
             })
             .min_by(|a, b| {
                 b.meta

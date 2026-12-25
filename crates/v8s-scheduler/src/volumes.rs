@@ -16,7 +16,6 @@ use crate::view;
 pub const ANN_BIND_COMPLETED: &str = "pv.kubernetes.io/bind-completed";
 pub const ANN_BOUND_BY_CONTROLLER: &str = "pv.kubernetes.io/bound-by-controller";
 pub const ANN_SELECTED_NODE: &str = "volume.kubernetes.io/selected-node";
-const ANN_BETA_STORAGE_CLASS: &str = "volume.beta.kubernetes.io/storage-class";
 const STORAGE: &str = "storage";
 
 /// A set of access modes.
@@ -69,10 +68,7 @@ impl Claim {
         let spec = claim.spec;
         Ok(Self {
             meta: Arc::clone(&object.meta),
-            class: class(
-                &annotations,
-                spec.storage_class_name.as_deref().unwrap_or(""),
-            ),
+            class: spec.storage_class_name.unwrap_or_default().into(),
             volume_name: spec.volume_name.into(),
             bind_completed: annotations.contains_key(ANN_BIND_COMPLETED),
             has_annotations: !annotations.is_empty(),
@@ -147,7 +143,7 @@ impl Volume {
         let spec = volume.spec;
         Ok(Self {
             meta: Arc::clone(&object.meta),
-            class: class(&annotations, &spec.storage_class_name),
+            class: spec.storage_class_name.into(),
             capacity: spec.capacity.get(STORAGE).cloned().unwrap_or_default(),
             access_modes: AccessModes::new(&spec.access_modes),
             block: spec.volume_mode.as_deref() == Some("Block"),
@@ -288,13 +284,6 @@ pub enum Resource {
 
 fn annotations(object: &Object) -> Result<StringMap, ModelError> {
     Ok(meta::annotations(&object.bytes)?)
-}
-
-fn class(annotations: &StringMap, spec: &str) -> Box<str> {
-    annotations
-        .get(ANN_BETA_STORAGE_CLASS)
-        .unwrap_or(spec)
-        .into()
 }
 
 #[must_use]

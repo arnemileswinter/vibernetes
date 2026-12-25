@@ -842,6 +842,10 @@ async fn a_claim_without_a_class_gets_the_newest_default() {
         harness.create(&STORAGE_CLASSES, "", &default).await;
         harness.advance(Duration::from_secs(2)).await;
     }
+    let mut beta = class("beta", "vendor.com/my-volume", "Immediate");
+    beta["metadata"]["annotations"] =
+        json!({"storageclass.beta.kubernetes.io/is-default-class": "true"});
+    harness.create(&STORAGE_CLASSES, "", &beta).await;
     let claim = c("claim", "uid", "1Gi", "", "Pending", None, &[]);
     harness
         .create(

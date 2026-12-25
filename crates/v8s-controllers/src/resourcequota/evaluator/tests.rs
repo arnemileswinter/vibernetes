@@ -868,7 +868,8 @@ fn claim_usage_table() {
     let gold_count = "gold.storageclass.storage.k8s.io/persistentvolumeclaims";
     let gold_storage = "gold.storageclass.storage.k8s.io/requests.storage";
     let mut annotated = claim(None, "10Gi");
-    annotated["metadata"] = json!({"annotations": {STORAGE_CLASS_ANNOTATION: "gold"}});
+    annotated["metadata"] =
+        json!({"annotations": {"volume.beta.kubernetes.io/storage-class": "gold"}});
     let mut expanding = claim(Some("gold"), "10Gi");
     expanding["status"] = json!({"allocatedResources": {"storage": "15Gi"}});
     let mut shrinking = claim(None, "10Gi");
@@ -895,13 +896,11 @@ fn claim_usage_table() {
             ],
         ),
         (
-            "class from the beta annotation",
+            "the beta annotation names no class",
             annotated,
             vec![
                 ("requests.storage", "10Gi"),
                 ("persistentvolumeclaims", "1"),
-                (gold_storage, "10Gi"),
-                (gold_count, "1"),
                 ("count/persistentvolumeclaims", "1"),
             ],
         ),

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use v8s_api::ident::GroupResource;
+use v8s_api::meta::StringMap;
 use v8s_api::meta::validation::is_qualified_name;
-use v8s_api::meta::{StringMap, annotations};
 use v8s_api::quantity::{Format, Quantity};
 use v8s_api::selector::Operator;
 use v8s_api::selector::labels::Requirement;
@@ -43,7 +43,6 @@ const EXTENDED_RESOURCE_CLAIM_ANNOTATION: &str = "resource.kubernetes.io/extende
 /// The most devices one request can be allocated, charged for a request that asks for all.
 const ALLOCATION_RESULTS_MAX_SIZE: i64 = 32;
 const STORAGE_CLASS_SUFFIX: &str = ".storageclass.storage.k8s.io/";
-const STORAGE_CLASS_ANNOTATION: &str = "volume.beta.kubernetes.io/storage-class";
 
 const SCOPE_TERMINATING: &str = "Terminating";
 const SCOPE_NOT_TERMINATING: &str = "NotTerminating";
@@ -629,10 +628,7 @@ impl Evaluator {
         match self.kind {
             Kind::Pods => Ok(pod_usage(&decode(object)?, now)),
             Kind::Services => Ok(service_usage(&decode(object)?)),
-            Kind::PersistentVolumeClaims => Ok(claim_usage(
-                &decode(object)?,
-                &annotations(object).map_err(|e| EvaluatorError::Decode(e.to_string()))?,
-            )),
+            Kind::PersistentVolumeClaims => Ok(claim_usage(&decode(object)?)),
             Kind::ResourceClaims => {
                 let claim: serde_json::Value = decode(object)?;
                 let mut devices = device_usage(&claim);
@@ -1697,13 +1693,14 @@ fn rounded_up(quantity: &Quantity) -> Quantity {
     rounded
 }
 
-fn claim_usage(claim: &Claim, annotations: &StringMap) -> ResourceList {
+fn claim_usage(claim: &Claim) -> ResourceList {
     let mut result = ResourceList::new();
     result.insert(PERSISTENT_VOLUME_CLAIMS.to_owned(), one());
     result.insert("count/persistentvolumeclaims".to_owned(), one());
-    let class = annotations
-        .get(STORAGE_CLASS_ANNOTATION)
-        .or(claim.spec.storage_class_name.as_deref())
+    let class = claim
+        .spec
+        .storage_class_name
+        .as_deref()
         .filter(|class| !class.is_empty());
     if let Some(class) = class {
         result.insert(

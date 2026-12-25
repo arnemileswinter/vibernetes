@@ -18,7 +18,6 @@ pub(crate) const MIGRATED_TO: &str = "pv.kubernetes.io/migrated-to";
 pub(crate) const STORAGE_PROVISIONER: &str = "volume.kubernetes.io/storage-provisioner";
 pub(crate) const BETA_STORAGE_PROVISIONER: &str = "volume.beta.kubernetes.io/storage-provisioner";
 pub(crate) const PRE_RESIZE_CAPACITY: &str = "volume.alpha.kubernetes.io/pre-resize-capacity";
-const BETA_STORAGE_CLASS: &str = "volume.beta.kubernetes.io/storage-class";
 const STORAGE: &str = "storage";
 
 fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de> + Default>(
@@ -108,15 +107,12 @@ impl Claim {
     }
 
     pub(crate) fn has_class(&self) -> bool {
-        self.has_annotation(BETA_STORAGE_CLASS) || self.spec.storage_class_name.is_some()
+        self.spec.storage_class_name.is_some()
     }
 
     /// The requested class; empty when none is.
     pub(crate) fn class(&self) -> &str {
-        self.annotations
-            .get(BETA_STORAGE_CLASS)
-            .or(self.spec.storage_class_name.as_ref())
-            .map_or("", String::as_str)
+        self.spec.storage_class_name.as_deref().unwrap_or_default()
     }
 
     fn volume_mode(&self) -> &str {
@@ -223,9 +219,7 @@ impl Volume {
     }
 
     pub(crate) fn class(&self) -> &str {
-        self.annotations
-            .get(BETA_STORAGE_CLASS)
-            .map_or(&self.spec.storage_class_name, |class| class)
+        &self.spec.storage_class_name
     }
 
     fn volume_mode(&self) -> &str {

@@ -848,7 +848,7 @@ spec:
         for (kind, source) in [
             ("awsElasticBlockStore", "{volumeID: v}"),
             ("azureDisk", "{diskName: d, diskURI: u}"),
-            ("azureFile", "{secretName: s, shareName: n}"),
+            ("azureFile", "{secretName: s, shareName: share}"),
             ("cephfs", "{monitors: [m], secretRef: {name: s}}"),
             ("cinder", "{volumeID: v, secretRef: {name: s}}"),
             ("flexVolume", "{driver: d, secretRef: {name: s}}"),

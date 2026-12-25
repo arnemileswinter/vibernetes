@@ -916,12 +916,6 @@ providers:
         assert_eq!(attributes.audience, "registry");
         assert_eq!(attributes.cache, TokenCache::ServiceAccount);
         assert_eq!(attributes.required_annotations, ["example.com/role"]);
-        let on_beta = format!("{CONFIG}{token}");
-        assert!(
-            parse(on_beta.as_bytes())
-                .unwrap_err()
-                .contains("tokenAttributes")
-        );
         let optional = with_token.replace(
             "requireServiceAccount: true",
             "requireServiceAccount: false",

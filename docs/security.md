@@ -56,6 +56,24 @@ What CoreDNS reads (`system:coredns` and its binding) is part of the default pol
 
 All of these roles are objects of the default policy: visible with `kubectl get clusterroles,roles -A`, restored at each start unless annotated `rbac.authorization.kubernetes.io/autoupdate: "false"`.
 
+## Node certificates
+
+A node's name is bound to its client certificate. A machine that joins with a
+bootstrap token gets the certificate of `system:node:<name>` only while no Node
+of that name exists; from then on only the holder of that certificate renews
+it. A second machine that asks for the name of a registered node is denied
+(`NodeExists`) until an administrator deletes the Node.
+
+A node's serving certificate (`kubernetes.io/kubelet-serving`) is approved
+without an administrator when the node itself asks, for its own name and for
+the addresses on its Node object. Those addresses are the node's own report:
+nothing checks that the node is reachable at them. What is checked is that
+none of them is the name or an address of another Node or of the API server. A
+compromised node can therefore obtain a certificate for an address no other
+node has reported, and for no other node's name. Every address family the node
+reports is covered. Requests for this signer from anyone else wait for
+`kubectl certificate approve`.
+
 ## Rotation
 
 Every key, certificate and sealed value names its algorithm and key, and verification accepts sets (see [architecture.md § Cryptography](architecture.md#cryptography)).

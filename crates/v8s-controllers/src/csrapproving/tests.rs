@@ -623,3 +623,48 @@ async fn a_node_gets_the_network_identity_of_its_own_name_only() {
     assert!(asked.lock().unwrap().is_empty());
     h.stop().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_node_with_two_addresses_gets_both_into_its_serving_certificate() {
+    let h = start();
+    let asked = grant(&h, &[]);
+    let addresses = [
+        ("InternalIP", "10.0.0.1"),
+        ("InternalIP", "fd00::1"),
+        ("Hostname", "n1"),
+    ];
+    h.create(
+        &crate::framework::resource::NODES,
+        "",
+        &node("n1", &addresses),
+    )
+    .await;
+    let cases = [
+        ("both", &["10.0.0.1", "fd00::1"][..], true),
+        ("second-only", &["fd00::1"][..], true),
+        (
+            "and-a-third",
+            &["10.0.0.1", "fd00::1", "fd00::2"][..],
+            false,
+        ),
+    ];
+    for (name, ips, _) in &cases {
+        let request = serving_request("n1", &["n1"], ips);
+        let request = csr(
+            name,
+            KUBELET_SERVING,
+            "system:node:n1",
+            NODES,
+            &request,
+            SERVING_USAGES,
+        );
+        h.create(&CERTIFICATE_SIGNING_REQUESTS, "", &request).await;
+    }
+    h.settle().await;
+    for (name, _, approved) in &cases {
+        let message = approval(&h, name).await;
+        assert_eq!(message.is_some(), *approved, "{name}: {message:?}");
+    }
+    assert!(asked.lock().unwrap().is_empty());
+    h.stop().await;
+}

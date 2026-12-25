@@ -224,10 +224,12 @@ async fn own_node(
         None => node::host_name()?,
     };
     let node_ips = vec![options.node_ip.unwrap_or(options.advertised())];
-    let state_dir = options.data_dir.join("agent");
-    std::fs::create_dir_all(&state_dir)?;
+    // What containerd and the host read lies where an agent's does: under the data directory.
+    let state_dir = options.data_dir.clone();
+    let identity_dir = state_dir.join("agent");
+    std::fs::create_dir_all(&identity_dir)?;
     let serving = pki.issue_node_serving(&node_name, &node_ips, now)?;
-    let file = state_dir.join("kubelet-serving.pem");
+    let file = identity_dir.join("kubelet-serving.pem");
     let pem = format!("{}{}", serving.certificate_pem(), serving.private_key_pem());
     write_private(&file, pem.as_bytes())?;
     let client = Arc::new(InProcess::node(registry, &node_name));

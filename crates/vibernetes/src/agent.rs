@@ -12,7 +12,7 @@ use v8s_crypto::cert::{CaPin, TrustBundle};
 use v8s_node::network::Cidr;
 
 use crate::flags::{self, FlagError};
-use crate::{Error, node};
+use crate::{Error, cluster_dns, node};
 
 const USAGE: &str = "\
 usage: vibernetes agent [flags]

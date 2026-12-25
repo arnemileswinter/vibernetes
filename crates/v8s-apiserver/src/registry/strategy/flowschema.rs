@@ -346,6 +346,10 @@ fn resource_rule(groups: &[&str], resources: &[&str], verbs: &[&str], cluster: b
 }
 
 /// Subjects that may do everything, through resources and non-resource URLs alike.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the JSON built here borrows it"
+)]
 fn everything(subjects: Vec<Value>) -> Value {
     json!({
         "subjects": subjects,
@@ -354,6 +358,10 @@ fn everything(subjects: Vec<Value>) -> Value {
     })
 }
 
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the JSON built here borrows it"
+)]
 fn schema_spec(level: &str, precedence: i64, distinguisher: &str, rule: Value) -> Value {
     let mut spec = json!({
         "priorityLevelConfiguration": {"name": level},
@@ -591,6 +599,10 @@ mod tests {
         schema("system-foo", 50, rule)
     }
 
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "the JSON built here borrows it"
+    )]
     fn with_subject(subject: Value) -> Value {
         with_rule(json!({
             "subjects": [subject],
@@ -598,6 +610,10 @@ mod tests {
         }))
     }
 
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "the JSON built here borrows it"
+    )]
     fn with_resource_rule(rule: Value) -> Value {
         with_rule(json!({"subjects": users(&["noxu"]), "resourceRules": [rule]}))
     }

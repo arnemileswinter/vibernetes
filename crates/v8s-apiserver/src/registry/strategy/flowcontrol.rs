@@ -15,6 +15,10 @@ pub(super) const EXEMPT: &str = "exempt";
 pub(super) const CATCH_ALL: &str = "catch-all";
 
 /// A bootstrap object of this group: named, and marked as kept up to date by the server.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the JSON built here borrows it"
+)]
 pub(super) fn bootstrap_object(kind: &str, name: &str, spec: Value) -> Value {
     json!({
         "apiVersion": format!("{GROUP}/v1"),

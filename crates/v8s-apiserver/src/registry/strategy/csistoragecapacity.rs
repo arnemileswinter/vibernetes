@@ -45,7 +45,11 @@ impl Strategy for CsiStorageCapacity {
     fn validate_update(&self, _ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
         let mut errors = validate(object, !validate(old, false).is_empty());
         for key in ["nodeTopology", "storageClassName"] {
-            errors.append(immutable(field(object, key), field(old, key), &Path::new(key)));
+            errors.append(immutable(
+                field(object, key),
+                field(old, key),
+                &Path::new(key),
+            ));
         }
         errors
     }

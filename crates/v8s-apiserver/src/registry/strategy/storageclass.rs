@@ -102,8 +102,17 @@ impl Strategy for StorageClass {
 
     fn validate_update(&self, _ctx: &Context<'_>, object: &Value, old: &Value) -> ErrorList {
         let mut errors = validate(object);
-        for key in ["provisioner", "parameters", "reclaimPolicy", "volumeBindingMode"] {
-            errors.append(immutable(field(object, key), field(old, key), &Path::new(key)));
+        for key in [
+            "provisioner",
+            "parameters",
+            "reclaimPolicy",
+            "volumeBindingMode",
+        ] {
+            errors.append(immutable(
+                field(object, key),
+                field(old, key),
+                &Path::new(key),
+            ));
         }
         errors
     }

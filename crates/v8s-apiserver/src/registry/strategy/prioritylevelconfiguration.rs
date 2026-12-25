@@ -388,10 +388,18 @@ mod tests {
 
     const QUEUING: &str = "spec.limited.limitResponse.queuing";
 
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "the JSON built here borrows it"
+    )]
     fn level(name: &str, spec: Value) -> Value {
         json!({"metadata": {"name": name}, "spec": spec})
     }
 
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "the JSON built here borrows it"
+    )]
     fn limited(response: Value) -> Value {
         level(
             "system-foo",

@@ -201,11 +201,7 @@ impl Strategy for CsiNode {
         for before in list(spec(old), "drivers") {
             for after in list(spec(object), "drivers") {
                 if string(before, "name") == string(after, "name") {
-                    errors.append(immutable(
-                        Some(&fixed(after)),
-                        Some(&fixed(before)),
-                        &path,
-                    ));
+                    errors.append(immutable(Some(&fixed(after)), Some(&fixed(before)), &path));
                 }
             }
         }
@@ -226,7 +222,10 @@ mod tests {
     }
 
     fn texts(spec: &Value) -> Vec<String> {
-        validate_spec(spec).iter().map(ToString::to_string).collect()
+        validate_spec(spec)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
     }
 
     #[test]
@@ -246,8 +245,10 @@ mod tests {
         negative["allocatable"]["count"] = (-1).into();
         assert_eq!(
             texts(&node(json!([negative]))),
-            ["spec.drivers[0].allocatable.count: Invalid value: -1: must be greater than or \
-              equal to 0"]
+            [
+                "spec.drivers[0].allocatable.count: Invalid value: -1: must be greater than or \
+              equal to 0"
+            ]
         );
         let mut nameless = driver.clone();
         nameless["nodeID"] = "".into();
@@ -279,8 +280,10 @@ mod tests {
         );
         assert_eq!(
             status(json!([{"status": "Fine", "reason": "AllGood"}])),
-            ["status.storageHealth[0].healthConditions[0].status: Unsupported value: \"Fine\": \
-              supported values: \"Degraded\", \"Healthy\", \"Unknown\", \"Unreachable\""]
+            [
+                "status.storageHealth[0].healthConditions[0].status: Unsupported value: \"Fine\": \
+              supported values: \"Degraded\", \"Healthy\", \"Unknown\", \"Unreachable\""
+            ]
         );
         assert_eq!(
             status(json!([{"status": "Healthy"}])),

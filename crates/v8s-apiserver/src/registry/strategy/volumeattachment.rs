@@ -55,7 +55,10 @@ fn validate(object: &Value) -> ErrorList {
         };
         let at = status_path.child(key);
         if string(error, "message").len() > MAX_ERROR_MESSAGE_SIZE {
-            errors.push(Error::too_long(&at.child("message"), MAX_ERROR_MESSAGE_SIZE));
+            errors.push(Error::too_long(
+                &at.child("message"),
+                MAX_ERROR_MESSAGE_SIZE,
+            ));
         }
         if let Some(code) = int(error, "errorCode")
             && code < 0
@@ -127,8 +130,10 @@ mod tests {
         );
         assert_eq!(
             texts(&attachment(json!({}))),
-            ["spec.source: Required value: must specify exactly one of inlineVolumeSpec and \
-              persistentVolumeName"]
+            [
+                "spec.source: Required value: must specify exactly one of inlineVolumeSpec and \
+              persistentVolumeName"
+            ]
         );
         assert_eq!(
             texts(&attachment(json!({"persistentVolumeName": ""}))).len(),

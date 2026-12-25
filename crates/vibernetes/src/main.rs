@@ -46,7 +46,7 @@ fn main() -> ExitCode {
             println!(
                 "vibernetes {} (commit {}), Kubernetes {}",
                 v8s_apiserver::version::VERSION,
-                v8s_apiserver::version::GIT_COMMIT,
+                v8s_apiserver::version::git_commit(),
                 v8s_apiserver::version::KUBERNETES_VERSION,
             );
             Ok(())

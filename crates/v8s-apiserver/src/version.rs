@@ -1,16 +1,29 @@
 //! The `/version` document.
 
+use std::sync::OnceLock;
+
 use serde::Serialize;
 
 /// The Kubernetes release whose API this server implements.
 pub const KUBERNETES_VERSION: &str = "v1.38.0";
 
-/// The commit the binary was built from, as the build was told in `V8S_COMMIT`; a commit
-/// of a tree with changes ends in `-dirty`.
-pub const GIT_COMMIT: &str = match option_env!("V8S_COMMIT") {
-    Some(commit) => commit,
-    None => "unknown",
-};
+const COMMIT_VARIABLE: &str = "V8S_COMMIT";
+
+/// The commit the binary was built from, as the build was told in `V8S_COMMIT` or else
+/// as whoever packaged the binary tells the process in the variable of that name; a
+/// commit of a tree with changes ends in `-dirty`.
+pub fn git_commit() -> &'static str {
+    static STAMPED: OnceLock<String> = OnceLock::new();
+    match option_env!("V8S_COMMIT") {
+        Some(commit) => commit,
+        None => STAMPED.get_or_init(|| {
+            let stamped = std::env::var(COMMIT_VARIABLE).ok();
+            stamped
+                .filter(|commit| !commit.is_empty())
+                .unwrap_or_else(|| "unknown".to_owned())
+        }),
+    }
+}
 
 /// The release of this distribution.
 pub const VERSION: &str = match option_env!("V8S_VERSION") {
@@ -38,6 +51,7 @@ struct Info {
 
 /// The JSON body served at `/version`, indented as upstream writes it.
 pub fn document() -> String {
+    let git_commit = git_commit();
     let info = Info {
         major: "1",
         minor: "38",
@@ -46,8 +60,8 @@ pub fn document() -> String {
         min_compatibility_major: "1",
         min_compatibility_minor: "37",
         git_version: KUBERNETES_VERSION,
-        git_commit: GIT_COMMIT,
-        git_tree_state: if GIT_COMMIT.ends_with("-dirty") {
+        git_commit,
+        git_tree_state: if git_commit.ends_with("-dirty") {
             "dirty"
         } else {
             "clean"
@@ -96,6 +110,6 @@ mod tests {
             ]
         );
         assert!(doc.contains("  \"gitVersion\": \"v1.38.0\",\n"));
-        assert!(doc.contains(&format!("  \"gitCommit\": \"{}\",\n", super::GIT_COMMIT)));
+        assert!(doc.contains(&format!("  \"gitCommit\": \"{}\",\n", super::git_commit())));
     }
 }

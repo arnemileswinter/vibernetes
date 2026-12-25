@@ -102,8 +102,19 @@ async fn frame<S: AsyncRead + Unpin>(stream: &mut S, max: usize) -> io::Result<V
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut body = vec![0; len];
-    stream.read_exact(&mut body).await?;
+    stream.read_exact(&mut body).await.map_err(cut_off)?;
     Ok(body)
+}
+
+/// A connection that ended where its end is no answer.
+fn cut_off(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof => io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "the connection was closed before the exchange was over",
+        ),
+        _ => error,
+    }
 }
 
 async fn send<S: AsyncWrite + Unpin>(stream: &mut S, body: &[u8]) -> io::Result<()> {
@@ -117,7 +128,8 @@ async fn send<S: AsyncWrite + Unpin>(stream: &mut S, body: &[u8]) -> io::Result<
 /// `trust` for one of the keys pinned in `members`, to let this one in.
 /// Presents no certificate: `request` is all the server learns, and it is
 /// sent only once the server proved to be one of those members. What it
-/// answers is returned.
+/// answers is returned; a server that does not let this one in says nothing
+/// and closes, which is `UnexpectedEof` and no other failure is.
 pub async fn enroll(
     address: &str,
     trust: &TrustBundle,
@@ -126,7 +138,7 @@ pub async fn enroll(
 ) -> io::Result<Vec<u8>> {
     let config = client_config(trust, None).map_err(io::Error::other)?;
     let connector = TlsConnector::from(Arc::new(config));
-    let exchange = async {
+    let asking = async {
         let tcp = TcpStream::connect(address).await?;
         let mut stream = connector.connect(server_name(address)?, tcp).await?;
         let server = peer(stream.get_ref().1.peer_certificates())?;
@@ -136,6 +148,10 @@ pub async fn enroll(
             ));
         }
         send(&mut stream, request).await?;
+        Ok::<_, io::Error>(stream)
+    };
+    let exchange = async {
+        let mut stream = asking.await.map_err(cut_off)?;
         frame(&mut stream, ENROLL_REPLY).await
     };
     tokio::time::timeout(ENROLLMENT, exchange)
@@ -146,12 +162,13 @@ pub async fn enroll(
 /// Asks the server at `address` to let this one in, where both hold `secret` and know
 /// nothing else of each other. Each proves it over this one connection, and neither
 /// shows it: somebody else at that address, or between the two, learns nothing to use,
-/// and an answer of theirs is refused. The secret is random and of full length.
+/// and an answer of theirs is refused. The secret is random and of full length. Being
+/// turned away is told as by [`enroll`].
 pub async fn enroll_sharing(address: &str, secret: &[u8], request: &[u8]) -> io::Result<Vec<u8>> {
     let config =
         insecure_client_config_without_server_verification(None).map_err(io::Error::other)?;
     let connector = TlsConnector::from(Arc::new(config));
-    let exchange = async {
+    let asking = async {
         let tcp = TcpStream::connect(address).await?;
         let mut stream = connector.connect(server_name(address)?, tcp).await?;
         let binding: Binding = stream
@@ -163,6 +180,10 @@ pub async fn enroll_sharing(address: &str, secret: &[u8], request: &[u8]) -> io:
         question.extend_from_slice(&tag(secret, &[ASKS, &binding, request]));
         question.extend_from_slice(request);
         send(&mut stream, &question).await?;
+        Ok::<_, io::Error>((stream, binding))
+    };
+    let exchange = async {
+        let (mut stream, binding) = asking.await.map_err(cut_off)?;
         let mut reply = frame(&mut stream, ENROLL_REPLY).await?;
         if reply.len() < 48 {
             return Err(refused("malformed answer"));

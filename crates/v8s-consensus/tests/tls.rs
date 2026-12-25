@@ -413,7 +413,20 @@ async fn servers_that_share_a_secret_need_nothing_else_and_never_show_it() {
         v8s_consensus::tls::enroll_sharing(address, secret, b"let me in").await
     };
     assert_eq!(ask(&address, secret).await.unwrap(), b"welcome");
-    assert!(ask(&address, b"another secret").await.is_err());
+    let turned_away = ask(&address, b"another secret").await.unwrap_err();
+    assert_eq!(turned_away.kind(), std::io::ErrorKind::UnexpectedEof);
+
+    // One that closes before it was asked has not turned anybody away.
+    let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let at = busy.local_addr().unwrap().to_string();
+    let closing = async { drop(busy.accept().await.unwrap()) };
+    let (unasked, ()) = tokio::join!(ask(&at, secret), closing);
+    let unasked = unasked.unwrap_err();
+    assert_ne!(
+        unasked.kind(),
+        std::io::ErrorKind::UnexpectedEof,
+        "{unasked}"
+    );
 
     // Somebody who answers in the member's place cannot make the answer up, nor get one
     // by passing the question on: what is proven holds for one connection.

@@ -170,8 +170,11 @@ struct Shared<C: Channel> {
     /// Where the members are, to ask them about a server unknown here.
     addresses: Mutex<Vec<String>>,
     admitted: Mutex<BTreeMap<NodeId, tokio::time::Instant>>,
-    idle: Mutex<BTreeMap<String, Vec<(tokio::time::Instant, C::Stream)>>>,
+    idle: Mutex<Idle<C::Stream>>,
 }
+
+/// The connections kept for the next call, by address, with when each was put back.
+type Idle<S> = BTreeMap<String, Vec<(tokio::time::Instant, S)>>;
 
 type Links = Arc<Mutex<BTreeMap<NodeId, Link>>>;
 

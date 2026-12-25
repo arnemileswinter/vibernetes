@@ -91,10 +91,7 @@ type Frontend = (IpAddr, Protocol, u16);
 
 /// Which service answers for each external or load balancer address and port. Of two
 /// services that ask for the same one, the older wins, then the one that sorts first.
-fn owners<'a>(
-    family: Family,
-    state: &'a State,
-) -> (BTreeMap<Frontend, &'a ServiceName>, BTreeSet<Rejected>) {
+fn owners(family: Family, state: &State) -> (BTreeMap<Frontend, &ServiceName>, BTreeSet<Rejected>) {
     let mut order: Vec<(&ServiceName, &Service)> = state.services.iter().collect();
     order.sort_by_key(|(name, service)| (service.created, *name));
     let mut owners: BTreeMap<Frontend, &ServiceName> = BTreeMap::new();

@@ -18,6 +18,8 @@ mod endpoints;
 mod endpointslice;
 mod event;
 mod features;
+#[cfg(test)]
+mod fixture;
 mod horizontalpodautoscaler;
 mod ingress;
 mod ingressclass;

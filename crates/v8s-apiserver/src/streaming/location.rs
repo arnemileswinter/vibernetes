@@ -326,9 +326,11 @@ pub(super) async fn node_proxy(objects: &dyn Objects, id: &str) -> Result<Backen
     if port.is_empty() || port.parse() == Ok(kubelet.port) {
         return Ok(kubelet);
     }
+    // Nothing vouches for what answers on another port, so the address that was checked
+    // is the one dialled: a second lookup of the name could give a different one.
     Ok(Backend {
         security: security(scheme),
-        host: kubelet.host,
+        host: addresses[0].to_string(),
         port: port.parse().map_err(|_| invalid())?,
     })
 }

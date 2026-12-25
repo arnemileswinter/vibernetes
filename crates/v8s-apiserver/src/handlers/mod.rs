@@ -680,6 +680,9 @@ impl Handler for Api {
             Ok(user) => user,
             Err(reason) => {
                 tracing::info!(%reason, peer = %connection.remote_addr, "authentication failed");
+                let nobody = UserInfo::default();
+                let code = StatusCode::UNAUTHORIZED;
+                self.record(&parts, &info, &nobody, &connection, received, code);
                 return error(&Status::unauthorized("Unauthorized"));
             }
         };

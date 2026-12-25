@@ -194,7 +194,7 @@ The node agent speaks CRI (`runtime.v1`, bindings generated from the vendored pr
 
 Container state comes from CRI container events with a slow periodic relist as the safety net; neither alone is trusted.
 
-The kubelet API serves logs, exec, attach and port-forward over WebSocket (`v5.channel.k8s.io`) with client-certificate authentication and delegates authorization to the API server. Towards the runtime's streaming server the agent is an SPDY/3.1 client; that client is the only SPDY code in the tree.
+The kubelet API serves logs, exec, attach and port-forward over WebSocket (`v5.channel.k8s.io`) with client-certificate authentication, on request also with bearer tokens (`--kubelet-token-auth`), and delegates authorization to the API server. Towards the runtime's streaming server the agent is an SPDY/3.1 client; that client is the only SPDY code in the tree.
 
 ## Pod network
 

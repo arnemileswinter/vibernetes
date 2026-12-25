@@ -73,6 +73,8 @@ pub struct Options {
     pub max_parallel_image_pulls: Option<u32>,
     /// Whether the kubelet API serves the files of `/var/log`.
     pub enable_system_log_handler: bool,
+    /// Whether the kubelet API takes bearer tokens besides client certificates.
+    pub kubelet_token_auth: bool,
     /// The resolver configuration pods inherit; without it the node looks for one
     /// that names resolvers pods can reach.
     pub resolv_conf: Option<PathBuf>,
@@ -266,6 +268,7 @@ async fn serve_kubelet_api<H, R>(
     api: Arc<KubeletApi<H, R>>,
     serving: Option<Pin<Box<dyn Future<Output = KubeletServing> + Send>>>,
     address: SocketAddr,
+    token_auth: bool,
 ) -> Result<(), Error>
 where
     H: v8s_node::kubelet_api::PodHost,
@@ -284,7 +287,7 @@ where
     issued.await;
     let tls = loop {
         let client_trust = authorities.borrow_and_update().clone();
-        match Tls::new(certificate.clone(), key.clone(), &client_trust) {
+        match Tls::new(certificate.clone(), key.clone(), &client_trust, !token_auth) {
             Ok(tls) => break tls,
             Err(error) => {
                 warn!(%error, "the node's API cannot start yet");
@@ -455,6 +458,7 @@ pub async fn run(
     config.check_reserved(&machine)?;
     let mut settings = Settings::new(&config);
     settings.flags = crate::flags::given();
+    settings.token_auth = options.kubelet_token_auth;
     // The IPv6 wildcard: the listener takes connections of both families.
     let kubelet_address = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), settings.port);
     let agent = Agent::new(
@@ -491,7 +495,12 @@ pub async fn run(
                 proxy?;
                 Err(Error::from("the service proxy ended"))
             }
-            served = serve_kubelet_api(kubelet_api, options.kubelet_serving, kubelet_address) => {
+            served = serve_kubelet_api(
+                kubelet_api,
+                options.kubelet_serving,
+                kubelet_address,
+                options.kubelet_token_auth,
+            ) => {
                 served?;
                 Err(Error::from("the kubelet API listener ended"))
             }

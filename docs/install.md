@@ -120,7 +120,7 @@ ports and the TCP ports in `podHostPorts`, nothing else.
 | --- | --- | --- | --- | --- |
 | 6443 | TCP, TLS 1.3 | servers, `--bind-address` (default `::`, all addresses of both IP families) | kubectl, agents, pods, extension API servers | `--secure-port` |
 | 6444 | TCP, TLS 1.3 | servers started with `--cluster-init` or `--join`, `--bind-address` | the other servers | `--cluster-port` |
-| 10250 | TCP, TLS 1.3, client certificate | every node, all addresses of both IP families | servers (logs, exec, port-forward, metrics every 15 s), metric scrapers on hosts, in pods only with `--allow-pods-to-kubelet` | none |
+| 10250 | TCP, TLS 1.3, client certificate (or token with `--kubelet-token-auth`) | every node, all addresses of both IP families | servers (logs, exec, port-forward, metrics every 15 s), metric scrapers on hosts, in pods only with `--allow-pods-to-kubelet` | none |
 | 51820 | UDP, WireGuard | every node | every other node | `agent --wireguard-port`; none on a server |
 | 30000-32767 | TCP, UDP | every node | clients of NodePort and LoadBalancer Services | `server --service-node-port-range` |
 | health-check node ports | TCP, plain HTTP | every node, all addresses | external load balancers | none |
@@ -197,6 +197,7 @@ kubeconfig for another address or another user.
 | `--service-cluster-ip-range` | `10.43.0.0/16` | Service addresses; the first is the `kubernetes` Service. One range or two, see [IPv4 and IPv6](#ipv4-and-ipv6) |
 | `--cluster-cidr` | `10.42.0.0/16` | Pod addresses, likewise |
 | `--allow-pods-to-kubelet` | off | pods of this node reach port 10250 of every node; see [security](security.md#what-pods-reach-on-nodes) |
+| `--kubelet-token-auth` | off | port 10250 of this node also takes bearer tokens; see [security](security.md#what-pods-reach-on-nodes) |
 | `--cluster-domain` | `cluster.local` | DNS domain |
 | `--token-file` | none | see [Adding an agent](#adding-an-agent) |
 | `--service-node-port-range` | `30000-32767` | ports of NodePort Services, `<first>-<last>` |

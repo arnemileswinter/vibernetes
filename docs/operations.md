@@ -354,7 +354,8 @@ kubectl top nodes
   that authority ends, 0 once it has; a server sets them at start and every
   hour. Alert well before 0: the authorities are not renewed for you, see
   [Certificates](#certificates).
-- Node (port 10250, client certificate, authorized as `nodes/metrics`,
+- Node (port 10250, client certificate, or bearer token with
+  `--kubelet-token-auth`, authorized as `nodes/metrics`,
   `nodes/stats`, `nodes/healthz`): `/healthz`, `/metrics`, `/metrics/resource`,
   `/metrics/cadvisor`, `/metrics/probes`, `/stats/summary`.
 - `metrics.k8s.io/v1beta1` is served by the API server; no metrics-server is

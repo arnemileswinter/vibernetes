@@ -31,6 +31,7 @@ use super::auth::{Authorizer, Decision, User, subresources, verb};
 use super::exec::{self, Streams};
 use super::splice::splice;
 use super::tls::{Tls, peer};
+use super::token::{self, Authenticator};
 use super::upstream::{self, Answer};
 use super::websocket::has_token;
 use super::{
@@ -51,7 +52,7 @@ const MAX_HANDSHAKES_PER_ADDRESS: usize = 8;
 #[derive(Default, Clone)]
 struct Handshakes(Arc<Mutex<HashMap<IpAddr, usize>>>);
 
-struct Handshake {
+pub(crate) struct Handshake {
     address: IpAddr,
     open: Handshakes,
 }
@@ -83,6 +84,15 @@ impl Drop for Handshake {
         }
     }
 }
+
+/// The other end of a connection.
+pub(crate) enum Peer {
+    Known(Arc<User>),
+    /// Showed no certificate, so each request has to carry a token. The connection counts
+    /// as one of its address's handshakes until the first token that is good.
+    Unproven(Mutex<Option<Handshake>>),
+}
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The kinds of task a panic is counted under; which connection or route it was goes
 /// to the log.
@@ -112,6 +122,9 @@ pub struct Settings {
     pub checkpoints_dir: PathBuf,
     /// The directory `/logs/` serves; `None` refuses the endpoint.
     pub system_logs: Option<PathBuf>,
+    /// Whether a caller without a client certificate may present a bearer token, which
+    /// the API server is asked about.
+    pub token_auth: bool,
     /// The flags the process was started with, for `/flagz`.
     pub flags: BTreeMap<String, String>,
     pub started: SystemTime,
@@ -132,6 +145,7 @@ impl Settings {
             system_logs: config
                 .enable_system_log_handler
                 .then(|| PathBuf::from("/var/log")),
+            token_auth: false,
             flags: BTreeMap::new(),
             started: SystemTime::now(),
         }
@@ -505,6 +519,7 @@ fn pod_list(pods: &[Bytes]) -> Response<Body> {
 pub struct KubeletApi<H, R> {
     host: Arc<H>,
     runtime: Arc<R>,
+    authenticator: Option<Authenticator>,
     authorizer: Authorizer,
     settings: Settings,
     metrics: OnceLock<Arc<Endpoints>>,
@@ -512,7 +527,7 @@ pub struct KubeletApi<H, R> {
 
 impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
     /// `client` is the node's own connection to the API server, which decides who may
-    /// call.
+    /// call and, where tokens are taken, whose they are.
     pub fn new(
         host: Arc<H>,
         runtime: Arc<R>,
@@ -522,6 +537,9 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         Arc::new(Self {
             host,
             runtime,
+            authenticator: settings
+                .token_auth
+                .then(|| Authenticator::new(client.clone())),
             authorizer: Authorizer::new(client, &settings.node_name),
             settings,
             metrics: OnceLock::new(),
@@ -574,34 +592,42 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
             connection_task(permit, remote, async move {
                 let _ = stream.set_nodelay(true);
                 let accepted = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
-                drop(handshake);
                 let Ok(Ok(stream)) = accepted else {
                     return;
                 };
-                // The handshake required a certificate; one without a name is nobody.
-                let Some(user) = peer(stream.get_ref().1.peer_certificates()) else {
-                    tracing::info!(%remote, "kubelet API: client certificate names no user");
-                    return;
+                let certificates = stream.get_ref().1.peer_certificates();
+                let peer = match peer(certificates) {
+                    Some(user) => {
+                        drop(handshake);
+                        Peer::Known(Arc::new(user))
+                    }
+                    None if certificates.is_none() && api.authenticator.is_some() => {
+                        Peer::Unproven(Mutex::new(Some(handshake)))
+                    }
+                    None => {
+                        tracing::info!(%remote, "kubelet API: no certificate that names a user");
+                        return;
+                    }
                 };
-                api.connection(stream, user).await;
+                api.connection(stream, peer).await;
             });
         }
     }
 
-    /// Serves HTTP/1.1 on a connection whose peer is `user`.
-    pub(crate) async fn connection<IO>(self: Arc<Self>, io: IO, user: User)
+    /// Serves HTTP/1.1 on a connection with `peer`.
+    pub(crate) async fn connection<IO>(self: Arc<Self>, io: IO, peer: Peer)
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let user = Arc::new(user);
+        let peer = Arc::new(peer);
         let service = service_fn(move |request: Request<Incoming>| {
             let api = self.clone();
-            let user = user.clone();
+            let peer = peer.clone();
             async move {
                 let route = format!("{} {}", request.method(), request.uri().path());
                 // A handler that panics costs this request a 500 and nothing else.
                 let handled =
-                    supervision::isolated(async move { api.handle(&user, request).await });
+                    supervision::isolated(async move { api.handle(&peer, request).await });
                 Ok::<_, Infallible>(match handled.await {
                     Ok(response) => response,
                     Err(error) => {
@@ -624,7 +650,32 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         }
     }
 
-    async fn handle(&self, user: &User, request: Request<Incoming>) -> Response<Body> {
+    /// Who sends the request with these headers, which lose the token they carry.
+    async fn caller(&self, peer: &Peer, headers: &mut HeaderMap) -> Option<Arc<User>> {
+        let handshake = match peer {
+            Peer::Known(user) => return Some(user.clone()),
+            Peer::Unproven(handshake) => handshake,
+        };
+        let authenticator = self.authenticator.as_ref()?;
+        let token = token::take(headers)?;
+        let user = authenticator.user(&token).await?;
+        handshake
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        Some(user)
+    }
+
+    async fn handle(&self, peer: &Peer, mut request: Request<Incoming>) -> Response<Body> {
+        let Some(user) = self.caller(peer, request.headers_mut()).await else {
+            let mut response = text(StatusCode::UNAUTHORIZED, "Unauthorized");
+            // The place of the connection is for those who prove who they are.
+            response
+                .headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
+            return response;
+        };
+        let user = &*user;
         let path = request.uri().path().to_owned();
         let method = request.method().clone();
         match self.authorizer.authorize(user, &method, &path).await {
@@ -837,7 +888,10 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         let config = json!({"kubeletconfig": {
             "port": settings.port,
             "readOnlyPort": 0,
-            "authentication": {"anonymous": {"enabled": false}, "webhook": {"enabled": false}},
+            "authentication": {
+                "anonymous": {"enabled": false},
+                "webhook": {"enabled": settings.token_auth},
+            },
             "authorization": {"mode": "Webhook"},
             "clusterDomain": settings.cluster_domain,
             "clusterDNS": settings.cluster_dns,

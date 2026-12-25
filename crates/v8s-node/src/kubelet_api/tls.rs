@@ -1,5 +1,5 @@
 //! TLS of the kubelet API: the node's serving certificate, read from files and read
-//! again when they change, and the requirement of a client certificate.
+//! again when they change, and the client certificate that is required or asked for.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use thiserror::Error;
 use v8s_crypto::cert::{TrustBundle, inspect};
 use v8s_crypto::key::PrivateKey;
-use v8s_crypto::tls::{certified_key, mutual_server_config};
+use v8s_crypto::tls::{certified_key, mutual_server_config, server_config};
 
 use super::auth::User;
 
@@ -93,20 +93,27 @@ impl ResolvesServerCert for ServingCertificate {
 pub struct Tls {
     config: Arc<RwLock<Arc<ServerConfig>>>,
     serving: Arc<ServingCertificate>,
+    certificate_required: bool,
 }
 
 fn config(
     client_trust: &TrustBundle,
     serving: &Arc<ServingCertificate>,
+    certificate_required: bool,
 ) -> Result<Arc<ServerConfig>, TlsError> {
-    let mut config = mutual_server_config(client_trust, serving.clone())?;
+    let mut config = if certificate_required {
+        mutual_server_config(client_trust, serving.clone())?
+    } else {
+        server_config(client_trust, serving.clone())?
+    };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }
 
 impl Tls {
     /// Serves the certificate chain and key in the two PEM files and accepts clients
-    /// whose certificate chains to `client_trust`.
+    /// whose certificate chains to `client_trust`. Unless one is required, clients
+    /// without a certificate get through the handshake too.
     ///
     /// # Errors
     /// When the files cannot be read or do not hold a certificate and its key.
@@ -114,6 +121,7 @@ impl Tls {
         certificate: PathBuf,
         key: PathBuf,
         client_trust: &TrustBundle,
+        certificate_required: bool,
     ) -> Result<Self, TlsError> {
         let loaded = RwLock::new(load(&certificate, &key)?);
         let serving = Arc::new(ServingCertificate {
@@ -121,9 +129,11 @@ impl Tls {
             key,
             loaded,
         });
+        let config = config(client_trust, &serving, certificate_required)?;
         Ok(Self {
-            config: Arc::new(RwLock::new(config(client_trust, &serving)?)),
+            config: Arc::new(RwLock::new(config)),
             serving,
+            certificate_required,
         })
     }
 
@@ -139,7 +149,7 @@ impl Tls {
     /// # Errors
     /// When no configuration can be made of them; the current one stays.
     pub fn trust_clients(&self, client_trust: &TrustBundle) -> Result<(), TlsError> {
-        let config = config(client_trust, &self.serving)?;
+        let config = config(client_trust, &self.serving, self.certificate_required)?;
         *self.config.write().unwrap_or_else(PoisonError::into_inner) = config;
         Ok(())
     }
@@ -177,5 +187,6 @@ pub(crate) fn peer(chain: Option<&[CertificateDer<'_>]>) -> Option<User> {
     Some(User {
         name: info.common_name?,
         groups: info.organizations,
+        ..User::default()
     })
 }

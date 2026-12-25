@@ -1,8 +1,8 @@
-//! Who may call the kubelet API: the caller is the subject of its client certificate,
-//! and the API server decides through a SubjectAccessReview on a subresource of this
+//! Who may call the kubelet API: the caller is the subject of its client certificate or
+//! the user of its token, and the API server decides through a SubjectAccessReview on a subresource of this
 //! node's Node object.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -22,11 +22,13 @@ const ALLOWED_TTL: Duration = Duration::from_secs(300);
 const DENIED_TTL: Duration = Duration::from_secs(30);
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The subject of a verified client certificate.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// The subject of a verified client certificate, or the user of a reviewed token.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) struct User {
     pub name: String,
+    pub uid: String,
     pub groups: Vec<String>,
+    pub extra: BTreeMap<String, Vec<String>>,
 }
 
 fn is_subpath(subpath: &str, path: &str) -> bool {
@@ -156,7 +158,9 @@ impl Authorizer {
             "kind": "SubjectAccessReview",
             "spec": {
                 "user": user.name,
+                "uid": user.uid,
                 "groups": user.groups,
+                "extra": user.extra,
                 "resourceAttributes": {
                     "verb": verb,
                     "version": "v1",

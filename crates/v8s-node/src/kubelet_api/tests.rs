@@ -20,9 +20,11 @@ use v8s_api::status::Status;
 use super::auth::{Authorizer, Decision, User, subresources};
 use super::exec::{Streams, translate};
 use super::server::{
-    KubeletApi, LogQuery, LogQueryError, Settings, StreamQuery, log_query, port_query,
+    KubeletApi, LogQuery, LogQueryError, Peer, Settings, StreamQuery, log_query, port_query,
     stream_query, valid_name,
 };
+use super::tls::Tls;
+use super::token::Authenticator;
 use super::websocket::{self, Incoming};
 use super::{ContainerInstances, LookupError, PodHost, StreamingRuntime, logs, tunnel};
 use crate::cri::{self, v1};
@@ -1043,7 +1045,29 @@ struct Reviews {
     /// Allowed (user, verb, subresource) triples.
     allowed: Vec<(&'static str, &'static str, &'static str)>,
     asked: Mutex<Vec<(String, String, String)>>,
+    /// The users of the tokens the server knows.
+    tokens: Vec<(&'static str, &'static str)>,
+    /// How many tokens were reviewed.
+    reviewed: AtomicUsize,
     failing: bool,
+}
+
+impl Reviews {
+    fn review_token(&self, mut review: serde_json::Value) -> ApiResult<Object> {
+        self.reviewed.fetch_add(1, Ordering::Relaxed);
+        if self.failing {
+            return Err(Status::service_unavailable("down"));
+        }
+        let token = review["spec"]["token"].as_str().unwrap();
+        let known = self.tokens.iter().find(|(known, _)| *known == token);
+        review["status"] = match known {
+            Some((_, user)) => serde_json::json!({"authenticated": true, "user": {
+                "username": user, "uid": "uid-7", "groups": ["system:serviceaccounts"],
+                "extra": {"authentication.kubernetes.io/pod-name": ["scraper"]}}}),
+            None => serde_json::json!({"authenticated": false, "error": "invalid bearer token"}),
+        };
+        Ok(Object::from_bytes(Bytes::from(review.to_string())).unwrap())
+    }
 }
 
 impl Client for Reviews {
@@ -1054,11 +1078,18 @@ impl Client for Reviews {
         _options: &'a WriteOptions,
     ) -> BoxFuture<'a, ApiResult<Object>> {
         Box::pin(async move {
+            let mut review: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if review["kind"] == "TokenReview" {
+                assert_eq!(
+                    scope.gvr.to_string(),
+                    "authentication.k8s.io/v1, Resource=tokenreviews"
+                );
+                return self.review_token(review);
+            }
             assert_eq!(
                 scope.gvr.to_string(),
                 "authorization.k8s.io/v1, Resource=subjectaccessreviews"
             );
-            let mut review: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let spec = &review["spec"];
             let attributes = &spec["resourceAttributes"];
             assert_eq!(attributes["resource"], "nodes");
@@ -1143,6 +1174,7 @@ fn user(name: &str) -> User {
     User {
         name: name.to_owned(),
         groups: vec!["system:authenticated".to_owned()],
+        ..User::default()
     }
 }
 
@@ -1367,12 +1399,19 @@ struct Rig {
     streaming: TcpListener,
     runtime: Arc<Runtime>,
     host: Arc<Host>,
+    reviews: Arc<Reviews>,
     _logs: TempDir,
 }
 
 /// Starts the kubelet API on a loopback listener, without TLS: every connection is
 /// taken for `caller`.
 async fn rig(caller: &'static str) -> Rig {
+    rig_with(Some(caller), None).await
+}
+
+/// Without a caller, requests have to carry a token. With TLS, the handshake tells who
+/// the peer is.
+async fn rig_with(caller: Option<&'static str>, tls: Option<Tls>) -> Rig {
     let logs = TempDir::new();
     let app = logs.0.join("default_web_uid-1/app");
     std::fs::create_dir_all(&app).unwrap();
@@ -1411,7 +1450,9 @@ async fn rig(caller: &'static str) -> Rig {
             ("operator", "get", "configz"),
             ("operator", "create", "configz"),
             ("operator", "create", "checkpoint"),
+            ("scraper", "get", "pods"),
         ],
+        tokens: vec![("good", "scraper")],
         ..Reviews::default()
     });
     let mut settings = Settings::new(&crate::Config::new("node-a", Vec::new()));
@@ -1423,7 +1464,8 @@ async fn rig(caller: &'static str) -> Rig {
         logs: logs.0.clone(),
         faulty: AtomicBool::new(false),
     });
-    let api = KubeletApi::new(host.clone(), runtime.clone(), reviews, settings);
+    settings.token_auth = caller.is_none();
+    let api = KubeletApi::new(host.clone(), runtime.clone(), reviews.clone(), settings);
     let source = Arc::new(crate::metrics::tests::Fixed::default());
     api.serve_metrics(Arc::new(crate::metrics::Endpoints::new("node-a", source)));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1431,9 +1473,17 @@ async fn rig(caller: &'static str) -> Rig {
     tokio::spawn(async move {
         // Keeps what the symlink points to until the test is over.
         let _outside = outside;
+        if let Some(tls) = tls {
+            api.serve(listener, tls, std::future::pending()).await;
+            return;
+        }
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            tokio::spawn(api.clone().connection(stream, user(caller)));
+            let peer = match caller {
+                Some(caller) => Peer::Known(Arc::new(user(caller))),
+                None => Peer::Unproven(Mutex::new(None)),
+            };
+            tokio::spawn(api.clone().connection(stream, peer));
         }
     });
     Rig {
@@ -1441,6 +1491,7 @@ async fn rig(caller: &'static str) -> Rig {
         streaming,
         runtime,
         host,
+        reviews,
         _logs: logs,
     }
 }
@@ -1465,8 +1516,13 @@ async fn read_head<R: AsyncRead + Unpin>(io: &mut R) -> (String, HashMap<String,
 
 /// One request on a connection of its own; returns the status line and the body.
 async fn fetch(rig: &Rig, method: &str, target: &str) -> (String, String) {
+    fetch_with(rig, method, target, "").await
+}
+
+async fn fetch_with(rig: &Rig, method: &str, target: &str, headers: &str) -> (String, String) {
     let mut stream = TcpStream::connect(rig.address).await.unwrap();
-    let request = format!("{method} {target} HTTP/1.1\r\nHost: node\r\nConnection: close\r\n\r\n");
+    let request =
+        format!("{method} {target} HTTP/1.1\r\nHost: node\r\n{headers}Connection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).await.unwrap();
@@ -1573,6 +1629,133 @@ async fn an_unauthorized_caller_gets_nothing() {
         assert!(body.starts_with(&expected), "{body}");
     }
     assert!(rig.runtime.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_token_names_the_caller_where_tokens_are_taken() {
+    let rig = rig_with(None, None).await;
+    let good = "Authorization: Bearer good\r\n";
+    let reviewed = || rig.reviews.reviewed.load(Ordering::Relaxed);
+    assert_eq!(
+        fetch_with(&rig, "GET", "/pods", good).await.0,
+        "HTTP/1.1 200 OK"
+    );
+    let (status, body) = fetch_with(&rig, "GET", "/healthz", good).await;
+    assert_eq!(status, "HTTP/1.1 403 Forbidden");
+    assert!(body.starts_with("Forbidden (user=scraper,"), "{body}");
+    assert_eq!(reviewed(), 1, "a good token is remembered");
+    let unauthorized = (
+        "HTTP/1.1 401 Unauthorized".to_owned(),
+        "Unauthorized".to_owned(),
+    );
+    assert_eq!(fetch(&rig, "GET", "/pods").await, unauthorized);
+    assert_eq!(reviewed(), 1, "nothing to ask about");
+    for asked in 2..4 {
+        let bad = "Authorization: Bearer bad\r\n";
+        assert_eq!(fetch_with(&rig, "GET", "/pods", bad).await, unauthorized);
+        assert_eq!(reviewed(), asked, "a bad token is not remembered");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_token_is_reviewed_again_after_a_while_and_fails_closed() {
+    let reviews = Arc::new(Reviews {
+        tokens: vec![("good", "scraper")],
+        ..Reviews::default()
+    });
+    let authenticator = Authenticator::new(reviews.clone());
+    let user = authenticator.user("good").await.unwrap();
+    assert_eq!((&user.name[..], &user.uid[..]), ("scraper", "uid-7"));
+    assert_eq!(
+        user.groups,
+        ["system:serviceaccounts", "system:authenticated"]
+    );
+    assert_eq!(
+        user.extra["authentication.kubernetes.io/pod-name"],
+        ["scraper"]
+    );
+    tokio::time::advance(Duration::from_secs(119)).await;
+    authenticator.user("good").await.unwrap();
+    assert_eq!(reviews.reviewed.load(Ordering::Relaxed), 1);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    authenticator.user("good").await.unwrap();
+    assert_eq!(reviews.reviewed.load(Ordering::Relaxed), 2);
+
+    let down = Authenticator::new(Arc::new(Reviews {
+        tokens: vec![("good", "scraper")],
+        failing: true,
+        ..Reviews::default()
+    }));
+    assert!(down.user("good").await.is_none());
+}
+
+#[tokio::test]
+async fn a_certificate_is_required_unless_tokens_are_taken() {
+    use base64::Engine;
+    use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
+    use v8s_crypto::key::{KeyType, PrivateKey};
+
+    let now = Timestamp::now().as_second();
+    let validity = Validity {
+        not_before: now - 3600,
+        not_after: now + 3600,
+    };
+    let (authority, _) =
+        CertificateAuthority::generate(KeyType::DEFAULT, "nodes", validity).unwrap();
+    let trust = TrustBundle::new([authority.certificate().clone()]).unwrap();
+    let issue = |common_name, usage| {
+        let key = PrivateKey::generate(KeyType::DEFAULT).unwrap();
+        let spec = LeafSpec {
+            common_name,
+            organization: None,
+            usage,
+            dns_names: &[],
+            ip_addresses: &[std::net::Ipv4Addr::LOCALHOST.into()],
+        };
+        let certificate = authority.issue(&spec, key.public_key(), validity).unwrap();
+        (certificate, key)
+    };
+    let files = TempDir::new();
+    let pem = |name: &str, label: &str, der: &[u8]| {
+        let body = base64::engine::general_purpose::STANDARD.encode(der);
+        let path = files.0.join(name);
+        let text = format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n");
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let (certificate, key) = issue("node-a", Usage::Server);
+    let certificate = pem("tls.crt", "CERTIFICATE", &certificate);
+    let key = pem("tls.key", "PRIVATE KEY", key.pkcs8().secret_pkcs8_der());
+
+    let client = issue("apiserver", Usage::Client);
+    for tokens in [false, true] {
+        let tls = Tls::new(certificate.clone(), key.clone(), &trust, !tokens).unwrap();
+        // A caller stands for tokens not being taken; TLS decides who it is.
+        let rig = rig_with((!tokens).then_some("nobody"), Some(tls)).await;
+        let answer = async |identity, headers: &str| {
+            let config = v8s_crypto::tls::client_config(&trust, identity).unwrap();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            let stream = TcpStream::connect(rig.address).await.unwrap();
+            let name = rustls_pki_types::ServerName::try_from("127.0.0.1").unwrap();
+            let mut stream = connector.connect(name, stream).await.ok()?;
+            let request =
+                format!("GET /pods HTTP/1.1\r\nHost: n\r\n{headers}Connection: close\r\n\r\n");
+            stream.write_all(request.as_bytes()).await.ok()?;
+            let mut response = Vec::new();
+            let _ = stream.read_to_end(&mut response).await;
+            let response = String::from_utf8(response).unwrap();
+            response.lines().next().map(str::to_owned)
+        };
+        let ok = Some("HTTP/1.1 200 OK".to_owned());
+        assert_eq!(
+            answer(Some((vec![client.0.clone()], &client.1)), "").await,
+            ok
+        );
+        let bearer = "Authorization: Bearer good\r\n";
+        assert_eq!(answer(None, bearer).await, ok.filter(|_| tokens));
+        let refused = tokens.then(|| "HTTP/1.1 401 Unauthorized".to_owned());
+        assert_eq!(answer(None, "").await, refused);
+    }
 }
 
 #[tokio::test]

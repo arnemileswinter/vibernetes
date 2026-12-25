@@ -511,6 +511,16 @@ in
       '';
     };
 
+    kubeletTokenAuth = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Take bearer tokens on the kubelet API besides client certificates, as a
+        metrics collector with a service account sends them. The API server says
+        whose a token is and what that user may do on the node.
+      '';
+    };
+
     snapshots = {
       enable = lib.mkOption {
         type = lib.types.bool;
@@ -787,6 +797,7 @@ in
           ++ flag "image-credential-provider-config" cfg.imageCredentialProviderConfig
           ++ flag "image-credential-provider-bin-dir" cfg.imageCredentialProviderBinDir
           ++ lib.optional cfg.enableSystemLogHandler "--enable-system-log-handler"
+          ++ lib.optional cfg.kubeletTokenAuth "--kubelet-token-auth"
           ++ lib.optional (
             cfg.serializeImagePulls != null
           ) "--serialize-image-pulls=${lib.boolToString cfg.serializeImagePulls}"

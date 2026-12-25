@@ -4,8 +4,9 @@
 //! Public surface: [`KubeletApi`] with [`KubeletApi::serve`], its [`Tls`] setup, and the
 //! two seams it reads the node through, [`PodHost`] and [`StreamingRuntime`].
 //!
-//! Every caller presents a client certificate of the cluster CA and is authorized by the
-//! API server for a subresource of this node's Node object. Streaming requests are
+//! Every caller presents a client certificate of the cluster CA or, where the node is told
+//! to take them, a bearer token the API server vouches for, and is authorized by the API
+//! server for a subresource of this node's Node object. Streaming requests are
 //! carried to the runtime's streaming server: translated for WebSocket
 //! `v5.channel.k8s.io` and the WebSocket tunnel for port forwarding, byte for byte for
 //! everything the runtime speaks itself (SPDY and the older WebSocket protocols).
@@ -19,6 +20,7 @@ mod system_logs;
 #[cfg(test)]
 mod tests;
 mod tls;
+mod token;
 mod tunnel;
 mod upstream;
 mod websocket;

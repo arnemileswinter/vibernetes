@@ -122,6 +122,9 @@ usage: vibernetes server [flags]
   --enable-system-log-handler
                                     serve the files of /var/log on the kubelet API under
                                     /logs/, to callers allowed nodes/log or nodes/proxy
+  --kubelet-token-auth
+                                    take bearer tokens on the kubelet API besides client
+                                    certificates; the API server says whose they are
   --disable-agent                   run the control plane only; this machine is no node
   --advertise-address=<ip>          address clients are told to use (default: --node-ip)
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
@@ -185,6 +188,7 @@ struct Options {
     image_credential_provider_config: Option<PathBuf>,
     image_credential_provider_bin_dir: Option<PathBuf>,
     enable_system_log_handler: bool,
+    kubelet_token_auth: bool,
     serialize_image_pulls: Option<bool>,
     max_parallel_image_pulls: Option<u32>,
     resolv_conf: Option<PathBuf>,
@@ -236,6 +240,7 @@ impl Options {
             image_credential_provider_config: None,
             image_credential_provider_bin_dir: None,
             enable_system_log_handler: false,
+            kubelet_token_auth: false,
             serialize_image_pulls: None,
             max_parallel_image_pulls: None,
             resolv_conf: None,
@@ -297,6 +302,7 @@ impl Options {
                 "enable-system-log-handler" => {
                     options.enable_system_log_handler = flag.switch()?;
                 }
+                "kubelet-token-auth" => options.kubelet_token_auth = flag.switch()?,
                 "image-credential-provider-bin-dir" => {
                     options.image_credential_provider_bin_dir = Some(flag.value()?.into());
                 }
@@ -582,6 +588,7 @@ async fn own_node(
             image_credential_provider_config: options.image_credential_provider_config.clone(),
             image_credential_provider_bin_dir: options.image_credential_provider_bin_dir.clone(),
             enable_system_log_handler: options.enable_system_log_handler,
+            kubelet_token_auth: options.kubelet_token_auth,
             serialize_image_pulls: options.serialize_image_pulls,
             max_parallel_image_pulls: options.max_parallel_image_pulls,
             resource_managers: options.resource_managers.clone(),

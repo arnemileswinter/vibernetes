@@ -117,6 +117,13 @@ def expect_state(name, *states):
         raise Failed(f"`node list` has {name} as {found}, not as {' or '.join(map(str, states))}")
 
 
+def denials():
+    """The reasons for which certificate requests were denied."""
+    requests = json.loads(kubectl("get", "csr", "-o", "json"))["items"]
+    conditions = [c for csr in requests for c in csr.get("status", {}).get("conditions", [])]
+    return sorted({c.get("reason", "") for c in conditions if c["type"] == "Denied"})
+
+
 def lease(name):
     return kubectl("-n", "kube-node-lease", "get", "lease", name, "-o", "jsonpath={.spec.renewTime}", check=False) or ""
 
@@ -271,17 +278,20 @@ def joined(args):
         node_admin("allow", "agent")
     vm("agent", f"rm -rf {IDENTITY} {ASIDE}")
     token = new_token("--node-name=agent")
-    write_token(token)
+    # Without the names in it, as a thief would write it: the agent asks, and the server has to refuse.
+    write_token(" ".join(word for word in token.split() if not word.startswith("node=")))
     named("agent", "other")
     try:
-        refused = vm("agent", "systemctl start --no-block vibernetes.service; sleep 5; systemctl stop vibernetes.service;"
-                     " journalctl -u vibernetes.service -n 50 --no-pager")
-        if "the token is for node agent" not in refused:
-            raise Failed("under another name the agent does not say that the token is not for it")
+        start_refused("not for node")
     finally:
+        unit("agent", "stop")
         named("agent", None)
+        vm("agent", f"rm -rf {IDENTITY}")
+    if "NodeNameNotAllowed" not in denials():
+        raise Failed(f"no CertificateSigningRequest is denied with NodeNameNotAllowed, only {denials()}")
     if state_of("other") is not None:
         raise Failed("a token for one node made a record of another")
+    write_token(token)
     before = lease("agent")
     unit("agent", "start --no-block")
     seconds = wait_joined("agent", before)
@@ -301,10 +311,8 @@ def other_machine(args):
         seconds = start_refused("belongs to another key")
     finally:
         vm("agent", f"systemctl stop vibernetes.service; rm -rf {IDENTITY}; mv {ASIDE} {IDENTITY}")
-    denied = json.loads(kubectl("get", "csr", "-o", "json"))["items"]
-    reasons = [c.get("reason") for csr in denied for c in csr["status"].get("conditions", []) if c["type"] == "Denied"]
-    if "NodeKeyMismatch" not in reasons:
-        raise Failed(f"no CertificateSigningRequest is denied with NodeKeyMismatch, only {sorted(set(map(str, reasons)))}")
+    if "NodeKeyMismatch" not in denials():
+        raise Failed(f"no CertificateSigningRequest is denied with NodeKeyMismatch, only {denials()}")
     if node_admin("list") != listed:
         raise Failed("the refused machine changed the records")
     before = lease("agent")
@@ -331,8 +339,8 @@ def revoked(args):
         time.sleep(5)
         if log.poll() is not None or watch.poll() is not None:
             raise Failed("the log stream or the watch ended before the revocation")
-        node_admin("revoke", "agent")
         began = time.monotonic()
+        node_admin("revoke", "agent")
         ended = {}
         while len(ended) < 2 and time.monotonic() - began < 60:
             for name, process in (("log stream", log), ("watch", watch)):
@@ -365,6 +373,8 @@ def rebooted(args):
     """The revoked machine starts again, with a token that is good for every name."""
     boot = "cat /proc/sys/kernel/random/boot_id"
     before, renewed = vm("agent", boot).strip(), lease("agent")
+    if not renewed:
+        raise Failed("the lease of the node cannot be read")
     vm("agent", "systemctl reboot", check=False)
 
     def is_back():
@@ -392,10 +402,12 @@ def allowed(args):
     talks()
     recovered()
     # And once more while the pod runs: it is not started again.
-    running, before = containers(), lease("agent")
+    running = containers()
     old = pod_token()
     node_admin("revoke", "agent")
     wait("refusal of the pod's token", lambda: answered(old) == 401, REVOKED_WITHIN)
+    # What it renewed until then says nothing of its return.
+    before = lease("agent")
     node_admin("allow", "agent")
     back = wait_joined("agent", before)
     tokens = recovered()
@@ -462,7 +474,7 @@ def server_name_taken(args):
         refusal = node_admin("allow", "taken", check=False)
         if state_of("taken") != "server":
             raise Failed(f"`node allow` took the name of a running server: {refusal.strip()[-200:]}")
-        wait("former name of the server to be free", lambda: state_of("server") == "open", 90)
+        wait("end of the record of the server's former name", lambda: state_of("server") is None, 90)
     finally:
         # Both machines go by their own names again.
         unit("agent", "stop")
@@ -479,8 +491,45 @@ def server_name_taken(args):
         unit("agent", "start --no-block")
         wait_joined("agent", "")
     expect_state("server", "server")
-    expect_state("taken", "open")
+    # An operator took it from the agent's machine: what that one had must not count again.
+    expect_state("taken", "revoked")
     return f"the control plane ran without the name; the server was the node {seconds:.0f} s after `node allow`"
+
+
+def server_renamed(args):
+    """The server goes by another name; its former Node is still there and not to be had for a token."""
+    unit("agent", "stop")
+    vm("agent", f"rm -rf {ASIDE}; mv {IDENTITY} {ASIDE}")
+    try:
+        named("server", "renamed")
+        unit("server", "restart --no-block")
+        wait_joined("renamed", "", 240)
+        expect_state("renamed", "server")
+        wait("end of the record of the server's former name", lambda: state_of("server") is None, 90)
+        kubectl("get", "node", "server")
+        write_token(new_token("--any-node"))
+        named("agent", "server")
+        start_refused("is registered")
+        if "NodeExists" not in denials():
+            raise Failed(f"no CertificateSigningRequest is denied with NodeExists, only {denials()}")
+        if state_of("server") is not None:
+            raise Failed(f"the former name of the server is recorded as {state_of('server')}")
+    finally:
+        unit("agent", "stop")
+        named("agent", None)
+        vm("agent", f"rm -rf {IDENTITY}; mv {ASIDE} {IDENTITY}")
+        named("server", None)
+        before = lease("server")
+        unit("server", "restart --no-block")
+        wait_joined("server", before, 240)
+        remove_node("renamed")
+        before = lease("agent")
+        write_token(new_token("--node-name=agent"))
+        unit("agent", "start --no-block")
+        wait_joined("agent", before)
+    expect_state("server", "server")
+    expect_state("renamed", None)
+    return "the Node of the former name was refused to a machine with a token for any name"
 
 
 STEPS = {
@@ -491,6 +540,7 @@ STEPS = {
     "allowed": allowed,
     "reinstalled": reinstalled,
     "server-name-taken": server_name_taken,
+    "server-renamed": server_renamed,
 }
 ARGS = argparse.Namespace()
 

@@ -15,7 +15,7 @@ use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 use v8s_scheduler::{Config, Configuration, run};
 
-const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
+pub const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
 const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
 const CLAIMS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "persistentvolumeclaims");
@@ -25,10 +25,10 @@ const CLASSES: GroupVersionResource =
     GroupVersionResource::from_static("storage.k8s.io", "v1", "storageclasses");
 const EVENTS: GroupVersionResource =
     GroupVersionResource::from_static("events.k8s.io", "v1", "events");
-const NS: &str = "default";
+pub const NS: &str = "default";
 
-struct Cluster {
-    client: Arc<dyn Client>,
+pub struct Cluster {
+    pub client: Arc<dyn Client>,
     scheduler: tokio::task::JoinHandle<()>,
 }
 
@@ -47,7 +47,7 @@ impl Cluster {
         Self::configured(client, Configuration::default())
     }
 
-    fn configured(client: Arc<dyn Client>, configuration: Configuration) -> Self {
+    pub fn configured(client: Arc<dyn Client>, configuration: Configuration) -> Self {
         let config = Config {
             configuration,
             ..Config::default()
@@ -71,7 +71,7 @@ impl Cluster {
             .unwrap();
     }
 
-    async fn node(&self, name: &str, cpu: &str) {
+    pub async fn node(&self, name: &str, cpu: &str) {
         self.create(
             NODES,
             None,
@@ -84,7 +84,7 @@ impl Cluster {
         .await;
     }
 
-    async fn pod(&self, name: &str, spec: Value) {
+    pub async fn pod(&self, name: &str, spec: Value) {
         self.create(
             PODS,
             Some(NS),
@@ -93,7 +93,7 @@ impl Cluster {
         .await;
     }
 
-    async fn get(&self, name: &str) -> Option<Value> {
+    pub async fn get(&self, name: &str) -> Option<Value> {
         let target = ResourceRef::namespaced(PODS, NS, name);
         match self.client.get(&target).await {
             Ok(object) => Some(serde_json::from_slice(&object.bytes).unwrap()),
@@ -114,7 +114,7 @@ impl Cluster {
             .unwrap();
     }
 
-    async fn node_of(&self, name: &str) -> String {
+    pub async fn node_of(&self, name: &str) -> String {
         self.get(name).await.map_or_else(String::new, |pod| {
             pod["spec"]["nodeName"]
                 .as_str()
@@ -124,7 +124,7 @@ impl Cluster {
     }
 
     /// Waits until the pod is bound and returns its node.
-    async fn bound(&self, name: &str) -> String {
+    pub async fn bound(&self, name: &str) -> String {
         for _ in 0..2000 {
             let node = self.node_of(name).await;
             if !node.is_empty() {
@@ -145,7 +145,7 @@ impl Cluster {
     }
 
     /// Waits until the pod is reported unschedulable and returns the message.
-    async fn unschedulable(&self, name: &str) -> String {
+    pub async fn unschedulable(&self, name: &str) -> String {
         for _ in 0..200 {
             if let Some(condition) = self.condition(name, "PodScheduled").await {
                 assert_eq!(condition["status"], "False");
@@ -186,11 +186,11 @@ impl Cluster {
     }
 }
 
-fn cpu(amount: &str) -> Value {
+pub fn cpu(amount: &str) -> Value {
     json!({"containers": [{"name": "c", "image": "img", "resources": {"requests": {"cpu": amount}}}]})
 }
 
-fn with(mut spec: Value, extra: Value) -> Value {
+pub fn with(mut spec: Value, extra: Value) -> Value {
     for (name, value) in extra.as_object().unwrap() {
         spec[name] = value.clone();
     }
@@ -355,6 +355,7 @@ profiles:
     multiPoint:
       disabled: [{name: NodeUnschedulable}, {name: DefaultPreemption}]
 "#,
+        &|_| Err("there are no extenders".to_owned()),
     )
     .unwrap();
     let cluster = Cluster::configured(Arc::new(FakeClient::new()), configuration);

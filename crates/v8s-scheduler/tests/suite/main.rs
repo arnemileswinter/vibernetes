@@ -13,6 +13,7 @@ mod dra_end_to_end;
 mod dra_extra_resources;
 mod dynamic_resources;
 mod end_to_end;
+mod extenders;
 mod fit_error;
 mod inter_pod_affinity;
 mod node_affinity;

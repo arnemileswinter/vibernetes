@@ -9,14 +9,18 @@ use v8s_scheduler::framework::{Cycle, feasible_nodes, scores};
 use v8s_scheduler::model::Snapshot;
 use v8s_scheduler::plugins::Plugin;
 use v8s_scheduler::plugins::node_resources::Strategy;
-use v8s_scheduler::{ConfigError, Configuration};
+use v8s_scheduler::{ConfigError, Configuration, Connection, Endpoint};
 
 use crate::support::{node, plain_node, pod, requests, snapshot, with_pods};
 
 const HEAD: &str = "apiVersion: kubescheduler.config.k8s.io/v1\nkind: KubeSchedulerConfiguration\n";
 
 fn parse(text: &str) -> Result<Configuration, ConfigError> {
-    Configuration::parse(format!("{HEAD}{text}").as_bytes())
+    Configuration::parse(format!("{HEAD}{text}").as_bytes(), &no_endpoint)
+}
+
+fn no_endpoint(_: Connection) -> Result<Arc<dyn Endpoint>, String> {
+    Err("no endpoint".to_owned())
 }
 
 /// The profile of a file with one, whose settings are `text`, indented for a list item.
@@ -181,12 +185,35 @@ fn what_cannot_be_is_refused() {
             ),
             "when .defaultConstraints are not empty",
         ),
+        (
+            "extenders: [{urlPrefix: 'https://e', prioritizeVerb: score}]",
+            "extenders[0].weight: Invalid value: 0: must have a positive weight applied to it",
+        ),
+        (
+            "extenders: [{bindVerb: bind}, {bindVerb: bind}]",
+            "extenders: Invalid value: \"found 2 extenders implementing bind\": only one extender \
+             can implement bind",
+        ),
+        (
+            "extenders: [{managedResources: [{name: cpu}]}]",
+            "extenders[0].managedResources[0].name: Invalid value: \"cpu\": is an invalid \
+             extended resource name",
+        ),
+        (
+            "extenders: [{managedResources: [{name: a.b/c}, {name: a.b/c}]}]",
+            "duplicate extender managed resource name",
+        ),
+        ("extenders: [{httpTimeout: -1s}]", "must not be negative"),
+        (
+            "extenders: [{urlPrefix: 'http://e'}]",
+            "extenders[0]: no endpoint",
+        ),
     ];
     for (text, want) in cases {
         let refusal = refusal(text);
         assert!(refusal.contains(want), "{text}: {refusal}");
     }
-    let other = Configuration::parse(b"kind: Pod\napiVersion: v1").unwrap_err();
+    let other = Configuration::parse(b"kind: Pod\napiVersion: v1", &no_endpoint).unwrap_err();
     assert!(matches!(other, ConfigError::Kind { .. }));
 }
 

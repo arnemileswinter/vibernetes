@@ -28,6 +28,7 @@ use crate::config::{Configuration, Profile};
 use crate::dra;
 use crate::dra::extra_resources::Entry;
 use crate::events::{Event, EventType, Recorder, wall_clock};
+use crate::extender::Interested;
 use crate::framework::{Cycle, Decision, FitError, NoFit, Rng, place};
 use crate::metrics;
 use crate::model::{
@@ -36,7 +37,7 @@ use crate::model::{
 use crate::plugins::Plugin;
 use crate::plugins::dynamic_resources::{ExtendedClaim, Placement, Reservation};
 use crate::plugins::volume_binding::{self, PodVolumes, Progress};
-use crate::preemption::{Candidate, DisruptionBudget, Outcome, preempt};
+use crate::preemption::{Candidate, DisruptionBudget, Outcome, candidates, preempt};
 use crate::queue::{ClusterEvent, Queue};
 use crate::view;
 use crate::volumes::{ANN_BOUND_BY_CONTROLLER, ANN_SELECTED_NODE, Resource, Volumes};
@@ -415,6 +416,13 @@ struct Scheduler<'a> {
     queue: Queue,
     rng: Rng,
     events: Recorder,
+}
+
+impl<'a> Scheduler<'a> {
+    /// The extenders that have a say about the pod.
+    fn extenders(&self, pod: &Object) -> Option<Interested<'a>> {
+        Interested::of(&self.configuration.extenders, pod, self.nodes, self.pods)
+    }
 }
 
 impl Scheduler<'_> {
@@ -840,8 +848,20 @@ impl Scheduler<'_> {
             snapshot.namespace_labels = self.namespace_labels().await?;
         }
         let algorithm = Instant::now();
-        let decision = place(&pod, &snapshot, &mut self.rng);
+        let extenders = self.extenders(&object);
+        let decision = match &extenders {
+            Some(extenders) => extenders.place(&pod, &snapshot, &mut self.rng).await,
+            None => Ok(place(&pod, &snapshot, &mut self.rng)),
+        };
         metrics::placed(algorithm.elapsed());
+        let decision = match decision {
+            Ok(decision) => decision,
+            Err(reason) => {
+                metrics::failed(pod.scheduler());
+                self.failed(&pod, &reason).await;
+                return Ok(());
+            }
+        };
         match decision {
             Decision::Node(node) => {
                 let all_bound = volume_binding::all_bound(&pod.info, &snapshot.volumes);
@@ -906,8 +926,26 @@ impl Scheduler<'_> {
                     } else {
                         Vec::new()
                     };
-                    let outcome = preempts
-                        .then(|| preempt(&pod, &snapshot, cycle.as_ref(), &error, &budgets));
+                    let cycle_state = cycle.as_ref();
+                    let outcome = match &extenders {
+                        _ if !preempts => None,
+                        Some(extenders) => {
+                            let placeholders = extenders.preempts();
+                            let found = candidates(
+                                &pod,
+                                &snapshot,
+                                cycle_state,
+                                &error,
+                                &budgets,
+                                placeholders,
+                            );
+                            Some(match found {
+                                Ok(found) => extenders.preempt(found, &snapshot).await,
+                                Err(outcome) => outcome,
+                            })
+                        }
+                        None => Some(preempt(&pod, &snapshot, cycle_state, &error, &budgets)),
+                    };
                     if let Some(Outcome::Preempt(candidate)) = &outcome {
                         metrics::preempting(candidate.victims.len());
                     }
@@ -956,7 +994,7 @@ impl Scheduler<'_> {
                     }
                     error.post_filter = notes.join(", ");
                     match outcome {
-                        None | Some(Outcome::NotEligible(_)) => {}
+                        None | Some(Outcome::NotEligible(_) | Outcome::Failed(_)) => {}
                         Some(Outcome::NoCandidate(_)) => nomination = Nomination::Clear,
                         Some(Outcome::Preempt(candidate)) => preempted = Some(candidate),
                     }
@@ -1798,29 +1836,52 @@ impl Scheduler<'_> {
         self.queue.done_error(uid, Instant::now());
     }
 
-    async fn bind(&mut self, pod: &Pod, node: &str) {
-        let meta = pod.meta();
-        let uid = &*meta.uid;
-        let now = Instant::now();
-        self.cache.assume(node, Arc::clone(&pod.info));
+    async fn write_binding(&self, meta: &ObjectMeta, node: &str) -> Result<Bytes, Status> {
         let binding = json!({
             "apiVersion": "v1",
             "kind": "Binding",
-            "metadata": {"name": &*meta.name, "namespace": &*meta.namespace, "uid": uid},
+            "metadata": {"name": &*meta.name, "namespace": &*meta.namespace, "uid": &*meta.uid},
             "target": {"apiVersion": "v1", "kind": "Node", "name": node},
         });
         let target =
             ResourceRef::namespaced(PODS, &*meta.namespace, &*meta.name).subresource("binding");
-        let bound = self
-            .client
+        self.client
             .create_subresource(
                 &target,
                 Bytes::from(binding.to_string()),
                 &WriteOptions::default(),
             )
-            .await;
+            .await
+    }
+
+    async fn bind(&mut self, pod: &Pod, node: &str) {
+        let meta = pod.meta();
+        let uid = &*meta.uid;
+        let now = Instant::now();
+        self.cache.assume(node, Arc::clone(&pod.info));
+        let key = ObjectKey::new(&meta.namespace, &meta.name);
+        let current = self
+            .pods
+            .get(&key)
+            .filter(|object| object.meta.uid == meta.uid);
+        let bound_by_extender = match current.and_then(|object| self.extenders(&object)) {
+            Some(extenders) => extenders.bind(meta, node).await,
+            None => None,
+        };
+        let bound = match bound_by_extender {
+            Some(bound) => bound,
+            None => match self.write_binding(meta, node).await {
+                Ok(_) => Ok(()),
+                Err(status) if status.is_not_found() => {
+                    self.unbound(meta).await;
+                    self.queue.remove(uid);
+                    return;
+                }
+                Err(status) => Err(format!("running Bind plugin \"DefaultBinder\": {status}")),
+            },
+        };
         match bound {
-            Ok(_) => {
+            Ok(()) => {
                 // The claims show what was written; nothing is left to remember.
                 self.reserved.remove(uid);
                 self.extra_resources.remove(uid);
@@ -1845,20 +1906,28 @@ impl Scheduler<'_> {
                     })
                     .await;
             }
-            Err(status) => {
-                self.unreserve_claims(meta).await;
-                self.cache.remove_pod(uid);
-                self.queue
-                    .cluster_changed(ClusterEvent::AssignedPodRemoved, now);
-                if status.is_not_found() {
+            Err(reason) => {
+                self.unbound(meta).await;
+                // Who bound the pod may have done so and failed to say it.
+                let current = self.pods.get(&key).and_then(|pod| Pod::decode(&pod).ok());
+                if current
+                    .is_some_and(|now| now.meta().uid == meta.uid && !now.node_name.is_empty())
+                {
                     self.queue.remove(uid);
                     return;
                 }
-                let message =
-                    format!("binding rejected: running Bind plugin \"DefaultBinder\": {status}");
+                let message = format!("binding rejected: {reason}");
                 self.failed(pod, &message).await;
             }
         }
+    }
+
+    /// Gives back what a pod held that was not bound to the node it was placed on.
+    async fn unbound(&mut self, pod: &ObjectMeta) {
+        self.unreserve_claims(pod).await;
+        self.cache.remove_pod(&pod.uid);
+        self.queue
+            .cluster_changed(ClusterEvent::AssignedPodRemoved, Instant::now());
     }
 
     async fn unschedulable(&mut self, pod: &Pod, error: &FitError, nomination: &Nomination<'_>) {

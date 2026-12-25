@@ -157,6 +157,7 @@ impl<'a> Cycle<'a> {
             Plugin::DefaultBinder
             | Plugin::DefaultPreemption
             | Plugin::DeferredPodScheduling
+            | Plugin::Extender
             | Plugin::ImageLocality
             | Plugin::NodeResourcesBalancedAllocation
             | Plugin::PrioritySort
@@ -299,7 +300,7 @@ impl fmt::Display for FitError {
 }
 
 /// The node that preemption made room on for the pod, if it still fits: the place to go.
-fn nominated_node<'a>(cycle: &Cycle<'a>) -> Option<&'a NodeInfo> {
+pub(crate) fn nominated_node<'a>(cycle: &Cycle<'a>) -> Option<&'a NodeInfo> {
     let nominated = &cycle.pod.nominated_node_name;
     if nominated.is_empty() {
         return None;
@@ -310,7 +311,7 @@ fn nominated_node<'a>(cycle: &Cycle<'a>) -> Option<&'a NodeInfo> {
 
 /// Filters the nodes, all of them or as many as the profile wants to choose from. The
 /// second value says why the others do not fit.
-fn search<'a>(cycle: &Cycle<'a>) -> (Vec<&'a NodeInfo>, FitError) {
+pub(crate) fn search<'a>(cycle: &Cycle<'a>) -> (Vec<&'a NodeInfo>, FitError) {
     let snapshot = cycle.snapshot;
     let mut error = FitError {
         nodes: snapshot.nodes.len(),
@@ -363,7 +364,7 @@ pub fn feasible_nodes<'a>(cycle: &Cycle<'a>) -> Result<Vec<&'a NodeInfo>, FitErr
 }
 
 /// Completes the error with what holds for the nodes that were not looked at.
-fn infeasible(cycle: &Cycle<'_>, mut error: FitError) -> FitError {
+pub(crate) fn infeasible(cycle: &Cycle<'_>, mut error: FitError) -> FitError {
     if error.failure().is_none() && cycle.candidates.is_some() {
         error.absent = Some(Rejection::unresolvable(
             Plugin::NodeAffinity,
@@ -490,7 +491,7 @@ pub struct NoFit<'a> {
 ///
 /// # Errors
 /// When there is no node, and when the pod can go to none whatever it looks like.
-fn begin<'a>(pod: &'a Pod, snapshot: &'a Snapshot) -> Result<Cycle<'a>, FitError> {
+pub(crate) fn begin<'a>(pod: &'a Pod, snapshot: &'a Snapshot) -> Result<Cycle<'a>, FitError> {
     let nodes = snapshot.nodes.len();
     if nodes == 0 {
         return Err(FitError::default());
@@ -533,7 +534,7 @@ pub fn schedule<'a>(cycle: &Cycle<'a>, rng: &mut Rng) -> Result<&'a NodeInfo, Fi
 }
 
 /// The node with the highest score, a seeded choice among equals. There is at least one.
-fn best<'a>(feasible: &[&'a NodeInfo], scores: &[i64], rng: &mut Rng) -> &'a NodeInfo {
+pub(crate) fn best<'a>(feasible: &[&'a NodeInfo], scores: &[i64], rng: &mut Rng) -> &'a NodeInfo {
     let best = scores.iter().copied().max().unwrap_or(0);
     let top: Vec<&NodeInfo> = feasible
         .iter()

@@ -52,9 +52,10 @@ pub enum ClusterEvent {
 }
 
 impl ClusterEvent {
-    // Pods turned down by no plugin, for want of nodes, are helped by anything.
+    // Pods turned down by no plugin, for want of nodes, are helped by anything, and nobody
+    // knows what helps those that an extender turned down.
     fn may_help(self, rejected_by: &BTreeSet<Plugin>) -> bool {
-        if rejected_by.is_empty() {
+        if rejected_by.is_empty() || rejected_by.contains(&Plugin::Extender) {
             return true;
         }
         let relevant: &[Plugin] = match self {

@@ -2,6 +2,8 @@
 //! Service to one of its endpoints, and speaking HTTP over TLS to it. Aggregation,
 //! webhooks and the proxy subresources all leave the server through here.
 
+pub mod callout;
+
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -27,6 +29,7 @@ use v8s_api::cidr::Cidr;
 use v8s_api::client::BoxFuture;
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_crypto::cert::TrustBundle;
+use v8s_crypto::key::PrivateKey;
 use v8s_crypto::tls::{
     TlsError, client_config, insecure_client_config_without_server_verification,
 };
@@ -464,6 +467,15 @@ impl Client {
         server_name: &str,
     ) -> Result<Self, EgressError> {
         let identity = identity.map(|i| (vec![i.certificate.clone()], &i.private_key));
+        Self::presenting(trust, identity, server_name)
+    }
+
+    /// As [`Client::new`], with the intermediate certificates of the identity's chain.
+    pub fn presenting(
+        trust: &ServerTrust,
+        identity: Option<(Vec<CertificateDer<'static>>, &PrivateKey)>,
+        server_name: &str,
+    ) -> Result<Self, EgressError> {
         let config = match trust {
             ServerTrust::Bundle(bundle) => client_config(bundle, identity)?,
             ServerTrust::Unverified => {

@@ -9,6 +9,7 @@ mod cache;
 pub mod config;
 pub mod dra;
 mod events;
+mod extender;
 pub mod framework;
 pub mod metrics;
 pub mod model;
@@ -20,5 +21,6 @@ mod scheduler;
 mod view;
 pub mod volumes;
 
-pub use config::{ConfigError, Configuration};
+pub use config::{ConfigError, Configuration, Connection, Tls};
+pub use extender::Endpoint;
 pub use scheduler::{Config, run};

@@ -2,6 +2,7 @@
 //! each of them places pods, and how long a pod that did not fit waits.
 
 mod args;
+mod extenders;
 mod profile;
 
 use std::collections::BTreeSet;
@@ -14,8 +15,11 @@ use v8s_api::patch::yaml::{self, YamlError};
 use v8s_api::status::field::{Error, ErrorList, Path};
 
 pub use self::args::Args;
+use self::extenders::ExtenderFile;
+pub use self::extenders::{Connect, Connection, Tls};
 use self::profile::Plugins;
 pub use self::profile::Profile;
+use crate::extender::Extender;
 use crate::model::DEFAULT_SCHEDULER_NAME;
 use crate::queue::{INITIAL_BACKOFF, MAX_BACKOFF};
 use crate::view::nullable;
@@ -37,6 +41,8 @@ pub enum ConfigError {
     Args { plugin: String, reason: String },
     #[error("creating profile for scheduler name {name}: {reason}")]
     Profile { name: String, reason: String },
+    #[error("extenders[{index}]: {reason}")]
+    Extender { index: usize, reason: String },
     #[error("{0}")]
     Invalid(String),
 }
@@ -91,6 +97,8 @@ struct File {
     pod_max_backoff_seconds: Option<i64>,
     #[serde(default, deserialize_with = "nullable")]
     profiles: Vec<ProfileFile>,
+    #[serde(default, deserialize_with = "nullable")]
+    extenders: Vec<ExtenderFile>,
 }
 
 #[derive(Deserialize, Default)]
@@ -117,6 +125,7 @@ struct PluginConfig {
 #[derive(Debug, Clone)]
 pub struct Configuration {
     pub(crate) profiles: Vec<Arc<Profile>>,
+    pub(crate) extenders: Vec<Arc<Extender>>,
     pub(crate) initial_backoff: Duration,
     pub(crate) max_backoff: Duration,
 }
@@ -125,6 +134,7 @@ impl Default for Configuration {
     fn default() -> Self {
         Self {
             profiles: vec![Arc::default()],
+            extenders: Vec::new(),
             initial_backoff: INITIAL_BACKOFF,
             max_backoff: MAX_BACKOFF,
         }
@@ -132,12 +142,13 @@ impl Default for Configuration {
 }
 
 impl Configuration {
-    /// Reads a `KubeSchedulerConfiguration`, in YAML or JSON.
+    /// Reads a `KubeSchedulerConfiguration`, in YAML or JSON. `connect` makes the
+    /// endpoints of its extenders.
     ///
     /// # Errors
     /// When the text is something else, sets what does not exist, or sets it to what it
-    /// cannot be.
-    pub fn parse(text: &[u8]) -> Result<Self, ConfigError> {
+    /// cannot be, and when `connect` refuses an extender.
+    pub fn parse(text: &[u8], connect: Connect<'_>) -> Result<Self, ConfigError> {
         let value = yaml::to_value(text)?;
         let duplicates = yaml::duplicate_keys(text);
         if !duplicates.is_empty() {
@@ -157,6 +168,7 @@ impl Configuration {
                 .get_or_insert_with(|| DEFAULT_SCHEDULER_NAME.to_owned());
         }
         let mut errors = file.validate();
+        let ignored = extenders::ignored(&file.extenders);
         let mut profiles = Vec::with_capacity(file.profiles.len());
         for (index, profile) in file.profiles.iter().enumerate() {
             let path = Path::new("profiles").index(index);
@@ -164,7 +176,11 @@ impl Configuration {
                 .percentage_of_nodes_to_score
                 .or(file.percentage_of_nodes_to_score)
                 .unwrap_or(0);
-            profiles.push(Arc::new(profile.read(percentage, &path, &mut errors)?));
+            let mut profile = profile.read(percentage, &path, &mut errors)?;
+            if !ignored.is_empty() {
+                profile.args.fit.ignored.clone_from(&ignored);
+            }
+            profiles.push(Arc::new(profile));
         }
         if let Some(message) = errors.aggregate() {
             return Err(ConfigError::Invalid(message));
@@ -173,6 +189,7 @@ impl Configuration {
             profiles,
             initial_backoff: seconds(file.initial_backoff()),
             max_backoff: seconds(file.max_backoff()),
+            extenders: extenders::connect(file.extenders, connect)?,
         })
     }
 
@@ -255,6 +272,10 @@ impl File {
                 profile.percentage_of_placements_to_score,
             ));
         }
+        errors.append(extenders::validate(
+            &self.extenders,
+            &Path::new("extenders"),
+        ));
         errors
     }
 }

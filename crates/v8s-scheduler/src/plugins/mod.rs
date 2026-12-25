@@ -31,6 +31,8 @@ pub enum Plugin {
     DefaultPreemption,
     DeferredPodScheduling,
     DynamicResources,
+    /// Not a plugin: the programs of the configuration's `extenders`.
+    Extender,
     ImageLocality,
     InterPodAffinity,
     NodeAffinity,

@@ -16,6 +16,7 @@ pub const NOT_ELIGIBLE_TERMINATING: &str =
     "not eligible due to a terminating pod on the nominated node.";
 pub const NOT_ELIGIBLE_TERMINATING_RESIZE: &str =
     "not eligible due to a terminating pod on the assigned node.";
+pub(crate) const NO_CANDIDATE_NODE: &str = "no candidate node for preemption";
 const NO_VICTIMS: &str = "No preemption victims found for incoming pod";
 const NO_VICTIMS_RESIZE: &str = "No preemption victims found for pod resize";
 const NOT_HELPFUL: &str = "Preemption is not helpful for scheduling";
@@ -74,6 +75,8 @@ pub enum Outcome {
     NotEligible(&'static str),
     /// Evicting pods does not help anywhere. The error says why, node by node.
     NoCandidate(FitError),
+    /// An extender could not say whom to evict.
+    Failed(String),
     Preempt(Candidate),
 }
 
@@ -84,6 +87,7 @@ impl Outcome {
         match self {
             Self::NotEligible(why) => format!("preemption: {why}"),
             Self::NoCandidate(error) => format!("preemption: {error}"),
+            Self::Failed(why) => format!("preemption: {why}"),
             Self::Preempt(candidate) => format!(
                 "preemption: found a potential placement for pod on node {}, preempting {} victims",
                 candidate.node,
@@ -99,7 +103,7 @@ fn start_time(pod: &PodInfo) -> Time {
 }
 
 // Higher priority, then longer running.
-fn by_importance(a: &Arc<PodInfo>, b: &Arc<PodInfo>) -> std::cmp::Ordering {
+pub(crate) fn by_importance(a: &Arc<PodInfo>, b: &Arc<PodInfo>) -> std::cmp::Ordering {
     b.priority
         .cmp(&a.priority)
         .then_with(|| start_time(a).cmp(&start_time(b)))
@@ -146,6 +150,28 @@ pub fn select_victims(
     node: &NodeInfo,
     budgets: &[DisruptionBudget],
 ) -> Result<(Vec<Arc<PodInfo>>, usize), Rejection> {
+    let (victims, budget_violations) = dry_run(cycle, node, budgets)?;
+    if victims.is_empty() {
+        return Err(no_victims(cycle));
+    }
+    Ok((victims, budget_violations))
+}
+
+fn no_victims(cycle: &Cycle<'_>) -> Rejection {
+    let why = if cycle.pod.resize.is_some() {
+        NO_VICTIMS_RESIZE
+    } else {
+        NO_VICTIMS
+    };
+    Rejection::unresolvable(Plugin::NodeResourcesFit, why)
+}
+
+/// As [`select_victims`], but there are no victims if the pod fits with all the pods there.
+fn dry_run(
+    cycle: &Cycle<'_>,
+    node: &NodeInfo,
+    budgets: &[DisruptionBudget],
+) -> Result<(Vec<Arc<PodInfo>>, usize), Rejection> {
     let priority = cycle.pod.info.priority;
     let mut potential: Vec<Arc<PodInfo>> = node
         .pods
@@ -153,14 +179,8 @@ pub fn select_victims(
         .filter(|p| p.priority < priority)
         .cloned()
         .collect();
-    let why = if cycle.pod.resize.is_some() {
-        NO_VICTIMS_RESIZE
-    } else {
-        NO_VICTIMS
-    };
-    let no_victims = || Rejection::unresolvable(Plugin::NodeResourcesFit, why);
     if potential.is_empty() {
-        return Err(no_victims());
+        return Err(no_victims(cycle));
     }
     let mut cycle = cycle.clone();
     let mut node = node.clone();
@@ -197,9 +217,6 @@ pub fn select_victims(
     }
     if mixed {
         victims.sort_by(by_importance);
-    }
-    if victims.is_empty() {
-        return Err(no_victims());
     }
     Ok((victims, budget_violations))
 }
@@ -247,8 +264,26 @@ pub fn preempt(
     fit: &FitError,
     budgets: &[DisruptionBudget],
 ) -> Outcome {
+    match candidates(pod, snapshot, cycle, fit, budgets, false) {
+        Ok(candidates) => {
+            pick(candidates).map_or(Outcome::NotEligible(NO_CANDIDATE_NODE), Outcome::Preempt)
+        }
+        Err(outcome) => outcome,
+    }
+}
+
+/// The nodes that [`preempt`] picks from; there is at least one. With `without_victims`
+/// also those where the pod fits as things are, for an extender to name victims there.
+pub(crate) fn candidates(
+    pod: &Pod,
+    snapshot: &Snapshot,
+    cycle: Option<&Cycle<'_>>,
+    fit: &FitError,
+    budgets: &[DisruptionBudget],
+    without_victims: bool,
+) -> Result<Vec<Candidate>, Outcome> {
     if pod.preemption_never {
-        return Outcome::NotEligible(NOT_ELIGIBLE_NEVER);
+        return Err(Outcome::NotEligible(NOT_ELIGIBLE_NEVER));
     }
     let rejection_of = |node: &str| {
         fit.rejections
@@ -270,11 +305,11 @@ pub fn preempt(
             .iter()
             .any(|p| p.priority < pod.info.priority && p.preempted)
     {
-        return Outcome::NotEligible(if resize {
+        return Err(Outcome::NotEligible(if resize {
             NOT_ELIGIBLE_TERMINATING_RESIZE
         } else {
             NOT_ELIGIBLE_TERMINATING
-        });
+        }));
     }
 
     let mut error = FitError {
@@ -306,7 +341,12 @@ pub fn preempt(
         }
         let mut harmless = false;
         for node in nodes {
-            match select_victims(cycle, node, budgets) {
+            let found = if without_victims {
+                dry_run(cycle, node, budgets)
+            } else {
+                select_victims(cycle, node, budgets)
+            };
+            match found {
                 Ok((victims, budget_violations)) => {
                     harmless |= budget_violations == 0;
                     candidates.push(Candidate {
@@ -324,8 +364,8 @@ pub fn preempt(
             }
         }
     }
-    match pick(candidates) {
-        Some(candidate) => Outcome::Preempt(candidate),
-        None => Outcome::NoCandidate(error),
+    if candidates.is_empty() {
+        return Err(Outcome::NoCandidate(error));
     }
+    Ok(candidates)
 }

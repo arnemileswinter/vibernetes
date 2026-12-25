@@ -106,14 +106,20 @@ meets that is not as in a kubeadm cluster:
 - Scheduler: without `--scheduler-config` one profile, `default-scheduler`,
   that looks at every node of the cluster for each pod and for each search for
   pods to evict. Pods are placed one at a time.
-- `--scheduler-config`: the file has no extenders. It takes the plugins and
-  extension points that upstream's default feature gates give; the plugin
-  configuration of one that does not exist is refused, not ignored.
+- `--scheduler-config` takes the plugins and extension points that upstream's
+  default feature gates give; the plugin configuration of one that does not exist
+  is refused, not ignored.
   `DefaultBinder` cannot be off at `bind`, and `VolumeBinding` and
   `DynamicResources` are on at `preFilter`, `filter`, `reserve` and `preBind`
   together or not at all. `leaderElection`, `clientConnection`, `parallelism`,
   `enableProfiling`, `enableContentionProfiling` and `delayCacheUntilActive`
   are read and have no effect: the scheduler runs inside the leading server.
+- Extenders of `--scheduler-config` are called over TLS 1.3 only, and always
+  verified: against `tlsConfig.caFile` or `caData`, else against the authorities
+  the system trusts. An `http://` URL and `tlsConfig.insecure` are refused at the
+  start. Upstream does not verify an extender that `enableHTTPS` is set for
+  without an authority. Keys are PKCS#8. The scheduler waits for the binding of
+  an extender before it places the next pod.
 - CertificateSigningRequests with a P-224 key or an RSA key below 2048 bits
   are refused when they are created.
 - aarch64 is built and not tested in a cluster.

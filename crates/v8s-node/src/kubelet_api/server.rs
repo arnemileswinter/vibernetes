@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -38,6 +39,46 @@ use crate::metrics::Endpoints;
 
 /// Connections served at once, handshakes included.
 const MAX_CONNECTIONS: usize = 128;
+/// Connections of one source address that have not finished their handshake, in
+/// which the peer proves who it is.
+const MAX_HANDSHAKES_PER_ADDRESS: usize = 8;
+
+/// The handshakes in progress per source address.
+#[derive(Default, Clone)]
+struct Handshakes(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+struct Handshake {
+    address: IpAddr,
+    open: Handshakes,
+}
+
+impl Handshakes {
+    /// Counts one more handshake of `address`, unless it has its share already.
+    fn begin(&self, address: IpAddr) -> Option<Handshake> {
+        let mut open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = open.entry(address).or_insert(0);
+        if *count >= MAX_HANDSHAKES_PER_ADDRESS {
+            return None;
+        }
+        *count += 1;
+        Some(Handshake {
+            address,
+            open: self.clone(),
+        })
+    }
+}
+
+impl Drop for Handshake {
+    fn drop(&mut self) {
+        let mut open = self.open.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = open.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.address);
+            }
+        }
+    }
+}
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -422,21 +463,18 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
         shutdown: impl Future<Output = ()>,
     ) {
         let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let handshakes = Handshakes::default();
         let acceptor = TlsAcceptor::from(tls.config());
         let mut shutdown = pin!(shutdown);
         let mut certificate_check = interval(CERTIFICATE_CHECK);
         certificate_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            let permit = tokio::select! {
+            let (stream, remote) = tokio::select! {
                 () = &mut shutdown => return,
                 _ = certificate_check.tick() => {
                     tls.reload_if_changed();
                     continue;
                 }
-                Ok(permit) = permits.clone().acquire_owned() => permit,
-            };
-            let (stream, remote) = tokio::select! {
-                () = &mut shutdown => return,
                 accepted = listener.accept() => match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => {
@@ -446,13 +484,21 @@ impl<H: PodHost, R: StreamingRuntime> KubeletApi<H, R> {
                     }
                 },
             };
+            // The loop never waits for room: a peer beyond the bounds is closed at once.
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                continue;
+            };
+            let Some(handshake) = handshakes.begin(remote.ip()) else {
+                continue;
+            };
             let acceptor = acceptor.clone();
             let api = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 let _ = stream.set_nodelay(true);
-                let Ok(Ok(stream)) = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
-                else {
+                let accepted = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+                drop(handshake);
+                let Ok(Ok(stream)) = accepted else {
                     return;
                 };
                 // The handshake required a certificate; one without a name is nobody.
@@ -912,4 +958,24 @@ async fn open_log(logs_dir: &Path, path: &Path) -> Result<tokio::fs::File, Strin
     tokio::fs::File::open(&resolved)
         .await
         .map_err(|e| format!("failed to open log file {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+
+    #[test]
+    fn one_address_holds_only_its_share_of_handshakes() {
+        let handshakes = Handshakes::default();
+        let (noisy, other) = (IpAddr::from([10, 0, 0, 1]), IpAddr::from([10, 0, 0, 2]));
+        let mut held: Vec<_> = (0..MAX_HANDSHAKES_PER_ADDRESS)
+            .map(|_| handshakes.begin(noisy).unwrap())
+            .collect();
+        assert!(handshakes.begin(noisy).is_none());
+        assert!(handshakes.begin(other).is_some());
+        held.pop();
+        assert!(handshakes.begin(noisy).is_some());
+        drop(held);
+        assert!(handshakes.0.lock().unwrap().is_empty());
+    }
 }

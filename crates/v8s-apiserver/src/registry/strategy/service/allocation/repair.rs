@@ -20,10 +20,12 @@ use v8s_api::ident::GroupVersionResource;
 use v8s_api::meta::ObjectMeta;
 use v8s_api::status::Status;
 use v8s_api::time::{Time, TimeError};
+use v8s_metrics::CounterVec;
 use v8s_store::{Expect, KeyValue, Op, Range, TxnError};
 
 use super::super::{HEADLESS, spec};
 use super::{Family, IP_ADDRESSES, NODE_PORT_PREFIX, Plan, Pool, SERVICE_CIDRS};
+use crate::metrics;
 use crate::registry::strategy::Context;
 use crate::registry::strategy::access::{child_mut, set, strings};
 use crate::registry::strategy::apimachinery::{parse_cidr_sloppy, parse_ip_sloppy};
@@ -38,6 +40,7 @@ const FAMILY_LABEL: &str = "ipaddress.kubernetes.io/ip-family";
 const MANAGED_BY_LABEL: &str = "ipaddress.kubernetes.io/managed-by";
 const ALLOCATOR: &str = "ipallocator.k8s.io";
 const UNKNOWN_ERROR: &str = "UnknownError";
+const LEAK: &str = "leak";
 /// How long an address may name a Service that does not exist.
 const ORPHAN_GRACE_SECONDS: i64 = 60;
 /// Objects read or compared before others get a turn.
@@ -395,15 +398,35 @@ impl Claims {
     }
 }
 
-#[derive(Default)]
+/// The type of error under which the metrics count a finding.
+fn error_type(reason: &str) -> &'static str {
+    match reason {
+        "ClusterIPNotValid" => "invalid",
+        "ClusterIPOutOfRange" | "PortOutOfRange" => "outOfRange",
+        "ClusterIPNotAllocated" | "PortNotAllocated" => "repair",
+        "ClusterIPAlreadyAllocated" | "PortAlreadyAllocated" => "duplicate",
+        "IPAddressNotAllocated" | "IPAddressWrongReference" => LEAK,
+        _ => "unknown",
+    }
+}
+
 struct Report {
+    errors: &'static CounterVec<1>,
     found: Vec<ClaimFinding>,
 }
 
 impl Report {
+    fn new(errors: &'static CounterVec<1>) -> Self {
+        Self {
+            errors,
+            found: Vec::new(),
+        }
+    }
+
     fn tell(&mut self, object: ObjectMeta, reason: &'static str, message: impl Into<String>) {
         let message = message.into();
         tracing::warn!(namespace = %object.namespace, name = %object.name, reason, "{message}");
+        self.errors.with(&[error_type(reason)]).inc();
         self.found.push(ClaimFinding {
             object,
             reason,
@@ -782,6 +805,7 @@ impl Pass<'_> {
                 expect: Expect::ModRevision(*revision),
             };
             if self.commit(vec![released]).await? {
+                report.errors.with(&[LEAK]).inc();
                 tracing::warn!(port, "a node port no Service holds was still claimed");
             }
         }
@@ -801,6 +825,8 @@ pub(in super::super) async fn repair(
     let (info, claims) = match read.await {
         Ok(read) => read,
         Err(failure) => {
+            metrics::CLUSTER_IP_REPAIR_FAILURES.get().inc();
+            metrics::NODE_PORT_REPAIR_FAILURES.get().inc();
             return ClaimFindings {
                 failure: Some(failure),
                 ..ClaimFindings::default()
@@ -817,9 +843,18 @@ pub(in super::super) async fn repair(
         complete: claims.complete,
         ranges_complete: claims.ranges_complete,
     };
-    let (mut cluster_ips, mut node_ports) = (Report::default(), Report::default());
+    let (mut cluster_ips, mut node_ports) = (
+        Report::new(&metrics::CLUSTER_IP_REPAIR_ERRORS),
+        Report::new(&metrics::NODE_PORT_REPAIR_ERRORS),
+    );
     let ips = pass.cluster_ips(claims.addresses, &mut cluster_ips).await;
     let ports = pass.node_ports(&claims.ports, &mut node_ports).await;
+    if ips.is_err() {
+        metrics::CLUSTER_IP_REPAIR_FAILURES.get().inc();
+    }
+    if ports.is_err() {
+        metrics::NODE_PORT_REPAIR_FAILURES.get().inc();
+    }
     ClaimFindings {
         cluster_ips: cluster_ips.found,
         node_ports: node_ports.found,

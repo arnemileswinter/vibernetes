@@ -10,6 +10,7 @@ use v8s_store::{Config, Expect, Memory, Op, Store};
 
 use super::allocation::repair::{ClaimFinding, repair};
 use super::validation::{validate_create, validate_status_update, validate_update};
+use crate::metrics;
 use crate::registry::write::encode;
 use crate::registry::{Registry, ServiceNetwork, UserInfo, WriteOptions, system_user};
 
@@ -2334,8 +2335,21 @@ async fn a_pass_ends_before_the_next_object_when_told_to() {
 async fn a_store_that_refuses_a_claim_is_told_on_the_service() {
     let f = two_unclaimed().await;
     f.registry.store().shutdown().await;
+    let failures = || {
+        [
+            metrics::CLUSTER_IP_REPAIR_FAILURES.get().get(),
+            metrics::NODE_PORT_REPAIR_FAILURES.get().get(),
+        ]
+    };
+    let before = failures();
     let findings = f.registry.repair_service_claims(&|| true).await;
     assert!(findings.failure.is_some());
+    assert!(
+        before
+            .into_iter()
+            .zip(failures())
+            .all(|(before, after)| after > before)
+    );
     assert_eq!(
         told(&findings.cluster_ips),
         ["UnknownError Unable to allocate ClusterIP [IPv4]: 10.0.1.1 due to an unknown error"]
@@ -2344,4 +2358,45 @@ async fn a_store_that_refuses_a_claim_is_told_on_the_service() {
         told(&findings.node_ports),
         ["UnknownError Unable to allocate port 111 due to an unknown error"]
     );
+}
+
+#[tokio::test]
+async fn findings_are_counted_by_type_of_error() {
+    let f = repairable().await;
+    for (name, ip, port) in [
+        ("a", "10.0.1.1", 111),
+        ("b", "10.0.1.1", 111),
+        ("c", "10.9.9.9", 201),
+        ("d", "none", 112),
+    ] {
+        let spec = json!({"clusterIP": ip, "clusterIPs": [ip], "ports": [{"nodePort": port}]});
+        f.put(&SERVICES, Some("bar"), &stored_service(name, &spec))
+            .await;
+    }
+    let leaked = stored_address("10.0.1.4", "gateways", "gone");
+    f.put(&IP_ADDRESSES, None, &leaked).await;
+    f.put_bytes("/core/servicenodeports/150", b"bar/gone").await;
+    let counts = || {
+        let (ips, ports) = (
+            &metrics::CLUSTER_IP_REPAIR_ERRORS,
+            &metrics::NODE_PORT_REPAIR_ERRORS,
+        );
+        let ips = ["repair", "duplicate", "outOfRange", "invalid", "leak"]
+            .map(|kind| ips.with(&[kind]).get());
+        let ports =
+            ["repair", "duplicate", "outOfRange", "leak"].map(|kind| ports.with(&[kind]).get());
+        ips.into_iter().chain(ports).collect::<Vec<_>>()
+    };
+    // Other tests count as well.
+    let before = counts();
+    f.repaired_ips(0).await;
+    for (kind, (before, after)) in before.into_iter().zip(counts()).enumerate() {
+        assert!(after > before, "{kind}");
+    }
+
+    f.put_bytes("/core/services/bar/e", b"{").await;
+    let unknown = || metrics::CLUSTER_IP_REPAIR_ERRORS.with(&["unknown"]).get();
+    let before = unknown();
+    f.repaired_ips(0).await;
+    assert!(unknown() > before);
 }

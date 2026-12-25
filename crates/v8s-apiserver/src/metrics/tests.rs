@@ -528,3 +528,21 @@ async fn health_checks_are_reported_as_indicators() {
         Vec::<String>::new()
     );
 }
+
+#[tokio::test]
+async fn the_repair_of_service_claims_is_reported_as_upstream_reports_it() {
+    CLUSTER_IP_REPAIR_ERRORS.with(&["repair"]);
+    NODE_PORT_REPAIR_ERRORS.with(&["repair"]);
+    let endpoint = Endpoint::new(registry().await, None);
+    let document = text(&endpoint, "/metrics", &HeaderMap::new()).await;
+    assert_eq!(
+        missing(
+            &document,
+            "apiserver_clusterip_repair_ip_errors_total type\n\
+             apiserver_clusterip_repair_reconcile_errors_total\n\
+             apiserver_nodeport_repair_port_errors_total type\n\
+             apiserver_nodeport_repair_reconcile_errors_total"
+        ),
+        Vec::<String>::new()
+    );
+}

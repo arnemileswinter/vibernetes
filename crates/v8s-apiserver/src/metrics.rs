@@ -207,6 +207,34 @@ static STORE_COMMIT_DURATION: HistogramVec<1> = HistogramVec::new(
         8.192,
     ],
 );
+pub(crate) static CLUSTER_IP_REPAIR_ERRORS: CounterVec<1> = CounterVec::new(
+    "apiserver_clusterip_repair_ip_errors_total",
+    "Number of errors detected on clusterips by the repair loop broken down by type of error: leak, repair, full, outOfRange, duplicate, unknown, invalid",
+    ["type"],
+    8,
+    (),
+);
+pub(crate) static CLUSTER_IP_REPAIR_FAILURES: CounterVec<0> = CounterVec::new(
+    "apiserver_clusterip_repair_reconcile_errors_total",
+    "Number of reconciliation failures on the clusterip repair reconcile loop",
+    [],
+    1,
+    (),
+);
+pub(crate) static NODE_PORT_REPAIR_ERRORS: CounterVec<1> = CounterVec::new(
+    "apiserver_nodeport_repair_port_errors_total",
+    "Number of errors detected on ports by the repair loop broken down by type of error: leak, repair, full, outOfRange, duplicate, unknown",
+    ["type"],
+    8,
+    (),
+);
+pub(crate) static NODE_PORT_REPAIR_FAILURES: CounterVec<0> = CounterVec::new(
+    "apiserver_nodeport_repair_reconcile_errors_total",
+    "Number of reconciliation failures on the nodeport repair reconcile loop",
+    [],
+    1,
+    (),
+);
 static HEALTHCHECKS: CounterVec<3> = CounterVec::new(
     "kubernetes_healthchecks_total",
     "This metric records the results of all healthcheck.",
@@ -245,6 +273,10 @@ static FAMILIES: Group = Group(&[
     &WEBHOOK_REJECTIONS,
     &WEBHOOK_FAIL_OPEN,
     &STORE_COMMIT_DURATION,
+    &CLUSTER_IP_REPAIR_ERRORS,
+    &CLUSTER_IP_REPAIR_FAILURES,
+    &NODE_PORT_REPAIR_ERRORS,
+    &NODE_PORT_REPAIR_FAILURES,
     &crate::resource_metrics::SCRAPES,
 ]);
 

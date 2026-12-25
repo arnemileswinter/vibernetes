@@ -10,7 +10,10 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
+use v8s_api::client::{Client, ListOptions};
+use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::time::Time;
+use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::registry::Registry;
 use v8s_apiserver::registry::node_identity::{Claim, ServerNode, State};
 use v8s_consensus::Node;
@@ -59,7 +62,7 @@ async fn members(node: Option<&Node>) -> Result<BTreeSet<u64>, String> {
 }
 
 /// Asks the server that runs on the data directory `dir` to `list` the node names, or to
-/// `revoke <name>` or `allow <name>` one, and returns its answer for the operator to read.
+/// `revoke <name>`, `allow <name>` or `forget <name>` one, and returns its answer for the operator to read.
 pub fn ask(dir: &Path, request: &str) -> Result<String, Error> {
     ControlSocket::ask(&dir.join(SOCKET), request)
 }
@@ -80,6 +83,9 @@ async fn answer(
             if let Some(since) = node.since {
                 let since = Time::from_unix(since);
                 notes.push(format!("changed hands {since}"));
+            }
+            if !node.registered && node.state == Some(State::Bound) {
+                notes.push("no Node object".to_owned());
             }
             if node.claimed {
                 notes.push("a server waits for the name".to_owned());
@@ -118,8 +124,37 @@ async fn answer(
                 _ => format!("{name} is free: the next machine that joins under it gets it.\n"),
             })
         }
+        Some(("forget", name)) => {
+            if has_pods(registry, name).await? {
+                return Err(format!(
+                    "there are still pods of node {name}: `kubectl delete node {name}` has the \
+                     cluster delete them within minutes"
+                ));
+            }
+            let forgotten = nodes.forget(name, servers).await;
+            forgotten.map_err(|e| e.to_string())?;
+            warn!(node = name, "node name forgotten by the operator");
+            Ok(format!(
+                "{name} is forgotten: the machine that had the name is not that node any more, \
+                 and the next that joins under it gets it.\n"
+            ))
+        }
         _ => Err("unknown request".to_owned()),
     }
+}
+
+async fn has_pods(registry: &Registry, node: &str) -> Result<bool, String> {
+    let pods = ResourceScope::all(GroupVersionResource::new("", "v1", "pods"));
+    let options = ListOptions {
+        field_selector: Some(format!("spec.nodeName={node}")),
+        ..ListOptions::default()
+    };
+    let client = InProcess::new(registry.clone(), "system:node-names");
+    let found = client.list(&pods, &options).await;
+    Ok(!found
+        .map_err(|status| status.message.to_string())?
+        .items
+        .is_empty())
 }
 
 /// Makes `name` the node name of this `server`: no other machine joins under it, and no
@@ -203,6 +238,7 @@ async fn attempt(
 
 #[cfg(test)]
 mod tests {
+    use v8s_api::client::{DeleteOptions, WriteOptions};
     use v8s_apiserver::registry::node_identity::{KeyRequest, KeyRole, Verdict};
     use v8s_store::{Config, Memory, Store};
 
@@ -244,7 +280,10 @@ mod tests {
         assert!(joins(&registry, "n1", 1).await);
         assert!(!joins(&registry, "n1", 2).await);
         let listed = answer(&registry, "list").await.unwrap();
-        assert_eq!(listed, "n1  bound       key sha384:0101010101010101…\n");
+        assert_eq!(
+            listed,
+            "n1  bound       key sha384:0101010101010101…, no Node object\n"
+        );
 
         assert!(answer(&registry, "revoke n1").await.is_ok());
         assert!(!joins(&registry, "n1", 1).await);
@@ -253,6 +292,29 @@ mod tests {
 
         assert!(answer(&registry, "allow n1").await.is_ok());
         assert!(joins(&registry, "n1", 2).await);
+        // Not while pods of it are left, whose tokens the record may have ended.
+        let pod = serde_json::json!({
+            "metadata": {"name": "p", "namespace": "default"},
+            "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "i"}]},
+        });
+        let pods = GroupVersionResource::new("", "v1", "pods");
+        let admin = InProcess::new(registry.clone(), "system:test");
+        let created = admin.create(
+            &ResourceScope::namespaced(pods.clone(), "default"),
+            pod.to_string().into(),
+            &WriteOptions::default(),
+        );
+        created.await.unwrap();
+        let kept = answer(&registry, "forget n1").await.unwrap_err();
+        assert!(kept.contains("still pods of node n1"), "{kept}");
+        let now = DeleteOptions {
+            grace_period_seconds: Some(0),
+            ..DeleteOptions::default()
+        };
+        let pod = ResourceScope::namespaced(pods, "default").object("p");
+        admin.delete(&pod, &now).await.unwrap();
+        assert!(answer(&registry, "forget n1").await.is_ok());
+        assert_eq!(answer(&registry, "list").await.unwrap(), "");
         for unknown in ["", "revoke", "drop n1", "revoke n1 n2", "allow *"] {
             assert!(answer(&registry, unknown).await.is_err(), "{unknown:?}");
         }

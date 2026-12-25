@@ -29,6 +29,9 @@ const PREFIX: &[u8] = b"vibernetes/node/";
 /// Keys a node holds at once in one role. A renewal adds one, and the one before it goes
 /// when its certificate has expired, or when there are more than this.
 const KEYS_PER_ROLE: usize = 8;
+/// Names that machines may hold at once under which no Node is registered. Whoever has a
+/// token for any name could otherwise take names without end.
+const MAX_UNREGISTERED: usize = 256;
 /// Attempts at a change that others make at the same time.
 const ATTEMPTS: u32 = 20;
 const RETRY: Duration = Duration::from_millis(50);
@@ -169,6 +172,15 @@ pub enum ChangeError {
          remove the server with `vibernetes member remove`"
     )]
     Server(String),
+    #[error("nothing is recorded of node {0:?}")]
+    Unknown(String),
+    #[error(
+        "node {0:?} is revoked, or its record cannot be read: to forget it would give the name \
+         free. If that is wanted, run `vibernetes node allow {0}`"
+    )]
+    NotFree(String),
+    #[error("node {0:?} is registered: run `kubectl delete node {0}` first")]
+    Registered(String),
     #[error("{}", .0.message)]
     Store(Status),
 }
@@ -182,6 +194,8 @@ pub struct Listed {
     pub state: Option<State>,
     /// A server waits for the name.
     pub claimed: bool,
+    /// Whether there is a Node object of the name.
+    pub registered: bool,
     /// The keys of its client certificates, shortened.
     pub keys: Vec<String>,
     /// When an operator last revoked or allowed it, in seconds since the epoch.
@@ -332,6 +346,17 @@ fn all(store: &Store) -> Result<Vec<(String, Result<Record, LookupError>)>, Look
     Ok(records.collect())
 }
 
+fn too_many() -> Verdict {
+    Verdict::Refused(Refusal {
+        reason: "TooManyUnregisteredNodes",
+        message: format!(
+            "{MAX_UNREGISTERED} machines have joined and are no Node of the cluster. `vibernetes \
+             node list` on a server names them; `vibernetes node forget <name>` ends what is \
+             not yours. If you know nothing of them, a join token was misused: delete it"
+        ),
+    })
+}
+
 /// The node name whose record has this key.
 fn name_in(key: &[u8]) -> Option<&str> {
     let name = std::str::from_utf8(key.strip_prefix(PREFIX)?).ok()?;
@@ -344,6 +369,24 @@ impl NodeIdentities<'_> {
             Some(value) => parse(name, &value.bytes).map(Some),
             None => Ok(None),
         }
+    }
+
+    fn is_registered(&self, name: &str) -> bool {
+        self.0.stored("", "nodes", "", name).is_some()
+    }
+
+    /// Whether no other machine may take a name of which nothing is recorded. A name
+    /// whose certificates have all ended counts no more.
+    fn is_full(&self) -> Result<bool, LookupError> {
+        let now = now().unix();
+        let is_client = |key: &Key| key.role == KeyRole::Client && key.until >= now;
+        let unregistered = all(self.0.store())?.into_iter().filter(|(name, record)| {
+            let bound = record.as_ref().is_ok_and(|record| {
+                record.state == State::Bound && record.keys.iter().any(is_client)
+            });
+            bound && !self.is_registered(name)
+        });
+        Ok(unregistered.take(MAX_UNREGISTERED).count() == MAX_UNREGISTERED)
     }
 
     /// Whether `pin` is a key of the node in that role now. A name without a record has
@@ -391,6 +434,7 @@ impl NodeIdentities<'_> {
     pub fn check(&self, request: &KeyRequest<'_>) -> Result<Verdict, LookupError> {
         Ok(match self.record(request.node)? {
             Some(record) => record.verdict(request),
+            None if self.is_full()? => too_many(),
             None => Verdict::Unknown,
         })
     }
@@ -421,11 +465,13 @@ impl NodeIdentities<'_> {
     /// When the store cannot be read.
     pub fn list(&self) -> Result<Vec<Listed>, LookupError> {
         let listed = |(name, record): (String, Result<Record, LookupError>)| {
+            let registered = self.is_registered(&name);
             let Ok(record) = record else {
                 return Listed {
                     name,
                     state: None,
                     claimed: false,
+                    registered,
                     keys: Vec::new(),
                     since: None,
                 };
@@ -436,6 +482,7 @@ impl NodeIdentities<'_> {
                 name,
                 state: Some(record.state),
                 claimed: record.claim.is_some(),
+                registered,
                 keys: keys
                     .filter(|key| bound && key.role == KeyRole::Client)
                     .map(|key| key.pin.chars().take(16).collect())
@@ -509,9 +556,14 @@ impl NodeIdentities<'_> {
                 message: format!("{:?} is not a valid node name", request.node),
             }));
         }
+        let known = self.record(request.node).map_err(Status::internal_error)?;
+        let full = known.is_none() && self.is_full().map_err(Status::internal_error)?;
         self.change(request.node, Unreadable::Refuse, |record| {
             if record.is_none() && request.role != KeyRole::Client {
                 return (None, not_joined(request.node));
+            }
+            if record.is_none() && full {
+                return (None, too_many());
             }
             // The first key binds a name of which nothing is recorded, whoever asks.
             let verdict = record
@@ -610,6 +662,44 @@ impl NodeIdentities<'_> {
         })
         .await
         .map_err(ChangeError::Store)?
+    }
+
+    /// Drops what is recorded of a name under which no Node is registered: its holder is
+    /// not that node any more, and the next machine that joins under the name gets it.
+    /// Tokens of pods that ran there may count again, so there must be no such pods.
+    /// `servers` as for [`NodeIdentities::allow`].
+    ///
+    /// # Errors
+    /// When there is no such record, the name is a member's, revoked or that of a
+    /// registered Node, or the record cannot be deleted.
+    pub async fn forget(&self, name: &str, servers: &BTreeSet<u64>) -> Result<(), ChangeError> {
+        if !valid_name(name) {
+            return Err(ChangeError::InvalidName(name.to_owned()));
+        }
+        self.0.linearize().await.map_err(ChangeError::Store)?;
+        let key = key_of(name);
+        let Some(stored) = self.0.store().get(&key) else {
+            return Err(ChangeError::Unknown(name.to_owned()));
+        };
+        match parse(name, &stored.bytes) {
+            Ok(record) if record.state == State::Server && servers.contains(&record.member) => {
+                return Err(ChangeError::Server(name.to_owned()));
+            }
+            Ok(record) if record.state != State::Revoked => {}
+            _ => return Err(ChangeError::NotFree(name.to_owned())),
+        }
+        if self.is_registered(name) {
+            return Err(ChangeError::Registered(name.to_owned()));
+        }
+        let delete = Op::Delete {
+            key: key.into(),
+            last: None,
+            revision_at: None,
+            expect: Expect::ModRevision(stored.mod_revision),
+        };
+        let deleted = self.0.commit(vec![delete]).await;
+        deleted.map_err(|error| ChangeError::Store(store_error(&error)))?;
+        Ok(())
     }
 
     /// Opens every bound name, for a control plane that starts with new authorities:
@@ -928,6 +1018,101 @@ mod tests {
         registry.commit(vec![put]).await.unwrap();
     }
 
+    async fn write(registry: &Registry, name: &str, record: &Record) {
+        let put = Op::Put {
+            key: key_of(name).into(),
+            value: serde_json::to_vec(record).unwrap().into(),
+            revision_at: None,
+            expect: Expect::Any,
+            ttl: None,
+        };
+        registry.commit(vec![put]).await.unwrap();
+    }
+
+    /// Registers the Node `name`, or deletes it.
+    async fn register(registry: &Registry, name: &str, there: bool) {
+        let nodes = registry.catalog().served("", "nodes").unwrap();
+        let key = nodes.key(None, name);
+        let op = if there {
+            Op::Put {
+                key,
+                value: b"{}".to_vec().into(),
+                revision_at: None,
+                expect: Expect::Any,
+                ttl: None,
+            }
+        } else {
+            Op::Delete {
+                key,
+                last: None,
+                revision_at: None,
+                expect: Expect::Any,
+            }
+        };
+        registry.commit(vec![op]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn names_without_a_node_are_not_taken_without_end() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        for n in 0..MAX_UNREGISTERED {
+            let name = format!("p{n}");
+            assert_eq!(refused(&registry, &joining(&name, ONE)).await, None);
+        }
+        let full = Some("TooManyUnregisteredNodes");
+        assert_eq!(refused(&registry, &joining("n1", ONE)).await, full);
+        let checked = nodes.check(&joining("n1", ONE)).unwrap();
+        assert!(matches!(checked, Verdict::Refused(_)));
+        // Who has a name keeps and renews it, and what an operator allowed is let in.
+        assert_eq!(refused(&registry, &renewing("p0", TWO)).await, None);
+        nodes.allow("n2", &NOBODY).await.unwrap();
+        assert_eq!(refused(&registry, &joining("n2", ONE)).await, None);
+
+        // Each that becomes a Node, or is forgotten, makes room for one.
+        for name in ["p0", "p1"] {
+            register(&registry, name, true).await;
+        }
+        assert_eq!(refused(&registry, &joining("n1", ONE)).await, None);
+        assert_eq!(refused(&registry, &joining("n3", ONE)).await, full);
+        nodes.forget("p2", &NOBODY).await.unwrap();
+        assert_eq!(refused(&registry, &joining("n3", ONE)).await, None);
+
+        // So does one whose certificates have ended.
+        let mut ended = nodes.record("p3").unwrap().unwrap();
+        ended.keys[0].until = 0;
+        write(&registry, "p3", &ended).await;
+        assert_eq!(refused(&registry, &joining("n4", ONE)).await, None);
+        assert_eq!(refused(&registry, &joining("n5", ONE)).await, full);
+    }
+
+    #[tokio::test]
+    async fn only_a_name_that_is_nobodys_any_more_is_forgotten() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        assert_eq!(refused(&registry, &joining("n1", ONE)).await, None);
+        register(&registry, "n1", true).await;
+        let kept = nodes.forget("n1", &NOBODY).await;
+        assert!(matches!(kept, Err(ChangeError::Registered(_))));
+        register(&registry, "n1", false).await;
+        nodes.forget("n1", &NOBODY).await.unwrap();
+        assert!(!nodes.holds("n1", KeyRole::Client, ONE).unwrap());
+        assert_eq!(refused(&registry, &joining("n1", TWO)).await, None);
+
+        nodes.revoke("n2").await.unwrap();
+        damage(&registry, "n3").await;
+        for name in ["n2", "n3"] {
+            let kept = nodes.forget(name, &NOBODY).await;
+            assert!(matches!(kept, Err(ChangeError::NotFree(_))), "{name}");
+        }
+        nodes.claim("s1", &server(&[], ONE)).await.unwrap();
+        let kept = nodes.forget("s1", &BTreeSet::from([7])).await;
+        assert!(matches!(kept, Err(ChangeError::Server(_))));
+        nodes.forget("s1", &NOBODY).await.unwrap();
+        let unknown = nodes.forget("s1", &NOBODY).await;
+        assert!(matches!(unknown, Err(ChangeError::Unknown(_))));
+    }
+
     fn states(registry: &Registry) -> Vec<(String, Option<State>)> {
         let listed = registry.node_identities().list().unwrap();
         listed.into_iter().map(|n| (n.name, n.state)).collect()
@@ -973,8 +1158,11 @@ mod tests {
             damage(&registry, junk).await;
         }
         for n in 0..BATCH {
-            let name = format!("p{n}");
-            assert_eq!(refused(&registry, &joining(&name, ONE)).await, None);
+            let record = Record {
+                state: State::Bound,
+                ..Record::default()
+            };
+            write(&registry, &format!("p{n}"), &record).await;
         }
         registry.node_identities().start_over().await.unwrap();
         let states = states(&registry);
@@ -1012,6 +1200,7 @@ mod tests {
             );
             assert!(nodes.revoke(name).await.is_err());
             assert!(nodes.allow(name, &NOBODY).await.is_err());
+            assert!(nodes.forget(name, &NOBODY).await.is_err());
         }
     }
 

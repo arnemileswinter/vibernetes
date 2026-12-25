@@ -12,6 +12,7 @@ pub const USAGE: &str = "\
 usage: vibernetes node list [--data-dir=<dir>]
        vibernetes node revoke <name> [--data-dir=<dir>]
        vibernetes node allow <name> [--data-dir=<dir>]
+       vibernetes node forget <name> [--data-dir=<dir>]
 
 A node name belongs to the machine that joined under it first: to the keys that
 machine made. Asks the server that runs on the data directory; run it as the
@@ -33,13 +34,17 @@ had the name is not that node any more. Deleting the Node object does not do
 this: a node whose object is deleted registers again. The name of a server of the
 control plane is its own until `vibernetes member remove`.
 
+forget drops the record of a machine that is no Node any more, or never became
+one. At most 256 of these may hold a name at a time; more machines join only
+after some are forgotten, or their certificates have ended.
+
   --data-dir=<dir>  state directory (default /var/lib/vibernetes)";
 
 pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
     let command = flags::command(&mut args)?;
     let request = match command.as_str() {
         "list" => command,
-        "revoke" | "allow" => {
+        "revoke" | "allow" | "forget" => {
             let name = flags::argument(&mut args, "name the node")?;
             format!("{command} {name}")
         }

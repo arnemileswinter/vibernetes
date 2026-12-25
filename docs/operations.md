@@ -363,6 +363,7 @@ fastest way to end its use; until `finish` it still signs what everyone trusts.
 vibernetes node list
 vibernetes node revoke <name>
 vibernetes node allow <name>
+vibernetes node forget <name>
 ```
 
 On any server, as the user the server runs as or root (`--data-dir=<dir>` when
@@ -663,6 +664,9 @@ on the server; the message says what helps. The reasons:
   `vibernetes node allow <name>` on a server. If not, somebody else has the name:
   [security.md § When a node, a token or a server is stolen](security.md#when-a-node-a-token-or-a-server-is-stolen).
 - `NodeRevoked`: `vibernetes node allow <name>` if it is trusted again.
+- `TooManyUnregisteredNodes`: 256 machines hold names under which no Node is
+  registered. `vibernetes node list` marks them `no Node object`; `vibernetes node
+  forget <name>` drops one. If they are not yours, delete the join token first.
 - `NodeIsServer`: the name is that of a server's machine. Give the agent another
   `--node-name`.
 - `NodeNameNotAllowed`: the token is for other nodes.

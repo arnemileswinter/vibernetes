@@ -2,13 +2,13 @@
 //! cluster. The file is the only place they are managed in: what it holds is accepted,
 //! what it no longer holds is not.
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tracing::{info, warn};
 use v8s_api::time::Time;
 use v8s_apiserver::authn::AgentTokens;
+use v8s_apiserver::pki::read_private;
 use v8s_client::JoinToken;
 use v8s_crypto::cert::{CaPin, TrustBundle};
 
@@ -22,25 +22,6 @@ pub struct AgentTokenFile {
     until: Option<Time>,
     tokens: Vec<JoinToken>,
     accepted: AgentTokens,
-}
-
-/// Reads a secret an operator supplies, which nobody but its owner may read.
-///
-/// # Errors
-/// When it is missing, open to others or not text; never with its content.
-pub fn read_secret(path: &Path) -> Result<String, Error> {
-    let named = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mode = std::fs::metadata(path).map_err(named)?.permissions().mode();
-    if mode & 0o077 != 0 {
-        return Err(format!(
-            "{} is accessible to others (mode {:o}); it must be the owner's alone (chmod 600)",
-            path.display(),
-            mode & 0o7777
-        )
-        .into());
-    }
-    let bytes = std::fs::read(path).map_err(named)?;
-    String::from_utf8(bytes).map_err(|_| format!("{}: not text", path.display()).into())
 }
 
 /// The tokens of a file: any number, each optionally followed by the hash of the
@@ -66,8 +47,10 @@ fn parse(text: &str) -> Result<Vec<JoinToken>, &'static str> {
 }
 
 fn read(path: &Path) -> Result<Vec<JoinToken>, Error> {
-    let text = read_secret(path)?;
-    parse(&text).map_err(|reason| format!("{}: {reason}", path.display()).into())
+    let named = |reason: &str| format!("{}: {reason}", path.display());
+    let bytes = read_private(path)?.ok_or_else(|| named("no such file"))?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| named("not text"))?;
+    Ok(parse(text).map_err(named)?)
 }
 
 impl AgentTokenFile {
@@ -143,6 +126,7 @@ impl AgentTokenFile {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::time::SystemTime;
 
     use v8s_apiserver::authn::TokenAuthenticator;

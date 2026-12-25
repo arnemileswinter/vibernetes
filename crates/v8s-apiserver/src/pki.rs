@@ -605,7 +605,10 @@ fn ensure_private_dir(dir: &Path) -> Result<(), PkiError> {
 }
 
 /// Reads an owner-only file; `None` when it does not exist.
-fn read_private(path: &Path) -> Result<Option<Vec<u8>>, PkiError> {
+///
+/// # Errors
+/// When it cannot be read, or group or others may read it too.
+pub fn read_private(path: &Path) -> Result<Option<Vec<u8>>, PkiError> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

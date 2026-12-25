@@ -19,7 +19,8 @@
 //! to change, is removed and joins anew.
 //!
 //! The servers keep of a token only its SHA-384, in the replicated state,
-//! until it is used or an hour has passed.
+//! until it is used or an hour has passed. [`standing`] is the other way in,
+//! for servers declared before the control plane exists.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -40,7 +41,7 @@ use tracing::{info, warn};
 use v8s_apiserver::pki::write_private;
 use v8s_consensus::core::Config as CoreConfig;
 use v8s_consensus::net::{self, Limits, Net};
-use v8s_consensus::tls::{self, Enroller, ORGANIZATION, Tls};
+use v8s_consensus::tls::{self, Enroller, ORGANIZATION, Question, Tls};
 use v8s_consensus::{
     ChangeError, Identity, KeyPin, LogStore, Membership, Node, NodeId, Options, Redb, cluster,
 };
@@ -52,6 +53,9 @@ use v8s_store::{Backend, Config, Expect, Forward, Op, Range, Store};
 use crate::panics::critical;
 use crate::supervise;
 use crate::{forward, replica};
+
+pub mod standing;
+use standing::Standing;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -98,6 +102,8 @@ pub struct Settings {
     /// Where the other servers reach this one.
     pub advertise: SocketAddr,
     pub mode: Mode,
+    /// The file whose standing token, if it holds one, lets further servers in.
+    pub standing_token: Option<PathBuf>,
 }
 
 /// Whether the data directory belongs to a member of a replicated control plane.
@@ -376,6 +382,37 @@ impl Token {
     }
 }
 
+/// What a server that is no member shows to be let in.
+enum Credential {
+    Once(Token),
+    Standing(Standing),
+}
+
+impl Credential {
+    fn load(path: &Path) -> Result<Self, Error> {
+        let standing = standing::PREFIX.as_bytes();
+        if read(path)?.trim_ascii_start().starts_with(standing) {
+            return Standing::load(path).map(Self::Standing);
+        }
+        Token::load(path).map(Self::Once)
+    }
+
+    /// Asks the member at `seed` to let the server `node` with the key of pin `key` in.
+    async fn ask(&self, seed: &str, node: NodeId, key: KeyPin) -> Result<Vec<u8>, Error> {
+        let mut server = node.to_le_bytes().to_vec();
+        server.extend_from_slice(&key.0);
+        let answer = match self {
+            Self::Once(token) => {
+                let trust = TrustBundle::new([CertificateDer::from(token.authority.clone())])?;
+                let request = [&token.secret[..], &server].concat();
+                tls::enroll(seed, &trust, &token.members, &request).await
+            }
+            Self::Standing(token) => tls::enroll_sharing(seed, token.secret(), &server).await,
+        };
+        answer.map_err(|e| format!("{seed} did not let this server in: {e}").into())
+    }
+}
+
 /// What every control-plane server shares, by file name under the data directory.
 fn shared_files(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, Error> {
     let mut files = Vec::new();
@@ -480,6 +517,11 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
         };
         let known = std::fs::read(dir.join(KNOWN)).ok();
         let known = known.and_then(|known| Membership::from_bytes(&known));
+        if let (Some(file), Mode::Init | Mode::Resume) = (&settings.standing_token, &settings.mode)
+            && let Err(error) = Standing::load(file)
+        {
+            warn!(%error, "no server can join with a standing token (--join-token-file)");
+        }
         return Ok(Prepared {
             log,
             identity,
@@ -491,6 +533,9 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
     match &settings.mode {
         Mode::Resume => Err("this server is not a member of a replicated control plane".into()),
         Mode::Init => {
+            if let Some(file) = &settings.standing_token {
+                Standing::load(file).map_err(|error| format!("--join-token-file: {error}"))?;
+            }
             let identity = Identity {
                 cluster: random_id()?,
                 node: random_id()?,
@@ -512,18 +557,13 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
             })
         }
         Mode::Join { seed, token } => {
-            let token = Token::load(token)?;
-            let trust = TrustBundle::new([CertificateDer::from(token.authority.clone())])?;
+            let credential =
+                Credential::load(token).map_err(|error| format!("--join-token-file: {error}"))?;
             // The server that checks the token vouches for this id and
             // this key to the others. The key is made here and stays here.
             let node = random_id()?;
             let own = KeyPin(Peers::own_key(dir)?.public_key().pin());
-            let mut request = token.secret.clone();
-            request.extend_from_slice(&node.to_le_bytes());
-            request.extend_from_slice(&own.0);
-            let welcome = tls::enroll(seed, &trust, &token.members, &request)
-                .await
-                .map_err(|e| format!("{seed} did not let this server in: {e}"))?;
+            let welcome = credential.ask(seed, node, own).await?;
             let (cluster, members, files) =
                 decode_welcome(&welcome).ok_or("malformed answer to the join")?;
             private_dir(&dir.join("peer"))?;
@@ -756,10 +796,21 @@ async fn admit(dir: &Path, cluster: u64, admitting: &Admission, request: &[u8]) 
     Some(encode_welcome(cluster, &members, &files))
 }
 
-fn enroller(dir: PathBuf, cluster: u64, admitting: Admission) -> Enroller {
-    Arc::new(move |request: Vec<u8>| {
-        let (dir, admitting) = (dir.clone(), admitting.clone());
-        Box::pin(async move { admit(&dir, cluster, &admitting, &request).await })
+fn enroller(
+    dir: PathBuf,
+    cluster: u64,
+    standing: Option<PathBuf>,
+    admitting: Admission,
+) -> Enroller {
+    Arc::new(move |question: Question| {
+        let (dir, standing, admitting) = (dir.clone(), standing.clone(), admitting.clone());
+        Box::pin(async move {
+            if question.is_sharing() {
+                let standing = standing.as_deref();
+                return standing::admit(&dir, cluster, standing, &admitting, &question).await;
+            }
+            admit(&dir, cluster, &admitting, question.body()).await
+        })
     })
 }
 
@@ -1031,6 +1082,7 @@ impl Member {
             Some(enroller(
                 settings.dir.clone(),
                 identity.cluster,
+                settings.standing_token.clone(),
                 admitting.clone(),
             )),
         )?;

@@ -12,6 +12,7 @@ pub mod ct;
 mod der;
 pub mod digest;
 pub mod key;
+pub mod mac;
 mod provider;
 pub mod random;
 pub mod seal;

@@ -132,7 +132,8 @@ events and returns effects, a driver (`node`) that performs the effects, and a t
   (`vibernetes member token`); the server that takes it accepts the newcomer's request to be added, with the key the
   newcomer named, and passes it to the leader. The newcomer receives the cluster's authorities, the sealing key and the
   current configuration over that connection; the keys never enter the log, and of a token the replicated state holds
-  only a digest.
+  only a digest. Servers declared before the cluster exists share a standing token instead (`vibernetes member
+  standing-token`), which both sides prove to hold without sending it.
 - A server takes an image of the state from a leader only up to a bound (8 GiB), told its length first, and stages it in a
   file of its data directory until it is whole.
 - A worker that is behind (a slow disk, a state machine that is applying) is no fault: the driver hands it work as it has

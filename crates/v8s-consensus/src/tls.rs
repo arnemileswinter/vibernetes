@@ -27,9 +27,10 @@ use tokio::task::JoinHandle;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use v8s_crypto::cert::{TrustBundle, inspect, key_pin};
 use v8s_crypto::key::PrivateKey;
+use v8s_crypto::mac::tag;
 use v8s_crypto::tls::{
-    ClientCertificate, ServerCertificate, TlsError, client_config, renewable_client_config,
-    server_config,
+    ClientCertificate, ServerCertificate, TlsError, client_config,
+    insecure_client_config_without_server_verification, renewable_client_config, server_config,
 };
 
 use crate::entry::{KeyPin, NodeId};
@@ -49,7 +50,49 @@ const ENROLL_REPLY: usize = 4 << 20;
 /// it. Telling a rightful request from any other is the answerer's part;
 /// the request reaches it over TLS from a client that proved nothing.
 pub type Enroller =
-    Arc<dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>> + Send + Sync>;
+    Arc<dyn Fn(Question) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>> + Send + Sync>;
+
+/// Begins a question asked with [`enroll_sharing`]; the proof follows, then what is asked.
+const SHARING: &[u8] = b"vibernetes shared secret 1\n";
+/// What each end proves the secret for, so that neither can be sent its own proof back.
+const ASKS: &[u8] = b"asks";
+const ANSWERS: &[u8] = b"answers";
+/// A value both ends of one connection know and no other connection has, whoever is in
+/// between (RFC 8446 section 7.5).
+type Binding = [u8; 48];
+const EXPORTER: &[u8] = b"EXPORTER-vibernetes-enrollment";
+
+/// What a server without a certificate sent.
+pub struct Question {
+    body: Vec<u8>,
+    binding: Binding,
+}
+
+impl Question {
+    /// What was sent, as [`enroll`] was given it.
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// Whether it was asked with [`enroll_sharing`].
+    pub fn is_sharing(&self) -> bool {
+        self.body.starts_with(SHARING)
+    }
+
+    /// What was asked with [`enroll_sharing`] by a server that holds `secret`.
+    pub fn asked_with(&self, secret: &[u8]) -> Option<&[u8]> {
+        let (proof, asked) = self.body.strip_prefix(SHARING)?.split_at_checked(48)?;
+        v8s_crypto::ct::eq(proof, &tag(secret, &[ASKS, &self.binding, asked])).then_some(asked)
+    }
+
+    /// `answer` with the proof that this server holds `secret` too, for a question
+    /// [`Question::asked_with`] it.
+    pub fn answer_with(&self, secret: &[u8], answer: &[u8]) -> Vec<u8> {
+        let mut proven = tag(secret, &[ANSWERS, &self.binding, answer]).to_vec();
+        proven.extend_from_slice(answer);
+        proven
+    }
+}
 
 async fn frame<S: AsyncRead + Unpin>(stream: &mut S, max: usize) -> io::Result<Vec<u8>> {
     let mut len = [0; 4];
@@ -94,6 +137,43 @@ pub async fn enroll(
         }
         send(&mut stream, request).await?;
         frame(&mut stream, ENROLL_REPLY).await
+    };
+    tokio::time::timeout(ENROLLMENT, exchange)
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+}
+
+/// Asks the server at `address` to let this one in, where both hold `secret` and know
+/// nothing else of each other. Each proves it over this one connection, and neither
+/// shows it: somebody else at that address, or between the two, learns nothing to use,
+/// and an answer of theirs is refused. The secret is random and of full length.
+pub async fn enroll_sharing(address: &str, secret: &[u8], request: &[u8]) -> io::Result<Vec<u8>> {
+    let config =
+        insecure_client_config_without_server_verification(None).map_err(io::Error::other)?;
+    let connector = TlsConnector::from(Arc::new(config));
+    let exchange = async {
+        let tcp = TcpStream::connect(address).await?;
+        let mut stream = connector.connect(server_name(address)?, tcp).await?;
+        let binding: Binding = stream
+            .get_ref()
+            .1
+            .export_keying_material([0; 48], EXPORTER, None)
+            .map_err(io::Error::other)?;
+        let mut question = SHARING.to_vec();
+        question.extend_from_slice(&tag(secret, &[ASKS, &binding, request]));
+        question.extend_from_slice(request);
+        send(&mut stream, &question).await?;
+        let mut reply = frame(&mut stream, ENROLL_REPLY).await?;
+        if reply.len() < 48 {
+            return Err(refused("malformed answer"));
+        }
+        let answer = reply.split_off(48);
+        if !v8s_crypto::ct::eq(&reply, &tag(secret, &[ANSWERS, &binding, &answer])) {
+            return Err(refused(
+                "the server that answered does not hold the join token's secret",
+            ));
+        }
+        Ok(answer)
     };
     tokio::time::timeout(ENROLLMENT, exchange)
         .await
@@ -257,7 +337,14 @@ impl Tls {
                             let mut stream = acceptor.accept(tcp).await?;
                             let asks = stream.get_ref().1.peer_certificates().is_none();
                             let request = match (asks, &enroller) {
-                                (true, Some(_)) => Some(frame(&mut stream, ENROLL_REQUEST).await?),
+                                (true, Some(_)) => Some(Question {
+                                    binding: stream
+                                        .get_ref()
+                                        .1
+                                        .export_keying_material([0; 48], EXPORTER, None)
+                                        .map_err(io::Error::other)?,
+                                    body: frame(&mut stream, ENROLL_REQUEST).await?,
+                                }),
                                 _ => None,
                             };
                             Ok::<_, io::Error>((stream, request))

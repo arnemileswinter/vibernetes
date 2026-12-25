@@ -311,6 +311,9 @@ in
       description = ''
         File holding the token a server joins a control plane with, as
         `vibernetes member token` printed it on a member. Required with `join`.
+        A token of `vibernetes member standing-token` is for hosts declared
+        before the control plane exists: set the same file on every server,
+        the one with `clusterInit` included.
       '';
     };
 

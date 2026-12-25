@@ -125,6 +125,7 @@ async fn restore(file: &Path, options: &Options) -> Result<(), Error> {
             listen: address,
             advertise: address,
             mode: member::Mode::Init,
+            standing_token: None,
         };
         let mut input = backup::open(dir, file)?;
         member::restore(&settings, &mut input, backend, config, SystemTime::now()).await
@@ -167,6 +168,7 @@ async fn restore_with_new_keys(file: &Path, options: &Options) -> Result<(), Err
             listen: address,
             advertise: address,
             mode: member::Mode::Init,
+            standing_token: None,
         };
         let image = work.join(backup::REKEYED_IMAGE);
         let image = std::fs::File::open(&image).map_err(|e| format!("{}: {e}", image.display()))?;

@@ -17,7 +17,7 @@ use aws_lc_rs::signature::{
     RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512, RSA_PKCS1_SHA256, RsaKeyPair,
     UnparsedPublicKey, VerificationAlgorithm,
 };
-use aws_lc_rs::{agreement, digest, hkdf, rsa};
+use aws_lc_rs::{agreement, digest, hkdf, hmac, rsa};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{cipher_suite, default_provider, kx_group};
 
@@ -45,6 +45,13 @@ pub(crate) fn sha384(data: &[u8]) -> [u8; 48] {
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(digest::digest(&digest::SHA256, data).as_ref());
+    out
+}
+
+pub(crate) fn hmac_sha384(secret: &[u8], message: &[u8]) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    let key = hmac::Key::new(hmac::HMAC_SHA384, secret);
+    out.copy_from_slice(hmac::sign(&key, message).as_ref());
     out
 }
 

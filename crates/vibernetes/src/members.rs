@@ -12,6 +12,7 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 const USAGE: &str = "\
 usage: vibernetes member list [--data-dir=<dir>]
        vibernetes member token [--data-dir=<dir>]
+       vibernetes member standing-token
        vibernetes member remove <id> [--data-dir=<dir>]
        vibernetes member reset [--confirm] [--data-dir=<dir>]
 
@@ -23,6 +24,12 @@ token prints a new join token; the servers keep only a digest of it. It lets
 one server in within an hour, through any server that is a member now
 (--join=<member>). Write it to a file only root reads and pass that file to
 the new server as --join-token-file.
+
+standing-token prints a token without asking or telling a server, for hosts
+that are declared before the control plane exists: all servers are started with
+the same file as --join-token-file. It is good for as long as the servers have
+it, and whoever has it is given every key of the control plane; prefer token
+where somebody is there to make one.
 
 remove takes a server out of the control plane for good, so that one that is
 gone no longer counts for the majority. Its data directory must not be
@@ -50,6 +57,11 @@ pub fn main(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
             Some(id) if !id.starts_with("--") => format!("remove {id}"),
             _ => return Err(usage("name the server to remove".into())),
         },
+        Some("standing-token") => {
+            flags::parse(args, |flag| Err(flag.unknown())).map_err(|e| usage(e.into()))?;
+            println!("{}", member::standing::generate()?);
+            return Ok(());
+        }
         Some("help" | "--help" | "-h") | None => {
             println!("{USAGE}");
             return Ok(());

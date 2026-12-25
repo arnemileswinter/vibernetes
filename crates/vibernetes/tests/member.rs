@@ -39,6 +39,7 @@ fn settings(dir: &Path, mode: Mode) -> Settings {
         listen: address,
         advertise: address,
         mode,
+        standing_token: None,
     }
 }
 
@@ -233,6 +234,7 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
         listen: second.listen,
         advertise: second.advertise,
         mode: Mode::Resume,
+        standing_token: None,
     };
     let cluster = |text: &str, before: &str| {
         let at = text.find(before).unwrap() + before.len();
@@ -252,6 +254,7 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
         listen: first.listen,
         advertise: first.advertise,
         mode: Mode::Resume,
+        standing_token: None,
     };
     let old = start_again(&back).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -263,4 +266,90 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
     assert!(old.store.get(b"/c").is_none());
     old.shutdown().await;
     alone.shutdown().await;
+}
+
+async fn votes(member: &Member) {
+    for _ in 0..600 {
+        let status = member.node.status().await.unwrap();
+        let own = status.membership.members.get(&status.id);
+        if own.is_some_and(|own| own.voter) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never became a voting member");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn servers_declared_with_one_standing_token_let_each_other_in() {
+    let (one, two, three) = (
+        Dir::new("standing-one"),
+        Dir::new("standing-two"),
+        Dir::new("standing-three"),
+    );
+    std::fs::create_dir_all(one.0.join("pki")).unwrap();
+    std::fs::write(one.0.join("pki/ca.crt"), b"the cluster's authority").unwrap();
+    std::fs::write(one.0.join("sealing.key"), [7; 32]).unwrap();
+    let held = Dir::new("standing-token");
+    let token = held.0.join("token");
+    let put_token = |text: &str| {
+        v8s_apiserver::pki::write_private(&token, text.as_bytes()).unwrap();
+    };
+
+    // Without the token it is told to have, a server founds nothing.
+    let mut first = settings(&one.0, Mode::Init);
+    first.standing_token = Some(token.clone());
+    for text in [None, Some(""), Some("v8s-standing.00")] {
+        if let Some(text) = text {
+            put_token(text);
+        }
+        let refused = member::prepare(&first, SystemTime::now()).await;
+        let refused = refused.err().unwrap().to_string();
+        assert!(refused.starts_with("--join-token-file: "), "{refused}");
+        assert!(!one.0.join("peer").exists());
+    }
+
+    put_token(&member::standing::generate().unwrap());
+    let founder = start(&first).await;
+    founder.settled().await;
+    let join = |dir: &Dir, seed: &Settings, token: &Path| {
+        let mode = Mode::Join {
+            seed: seed.advertise.to_string(),
+            token: token.to_owned(),
+        };
+        Settings {
+            standing_token: Some(token.to_owned()),
+            ..settings(&dir.0, mode)
+        }
+    };
+
+    let other = held.0.join("other");
+    let foreign = member::standing::generate().unwrap();
+    v8s_apiserver::pki::write_private(&other, foreign.as_bytes()).unwrap();
+    let stranger = join(&three, &first, &other);
+    assert!(member::prepare(&stranger, SystemTime::now()).await.is_err());
+    assert!(!three.0.join("sealing.key").exists());
+
+    // The token lets in more than one server, and through any that has it.
+    let second = join(&two, &first, &token);
+    let joined = start(&second).await;
+    votes(&joined).await;
+    assert_eq!(std::fs::read(two.0.join("sealing.key")).unwrap(), [7; 32]);
+    let third = join(&three, &second, &token);
+    let last = start(&third).await;
+    votes(&last).await;
+    let members = founder.node.status().await.unwrap().membership.members;
+    assert_eq!(members.len(), 3);
+
+    // Taken out of the servers' file, it lets nobody in.
+    let four = Dir::new("standing-four");
+    std::fs::copy(&token, &other).unwrap();
+    put_token(&member::standing::generate().unwrap());
+    let late = join(&four, &first, &other);
+    assert!(member::prepare(&late, SystemTime::now()).await.is_err());
+    assert!(!four.0.join("sealing.key").exists());
+
+    for member in [last, joined, founder] {
+        member.shutdown().await;
+    }
 }

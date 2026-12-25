@@ -370,10 +370,11 @@ impl ServerCertVerifier for AnyServer {
 /// A client configuration that encrypts without knowing whom it talks to: neither
 /// the chain nor the name of the server is checked. It may present a certificate of
 /// its own. Only for what asks for exactly this and can be asked for nothing else:
-/// API fields named `insecureSkipTLSVerify`, and the API server's proxy to pods and
-/// Services, whose certificates no authority of the cluster issued. Nothing may
-/// default to it, and nothing secret may be sent over such a connection on the
-/// caller's own behalf.
+/// API fields named `insecureSkipTLSVerify`, the API server's proxy to pods and
+/// Services, whose certificates no authority of the cluster issued, and a server that
+/// joins with a standing token, where both ends prove to hold its secret over this very
+/// connection. Nothing may default to it, and nothing secret may be sent over such a
+/// connection on the caller's own behalf.
 pub fn insecure_client_config_without_server_verification(
     identity: Option<(Vec<CertificateDer<'static>>, &PrivateKey)>,
 ) -> Result<ClientConfig, TlsError> {

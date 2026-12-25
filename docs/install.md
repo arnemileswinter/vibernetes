@@ -482,11 +482,27 @@ vibernetes server --data-dir=/var/lib/vibernetes --node-ip=192.0.2.20 \
 
 Every further server needs a token of its own.
 
+Servers that are declared before the control plane exists are given one
+standing token instead. Make it anywhere, keep it with the secrets of the
+hosts (mode 0600 or 0400), and start every server with the same file:
+
+```sh
+vibernetes member standing-token > server-token
+vibernetes server --node-ip=192.0.2.10 --cluster-init --join-token-file=server-token ...
+vibernetes server --node-ip=192.0.2.20 --join=192.0.2.10:6444 --join-token-file=server-token ...
+```
+
+A new server refuses to start when the file is missing, empty or open to
+others. To exchange the token, replace the file on every server; it is read
+for each server that asks, without a restart. A standing token is worth every
+key of the cluster:
+[security.md § Join tokens](security.md#join-tokens).
+
 - `--join` names the cluster port (default 6444, `--cluster-port`) of a
   server that was a member when the token was made. TCP 6444 must be open
   between the servers; the NixOS module's `openFirewall` opens it. The port
   answers members only, and a server with a good token.
-- The join token holds a secret, the certificate of the authority that signs
+- The join token of `member token` holds a secret, the certificate of the authority that signs
   control-plane servers and the key pins of the members. A joining server
   receives `sealing.key`, `pki/` and the authority in `peer/` over that
   connection, and makes `peer/server.key`, its own key, itself. The token is

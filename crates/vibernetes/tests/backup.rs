@@ -180,6 +180,7 @@ fn settings(dir: &Path, mode: Mode) -> Settings {
         listen: address,
         advertise: address,
         mode,
+        standing_token: None,
     }
 }
 

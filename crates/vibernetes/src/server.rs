@@ -187,7 +187,10 @@ usage: vibernetes server [flags]
                                     see above (default 200)
   --cluster-init                    start a control plane that further servers can join
   --join=<ip:port>                  join the control plane a server at this address is in
-  --join-token-file=<file>          the join token, as `vibernetes member token` printed it
+  --join-token-file=<file>          the join token, as `vibernetes member token` printed it.
+                                    With one of `vibernetes member standing-token` every
+                                    server is started with the same file, the first one
+                                    beside --cluster-init, and they let each other in
   --cluster-port=<port>             port for the other servers (default 6444)
   --snapshot-schedule=<cron>        when the server saves a snapshot of its state: minute
                                     hour day-of-month month day-of-week, in UTC
@@ -439,7 +442,10 @@ impl Options {
             (Some(_), None, false) => return Err("--join needs --join-token-file".into()),
             (None, _, true) => member::Mode::Init,
             (None, _, false) if member::is_member(&self.data_dir) => member::Mode::Resume,
-            (None, _, false) => return Ok(None),
+            (None, Some(_), false) => {
+                return Err("--join-token-file needs --join or --cluster-init".into());
+            }
+            (None, None, false) => return Ok(None),
         };
         if self.ephemeral_store {
             return Err("a replicated control plane cannot keep its state in memory".into());
@@ -449,6 +455,7 @@ impl Options {
             listen: SocketAddr::new(self.bind_address, self.cluster_port),
             advertise: SocketAddr::new(self.advertised(), self.cluster_port),
             mode,
+            standing_token: self.join_token_file.clone(),
         }))
     }
 
@@ -1377,6 +1384,7 @@ mod tests {
         .unwrap();
         let settings = first.membership().unwrap().unwrap();
         assert!(matches!(settings.mode, member::Mode::Init));
+        assert!(settings.standing_token.is_none());
         assert_eq!(settings.advertise.to_string(), "10.0.0.1:6444");
         assert_eq!(settings.listen.to_string(), "[::]:6444");
         let joining = parse(&[
@@ -1390,6 +1398,7 @@ mod tests {
         assert_eq!(settings.listen.port(), 7000);
         for bad in [
             &["--join=10.0.0.1:6444"][..],
+            &["--data-dir=/nonexistent", "--join-token-file=/t"],
             &[
                 "--join=10.0.0.1:6444",
                 "--join-token-file=/t",

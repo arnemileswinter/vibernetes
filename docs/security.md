@@ -202,6 +202,22 @@ to nobody else. Using the token deletes the digest and records the new server's 
 lets in one server, through any of the servers it names. At most 16 tokens wait at a time. A snapshot holds the digests
 that waited when it was taken; none of them is good for longer than its hour.
 
+A standing token (`vibernetes member standing-token`, the same `--join-token-file` on every server) is for hosts declared
+before the control plane exists. Both servers prove over the TLS connection that they hold its 256-bit secret, bound to
+that one connection (RFC 8446 exporter, HMAC-SHA-384), and neither shows it, so the new server trusts nothing it cannot
+check. The difference to a token of `member token`:
+
+| | One-time (the default) | Standing |
+|---|---|---|
+| Lets in | one server, within an hour | any number, for as long as a member's file holds it |
+| Lies | in one file until it is used | on every server, for good |
+| Kept in the cluster | as a digest | not at all |
+| Whoever obtains it | has nothing once it is spent | can make a server of the control plane of any machine that reaches port 6444, and receives every authority's key and the sealing key |
+| After `member remove` | nothing to do | the removed server still has it: replace the file on the others at once |
+
+A standing server token and a standing node token are separate credentials: neither is accepted for the other, and they do
+not belong in the same place.
+
 ## The systemd unit
 
 The NixOS module and `dist/vibernetes.service` run the binary as root with

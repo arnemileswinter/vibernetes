@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use v8s_consensus::core::{Change, Config};
 use v8s_consensus::net::{Channel, Limits, Net};
-use v8s_consensus::tls::{ORGANIZATION, Tls, common_name};
+use v8s_consensus::tls::{ORGANIZATION, Question, Tls, common_name};
 use v8s_consensus::{
     Identity, Index, KeyPin, MachineError, Membership, Memory, Node, NodeId, Options, SnapshotSink,
     SnapshotSource, StateMachine, Transport, cluster,
@@ -319,8 +319,8 @@ async fn a_new_server_gets_one_question_answered_and_nothing_more() {
     let (serving, dialling) = peers.server(1);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    let enroller: v8s_consensus::tls::Enroller = Arc::new(|request: Vec<u8>| {
-        Box::pin(async move { (request == b"the secret").then(|| b"welcome".to_vec()) })
+    let enroller: v8s_consensus::tls::Enroller = Arc::new(|question: Question| {
+        Box::pin(async move { (question.body() == b"the secret").then(|| b"welcome".to_vec()) })
     });
     let named = [pin(&serving)];
     let one = Tls::new(
@@ -360,8 +360,8 @@ async fn a_new_server_gets_one_question_answered_and_nothing_more() {
     // name: it never sees the secret.
     let seen = Arc::new(Mutex::new(Vec::new()));
     let saw = seen.clone();
-    let listening: v8s_consensus::tls::Enroller = Arc::new(move |request: Vec<u8>| {
-        saw.lock().unwrap().push(request);
+    let listening: v8s_consensus::tls::Enroller = Arc::new(move |question: Question| {
+        saw.lock().unwrap().push(question.body().to_vec());
         Box::pin(async { Some(b"welcome".to_vec()) })
     });
     let (serving, dialling) = peers.server(1);
@@ -384,6 +384,54 @@ async fn a_new_server_gets_one_question_answered_and_nothing_more() {
     assert!(seen.lock().unwrap().is_empty());
     // None of this is a connection between servers.
     nobody_arrives(&one).await;
+}
+
+#[tokio::test]
+async fn servers_that_share_a_secret_need_nothing_else_and_never_show_it() {
+    let secret = b"thirty-two random bytes, say so.";
+    let peers = Authority::new("control-plane peers");
+    let listen = async |enroller: v8s_consensus::tls::Enroller| {
+        let (serving, dialling) = peers.server(1);
+        let key = pin(&serving);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let serving = (serving.0.clone(), &serving.1);
+        let dialling = (dialling.0.clone(), &dialling.1);
+        let tls = Tls::new(listener, serving, dialling, &peers.trust, Some(enroller));
+        (tls.unwrap(), address, key)
+    };
+    let (_member, address, member) = listen(Arc::new(|question: Question| {
+        Box::pin(async move {
+            assert!(question.is_sharing());
+            let asked = question.asked_with(secret)?;
+            assert_eq!(asked, b"let me in");
+            Some(question.answer_with(secret, b"welcome"))
+        })
+    }))
+    .await;
+    let ask = async |address: &str, secret: &[u8]| {
+        v8s_consensus::tls::enroll_sharing(address, secret, b"let me in").await
+    };
+    assert_eq!(ask(&address, secret).await.unwrap(), b"welcome");
+    assert!(ask(&address, b"another secret").await.is_err());
+
+    // Somebody who answers in the member's place cannot make the answer up, nor get one
+    // by passing the question on: what is proven holds for one connection.
+    let relayed = Arc::new(Mutex::new(Vec::new()));
+    let (seen, trust, real) = (relayed.clone(), peers.trust.clone(), address.clone());
+    let (_between, elsewhere, _) = listen(Arc::new(move |question: Question| {
+        let (seen, trust, real) = (seen.clone(), trust.clone(), real.clone());
+        Box::pin(async move {
+            let body = question.body().to_vec();
+            assert!(!body.windows(secret.len()).any(|part| part == secret));
+            let answer = v8s_consensus::tls::enroll(&real, &trust, &[member], &body).await;
+            seen.lock().unwrap().push(answer.is_ok());
+            Some(question.answer_with(b"a guess", b"welcome"))
+        })
+    }))
+    .await;
+    assert!(ask(&elsewhere, secret).await.is_err());
+    assert_eq!(*relayed.lock().unwrap(), [false]);
 }
 
 #[tokio::test]

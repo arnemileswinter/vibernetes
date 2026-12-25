@@ -7,10 +7,9 @@ use k8s_openapi::api::core::v1::{Pod, Volume};
 use super::actions::is_restartable_init;
 use super::admission::Rejection;
 
-/// By name, in order. Only what this agent does is named, and only what the cluster
-/// around it does too: extra node resources of resource claims are counted here, but
-/// no scheduler of ours accounts for them, so the node does not offer them.
-pub(crate) const DECLARED: [&str; 7] = [
+/// By name, in order. Only what this agent does is named.
+pub(crate) const DECLARED: [&str; 8] = [
+    "DRAExtraNodeAllocatableResources",
     "DRAOptionalNodeOperations",
     "ExtendWebSocketsToKubelet",
     "InPlacePodLevelResourcesVerticalScaling",
@@ -128,7 +127,8 @@ mod tests {
     #[test]
     fn a_pod_that_needs_an_undeclared_feature_is_turned_away() {
         assert_eq!(admit(false), None);
-        let rejection = admit(true).unwrap();
+        assert_eq!(admit(true), None);
+        let rejection = rejection(&missing(needed_to_run(true), &DECLARED[1..])).unwrap();
         assert_eq!(rejection.reason, "PodFeatureUnsupported");
         assert_eq!(
             rejection.message,

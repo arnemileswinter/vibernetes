@@ -226,7 +226,7 @@ async fn signatures_that_do_not_count() {
         json!({"alg": "RS256", "kid": kid}),
         json!({"alg": "ES384", "kid": kid}),
         json!({"alg": "ES256", "kid": kid, "crit": ["exp"]}),
-        json!({"alg": "ES256", "kid": kid}),
+        json!({"alg": "ES256", "kid": kid, "typ": "JWT"}),
         json!({"alg": "ES256", "kid": "another"}),
     ] {
         let token = with_header(header.clone());

@@ -7,6 +7,10 @@
 #
 #   network-check <test binary of v8s-node> <proxy-check example of v8s-proxy>
 #
+# With V8S_FAMILIES=dual the cluster has an IPv6 pod range beside the IPv4 one:
+# every step runs as before, on pods that have an address of each family, and
+# the IPv6 steps run as well.
+#
 # `nix/tests/vm network-check` finds both where cargo builds them.
 set -eu
 
@@ -15,7 +19,8 @@ state=${V8S_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/vibernetes-vm}
 vm=$repo/nix/tests/vm
 [ $# -eq 2 ] && [ -x "$1" ] && [ -x "$2" ] || { sed -n '2,10p' "$0" >&2; exit 2; }
 
-cluster_cidr=10.142.0.0/16
+cluster_cidr4=10.142.0.0/16
+cluster_cidr=$cluster_cidr4
 ip_server=192.168.1.2
 ip_agent=192.168.1.1
 ip_bare=192.168.1.50
@@ -30,6 +35,16 @@ work=/run/pod-network-test
 service_cidr=10.96.0.0/16
 gateway_server=10.142.2.1
 gateway_agent=10.142.1.1
+families=${V8S_FAMILIES:-single}
+cluster_cidr6=fd00:142::/48
+service_cidr6=fd00:96::/112
+ip6_server=fd00:192:168:1::2
+ip6_agent=fd00:192:168:1::1
+if [ "$families" = dual ]; then
+  cluster_cidr=$cluster_cidr4,$cluster_cidr6
+  cidr_server=$cidr_server,fd00:142:0:2::/64
+  cidr_agent=$cidr_agent,fd00:142:0:1::/64
+fi
 
 cp "$1" "$state/bin/pod-network-test.new"
 mv "$state/bin/pod-network-test.new" "$state/bin/pod-network-test"
@@ -79,6 +94,9 @@ rm -f /var/lib/vibernetes/cni/net.d/10-vibernetes.conflist
 nft delete table ip v8s-node 2>/dev/null
 ip link del v8s-wg 2>/dev/null
 ip addr del $ip_bare/24 dev eth1 2>/dev/null
+ip -6 addr del $(eval "echo \$ip6_$name")/64 dev eth1 2>/dev/null
+nft delete table ip6 v8s-node 2>/dev/null
+nft delete table ip6 v8s-proxy 2>/dev/null
 rm -rf $work
 SH
   done
@@ -309,10 +327,12 @@ cat >$work/$pod.json <<JSON
 JSON
 sandbox=\$(crictl -t 60s runp $work/$pod.json)
 crictl inspectp "\$sandbox" | jq -r .status.network.ip >$work/$pod.ip
+crictl inspectp "\$sandbox" | jq -r '.status.network.additionalIps[0].ip // empty' >$work/$pod.ip6
 crictl inspectp "\$sandbox" | jq -r '.info.runtimeSpec.linux.namespaces[] | select(.type == "network") | .path' >$work/$pod.netns
-$work/serve $pod TCP-LISTEN:80,fork,reuseaddr TCP-LISTEN:81,fork,reuseaddr UDP-RECVFROM:53,fork
+$work/serve $pod TCP-LISTEN:80,fork,reuseaddr TCP-LISTEN:81,fork,reuseaddr UDP-RECVFROM:53,fork TCP6-LISTEN:86,fork,reuseaddr,ipv6-v6only
 SH
   eval "ip_$pod=$(on "$name" cat $work/$pod.ip)"
+  eval "ip6_$pod=$(on "$name" cat $work/$pod.ip6)"
   eval "echo \"$pod on $name: \$ip_$pod\""
 done
 for name in server agent; do on "$name" $work/serve host TCP-LISTEN:18090,fork,reuseaddr; done
@@ -320,10 +340,11 @@ for name in server agent; do on "$name" $work/serve host TCP-LISTEN:18090,fork,r
 namespace_object() {
   printf '{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"%s","labels":{"ns":"%s"}}}' "$1" "$1"
 }
-# pod_object <namespace> <name> <node> <address>
+# pod_object <namespace> <name> <node> <address> [<second address>]
 pod_object() {
-  printf '{"apiVersion":"v1","kind":"Pod","metadata":{"namespace":"%s","name":"%s","labels":{"pod":"%s"}},"spec":{"nodeName":"%s","containers":[{"name":"c","image":"i","ports":[{"name":"web","containerPort":80}]}]},"status":{"podIPs":[{"ip":"%s"}]}}' \
-    "$1" "$2" "$2" "$3" "$4"
+  addresses="{\"ip\":\"$4\"}${5:+,{\"ip\":\"$5\"\}}"
+  printf '{"apiVersion":"v1","kind":"Pod","metadata":{"namespace":"%s","name":"%s","labels":{"pod":"%s"}},"spec":{"nodeName":"%s","containers":[{"name":"c","image":"i","ports":[{"name":"web","containerPort":80}]}]},"status":{"podIPs":[%s]}}' \
+    "$1" "$2" "$2" "$3" "$addresses"
 }
 # policy <namespace> <name> <spec>
 policy() {
@@ -333,7 +354,7 @@ policy() {
 # enforce <policies>: both nodes start with these policies in the cluster.
 # shellcheck disable=SC2154
 enforce() {
-  objects="[$(namespace_object x),$(namespace_object y),$(pod_object x a server "$ip_xa"),$(pod_object x b agent "$ip_xb"),$(pod_object x c server "$ip_xc"),$(pod_object y a agent "$ip_ya")$1]"
+  objects="[$(namespace_object x),$(namespace_object y),$(pod_object x a server "$ip_xa" "$ip6_xa"),$(pod_object x b agent "$ip_xb" "$ip6_xb"),$(pod_object x c server "$ip_xc" "$ip6_xc"),$(pod_object y a agent "$ip_ya" "$ip6_ya")$1]"
   for name in server agent; do
     printf '%s' "$objects" | on "$name" "cat >$work/objects.json"
     mesh "$name" "V8S_VM_OBJECTS=$work/objects.json" | grep -oE 'policies-loaded.*'
@@ -349,6 +370,35 @@ expect_matrix() {
   got=$(matrix "$2" "$3")
   [ "$got" = "$4" ] || { echo "$1: got '$got', want '$4'" >&2; exit 1; }
   echo "$1: $got"
+}
+# probe6 <pod> <port> <address>...: per IPv6 address, 1 when it answers over TCP.
+probe6() {
+  from=$1 port=$2
+  shift 2
+  for address; do
+    if on "$(machine_of "$from")" "echo x | nsenter --net=\$(cat $work/$from.netns) timeout 4 $socat -t1 - 'TCP6:[$address]:$port,connect-timeout=1' 2>/dev/null" | grep -q ok
+    then printf 1; else printf 0; fi
+  done
+  echo
+}
+# shellcheck disable=SC2154
+expect_matrix6() {
+  got=$(for pod in $pods; do probe6 "$pod" "$2" "$ip6_xa" "$ip6_xb" "$ip6_xc" "$ip6_ya"; done | tr '\n' ' ' | sed 's/ $//')
+  [ "$got" = "$3" ] || { echo "$1: got '$got', want '$3'" >&2; exit 1; }
+  echo "$1: $got"
+}
+# watch_tunnel <tcpdump filter>: notes whether such a packet leaves the server through
+# the tunnel in the next seconds; `seen` says so afterwards.
+watch_tunnel() {
+  on server "rm -f $work/seen; nohup sh -c \"timeout 5 $tcpdump -ni v8s-wg -c 1 '$1' >/dev/null 2>&1 && echo 1 >$work/seen || echo 0 >$work/seen\" >/dev/null 2>&1 & sleep 1"
+}
+seen() {
+  sleep 5
+  on server cat $work/seen
+}
+# send_as <socat address>: pod xa tries a connection through it; the answer does not matter.
+send_as() {
+  on server "echo x | nsenter --net=\$(cat $work/xa.netns) timeout 3 $socat -t1 - '$1,connect-timeout=1' >/dev/null 2>&1 || true"
 }
 expect_probe() {
   what=$1 want=$2
@@ -421,7 +471,7 @@ expect_matrix "TCP 80" TCP 80 "1111 1111 1111 1111"
 expect_matrix "TCP 81" TCP 81 "1101 1101 1111 1101"
 
 step "network policies: egress to an address block with an exception, and to the node"
-enforce "$(policy x a-out "{\"podSelector\":{\"matchLabels\":{\"pod\":\"a\"}},\"policyTypes\":[\"Egress\"],\"egress\":[{\"to\":[{\"ipBlock\":{\"cidr\":\"$cluster_cidr\",\"except\":[\"$ip_xb/32\"]}}]}]}")$(policy y a-none \
+enforce "$(policy x a-out "{\"podSelector\":{\"matchLabels\":{\"pod\":\"a\"}},\"policyTypes\":[\"Egress\"],\"egress\":[{\"to\":[{\"ipBlock\":{\"cidr\":\"$cluster_cidr4\",\"except\":[\"$ip_xb/32\"]}}]}]}")$(policy y a-none \
   '{"podSelector":{"matchLabels":{"pod":"a"}},"policyTypes":["Egress"]}')"
 expect_matrix "TCP 80" TCP 80 "1011 1111 1111 0001"
 expect_probe "pod without egress to its node" 0 on agent $work/probe ya TCP 18090 $ip_agent
@@ -429,8 +479,72 @@ expect_probe "pod with egress to pods only to its node" 0 on server $work/probe 
 expect_probe "unrestricted pod to its node" 1 on agent $work/probe xb TCP 18090 $ip_agent
 expect_probe "node to the pod without egress" 1 on agent $work/probe host TCP 80 "$ip_ya"
 
+step "a pod sends from its own addresses only"
+enforce ""
+spoofed4=10.142.2.250
+on server "nsenter --net=\$(cat $work/xa.netns) ip addr add $spoofed4/32 dev eth0"
+watch_tunnel "src host $ip_xa and dst host $ip_xb and tcp dst port 80"
+send_as "TCP:$ip_xb:80"
+expect_probe "from the pod's own address, seen in the tunnel" 1 seen
+watch_tunnel "src host $spoofed4"
+send_as "TCP:$ip_xb:80,bind=$spoofed4"
+expect_probe "from an address that is not the pod's, seen in the tunnel" 0 seen
+on server "nsenter --net=\$(cat $work/xa.netns) ip addr del $spoofed4/32 dev eth0"
+
+if [ "$families" = dual ]; then
+  step "ipv6: every pod has an address of each family, and the tunnel carries both"
+  for pod in $pods; do
+    eval "address=\$ip6_$pod"
+    case $address in
+      fd00:142:0:[12]::*) ;;
+      *) echo "$pod has no IPv6 address in its node's range: '$address'" >&2; exit 1 ;;
+    esac
+  done
+  expect_matrix6 "no policy, TCP 86 over IPv6" 86 "1111 1111 1111 1111"
+  for name in server agent; do
+    on "$name" "nft list chain ip6 v8s-node postrouting | grep -q masquerade &&
+      nft list chain ip6 v8s-node guard | grep -q 'fib saddr' &&
+      wg show v8s-wg allowed-ips | grep -q fd00:142:0: &&
+      [ \$(cat /proc/sys/net/ipv6/conf/all/forwarding) = 1 ]"
+  done
+  echo "ip6 table, source check, tunnel routes and forwarding on both nodes"
+
+  step "ipv6: a pod sends from its own addresses only"
+  spoofed6=fd00:142:0:2::dead
+  on server "nsenter --net=\$(cat $work/xa.netns) ip -6 addr add $spoofed6/128 dev eth0 nodad"
+  watch_tunnel "ip6 and src host $ip6_xa and dst host $ip6_xb"
+  send_as "TCP6:[$ip6_xb]:86"
+  expect_probe "from the pod's own address, seen in the tunnel" 1 seen
+  watch_tunnel "ip6 and src host $spoofed6"
+  send_as "TCP6:[$ip6_xb]:86,bind=[$spoofed6]"
+  expect_probe "from an address that is not the pod's, seen in the tunnel" 0 seen
+  on server "nsenter --net=\$(cat $work/xa.netns) ip -6 addr del $spoofed6/128 dev eth0"
+
+  step "ipv6: network policies hold for the IPv6 addresses"
+  enforce "$(policy x deny '{"podSelector":{},"policyTypes":["Ingress"]}')$(policy x a-from-b \
+    '{"podSelector":{"matchLabels":{"pod":"a"}},"ingress":[{"from":[{"podSelector":{"matchLabels":{"pod":"b"}}}]}]}')"
+  expect_matrix6 "default deny in x, a allows b" 86 "1001 1101 0011 0001"
+  enforce "$(policy x a-out "{\"podSelector\":{\"matchLabels\":{\"pod\":\"a\"}},\"policyTypes\":[\"Egress\"],\"egress\":[{\"to\":[{\"ipBlock\":{\"cidr\":\"$cluster_cidr6\",\"except\":[\"$ip6_xb/128\"]}}]}]}")"
+  expect_matrix6 "egress to an IPv6 block with an exception" 86 "1011 1111 1111 1111"
+  # Neighbour discovery is never a policy's business: under a policy that denies a pod
+  # everything, it still learns its gateway's link address anew.
+  enforce "$(policy x deny-all '{"podSelector":{},"policyTypes":["Ingress","Egress"]}')"
+  on server "nsenter --net=\$(cat $work/xa.netns) ip -6 neigh flush dev eth0"
+  send_as "TCP6:[$ip6_xb]:86"
+  expect_probe "the pod's gateway is resolved under a deny-all policy" 1 \
+    on server "nsenter --net=\$(cat $work/xa.netns) ip -6 neigh show dev eth0 | grep -c lladdr | sed 's/[2-9]/1/'"
+  expect_matrix6 "deny-all in x" 86 "1000 0100 0010 0001"
+  enforce ""
+  expect_matrix6 "no policy again" 86 "1111 1111 1111 1111"
+fi
+
 step "services: the proxy's table beside the agent's"
 enforce ""
+if [ "$families" = dual ]; then
+  for name in server agent; do
+    on "$name" "ip -6 addr add $(eval "echo \$ip6_$name")/64 dev eth1 nodad 2>/dev/null || true"
+  done
+fi
 for pod in $pods; do on "$(machine_of "$pod")" "$work/who $pod 8080"; done
 service() {
   printf '{"apiVersion":"v1","kind":"Service","metadata":{"namespace":"x","name":"%s"},"spec":%s}\n' "$1" "$2"
@@ -448,7 +562,14 @@ slice() {
     "$name" "$name" "$endpoints"
 }
 services() {
-  printf '{"apiVersion":"networking.k8s.io/v1","kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["%s"]}}\n' $service_cidr
+  if [ "$families" = dual ]; then
+    printf '{"apiVersion":"networking.k8s.io/v1","kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["%s","%s"]}}\n' $service_cidr $service_cidr6
+    service web6 '{"clusterIP":"fd00:96::10","clusterIPs":["fd00:96::10"],"ipFamilies":["IPv6"],"ports":[{"protocol":"TCP","port":80}]}'
+    # shellcheck disable=SC2154
+    printf '{"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{"namespace":"x","name":"web6-1","labels":{"kubernetes.io/service-name":"web6"}},"addressType":"IPv6","endpoints":[{"addresses":["%s"],"nodeName":"agent"}],"ports":[{"protocol":"TCP","port":86}]}\n' "$ip6_xb"
+  else
+    printf '{"apiVersion":"networking.k8s.io/v1","kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["%s"]}}\n' $service_cidr
+  fi
   service web '{"type":"NodePort","clusterIP":"10.96.0.10","ports":[{"protocol":"TCP","port":80,"nodePort":30080}]}'
   slice web xb
   service self '{"clusterIP":"10.96.0.11","ports":[{"protocol":"TCP","port":80}]}'
@@ -459,11 +580,11 @@ services() {
 # start_proxy <machine>: a proxy that knows the services, synced.
 start_proxy() {
   {
-    printf '{"apiVersion":"v1","kind":"Node","metadata":{"name":"%s"},"spec":{"podCIDRs":["%s"]}}\n' "$1" "$(cidr_of "$1")"
+    printf '{"apiVersion":"v1","kind":"Node","metadata":{"name":"%s"},"spec":{"podCIDRs":["%s"]}}\n' "$1" "$(cidr_of "$1" | sed 's/,/","/')"
     services
     echo wait
   } | on "$1" "cat >$work/proxy.in"
-  on "$1" "rm -f $work/proxy.out; nohup sh -c 'tail -f -n +1 $work/proxy.in | $proxy proxy $1 $(ip_of "$1")' >$work/proxy.out 2>$work/proxy.err &
+  on "$1" "rm -f $work/proxy.out; nohup sh -c 'tail -f -n +1 $work/proxy.in | $proxy proxy $1 $(ip_of "$1")$(if [ "$families" = dual ]; then eval "echo \" \$ip6_$1\""; fi)' >$work/proxy.out 2>$work/proxy.err &
     i=0; until grep -q synced $work/proxy.out 2>/dev/null; do i=\$((i + 1)); [ \$i -lt 100 ] || { cat $work/proxy.err >&2; exit 1; }; sleep 0.2; done"
 }
 stop_proxy() {
@@ -478,6 +599,11 @@ ask() { on "$(if [ "$1" = host ]; then echo "$4"; else machine_of "$1"; fi)" $wo
   expect_probe "pod to cluster IP to a pod on the other node" "ok xb $ip_xa" ask xa 10.96.0.10 80
   expect_probe "node to cluster IP to a pod on the other node" "ok xb $gateway_server" ask host 10.96.0.10 80 server
   expect_probe "node to cluster IP to its own pod" "ok xb $gateway_agent" ask host 10.96.0.10 80 agent
+  if [ "$families" = dual ]; then
+    on server "nft list table ip6 v8s-proxy >/dev/null"
+    expect_probe "pod to an IPv6 cluster IP to a pod on the other node" 1 probe6 xa 80 fd00:96::10
+    expect_probe "another port of the IPv6 cluster IP" 0 probe6 xa 81 fd00:96::10
+  fi
   expect_probe "node port of the other node, back to a pod here" "ok xb $gateway_server" ask host $ip_server 30080 agent
   expect_probe "node port from a pod on the other node" "ok xb $gateway_agent" ask xa $ip_agent 30080
   expect_probe "node port from a pod on the pod's node" "ok xb $ip_ya" ask ya $ip_agent 30080
@@ -514,7 +640,7 @@ expect "the host port wins on its node" on server $work/fetch $ip_agent 30080
 expect_probe "the node port on the other node" "ok xb $gateway_server" ask host $ip_server 30080 agent
 mesh agent "V8S_VM_OBJECTS=$work/objects.json" | grep -o 'test result.*'
 expect_probe "the node port once the host port is gone" "ok xb $gateway_agent" ask host $ip_agent 30080 server
-for name in server agent; do stop_proxy $name; on $name "nft delete table ip v8s-proxy"; done
+for name in server agent; do stop_proxy $name; on $name "nft delete table ip v8s-proxy; nft delete table ip6 v8s-proxy 2>/dev/null || true"; done
 
 step "peer leaves"
 node server | grep -o 'test result.*'

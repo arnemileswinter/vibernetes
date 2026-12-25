@@ -115,6 +115,12 @@ proxy-check`), finds both in the cargo target directory and copies them in;
 `nix/tests/network-check <test binary> <example>` takes other paths. It removes
 what it built when it ends.
 
+`V8S_FAMILIES=dual nix/tests/vm network-check` runs it on a cluster with an
+IPv6 pod range beside the IPv4 one: the same steps on pods that have an address
+of each family, and the IPv6 steps as well (pod to pod through the tunnel, the
+source check, policies with an IPv6 block, neighbour discovery under a
+deny-all policy, a Service with an IPv6 cluster IP). Run both.
+
 It runs the ignored test `network::vm::node` as root on both machines and the
 service proxy beside it, and sends traffic between pods that containerd creates
 through `crictl`:

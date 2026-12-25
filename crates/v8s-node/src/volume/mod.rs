@@ -576,12 +576,13 @@ impl VolumeManager {
             } else if let Some(source) = &source.service_account_token {
                 let (token, refresh_in) = self.token(pod, source).await?;
                 refresh = Some(refresh.map_or(refresh_in, |r| r.min(refresh_in)));
+                let (fs_user, mode) = credential_owner_and_mode(pod, projected, None);
                 payload.insert(
                     source.path.clone(),
                     FileProjection {
                         data: token.into_bytes(),
-                        mode: mode_of(None, default_mode),
-                        fs_user: None,
+                        mode,
+                        fs_user,
                     },
                 );
             } else if let Some(source) = &source.cluster_trust_bundle {

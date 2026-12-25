@@ -97,6 +97,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `resolvConf` | both | `--resolv-conf`; default: the first of `/etc/resolv.conf` and `/run/systemd/resolve/resolv.conf` that names no resolver on the machine itself; none found is a warning in the log and in the node's Ready condition, and no public resolver is put in its place |
 | `failSwapOn` | both | `--fail-swap-on`; refuse to start on a machine with swap on (default: start and warn) |
 | `swapBehavior` | both | `--swap-behavior`; `NoSwap` (default) keeps the machine's swap from pods, `LimitedSwap` shares it among burstable pods |
+| `registries`, `preloadImages` | both | where containerd gets images, see [Registries and images](#registries-and-images) |
 | `extraFlags` | both | further flags, appended; `extraArgs` is its former name and still accepted |
 
 `openFirewall` opens, for IPv4 and IPv6 alike:
@@ -118,6 +119,49 @@ ports and the TCP ports in `podHostPorts`, nothing else.
 - `dataDir` does not hold everything, see [Data directories](#data-directories).
 - Whether the NixOS reverse-path filter passes pod and mesh traffic with the
   firewall on is not tested; the test cluster runs with the firewall off.
+
+### Registries and images
+
+`registries.<name>` tells containerd how to reach the registry `<name>`, as it
+stands in the image reference; `_default` stands for every other one.
+
+```nix
+services.vibernetes.registries = {
+  "docker.io".mirrors = [
+    {
+      url = "https://mirror.example.org";
+      caFile = ./mirror-ca.crt;
+      credentialsFile = "/run/secrets/mirror"; # one line, <user>:<password>
+    }
+  ];
+  "registry.example.org:5000".credentialsFile = "/run/secrets/registry";
+};
+```
+
+- Mirrors are asked in their order, then the registry itself (`server`, by
+  default https and the name) unless `fallback = false`. A mirror says which
+  digest a tag has, so name only mirrors you trust with that.
+- `credentialsFile` is read when the machine starts, by
+  `vibernetes-registries.service`, which writes the result to
+  `/run/vibernetes-registries`, readable for root only. A file in the Nix store
+  is refused, and so are credentials for an `http://` address. After a change
+  restart that service; containerd reads its files at every pull.
+- The credentials are sent as basic authentication. Registries that exchange
+  them for a token (Docker Hub, ghcr.io) need `imagePullSecrets` or a
+  credential provider (`imageCredentialProviderConfig`). containerd offers the
+  credentials of a pod's `imagePullSecrets` to the mirrors of that registry too.
+- When a credentials file is missing the registry is asked without credentials,
+  the service fails and tries again every 30 s.
+
+`preloadImages` is a list of image archives (`docker save` or OCI layout, plain
+or `.gz` or `.zst`), for example from `pkgs.dockerTools.pullImage`.
+`vibernetes-images.service` imports them before the node starts, so that a
+machine without a registry can run them. For a machine that never reaches one,
+include the pause image containerd names (`containerd config default | grep
+sandbox`) and CoreDNS.
+
+On other distributions write `hosts.toml` files and name their directory in
+containerd's `config_path`, and import images with `ctr -n k8s.io images import`.
 
 ### One small machine
 

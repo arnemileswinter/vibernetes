@@ -106,6 +106,7 @@ let
 in
 {
   imports = [
+    ./images.nix
     (lib.mkRenamedOptionModule
       [ "services" "vibernetes" "extraArgs" ]
       [ "services" "vibernetes" "extraFlags" ]

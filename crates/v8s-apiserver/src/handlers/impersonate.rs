@@ -68,13 +68,27 @@ fn text(value: &HeaderValue) -> Result<String, Status> {
         .map_err(|_| Status::bad_request("an impersonation header is not valid UTF-8"))
 }
 
+/// The value of a header that names one thing. Given twice it would be read differently by
+/// whoever reads another of the two, and empty it would be no impersonation at all.
+fn single(headers: &HeaderMap, name: &str) -> Result<Option<String>, Status> {
+    let mut values = headers.get_all(name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if value.is_empty() || values.next().is_some() {
+        return Err(Status::bad_request(format!(
+            "the header {name} must have exactly one value and not an empty one"
+        )));
+    }
+    text(value).map(Some)
+}
+
 /// Takes the impersonation headers off a request, so that nothing behind this sees them,
 /// and returns the identity they name, if they name one.
 pub(super) fn requested(headers: &mut HeaderMap) -> Result<Option<UserInfo>, Status> {
-    let first = |name: &str| headers.get(name).map(text).transpose();
     let mut wanted = UserInfo {
-        name: first(USER)?.unwrap_or_default(),
-        uid: first(UID)?.unwrap_or_default(),
+        name: single(headers, USER)?.unwrap_or_default(),
+        uid: single(headers, UID)?.unwrap_or_default(),
         groups: headers
             .get_all(GROUP)
             .iter()

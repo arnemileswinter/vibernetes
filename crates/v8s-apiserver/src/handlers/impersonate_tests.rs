@@ -472,7 +472,6 @@ fn the_headers_are_read_and_taken_off() {
     let mut given = headers(&[
         ("accept", b"*/*"),
         ("impersonate-user", "jürgen".as_bytes()),
-        ("impersonate-user", b"second"),
         ("impersonate-uid", b"1"),
         ("impersonate-group", b"a"),
         ("impersonate-group", b"b"),
@@ -505,6 +504,25 @@ fn a_request_without_a_user_to_act_as() {
     ] {
         let status = requested(&mut headers(&[(name, b"x")])).unwrap_err();
         assert_eq!(status.code, 400, "{name}");
+    }
+}
+
+#[test]
+fn a_user_and_a_uid_are_named_once() {
+    for given in [
+        &[("impersonate-user", &b""[..])][..],
+        &[("impersonate-uid", b"")],
+        &[("impersonate-user", b"jane"), ("impersonate-uid", b"")],
+        &[("impersonate-user", b"jane"), ("impersonate-user", b"joe")],
+        &[("impersonate-user", b"jane"), ("impersonate-user", b"")],
+        &[
+            ("impersonate-user", b"jane"),
+            ("impersonate-uid", b"1"),
+            ("impersonate-uid", b"1"),
+        ],
+    ] {
+        let status = requested(&mut headers(given)).unwrap_err();
+        assert_eq!(status.code, 400, "{given:?}");
     }
 }
 

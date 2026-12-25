@@ -8,10 +8,14 @@ use v8s_api::value::Value;
 use v8s_cel::{Budget, RUNTIME_BUDGET};
 
 use super::configuration::Compiled;
+use super::equivalent::View;
 use super::matching::{Criteria, is_admission_configuration};
-use super::policy::{Binding, Expression, Failure, Inputs, Preamble, environment};
-use super::{Operation, Outcome, Plugin, Request};
+use super::policy::{
+    Binding, Expression, Failure, Inputs, Preamble, environment, equivalent_versions,
+};
+use super::{AsyncPlugin, BoxFuture, Operation, Outcome, Request};
 use crate::authz::Authorizer;
+use crate::registry::ResourceInfo;
 
 const POLICIES: GroupVersionResource = GroupVersionResource::from_static(
     "admissionregistration.k8s.io",
@@ -237,7 +241,7 @@ impl ValidatingAdmissionPolicy {
         (denials, annotations)
     }
 
-    fn dispatch(
+    async fn dispatch(
         &self,
         request: &Request<'_>,
         object: &Value,
@@ -248,9 +252,50 @@ impl ValidatingAdmissionPolicy {
             return Ok(());
         }
         let bindings = self.bindings.load(request.registry)?;
+        let loaded = (policies.as_slice(), bindings.as_slice());
         let mut verdict = Verdict::default();
+        self.collect(
+            (request, None),
+            request,
+            object,
+            loaded,
+            &mut verdict,
+            outcome,
+        )?;
+        let selecting = policies
+            .iter()
+            .filter_map(|policy| policy.criteria.as_ref()?.as_ref().ok());
+        for version in equivalent_versions(selecting, request) {
+            let view = View::of(request, object, &version).await?;
+            let asked = view.request(request);
+            let selected = (request, Some(&version));
+            self.collect(
+                selected,
+                &asked,
+                &view.object,
+                loaded,
+                &mut verdict,
+                outcome,
+            )?;
+        }
+        Self::conclude(request, object, verdict, outcome)
+    }
+
+    /// Evaluates the policies that selected one form of the request's resource:
+    /// `selected` is the request as it came and that form, `None` for the requested
+    /// one; `request` and `object` are what the policies see.
+    fn collect(
+        &self,
+        selected: (&Request<'_>, Option<&Arc<ResourceInfo>>),
+        request: &Request<'_>,
+        object: &Value,
+        (policies, bindings): (&[Arc<Policy>], &[Arc<Binding>]),
+        verdict: &mut Verdict,
+        outcome: &mut Outcome,
+    ) -> Result<(), Status> {
+        let (original, version) = selected;
         let mut inputs = None;
-        for policy in &policies {
+        for policy in policies {
             let configuration_error = |verdict: &mut Verdict, binding: Option<&str>, e: String| {
                 if !policy.fail_open {
                     let what = if binding.is_some() {
@@ -271,9 +316,13 @@ impl ValidatingAdmissionPolicy {
             };
             let matched = match &policy.criteria {
                 None => continue,
+                Some(Err(_)) if version.is_some() => continue,
                 Some(Err(e)) => Err(e.clone()),
                 Some(Ok(criteria)) => {
-                    if !criteria.narrows_to(request) {
+                    if !criteria
+                        .narrows_to(original)
+                        .is_some_and(|matched| matched.is(version))
+                    {
                         continue;
                     }
                     criteria
@@ -285,13 +334,13 @@ impl ValidatingAdmissionPolicy {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(e) => {
-                    configuration_error(&mut verdict, None, e);
+                    configuration_error(&mut *verdict, None, e);
                     continue;
                 }
             }
             let mut published: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for binding in bindings.iter().filter(|b| b.policy == policy.name) {
-                let params = binding.applies(request, object).and_then(|applies| {
+                let params = binding.applies(original, object).and_then(|applies| {
                     if applies {
                         binding
                             .params(request, policy.param_kind.as_ref())
@@ -304,7 +353,7 @@ impl ValidatingAdmissionPolicy {
                     Ok(Some(params)) => params,
                     Ok(None) => continue,
                     Err(e) => {
-                        configuration_error(&mut verdict, Some(binding.name.as_str()), e);
+                        configuration_error(&mut *verdict, Some(binding.name.as_str()), e);
                         continue;
                     }
                 };
@@ -362,6 +411,16 @@ impl ValidatingAdmissionPolicy {
             }
         }
 
+        Ok(())
+    }
+
+    /// Publishes what the policies found and refuses the request if one denied it.
+    fn conclude(
+        request: &Request<'_>,
+        object: &Value,
+        mut verdict: Verdict,
+        outcome: &mut Outcome,
+    ) -> Result<(), Status> {
         if !verdict.audited.is_empty() {
             verdict.audited.truncate(MAX_VALIDATION_FAILURES);
             outcome.audit_annotations.push((
@@ -399,20 +458,20 @@ impl ValidatingAdmissionPolicy {
     }
 }
 
-impl Plugin for ValidatingAdmissionPolicy {
+impl AsyncPlugin for ValidatingAdmissionPolicy {
     fn name(&self) -> &'static str {
         "ValidatingAdmissionPolicy"
     }
 
-    fn validate(
-        &self,
-        request: &Request<'_>,
-        object: &Value,
-        outcome: &mut Outcome,
-    ) -> Result<(), Status> {
+    fn validate<'a>(
+        &'a self,
+        request: &'a Request<'a>,
+        object: &'a Value,
+        outcome: &'a mut Outcome,
+    ) -> BoxFuture<'a, Result<(), Status>> {
         if is_admission_configuration(request) || request.operation == Operation::Connect {
-            return Ok(());
+            return Box::pin(std::future::ready(Ok(())));
         }
-        self.dispatch(request, object, outcome)
+        Box::pin(self.dispatch(request, object, outcome))
     }
 }

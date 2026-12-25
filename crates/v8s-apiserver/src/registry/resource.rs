@@ -276,6 +276,49 @@ impl Catalog {
         dynamic.get(&resource)?.first().cloned()
     }
 
+    /// The other forms a resource is served in: its other versions, and the built-in
+    /// resources that show its objects in another shape.
+    #[must_use]
+    pub fn equivalents(&self, gvr: &GroupVersionResource) -> Vec<Arc<ResourceInfo>> {
+        let resource = gvr.group_resource();
+        let mut found: Vec<Arc<ResourceInfo>> = Vec::new();
+        {
+            let dynamic = self.dynamic.read().unwrap_or_else(PoisonError::into_inner);
+            let versions = self
+                .builtin
+                .get(&resource)
+                .or_else(|| dynamic.get(&resource));
+            found.extend(
+                versions
+                    .into_iter()
+                    .flatten()
+                    .filter(|info| info.gvr.version != gvr.version)
+                    .cloned(),
+            );
+        }
+        let version = |gvr: &GroupVersionResource| {
+            let versions = self.builtin.get(&gvr.group_resource())?;
+            versions.iter().find(|info| info.gvr == *gvr)
+        };
+        let shown = version(gvr)
+            .and_then(|info| info.strategy.alias())
+            .map(|alias| alias.target());
+        if let Some(target) = shown.as_ref().and_then(version) {
+            found.push(Arc::clone(target));
+        }
+        for info in self.builtin.values().flatten() {
+            let shows = info.gvr.group_resource() != resource
+                && info
+                    .strategy
+                    .alias()
+                    .is_some_and(|alias| alias.target().group_resource() == resource);
+            if shows {
+                found.push(Arc::clone(info));
+            }
+        }
+        found
+    }
+
     /// Replaces the served versions of a resource that is not built in. An empty set
     /// stops serving it. Returns false, and changes nothing, for a built-in resource.
     pub fn set_dynamic(&self, resource: &GroupResource, versions: Vec<Arc<ResourceInfo>>) -> bool {

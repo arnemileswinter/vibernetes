@@ -10,9 +10,10 @@ use v8s_api::value::Value;
 use v8s_cel::{Budget, RUNTIME_BUDGET};
 
 use super::configuration::Compiled;
-use super::matching::{Criteria, is_admission_configuration};
+use super::equivalent::View;
+use super::matching::{Criteria, Matched, is_admission_configuration};
 use super::policy::{Binding, Expression, Inputs, Preamble, environment};
-use super::{Operation, Outcome, Plugin, Request};
+use super::{AsyncPlugin, BoxFuture, Operation, Outcome, Request};
 use crate::authz::Authorizer;
 
 const POLICIES: GroupVersionResource = GroupVersionResource::from_static(
@@ -206,7 +207,7 @@ impl MutatingAdmissionPolicy {
         Ok(Some(current))
     }
 
-    fn dispatch(
+    async fn dispatch(
         &self,
         request: &Request<'_>,
         object: &mut Value,
@@ -220,19 +221,21 @@ impl MutatingAdmissionPolicy {
         if outcome.reinvocation && outcome.policies.last_output.as_ref() != Some(&*object) {
             outcome.policies.require_previously_invoked();
         }
-        let mut inputs = None;
         for policy in &policies {
             let matched = match &policy.criteria {
                 None => continue,
                 Some(Err(e)) => Err(e.clone()),
-                Some(Ok(criteria)) if !criteria.narrows_to(request) => continue,
-                Some(Ok(criteria)) => criteria
-                    .selectors_match(request, object)
-                    .map_err(|status| status.message),
+                Some(Ok(criteria)) => match criteria.narrows_to(request) {
+                    None => continue,
+                    Some(matched) => criteria
+                        .selectors_match(request, object)
+                        .map(|selected| selected.then_some(matched))
+                        .map_err(|status| status.message),
+                },
             };
-            match matched {
-                Ok(true) => {}
-                Ok(false) => continue,
+            let matched = match matched {
+                Ok(Some(matched)) => matched,
+                Ok(None) => continue,
                 Err(_) if policy.fail_open => continue,
                 Err(e) => {
                     return Err(request.forbidden(
@@ -243,87 +246,118 @@ impl MutatingAdmissionPolicy {
                         ),
                     ));
                 }
-            }
-            for binding in bindings.iter().filter(|b| b.policy == policy.name) {
-                let key = format!("{}/{}", policy.name, binding.name);
-                if outcome.reinvocation && !outcome.policies.reinvoke.contains(&key) {
-                    continue;
+            };
+            match matched {
+                Matched::Requested => {
+                    self.apply(policy, &bindings, request, request, object, outcome)?;
                 }
-                let denied = |object: &Value, e: String| {
-                    request.forbidden(
-                        object,
-                        format_args!(
-                            "MutatingAdmissionPolicy '{}' with binding '{}' denied request: {e}",
-                            policy.name, binding.name
-                        ),
-                    )
-                };
-                let params = binding.applies(request, object).and_then(|applies| {
-                    if applies {
-                        binding
-                            .params(request, policy.param_kind.as_ref())
-                            .map(Some)
-                    } else {
-                        Ok(None)
+                // A policy that named another form of the resource mutates the object
+                // in that form.
+                Matched::Equivalent(version) => {
+                    let view = View::of(request, object, &version).await?;
+                    let asked = view.request(request);
+                    let mut seen = view.object.clone();
+                    self.apply(policy, &bindings, request, &asked, &mut seen, outcome)?;
+                    if seen != view.object {
+                        *object = view.back(seen).await?;
                     }
-                });
-                let params = match params {
-                    Ok(Some(params)) => params,
-                    Ok(None) => continue,
-                    Err(_) if policy.fail_open => continue,
-                    Err(e) => {
-                        return Err(denied(object, format!("failed to configure binding: {e}")));
-                    }
-                };
-                let inputs = match &mut inputs {
-                    Some(inputs) => inputs,
-                    None => inputs.insert(Inputs::new(request, object, &*self.authorizer)?),
-                };
-                let mut changed = false;
-                for param in &params {
-                    match Self::mutate(policy, request, inputs, object, param) {
-                        Ok(Some(mut mutated)) => {
-                            request.prune(&mut mutated);
-                            changed |= mutated != *object;
-                            *object = mutated;
-                        }
-                        Ok(None) => {}
-                        Err(_) if policy.fail_open => {}
-                        Err(e) => return Err(denied(object, e)),
-                    }
-                    inputs.set_object(object);
-                }
-                if changed {
-                    outcome.policies.require_previously_invoked();
-                    outcome.mutated_externally = true;
-                }
-                if policy.reinvoke_if_needed {
-                    outcome.policies.previously_invoked.insert(key);
                 }
             }
         }
         outcome.policies.last_output = Some(object.clone());
         Ok(())
     }
-}
 
-impl Plugin for MutatingAdmissionPolicy {
-    fn name(&self) -> &'static str {
-        "MutatingAdmissionPolicy"
-    }
-
-    fn admit(
+    /// Runs one policy through its bindings. `original` is the request as it came,
+    /// `request` and `object` what the policy sees.
+    fn apply(
         &self,
+        policy: &Policy,
+        bindings: &[Arc<Binding>],
+        original: &Request<'_>,
         request: &Request<'_>,
         object: &mut Value,
         outcome: &mut Outcome,
     ) -> Result<(), Status> {
+        let mut inputs = None;
+        for binding in bindings.iter().filter(|b| b.policy == policy.name) {
+            let key = format!("{}/{}", policy.name, binding.name);
+            if outcome.reinvocation && !outcome.policies.reinvoke.contains(&key) {
+                continue;
+            }
+            let denied = |object: &Value, e: String| {
+                request.forbidden(
+                    object,
+                    format_args!(
+                        "MutatingAdmissionPolicy '{}' with binding '{}' denied request: {e}",
+                        policy.name, binding.name
+                    ),
+                )
+            };
+            let params = binding.applies(original, object).and_then(|applies| {
+                if applies {
+                    binding
+                        .params(request, policy.param_kind.as_ref())
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            });
+            let params = match params {
+                Ok(Some(params)) => params,
+                Ok(None) => continue,
+                Err(_) if policy.fail_open => continue,
+                Err(e) => {
+                    return Err(denied(object, format!("failed to configure binding: {e}")));
+                }
+            };
+            let inputs = match &mut inputs {
+                Some(inputs) => inputs,
+                None => inputs.insert(Inputs::new(request, object, &*self.authorizer)?),
+            };
+            let mut changed = false;
+            for param in &params {
+                match Self::mutate(policy, request, inputs, object, param) {
+                    Ok(Some(mut mutated)) => {
+                        request.prune(&mut mutated);
+                        changed |= mutated != *object;
+                        *object = mutated;
+                    }
+                    Ok(None) => {}
+                    Err(_) if policy.fail_open => {}
+                    Err(e) => return Err(denied(object, e)),
+                }
+                inputs.set_object(object);
+            }
+            if changed {
+                outcome.policies.require_previously_invoked();
+                outcome.mutated_externally = true;
+            }
+            if policy.reinvoke_if_needed {
+                outcome.policies.previously_invoked.insert(key);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl AsyncPlugin for MutatingAdmissionPolicy {
+    fn name(&self) -> &'static str {
+        "MutatingAdmissionPolicy"
+    }
+
+    fn admit<'a>(
+        &'a self,
+        request: &'a Request<'a>,
+        object: &'a mut Value,
+        outcome: &'a mut Outcome,
+    ) -> BoxFuture<'a, Result<(), Status>> {
         let skipped = is_admission_configuration(request)
             || !matches!(request.operation, Operation::Create | Operation::Update)
             || object.is_null();
         if skipped {
-            return Ok(());
+            return Box::pin(std::future::ready(Ok(())));
         }
-        self.dispatch(request, object, outcome)
+        Box::pin(self.dispatch(request, object, outcome))
     }
 }

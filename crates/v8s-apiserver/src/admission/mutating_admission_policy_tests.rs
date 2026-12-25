@@ -27,9 +27,9 @@ impl Authorizer for Everything {
 }
 
 async fn fixture() -> Fixture {
-    Fixture::new(vec![Step::sync(MutatingAdmissionPolicy::new(Arc::new(
-        Everything,
-    )))])
+    Fixture::new(vec![Step::asynchronous(MutatingAdmissionPolicy::new(
+        Arc::new(Everything),
+    ))])
     .await
 }
 
@@ -252,4 +252,55 @@ async fn match_conditions_keep_a_policy_away() {
         .await
         .unwrap();
     assert_eq!(marked["data"], json!({"mark": "1", "marked": "yes"}));
+}
+
+#[tokio::test]
+async fn a_policy_on_another_version_mutates_the_object_in_that_version() {
+    static AUTOSCALERS_V1: GroupVersionResource =
+        GroupVersionResource::from_static("autoscaling", "v1", "horizontalpodautoscalers");
+    let f = fixture().await;
+    f.create(
+        &POLICIES,
+        None,
+        json!({"metadata": {"name": "widen"}, "spec": {
+            "matchConstraints": {"resourceRules": [{
+                "operations": ["CREATE"],
+                "apiGroups": ["autoscaling"],
+                "apiVersions": ["v2"],
+                "resources": ["horizontalpodautoscalers"],
+            }]},
+            "reinvocationPolicy": "Never",
+            "mutations": [json_patch(
+                "[JSONPatch{op: 'replace', path: '/spec/maxReplicas', \
+                 value: object.apiVersion == 'autoscaling/v2' ? 5 : 1}]",
+            )],
+        }}),
+    )
+    .await
+    .unwrap();
+    f.create(
+        &BINDINGS,
+        None,
+        json!({"metadata": {"name": "widen-b"}, "spec": {"policyName": "widen"}}),
+    )
+    .await
+    .unwrap();
+    let created = f
+        .create(
+            &AUTOSCALERS_V1,
+            Some("default"),
+            json!({
+                "apiVersion": "autoscaling/v1",
+                "kind": "HorizontalPodAutoscaler",
+                "metadata": {"name": "a"},
+                "spec": {
+                    "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "d"},
+                    "maxReplicas": 3,
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["apiVersion"], "autoscaling/v1");
+    assert_eq!(created["spec"]["maxReplicas"], 5);
 }

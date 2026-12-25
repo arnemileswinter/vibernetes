@@ -7,11 +7,12 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
+use v8s_api::ident::{GroupVersionKind, GroupVersionResource};
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 use v8s_cel::{Env, Type};
 
-use super::matching::Criteria;
+use super::matching::{Criteria, Matched};
 use super::policy::{Conditions, Inputs};
 use super::webhook_client::{Client, Endpoint};
 use super::{Operation, Options, Request};
@@ -141,18 +142,22 @@ fn options(request: &Request<'_>) -> Value {
     options
 }
 
+fn kind_json(kind: &GroupVersionKind) -> Value {
+    json!({"group": kind.group, "version": kind.version, "kind": kind.kind})
+}
+
+fn resource_json(resource: &GroupVersionResource) -> Value {
+    json!({
+        "group": resource.group,
+        "version": resource.version,
+        "resource": resource.resource,
+    })
+}
+
 /// The `request` of an AdmissionReview, also what policies see as `request`.
 pub(super) fn admission_request(request: &Request<'_>, object: &Value, uid: &str) -> Value {
-    let kind = json!({
-        "group": request.kind.group,
-        "version": request.kind.version,
-        "kind": request.kind.kind,
-    });
-    let resource = json!({
-        "group": request.resource.group,
-        "version": request.resource.version,
-        "resource": request.resource.resource,
-    });
+    let kind = kind_json(request.kind);
+    let resource = resource_json(request.resource);
     let mut user = json!({"username": request.user.name});
     if !request.user.uid.is_empty() {
         user["uid"] = request.user.uid.as_str().into();
@@ -274,33 +279,39 @@ fn denial(webhook: &str, result: Option<&Value>) -> Status {
 }
 
 impl Hook {
-    /// Whether the webhook is to be called for the request.
-    /// Whether the webhook is to be called. A match condition that fails refuses the
-    /// request unless the webhook's failures are ignored.
+    /// The form of the resource the webhook is to be called for, if it is to be called.
+    /// A match condition that fails refuses the request unless the webhook's failures
+    /// are ignored.
     pub(super) fn applies(
         &self,
         request: &Request<'_>,
         object: &Value,
         authorizer: &dyn Authorizer,
-    ) -> Result<bool, Status> {
+    ) -> Result<Option<Matched>, Status> {
         let criteria = self.criteria.as_ref().map_err(Status::internal_error)?;
-        if !(criteria.rules_match(request) && criteria.selectors_match(request, object)?) {
-            return Ok(false);
+        let Some(matched) = criteria.rules_match(request) else {
+            return Ok(None);
+        };
+        if !criteria.selectors_match(request, object)? {
+            return Ok(None);
         }
         match self
             .conditions
             .matches(&Inputs::of_webhook(request, object, authorizer))
         {
-            Ok(matches) => Ok(matches),
-            Err(_) if self.fail_open => Ok(false),
+            Ok(matches) => Ok(matches.then_some(matched)),
+            Err(_) if self.fail_open => Ok(None),
             Err(e) => Err(request.forbidden(object, e)),
         }
     }
 
+    /// Asks the webhook about `request`, which is `original` or the form of it the
+    /// webhook's rules named.
     pub(super) async fn call(
         &self,
         client: &Client,
         request: &Request<'_>,
+        original: &Request<'_>,
         object: &Value,
         mutating: bool,
     ) -> Result<Verdict, Failure> {
@@ -331,10 +342,13 @@ impl Hook {
             .as_ref()
             .map_err(|e| calling(format!("could not get REST client: {e}")))?;
         let uid = new_uid();
+        let mut asked = admission_request(request, object, &uid);
+        asked["requestKind"] = kind_json(original.kind);
+        asked["requestResource"] = resource_json(original.resource);
         let review = json!({
             "apiVersion": REVIEW_API_VERSION,
             "kind": REVIEW_KIND,
-            "request": admission_request(request, object, &uid),
+            "request": asked,
         });
         let answer = client
             .post(endpoint, review.to_string().into(), self.timeout)

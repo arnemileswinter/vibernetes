@@ -1,6 +1,8 @@
 //! Which requests a webhook or a policy applies to: rules over operation and resource,
 //! a selector over the namespace's labels and one over the object's.
 
+use std::sync::Arc;
+
 use v8s_api::ident::GroupVersionResource;
 use v8s_api::meta::StringMap;
 use v8s_api::selector::{LabelSelector, Selector};
@@ -8,6 +10,7 @@ use v8s_api::status::Status;
 use v8s_api::value::Value;
 
 use super::{Operation, Request};
+use crate::registry::ResourceInfo;
 
 static NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
 
@@ -65,7 +68,8 @@ impl Rule {
         }
     }
 
-    fn matches(&self, request: &Request<'_>) -> bool {
+    /// Whether the rule selects the request, were it addressed to `resource`.
+    fn matches(&self, request: &Request<'_>, resource: &GroupVersionResource) -> bool {
         let any = |list: &[String], value: &str| list.iter().any(|x| x == "*" || x == value);
         let is_namespace = request.is_resource("", "namespaces");
         let scope = match self.scope.as_str() {
@@ -73,17 +77,37 @@ impl Rule {
             "Cluster" => is_namespace || request.namespace.is_empty(),
             _ => true,
         };
-        let resource = self.resources.iter().any(|pattern| {
-            let (resource, subresource) = pattern.split_once('/').unwrap_or((pattern, ""));
-            (resource == "*" || request.resource.resource == resource)
+        let named = self.resources.iter().any(|pattern| {
+            let (name, subresource) = pattern.split_once('/').unwrap_or((pattern, ""));
+            (name == "*" || resource.resource == name)
                 && (subresource == "*" || subresource == request.subresource)
         });
         scope
-            && resource
+            && named
             && any(&self.operations, request.operation.as_str())
-            && any(&self.groups, &request.resource.group)
-            && any(&self.versions, &request.resource.version)
+            && any(&self.groups, &resource.group)
+            && any(&self.versions, &resource.version)
             && (self.names.is_empty() || self.names.iter().any(|name| name == request.name))
+    }
+}
+
+/// The form of the request's resource that rules selected.
+#[derive(Clone)]
+pub(super) enum Matched {
+    /// The one the request is addressed to.
+    Requested,
+    /// Another one: what matched sees the request converted to it.
+    Equivalent(Arc<ResourceInfo>),
+}
+
+impl Matched {
+    /// Whether both name the same form.
+    pub(super) fn is(&self, version: Option<&Arc<ResourceInfo>>) -> bool {
+        match (self, version) {
+            (Self::Requested, None) => true,
+            (Self::Equivalent(matched), Some(version)) => matched.gvr == version.gvr,
+            _ => false,
+        }
     }
 }
 
@@ -92,6 +116,9 @@ impl Rule {
 pub(super) struct Criteria {
     rules: Vec<Rule>,
     excluded: Vec<Rule>,
+    /// `matchPolicy: Equivalent`, the default: a rule naming another form of the
+    /// request's resource selects the request too.
+    equivalent: bool,
     namespaces: Selector,
     objects: Selector,
 }
@@ -104,6 +131,10 @@ fn selector(holder: &Value, field: &str) -> Result<Selector, String> {
             .as_selector()
             .map_err(|e| format!("{field}: {e}")),
     }
+}
+
+fn equivalent(holder: &Value) -> bool {
+    holder.get("matchPolicy").and_then(Value::as_str) != Some("Exact")
 }
 
 fn rules(holder: &Value, field: &str) -> Vec<Rule> {
@@ -122,6 +153,7 @@ impl Criteria {
         Ok(Self {
             rules: rules(webhook, "rules"),
             excluded: Vec::new(),
+            equivalent: equivalent(webhook),
             namespaces: selector(webhook, "namespaceSelector")?,
             objects: selector(webhook, "objectSelector")?,
         })
@@ -132,6 +164,7 @@ impl Criteria {
         Ok(Self {
             rules: rules(resources, "resourceRules"),
             excluded: rules(resources, "excludeResourceRules"),
+            equivalent: equivalent(resources),
             namespaces: selector(resources, "namespaceSelector")?,
             objects: selector(resources, "objectSelector")?,
         })
@@ -142,23 +175,48 @@ impl Criteria {
         Self {
             rules: Vec::new(),
             excluded: Vec::new(),
+            equivalent: true,
             namespaces: Selector::everything(),
             objects: Selector::everything(),
         }
     }
 
-    /// Whether the rules of a policy or binding leave the request in: none selects
-    /// every request that is not excluded.
-    pub(super) fn narrows_to(&self, request: &Request<'_>) -> bool {
-        !self.excluded.iter().any(|rule| rule.matches(request))
-            && (self.rules.is_empty() || self.rules.iter().any(|rule| rule.matches(request)))
+    /// The form of the request's resource the rules select, the requested one before
+    /// any other. `open` is for policies and bindings, where no rule selects every
+    /// request that is not excluded.
+    fn select(&self, request: &Request<'_>, open: bool) -> Option<Matched> {
+        let named = |rules: &[Rule], resource: &GroupVersionResource| {
+            rules.iter().any(|rule| rule.matches(request, resource))
+        };
+        if named(&self.excluded, request.resource) {
+            return None;
+        }
+        let exact = (open && self.rules.is_empty()) || named(&self.rules, request.resource);
+        if !self.equivalent || (exact && self.excluded.is_empty()) {
+            return exact.then_some(Matched::Requested);
+        }
+        let others = request.registry.catalog().equivalents(request.resource);
+        if others.iter().any(|other| named(&self.excluded, &other.gvr)) {
+            return None;
+        }
+        if exact {
+            return Some(Matched::Requested);
+        }
+        others
+            .into_iter()
+            .find(|other| named(&self.rules, &other.gvr))
+            .map(Matched::Equivalent)
     }
 
-    /// Whether the rules select the request. Every resource is served in one version,
-    /// so `matchPolicy: Equivalent` has no other version to try and equals `Exact`.
-    pub(super) fn rules_match(&self, request: &Request<'_>) -> bool {
-        !self.excluded.iter().any(|rule| rule.matches(request))
-            && self.rules.iter().any(|rule| rule.matches(request))
+    /// What the rules of a policy or binding select: none selects every request that
+    /// is not excluded.
+    pub(super) fn narrows_to(&self, request: &Request<'_>) -> Option<Matched> {
+        self.select(request, true)
+    }
+
+    /// What the rules of a webhook select.
+    pub(super) fn rules_match(&self, request: &Request<'_>) -> Option<Matched> {
+        self.select(request, false)
     }
 
     /// Whether the selectors accept the request's namespace and object.

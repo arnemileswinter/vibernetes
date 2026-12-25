@@ -33,9 +33,9 @@ impl Authorizer for SecretsReader {
 }
 
 async fn fixture() -> Fixture {
-    Fixture::new(vec![Step::sync(ValidatingAdmissionPolicy::new(Arc::new(
-        SecretsReader,
-    )))])
+    Fixture::new(vec![Step::asynchronous(ValidatingAdmissionPolicy::new(
+        Arc::new(SecretsReader),
+    ))])
     .await
 }
 
@@ -387,6 +387,72 @@ async fn bindings_narrow_and_unbound_policies_do_nothing() {
     // The policy objects themselves stay writable.
     f.delete(&BINDINGS, None, "b").await.unwrap();
     f.create(&CONFIGMAPS, Some("kube-system"), map("a", json!({})))
+        .await
+        .unwrap();
+}
+
+static AUTOSCALERS_V1: GroupVersionResource =
+    GroupVersionResource::from_static("autoscaling", "v1", "horizontalpodautoscalers");
+
+fn autoscaler(name: &str) -> Value {
+    json!({
+        "apiVersion": "autoscaling/v1",
+        "kind": "HorizontalPodAutoscaler",
+        "metadata": {"name": name},
+        "spec": {
+            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "d"},
+            "maxReplicas": 3,
+        },
+    })
+}
+
+fn of_autoscalers_v2(match_policy: &str) -> Value {
+    json!({
+        "matchPolicy": match_policy,
+        "resourceRules": [{
+            "operations": ["CREATE"],
+            "apiGroups": ["autoscaling"],
+            "apiVersions": ["v2"],
+            "resources": ["horizontalpodautoscalers"],
+        }],
+    })
+}
+
+#[tokio::test]
+async fn a_policy_on_another_version_sees_the_request_converted() {
+    let f = bound(
+        json!({
+            "matchConstraints": of_autoscalers_v2("Equivalent"),
+            "validations": [{
+                "expression": "false",
+                "messageExpression": "object.apiVersion + ' asked as ' + request.kind.version",
+            }],
+        }),
+        json!({}),
+    )
+    .await;
+    let refused = f
+        .create(&AUTOSCALERS_V1, Some("default"), autoscaler("a"))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message.ends_with("autoscaling/v2 asked as v2"),
+        "{}",
+        refused.message
+    );
+}
+
+#[tokio::test]
+async fn an_exact_policy_ignores_other_versions() {
+    let f = bound(
+        json!({
+            "matchConstraints": of_autoscalers_v2("Exact"),
+            "validations": [{"expression": "false"}],
+        }),
+        json!({}),
+    )
+    .await;
+    f.create(&AUTOSCALERS_V1, Some("default"), autoscaler("a"))
         .await
         .unwrap();
 }

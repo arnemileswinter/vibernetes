@@ -866,3 +866,114 @@ async fn match_conditions_decide_whether_a_webhook_is_called() {
     );
     assert_eq!(server.requests().len(), 1);
 }
+
+static AUTOSCALERS_V1: GroupVersionResource =
+    GroupVersionResource::from_static("autoscaling", "v1", "horizontalpodautoscalers");
+
+fn autoscaler(name: &str) -> Value {
+    json!({
+        "apiVersion": "autoscaling/v1",
+        "kind": "HorizontalPodAutoscaler",
+        "metadata": {"name": name},
+        "spec": {
+            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "d"},
+            "maxReplicas": 3,
+        },
+    })
+}
+
+fn of_autoscalers_v2(mut webhook: Value) -> Value {
+    webhook["rules"] = json!([{
+        "operations": ["CREATE"],
+        "apiGroups": ["autoscaling"],
+        "apiVersions": ["v2"],
+        "resources": ["horizontalpodautoscalers"],
+    }]);
+    webhook
+}
+
+#[tokio::test]
+async fn a_rule_on_another_version_selects_the_request_and_sees_it_converted() {
+    let server = Server::start(
+        Duration::ZERO,
+        Arc::new(|path, _| match path {
+            "/mutate" => patch(&json!([
+                {"op": "replace", "path": "/spec/maxReplicas", "value": 5},
+            ])),
+            _ => json!({"allowed": true}),
+        }),
+    )
+    .await;
+    let f = fixture(&server).await;
+    f.create(
+        &MUTATING,
+        None,
+        config(
+            "m",
+            &[of_autoscalers_v2(
+                server.webhook("mutate.example.com", "/mutate"),
+            )],
+        ),
+    )
+    .await
+    .unwrap();
+    f.create(
+        &VALIDATING,
+        None,
+        config(
+            "v",
+            &[of_autoscalers_v2(
+                server.webhook("check.example.com", "/check"),
+            )],
+        ),
+    )
+    .await
+    .unwrap();
+
+    let created = f
+        .create(&AUTOSCALERS_V1, Some("default"), autoscaler("a"))
+        .await
+        .unwrap();
+    assert_eq!(created["apiVersion"], "autoscaling/v1");
+    assert_eq!(created["spec"]["maxReplicas"], 5);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    for (path, request) in &requests {
+        assert_eq!(request["kind"]["version"], "v2", "{path}");
+        assert_eq!(request["resource"]["version"], "v2", "{path}");
+        assert_eq!(request["requestKind"]["version"], "v1", "{path}");
+        assert_eq!(request["requestResource"]["version"], "v1", "{path}");
+        assert_eq!(request["object"]["apiVersion"], "autoscaling/v2", "{path}");
+    }
+    let checked = &requests[1].1["object"];
+    assert_eq!(checked["spec"]["maxReplicas"], 5);
+}
+
+#[tokio::test]
+async fn an_exact_match_policy_ignores_other_versions() {
+    let server = Server::start(
+        Duration::ZERO,
+        Arc::new(|_, _| json!({"allowed": false, "status": {"message": "called"}})),
+    )
+    .await;
+    let f = fixture(&server).await;
+    let mut webhook = of_autoscalers_v2(server.webhook("check.example.com", "/check"));
+    webhook["matchPolicy"] = "Exact".into();
+    f.create(&VALIDATING, None, config("v", &[webhook.clone()]))
+        .await
+        .unwrap();
+    f.create(&AUTOSCALERS_V1, Some("default"), autoscaler("exact"))
+        .await
+        .unwrap();
+
+    webhook["matchPolicy"] = "Equivalent".into();
+    f.update(&VALIDATING, None, config("v", &[webhook]))
+        .await
+        .unwrap();
+    let refused = f
+        .create(&AUTOSCALERS_V1, Some("default"), autoscaler("equivalent"))
+        .await
+        .unwrap_err();
+    assert!(refused.message.ends_with("called"), "{}", refused.message);
+}

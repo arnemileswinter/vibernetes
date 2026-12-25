@@ -8,7 +8,8 @@ use v8s_api::status::Status;
 use v8s_api::value::Value;
 
 use super::configuration::Compiled;
-use super::matching::is_admission_configuration;
+use super::equivalent::View;
+use super::matching::{Matched, is_admission_configuration};
 use super::webhook::{Failure, Hook, SharedClient, hooks};
 use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::authz::Authorizer;
@@ -80,13 +81,13 @@ impl MutatingAdmissionWebhook {
         round: usize,
     ) -> Result<(), Status> {
         for (index, hook) in configurations.iter().flat_map(|c| c.iter()).enumerate() {
-            if !hook.applies(request, object, &*self.authorizer)? {
+            let Some(matched) = hook.applies(request, object, &*self.authorizer)? else {
                 continue;
-            }
+            };
             if outcome.reinvocation && !outcome.webhooks.reinvoke.contains(&hook.uid) {
                 continue;
             }
-            let called = self.call(hook, request, object, outcome).await;
+            let called = self.call(hook, request, &matched, object, outcome).await;
             let changed = matches!(called, Ok(true));
             outcome.audit_annotations.push((
                 format!("{MUTATION_PREFIX}round_{round}_index_{index}"),
@@ -124,10 +125,31 @@ impl MutatingAdmissionWebhook {
         &self,
         hook: &Hook,
         request: &Request<'_>,
+        matched: &Matched,
         object: &mut Value,
         outcome: &mut Outcome,
     ) -> Result<bool, Failure> {
-        let verdict = hook.call(&self.client, request, object, true).await?;
+        // A webhook that named another form of the resource sees the object in that
+        // form, and its patch applies to it.
+        let view = match matched {
+            Matched::Requested => None,
+            Matched::Equivalent(version) => Some(
+                View::of(request, object, version)
+                    .await
+                    .map_err(Failure::Rejected)?,
+            ),
+        };
+        let verdict = match &view {
+            None => {
+                hook.call(&self.client, request, request, object, true)
+                    .await?
+            }
+            Some(view) => {
+                let asked = view.request(request);
+                hook.call(&self.client, &asked, request, &view.object, true)
+                    .await?
+            }
+        };
         for (key, value) in verdict.audit_annotations {
             outcome
                 .audit_annotations
@@ -153,8 +175,12 @@ impl MutatingAdmissionWebhook {
                 hook.name
             ))));
         }
-        let mut patched = json_patch::apply(object, &patch, MAX_COPY_BYTES)
+        let base = view.as_ref().map_or(&*object, |view| &view.object);
+        let mut patched = json_patch::apply(base, &patch, MAX_COPY_BYTES)
             .map_err(|e| Failure::Rejected(Status::internal_error(e)))?;
+        if let Some(view) = &view {
+            patched = view.back(patched).await.map_err(Failure::Rejected)?;
+        }
         request.prune(&mut patched);
         let changed = patched != *object;
         *object = patched;

@@ -8,7 +8,8 @@ use v8s_api::status::Status;
 use v8s_api::value::Value;
 
 use super::configuration::Compiled;
-use super::matching::is_admission_configuration;
+use super::equivalent::View;
+use super::matching::{Matched, is_admission_configuration};
 use super::webhook::{Failure, Hook, SharedClient, Verdict, hooks};
 use super::{AsyncPlugin, BoxFuture, Outcome, Request};
 use crate::authz::Authorizer;
@@ -64,19 +65,35 @@ impl ValidatingAdmissionWebhook {
         outcome: &mut Outcome,
     ) -> Result<(), Status> {
         let configurations = self.configurations.load(request.registry)?;
-        let mut relevant: Vec<&Hook> = Vec::new();
+        // A webhook that named another form of the resource sees the object in that
+        // form.
+        let mut relevant: Vec<(&Hook, Option<View>)> = Vec::new();
         for hook in configurations.iter().flat_map(|c| c.iter()) {
-            if hook.applies(request, object, &*self.authorizer)? {
-                relevant.push(hook);
+            match hook.applies(request, object, &*self.authorizer)? {
+                None => {}
+                Some(Matched::Requested) => relevant.push((hook, None)),
+                Some(Matched::Equivalent(version)) => {
+                    relevant.push((hook, Some(View::of(request, object, &version).await?)));
+                }
             }
         }
+        let client = &*self.client;
         let calls = relevant
             .iter()
-            .map(|hook| hook.call(&self.client, request, object, false))
+            .map(|(hook, view)| async move {
+                match view {
+                    None => hook.call(client, request, request, object, false).await,
+                    Some(view) => {
+                        let asked = view.request(request);
+                        hook.call(client, &asked, request, &view.object, false)
+                            .await
+                    }
+                }
+            })
             .collect();
         let answers: Vec<Result<Verdict, Failure>> = join_all(calls).await;
         let mut refusal = None;
-        for (index, (hook, answer)) in relevant.iter().zip(answers).enumerate() {
+        for (index, ((hook, _), answer)) in relevant.iter().zip(answers).enumerate() {
             match answer {
                 Ok(verdict) => {
                     for (key, value) in verdict.audit_annotations {

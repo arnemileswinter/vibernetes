@@ -1,6 +1,8 @@
 //! What the validating and the mutating admission policy plugin share: compiled
 //! expressions, the variables they see, bindings and their parameters.
 
+use std::sync::Arc;
+
 use v8s_api::ident::{GroupVersionResource, parse_api_version};
 use v8s_api::selector::LabelSelector;
 use v8s_api::status::Status;
@@ -10,10 +12,10 @@ use v8s_cel::{
 };
 
 use super::Request;
-use super::matching::Criteria;
+use super::matching::{Criteria, Matched};
 use super::webhook::admission_request;
 use crate::authz::{Attributes, Authorizer};
-use crate::registry::UserInfo;
+use crate::registry::{ResourceInfo, UserInfo};
 
 static NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
 
@@ -313,6 +315,23 @@ impl<'a> Inputs<'a> {
     }
 }
 
+/// The other forms of the request's resource that criteria select, each once. What
+/// selected one of them sees the request in that form.
+pub(super) fn equivalent_versions<'a>(
+    criteria: impl Iterator<Item = &'a Criteria>,
+    request: &Request<'_>,
+) -> Vec<Arc<ResourceInfo>> {
+    let mut versions: Vec<Arc<ResourceInfo>> = Vec::new();
+    for criteria in criteria {
+        if let Some(Matched::Equivalent(version)) = criteria.narrows_to(request) {
+            if !versions.iter().any(|known| known.gvr == version.gvr) {
+                versions.push(version);
+            }
+        }
+    }
+    versions
+}
+
 /// A policy binding: which policy, narrowed to which requests, with which parameters.
 pub(super) struct Binding {
     pub(super) name: String,
@@ -347,7 +366,7 @@ impl Binding {
     /// Whether the binding applies; one without `matchResources` narrows nothing.
     pub(super) fn applies(&self, request: &Request<'_>, object: &Value) -> Result<bool, String> {
         let criteria = self.criteria.as_ref().map_err(Clone::clone)?;
-        Ok(criteria.narrows_to(request)
+        Ok(criteria.narrows_to(request).is_some()
             && criteria
                 .selectors_match(request, object)
                 .map_err(|status| status.message)?)

@@ -14,6 +14,7 @@ mod default_ingress_class;
 mod default_storage_class;
 mod default_toleration_seconds;
 mod deny_service_external_ips;
+mod equivalent;
 mod expression_check;
 mod limit_ranger;
 mod matching;
@@ -475,12 +476,12 @@ impl Chain {
             Step::sync(DefaultIngressClass),
             Step::sync(DenyServiceExternalIPs),
             Step::sync(PodTopologyLabels),
-            Step::sync(MutatingAdmissionPolicy::new(Arc::clone(&authorizer))),
+            Step::asynchronous(MutatingAdmissionPolicy::new(Arc::clone(&authorizer))),
             Step::asynchronous(MutatingAdmissionWebhook::new(
                 Arc::clone(&webhooks),
                 Arc::clone(&authorizer),
             )),
-            Step::sync(ValidatingAdmissionPolicy::new(Arc::clone(&authorizer))),
+            Step::asynchronous(ValidatingAdmissionPolicy::new(Arc::clone(&authorizer))),
             Step::asynchronous(ValidatingAdmissionWebhook::new(webhooks, authorizer)),
             Step::asynchronous(ResourceQuota::new(quota)),
         ];

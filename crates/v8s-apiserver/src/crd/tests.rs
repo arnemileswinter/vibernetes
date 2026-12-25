@@ -1144,6 +1144,42 @@ async fn deleting_a_definition_deletes_its_instances() {
 }
 
 #[tokio::test]
+async fn deleted_definitions_leave_nothing_behind() {
+    const COUNT: usize = 12;
+    let f = fixture().await;
+    let name = |i: usize| format!("widget{i}s.example.com");
+    for round in 0..2 {
+        for i in 0..COUNT {
+            let mut definition = widgets_crd();
+            definition["metadata"]["name"] = name(i).into();
+            definition["spec"]["names"] = json!({
+                "plural": format!("widget{i}s"),
+                "kind": format!("Widget{i}"),
+            });
+            f.define(&definition).await;
+        }
+        let published = f.extensions.published();
+        let versions: usize = published.groups.iter().map(|g| g.versions.len()).sum();
+        assert_eq!((published.groups.len(), versions), (1, 1), "round {round}");
+        assert_eq!(f.extensions.served.lock().unwrap().len(), COUNT);
+
+        for i in 0..COUNT {
+            let target = Fixture::definition(&name(i));
+            f.registry
+                .delete(&f.user, &target, &DeleteOptions::default())
+                .await
+                .unwrap();
+        }
+        f.extensions.sync().await.unwrap();
+        f.extensions.sync().await.unwrap();
+        assert!(f.extensions.served.lock().unwrap().is_empty());
+        assert!(f.extensions.published().groups.is_empty());
+        let gone = GroupVersionResource::new("example.com", "v1", "widget0s");
+        assert!(f.registry.resource(&gone).is_err());
+    }
+}
+
+#[tokio::test]
 async fn protected_groups_report_their_approval() {
     let f = fixture().await;
     let mut body = widgets_crd();

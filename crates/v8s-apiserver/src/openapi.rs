@@ -2,11 +2,13 @@
 //! build script; nothing is decoded or compressed at run time.
 
 use http::header::{ACCEPT, CACHE_CONTROL, EXPIRES};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Response};
+use serde::de::IgnoredAny;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use v8s_api::status::Status;
 
@@ -70,6 +72,55 @@ fn to_document(value: &Value) -> Arc<Document> {
     Arc::new(Document::compressed(
         &serde_json::to_vec(value).unwrap_or_default(),
     ))
+}
+
+/// The version 2 document `base` with `paths` and `definitions` added to its members
+/// of those names; what `base` already has stays. The text of `base` is copied, never
+/// built into a tree: the document of the built-in resources is megabytes of JSON, and
+/// this runs whenever the set of custom resources changed.
+fn with_members(
+    base: &[u8],
+    paths: Map<String, Value>,
+    definitions: Map<String, Value>,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let members: BTreeMap<String, &RawValue> = serde_json::from_slice(base)?;
+    let mut added = [("paths", paths), ("definitions", definitions)];
+    let mut out = Vec::with_capacity(base.len() + base.len() / 8);
+    out.push(b'{');
+    for (index, (key, raw)) in members.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut out, key)?;
+        out.push(b':');
+        let text = raw.get().trim_end();
+        let extra = added
+            .iter_mut()
+            .find(|(name, _)| *name == key.as_str())
+            .map(|(_, extra)| std::mem::take(extra));
+        let (Some(extra), Some(open)) = (extra, text.strip_suffix('}')) else {
+            out.extend_from_slice(text.as_bytes());
+            continue;
+        };
+        let existing: HashMap<String, IgnoredAny> = serde_json::from_str(text)?;
+        out.extend_from_slice(open.as_bytes());
+        let mut first = existing.is_empty();
+        for (name, value) in extra {
+            if existing.contains_key(&name) {
+                continue;
+            }
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            serde_json::to_writer(&mut out, &name)?;
+            out.push(b':');
+            serde_json::to_writer(&mut out, &value)?;
+        }
+        out.push(b'}');
+    }
+    out.push(b'}');
+    Ok(out)
 }
 
 fn built_in(path: &str) -> Option<&'static (&'static str, &'static str, &'static [u8])> {
@@ -233,16 +284,12 @@ impl OpenApi {
             return Err(Status::internal_error("no custom resources"));
         };
         let parts = custom.openapi(None, Flavor::V2)?;
-        let mut document: Value = serde_json::from_slice(&Document::from_gzip(V2.1, V2.0).plain())
-            .map_err(Status::internal_error)?;
-        for (key, added) in [("paths", parts.paths), ("definitions", parts.schemas)] {
-            if let Some(Value::Object(existing)) = document.get_mut(key) {
-                for (name, value) in added {
-                    existing.entry(name).or_insert(value);
-                }
-            }
-        }
-        let document = to_document(&document);
+        let built_in = Document::from_gzip(V2.1, V2.0).plain();
+        let merged =
+            with_members(&built_in, parts.paths, parts.schemas).map_err(Status::internal_error)?;
+        drop(built_in);
+        let document = Arc::new(Document::compressed(&merged));
+        drop(merged);
         let mut cache = self.cache();
         cache.v2 = Some((published.hash.clone(), Arc::clone(&document)));
         cache.fit("");
@@ -456,6 +503,47 @@ mod tests {
                 .unwrap()
                 .contains("#/components/schemas/")
         );
+    }
+
+    fn members(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(members) => members,
+            _ => panic!("not an object"),
+        }
+    }
+
+    #[test]
+    fn members_are_added_to_the_text_of_a_document() {
+        let base = br#"{"swagger":"2.0","paths":{"/a":{"get":{}}},"definitions":{}, "info":{"title":"}"}}"#;
+        let paths = members(json!({"/a": {"put": {}}, "/b": {"get": {"x": [1, "}"]}}}));
+        let definitions = members(json!({"T": {"type": "object"}}));
+        let merged = with_members(base, paths, definitions).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&merged).unwrap(),
+            json!({
+                "swagger": "2.0",
+                "paths": {"/a": {"get": {}}, "/b": {"get": {"x": [1, "}"]}}},
+                "definitions": {"T": {"type": "object"}},
+                "info": {"title": "}"},
+            })
+        );
+        assert!(with_members(b"[1]", Map::new(), Map::new()).is_err());
+    }
+
+    #[test]
+    fn the_built_in_document_keeps_everything_when_members_are_added() {
+        let built_in = Document::from_gzip(V2.1, V2.0).plain();
+        let paths = members(json!({"/apis/example.com/v1/widgets": {"get": {}}}));
+        let definitions = members(json!({"com.example.v1.Widget": {"type": "object"}}));
+        let merged = with_members(&built_in, paths.clone(), definitions.clone()).unwrap();
+        // Within a few bytes of what was added: nothing is rewritten.
+        assert!(merged.len() < built_in.len() + 200);
+
+        let mut expected: Value = serde_json::from_slice(&built_in).unwrap();
+        for (key, added) in [("paths", paths), ("definitions", definitions)] {
+            expected[key].as_object_mut().unwrap().extend(added);
+        }
+        assert_eq!(serde_json::from_slice::<Value>(&merged).unwrap(), expected);
     }
 
     #[test]

@@ -90,6 +90,10 @@ pub(crate) enum VolumeError {
     Claim(String),
     #[error("mounting needs privileges this agent does not have")]
     MountUnprivileged,
+    #[error("error SubPath `{0}` must not be an absolute path")]
+    SubPathAbsolute(String),
+    #[error("unable to provision SubPath `{0}`: must not contain '..'")]
+    SubPathBacksteps(String),
     #[error(
         "volume {volume:?} is a block device and cannot be mounted into container {container:?}"
     )]
@@ -820,6 +824,12 @@ impl VolumeManager {
                 }),
                 _ => String::new(),
             };
+            if sub_path.starts_with('/') {
+                return Err(VolumeError::SubPathAbsolute(sub_path));
+            }
+            if sub_path.split('/').any(|part| part == "..") {
+                return Err(VolumeError::SubPathBacksteps(sub_path));
+            }
             if let Some(image) = images.get(&mount.name) {
                 mounts.push(v1::Mount {
                     container_path: mount.mount_path.clone(),

@@ -885,3 +885,34 @@ fn memory_volumes_are_sized_by_the_smallest_limit() {
     assert_eq!(memory_volume_size(4 * gi, Some(8 * gi), Some(0)), 4 * gi);
     assert_eq!(memory_volume_size(4 * gi, None, Some(8 * gi)), 4 * gi);
 }
+
+#[tokio::test]
+async fn sub_paths_stay_inside_their_volume() {
+    let node = Node::new();
+    let pod = node.pod(json!([{"name": "scratch", "emptyDir": {}}])).await;
+    let volumes = node.volumes.set_up(&pod).await.unwrap();
+    let mounts = |container: Value, env: &[(String, String)]| {
+        let container: Container = serde_json::from_value(container).unwrap();
+        node.volumes
+            .container_mounts(&pod, &container, env, &volumes, &BTreeMap::new())
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    // A variable without a value leaves an absolute path behind.
+    let expression = json!({"name": "a", "volumeMounts": [
+        {"name": "scratch", "mountPath": "/x", "subPathExpr": "$(ANNOTATION)/$(POD_NAME)"}]});
+    let env = [
+        ("ANNOTATION".to_owned(), String::new()),
+        ("POD_NAME".to_owned(), "foo".to_owned()),
+    ];
+    assert_eq!(
+        mounts(expression, &env).unwrap_err(),
+        "error SubPath `/foo` must not be an absolute path"
+    );
+    let backstep = json!({"name": "a", "volumeMounts": [
+        {"name": "scratch", "mountPath": "/x", "subPath": "a/../../b"}]});
+    assert_eq!(
+        mounts(backstep, &[]).unwrap_err(),
+        "unable to provision SubPath `a/../../b`: must not contain '..'"
+    );
+}

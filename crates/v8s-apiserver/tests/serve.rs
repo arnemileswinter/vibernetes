@@ -20,7 +20,8 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use v8s_apiserver::pki::{Identity, LeafSpec, Pki, Usage};
 use v8s_apiserver::serve::{
-    Body, BodyError, ConnectionInfo, Handler, Limits, full, on_upgrade, read_body, serve,
+    Answered, Body, BodyError, ConnectionInfo, Handler, Limits, full, on_upgrade, read_body,
+    serve,
 };
 use v8s_apiserver::tls::Tls;
 use v8s_crypto::alg::KeyType;
@@ -29,9 +30,16 @@ use v8s_crypto::alg::KeyType;
 struct Echo {
     requests: AtomicUsize,
     release: Notify,
+    /// Writes that went on after their client was answered, and those that ended.
+    outlived: AtomicUsize,
+    finished: AtomicUsize,
 }
 
 impl Handler for Echo {
+    fn deadline(&self, request: &Request<Incoming>) -> Option<Duration> {
+        (request.uri().path() == "/write").then_some(Duration::from_millis(100))
+    }
+
     async fn handle(
         &self,
         mut request: Request<Incoming>,
@@ -61,6 +69,19 @@ impl Handler for Echo {
             "/slow" => {
                 self.release.notified().await;
                 Response::new(full("done"))
+            }
+            // A write whose store does not answer until it is released.
+            "/write" => {
+                let answered = request.extensions().get::<Answered>().cloned().unwrap();
+                tokio::select! {
+                    () = self.release.notified() => {}
+                    () = answered.wait() => {
+                        self.outlived.fetch_add(1, Ordering::SeqCst);
+                        self.release.notified().await;
+                    }
+                }
+                self.finished.fetch_add(1, Ordering::SeqCst);
+                Response::new(full("written"))
             }
             "/upgrade" => {
                 let upgrade = on_upgrade(&mut request);
@@ -129,6 +150,8 @@ async fn start(limits: Limits) -> Server {
     let handler = Arc::new(Echo {
         requests: AtomicUsize::new(0),
         release: Notify::new(),
+        outlived: AtomicUsize::new(0),
+        finished: AtomicUsize::new(0),
     });
     let (tx, rx) = oneshot::channel();
     let task = tokio::spawn(serve(
@@ -311,6 +334,46 @@ async fn oversized_headers_and_bodies_are_refused() {
                    a\r\n0123456789\r\na\r\n0123456789\r\n0\r\n\r\n";
     let response = h1(&mut stream, chunked).await;
     assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
+}
+
+async fn reaches(counter: &AtomicUsize, value: usize) -> bool {
+    for _ in 0..200 {
+        if counter.load(Ordering::SeqCst) == value {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_write_that_outlasts_its_deadline_is_answered_and_goes_on() {
+    let server = start(Limits::default()).await;
+    let config = client_config(&server.pki, None, &["http/1.1"]);
+    let mut stream = connect(server.addr, config.clone()).await.unwrap();
+    let request = "POST /write HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+    let response = timeout(Duration::from_secs(10), h1(&mut stream, request))
+        .await
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 504 "), "{response}");
+    assert!(
+        response.contains("Timeout: request did not complete within the allotted timeout"),
+        "{response}"
+    );
+    // The write was not dropped: it knows its client is answered and waits on.
+    assert!(reaches(&server.handler.outlived, 1).await);
+    assert_eq!(server.handler.finished.load(Ordering::SeqCst), 0);
+    server.handler.release.notify_one();
+    assert!(reaches(&server.handler.finished, 1).await);
+
+    // A client that goes away leaves its write running too.
+    let mut stream = connect(server.addr, config).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    drop(stream);
+    assert!(reaches(&server.handler.outlived, 2).await);
+    server.handler.release.notify_one();
+    assert!(reaches(&server.handler.finished, 2).await);
 }
 
 #[tokio::test]

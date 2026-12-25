@@ -185,6 +185,10 @@ impl<H> Observed<H> {
 }
 
 impl<H: Handler> Handler for Observed<H> {
+    fn deadline(&self, request: &Request<Incoming>) -> Option<std::time::Duration> {
+        self.handler.deadline(request)
+    }
+
     #[expect(
         clippy::cast_precision_loss,
         reason = "seconds until a certificate expires"

@@ -21,7 +21,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
@@ -144,6 +144,30 @@ pub trait Handler: Send + Sync + 'static {
         request: Request<Incoming>,
         connection: Arc<ConnectionInfo>,
     ) -> impl Future<Output = Response<Body>> + Send;
+
+    /// How long the client of `request` waits for its answer, when the request is one
+    /// that must not be dropped half way: at that time the client is answered 504, the
+    /// handler is told so through the [`Answered`] among the request's extensions, and
+    /// it goes on to its end without a client. `None` for a request that is dropped
+    /// with its client or bounds itself.
+    fn deadline(&self, _request: &Request<Incoming>) -> Option<Duration> {
+        None
+    }
+}
+
+/// Tells a handler that its client has been answered in its place, or has gone.
+#[derive(Debug, Clone, Default)]
+pub struct Answered(Arc<Notify>);
+
+impl Answered {
+    /// Resolves once the client waits no longer.
+    pub async fn wait(&self) {
+        self.0.notified().await;
+    }
+
+    fn tell(&self) {
+        self.0.notify_one();
+    }
 }
 
 /// Bounds of the listener. Everything a peer can make the server hold
@@ -480,38 +504,64 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+struct TellOnDrop(Answered);
+
+impl Drop for TellOnDrop {
+    fn drop(&mut self) {
+        self.0.tell();
+    }
+}
+
 /// Runs the handler in a task of its own, so that a panic in it costs this request a
 /// 500 and nothing else: the connection, the listener and the process go on.
 async fn contained<H: Handler>(
     handler: Arc<H>,
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
     info: Arc<ConnectionInfo>,
 ) -> Response<Body> {
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let read = method == http::Method::GET || method == http::Method::HEAD;
+    let deadline = handler.deadline(&request);
+    // Told when this future ends, by its answer or with a client that went away: a
+    // handler that goes on from there does so on its own account.
+    let answered = Answered::default();
+    request.extensions_mut().insert(answered.clone());
+    let _answered = TellOnDrop(answered);
     let mut task = AbortOnDrop {
         task: tokio::spawn(async move { handler.handle(request, info).await }),
         read,
     };
-    match (&mut task.task).await {
+    let joined = match deadline {
+        None => (&mut task.task).await,
+        Some(deadline) => match timeout(deadline, &mut task.task).await {
+            Ok(joined) => joined,
+            Err(_) => return failure(http::StatusCode::GATEWAY_TIMEOUT, TIMED_OUT),
+        },
+    };
+    match joined {
         Ok(response) => response,
         Err(error) => {
             if error.is_panic() {
                 crate::metrics::panicked("request");
                 tracing::error!(%method, %path, %error, "request handler panicked");
             }
-            let mut response = Response::new(full(
-                r#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"Internal error occurred: the request handler failed","reason":"InternalError","code":500}"#,
-            ));
-            *response.status_mut() = http::StatusCode::INTERNAL_SERVER_ERROR;
-            response.headers_mut().insert(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("application/json"),
-            );
-            response
+            failure(http::StatusCode::INTERNAL_SERVER_ERROR, HANDLER_FAILED)
         }
     }
+}
+
+const HANDLER_FAILED: &str = r#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"Internal error occurred: the request handler failed","reason":"InternalError","code":500}"#;
+const TIMED_OUT: &str = r#"{"kind":"Status","apiVersion":"v1","metadata":{},"status":"Failure","message":"Timeout: request did not complete within the allotted timeout","reason":"Timeout","details":{},"code":504}"#;
+
+fn failure(code: http::StatusCode, status: &'static str) -> Response<Body> {
+    let mut response = Response::new(full(status));
+    *response.status_mut() = code;
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    response
 }
 
 impl<H: Handler> Connection<H> {

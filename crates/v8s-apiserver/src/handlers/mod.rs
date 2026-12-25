@@ -49,7 +49,8 @@ use crate::registry::{
 use crate::request_info::RequestInfo;
 use crate::resource_metrics::ResourceMetrics;
 use crate::serve::{
-    Body, BodyError, BoxError, ConnectionInfo, Handler, MAX_REQUEST_BODY, full, read_body,
+    Answered, Body, BodyError, BoxError, ConnectionInfo, Handler, MAX_REQUEST_BODY, full,
+    read_body,
 };
 use crate::streaming::Streaming;
 use crate::version;
@@ -686,6 +687,17 @@ impl Api {
 }
 
 impl Handler for Api {
+    fn deadline(&self, request: &Request<Incoming>) -> Option<Duration> {
+        let method = request.method();
+        if method == Method::GET || method == Method::HEAD {
+            return None;
+        }
+        let uri = request.uri();
+        let info = RequestInfo::resolve(method, uri.path(), uri.query()).ok()?;
+        let detached = !limits::is_long_running(&info) && self.remote(uri.path()).is_none();
+        detached.then(|| self.limits.request_timeout())
+    }
+
     async fn handle(
         &self,
         request: Request<Incoming>,
@@ -725,9 +737,16 @@ impl Handler for Api {
         // The record names who came; who they acted as goes beside it.
         let impersonator = (user != authenticated).then_some(authenticated);
         // Only who is authenticated counts as in flight: nobody else can fill the bounds.
-        let _in_flight = match self.limits.admit(&info, &user.groups) {
-            Ok(in_flight) => in_flight,
+        let mut in_flight = match self.limits.admit(&info, &user.groups) {
+            Ok(in_flight) => Some(in_flight),
             Err(status) => return error(&status),
+        };
+        let actor = match &impersonator {
+            Some(authenticated) => Actor {
+                user: authenticated,
+                impersonated: Some(&user),
+            },
+            None => Actor::only(&user),
         };
 
         let attributes = Attributes::new(&user, &info);
@@ -782,34 +801,61 @@ impl Handler for Api {
                 if is_read(&parts) {
                     tokio::time::timeout(self.limits.request_timeout(), work)
                         .await
-                        .unwrap_or_else(|_| {
-                            Err(Status::timeout(
-                                "request did not complete within the allotted timeout",
-                                0,
-                            ))
-                        })
+                        .unwrap_or_else(|_| Err(Status::timeout(TIMED_OUT, 0)))
                 } else {
                     // A write is several steps (admission with side effects, allocations,
                     // the commit, what follows it): dropping it between two of them would
-                    // leave them half done. It runs to its end; reading the body and each
-                    // admission webhook have their own deadline, the commit waits for the
-                    // store.
-                    work.await
+                    // leave them half done. It runs to its end, also when its client has
+                    // been answered that it took too long or has gone; from then on it
+                    // no longer counts as in flight.
+                    let answered = parts.extensions.get::<Answered>().cloned();
+                    let mut work = std::pin::pin!(work);
+                    tokio::select! {
+                        result = &mut work => result,
+                        () = client_answered(answered.as_ref()) => {
+                            drop(in_flight.take());
+                            let late = StatusCode::GATEWAY_TIMEOUT;
+                            self.record(&parts, &info, actor, &connection, received, late);
+                            let (method, path) = (&parts.method, parts.uri.path());
+                            let pending = tokio::time::timeout(PENDING_WRITE, &mut work);
+                            let outcome = match pending.await {
+                                Ok(outcome) => outcome,
+                                Err(_) => {
+                                    // What was proposed cannot be taken back: only the store
+                                    // can say whether it came to be.
+                                    tracing::warn!(%method, path, "a write is still pending long after its client stopped waiting");
+                                    work.await
+                                }
+                            };
+                            let code = match &outcome {
+                                Ok(response) => response.status().as_u16(),
+                                Err(status) => status.code,
+                            };
+                            tracing::warn!(%method, path, code, "a write ended after its client stopped waiting");
+                            return error(&Status::timeout(TIMED_OUT, 0));
+                        }
+                    }
                 }
             };
             (parts, result)
         };
         let response = result.unwrap_or_else(|status| error(&status));
-        let actor = match &impersonator {
-            Some(authenticated) => Actor {
-                user: authenticated,
-                impersonated: Some(&user),
-            },
-            None => Actor::only(&user),
-        };
         let code = response.status();
         self.record(&parts, &info, actor, &connection, received, code);
         response
+    }
+}
+
+const TIMED_OUT: &str = "request did not complete within the allotted timeout";
+/// How long a write may go on without its client before that is said in the log.
+const PENDING_WRITE: Duration = Duration::from_secs(60);
+
+/// Resolves when the client waits no longer: it was answered in the handler's place or
+/// has gone.
+async fn client_answered(answered: Option<&Answered>) {
+    match answered {
+        Some(answered) => answered.wait().await,
+        None => std::future::pending().await,
     }
 }
 

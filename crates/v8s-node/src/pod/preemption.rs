@@ -188,7 +188,7 @@ mod tests {
             kernel_release: "6.12.1-generic",
         };
         let critical = pod("critical", 2_000_000_000, cpu("1"));
-        let waiting = pod("waiting", 2_000_000_000, cpu("1500m"));
+        let waiting = pod("waiting", 2_000_000_000, cpu("800m"));
         let lesser = pod("lesser", 0, cpu("400m"));
         // Next to what is reserved the pod fits only without the lesser pod.
         assert_eq!(victims(&critical, &[&lesser], &[&waiting], &facts), Some(vec![0]));

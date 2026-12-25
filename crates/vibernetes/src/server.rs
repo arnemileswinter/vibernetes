@@ -46,7 +46,9 @@ use vibernetes::member::{self, Member};
 use vibernetes::panics::critical;
 
 use crate::flags::{self, FlagError};
-use crate::{address, admission, cluster_dns, controllers, node, renewal, token};
+use crate::{
+    address, admission, cluster_dns, controllers, logging, node, renewal, token,
+};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -79,7 +81,9 @@ usage: vibernetes server [flags]
   --cluster-init                    start a control plane that further servers can join
   --join=<ip:port>                  join the control plane a server at this address is in
   --join-token-file=<file>          the join token, <data-dir>/join-token of a member
-  --cluster-port=<port>             port for the other servers (default 6444)";
+  --cluster-port=<port>             port for the other servers (default 6444)
+  --log-level=<level>               error, warn, info, debug or trace (default: $V8S_LOG,
+                                    else info)";
 
 /// From when on an authority's end is announced at every start and renewal.
 const AUTHORITY_WARNING: Duration = Duration::from_secs(180 * 86400);
@@ -101,6 +105,7 @@ struct Options {
     service_cidr: Option<Cidr>,
     cluster_cidr: Option<Cidr>,
     cluster_domain: String,
+    log_level: Option<String>,
     cluster_dns: Option<IpAddr>,
     coredns_image: String,
     disable_coredns: bool,
@@ -128,6 +133,7 @@ impl Options {
             service_cidr: None,
             cluster_cidr: None,
             cluster_domain: "cluster.local".to_owned(),
+            log_level: None,
             cluster_dns: None,
             coredns_image: cluster_dns::DEFAULT_IMAGE.to_owned(),
             disable_coredns: false,
@@ -153,6 +159,7 @@ impl Options {
                 "service-cluster-ip-range" => options.service_cidr = Some(flag.parse()?),
                 "cluster-cidr" => options.cluster_cidr = Some(flag.parse()?),
                 "cluster-domain" => options.cluster_domain = flag.value()?,
+                "log-level" => options.log_level = Some(flag.value()?),
                 "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
                 "coredns-image" => options.coredns_image = flag.value()?,
                 "disable-coredns" => options.disable_coredns = flag.switch()?,
@@ -666,10 +673,7 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
         println!("{USAGE}");
         return Ok(());
     }
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .init();
+    logging::init(options.log_level.as_deref())?;
     vibernetes::panics::install();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -7,6 +7,7 @@ mod certificates;
 mod cluster_dns;
 mod controllers;
 mod flags;
+mod logging;
 mod members;
 mod node;
 mod renewal;

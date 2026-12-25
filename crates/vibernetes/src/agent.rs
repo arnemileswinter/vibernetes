@@ -12,7 +12,7 @@ use v8s_crypto::cert::{CaPin, TrustBundle};
 use v8s_node::network::Cidr;
 
 use crate::flags::{self, FlagError};
-use crate::{Error, address, cluster_dns, node};
+use crate::{Error, address, cluster_dns, logging, node};
 
 const USAGE: &str = "\
 usage: vibernetes agent [flags]
@@ -38,6 +38,8 @@ usage: vibernetes agent [flags]
   --cluster-domain=<domain>  DNS domain of the cluster, with --cluster-dns (default
                              cluster.local)
   --kubeconfig=<file>        use this identity and do not join
+  --log-level=<level>        error, warn, info, debug or trace (default: $V8S_LOG, else
+                             info)
 
 The server is always authenticated: joining needs --ca-cert-hash, --ca-file or a token
 file that carries the hash. A node that has joined needs none of them again.";
@@ -55,6 +57,7 @@ struct Options {
     cluster_cidrs: Vec<Cidr>,
     wireguard_port: Option<u16>,
     mtu: Option<u32>,
+    log_level: Option<String>,
     cluster_dns: Option<IpAddr>,
     cluster_domain: Option<String>,
     kubeconfig: Option<PathBuf>,
@@ -77,6 +80,7 @@ impl Options {
                 "cluster-cidr" => options.cluster_cidrs.push(flag.parse()?),
                 "wireguard-port" => options.wireguard_port = Some(flag.parse()?),
                 "mtu" => options.mtu = Some(flag.parse()?),
+                "log-level" => options.log_level = Some(flag.value()?),
                 "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
                 "cluster-domain" => options.cluster_domain = Some(flag.value()?),
                 "kubeconfig" => options.kubeconfig = Some(flag.value()?.into()),
@@ -219,10 +223,7 @@ pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {
         println!("{USAGE}");
         return Ok(());
     }
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .init();
+    logging::init(options.log_level.as_deref())?;
     vibernetes::panics::install();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

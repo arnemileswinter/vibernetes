@@ -439,7 +439,8 @@ impl State {
     fn update(&mut self, target: &ResourceRef, mut body: Value) -> Result<Object> {
         let status_only = match target.subresource.as_deref() {
             None => false,
-            Some("status") => true,
+            // `approval` of a certificate signing request writes status conditions.
+            Some("status" | "approval") => true,
             Some(_) => return Err(no_such_endpoint()),
         };
         let key = Key::of(target);

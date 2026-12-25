@@ -12,6 +12,8 @@ pub struct ListWatchOptions {
     pub label_selector: Option<String>,
     pub field_selector: Option<String>,
     pub page_size: u32,
+    /// Deliver `PartialObjectMetadata` instead of full objects.
+    pub metadata_only: bool,
 }
 
 impl Default for ListWatchOptions {
@@ -20,6 +22,7 @@ impl Default for ListWatchOptions {
             label_selector: None,
             field_selector: None,
             page_size: DEFAULT_PAGE_SIZE,
+            metadata_only: false,
         }
     }
 }
@@ -50,7 +53,11 @@ async fn list(
     };
     let mut items = Vec::new();
     loop {
-        let page = client.list(scope, &page_options).await?;
+        let page = if options.metadata_only {
+            client.list_metadata(scope, &page_options).await?
+        } else {
+            client.list(scope, &page_options).await?
+        };
         items.extend(page.items);
         match page.continue_token {
             Some(token) if !token.is_empty() => page_options.continue_token = Some(token),
@@ -126,7 +133,12 @@ impl ListWatch {
                         resource_version: Some(resource_version.clone()),
                         allow_bookmarks: true,
                     };
-                    match self.client.watch(&self.scope, &options).await {
+                    let watch = if self.options.metadata_only {
+                        self.client.watch_metadata(&self.scope, &options)
+                    } else {
+                        self.client.watch(&self.scope, &options)
+                    };
+                    match watch.await {
                         Ok(events) => stream.insert(events),
                         Err(status) if status.requires_relist() => {
                             self.phase = Phase::List;

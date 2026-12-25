@@ -10,6 +10,7 @@
 //! decodes on demand.
 
 pub mod cache;
+pub mod conformance;
 pub mod fake;
 mod listwatch;
 pub mod queue;
@@ -18,6 +19,7 @@ mod typed;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use futures_core::Stream;
@@ -63,6 +65,32 @@ impl Object {
     /// When the object does not have the shape of `T`.
     pub fn decode<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
         serde_json::from_slice(&self.bytes)
+    }
+
+    /// The object as `PartialObjectMetadata`: its metadata without spec and status.
+    ///
+    /// # Errors
+    /// When the bytes are not a JSON object.
+    pub fn metadata_only(&self) -> Result<Self, MetaError> {
+        Self::from_bytes(crate::meta::partial_object_metadata(&self.bytes)?)
+    }
+}
+
+struct MetadataOnly(WatchStream);
+
+impl Stream for MetadataOnly {
+    type Item = Result<WatchEvent>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let reduce = |object: Object| object.metadata_only().map_err(Status::internal_error);
+        self.0.as_mut().poll_next(cx).map(|event| {
+            Some(match event? {
+                Ok(WatchEvent::Added(object)) => reduce(object).map(WatchEvent::Added),
+                Ok(WatchEvent::Modified(object)) => reduce(object).map(WatchEvent::Modified),
+                Ok(WatchEvent::Deleted(object)) => reduce(object).map(WatchEvent::Deleted),
+                other => other,
+            })
+        })
     }
 }
 
@@ -248,6 +276,35 @@ pub trait Client: Send + Sync {
         scope: &'a ResourceScope,
         options: &'a WatchOptions,
     ) -> BoxFuture<'a, Result<WatchStream>>;
+
+    /// [`Client::list`] for consumers that need only metadata: every item is the
+    /// `PartialObjectMetadata` of its object. An implementation that can ask the server for
+    /// this form overrides it so that the full objects are never transferred.
+    fn list_metadata<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a ListOptions,
+    ) -> BoxFuture<'a, Result<ObjectList>> {
+        Box::pin(async move {
+            let mut list = self.list(scope, options).await?;
+            for item in &mut list.items {
+                *item = item.metadata_only().map_err(Status::internal_error)?;
+            }
+            Ok(list)
+        })
+    }
+
+    /// [`Client::watch`] delivering `PartialObjectMetadata`, as [`Client::list_metadata`].
+    fn watch_metadata<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a WatchOptions,
+    ) -> BoxFuture<'a, Result<WatchStream>> {
+        Box::pin(async move {
+            let events = self.watch(scope, options).await?;
+            Ok(Box::pin(MetadataOnly(events)) as WatchStream)
+        })
+    }
 
     /// Creates the object in `body`, whose name or `generateName` is in its metadata.
     fn create<'a>(

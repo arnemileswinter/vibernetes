@@ -1489,3 +1489,54 @@ async fn store_replace_reports_only_differences() {
     by_uid.apply(a2.clone());
     assert_eq!(by_uid.get(&*a2.meta.uid).unwrap(), a2);
 }
+
+#[tokio::test]
+async fn metadata_only_list_and_watch_deliver_partial_object_metadata() {
+    let client = Arc::new(FakeClient::new());
+    create(
+        &client,
+        &pods("default"),
+        json!({"metadata": {"name": "a"}, "spec": {"nodeName": "n"}}),
+    )
+    .await;
+    let mut source = list_watch(
+        &client,
+        ListWatchOptions {
+            metadata_only: true,
+            ..ListWatchOptions::default()
+        },
+    );
+    let ListWatchEvent::Replace(items) = source.next().await.unwrap() else {
+        panic!("expected the state first");
+    };
+    assert_eq!(&*items[0].meta.kind, "PartialObjectMetadata");
+    assert_eq!(&*items[0].meta.name, "a");
+    let value: serde_json::Value = items[0].decode().unwrap();
+    assert!(value.get("spec").is_none());
+
+    create(
+        &client,
+        &pods("default"),
+        json!({"metadata": {"name": "b"}, "spec": {"nodeName": "n"}}),
+    )
+    .await;
+    let ListWatchEvent::Apply(object) = source.next().await.unwrap() else {
+        panic!("expected a change");
+    };
+    assert_eq!(&*object.meta.name, "b");
+    assert_eq!(&*object.meta.api_version, "meta.k8s.io/v1");
+    assert!(
+        object
+            .decode::<serde_json::Value>()
+            .unwrap()
+            .get("spec")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn the_fake_passes_the_shared_client_checks() {
+    super::conformance::check(&FakeClient::new(), "default", "run1")
+        .await
+        .unwrap();
+}

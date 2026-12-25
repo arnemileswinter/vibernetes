@@ -124,9 +124,6 @@ pub(super) async fn bind(
         }
         let added = map(metadata(&binding), "annotations");
         merge(&mut pod, "annotations", added);
-        if let Some(metadata) = existing_mut(&mut pod, "metadata") {
-            podspec::drop_init_container_annotations(metadata);
-        }
         merge(&mut pod, "labels", map(metadata(&binding), "labels"));
         update_condition(&mut pod, json!({"type": SCHEDULED, "status": "True"}), now);
         if !added.is_empty() {

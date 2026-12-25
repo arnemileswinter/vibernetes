@@ -13,14 +13,6 @@ const STATUS_LISTS: [&str; 3] = [
     "ephemeralContainerStatuses",
 ];
 
-/// What pods said of their init containers before the spec had a field for them.
-const INIT_CONTAINER_ANNOTATIONS: [&str; 4] = [
-    "pod.beta.kubernetes.io/init-containers",
-    "pod.alpha.kubernetes.io/init-containers",
-    "pod.beta.kubernetes.io/init-container-statuses",
-    "pod.alpha.kubernetes.io/init-container-statuses",
-];
-
 fn any_in(holder: Option<&Value>, lists: &[&str], uses: impl Fn(&Value) -> bool) -> bool {
     holder.is_some_and(|holder| lists.iter().any(|key| list(holder, key).iter().any(&uses)))
 }
@@ -33,20 +25,8 @@ fn each_in(holder: &mut Value, lists: &[&str], mut change: impl FnMut(&mut Value
     }
 }
 
-/// Removes the annotations that no gate brings back.
-pub(crate) fn drop_init_container_annotations(metadata: &mut Value) {
-    if let Some(annotations) = existing_mut(metadata, "annotations") {
-        for key in INIT_CONTAINER_ANNOTATIONS {
-            remove(annotations, key);
-        }
-    }
-}
-
-/// Drops from the metadata and spec of a pod or of a pod template.
+/// Drops from the spec of a pod or of a pod template.
 pub(crate) fn drop_disabled_fields(pod: &mut Value, old: Option<&Value>) {
-    if let Some(metadata) = existing_mut(pod, "metadata") {
-        drop_init_container_annotations(metadata);
-    }
     if let Some(spec) = existing_mut(pod, "spec") {
         drop_from_spec(spec, old.and_then(|old| field(old, "spec")));
     }
@@ -296,18 +276,6 @@ mod tests {
     }
 
     #[test]
-    fn annotations_of_init_containers_always_go() {
-        let mut annotations = json!({"kept": "yes"});
-        for key in INIT_CONTAINER_ANNOTATIONS {
-            annotations[key] = "[]".into();
-        }
-        let pod = json!({"metadata": {"annotations": annotations}});
-        let want = json!({"metadata": {"annotations": {"kept": "yes"}}});
-        assert_eq!(dropped(&pod, None), want);
-        assert_eq!(dropped(&pod, Some(&pod)), want);
-    }
-
-    #[test]
     fn the_digest_of_an_image_volume() {
         for key in STATUS_LISTS {
             let status = |mount: Value| {
@@ -376,10 +344,7 @@ mod tests {
         let labels = json!({"app": "x"});
         let template = |restart: &str| {
             json!({
-                "metadata": {
-                    "labels": labels,
-                    "annotations": {"pod.beta.kubernetes.io/init-containers": "[]"},
-                },
+                "metadata": {"labels": labels},
                 "spec": {"containers": [container], "restartPolicy": restart},
             })
         };
@@ -460,9 +425,6 @@ mod tests {
                 pod.pointer("/spec/containers/0/hostCgroupNamespace")
                     .is_none()
                     && pod.pointer("/spec/containers/0/name").is_some()
-                    && pod
-                        .pointer("/metadata/annotations/pod.beta.kubernetes.io~1init-containers")
-                        .is_none()
             };
             assert!(gone(&stored), "{resource}: {stored}");
             let pod = stored.pointer_mut(at).unwrap();

@@ -1093,12 +1093,14 @@ async fn run(mut options: Options) -> Result<(), Error> {
     cluster_dns::deploy(&addons, &dns, image).await?;
     cluster_cidr::publish(&addons, &cluster_cidrs).await?;
     set_expression_check(v8s_apiserver::admission::check_expression);
-    registry.set_admission(Arc::new(admission::chain(
+    let chain = admission::chain(
         &registry,
         options.admission_control_config_file.as_deref(),
         options.admission_plugins(),
         options.default_tolerations,
-    )?));
+    )
+    .map_err(exit::unusable)?;
+    registry.set_admission(Arc::new(chain));
 
     let listen = SocketAddr::new(options.bind_address, options.secure_port);
     let listener = v8s_proxy::listen(listen)

@@ -47,15 +47,21 @@ impl Clock for FakeClock {
     }
 }
 
-/// The fake API with a switch that makes creates of one resource fail.
+/// The fake API with a switch that makes creates of one resource fail, and with `scale`
+/// subresources a test puts there.
 struct Faulty {
     inner: Arc<FakeClient>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
+    scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
 }
 
 impl Client for Faulty {
     fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
-        self.inner.get(target)
+        let scales = self.scales.lock().unwrap();
+        match scales.iter().find(|(served, _)| served == target) {
+            Some((_, scale)) => Box::pin(std::future::ready(Ok(scale.clone()))),
+            None => self.inner.get(target),
+        }
     }
 
     fn list<'a>(
@@ -136,6 +142,7 @@ pub(crate) struct Harness {
     /// The API without the fault switch.
     pub(crate) client: Arc<FakeClient>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
+    scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
     pub(crate) ctx: Arc<Context>,
     shutdown: watch::Sender<bool>,
     tasks: JoinSet<()>,
@@ -154,9 +161,11 @@ impl Harness {
     pub(crate) fn new() -> Self {
         let client = Arc::new(FakeClient::new());
         let failing_creates = Arc::new(Mutex::new(None));
+        let scales = Arc::new(Mutex::new(Vec::new()));
         let faulty = Arc::new(Faulty {
             inner: client.clone(),
             failing_creates: failing_creates.clone(),
+            scales: scales.clone(),
         });
         let ctx = Arc::new(Context::new(faulty, Arc::new(FakeClock::new())));
         let (shutdown, stop) = watch::channel(false);
@@ -166,6 +175,7 @@ impl Harness {
         let harness = Self {
             client,
             failing_creates,
+            scales,
             ctx,
             shutdown,
             tasks,
@@ -186,6 +196,21 @@ impl Harness {
     /// Makes the controllers' creates of `gvr` fail with `status`, or work again.
     pub(crate) fn fail_creates(&self, failure: Option<(&GroupVersionResource, Status)>) {
         *self.failing_creates.lock().unwrap() = failure.map(|(gvr, status)| (gvr.clone(), status));
+    }
+
+    /// Serves a `scale` subresource for `owner`, as a resource outside the fake API would.
+    pub(crate) fn serve_scale(&self, owner: ResourceRef, uid: &str, replicas: i32) {
+        let scale = json!({
+            "apiVersion": "autoscaling/v1",
+            "kind": "Scale",
+            "metadata": {"name": &*owner.name, "namespace": owner.namespace.as_deref(), "uid": uid},
+            "spec": {"replicas": replicas},
+        });
+        let scale = Object::from_bytes(Bytes::from(scale.to_string())).unwrap();
+        self.scales
+            .lock()
+            .unwrap()
+            .push((owner.subresource("scale"), scale));
     }
 
     pub(crate) fn now(&self) -> Timestamp {

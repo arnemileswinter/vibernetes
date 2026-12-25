@@ -788,7 +788,7 @@ impl Api {
                 options::pin_name(&mut options, &info.name)?;
                 let timeout = watch_timeout(query.timeout_seconds()?);
                 registry.freshen_for(&options).await?;
-                let mut watch = registry.watch(&scope, &options)?;
+                let mut watch = registry.watch(&scope, &options).await?;
                 let mut encodings = self.encodings.clone();
                 if network_view(options.field_selector.as_deref()) {
                     watch.view_through(pod_network_view::of);

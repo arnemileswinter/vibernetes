@@ -902,6 +902,7 @@ mod registry {
         });
         let mut watch = registry
             .watch(&scope("v1"), &ListOptions::default())
+            .await
             .unwrap();
         let created = registry
             .create(&user, &scope("v2"), body.to_string().as_bytes(), &options)

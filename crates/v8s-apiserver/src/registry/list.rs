@@ -13,7 +13,7 @@ use v8s_api::selector::{FieldSelector, Selector, ShardSelector};
 use v8s_api::status::field::{Error, ErrorList, Path};
 use v8s_api::status::{CAUSE_RESOURCE_VERSION_TOO_LARGE, Status, StatusCause};
 use v8s_api::value::Value;
-use v8s_store::{Range, RangeError};
+use v8s_store::{Range, RangeError, Store};
 
 use super::alias::Aliased;
 use super::resource::ResourceInfo;
@@ -23,9 +23,7 @@ use super::{Registry, convert, parse_resource_version};
 
 const NOT_OLDER_THAN: &str = "NotOlderThan";
 const EXACT: &str = "Exact";
-/// Keys read per store call while a selector filters a page.
-const FILTER_BATCH: usize = 512;
-/// Objects a [`Cursor`] reads at a time.
+/// Objects read at a time, or keys while a selector filters.
 const PAGE: usize = 512;
 
 const INCONSISTENT_CONTINUE: &str = "The provided continue parameter is too old to display a \
@@ -612,14 +610,18 @@ impl Registry {
         scope: &ResourceScope,
         options: &ListOptions,
     ) -> Result<List, Status> {
-        if self.aliased(&scope.gvr).is_some() {
-            return self.list(scope, options);
+        if let Some(alias) = self.aliased(&scope.gvr) {
+            let list = Box::pin(self.list_served(&alias.scope(scope), options)).await?;
+            return Ok(alias.list(list));
         }
         let info = self.resource(&scope.gvr)?;
         validate(options, false)?;
         let mut selection = Selection::parse(&info, options)?;
         selection.defer_converted_fields();
-        let mut list = self.select(&info, scope.namespace.as_deref(), &selection, options)?;
+        let namespace = scope.namespace.as_deref();
+        let mut list = self
+            .select_in_turns(&info, namespace, &selection, options)
+            .await?;
         convert::view_all(&*info.strategy, &mut list.items);
         list.items = self
             .served_form(&info, std::mem::take(&mut list.items))
@@ -723,90 +725,138 @@ impl Registry {
         Ok((None, exact.then_some(requested)))
     }
 
-    pub(super) fn select(
+    /// What `selection` finds, read at once.
+    fn select(
         &self,
         info: &ResourceInfo,
         namespace: Option<&str>,
         selection: &Selection,
         options: &ListOptions,
     ) -> Result<List, Status> {
+        let mut reading = self.reading(info, namespace, selection, options)?;
+        while !reading.go_on(self.store(), usize::MAX)? {}
+        Ok(reading.list)
+    }
+
+    /// What `selection` finds, read a batch at a time with others served in between.
+    pub(super) async fn select_in_turns(
+        &self,
+        info: &ResourceInfo,
+        namespace: Option<&str>,
+        selection: &Selection,
+        options: &ListOptions,
+    ) -> Result<List, Status> {
+        let mut reading = self.reading(info, namespace, selection, options)?;
+        while !reading.go_on(self.store(), PAGE)? {
+            tokio::task::yield_now().await;
+        }
+        Ok(reading.list)
+    }
+
+    fn reading<'s>(
+        &self,
+        info: &'s ResourceInfo,
+        namespace: Option<&str>,
+        selection: &'s Selection,
+        options: &ListOptions,
+    ) -> Result<Reading<'s>, Status> {
         let namespace = namespace.filter(|_| info.namespaced);
         let prefix = info.prefix(namespace);
         let limit = usize::try_from(options.limit.unwrap_or(0)).unwrap_or(0);
-        let current = self.store().revision();
-        let continued = continues(options).is_some();
-        let (mut after, mut pinned) = self.start(info, &prefix, options, limit)?;
-
+        let revision = self.store().revision();
+        let (after, pinned) = self.start(info, &prefix, options, limit)?;
         // A pinned name is one lookup, whatever the size of the collection.
-        if let Some(name) = selection.name()
-            && after.is_none()
-            && pinned.is_none()
-            && (namespace.is_some() || !info.namespaced)
-        {
-            let key = info.key(namespace, name);
-            let found = self
-                .store()
-                .get(&key)
-                .filter(|value| selection.matches(&value.bytes));
-            return Ok(List {
-                revision: current,
-                items: found.iter().map(|v| v.bytes.clone()).collect(),
-                keys: found.iter().map(|_| key.clone()).collect(),
+        let single = selection
+            .name()
+            .filter(|_| after.is_none() && pinned.is_none())
+            .filter(|_| namespace.is_some() || !info.namespaced)
+            .map(|name| info.key(namespace, name));
+        Ok(Reading {
+            info,
+            selection,
+            prefix,
+            limit,
+            continued: continues(options).is_some(),
+            single,
+            after,
+            pinned,
+            list: List {
+                revision,
+                items: Vec::new(),
+                keys: Vec::new(),
                 continue_token: None,
                 remaining: None,
-            });
-        }
+            },
+        })
+    }
+}
 
-        let mut list = List {
-            revision: 0,
-            items: Vec::new(),
-            keys: Vec::new(),
-            continue_token: None,
-            remaining: None,
-        };
-        let filtered = !selection.is_everything();
-        loop {
-            let batch = match (limit, filtered) {
-                (0, _) => 0,
-                (_, false) => limit,
-                (_, true) => limit.saturating_sub(list.items.len()).max(FILTER_BATCH),
-            };
-            let range = Range {
-                prefix: &prefix,
-                after: after.as_deref(),
-                revision: pinned,
-                limit: batch,
-            };
-            let page = self
-                .store()
-                .range(range)
-                .map_err(|error| unreadable(&error, pinned, continued))?;
-            list.revision = page.revision;
-            pinned = Some(page.revision);
-            let mut more = page.remaining;
-            let count = page.items.len();
-            for (index, item) in page.items.into_iter().enumerate() {
-                after = Some(item.key.clone());
-                if selection.matches(&item.value.bytes) {
-                    list.items.push(item.value.bytes);
-                    list.keys.push(item.key);
-                    if limit > 0 && list.items.len() == limit {
-                        let rest = count.saturating_sub(index + 1);
-                        more = more.saturating_add(u64::try_from(rest).unwrap_or(u64::MAX));
-                        break;
-                    }
-                }
+/// A list as far as it has been read.
+struct Reading<'s> {
+    info: &'s ResourceInfo,
+    selection: &'s Selection,
+    prefix: Bytes,
+    limit: usize,
+    continued: bool,
+    /// The key of the only object asked for.
+    single: Option<Bytes>,
+    after: Option<Bytes>,
+    pinned: Option<u64>,
+    list: List,
+}
+
+impl Reading<'_> {
+    /// Reads on, at most `batch` objects. Whether the list is complete.
+    fn go_on(&mut self, store: &Store, batch: usize) -> Result<bool, Status> {
+        if let Some(key) = self.single.take() {
+            let found = store
+                .get(&key)
+                .filter(|value| self.selection.matches(&value.bytes));
+            if let Some(value) = found {
+                self.list.items.push(value.bytes);
+                self.list.keys.push(key);
             }
-            let full = limit > 0 && list.items.len() == limit;
-            if more == 0 || full {
-                if let (true, Some(last)) = (more > 0, &after) {
-                    let revision = i64::try_from(list.revision).unwrap_or(i64::MAX);
-                    let start = String::from_utf8_lossy(info.relative(last));
-                    list.continue_token = Some(encode_continue(revision, &start));
-                    list.remaining = (!filtered).then_some(more);
+            return Ok(true);
+        }
+        let filtered = !self.selection.is_everything();
+        let missing = match self.limit {
+            0 => usize::MAX,
+            limit => limit.saturating_sub(self.list.items.len()),
+        };
+        let batch = batch.min(if filtered { missing.max(PAGE) } else { missing });
+        let range = Range {
+            prefix: &self.prefix,
+            after: self.after.as_deref(),
+            revision: self.pinned,
+            // Of the store `0` asks for everything.
+            limit: if batch == usize::MAX { 0 } else { batch },
+        };
+        let page = store
+            .range(range)
+            .map_err(|error| unreadable(&error, self.pinned, self.continued))?;
+        self.list.revision = page.revision;
+        self.pinned = Some(page.revision);
+        let mut more = page.remaining;
+        let count = page.items.len();
+        for (index, item) in page.items.into_iter().enumerate() {
+            self.after = Some(item.key.clone());
+            if self.selection.matches(&item.value.bytes) {
+                self.list.items.push(item.value.bytes);
+                self.list.keys.push(item.key);
+                if self.list.items.len() == self.limit {
+                    let rest = count.saturating_sub(index + 1);
+                    more = more.saturating_add(u64::try_from(rest).unwrap_or(u64::MAX));
+                    break;
                 }
-                return Ok(list);
             }
         }
+        let full = self.limit > 0 && self.list.items.len() == self.limit;
+        if let (true, true, Some(last)) = (full, more > 0, &self.after) {
+            let revision = i64::try_from(self.list.revision).unwrap_or(i64::MAX);
+            let start = String::from_utf8_lossy(self.info.relative(last));
+            self.list.continue_token = Some(encode_continue(revision, &start));
+            self.list.remaining = (!filtered).then_some(more);
+        }
+        Ok(more == 0 || full)
     }
 }

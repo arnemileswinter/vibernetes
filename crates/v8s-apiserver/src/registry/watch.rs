@@ -228,9 +228,13 @@ impl Registry {
     /// # Errors
     /// The `Status` an HTTP client would receive before any event. A resource version
     /// that is too old is not such an error: it arrives as the stream's only event.
-    pub fn watch(&self, scope: &ResourceScope, options: &ListOptions) -> Result<Watch, Status> {
+    pub async fn watch(
+        &self,
+        scope: &ResourceScope,
+        options: &ListOptions,
+    ) -> Result<Watch, Status> {
         if let Some(alias) = self.aliased(&scope.gvr) {
-            let mut watch = self.watch(&alias.scope(scope), options)?;
+            let mut watch = Box::pin(self.watch(&alias.scope(scope), options)).await?;
             watch.alias = Some(alias);
             return Ok(watch);
         }
@@ -254,7 +258,10 @@ impl Registry {
             if let Some(requested) = version.filter(|requested| *requested > current) {
                 return Err(too_large(requested, current));
             }
-            let list = self.select(&info, namespace, &selection, &ListOptions::default())?;
+            let everything = ListOptions::default();
+            let list = self
+                .select_in_turns(&info, namespace, &selection, &everything)
+                .await?;
             initial = list.items;
             initial_end = options.allow_watch_bookmarks.then_some(list.revision);
             list.revision

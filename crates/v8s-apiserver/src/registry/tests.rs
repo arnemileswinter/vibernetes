@@ -1048,7 +1048,11 @@ async fn watch_replays_state_then_follows_changes_in_order() {
     let f = fixture().await;
     let a = f.configmap("a", json!({})).await;
     let scope = scope(&CONFIGMAPS);
-    let mut from_now = f.registry.watch(&scope, &ListOptions::default()).unwrap();
+    let mut from_now = f
+        .registry
+        .watch(&scope, &ListOptions::default())
+        .await
+        .unwrap();
     assert_eq!(next(&mut from_now).await, ("ADDED", "a".into()));
 
     let resume = ListOptions {
@@ -1060,7 +1064,7 @@ async fn watch_replays_state_then_follows_changes_in_order() {
         ),
         ..ListOptions::default()
     };
-    let mut resumed = f.registry.watch(&scope, &resume).unwrap();
+    let mut resumed = f.registry.watch(&scope, &resume).await.unwrap();
 
     f.configmap("b", json!({})).await;
     let at = target(&CONFIGMAPS, "b");
@@ -1097,7 +1101,7 @@ async fn watch_selector_turns_changes_into_transitions() {
         resource_version: Some(f.registry.revision().to_string()),
         ..ListOptions::default()
     };
-    let mut watch = f.registry.watch(&scope, &options).unwrap();
+    let mut watch = f.registry.watch(&scope, &options).await.unwrap();
     let at = target(&CONFIGMAPS, "a");
     let label = |value: &str, data: &str| json!({"metadata": {"name": "a", "labels": {"watch": value}}, "data": {"k": data}});
     f.configmap("a", json!({"watch": "no"})).await;
@@ -1138,7 +1142,7 @@ async fn watch_list_ends_initial_events_with_a_bookmark() {
         allow_watch_bookmarks: true,
         ..ListOptions::default()
     };
-    let mut watch = f.registry.watch(&scope, &options).unwrap();
+    let mut watch = f.registry.watch(&scope, &options).await.unwrap();
     assert_eq!(next(&mut watch).await, ("ADDED", "a".into()));
     let bookmark = watch.next().await.unwrap();
     let expected = WatchEvent::Bookmark {
@@ -1154,7 +1158,12 @@ async fn watch_list_ends_initial_events_with_a_bookmark() {
         ..options.clone()
     };
     assert_eq!(
-        f.registry.watch(&scope, &without_match).err().unwrap().code,
+        f.registry
+            .watch(&scope, &without_match)
+            .await
+            .err()
+            .unwrap()
+            .code,
         422
     );
     let match_alone = ListOptions {
@@ -1162,7 +1171,12 @@ async fn watch_list_ends_initial_events_with_a_bookmark() {
         ..options
     };
     assert_eq!(
-        f.registry.watch(&scope, &match_alone).err().unwrap().code,
+        f.registry
+            .watch(&scope, &match_alone)
+            .await
+            .err()
+            .unwrap()
+            .code,
         422
     );
 }
@@ -1180,14 +1194,19 @@ async fn a_watch_list_needs_no_revision_and_can_leave_out_what_exists() {
         ..ListOptions::default()
     };
     for version in [None, Some(""), Some("0"), Some("1")] {
-        let mut watch = f.registry.watch(&scope, &options(true, version)).unwrap();
+        let mut watch = f
+            .registry
+            .watch(&scope, &options(true, version))
+            .await
+            .unwrap();
         assert_eq!(next(&mut watch).await, ("ADDED", "a".into()), "{version:?}");
         assert_eq!(next(&mut watch).await.0, "BOOKMARK", "{version:?}");
     }
-    let mut from_now: Vec<_> = [None, Some("0")]
-        .into_iter()
-        .map(|version| f.registry.watch(&scope, &options(false, version)).unwrap())
-        .collect();
+    let mut from_now = Vec::new();
+    for version in [None, Some("0")] {
+        let options = options(false, version);
+        from_now.push(f.registry.watch(&scope, &options).await.unwrap());
+    }
     f.configmap("b", json!({})).await;
     for watch in &mut from_now {
         assert_eq!(next(watch).await, ("ADDED", "b".into()));
@@ -1195,6 +1214,7 @@ async fn a_watch_list_needs_no_revision_and_can_leave_out_what_exists() {
     let ahead = f
         .registry
         .watch(&scope, &options(true, Some("99999")))
+        .await
         .err()
         .unwrap();
     assert_eq!(ahead.code, 504);
@@ -1212,7 +1232,11 @@ async fn idle_watch_gets_bookmarks_when_asked() {
         resource_version: Some(f.registry.revision().to_string()),
         ..ListOptions::default()
     };
-    let mut watch = f.registry.watch(&scope(&CONFIGMAPS), &options).unwrap();
+    let mut watch = f
+        .registry
+        .watch(&scope(&CONFIGMAPS), &options)
+        .await
+        .unwrap();
     let event = watch.next().await.unwrap();
     let expected = WatchEvent::Bookmark {
         revision: f.registry.revision(),
@@ -1235,7 +1259,11 @@ async fn watch_from_a_forgotten_revision_reports_expiry_as_an_event() {
         resource_version: Some("1".into()),
         ..ListOptions::default()
     };
-    let mut watch = f.registry.watch(&scope(&CONFIGMAPS), &options).unwrap();
+    let mut watch = f
+        .registry
+        .watch(&scope(&CONFIGMAPS), &options)
+        .await
+        .unwrap();
     let Some(WatchEvent::Error(status)) = watch.next().await else {
         panic!("expected an error event");
     };
@@ -1250,6 +1278,7 @@ async fn watch_from_a_forgotten_revision_reports_expiry_as_an_event() {
     assert_eq!(
         f.registry
             .watch(&scope(&CONFIGMAPS), &future)
+            .await
             .err()
             .unwrap()
             .code,
@@ -1273,7 +1302,10 @@ fn share(index: usize) -> ListOptions {
 async fn shares_of_a_collection_are_listed_watched_and_deleted_apart() {
     let f = fixture().await;
     let scope = scope(&CONFIGMAPS);
-    let mut watches = [0, 1].map(|index| f.registry.watch(&scope, &share(index)).unwrap());
+    let mut watches = Vec::new();
+    for index in [0, 1] {
+        watches.push(f.registry.watch(&scope, &share(index)).await.unwrap());
+    }
     for index in 0..40 {
         f.configmap(&format!("cm-{index:02}"), json!({})).await;
     }
@@ -1307,7 +1339,10 @@ async fn shares_of_a_collection_are_listed_watched_and_deleted_apart() {
         ..ListOptions::default()
     };
     assert_eq!(f.registry.list(&scope, &broken).unwrap_err().code, 400);
-    assert_eq!(f.registry.watch(&scope, &broken).err().unwrap().code, 400);
+    assert_eq!(
+        f.registry.watch(&scope, &broken).await.err().unwrap().code,
+        400
+    );
 }
 
 #[tokio::test]
@@ -1719,6 +1754,7 @@ async fn events_of_both_groups_are_the_same_objects() {
     let mut watch = f
         .registry
         .watch(&scope(&grouped), &ListOptions::default())
+        .await
         .unwrap();
     let mut dated = grouped_event("e", "ctl");
     dated["deprecatedCount"] = 2.into();

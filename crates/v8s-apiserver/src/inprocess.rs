@@ -272,7 +272,7 @@ impl Client for InProcess {
                 allow_watch_bookmarks: options.allow_bookmarks,
                 ..registry::ListOptions::default()
             };
-            let mut watch = self.registry.watch(scope, &options)?;
+            let mut watch = self.registry.watch(scope, &options).await?;
             let (sender, receiver) = mpsc::channel(WATCH_BUFFER);
             tokio::spawn(async move {
                 loop {

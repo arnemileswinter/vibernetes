@@ -271,7 +271,7 @@ impl CustomResources {
                 ..ListOptions::default()
             };
             self.logged_pass().await;
-            let Ok(mut watch) = self.registry.watch(&scope, &options) else {
+            let Ok(mut watch) = self.registry.watch(&scope, &options).await else {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             };

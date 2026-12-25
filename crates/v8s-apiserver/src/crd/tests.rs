@@ -1708,7 +1708,7 @@ async fn versions_without_conversion_differ_in_api_version_and_schema() {
         resource_version: Some("0".to_owned()),
         ..ListOptions::default()
     };
-    let mut watch = f.registry.watch(&gears("v2"), &options).unwrap();
+    let mut watch = f.registry.watch(&gears("v2"), &options).await.unwrap();
     let WatchEvent::Added(first) = watch.next().await.unwrap() else {
         panic!("expected the object");
     };
@@ -1844,6 +1844,7 @@ async fn a_converter_translates_between_versions() {
                 ..ListOptions::default()
             },
         )
+        .await
         .unwrap();
     let WatchEvent::Added(first) = watch.next().await.unwrap() else {
         panic!("expected the object");
@@ -1960,7 +1961,7 @@ async fn fields_of_the_served_version_select_among_converted_objects() {
         resource_version: Some("0".to_owned()),
         ..options
     };
-    let mut watch = f.registry.watch(&gears("v2"), &watching).unwrap();
+    let mut watch = f.registry.watch(&gears("v2"), &watching).await.unwrap();
     for expected in ["a", "c"] {
         let WatchEvent::Added(object) = watch.next().await.unwrap() else {
             panic!("expected an object");

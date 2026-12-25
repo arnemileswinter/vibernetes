@@ -595,14 +595,15 @@ impl Aggregator {
         let mut tick = interval(TICK);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            let listed = self.list().and_then(|(stored, revision)| {
+            let listed = async {
+                let (stored, revision) = self.list()?;
                 let options = ListOptions {
                     resource_version: Some(revision.to_string()),
                     ..ListOptions::default()
                 };
-                Ok((stored, self.registry.watch(&scope, &options)?))
-            });
-            let (mut stored, mut watch) = match listed {
+                Ok::<_, Status>((stored, self.registry.watch(&scope, &options).await?))
+            };
+            let (mut stored, mut watch) = match listed.await {
                 Ok(listed) => listed,
                 Err(status) => {
                     tracing::warn!(error = status.message, "listing APIServices failed");

@@ -631,7 +631,9 @@ impl Raft {
                 let confirmed = matches!(progress.flow, Flow::Replicate);
                 let recent = self.now.saturating_sub(progress.last_ack) < self.cfg.election_min_ms;
                 let lag = self.log.bytes_after(progress.matched);
-                if !confirmed || !recent || lag > self.cfg.promote_lag_bytes {
+                // Below the floor it needs an image, however short the log is.
+                let whole = progress.matched >= self.log.floor_index().max(1);
+                if !confirmed || !recent || !whole || lag > self.cfg.promote_lag_bytes {
                     return Err(Rejected::NotCaughtUp);
                 }
                 member.voter = true;
@@ -952,6 +954,13 @@ impl Raft {
     }
 
     // ---- internals -------------------------------------------------------
+
+    /// Whether this server never held anything: it joins, and starts with an
+    /// image. The first entry of a log says nothing about what the state was
+    /// before it, and a cluster may have been founded on some.
+    fn blank(&self) -> bool {
+        self.log.last_index() == 0 && self.floor_membership.members.is_empty()
+    }
 
     /// Whether the log already contains everything a snapshot at `meta` does.
     fn holds(&self, meta: &SnapshotMeta) -> bool {
@@ -1435,7 +1444,9 @@ impl Raft {
             return;
         }
         let term = self.term;
-        if prev_index > self.commit && self.log.term(prev_index) != Some(prev_term) {
+        if self.blank()
+            || (prev_index > self.commit && self.log.term(prev_index) != Some(prev_term))
+        {
             let hint = if prev_index > self.log.last_index() {
                 self.log.last_index()
             } else {
@@ -1777,6 +1788,7 @@ impl Raft {
     /// empty append to a follower that lacks nothing, to move its commit index.
     fn send_append(&mut self, to: NodeId, force: bool, out: &mut Vec<Effect>) {
         let last = self.log.last_index();
+        let learner = !self.membership.is_voter(to);
         let Some(progress) = self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&to)) else {
             return;
         };
@@ -1789,7 +1801,8 @@ impl Raft {
                 }
                 _ => return,
             };
-            if progress.next <= self.log.floor_index() {
+            // One that joins has no state to apply the first entry to.
+            if progress.next <= self.log.floor_index() || (learner && progress.next == 1) {
                 progress.probe(progress.next, true);
                 progress.flow = Flow::Snapshot(Snap::Opening);
                 out.push(Effect::SnapshotOpen { to });

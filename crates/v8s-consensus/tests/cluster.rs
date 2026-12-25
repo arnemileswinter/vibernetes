@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use v8s_consensus::core::{Change, Config, Recovered, Rejected, Role, Save};
+use v8s_consensus::core::{Change, Config, HardState, Recovered, Rejected, Role, Save};
 use v8s_consensus::{
     ChangeError, Entry, Identity, Index, InstallError, LogStore, MachineError, Membership, Memory,
-    Message, Node, NodeId, Options, ProposeError, ReadError, Reply, SnapshotMeta, SnapshotSink,
-    SnapshotSource, StateMachine, StorageError, Transport, TransportError, cluster,
+    Message, Node, NodeId, Options, Payload, ProposeError, ReadError, Reply, SnapshotMeta,
+    SnapshotSink, SnapshotSource, StateMachine, StorageError, Transport, TransportError, cluster,
 };
 
 #[derive(Default)]
@@ -554,6 +554,97 @@ async fn a_server_joins_as_learner_from_a_snapshot_is_promoted_and_one_is_remove
     cluster.settled(index).await;
     let status = cluster.node(next).status().await.unwrap();
     assert_eq!(status.membership.members.len(), 2);
+}
+
+/// A log that begins at zero over a state that does not: the entries alone
+/// would make the newcomer a voter with nothing from before them.
+#[tokio::test(start_paused = true)]
+async fn a_newcomer_gets_the_state_from_before_the_log() {
+    let mut cluster = Cluster::new(0).await;
+    let (mut log, kv) = (Memory::default(), Kv::default());
+    let identity = Identity {
+        cluster: 7,
+        node: 1,
+    };
+    cluster::bootstrap(&mut log, identity, 0, "1".into(), pin(1)).unwrap();
+    let before = Table::from([(Bytes::from("before"), Bytes::from("the log"))]);
+    kv.live.lock().unwrap().1 = before.clone();
+    kv.disk.lock().unwrap().1 = before;
+    cluster.start(1, log, kv).await;
+    cluster.put("after", "it").await;
+    assert_eq!(cluster.node(1).status().await.unwrap().first_index, 1);
+
+    cluster.start(2, Memory::default(), Kv::default()).await;
+    let added = cluster.node(1).add_learner(2, "2".into(), pin(2)).await;
+    added.unwrap();
+    let voting = async {
+        while let Err(e) = cluster.node(1).promote(2).await {
+            let early = Rejected::NotCaughtUp;
+            assert!(
+                matches!(&e, ChangeError::Rejected(r) if *r == early || *r == Rejected::ChangeInProgress),
+                "{e}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let voting = tokio::time::timeout(Duration::from_secs(60), voting).await;
+    voting.expect("the newcomer never gets the state");
+    let kv = &cluster.servers[&2].kv;
+    assert_eq!(kv.get("before").as_deref(), Some("the log"));
+    assert_eq!(kv.get("after").as_deref(), Some("it"));
+}
+
+/// A member that joined by the log from its first entry on, of a cluster
+/// founded on nothing: it holds everything and goes on from there.
+#[tokio::test(start_paused = true)]
+async fn a_member_with_the_whole_log_goes_on_from_it() {
+    let mut cluster = Cluster::new(0).await;
+    let mut founded = Membership::single(1, "1".into(), pin(1));
+    let floor = SnapshotMeta {
+        index: 0,
+        term: 0,
+        membership: founded.clone(),
+    };
+    let mut second = founded.members[&1].clone();
+    (second.address, second.key) = ("2".into(), pin(2));
+    founded.members.insert(2, second);
+    let payloads = [
+        Payload::Noop,
+        Payload::Command("before=the upgrade".into()),
+        Payload::Membership(founded),
+    ];
+    let entries = payloads.into_iter().zip(1..).map(|(payload, index)| Entry {
+        index,
+        term: 1,
+        payload,
+    });
+    let entries: Vec<Entry> = entries.collect();
+    for (id, mut log) in [(1, Memory::new(floor)), (2, Memory::default())] {
+        log.save(&Save {
+            hard: Some(HardState {
+                term: 1,
+                vote: None,
+            }),
+            entries: entries.clone(),
+            ..Save::default()
+        })
+        .unwrap();
+        cluster.start(id, log, Kv::default()).await;
+    }
+    // The other one has to be sent something for this.
+    if cluster.leader().await != 1 {
+        cluster.node(2).transfer_leadership(Some(1)).await.unwrap();
+    }
+    let agreed = async {
+        let last = cluster.put("after", "it").await;
+        cluster.settled(last).await;
+    };
+    let agreed = tokio::time::timeout(Duration::from_secs(60), agreed).await;
+    agreed.expect("the member takes no more entries");
+    for server in cluster.servers.values() {
+        assert_eq!(server.kv.get("before").as_deref(), Some("the upgrade"));
+        assert_eq!(server.kv.get("after").as_deref(), Some("it"));
+    }
 }
 
 /// Whoever is asked: the leader itself, which hands over and passes the

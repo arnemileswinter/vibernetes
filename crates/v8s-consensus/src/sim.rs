@@ -62,6 +62,9 @@ pub struct Stats {
 }
 
 const KEYS: u64 = 3;
+/// A register and its value that the servers of the first configuration hold
+/// before the first entry of the log, and that is in no entry.
+const FOUNDING: (u64, u64) = (u64::MAX, u64::MAX);
 const TICK_MS: u64 = 10;
 const OP_TIMEOUT_MS: u64 = 4000;
 const SETTLE_MS: u64 = 20_000;
@@ -334,14 +337,18 @@ impl World {
                     SnapshotMeta::default()
                 };
                 let disk = Memory::new(floor);
+                let mut machine = Machine::default();
+                if n < opt.voters {
+                    machine.kv.insert(FOUNDING.0, FOUNDING.1);
+                }
                 Node {
                     id: n as u64 + 1,
                     raft: None,
                     disk_before: disk.fork(),
                     disk,
                     saving: None,
-                    machine: Machine::default(),
-                    durable: Machine::default(),
+                    durable: machine.clone(),
+                    machine,
                     incarnation: 0,
                     rate_permille: if opt.faults.skew {
                         rng.between(700, 1400)
@@ -1154,17 +1161,37 @@ impl World {
                 }
                 Some(_) => return,
             };
+            let promoted = matches!(change, Change::Promote { .. });
             let mut accepted = false;
             self.with_raft(leader, |raft, now, out| {
                 accepted = raft.change_membership(now, change, out).is_ok();
             });
             self.stats.changes += u64::from(accepted);
+            if promoted && accepted {
+                self.voter_is_whole(target as usize - 1, status.first_index);
+            }
         } else if faults.transfers && self.rng.chance(60) {
             let mut accepted = false;
             self.with_raft(leader, |raft, now, out| {
                 accepted = raft.transfer(now, target, out).is_ok();
             });
             self.stats.transfers += u64::from(accepted);
+        }
+    }
+
+    /// Whoever gets a vote holds, durably, a state that goes back to the
+    /// founding one, and a log that goes on from it into what the leader's
+    /// still has: with the leader gone, all that was committed is there.
+    fn voter_is_whole(&mut self, n: usize, first_index: Index) {
+        let log = self.nodes[n].disk.load().unwrap();
+        let last = log.floor.index + log.entries.len() as u64;
+        let founded = self.nodes[n].durable.kv.get(&FOUNDING.0) == Some(&FOUNDING.1);
+        if !founded || last + 1 < first_index {
+            self.fail(format!(
+                "node {} becomes a voter without the whole state: founding state {founded}, log up to {last}, \
+                 the leader's from {first_index}",
+                n + 1
+            ));
         }
     }
 
@@ -1274,7 +1301,7 @@ impl World {
             }
         }
         // Every acknowledged write is in the state every member converged on.
-        let mut model = BTreeMap::new();
+        let mut model = BTreeMap::from([(FOUNDING.1, FOUNDING.0)]);
         for record in &self.records {
             if let (Some(value), Outcome::Done) = (record.write, record.outcome)
                 && !self.committed_values.contains(&value)

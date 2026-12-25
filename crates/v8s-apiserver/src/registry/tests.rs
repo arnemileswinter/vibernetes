@@ -372,28 +372,38 @@ async fn immutable_configmaps_and_secret_rules() {
 #[tokio::test]
 async fn generation_follows_the_spec_and_status_is_isolated() {
     let f = fixture().await;
-    let created = f
-        .create(
-            &DEPLOYMENTS,
-            json!({"metadata": {"name": "d"}, "spec": {"replicas": 1}, "status": {"replicas": 9}}),
-        )
-        .await
-        .unwrap();
+    let deployment = |replicas: i64| {
+        json!({
+            "metadata": {"name": "d"},
+            "spec": {
+                "replicas": replicas,
+                "selector": {"matchLabels": {"app": "d"}},
+                "template": {
+                    "metadata": {"labels": {"app": "d"}},
+                    "spec": {"containers": [{"name": "c", "image": "i"}]},
+                },
+            },
+            "status": {"replicas": 5},
+        })
+    };
+    let created = f.create(&DEPLOYMENTS, deployment(1)).await.unwrap();
     assert_eq!(created["metadata"]["generation"], 1);
+    assert!(created.get("status").is_none());
     let at = target(&DEPLOYMENTS, "d");
 
-    let mut body = json!({"metadata": {"name": "d", "labels": {"a": "b"}}, "spec": {"replicas": 1}, "status": {"replicas": 5}});
+    let mut body = deployment(1);
+    body["metadata"]["labels"] = json!({"a": "b"});
     let labelled = f.update(&at, &body).await.unwrap();
     assert_eq!(labelled["metadata"]["generation"], 1);
-    assert_eq!(labelled["status"]["replicas"], 9);
+    assert!(labelled.get("status").is_none());
 
     body["spec"]["replicas"] = 2.into();
     body["metadata"]["generation"] = 40.into();
     let scaled = f.update(&at, &body).await.unwrap();
     assert_eq!(scaled["metadata"]["generation"], 2);
 
-    let status =
-        json!({"metadata": {"name": "d"}, "spec": {"replicas": 7}, "status": {"replicas": 2}});
+    let mut status = deployment(7);
+    status["status"]["replicas"] = 2.into();
     let reported = f
         .update(&at.clone().subresource("status"), &status)
         .await
@@ -401,6 +411,7 @@ async fn generation_follows_the_spec_and_status_is_isolated() {
     assert_eq!(reported["status"]["replicas"], 2);
     assert_eq!(reported["spec"]["replicas"], 2);
     assert_eq!(reported["metadata"]["generation"], 2);
+    assert_eq!(f.update(&at, &body).await.unwrap()["status"]["replicas"], 2);
 
     let no_status = target(&CONFIGMAPS, "x").subresource("status");
     let body = json!({"metadata": {"name": "x"}});

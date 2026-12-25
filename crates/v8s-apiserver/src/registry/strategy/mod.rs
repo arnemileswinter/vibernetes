@@ -10,10 +10,15 @@ mod apimachinery;
 mod certificatesigningrequest;
 mod clustertrustbundle;
 mod configmap;
+mod controllerrevision;
+mod cronjob;
+mod daemonset;
+mod deployment;
 mod event;
 mod features;
 mod ingress;
 mod ingressclass;
+mod job;
 mod lease;
 mod limitrange;
 mod namespace;
@@ -22,19 +27,25 @@ mod node;
 mod persistentvolume;
 mod persistentvolumeclaim;
 mod pod;
+mod poddisruptionbudget;
 mod podspec;
+mod podtemplate;
 mod priorityclass;
+mod replicaset;
+mod replicationcontroller;
 mod resourcequota;
 mod resources;
 mod role;
 mod rolebinding;
 mod runtimeclass;
+mod scale;
 mod secret;
 mod selfsubjectaccessreview;
 mod selfsubjectreview;
 mod selfsubjectrulesreview;
 mod serviceaccount;
 mod signername;
+mod statefulset;
 mod subjectaccessreview;
 mod tokenreview;
 mod x509;
@@ -387,6 +398,8 @@ pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy
         ("", "persistentvolumeclaims") => &persistentvolumeclaim::PersistentVolumeClaim,
         ("", "persistentvolumes") => &persistentvolume::PersistentVolume,
         ("", "pods") => &pod::Pod,
+        ("", "podtemplates") => &podtemplate::PodTemplate,
+        ("", "replicationcontrollers") => &replicationcontroller::ReplicationController,
         ("", "resourcequotas") => &resourcequota::ResourceQuota,
         ("", "secrets") => &secret::Secret,
         ("", "serviceaccounts") => &serviceaccount::ServiceAccount,
@@ -418,6 +431,14 @@ pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy
         ("networking.k8s.io", "ingressclasses") => &ingressclass::IngressClass,
         ("networking.k8s.io", "ingresses") => &ingress::Ingress,
         ("networking.k8s.io", "networkpolicies") => &networkpolicy::NetworkPolicy,
+        ("apps", "controllerrevisions") => &controllerrevision::ControllerRevision,
+        ("apps", "daemonsets") => &daemonset::DaemonSet,
+        ("apps", "deployments") => &deployment::Deployment,
+        ("apps", "replicasets") => &replicaset::ReplicaSet,
+        ("apps", "statefulsets") => &statefulset::StatefulSet,
+        ("batch", "cronjobs") => &cronjob::CronJob,
+        ("batch", "jobs") => &job::Job,
+        ("policy", "poddisruptionbudgets") => &poddisruptionbudget::PodDisruptionBudget,
         ("node.k8s.io", "runtimeclasses") => &runtimeclass::RuntimeClass,
         ("rbac.authorization.k8s.io", "clusterrolebindings") => {
             &rolebinding::RoleBinding { cluster: true }

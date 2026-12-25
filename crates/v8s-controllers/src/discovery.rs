@@ -58,12 +58,22 @@ pub struct ApiResource {
     pub verbs: Verbs,
 }
 
-/// A group version whose resources could not be determined, such as an aggregated API that
-/// does not answer.
+/// Why the resources of a group version are not known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undiscovered {
+    /// The server has not loaded yet what is stored of them.
+    Loading,
+    /// Their extension API server does not answer. What it served when it last did, if it
+    /// ever has.
+    Remote(Option<Vec<ApiResource>>),
+}
+
+/// A group version whose resources could not be determined.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveryFailure {
     pub group_version: String,
     pub message: String,
+    pub cause: Undiscovered,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

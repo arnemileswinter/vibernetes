@@ -1483,6 +1483,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
         registry,
         resource_metrics,
         aggregator: aggregator.clone(),
+        loading: vec![
+            ("apiextensions.k8s.io/v1", definitions.clone()),
+            ("apiregistration.k8s.io/v1", api_services.clone()),
+        ],
         endpoint,
         service_cidrs,
         cluster_cidrs: cluster_cidrs.clone(),

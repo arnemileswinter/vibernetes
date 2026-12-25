@@ -4,7 +4,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::discovery::Discovered;
+use crate::discovery::{Discovered, DiscoveryFailure, Undiscovered};
 use crate::framework::resource::{DEPLOYMENTS, NODES, PODS, REPLICA_SETS};
 use crate::framework::testing::Harness;
 
@@ -14,12 +14,19 @@ static CLUSTER_ROLES: GroupVersionResource =
     GroupVersionResource::from_static("rbac.authorization.k8s.io", "v1", "clusterroles");
 static WIDGETS: GroupVersionResource =
     GroupVersionResource::from_static("example.com", "v1", "widgets");
+/// Served by an extension API server.
+static GAUGES: GroupVersionResource =
+    GroupVersionResource::from_static("metrics.example.com", "v1", "gauges");
 
 struct Served(Mutex<Discovered>);
 
 impl Discovery for Served {
     fn preferred_resources(&self) -> Discovered {
         self.0.lock().unwrap().clone()
+    }
+
+    fn is_remote(&self, resource: &GroupVersionResource) -> bool {
+        resource.group == GAUGES.group
     }
 }
 
@@ -34,6 +41,7 @@ fn served(gvr: &GroupVersionResource, kind: &str, namespaced: bool) -> ApiResour
 
 struct Fixture {
     h: Harness,
+    collector: Arc<GarbageCollector>,
     discovery: Arc<Served>,
     stop: watch::Sender<bool>,
     running: JoinHandle<()>,
@@ -41,7 +49,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let h = Harness::new();
+        Self::on(Harness::new())
+    }
+
+    /// A collector for what `h` holds already.
+    fn on(h: Harness) -> Self {
         let discovery = Arc::new(Served(Mutex::new(Discovered {
             resources: vec![
                 served(&PODS, "Pod", true),
@@ -55,9 +67,10 @@ impl Fixture {
         })));
         let collector = GarbageCollector::new(&h.ctx, discovery.clone());
         let (stop, stopped) = watch::channel(false);
-        let running = tokio::spawn(collector.run(stopped));
+        let running = tokio::spawn(collector.clone().run(stopped));
         Self {
             h,
+            collector,
             discovery,
             stop,
             running,
@@ -115,10 +128,36 @@ impl Fixture {
         self.h.advance(Duration::from_secs(5)).await;
     }
 
-    async fn stop(self) {
+    /// Ends the term of this collector.
+    async fn resign(self) -> Harness {
         self.stop.send_replace(true);
         self.running.await.unwrap();
-        self.h.stop().await;
+        self.h
+    }
+
+    async fn stop(self) {
+        self.resign().await.stop().await;
+    }
+
+    /// Deployment `web` and its ReplicaSet `web-1`.
+    async fn deployment(&self) {
+        let deployment = self.create(&DEPLOYMENTS, "ns", "web", &[]).await;
+        let owner = owned_by("apps/v1", "Deployment", &deployment, true);
+        self.create(&REPLICA_SETS, "ns", "web-1", &[owner]).await;
+    }
+
+    async fn assert_waits_for_orphans(&self) {
+        let owner = self.h.try_get(&DEPLOYMENTS, "ns", "web").await.unwrap();
+        assert!(owner.meta.is_deleting() && has_finalizer(&owner.meta, FINALIZER_ORPHAN));
+        assert_eq!(self.names(&REPLICA_SETS, "ns").await, ["web-1"]);
+    }
+
+    /// The Deployment is gone, and its ReplicaSet stays without it.
+    async fn assert_orphaned(&self) {
+        assert!(self.names(&DEPLOYMENTS, "ns").await.is_empty());
+        self.h.advance(Duration::from_secs(120)).await;
+        let left = self.h.try_get(&REPLICA_SETS, "ns", "web-1").await.unwrap();
+        assert!(left.meta.owner_references.is_empty() && !left.meta.is_deleting());
     }
 }
 
@@ -461,5 +500,202 @@ async fn an_object_that_panics_a_worker_costs_no_worker_and_is_tried_again() {
     f.h.break_at(None);
     f.h.advance(Duration::from_secs(60)).await;
     assert!(f.names(&PODS, "ns").await.is_empty());
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_a_change_of_leader_dependents_are_orphaned_once_they_are_listed() {
+    let f = Fixture::new();
+    f.deployment().await;
+    f.work().await;
+    let h = f.resign().await;
+    h.fail_lists(&REPLICA_SETS, None);
+    let f = Fixture::on(h);
+    f.delete(&DEPLOYMENTS, "ns", "web", PropagationPolicy::Orphan)
+        .await;
+    f.work().await;
+    f.assert_waits_for_orphans().await;
+    // Also when the rest of the work has begun without this list.
+    f.h.advance(INITIAL_SYNC_TIMEOUT * 2).await;
+    f.assert_waits_for_orphans().await;
+
+    f.h.answer_lists(&REPLICA_SETS);
+    f.work().await;
+    f.assert_orphaned().await;
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resource_that_cannot_be_listed_holds_up_orphaning_alone() {
+    let h = Harness::new();
+    h.fail_lists(&REPLICA_SETS, Some(Status::internal_error("no conversion")));
+    let f = Fixture::on(h);
+    f.deployment().await;
+    let owner = f.create(&CONFIG_MAPS, "ns", "owner", &[]).await;
+    let owned = owned_by("v1", "ConfigMap", &owner, true);
+    f.create(&PODS, "ns", "owned", &[owned]).await;
+    let gone = json!({"apiVersion": "v1", "kind": "ConfigMap", "name": "gone", "uid": "gone-uid"});
+    f.create(&PODS, "ns", "left", &[gone]).await;
+    f.work().await;
+    assert_eq!(f.names(&PODS, "ns").await, ["left", "owned"]);
+
+    f.h.advance(INITIAL_SYNC_TIMEOUT).await;
+    assert_eq!(f.names(&PODS, "ns").await, ["owned"]);
+    f.delete(&CONFIG_MAPS, "ns", "owner", PropagationPolicy::Foreground)
+        .await;
+    f.delete(&DEPLOYMENTS, "ns", "web", PropagationPolicy::Orphan)
+        .await;
+    f.work().await;
+    assert!(f.names(&PODS, "ns").await.is_empty());
+    assert!(f.names(&CONFIG_MAPS, "ns").await.is_empty());
+    f.assert_waits_for_orphans().await;
+    let expected = "waiting for the complete list of replicasets.apps".to_owned();
+    assert_eq!(
+        f.h.events().await,
+        [("OrphaningDelayed".to_owned(), expected)]
+    );
+
+    f.h.answer_lists(&REPLICA_SETS);
+    f.work().await;
+    f.assert_orphaned().await;
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn orphaning_waits_for_a_resource_that_is_served_since_a_moment_ago() {
+    let f = Fixture::new();
+    f.work().await;
+    f.h.fail_lists(&WIDGETS, None);
+    let widgets = served(&WIDGETS, "Widget", true);
+    f.discovery.0.lock().unwrap().resources.push(widgets);
+    let owner = f.create(&CONFIG_MAPS, "ns", "owner", &[]).await;
+    let owned = owned_by("v1", "ConfigMap", &owner, true);
+    f.create(&WIDGETS, "ns", "part", &[owned]).await;
+    f.delete(&CONFIG_MAPS, "ns", "owner", PropagationPolicy::Orphan)
+        .await;
+    f.work().await;
+    assert_eq!(f.names(&CONFIG_MAPS, "ns").await, ["owner"]);
+    f.h.advance(RESYNC_PERIOD * 2).await;
+    assert_eq!(f.names(&CONFIG_MAPS, "ns").await, ["owner"]);
+
+    f.h.answer_lists(&WIDGETS);
+    f.work().await;
+    assert!(f.names(&CONFIG_MAPS, "ns").await.is_empty());
+    let part = f.h.try_get(&WIDGETS, "ns", "part").await.unwrap();
+    assert!(part.meta.owner_references.is_empty());
+    f.stop().await;
+}
+
+fn undiscovered(group_version: &str, cause: Undiscovered) -> DiscoveryFailure {
+    DiscoveryFailure {
+        group_version: group_version.into(),
+        message: "unreachable".into(),
+        cause,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn orphaning_waits_for_definitions_that_are_not_loaded_yet() {
+    let f = Fixture::new();
+    f.deployment().await;
+    f.work().await;
+    let failure = undiscovered("apiextensions.k8s.io/v1", Undiscovered::Loading);
+    f.discovery.0.lock().unwrap().failures.push(failure);
+    f.delete(&DEPLOYMENTS, "ns", "web", PropagationPolicy::Orphan)
+        .await;
+    f.h.advance(REMOTE_PATIENCE * 4).await;
+    f.assert_waits_for_orphans().await;
+
+    f.discovery.0.lock().unwrap().failures.clear();
+    f.h.advance(RESYNC_PERIOD).await;
+    f.assert_orphaned().await;
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_extension_api_server_that_is_away_holds_up_orphaning_for_a_while() {
+    let f = Fixture::new();
+    f.deployment().await;
+    f.work().await;
+    let failure = undiscovered("metrics.example.com/v1", Undiscovered::Remote(None));
+    f.discovery.0.lock().unwrap().failures.push(failure);
+    f.delete(&DEPLOYMENTS, "ns", "web", PropagationPolicy::Orphan)
+        .await;
+    f.h.advance(REMOTE_PATIENCE - Duration::from_secs(1)).await;
+    f.assert_waits_for_orphans().await;
+
+    f.work().await;
+    f.assert_orphaned().await;
+    let event = |reason: &str, message: &str| (reason.to_owned(), message.to_owned());
+    assert_eq!(
+        f.h.events().await,
+        [
+            event(
+                "OrphaningDelayed",
+                "waiting for the complete list of metrics.example.com/v1"
+            ),
+            event(
+                "OrphaningIncomplete",
+                "dependents were not looked for in metrics.example.com/v1"
+            ),
+        ]
+    );
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_remote_resource_that_cannot_be_listed_holds_up_orphaning_for_a_while() {
+    let f = Fixture::new();
+    f.h.fail_lists(&GAUGES, Some(Status::internal_error("away")));
+    let gauges = served(&GAUGES, "Gauge", true);
+    f.discovery.0.lock().unwrap().resources.push(gauges);
+    f.deployment().await;
+    f.h.advance(INITIAL_SYNC_TIMEOUT).await;
+    f.delete(&DEPLOYMENTS, "ns", "web", PropagationPolicy::Orphan)
+        .await;
+    f.h.advance(REMOTE_PATIENCE - Duration::from_secs(1)).await;
+    f.assert_waits_for_orphans().await;
+
+    f.work().await;
+    f.assert_orphaned().await;
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_group_without_anything_to_follow_does_not_hold_up_orphaning() {
+    let f = Fixture::new();
+    f.deployment().await;
+    f.work().await;
+    let mut gauges = served(&GAUGES, "Gauge", true);
+    gauges.verbs = Verbs::GET.union(Verbs::LIST);
+    let cause = Undiscovered::Remote(Some(vec![gauges]));
+    let failure = undiscovered("metrics.example.com/v1", cause);
+    f.discovery.0.lock().unwrap().failures.push(failure);
+    f.delete(&DEPLOYMENTS, "ns", "web", PropagationPolicy::Orphan)
+        .await;
+    f.work().await;
+    f.assert_orphaned().await;
+    assert!(f.h.events().await.is_empty());
+    f.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_object_that_cannot_be_taken_in_holds_up_orphaning_but_no_other_object() {
+    let f = Fixture::new();
+    f.collector.state().breaking = Some("web-1".into());
+    f.deployment().await;
+    let stale = json!({"apiVersion": "v1", "kind": "ConfigMap", "name": "gone", "uid": "gone-uid"});
+    f.create(&REPLICA_SETS, "ns", "web-2", &[stale]).await;
+    f.h.advance(INITIAL_SYNC_TIMEOUT * 2).await;
+    assert_eq!(f.names(&REPLICA_SETS, "ns").await, ["web-1"]);
+    f.delete(&DEPLOYMENTS, "ns", "web", PropagationPolicy::Orphan)
+        .await;
+    f.h.advance(RESYNC_PERIOD * 2).await;
+    f.assert_waits_for_orphans().await;
+
+    f.collector.state().breaking = None;
+    f.h.advance(RESYNC_PERIOD).await;
+    f.work().await;
+    f.assert_orphaned().await;
     f.stop().await;
 }

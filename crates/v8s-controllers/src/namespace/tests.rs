@@ -8,7 +8,7 @@ use v8s_api::client::{BoxFuture, ObjectList, Patch, WatchOptions, WatchStream};
 use v8s_api::ident::GroupResource;
 
 use super::*;
-use crate::discovery::{Discovered, DiscoveryFailure};
+use crate::discovery::{Discovered, DiscoveryFailure, Undiscovered};
 use crate::framework::run_workers;
 
 const CONFIGMAPS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "configmaps");
@@ -851,6 +851,7 @@ async fn partial_discovery_blocks_finalization_and_is_reported() {
         failures: vec![DiscoveryFailure {
             group_version: "metrics.k8s.io/v1beta1".to_owned(),
             message: "the server is currently unable to handle the request".to_owned(),
+            cause: Undiscovered::Remote(None),
         }],
     });
     f.api.create_namespace("n").await;

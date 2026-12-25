@@ -4,6 +4,12 @@
 //! It follows every deletable resource the API serves, keeping only a compact graph of who
 //! owns whom. The graph points at candidates; nothing is deleted before the API has
 //! confirmed, in a fresh read, that the owners are absent.
+//!
+//! What the graph lacks cannot be confirmed that way: an owner whose dependents it does not
+//! know would go without them being orphaned, and they would be deleted for want of an
+//! owner. So work begins with the complete list of every resource, or some time later where
+//! one cannot be listed. Orphaning always waits for all that this server stores, and for a
+//! limited time for what extension API servers hold: one of those may be away for good.
 
 mod graph;
 
@@ -12,7 +18,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
+use tokio::time::{Instant, timeout, timeout_at};
 use v8s_api::client::queue::WorkQueue;
 use v8s_api::client::{
     Client, DeleteOptions, ListWatch, ListWatchEvent, ListWatchOptions, Object, Patch,
@@ -24,7 +32,7 @@ use v8s_api::meta::{ObjectMeta, OwnerReference};
 use v8s_api::status::Status;
 
 use self::graph::{Effect, Graph, Identity, Kind, Snapshot, Uid};
-use crate::discovery::{ApiResource, Discovery, Verbs};
+use crate::discovery::{ApiResource, Discovered, Discovery, Undiscovered, Verbs};
 use crate::framework::{
     Context, EventRecorder, EventType, Informers, Owner, Shutdown, restarted_on_panic,
 };
@@ -35,6 +43,10 @@ const FINALIZER_FOREGROUND: &str = "foregroundDeletion";
 
 /// How often the set of followed resources is compared with what the API serves.
 const RESYNC_PERIOD: Duration = Duration::from_secs(30);
+/// How long the first work waits for the lists of all resources.
+const INITIAL_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long orphaning the dependents of one owner waits for extension API servers.
+const REMOTE_PATIENCE: Duration = Duration::from_secs(30);
 /// The pause after a failed list or watch of one resource.
 const MONITOR_RETRY: Duration = Duration::from_secs(1);
 /// How many owners verified absent are remembered, to spare their dependents the same read.
@@ -66,6 +78,11 @@ impl AbsentOwners {
 struct State {
     graph: Graph,
     absent: AbsentOwners,
+    /// The owners whose dependents are to be orphaned, by the time that was first tried.
+    orphaning: HashMap<Uid, Instant>,
+    /// The name of an object whose observation panics.
+    #[cfg(test)]
+    breaking: Option<Box<str>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -84,6 +101,8 @@ enum AttemptError {
     /// Not to be retried: no state of the cluster makes such a reference valid.
     #[error("cluster-scoped object refers to an owner of namespaced kind {0}")]
     NamespacedOwnerOfClusterScoped(Box<str>),
+    #[error("waiting for the complete list of {0}")]
+    Unlisted(String),
 }
 
 enum Attempt {
@@ -104,6 +123,27 @@ fn group_of(api_version: &str) -> &str {
     parse_api_version(api_version).map_or("", |(group, _)| group)
 }
 
+/// What the graph may lack objects of, by who holds them.
+#[derive(Default)]
+struct Missing {
+    stored: Vec<String>,
+    remote: Vec<String>,
+}
+
+impl Missing {
+    fn all(self) -> String {
+        [self.stored, self.remote].concat().join(", ")
+    }
+}
+
+/// Those of `resources` whose objects can own others and be collected.
+fn followed(resources: &[ApiResource]) -> impl Iterator<Item = &ApiResource> {
+    let collectable = Verbs::DELETE.union(Verbs::LIST).union(Verbs::WATCH);
+    resources
+        .iter()
+        .filter(move |r| r.verbs.contains(collectable) && r.gvr.resource.as_str() != "events")
+}
+
 fn has_finalizer(meta: &ObjectMeta, finalizer: &str) -> bool {
     meta.finalizers.iter().any(|f| &**f == finalizer)
 }
@@ -119,6 +159,15 @@ fn metadata_patch(object: &Object, changes: Value) -> Patch {
     Patch::merge(json!({ "metadata": metadata }).to_string())
 }
 
+/// Ends what is known of a resource when its monitor stops to follow it, by a panic too.
+struct Followed<'a>(&'a GarbageCollector, &'a GroupVersionResource);
+
+impl Drop for Followed<'_> {
+    fn drop(&mut self) {
+        self.0.set_listed(self.1, false);
+    }
+}
+
 pub struct GarbageCollector {
     client: Arc<dyn Client>,
     /// Lists and watches what this controller follows itself.
@@ -128,6 +177,8 @@ pub struct GarbageCollector {
     recorder: EventRecorder,
     state: Mutex<State>,
     resources: RwLock<Resources>,
+    /// The followed resources, and whether the graph has all objects of each.
+    listed: watch::Sender<BTreeMap<GroupVersionResource, bool>>,
     // Both queues hold each node of the graph at most once.
     attempt_to_delete: WorkQueue<Uid>,
     attempt_to_orphan: WorkQueue<Uid>,
@@ -144,6 +195,7 @@ impl GarbageCollector {
             recorder: ctx.recorder(COMPONENT),
             state: Mutex::default(),
             resources: RwLock::default(),
+            listed: watch::Sender::default(),
             attempt_to_delete: WorkQueue::default(),
             attempt_to_orphan: WorkQueue::default(),
         })
@@ -156,19 +208,30 @@ impl GarbageCollector {
     /// Follows every deletable resource and collects garbage until shutdown.
     pub async fn run(self: Arc<Self>, mut shutdown: Shutdown) {
         let mut tasks = JoinSet::new();
-        for _ in 0..DELETE_WORKERS {
-            let collector = self.clone();
-            tasks.spawn(async move { collector.delete_worker().await });
-        }
-        let collector = self.clone();
-        tasks.spawn(async move { collector.orphan_worker().await });
+        let mut working = false;
+        let mut listed = self.listed.subscribe();
+        let all_listed = async {
+            let all = |resources: &BTreeMap<GroupVersionResource, bool>| {
+                !resources.is_empty() && resources.values().all(|complete| *complete)
+            };
+            listed.wait_for(all).await.map(drop)
+        };
+        let mut first_lists = std::pin::pin!(timeout(INITIAL_SYNC_TIMEOUT, all_listed));
 
         let mut monitors: BTreeMap<GroupVersionResource, (Arc<Kind>, AbortHandle)> =
             BTreeMap::new();
         loop {
             self.sync_monitors(&mut monitors, &mut tasks);
-            self.informers.begin(COMPONENT);
             tokio::select! {
+                lists = &mut first_lists, if !working => {
+                    working = true;
+                    if lists.is_err() {
+                        let missing = self.unlisted().all();
+                        tracing::warn!(%missing, "collecting garbage without some resources");
+                    }
+                    self.start_workers(&mut tasks);
+                    self.informers.begin(COMPONENT);
+                }
                 () = tokio::time::sleep(RESYNC_PERIOD) => {}
                 _ = shutdown.wait_for(|stop| *stop) => break,
             }
@@ -176,6 +239,70 @@ impl GarbageCollector {
         self.attempt_to_delete.shut_down();
         self.attempt_to_orphan.shut_down();
         tasks.shutdown().await;
+    }
+
+    fn start_workers(self: &Arc<Self>, tasks: &mut JoinSet<()>) {
+        for _ in 0..DELETE_WORKERS {
+            let collector = self.clone();
+            tasks.spawn(async move { collector.delete_worker().await });
+        }
+        let collector = self.clone();
+        tasks.spawn(async move { collector.orphan_worker().await });
+    }
+
+    /// What the graph may lack objects of: followed resources without a complete list, those
+    /// served since they were last looked for, and groups that cannot be asked what they
+    /// serve, unless they had nothing to follow when they last could.
+    fn unlisted(&self) -> Missing {
+        let discovered = self.discovery.preferred_resources();
+        let listed = self.listed.borrow();
+        let incomplete = listed.iter().filter(|(_, complete)| !**complete);
+        let unknown = followed(&discovered.resources)
+            .map(|resource| &resource.gvr)
+            .filter(|gvr| !listed.contains_key(*gvr));
+        let mut missing = Missing::default();
+        for gvr in incomplete.map(|(gvr, _)| gvr).chain(unknown) {
+            let name = gvr.group_resource().to_string();
+            if self.discovery.is_remote(gvr) {
+                missing.remote.push(name);
+            } else {
+                missing.stored.push(name);
+            }
+        }
+        for failure in &discovered.failures {
+            let name = failure.group_version.clone();
+            match &failure.cause {
+                Undiscovered::Loading => missing.stored.push(name),
+                Undiscovered::Remote(Some(last)) if followed(last).next().is_none() => {}
+                Undiscovered::Remote(_) => missing.remote.push(name),
+            }
+        }
+        missing
+    }
+
+    /// Fails while dependents of an owner first tried at `since` may be unknown and are
+    /// still waited for. Returns what is not waited for any longer.
+    fn require_lists(&self, since: Instant) -> Result<Vec<String>, AttemptError> {
+        let missing = self.unlisted();
+        let waits = !missing.remote.is_empty() && since.elapsed() < REMOTE_PATIENCE;
+        if waits || !missing.stored.is_empty() {
+            return Err(AttemptError::Unlisted(missing.all()));
+        }
+        Ok(missing.remote)
+    }
+
+    /// Notes whether the graph has all objects of a resource, if it is still followed.
+    fn set_listed(&self, resource: &GroupVersionResource, complete: bool) {
+        let changed = self.listed.send_if_modified(|listed| {
+            listed
+                .get_mut(resource)
+                .is_some_and(|known| std::mem::replace(known, complete) != complete)
+        });
+        if changed && complete {
+            for owner in self.state().orphaning.keys() {
+                self.attempt_to_orphan.add(owner.clone());
+            }
+        }
     }
 
     /// Starts following resources that appeared and stops following those that went.
@@ -206,11 +333,7 @@ impl GarbageCollector {
                 );
             }
         }
-        let collectable = Verbs::DELETE.union(Verbs::LIST).union(Verbs::WATCH);
-        let wanted: BTreeMap<&GroupVersionResource, &ApiResource> = discovered
-            .resources
-            .iter()
-            .filter(|r| r.verbs.contains(collectable) && r.gvr.resource.as_str() != "events")
+        let wanted: BTreeMap<&GroupVersionResource, &ApiResource> = followed(&discovered.resources)
             .map(|r| (&r.gvr, r))
             .collect();
         // What a group that could not be discovered serves is unknown, not gone.
@@ -231,6 +354,9 @@ impl GarbageCollector {
         for gvr in gone {
             if let Some((_, monitor)) = monitors.remove(&gvr) {
                 monitor.abort();
+                self.listed.send_modify(|listed| {
+                    listed.remove(&gvr);
+                });
             }
         }
         for (gvr, resource) in wanted {
@@ -241,6 +367,9 @@ impl GarbageCollector {
                 .state()
                 .graph
                 .kind(&gvr.api_version(), resource.kind.as_str());
+            self.listed.send_modify(|listed| {
+                listed.insert(gvr.clone(), false);
+            });
             let collector = self.clone();
             let monitored = (gvr.clone(), kind.clone());
             let monitor = tasks.spawn(async move {
@@ -252,25 +381,68 @@ impl GarbageCollector {
     }
 
     async fn monitor(&self, resource: &GroupVersionResource, kind: &Arc<Kind>) {
+        let mut broken = HashSet::new();
+        loop {
+            if let Err(status) = self.follow(resource, kind, &mut broken).await {
+                tracing::warn!(%resource, %status, "garbage collector monitor failed");
+                tokio::time::sleep(MONITOR_RETRY).await;
+            }
+        }
+    }
+
+    /// Keeps the objects of one resource in the graph, from a complete list on, until that
+    /// fails or one of the `broken` ones is due to be tried again, which takes a new list.
+    async fn follow(
+        &self,
+        resource: &GroupVersionResource,
+        kind: &Arc<Kind>,
+        broken: &mut HashSet<Uid>,
+    ) -> Result<(), Status> {
+        let _followed = Followed(self, resource);
+        let mut retry_at = None;
         let mut source = ListWatch::new(
             self.follower.clone(),
             ResourceScope::all(resource.clone()),
             ListWatchOptions::default(),
         );
         loop {
-            match source.next().await {
-                Ok(ListWatchEvent::Replace(objects)) => self.replace(kind, &objects),
-                Ok(ListWatchEvent::Apply(object)) => self.observe(kind, &object.meta),
-                Ok(ListWatchEvent::Delete(object)) => {
+            let event = match retry_at.filter(|_| !broken.is_empty()) {
+                None => source.next().await?,
+                Some(retry_at) => match timeout_at(retry_at, source.next()).await {
+                    Ok(event) => event?,
+                    Err(_) => return Ok(()),
+                },
+            };
+            match event {
+                ListWatchEvent::Replace(objects) => {
+                    self.replace(kind, &objects, broken).await;
+                    retry_at = Some(Instant::now() + RESYNC_PERIOD);
+                }
+                ListWatchEvent::Apply(object) => self.take_in(kind, &object.meta, broken).await,
+                ListWatchEvent::Delete(object) => {
+                    broken.remove(&Uid::new(&object.meta.uid));
                     let mut state = self.state();
                     let deleted = state.graph.identity_of(kind, &object.meta);
                     self.removed(state, &deleted, false);
                 }
-                Err(status) => {
-                    tracing::warn!(%resource, %status, "garbage collector monitor failed");
-                    tokio::time::sleep(MONITOR_RETRY).await;
-                }
             }
+            self.set_listed(resource, broken.is_empty());
+        }
+    }
+
+    /// Observes an object, and counts it as `broken` for as long as that panics.
+    async fn take_in(&self, kind: &Arc<Kind>, object: &ObjectMeta, broken: &mut HashSet<Uid>) {
+        let uid = Uid::new(&object.uid);
+        let again = broken.remove(&uid);
+        if let Err(error) = contained(async { self.observe(kind, object, again) }).await {
+            tracing::error!(
+                kind = &*kind.kind,
+                namespace = &*object.namespace,
+                name = &*object.name,
+                %error,
+                "the garbage collector cannot take in an object"
+            );
+            broken.insert(uid);
         }
     }
 
@@ -294,9 +466,16 @@ impl GarbageCollector {
         }
     }
 
-    fn observe(&self, kind: &Arc<Kind>, object: &ObjectMeta) {
+    fn observe(&self, kind: &Arc<Kind>, object: &ObjectMeta, again: bool) {
         let mut effects = Vec::new();
         let mut state = self.state();
+        if again {
+            // What the panic left half done is done anew, and what it kept from being asked
+            // for is looked at.
+            state.graph.detach(&Uid::new(&object.uid), &mut effects);
+        }
+        #[cfg(test)]
+        assert_ne!(state.breaking.as_deref(), Some(&*object.name), "it breaks");
         state.graph.observe(kind, object, &mut effects);
         self.apply(state, effects);
     }
@@ -308,11 +487,12 @@ impl GarbageCollector {
     }
 
     /// Takes in the complete list of the objects of one kind.
-    fn replace(&self, kind: &Arc<Kind>, objects: &[Object]) {
+    async fn replace(&self, kind: &Arc<Kind>, objects: &[Object], broken: &mut HashSet<Uid>) {
         let listed: HashSet<Uid> = objects.iter().map(|o| Uid::new(&o.meta.uid)).collect();
         for object in objects {
-            self.observe(kind, &object.meta);
+            self.take_in(kind, &object.meta, broken).await;
         }
+        broken.retain(|uid| listed.contains(uid));
         let vanished: Vec<Uid> = self
             .state()
             .graph
@@ -321,9 +501,13 @@ impl GarbageCollector {
             .filter(|uid| !listed.contains(uid))
             .collect();
         for uid in vanished {
-            let state = self.state();
+            let mut state = self.state();
             if let Some(node) = state.graph.snapshot(&uid) {
-                self.removed(state, &node.identity, false);
+                let mut effects = Vec::new();
+                state.graph.remove(&node.identity, false, &mut effects);
+                // Missing in a list is less than seen deleted: its dependents ask for it.
+                effects.retain(|effect| !matches!(effect, Effect::Absent(_)));
+                self.apply(state, effects);
             }
         }
     }
@@ -367,22 +551,27 @@ impl GarbageCollector {
         }
     }
 
-    fn report_invalid_namespace(&self, dependent: &Identity, owner: &Identity) {
-        let Ok((resource, _)) = self.locate(&dependent.kind) else {
+    fn warn_about(&self, object: &Identity, reason: &str, message: String) {
+        let Ok((resource, _)) = self.locate(&object.kind) else {
             return;
         };
         let meta = ObjectMeta {
-            namespace: (&*dependent.namespace).into(),
-            name: dependent.name.clone(),
-            uid: dependent.uid.to_string().into(),
+            namespace: (&*object.namespace).into(),
+            name: object.name.clone(),
+            uid: object.uid.to_string().into(),
             ..ObjectMeta::default()
         };
         let regarding = Owner {
             resource: &resource,
-            api_version: &dependent.kind.api_version,
-            kind: &dependent.kind.kind,
+            api_version: &object.kind.api_version,
+            kind: &object.kind.kind,
             meta: &meta,
         };
+        self.recorder
+            .event(&regarding, EventType::Warning, reason, message);
+    }
+
+    fn report_invalid_namespace(&self, dependent: &Identity, owner: &Identity) {
         let message = format!(
             "ownerRef [{}/{}, namespace: {}, name: {}, uid: {}] does not exist in namespace {:?}",
             owner.kind.api_version,
@@ -392,12 +581,19 @@ impl GarbageCollector {
             owner.uid,
             &*dependent.namespace
         );
-        self.recorder.event(
-            &regarding,
-            EventType::Warning,
-            "OwnerRefInvalidNamespace",
-            message,
-        );
+        self.warn_about(dependent, "OwnerRefInvalidNamespace", message);
+    }
+
+    /// Puts off orphaning the dependents of an owner until more resources are listed.
+    fn hold(&self, owner: &Uid, error: &AttemptError) {
+        tracing::warn!(%owner, %error, "dependents are not orphaned yet");
+        let place = self.state().graph.snapshot(owner);
+        if let Some(place) = place {
+            self.warn_about(&place.identity, "OrphaningDelayed", error.to_string());
+        }
+        // A resource may also be missing because nobody follows it yet, or no longer.
+        self.attempt_to_orphan
+            .add_after(owner.clone(), RESYNC_PERIOD);
     }
 
     async fn delete_worker(&self) {
@@ -423,7 +619,11 @@ impl GarbageCollector {
         while let Some(uid) = self.attempt_to_orphan.get().await {
             let attempt = contained(self.attempt_to_orphan(&uid)).await;
             match attempt.unwrap_or_else(|panicked| Err(panicked.into())) {
-                Ok(()) => self.attempt_to_orphan.forget(&uid),
+                Ok(()) => {
+                    self.state().orphaning.remove(&uid);
+                    self.attempt_to_orphan.forget(&uid);
+                }
+                Err(error @ AttemptError::Unlisted(_)) => self.hold(&uid, &error),
                 Err(error) => {
                     tracing::debug!(%uid, %error, "orphaning dependents failed");
                     self.attempt_to_orphan.add_rate_limited(uid.clone());
@@ -653,6 +853,12 @@ impl GarbageCollector {
 
     /// Takes the owner out of its dependents' references, then lets it go.
     async fn attempt_to_orphan(&self, uid: &Uid) -> Result<(), AttemptError> {
+        let since = {
+            let mut state = self.state();
+            let first = state.orphaning.entry(uid.clone());
+            *first.or_insert_with(Instant::now)
+        };
+        let skipped = self.require_lists(since)?;
         let (owner, dependents) = {
             let state = self.state();
             let Some(owner) = state.graph.snapshot(uid) else {
@@ -685,9 +891,20 @@ impl GarbageCollector {
         let Some(latest) = self.get(&owner.identity).await? else {
             return Ok(());
         };
+        let still = self.require_lists(since)?;
+        if !skipped.iter().all(|resource| still.contains(resource)) {
+            // One was listed meanwhile, and may have added dependents.
+            return Err(AttemptError::Unlisted(skipped.join(", ")));
+        }
         let target = self.target(&owner.identity)?;
         self.remove_finalizer(&target, &latest, FINALIZER_ORPHAN)
-            .await
+            .await?;
+        if !still.is_empty() {
+            let message = format!("dependents were not looked for in {}", still.join(", "));
+            tracing::warn!(owner = %uid, "{message}");
+            self.warn_about(&owner.identity, "OrphaningIncomplete", message);
+        }
+        Ok(())
     }
 }
 

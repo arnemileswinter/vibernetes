@@ -82,6 +82,11 @@ meets that is not as in a kubeadm cluster:
 - Aggregated APIServices are served and proxied. As upstream, namespace
   deletion, garbage collection, quota and PodDisruptionBudgets include the
   objects that an extension API server holds.
+- A deletion with `--cascade=orphan` waits while a built-in or custom resource
+  cannot be listed, and for up to 30 seconds while an extension API server that
+  may hold dependents cannot be asked. Upstream lets the owner go, and then
+  deletes the dependents it had not seen. The event `OrphaningDelayed` on the
+  owner names what is missing, `OrphaningIncomplete` what was not looked at.
 
 ## Deprecated upstream and not supported
 

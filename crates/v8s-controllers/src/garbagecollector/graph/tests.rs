@@ -197,6 +197,26 @@ fn foreground_deletion_starts_once_and_ends_with_the_last_blocking_dependent() {
 }
 
 #[test]
+fn a_detached_object_is_linked_and_judged_anew() {
+    let mut f = Fixture::new();
+    f.observe(RS, &object("ns", "rs", "rs-1", &[]));
+    let owned = [reference(RS, "rs", "rs-1", true)];
+    let going = deleting(object("ns", "p", "pod-1", &owned), &["orphan"]);
+    f.observe(POD, &going);
+    assert_eq!(f.dependents("rs-1"), ["pod-1"]);
+
+    let mut effects = Vec::new();
+    f.graph.detach(&Uid::new("pod-1"), &mut effects);
+    assert_eq!(effects, [attempt("pod-1"), attempt("rs-1")]);
+    assert!(f.dependents("rs-1").is_empty());
+    assert_eq!(
+        f.observe(POD, &going),
+        [Effect::AttemptToOrphan(Uid::new("pod-1"))]
+    );
+    assert_eq!(f.dependents("rs-1"), ["pod-1"]);
+}
+
+#[test]
 fn orphaning_starts_once() {
     let mut f = Fixture::new();
     f.observe(RS, &object("ns", "rs", "rs-1", &[]));

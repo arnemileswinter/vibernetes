@@ -431,6 +431,23 @@ impl Graph {
         self.process_transitions(&uid, object, effects);
     }
 
+    /// Forgets the owners and the state of a node, so that it can be observed as if it were
+    /// new while its own dependents stay, and has it and those owners looked at.
+    pub(crate) fn detach(&mut self, uid: &Uid, effects: &mut Vec<Effect>) {
+        effects.push(Effect::AttemptToDelete(uid.clone()));
+        let Some(node) = self.nodes.get_mut(uid) else {
+            return;
+        };
+        node.state &= VIRTUAL;
+        let owners = std::mem::take(&mut node.owners);
+        self.remove_dependent_from_owners(uid, &owners);
+        effects.extend(
+            owners
+                .iter()
+                .map(|o| Effect::AttemptToDelete(o.uid.clone())),
+        );
+    }
+
     fn update_owners(&mut self, uid: &Uid, new: &[Owner], effects: &mut Vec<Effect>) {
         let Some(node) = self.nodes.get_mut(uid) else {
             return;

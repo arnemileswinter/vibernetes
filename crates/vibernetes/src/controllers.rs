@@ -24,6 +24,7 @@ use v8s_api::time::Time;
 use v8s_apiserver::aggregator::Aggregator;
 use v8s_apiserver::aggregator::discovery::RemoteVersion;
 use v8s_apiserver::aggregator::proxy::Route;
+use v8s_apiserver::health::StartHook;
 use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::pki::Pki;
 use v8s_apiserver::registry::{Catalog, ClaimFinding, Registry};
@@ -32,7 +33,9 @@ use v8s_client::{Config as ClientConfig, Credentials, HttpClient, Server, Token}
 use v8s_controllers::cidr::Cidr;
 use v8s_controllers::clusterroleaggregation::ClusterRoleAggregationController;
 use v8s_controllers::devicetainteviction::DeviceTaintEvictionController;
-use v8s_controllers::discovery::{ApiResource, Discovered, Discovery, DiscoveryFailure, Verbs};
+use v8s_controllers::discovery::{
+    ApiResource, Discovered, Discovery, DiscoveryFailure, Undiscovered, Verbs,
+};
 use v8s_controllers::disruption::{ScaleTarget, ScaleTargets};
 use v8s_controllers::endpoints::EndpointsController;
 use v8s_controllers::endpointslice::{AddressType, EndpointSliceController, ServiceSelectors};
@@ -106,6 +109,9 @@ pub struct Settings {
     pub registry: Registry,
     pub resource_metrics: ResourceMetrics,
     pub aggregator: Arc<Aggregator>,
+    /// What the server has to load before discovery is complete, by the group-version that
+    /// says what there is.
+    pub loading: Vec<(&'static str, StartHook)>,
     pub endpoint: Endpoint,
     /// One range, or one of each IP family; the primary family first.
     pub service_cidrs: Vec<Cidr>,
@@ -332,6 +338,7 @@ impl InformerSync {
 struct Served {
     registry: Registry,
     aggregator: Arc<Aggregator>,
+    loading: Vec<(&'static str, StartHook)>,
 }
 
 /// The resources an `APIVersionDiscovery` document lists.
@@ -372,9 +379,11 @@ fn with_remote(local: Vec<ApiResource>, remote: &[RemoteVersion]) -> Discovered 
         match version.discovery.as_ref().filter(|_| !version.stale) {
             None => {
                 let group_version = format!("{}/{}", version.group, version.version);
+                let last = version.discovery.as_ref();
                 discovered.failures.push(DiscoveryFailure {
                     message: format!("stale GroupVersion discovery: {group_version}"),
                     group_version,
+                    cause: Undiscovered::Remote(last.map(|doc| remote_resources(version, doc))),
                 });
             }
             Some(document) if preferred => {
@@ -389,15 +398,30 @@ fn with_remote(local: Vec<ApiResource>, remote: &[RemoteVersion]) -> Discovered 
     discovered
 }
 
+fn still_loading(loading: &[(&'static str, StartHook)]) -> Vec<DiscoveryFailure> {
+    let unfinished = loading.iter().filter(|(_, hook)| hook.check().is_err());
+    unfinished
+        .map(|(group_version, _)| DiscoveryFailure {
+            group_version: (*group_version).to_owned(),
+            message: "the server is still loading what is stored".to_owned(),
+            cause: Undiscovered::Loading,
+        })
+        .collect()
+}
+
 impl Discovery for Served {
     fn preferred_resources(&self) -> Discovered {
+        // Asked first: what is loaded by now is in what is read next.
+        let unloaded = still_loading(&self.loading);
         let local = self.registry.catalog().iter().map(|info| ApiResource {
             gvr: info.gvr.clone(),
             kind: info.gvk.kind.clone(),
             namespaced: info.namespaced,
             verbs: Verbs::from_names(info.verbs.iter().copied()),
         });
-        with_remote(local.collect(), &self.aggregator.remote_versions())
+        let mut discovered = with_remote(local.collect(), &self.aggregator.remote_versions());
+        discovered.failures.extend(unloaded);
+        discovered
     }
 
     fn is_remote(&self, resource: &GroupVersionResource) -> bool {
@@ -960,6 +984,7 @@ fn start(
     let served = Arc::new(Served {
         registry: registry.clone(),
         aggregator: settings.aggregator.clone(),
+        loading: settings.loading.clone(),
     });
     let discovery: Arc<dyn Discovery> = served.clone();
     let selectors = ServiceSelectors::new(&ctx);
@@ -1375,6 +1400,7 @@ mod tests {
             registry: registry.clone(),
             resource_metrics: ResourceMetrics::new(registry.clone()),
             aggregator,
+            loading: Vec::new(),
             endpoint: Endpoint {
                 server: Server::parse("https://127.0.0.1:6443", None).unwrap(),
                 trust: pki.server_ca().trust().clone(),
@@ -2042,9 +2068,14 @@ mod tests {
 
     #[test]
     fn a_group_version_that_does_not_answer_is_a_failure() {
-        for unknown in [remote("v1", false, true), remote("v1", true, true)] {
+        let served = with_remote(Vec::new(), &[remote("v1", true, false)]).resources;
+        for (unknown, last) in [
+            (remote("v1", false, true), None),
+            (remote("v1", true, true), Some(served)),
+        ] {
             let discovered = with_remote(vec![local("", "v1", "pods")], &[unknown]);
             assert_eq!(discovered.resources.len(), 1);
+            assert_eq!(discovered.failures[0].cause, Undiscovered::Remote(last));
             assert_eq!(
                 discovered.failure_message().as_deref(),
                 Some(
@@ -2053,6 +2084,20 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn what_the_server_has_not_loaded_is_a_failure_of_discovery() {
+        let hook = StartHook::default();
+        let loading = [
+            ("apiextensions.k8s.io/v1", hook.clone()),
+            ("apiregistration.k8s.io/v1", StartHook::finished()),
+        ];
+        let failures = still_loading(&loading);
+        let missing: Vec<&str> = failures.iter().map(|f| &*f.group_version).collect();
+        assert_eq!(missing, ["apiextensions.k8s.io/v1"]);
+        hook.finish();
+        assert!(still_loading(&loading).is_empty());
     }
 
     #[test]

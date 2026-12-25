@@ -1,6 +1,7 @@
 //! A cluster in a test: the fake API, a clock that follows tokio's paused time, running
 //! controllers, and a stand-in for scheduler and kubelet that moves pods through their life.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -49,12 +50,16 @@ impl Clock for FakeClock {
     }
 }
 
-/// The fake API with switches that make creates of one resource or all deletes fail or a
-/// read of one object panic, and with `scale` subresources a test puts there.
+/// The resources whose lists fail with a status, or are not answered while there is none.
+type FailingLists = HashMap<GroupVersionResource, Option<Status>>;
+
+/// The fake API with switches that make lists or creates of one resource or all deletes fail
+/// or a read of one object panic, and with `scale` subresources a test puts there.
 struct Faulty {
     inner: Arc<FakeClient>,
     failing_deletes: Arc<AtomicBool>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
+    failing_lists: watch::Receiver<FailingLists>,
     breaking: Arc<Mutex<Option<String>>>,
     scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
     access: Arc<Mutex<AccessRule>>,
@@ -83,7 +88,18 @@ impl Client for Faulty {
         scope: &'a ResourceScope,
         options: &'a ListOptions,
     ) -> BoxFuture<'a, Result<ObjectList>> {
-        self.inner.list(scope, options)
+        let mut failing = self.failing_lists.clone();
+        Box::pin(async move {
+            let answered = |failing: &FailingLists| !matches!(failing.get(&scope.gvr), Some(None));
+            let failure = match failing.wait_for(answered).await {
+                Ok(failing) => failing.get(&scope.gvr).cloned().flatten(),
+                Err(_) => None,
+            };
+            match failure {
+                Some(status) => Err(status),
+                None => self.inner.list(scope, options).await,
+            }
+        })
     }
 
     fn watch<'a>(
@@ -178,6 +194,7 @@ pub(crate) struct Harness {
     pub(crate) client: Arc<FakeClient>,
     failing_deletes: Arc<AtomicBool>,
     failing_creates: Arc<Mutex<Option<(GroupVersionResource, Status)>>>,
+    failing_lists: watch::Sender<FailingLists>,
     breaking: Arc<Mutex<Option<String>>>,
     scales: Arc<Mutex<Vec<(ResourceRef, Object)>>>,
     access: Arc<Mutex<AccessRule>>,
@@ -200,6 +217,7 @@ impl Harness {
         let client = Arc::new(FakeClient::new());
         let failing_deletes = Arc::new(AtomicBool::new(false));
         let failing_creates = Arc::new(Mutex::new(None));
+        let failing_lists = watch::Sender::new(FailingLists::new());
         let breaking = Arc::new(Mutex::new(None));
         let scales = Arc::new(Mutex::new(Vec::new()));
         let access: Arc<Mutex<AccessRule>> = Arc::new(Mutex::new(Box::new(|_| false)));
@@ -207,6 +225,7 @@ impl Harness {
             inner: client.clone(),
             failing_deletes: failing_deletes.clone(),
             failing_creates: failing_creates.clone(),
+            failing_lists: failing_lists.subscribe(),
             breaking: breaking.clone(),
             scales: scales.clone(),
             access: access.clone(),
@@ -220,6 +239,7 @@ impl Harness {
             client,
             failing_deletes,
             failing_creates,
+            failing_lists,
             breaking,
             scales,
             access,
@@ -251,6 +271,20 @@ impl Harness {
     /// Makes the controllers' creates of `gvr` fail with `status`, or work again.
     pub(crate) fn fail_creates(&self, failure: Option<(&GroupVersionResource, Status)>) {
         *self.failing_creates.lock().unwrap() = failure.map(|(gvr, status)| (gvr.clone(), status));
+    }
+
+    /// Makes the controllers' lists of `gvr` fail with `status`, or wait while there is none.
+    pub(crate) fn fail_lists(&self, gvr: &GroupVersionResource, failure: Option<Status>) {
+        self.failing_lists.send_modify(|failing| {
+            failing.insert(gvr.clone(), failure);
+        });
+    }
+
+    /// Answers the controllers' lists of `gvr` again.
+    pub(crate) fn answer_lists(&self, gvr: &GroupVersionResource) {
+        self.failing_lists.send_modify(|failing| {
+            failing.remove(gvr);
+        });
     }
 
     /// Makes the controllers' deletes fail, or work again.

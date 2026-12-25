@@ -115,7 +115,13 @@ fn a_selector_is_checked_against_the_fields_of_a_device_before_it_is_stored() {
         assert!(cost < SELECTOR_COST_LIMIT, "{expression}: {cost}");
     }
     let unknown = check("device.model == 'a100'").expect_err("no such field");
-    assert!(unknown.message.contains("undefined field 'model'"));
+    assert!(unknown.contains("undefined field 'model'"));
+    assert!(check(r#"device.attributes["dra.example.com"].healthy"#).is_ok());
+    assert_eq!(
+        check("device.driver"),
+        Err("must evaluate to bool or the unknown type, not string".to_owned())
+    );
+    assert!(check("device.driver == 1").is_err());
     let costly = "device.attributes.all(a, device.attributes.all(b, device.attributes.all(c, \
                   device.attributes.all(d, a != b && c != d))))";
     assert!(check(costly).expect("compiles") > SELECTOR_COST_LIMIT);

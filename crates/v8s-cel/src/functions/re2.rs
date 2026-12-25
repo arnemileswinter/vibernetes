@@ -1,6 +1,8 @@
 //! Whether a text is a regular expression in Go's syntax. The engine that runs them
 //! knows less of that syntax; what it refuses may still be a regular expression.
 
+use super::regex;
+
 /// Times one repetition may ask for.
 const MAX_REPEAT: u32 = 1000;
 
@@ -9,10 +11,9 @@ const POSIX_CLASSES: [&str; 14] = [
     "space", "upper", "word", "xdigit",
 ];
 
-/// Whether Go compiles it, except for repetitions that are only too many together and
-/// Unicode classes nobody knows.
+/// Whether Go compiles it, except for Unicode classes nobody knows.
 pub(crate) fn is_valid(pattern: &str) -> bool {
-    parse(pattern).is_some()
+    parse(pattern).is_some() && regex::endless(pattern).is_ok()
 }
 
 fn split(text: &str) -> Option<(char, &str)> {
@@ -281,6 +282,8 @@ mod tests {
             "[\\p{Lu}]",
             "\\Q+|*?{[\\E",
             "\\Qab\\E*",
+            "\\Q{2000}\\E",
+            "(x{100}y{10}){10}",
             "\\Q\\\\E",
             "(?P<name>a)",
             "(?<name>a)",
@@ -340,6 +343,8 @@ mod tests {
             "x{9876543210}",
             "x{2,1}",
             "x{1,9876543210}",
+            "(x{1000}){15}",
+            "((((((((((x{2}){2}){2}){2}){2}){2}){2}){2}){2}){2})",
             "(?P<name>a",
             "(?P<name>",
             "(?P<name",

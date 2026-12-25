@@ -407,10 +407,7 @@ fn selector_expression(expression: &str, path: &Path) -> ErrorList {
         return Error::too_long(path, MAX_SELECTOR_LENGTH).into();
     }
     match check(expression) {
-        Err(error) => {
-            let detail = format!("compilation failed: {}", error.message);
-            Error::invalid(path, expression, detail).into()
-        }
+        Err(detail) => Error::invalid(path, expression, detail).into(),
         Ok(cost) if cost > SELECTOR_COST_LIMIT => {
             Error::forbidden(path, "too complex, exceeds cost limit").into()
         }

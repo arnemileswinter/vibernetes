@@ -12,7 +12,7 @@ use v8s_api::schema::OwnedSchema;
 
 use crate::functions::semver::Semver;
 use crate::value::{Key, MapValue, Value};
-use crate::{Activation, Budget, CompileError, Env, EvalError, Program, Type};
+use crate::{Activation, Budget, Env, EvalError, Program, Type};
 
 /// What evaluating one selector against one device may cost.
 pub const SELECTOR_COST_LIMIT: u64 = 1_000_000;
@@ -58,13 +58,22 @@ pub fn env() -> Env<'static> {
 /// gives the most that evaluating it can cost.
 ///
 /// # Errors
-/// The expression does not compile or names a field devices do not have.
-pub fn check(selector: &str) -> Result<u64, CompileError> {
-    Env::new()
+/// Why it is refused, as the API reports it: the expression does not compile, names a
+/// field devices do not have or is no condition.
+pub fn check(selector: &str) -> Result<u64, String> {
+    let program = Env::new()
         .variable(DEVICE, Type::Schema(SCHEMA.root()))
         .bindings(true)
-        .compile(selector)
-        .map(|program| program.max_cost())
+        .check(selector)
+        .map_err(|error| format!("compilation failed: {}", error.message))?;
+    let result = program.result_type();
+    if result.is("bool") || result.is("dyn") {
+        Ok(program.max_cost())
+    } else {
+        Err(format!(
+            "must evaluate to bool or the unknown type, not {result}"
+        ))
+    }
 }
 
 /// Whether the text is a semantic version, the only form a version attribute may have.

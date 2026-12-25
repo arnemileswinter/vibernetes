@@ -88,6 +88,7 @@ fn after_escape(text: &str) -> &str {
         Some('x' | 'u' | 'U' | 'p' | 'P') if rest.starts_with('{') => {
             rest.split_once('}').map_or("", |(_, rest)| rest)
         }
+        Some('Q') => rest.split_once("\\E").map_or("", |(_, rest)| rest),
         _ => rest,
     }
 }
@@ -110,9 +111,9 @@ fn after_class(text: &str) -> &str {
     ""
 }
 
-/// Whether the pattern repeats something without an upper bound. Fails where Go does:
+/// Whether the pattern may repeat something without an upper bound. Fails where Go does:
 /// when repetitions within each other come to more than [`MAX_REPEAT`].
-fn endless(pattern: &str) -> ::std::result::Result<bool, String> {
+pub(super) fn endless(pattern: &str) -> ::std::result::Result<bool, String> {
     let mut endless = false;
     // How often what stands before repeats something in it, and the most of that in this
     // group and in those around it.
@@ -135,7 +136,8 @@ fn endless(pattern: &str) -> ::std::result::Result<bool, String> {
             '*' | '+' => endless = true,
             '?' => {}
             '{' => match repetition(after) {
-                None => last = 1,
+                // The engine takes some repetitions that Go does not.
+                None => (last, endless) = (1, true),
                 Some((count, open, after)) => {
                     last = last.saturating_mul(count);
                     if count > MAX_REPEAT || last > MAX_REPEAT {
@@ -230,7 +232,9 @@ mod tests {
             ("[a-z]+", true),
             (r"[]\]{2000}[:alpha:]*+]", false),
             (r"\+\*\x{2028}", false),
-            ("a{,2000}", false),
+            ("a{,2000}", true),
+            ("a{2, }", true),
+            (r"\Qa{2000}*\Eb", false),
         ] {
             assert_eq!(endless(pattern), Ok(expected), "{pattern}");
         }

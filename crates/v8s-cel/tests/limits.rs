@@ -3,7 +3,11 @@
 
 #![allow(clippy::expect_used, reason = "test helpers fail by panicking")]
 
-use v8s_cel::{Activation, Budget, Env, EvalError, LazyVariables, PER_CALL_LIMIT, Type, Value};
+use std::sync::Arc;
+
+use v8s_cel::{
+    Activation, Budget, Env, EvalError, LazyVariables, List, ListKind, PER_CALL_LIMIT, Type, Value,
+};
 
 fn eval_with(text: &str, expression: &str) -> Result<Value, EvalError> {
     let env = Env::new().bindings(true).variable("text", Type::Dyn);
@@ -164,6 +168,40 @@ fn the_expressions_of_a_request_share_its_steps() {
         Err(EvalError::BudgetExhausted)
     );
     assert!(budget.remaining() > 100, "neither cost much");
+}
+
+#[test]
+fn comparing_and_adding_sets_is_counted() {
+    let set = |items: Vec<Value>, expression: &str| {
+        let env = Env::new().variable("set", Type::Dyn);
+        let program = env.compile(expression).expect(expression);
+        let set = Value::List(Arc::new(List::new(items, ListKind::Set)));
+        let activation = Activation::new().bind("set", set);
+        program.eval(&activation, &mut Budget::new(PER_CALL_LIMIT))
+    };
+    let small = vec![Value::string("a"), Value::string("b")];
+    for expression in ["set + ['c', 'a'] == ['a', 'b', 'c']", "set == ['b', 'a']"] {
+        assert_eq!(
+            set(small.clone(), expression),
+            Ok(Value::Bool(true)),
+            "{expression}"
+        );
+    }
+    let large = vec![Value::string("x".repeat(20_000)); 4096];
+    for expression in ["set == set", "size(set + set) > 0"] {
+        assert_eq!(
+            set(large.clone(), expression),
+            Err(EvalError::CostLimitExceeded),
+            "{expression}"
+        );
+    }
+    // A set of what is no scalar cannot be compared.
+    let odd = vec![Value::from_json(&serde_json::json!({}))];
+    assert_eq!(set(odd.clone(), "[1] in [set, [1]]"), Ok(Value::Bool(true)));
+    assert!(matches!(
+        set(odd, "[1] in [set, [2]]"),
+        Err(EvalError::Failed(_))
+    ));
 }
 
 #[test]

@@ -3,6 +3,7 @@ use v8s_api::client::fake::FakeClient;
 use v8s_api::client::queue::WorkQueue;
 use v8s_api::client::{ListOptions, ListWatchEvent};
 use v8s_api::ident::GroupVersionResource;
+use v8s_metrics::{Format, parse, render};
 
 use super::pod::project;
 use super::*;
@@ -209,6 +210,19 @@ fn plan(service: &ServiceView, pods: &[EndpointPod], existing: &[EndpointSlice])
         &[AddressType::IPv4],
         100,
     )
+}
+
+/// A plan with nothing to write for slices that hold this many endpoints.
+pub(crate) fn nothing_to_do(endpoints: usize, slices: usize) -> Plan {
+    let mut measured = Measured {
+        slices,
+        ..Measured::default()
+    };
+    measured.want(endpoints, 100);
+    Plan {
+        measured: vec![measured],
+        ..Plan::default()
+    }
 }
 
 /// Gives the planned slices the names and the shape the server would.
@@ -419,7 +433,7 @@ fn slices_hold_at_most_the_maximum_and_a_second_pass_changes_nothing() {
     assert_eq!(first.create.len(), 3);
     let slices = applied(first, &[]);
     assert_eq!(sizes(&slices), [50, 100, 100]);
-    assert_eq!(plan(&service, &pods, &slices), Plan::default());
+    assert_eq!(plan(&service, &pods, &slices), nothing_to_do(250, 3));
 }
 
 #[test]
@@ -444,6 +458,17 @@ fn removed_endpoints_leave_and_new_ones_fill_changed_slices_first() {
     };
     assert_eq!(name_of(updated), name_of(full));
     assert_eq!(endpoints_of(updated).len(), 95);
+    assert_eq!(
+        next.measured,
+        [Measured {
+            added: 5,
+            removed: 10,
+            endpoints: 245,
+            slices: 3,
+            desired_slices: 3,
+            changed: 1,
+        }]
+    );
 }
 
 #[test]
@@ -490,7 +515,7 @@ fn a_service_without_endpoints_keeps_one_empty_slice() {
         (Some(vec![]), Some(vec![]))
     );
     let slices = applied(first, &[]);
-    assert_eq!(plan(&service, &[], &slices), Plan::default());
+    assert_eq!(plan(&service, &[], &slices), nothing_to_do(0, 1));
 
     // The last endpoint leaving turns its slice into the placeholder instead of replacing it.
     let slices = applied(plan(&service, &many_pods(0..1), &slices), &slices);
@@ -753,7 +778,7 @@ async fn the_controller_writes_slices_and_recognises_its_own_writes() {
     controller.sync_service(&key).await.unwrap();
     // Until the cache shows the new slice the controller refuses to decide again.
     let error = controller.sync_service(&key).await.unwrap_err();
-    assert!(error.message.contains("out of date"));
+    assert!(matches!(error, SyncError::Stale));
 
     cluster.refresh_all().await;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -770,6 +795,44 @@ async fn the_controller_writes_slices_and_recognises_its_own_writes() {
     let endpoints = endpoints_of(&slices[0]);
     assert_eq!(endpoints.len(), 2);
     assert_eq!(endpoints[0].zone.as_deref(), Some("zone-a"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn syncs_and_their_changes_are_measured() {
+    const DISTRIBUTION: &str = "PreferSameNode";
+    let value = |name: &str, label: &str, wanted: &str| -> f64 {
+        let name = format!("endpoint_slice_controller_{name}");
+        parse(&render(Format::Text, &[&metrics::METRICS]))
+            .map(Result::unwrap)
+            .filter(|sample| sample.name == name && sample.label(label) == Some(wanted))
+            .map(|sample| sample.value)
+            .sum()
+    };
+    let cluster = web_cluster().await;
+    let spec = json!({"spec": {"trafficDistribution": DISTRIBUTION}});
+    cluster.patch(SERVICES.clone(), "ns", "web", spec).await;
+    let controller = controller(&cluster);
+    cluster.refresh_all().await;
+    let key = ObjectKey::new("ns", "web");
+    controller.sync(&key).await.unwrap();
+    assert!(controller.sync(&key).await.is_err());
+    cluster.refresh_all().await;
+    controller.sync(&key).await.unwrap();
+
+    let label = "traffic_distribution";
+    let changed = |part: &str| {
+        let name = format!("endpointslices_changed_per_sync_{part}");
+        value(&name, label, DISTRIBUTION)
+    };
+    assert_eq!((changed("count"), changed("sum")), (2.0, 1.0));
+    let services = "services_count_by_traffic_distribution";
+    assert_eq!(value(services, label, DISTRIBUTION), 1.0);
+    assert!(value("syncs", "result", "success") >= 2.0);
+    assert!(value("syncs", "result", "stale") >= 1.0);
+    assert!(value("changes_total", "operation", "create") >= 1.0);
+
+    drop(controller);
+    assert_eq!(value(services, label, DISTRIBUTION), 0.0);
 }
 
 #[tokio::test(start_paused = true)]

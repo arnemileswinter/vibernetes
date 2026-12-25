@@ -9,7 +9,7 @@ use super::topology::{
 use super::*;
 use crate::endpointslice::pod::EndpointPod;
 use crate::endpointslice::reconcile;
-use crate::endpointslice::tests::{endpoint_pod, pod, service, view};
+use crate::endpointslice::tests::{endpoint_pod, nothing_to_do, pod, service, view};
 
 const DISABLED: &str = "TopologyAwareHintsDisabled";
 const ENABLED: &str = "TopologyAwareHintsEnabled";
@@ -936,7 +936,7 @@ fn the_annotation_shares_out_the_endpoints_of_existing_slices() {
         // Once there, the hints stay as they are and go with the annotation.
         assert_eq!(
             planned(&service, &pods, &topology, &slices),
-            Plan::default(),
+            nothing_to_do(pods.len(), slices.len()),
             "{name}"
         );
         let plan = planned(&plain, &pods, &topology, &slices);
@@ -951,9 +951,25 @@ fn the_annotation_shares_out_the_endpoints_of_existing_slices() {
         );
         assert_eq!(
             planned(&plain, &pods, &topology, &existing),
-            Plan::default(),
+            nothing_to_do(pods.len(), slices.len()),
             "{name}"
         );
+    }
+}
+
+#[test]
+fn metrics_name_what_decides_the_hints() {
+    let cases = [
+        ("", None, ["Disabled", ""]),
+        ("", Some("PreferClose"), ["Disabled", "PreferClose"]),
+        ("", Some("PreferSameZone"), ["Disabled", "PreferSameZone"]),
+        ("", Some("PreferSameNode"), ["Disabled", "PreferSameNode"]),
+        ("", Some("example.com/other"), ["Disabled", ""]),
+        ("Auto", Some("PreferClose"), ["Auto", ""]),
+    ];
+    for (annotation, distribution, labels) in cases {
+        let service = web(json!({TOPOLOGY_AWARE_HINTS: annotation}), distribution);
+        assert_eq!(metric_labels(&service), labels);
     }
 }
 

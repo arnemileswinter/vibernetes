@@ -3,6 +3,7 @@
 //! resolve the Service's ports to.
 
 mod hints;
+pub mod metrics;
 pub(crate) mod pod;
 mod selectors;
 pub(crate) mod tracker;
@@ -23,6 +24,7 @@ use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::status::Status;
 
 use self::hints::{HintEvent, TopologyCache, node_differs};
+use self::metrics::{Measured, Totals};
 use self::pod::EndpointPod;
 pub use self::selectors::ServiceSelectors;
 use self::tracker::WriteTracker;
@@ -365,11 +367,14 @@ pub(crate) struct Plan {
     /// Pods that could not be represented.
     pub(crate) errors: Vec<String>,
     events: Vec<HintEvent>,
+    /// By address type.
+    measured: Vec<Measured>,
 }
 
 /// Distributes the desired endpoints of one port set over the existing slices with that port
 /// set: endpoints stay in the slice they are in, removed ones leave it, new ones fill up
-/// slices that change anyway, then the fullest slice they fit into, then new slices.
+/// slices that change anyway, then the fullest slice they fit into, then new slices. Returns
+/// how many endpoints are added and removed.
 fn reconcile_port_set(
     service: &ServiceView,
     existing: &[&EndpointSlice],
@@ -378,7 +383,8 @@ fn reconcile_port_set(
     address_type: AddressType,
     max: usize,
     plan: &mut Plan,
-) {
+) -> (usize, usize) {
+    let mut removed = 0;
     let mut slices: BTreeMap<String, EndpointSlice> = BTreeMap::new();
     let mut unchanged = BTreeSet::new();
     let mut to_update = BTreeSet::new();
@@ -393,6 +399,7 @@ fn reconcile_port_set(
                 kept.push(wanted);
             }
         }
+        removed += endpoints_of(slice).len() - kept.len();
         let (labels, labels_changed) = slice_labels(slice, service);
         if endpoint_updated || kept.len() != endpoints_of(slice).len() {
             if kept.is_empty() {
@@ -415,6 +422,7 @@ fn reconcile_port_set(
         }
     }
 
+    let added = desired.len();
     if !desired.is_empty() && !to_update.is_empty() {
         let mut fullest_first: Vec<&String> = to_update.iter().collect();
         fullest_first.sort_by_key(|name| std::cmp::Reverse(endpoints_of(&slices[*name]).len()));
@@ -473,6 +481,7 @@ fn reconcile_port_set(
             plan.update.push(slice);
         }
     }
+    (added, removed)
 }
 
 /// Whether `slice` already is the empty slice a Service without endpoints keeps.
@@ -550,12 +559,14 @@ fn reconcile_address_type(
             plan.delete.extend(slices.iter().map(|s| (*s).clone()));
         }
     }
+    let mut measured = Measured::default();
     for (key, (ports, endpoints)) in desired {
+        measured.want(endpoints.len(), max);
         let slices = existing_by_ports
             .get(&key)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        reconcile_port_set(
+        let (added, removed) = reconcile_port_set(
             service,
             slices,
             endpoints,
@@ -564,6 +575,8 @@ fn reconcile_address_type(
             max,
             &mut plan,
         );
+        measured.added += added;
+        measured.removed += removed;
     }
 
     // A Service without endpoints keeps one empty slice.
@@ -575,6 +588,7 @@ fn reconcile_address_type(
             plan.create.push(placeholder);
         }
     }
+    measured.slices = existing.len() + plan.create.len() - plan.delete.len();
     hints::assign(topology, service, address_type, existing, &mut plan);
 
     // Reuse the names of slices that would be deleted for slices that would be created.
@@ -590,6 +604,8 @@ fn reconcile_address_type(
             index += 1;
         }
     }
+    measured.changed = plan.create.len() + plan.update.len() + plan.delete.len();
+    plan.measured.push(measured);
     if service.deleting {
         plan.create.clear();
     }
@@ -628,6 +644,7 @@ fn reconcile(
         plan.delete.extend(part.delete);
         plan.errors.extend(part.errors);
         plan.events.extend(part.events);
+        plan.measured.extend(part.measured);
     }
     // Slices of an address type the Service no longer has.
     for gone in [AddressType::IPv4, AddressType::IPv6] {
@@ -734,6 +751,23 @@ pub(crate) fn service_owner(meta: &v8s_api::meta::ObjectMeta) -> Owner<'_> {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+enum SyncError {
+    #[error("EndpointSlice informer cache is out of date")]
+    Stale,
+    #[error(transparent)]
+    Api(#[from] Status),
+}
+
+impl From<SyncError> for Error {
+    fn from(error: SyncError) -> Self {
+        match error {
+            SyncError::Stale => Self::Invalid(error.to_string()),
+            SyncError::Api(status) => Self::Api(status),
+        }
+    }
+}
+
 pub struct EndpointSliceController {
     client: Arc<dyn Client>,
     recorder: EventRecorder,
@@ -744,6 +778,7 @@ pub struct EndpointSliceController {
     address_types: Vec<AddressType>,
     selectors: Arc<ServiceSelectors>,
     topology: TopologyCache,
+    totals: Totals,
     queue: WorkQueue<ObjectKey>,
     tracker: WriteTracker,
     triggers: TriggerTimes,
@@ -782,6 +817,7 @@ impl EndpointSliceController {
             address_types,
             selectors,
             topology: TopologyCache::default(),
+            totals: Totals::default(),
             queue: WorkQueue::default(),
             tracker: WriteTracker::default(),
             triggers: TriggerTimes::default(),
@@ -832,12 +868,13 @@ impl EndpointSliceController {
     /// Brings the slices of the Service under `key` in line with its pods. Fails when the
     /// cache is behind this controller's writes, a pod cannot be represented, or a write
     /// fails; all are worth retrying.
-    async fn sync_service(&self, key: &ObjectKey) -> Result<(), Status> {
+    async fn sync_service(&self, key: &ObjectKey) -> Result<(), SyncError> {
         for service in self.topology.follow(&self.nodes) {
             self.queue.add(service);
         }
         let Some(cached_service) = self.services.get_key(key) else {
             // The slices go with their owner.
+            self.totals.forget(key);
             self.topology.forget(key);
             self.tracker.forget(key);
             self.triggers.forget(key);
@@ -854,9 +891,7 @@ impl EndpointSliceController {
                 .map(|slice| slice.meta.resource_version.clone())
         };
         if self.tracker.is_behind(key, cached) {
-            return Err(Status::internal_error(
-                "EndpointSlice informer cache is out of date",
-            ));
+            return Err(SyncError::Stale);
         }
         let existing: Vec<EndpointSlice> = self
             .slices
@@ -894,6 +929,11 @@ impl EndpointSliceController {
             trigger::annotate(&mut slice.metadata, changed);
         }
         let mut result = self.apply(key, &plan).await;
+        let labels = hints::metric_labels(&service);
+        self.totals.planned(key, labels[1], &plan.measured);
+        if result.is_ok() {
+            metrics::applied(&labels, &plan.measured);
+        }
         if result.is_ok() && !plan.errors.is_empty() {
             result = Err(Status::internal_error(plan.errors.join(", ")));
         }
@@ -916,7 +956,7 @@ impl EndpointSliceController {
         if self.topology.is_behind(key) {
             self.queue.add(key.clone());
         }
-        result
+        Ok(result?)
     }
 
     async fn apply(&self, service: &ObjectKey, plan: &Plan) -> Result<(), Status> {
@@ -933,6 +973,7 @@ impl EndpointSliceController {
                 .await
             {
                 Ok(created) => {
+                    metrics::wrote("create");
                     self.tracker
                         .wrote(service, &created.meta.name, &created.meta.resource_version);
                 }
@@ -951,9 +992,11 @@ impl EndpointSliceController {
                 )
                 .await
             {
-                Ok(updated) => self
-                    .tracker
-                    .wrote(service, name, &updated.meta.resource_version),
+                Ok(updated) => {
+                    metrics::wrote("update");
+                    self.tracker
+                        .wrote(service, name, &updated.meta.resource_version);
+                }
                 Err(status) => return Err(failed("update", name, &status)),
             }
         }
@@ -964,7 +1007,10 @@ impl EndpointSliceController {
                 .delete(&scope.object(name), &DeleteOptions::default())
                 .await
             {
-                Ok(_) => self.tracker.deleted(service, name),
+                Ok(_) => {
+                    metrics::wrote("delete");
+                    self.tracker.deleted(service, name);
+                }
                 Err(status) if status.is_not_found() => {}
                 Err(status) => return Err(failed("delete", name, &status)),
             }
@@ -983,7 +1029,11 @@ impl Reconciler for EndpointSliceController {
     }
 
     fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async move { Ok(self.sync_service(key).await?) })
+        Box::pin(async move {
+            let result = self.sync_service(key).await;
+            metrics::synced(&result);
+            Ok(result?)
+        })
     }
 }
 

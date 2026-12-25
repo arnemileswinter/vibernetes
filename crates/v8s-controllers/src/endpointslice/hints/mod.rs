@@ -123,6 +123,20 @@ fn is_topology_aware(annotations: Option<&BTreeMap<String, String>>) -> bool {
         .is_some_and(|mode| mode == "Auto" || mode == "auto")
 }
 
+fn traffic_distribution(service: &ServiceView) -> Option<&str> {
+    let spec = service.service.spec.as_ref()?;
+    spec.traffic_distribution.as_deref()
+}
+
+/// The values of the `topology` and `traffic_distribution` labels for the Service.
+pub(super) fn metric_labels(service: &ServiceView) -> [&str; 2] {
+    if is_topology_aware(service.service.metadata.annotations.as_ref()) {
+        return ["Auto", ""];
+    }
+    let distribution = traffic_distribution(service).filter(|d| Preference::of(d).is_some());
+    ["Disabled", distribution.unwrap_or_default()]
+}
+
 /// Puts the hints the Service asks for on the slices of one address type in `plan`, made for
 /// the `existing` ones, and takes away those it does not ask for.
 pub(super) fn assign(
@@ -160,12 +174,7 @@ pub(super) fn assign(
             address_type,
         ));
     }
-    let distribution = service
-        .service
-        .spec
-        .as_ref()
-        .and_then(|spec| spec.traffic_distribution.as_deref());
-    match distribution.and_then(Preference::of) {
+    match traffic_distribution(service).and_then(Preference::of) {
         Some(preference) => preference.add_hints(&mut slices),
         None => slices.remove_hints(),
     }

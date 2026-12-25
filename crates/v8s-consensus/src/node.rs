@@ -3,8 +3,9 @@
 //! of its own, so a slow sync never delays a heartbeat, and the state machine
 //! has a task of its own that takes its work strictly in order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,7 +15,7 @@ use tokio::time::Instant;
 use crate::core::{
     Change, Config, Effect, Leadership, Load, Raft, RecoverError, Recovered, Rejected, Save, Status,
 };
-use crate::entry::{Entry, Index, Membership, NodeId, Payload, SnapshotMeta, Term};
+use crate::entry::{Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta, Term};
 use crate::machine::{MachineError, SnapshotSink, SnapshotSource, StateMachine};
 use crate::message::Message;
 use crate::storage::{LogStore, StorageError};
@@ -196,7 +197,8 @@ enum Done {
     },
     SnapshotOpened {
         to: NodeId,
-        index: Option<Index>,
+        /// The index the image holds and its length.
+        opened: Option<(Index, u64)>,
     },
     SnapshotChunk {
         to: NodeId,
@@ -256,12 +258,37 @@ enum MachineJob {
     },
 }
 
+/// The part of a member that stopped working.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// The log store or the state machine reported an error: the disk, or
+    /// data that is not what was written.
+    Storage,
+    /// The thread that writes the log ended.
+    LogThread,
+    /// The task that applies entries to the state machine ended.
+    StateMachine,
+    /// The task that runs the protocol ended.
+    Driver,
+}
+
+/// Why a member no longer takes part. It does not recover in place: what
+/// it acknowledged may not be on disk, or what would have noticed is gone.
+/// The process that owns it restarts, and recovery from the log decides.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("consensus failed ({part:?}): {why}")]
+pub struct Failure {
+    pub part: Part,
+    pub why: String,
+}
+
 /// A running consensus member. Clones share it.
 #[derive(Clone)]
 pub struct Node {
     id: NodeId,
     input: mpsc::Sender<Input>,
     leadership: watch::Receiver<Leadership>,
+    failure: watch::Receiver<Option<Failure>>,
     request_timeout: Duration,
 }
 
@@ -279,9 +306,12 @@ impl Node {
         let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<LogJob>(64);
         let (loaded_tx, loaded_rx) = oneshot::channel();
         let log_done = done_tx.clone();
+        let (log_alive, log_ended) = oneshot::channel::<()>();
         std::thread::Builder::new()
             .name("consensus-log".into())
             .spawn(move || {
+                // Dropped when the thread ends, however it ends.
+                let _alive = log_alive;
                 let _ = loaded_tx.send(log.load());
                 log_thread(log, &log_rx, &log_done);
             })
@@ -293,9 +323,11 @@ impl Node {
         let id = options.core.id;
         let raft = Raft::new(options.core.clone(), recovered, applied, 0)?;
         let (machine_tx, machine_rx) = mpsc::channel(64);
-        tokio::spawn(machine_task(machine, machine_rx, done_tx));
+        let applying = tokio::spawn(machine_task(machine, machine_rx, done_tx));
         let (input_tx, input_rx) = mpsc::channel(options.queue);
         let (leadership_tx, leadership_rx) = watch::channel(raft.leadership());
+        let (failure_tx, failure_rx) = watch::channel(None);
+        let stopping = Arc::new(AtomicBool::new(false));
         let request_timeout = options.request_timeout;
         let driver = Driver {
             raft,
@@ -316,14 +348,65 @@ impl Node {
             membership: Membership::default(),
             leadership: leadership_tx,
             healthy: true,
+            failure: failure_tx.clone(),
+            stopping: stopping.clone(),
+            log_backlog: VecDeque::new(),
+            machine_backlog: VecDeque::new(),
+            refused_snapshot: 0,
         };
-        tokio::spawn(driver.run(input_rx, done_rx));
+        let driving = tokio::spawn(driver.run(input_rx, done_rx));
+        // The three run for as long as the member does. Whichever ends
+        // first without the member having been told to stop is the
+        // failure: nothing of what the others still do is to be relied on.
+        tokio::spawn(async move {
+            let ended = |how: Result<(), tokio::task::JoinError>| match how {
+                Ok(()) => Some("ended".to_owned()),
+                Err(error) if error.is_panic() => Some(format!("panicked: {error}")),
+                Err(_) => None,
+            };
+            let (part, why) = tokio::select! {
+                how = driving => (Part::Driver, ended(how)),
+                how = applying => (Part::StateMachine, ended(how)),
+                _ = log_ended => (Part::LogThread, Some("ended".to_owned())),
+            };
+            if let (Some(why), false) = (why, stopping.load(Ordering::Acquire)) {
+                tracing::error!(node = id, ?part, why, "a part of consensus stopped");
+                failure_tx.send_if_modified(|failure| {
+                    failure.is_none() && {
+                        *failure = Some(Failure { part, why });
+                        true
+                    }
+                });
+            }
+        });
         Ok(Self {
             id,
             input: input_tx,
             leadership: leadership_rx,
+            failure: failure_rx,
             request_timeout,
         })
+    }
+
+    /// Resolves when this member stopped working other than by
+    /// [`shutdown`](Self::shutdown): its storage failed, or one of its
+    /// tasks or its log thread ended. Never resolves otherwise. Whoever
+    /// owns the member ends the process on it; see [`Failure`].
+    pub async fn failed(&self) -> Failure {
+        let mut failure = self.failure.clone();
+        loop {
+            if let Some(failure) = failure.borrow_and_update().clone() {
+                return failure;
+            }
+            if failure.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
+    /// What [`failed`](Self::failed) resolves with, to look at without waiting.
+    pub fn failure(&self) -> watch::Receiver<Option<Failure>> {
+        self.failure.clone()
     }
 
     pub fn id(&self) -> NodeId {
@@ -369,8 +452,14 @@ impl Node {
     }
 
     /// Adds a server that receives the log without voting.
-    pub async fn add_learner(&self, id: NodeId, address: String) -> Result<(), ChangeError> {
-        self.change(Change::AddLearner { id, address }, true).await
+    pub async fn add_learner(
+        &self,
+        id: NodeId,
+        address: String,
+        key: KeyPin,
+    ) -> Result<(), ChangeError> {
+        self.change(Change::AddLearner { id, address, key }, true)
+            .await
     }
 
     /// Makes a learner that has caught up a voter.
@@ -520,13 +609,11 @@ async fn machine_task<M: StateMachine>(
             }
             MachineJob::SnapshotOpen { to } => match machine.snapshot().await {
                 Ok((index, source)) => {
+                    let opened = Some((index, source.size()));
                     sources.insert(to, source);
-                    Done::SnapshotOpened {
-                        to,
-                        index: Some(index),
-                    }
+                    Done::SnapshotOpened { to, opened }
                 }
-                Err(_) => Done::SnapshotOpened { to, index: None },
+                Err(_) => Done::SnapshotOpened { to, opened: None },
             },
             MachineJob::SnapshotRead {
                 to,
@@ -606,6 +693,14 @@ struct Driver<T> {
     membership: Membership,
     leadership: watch::Sender<Leadership>,
     healthy: bool,
+    failure: watch::Sender<Option<Failure>>,
+    /// Set before the driver returns because it was told to.
+    stopping: Arc<AtomicBool>,
+    /// What the workers have no room for yet, in order. While either holds
+    /// something the driver takes on nothing new; see [`Driver::busy`].
+    log_backlog: VecDeque<LogJob>,
+    machine_backlog: VecDeque<MachineJob>,
+    refused_snapshot: u64,
 }
 
 impl<T: Transport> Driver<T> {
@@ -625,12 +720,16 @@ impl<T: Transport> Driver<T> {
                 _ = ticks.tick() => self.on_tick(&mut out),
                 received = input.recv() => match received {
                     Some(Input::Shutdown { reply }) => break Some(reply),
+                    Some(received) if self.busy() && !matches!(received, Input::Status { .. }) => {
+                        Self::put_off(received);
+                    }
                     Some(received) => self.on_input(received, &mut out),
                     None => break None,
                 },
             }
             self.after(&mut out);
         };
+        self.stopping.store(true, Ordering::Release);
         // Leave the state machine durable so a restart replays nothing.
         if self.healthy && self.machine.send(MachineJob::Sync).await.is_ok() {
             while let Some(done) = done.recv().await {
@@ -644,7 +743,11 @@ impl<T: Transport> Driver<T> {
 
     /// Carries out what the core asked for, until it asks for nothing more.
     fn after(&mut self, out: &mut Vec<Effect>) {
-        while !out.is_empty() {
+        loop {
+            self.hand_over(out);
+            if out.is_empty() {
+                break;
+            }
             // First, so that what is sent to a new member has somewhere to go.
             if *self.raft.membership() != self.membership {
                 self.membership = self.raft.membership().clone();
@@ -654,30 +757,98 @@ impl<T: Transport> Driver<T> {
                 self.effect(effect, out);
             }
         }
+        let refused = self.raft.refused_snapshot_bytes();
+        if refused != self.refused_snapshot {
+            self.refused_snapshot = refused;
+            tracing::error!(
+                node = self.options.core.id,
+                bytes = refused,
+                max = self.options.core.max_snapshot_bytes,
+                "refused an image of the state from the leader: longer than this server \
+                 takes, or than the leader said it was"
+            );
+        }
+    }
+
+    /// Whether a worker has not taken everything it was given. A slow disk
+    /// is no fault: the driver then takes on nothing that would make more
+    /// work, so that what waits stays bounded, and goes on where it was
+    /// when the worker has caught up. Heartbeats do not wait for it.
+    fn busy(&self) -> bool {
+        !self.log_backlog.is_empty() || !self.machine_backlog.is_empty()
+    }
+
+    /// Answers what came in while a worker is behind without taking it on.
+    /// A message is dropped as the network might have dropped it, and its
+    /// sender repeats it; everyone else is told to come back.
+    fn put_off(input: Input) {
+        match input {
+            Input::Propose { reply, .. } => {
+                let _ = reply.send(Err(ProposeError::Busy));
+            }
+            Input::Read { reply } => {
+                let _ = reply.send(Err(ReadError::Busy));
+            }
+            Input::Change { reply, .. } => {
+                let _ = reply.send(Err(ChangeError::Rejected(Rejected::Busy)));
+            }
+            Input::Transfer { reply, .. } => {
+                let _ = reply.send(Err(Rejected::Busy));
+            }
+            Input::Export { reply } => {
+                let _ = reply.send(Err(MachineError::new("state machine is busy")));
+            }
+            Input::Status { .. } | Input::Message { .. } | Input::Shutdown { .. } => {}
+        }
+    }
+
+    /// Gives the workers what waits for them, as far as they have room.
+    /// Only a worker that is gone is a failure.
+    fn hand_over(&mut self, out: &mut Vec<Effect>) {
+        while let Some(job) = self.log_backlog.pop_front() {
+            match self.log.try_send(job) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(job)) => {
+                    self.log_backlog.push_front(job);
+                    break;
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    self.log_backlog.clear();
+                    self.unhealthy("the log thread ended", out);
+                }
+            }
+        }
+        while let Some(job) = self.machine_backlog.pop_front() {
+            match self.machine.try_send(job) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(job)) => {
+                    self.machine_backlog.push_front(job);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.machine_backlog.clear();
+                    self.unhealthy("the state machine task ended", out);
+                }
+            }
+        }
     }
 
     fn effect(&mut self, effect: Effect, out: &mut Vec<Effect>) {
-        let machine = |job: MachineJob| self.machine.try_send(job).is_ok();
-        let delivered = match effect {
-            Effect::Send { to, message } => {
-                self.transport.send(to, message);
-                true
-            }
-            Effect::Save(save) => self.log.try_send(LogJob::Save(save)).is_ok(),
+        let mut machine = |job: MachineJob| self.machine_backlog.push_back(job);
+        match effect {
+            Effect::Send { to, message } => self.transport.send(to, message),
+            Effect::Save(save) => self.log_backlog.push_back(LogJob::Save(save)),
             Effect::Load {
                 token,
                 from,
                 to,
                 max_bytes,
-            } => self
-                .log
-                .try_send(LogJob::Load {
-                    token,
-                    from,
-                    to,
-                    max_bytes,
-                })
-                .is_ok(),
+            } => self.log_backlog.push_back(LogJob::Load {
+                token,
+                from,
+                to,
+                max_bytes,
+            }),
             Effect::Apply(entries) => machine(MachineJob::Apply(entries)),
             Effect::SnapshotOpen { to } => machine(MachineJob::SnapshotOpen { to }),
             Effect::SnapshotRead {
@@ -691,10 +862,10 @@ impl<T: Transport> Driver<T> {
             }),
             Effect::SnapshotClose { to } => machine(MachineJob::SnapshotClose { to }),
             Effect::SnapshotWrite { offset, data, .. } => {
-                machine(MachineJob::SnapshotWrite { offset, data })
+                machine(MachineJob::SnapshotWrite { offset, data });
             }
             Effect::SnapshotInstall(meta) => {
-                machine(MachineJob::SnapshotInstall { index: meta.index })
+                machine(MachineJob::SnapshotInstall { index: meta.index });
             }
             Effect::ReadReady { id, index } => {
                 if let Some((_, _, waiters)) = self.read_inflight.take_if(|read| read.0 == id) {
@@ -703,7 +874,6 @@ impl<T: Transport> Driver<T> {
                     self.release_reads();
                     self.next_read(out);
                 }
-                true
             }
             Effect::ReadFailed { id } => {
                 if let Some((_, _, waiters)) = self.read_inflight.take_if(|read| read.0 == id) {
@@ -712,18 +882,16 @@ impl<T: Transport> Driver<T> {
                     }
                     self.next_read(out);
                 }
-                true
             }
             Effect::Leadership(leadership) => {
                 self.leadership.send_replace(leadership);
-                true
             }
-        };
-        if !delivered {
-            self.unhealthy("a worker stopped or fell behind", out);
         }
     }
 
+    /// The one way a member fails for good: its log store or its state
+    /// machine returned an error, or the thread or task that runs one of
+    /// them is gone. Slowness never leads here.
     fn unhealthy(&mut self, why: &str, out: &mut Vec<Effect>) {
         if self.healthy {
             self.healthy = false;
@@ -732,6 +900,15 @@ impl<T: Transport> Driver<T> {
                 why,
                 "consensus storage failed; stepping down"
             );
+            self.failure.send_if_modified(|failure| {
+                failure.is_none() && {
+                    *failure = Some(Failure {
+                        part: Part::Storage,
+                        why: why.to_owned(),
+                    });
+                    true
+                }
+            });
             self.raft.storage_failed(self.now(), out);
         }
     }
@@ -924,7 +1101,9 @@ impl<T: Transport> Driver<T> {
                 }
                 self.release_reads();
             }
-            Done::SnapshotOpened { to, index } => self.raft.snapshot_opened(now, to, index, out),
+            Done::SnapshotOpened { to, opened } => {
+                self.raft.snapshot_opened(now, to, opened, out);
+            }
             Done::SnapshotChunk { to, offset, chunk } => {
                 self.raft.snapshot_chunk(now, to, offset, chunk, out);
             }

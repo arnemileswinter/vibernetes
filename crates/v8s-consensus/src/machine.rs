@@ -48,6 +48,10 @@ pub trait StateMachine: Send + 'static {
 }
 
 pub trait SnapshotSource: Send + 'static {
+    /// The length of the whole image in bytes. The receiver is told it
+    /// first and takes no byte more.
+    fn size(&self) -> u64;
+
     /// The next at most `max_bytes` of the image; `None` after the last.
     fn read(&mut self, max_bytes: usize) -> Result<Option<Bytes>, MachineError>;
 }

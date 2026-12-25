@@ -3,19 +3,34 @@
 //! server is let in.
 //!
 //! The first server creates an authority that signs nothing but
-//! control-plane servers, and a join token: a secret together with that
-//! authority's certificate. A new server needs nothing else. It trusts
-//! exactly the authority in its token, proves the secret, and receives what
-//! every control-plane server must share and the log must never carry: the
-//! authorities with their keys and the key values are sealed with.
+//! control-plane servers. A member issues join tokens: a secret together
+//! with that authority's certificate and the pins of the members' keys. A
+//! new server needs nothing else. It trusts exactly the authority in its
+//! token, speaks only to a server whose key the token pins, proves the
+//! secret, and receives what every control-plane server must share and the
+//! log must never carry: the authorities with their keys and the key values
+//! are sealed with.
+//!
+//! Every server holds the authority's key, so a certificate alone says
+//! nothing about who presents it. Each server has one key of its own for
+//! the other servers, made when it is created or joins and never sent
+//! anywhere; the configuration the cluster agrees on pins it. Certificates
+//! are renewed over that same key. A server that lost it, or whose key is
+//! to change, is removed and joins anew.
+//!
+//! The servers keep of a token only its SHA-384, in the replicated state,
+//! until it is used or an hour has passed.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use rustls_pki_types::CertificateDer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
@@ -24,13 +39,15 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use v8s_apiserver::pki::write_private;
 use v8s_consensus::core::Config as CoreConfig;
-use v8s_consensus::net::{Limits, Net};
+use v8s_consensus::net::{self, Limits, Net};
 use v8s_consensus::tls::{self, Enroller, ORGANIZATION, Tls};
-use v8s_consensus::{ChangeError, Identity, LogStore, Node, NodeId, Options, Redb, cluster};
+use v8s_consensus::{
+    ChangeError, Identity, KeyPin, LogStore, Membership, Node, NodeId, Options, Redb, cluster,
+};
 use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
 use v8s_crypto::key::PrivateKey;
-use v8s_store::{Backend, Config, Forward, Store};
+use v8s_store::{Backend, Config, Expect, Forward, Op, Range, Store};
 
 use crate::panics::critical;
 use crate::supervise;
@@ -43,10 +60,19 @@ const PEER_CA: &str = "peer/ca.crt";
 const PEER_CA_KEY: &str = "peer/ca.key";
 const SEALING_KEY: &str = "sealing.key";
 const PKI: &str = "pki";
-pub const JOIN_TOKEN: &str = "join-token";
+/// This server's own key for the other servers; never leaves it.
+const PEER_KEY: &str = "peer/server.key";
+/// Who the members are, as a joining server was told when it was let in.
+const KNOWN: &str = "peer/members";
+/// What the servers keep of join tokens and of the servers let in with one.
+const JOINS: &[u8] = b"vibernetes/join/";
+const TOKENS: &[u8] = b"vibernetes/join/token/";
+const ADMITTED: &[u8] = b"vibernetes/join/admitted/";
+const MAX_TOKENS: usize = 16;
+const MAX_TOKEN_MEMBERS: usize = 64;
 /// Holds the address asked to let this server in until it is a voter.
 const JOINING: &str = "joining";
-const TOKEN_PREFIX: &str = "v8s1";
+const TOKEN_PREFIX: &str = "v8s2";
 const AUTHORITY_YEARS: i64 = 10;
 const CERTIFICATE_DAYS: i64 = 365;
 const CONTROL: &str = "control/members.sock";
@@ -97,6 +123,14 @@ fn unix(time: SystemTime) -> i64 {
     i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
 }
 
+/// When a record under [`JOINS`] stops counting: its value begins with
+/// that time. One that cannot be read counts no longer.
+fn expiry(value: &[u8]) -> i64 {
+    let time = value.split(|byte| *byte == b' ').next().unwrap_or_default();
+    let time = std::str::from_utf8(time).ok();
+    time.and_then(|time| time.parse().ok()).unwrap_or(0)
+}
+
 /// A random id that is not zero, which stands for "none" on the wire.
 fn random_id() -> Result<u64, Error> {
     loop {
@@ -131,6 +165,8 @@ pub fn private_dir(path: &Path) -> Result<(), Error> {
 struct Peers {
     authority: CertificateAuthority,
     trust: TrustBundle,
+    /// This server's key: the one the configuration pins for it.
+    key: PrivateKey,
 }
 
 impl Peers {
@@ -155,29 +191,59 @@ impl Peers {
         let key = PrivateKey::from_pkcs8(&read(&dir.join(PEER_CA_KEY))?)?;
         let trust = TrustBundle::new([certificate.clone()])?;
         let authority = CertificateAuthority::new(certificate, &key)?;
-        Ok(Self { authority, trust })
+        let own = dir.join(PEER_KEY);
+        if !own.exists() {
+            return Err(format!(
+                "{} is missing: without its key this server cannot prove to the others who it \
+                 is. Remove it from the control plane (vibernetes member remove) and join it \
+                 anew with an empty data directory",
+                own.display()
+            )
+            .into());
+        }
+        let key = PrivateKey::from_pkcs8(&read(&own)?)?;
+        Ok(Self {
+            authority,
+            trust,
+            key,
+        })
     }
 
-    /// The authority of a new cluster and the token to join it with; what
-    /// the directory holds of them already is kept.
+    /// Makes this server's own key unless the directory holds one.
+    fn own_key(dir: &Path) -> Result<PrivateKey, Error> {
+        let path = dir.join(PEER_KEY);
+        if path.exists() {
+            return Ok(PrivateKey::from_pkcs8(&read(&path)?)?);
+        }
+        private_dir(&dir.join("peer"))?;
+        let key = PrivateKey::generate(KeyType::DEFAULT)?;
+        write_private(&path, key.pkcs8().secret_pkcs8_der())?;
+        Ok(key)
+    }
+
+    /// The authority of a new cluster and this server's key; what the
+    /// directory holds of them already is kept.
     fn found(dir: &Path, now: SystemTime) -> Result<Self, Error> {
+        Self::own_key(dir)?;
         if dir.join(PEER_CA).exists() {
             return Self::load(dir);
         }
-        let peers = Self::create(dir, now)?;
-        Token::issue(dir)?;
-        Ok(peers)
+        Self::create(dir, now)
     }
 
-    /// A fresh certificate for this server, to listen or to dial with.
+    /// What the configuration says of this server's key.
+    fn pin(&self) -> KeyPin {
+        KeyPin(self.key.public_key().pin())
+    }
+
+    /// A fresh certificate for this server's key, to listen or to dial with.
     fn issue(
         &self,
         node: NodeId,
         usage: Usage,
         addresses: &[IpAddr],
         now: SystemTime,
-    ) -> Result<(Vec<CertificateDer<'static>>, PrivateKey), Error> {
-        let key = PrivateKey::generate(KeyType::DEFAULT)?;
+    ) -> Result<Vec<CertificateDer<'static>>, Error> {
         let spec = LeafSpec {
             common_name: &tls::common_name(node),
             organization: Some(ORGANIZATION),
@@ -189,56 +255,118 @@ impl Peers {
             not_before: unix(now) - 300,
             not_after: unix(now) + CERTIFICATE_DAYS * 86_400,
         };
-        let certificate = self.authority.issue(&spec, key.public_key(), validity)?;
-        Ok((vec![certificate], key))
+        let certificate = self
+            .authority
+            .issue(&spec, self.key.public_key(), validity)?;
+        Ok(vec![certificate])
     }
 }
 
-/// What a join token says: the secret to prove, and the authority to trust.
+/// What a join token says: the secret to prove, the authority to trust,
+/// and the keys of the servers the secret may be shown to.
 struct Token {
     secret: Vec<u8>,
     authority: Vec<u8>,
+    members: Vec<KeyPin>,
 }
 
 impl Token {
     fn parse(text: &str) -> Option<Self> {
         let parts: Vec<&str> = text.trim().split('.').collect();
-        let [TOKEN_PREFIX, secret, authority] = parts[..] else {
+        let [TOKEN_PREFIX, secret, authority, members] = parts[..] else {
             return None;
         };
         let (secret, authority) = (unhex(secret)?, unhex(authority)?);
-        (secret.len() == 32).then_some(Self { secret, authority })
+        let members = unhex(members)?;
+        let count = members.len() / 48;
+        if secret.len() != 32
+            || members.len() % 48 != 0
+            || !(1..=MAX_TOKEN_MEMBERS).contains(&count)
+        {
+            return None;
+        }
+        let members = members.chunks_exact(48);
+        Some(Self {
+            secret,
+            authority,
+            members: members
+                .filter_map(|pin| Some(KeyPin(pin.try_into().ok()?)))
+                .collect(),
+        })
     }
 
     fn text(&self) -> String {
+        let members: Vec<u8> = self.members.iter().flat_map(|pin| pin.0).collect();
         format!(
-            "{TOKEN_PREFIX}.{}.{}\n",
+            "{TOKEN_PREFIX}.{}.{}.{}\n",
             hex(&self.secret),
-            hex(&self.authority)
+            hex(&self.authority),
+            hex(&members)
         )
     }
 
-    /// Writes a new token to the data directory, in place of any before
-    /// it, and returns its text. It lets one server in, within the hour.
-    fn issue(dir: &Path) -> Result<String, Error> {
+    /// Where the servers keep that a token with this secret is good: under
+    /// its digest, which says nothing of the secret.
+    fn stored(secret: &[u8]) -> Bytes {
+        let mut key = TOKENS.to_vec();
+        key.extend_from_slice(hex(&v8s_crypto::digest::sha384(secret)).as_bytes());
+        key.into()
+    }
+
+    /// Makes a token that lets one server in within the hour, through any
+    /// of the servers that are members now, and returns its text. Only its
+    /// digest is kept, in the replicated state; the text is nowhere else.
+    async fn issue(node: &Node, store: &Store, dir: &Path) -> Result<String, Error> {
+        let status = node.status().await.ok_or("consensus is shut down")?;
+        let members: Vec<KeyPin> = status.membership.members.values().map(|m| m.key).collect();
+        if members.len() > MAX_TOKEN_MEMBERS {
+            return Err("the control plane has more servers than a join token names".into());
+        }
+        let now = unix(SystemTime::now());
+        let kept = store
+            .range(Range {
+                prefix: JOINS,
+                after: None,
+                revision: None,
+                limit: 0,
+            })
+            .map_err(|e| e.to_string())?;
+        let mut ops = Vec::new();
+        let mut waiting = 0;
+        for item in kept.items {
+            if expiry(&item.value.bytes) <= now {
+                ops.push(Op::Delete {
+                    key: item.key,
+                    last: None,
+                    revision_at: None,
+                    expect: Expect::Any,
+                });
+            } else if item.key.starts_with(TOKENS) {
+                waiting += 1;
+            }
+        }
+        if waiting >= MAX_TOKENS {
+            return Err(format!(
+                "{waiting} join tokens wait to be used; each is good for an hour from when it \
+                 was made"
+            )
+            .into());
+        }
         let token = Self {
             secret: v8s_crypto::random::bytes::<32>()?.to_vec(),
             authority: read(&dir.join(PEER_CA))?,
+            members,
         };
-        write_private(&dir.join(JOIN_TOKEN), token.text().as_bytes())?;
+        let expires = now + i64::try_from(TOKEN_LIFE.as_secs()).unwrap_or(i64::MAX);
+        ops.push(Op::Put {
+            key: Self::stored(&token.secret),
+            value: expires.to_string().into(),
+            revision_at: None,
+            expect: Expect::Absent,
+            ttl: None,
+        });
+        store.commit(ops).await?;
         Ok(token.text())
-    }
-
-    /// The token of the data directory, unless it is older than it may be.
-    fn current(dir: &Path) -> Option<Self> {
-        let path = dir.join(JOIN_TOKEN);
-        let written = std::fs::metadata(&path)
-            .and_then(|file| file.modified())
-            .ok()?;
-        if !written.elapsed().is_ok_and(|age| age < TOKEN_LIFE) {
-            return None;
-        }
-        Self::load(&path).ok()
     }
 
     fn load(path: &Path) -> Result<Self, Error> {
@@ -279,8 +407,15 @@ fn shared_name(name: &str) -> bool {
     }
 }
 
-fn encode_welcome(cluster: u64, files: &[(String, Vec<u8>)]) -> Vec<u8> {
+fn encode_welcome(cluster: u64, members: &Membership, files: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut out = cluster.to_le_bytes().to_vec();
+    let members = members.to_bytes();
+    out.extend(
+        u32::try_from(members.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    out.extend(members);
     for (name, contents) in files {
         for part in [name.as_bytes(), contents] {
             out.extend(u32::try_from(part.len()).unwrap_or(u32::MAX).to_le_bytes());
@@ -290,7 +425,7 @@ fn encode_welcome(cluster: u64, files: &[(String, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-type Welcome = (u64, Vec<(String, Vec<u8>)>);
+type Welcome = (u64, Membership, Vec<(String, Vec<u8>)>);
 
 fn take<'a>(input: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
     let (head, rest) = input.split_at_checked(len)?;
@@ -304,6 +439,8 @@ fn take_len(input: &mut &[u8]) -> Option<usize> {
 
 fn decode_welcome(mut input: &[u8]) -> Option<Welcome> {
     let cluster = u64::from_le_bytes(take(&mut input, 8)?.try_into().ok()?);
+    let len = take_len(&mut input)?;
+    let members = Membership::from_bytes(take(&mut input, len)?)?;
     let mut files = Vec::new();
     while !input.is_empty() {
         let len = take_len(&mut input)?;
@@ -314,7 +451,7 @@ fn decode_welcome(mut input: &[u8]) -> Option<Welcome> {
         shared_name(&name).then_some(())?;
         files.push((name, contents));
     }
-    Some((cluster, files))
+    Some((cluster, members, files))
 }
 
 /// A server that knows who it is and has its log, before anything else starts.
@@ -323,6 +460,8 @@ pub struct Prepared {
     identity: Identity,
     peers: Peers,
     seed: Option<String>,
+    /// The members a server that is still joining was told of.
+    known: Option<Membership>,
 }
 
 /// Makes the data directory that of a member: creates the cluster, or is let
@@ -340,11 +479,14 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
             Mode::Join { seed, .. } => Some(seed.clone()),
             _ => std::fs::read_to_string(dir.join(JOINING)).ok(),
         };
+        let known = std::fs::read(dir.join(KNOWN)).ok();
+        let known = known.and_then(|known| Membership::from_bytes(&known));
         return Ok(Prepared {
             log,
             identity,
             peers,
             seed,
+            known,
         });
     }
     match &settings.mode {
@@ -355,7 +497,8 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
                 node: random_id()?,
             };
             let peers = Peers::found(dir, now)?;
-            cluster::bootstrap(&mut log, identity, settings.advertise.to_string())?;
+            let advertise = settings.advertise.to_string();
+            cluster::bootstrap(&mut log, identity, advertise, peers.pin())?;
             info!(
                 cluster = identity.cluster,
                 node = identity.node,
@@ -366,19 +509,23 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
                 identity,
                 peers,
                 seed: None,
+                known: None,
             })
         }
         Mode::Join { seed, token } => {
             let token = Token::load(token)?;
             let trust = TrustBundle::new([CertificateDer::from(token.authority.clone())])?;
-            // The server that checks the token vouches for this id to the others.
+            // The server that checks the token vouches for this id and
+            // this key to the others. The key is made here and stays here.
             let node = random_id()?;
+            let own = KeyPin(Peers::own_key(dir)?.public_key().pin());
             let mut request = token.secret.clone();
             request.extend_from_slice(&node.to_le_bytes());
-            let welcome = tls::enroll(seed, &trust, &request)
+            request.extend_from_slice(&own.0);
+            let welcome = tls::enroll(seed, &trust, &token.members, &request)
                 .await
                 .map_err(|e| format!("{seed} did not let this server in: {e}"))?;
-            let (cluster, files) =
+            let (cluster, members, files) =
                 decode_welcome(&welcome).ok_or("malformed answer to the join")?;
             private_dir(&dir.join("peer"))?;
             private_dir(&dir.join(PKI))?;
@@ -387,6 +534,7 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
             }
             let peers = Peers::load(dir)?;
             let identity = Identity { cluster, node };
+            write_private(&dir.join(KNOWN), &members.to_bytes())?;
             write_private(&dir.join(JOINING), seed.as_bytes())?;
             cluster::prepare_join(&mut log, identity)?;
             info!(cluster, node = identity.node, %seed, "let into the cluster");
@@ -395,6 +543,7 @@ pub async fn prepare(settings: &Settings, now: SystemTime) -> Result<Prepared, E
                 identity,
                 peers,
                 seed: Some(seed.clone()),
+                known: Some(members),
             })
         }
     }
@@ -419,7 +568,7 @@ pub async fn restore(
         cluster: random_id()?,
         node: random_id()?,
     };
-    Peers::found(dir, now)?;
+    let own = Peers::found(dir, now)?.pin();
     let (sink, _proposals) = replica::sink();
     let store = Store::open(
         backend,
@@ -428,9 +577,9 @@ pub async fn restore(
             ..config
         },
     )?;
-    let (mut machine, _) = replica::replica(store.clone());
+    let (mut machine, _) = replica::replica(store.clone(), dir);
     let address = settings.advertise.to_string();
-    let restored = cluster::restore(&mut log, &mut machine, input, identity, address).await;
+    let restored = cluster::restore(&mut log, &mut machine, input, identity, address, own).await;
     store.shutdown().await;
     restored?;
     info!(
@@ -441,47 +590,214 @@ pub async fn restore(
     Ok(())
 }
 
-/// Where the enroller, which exists before the transport does, finds it.
-type Admitting = Arc<OnceLock<Weak<Net<Tls>>>>;
+/// Makes the data directory `dir`, a voting member's whose server is stopped,
+/// that of the only member of a new cluster that goes on from what this
+/// server holds: for when the majority of the servers is gone for good and
+/// nothing can be agreed on any more. Returns what it found, and what it
+/// did; without `confirmed` it changes nothing.
+///
+/// The other servers are no members of the new cluster and are refused by
+/// it with all they hold: it has another id. They join anew from empty
+/// data directories. Never to be run while a majority may still be
+/// running somewhere: both would take writes.
+pub fn reset(dir: &Path, confirmed: bool) -> Result<String, Error> {
+    if !is_member(dir) {
+        return Err("this data directory is not a member of a replicated control plane".into());
+    }
+    if std::os::unix::net::UnixStream::connect(dir.join(CONTROL)).is_ok() {
+        return Err("the server on this data directory is running; stop it first".into());
+    }
+    let mut log = Redb::open(&dir.join(LOG))
+        .map_err(|e| format!("cannot open the log; is the server still running? {e}"))?;
+    let identity = log
+        .identity()?
+        .ok_or("this data directory never finished becoming a member")?;
+    let recovered = log.load()?;
+    if recovered.intent.is_some() {
+        return Err(
+            "this server was replacing its state with the leader's when it stopped and does \
+             not hold a whole state; reset another server or restore a snapshot"
+                .into(),
+        );
+    }
+    let members = recovered
+        .memberships
+        .last()
+        .map_or(&recovered.floor.membership, |(_, members)| members);
+    let own = members
+        .members
+        .get(&identity.node)
+        .filter(|own| own.voter)
+        .ok_or(
+            "this server is not a voting member in its own log: it was removed, or had not caught \
+         up when it stopped, and has no state to go on from; reset another server or restore \
+         a snapshot",
+        )?;
+    let key = Peers::load(dir)?.pin();
+    if key != own.key {
+        return Err("peer/server.key is not the key this server is a member with".into());
+    }
+    let last = recovered.floor.index + recovered.entries.len() as u64;
+    let term = recovered
+        .entries
+        .last()
+        .map_or(recovered.floor.term, |(term, _)| *term);
+    let mut said = format!(
+        "this server: {:016x} at {}\ncluster {:016x}, log up to entry {last} of term {term}\n",
+        identity.node, own.address, identity.cluster
+    );
+    said.push_str("servers that stop being members:\n");
+    for (id, member) in members
+        .members
+        .iter()
+        .filter(|(id, _)| **id != identity.node)
+    {
+        said.push_str(&format!("  {id:016x} at {}\n", member.address));
+    }
+    said.push_str(&format!(
+        "What is lost: every write the other servers acknowledged after entry {last}, which \
+         this server never received.\nWhat becomes final without having been agreed on: the \
+         entries at the end of this server's log that the majority had not confirmed yet; \
+         their writes were not acknowledged to anybody, and take effect now.\n\
+         The other servers must never be started again on their old data directories.\n"
+    ));
+    if !confirmed {
+        said.push_str("Nothing was changed. Run again with --confirm to do it.\n");
+        return Ok(said);
+    }
+    let alone = cluster::force_new_cluster(&mut log, random_id()?, own.address.clone(), key)?;
+    for stale in [JOINING, KNOWN] {
+        let _ = std::fs::remove_file(dir.join(stale));
+    }
+    said.push_str(&format!(
+        "Done: this server is the only member of the new cluster {:016x}. Start it, then join \
+         the other servers anew from empty data directories (vibernetes member token).\n",
+        alone.cluster
+    ));
+    Ok(said)
+}
 
-/// Answers a server that asks to be let in with the secret of the join
-/// token and the id it will have. The token is spent by that: the next
-/// server needs a new one. The others hear of the id from this server only.
-fn enroller(dir: PathBuf, cluster: u64, admitting: Admitting) -> Enroller {
-    Arc::new(move |request: &[u8]| {
-        let (secret, node) = request.split_at_checked(32)?;
-        let node = NodeId::from_le_bytes(node.try_into().ok()?);
-        let net = admitting.get().and_then(Weak::upgrade)?;
-        let Some(token) = Token::current(&dir) else {
-            warn!("a server asked to join, and there is no join token that is still good");
-            return None;
-        };
-        if !v8s_crypto::ct::eq(secret, &token.secret) {
-            warn!("a server asked to join with a wrong token");
+/// What the enroller, which exists before they do, lets servers in with.
+struct Admitting {
+    net: Weak<Net<Tls>>,
+    node: Node,
+    store: Store,
+}
+
+type Admission = Arc<OnceLock<Admitting>>;
+
+/// Says that a server asked to join and was not let in; once a second at
+/// most, however many ask.
+fn turned_away(why: &'static str) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = unix(SystemTime::now()).unsigned_abs();
+    if LAST.swap(now, Ordering::Relaxed) != now {
+        warn!(why, "a server asked to join and was not let in");
+    }
+}
+
+fn admitted(node: NodeId) -> Bytes {
+    let mut key = ADMITTED.to_vec();
+    key.extend_from_slice(format!("{node:016x}").as_bytes());
+    key.into()
+}
+
+/// Answers a server that asks to be let in with the secret of a join
+/// token, the id it will have and the pin of its key. The token is spent by
+/// that, in the same commit that records whom it let in: the next server
+/// needs a new one. A request with a wrong secret costs one lookup.
+async fn admit(dir: &Path, cluster: u64, admitting: &Admission, request: &[u8]) -> Option<Vec<u8>> {
+    let (secret, rest) = request.split_at_checked(32)?;
+    let (node, key) = rest.split_at_checked(8)?;
+    let node = NodeId::from_le_bytes(node.try_into().ok()?);
+    let key = KeyPin(key.try_into().ok()?);
+    let admitting = admitting.get()?;
+    let net = admitting.net.upgrade()?;
+    let stored = Token::stored(secret);
+    let now = unix(SystemTime::now());
+    let Some(token) = admitting.store.get(&stored) else {
+        turned_away("no such join token");
+        return None;
+    };
+    if expiry(&token.bytes) <= now {
+        turned_away("the join token is older than it may be");
+        return None;
+    }
+    let members = admitting.node.status().await?.membership;
+    if members.members.contains_key(&node) {
+        turned_away("the id it chose is a member's");
+        return None;
+    }
+    let from = dir.to_owned();
+    let files = match tokio::task::spawn_blocking(move || shared_files(&from)).await {
+        Ok(Ok(files)) => files,
+        _ => {
+            warn!("cannot read what a joining server needs");
             return None;
         }
-        match shared_files(&dir) {
-            Ok(files) => {
-                if std::fs::remove_file(dir.join(JOIN_TOKEN)).is_err() {
-                    warn!("cannot spend the join token; nobody is let in");
-                    return None;
-                }
-                net.admit(node);
-                Some(encode_welcome(cluster, &files))
-            }
-            Err(error) => {
-                warn!(%error, "cannot read what a joining server needs");
-                None
-            }
-        }
+    };
+    let until = now + i64::try_from(net::ADMISSION.as_secs()).unwrap_or(i64::MAX);
+    let spent = vec![
+        Op::Delete {
+            key: stored,
+            last: None,
+            revision_at: None,
+            expect: Expect::ModRevision(token.mod_revision),
+        },
+        Op::Put {
+            key: admitted(node),
+            value: format!("{until} {}", hex(&key.0)).into(),
+            revision_at: None,
+            expect: Expect::Absent,
+            ttl: None,
+        },
+    ];
+    if let Err(error) = admitting.store.commit(spent).await {
+        warn!(%error, "cannot spend the join token; nobody is let in");
+        return None;
+    }
+    net.admit(node, key);
+    Some(encode_welcome(cluster, &members, &files))
+}
+
+fn enroller(dir: PathBuf, cluster: u64, admitting: Admission) -> Enroller {
+    Arc::new(move |request: Vec<u8>| {
+        let (dir, admitting) = (dir.clone(), admitting.clone());
+        Box::pin(async move { admit(&dir, cluster, &admitting, &request).await })
     })
 }
 
-async fn answer(node: &Node, dir: &Path, request: &str) -> Result<String, String> {
+/// Lets the servers in again that a token let in within the last hour and
+/// that are not members yet: what this server knew of them before it
+/// restarted, and what the other servers recorded.
+fn readmit(net: &Net<Tls>, store: &Store) {
+    let now = unix(SystemTime::now());
+    let Ok(kept) = store.range(Range {
+        prefix: ADMITTED,
+        after: None,
+        revision: None,
+        limit: 0,
+    }) else {
+        return;
+    };
+    for item in kept.items {
+        let value = &item.value.bytes;
+        let node = item.key.strip_prefix(ADMITTED);
+        let node = node.and_then(|node| std::str::from_utf8(node).ok());
+        let node = node.and_then(|node| NodeId::from_str_radix(node, 16).ok());
+        let key = value.split(|byte| *byte == b' ').nth(1);
+        let key = key.and_then(|key| std::str::from_utf8(key).ok());
+        let key = key.and_then(unhex).and_then(|key| key.try_into().ok());
+        if let (Some(node), Some(key), true) = (node, key, expiry(value) > now) {
+            net.admit(node, KeyPin(key));
+        }
+    }
+}
+
+async fn answer(node: &Node, store: &Store, dir: &Path, request: &str) -> Result<String, String> {
     if request == "token" {
-        return Token::issue(dir)
-            .map(|token| token + "\n")
-            .map_err(|error| error.to_string());
+        let token = Token::issue(node, store, dir).await;
+        return token.map_err(|error| error.to_string());
     }
     if request == "list" {
         let status = node.status().await.ok_or("consensus is shut down")?;
@@ -497,7 +813,11 @@ async fn answer(node: &Node, dir: &Path, request: &str) -> Result<String, String
             } else {
                 ""
             };
-            out.push_str(&format!("{id:016x}  {role:7}  {}{own}\n", member.address));
+            let key = hex(&member.key.0[..8]);
+            out.push_str(&format!(
+                "{id:016x}  {role:7}  {}  key sha384:{key}…{own}\n",
+                member.address
+            ));
         }
         return Ok(out);
     }
@@ -505,6 +825,21 @@ async fn answer(node: &Node, dir: &Path, request: &str) -> Result<String, String
         .strip_prefix("remove ")
         .and_then(|id| u64::from_str_radix(id.trim(), 16).ok())
         .ok_or("unknown request")?;
+    // What let the server in ends with its membership: no server that starts
+    // after this lets it ask to be added again.
+    let mut admission = ADMITTED.to_vec();
+    admission.extend_from_slice(format!("{id:016x}").as_bytes());
+    let forgotten = Op::Delete {
+        key: admission.into(),
+        last: None,
+        revision_at: None,
+        expect: Expect::Any,
+    };
+    if let Err(error) = store.commit(vec![forgotten]).await {
+        return Err(format!(
+            "the server's admission could not be ended: {error}"
+        ));
+    }
     match node.remove(id).await {
         Ok(()) => Ok(format!("removed {id:016x}\n")),
         Err(ChangeError::NotLeader { .. }) => {
@@ -514,31 +849,75 @@ async fn answer(node: &Node, dir: &Path, request: &str) -> Result<String, String
     }
 }
 
-/// Answers [`ask`] on a socket that only the owner of the data directory reaches.
-fn control(dir: &Path, node: Node) -> Result<JoinHandle<()>, Error> {
-    let path = dir.join(CONTROL);
-    if let Some(parent) = path.parent() {
+/// A socket under the data directory that takes orders for this server.
+/// Its directory is the server's alone and so is the socket; who connects
+/// is asked of the kernel all the same, and only the user the server runs
+/// as and root are answered.
+pub(crate) struct ControlSocket {
+    listener: UnixListener,
+    owner: u32,
+}
+
+impl ControlSocket {
+    pub(crate) fn bind(path: &Path) -> Result<Self, Error> {
+        let named = |e: std::io::Error| format!("{}: {e}", path.display());
+        let parent = path.parent().ok_or("a control socket needs a directory")?;
         private_dir(parent)?;
+        let _ = std::fs::remove_file(path);
+        let listener = UnixListener::bind(path).map_err(named)?;
+        std::fs::set_permissions(path, PermissionsExt::from_mode(0o600)).map_err(named)?;
+        let (socket, dir) = (
+            std::fs::symlink_metadata(path).map_err(named)?,
+            std::fs::symlink_metadata(parent).map_err(named)?,
+        );
+        // The socket was made by this process, so its owner is who this process is.
+        let owner = socket.uid();
+        if dir.uid() != owner || !dir.is_dir() || dir.mode() & 0o077 != 0 {
+            return Err(format!(
+                "{} must be a directory of the user the server runs as, closed to everybody else",
+                parent.display()
+            )
+            .into());
+        }
+        if socket.mode() & 0o077 != 0 {
+            return Err(format!("{} is open to others", path.display()).into());
+        }
+        Ok(Self { listener, owner })
     }
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+
+    /// The next connection from the server's own user or root.
+    pub(crate) async fn accept(&self) -> tokio::net::UnixStream {
+        loop {
+            let Ok((stream, _)) = self.listener.accept().await else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+            match stream.peer_cred() {
+                Ok(peer) if peer.uid() == 0 || peer.uid() == self.owner => return stream,
+                Ok(peer) => warn!(uid = peer.uid(), "refused another user on a control socket"),
+                Err(error) => warn!(%error, "cannot tell who is on a control socket; refused"),
+            }
+        }
+    }
+}
+
+/// Answers [`ask`] on a socket that only the owner of the data directory reaches.
+fn control(dir: &Path, node: Node, store: Store) -> Result<JoinHandle<()>, Error> {
+    let socket = Arc::new(ControlSocket::bind(&dir.join(CONTROL))?);
     let dir = dir.to_owned();
-    let listener = Arc::new(listener);
     Ok(supervise::restartable("member-socket", move || {
-        let (listener, node, dir) = (listener.clone(), node.clone(), dir.clone());
+        let (socket, node, store) = (socket.clone(), node.clone(), store.clone());
+        let dir = dir.clone();
         async move {
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                };
+                let mut stream = socket.accept().await;
                 let exchange = async {
                     let mut request = String::new();
                     (&mut stream)
                         .take(CONTROL_REQUEST)
                         .read_to_string(&mut request)
                         .await?;
-                    let answer = match answer(&node, &dir, request.trim()).await {
+                    let answer = match answer(&node, &store, &dir, request.trim()).await {
                         Ok(answer) => answer,
                         Err(error) => format!("error: {error}\n"),
                     };
@@ -568,6 +947,44 @@ pub fn ask(dir: &Path, request: &str) -> Result<String, Error> {
     }
 }
 
+/// Ends the process when `ended` resolves, unless the member is stopping:
+/// for what the member cannot go on without and cannot start again in
+/// place. Whoever supervises the process starts it again, and recovery
+/// from the log and the store decides what holds.
+fn fatal<F>(name: &'static str, stopping: &Arc<AtomicBool>, ended: F) -> JoinHandle<()>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: std::fmt::Display + Send,
+{
+    let stopping = stopping.clone();
+    tokio::spawn(async move {
+        let why = ended.await;
+        if !stopping.load(Ordering::Acquire) {
+            tracing::error!(task = name, %why, "the control plane's store cannot go on: exiting");
+            std::process::exit(crate::panics::EXIT_CODE);
+        }
+    })
+}
+
+/// How a task that was to run for as long as the member does ended. The
+/// task goes when this is dropped.
+async fn end_of(task: JoinHandle<()>) -> &'static str {
+    struct Abort(tokio::task::AbortHandle);
+    impl Drop for Abort {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let abort = Abort(task.abort_handle());
+    let ended = task.await;
+    drop(abort);
+    match ended {
+        Ok(()) => "the task ended",
+        Err(error) if error.is_panic() => "the task panicked",
+        Err(_) => std::future::pending().await,
+    }
+}
+
 /// A running member.
 pub struct Member {
     pub store: Store,
@@ -575,7 +992,9 @@ pub struct Member {
     /// Whether this server leads: where the control loops run.
     pub leading: watch::Receiver<bool>,
     forward: Forward,
+    net: Arc<Net<Tls>>,
     tasks: Vec<JoinHandle<()>>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl Member {
@@ -592,6 +1011,7 @@ impl Member {
             identity,
             peers,
             seed,
+            known,
         } = prepared;
         let mut addresses = vec![settings.advertise.ip()];
         if !settings.listen.ip().is_unspecified() {
@@ -605,11 +1025,12 @@ impl Member {
                 settings.listen
             )
         })?;
-        let admitting = Admitting::default();
+        let admitting = Admission::default();
+        let own = peers.pin();
         let channel = Tls::new(
             listener,
-            (serving.0, &serving.1),
-            (dialling.0, &dialling.1),
+            (serving, &peers.key),
+            (dialling, &peers.key),
             &peers.trust,
             Some(enroller(
                 settings.dir.clone(),
@@ -625,7 +1046,9 @@ impl Member {
             advertise.clone(),
             Limits::default(),
         ));
-        let _ = admitting.set(Arc::downgrade(&net));
+        if let Some(known) = &known {
+            net.know(known);
+        }
 
         let (sink, proposals) = replica::sink();
         let store = Store::open(
@@ -635,22 +1058,41 @@ impl Member {
                 ..config
             },
         )?;
-        let (machine, driver) = replica::replica(store.clone());
+        let (machine, driver) = replica::replica(store.clone(), &settings.dir);
         let options = Options::new(CoreConfig::new(identity.node, random_id()?));
         let node = Node::start(options, Box::new(log), machine, net.clone()).await?;
+        readmit(&net, &store);
+        let _ = admitting.set(Admitting {
+            net: Arc::downgrade(&net),
+            node: node.clone(),
+            store: store.clone(),
+        });
         net.provide_calls(forward::serve(store.clone()));
         let forward = forward::forward(store.clone(), node.clone(), net.clone());
         store.forward(forward.clone());
         store.barrier(forward::barrier(node.clone()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let driving = tokio::spawn(critical(
+            "replica",
+            replica::drive(driver, node.clone(), proposals),
+        ));
+        let (failing, stored) = (node.clone(), store.clone());
         let mut tasks = vec![
-            control(&settings.dir, node.clone())?,
-            // Without it the other servers cannot reach this one, which then neither
-            // follows nor leads.
-            supervise::critical_handle("consensus-listener", net.listen(node.clone())),
-            tokio::spawn(critical(
-                "replica",
-                replica::drive(driver, node.clone(), proposals),
-            )),
+            control(&settings.dir, node.clone(), store.clone())?,
+            // Without it the other servers do not reach this one.
+            fatal(
+                "consensus-listener",
+                &stopping,
+                end_of(net.listen(node.clone())),
+            ),
+            // Without it nothing this server's store originates is proposed.
+            fatal("replica", &stopping, end_of(driving)),
+            fatal(
+                "consensus",
+                &stopping,
+                async move { failing.failed().await },
+            ),
+            fatal("store", &stopping, async move { stored.failed().await }),
         ];
         info!(address = %settings.listen, node = identity.node, "serving the other control-plane servers");
 
@@ -671,8 +1113,9 @@ impl Member {
                     .issue(node_id, Usage::Server, addresses, now)
                     .and_then(|serving| {
                         let dialling = peers.issue(node_id, Usage::Client, addresses, now)?;
+                        // Over the same key: the one the configuration pins.
                         certificates
-                            .renew((serving.0, &serving.1), (dialling.0, &dialling.1))
+                            .renew((serving, &peers.key), (dialling, &peers.key))
                             .map_err(Error::from)
                     });
                 wait = match renewed {
@@ -707,10 +1150,13 @@ impl Member {
         if let Some(seed) = seed {
             let id = identity.node;
             let joining = settings.dir.join(JOINING);
+            let told = settings.dir.join(KNOWN);
+            let net = net.clone();
             tasks.push(tokio::spawn(async move {
-                match cluster::join(&*net, id, &advertise, &[seed], JOIN_PATIENCE).await {
+                match cluster::join(&*net, id, &advertise, own, &[seed], JOIN_PATIENCE).await {
                     Ok(()) => {
                         let _ = std::fs::remove_file(joining);
+                        let _ = std::fs::remove_file(told);
                         info!("joined the cluster as a voting member");
                     }
                     Err(error) => warn!(%error, "not a voting member yet; restart to try again"),
@@ -722,7 +1168,9 @@ impl Member {
             node,
             leading,
             forward,
+            net,
             tasks,
+            stopping,
         })
     }
 
@@ -747,6 +1195,8 @@ impl Member {
 
     /// Stops consensus, then the store.
     pub async fn shutdown(self) {
+        self.stopping.store(true, Ordering::Release);
+        self.net.channel().close();
         self.node.shutdown().await;
         for task in &self.tasks {
             task.abort();
@@ -764,17 +1214,26 @@ mod tests {
         let token = Token {
             secret: vec![7; 32],
             authority: vec![1, 2, 255],
+            members: vec![KeyPin([3; 48]), KeyPin([4; 48])],
         };
         let read = Token::parse(&token.text()).unwrap();
         assert_eq!(
-            (read.secret, read.authority),
-            (token.secret.clone(), token.authority.clone())
+            (read.secret, read.authority, read.members),
+            (
+                token.secret.clone(),
+                token.authority.clone(),
+                token.members.clone()
+            )
         );
         let text = token.text();
+        let unpinned = text.trim().rsplit_once('.').unwrap().0;
         for bad in [
             "",
-            "v8s1",
-            "v8s2.00.00",
+            "v8s2",
+            "v8s1.00.00.00",
+            unpinned,
+            &format!("{unpinned}."),
+            &format!("{unpinned}.{}", "03".repeat(47)),
             &text.replace("07", "0g"),
             &format!("{}.00", text.trim()),
         ] {
@@ -782,9 +1241,23 @@ mod tests {
         }
         let short = Token {
             secret: vec![7; 31],
-            ..token
+            authority: token.authority.clone(),
+            members: token.members.clone(),
         };
         assert!(Token::parse(&short.text()).is_none());
+    }
+
+    #[test]
+    fn what_is_kept_of_a_token_is_not_its_secret() {
+        let secret = [7; 32];
+        let kept = Token::stored(&secret);
+        assert!(kept.starts_with(TOKENS));
+        assert_eq!(kept.len(), TOKENS.len() + 96);
+        assert!(!kept.windows(4).any(|part| part == b"0707"));
+        assert_ne!(kept, Token::stored(&[8; 32]));
+        assert_eq!(expiry(b"1700000000"), 1_700_000_000);
+        assert_eq!(expiry(b"1700000000 abcd"), 1_700_000_000);
+        assert_eq!(expiry(b"soon"), 0);
     }
 
     #[test]
@@ -794,8 +1267,9 @@ mod tests {
             ("peer/ca.crt".to_owned(), vec![2; 500]),
             ("pki/ca.key".to_owned(), Vec::new()),
         ];
-        let encoded = encode_welcome(9, &files);
-        assert_eq!(decode_welcome(&encoded), Some((9, files)));
+        let members = Membership::single(4, "192.0.2.1:6444".into(), KeyPin([5; 48]));
+        let encoded = encode_welcome(9, &members, &files);
+        assert_eq!(decode_welcome(&encoded), Some((9, members.clone(), files)));
         assert_eq!(decode_welcome(&encoded[..encoded.len() - 1]), None);
         for name in [
             "../etc/passwd",
@@ -805,8 +1279,9 @@ mod tests {
             "pki/",
             "pki/.hidden",
             "store.redb",
+            "peer/server.key",
         ] {
-            let evil = encode_welcome(9, &[(name.to_owned(), vec![0])]);
+            let evil = encode_welcome(9, &members, &[(name.to_owned(), vec![0])]);
             assert_eq!(decode_welcome(&evil), None, "{name}");
         }
     }

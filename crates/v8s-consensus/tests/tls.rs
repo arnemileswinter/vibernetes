@@ -11,12 +11,12 @@ use bytes::Bytes;
 use rustls_pki_types::{CertificateDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use v8s_consensus::core::Config;
+use v8s_consensus::core::{Change, Config};
 use v8s_consensus::net::{Channel, Limits, Net};
 use v8s_consensus::tls::{ORGANIZATION, Tls, common_name};
 use v8s_consensus::{
-    Identity, Index, MachineError, Memory, Node, NodeId, Options, SnapshotSink, SnapshotSource,
-    StateMachine, cluster,
+    Identity, Index, KeyPin, MachineError, Membership, Memory, Node, NodeId, Options, SnapshotSink,
+    SnapshotSource, StateMachine, Transport, cluster,
 };
 use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
@@ -49,6 +49,16 @@ impl Authority {
 
     fn issue(&self, common_name: &str, organization: Option<&str>, usage: Usage) -> Chain {
         let key = PrivateKey::generate(KeyType::DEFAULT).unwrap();
+        self.issue_over(common_name, organization, usage, key)
+    }
+
+    fn issue_over(
+        &self,
+        common_name: &str,
+        organization: Option<&str>,
+        usage: Usage,
+        key: PrivateKey,
+    ) -> Chain {
         let spec = LeafSpec {
             common_name,
             organization,
@@ -60,13 +70,20 @@ impl Authority {
         (vec![certificate], key)
     }
 
+    /// The two certificates of a server, over the one key it has.
     fn server(&self, node: NodeId) -> (Chain, Chain) {
         let name = common_name(node);
+        let key = PrivateKey::generate(KeyType::DEFAULT).unwrap();
+        let again = PrivateKey::from_pkcs8(key.pkcs8().secret_pkcs8_der()).unwrap();
         (
-            self.issue(&name, Some(ORGANIZATION), Usage::Server),
-            self.issue(&name, Some(ORGANIZATION), Usage::Client),
+            self.issue_over(&name, Some(ORGANIZATION), Usage::Server, key),
+            self.issue_over(&name, Some(ORGANIZATION), Usage::Client, again),
         )
     }
+}
+
+fn pin(chain: &Chain) -> KeyPin {
+    KeyPin(chain.1.public_key().pin())
 }
 
 async fn channel(serving: &Chain, dialling: &Chain, trust: &TrustBundle) -> (Tls, String) {
@@ -99,13 +116,18 @@ async fn only_control_plane_servers_get_through() {
     let peers = Authority::new("control-plane peers");
     let (serving, dialling) = peers.server(1);
     let (one, one_address) = channel(&serving, &dialling, &peers.trust).await;
+    let one_key = pin(&serving);
     let (serving, dialling) = peers.server(2);
     let (two, two_address) = channel(&serving, &dialling, &peers.trust).await;
 
-    // Two servers: each learns the other's node id from its certificate.
+    // Two servers: each learns the other's node id from its certificate,
+    // and which key that certificate is for.
     let (mut out, there) = one.dial(&two_address).await.unwrap();
     let (mut inward, here) = two.accept().await.unwrap();
     assert_eq!((there.node, here.node), (2, 1));
+    assert_eq!((there.key, here.key), (pin(&serving), one_key));
+    // Another certificate for the same id is for another key.
+    assert_ne!(pin(&peers.server(2).0), there.key);
     out.write_all(b"ping").await.unwrap();
     out.flush().await.unwrap();
     let mut ping = [0; 4];
@@ -161,6 +183,10 @@ struct Applied(Arc<Mutex<Vec<Bytes>>>);
 struct Nothing;
 
 impl SnapshotSource for Nothing {
+    fn size(&self) -> u64 {
+        0
+    }
+
     fn read(&mut self, _: usize) -> Result<Option<Bytes>, MachineError> {
         Ok(None)
     }
@@ -202,24 +228,33 @@ impl StateMachine for Applied {
     }
 }
 
+/// Starts the first server of a cluster, or one that was told of `known`.
 async fn server(
     peers: &Authority,
     id: NodeId,
-    first: bool,
-) -> (Node, Arc<Net<Tls>>, Applied, String) {
+    known: Option<&Membership>,
+) -> (Node, Arc<Net<Tls>>, Applied, String, KeyPin) {
     let (serving, dialling) = peers.server(id);
+    let key = pin(&serving);
     let (tls, address) = channel(&serving, &dialling, &peers.trust).await;
     let identity = Identity {
         cluster: 77,
         node: id,
     };
     let mut log = Memory::default();
-    if first {
-        cluster::bootstrap(&mut log, identity, address.clone()).unwrap();
-    } else {
-        cluster::prepare_join(&mut log, identity).unwrap();
-    }
-    let net = Arc::new(Net::new(tls, identity, address.clone(), Limits::default()));
+    let net = match known {
+        None => {
+            cluster::bootstrap(&mut log, identity, address.clone(), key).unwrap();
+            Net::new(tls, identity, address.clone(), Limits::default())
+        }
+        Some(known) => {
+            cluster::prepare_join(&mut log, identity).unwrap();
+            let net = Net::new(tls, identity, address.clone(), Limits::default());
+            net.know(known);
+            net
+        }
+    };
+    let net = Arc::new(net);
     let mut core = Config::new(id, id);
     core.heartbeat_ms = 30;
     core.election_min_ms = 200;
@@ -231,21 +266,22 @@ async fn server(
         .await
         .unwrap();
     std::mem::forget(net.listen(node.clone()));
-    (node, net, applied, address)
+    (node, net, applied, address, key)
 }
 
 #[tokio::test]
 async fn a_cluster_forms_over_tls() {
     let peers = Authority::new("control-plane peers");
-    let (first, first_net, first_applied, first_address) = server(&peers, 1, true).await;
+    let (first, first_net, first_applied, first_address, _) = server(&peers, 1, None).await;
     first.leadership().wait_for(|l| l.is_leader).await.unwrap();
     first.propose(Bytes::from_static(b"one")).await.unwrap();
     let mut others = Vec::new();
     for id in 2..=3 {
-        let (node, net, applied, address) = server(&peers, id, false).await;
+        let known = first.status().await.unwrap().membership;
+        let (node, net, applied, address, key) = server(&peers, id, Some(&known)).await;
         let seeds = [first_address.clone()];
-        first_net.admit(id);
-        cluster::join(&*net, id, &address, &seeds, Duration::from_secs(30))
+        first_net.admit(id, key);
+        cluster::join(&*net, id, &address, key, &seeds, Duration::from_secs(30))
             .await
             .unwrap();
         others.push((node, applied));
@@ -256,6 +292,25 @@ async fn a_cluster_forms_over_tls() {
         assert_eq!(*applied.0.lock().unwrap(), ["one", "two"]);
     }
     assert_eq!(*first_applied.0.lock().unwrap(), ["one", "two"]);
+
+    // Every server holds the authority's key. One that was a member, or
+    // anyone who took that key, certifies itself as member 2: over a key
+    // of its own, since member 2's never left member 2.
+    let members = first.status().await.unwrap().membership;
+    let (serving, dialling) = peers.server(2);
+    assert_ne!(pin(&serving), members.members[&2].key);
+    let (tls, address) = channel(&serving, &dialling, &peers.trust).await;
+    let two = Identity {
+        cluster: 77,
+        node: 2,
+    };
+    let forger = Net::new(tls, two, address, Limits::default());
+    forger.know(&members);
+    let ask = Change::Remove { id: 3 };
+    assert!(forger.request(&first_address, ask).await.is_err());
+    assert!(forger.fetch_bundle(&first_address).await.is_err());
+    assert!(forger.call(&first_address, 1, Bytes::new()).await.is_err());
+    assert_eq!(first.status().await.unwrap().membership, members);
 }
 
 #[tokio::test]
@@ -264,8 +319,10 @@ async fn a_new_server_gets_one_question_answered_and_nothing_more() {
     let (serving, dialling) = peers.server(1);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    let enroller: v8s_consensus::tls::Enroller =
-        Arc::new(|request: &[u8]| (request == b"the secret").then(|| b"welcome".to_vec()));
+    let enroller: v8s_consensus::tls::Enroller = Arc::new(|request: Vec<u8>| {
+        Box::pin(async move { (request == b"the secret").then(|| b"welcome".to_vec()) })
+    });
+    let named = [pin(&serving)];
     let one = Tls::new(
         listener,
         (serving.0.clone(), &serving.1),
@@ -277,18 +334,54 @@ async fn a_new_server_gets_one_question_answered_and_nothing_more() {
 
     let enroll = v8s_consensus::tls::enroll;
     assert_eq!(
-        enroll(&address, &peers.trust, b"the secret").await.unwrap(),
+        enroll(&address, &peers.trust, &named, b"the secret")
+            .await
+            .unwrap(),
         b"welcome"
     );
-    assert!(enroll(&address, &peers.trust, b"a guess").await.is_err());
-    assert!(enroll(&address, &peers.trust, &[0; 5000]).await.is_err());
-    // The asking side checks whom it asks: another authority's server is not asked.
-    let strangers = Authority::new("somebody else");
     assert!(
-        enroll(&address, &strangers.trust, b"the secret")
+        enroll(&address, &peers.trust, &named, b"a guess")
             .await
             .is_err()
     );
+    assert!(
+        enroll(&address, &peers.trust, &named, &[0; 5000])
+            .await
+            .is_err()
+    );
+    // The asking side checks whom it asks: another authority's server is not asked.
+    let strangers = Authority::new("somebody else");
+    assert!(
+        enroll(&address, &strangers.trust, &named, b"the secret")
+            .await
+            .is_err()
+    );
+    // Nor is a server of the right authority whose key the token does not
+    // name: it never sees the secret.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let saw = seen.clone();
+    let listening: v8s_consensus::tls::Enroller = Arc::new(move |request: Vec<u8>| {
+        saw.lock().unwrap().push(request);
+        Box::pin(async { Some(b"welcome".to_vec()) })
+    });
+    let (serving, dialling) = peers.server(1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let elsewhere = listener.local_addr().unwrap().to_string();
+    let _other = Tls::new(
+        listener,
+        (serving.0.clone(), &serving.1),
+        (dialling.0.clone(), &dialling.1),
+        &peers.trust,
+        Some(listening),
+    )
+    .unwrap();
+    assert!(
+        enroll(&elsewhere, &peers.trust, &named, b"the secret")
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(seen.lock().unwrap().is_empty());
     // None of this is a connection between servers.
     nobody_arrives(&one).await;
 }

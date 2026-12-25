@@ -29,6 +29,10 @@ impl Writer {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
 
+    pub fn array<const N: usize>(&mut self, v: &[u8; N]) {
+        self.0.extend_from_slice(v);
+    }
+
     pub fn bytes(&mut self, v: &[u8]) {
         self.u32(u32::try_from(v.len()).unwrap_or(u32::MAX));
         self.0.extend_from_slice(v);
@@ -68,6 +72,12 @@ impl Reader {
             1 => Ok(true),
             _ => Err(WireError::Invalid("flag")),
         }
+    }
+
+    pub fn array<const N: usize>(&mut self) -> Result<[u8; N], WireError> {
+        let mut raw = [0; N];
+        raw.copy_from_slice(&self.take(N)?);
+        Ok(raw)
     }
 
     pub fn bytes(&mut self) -> Result<Bytes, WireError> {

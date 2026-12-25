@@ -15,7 +15,7 @@ use crate::machine::{MachineError, SnapshotSink, SnapshotSource};
 use crate::wire::{Reader, WireError, Writer, crc32c};
 
 const MAGIC: &[u8; 8] = b"v8s-snap";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const CHUNK: usize = 256 << 10;
 /// Largest chunk and largest header a reader accepts.
 const MAX_CHUNK: u32 = 4 << 20;
@@ -26,7 +26,10 @@ pub enum SnapshotError {
     Io(#[from] std::io::Error),
     #[error("not a snapshot file")]
     Magic,
-    #[error("snapshot format version {0} is not supported")]
+    #[error(
+        "the snapshot is in format {0}, written by another version of vibernetes; this one reads \
+         format {VERSION} and nothing else"
+    )]
     Version(u32),
     #[error("snapshot file is damaged: {0}")]
     Damaged(#[from] WireError),
@@ -135,6 +138,10 @@ mod tests {
     struct Image(Bytes);
 
     impl SnapshotSource for Image {
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+
         fn read(&mut self, max_bytes: usize) -> Result<Option<Bytes>, MachineError> {
             let take = max_bytes.min(self.0.len());
             Ok((take > 0).then(|| self.0.split_to(take)))
@@ -155,7 +162,7 @@ mod tests {
         let meta = SnapshotMeta {
             index: 42,
             term: 7,
-            membership: Membership::single(9, "s:6444".into()),
+            membership: Membership::single(9, "s:6444".into(), crate::entry::KeyPin([5; 48])),
         };
         let mut out = Vec::new();
         let len = write(&mut out, &meta, &mut Image(Bytes::copy_from_slice(image))).unwrap();
@@ -195,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn foreign_files_and_newer_versions_are_refused() {
+    fn foreign_files_and_other_versions_are_refused() {
         let (_, mut out) = file(b"x");
         assert!(matches!(
             read(
@@ -204,10 +211,12 @@ mod tests {
             ),
             Err(SnapshotError::Magic)
         ));
-        out[8] = 2;
-        assert!(matches!(
-            read(&mut &out[..], &mut Staged::default()),
-            Err(SnapshotError::Version(2))
-        ));
+        for other in [VERSION - 1, VERSION + 1] {
+            out[8..12].copy_from_slice(&other.to_le_bytes());
+            assert!(matches!(
+                read(&mut &out[..], &mut Staged::default()),
+                Err(SnapshotError::Version(found)) if found == other
+            ));
+        }
     }
 }

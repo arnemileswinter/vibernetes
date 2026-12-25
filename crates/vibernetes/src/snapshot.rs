@@ -147,7 +147,7 @@ async fn restore_with_new_keys(file: &Path, options: &Options) -> Result<(), Err
         .ok_or("--new-keys needs --sealing-key=<file>: the key the snapshot was written with")?;
     if let Some(kept) = KEYS
         .into_iter()
-        .chain(["pki", "peer", "join-token"])
+        .chain(["pki", "peer"])
         .find(|name| dir.join(name).exists())
     {
         return Err(format!(

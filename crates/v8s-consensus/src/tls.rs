@@ -3,15 +3,19 @@
 //!
 //! A peer is let in when its certificate chains to the trust bundle given
 //! here, carries the organization [`ORGANIZATION`] and names a node id as
-//! [`common_name`] does. The bundle should hold an authority that signs
+//! [`common_name`] does; it is handed on with the pin of the key the
+//! certificate is for, and [`Net`](crate::net::Net) holds that against the
+//! key the configuration pins for the id. The bundle should hold an authority that signs
 //! nothing but control-plane servers; where it is shared with node agents,
 //! the organization alone keeps them out, so that authority must never
 //! issue it to an agent. Each server holds two certificates of that shape,
 //! one to listen with and one to dial with.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -21,20 +25,22 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
-use v8s_crypto::cert::{TrustBundle, inspect};
+use v8s_crypto::cert::{TrustBundle, inspect, key_pin};
 use v8s_crypto::key::PrivateKey;
 use v8s_crypto::tls::{
     ClientCertificate, ServerCertificate, TlsError, client_config, renewable_client_config,
     server_config,
 };
 
-use crate::entry::NodeId;
+use crate::entry::{KeyPin, NodeId};
 use crate::net::{Channel, Peer};
 
 /// The organization in the certificate of a control-plane server.
 pub const ORGANIZATION: &str = "vibernetes:control-plane";
 
 const ENROLLMENT: Duration = Duration::from_secs(30);
+/// How long the answer to a server that asks to be let in may take here.
+const ENROLL_ANSWER: Duration = Duration::from_secs(10);
 const ENROLL_REQUEST: usize = 4096;
 const ENROLL_REPLY: usize = 4 << 20;
 
@@ -42,7 +48,8 @@ const ENROLL_REPLY: usize = 4 << 20;
 /// given what it sent, returns what it is to receive, or nothing to refuse
 /// it. Telling a rightful request from any other is the answerer's part;
 /// the request reaches it over TLS from a client that proved nothing.
-pub type Enroller = Arc<dyn Fn(&[u8]) -> Option<Vec<u8>> + Send + Sync>;
+pub type Enroller =
+    Arc<dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send>> + Send + Sync>;
 
 async fn frame<S: AsyncRead + Unpin>(stream: &mut S, max: usize) -> io::Result<Vec<u8>> {
     let mut len = [0; 4];
@@ -64,14 +71,27 @@ async fn send<S: AsyncWrite + Unpin>(stream: &mut S, body: &[u8]) -> io::Result<
 }
 
 /// Asks the server at `address`, which must present a certificate of
-/// `trust`, to let this one in. Presents no certificate: `request` is all
-/// the server learns, and what it answers is returned.
-pub async fn enroll(address: &str, trust: &TrustBundle, request: &[u8]) -> io::Result<Vec<u8>> {
+/// `trust` for one of the keys pinned in `members`, to let this one in.
+/// Presents no certificate: `request` is all the server learns, and it is
+/// sent only once the server proved to be one of those members. What it
+/// answers is returned.
+pub async fn enroll(
+    address: &str,
+    trust: &TrustBundle,
+    members: &[KeyPin],
+    request: &[u8],
+) -> io::Result<Vec<u8>> {
     let config = client_config(trust, None).map_err(io::Error::other)?;
     let connector = TlsConnector::from(Arc::new(config));
     let exchange = async {
         let tcp = TcpStream::connect(address).await?;
         let mut stream = connector.connect(server_name(address)?, tcp).await?;
+        let server = peer(stream.get_ref().1.peer_certificates())?;
+        if !members.contains(&server.key) {
+            return Err(refused(
+                "the server that answered is not one the join token names",
+            ));
+        }
         send(&mut stream, request).await?;
         frame(&mut stream, ENROLL_REPLY).await
     };
@@ -156,7 +176,11 @@ fn peer(chain: Option<&[CertificateDer<'_>]>) -> io::Result<Peer> {
         .filter(|id| id.len() == 16)
         .and_then(|id| NodeId::from_str_radix(id, 16).ok())
         .ok_or_else(|| refused("certificate names no node id"))?;
-    Ok(Peer { node })
+    let key = key_pin(leaf).map_err(|_| refused("unreadable certificate"))?;
+    Ok(Peer {
+        node,
+        key: KeyPin(key),
+    })
 }
 
 pub struct Tls {
@@ -226,14 +250,26 @@ impl Tls {
                 let enroller = enroller.clone();
                 tokio::spawn(async move {
                     let handshake = async {
-                        tcp.set_nodelay(true)?;
-                        let mut stream = acceptor.accept(tcp).await?;
                         // The policy asks for a certificate without insisting; here it is
                         // required for everything but the one question of a new server.
-                        let chain = stream.get_ref().1.peer_certificates();
-                        if let (None, Some(enroller)) = (chain, enroller) {
-                            let request = frame(&mut stream, ENROLL_REQUEST).await?;
-                            let answer = enroller(&request).ok_or_else(|| refused("not let in"))?;
+                        let proving = async {
+                            tcp.set_nodelay(true)?;
+                            let mut stream = acceptor.accept(tcp).await?;
+                            let asks = stream.get_ref().1.peer_certificates().is_none();
+                            let request = match (asks, &enroller) {
+                                (true, Some(_)) => Some(frame(&mut stream, ENROLL_REQUEST).await?),
+                                _ => None,
+                            };
+                            Ok::<_, io::Error>((stream, request))
+                        };
+                        let (mut stream, request) = tokio::time::timeout(ACCEPT, proving)
+                            .await
+                            .map_err(|_| io::ErrorKind::TimedOut)??;
+                        if let (Some(request), Some(enroller)) = (request, enroller) {
+                            // What takes time from here on is this server's
+                            // own work, on a request it could read in time.
+                            let answer = enroller(request).await;
+                            let answer = answer.ok_or_else(|| refused("not let in"))?;
                             send(&mut stream, &answer).await?;
                             stream.shutdown().await?;
                             return Ok(None);
@@ -241,7 +277,7 @@ impl Tls {
                         let peer = peer(stream.get_ref().1.peer_certificates())?;
                         Ok::<_, io::Error>(Some((TlsStream::from(stream), peer)))
                     };
-                    match tokio::time::timeout(ACCEPT, handshake).await {
+                    match tokio::time::timeout(ACCEPT + ENROLL_ANSWER, handshake).await {
                         Ok(Ok(Some(accepted))) => {
                             let _ = ready.send(accepted).await;
                         }
@@ -288,6 +324,14 @@ impl Certificates {
     }
 }
 
+impl Tls {
+    /// Stops listening and gives the port back. Connections that are open
+    /// stay as they are.
+    pub fn close(&self) {
+        self.accepting.abort();
+    }
+}
+
 impl Drop for Tls {
     fn drop(&mut self) {
         self.accepting.abort();
@@ -309,7 +353,8 @@ impl Channel for Tls {
     async fn accept(&self) -> io::Result<(Self::Stream, Peer)> {
         match self.accepted.lock().await.recv().await {
             Some(accepted) => Ok(accepted),
-            None => std::future::pending().await,
+            // The task that accepts is gone, and its listener with it.
+            None => Err(io::Error::other(crate::net::Closed)),
         }
     }
 

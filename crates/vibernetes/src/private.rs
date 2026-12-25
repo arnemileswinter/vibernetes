@@ -36,19 +36,19 @@ pub fn directory(dir: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// The key files of `dir` that exist: the sealing key, the join token and every private
-/// key of the authorities.
+/// The key files of `dir` that exist: the sealing key and every private key of the
+/// authorities and of this server.
 fn keys(dir: &Path) -> Vec<std::path::PathBuf> {
-    let mut found: Vec<_> = ["sealing.key", "join-token"]
+    let mut found: Vec<_> = ["sealing.key"]
         .into_iter()
         .map(|name| dir.join(name))
         .filter(|path| path.is_file())
         .collect();
-    for entry in fs::read_dir(dir.join("pki"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    let (pki, peer) = (
+        fs::read_dir(dir.join("pki")),
+        fs::read_dir(dir.join("peer")),
+    );
+    for entry in pki.into_iter().chain(peer).flatten().flatten() {
         let path = entry.path();
         if path.extension().is_some_and(|e| e == "key") && path.is_file() {
             found.push(path);

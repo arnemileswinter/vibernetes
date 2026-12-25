@@ -20,8 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 use v8s_consensus::core::{Config, Save};
 use v8s_consensus::net::{Channel, Limits, Net, Peer};
 use v8s_consensus::{
-    Identity, Index, LogStore, MachineError, Member, Membership, Node, NodeId, Options, Redb,
-    SnapshotMeta, SnapshotSink, SnapshotSource, StateMachine,
+    Identity, Index, KeyPin, LogStore, MachineError, Member, Membership, Node, NodeId, Options,
+    Redb, SnapshotMeta, SnapshotSink, SnapshotSource, StateMachine,
 };
 
 const DIR: &str = "V8S_PROCESS_DIR";
@@ -41,7 +41,8 @@ impl Channel for Tcp {
         stream.set_nodelay(true)?;
         stream.write_all(&self.id.to_le_bytes()).await?;
         let node = stream_id(&mut stream).await?;
-        Ok((stream, Peer { node }))
+        let key = KeyPin([node as u8; 48]);
+        Ok((stream, Peer { node, key }))
     }
 
     async fn accept(&self) -> io::Result<(TcpStream, Peer)> {
@@ -49,7 +50,8 @@ impl Channel for Tcp {
         stream.set_nodelay(true)?;
         let node = stream_id(&mut stream).await?;
         stream.write_all(&self.id.to_le_bytes()).await?;
-        Ok((stream, Peer { node }))
+        let key = KeyPin([node as u8; 48]);
+        Ok((stream, Peer { node, key }))
     }
 }
 
@@ -65,6 +67,10 @@ struct Journal(std::fs::File);
 struct Nothing;
 
 impl SnapshotSource for Nothing {
+    fn size(&self) -> u64 {
+        0
+    }
+
     fn read(&mut self, _: usize) -> Result<Option<Bytes>, MachineError> {
         Ok(None)
     }
@@ -140,6 +146,7 @@ fn server_process() {
                     Member {
                         address: address(id),
                         voter: true,
+                        key: KeyPin([id as u8; 48]),
                     },
                 )
             })

@@ -17,7 +17,7 @@ const HARD: &str = "hard";
 const FLOOR: &str = "floor";
 const INTENT: &str = "intent";
 const IDENTITY: &str = "identity";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const CACHE_BYTES: usize = 4 << 20;
 
 /// The log in one redb file. A save is one transaction and one fsync; redb
@@ -83,7 +83,7 @@ impl Redb {
                 None => {
                     meta.insert(FORMAT, &[VERSION][..]).map_err(engine)?;
                 }
-                Some([version]) if (1..=VERSION).contains(version) => {}
+                Some([VERSION]) => {}
                 Some(found) => {
                     return Err(StorageError::Format {
                         found: found.first().copied().unwrap_or(0),
@@ -265,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn a_later_format_is_refused_and_the_current_one_is_read() {
+    fn any_other_format_is_refused_and_the_current_one_is_read() {
         let dir = std::env::temp_dir().join(format!("v8s-log-format-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -274,17 +274,15 @@ mod tests {
         stamp(&current, VERSION);
         assert!(Redb::open(&current).is_ok());
 
-        let later = dir.join("later");
-        stamp(&later, VERSION + 1);
-        let refused = Redb::open(&later).err().unwrap();
-        assert!(matches!(
-            refused,
-            StorageError::Format {
-                found: 2,
-                supported: 1
-            }
-        ));
-        assert!(refused.to_string().contains("later version"));
+        for other in [VERSION - 1, VERSION + 1] {
+            let path = dir.join(format!("format-{other}"));
+            stamp(&path, other);
+            let refused = Redb::open(&path).err().unwrap();
+            assert!(
+                matches!(refused, StorageError::Format { found, supported: VERSION } if found == other)
+            );
+            assert!(refused.to_string().contains("another version"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

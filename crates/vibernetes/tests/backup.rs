@@ -224,7 +224,8 @@ async fn a_member_restored_from_a_backup_leads_a_new_cluster_with_the_old_state(
     )
     .await
     .unwrap();
-    assert!(to.0.join(member::JOIN_TOKEN).exists());
+    // The new cluster's first server has a key of its own for the servers that join it.
+    assert!(to.0.join("peer/server.key").exists());
     // A directory that is a member already is not overwritten.
     let backend = Box::new(v8s_store::Memory::new());
     let mut input = backup::open(&to.0, &file).unwrap();

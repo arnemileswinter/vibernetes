@@ -53,6 +53,8 @@ pub enum Message {
     Snapshot {
         term: Term,
         meta: SnapshotMeta,
+        /// The length of the whole image.
+        size: u64,
         offset: u64,
         data: Bytes,
         done: bool,
@@ -145,6 +147,7 @@ impl Message {
             Self::Snapshot {
                 term,
                 meta,
+                size,
                 offset,
                 data,
                 done,
@@ -152,6 +155,7 @@ impl Message {
                 w.u8(7);
                 w.u64(*term);
                 meta.encode(&mut w);
+                w.u64(*size);
                 w.u64(*offset);
                 w.u8(u8::from(*done));
                 w.bytes(data);
@@ -237,11 +241,13 @@ impl Message {
             7 => {
                 let term = r.u64()?;
                 let meta = SnapshotMeta::decode(&mut r)?;
+                let size = r.u64()?;
                 let offset = r.u64()?;
                 let done = r.bool()?;
                 Self::Snapshot {
                     term,
                     meta,
+                    size,
                     offset,
                     data: r.bytes()?,
                     done,
@@ -325,7 +331,7 @@ mod tests {
         let meta = SnapshotMeta {
             index: 9,
             term: 3,
-            membership: Membership::single(7, "a:1".into()),
+            membership: Membership::single(7, "a:1".into(), crate::entry::KeyPin([3; 48])),
         };
         let messages = [
             Message::Vote {
@@ -378,6 +384,7 @@ mod tests {
             Message::Snapshot {
                 term: 4,
                 meta,
+                size: 517,
                 offset: 512,
                 data: Bytes::from_static(b"chunk"),
                 done: true,

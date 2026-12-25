@@ -62,6 +62,7 @@ async fn replicated(dir: &Path, servers: u64) -> Vec<(Store, Node)> {
                 Member {
                     address: id.to_string(),
                     voter: true,
+                    key: v8s_consensus::KeyPin([id as u8; 48]),
                 },
             )
         })
@@ -96,7 +97,7 @@ async fn replicated(dir: &Path, servers: u64) -> Vec<(Store, Node)> {
             },
         )
         .unwrap();
-        let (machine, driver) = replica::replica(store.clone());
+        let (machine, driver) = replica::replica(store.clone(), dir);
         let mut core = CoreConfig::new(id, id * 7919);
         core.election_min_ms = 1000 * id;
         core.election_max_ms = 1000 * id + 500;

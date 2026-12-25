@@ -160,8 +160,8 @@ in
       type = lib.types.nullOr lib.types.path;
       default = null;
       description = ''
-        File holding the token a server joins a control plane with: a copy of
-        `<dataDir>/join-token` of a member. Required with `join`.
+        File holding the token a server joins a control plane with, as
+        `vibernetes member token` printed it on a member. Required with `join`.
       '';
     };
 

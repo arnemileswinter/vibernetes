@@ -13,7 +13,7 @@ use bytes::Bytes;
 
 use self::history::{Call, Op, linearizable};
 use crate::core::{Change, Config, Effect, Load, Raft, Role, Save};
-use crate::entry::{Entry, Index, Membership, NodeId, Payload, SnapshotMeta, Term};
+use crate::entry::{Entry, Index, KeyPin, Membership, NodeId, Payload, SnapshotMeta, Term};
 use crate::message::Message;
 use crate::storage::{LogStore, Memory};
 
@@ -90,6 +90,15 @@ impl Rng {
     }
 }
 
+/// The pin of the key a server is admitted with: another one each time.
+fn key_pin(id: NodeId, admission: u64) -> KeyPin {
+    let mut pin = [0; 48];
+    for (at, chunk) in pin.chunks_mut(8).enumerate() {
+        chunk.copy_from_slice(&mix(mix(id, admission), at as u64).to_le_bytes());
+    }
+    KeyPin(pin)
+}
+
 fn mix(a: u64, b: u64) -> u64 {
     let mut z = a ^ b.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 32)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
@@ -108,6 +117,9 @@ fn entry_hash(entry: &Entry) -> u64 {
         Payload::Membership(m) => {
             for (id, member) in &m.members {
                 hash = mix(mix(hash, *id), u64::from(member.voter) + 2);
+                for byte in member.key.0 {
+                    hash = mix(hash, u64::from(byte));
+                }
             }
         }
     }
@@ -273,6 +285,13 @@ pub struct World {
     committed_values: HashSet<u64>,
     dropped_values: HashSet<u64>,
     written: HashMap<(Index, Term), u64>,
+    /// Every key pin a server was ever proposed with.
+    issued: BTreeSet<(NodeId, KeyPin)>,
+    admissions: u64,
+    /// The pins of the last committed configuration, and those that a
+    /// committed configuration dropped.
+    pinned: BTreeMap<NodeId, KeyPin>,
+    retired: BTreeSet<KeyPin>,
     leaders: BTreeMap<Term, NodeId>,
     records: Vec<Record>,
     next_value: u64,
@@ -292,11 +311,17 @@ impl World {
                         crate::entry::Member {
                             address: String::new(),
                             voter: true,
+                            key: key_pin(id, 0),
                         },
                     )
                 })
                 .collect(),
         };
+        let pinned: BTreeMap<NodeId, KeyPin> = membership
+            .members
+            .iter()
+            .map(|(id, member)| (*id, member.key))
+            .collect();
         let nodes = (0..opt.voters + opt.spares)
             .map(|n| {
                 let floor = if n < opt.voters {
@@ -347,6 +372,10 @@ impl World {
             committed_values: HashSet::new(),
             dropped_values: HashSet::new(),
             written: HashMap::new(),
+            issued: pinned.iter().map(|(id, key)| (*id, *key)).collect(),
+            admissions: 0,
+            pinned,
+            retired: BTreeSet::new(),
             leaders: BTreeMap::new(),
             records: Vec::new(),
             next_value: 1,
@@ -393,6 +422,29 @@ impl World {
     fn schedule(&mut self, delay: u64, event: Ev) {
         self.seq += 1;
         self.queue.insert((self.time + delay, self.seq), event);
+    }
+
+    /// Holds a configuration that committed against the keys servers were
+    /// admitted with: each member has the key it was proposed with, and a
+    /// key that a configuration dropped is never a member's again.
+    fn repin(&mut self, agreed: &Membership) -> Result<(), String> {
+        for (id, member) in &agreed.members {
+            if !self.issued.contains(&(*id, member.key)) {
+                return Err(format!("member {id} is pinned to a key it never had"));
+            }
+            if self.retired.contains(&member.key) {
+                return Err(format!(
+                    "the key of the removed member {id} is pinned again"
+                ));
+            }
+        }
+        for (id, key) in &self.pinned {
+            if agreed.members.get(id).map(|member| member.key) != Some(*key) {
+                self.retired.insert(*key);
+            }
+        }
+        self.pinned = agreed.members.iter().map(|(id, m)| (*id, m.key)).collect();
+        Ok(())
     }
 
     fn fail(&mut self, what: impl std::fmt::Display) {
@@ -733,9 +785,10 @@ impl World {
                 if self.alive(node, incarnation) {
                     let source = self.nodes[node].machine.encode();
                     let index = self.nodes[node].machine.applied;
+                    let size = source.len() as u64;
                     self.nodes[node].sources.insert(to, source);
                     self.with_raft(node, |raft, now, out| {
-                        raft.snapshot_opened(now, to, Some(index), out);
+                        raft.snapshot_opened(now, to, Some((index, size)), out);
                     });
                 }
             }
@@ -847,6 +900,11 @@ impl World {
                 None if entry.index as usize == self.committed.len() + 1 => {
                     self.committed.push(seen);
                     self.stats.committed += 1;
+                    if let Payload::Membership(agreed) = &entry.payload
+                        && let Err(what) = self.repin(agreed)
+                    {
+                        return self.fail(what);
+                    }
                     if let Some(value) = value {
                         self.committed_values.insert(value);
                         if self.dropped_values.contains(&value) {
@@ -1080,10 +1138,16 @@ impl World {
         let target = self.rng.between(1, self.nodes.len() as u64);
         if faults.membership && self.rng.chance(150) {
             let change = match status.membership.members.get(&target) {
-                None => Change::AddLearner {
-                    id: target,
-                    address: String::new(),
-                },
+                None => {
+                    self.admissions += 1;
+                    let key = key_pin(target, self.admissions);
+                    self.issued.insert((target, key));
+                    Change::AddLearner {
+                        id: target,
+                        address: String::new(),
+                        key,
+                    }
+                }
                 Some(member) if !member.voter => Change::Promote { id: target },
                 Some(_) if status.membership.voters().count() > 2 && self.rng.chance(400) => {
                     Change::Remove { id: target }
@@ -1200,6 +1264,12 @@ impl World {
                 let applied = node.machine.applied;
                 return self.fail(format!(
                     "convergence: member {id} is at {applied} of {total}"
+                ));
+            }
+            let own = node.raft.as_ref().map(Raft::status);
+            if own.is_some_and(|own| own.membership != status.membership) {
+                return self.fail(format!(
+                    "convergence: member {id} holds another configuration"
                 ));
             }
         }

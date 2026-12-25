@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::backend::{Backend, BackendError};
 use crate::log::{Dump, LogBatch, LogSink};
@@ -44,6 +44,14 @@ pub struct Config {
     pub snapshot_ttl: Duration,
     /// Transactions that may wait for the writer; also the largest group commit.
     pub commit_queue: usize,
+    /// The most bytes of keys and values one transaction may carry; a
+    /// larger one is refused as [`TxnError::TooLarge`].
+    pub max_txn_bytes: usize,
+    /// The most bytes of keys and values committed as one batch. At least
+    /// one transaction goes into a batch, so the largest batch is the
+    /// larger of this and `max_txn_bytes`; where batches go to a log, its
+    /// entry limit must exceed both.
+    pub max_batch_bytes: usize,
     /// Makes the store one replica of a log that several servers agree on.
     /// It then originates batches only while it is told to
     /// [`lead`](Store::lead), hands each to the sink instead of applying it,
@@ -68,6 +76,8 @@ impl Default for Config {
             max_snapshots: 16,
             snapshot_ttl: Duration::from_secs(300),
             commit_queue: 1024,
+            max_txn_bytes: 4 << 20,
+            max_batch_bytes: 6 << 20,
             log: None,
         }
     }
@@ -147,6 +157,8 @@ pub(crate) struct Shared {
     pub limits: Limits,
     pub volatile_max_bytes: usize,
     pub commit_queue: usize,
+    max_txn_bytes: usize,
+    pub max_batch_bytes: usize,
     pub log: Option<LogSink>,
     /// Log position the backend is known to hold durably.
     pub position: AtomicU64,
@@ -171,12 +183,29 @@ impl Shared {
     }
 }
 
+/// What [`Store::failed`] resolves with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the store's writer thread panicked")]
+pub struct StoreFailed;
+
+/// Says, when the writer thread ends, whether it ended by a panic.
+struct WriterEnd(watch::Sender<bool>);
+
+impl Drop for WriterEnd {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.send_replace(true);
+        }
+    }
+}
+
 /// Handle to the store; clones share it. Reads are served from memory and
 /// never wait for the disk.
 #[derive(Clone)]
 pub struct Store {
     shared: Arc<Shared>,
     queue: SyncSender<Msg>,
+    failed: watch::Receiver<bool>,
 }
 
 impl Store {
@@ -196,6 +225,8 @@ impl Store {
             },
             volatile_max_bytes: config.volatile_max_bytes,
             commit_queue: config.commit_queue.max(1),
+            max_txn_bytes: config.max_txn_bytes,
+            max_batch_bytes: config.max_batch_bytes,
             log: config.log,
             position: AtomicU64::new(0),
             volatile_prefixes: config.volatile_prefixes,
@@ -285,11 +316,36 @@ impl Store {
             inflight: None,
             position,
         };
+        let (failing, failed) = watch::channel(false);
         std::thread::Builder::new()
             .name("store-writer".into())
-            .spawn(move || writer.run())
+            .spawn(move || {
+                let watched = WriterEnd(failing);
+                writer.run();
+                drop(watched);
+            })
             .map_err(OpenError::Thread)?;
-        Ok(Self { shared, queue })
+        Ok(Self {
+            shared,
+            queue,
+            failed,
+        })
+    }
+
+    /// Resolves when the thread that writes for this store ended other
+    /// than by [`shutdown`](Self::shutdown) or because every handle was
+    /// dropped: it panicked. Never resolves otherwise. Nothing is written
+    /// any more then, and what the store holds in memory may be ahead of
+    /// its disk; whoever owns the store ends the process, and the next
+    /// start loads what is durable.
+    pub async fn failed(&self) -> StoreFailed {
+        let mut failed = self.failed.clone();
+        let panicked = failed.wait_for(|failed| *failed).await.is_ok();
+        if panicked {
+            StoreFailed
+        } else {
+            std::future::pending().await
+        }
     }
 
     /// Commits `ops` atomically at one new revision and returns it. A
@@ -333,6 +389,11 @@ impl Store {
     /// [`Store::commit`] on this store or not at all: answers
     /// [`TxnError::Following`] while it follows a log.
     pub async fn commit_here(&self, ops: Vec<Op>) -> Result<Revision, TxnError> {
+        let size = ops.iter().map(Op::size).sum();
+        let limit = self.shared.max_txn_bytes;
+        if size > limit {
+            return Err(TxnError::TooLarge { size, limit });
+        }
         let (reply, result) = oneshot::channel();
         self.send(Msg::Txn { ops, reply })?;
         result.await.unwrap_or(Err(TxnError::Closed))

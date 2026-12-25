@@ -9,6 +9,7 @@ row per scenario and exits non-zero if one failed. See docs/testing.md.
 
 import argparse
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -19,6 +20,7 @@ import shutil
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -159,7 +161,7 @@ class Cluster:
 
     def form(self):
         self.start(1, ["--cluster-init"])
-        self.wait("join token", lambda: (self.dir(1) / "join-token").exists() and (self.dir(1) / "admin.kubeconfig").exists())
+        self.wait("server 1", lambda: (self.dir(1) / "admin.kubeconfig").exists())
         self.credentials(1)
         self.wait("server 1", lambda: self.ready(1))
         self.join(2, 3)
@@ -167,14 +169,37 @@ class Cluster:
     def join(self, *servers):
         for n in servers:
             seed = next(m for m in (1, 2, 3) if m != n and self.running(m))
-            # A token lets one server in: each join asks its seed for a new one.
-            self.run("member", "token", f"--data-dir={self.dir(seed)}")
-            self.start(n, [f"--join={HOST}:{self.ports[seed][1]}", f"--join-token-file={self.dir(seed) / 'join-token'}"])
+            # A token lets one server in: each join asks its seed for a new one. The seed keeps
+            # none of it but a digest; what it prints is the only copy.
+            token = self.root / f"join-token-{n}"
+            token.touch(mode=0o600)
+            token.write_text(self.token(seed))
+            if (self.dir(seed) / "join-token").exists():
+                raise Failed(f"server {seed} keeps a join token in its data directory")
+            self.start(n, [f"--join={HOST}:{self.ports[seed][1]}", f"--join-token-file={token}"])
             self.wait(f"server {n}", lambda: (self.dir(n) / "admin.kubeconfig").exists())
             self.credentials(n)
             self.wait(f"server {n}", lambda: self.ready(n))
             self.wait(f"server {n} to vote", lambda: self.last(n, "joined the cluster as a voting member") is not None)
         self.wait("one leader", lambda: len(self.leaders()) == 1)
+
+    def token(self, seed):
+        """A new join token from server `seed`, once the control plane has a leader to record it."""
+        made = []
+
+        def ask():
+            try:
+                made.append(self.run("member", "token", f"--data-dir={self.dir(seed)}"))
+            except Failed as failure:
+                made[:] = [failure]
+                return False
+            return True
+
+        try:
+            self.wait(f"a join token from server {seed}", ask, patience=60.0)
+        except Failed:
+            raise Failed(f"no join token from server {seed}: {made[-1] if made else 'no answer'}")
+        return made[-1]
 
     def run(self, *args):
         done = subprocess.run([self.binary, *map(str, args)], capture_output=True, text=True)
@@ -186,6 +211,14 @@ class Cluster:
         """Address to (id, role) as server `via` lists the control plane."""
         rows = [line.split() for line in self.run("member", "list", f"--data-dir={self.dir(via)}").splitlines()]
         return {row[2]: (row[0], row[1]) for row in rows if len(row) >= 3}
+
+    def pins(self, via):
+        """Address to the start of the key pin server `via` lists for it."""
+        rows = [line.split() for line in self.run("member", "list", f"--data-dir={self.dir(via)}").splitlines()]
+        pins = {row[2]: row[4].removeprefix("sha384:").rstrip("…") for row in rows if len(row) >= 5 and row[3] == "key"}
+        if len(pins) != len(rows) or not all(len(pin) == 16 for pin in pins.values()):
+            raise Failed(f"server {via} lists members without the pin of their key: {rows}")
+        return pins
 
     def restart(self, n):
         self.start(n)
@@ -645,9 +678,12 @@ def rotate_after_removal(c, w):
     c.wait("the restored server", lambda: c.ready(1))
     took = time.time() - began
     c.join(2, 3)
-    for name in ("sealing.key", "pki/ca.key", "pki/sa.key", "peer/ca.key"):
+    for name in ("sealing.key", "pki/ca.key", "pki/sa.key", "peer/ca.key", "peer/server.key"):
         if (c.dir(1) / name).read_bytes() == (stolen / name).read_bytes():
             raise Failed(f"{name} is the one the removed server holds")
+    held = {pin_of(c.root, c.dir(n) / "peer/server.key")[:16] for n in (1, 2, 3)}
+    if set(c.pins(1).values()) != held or pin_of(c.root, stolen / "peer/server.key")[:16] in held:
+        raise Failed(f"the members are pinned to {c.pins(1)}, their keys are {held}")
     for n in (1, 2, 3):
         missing = before - c.names(n)
         if missing:
@@ -712,9 +748,10 @@ def member_replace(c, w):
     c.signal(gone, signal.SIGKILL)
     address = f"{HOST}:{c.ports[gone][1]}"
     identity, _ = c.members(via)[address]
+    old_pin = c.pins(via)[address]
     # The machine is gone for good: taken out through a follower, replaced by a new server.
     c.run("member", "remove", identity, f"--data-dir={c.dir(via)}")
-    if address in c.members(via):
+    if address in c.members(via) or address in c.pins(via):
         raise Failed("the removed server is still listed")
     shutil.rmtree(c.dir(gone))
     began = time.time()
@@ -725,8 +762,227 @@ def member_replace(c, w):
     roles = sorted(role for _, role in members.values())
     if roles != ["leader", "voter", "voter"] or members[address][0] == identity:
         raise Failed(f"after the replacement the control plane is {members}")
+    # The replacement is another server: another id, and another key that every member pins.
+    for n in c.procs:
+        pins = c.pins(n)
+        if pins[address] == old_pin or pins[address] != pin_of(c.root, c.dir(gone) / "peer/server.key")[:16]:
+            raise Failed(f"server {n} pins the replacement to {pins[address]}; the removed server had {old_pin}")
     time.sleep(3)
     return None, [f"replacement joined and serves after {took:.1f} s"]
+
+
+def openssl(*args):
+    try:
+        done = subprocess.run(["openssl", *map(str, args)], capture_output=True)
+    except FileNotFoundError:
+        raise Failed("this scenario plays a server with a certificate it made itself and needs `openssl` for that")
+    if done.returncode != 0:
+        raise Failed(f"openssl {args[0]}: {done.stderr.decode(errors='replace').strip()[-200:]}")
+    return done.stdout
+
+
+def pin_of(work, key):
+    """What the configuration says of the private key in the file `key`: the SHA-384 of its public half."""
+    return hashlib.sha384(openssl("pkey", "-inform", "DER", "-in", key, "-pubout", "-outform", "DER")).hexdigest()
+
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x82F63B78 if crc & 1 else crc >> 1
+    return crc ^ 0xFFFFFFFF
+
+
+def peer_frame(body):
+    return struct.pack("<II", len(body), crc32c(body)) + body
+
+
+def read_peer_frame(conn):
+    def exactly(count):
+        data = b""
+        while len(data) < count:
+            more = conn.recv(count - len(data))
+            if not more:
+                return None
+            data += more
+        return data
+
+    header = exactly(8)
+    return None if header is None else exactly(struct.unpack("<II", header)[0])
+
+
+def ask_as_server(c, work, target, cluster, claimed, key, authority):
+    """Plays a control-plane server to server `target`.
+
+    Makes a certificate for the server id `claimed` over the private key in the file `key`, signed by the
+    authority for control-plane servers whose key is in the directory `authority`, and asks `target`, as
+    that server, to change the membership in a way that changes nothing. Returns the answer, or None
+    when `target` does not give one.
+    """
+    work.mkdir(exist_ok=True)
+    pem = {name: work / f"{name}.pem" for name in ("ca", "ca-key", "key", "request", "certificate")}
+    openssl("x509", "-inform", "DER", "-in", authority / "peer/ca.crt", "-out", pem["ca"])
+    openssl("pkey", "-inform", "DER", "-in", authority / "peer/ca.key", "-out", pem["ca-key"])
+    openssl("pkey", "-inform", "DER", "-in", key, "-out", pem["key"])
+    extensions = work / "extensions"
+    extensions.write_text("keyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n")
+    openssl("req", "-new", "-key", pem["key"], "-subj", f"/O=vibernetes:control-plane/CN=server-{claimed:016x}",
+            "-out", pem["request"])
+    openssl("x509", "-req", "-sha384", "-in", pem["request"], "-CA", pem["ca"], "-CAkey", pem["ca-key"],
+            "-CAcreateserial", "-days", "1", "-extfile", extensions, "-out", pem["certificate"])
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_verify_locations(pem["ca"])
+    ctx.load_cert_chain(pem["certificate"], pem["key"])
+    address = f"{HOST}:1".encode()
+    hello = struct.pack("<IBBQQI", 0x72387376, 2, 1, cluster, claimed, len(address)) + address
+    try:
+        with socket.create_connection((HOST, c.ports[target][1]), timeout=10) as tcp:
+            with ctx.wrap_socket(tcp, server_hostname=HOST) as conn:
+                conn.sendall(peer_frame(hello))
+                if read_peer_frame(conn) is None:
+                    return None
+                # Asks to make a voter of the server it claims to be, which is one already.
+                conn.sendall(peer_frame(b"\x01" + struct.pack("<Q", claimed)))
+                return read_peer_frame(conn)
+    except ssl.SSLCertVerificationError as error:
+        raise Failed(f"server {target} is not known by the authority of the control-plane servers: {error}")
+    except OSError:
+        return None
+
+
+def removed_member_with_ca_key(c, w):
+    """A removed server kept the key of the authority that signs servers: it names itself a live member."""
+    leader = c.leaders()[0]
+    gone = next(n for n in c.procs if n != leader)
+    via = next(n for n in c.procs if n not in (leader, gone))
+    w.start(watch_on=leader)
+    time.sleep(3)
+    w.exclude(gone)
+    c.signal(gone, signal.SIGKILL)
+    c.procs[gone].wait()
+    address = {n: f"{HOST}:{c.ports[n][1]}" for n in c.procs}
+    ids = {place: int(identity, 16) for place, (identity, _) in c.members(via).items()}
+    c.run("member", "remove", f"{ids[address[gone]]:016x}", f"--data-dir={c.dir(via)}")
+    members = c.members(via)
+    if address[gone] in members:
+        raise Failed("the removed server is still listed")
+    created = re.search(r"created a cluster cluster=(\d+)", c.log(1).read_text(errors="replace"))
+    if not created:
+        raise Failed("server 1 does not say which cluster it created")
+    cluster = int(created.group(1))
+    stolen, work = c.dir(gone), c.root / "impostor"
+    fresh = c.root / "fresh.key"
+    fresh.write_bytes(openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384", "-outform", "DER"))
+    # Each live member is told, by a certificate of the right authority, that the other one speaks.
+    for target, named in ((via, leader), (leader, via)):
+        mark = len(c.log(target).read_text(errors="replace"))
+        for what, key in (("its own key", stolen / "peer/server.key"), ("a new key", fresh)):
+            answer = ask_as_server(c, work, target, cluster, ids[address[named]], key, stolen)
+            if answer is not None:
+                raise Failed(f"server {target} answers the removed server as member {named} over {what}: {answer.hex()}")
+        if "is for another key than that member's" not in c.log(target).read_text(errors="replace")[mark:]:
+            raise Failed(f"server {target} does not say that it refused a certificate over the wrong key")
+        # Under the id it had, it is nobody either.
+        answer = ask_as_server(c, work, target, cluster, ids[address[gone]], stolen / "peer/server.key", stolen)
+        if answer is not None:
+            raise Failed(f"server {target} answers the removed server under its old id: {answer.hex()}")
+    # The same question over the member's real key is answered: what was refused above is the key.
+    answer = ask_as_server(c, work, via, cluster, ids[address[leader]], c.dir(leader) / "peer/server.key", stolen)
+    if answer is None:
+        raise Failed("a member's own key gets no answer either: the refusals above prove nothing")
+    time.sleep(2)
+    if c.members(via) != members or c.members(leader) != members:
+        raise Failed(f"the control plane changed to {c.members(via)}")
+    shutil.rmtree(c.dir(gone))
+    c.join(gone)
+    w.include(gone)
+    time.sleep(2)
+    return None, ["a removed server with the servers' authority key is refused as either live member, over its own "
+                  "key and over a new one, and under its old id; a member's own key is answered"]
+
+
+def minority_survivor(c, w):
+    """Two of three servers are gone for good: the one that is left goes on alone."""
+    survivor = next(n for n in c.procs if n not in c.leaders())
+    lost = [n for n in c.procs if n != survivor]
+    w.start(watch_on=survivor)
+    time.sleep(3)
+    w.stop_writing()
+    w.closed.set()
+    before = set(w.acked)
+    # What the lost servers acknowledged without the survivor is lost by design; here it holds all.
+    c.wait("the survivor to hold every write", lambda: before <= c.names(survivor))
+    members = c.members(survivor)
+    for n in lost:
+        w.exclude(n)
+        c.signal(n, signal.SIGKILL)
+        c.procs[n].wait()
+    old = c.root / "old-server"
+    shutil.copytree(c.dir(lost[0]), old, ignore=shutil.ignore_patterns("control"))
+    for n in lost:
+        shutil.rmtree(c.dir(n))
+    status, _ = c.call(survivor, "POST", "/api/v1/namespaces/default/configmaps",
+                       {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "alone"}}, timeout=20)
+    if status == 201:
+        raise Failed("one server of three took a write")
+    reset = ("member", "reset", f"--data-dir={c.dir(survivor)}")
+    try:
+        c.run(*reset, "--confirm")
+        refusal = None
+    except Failed as failure:
+        refusal = str(failure)
+    if refusal is None or "stop it first" not in refusal:
+        raise Failed(f"a reset of a server that is running: {refusal or 'it was done'}")
+    c.signal(survivor, signal.SIGKILL)
+    c.procs[survivor].wait()
+    said = c.run(*reset)
+    if "Nothing was changed" not in said or any(place not in said for place in members if place != f"{HOST}:{c.ports[survivor][1]}"):
+        raise Failed(f"the reset does not say what it would do: {said[-300:]}")
+    c.start(survivor)
+    time.sleep(5)
+    if c.leaders() == [survivor]:
+        raise Failed("the reset changed something without being confirmed")
+    c.signal(survivor, signal.SIGKILL)
+    c.procs[survivor].wait()
+    began = time.time()
+    c.run(*reset, "--confirm")
+    c.start(survivor)
+    c.wait("the survivor to lead alone", lambda: c.ready(survivor) and c.leaders() == [survivor])
+    took = time.time() - began
+    alone = c.members(survivor)
+    if len(alone) != 1 or list(alone.values())[0][1] != "leader":
+        raise Failed(f"after the reset the control plane is {alone}")
+    missing = before - c.names(survivor)
+    if missing:
+        raise Failed(f"the survivor lacks {len(missing)} of the writes it held")
+    status, _ = c.call(survivor, "POST", "/api/v1/namespaces/default/configmaps",
+                       {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "after-reset"}})
+    if status != 201:
+        raise Failed(f"no write after the reset: {status}")
+    # A lost server comes back with its old data directory: it is no member and becomes none.
+    back = lost[0]
+    shutil.copytree(old, c.dir(back))
+    c.start(back)
+    time.sleep(8)
+    if c.members(survivor) != alone:
+        raise Failed(f"with an old server back the control plane is {c.members(survivor)}")
+    if c.running(back):
+        c.signal(back, signal.SIGKILL)
+    c.procs[back].wait()
+    shutil.rmtree(c.dir(back))
+    c.join(*lost)
+    for n in lost:
+        w.include(n)
+        missing = before - c.names(n)
+        if missing:
+            raise Failed(f"server {n} lacks {len(missing)} writes after joining the new control plane")
+    w.seen |= before
+    return took, ["two servers lost for good; the survivor refuses a reset while it runs, changes nothing unconfirmed, "
+                  "then leads alone, turns an old server away and takes two new ones; column is seconds from the reset "
+                  "until it serves"]
 
 
 def all_down(c, w):
@@ -772,6 +1028,8 @@ SCENARIOS = {
     "all-down": all_down,
     "restore": restore,
     "rotate-after-removal": rotate_after_removal,
+    "removed-member-with-ca-key": removed_member_with_ca_key,
+    "minority-survivor": minority_survivor,
 }
 
 

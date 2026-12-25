@@ -1,4 +1,5 @@
-//! Digests that a protocol prescribes and that protect nothing.
+//! Plain digests: those a protocol prescribes and that protect nothing, and the one
+//! that stands in for a random secret.
 
 /// SHA-1, for the WebSocket opening handshake (RFC 6455 section 4.2.2).
 pub fn sha1(data: &[u8]) -> [u8; 20] {
@@ -9,6 +10,13 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
 #[must_use]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     crate::provider::sha256(data)
+}
+
+/// SHA-384, to keep in place of a random secret of full length what proves
+/// knowledge of it. Not for anything a person chose.
+#[must_use]
+pub fn sha384(data: &[u8]) -> [u8; 48] {
+    crate::provider::sha384(data)
 }
 
 #[cfg(test)]

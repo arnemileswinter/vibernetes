@@ -5,6 +5,10 @@
 //! [`Replica`], on the leader as on every other server. Only then are the
 //! callers answered and the watchers told.
 
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -112,9 +116,17 @@ pub fn decode_batch(mut input: Bytes) -> Result<LogBatch, Malformed> {
 pub struct Outgoing {
     revision: Option<u64>,
     entries: std::vec::IntoIter<DumpEntry>,
+    size: u64,
 }
 
+/// What an entry takes in an image besides its key and value.
+const ENTRY_FRAME: usize = 4 + 28;
+
 impl SnapshotSource for Outgoing {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
     fn read(&mut self, max_bytes: usize) -> Result<Option<Bytes>, MachineError> {
         let mut out = BytesMut::new();
         if let Some(revision) = self.revision.take() {
@@ -124,7 +136,7 @@ impl SnapshotSource for Outgoing {
             let Some(entry) = self.entries.next() else {
                 break;
             };
-            let body = 28 + entry.key.len() + entry.value.len();
+            let body = ENTRY_FRAME - 4 + entry.key.len() + entry.value.len();
             out.put_u32_le(u32::try_from(body).unwrap_or(u32::MAX));
             put_bytes(&mut out, &entry.key);
             out.put_u64_le(entry.create_revision);
@@ -136,37 +148,56 @@ impl SnapshotSource for Outgoing {
     }
 }
 
-/// A dump on its way in. Chunks end anywhere, so what is not a whole entry
-/// yet waits in `partial`.
-#[derive(Default)]
+const STAGED: &str = "incoming-state.";
+
+/// A dump on its way in, kept in a file of the server's own until all of
+/// it is there: what a leader sends takes no memory before it is installed.
 pub struct Incoming {
-    revision: Option<u64>,
-    partial: BytesMut,
-    entries: Vec<DumpEntry>,
+    path: PathBuf,
+    file: Option<BufWriter<File>>,
 }
 
-impl SnapshotSink for Incoming {
-    fn write(&mut self, chunk: Bytes) -> Result<(), MachineError> {
-        self.partial.extend_from_slice(&chunk);
-        if self.revision.is_none() && self.partial.len() >= 8 {
-            self.revision = Some(self.partial.get_u64_le());
-        }
-        while self.revision.is_some() && self.partial.len() >= 4 {
-            let body = u32::from_le_bytes([
-                self.partial[0],
-                self.partial[1],
-                self.partial[2],
-                self.partial[3],
-            ]);
-            if self.partial.len() < 4 + body as usize {
-                break;
-            }
-            self.partial.advance(4);
-            let mut entry = self.partial.split_to(body as usize).freeze();
+impl Incoming {
+    fn create(dir: &Path) -> Result<Self, MachineError> {
+        let name: [u8; 8] = v8s_crypto::random::bytes().map_err(MachineError::new)?;
+        let path = dir.join(format!("{STAGED}{:016x}", u64::from_le_bytes(name)));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(MachineError::new)?;
+        Ok(Self {
+            path,
+            file: Some(BufWriter::new(file)),
+        })
+    }
+
+    /// Everything that was written, as the dump it is.
+    fn read(mut self) -> Result<Dump, MachineError> {
+        let malformed = || MachineError::new(Malformed);
+        let mut file = self.file.take().ok_or_else(malformed)?;
+        file.flush().map_err(MachineError::new)?;
+        drop(file);
+        let file = File::open(&self.path).map_err(MachineError::new)?;
+        let mut left = file.metadata().map_err(MachineError::new)?.len();
+        let mut file = BufReader::new(file);
+        let mut take = |len: u64, left: &mut u64| -> Result<Bytes, MachineError> {
+            // A length the file cannot hold is never allocated.
+            *left = left.checked_sub(len).ok_or_else(malformed)?;
+            let mut bytes = vec![0; usize::try_from(len).map_err(|_| malformed())?];
+            file.read_exact(&mut bytes).map_err(MachineError::new)?;
+            Ok(bytes.into())
+        };
+        let revision = take_u64(&mut take(8, &mut left)?).map_err(MachineError::new)?;
+        let mut entries = Vec::new();
+        while left > 0 {
+            let body = take_u32(&mut take(4, &mut left)?).map_err(MachineError::new)?;
+            let mut entry = take(u64::from(body), &mut left)?;
             let key = take_bytes(&mut entry).map_err(MachineError::new)?;
             let mut number = || take_u64(&mut entry).map_err(MachineError::new);
             let (create_revision, mod_revision, ttl) = (number()?, number()?, ttl_from(number()?));
-            self.entries.push(DumpEntry {
+            entries.push(DumpEntry {
                 key,
                 value: entry,
                 create_revision,
@@ -174,7 +205,23 @@ impl SnapshotSink for Incoming {
                 ttl,
             });
         }
-        Ok(())
+        Ok(Dump { revision, entries })
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl SnapshotSink for Incoming {
+    fn write(&mut self, chunk: Bytes) -> Result<(), MachineError> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| MachineError::new(Malformed))?;
+        file.write_all(&chunk).map_err(MachineError::new)
     }
 }
 
@@ -183,6 +230,8 @@ pub struct Replica {
     store: Store,
     applied: Index,
     voided: Arc<AtomicU64>,
+    /// Where an image from a leader waits until it is whole.
+    staging: PathBuf,
 }
 
 fn failed(error: TxnError) -> MachineError {
@@ -222,26 +271,24 @@ impl StateMachine for Replica {
 
     async fn snapshot(&mut self) -> Result<(Index, Outgoing), MachineError> {
         let dump = self.store.dump().await.map_err(failed)?;
+        let entries = dump.entries.iter();
+        let size = entries.map(|entry| (ENTRY_FRAME + entry.key.len() + entry.value.len()) as u64);
         let outgoing = Outgoing {
             revision: Some(dump.revision),
+            size: 8 + size.sum::<u64>(),
             entries: dump.entries.into_iter(),
         };
         Ok((self.applied, outgoing))
     }
 
     fn sink(&mut self) -> Result<Incoming, MachineError> {
-        Ok(Incoming::default())
+        Incoming::create(&self.staging)
     }
 
     async fn install(&mut self, index: Index, image: Incoming) -> Result<(), MachineError> {
-        let revision = image
-            .revision
-            .filter(|_| image.partial.is_empty())
-            .ok_or_else(|| MachineError::new(Malformed))?;
-        let dump = Dump {
-            revision,
-            entries: image.entries,
-        };
+        let dump = tokio::task::spawn_blocking(move || image.read())
+            .await
+            .map_err(MachineError::new)??;
         self.store.install(dump, index).await.map_err(failed)?;
         self.applied = index;
         Ok(())
@@ -265,14 +312,23 @@ pub fn sink() -> (LogSink, Proposals) {
 
 /// Opened with the sink from [`sink`] in its configuration, `store` becomes
 /// the state machine to start the node with, and the handle [`drive`] needs.
-pub fn replica(store: Store) -> (Replica, Driver) {
+/// `staging` is a directory of the server's own, on a disk that has room
+/// for the state: an image a leader sends waits there until it is whole.
+pub fn replica(store: Store, staging: &Path) -> (Replica, Driver) {
     let voided = Arc::new(AtomicU64::new(0));
     let applied = store.durable_position();
+    // What a server that was stopped half way left behind.
+    for entry in std::fs::read_dir(staging).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(STAGED) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     (
         Replica {
             store: store.clone(),
             applied,
             voided: voided.clone(),
+            staging: staging.to_owned(),
         },
         Driver { store, voided },
     )
@@ -362,20 +418,32 @@ mod tests {
                 ttl: (i % 3 == 0).then(|| Duration::from_millis(i)),
             })
             .collect();
+        let staging = std::env::temp_dir().join(format!("v8s-dumps-{}", std::process::id()));
+        std::fs::create_dir_all(&staging).unwrap();
+        let frame = |entry: &DumpEntry| (ENTRY_FRAME + entry.key.len() + entry.value.len()) as u64;
         for chunk in [1, 7, 64, 1 << 20] {
             let mut source = Outgoing {
                 revision: Some(4711),
+                size: 8 + entries.iter().map(frame).sum::<u64>(),
                 entries: entries.clone().into_iter(),
             };
-            let mut sink = Incoming::default();
+            let mut sink = Incoming::create(&staging).unwrap();
+            let mut sent = 0;
             while let Some(bytes) = source.read(chunk).unwrap() {
+                sent += bytes.len() as u64;
                 // Cut again on the way: the transport owes no alignment.
                 for piece in bytes.chunks(chunk.min(13)) {
                     sink.write(Bytes::copy_from_slice(piece)).unwrap();
                 }
             }
-            assert!(sink.partial.is_empty());
-            assert_eq!((sink.revision, &sink.entries), (Some(4711), &entries));
+            // A server takes exactly as much as it was told would come.
+            assert_eq!(sent, source.size());
+            let staged = sink.path.clone();
+            assert!(staged.exists());
+            let dump = sink.read().unwrap();
+            assert!(!staged.exists(), "what was staged is gone once it is read");
+            assert_eq!((dump.revision, &dump.entries), (4711, &entries));
         }
+        std::fs::remove_dir_all(&staging).unwrap();
     }
 }

@@ -410,6 +410,14 @@ pub fn certifies(certificate: &CertificateDer<'_>, key: &crate::key::PublicKey) 
     der::parse_certificate(certificate).is_ok_and(|fields| fields.spki == key.spki())
 }
 
+/// The pin of the key a certificate certifies: the SHA-384 of its
+/// `SubjectPublicKeyInfo`. A certificate for another key never has it,
+/// whoever signed it.
+pub fn key_pin(certificate: &CertificateDer<'_>) -> Result<[u8; 48], CertError> {
+    let fields = der::parse_certificate(certificate).map_err(|_| CertError::Malformed)?;
+    Ok(crate::provider::sha384(fields.spki))
+}
+
 /// The pin of a certificate authority: a digest of its public key, written
 /// `sha384:<hex>`. It identifies the authority to someone who does not have
 /// its certificate yet. `sha256:` pins are understood as well.

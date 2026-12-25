@@ -86,6 +86,10 @@ struct Blob {
 struct Stream(u64);
 
 impl SnapshotSource for Stream {
+    fn size(&self) -> u64 {
+        self.0
+    }
+
     fn read(&mut self, max_bytes: usize) -> Result<Option<Bytes>, MachineError> {
         let take = (max_bytes as u64).min(self.0);
         self.0 -= take;
@@ -153,6 +157,7 @@ fn members(count: u64) -> Membership {
                     Member {
                         address: id.to_string(),
                         voter: true,
+                        key: v8s_consensus::KeyPin([id as u8; 48]),
                     },
                 )
             })
@@ -300,7 +305,9 @@ async fn memory() {
     let joiner = start(&hub, 2, Box::new(Memory::default()), second).await;
     let before = rss_kib("VmRSS:");
     let started = Instant::now();
-    node.add_learner(2, "2".into()).await.unwrap();
+    node.add_learner(2, "2".into(), v8s_consensus::KeyPin([2; 48]))
+        .await
+        .unwrap();
     let mut peak = before;
     while received.load(Ordering::Relaxed) < size
         || joiner.status().await.unwrap().applied < node.status().await.unwrap().commit

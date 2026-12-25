@@ -6,7 +6,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use crate::core::{Change, HardState, Rejected, Save};
-use crate::entry::{Entry, Membership, NodeId, Payload, SnapshotMeta};
+use crate::entry::{Entry, KeyPin, Membership, NodeId, Payload, SnapshotMeta};
 use crate::machine::{MachineError, StateMachine};
 use crate::snapshot::SnapshotError;
 use crate::storage::{Identity, LogStore, StorageError};
@@ -35,14 +35,16 @@ fn fresh(log: &mut dyn LogStore) -> Result<(), ClusterError> {
     }
 }
 
-/// Makes an empty log store the only member of a new cluster.
+/// Makes an empty log store the only member of a new cluster. `key` pins
+/// the key this server proves itself to later members with.
 pub fn bootstrap(
     log: &mut dyn LogStore,
     identity: Identity,
     address: String,
+    key: KeyPin,
 ) -> Result<(), ClusterError> {
     fresh(log)?;
-    let membership = Membership::single(identity.node, address);
+    let membership = Membership::single(identity.node, address, key);
     let floor = SnapshotMeta {
         index: 0,
         term: 0,
@@ -75,6 +77,7 @@ pub fn force_new_cluster(
     log: &mut dyn LogStore,
     cluster: u64,
     address: String,
+    key: KeyPin,
 ) -> Result<Identity, ClusterError> {
     let identity = log.identity()?.ok_or(ClusterError::Uninitialized)?;
     let recovered = log.load()?;
@@ -88,7 +91,7 @@ pub fn force_new_cluster(
     let alone = Entry {
         index,
         term,
-        payload: Payload::Membership(Membership::single(identity.node, address)),
+        payload: Payload::Membership(Membership::single(identity.node, address, key)),
     };
     log.save(&Save {
         hard: Some(HardState { term, vote: None }),
@@ -113,6 +116,7 @@ pub async fn restore<M: StateMachine>(
     input: &mut dyn Read,
     identity: Identity,
     address: String,
+    key: KeyPin,
 ) -> Result<SnapshotMeta, ClusterError> {
     fresh(log)?;
     let mut image = machine.sink()?;
@@ -123,7 +127,7 @@ pub async fn restore<M: StateMachine>(
     let meta = SnapshotMeta {
         index: taken.index.max(1),
         term: taken.term.max(1),
-        membership: Membership::single(identity.node, address),
+        membership: Membership::single(identity.node, address, key),
     };
     // Same order as a snapshot from a leader: the intent survives a crash
     // between the two stores, and the next start completes the switch.
@@ -152,7 +156,8 @@ pub struct JoinError {
     pub last: String,
 }
 
-/// Brings the started node `id`, reachable at `address`, into the cluster
+/// Brings the started node `id`, reachable at `address` and proving itself
+/// with the key of pin `key`, into the cluster
 /// that the servers at `seeds` belong to: asks the leader to add it as a
 /// learner, waits while it catches up, and has it promoted to voter. Safe to
 /// repeat after a failure.
@@ -164,6 +169,7 @@ pub async fn join<T: Transport>(
     transport: &T,
     id: NodeId,
     address: &str,
+    key: KeyPin,
     seeds: &[String],
     patience: Duration,
 ) -> Result<(), JoinError> {
@@ -182,6 +188,7 @@ pub async fn join<T: Transport>(
                 Change::AddLearner {
                     id,
                     address: address.to_owned(),
+                    key,
                 }
             };
             let pause = match transport.request(&target, change).await {

@@ -15,7 +15,7 @@ use bytes::Bytes;
 
 use self::log::Log;
 use self::progress::{Flow, Leader, Progress, Read, Snap};
-use crate::entry::{Entry, Index, Member, Membership, NodeId, Payload, SnapshotMeta, Term};
+use crate::entry::{Entry, Index, KeyPin, Member, Membership, NodeId, Payload, SnapshotMeta, Term};
 use crate::message::{MAX_TERM, Message};
 
 /// Protocol constants. Times are milliseconds on the caller's monotonic clock.
@@ -41,6 +41,10 @@ pub struct Config {
     pub max_pending_bytes: usize,
     pub max_entry_bytes: usize,
     pub snapshot_chunk_bytes: usize,
+    /// The largest image of the state this server takes from a leader. A
+    /// leader says how long the image is before it sends it; a longer one
+    /// is not begun, and no byte beyond what was said is taken.
+    pub max_snapshot_bytes: u64,
     /// A follower may take this long to install a fully received snapshot.
     pub install_timeout_ms: u64,
     /// Read barriers waiting for a heartbeat round.
@@ -63,6 +67,7 @@ impl Config {
             max_pending_bytes: 16 << 20,
             max_entry_bytes: 8 << 20,
             snapshot_chunk_bytes: 512 << 10,
+            max_snapshot_bytes: 8 << 30,
             install_timeout_ms: 600_000,
             max_reads: 1024,
             promote_lag_bytes: 1 << 20,
@@ -200,9 +205,18 @@ pub enum Rejected {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
-    AddLearner { id: NodeId, address: String },
-    Promote { id: NodeId },
-    Remove { id: NodeId },
+    AddLearner {
+        id: NodeId,
+        address: String,
+        /// Pins the key the server proves itself with from then on.
+        key: KeyPin,
+    },
+    Promote {
+        id: NodeId,
+    },
+    Remove {
+        id: NodeId,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -234,6 +248,10 @@ pub struct Status {
     pub log_bytes: u64,
     pub buffered_bytes: usize,
     pub membership: Membership,
+    /// The length of the longest image of the state a leader offered and
+    /// this server refused as beyond its bound or its own announcement;
+    /// zero if none was.
+    pub refused_snapshot_bytes: u64,
     /// On the leader: what each other member is known to hold.
     pub matched: Vec<(NodeId, Index)>,
     pub failed: bool,
@@ -245,8 +263,17 @@ struct Ticket {
     started: u64,
 }
 
+/// One piece of an image a leader sends, with the length of the whole.
+struct Chunk {
+    size: u64,
+    offset: u64,
+    data: Bytes,
+    done: bool,
+}
+
 struct Incoming {
     meta: SnapshotMeta,
+    size: u64,
     next: u64,
     writing: Option<(u64, bool)>,
 }
@@ -292,6 +319,8 @@ pub struct Raft {
     election_deadline: u64,
     last_contact: u64,
     incoming: Option<Incoming>,
+    /// The longest image a leader offered that this server did not take.
+    oversized: u64,
     /// A received snapshot waiting for its intent record, then for the install.
     installing: Option<(SnapshotMeta, Option<u64>)>,
     failed: bool,
@@ -372,6 +401,7 @@ impl Raft {
             election_deadline: 0,
             last_contact: 0,
             incoming: None,
+            oversized: 0,
             installing: None,
             failed: false,
             announced: Leadership::default(),
@@ -395,6 +425,7 @@ impl Raft {
             log_bytes: self.log_bytes(),
             buffered_bytes: self.log.buffer_bytes(),
             membership: self.membership.clone(),
+            refused_snapshot_bytes: self.oversized,
             matched: self
                 .lead
                 .iter()
@@ -402,6 +433,11 @@ impl Raft {
                 .collect(),
             failed: self.failed,
         }
+    }
+
+    /// See [`Status::refused_snapshot_bytes`].
+    pub fn refused_snapshot_bytes(&self) -> u64 {
+        self.oversized
     }
 
     pub fn leadership(&self) -> Leadership {
@@ -569,7 +605,7 @@ impl Raft {
         }
         let mut next = self.membership.clone();
         match change {
-            Change::AddLearner { id, address } => {
+            Change::AddLearner { id, address, key } => {
                 if next.members.contains_key(&id) {
                     return Err(Rejected::AlreadyMember);
                 }
@@ -578,6 +614,7 @@ impl Raft {
                     Member {
                         address,
                         voter: false,
+                        key,
                     },
                 );
             }
@@ -757,22 +794,27 @@ impl Raft {
         self.flush(out);
     }
 
-    /// `index` is what the opened snapshot holds; `None` if opening failed.
+    /// `opened` is the index the opened snapshot holds and the length of
+    /// its image; `None` if opening failed.
     pub fn snapshot_opened(
         &mut self,
         now: u64,
         to: NodeId,
-        index: Option<Index>,
+        opened: Option<(Index, u64)>,
         out: &mut Vec<Effect>,
     ) {
         self.now = now;
-        let meta = index.and_then(|index| self.snapshot_meta(index));
+        let meta = opened.and_then(|(index, size)| Some((self.snapshot_meta(index)?, size)));
         let max_bytes = self.cfg.snapshot_chunk_bytes;
         match self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&to)) {
             Some(progress) if matches!(progress.flow, Flow::Snapshot(Snap::Opening)) => {
                 match meta {
-                    Some(meta) => {
-                        progress.flow = Flow::Snapshot(Snap::Reading { meta, offset: 0 });
+                    Some((meta, size)) => {
+                        progress.flow = Flow::Snapshot(Snap::Reading {
+                            meta,
+                            size,
+                            offset: 0,
+                        });
                         out.push(Effect::SnapshotRead {
                             to,
                             offset: 0,
@@ -804,15 +846,18 @@ impl Raft {
         if let Some(progress) = self.lead.as_mut().and_then(|lead| lead.peers.get_mut(&to))
             && let Flow::Snapshot(Snap::Reading {
                 meta,
+                size,
                 offset: expected,
             }) = &progress.flow
             && *expected == offset
         {
+            let size = *size;
             match chunk {
                 Some((data, done)) => {
                     let meta = meta.clone();
                     progress.flow = Flow::Snapshot(Snap::Sent {
                         meta: meta.clone(),
+                        size,
                         offset: offset.saturating_add(data.len() as u64),
                         done,
                         at: now,
@@ -823,6 +868,7 @@ impl Raft {
                         Message::Snapshot {
                             term,
                             meta,
+                            size,
                             offset,
                             data,
                             done,
@@ -1232,12 +1278,19 @@ impl Raft {
             Message::Snapshot {
                 term,
                 meta,
+                size,
                 offset,
                 data,
                 done,
             } => {
                 if self.accept_leader(from, term, out) {
-                    self.on_snapshot(from, meta, offset, data, done, out);
+                    let chunk = Chunk {
+                        size,
+                        offset,
+                        data,
+                        done,
+                    };
+                    self.on_snapshot(from, meta, chunk, out);
                 }
             }
             Message::SnapshotReply {
@@ -1503,12 +1556,26 @@ impl Raft {
         &mut self,
         from: NodeId,
         meta: SnapshotMeta,
-        offset: u64,
-        data: Bytes,
-        done: bool,
+        chunk: Chunk,
         out: &mut Vec<Effect>,
     ) {
+        let Chunk {
+            size,
+            offset,
+            data,
+            done,
+        } = chunk;
         if self.failed || self.installing.is_some() {
+            return;
+        }
+        // Whatever a leader sends, this server stages no more than it is
+        // set to, and of one image no more than the leader said at first.
+        let end = offset.saturating_add(data.len() as u64);
+        if size > self.cfg.max_snapshot_bytes || end > size || (done && end != size) {
+            if self.incoming.as_ref().is_some_and(|i| i.writing.is_none()) {
+                self.incoming = None;
+            }
+            self.oversized = self.oversized.max(size);
             return;
         }
         if self.holds(&meta) {
@@ -1517,10 +1584,12 @@ impl Raft {
         }
         match &mut self.incoming {
             Some(incoming) if incoming.writing.is_some() => return,
-            Some(incoming) if incoming.meta == meta && incoming.next == offset => {}
+            Some(incoming)
+                if incoming.meta == meta && incoming.size == size && incoming.next == offset => {}
             _ if offset == 0 => {
                 self.incoming = Some(Incoming {
                     meta: meta.clone(),
+                    size,
                     next: 0,
                     writing: None,
                 });
@@ -1568,6 +1637,7 @@ impl Raft {
         let abort = match &progress.flow {
             Flow::Snapshot(Snap::Sent {
                 meta,
+                size,
                 offset: sent,
                 done: last,
                 ..
@@ -1584,6 +1654,7 @@ impl Raft {
                 } else if offset == *sent {
                     progress.flow = Flow::Snapshot(Snap::Reading {
                         meta: meta.clone(),
+                        size: *size,
                         offset,
                     });
                     out.push(Effect::SnapshotRead {

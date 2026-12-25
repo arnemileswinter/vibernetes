@@ -14,8 +14,8 @@ use tokio::sync::mpsc;
 use v8s_consensus::core::{Change, Config};
 use v8s_consensus::net::{Channel, Limits, Net, Peer};
 use v8s_consensus::{
-    Identity, Index, LogStore, MachineError, Memory, Node, NodeId, Options, Reply, SnapshotSink,
-    SnapshotSource, StateMachine, Transport, TransportError, cluster,
+    Identity, Index, KeyPin, LogStore, MachineError, Membership, Memory, Node, NodeId, Options,
+    Reply, SnapshotSink, SnapshotSource, StateMachine, Transport, TransportError, cluster,
 };
 
 type Incoming = mpsc::Sender<(DuplexStream, Peer)>;
@@ -23,17 +23,29 @@ type Incoming = mpsc::Sender<(DuplexStream, Peer)>;
 /// Stands in for the network and for TLS: a connection arrives together with
 /// the identity the dialler's certificate proves.
 #[derive(Default)]
-struct Wire(Mutex<BTreeMap<String, (NodeId, Incoming)>>);
+struct Wire(Mutex<BTreeMap<String, (Peer, Incoming)>>);
+
+/// The key the server `id` was made with.
+fn pin(id: NodeId) -> KeyPin {
+    KeyPin([id as u8; 48])
+}
 
 struct Port {
     wire: Arc<Wire>,
-    /// The node id in this server's certificate.
-    certified: NodeId,
+    /// The node id in this server's certificate and the key it is for.
+    certified: Peer,
     incoming: tokio::sync::Mutex<mpsc::Receiver<(DuplexStream, Peer)>>,
 }
 
 impl Wire {
     fn port(self: &Arc<Self>, address: &str, certified: NodeId) -> Port {
+        self.port_over(address, certified, pin(certified))
+    }
+
+    /// A port whose certificate names `node` and is for the key `key`:
+    /// whoever holds the authority's key can make itself one.
+    fn port_over(self: &Arc<Self>, address: &str, node: NodeId, key: KeyPin) -> Port {
+        let certified = Peer { node, key };
         let (incoming, accepted) = mpsc::channel(16);
         self.0
             .lock()
@@ -52,7 +64,7 @@ impl Channel for Port {
 
     async fn dial(&self, address: &str) -> io::Result<(DuplexStream, Peer)> {
         let refused = || io::Error::from(io::ErrorKind::ConnectionRefused);
-        let (node, incoming) = self
+        let (peer, incoming) = self
             .wire
             .0
             .lock()
@@ -62,15 +74,10 @@ impl Channel for Port {
             .ok_or_else(refused)?;
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         incoming
-            .send((
-                theirs,
-                Peer {
-                    node: self.certified,
-                },
-            ))
+            .send((theirs, self.certified))
             .await
             .map_err(|_| refused())?;
-        Ok((ours, Peer { node }))
+        Ok((ours, peer))
     }
 
     async fn accept(&self) -> io::Result<(DuplexStream, Peer)> {
@@ -87,6 +94,10 @@ struct Kv(Arc<Mutex<Vec<Bytes>>>);
 struct Image(Vec<Bytes>);
 
 impl SnapshotSource for Image {
+    fn size(&self) -> u64 {
+        self.0.iter().map(|chunk| chunk.len() as u64).sum()
+    }
+
     fn read(&mut self, _: usize) -> Result<Option<Bytes>, MachineError> {
         Ok((!self.0.is_empty()).then(|| self.0.remove(0)))
     }
@@ -137,28 +148,49 @@ struct Server {
     kv: Kv,
 }
 
+/// What a server that joins is told of the cluster: its first member.
+fn founder() -> Membership {
+    Membership::single(1, "s1:6444".into(), pin(1))
+}
+
 async fn server(wire: &Arc<Wire>, id: NodeId, first: bool) -> Server {
     let address = format!("s{id}:6444");
+    server_at(wire, &address, id, pin(id), first).await
+}
+
+async fn server_at(
+    wire: &Arc<Wire>,
+    address: &str,
+    id: NodeId,
+    key: KeyPin,
+    first: bool,
+) -> Server {
+    let address = address.to_owned();
     let identity = Identity {
         cluster: CLUSTER,
         node: id,
     };
     let mut log = Memory::default();
     if first {
-        cluster::bootstrap(&mut log, identity, address.clone()).unwrap();
+        cluster::bootstrap(&mut log, identity, address.clone(), key).unwrap();
     } else {
         cluster::prepare_join(&mut log, identity).unwrap();
     }
     let identity = log.identity().unwrap().unwrap();
     let net = Arc::new(Net::new(
-        wire.port(&address, id),
+        wire.port_over(&address, id, key),
         identity,
         address.clone(),
         Limits::default(),
     ));
+    if !first {
+        net.know(&founder());
+    }
     net.provide_bundle(Arc::new(move || {
         first.then(|| Bytes::from_static(b"sealing keys"))
     }));
+    // Whoever may ask is answered, so that silence means refusal.
+    net.provide_calls(Arc::new(|question| Box::pin(async move { question })));
     let kv = Kv::default();
     let options = Options::new(Config::new(id, id));
     let node = Node::start(options, Box::new(log), kv.clone(), net.clone())
@@ -190,15 +222,19 @@ async fn a_cluster_forms_and_grows_over_the_protocol() {
         // A certificate alone opens nothing: without a token's word for it,
         // the new server gets no secrets and may not ask to be added.
         assert!(joiner.net.fetch_bundle("s1:6444").await.is_err());
-        servers[0].net.admit(id);
-        servers[id as usize - 2].net.admit(id);
+        servers[0].net.admit(id, pin(id));
+        servers[id as usize - 2].net.admit(id, pin(id));
         let bundle = joiner.net.fetch_bundle("s1:6444").await.unwrap();
         assert_eq!(bundle.as_deref(), Some(&b"sealing keys"[..]));
+        // The server that let it in told it who the members are.
+        joiner
+            .net
+            .know(&servers[0].node.status().await.unwrap().membership);
         // Any member will do as a seed: the last one joined is not the leader.
         let seed = format!("s{}:6444", id - 1);
         let address = format!("s{id}:6444");
         let patience = Duration::from_secs(120);
-        cluster::join(&*joiner.net, id, &address, &[seed], patience)
+        cluster::join(&*joiner.net, id, &address, pin(id), &[seed], patience)
             .await
             .unwrap();
         servers.push(joiner);
@@ -280,10 +316,14 @@ async fn only_the_certified_member_of_this_cluster_is_heard() {
         "s5:6444".into(),
         Limits::default(),
     );
+    net.know(&founder());
     // Its certificate is good, but nobody let it in.
     assert!(net.request("s1:6444", ask.clone()).await.is_err());
     assert!(net.call("s1:6444", 1, Bytes::new()).await.is_err());
-    first.net.admit(5);
+    // Let in over another key than the one it proves, it is still nobody.
+    first.net.admit(5, pin(6));
+    assert!(net.request("s1:6444", ask.clone()).await.is_err());
+    first.net.admit(5, pin(5));
     let answer = net.request("s1:6444", ask).await.unwrap();
     assert!(matches!(answer, Reply::Refused(_)), "{answer:?}");
     // Let in, it asks for itself and for nothing else.
@@ -294,10 +334,112 @@ async fn only_the_certified_member_of_this_cluster_is_heard() {
     // An address that leads to another server's certificate carries no protocol
     // traffic: member 2 is said to live where 5 answers.
     let impostor = server(&wire, 5, false).await;
-    first.node.add_learner(2, "s5:6444".into()).await.unwrap();
+    first
+        .node
+        .add_learner(2, "s5:6444".into(), pin(2))
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_eq!(impostor.node.status().await.unwrap().commit, 0);
     assert!(impostor.kv.0.lock().unwrap().is_empty());
+}
+
+/// Every server holds the key of the authority that certifies servers, a
+/// removed one included. A certificate it makes for a member's id is for a
+/// key the configuration does not pin for that id.
+#[tokio::test(start_paused = true)]
+async fn a_members_id_over_another_key_is_nobody() {
+    let wire = Arc::new(Wire::default());
+    let first = server(&wire, 1, true).await;
+    leader(&first.node).await;
+    let second = server(&wire, 2, false).await;
+    first.net.admit(2, pin(2));
+    let patience = Duration::from_secs(120);
+    cluster::join(
+        &*second.net,
+        2,
+        "s2:6444",
+        pin(2),
+        &["s1:6444".into()],
+        patience,
+    )
+    .await
+    .unwrap();
+    let members = first.node.status().await.unwrap().membership;
+    assert_eq!(members.members[&2].key, pin(2));
+
+    // It dials as member 2 and knows all a member knows.
+    let forged = KeyPin([0xEE; 48]);
+    let two = Identity {
+        cluster: CLUSTER,
+        node: 2,
+    };
+    let net = Net::new(
+        wire.port_over("s9:6444", 2, forged),
+        two,
+        "s9:6444".into(),
+        Limits::default(),
+    );
+    net.know(&members);
+    for target in ["s1:6444", "s2:6444"] {
+        let ask = Change::Remove { id: 1 };
+        assert!(net.request(target, ask).await.is_err(), "{target}");
+        assert!(net.fetch_bundle(target).await.is_err(), "{target}");
+    }
+    assert!(net.call("s1:6444", 1, Bytes::new()).await.is_err());
+    // A token's word does not make it the member either.
+    first.net.admit(2, forged);
+    assert!(
+        net.request("s1:6444", Change::Promote { id: 2 })
+            .await
+            .is_err()
+    );
+    assert_eq!(first.node.status().await.unwrap().membership, members);
+    // The member itself is heard as before.
+    let answer = second
+        .net
+        .request("s1:6444", Change::Promote { id: 2 })
+        .await;
+    assert!(answer.is_ok(), "{answer:?}");
+
+    // The other way round: it answers where member 2 is said to be. The
+    // leader dials it and tells it nothing.
+    second.node.shutdown().await;
+    let impostor = server_at(&wire, "s2:6444", 2, forged, false).await;
+    impostor.net.know(&members);
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(first.net.call("s2:6444", 2, Bytes::new()).await.is_err());
+    assert_eq!(impostor.node.status().await.unwrap().commit, 0);
+    assert!(impostor.kv.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removed_member_is_nobody_with_the_key_it_had() {
+    let wire = Arc::new(Wire::default());
+    let first = server(&wire, 1, true).await;
+    leader(&first.node).await;
+    let second = server(&wire, 2, false).await;
+    first.net.admit(2, pin(2));
+    let patience = Duration::from_secs(120);
+    cluster::join(
+        &*second.net,
+        2,
+        "s2:6444",
+        pin(2),
+        &["s1:6444".into()],
+        patience,
+    )
+    .await
+    .unwrap();
+    assert!(second.net.call("s1:6444", 1, Bytes::new()).await.is_ok());
+    first.node.remove(2).await.unwrap();
+    let members = first.node.status().await.unwrap().membership;
+    assert!(!members.members.contains_key(&2));
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(second.net.call("s1:6444", 1, Bytes::new()).await.is_err());
+    let ask = Change::Promote { id: 2 };
+    assert!(second.net.request("s1:6444", ask).await.is_err());
+    assert!(second.net.fetch_bundle("s1:6444").await.is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -308,7 +450,7 @@ async fn frames_that_break_the_rules_end_the_connection() {
     let port = wire.port("s7:6444", 7);
     let hello = |kind: u8| {
         let mut body = 0x7238_7376u32.to_le_bytes().to_vec();
-        body.extend([1, kind]);
+        body.extend([2, kind]);
         body.extend(CLUSTER.to_le_bytes());
         body.extend(7u64.to_le_bytes());
         body.extend(0u32.to_le_bytes());

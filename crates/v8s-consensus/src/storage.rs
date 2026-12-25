@@ -49,8 +49,9 @@ pub enum StorageError {
     #[error("the log's record of its own state is damaged")]
     State,
     #[error(
-        "the log is in format {found}, written by a later version of vibernetes; this one reads \
-         up to format {supported}"
+        "the log is in format {found}, written by another version of vibernetes; this one reads \
+         format {supported} and nothing else. Its data is not carried over: restore a snapshot \
+         taken with this version, or join with an empty data directory"
     )]
     Format { found: u8, supported: u8 },
 }

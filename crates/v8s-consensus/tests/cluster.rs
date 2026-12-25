@@ -58,6 +58,8 @@ type Table = BTreeMap<Bytes, Bytes>;
 struct Kv {
     live: Arc<Mutex<(Index, Table)>>,
     disk: Arc<Mutex<(Index, Table)>>,
+    /// While set, nothing is applied: a disk that takes its time.
+    stalled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Kv {
@@ -78,13 +80,28 @@ impl Kv {
         Self {
             live: Arc::new(Mutex::new(disk.clone())),
             disk: Arc::new(Mutex::new(disk)),
+            stalled: Arc::default(),
         }
     }
+
+    fn stall(&self, stalled: bool) {
+        let order = std::sync::atomic::Ordering::Release;
+        self.stalled.store(stalled, order);
+    }
+}
+
+/// The key the server `id` has.
+fn pin(id: NodeId) -> v8s_consensus::KeyPin {
+    v8s_consensus::KeyPin([id as u8; 48])
 }
 
 struct Image(Bytes);
 
 impl SnapshotSource for Image {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+
     fn read(&mut self, max_bytes: usize) -> Result<Option<Bytes>, MachineError> {
         let take = max_bytes.min(self.0.len());
         Ok((take > 0).then(|| self.0.split_to(take)))
@@ -110,6 +127,9 @@ impl StateMachine for Kv {
     }
 
     async fn apply(&mut self, index: Index, command: Option<Bytes>) -> Result<(), MachineError> {
+        while self.stalled.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let mut live = self.live.lock().unwrap();
         assert_eq!(index, live.0 + 1, "entries are applied in order, once");
         live.0 = index;
@@ -163,6 +183,8 @@ impl StateMachine for Kv {
 struct Flaky {
     inner: Memory,
     broken: Arc<Mutex<bool>>,
+    /// While set, nothing is saved: a disk that takes its time.
+    stuck: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl LogStore for Flaky {
@@ -179,6 +201,9 @@ impl LogStore for Flaky {
     }
 
     fn save(&mut self, save: &Save) -> Result<(), StorageError> {
+        while self.stuck.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if *self.broken.lock().unwrap() {
             return Err(StorageError::Engine("disk on fire".into()));
         }
@@ -200,6 +225,7 @@ struct Server {
     kv: Kv,
     log: Memory,
     broken: Arc<Mutex<bool>>,
+    stuck: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct Cluster {
@@ -236,6 +262,7 @@ impl Cluster {
                         v8s_consensus::Member {
                             address: id.to_string(),
                             voter: true,
+                            key: pin(id),
                         },
                     )
                 })
@@ -258,9 +285,11 @@ impl Cluster {
 
     async fn start(&mut self, id: NodeId, log: Memory, kv: Kv) {
         let broken = Arc::new(Mutex::new(false));
+        let stuck = Arc::<std::sync::atomic::AtomicBool>::default();
         let store = Flaky {
             inner: log.clone(),
             broken: broken.clone(),
+            stuck: stuck.clone(),
         };
         let link = Arc::new(Link {
             hub: self.hub.clone(),
@@ -277,6 +306,7 @@ impl Cluster {
                 kv,
                 log,
                 broken,
+                stuck,
             },
         );
     }
@@ -411,7 +441,11 @@ async fn a_server_joins_as_learner_from_a_snapshot_is_promoted_and_one_is_remove
         matches!(lost, Err(ChangeError::NotLeader { leader: None })),
         "{lost:?}"
     );
-    cluster.node(1).add_learner(2, "2".into()).await.unwrap();
+    cluster
+        .node(1)
+        .add_learner(2, "2".into(), pin(2))
+        .await
+        .unwrap();
     cluster.settled(last).await;
     assert_eq!(cluster.servers[&2].kv.get("key7"), Some("x".repeat(40)));
     let status = cluster.node(2).status().await.unwrap();
@@ -432,7 +466,11 @@ async fn a_server_joins_as_learner_from_a_snapshot_is_promoted_and_one_is_remove
         }
     }
     cluster.start(3, Memory::default(), Kv::default()).await;
-    cluster.node(1).add_learner(3, "3".into()).await.unwrap();
+    cluster
+        .node(1)
+        .add_learner(3, "3".into(), pin(3))
+        .await
+        .unwrap();
     loop {
         match cluster.node(1).promote(3).await {
             Ok(()) => break,
@@ -470,6 +508,84 @@ async fn a_server_joins_as_learner_from_a_snapshot_is_promoted_and_one_is_remove
     assert_eq!(status.membership.members.len(), 2);
 }
 
+/// A state machine that takes minutes over one entry is slow, not broken:
+/// its member fails nothing and goes on when it is done.
+#[tokio::test(start_paused = true)]
+async fn a_state_machine_that_stalls_is_waited_for() {
+    let cluster = Cluster::new(3).await;
+    let first = cluster.put("before", "1").await;
+    cluster.settled(first).await;
+    let leader = cluster.leader().await;
+    for server in cluster.servers.values() {
+        server.kv.stall(true);
+    }
+    // Far more than the workers' queues hold, each write a batch of its own.
+    let mut writes = Vec::new();
+    for n in 0..600 {
+        let node = cluster.node(leader).clone();
+        writes.push(tokio::spawn(async move {
+            node.propose(format!("k{n}=v").into()).await
+        }));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    for (id, server) in &cluster.servers {
+        let status = server.node.status().await.unwrap();
+        assert!(!status.failed, "server {id}: {status:?}");
+        assert_eq!(*server.node.failure().borrow(), None, "server {id}");
+    }
+    for server in cluster.servers.values() {
+        server.kv.stall(false);
+    }
+    let mut done = 0;
+    for write in writes {
+        match write.await.unwrap() {
+            Ok(_) => done += 1,
+            Err(ProposeError::Unhealthy) => panic!("slowness taken for a fault"),
+            Err(_) => {}
+        }
+    }
+    assert!(done > 0);
+    let last = cluster.put("after", "1").await;
+    cluster.settled(last).await;
+    for (id, server) in &cluster.servers {
+        assert_eq!(server.kv.get("after").as_deref(), Some("1"), "server {id}");
+        assert_eq!(*server.node.failure().borrow(), None, "server {id}");
+    }
+}
+
+/// A disk that does not come back from a write for minutes holds up its
+/// server and nothing else, and the server goes on when the write is done.
+#[tokio::test(start_paused = true)]
+async fn a_disk_that_stalls_is_waited_for() {
+    let order = std::sync::atomic::Ordering::Release;
+    let cluster = Cluster::new(3).await;
+    let first = cluster.put("before", "1").await;
+    cluster.settled(first).await;
+    let slow = cluster.leader().await;
+    cluster.servers[&slow].stuck.store(true, order);
+    for n in 0..2000 {
+        let asked = cluster.node(slow).propose(format!("k{n}=v").into());
+        let asked = tokio::time::timeout(Duration::from_millis(5), asked).await;
+        assert_ne!(
+            asked,
+            Ok(Err(ProposeError::Unhealthy)),
+            "slowness taken for a fault"
+        );
+    }
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let status = cluster.node(slow).status().await.unwrap();
+    assert!(!status.failed, "{status:?}");
+    assert_eq!(*cluster.node(slow).failure().borrow(), None);
+    cluster.servers[&slow].stuck.store(false, order);
+    let last = cluster.put("after", "1").await;
+    cluster.settled(last).await;
+    for (id, server) in &cluster.servers {
+        assert_eq!(server.kv.get("after").as_deref(), Some("1"), "server {id}");
+        assert_eq!(*server.node.failure().borrow(), None, "server {id}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_server_whose_disk_fails_steps_down_and_stays_up() {
     let cluster = Cluster::new(3).await;
@@ -489,6 +605,10 @@ async fn a_server_whose_disk_fails_steps_down_and_stays_up() {
         cluster.node(leader).propose("a=2".into()).await,
         Err(ProposeError::Unhealthy)
     );
+    // Whoever owns the member is told, and why.
+    let failure = cluster.node(leader).failed().await;
+    assert_eq!(failure.part, v8s_consensus::Part::Storage);
+    assert!(failure.why.contains("disk on fire"), "{failure}");
     loop {
         let next = cluster.leader().await;
         if next != leader {
@@ -551,14 +671,29 @@ async fn a_snapshot_file_restores_into_a_new_cluster_of_one() {
     let middle = damaged.len() / 2;
     damaged[middle] ^= 1;
     let (mut log, mut kv) = (Memory::default(), Kv::default());
-    let refused =
-        cluster::restore(&mut log, &mut kv, &mut &damaged[..], identity, "50".into()).await;
+    let refused = cluster::restore(
+        &mut log,
+        &mut kv,
+        &mut &damaged[..],
+        identity,
+        "50".into(),
+        pin(50),
+    )
+    .await;
     assert!(refused.is_err());
     assert_eq!(log.identity().unwrap(), None);
 
-    let meta = cluster::restore(&mut log, &mut kv, &mut &file[..], identity, "50".into())
-        .await
-        .unwrap();
+    let meta = cluster::restore(
+        &mut log,
+        &mut kv,
+        &mut &file[..],
+        identity,
+        "50".into(),
+        pin(50),
+    )
+    .await
+    .unwrap();
+    assert_eq!(meta.membership.members[&50].key, pin(50));
     assert_eq!(meta.index, export.meta.index);
     assert_eq!(log.identity().unwrap(), Some(identity));
     let mut restored = Cluster {
@@ -588,14 +723,14 @@ async fn force_new_cluster_makes_the_survivor_a_cluster_of_one() {
     assert!(!matches!(stuck, Ok(Ok(_))), "one of three committed alone");
     let (mut log, kv) = cluster.stop(3).await;
 
-    let fresh = cluster::force_new_cluster(&mut Memory::default(), 2, "3".into());
+    let fresh = cluster::force_new_cluster(&mut Memory::default(), 2, "3".into(), pin(3));
     assert!(matches!(fresh, Err(cluster::ClusterError::Uninitialized)));
     log.set_identity(Identity {
         cluster: 1,
         node: 3,
     })
     .unwrap();
-    let identity = cluster::force_new_cluster(&mut log, 2, "3".into()).unwrap();
+    let identity = cluster::force_new_cluster(&mut log, 2, "3".into(), pin(3)).unwrap();
     assert_eq!(
         identity,
         Identity {

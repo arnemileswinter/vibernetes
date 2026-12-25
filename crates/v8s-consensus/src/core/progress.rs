@@ -28,10 +28,12 @@ pub(super) enum Snap {
     Opening,
     Reading {
         meta: SnapshotMeta,
+        size: u64,
         offset: u64,
     },
     Sent {
         meta: SnapshotMeta,
+        size: u64,
         offset: u64,
         done: bool,
         at: u64,

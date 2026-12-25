@@ -151,7 +151,7 @@ usage: vibernetes server [flags]
                                     see above (default 200)
   --cluster-init                    start a control plane that further servers can join
   --join=<ip:port>                  join the control plane a server at this address is in
-  --join-token-file=<file>          the join token, <data-dir>/join-token of a member
+  --join-token-file=<file>          the join token, as `vibernetes member token` printed it
   --cluster-port=<port>             port for the other servers (default 6444)
   --snapshot-schedule=<cron>        when the server saves a snapshot of its state: minute
                                     hour day-of-month month day-of-week, in UTC

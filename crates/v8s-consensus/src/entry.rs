@@ -10,6 +10,26 @@ pub type NodeId = u64;
 pub type Term = u64;
 pub type Index = u64;
 
+/// The pin of the key a server proves itself to the others with: the
+/// SHA-384 of its `SubjectPublicKeyInfo`. The configuration names it with
+/// the server, so a certificate for a member's id over any other key is
+/// nobody's, whoever signed it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeyPin(pub [u8; 48]);
+
+impl std::fmt::Debug for KeyPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sha384:")?;
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+impl std::fmt::Display for KeyPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub index: Index,
@@ -36,7 +56,7 @@ impl Entry {
             + match &self.payload {
                 Payload::Noop => 0,
                 Payload::Command(data) => data.len(),
-                Payload::Membership(m) => m.members.values().map(|m| 16 + m.address.len()).sum(),
+                Payload::Membership(m) => m.members.values().map(|m| 64 + m.address.len()).sum(),
             }
     }
 
@@ -79,6 +99,9 @@ pub struct Member {
     pub address: String,
     /// A learner receives the log but neither votes nor counts for a quorum.
     pub voter: bool,
+    /// The key the server proves itself with, for as long as it is a
+    /// member under this id.
+    pub key: KeyPin,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -87,13 +110,14 @@ pub struct Membership {
 }
 
 impl Membership {
-    pub fn single(id: NodeId, address: String) -> Self {
+    pub fn single(id: NodeId, address: String, key: KeyPin) -> Self {
         Self {
             members: BTreeMap::from([(
                 id,
                 Member {
                     address,
                     voter: true,
+                    key,
                 },
             )]),
         }
@@ -114,12 +138,28 @@ impl Membership {
         self.voters().count() / 2 + 1
     }
 
+    /// The configuration as it travels, for whoever hands it to a server
+    /// outside the protocol; [`from_bytes`](Self::from_bytes) reads it.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        self.encode(&mut w);
+        w.0
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(Bytes::copy_from_slice(bytes));
+        let members = Self::decode(&mut r).ok()?;
+        r.end().ok()?;
+        Some(members)
+    }
+
     pub(crate) fn encode(&self, w: &mut Writer) {
         w.u32(u32::try_from(self.members.len()).unwrap_or(u32::MAX));
         for (id, member) in &self.members {
             w.u64(*id);
             w.u8(u8::from(member.voter));
             w.bytes(member.address.as_bytes());
+            w.array(&member.key.0);
         }
     }
 
@@ -135,7 +175,15 @@ impl Membership {
             };
             let address = String::from_utf8(r.bytes()?.to_vec())
                 .map_err(|_| WireError::Invalid("member address"))?;
-            members.insert(id, Member { address, voter });
+            let key = KeyPin(r.array()?);
+            members.insert(
+                id,
+                Member {
+                    address,
+                    voter,
+                    key,
+                },
+            );
         }
         Ok(Self { members })
     }

@@ -179,7 +179,7 @@ fn a_save_is_all_or_nothing_and_reads_back() {
         term,
         payload: Payload::Command(payload(index, term)),
     };
-    let members = Membership::single(3, "s3:6444".into());
+    let members = Membership::single(3, "s3:6444".into(), v8s_consensus::KeyPin([3; 48]));
     let config = Entry {
         index: 4,
         term: 2,

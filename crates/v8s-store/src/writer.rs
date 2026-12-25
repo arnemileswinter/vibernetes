@@ -56,6 +56,14 @@ pub enum Op {
 }
 
 impl Op {
+    /// The bytes the operation adds to a batch.
+    pub(crate) fn size(&self) -> usize {
+        match self {
+            Self::Put { key, value, .. } => key.len() + value.len(),
+            Self::Delete { key, last, .. } => key.len() + last.as_ref().map_or(0, Bytes::len),
+        }
+    }
+
     fn key(&self) -> &Bytes {
         match self {
             Self::Put { key, .. } | Self::Delete { key, .. } => key,
@@ -88,6 +96,11 @@ pub enum TxnError {
     /// No write can follow the last revision a `u64` holds; nothing was changed.
     #[error("the store has used every revision there is")]
     RevisionsExhausted,
+    /// The keys and values of the transaction together exceed
+    /// [`Config::max_txn_bytes`](crate::Config::max_txn_bytes). Trying
+    /// again changes nothing.
+    #[error("transaction of {size} bytes exceeds the limit of {limit}")]
+    TooLarge { size: usize, limit: usize },
     #[error("store is closed")]
     Closed,
     /// The store applies a log that another server orders and does not take
@@ -236,7 +249,15 @@ impl Writer {
                 next = self.queue.try_recv().ok();
             }
             if self.inflight.is_none() {
-                self.commit(std::mem::take(&mut txns));
+                // One batch is one entry of the log, which has a size limit:
+                // what does not fit waits for the next.
+                let mut size = 0;
+                let fits = txns.iter().position(|(ops, _)| {
+                    size += ops.iter().map(Op::size).sum::<usize>();
+                    size > self.shared.max_batch_bytes
+                });
+                let later = txns.split_off(fits.map_or(txns.len(), |at| at.max(1)));
+                self.commit(std::mem::replace(&mut txns, later));
             }
 
             // A receiver that gave up waiting needs no reply.

@@ -625,6 +625,62 @@ async fn proposed(log: &Log) -> v8s_store::LogBatch {
     }
 }
 
+/// A batch is one entry of the log, and the log has an entry limit: a
+/// transaction that could never fit is refused for good, and transactions
+/// that wait together are cut into batches that fit.
+#[tokio::test]
+async fn a_transaction_and_a_batch_stay_within_their_limits() {
+    let (sink, log) = recording();
+    let config = Config {
+        max_txn_bytes: 100,
+        max_batch_bytes: 150,
+        ..replicated(Some(sink))
+    };
+    let store = Store::open(Box::new(Memory::new()), config).unwrap();
+    store.lead(true).unwrap();
+    let refused = store
+        .commit(vec![put("a/big", &"x".repeat(96), None)])
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(TxnError::TooLarge {
+                size: 101,
+                limit: 100
+            })
+        ),
+        "{refused:?}"
+    );
+    assert!(refused.unwrap_err().to_string().contains("limit of 100"));
+    let write = |key: &'static str| {
+        let store = store.clone();
+        tokio::spawn(async move { store.commit(vec![put(key, &"x".repeat(60), None)]).await })
+    };
+    // One is in flight; three wait behind it, 63 bytes each.
+    let first = write("a/0");
+    let batch = proposed(&log).await;
+    let waiting = [write("a/1"), write("a/2"), write("a/3")];
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    store.replay(batch, 1).await.unwrap();
+    store.settle(Ok(())).unwrap();
+    first.await.unwrap().unwrap();
+    let mut sizes = Vec::new();
+    for position in 2.. {
+        let batch = proposed(&log).await;
+        sizes.push(batch.changes.len());
+        store.replay(batch, position).await.unwrap();
+        store.settle(Ok(())).unwrap();
+        if sizes.iter().sum::<usize>() == 3 {
+            break;
+        }
+    }
+    assert_eq!(sizes, [2, 1]);
+    for write in waiting {
+        write.await.unwrap().unwrap();
+    }
+    assert_eq!(store.revision(), 4);
+}
+
 #[tokio::test]
 async fn nothing_is_visible_or_acknowledged_before_the_log_agreed() {
     let (sink, log) = recording();

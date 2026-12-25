@@ -60,6 +60,31 @@ What a restart does:
   Node is `Ready=False` and the condition's message carries the reason the read
   failed; it tries again every 5 s.
 
+## Most servers lost
+
+A replicated control plane agrees on nothing while fewer than a majority of its servers run: of three, two must. When the
+missing servers are gone for good, a surviving server is made the first server of a new control plane with the state
+it holds.
+
+1. Make sure the lost servers are off and stay off. If a majority of the old servers is still running anywhere, do not
+   do this: both sides would take writes.
+2. Stop the surviving server. With several survivors, take the one whose `member reset` (next step, without `--confirm`)
+   reports the highest log entry.
+3. `vibernetes member reset --data-dir=<dir>` prints the servers that stop being members and what is lost, and changes
+   nothing. `vibernetes member reset --confirm --data-dir=<dir>` does it. It refuses while the server runs, and on a
+   server that was removed, had not caught up, or was in the middle of taking over the leader's state.
+4. Start the server. It is the only member; it serves, and nodes and clients go on with the certificates they have.
+5. Empty the data directory of every other server, also of survivors, and join each anew with a token of its own
+   ([install.md § Three control-plane servers](install.md#three-control-plane-servers)).
+
+What is lost: writes the lost servers acknowledged that this server had not received yet. What becomes final: writes at
+the end of this server's log that had not been confirmed by a majority and so were never acknowledged. The new control
+plane has a new id; a server of the old one is refused by it with everything it holds, so an old data directory
+that comes back cannot rejoin or vote. A join token made in the hour before the reset and not used yet stays good until
+its hour is over. No key changes: the lost servers' disks hold the keys every server shares, and
+when those disks are not in trusted hands the keys are replaced as in
+[security.md § Removing a control-plane server](security.md#removing-a-control-plane-server).
+
 ## Backup and restore
 
 A backup is three things: a snapshot file, `sealing.key` and `pki/`. The

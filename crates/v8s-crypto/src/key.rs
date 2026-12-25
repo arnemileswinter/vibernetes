@@ -201,6 +201,13 @@ impl PublicKey {
         URL_SAFE_NO_PAD.encode(provider::sha256(&self.spki))
     }
 
+    /// The SHA-384 of the `SubjectPublicKeyInfo`; what [`crate::cert::key_pin`]
+    /// says of a certificate for this key.
+    #[must_use]
+    pub fn pin(&self) -> [u8; 48] {
+        provider::sha384(&self.spki)
+    }
+
     /// The JSON Web Key parameters; `None` for key types JOSE does not define here.
     pub fn jwk(&self) -> Option<Jwk<'_>> {
         let bits = self.bits();

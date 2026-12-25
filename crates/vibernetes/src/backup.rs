@@ -16,7 +16,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use v8s_consensus::{
@@ -26,7 +25,7 @@ use v8s_crypto::alg::Aead;
 use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_store::{Config, Redb, Store};
 
-use crate::member::private_dir;
+use crate::member::{ControlSocket, private_dir};
 use crate::replica;
 use crate::supervise;
 
@@ -49,6 +48,7 @@ fn keyring(dir: &Path) -> Result<Keyring, Error> {
 const BLOCK: usize = 64 << 10;
 
 async fn image(
+    dir: &Path,
     store: &Store,
     node: Option<&Node>,
 ) -> Result<(SnapshotMeta, Box<dyn SnapshotSource>), MachineError> {
@@ -58,7 +58,7 @@ async fn image(
             Ok((export.meta, export.source))
         }
         None => {
-            let (mut machine, _) = replica::replica(store.clone());
+            let (mut machine, _) = replica::replica(store.clone(), dir);
             let (_, source) = machine.snapshot().await?;
             Ok((SnapshotMeta::default(), Box::new(source)))
         }
@@ -69,23 +69,16 @@ async fn image(
 /// time, until the returned task is aborted. With `node`, the image is the
 /// one consensus would send a new member.
 pub fn serve(dir: &Path, store: Store, node: Option<Node>) -> Result<JoinHandle<()>, Error> {
-    let path = dir.join(SOCKET);
-    if let Some(parent) = path.parent() {
-        private_dir(parent)?;
-    }
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let listener = Arc::new(listener);
+    let socket = Arc::new(ControlSocket::bind(&dir.join(SOCKET))?);
+    let dir = dir.to_owned();
     Ok(supervise::restartable("snapshot-socket", move || {
-        let (listener, store, node) = (listener.clone(), store.clone(), node.clone());
+        let (socket, store, node) = (socket.clone(), store.clone(), node.clone());
+        let dir = dir.clone();
         async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    continue;
-                };
+                let stream = socket.accept().await;
                 let sent = async {
-                    let (meta, mut source) = image(&store, node.as_ref()).await?;
+                    let (meta, mut source) = image(&dir, &store, node.as_ref()).await?;
                     let stream = stream.into_std()?;
                     stream.set_nonblocking(false)?;
                     let written = tokio::task::spawn_blocking(move || {
@@ -235,7 +228,7 @@ pub fn save(dir: &Path, file: &Path) -> Result<u64, Error> {
 /// key of the cluster the file is from.
 pub async fn restore(dir: &Path, file: &Path, store: &Store) -> Result<(), Error> {
     let mut input = verified(file, &keyring(dir)?)?;
-    let (mut machine, _) = replica::replica(store.clone());
+    let (mut machine, _) = replica::replica(store.clone(), dir);
     let mut image = machine.sink()?;
     let meta = snapshot::read(&mut input, &mut image)?;
     machine.install(meta.index, image).await?;
@@ -304,7 +297,7 @@ pub async fn restore_with_new_keys(
 
     let store = open(passing()?)?;
     let installed = async {
-        let (mut machine, _) = replica::replica(store.clone());
+        let (mut machine, _) = replica::replica(store.clone(), &work);
         let mut sink = machine.sink()?;
         let meta = snapshot::read(&mut input, &mut sink)?;
         machine.install(meta.index, sink).await?;
@@ -323,7 +316,7 @@ pub async fn restore_with_new_keys(
     if image {
         let store = open(Keyring::new(sealing_key(&new_key, KEY)?))?;
         let written = async {
-            let (meta, mut source) = self::image(&store, None).await?;
+            let (meta, mut source) = self::image(&work, &store, None).await?;
             let out = File::create_new(work.join(REKEYED_IMAGE))?;
             let written = tokio::task::spawn_blocking(move || {
                 let mut out = BufWriter::new(out);

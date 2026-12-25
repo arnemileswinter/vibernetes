@@ -52,6 +52,13 @@ impl Sealer for Xor {
     }
 }
 
+/// Where images from a leader wait until they are whole.
+fn staging() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("v8s-replicated-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 #[derive(Clone, Default)]
 struct Disks {
     state: v8s_store::Memory,
@@ -73,7 +80,7 @@ async fn start(hub: &Arc<Hub>, id: NodeId, disks: &Disks) -> Server {
         ..Config::default()
     };
     let store = Store::open(Box::new(disks.state.clone()), config).unwrap();
-    let (machine, driver) = replica::replica(store.clone());
+    let (machine, driver) = replica::replica(store.clone(), &staging());
     let mut core = CoreConfig::new(id, id * 7919);
     core.heartbeat_ms = 20;
     core.election_min_ms = 200;
@@ -100,6 +107,7 @@ fn disks(members: u64) -> Vec<Disks> {
                 Member {
                     address: id.to_string(),
                     voter: true,
+                    key: v8s_consensus::KeyPin([id as u8; 48]),
                 },
             )
         })
@@ -273,7 +281,11 @@ async fn a_new_server_and_a_restarted_one_hold_the_same_state_and_revision() {
         ..Disks::default()
     });
     servers.push(start(&hub, 4, &all[3]).await);
-    servers[at].node.add_learner(4, "4".into()).await.unwrap();
+    servers[at]
+        .node
+        .add_learner(4, "4".into(), v8s_consensus::KeyPin([4; 48]))
+        .await
+        .unwrap();
     converged(&servers).await;
     assert_eq!(
         servers[3].store.get(b"secret/token").unwrap().bytes,

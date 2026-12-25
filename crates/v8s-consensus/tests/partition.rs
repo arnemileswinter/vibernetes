@@ -18,8 +18,8 @@ use tokio::sync::mpsc;
 use v8s_consensus::core::Config;
 use v8s_consensus::net::{Channel, Limits, Net, Peer};
 use v8s_consensus::{
-    Identity, Index, MachineError, Memory, Node, NodeId, Options, ProposeError, SnapshotSink,
-    SnapshotSource, StateMachine, cluster,
+    Identity, Index, KeyPin, MachineError, Membership, Memory, Node, NodeId, Options, ProposeError,
+    SnapshotSink, SnapshotSource, StateMachine, cluster,
 };
 
 type Incoming = mpsc::Sender<(Link, Peer)>;
@@ -148,12 +148,14 @@ impl Channel for Port {
         };
         let peer = Peer {
             node: self.certified,
+            key: pin(self.certified),
         };
         incoming
             .send((link(theirs), peer))
             .await
             .map_err(|_| refused())?;
-        Ok((link(ours), Peer { node }))
+        let key = pin(node);
+        Ok((link(ours), Peer { node, key }))
     }
 
     async fn accept(&self) -> io::Result<(Link, Peer)> {
@@ -171,6 +173,10 @@ struct Kv(Arc<Mutex<Vec<Bytes>>>);
 struct Image;
 
 impl SnapshotSource for Image {
+    fn size(&self) -> u64 {
+        0
+    }
+
     fn read(&mut self, _: usize) -> Result<Option<Bytes>, MachineError> {
         Ok(None)
     }
@@ -231,6 +237,11 @@ impl Server {
     }
 }
 
+/// The key the server `id` has.
+fn pin(id: NodeId) -> KeyPin {
+    KeyPin([id as u8; 48])
+}
+
 async fn server(wire: &Arc<Wire>, id: NodeId, first: bool) -> Server {
     let address = format!("s{id}:6444");
     let identity = Identity {
@@ -239,7 +250,7 @@ async fn server(wire: &Arc<Wire>, id: NodeId, first: bool) -> Server {
     };
     let mut log = Memory::default();
     if first {
-        cluster::bootstrap(&mut log, identity, address.clone()).unwrap();
+        cluster::bootstrap(&mut log, identity, address.clone(), pin(id)).unwrap();
     } else {
         cluster::prepare_join(&mut log, identity).unwrap();
     }
@@ -249,6 +260,9 @@ async fn server(wire: &Arc<Wire>, id: NodeId, first: bool) -> Server {
         address,
         Limits::default(),
     ));
+    if !first {
+        net.know(&Membership::single(1, "s1:6444".into(), pin(1)));
+    }
     let kv = Kv::default();
     let options = Options::new(Config::new(id, id));
     let node = Node::start(options, Box::new(log), kv.clone(), net.clone())
@@ -269,10 +283,17 @@ async fn form(wire: &Arc<Wire>) -> Vec<Server> {
         let joiner = server(wire, id, false).await;
         let address = format!("s{id}:6444");
         let seeds = ["s1:6444".to_owned()];
-        servers[0].net.admit(id);
-        cluster::join(&*joiner.net, id, &address, &seeds, Duration::from_secs(120))
-            .await
-            .unwrap();
+        servers[0].net.admit(id, pin(id));
+        cluster::join(
+            &*joiner.net,
+            id,
+            &address,
+            pin(id),
+            &seeds,
+            Duration::from_secs(120),
+        )
+        .await
+        .unwrap();
         servers.push(joiner);
     }
     servers

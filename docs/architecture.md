@@ -102,8 +102,9 @@ its state and writes it with a digest sealed with `sealing.key`; sealed values s
 kept with the file, apart from where the file is stored. `vibernetes snapshot restore <file> --data-dir=<dir>` fills an empty
 data directory that holds those keys, and refuses a file whose contents the holder of that sealing key did not write. A replicated
 control plane is restored on one server with `--cluster-init --node-ip=<ip>`: that server becomes the only member of a
-new cluster with the old state and a new join token, and every other server joins it anew from an empty data directory.
-Both files carry a format version: a later version reads them, an earlier one refuses to open them.
+new cluster with the old state, and every other server joins it anew from an empty data directory.
+The log file and the snapshot file carry a format version, and a server opens only the version it writes: data of another
+version is refused with a message that says so, and is carried over by a snapshot taken and restored with one version.
 
 ## Consensus
 
@@ -123,12 +124,21 @@ events and returns effects, a driver (`node`) that performs the effects, and a t
   up. Leadership can be handed over. Messages, snapshot chunks, queues and the in-memory log tail are bounded in bytes.
 - Servers speak to each other on a port of their own (6444) over TLS 1.3 with certificates of an authority that signs nothing but
   control-plane servers. A certificate the API accepts does not open this port, and neither does a certificate of that
-  authority alone: a server is heard only while the agreed configuration lists its id as voter or learner. A removed server's
-  connections are closed and its questions refused from the moment the removal is known. A new server presents a join token:
-  the secret it proves and the authority it trusts, so it trusts nothing on first contact. A token lets one server in, through
-  the server that issued it (`vibernetes member token`), within an hour; that server alone accepts the newcomer's request to
-  be added, and passes it to the leader. The newcomer receives the cluster's authorities and sealing key over that connection;
-  they never enter the log.
+  authority alone: a server is heard, and spoken to, only while the agreed configuration lists its id as voter or learner
+  and the certificate is for the key the configuration pins for that id. Every server holds the authority's key; none holds
+  another's own key. A removed server's connections are closed and its questions refused from the moment the removal is
+  known. A new server presents a join token: the secret it proves, the authority it trusts and the pinned keys of the
+  members it may show the secret to, so it trusts nothing on first contact. A token lets one server in within an hour
+  (`vibernetes member token`); the server that takes it accepts the newcomer's request to be added, with the key the
+  newcomer named, and passes it to the leader. The newcomer receives the cluster's authorities, the sealing key and the
+  current configuration over that connection; the keys never enter the log, and of a token the replicated state holds
+  only a digest.
+- A server takes an image of the state from a leader only up to a bound (8 GiB), told its length first, and stages it in a
+  file of its data directory until it is whole.
+- A worker that is behind (a slow disk, a state machine that is applying) is no fault: the driver hands it work as it has
+  room, takes on nothing new meanwhile and answers callers with "busy", so what waits stays bounded and followers that fall
+  behind catch up. A member fails for good only on an error from its log store or state machine or when one of its tasks
+  or its log thread ends; the process then exits and is started again.
 - The listener keeps half of its handshake places for the addresses of members; all other addresses share the rest, four at
   most each, and a connection has three seconds to prove who it is. Writes a follower passes to the leader travel on
   connections that are kept open.

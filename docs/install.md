@@ -149,7 +149,7 @@ vibernetes server --data-dir=/var/lib/vibernetes --node-ip=192.0.2.10
 
 `--data-dir` defaults to `/var/lib/vibernetes` on every command. The server
 creates the directory with mode 0700 and closes one that is open to others. It
-does not start when `sealing.key`, `join-token` or a `pki/*.key` is accessible
+does not start when `sealing.key`, a `pki/*.key` or a `peer/*.key` is accessible
 to group or others, and names the file.
 
 ### Node address
@@ -342,32 +342,35 @@ First server, on an empty data directory:
 vibernetes server --data-dir=/var/lib/vibernetes --node-ip=192.0.2.10 --cluster-init
 ```
 
-It writes `<data-dir>/join-token`. A join token lets one server in, once,
-within an hour of being written, through the server that wrote it. Copy the
-file to the second server, readable by root only, and start it:
+A join token lets one server in, once, within an hour of being made. Make one
+on a member, as the user the server runs as:
+
+```sh
+vibernetes member token --data-dir=/var/lib/vibernetes > join-token   # on 192.0.2.10
+```
+
+The token is printed and kept nowhere on the server. Take the file to the
+second server, readable by root only, and start it:
 
 ```sh
 vibernetes server --data-dir=/var/lib/vibernetes --node-ip=192.0.2.20 \
   --join=192.0.2.10:6444 --join-token-file=/root/join-token
 ```
 
-For every further server, and when the hour has passed, make a new token on a
-member and join through that member:
+Every further server needs a token of its own.
 
-```sh
-vibernetes member token --data-dir=/var/lib/vibernetes   # on 192.0.2.10
-```
-
-It prints the token and writes it to `<data-dir>/join-token`, replacing any
-token that server issued before.
-
-- `--join` names the cluster port (default 6444, `--cluster-port`) of the
-  member that issued the token. TCP 6444 must be open between the servers; the
-  NixOS module's `openFirewall` opens it. The port answers members only, and a
-  server with a good token.
-- The join token holds a secret and the certificate of the authority that
-  signs control-plane servers. A joining server receives `sealing.key`, `pki/`
-  and `peer/` over that connection. The token is spent by that join.
+- `--join` names the cluster port (default 6444, `--cluster-port`) of a
+  server that was a member when the token was made. TCP 6444 must be open
+  between the servers; the NixOS module's `openFirewall` opens it. The port
+  answers members only, and a server with a good token.
+- The join token holds a secret, the certificate of the authority that signs
+  control-plane servers and the key pins of the members. A joining server
+  receives `sealing.key`, `pki/` and the authority in `peer/` over that
+  connection, and makes `peer/server.key`, its own key, itself. The token is
+  spent by that join.
+- `vibernetes member list` shows each server with the start of its key pin.
+  A server whose `peer/server.key` is lost does not start; remove it and join
+  it anew from an empty data directory.
 - A server that has joined is a member by its data directory: later starts
   need neither `--cluster-init` nor `--join`, and repeating them does no harm.
 - A joining server that is not a voting member within an hour logs
@@ -532,7 +535,7 @@ Server, under `--data-dir`:
 | `admin.kubeconfig` | cluster-admin identity, rewritten at every start |
 | `audit.log` | audit log and up to 3 rotated files of 64 MiB each |
 | `control/` | sockets `snapshot` and `member` talk to; owner only |
-| `consensus.redb`, `peer/`, `join-token` | replicated control plane only: log, server-to-server authority, join token |
+| `consensus.redb`, `peer/` | replicated control plane only: log, server-to-server authority (`ca.crt`, `ca.key`) and this server's own key for the other servers (`server.key`) |
 | `agent/`, `cni/net.d/`, `network/wireguard.key` | the server's own node, as on an agent |
 
 Agent, under `--data-dir`:

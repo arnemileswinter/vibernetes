@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use v8s_store::{Config, Expect, Memory, Op, Store, TxnError};
-use vibernetes::member::{self, JOIN_TOKEN, Member, Mode, Settings};
+use vibernetes::member::{self, Member, Mode, Settings};
 
 struct Dir(PathBuf);
 
@@ -56,6 +56,35 @@ async fn start(settings: &Settings) -> Member {
     .unwrap()
 }
 
+/// Starts a member where one of this process just shut down, whose port
+/// is free a moment later.
+async fn start_again(settings: &Settings) -> Member {
+    let mut last = String::new();
+    for _ in 0..100 {
+        let now = SystemTime::now();
+        let prepared = member::prepare(settings, now).await.unwrap();
+        let backend = Box::new(Memory::new());
+        match Member::start(prepared, settings, backend, Config::default(), now).await {
+            Ok(member) => return member,
+            Err(error) => {
+                last = error.to_string();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+    panic!("a member that shut down cannot start again: {last}");
+}
+
+/// What the servers keep of join tokens.
+fn tokens() -> v8s_store::Range<'static> {
+    v8s_store::Range {
+        prefix: b"vibernetes/join/token/",
+        after: None,
+        revision: None,
+        limit: 0,
+    }
+}
+
 fn put(key: &'static str, value: &'static str) -> Vec<Op> {
     vec![Op::Put {
         key: Bytes::from_static(key.as_bytes()),
@@ -90,8 +119,24 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
     let written = leader.store.commit(put("/a", "1")).await.unwrap();
     let seed = first.advertise.to_string();
 
+    // The server makes a token when asked, and keeps none of it but a digest.
+    let asked = one.0.clone();
+    let token = tokio::task::spawn_blocking(move || member::ask(&asked, "token"))
+        .await
+        .unwrap()
+        .unwrap();
+    let secret = token.split('.').nth(1).unwrap();
+    assert_eq!(secret.len(), 64);
+    assert!(!one.0.join("join-token").exists());
+    let kept = leader.store.range(tokens()).unwrap().items;
+    assert_eq!(kept.len(), 1);
+    for part in [&kept[0].key, &kept[0].value.bytes] {
+        assert!(!String::from_utf8_lossy(part).contains(secret));
+    }
+    let genuine = one.0.join("handed-over");
+    std::fs::write(&genuine, &token).unwrap();
+
     // Without the secret of the token nobody is let in, and nothing is handed out.
-    let token = std::fs::read_to_string(one.0.join(JOIN_TOKEN)).unwrap();
     let (prefix, rest) = token.split_at(5);
     let flipped = if rest.starts_with('0') { "1" } else { "0" };
     let forged = three.0.join("forged");
@@ -110,7 +155,7 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
         &two.0,
         Mode::Join {
             seed,
-            token: one.0.join(JOIN_TOKEN),
+            token: genuine,
         },
     );
     let follower = start(&second).await;
@@ -121,8 +166,16 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
         b"the cluster's authority"
     );
     holds(&follower.store, "/a", "1").await;
+    // Each server has a key of its own that no other was sent, and the
+    // configuration pins it.
+    let keys = [&one, &two].map(|dir| std::fs::read(dir.0.join("peer/server.key")).unwrap());
+    assert_ne!(keys[0], keys[1]);
+    let members = leader.node.status().await.unwrap().membership.members;
+    let pins: Vec<_> = members.values().map(|member| member.key).collect();
+    assert_eq!(pins.len(), 2);
+    assert_ne!(pins[0], pins[1]);
     // The token is spent: whoever comes with it again is not let in.
-    assert!(!one.0.join(JOIN_TOKEN).exists());
+    assert!(leader.store.range(tokens()).unwrap().items.is_empty());
     let again = three.0.join("again");
     std::fs::write(&again, &token).unwrap();
     let late = settings(
@@ -138,14 +191,76 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
     // The follower takes a write, the leader commits it, and the follower
     // answers once it holds it itself.
     assert!(!*follower.leading.borrow());
+    let latest = leader.store.revision();
+    assert!(latest > written);
     let revision = follower.store.commit(put("/b", "2")).await.unwrap();
-    assert_eq!(revision, written + 1);
+    assert_eq!(revision, latest + 1);
     assert_eq!(follower.store.get(b"/b").unwrap().bytes, "2");
     holds(&leader.store, "/b", "2").await;
     // The leader's verdict on a transaction reaches the follower's caller unchanged.
     let conflict = follower.store.commit(put("/b", "3")).await;
     assert!(matches!(conflict, Err(TxnError::Conflict { op: 0, .. })));
 
+    // A server that was let in votes once it has caught up.
+    loop {
+        let status = follower.node.status().await.unwrap();
+        if status.membership.members[&status.id].voter {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // While it runs, no server is made the only one of a control plane of its own.
+    let refused = member::reset(&two.0, true).unwrap_err().to_string();
+    assert!(refused.contains("stop it first"), "{refused}");
     follower.shutdown().await;
     leader.shutdown().await;
+
+    // The leader is gone for good. Unconfirmed, the reset says what it would do.
+    // The log is let go of a moment after the member has shut down.
+    let mut said = member::reset(&two.0, false);
+    for _ in 0..100 {
+        if said.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        said = member::reset(&two.0, false);
+    }
+    let said = said.unwrap();
+    assert!(said.contains(&first.advertise.to_string()), "{said}");
+    assert!(said.contains("Nothing was changed"), "{said}");
+    let resumed = Settings {
+        dir: two.0.clone(),
+        listen: second.listen,
+        advertise: second.advertise,
+        mode: Mode::Resume,
+    };
+    let cluster = |text: &str, before: &str| {
+        let at = text.find(before).unwrap() + before.len();
+        text[at..at + 16].to_owned()
+    };
+    let done = member::reset(&two.0, true).unwrap();
+    assert_ne!(cluster(&done, "new cluster "), cluster(&said, "\ncluster "));
+    let alone = start_again(&resumed).await;
+    alone.settled().await;
+    let status = alone.node.status().await.unwrap();
+    assert_eq!(status.membership.members.len(), 1);
+    holds(&alone.store, "/b", "2").await;
+    alone.store.commit(put("/c", "3")).await.unwrap();
+    // The server that was the leader comes back with all it holds, and is nobody.
+    let back = Settings {
+        dir: one.0.clone(),
+        listen: first.listen,
+        advertise: first.advertise,
+        mode: Mode::Resume,
+    };
+    let old = start_again(&back).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(*alone.leading.borrow());
+    assert_eq!(
+        alone.node.status().await.unwrap().membership.members.len(),
+        1
+    );
+    assert!(old.store.get(b"/c").is_none());
+    old.shutdown().await;
+    alone.shutdown().await;
 }

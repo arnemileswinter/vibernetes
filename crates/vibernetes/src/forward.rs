@@ -183,6 +183,11 @@ pub fn encode_outcome(outcome: &Result<Revision, TxnError>) -> Bytes {
         ) => {
             out.put_u8(9);
         }
+        Err(TxnError::TooLarge { size, limit }) => {
+            out.put_u8(10);
+            out.put_u64_le(*size as u64);
+            out.put_u64_le(*limit as u64);
+        }
     }
     out.freeze()
 }
@@ -214,6 +219,13 @@ pub fn decode_outcome(mut input: Bytes) -> Result<Result<Revision, TxnError>, Ma
         7 => Err(TxnError::Overloaded),
         8 => Err(TxnError::Following),
         9 => Err(TxnError::Unknown),
+        10 => {
+            let mut number = || usize::try_from(take_u64(&mut input)?).map_err(|_| Malformed);
+            Err(TxnError::TooLarge {
+                size: number()?,
+                limit: number()?,
+            })
+        }
         _ => return Err(Malformed),
     };
     if !input.is_empty() {

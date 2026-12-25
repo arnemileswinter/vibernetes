@@ -131,10 +131,17 @@ Every key, certificate and sealed value names its algorithm and key, and verific
 `vibernetes member remove <id>` ends the server's part in the control plane: the other servers close its connections and
 refuse its certificate, because its id is no longer in the configuration. Ids are random and never reused.
 
+Every control-plane server has one key of its own for the other servers (`peer/server.key`), made on that server when it
+founds or joins the cluster and sent nowhere. The agreed configuration holds, for each member, the SHA-384 of that key's
+public half. A server accepts a connection under a member's id, and connects to a member, only when the certificate is for
+the pinned key; certificates are renewed over the same key. A server whose key is lost or must change is removed and joins
+anew, under a new id.
+
 Removal rotates nothing. The removed server's disk still holds what every control-plane server holds: the key of the peer
-authority, the keys of the cluster authorities, the service-account signing key and the sealing key. With the peer
-authority's key it can certify itself under the id of a server that is still a member; with the cluster authority's key it
-can certify any API client. Wipe the disk when the server is taken out in trusted hands.
+authority, the keys of the cluster authorities, the service-account signing key and the sealing key. The peer authority's
+key gets it nowhere among the servers: a certificate it makes for a member's id is for a key that member is not pinned to,
+and its own id and key are in no configuration any more. With the cluster authority's key it can certify any API client.
+Wipe the disk when the server is taken out in trusted hands.
 
 When the disk is not in trusted hands (theft, compromise), every one of those keys is replaced together. The control plane
 stops for it:
@@ -142,10 +149,10 @@ stops for it:
 1. `vibernetes snapshot save <file>` on a remaining server; keep a copy of its `sealing.key`.
 2. Stop all servers. On the server to start from, empty the data directory.
 3. `vibernetes snapshot restore <file> --data-dir=<dir> --new-keys --sealing-key=<the copy> --cluster-init --node-ip=<ip>`
-   (a single server: without `--cluster-init` and `--node-ip`). The directory must hold no key, `pki/`, `peer/` or
-   `join-token`. It checks the
+   (a single server: without `--cluster-init` and `--node-ip`). The directory must hold no key, `pki/` or `peer/`.
+   It checks the
    snapshot against the old sealing key, makes a new sealing key, seals every sealed value with it, and founds a new control
-   plane with a new peer authority and join token. The first start makes the cluster authorities and the service-account
+   plane with a new peer authority and a new key of this server. The first start makes the cluster authorities and the service-account
    signing key anew. The old sealing key opens nothing in the restored state.
 4. Start the server, then join the other servers anew from empty data directories, each with its own token
    (`vibernetes member token`).
@@ -157,6 +164,22 @@ What is not replaced: the contents of the state. The removed server held a copy 
 credential stored there (bootstrap tokens, registry and application passwords, keys in Secrets) is known to it and is
 changed by its owner. Objects that embed the old authority (kubeconfigs in Secrets, `caBundle` fields) keep it until
 rewritten. There is no replacement of these keys in a running control plane.
+
+## Join tokens
+
+`vibernetes member token` prints a token and keeps nothing of it on the server but the SHA-384 of its secret, in the
+replicated state, with the time it stops being good (one hour). The token names the authority the new server is to trust
+and the pinned keys of the servers that were members when it was made; the new server shows the secret to one of those and
+to nobody else. Using the token deletes the digest and records the new server's id and key pin in one commit, so a token
+lets in one server, through any of the servers it names. At most 16 tokens wait at a time. A snapshot holds the digests
+that waited when it was taken; none of them is good for longer than its hour.
+
+## Control sockets
+
+`vibernetes member` and `vibernetes snapshot save` reach the running server through Unix sockets under `control/` in the
+data directory. The directory is 0700 and the sockets 0600, of the user the server runs as; the server does not start them
+on a directory that is another user's or open to others. On every connection it asks the kernel who connected and answers
+only that user and root.
 
 ## Damaged files
 

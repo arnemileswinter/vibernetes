@@ -261,6 +261,9 @@ pub(crate) fn now() -> Time {
 fn store_error(error: &TxnError) -> Status {
     match error {
         TxnError::Overloaded => Status::too_many_requests("the server is busy, retry later", 1),
+        TxnError::TooLarge { limit, .. } => Status::request_entity_too_large(&format!(
+            "the object is larger than the store takes; limit is {limit}"
+        )),
         TxnError::VolatileFull => {
             Status::too_many_requests("storage for volatile objects is full", 1)
         }

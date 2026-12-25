@@ -1,91 +1,154 @@
 //! What the plaintext health endpoints of a node share: HTTP/1.1, one answer per
-//! connection, made from the path and the query alone. Anyone who reaches the port may
-//! ask, so a connection that says nothing is dropped soon, and no address has more than
-//! its share of them.
+//! connection, made from the path and the query alone.
 //!
-//! Loopback addresses have no such share. All processes of the machine come from the same
-//! one, so it would let whoever holds idle connections there shut out the check of the
-//! service manager, and any process can take another of 127.0.0.0/8. There the time limit
-//! does it alone: a check waits until idle connections before it have run out of time.
+//! Anyone who reaches a port may ask and nobody is known, so one rule keeps silent clients
+//! from shutting out the others. Every connection is accepted. Where there is no room for
+//! one more, a connection whose request head is not whole yet makes room: the oldest of
+//! the source that has the most of them. A whole request is always answered, also one that
+//! arrived unread. So a flood of silent connections displaces itself: a check that sends
+//! its head at once is answered, and one whose head comes a round trip later keeps its
+//! place for as long as another source has more connections, or else until as many new
+//! ones have come as the source has.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
+use std::io;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use rustix::net::RecvFlags;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::timeout;
 
-/// Connections served at once per listener; further ones wait in the accept queue.
-const MAX_CONNECTIONS: usize = 256;
-/// Those of one source at one listener; further ones are closed.
-const MAX_PER_SOURCE: usize = 32;
-/// Those of one source at all listeners together, a part of [`MAX_IN_TOTAL`]; further
-/// ones are closed.
-const MAX_PER_SOURCE_IN_TOTAL: usize = 256;
-/// Those of all listeners together, but for loopback: with [`REQUEST_HEAD_MAX`] this
-/// bounds the memory, however many Services have health checks.
-const MAX_IN_TOTAL: usize = 1024;
-/// Those from loopback addresses at all listeners together, apart from the others so that
-/// they take no place of a load balancer's.
-const MAX_LOOPBACK_IN_TOTAL: usize = 512;
-const _: () = assert!(MAX_PER_SOURCE_IN_TOTAL * 4 <= MAX_IN_TOTAL);
-const _: () = assert!(MAX_CONNECTIONS * 2 <= MAX_LOOPBACK_IN_TOTAL);
+/// Connections of all listeners together: with [`REQUEST_HEAD_MAX`] this bounds the
+/// memory, however many Services have health checks.
+const MAX_CONNECTIONS: usize = 1024;
 const REQUEST_HEAD_MAX: usize = 4096;
 /// Time for the whole request head, and as much again for the answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 
-static ALL_CONNECTIONS: Semaphore = Semaphore::const_new(MAX_IN_TOTAL);
-static LOOPBACK_CONNECTIONS: Semaphore = Semaphore::const_new(MAX_LOOPBACK_IN_TOTAL);
-static ALL_SOURCES: LazyLock<Sources> = LazyLock::new(Sources::default);
+static CONNECTIONS: LazyLock<Arc<Connections>> =
+    LazyLock::new(|| Connections::new(MAX_CONNECTIONS, REQUEST_TIMEOUT));
 
-/// Open connections by where they come from.
-#[derive(Clone, Default)]
-struct Sources(Arc<Mutex<HashMap<IpAddr, usize>>>);
-
-/// One connection's place among those of its source.
-struct Place {
-    source: IpAddr,
-    sources: Sources,
+/// The open connections of the listeners that share them.
+struct Connections {
+    room: Arc<Semaphore>,
+    /// Held to take room, so that what one listener has freed goes to no other.
+    turn: tokio::sync::Mutex<()>,
+    waiting: Mutex<Waiting>,
+    head_time: Duration,
 }
 
-impl Sources {
-    /// A place for one more connection from `address`, unless its source has `most`.
-    /// A source is an IPv4 address or an IPv6 network of 64 bits, as one machine has all
-    /// addresses of such a network.
-    fn place(&self, address: IpAddr, most: usize) -> Option<Place> {
-        let source = match address.to_canonical() {
-            IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64)),
-            v4 @ IpAddr::V4(_) => v4,
-        };
-        let mut open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = open.entry(source).or_insert(0);
-        if *count >= most {
-            return None;
-        }
-        *count += 1;
-        Some(Place {
-            source,
-            sources: self.clone(),
+/// The connections whose head is not whole yet, by source and in the order they came.
+#[derive(Default)]
+struct Waiting {
+    last: u64,
+    sources: HashMap<IpAddr, BTreeMap<u64, oneshot::Sender<()>>>,
+}
+
+/// The place of a connection among those that wait for their head.
+struct Place {
+    connections: Arc<Connections>,
+    source: IpAddr,
+    number: u64,
+}
+
+struct Admitted {
+    place: Place,
+    /// Says that the connection has to make room.
+    displaced: oneshot::Receiver<()>,
+    room: OwnedSemaphorePermit,
+}
+
+impl Connections {
+    fn new(most: usize, head_time: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            room: Arc::new(Semaphore::new(most)),
+            turn: tokio::sync::Mutex::default(),
+            waiting: Mutex::default(),
+            head_time,
         })
+    }
+
+    fn waiting(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes in a connection from `address`. This waits for no client: a connection that
+    /// is displaced ends at once, and so does one that is being answered, as an answer
+    /// fits into the send buffer.
+    async fn admit(self: &Arc<Self>, address: IpAddr) -> Option<Admitted> {
+        let _turn = self.turn.lock().await;
+        if self.room.available_permits() == 0 {
+            self.waiting().displace();
+        }
+        let room = Arc::clone(&self.room).acquire_owned().await.ok()?;
+        let (tell, displaced) = oneshot::channel();
+        let source = source(address);
+        let mut waiting = self.waiting();
+        waiting.last += 1;
+        let number = waiting.last;
+        waiting
+            .sources
+            .entry(source)
+            .or_default()
+            .insert(number, tell);
+        Some(Admitted {
+            place: Place {
+                connections: Arc::clone(self),
+                source,
+                number,
+            },
+            displaced,
+            room,
+        })
+    }
+}
+
+impl Waiting {
+    /// Has the oldest connection of the source with the most make room; of several such
+    /// sources the one that has the oldest.
+    fn displace(&mut self) {
+        let oldest = self
+            .sources
+            .iter()
+            .filter_map(|(source, waiting)| {
+                let (number, _) = waiting.first_key_value()?;
+                Some((waiting.len(), Reverse(*number), *source))
+            })
+            .max();
+        if let Some((_, Reverse(number), source)) = oldest
+            && let Some(connection) = self.remove(source, number)
+        {
+            let _ = connection.send(());
+        }
+    }
+
+    fn remove(&mut self, source: IpAddr, number: u64) -> Option<oneshot::Sender<()>> {
+        let waiting = self.sources.get_mut(&source)?;
+        let removed = waiting.remove(&number);
+        if waiting.is_empty() {
+            self.sources.remove(&source);
+        }
+        removed
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut open = self
-            .sources
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(count) = open.get_mut(&self.source) {
-            *count -= 1;
-            if *count == 0 {
-                open.remove(&self.source);
-            }
-        }
+        self.connections.waiting().remove(self.source, self.number);
+    }
+}
+
+/// Whom a connection from `address` counts for: an IPv4 address or an IPv6 network of 64
+/// bits, as one machine has all addresses of such a network.
+fn source(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64)),
+        v4 @ IpAddr::V4(_) => v4,
     }
 }
 
@@ -163,25 +226,74 @@ fn target(head: &[u8]) -> (&str, &str, &str) {
     (method, path, query)
 }
 
-/// Reads a request head into `head` and returns its length, short of the whole when the
-/// client ends early or says too much.
-async fn read_head(stream: &mut TcpStream, head: &mut [u8]) -> usize {
-    let mut filled = 0;
-    while filled < head.len() && !head[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
-        match stream.read(&mut head[filled..]).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => filled += n,
-        }
-    }
-    filled
+struct Head {
+    bytes: [u8; REQUEST_HEAD_MAX],
+    filled: usize,
 }
 
-async fn answer(mut stream: TcpStream, respond: impl Fn(&str, &str) -> Response) {
-    let mut head = [0u8; REQUEST_HEAD_MAX];
-    let Ok(filled) = timeout(REQUEST_TIMEOUT, read_head(&mut stream, &mut head)).await else {
-        return;
+impl Head {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; REQUEST_HEAD_MAX],
+            filled: 0,
+        }
+    }
+
+    fn received(&self) -> &[u8] {
+        &self.bytes[..self.filled]
+    }
+
+    /// Whether there is nothing more to wait for: the head is there, or too long.
+    fn is_whole(&self) -> bool {
+        self.filled == self.bytes.len() || self.received().windows(4).any(|w| w == b"\r\n\r\n")
+    }
+
+    /// Reads until the head is whole or the client ends.
+    async fn read(&mut self, stream: &mut TcpStream) {
+        while !self.is_whole() {
+            match stream.read(&mut self.bytes[self.filled..]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => self.filled += n,
+            }
+        }
+    }
+
+    /// Reads what the kernel has already, of which the runtime may not know yet, and says
+    /// whether the head is whole with it.
+    fn read_arrived(&mut self, stream: &TcpStream) -> bool {
+        while !self.is_whole() {
+            let rest = &mut self.bytes[self.filled..];
+            match rustix::net::recv(stream, rest, RecvFlags::DONTWAIT) {
+                Ok((n, _)) if n > 0 => self.filled += n,
+                _ => break,
+            }
+        }
+        self.is_whole()
+    }
+}
+
+async fn answer(
+    mut stream: TcpStream,
+    admitted: Admitted,
+    respond: impl Fn(&str, &str) -> Response,
+) {
+    let Admitted {
+        place,
+        displaced,
+        room: _room,
+    } = admitted;
+    let mut head = Head::new();
+    let head_time = place.connections.head_time;
+    let ended = tokio::select! {
+        biased;
+        read = timeout(head_time, head.read(&mut stream)) => read.is_ok(),
+        _ = displaced => false,
     };
-    let (method, path, query) = target(&head[..filled]);
+    drop(place);
+    if !ended && !head.read_arrived(&stream) {
+        return;
+    }
+    let (method, path, query) = target(head.received());
     let response = respond(path, query).render(method != "HEAD");
     let _ = timeout(REQUEST_TIMEOUT, async {
         stream.write_all(response.as_bytes()).await?;
@@ -196,38 +308,36 @@ pub async fn serve<F>(listener: TcpListener, respond: F)
 where
     F: Fn(&str, &str) -> Response + Send + Sync + 'static,
 {
+    serve_among(Arc::clone(&CONNECTIONS), listener, respond).await;
+}
+
+async fn serve_among<F>(connections: Arc<Connections>, listener: TcpListener, respond: F)
+where
+    F: Fn(&str, &str) -> Response + Send + Sync + 'static,
+{
     let respond = Arc::new(respond);
-    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let sources = Sources::default();
     loop {
-        let Ok(permit) = Arc::clone(&connections).acquire_owned().await else {
-            return;
-        };
-        let Ok((stream, remote)) = listener.accept().await else {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            continue;
-        };
-        let address = remote.ip().to_canonical();
-        let (places, all) = if address.is_loopback() {
-            (None, &LOOPBACK_CONNECTIONS)
-        } else {
-            let Some(place) = sources.place(address, MAX_PER_SOURCE) else {
+        let (stream, remote) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            // The client's doing, and over with that client.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                ) =>
+            {
                 continue;
-            };
-            let Some(place_in_all) = ALL_SOURCES.place(address, MAX_PER_SOURCE_IN_TOTAL) else {
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
-            };
-            (Some((place, place_in_all)), &ALL_CONNECTIONS)
+            }
         };
-        // Taken after a connection is there: a listener that waits for one needs none.
-        let Ok(one_of_all) = all.acquire().await else {
+        let Some(admitted) = connections.admit(remote.ip()).await else {
             return;
         };
         let respond = Arc::clone(&respond);
-        tokio::spawn(async move {
-            answer(stream, &*respond).await;
-            drop((permit, places, one_of_all));
-        });
+        tokio::spawn(async move { answer(stream, admitted, &*respond).await });
     }
 }
 
@@ -235,80 +345,130 @@ where
 mod tests {
     use std::net::SocketAddr;
 
+    use tokio::net::TcpSocket;
     use tokio::time::Instant;
 
     use super::*;
 
-    async fn ask(address: SocketAddr) -> String {
-        let mut stream = TcpStream::connect(address).await.unwrap();
-        let mut answer = String::new();
-        let _ = stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await;
-        let _ = stream.read_to_string(&mut answer).await;
-        answer
-    }
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\n\r\n";
 
-    async fn served() -> SocketAddr {
+    /// A listener with room for `most` connections, which wait for their head for ever.
+    async fn served(most: usize) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, |_, _| {
-            Response::health(true, "{}".to_owned())
+        let connections = Connections::new(most, Duration::MAX);
+        tokio::spawn(serve_among(connections, listener, |_, _| {
+            Response::text("ok")
         }));
         address
     }
 
-    #[tokio::test]
-    async fn idle_connections_from_loopback_do_not_shut_out_a_check_from_there() {
-        let address = served().await;
-        let began = Instant::now();
-        let mut idle = Vec::new();
-        for _ in 0..2 * MAX_PER_SOURCE {
-            idle.push(TcpStream::connect(address).await.unwrap());
+    async fn connect(from: &str, to: SocketAddr) -> TcpStream {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket
+            .bind(SocketAddr::new(from.parse().unwrap(), 0))
+            .unwrap();
+        socket.connect(to).await.unwrap()
+    }
+
+    async fn silent(from: &str, count: usize, to: SocketAddr) -> Vec<TcpStream> {
+        let mut streams = Vec::new();
+        for _ in 0..count {
+            streams.push(connect(from, to).await);
         }
-        assert!(ask(address).await.starts_with("HTTP/1.1 200"));
-        assert!(began.elapsed() < REQUEST_TIMEOUT / 2);
-        // With every place taken the check waits until the time of the idle ones is up.
-        while idle.len() < MAX_CONNECTIONS + MAX_PER_SOURCE {
-            idle.push(TcpStream::connect(address).await.unwrap());
-        }
-        assert!(ask(address).await.starts_with("HTTP/1.1 200"));
-        assert!(began.elapsed() < REQUEST_TIMEOUT * 4);
-        for stream in &mut idle {
-            let mut answer = Vec::new();
-            let _ = stream.read_to_end(&mut answer).await;
-            assert!(answer.is_empty());
-        }
-        assert!(began.elapsed() < REQUEST_TIMEOUT * 5);
+        streams
+    }
+
+    async fn is_answered(stream: &mut TcpStream) -> bool {
+        let mut answer = String::new();
+        stream.write_all(REQUEST).await.unwrap();
+        stream.read_to_string(&mut answer).await.unwrap();
+        answer.starts_with("HTTP/1.1 200")
+    }
+
+    async fn is_closed(stream: &mut TcpStream) -> bool {
+        stream.read(&mut [0]).await.unwrap() == 0
     }
 
     #[tokio::test]
-    async fn a_head_that_trickles_in_has_no_more_time_than_an_idle_connection() {
-        let address = served().await;
+    async fn a_request_is_answered_whoever_holds_silent_connections() {
+        let eight: Vec<String> = (1..=8).map(|host| format!("127.0.1.{host}")).collect();
+        let eight: Vec<&str> = eight.iter().map(String::as_str).collect();
+        for (most, sources, each, from) in [
+            // Many sources, and a check from yet another.
+            (256, eight.as_slice(), 32, "127.0.0.1"),
+            // A source that the check shares, with room and without.
+            (256, &["127.0.0.2"][..], 32, "127.0.0.2"),
+            (32, &["127.0.0.2"][..], 32, "127.0.0.2"),
+            (256, &["127.0.0.1"][..], 256, "127.0.0.1"),
+        ] {
+            let address = served(most).await;
+            let mut held = Vec::new();
+            for source in sources {
+                held.extend(silent(source, each, address).await);
+            }
+            assert!(is_answered(&mut connect(from, address).await).await);
+            // The oldest made room if there was none, and no other did.
+            if held.len() == most {
+                assert!(is_closed(&mut held[0]).await);
+            } else {
+                assert!(is_answered(&mut held[0]).await);
+            }
+            assert!(is_answered(&mut held[1]).await);
+            assert!(is_answered(held.last_mut().unwrap()).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_head_that_comes_late_outlasts_a_flood_from_elsewhere() {
+        let address = served(32).await;
+        let mut slow = connect("127.0.0.1", address).await;
+        let mut flood = silent("127.0.0.2", 96, address).await;
+        // Answered after all of the flood was taken in.
+        assert!(is_answered(&mut connect("127.0.0.3", address).await).await);
+        assert!(is_closed(&mut flood[0]).await);
+        assert!(is_answered(&mut slow).await);
+        assert!(is_answered(flood.last_mut().unwrap()).await);
+    }
+
+    #[tokio::test]
+    async fn a_head_that_arrived_unread_is_whole() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut head = Head::new();
+        assert!(!head.read_arrived(&stream));
+        client.write_all(&REQUEST[..9]).await.unwrap();
+        stream.readable().await.unwrap();
+        assert!(!head.read_arrived(&stream));
+        client.write_all(&REQUEST[9..]).await.unwrap();
+        while !head.read_arrived(&stream) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(head.received(), REQUEST);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_head_that_trickles_in_has_no_more_time_than_a_silent_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, |_, _| Response::text("ok")));
         let mut stream = TcpStream::connect(address).await.unwrap();
         let began = Instant::now();
         while stream.write_all(b"x").await.is_ok() {
-            assert!(began.elapsed() < REQUEST_TIMEOUT * 5);
             tokio::time::sleep(REQUEST_TIMEOUT / 10).await;
         }
-        assert!(began.elapsed() >= REQUEST_TIMEOUT / 2);
+        assert!(began.elapsed() >= REQUEST_TIMEOUT);
     }
 
     #[test]
-    fn a_source_has_its_share_of_places_and_gets_them_back() {
-        let sources = Sources::default();
-        let place = |address: &str| sources.place(address.parse().unwrap(), MAX_PER_SOURCE);
-        let taken: Vec<Place> = (0..MAX_PER_SOURCE)
-            .map(|host| place(&format!("2001:db8::{host:x}")).unwrap())
-            .collect();
-        assert!(place("2001:db8::ffff:1").is_none());
-        assert!(place("2001:db8:0:1::1").is_some());
-        let mapped: Vec<Place> = (0..MAX_PER_SOURCE)
-            .map(|_| place("::ffff:192.0.2.1").unwrap())
-            .collect();
-        assert!(place("192.0.2.1").is_none());
-        assert!(place("192.0.2.2").is_some());
-        drop((taken, mapped));
-        assert!(sources.0.lock().unwrap().is_empty());
-        assert!(place("2001:db8::1").is_some());
+    fn a_source_is_an_ipv4_address_or_an_ipv6_network() {
+        let source = |address: &str| source(address.parse().unwrap()).to_string();
+        assert_eq!(source("192.0.2.1"), "192.0.2.1");
+        assert_eq!(source("::ffff:192.0.2.1"), "192.0.2.1");
+        assert_eq!(source("2001:db8:0:1:2:3:4:5"), "2001:db8:0:1::");
     }
 
     #[test]

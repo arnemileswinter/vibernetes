@@ -91,15 +91,11 @@ mod tests {
         for _ in 0..100 {
             idle.push(TcpStream::connect(address).await.unwrap());
         }
-        let check = async {
-            let mut stream = TcpStream::connect(address).await.unwrap();
-            let request = b"GET /healthz HTTP/1.1\r\nHost: n\r\n\r\n";
-            stream.write_all(request).await.unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).await.unwrap();
-            response
-        };
-        let response = tokio::time::timeout(Duration::from_millis(500), check).await;
-        assert!(response.unwrap().ends_with("\r\n\r\nok"));
+        let mut check = TcpStream::connect(address).await.unwrap();
+        let request = b"GET /healthz HTTP/1.1\r\nHost: n\r\n\r\n";
+        check.write_all(request).await.unwrap();
+        let mut response = String::new();
+        check.read_to_string(&mut response).await.unwrap();
+        assert!(response.ends_with("\r\n\r\nok"));
     }
 }

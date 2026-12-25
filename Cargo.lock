@@ -1857,6 +1857,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "v8s-metrics"
+version = "0.0.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "v8s-node"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,13 @@
+[package]
+name = "v8s-metrics"
+description = "Counters, gauges and histograms with bounded label sets, and the Prometheus text formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -358,6 +358,26 @@ fn all(store: &Store) -> Result<Vec<(String, Result<Record, LookupError>)>, Look
     Ok(records.collect())
 }
 
+/// The record of a name that the server `member` goes by no more; `None` when the server
+/// neither has the name nor waits for it.
+fn given_up(record: Record, member: u64) -> Option<Record> {
+    if record.member != member {
+        return None;
+    }
+    if record.state == State::Server {
+        return Some(Record {
+            since: now().unix(),
+            ..Record::default()
+        });
+    }
+    record.claim.is_some().then(|| Record {
+        claim: None,
+        serving: None,
+        member: 0,
+        ..record
+    })
+}
+
 fn too_many() -> Verdict {
     Verdict::Refused(Refusal {
         reason: "TooManyUnregisteredNodes",
@@ -608,11 +628,25 @@ impl NodeIdentities<'_> {
     }
 
     /// Makes `name` the node name of a server. It stays the server's while the server is
-    /// down.
+    /// down. A name the server had before, or waited for, is free again.
     ///
     /// # Errors
-    /// When the record cannot be read or written.
+    /// When a record cannot be read or written.
     pub async fn claim(&self, name: &str, server: &ServerNode) -> Result<Claim, Status> {
+        let claim = self.take(name, server).await?;
+        if claim == Claim::Held {
+            for (other, record) in all(self.0.store()).map_err(Status::internal_error)? {
+                let given_up = |record| given_up(record, server.member);
+                if other != name && record.is_ok_and(|record| given_up(record).is_some()) {
+                    let change = |record: Option<Record>| (record.and_then(given_up), ());
+                    self.change(&other, Unreadable::Refuse, change).await?;
+                }
+            }
+        }
+        Ok(claim)
+    }
+
+    async fn take(&self, name: &str, server: &ServerNode) -> Result<Claim, Status> {
         self.change(name, Unreadable::Refuse, |record| {
             let before = record.clone();
             let mut record = record.unwrap_or_default();
@@ -998,6 +1032,32 @@ mod tests {
         assert_eq!(nodes.allow("s1", &others).await.unwrap(), State::Open);
         assert!(nodes.server_names().unwrap().is_empty());
         assert!(!nodes.serves("s1", TWO).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_server_with_a_new_name_gives_the_old_one_up() {
+        let registry = registry();
+        let nodes = registry.node_identities();
+        let (own, other) = (server(&["10.0.0.1"], ONE), server(&["10.0.0.2"], TWO));
+        let other = ServerNode { member: 8, ..other };
+        assert_eq!(nodes.claim("old", &own).await.unwrap(), Claim::Held);
+        assert_eq!(nodes.claim("s2", &other).await.unwrap(), Claim::Held);
+        assert_eq!(refused(&registry, &joining("taken", ONE)).await, None);
+
+        // As long as it does not have the new one, it keeps the old one.
+        assert_eq!(nodes.claim("taken", &own).await.unwrap(), Claim::Taken);
+        assert!(nodes.serves("old", ONE).unwrap());
+
+        assert_eq!(nodes.claim("new", &own).await.unwrap(), Claim::Held);
+        assert_eq!(
+            nodes.server_names().unwrap(),
+            ["10.0.0.1", "10.0.0.2", "new", "s2"]
+        );
+        assert_eq!(refused(&registry, &joining("old", THREE)).await, None);
+        // Nor does a name it waited for become its own later.
+        assert!(nodes.holds("taken", KeyRole::Client, ONE).unwrap());
+        let allowed = nodes.allow("taken", &BTreeSet::from([7, 8])).await;
+        assert_eq!(allowed.unwrap(), State::Open);
     }
 
     #[tokio::test]

@@ -25,8 +25,9 @@ pub enum YamlError {
     RecursiveAnchor,
     #[error("yaml: map merge requires map or sequence of maps as the value")]
     BadMerge,
-    #[error("yaml: cannot decode !!str `{value}` as a !!{tag}")]
-    Tag { value: String, tag: String },
+    /// The scalar is not repeated: it may be a secret.
+    #[error("yaml: cannot decode a !!str as a !!{tag}")]
+    Tag { tag: String },
     #[error("Unsupported map key of type: {0}")]
     Key(&'static str),
     #[error("json: unsupported value: {0}")]
@@ -254,7 +255,6 @@ fn scalar(text: &str, style: ScalarStyle, tag: Option<&Tag>) -> Result<Value> {
                 Ok(value)
             } else {
                 Err(YamlError::Tag {
-                    value: text.to_owned(),
                     tag: kind.to_owned(),
                 })
             }
@@ -497,10 +497,11 @@ both:
         assert_eq!(to_value(b"a: -.inf"), Err(YamlError::Number("-Inf")));
         assert_eq!(to_value(&[0xff]), Err(YamlError::NotUtf8));
         assert!(matches!(to_value(b"a: [1, 2"), Err(YamlError::Syntax(_))));
-        assert!(matches!(
-            to_value(b"a: !!int x"),
-            Err(YamlError::Tag { .. })
-        ));
+        let tagged = to_value(b"password: !!int hunter2").unwrap_err();
+        assert_eq!(
+            tagged.to_string(),
+            "yaml: cannot decode a !!str as a !!int"
+        );
         let deep = "[".repeat(200) + &"]".repeat(200);
         assert_eq!(to_value(deep.as_bytes()), Err(YamlError::TooDeep));
         let fits = "[".repeat(127) + &"]".repeat(127);

@@ -11,7 +11,7 @@ use tokio::time::Instant;
 use v8s_api::quantity::{Format, Quantity};
 
 use crate::pod::resources::{QosClass, qos_class};
-use crate::stats::{FsStats, PODS_CONTAINER, PodStats, Summary};
+use crate::stats::{FsStats, PODS_CONTAINER, PodStats, Summary, VolumeStats};
 
 /// What the node can run short of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -544,7 +544,9 @@ fn fs_amount(fs: Option<&FsStats>, resource: Resource) -> i64 {
     i64::try_from(amount.unwrap_or(0)).unwrap_or(i64::MAX)
 }
 
-pub(crate) fn pod_disk_usage(stats: &PodStats, parts: DiskParts, resource: Resource) -> i64 {
+/// What evicting the pod frees on the filesystem; what it keeps in volumes from elsewhere,
+/// such as those of claims, is not part of it.
+fn pod_disk_usage(pod: &Pod, stats: &PodStats, parts: DiskParts, resource: Resource) -> i64 {
     let mut used: i64 = 0;
     for container in &stats.containers {
         if parts.rootfs {
@@ -555,7 +557,15 @@ pub(crate) fn pod_disk_usage(stats: &PodStats, parts: DiskParts, resource: Resou
         }
     }
     if parts.volumes {
-        for volume in &stats.volumes {
+        let empty_dirs: Vec<&str> = pod
+            .spec
+            .iter()
+            .flat_map(|spec| spec.volumes.iter().flatten())
+            .filter(|volume| volume.empty_dir.is_some())
+            .map(|volume| volume.name.as_str())
+            .collect();
+        let is_local = |volume: &&VolumeStats| empty_dirs.contains(&volume.name.as_str());
+        for volume in stats.volumes.iter().filter(is_local) {
             used = used.saturating_add(fs_amount(Some(&volume.fs), resource));
         }
     }
@@ -633,7 +643,7 @@ pub(crate) fn rank(pods: &mut [Arc<Pod>], summary: &Summary, ranking: Ranking) {
                 (memory_usage(stats), request.clone(), request)
             }
             Ranking::Disk(parts, resource) => (
-                pod_disk_usage(stats, parts, resource),
+                pod_disk_usage(pod, stats, parts, resource),
                 match resource {
                     Resource::EphemeralStorage => pod_request(pod, resource),
                     _ => Quantity::new(0, Format::DecimalSI),

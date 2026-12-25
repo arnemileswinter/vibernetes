@@ -35,7 +35,8 @@ fn with_requests(name: &str, priority: i32, memory: &str, storage: &str) -> Arc<
     pod(
         name,
         priority,
-        json!({"containers": [{"name": "c", "image": "i", "resources": {"requests": requests}}]}),
+        json!({"containers": [{"name": "c", "image": "i", "resources": {"requests": requests}}],
+            "volumes": [{"name": "v", "emptyDir": {}}]}),
     )
 }
 
@@ -266,6 +267,27 @@ fn disk_ranking_counts_the_parts_on_the_pressed_filesystem() {
             "below-high"
         ]
     );
+}
+
+#[test]
+fn volumes_from_elsewhere_do_not_count_as_disk_usage() {
+    let claim = json!({"claimName": "data"});
+    let database = pod(
+        "database",
+        LOW,
+        json!({"containers": [], "volumes": [{"name": "v", "persistentVolumeClaim": claim}]}),
+    );
+    let scratch = with_requests("scratch", LOW, "", "");
+    let summary = summary(vec![
+        disk_stats(&database, 0, 10 * MI, GI),
+        disk_stats(&scratch, 0, 10 * MI, 20 * MI),
+    ]);
+    let mut pods = vec![database, scratch];
+    for signal in [Signal::NodeFsAvailable, Signal::NodeFsInodesFree] {
+        rank(&mut pods, &summary, Ranking::of(signal, false));
+        assert_eq!(names(&pods), ["scratch", "database"]);
+        pods.reverse();
+    }
 }
 
 #[test]

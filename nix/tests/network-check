@@ -570,7 +570,7 @@ services() {
     printf '{"apiVersion":"networking.k8s.io/v1","kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["%s","%s"]}}\n' $service_cidr $service_cidr6
     service web6 '{"clusterIP":"fd00:96::10","clusterIPs":["fd00:96::10"],"ipFamilies":["IPv6"],"ports":[{"protocol":"TCP","port":80}]}'
     # shellcheck disable=SC2154
-    printf '{"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{"namespace":"x","name":"web6-1","labels":{"kubernetes.io/service-name":"web6"}},"addressType":"IPv6","endpoints":[{"addresses":["%s"],"nodeName":"agent"}],"ports":[{"protocol":"TCP","port":86}]}\n' "$ip6_xb"
+    printf '{"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{"namespace":"x","name":"web6-1","labels":{"kubernetes.io/service-name":"web6"}},"addressType":"IPv6","endpoints":[{"addresses":["%s"],"nodeName":"agent"}],"ports":[{"name":"","protocol":"TCP","port":86}]}\n' "$ip6_xb"
   else
     printf '{"apiVersion":"networking.k8s.io/v1","kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["%s"]}}\n' $service_cidr
   fi

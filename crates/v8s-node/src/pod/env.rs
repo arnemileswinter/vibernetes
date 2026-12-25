@@ -3,17 +3,23 @@
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::path::Path;
 
 use k8s_openapi::api::core::v1::{ConfigMap, Container, Pod, Secret, Service};
 use v8s_api::client::{Client, ListOptions};
 use v8s_api::ident::ResourceScope;
 use v8s_api::status::Status;
 
+use self::file::EnvFileError;
 use super::downward::{DownwardError, FieldContext, field_value, resource_value};
 use super::expansion::expand;
 use super::runtime_pod::namespace;
 use crate::api::{CONFIGMAPS, SECRETS, SERVICES};
 use crate::node::Allocatable;
+use crate::sys;
+use crate::volume::PodVolumes;
+
+mod file;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum EnvError {
@@ -28,6 +34,14 @@ pub(crate) enum EnvError {
         name: String,
         key: String,
     },
+    #[error("cannot find the volume {0:?} referenced by FileKeyRef")]
+    FileVolume(String),
+    #[error("couldn't parse env file")]
+    FileUnreadable,
+    #[error("couldn't parse env file: {0}")]
+    FileSyntax(#[from] EnvFileError),
+    #[error("environment variable key {key:?} not found in file {path:?}")]
+    FileKey { key: String, path: String },
     #[error("decoding {kind} {name}: {source}")]
     Decode {
         kind: &'static str,
@@ -42,6 +56,7 @@ pub(crate) struct EnvContext<'a> {
     pub pod_ips: &'a [String],
     pub host_ips: &'a [IpAddr],
     pub allocatable: &'a Allocatable,
+    pub volumes: &'a PodVolumes,
 }
 
 fn env_name(name: &str) -> String {
@@ -285,6 +300,30 @@ pub(crate) async fn resolve(
                     Some(found) => value.clone_from(found),
                     None if optional => continue,
                     None => return Err(missing("Secret", &reference.name, &reference.key)),
+                }
+            } else if let Some(reference) = &from.file_key_ref {
+                let optional = reference.optional == Some(true);
+                let volume = context
+                    .volumes
+                    .by_name
+                    .get(&reference.volume_name)
+                    .ok_or_else(|| EnvError::FileVolume(reference.volume_name.clone()))?;
+                let content = match sys::read_beneath(&volume.path, Path::new(&reference.path)) {
+                    Ok(content) => String::from_utf8_lossy(&content).into_owned(),
+                    Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => {
+                        continue;
+                    }
+                    Err(_) => return Err(EnvError::FileUnreadable),
+                };
+                match file::lookup(&content, &reference.key)? {
+                    Some(found) => value = found,
+                    None if optional => continue,
+                    None => {
+                        return Err(EnvError::FileKey {
+                            key: reference.key.clone(),
+                            path: volume.path.join(&reference.path).display().to_string(),
+                        });
+                    }
                 }
             }
         }

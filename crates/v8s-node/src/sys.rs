@@ -160,6 +160,20 @@ fn open_in(root: &OwnedFd, path: &Path, flags: OFlags) -> io::Result<OwnedFd> {
     )?)
 }
 
+/// Reads the file `sub_path` below `root`; no symbolic link, `..` or absolute component
+/// leads out of `root`. Files are read up to one mebibyte.
+pub(crate) fn read_beneath(root: &Path, sub_path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    const LIMIT: u64 = 1 << 20;
+    let root: OwnedFd = std::fs::File::open(root)?.into();
+    let found = open_in(&root, sub_path, OFlags::empty())?;
+    let mut content = Vec::new();
+    std::fs::File::open(descriptor_path(&found))?
+        .take(LIMIT)
+        .read_to_end(&mut content)?;
+    Ok(content)
+}
+
 /// Opens `sub_path` below `root` such that no symbolic link, `..` or absolute component
 /// can lead out of `root`: the kernel resolves the whole path as if `root` were `/`.
 /// Missing directories are created with `dir_mode`. The descriptor stays valid for what
@@ -233,6 +247,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn mount_points_are_told_from_directories() {
+        let dir = temp("mount-point");
+        std::fs::create_dir(dir.join("plain")).unwrap();
+        assert!(!is_mount_point(&dir.join("plain")).unwrap());
+        assert!(is_mount_point(Path::new("/proc")).unwrap());
+        assert!(is_mount_point(Path::new("/")).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn files_are_read_only_inside_their_root() {
+        let dir = temp("read-beneath");
+        std::fs::create_dir(dir.join("root")).unwrap();
+        std::fs::write(dir.join("root/inside"), b"in").unwrap();
+        std::fs::write(dir.join("outside"), b"out").unwrap();
+        symlink("../outside", dir.join("root/link")).unwrap();
+        let root = dir.join("root");
+        assert_eq!(read_beneath(&root, Path::new("inside")).unwrap(), b"in");
+        assert!(read_beneath(&root, Path::new("link")).is_err());
+        assert!(read_beneath(&root, Path::new("../outside")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn target(descriptor: &OwnedFd) -> PathBuf {

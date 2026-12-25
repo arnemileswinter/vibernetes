@@ -89,6 +89,15 @@ async fn run(
     pod: &Pod,
     container: serde_json::Value,
 ) -> Result<BTreeMap<String, String>, EnvError> {
+    run_with_volumes(client, pod, container, &PodVolumes::default()).await
+}
+
+async fn run_with_volumes(
+    client: &FakeClient,
+    pod: &Pod,
+    container: serde_json::Value,
+    volumes: &PodVolumes,
+) -> Result<BTreeMap<String, String>, EnvError> {
     let container: Container = serde_json::from_value(container).unwrap();
     let allocatable = Allocatable {
         cpu_millis: 2000,
@@ -102,6 +111,7 @@ async fn run(
         pod_ips: &["10.0.0.9".to_owned()],
         host_ips: &[],
         allocatable: &allocatable,
+        volumes,
     };
     resolve(&context, &container)
         .await
@@ -212,4 +222,76 @@ async fn missing_sources_fail_the_container() {
     .await
     .unwrap_err();
     assert_eq!(error.to_string(), "couldn't find key zz in Secret ns/sec");
+}
+
+#[tokio::test]
+async fn file_key_references_read_the_volume() {
+    use crate::volume::MountedVolume;
+    let dir = std::env::temp_dir().join(format!("v8s-node-envfile-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("vol/config")).unwrap();
+    std::fs::write(dir.join("vol/config/app.env"), "A='one'\nB='two'\n").unwrap();
+    std::fs::write(dir.join("vol/broken.env"), "A=one\n").unwrap();
+    std::fs::write(dir.join("outside.env"), "A='stolen'\n").unwrap();
+    std::os::unix::fs::symlink("../outside.env", dir.join("vol/link.env")).unwrap();
+    let mut volumes = PodVolumes::default();
+    volumes.by_name.insert(
+        "data".to_owned(),
+        MountedVolume {
+            path: dir.join("vol"),
+            read_only: false,
+            block: false,
+        },
+    );
+    let client = FakeClient::new();
+    let var = |name: &str, path: &str, key: &str, volume: &str, optional: bool| {
+        json!({"name": name, "valueFrom": {"fileKeyRef":
+            {"volumeName": volume, "path": path, "key": key, "optional": optional}}})
+    };
+    let run = |env: serde_json::Value| {
+        let (client, volumes) = (&client, &volumes);
+        async move {
+            let container = json!({"name": "c", "env": [env]});
+            run_with_volumes(client, &pod(Some(false)), container, volumes).await
+        }
+    };
+
+    let env = run(var("X", "config/app.env", "B", "data", false))
+        .await
+        .unwrap();
+    assert_eq!(env["X"], "two");
+    let env = run(var("X", "config/app.env", "C", "data", true))
+        .await
+        .unwrap();
+    assert!(!env.contains_key("X"));
+    let env = run(var("X", "absent.env", "A", "data", true))
+        .await
+        .unwrap();
+    assert!(!env.contains_key("X"));
+
+    let error = |env| async { run(env).await.unwrap_err().to_string() };
+    assert!(
+        error(var("X", "config/app.env", "C", "data", false))
+            .await
+            .starts_with("environment variable key \"C\" not found in file")
+    );
+    assert_eq!(
+        error(var("X", "absent.env", "A", "data", false)).await,
+        "couldn't parse env file"
+    );
+    assert_eq!(
+        error(var("X", "config/app.env", "A", "other", false)).await,
+        "cannot find the volume \"other\" referenced by FileKeyRef"
+    );
+    assert!(
+        error(var("X", "broken.env", "A", "data", false))
+            .await
+            .starts_with("couldn't parse env file")
+    );
+    // A link out of the volume is resolved inside it and finds nothing.
+    assert_eq!(
+        error(var("X", "link.env", "A", "data", false)).await,
+        "couldn't parse env file"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

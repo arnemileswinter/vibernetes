@@ -756,6 +756,7 @@ impl<R: Runtime> Syncer<R> {
                 pod_ips: &sandbox.pod_ips,
                 host_ips,
                 allocatable: &self.allocatable,
+                volumes,
             },
             container,
         )

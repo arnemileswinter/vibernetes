@@ -433,11 +433,7 @@ impl Rendering<'_> {
 
     /// An object that outlives its delete, for finalizers or a grace period, is the
     /// answer; `accepted` says the client asked in the one way that is told so by code.
-    fn deleted(
-        &self,
-        deleted: Deleted,
-        accepted: bool,
-    ) -> Result<Response<Body>, Status> {
+    fn deleted(&self, deleted: Deleted, accepted: bool) -> Result<Response<Body>, Status> {
         if deleted.pending && accepted {
             return self.object(StatusCode::ACCEPTED, deleted.object);
         }
@@ -622,11 +618,7 @@ impl Api {
     }
 
     /// Whether `user` may delete the object of the request without it being read.
-    fn allow_unread_delete(
-        &self,
-        info: &RequestInfo,
-        user: &UserInfo,
-    ) -> Result<(), Status> {
+    fn allow_unread_delete(&self, info: &RequestInfo, user: &UserInfo) -> Result<(), Status> {
         const VERB: &str = "unsafe-delete-ignore-read-errors";
         remarks::annotate("apiserver.k8s.io/unsafe-delete-ignore-read-error", "");
         let refused = |why: String| {

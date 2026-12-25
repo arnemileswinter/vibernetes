@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use tracing::warn;
 use v8s_apiserver::audit::{AuditConfig, AuditLog, Policy};
 
-use crate::{Error, exit};
 use crate::flags::{Flag, FlagError};
+use crate::{Error, exit};
 
 pub const USAGE: &str = "
   --audit-policy-file=<file>        audit.k8s.io/v1 Policy saying what the audit log

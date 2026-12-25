@@ -1,0 +1,195 @@
+//! Content negotiation: which representation the `Accept` header asks for.
+//!
+//! JSON is the one serialisation. Other serialisations plug in here: a media type added to
+//! [`SERIALIZATIONS`] is negotiated like JSON and reaches the encoder through
+//! [`Output::media_type`].
+
+use http::HeaderMap;
+use http::header::{ACCEPT, CONTENT_TYPE};
+use v8s_api::status::Status;
+
+pub(super) const JSON: &str = "application/json";
+/// The media types responses can be serialised as.
+pub(super) const SERIALIZATIONS: [&str; 1] = [JSON];
+
+const META_GROUP: &str = "meta.k8s.io";
+
+/// What the object in a response is turned into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Transform {
+    /// The object itself.
+    None,
+    Table,
+    PartialObjectMetadata,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Output {
+    pub transform: Transform,
+    /// The `meta.k8s.io` version a transformed response is written in.
+    pub meta_version: &'static str,
+    pub media_type: &'static str,
+}
+
+impl Output {
+    pub const JSON: Self = Self {
+        transform: Transform::None,
+        meta_version: "v1",
+        media_type: JSON,
+    };
+}
+
+struct Clause<'a> {
+    media_type: &'a str,
+    quality: f32,
+    convert: Option<&'a str>,
+    group: Option<&'a str>,
+    version: Option<&'a str>,
+}
+
+fn clauses(headers: &HeaderMap) -> Vec<Clause<'_>> {
+    let mut clauses: Vec<Clause<'_>> = headers
+        .get_all(ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter(|clause| !clause.trim().is_empty())
+        .map(|clause| {
+            let mut parts = clause.split(';').map(str::trim);
+            let mut parsed = Clause {
+                media_type: parts.next().unwrap_or_default(),
+                quality: 1.0,
+                convert: None,
+                group: None,
+                version: None,
+            };
+            for parameter in parts {
+                match parameter.split_once('=') {
+                    Some(("q", q)) => parsed.quality = q.parse().unwrap_or(1.0),
+                    Some(("as", value)) => parsed.convert = Some(value),
+                    Some(("g", value)) => parsed.group = Some(value),
+                    Some(("v", value)) => parsed.version = Some(value),
+                    _ => {}
+                }
+            }
+            parsed
+        })
+        .collect();
+    // Stable: clauses of equal quality keep the order the client gave them.
+    clauses.sort_by(|a, b| b.quality.total_cmp(&a.quality));
+    clauses
+}
+
+/// Picks the first acceptable clause. `transforms` says whether the endpoint can answer as
+/// a table or as bare metadata.
+pub(super) fn output(headers: &HeaderMap, transforms: bool) -> Result<Output, Status> {
+    let clauses = clauses(headers);
+    if clauses.is_empty() {
+        return Ok(Output::JSON);
+    }
+    for clause in clauses {
+        let media_type = match clause.media_type {
+            "*/*" | "application/*" => JSON,
+            other => match SERIALIZATIONS.iter().find(|s| **s == other) {
+                Some(media_type) => media_type,
+                None => continue,
+            },
+        };
+        let transform = match (clause.convert, clause.group, clause.version) {
+            (None, None, None) => Transform::None,
+            (Some(kind), Some(META_GROUP), Some("v1" | "v1beta1")) if transforms => match kind {
+                "Table" => Transform::Table,
+                "PartialObjectMetadata" | "PartialObjectMetadataList" => {
+                    Transform::PartialObjectMetadata
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let meta_version = match clause.version {
+            Some("v1beta1") => "v1beta1",
+            _ => "v1",
+        };
+        return Ok(Output {
+            transform,
+            meta_version,
+            media_type,
+        });
+    }
+    Err(Status::not_acceptable(&SERIALIZATIONS))
+}
+
+/// The media type of a request body; JSON when the client does not say.
+pub(super) fn content_type(headers: &HeaderMap) -> &str {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .filter(|media_type| !media_type.is_empty())
+        .unwrap_or(JSON)
+}
+
+#[cfg(test)]
+mod tests {
+    use http::HeaderValue;
+
+    use super::*;
+
+    fn negotiate(accept: &'static str, transforms: bool) -> Result<Output, Status> {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static(accept));
+        output(&headers, transforms)
+    }
+
+    #[test]
+    fn json_is_the_default_and_the_fallback() {
+        assert_eq!(output(&HeaderMap::new(), true).unwrap(), Output::JSON);
+        assert_eq!(negotiate("*/*", true).unwrap(), Output::JSON);
+        assert_eq!(
+            negotiate("application/json, */*", true).unwrap(),
+            Output::JSON
+        );
+        let mixed = "application/vnd.kubernetes.protobuf,application/json";
+        assert_eq!(negotiate(mixed, true).unwrap(), Output::JSON);
+    }
+
+    #[test]
+    fn tables_and_metadata_are_negotiated_per_clause() {
+        let kubectl = "application/json;as=Table;v=v1;g=meta.k8s.io,\
+                       application/json;as=Table;v=v1beta1;g=meta.k8s.io,application/json";
+        assert_eq!(
+            negotiate(kubectl, true).unwrap().transform,
+            Transform::Table
+        );
+        assert_eq!(negotiate(kubectl, false).unwrap(), Output::JSON);
+        let metadata = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1";
+        let chosen = negotiate(metadata, true).unwrap();
+        assert_eq!(chosen.transform, Transform::PartialObjectMetadata);
+        let preferred = "application/json;q=0.5,application/json;as=Table;v=v1;g=meta.k8s.io";
+        assert_eq!(
+            negotiate(preferred, true).unwrap().transform,
+            Transform::Table
+        );
+        let beta = "application/json;as=Table;v=v1beta1;g=meta.k8s.io";
+        assert_eq!(negotiate(beta, true).unwrap().meta_version, "v1beta1");
+    }
+
+    #[test]
+    fn nothing_acceptable_is_406() {
+        for (accept, transforms) in [
+            ("application/vnd.kubernetes.protobuf", true),
+            ("application/yaml", true),
+            ("application/json;as=Table;v=v1;g=meta.k8s.io", false),
+            ("application/json;as=Table;v=v9;g=meta.k8s.io", true),
+            ("application/json;as=Scale;v=v1;g=autoscaling", true),
+        ] {
+            let refused = negotiate(accept, transforms).unwrap_err();
+            assert_eq!(refused.code, 406, "{accept}");
+            assert_eq!(
+                refused.message,
+                "only the following media types are accepted: application/json"
+            );
+        }
+    }
+}

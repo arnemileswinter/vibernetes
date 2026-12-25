@@ -3,8 +3,13 @@
 pub mod audit;
 pub mod authn;
 pub mod authz;
+pub mod discovery;
+mod document;
+mod gzip;
+pub mod handlers;
 pub mod health;
 pub mod inprocess;
+pub mod openapi;
 pub mod pki;
 mod query;
 pub mod registry;

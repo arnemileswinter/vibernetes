@@ -1,0 +1,1015 @@
+#![allow(clippy::unwrap_used, reason = "test code")]
+
+//! The API over real TLS: a server on an ephemeral port, clients with certificates.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
+use common::{TempDir, client_config, connect, pki};
+use http::header::{ACCEPT, CONTENT_TYPE};
+use http::{HeaderMap, Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::client::conn::http1::SendRequest;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
+use v8s_apiserver::authn::{
+    BearerToken, Chain, OpenIdMetadata, TokenAuthenticator, TokenIssuer, TokenVerifier, X509,
+};
+use v8s_apiserver::discovery::Discovery;
+use v8s_apiserver::handlers::Api;
+use v8s_apiserver::health::HealthChecks;
+use v8s_apiserver::openapi::OpenApi;
+use v8s_apiserver::pki::{LeafSpec, Pki, Usage};
+use v8s_apiserver::registry::{Registry, Tokens};
+use v8s_apiserver::serve::{Limits, serve};
+use v8s_apiserver::tls::Tls;
+use v8s_crypto::alg::KeyType;
+use v8s_store::{Config, Memory, Store};
+
+const TABLE: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
+const CONFIGMAPS: &str = "/api/v1/namespaces/default/configmaps";
+
+struct Server {
+    address: SocketAddr,
+    pki: Pki,
+    store: Store,
+    _dir: TempDir,
+    _stop: oneshot::Sender<()>,
+}
+
+struct Client(SendRequest<Full<Bytes>>);
+
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl Reply {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+}
+
+async fn server_with(config: Config) -> Server {
+    let dir = TempDir::new();
+    let pki = pki(&dir);
+    let now = SystemTime::now();
+    let tls = Tls::new(
+        &pki.issue_serving(now).unwrap(),
+        pki.cluster_ca().trust(),
+        pki.front_proxy_ca().trust(),
+    )
+    .unwrap();
+    let store = Store::open(Box::new(Memory::new()), Registry::store_config(config)).unwrap();
+    let registry = Registry::new(store.clone());
+    registry.bootstrap().await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let issuer = "https://kubernetes.default.svc.cluster.local".to_owned();
+    let authenticators = || -> Vec<Box<dyn TokenAuthenticator>> {
+        let keys = pki.service_account_keys();
+        let audiences = vec![issuer.clone()];
+        vec![Box::new(TokenVerifier::new(
+            issuer.clone(),
+            keys,
+            audiences,
+            registry.clone(),
+        ))]
+    };
+    registry.set_tokens(Tokens {
+        authenticators: authenticators(),
+        audiences: vec![issuer.clone()],
+        issuer: TokenIssuer::new(issuer.clone(), pki.service_account_signing_key()),
+    });
+    let api = Arc::new(Api {
+        authenticator: Chain::new(vec![
+            Box::new(X509),
+            Box::new(BearerToken::new(authenticators())),
+        ]),
+        authorizer: Box::new(registry.authorizer()),
+        audit: None,
+        discovery: Discovery::builtin(&address.to_string()),
+        openapi: OpenApi::new(),
+        health: HealthChecks::default(),
+        openid: OpenIdMetadata::new(
+            &issuer,
+            &format!("https://{address}/openid/v1/jwks"),
+            &pki.service_account_keys(),
+        )
+        .unwrap(),
+        registry,
+    });
+    let (stop, stopped) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let stopped = async {
+            let _ = stopped.await;
+        };
+        serve(listener, Arc::new(tls), Limits::default(), api, stopped)
+            .await
+            .unwrap();
+    });
+    Server {
+        address,
+        pki,
+        store,
+        _dir: dir,
+        _stop: stop,
+    }
+}
+
+async fn server() -> Server {
+    server_with(Config::default()).await
+}
+
+impl Server {
+    /// A connection authenticated as `user` in `group`; anonymous without a user.
+    async fn client(&self, user: Option<(&str, &str)>) -> Client {
+        let identity = user.map(|(name, group)| {
+            let spec = LeafSpec {
+                common_name: name,
+                organization: Some(group),
+                usage: Usage::Client,
+                dns_names: &[],
+                ip_addresses: &[],
+            };
+            let authority = self.pki.cluster_ca();
+            let lifetime = Duration::from_secs(3600);
+            authority
+                .issue_with_key(&spec, KeyType::DEFAULT, lifetime, SystemTime::now())
+                .unwrap()
+        });
+        let config = client_config(&self.pki, identity.as_ref(), &["http/1.1"]);
+        let stream = connect(self.address, config).await.unwrap();
+        let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        Client(sender)
+    }
+
+    async fn admin(&self) -> Client {
+        self.client(Some(("admin", "system:masters"))).await
+    }
+}
+
+impl Client {
+    async fn send(
+        &mut self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: impl Into<Bytes>,
+    ) -> http::Response<Incoming> {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        self.0.ready().await.unwrap();
+        self.0
+            .send_request(request.body(Full::new(body.into())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn call(
+        &mut self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: impl Into<Bytes>,
+    ) -> Reply {
+        let response = self.send(method, path, headers, body).await;
+        let (parts, body) = response.into_parts();
+        Reply {
+            status: parts.status,
+            headers: parts.headers,
+            body: body.collect().await.unwrap().to_bytes(),
+        }
+    }
+
+    async fn get(&mut self, path: &str) -> Reply {
+        self.call(Method::GET, path, &[], "").await
+    }
+
+    async fn post(&mut self, path: &str, body: &Value) -> Reply {
+        self.call(Method::POST, path, &[], body.to_string()).await
+    }
+
+    async fn put(&mut self, path: &str, body: &Value) -> Reply {
+        self.call(Method::PUT, path, &[], body.to_string()).await
+    }
+
+    async fn delete(&mut self, path: &str) -> Reply {
+        self.call(Method::DELETE, path, &[], "").await
+    }
+
+    async fn create_configmap(&mut self, name: &str, labels: &Value) -> Value {
+        let body = json!({"metadata": {"name": name, "labels": labels}, "data": {"k": name}});
+        let reply = self.post(CONFIGMAPS, &body).await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{:?}", reply.body);
+        reply.json()
+    }
+}
+
+/// Reads watch events off a streaming response, one JSON document per line.
+struct Events {
+    body: Incoming,
+    buffer: Vec<u8>,
+}
+
+impl Events {
+    fn new(response: http::Response<Incoming>) -> Self {
+        assert_eq!(response.status(), StatusCode::OK);
+        Self {
+            body: response.into_body(),
+            buffer: Vec::new(),
+        }
+    }
+
+    async fn next(&mut self) -> Option<Value> {
+        loop {
+            if let Some(end) = self.buffer.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.buffer.drain(..=end).collect();
+                return Some(serde_json::from_slice(&line).unwrap());
+            }
+            let frame = timeout(Duration::from_secs(10), self.body.frame())
+                .await
+                .unwrap()?;
+            if let Ok(data) = frame.unwrap().into_data() {
+                self.buffer.extend_from_slice(&data);
+            }
+        }
+    }
+
+    async fn expect(&mut self, kind: &str, name: &str) -> Value {
+        let event = self.next().await.unwrap();
+        assert_eq!(event["type"], kind, "{event}");
+        assert_eq!(event["object"]["metadata"]["name"], name, "{event}");
+        event
+    }
+}
+
+#[tokio::test]
+async fn create_read_update_delete() {
+    let server = server().await;
+    let mut client = server.admin().await;
+
+    let created = client.create_configmap("a", &json!({"app": "x"})).await;
+    assert_eq!(created["kind"], "ConfigMap");
+    assert_eq!(created["apiVersion"], "v1");
+    assert_eq!(created["metadata"]["namespace"], "default");
+    let path = format!("{CONFIGMAPS}/a");
+
+    let read = client.get(&path).await;
+    assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(read.headers[CONTENT_TYPE], "application/json");
+    assert_eq!(read.json(), created);
+
+    let again = client
+        .post(CONFIGMAPS, &json!({"metadata": {"name": "a"}}))
+        .await;
+    assert_eq!(again.status, StatusCode::CONFLICT);
+    assert_eq!(again.json()["reason"], "AlreadyExists");
+
+    let mut changed = created.clone();
+    changed["data"]["k"] = "b".into();
+    let updated = client.put(&path, &changed).await;
+    assert_eq!(updated.status, StatusCode::OK);
+    assert_ne!(
+        updated.json()["metadata"]["resourceVersion"],
+        created["metadata"]["resourceVersion"]
+    );
+    let stale = client.put(&path, &changed).await;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert_eq!(stale.json()["reason"], "Conflict");
+
+    let merge = [("content-type", "application/merge-patch+json")];
+    let patched = client
+        .call(
+            Method::PATCH,
+            &path,
+            &merge,
+            r#"{"data":{"k":null,"n":"1"}}"#,
+        )
+        .await;
+    assert_eq!(patched.status, StatusCode::OK);
+    assert_eq!(patched.json()["data"], json!({"n": "1"}));
+    let unknown = [("content-type", "text/plain")];
+    let refused = client.call(Method::PATCH, &path, &unknown, "{}").await;
+    assert_eq!(refused.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let invalid = client
+        .post(CONFIGMAPS, &json!({"metadata": {"name": "Not_Valid"}}))
+        .await;
+    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        invalid.json()["details"]["causes"][0]["field"],
+        "metadata.name"
+    );
+    let garbage = client.call(Method::POST, CONFIGMAPS, &[], "{").await;
+    assert_eq!(garbage.status, StatusCode::BAD_REQUEST);
+
+    let deleted = client.delete(&path).await;
+    assert_eq!(deleted.status, StatusCode::OK);
+    assert_eq!(deleted.json()["status"], "Success");
+    assert_eq!(deleted.json()["details"]["kind"], "configmaps");
+    let gone = client.get(&path).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(gone.json()["message"], "configmaps \"a\" not found");
+
+    let nowhere = client
+        .get("/apis/apps/v1/namespaces/default/nothings")
+        .await;
+    assert_eq!(nowhere.status, StatusCode::NOT_FOUND);
+    let no_namespace = client
+        .post(
+            "/api/v1/namespaces/missing/configmaps",
+            &json!({"metadata": {"name": "a"}}),
+        )
+        .await;
+    assert_eq!(no_namespace.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        no_namespace.json()["message"],
+        "namespaces \"missing\" not found"
+    );
+}
+
+#[tokio::test]
+async fn field_validation_and_dry_run() {
+    let server = server().await;
+    let mut client = server.admin().await;
+    let body = json!({"metadata": {"name": "a"}, "bogus": 1});
+
+    let warned = client.post(CONFIGMAPS, &body).await;
+    assert_eq!(warned.status, StatusCode::CREATED);
+    let warning = warned.headers["warning"].to_str().unwrap();
+    assert_eq!(warning, r#"299 - "unknown field \"bogus\"""#);
+    assert!(warned.json().get("bogus").is_none());
+
+    let strict = client
+        .post(&format!("{CONFIGMAPS}?fieldValidation=Strict"), &body)
+        .await;
+    assert_eq!(strict.status, StatusCode::BAD_REQUEST);
+    assert!(
+        strict.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("strict decoding error")
+    );
+
+    let body = json!({"metadata": {"name": "dry"}});
+    let dry = client
+        .post(&format!("{CONFIGMAPS}?dryRun=All"), &body)
+        .await;
+    assert_eq!(dry.status, StatusCode::CREATED);
+    assert!(dry.json()["metadata"]["uid"].is_string());
+    assert_eq!(
+        client.get(&format!("{CONFIGMAPS}/dry")).await.status,
+        StatusCode::NOT_FOUND
+    );
+    let bad = client
+        .post(&format!("{CONFIGMAPS}?dryRun=Some"), &body)
+        .await;
+    assert_eq!(bad.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let dry_delete = client.delete(&format!("{CONFIGMAPS}/a?dryRun=All")).await;
+    assert_eq!(dry_delete.status, StatusCode::OK);
+    assert_eq!(
+        client.get(&format!("{CONFIGMAPS}/a")).await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn lists_select_and_page() {
+    let server = server_with(Config {
+        snapshot_ttl: Duration::from_millis(50),
+        ..Config::default()
+    })
+    .await;
+    let mut client = server.admin().await;
+    for index in 0..5 {
+        let tier = if index % 2 == 0 { "even" } else { "odd" };
+        client
+            .create_configmap(&format!("cm-{index}"), &json!({"tier": tier, "own": "yes"}))
+            .await;
+    }
+    let names = |list: &Value| -> Vec<String> {
+        let items = list["items"].as_array().unwrap();
+        items
+            .iter()
+            .map(|i| i["metadata"]["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let all = client
+        .get(&format!("{CONFIGMAPS}?labelSelector=own"))
+        .await
+        .json();
+    assert_eq!(all["kind"], "ConfigMapList");
+    assert_eq!(all["apiVersion"], "v1");
+    assert_eq!(names(&all).len(), 5);
+    assert!(
+        all["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .is_ok()
+    );
+
+    let even = client
+        .get(&format!("{CONFIGMAPS}?labelSelector=tier%3Deven"))
+        .await
+        .json();
+    assert_eq!(names(&even), ["cm-0", "cm-2", "cm-4"]);
+    let one = client
+        .get(&format!("{CONFIGMAPS}?fieldSelector=metadata.name%3Dcm-3"))
+        .await
+        .json();
+    assert_eq!(names(&one), ["cm-3"]);
+    let bad = client
+        .get(&format!("{CONFIGMAPS}?fieldSelector=data.k%3Dx"))
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let across = client
+        .get("/api/v1/configmaps?labelSelector=own")
+        .await
+        .json();
+    assert_eq!(names(&across).len(), 5);
+
+    let first = client
+        .get(&format!("{CONFIGMAPS}?labelSelector=own&limit=2"))
+        .await
+        .json();
+    assert_eq!(names(&first), ["cm-0", "cm-1"]);
+    assert_eq!(first["metadata"]["remainingItemCount"], Value::Null);
+    let unselected = client.get(&format!("{CONFIGMAPS}?limit=2")).await.json();
+    assert!(
+        unselected["metadata"]["remainingItemCount"]
+            .as_u64()
+            .unwrap()
+            >= 3
+    );
+    let token = first["metadata"]["continue"].as_str().unwrap();
+    client
+        .create_configmap("cm-1a", &json!({"own": "yes"}))
+        .await;
+    let second = client
+        .get(&format!(
+            "{CONFIGMAPS}?labelSelector=own&limit=2&continue={token}"
+        ))
+        .await
+        .json();
+    assert_eq!(names(&second), ["cm-2", "cm-3"]);
+    assert_eq!(
+        second["metadata"]["resourceVersion"],
+        first["metadata"]["resourceVersion"]
+    );
+
+    // The snapshot behind the token expires; the answer carries a token that still works.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    for index in 0..3 {
+        client
+            .create_configmap(&format!("later-{index}"), &json!({}))
+            .await;
+    }
+    let token = second["metadata"]["continue"].as_str().unwrap();
+    let expired = client
+        .get(&format!(
+            "{CONFIGMAPS}?labelSelector=own&limit=2&continue={token}"
+        ))
+        .await;
+    if expired.status == StatusCode::GONE {
+        let status = expired.json();
+        assert_eq!(status["reason"], "Expired");
+        let fresh = status["metadata"]["continue"].as_str().unwrap();
+        let resumed = client
+            .get(&format!(
+                "{CONFIGMAPS}?labelSelector=own&limit=2&continue={fresh}"
+            ))
+            .await;
+        assert_eq!(resumed.status, StatusCode::OK);
+        assert_eq!(names(&resumed.json()), ["cm-4"]);
+    } else {
+        assert_eq!(names(&expired.json()), ["cm-4"]);
+    }
+}
+
+#[tokio::test]
+async fn watch_delivers_changes_in_order() {
+    let server = server().await;
+    let mut client = server.admin().await;
+    let mut watcher = server.admin().await;
+    client.create_configmap("before", &json!({"w": "1"})).await;
+    let list = client
+        .get(&format!("{CONFIGMAPS}?labelSelector=w"))
+        .await
+        .json();
+    let revision = list["metadata"]["resourceVersion"].as_str().unwrap();
+
+    let path = format!("{CONFIGMAPS}?watch=1&labelSelector=w&resourceVersion={revision}");
+    let response = watcher.send(Method::GET, &path, &[], "").await;
+    assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+    let mut events = Events::new(response);
+
+    let created = client.create_configmap("a", &json!({"w": "1"})).await;
+    client.create_configmap("unrelated", &json!({})).await;
+    let mut changed = created.clone();
+    changed["data"]["k"] = "2".into();
+    client.put(&format!("{CONFIGMAPS}/a"), &changed).await;
+    changed = client.get(&format!("{CONFIGMAPS}/a")).await.json();
+    changed["metadata"]["labels"] = json!({});
+    client.put(&format!("{CONFIGMAPS}/a"), &changed).await;
+    client.delete(&format!("{CONFIGMAPS}/before")).await;
+
+    let added = events.expect("ADDED", "a").await;
+    assert_eq!(added["object"], created);
+    let modified = events.expect("MODIFIED", "a").await;
+    assert_eq!(modified["object"]["data"]["k"], "2");
+    // Leaving the selection reads as a deletion.
+    events.expect("DELETED", "a").await;
+    events.expect("DELETED", "before").await;
+
+    // Without a resource version the watch starts with what exists.
+    let mut second = server.admin().await;
+    let mut initial = Events::new(
+        second
+            .send(
+                Method::GET,
+                "/api/v1/watch/namespaces/default/configmaps/a",
+                &[],
+                "",
+            )
+            .await,
+    );
+    initial.expect("ADDED", "a").await;
+
+    let mut tables = server.admin().await;
+    let path = format!("{CONFIGMAPS}?watch=true&fieldSelector=metadata.name%3Dt");
+    let mut rows = Events::new(
+        tables
+            .send(Method::GET, &path, &[("accept", TABLE)], "")
+            .await,
+    );
+    client.create_configmap("t", &json!({})).await;
+    let row = rows.next().await.unwrap();
+    assert_eq!(row["type"], "ADDED");
+    assert_eq!(row["object"]["kind"], "Table");
+    assert_eq!(row["object"]["rows"][0]["cells"][0], "t");
+
+    let mut timed = server.admin().await;
+    let path = format!("{CONFIGMAPS}?watch=true&timeoutSeconds=1&resourceVersion={revision}0000");
+    let too_new = timed.call(Method::GET, &path, &[], "").await;
+    assert_ne!(too_new.status, StatusCode::OK);
+    let path = format!("{CONFIGMAPS}?watch=true&timeoutSeconds=1");
+    let ended = timed.call(Method::GET, &path, &[], "");
+    assert_eq!(
+        timeout(Duration::from_secs(5), ended).await.unwrap().status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn finalizers_gate_deletion() {
+    let server = server().await;
+    let mut client = server.admin().await;
+    let body = json!({"metadata": {"name": "held", "finalizers": ["example.com/hold"]}});
+    assert_eq!(
+        client.post(CONFIGMAPS, &body).await.status,
+        StatusCode::CREATED
+    );
+    let path = format!("{CONFIGMAPS}/held");
+
+    let pending = client.delete(&path).await;
+    assert_eq!(pending.status, StatusCode::ACCEPTED);
+    let mut object = pending.json();
+    assert_eq!(object["kind"], "ConfigMap");
+    assert!(object["metadata"]["deletionTimestamp"].is_string());
+    assert_eq!(client.get(&path).await.status, StatusCode::OK);
+
+    object["metadata"]["finalizers"] = json!([]);
+    assert_eq!(client.put(&path, &object).await.status, StatusCode::OK);
+    assert_eq!(client.get(&path).await.status, StatusCode::NOT_FOUND);
+
+    let created = client.create_configmap("guarded", &json!({})).await;
+    let options =
+        json!({"kind": "DeleteOptions", "apiVersion": "v1", "preconditions": {"uid": "other"}});
+    let path = format!("{CONFIGMAPS}/guarded");
+    let refused = client
+        .call(Method::DELETE, &path, &[], options.to_string())
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT);
+    let options = json!({"preconditions": {"uid": created["metadata"]["uid"]}});
+    let deleted = client
+        .call(Method::DELETE, &path, &[], options.to_string())
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK);
+
+    for name in ["c1", "c2"] {
+        client
+            .create_configmap(name, &json!({"sweep": "yes"}))
+            .await;
+    }
+    let swept = client
+        .delete(&format!("{CONFIGMAPS}?labelSelector=sweep"))
+        .await;
+    assert_eq!(swept.status, StatusCode::OK);
+    assert_eq!(swept.json()["items"].as_array().unwrap().len(), 2);
+    let left = client
+        .get(&format!("{CONFIGMAPS}?labelSelector=sweep"))
+        .await
+        .json();
+    assert_eq!(left["items"], json!([]));
+}
+
+#[tokio::test]
+async fn rbac_allows_and_denies() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    let mut jane = server.client(Some(("jane", "devs"))).await;
+    let mut anonymous = server.client(None).await;
+
+    let denied = jane.get(CONFIGMAPS).await;
+    assert_eq!(denied.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        denied.json()["message"],
+        "configmaps is forbidden: User \"jane\" cannot list resource \"configmaps\" in API \
+         group \"\" in the namespace \"default\""
+    );
+    assert_eq!(denied.json()["details"]["kind"], "configmaps");
+    assert_eq!(
+        anonymous.get(CONFIGMAPS).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(anonymous.get("/healthz").await.body, "ok");
+    assert_eq!(
+        anonymous.get("/version").await.json()["gitVersion"],
+        "v1.38.0"
+    );
+    assert_eq!(jane.get("/api").await.status, StatusCode::OK);
+
+    let rbac = "/apis/rbac.authorization.k8s.io/v1/namespaces/default";
+    let role = json!({
+        "metadata": {"name": "reader"},
+        "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "list"]}],
+    });
+    assert_eq!(
+        admin.post(&format!("{rbac}/roles"), &role).await.status,
+        StatusCode::CREATED
+    );
+    let binding = json!({
+        "metadata": {"name": "jane-reads"},
+        "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "reader"},
+        "subjects": [{"kind": "User", "name": "jane"}],
+    });
+    let bound = admin.post(&format!("{rbac}/rolebindings"), &binding).await;
+    assert_eq!(bound.status, StatusCode::CREATED, "{:?}", bound.body);
+    assert_eq!(
+        bound.json()["subjects"][0]["apiGroup"],
+        "rbac.authorization.k8s.io"
+    );
+
+    assert_eq!(jane.get(CONFIGMAPS).await.status, StatusCode::OK);
+    let write = jane
+        .post(CONFIGMAPS, &json!({"metadata": {"name": "x"}}))
+        .await;
+    assert_eq!(write.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        jane.get("/api/v1/namespaces/kube-system/configmaps")
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+
+    // Jane may not hand out what she does not hold, nor become someone else.
+    let escalation = json!({
+        "metadata": {"name": "more"},
+        "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}],
+    });
+    let writer = json!({
+        "metadata": {"name": "rbac-writer"},
+        "rules": [{"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["roles"], "verbs": ["create"]}],
+    });
+    admin.post(&format!("{rbac}/roles"), &writer).await;
+    let mut binding = binding.clone();
+    binding["metadata"]["name"] = "jane-writes-roles".into();
+    binding["roleRef"]["name"] = "rbac-writer".into();
+    admin.post(&format!("{rbac}/rolebindings"), &binding).await;
+    let refused = jane.post(&format!("{rbac}/roles"), &escalation).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert!(
+        refused.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("attempting to grant RBAC permissions not currently held")
+    );
+    let held = json!({
+        "metadata": {"name": "same"},
+        "rules": [{"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"]}],
+    });
+    assert_eq!(
+        jane.post(&format!("{rbac}/roles"), &held).await.status,
+        StatusCode::CREATED
+    );
+
+    let impersonating = [
+        ("impersonate-user", "admin"),
+        ("impersonate-group", "system:masters"),
+    ];
+    let refused = jane
+        .call(Method::GET, "/api/v1/secrets", &impersonating, "")
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    let as_jane = admin
+        .call(
+            Method::GET,
+            "/api/v1/secrets",
+            &[("impersonate-user", "jane")],
+            "",
+        )
+        .await;
+    assert_eq!(as_jane.status, StatusCode::FORBIDDEN);
+    assert!(
+        as_jane.json()["message"]
+            .as_str()
+            .unwrap()
+            .contains("User \"jane\" cannot list")
+    );
+
+    let review = json!({"spec": {"resourceAttributes": {"namespace": "default", "verb": "list", "resource": "configmaps"}}});
+    let reviews = "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews";
+    let answer = jane.post(reviews, &review).await;
+    assert_eq!(answer.status, StatusCode::CREATED);
+    assert_eq!(answer.json()["status"]["allowed"], true);
+    let review = json!({"spec": {"resourceAttributes": {"namespace": "default", "verb": "delete", "resource": "configmaps"}}});
+    assert_eq!(
+        jane.post(reviews, &review).await.json()["status"]["allowed"],
+        false
+    );
+    let whoami = jane
+        .post(
+            "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+            &json!({}),
+        )
+        .await;
+    assert_eq!(whoami.json()["status"]["userInfo"]["username"], "jane");
+    assert_eq!(
+        whoami.json()["status"]["userInfo"]["groups"],
+        json!(["devs", "system:authenticated"])
+    );
+    let rules = jane
+        .post(
+            "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews",
+            &json!({"spec": {"namespace": "default"}}),
+        )
+        .await
+        .json();
+    let resources = rules["status"]["resourceRules"].as_array().unwrap();
+    assert!(
+        resources
+            .iter()
+            .any(|rule| rule["resources"] == json!(["configmaps"]))
+    );
+}
+
+#[tokio::test]
+async fn tables_metadata_and_negotiation() {
+    let server = server().await;
+    let mut client = server.admin().await;
+    client.create_configmap("a", &json!({})).await;
+
+    let table = client
+        .call(Method::GET, CONFIGMAPS, &[("accept", TABLE)], "")
+        .await
+        .json();
+    assert_eq!(table["kind"], "Table");
+    assert_eq!(table["apiVersion"], "meta.k8s.io/v1");
+    let columns: Vec<&str> = table["columnDefinitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(columns, ["Name", "Data", "Age"]);
+    let row = table["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["cells"][0] == "a")
+        .unwrap();
+    assert_eq!(row["cells"][1], 1);
+    assert_eq!(row["object"]["kind"], "PartialObjectMetadata");
+    assert!(table["metadata"]["resourceVersion"].is_string());
+
+    let one = client
+        .call(
+            Method::GET,
+            &format!("{CONFIGMAPS}/a"),
+            &[("accept", TABLE)],
+            "",
+        )
+        .await;
+    assert_eq!(one.json()["rows"].as_array().unwrap().len(), 1);
+    let namespaces = client
+        .call(Method::GET, "/api/v1/namespaces", &[("accept", TABLE)], "")
+        .await;
+    let columns = &namespaces.json()["columnDefinitions"];
+    assert_eq!(columns[1]["name"], "Status");
+
+    let partial = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1";
+    let metadata = client
+        .call(Method::GET, CONFIGMAPS, &[("accept", partial)], "")
+        .await
+        .json();
+    assert_eq!(metadata["kind"], "PartialObjectMetadataList");
+    assert!(metadata["items"][0].get("data").is_none());
+    assert_eq!(metadata["items"][0]["kind"], "PartialObjectMetadata");
+
+    let protobuf = [("accept", "application/vnd.kubernetes.protobuf")];
+    let refused = client.call(Method::GET, CONFIGMAPS, &protobuf, "").await;
+    assert_eq!(refused.status, StatusCode::NOT_ACCEPTABLE);
+    assert_eq!(refused.json()["reason"], "NotAcceptable");
+    let body = [("content-type", "application/vnd.kubernetes.protobuf")];
+    let unreadable = client.call(Method::POST, CONFIGMAPS, &body, "k8s\0").await;
+    assert_eq!(unreadable.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let either = [(
+        "accept",
+        "application/vnd.kubernetes.protobuf,application/json",
+    )];
+    assert_eq!(
+        client
+            .call(Method::GET, CONFIGMAPS, &either, "")
+            .await
+            .status,
+        StatusCode::OK
+    );
+
+    let pretty = client.get(&format!("{CONFIGMAPS}/a?pretty=true")).await;
+    assert!(pretty.body.starts_with(b"{\n  \""));
+    let large = vec![b' '; 4 * 1024 * 1024];
+    let too_large = client.call(Method::POST, CONFIGMAPS, &[], large).await;
+    assert_eq!(too_large.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn discovery_and_documents() {
+    let server = server().await;
+    let mut client = server.admin().await;
+
+    let versions = client.get("/api").await.json();
+    assert_eq!(versions["versions"], json!(["v1"]));
+    let address = &versions["serverAddressByClientCIDRs"][0]["serverAddress"];
+    assert_eq!(address, &json!(server.address.to_string()));
+    let groups = client.get("/apis").await.json();
+    assert_eq!(groups["kind"], "APIGroupList");
+    let core = client.get("/api/v1").await.json();
+    let resources = core["resources"].as_array().unwrap();
+    let configmaps = resources
+        .iter()
+        .find(|r| r["name"] == "configmaps")
+        .unwrap();
+    assert_eq!(configmaps["shortNames"], json!(["cm"]));
+    assert_eq!(configmaps["namespaced"], true);
+    assert!(resources.iter().any(|r| r["name"] == "namespaces/finalize"));
+
+    let aggregated =
+        "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json";
+    let reply = client
+        .call(Method::GET, "/apis", &[("accept", aggregated)], "")
+        .await;
+    assert_eq!(
+        reply.headers[CONTENT_TYPE],
+        "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList"
+    );
+    assert_eq!(reply.json()["kind"], "APIGroupDiscoveryList");
+    let etag = reply.headers["etag"].to_str().unwrap().to_owned();
+    let unchanged = client
+        .call(
+            Method::GET,
+            "/apis",
+            &[("accept", aggregated), ("if-none-match", &etag)],
+            "",
+        )
+        .await;
+    assert_eq!(unchanged.status, StatusCode::NOT_MODIFIED);
+
+    let index = client.get("/openapi/v3").await.json();
+    let url = index["paths"]["api/v1"]["serverRelativeURL"]
+        .as_str()
+        .unwrap();
+    let document = client.get(url).await;
+    assert_eq!(document.status, StatusCode::OK);
+    assert!(document.json()["components"]["schemas"]["io.k8s.api.core.v1.ConfigMap"].is_object());
+    let zipped = client
+        .call(
+            Method::GET,
+            "/openapi/v2",
+            &[("accept-encoding", "gzip")],
+            "",
+        )
+        .await;
+    assert_eq!(zipped.headers["content-encoding"], "gzip");
+    assert!(zipped.body.len() < 2 * 1024 * 1024);
+
+    assert_eq!(client.get("/readyz").await.status, StatusCode::OK);
+    assert_eq!(client.get("/nope").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        client
+            .call(Method::GET, CONFIGMAPS, &[(ACCEPT.as_str(), "*/*")], "")
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert!(server.store.revision() > 0);
+}
+
+#[tokio::test]
+async fn service_account_tokens_are_issued_and_accepted() {
+    let server = server().await;
+    let mut admin = server.admin().await;
+    let accounts = "/api/v1/namespaces/default/serviceaccounts";
+    let account = admin
+        .post(accounts, &json!({"metadata": {"name": "robot"}}))
+        .await;
+    assert_eq!(account.status, StatusCode::CREATED);
+
+    let request = json!({"spec": {"expirationSeconds": 600}});
+    let issued = admin
+        .post(&format!("{accounts}/robot/token"), &request)
+        .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{:?}", issued.body);
+    let issued = issued.json();
+    assert_eq!(issued["kind"], "TokenRequest");
+    assert_eq!(
+        issued["spec"]["audiences"],
+        json!(["https://kubernetes.default.svc.cluster.local"])
+    );
+    let token = issued["status"]["token"].as_str().unwrap();
+    let too_short = json!({"spec": {"expirationSeconds": 5}});
+    let refused = admin
+        .post(&format!("{accounts}/robot/token"), &too_short)
+        .await;
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let nobody = admin
+        .post(&format!("{accounts}/nobody/token"), &request)
+        .await;
+    assert_eq!(nobody.status, StatusCode::NOT_FOUND);
+
+    let mut robot = server.client(None).await;
+    let bearer = format!("Bearer {token}");
+    let whoami = robot
+        .call(
+            Method::POST,
+            "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+            &[("authorization", &bearer)],
+            "{}",
+        )
+        .await;
+    assert_eq!(whoami.status, StatusCode::CREATED, "{:?}", whoami.body);
+    let user = &whoami.json()["status"]["userInfo"];
+    assert_eq!(user["username"], "system:serviceaccount:default:robot");
+    assert_eq!(user["uid"], account.json()["metadata"]["uid"]);
+    let forged = robot
+        .call(
+            Method::GET,
+            "/api",
+            &[("authorization", "Bearer nonsense")],
+            "",
+        )
+        .await;
+    assert_eq!(forged.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(forged.json()["reason"], "Unauthorized");
+
+    let review = json!({"spec": {"token": token}});
+    let reviewed = admin
+        .post("/apis/authentication.k8s.io/v1/tokenreviews", &review)
+        .await
+        .json();
+    assert_eq!(reviewed["status"]["authenticated"], true);
+    assert_eq!(
+        reviewed["status"]["user"]["username"],
+        "system:serviceaccount:default:robot"
+    );
+
+    // The token dies with its account.
+    assert_eq!(
+        admin.delete(&format!("{accounts}/robot")).await.status,
+        StatusCode::OK
+    );
+    let stale = robot
+        .call(Method::GET, "/api", &[("authorization", &bearer)], "")
+        .await;
+    assert_eq!(stale.status, StatusCode::UNAUTHORIZED);
+}

@@ -14,7 +14,7 @@ use v8s_api::client::{
 use v8s_api::ident::{ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 
-use crate::registry::{self, FieldValidation, Registry, UserInfo};
+use crate::registry::{self, FieldValidation, Registry, UserInfo, system_user};
 
 /// Events a consumer may leave unread before the forwarding task waits for it.
 const WATCH_BUFFER: usize = 16;
@@ -30,7 +30,7 @@ impl InProcess {
     pub fn new(registry: Registry, name: &str) -> Self {
         Self {
             registry,
-            user: UserInfo::system(name),
+            user: system_user(name),
         }
     }
 }
@@ -155,11 +155,16 @@ impl Client for InProcess {
 
     fn create_subresource<'a>(
         &'a self,
-        _target: &'a ResourceRef,
-        _body: Bytes,
-        _options: &'a WriteOptions,
+        target: &'a ResourceRef,
+        body: Bytes,
+        options: &'a WriteOptions,
     ) -> BoxFuture<'a, Result<Bytes>> {
-        Box::pin(async { Err(registry::not_served()) })
+        Box::pin(async move {
+            let options = write_options(options);
+            self.registry
+                .create_subresource(&self.user, target, &body, &options)
+                .await
+        })
     }
 
     fn update<'a>(

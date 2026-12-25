@@ -1,0 +1,574 @@
+//! The HTTP face of the API: every request is authenticated, authorized, mapped to a
+//! registry call or a precomputed document, and audited.
+
+mod body;
+mod impersonate;
+mod negotiate;
+mod options;
+mod table;
+mod watch;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use http::header::{CONTENT_TYPE, HeaderName, RETRY_AFTER, USER_AGENT, X_CONTENT_TYPE_OPTIONS};
+use http::request::Parts;
+use http::{HeaderValue, Method, Request, Response, StatusCode};
+use hyper::body::Incoming;
+use serde_json::{Value, json};
+use v8s_api::client::{Patch, PatchType};
+use v8s_api::ident::{GroupResource, GroupVersionResource, ResourceRef, ResourceScope};
+use v8s_api::meta::ObjectMeta;
+use v8s_api::status::Status;
+
+use self::negotiate::{JSON, Output, Transform};
+use self::options::Query;
+use self::table::{IncludeObject, ListMeta};
+use crate::audit::{self, AuditLog, Stage};
+use crate::authn::{
+    Chain, Credentials, JWKS_CONTENT_TYPE, JWKS_PATH, OPENID_CONFIGURATION_PATH, OpenIdMetadata,
+    UserInfo,
+};
+use crate::authz::{Attributes, Authorizer, forbidden_message};
+use crate::discovery::Discovery;
+use crate::health::HealthChecks;
+use crate::openapi::OpenApi;
+use crate::registry::{
+    Deleted, List, Registry, ResourceInfo, Written, inconsistent_continue, not_served,
+};
+use crate::request_info::RequestInfo;
+use crate::serve::{Body, BodyError, ConnectionInfo, Handler, MAX_REQUEST_BODY, full, read_body};
+use crate::version;
+
+const TEXT: &str = "text/plain; charset=utf-8";
+const PATCH_TYPES: [&str; 4] = [
+    "application/json-patch+json",
+    "application/merge-patch+json",
+    "application/strategic-merge-patch+json",
+    "application/apply-patch+yaml",
+];
+/// A watch without `timeoutSeconds` ends after this long, plus up to as much again so
+/// that the watches of one client do not all end together.
+const WATCH_TIMEOUT: Duration = Duration::from_secs(1800);
+static WARNING: HeaderName = HeaderName::from_static("warning");
+
+pub struct Api {
+    pub registry: Registry,
+    pub authenticator: Chain,
+    pub authorizer: Box<dyn Authorizer>,
+    pub audit: Option<AuditLog>,
+    pub discovery: Discovery,
+    pub openapi: OpenApi,
+    pub health: HealthChecks,
+    /// The issuer documents of service account tokens.
+    pub openid: OpenIdMetadata,
+}
+
+fn response(code: StatusCode, content_type: &'static str, body: Body) -> Response<Body> {
+    let mut response = Response::new(body);
+    *response.status_mut() = code;
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
+
+fn value_response(code: StatusCode, value: &Value, pretty: bool) -> Response<Body> {
+    let bytes = if pretty {
+        serde_json::to_vec_pretty(value)
+    } else {
+        serde_json::to_vec(value)
+    };
+    response(code, JSON, full(bytes.unwrap_or_default()))
+}
+
+fn status_value(status: &Status) -> Value {
+    serde_json::to_value(status).unwrap_or_default()
+}
+
+fn error_value(status: &Status, value: &Value) -> Response<Body> {
+    let code = StatusCode::from_u16(status.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = value_response(code, value, false);
+    if let Some(seconds) = status.retry_after_seconds().filter(|s| *s > 0) {
+        response.headers_mut().insert(RETRY_AFTER, seconds.into());
+    }
+    response
+}
+
+fn error(status: &Status) -> Response<Body> {
+    error_value(status, &status_value(status))
+}
+
+/// A `Warning` header value for an agent-less warning, code 299.
+fn warning(text: &str) -> Option<HeaderValue> {
+    let mut quoted = String::with_capacity(text.len() + 10);
+    quoted.push_str("299 - \"");
+    for c in text.chars() {
+        if matches!(c, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    HeaderValue::from_str(&quoted).ok()
+}
+
+fn resource_version(bytes: &[u8]) -> String {
+    ObjectMeta::from_json(bytes)
+        .map(|meta| meta.resource_version.into())
+        .unwrap_or_default()
+}
+
+/// What a request wants back and how.
+struct Rendering<'a> {
+    resource: &'a ResourceInfo,
+    output: Output,
+    include: IncludeObject,
+    pretty: bool,
+}
+
+impl Rendering<'_> {
+    fn object(&self, code: StatusCode, bytes: Bytes) -> Result<Response<Body>, Status> {
+        let version = self.output.meta_version;
+        let value = match self.output.transform {
+            Transform::None if !self.pretty => return Ok(response(code, JSON, full(bytes))),
+            Transform::None => serde_json::from_slice(&bytes).map_err(Status::internal_error)?,
+            Transform::PartialObjectMetadata => table::metadata(&bytes, version)?,
+            Transform::Table => table::table(
+                self.resource,
+                std::slice::from_ref(&bytes),
+                &json!({"resourceVersion": resource_version(&bytes)}),
+                self.include,
+                version,
+                crate::registry::now(),
+            )?,
+        };
+        Ok(value_response(code, &value, self.pretty))
+    }
+
+    fn list(&self, items: Vec<Bytes>, meta: &ListMeta) -> Result<Response<Body>, Status> {
+        let version = self.output.meta_version;
+        let kind = format!("{}List", self.resource.gvk.kind);
+        let api_version = self.resource.gvk.api_version();
+        let value = match self.output.transform {
+            Transform::None if !self.pretty => {
+                // The stored bytes go out as they are, between the pieces of the list.
+                let head = json!({
+                    "kind": kind,
+                    "apiVersion": api_version,
+                    "metadata": meta.to_value(),
+                });
+                let mut head = serde_json::to_vec(&head).map_err(Status::internal_error)?;
+                head.pop();
+                head.extend_from_slice(b",\"items\":[");
+                let mut parts = Vec::with_capacity(items.len() * 2 + 2);
+                parts.push(Bytes::from(head));
+                for (index, item) in items.into_iter().enumerate() {
+                    if index > 0 {
+                        parts.push(Bytes::from_static(b","));
+                    }
+                    parts.push(item);
+                }
+                parts.push(Bytes::from_static(b"]}\n"));
+                return Ok(response(StatusCode::OK, JSON, body::parts(parts)));
+            }
+            Transform::None => {
+                let items = items
+                    .iter()
+                    .map(|bytes| serde_json::from_slice(bytes))
+                    .collect::<Result<Vec<Value>, _>>()
+                    .map_err(Status::internal_error)?;
+                json!({
+                    "kind": kind,
+                    "apiVersion": api_version,
+                    "metadata": meta.to_value(),
+                    "items": items,
+                })
+            }
+            Transform::PartialObjectMetadata => table::metadata_list(&items, meta, version)?,
+            Transform::Table => table::table(
+                self.resource,
+                &items,
+                &meta.to_value(),
+                self.include,
+                version,
+                crate::registry::now(),
+            )?,
+        };
+        Ok(value_response(StatusCode::OK, &value, self.pretty))
+    }
+
+    fn written(&self, written: Written) -> Result<Response<Body>, Status> {
+        let code = if written.created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        };
+        let mut response = self.object(code, written.object)?;
+        for text in &written.warnings {
+            if let Some(value) = warning(text) {
+                response.headers_mut().append(&WARNING, value);
+            }
+        }
+        Ok(response)
+    }
+
+    fn deleted(&self, deleted: Deleted) -> Result<Response<Body>, Status> {
+        if deleted.pending {
+            return self.object(StatusCode::ACCEPTED, deleted.object);
+        }
+        if deleted.returns_object {
+            return self.object(StatusCode::OK, deleted.object);
+        }
+        let meta = ObjectMeta::from_json(&deleted.object).map_err(Status::internal_error)?;
+        let success = json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "metadata": {},
+            "status": "Success",
+            "details": {
+                "name": &*meta.name,
+                "group": self.resource.gvr.group.as_str(),
+                "kind": self.resource.gvr.resource.as_str(),
+                "uid": &*meta.uid,
+            },
+        });
+        Ok(value_response(StatusCode::OK, &success, self.pretty))
+    }
+}
+
+fn list_meta(list: &List) -> ListMeta {
+    ListMeta {
+        resource_version: list.revision.to_string(),
+        continue_token: list.continue_token.clone(),
+        remaining: list.remaining,
+    }
+}
+
+fn wants_pretty(parts: &Parts, query: Query<'_>) -> bool {
+    if let Some(pretty) = query.flag("pretty") {
+        return pretty;
+    }
+    parts
+        .headers
+        .get(USER_AGENT)
+        .and_then(|agent| agent.to_str().ok())
+        .is_some_and(|agent| {
+            ["curl", "Wget", "Mozilla"]
+                .iter()
+                .any(|p| agent.starts_with(p))
+        })
+}
+
+async fn read(body: Incoming) -> Result<Bytes, Status> {
+    read_body(body, MAX_REQUEST_BODY)
+        .await
+        .map_err(|e| match e {
+            BodyError::TooLarge(limit) => {
+                Status::request_entity_too_large(&format!("limit is {limit}"))
+            }
+            BodyError::Read(error) => {
+                Status::bad_request(format!("reading the request body: {error}"))
+            }
+        })
+}
+
+fn require_json(parts: &Parts) -> Result<(), Status> {
+    match negotiate::content_type(&parts.headers) {
+        JSON => Ok(()),
+        _ => Err(Status::unsupported_media_type(&negotiate::SERIALIZATIONS)),
+    }
+}
+
+fn watch_timeout(requested: Option<u64>) -> Duration {
+    match requested {
+        Some(seconds) => Duration::from_secs(seconds),
+        None => {
+            let spread = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |now| u64::from(now.subsec_nanos()));
+            WATCH_TIMEOUT + Duration::from_secs(spread % WATCH_TIMEOUT.as_secs())
+        }
+    }
+}
+
+impl Api {
+    fn non_resource(&self, parts: &Parts) -> Result<Response<Body>, Status> {
+        let (path, query) = (parts.uri.path(), parts.uri.query());
+        if parts.method != Method::GET && parts.method != Method::HEAD {
+            return Err(Status {
+                code: 405,
+                reason: v8s_api::status::Reason::MethodNotAllowed,
+                message: "the server does not allow this method on the requested resource"
+                    .to_owned(),
+                details: None,
+            });
+        }
+        if path == "/version" {
+            return Ok(response(StatusCode::OK, JSON, full(version::document())));
+        }
+        if path == OPENID_CONFIGURATION_PATH {
+            return Ok(response(
+                StatusCode::OK,
+                JSON,
+                full(self.openid.configuration()),
+            ));
+        }
+        if path == JWKS_PATH {
+            return Ok(response(
+                StatusCode::OK,
+                JWKS_CONTENT_TYPE,
+                full(self.openid.jwks()),
+            ));
+        }
+        if let Some(health) = self.health.respond(path, query) {
+            let code = if health.healthy {
+                StatusCode::OK
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return Ok(response(code, TEXT, full(health.body)));
+        }
+        if let Some(found) = self.discovery.respond(path, &parts.headers) {
+            return Ok(found);
+        }
+        if let Some(found) = self.openapi.respond(path, query, &parts.headers) {
+            return found;
+        }
+        Err(not_served())
+    }
+
+    async fn resource(
+        &self,
+        parts: &Parts,
+        body: Incoming,
+        info: &RequestInfo,
+        user: &UserInfo,
+    ) -> Result<Response<Body>, Status> {
+        let registry = &self.registry;
+        let query = Query(parts.uri.query().unwrap_or_default());
+        let gvr = GroupVersionResource::new(
+            info.api_group.as_str(),
+            info.api_version.as_str(),
+            info.resource.as_str(),
+        );
+        let resource = registry.resource(&gvr)?;
+        let in_namespace = !info.namespace.is_empty() && info.resource != "namespaces";
+        if in_namespace && !resource.namespaced {
+            return Err(not_served());
+        }
+        let namespace = in_namespace.then_some(info.namespace.as_str());
+        let scope = ResourceScope {
+            gvr: gvr.clone(),
+            namespace: namespace.map(Into::into),
+        };
+        let target = || ResourceRef {
+            gvr: gvr.clone(),
+            namespace: namespace.map(Into::into),
+            name: info.name.as_str().into(),
+            subresource: (!info.subresource.is_empty()).then(|| info.subresource.as_str().into()),
+        };
+        let addressed = resource.namespaced == namespace.is_some();
+        let verb = info.verb.as_str();
+        let method_not_supported = || Status::method_not_supported(&gvr.group_resource(), verb);
+        let rendering = Rendering {
+            resource,
+            output: negotiate::output(&parts.headers, resource.has_verb("get"))?,
+            include: IncludeObject::parse(query.first("includeObject").as_deref())?,
+            pretty: wants_pretty(parts, query),
+        };
+
+        match verb {
+            "get" if addressed => rendering.object(StatusCode::OK, registry.get(&target())?),
+            "list" => {
+                let options = query.list()?;
+                match registry.list(&scope, &options) {
+                    Ok(list) => {
+                        let meta = list_meta(&list);
+                        rendering.list(list.items, &meta)
+                    }
+                    Err(status) => {
+                        // An expired continue token is answered with one that still works.
+                        let fresh = options
+                            .continue_token
+                            .as_deref()
+                            .filter(|_| status.is_resource_expired())
+                            .and_then(inconsistent_continue);
+                        let mut value = status_value(&status);
+                        if let Some(fresh) = fresh {
+                            value["metadata"] = json!({"continue": fresh});
+                        }
+                        Ok(error_value(&status, &value))
+                    }
+                }
+            }
+            "watch" => {
+                let mut options = query.list()?;
+                if !info.name.is_empty() && options.field_selector.is_none() {
+                    options.field_selector = Some(format!("metadata.name={}", info.name));
+                }
+                let timeout = watch_timeout(query.timeout_seconds()?);
+                let watch = registry.watch(&scope, &options)?;
+                let rendering = watch::Rendering {
+                    registry: registry.clone(),
+                    resource: gvr.clone(),
+                    output: rendering.output,
+                    include: rendering.include,
+                };
+                Ok(watch::respond(watch, rendering, timeout))
+            }
+            "create" if addressed && info.name.is_empty() => {
+                require_json(parts)?;
+                let options = query.write("CreateOptions")?;
+                let body = read(body).await?;
+                rendering.written(registry.create(user, &scope, &body, &options).await?)
+            }
+            "create" if addressed && !info.subresource.is_empty() => {
+                require_json(parts)?;
+                let options = query.write("CreateOptions")?;
+                let body = read(body).await?;
+                let answer = registry
+                    .create_subresource(user, &target(), &body, &options)
+                    .await?;
+                rendering.object(StatusCode::CREATED, answer)
+            }
+            "update" if addressed && !info.name.is_empty() => {
+                require_json(parts)?;
+                let options = query.write("UpdateOptions")?;
+                let body = read(body).await?;
+                rendering.written(registry.update(user, &target(), &body, &options).await?)
+            }
+            "patch" if addressed && !info.name.is_empty() => {
+                let patch_type = match negotiate::content_type(&parts.headers) {
+                    "application/json-patch+json" => PatchType::Json,
+                    "application/merge-patch+json" => PatchType::Merge,
+                    "application/strategic-merge-patch+json" => PatchType::StrategicMerge,
+                    "application/apply-patch+yaml" => PatchType::Apply,
+                    _ => return Err(Status::unsupported_media_type(&PATCH_TYPES)),
+                };
+                let options = query.write("PatchOptions")?;
+                let patch = Patch {
+                    patch_type,
+                    body: read(body).await?,
+                    force: query.flag("force").unwrap_or(false),
+                };
+                rendering.written(registry.patch(user, &target(), &patch, &options).await?)
+            }
+            "delete" if addressed && !info.name.is_empty() => {
+                let options = query.delete(&read(body).await?)?;
+                rendering.deleted(registry.delete(user, &target(), &options).await?)
+            }
+            "deletecollection" => {
+                let selection = query.list()?;
+                let options = query.delete(&read(body).await?)?;
+                let items = registry
+                    .delete_collection(user, &scope, &selection, &options)
+                    .await?;
+                let meta = ListMeta {
+                    resource_version: registry.revision().to_string(),
+                    ..ListMeta::default()
+                };
+                rendering.list(items, &meta)
+            }
+            _ => Err(method_not_supported()),
+        }
+    }
+
+    fn record(
+        &self,
+        parts: &Parts,
+        info: &RequestInfo,
+        user: &UserInfo,
+        connection: &ConnectionInfo,
+        received: SystemTime,
+        code: StatusCode,
+    ) {
+        let Some(log) = &self.audit else { return };
+        let Ok(audit_id) = audit::audit_id() else {
+            return;
+        };
+        let stage = if info.verb == "watch" && code.is_success() {
+            Stage::ResponseStarted
+        } else {
+            Stage::ResponseComplete
+        };
+        let agent = parts.headers.get(USER_AGENT).and_then(|a| a.to_str().ok());
+        log.record(&audit::Event {
+            audit_id: &audit_id,
+            stage,
+            request_uri: parts.uri.path_and_query().map_or("", |p| p.as_str()),
+            request: info,
+            user,
+            source_ips: &[connection.remote_addr.ip().to_string()],
+            user_agent: agent.unwrap_or_default(),
+            response_code: Some(code.as_u16()),
+            request_received: received,
+            stage_time: SystemTime::now(),
+            annotations: &BTreeMap::new(),
+        });
+    }
+}
+
+impl Handler for Api {
+    async fn handle(
+        &self,
+        request: Request<Incoming>,
+        connection: Arc<ConnectionInfo>,
+    ) -> Response<Body> {
+        let received = SystemTime::now();
+        let (parts, body) = request.into_parts();
+        let info = match RequestInfo::resolve(&parts.method, parts.uri.path(), parts.uri.query()) {
+            Ok(info) => info,
+            Err(error_) => return error(&Status::bad_request(error_.to_string())),
+        };
+        let credentials = Credentials {
+            peer_certificate: connection.peer_certificate.as_ref(),
+            headers: &parts.headers,
+            now: received,
+        };
+        let user = match self.authenticator.authenticate(&credentials) {
+            Ok(user) => user,
+            Err(reason) => {
+                tracing::info!(%reason, peer = %connection.remote_addr, "authentication failed");
+                return error(&Status::unauthorized("Unauthorized"));
+            }
+        };
+        let user = match impersonate::resolve(&*self.authorizer, user, &parts.headers) {
+            Ok(user) => user,
+            Err(status) => return error(&status),
+        };
+
+        let attributes = Attributes::new(&user, &info);
+        let authorization = self.authorizer.authorize(&attributes);
+        let result = if authorization.is_allowed() {
+            if info.is_resource_request {
+                self.resource(&parts, body, &info, &user).await
+            } else {
+                self.non_resource(&parts)
+            }
+        } else {
+            let resource = if info.is_resource_request {
+                GroupResource::new(info.api_group.as_str(), info.resource.as_str())
+            } else {
+                GroupResource::new("", "")
+            };
+            Err(Status::forbidden(
+                &resource,
+                &info.name,
+                forbidden_message(&attributes, &authorization.reason),
+            ))
+        };
+        let response = result.unwrap_or_else(|status| error(&status));
+        self.record(
+            &parts,
+            &info,
+            &user,
+            &connection,
+            received,
+            response.status(),
+        );
+        response
+    }
+}

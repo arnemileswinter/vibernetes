@@ -3,10 +3,11 @@
 //! with; a server that is also a node runs it on its own.
 
 use std::future::Future;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +36,49 @@ pub const DEFAULT_CLUSTER_CIDR: &str = "10.42.0.0/16";
 const KUBELET_ROOT_MODE: u32 = 0o750;
 
 const KUBELET_PORT: u16 = 10250;
+
+/// Where the service proxy tells load balancers whether to send this node connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxyHealthz(SocketAddr);
+
+impl ProxyHealthz {
+    /// The machine itself, in the family of the node's primary address.
+    const fn local(node_ip: IpAddr) -> Self {
+        let ip = match node_ip {
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        };
+        Self(SocketAddr::new(ip, v8s_proxy::HEALTHZ_PORT))
+    }
+
+    /// The port no pod may take on the node's addresses.
+    fn taken_port(self) -> Option<u16> {
+        (!self.0.ip().is_loopback()).then_some(self.0.port())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProxyHealthzError {
+    #[error("not an address or an address with a port: {0}")]
+    Address(#[from] AddrParseError),
+    #[error("the port must not be 0")]
+    Port,
+}
+
+impl FromStr for ProxyHealthz {
+    type Err = ProxyHealthzError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let address = match text.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, v8s_proxy::HEALTHZ_PORT),
+            Err(_) => text.parse()?,
+        };
+        if address.port() == 0 {
+            return Err(ProxyHealthzError::Port);
+        }
+        Ok(Self(address))
+    }
+}
 
 pub struct Options {
     pub node_name: String,
@@ -85,6 +129,8 @@ pub struct Options {
     pub kubelet_token_auth: bool,
     /// The loopback port that answers `/healthz` to anyone on the machine.
     pub kubelet_healthz_port: Option<u16>,
+    /// Where the service proxy answers health checks; this machine alone when unset.
+    pub proxy_healthz: Option<ProxyHealthz>,
     /// The resolver configuration pods inherit; without it the node looks for one
     /// that names resolvers pods can reach.
     pub resolv_conf: Option<PathBuf>,
@@ -383,6 +429,12 @@ pub async fn run(
     network
         .reserved_host_ports
         .extend(options.kubelet_healthz_port);
+    let proxy_healthz = options
+        .proxy_healthz
+        .unwrap_or_else(|| ProxyHealthz::local(node_ip));
+    network
+        .reserved_host_ports
+        .extend(proxy_healthz.taken_port());
     if options.pods_reach_kubelet {
         network.closed_to_pods.retain(|port| *port != KUBELET_PORT);
     }
@@ -478,6 +530,7 @@ pub async fn run(
 
     let mut proxy = ProxyConfig::new(options.node_name, options.node_ips);
     proxy.tables = tables;
+    proxy.healthz_address = Some(proxy_healthz.0);
     metrics.add_shared(proxy.status.clone());
     metrics.add(v8s_client::collect_metrics);
     kubelet_api.serve_metrics(Arc::new(metrics));
@@ -589,6 +642,31 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    #[test]
+    fn the_proxy_answers_health_checks_on_this_machine_unless_told_otherwise() {
+        for (node_ip, address) in [
+            ("192.0.2.1", "127.0.0.1:10256"),
+            ("2001:db8::1", "[::1]:10256"),
+        ] {
+            let local = ProxyHealthz::local(node_ip.parse().unwrap());
+            assert_eq!(local, address.parse().unwrap());
+            assert_eq!(local.taken_port(), None);
+        }
+        for (text, address, port) in [
+            ("0.0.0.0", "0.0.0.0:10256", 10256),
+            ("::", "[::]:10256", 10256),
+            ("192.0.2.1:9000", "192.0.2.1:9000", 9000),
+            ("[2001:db8::1]:9000", "[2001:db8::1]:9000", 9000),
+        ] {
+            let healthz: ProxyHealthz = text.parse().unwrap();
+            assert_eq!(healthz.0.to_string(), address);
+            assert_eq!(healthz.taken_port(), Some(port));
+        }
+        for wrong in ["", "10256", ":10256", "localhost", "0.0.0.0:0"] {
+            assert!(wrong.parse::<ProxyHealthz>().is_err(), "{wrong}");
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn the_node_is_announced_when_it_is_ready_and_not_before() {

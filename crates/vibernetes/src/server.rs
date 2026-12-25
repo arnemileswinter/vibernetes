@@ -148,6 +148,11 @@ usage: vibernetes server [flags]
   --kubelet-healthz-port=<port>
                                     answer /healthz without TLS or credentials on this
                                     port of 127.0.0.1, 10248 elsewhere (default: 0, off)
+  --proxy-healthz-bind-address=<ip>[:<port>]
+                                    where the service proxy answers /healthz and /livez
+                                    without TLS or credentials, for external load
+                                    balancers (port 10256; default: 127.0.0.1, or ::1 on
+                                    a node with an IPv6 --node-ip first)
   --scheduler-config=<file>         a KubeSchedulerConfiguration: the scheduler's profiles
                                     and their plugins (default: one profile,
                                     default-scheduler, with upstream's plugins)
@@ -265,6 +270,7 @@ struct Options {
     enable_system_log_handler: bool,
     kubelet_token_auth: bool,
     kubelet_healthz_port: Option<u16>,
+    proxy_healthz: Option<node::ProxyHealthz>,
     serialize_image_pulls: Option<bool>,
     max_parallel_image_pulls: Option<u32>,
     resolv_conf: Option<PathBuf>,
@@ -332,6 +338,7 @@ impl Options {
             enable_system_log_handler: false,
             kubelet_token_auth: false,
             kubelet_healthz_port: None,
+            proxy_healthz: None,
             serialize_image_pulls: None,
             max_parallel_image_pulls: None,
             resolv_conf: None,
@@ -411,6 +418,7 @@ impl Options {
                 "kubelet-healthz-port" => {
                     options.kubelet_healthz_port = Some(flag.parse()?).filter(|port| *port != 0);
                 }
+                "proxy-healthz-bind-address" => options.proxy_healthz = Some(flag.parse()?),
                 "image-credential-provider-bin-dir" => {
                     options.image_credential_provider_bin_dir = Some(flag.value()?.into());
                 }
@@ -846,6 +854,7 @@ async fn own_node(
             enable_system_log_handler: options.enable_system_log_handler,
             kubelet_token_auth: options.kubelet_token_auth,
             kubelet_healthz_port: options.kubelet_healthz_port,
+            proxy_healthz: options.proxy_healthz,
             serialize_image_pulls: options.serialize_image_pulls,
             max_parallel_image_pulls: options.max_parallel_image_pulls,
             resource_managers: options.resource_managers.clone(),
@@ -1699,6 +1708,10 @@ mod tests {
         let set = parse(&["--wireguard-port=51821", "--mtu", "1370"]).unwrap();
         assert_eq!((set.wireguard_port, set.mtu), (Some(51821), Some(1370)));
         assert!(parse(&["--wireguard-port=65536"]).is_err());
+        assert_eq!(defaults.proxy_healthz, None);
+        let set = parse(&["--proxy-healthz-bind-address=::"]).unwrap();
+        assert_eq!(set.proxy_healthz, Some("[::]:10256".parse().unwrap()));
+        assert!(parse(&["--proxy-healthz-bind-address=lb"]).is_err());
     }
 
     #[test]

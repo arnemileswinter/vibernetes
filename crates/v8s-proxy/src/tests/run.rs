@@ -192,6 +192,8 @@ async fn follows_services_and_endpoints() {
     ]);
     let health = harness.status.health();
     assert!(health.healthy && health.last_updated.is_some());
+    let metrics = harness.status.metrics();
+    assert!(metrics.sync_proxy_rules_last_timestamp_seconds > 0.0);
 
     // The first change is written at once; those that follow within the minimum sync
     // period wait for it to pass and land in one transaction.
@@ -399,6 +401,45 @@ async fn a_change_is_timed_once_its_rules_are_written() {
     assert_eq!(timed(), 0, "the kernel has refused the rules");
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_eq!(timed(), 1);
+    harness.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_about_to_go_away_is_not_eligible_and_its_rules_stay() {
+    let harness = Harness::start_without_node(&[svc(json!({})), eps(&["10.180.0.1"])]).await;
+    settle().await;
+    assert!(!harness.status.node_eligible(), "the node is not there yet");
+    let there = node(&["10.0.0.0/8"], None);
+    harness.create(&there).await;
+    settle().await;
+    assert!(harness.status.node_eligible());
+    let scripts = harness.scripts().len();
+
+    let with = |field: &str, value: Value| {
+        let mut changed: Value = serde_json::from_slice(&there.bytes).unwrap();
+        changed[field] = value;
+        object(&changed)
+    };
+    let taint = |key: &str| {
+        let taints = json!([{ "key": key, "value": "1", "effect": "NoSchedule" }]);
+        with(
+            "spec",
+            json!({ "podCIDRs": ["10.0.0.0/8"], "taints": taints }),
+        )
+    };
+    for (change, eligible) in [
+        (taint("ToBeDeletedByClusterAutoscaler"), false),
+        (taint("node.kubernetes.io/unschedulable"), true),
+    ] {
+        harness.update(&change).await;
+        settle().await;
+        assert_eq!(harness.status.node_eligible(), eligible);
+    }
+    assert_eq!(harness.scripts().len(), scripts, "no rule depends on it");
+
+    harness.delete(&there).await;
+    settle().await;
+    assert!(!harness.status.node_eligible());
     harness.stop().await;
 }
 

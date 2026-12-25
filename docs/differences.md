@@ -189,7 +189,7 @@ or repeated field stops the server.
 | Keys and signatures | ECDSA P-384: authorities, certificates, service-account tokens (`ES384`) |
 | Service range | `10.43.0.0/16`; cluster DNS at `10.43.0.10` |
 | Pod range | `10.42.0.0/16` |
-| Listeners | API, consensus and kubelet listen on all addresses of both IP families, as upstream's `0.0.0.0` does in effect; `--bind-address` narrows the first two |
+| Listeners | API, consensus and kubelet listen on all addresses of both IP families, as upstream's `0.0.0.0` does in effect; `--bind-address` narrows the first two. The health endpoint of the service proxy (10256) listens on loopback, upstream's on all addresses |
 | IP families | one or both, chosen by the ranges given; the `kubernetes` Service and cluster DNS have one address, in the primary family |
 | Pods to node ports | pods reach the kubelet (10250), consensus and WireGuard ports of no node; `--allow-pods-to-kubelet` opens 10250 |
 | Node ports | 30000-32767 (`--service-node-port-range`) on every address of the node, and on 127.0.0.0/8 for the node itself, TCP and UDP; not on `::1`. Upstream's nftables mode uses the primary addresses unless `--nodeport-addresses` names more, and serves loopback over TCP only |
@@ -205,7 +205,7 @@ or repeated field stops the server.
 | Server certificates | 90 days, renewed by the server itself; `admin.kubeconfig` is rewritten with them ([operations.md](operations.md#certificates)) |
 | Health checks | `ping`, `log`, `etcd` (the store takes writes), `consensus` on a replicated server, and on `/readyz` `etcd-readiness`, `leader`, `informer-sync` and `shutdown`; `kms-providers` with a KMS plugin. `autoregister-completion` and upstream's `poststarthook/…` are there under upstream's names for what this server does too; hooks of what it does not have, such as the identity leases of API servers, are not. The checks of the controller manager, one for each controller under its name there such as `deployment-controller`, are on `/readyz` instead of a port of their own, and fail until the controller has begun to work; upstream's always pass |
 | Request limits | `--max-requests-inflight`, `--max-mutating-requests-inflight`; 60 s request timeout, fixed |
-| Host ports | 6443, 10250, the WireGuard port, the server-to-server port and the port of `--kubelet-healthz-port` cannot be host ports of pods |
+| Host ports | 6443, 10250, the WireGuard port, the server-to-server port, the port of `--kubelet-healthz-port` and that of a `--proxy-healthz-bind-address` that is not loopback cannot be host ports of pods |
 | API Priority and Fairness | always on; seats are divided anew every 10 s by the demand of the last period; FlowSchema `vibernetes-cluster-admins` exempts the admin group |
 | Resource manager state | `cpu-assignments.json`, `memory-assignments.json` and `device-plugins/device-allocations.json` under `/var/lib/kubelet`, in a format of their own; the kubelet's `cpu_manager_state`, `memory_manager_state` and `kubelet_internal_checkpoint` are neither read nor written |
 | Resource manager misconfiguration | the node starts and refuses every pod with the reason; the kubelet does not start |
@@ -233,4 +233,5 @@ Upstream's own configuration files are read by `--authentication-config` and
   shutdown, reservations and the CPU, memory and topology managers
   ([install.md § Node registration and limits](install.md#node-registration-and-limits),
   [install.md § Node reservations and resource managers](install.md#node-reservations-and-resource-managers))
-- kube-proxy flags, `--proxy-mode`
+- kube-proxy flags, `--proxy-mode`; `--healthz-bind-address` is
+  `--proxy-healthz-bind-address`

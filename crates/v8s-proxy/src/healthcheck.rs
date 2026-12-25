@@ -7,21 +7,13 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 use crate::cache::ServiceName;
 use crate::plan::HealthCheck;
+use crate::responder::{self, Response};
 use crate::status::Status;
-
-/// Requests served at once per responder; further ones wait in the accept queue.
-const MAX_CONNECTIONS: usize = 16;
-const REQUEST_HEAD_MAX: usize = 4096;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Responder {
     port: u16,
@@ -43,7 +35,7 @@ pub struct HealthChecks {
     refused: BTreeMap<ServiceName, u16>,
 }
 
-fn response(service: &ServiceName, local_endpoints: usize, proxy_healthy: bool) -> String {
+fn response(service: &ServiceName, local_endpoints: usize, proxy_healthy: bool) -> Response {
     let quoted = |s: &str| serde_json::Value::from(s).to_string();
     let body = format!(
         "{{\n\t\"service\": {{\n\t\t\"namespace\": {},\n\t\t\"name\": {}\n\t}},\n\t\
@@ -51,61 +43,10 @@ fn response(service: &ServiceName, local_endpoints: usize, proxy_healthy: bool) 
         quoted(&service.namespace),
         quoted(&service.name),
     );
-    let status = if local_endpoints != 0 && proxy_healthy {
-        "200 OK"
-    } else {
-        "503 Service Unavailable"
-    };
-    format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         X-Load-Balancing-Endpoint-Weight: {local_endpoints}\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
+    Response::health(local_endpoints != 0 && proxy_healthy, body).with_header(
+        "X-Load-Balancing-Endpoint-Weight",
+        local_endpoints.to_string(),
     )
-}
-
-async fn answer(mut stream: TcpStream, response: String) {
-    let exchange = async {
-        let mut head = [0u8; REQUEST_HEAD_MAX];
-        let mut filled = 0;
-        while filled < head.len() && !head[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
-            match stream.read(&mut head[filled..]).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => filled += n,
-            }
-        }
-        let _ = stream.write_all(response.as_bytes()).await;
-        let _ = stream.shutdown().await;
-    };
-    let _ = tokio::time::timeout(REQUEST_TIMEOUT, exchange).await;
-}
-
-async fn serve(
-    listener: TcpListener,
-    service: ServiceName,
-    local_endpoints: Arc<AtomicUsize>,
-    status: Arc<Status>,
-) {
-    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    loop {
-        let Ok(permit) = Arc::clone(&connections).acquire_owned().await else {
-            return;
-        };
-        let Ok((stream, _)) = listener.accept().await else {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            continue;
-        };
-        let response = response(
-            &service,
-            local_endpoints.load(Ordering::Relaxed),
-            status.health().healthy,
-        );
-        tokio::spawn(async move {
-            answer(stream, response).await;
-            drop(permit);
-        });
-    }
 }
 
 impl HealthChecks {
@@ -155,12 +96,15 @@ impl HealthChecks {
             };
             self.refused.remove(service);
             let local_endpoints = Arc::new(AtomicUsize::new(check.local_endpoints));
-            let task = tokio::spawn(serve(
-                listener,
-                service.clone(),
-                Arc::clone(&local_endpoints),
-                Arc::clone(&self.status),
-            ));
+            let respond = {
+                let (service, status) = (service.clone(), Arc::clone(&self.status));
+                let local_endpoints = Arc::clone(&local_endpoints);
+                move |_: &str| {
+                    let local_endpoints = local_endpoints.load(Ordering::Relaxed);
+                    response(&service, local_endpoints, status.health().healthy)
+                }
+            };
+            let task = tokio::spawn(responder::serve(listener, respond));
             self.responders.insert(
                 service.clone(),
                 Responder {
@@ -182,8 +126,13 @@ impl HealthChecks {
 #[cfg(test)]
 mod tests {
     use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
 
     use super::*;
+    use crate::ruleset::Family;
 
     async fn get(port: u16) -> String {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
@@ -209,7 +158,7 @@ mod tests {
     #[tokio::test]
     async fn answers_by_local_endpoints_and_follows_the_services() {
         let status = Arc::new(Status::new());
-        status.set_health_timeout(Duration::from_secs(60));
+        status.start(&[Family::V4], Duration::from_secs(60));
         let mut checks = HealthChecks::new(Ipv4Addr::LOCALHOST.into(), Arc::clone(&status));
         let service = ServiceName::new("ns2", "svc\"2");
         let port = free_port();
@@ -282,18 +231,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_unhealthy_proxy_fails_the_check() {
         let status = Arc::new(Status::new());
-        status.set_health_timeout(Duration::from_secs(60));
+        status.start(&[Family::V4], Duration::from_secs(60));
+        let reply = || response(&ServiceName::new("a", "b"), 1, status.health().healthy);
         status.queued();
-        assert!(
-            response(&ServiceName::new("a", "b"), 1, status.health().healthy).contains("200 OK")
-        );
+        assert!(reply().render(true).contains("200 OK"));
         tokio::time::advance(Duration::from_secs(61)).await;
         assert!(!status.health().healthy);
-        assert!(
-            response(&ServiceName::new("a", "b"), 1, status.health().healthy)
-                .starts_with("HTTP/1.1 503")
-        );
-        status.synced();
+        assert!(reply().render(true).starts_with("HTTP/1.1 503"));
+        status.written(Family::V4);
         assert!(status.health().healthy);
         assert!(status.health().last_updated.is_some());
     }

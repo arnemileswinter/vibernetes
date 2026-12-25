@@ -739,6 +739,20 @@ in
       '';
     };
 
+    proxyHealthzBindAddress = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "192.0.2.10:10256";
+      description = ''
+        Address, with or without a port, at which the service proxy answers
+        /healthz and /livez without TLS or credentials, for load balancers
+        outside the cluster that ask which nodes take connections. `null`
+        keeps it on the machine itself, port 10256. The firewall is not
+        opened for it, with openFirewall neither: open the port to the load
+        balancer alone.
+      '';
+    };
+
     snapshots = {
       enable = lib.mkOption {
         type = lib.types.bool;
@@ -1048,6 +1062,7 @@ in
           ++ lib.optional cfg.enableSystemLogHandler "--enable-system-log-handler"
           ++ lib.optional cfg.kubeletTokenAuth "--kubelet-token-auth"
           ++ flag "kubelet-healthz-port" cfg.kubeletHealthzPort
+          ++ flag "proxy-healthz-bind-address" cfg.proxyHealthzBindAddress
           ++ lib.optional (
             cfg.serializeImagePulls != null
           ) "--serialize-image-pulls=${lib.boolToString cfg.serializeImagePulls}"

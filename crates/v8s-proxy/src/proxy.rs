@@ -1,7 +1,7 @@
 //! The proxy's loop: follow the API, keep the kernel's tables in step.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +20,7 @@ use crate::healthcheck::HealthChecks;
 use crate::latency::Waiting;
 use crate::nft::{Nft, NftCommand, NftError};
 use crate::plan::{self, Dataplane, Plan};
+use crate::proxy_health;
 use crate::ruleset::{self, Cidr, Family, Name, Op, Ruleset};
 use crate::status::{Status, unix_seconds};
 use crate::tables::{Owner, Stage, TableId, Tables};
@@ -75,6 +76,9 @@ pub struct ProxyConfig {
     /// The bit of the packet mark that requests masquerading. No other component may use
     /// it.
     pub masquerade_bit: u8,
+    /// Where `/healthz` and `/livez` of the proxy answer anyone, without TLS; nowhere when
+    /// `None`.
+    pub healthz_address: Option<SocketAddr>,
     /// Where the proxy reports health and counters; the caller keeps a clone.
     pub status: Arc<Status>,
     /// Tells the proxy when to look whether its tables are still there. The caller keeps a
@@ -92,6 +96,7 @@ impl ProxyConfig {
             min_sync_period: Duration::from_secs(1),
             sync_period: Duration::from_secs(30),
             masquerade_bit: 14,
+            healthz_address: None,
             status: Arc::new(Status::new()),
             tables: Arc::new(Tables::default()),
         }
@@ -285,6 +290,9 @@ impl Proxy {
                 state.delete_service_cidr(object)
             }
         };
+        if matches!(source, Source::Node) {
+            self.status.set_node_eligible(self.state.node_eligible);
+        }
         if changed {
             for slice in timed {
                 self.waiting.changed(slice);
@@ -402,6 +410,7 @@ impl Proxy {
         let look = self.owner.look();
         if self.note_losses() && !self.owner.turn().await {
             tracing::error!("the node's other nftables tables are not back; services wait");
+            self.status.queued();
             self.owner.postpone();
             return false;
         }
@@ -426,6 +435,7 @@ impl Proxy {
             match Self::sync_family(&mut *self.nft, &self.status, family, &plan).await {
                 Ok(full) => {
                     any_full |= full;
+                    self.status.written(family.dataplane.family);
                     if std::mem::take(&mut family.lost) {
                         self.owner
                             .recovered(&ruleset::table(family.dataplane.family));
@@ -433,6 +443,7 @@ impl Proxy {
                 }
                 Err(error) => {
                     tracing::error!(family = ?family.dataplane.family, %error, "sync failed");
+                    self.status.failed(family.dataplane.family);
                     self.status
                         .update(|m| m.sync_proxy_rules_nftables_sync_failures_total += 1);
                     ok = false;
@@ -485,6 +496,7 @@ impl Proxy {
                 m.network_programming_duration_seconds.observe(seconds);
             }
             if ok {
+                m.sync_proxy_rules_last_timestamp_seconds = unix_seconds();
                 m.sync_proxy_rules_no_local_endpoints_internal = internal;
                 m.sync_proxy_rules_no_local_endpoints_external = external;
             }
@@ -597,7 +609,7 @@ pub(crate) async fn run_with(
     let dataplanes = dataplanes(&config)?;
     let families: Vec<Family> = dataplanes.iter().map(|d| d.family).collect();
     let status = Arc::clone(&config.status);
-    status.set_health_timeout(config.sync_period * 2);
+    status.start(&families, config.sync_period * 2);
     let bind = if families.contains(&Family::V6) {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     } else {
@@ -632,7 +644,10 @@ pub(crate) async fn run_with(
     };
 
     let (sender, mut events) = mpsc::channel(EVENT_BUFFER);
-    let mut watches = JoinSet::new();
+    let mut tasks = JoinSet::new();
+    if let Some(address) = config.healthz_address {
+        tasks.spawn(proxy_health::serve(address, Arc::clone(&proxy.status)));
+    }
     let proxied = ListWatchOptions {
         label_selector: Some(PROXIED.to_owned()),
         ..ListWatchOptions::default()
@@ -649,7 +664,7 @@ pub(crate) async fn run_with(
     ];
     for (gvr, options, source) in sources {
         let watch = ListWatch::new(Arc::clone(&client), ResourceScope::all(gvr), options);
-        watches.spawn(follow(watch, source, sender.clone()));
+        tasks.spawn(follow(watch, source, sender.clone()));
     }
     drop(sender);
 
@@ -705,15 +720,13 @@ pub(crate) async fn run_with(
                 let finished = Instant::now();
                 not_before = finished + config.min_sync_period;
                 if ok {
-                    proxy.status.synced();
                     periodic = finished + FULL_SYNC_PERIOD;
                 } else {
-                    proxy.status.queued();
                     periodic = finished + config.sync_period;
                 }
             }
         }
     }
-    watches.shutdown().await;
+    tasks.shutdown().await;
     Ok(())
 }

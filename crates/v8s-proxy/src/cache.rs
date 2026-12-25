@@ -13,6 +13,8 @@ use crate::ruleset::{Cidr, Family, Protocol};
 
 pub const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 const ZONE_LABEL: &str = "topology.kubernetes.io/zone";
+/// The taint a cluster autoscaler puts on a node it is about to remove.
+const TO_BE_DELETED_TAINT: &str = "ToBeDeletedByClusterAutoscaler";
 const DEFAULT_AFFINITY_TIMEOUT: u32 = 10800;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -111,6 +113,8 @@ pub struct State {
     /// Keyed by the slice's own namespace and name.
     pub slices: BTreeMap<ServiceName, Slice>,
     pub node: Node,
+    /// This node exists and is not about to go away.
+    pub node_eligible: bool,
     /// Every node of the cluster by name, this one included.
     pub nodes: BTreeMap<Box<str>, Node>,
     pub service_cidrs: BTreeMap<Box<str>, Box<[Cidr]>>,
@@ -280,6 +284,15 @@ struct RawNodeSpec<'a> {
     pod_cidr: Option<Cow<'a, str>>,
     #[serde(borrow, rename = "podCIDRs")]
     pod_cidrs: Option<Vec<Cow<'a, str>>>,
+    #[serde(borrow)]
+    taints: Option<Vec<RawTaint<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawTaint<'a> {
+    #[serde(borrow)]
+    key: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -537,6 +550,18 @@ fn node(object: &Object) -> Node {
     }
 }
 
+/// Whether a load balancer may send the node new connections.
+fn eligible(object: &Object) -> bool {
+    let Ok(raw) = serde_json::from_slice::<RawNode<'_>>(&object.bytes) else {
+        return false;
+    };
+    let taints = raw.spec.and_then(|spec| spec.taints).unwrap_or_default();
+    object.meta.deletion_timestamp.is_none()
+        && !taints
+            .iter()
+            .any(|taint| taint.key.as_deref() == Some(TO_BE_DELETED_TAINT))
+}
+
 fn service_cidr(object: &Object) -> Box<[Cidr]> {
     let raw: RawServiceCidr<'_> = serde_json::from_slice(&object.bytes).unwrap_or_default();
     cidrs(raw.spec.and_then(|spec| spec.cidrs))
@@ -604,12 +629,18 @@ impl State {
             .iter()
             .map(|object| (object.meta.name.clone(), node(object)))
             .collect();
+        self.node_eligible = objects
+            .iter()
+            .any(|object| object.meta.name == self.node_name && eligible(object));
         let changed = replace(&mut self.nodes, items);
         self.own_node();
         changed
     }
 
     pub fn apply_node(&mut self, object: &Object) -> bool {
+        if object.meta.name == self.node_name {
+            self.node_eligible = eligible(object);
+        }
         let changed = upsert(
             &mut self.nodes,
             object.meta.name.clone(),
@@ -620,6 +651,9 @@ impl State {
     }
 
     pub fn delete_node(&mut self, object: &Object) -> bool {
+        if object.meta.name == self.node_name {
+            self.node_eligible = false;
+        }
         let changed = self.nodes.remove(&object.meta.name).is_some();
         self.own_node();
         changed

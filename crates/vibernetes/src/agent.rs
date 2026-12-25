@@ -67,6 +67,11 @@ usage: vibernetes agent [flags]
   --kubelet-healthz-port=<port>
                              answer /healthz without TLS or credentials on this
                              port of 127.0.0.1, 10248 elsewhere (default: 0, off)
+  --proxy-healthz-bind-address=<ip>[:<port>]
+                             where the service proxy answers /healthz and /livez
+                             without TLS or credentials, for external load balancers
+                             (port 10256; default: 127.0.0.1, or ::1 on a node with an
+                             IPv6 --node-ip first)
   --cluster-cidr=<cidr>      addresses of Pods in the cluster (default 10.42.0.0/16);
                              repeatable, one per address family
   --wireguard-port=<port>    UDP port of the node-to-node mesh (default 51820)
@@ -124,6 +129,7 @@ struct Options {
     enable_system_log_handler: bool,
     kubelet_token_auth: bool,
     kubelet_healthz_port: Option<u16>,
+    proxy_healthz: Option<node::ProxyHealthz>,
     serialize_image_pulls: Option<bool>,
     max_parallel_image_pulls: Option<u32>,
     cluster_cidrs: Vec<Cidr>,
@@ -175,6 +181,7 @@ impl Options {
                 "kubelet-healthz-port" => {
                     options.kubelet_healthz_port = Some(flag.parse()?).filter(|port| *port != 0);
                 }
+                "proxy-healthz-bind-address" => options.proxy_healthz = Some(flag.parse()?),
                 "image-credential-provider-bin-dir" => {
                     options.image_credential_provider_bin_dir = Some(flag.value()?.into());
                 }
@@ -556,6 +563,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
             enable_system_log_handler: options.enable_system_log_handler,
             kubelet_token_auth: options.kubelet_token_auth,
             kubelet_healthz_port: options.kubelet_healthz_port,
+            proxy_healthz: options.proxy_healthz,
             serialize_image_pulls: options.serialize_image_pulls,
             max_parallel_image_pulls: options.max_parallel_image_pulls,
             resource_managers: options.resource_managers,
@@ -637,6 +645,8 @@ mod tests {
         assert!(options.pin.is_none() && options.ca_file.is_none());
         let shaped = parse(&["--node-label", "disk=ssd", "--max-pods=200"]).unwrap();
         assert_ne!(shaped.node_flags, NodeFlags::default());
+        let open = parse(&["--proxy-healthz-bind-address", "0.0.0.0"]).unwrap();
+        assert_eq!(open.proxy_healthz, Some("0.0.0.0:10256".parse().unwrap()));
         assert!(parse(&["--node-label=node-role.kubernetes.io/x="]).is_err());
     }
 

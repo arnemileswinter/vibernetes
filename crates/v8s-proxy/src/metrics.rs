@@ -106,6 +106,22 @@ impl Collect for Status {
             "ReconcileConntrackFlows latency in seconds",
             &m.conntrack_reconciler_sync_duration_seconds,
         );
+        for (name, help, answers) in [
+            (
+                "kubeproxy_proxy_healthz_total",
+                "Cumulative proxy healthz HTTP status",
+                m.proxy_healthz_total,
+            ),
+            (
+                "kubeproxy_proxy_livez_total",
+                "Cumulative proxy livez HTTP status",
+                m.proxy_livez_total,
+            ),
+        ] {
+            out.family(name, help, Kind::Counter);
+            out.sample(&[("code", "200")], answers.ok as f64);
+            out.sample(&[("code", "503")], answers.unavailable as f64);
+        }
         crate::tables::collect(out);
     }
 }
@@ -126,6 +142,7 @@ mod tests {
             metrics.network_programming_duration_seconds.observe(1.5);
             metrics.sync_proxy_rules_endpoint_changes_total = 7;
             metrics.sync_proxy_rules_no_local_endpoints_internal = 2;
+            metrics.proxy_healthz_total.unavailable = 4;
         });
         let text = render(Format::Text, &[&status]);
         let value = |name: &str, label: Option<(&str, &str)>| {
@@ -180,6 +197,10 @@ mod tests {
                 Some(("traffic_policy", "internal"))
             ),
             Some(2.0)
+        );
+        assert_eq!(
+            value("kubeproxy_proxy_healthz_total", Some(("code", "503"))),
+            Some(4.0)
         );
         assert!(text.contains("# TYPE kubeproxy_sync_proxy_rules_duration_seconds histogram"));
     }

@@ -90,6 +90,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `routerAdvertisementsOn` | both | uplink interfaces that keep accepting IPv6 router advertisements, see [IPv4 and IPv6](#ipv4-and-ipv6) |
 | `serviceCidr` | server | `--service-cluster-ip-range`, a list likewise |
 | `podsReachKubelet` | both | `--allow-pods-to-kubelet`; see [security](security.md#what-pods-reach-on-nodes) |
+| `proxyHealthzBindAddress` | both | `--proxy-healthz-bind-address`; `openFirewall` does not open its port |
 | `systemReserved`, `kubeReserved` | both | `--system-reserved`, `--kube-reserved` |
 | `cpuManagerPolicy`, `cpuManagerPolicyOptions`, `reservedCpus` | both | `--cpu-manager-policy`, `--cpu-manager-policy-options`, `--reserved-cpus` |
 | `memoryManagerPolicy`, `reservedMemory` | both | `--memory-manager-policy`, `--reserved-memory` (one per list entry) |
@@ -210,16 +211,26 @@ measured.
 | 10250 | TCP, TLS 1.3, client certificate (or token with `--kubelet-token-auth`) | every node, all addresses of both IP families | servers (logs, exec, port-forward, metrics every 15 s), metric scrapers on hosts, in pods only with `--allow-pods-to-kubelet` | none |
 | 51820 | UDP, WireGuard | every node | every other node | `--wireguard-port`, the same on every node |
 | 30000-32767 | TCP, UDP | every node | clients of NodePort and LoadBalancer Services | `server --service-node-port-range` |
+| 10256 | TCP, plain HTTP | every node, 127.0.0.1 (`::1` when its first address is IPv6) | external load balancers, once it listens for them | `--proxy-healthz-bind-address` |
 | health-check node ports | TCP, plain HTTP | every node, all addresses | external load balancers | none |
 
 A pod cannot take the API, consensus, kubelet, WireGuard or `/healthz` port of
 its node as a host port, whatever numbers the flags give them: such a pod runs
 without its host ports and gets the event `FailedHostPorts` with the port named.
+The port of `--proxy-healthz-bind-address` is among them unless that is a
+loopback address.
 
 Health-check node ports are taken from the node port range, one per Service
 that has one. Metrics and health of the API server are paths on 6443, of a node
-on 10250. A plaintext port exists only with `--kubelet-healthz-port`: `/healthz`
-of the node agent on 127.0.0.1, which says that the process answers.
+on 10250. `--kubelet-healthz-port` adds a plaintext port: `/healthz` of the node
+agent on 127.0.0.1, which says that the process answers.
+
+The service proxy answers on 10256 of the machine itself: `/healthz` is 503 while
+the rules of Services lag behind by a minute or the node is being deleted or has
+the taint `ToBeDeletedByClusterAutoscaler`, `/livez` only for the first. A load
+balancer outside the cluster that is to check it needs
+`--proxy-healthz-bind-address=<ip>[:<port>]`, such as `::` for all addresses, and
+the port open in the firewall for it alone.
 
 `--bind-address=0.0.0.0` narrows the API and consensus listeners to IPv4, a
 specific address to that address. On a host without IPv6 the default is all
@@ -308,6 +319,7 @@ turns its options into flags, which therefore count instead of a file named in
 | `--allow-pods-to-kubelet` | off | pods of this node reach port 10250 of every node; see [security](security.md#what-pods-reach-on-nodes) |
 | `--kubelet-token-auth` | off | port 10250 of this node also takes bearer tokens; see [security](security.md#what-pods-reach-on-nodes) |
 | `--kubelet-healthz-port` | 0, off | port of 127.0.0.1 that answers `/healthz` without TLS or credentials; upstream's is 10248 |
+| `--proxy-healthz-bind-address` | 127.0.0.1:10256, or `[::1]:10256` | `<ip>[:<port>]` at which the service proxy answers `/healthz` and `/livez` without TLS or credentials; see [Ports](#ports) |
 | `--wireguard-port` | 51820 | UDP port of the mesh; the same on every node |
 | `--mtu` | from the uplink | MTU of the pod network |
 | `--cluster-domain` | `cluster.local` | DNS domain |
@@ -1031,8 +1043,9 @@ Every node also keeps pods away from its own services, in the table
 - pods get no answer on the server-to-server port and the WireGuard port of a
   node; 6443 and 10250 stay reachable and authenticate;
 - a pod that asks for host port 6443, 10250, the WireGuard port, the
-  server-to-server port or the port of `--kubelet-healthz-port` runs without its
-  host ports and gets the event `FailedHostPorts`.
+  server-to-server port, the port of `--kubelet-healthz-port` or that of a
+  `--proxy-healthz-bind-address` that is not loopback runs without its host ports
+  and gets the event `FailedHostPorts`.
 
 Traffic between pods on different nodes travels the WireGuard mesh `v8s-wg` and
 is always encrypted. There is no flag to turn the built-in pod network off or

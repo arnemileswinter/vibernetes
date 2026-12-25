@@ -168,22 +168,24 @@ impl Channel for Port {
 
 /// Keeps every command in the order it was applied.
 #[derive(Clone, Default)]
-struct Kv(Arc<Mutex<Vec<Bytes>>>);
+struct Kv(Arc<Mutex<Vec<Bytes>>>, Arc<Mutex<Index>>);
 
-struct Image;
+/// The commands that were applied, a chunk each.
+struct Image(Vec<Bytes>);
 
 impl SnapshotSource for Image {
     fn size(&self) -> u64 {
-        0
+        self.0.iter().map(|chunk| chunk.len() as u64).sum()
     }
 
     fn read(&mut self, _: usize) -> Result<Option<Bytes>, MachineError> {
-        Ok(None)
+        Ok((!self.0.is_empty()).then(|| self.0.remove(0)))
     }
 }
 
 impl SnapshotSink for Image {
-    fn write(&mut self, _: Bytes) -> Result<(), MachineError> {
+    fn write(&mut self, chunk: Bytes) -> Result<(), MachineError> {
+        self.0.extend((!chunk.is_empty()).then_some(chunk));
         Ok(())
     }
 }
@@ -196,8 +198,9 @@ impl StateMachine for Kv {
         Ok(0)
     }
 
-    async fn apply(&mut self, _: Index, command: Option<Bytes>) -> Result<(), MachineError> {
+    async fn apply(&mut self, index: Index, command: Option<Bytes>) -> Result<(), MachineError> {
         self.0.lock().unwrap().extend(command);
+        *self.1.lock().unwrap() = index;
         Ok(())
     }
 
@@ -206,17 +209,18 @@ impl StateMachine for Kv {
     }
 
     async fn snapshot(&mut self) -> Result<(Index, Image), MachineError> {
-        Err(MachineError::new("the logs of this test stay short"))
+        let commands = self.0.lock().unwrap().clone();
+        Ok((*self.1.lock().unwrap(), Image(commands)))
     }
 
     fn sink(&mut self) -> Result<Image, MachineError> {
-        Ok(Image)
+        Ok(Image(Vec::new()))
     }
 
-    async fn install(&mut self, _: Index, _: Image) -> Result<(), InstallError> {
-        Err(InstallError::Image(MachineError::new(
-            "the logs of this test stay short",
-        )))
+    async fn install(&mut self, index: Index, image: Image) -> Result<(), InstallError> {
+        *self.0.lock().unwrap() = image.0;
+        *self.1.lock().unwrap() = index;
+        Ok(())
     }
 }
 

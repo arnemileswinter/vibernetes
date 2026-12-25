@@ -16,7 +16,7 @@ use v8s_consensus::net::{Channel, Limits, Net};
 use v8s_consensus::tls::{ORGANIZATION, Question, Tls, common_name};
 use v8s_consensus::{
     Identity, Index, InstallError, KeyPin, MachineError, Membership, Memory, Node, NodeId, Options,
-    SnapshotSink, SnapshotSource, StateMachine, Transport, cluster,
+    ProposeError, ReadError, SnapshotSink, SnapshotSource, StateMachine, Transport, cluster,
 };
 use v8s_crypto::alg::KeyType;
 use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
@@ -178,36 +178,39 @@ async fn only_control_plane_servers_get_through() {
 }
 
 #[derive(Clone, Default)]
-struct Applied(Arc<Mutex<Vec<Bytes>>>);
+struct Applied(Arc<Mutex<Vec<Bytes>>>, Arc<Mutex<Index>>);
 
-struct Nothing;
+/// The commands that were applied, a chunk each.
+struct Image(Vec<Bytes>);
 
-impl SnapshotSource for Nothing {
+impl SnapshotSource for Image {
     fn size(&self) -> u64 {
-        0
+        self.0.iter().map(|chunk| chunk.len() as u64).sum()
     }
 
     fn read(&mut self, _: usize) -> Result<Option<Bytes>, MachineError> {
-        Ok(None)
+        Ok((!self.0.is_empty()).then(|| self.0.remove(0)))
     }
 }
 
-impl SnapshotSink for Nothing {
-    fn write(&mut self, _: Bytes) -> Result<(), MachineError> {
+impl SnapshotSink for Image {
+    fn write(&mut self, chunk: Bytes) -> Result<(), MachineError> {
+        self.0.extend((!chunk.is_empty()).then_some(chunk));
         Ok(())
     }
 }
 
 impl StateMachine for Applied {
-    type Source = Nothing;
-    type Sink = Nothing;
+    type Source = Image;
+    type Sink = Image;
 
     async fn durable(&mut self) -> Result<Index, MachineError> {
         Ok(0)
     }
 
-    async fn apply(&mut self, _: Index, command: Option<Bytes>) -> Result<(), MachineError> {
+    async fn apply(&mut self, index: Index, command: Option<Bytes>) -> Result<(), MachineError> {
         self.0.lock().unwrap().extend(command);
+        *self.1.lock().unwrap() = index;
         Ok(())
     }
 
@@ -215,16 +218,19 @@ impl StateMachine for Applied {
         Ok(0)
     }
 
-    async fn snapshot(&mut self) -> Result<(Index, Nothing), MachineError> {
-        Err(MachineError::new("not in this test"))
+    async fn snapshot(&mut self) -> Result<(Index, Image), MachineError> {
+        let commands = self.0.lock().unwrap().clone();
+        Ok((*self.1.lock().unwrap(), Image(commands)))
     }
 
-    fn sink(&mut self) -> Result<Nothing, MachineError> {
-        Ok(Nothing)
+    fn sink(&mut self) -> Result<Image, MachineError> {
+        Ok(Image(Vec::new()))
     }
 
-    async fn install(&mut self, _: Index, _: Nothing) -> Result<(), InstallError> {
-        Err(InstallError::Image(MachineError::new("not in this test")))
+    async fn install(&mut self, index: Index, image: Image) -> Result<(), InstallError> {
+        *self.0.lock().unwrap() = image.0;
+        *self.1.lock().unwrap() = index;
+        Ok(())
     }
 }
 
@@ -286,12 +292,37 @@ async fn a_cluster_forms_over_tls() {
             .unwrap();
         others.push((node, applied));
     }
-    first.propose(Bytes::from_static(b"two")).await.unwrap();
-    for (node, applied) in &others {
-        node.read_barrier().await.unwrap();
+    // Leadership may move at any time, and does here: a write goes to whoever leads.
+    let _ = first.transfer_leadership(None).await;
+    let mut at = first.clone();
+    loop {
+        match at.propose(Bytes::from_static(b"two")).await {
+            Ok(_) => break,
+            Err(ProposeError::NotLeader { leader }) => {
+                let nodes = others.iter().map(|(node, _)| node).chain([&first]);
+                let named = leader.map(|(id, _)| id);
+                at = nodes
+                    .into_iter()
+                    .find(|node| Some(node.id()) == named)
+                    .unwrap_or(&first)
+                    .clone();
+            }
+            Err(ProposeError::Lost) => {}
+            Err(error) => panic!("{error}"),
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let others = others.iter().map(|(node, applied)| (node, applied));
+    for (node, applied) in others.chain([(&first, &first_applied)]) {
+        loop {
+            match node.read_barrier().await {
+                Ok(_) => break,
+                Err(ReadError::NoLeader) => tokio::time::sleep(Duration::from_millis(10)).await,
+                Err(error) => panic!("{error}"),
+            }
+        }
         assert_eq!(*applied.0.lock().unwrap(), ["one", "two"]);
     }
-    assert_eq!(*first_applied.0.lock().unwrap(), ["one", "two"]);
 
     // Every server holds the authority's key. One that was a member, or
     // anyone who took that key, certifies itself as member 2: over a key

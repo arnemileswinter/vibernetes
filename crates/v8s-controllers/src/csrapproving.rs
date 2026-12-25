@@ -323,9 +323,11 @@ impl CsrApprovingController {
                                    node for its own name and addresses.";
                     self.approve(&cached, message).await
                 }
-                Err(reason) => Err(Error::Invalid(format!(
-                    "csr {name:?} is not approved automatically: {reason}"
-                ))),
+                // Left pending; a change of the Node brings the request back.
+                Err(reason) => {
+                    tracing::debug!(csr = %name, reason, "not approved automatically");
+                    Ok(())
+                }
             };
         }
         Ok(())

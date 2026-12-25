@@ -1,0 +1,958 @@
+//! [`Client`] over one multiplexed HTTP/2 connection.
+//!
+//! Every request and every watch is a stream of the same connection. The connection is
+//! opened on first use, replaced when it breaks or when the credentials change, and
+//! attempts to open it are paced. Failures reach the caller as the [`Status`] a server
+//! would have sent: 503 when the server cannot be reached, 504 when it does not answer in
+//! time.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use bytes::{Bytes, BytesMut};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, USER_AGENT, WARNING};
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use serde::Deserialize;
+use tokio_rustls::rustls::ClientConfig;
+use v8s_api::client::{
+    BoxFuture, Client, DeleteOptions, ListOptions, Object, ObjectList, Patch, PatchType, Result,
+    WatchOptions, WatchStream, WriteOptions,
+};
+use v8s_api::ident::{ResourceRef, ResourceScope};
+use v8s_api::meta::split_list;
+use v8s_api::status::{Reason, Status};
+use v8s_crypto::cert::TrustBundle;
+
+use crate::config::{
+    Config, Credentials, Error, Server, WarningHook, certificates_from_pem, private_key_from_pem,
+    read, read_token,
+};
+use crate::connection::{Sender, backoff, dial, jitter};
+use crate::request::{self, Target};
+use crate::watch::Events;
+
+/// The largest response body read into memory. Lists are paged by their consumers; a
+/// response beyond this is refused instead of exhausting a small node.
+const MAX_RESPONSE: usize = 64 * 1024 * 1024;
+/// Attempts after the server asked to retry later (429, or 5xx with `Retry-After`).
+const MAX_RETRY_AFTER: u32 = 10;
+const MAX_RETRY_AFTER_WAIT: Duration = Duration::from_secs(60);
+/// Attempts after a connection broke under a request that is safe to repeat.
+const MAX_TRANSPORT_RETRIES: u32 = 2;
+/// How often file-based credentials are looked at again.
+const CREDENTIAL_REFRESH: Duration = Duration::from_secs(60);
+/// The server ends a watch after a duration drawn from this range, which spreads the
+/// re-establishment of watches and bounds how long a stream outlives a credential change.
+const WATCH_TIMEOUT: (Duration, Duration) = (Duration::from_secs(300), Duration::from_secs(600));
+
+const JSON: &str = "application/json";
+const METADATA_LIST: &str = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1";
+const METADATA: &str = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1";
+
+/// What a response is asked to be.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Full,
+    MetadataList,
+    MetadataWatch,
+}
+
+/// The one place where the wire encoding of responses is chosen.
+fn accept(form: Form) -> &'static str {
+    match form {
+        Form::Full => JSON,
+        Form::MetadataList => METADATA_LIST,
+        Form::MetadataWatch => METADATA,
+    }
+}
+
+struct Call {
+    method: Method,
+    target: String,
+    accept: &'static str,
+    body: Option<(&'static str, Bytes)>,
+    /// Hand over a successful response body unread.
+    streaming: bool,
+}
+
+impl Call {
+    fn new(method: Method, target: String) -> Self {
+        Self {
+            method,
+            target,
+            accept: JSON,
+            body: None,
+            streaming: false,
+        }
+    }
+
+    fn body(mut self, content_type: &'static str, body: Bytes) -> Self {
+        self.body = Some((content_type, body));
+        self
+    }
+}
+
+enum Payload {
+    Whole(Bytes),
+    Stream(Incoming),
+}
+
+struct Reply {
+    status: StatusCode,
+    payload: Payload,
+}
+
+type Stamp = [Option<SystemTime>; 2];
+
+fn stamp(certificate: &Path, key: &Path) -> Stamp {
+    [certificate, key].map(|path| std::fs::metadata(path).and_then(|m| m.modified()).ok())
+}
+
+struct Live {
+    id: u64,
+    sender: Sender,
+    bearer: Option<HeaderValue>,
+    credentials: Arc<Credentials>,
+    stamp: Option<Stamp>,
+    refreshed: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    live: Option<Live>,
+    next_id: u64,
+    failures: u32,
+    not_before: Option<Instant>,
+}
+
+struct Connection {
+    id: u64,
+    sender: Sender,
+    bearer: Option<HeaderValue>,
+}
+
+struct Inner {
+    server: Server,
+    trust: TrustBundle,
+    request_timeout: Duration,
+    user_agent: HeaderValue,
+    on_warning: WarningHook,
+    credentials: Mutex<Arc<Credentials>>,
+    state: tokio::sync::Mutex<State>,
+    watch_list_unsupported: AtomicBool,
+}
+
+/// The API over HTTP/2. Clones share the connection.
+#[derive(Clone)]
+pub struct HttpClient {
+    inner: Arc<Inner>,
+}
+
+fn unavailable(error: impl std::fmt::Display) -> Status {
+    Status::service_unavailable(error.to_string())
+}
+
+fn bearer(token: &crate::config::Token) -> Result<HeaderValue, Error> {
+    let mut value = HeaderValue::try_from(format!("Bearer {}", token.expose()))
+        .map_err(|_| Error::Kubeconfig("token is not a bearer token".to_owned()))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn reason_for(code: u16) -> Reason {
+    match code {
+        400 => Reason::BadRequest,
+        401 => Reason::Unauthorized,
+        403 => Reason::Forbidden,
+        404 => Reason::NotFound,
+        405 => Reason::MethodNotAllowed,
+        406 => Reason::NotAcceptable,
+        409 => Reason::Conflict,
+        410 => Reason::Gone,
+        413 => Reason::RequestEntityTooLarge,
+        415 => Reason::UnsupportedMediaType,
+        422 => Reason::Invalid,
+        429 => Reason::TooManyRequests,
+        500 => Reason::InternalError,
+        503 => Reason::ServiceUnavailable,
+        504 => Reason::Timeout,
+        _ => Reason::Unknown,
+    }
+}
+
+fn is_status(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Kind<'a> {
+        #[serde(default, borrow)]
+        kind: Option<std::borrow::Cow<'a, str>>,
+    }
+    serde_json::from_slice::<Kind<'_>>(body).is_ok_and(|k| k.kind.as_deref() == Some("Status"))
+}
+
+/// The failure a response body describes: the `Status` it holds, or one made from the
+/// HTTP code when the body is something else, as from a proxy in between.
+pub(crate) fn status_from_body(code: u16, body: &[u8]) -> Status {
+    if is_status(body)
+        && let Ok(mut status) = serde_json::from_slice::<Status>(body)
+    {
+        if status.code == 0 {
+            status.code = code;
+        }
+        return status;
+    }
+    let text = String::from_utf8_lossy(&body[..body.len().min(256)]);
+    Status {
+        code,
+        reason: reason_for(code),
+        message: format!(
+            "the server responded with the status code {code} but did not return more information: {}",
+            text.trim()
+        ),
+        details: None,
+    }
+}
+
+/// The text of a `Warning: 299 - "text"` header value.
+fn warning_text(value: &str) -> Option<String> {
+    let rest = value.trim().strip_prefix("299 ")?;
+    let (_agent, rest) = rest.split_once(' ')?;
+    let quoted = rest.trim_start().strip_prefix('"')?;
+    let mut text = String::new();
+    let mut chars = quoted.chars();
+    loop {
+        match chars.next()? {
+            '"' => return Some(text),
+            '\\' => text.push(chars.next()?),
+            other => text.push(other),
+        }
+    }
+}
+
+fn retry_after(status: StatusCode, headers: &HeaderMap) -> Option<Duration> {
+    if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+        return None;
+    }
+    let seconds: u64 = headers
+        .get(RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER_WAIT))
+}
+
+async fn collect(mut body: Incoming) -> Result<Bytes> {
+    let mut first: Option<Bytes> = None;
+    let mut rest: Option<BytesMut> = None;
+    let mut length = 0usize;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| unavailable(format_args!("reading the response: {e}")))?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        length += data.len();
+        if length > MAX_RESPONSE {
+            return Err(Status::internal_error(format!(
+                "the response exceeds {MAX_RESPONSE} bytes; list with a limit"
+            )));
+        }
+        match (&mut rest, first.take()) {
+            (Some(rest), _) => rest.extend_from_slice(&data),
+            (None, None) => first = Some(data),
+            (None, Some(head)) => {
+                let mut buffer = BytesMut::with_capacity(head.len() + data.len());
+                buffer.extend_from_slice(&head);
+                buffer.extend_from_slice(&data);
+                rest = Some(buffer);
+            }
+        }
+    }
+    Ok(rest.map(BytesMut::freeze).or(first).unwrap_or_default())
+}
+
+fn object(bytes: Bytes) -> Result<Object> {
+    Object::from_bytes(bytes).map_err(|e| {
+        Status::internal_error(format_args!("the server sent a malformed object: {e}"))
+    })
+}
+
+fn write_params(target: &mut Target, options: &WriteOptions) {
+    if options.dry_run {
+        target.param("dryRun", "All");
+    }
+    target.optional("fieldManager", options.field_manager.as_deref());
+}
+
+fn selection_params(target: &mut Target, options: &ListOptions) {
+    target
+        .optional("labelSelector", options.label_selector.as_deref())
+        .optional("fieldSelector", options.field_selector.as_deref())
+        .optional("limit", options.limit.map(|l| l.to_string()).as_deref())
+        .optional("continue", options.continue_token.as_deref())
+        .optional("resourceVersion", options.resource_version.as_deref())
+        .optional(
+            "resourceVersionMatch",
+            options
+                .resource_version_match
+                .map(v8s_api::client::ResourceVersionMatch::as_str),
+        );
+}
+
+fn delete_body(options: &DeleteOptions) -> Bytes {
+    let mut body = serde_json::Map::new();
+    body.insert("kind".to_owned(), "DeleteOptions".into());
+    body.insert("apiVersion".to_owned(), "v1".into());
+    if let Some(grace) = options.grace_period_seconds {
+        body.insert("gracePeriodSeconds".to_owned(), grace.into());
+    }
+    let mut preconditions = serde_json::Map::new();
+    if let Some(uid) = &options.preconditions.uid {
+        preconditions.insert("uid".to_owned(), uid.as_str().into());
+    }
+    if let Some(revision) = &options.preconditions.resource_version {
+        preconditions.insert("resourceVersion".to_owned(), revision.as_str().into());
+    }
+    if !preconditions.is_empty() {
+        body.insert("preconditions".to_owned(), preconditions.into());
+    }
+    if let Some(policy) = options.propagation_policy {
+        body.insert("propagationPolicy".to_owned(), policy.as_str().into());
+    }
+    if options.dry_run {
+        body.insert("dryRun".to_owned(), vec!["All"].into());
+    }
+    serde_json::Value::Object(body).to_string().into()
+}
+
+/// Whether the object a delete returned is still there: marked as deleting and held by
+/// finalizers or a grace period. Otherwise it is the last state of an object now gone.
+fn survives_delete(object: &Object) -> bool {
+    object.meta.is_deleting()
+        && (!object.meta.finalizers.is_empty()
+            || object
+                .meta
+                .deletion_grace_period_seconds
+                .is_some_and(|s| s > 0))
+}
+
+impl Inner {
+    fn credentials(&self) -> Arc<Credentials> {
+        self.credentials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn tls(&self, credentials: &Credentials) -> Result<(Arc<ClientConfig>, Option<Stamp>), Error> {
+        let trust = &self.trust;
+        let (mut config, stamp) = match credentials {
+            Credentials::Certificate { chain, key } => (
+                v8s_crypto::tls::client_config(trust, Some((chain.clone(), key)))?,
+                None,
+            ),
+            Credentials::CertificateFiles { certificate, key } => {
+                // Taken first: a change between here and the reads is then seen later.
+                let stamp = stamp(certificate, key);
+                let chain = certificates_from_pem(&read(certificate)?, certificate)?;
+                let key = private_key_from_pem(&read(key)?, key)?;
+                (
+                    v8s_crypto::tls::client_config(trust, Some((chain, &key)))?,
+                    Some(stamp),
+                )
+            }
+            Credentials::Anonymous | Credentials::Token(_) | Credentials::TokenFile(_) => {
+                (v8s_crypto::tls::client_config(trust, None)?, None)
+            }
+        };
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        Ok((Arc::new(config), stamp))
+    }
+
+    fn bearer(credentials: &Credentials) -> Result<Option<HeaderValue>, Error> {
+        match credentials {
+            Credentials::Token(token) => bearer(token).map(Some),
+            Credentials::TokenFile(path) => bearer(&read_token(path)?).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether the connection still stands for what the client is to present.
+    fn current(live: &mut Live, credentials: &Arc<Credentials>) -> bool {
+        if live.sender.is_closed() || !Arc::ptr_eq(&live.credentials, credentials) {
+            return false;
+        }
+        if live.refreshed.elapsed() < CREDENTIAL_REFRESH {
+            return true;
+        }
+        live.refreshed = Instant::now();
+        match &**credentials {
+            Credentials::CertificateFiles { certificate, key } => {
+                live.stamp == Some(stamp(certificate, key))
+            }
+            Credentials::TokenFile(_) => {
+                match Self::bearer(credentials) {
+                    Ok(bearer) => live.bearer = bearer,
+                    Err(error) => tracing::warn!(%error, "keeping the previous token"),
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    async fn connection(&self) -> Result<Connection> {
+        let credentials = self.credentials();
+        let mut state = self.state.lock().await;
+        if let Some(live) = &mut state.live {
+            if Self::current(live, &credentials) {
+                return Ok(Connection {
+                    id: live.id,
+                    sender: live.sender.clone(),
+                    bearer: live.bearer.clone(),
+                });
+            }
+            state.live = None;
+        }
+        // Held across the wait and the dial: callers queue here and share the outcome.
+        if let Some(not_before) = state.not_before.take() {
+            tokio::time::sleep_until(not_before.into()).await;
+        }
+        let opened = async {
+            let (tls, stamp) = self.tls(&credentials).map_err(unavailable)?;
+            let bearer = Self::bearer(&credentials).map_err(unavailable)?;
+            let sender = dial(&self.server, tls).await.map_err(unavailable)?;
+            Ok((sender, bearer, stamp))
+        };
+        match opened.await {
+            Ok((sender, bearer, stamp)) => {
+                state.failures = 0;
+                state.next_id += 1;
+                let id = state.next_id;
+                state.live = Some(Live {
+                    id,
+                    sender: sender.clone(),
+                    bearer: bearer.clone(),
+                    credentials,
+                    stamp,
+                    refreshed: Instant::now(),
+                });
+                Ok(Connection { id, sender, bearer })
+            }
+            Err(status) => {
+                state.failures = state.failures.saturating_add(1);
+                state.not_before = Some(Instant::now() + backoff(state.failures));
+                Err(status)
+            }
+        }
+    }
+
+    async fn discard(&self, id: u64) {
+        let mut state = self.state.lock().await;
+        if state.live.as_ref().is_some_and(|live| live.id == id) {
+            state.live = None;
+        }
+    }
+
+    fn request(&self, call: &Call, bearer: Option<HeaderValue>) -> Result<Request<Full<Bytes>>> {
+        let uri = format!("https://{}{}", self.server.authority, call.target);
+        let mut builder = Request::builder()
+            .method(call.method.clone())
+            .uri(uri)
+            .header(ACCEPT, call.accept)
+            .header(USER_AGENT, self.user_agent.clone());
+        if let Some(bearer) = bearer {
+            builder = builder.header(AUTHORIZATION, bearer);
+        }
+        let body = match &call.body {
+            Some((content_type, body)) => {
+                builder = builder.header(CONTENT_TYPE, *content_type);
+                body.clone()
+            }
+            None => Bytes::new(),
+        };
+        builder
+            .body(Full::new(body))
+            .map_err(|e| Status::bad_request(format!("request cannot be sent: {e}")))
+    }
+
+    fn warn(&self, headers: &HeaderMap) {
+        for value in headers.get_all(WARNING) {
+            if let Some(text) = value.to_str().ok().and_then(warning_text) {
+                (self.on_warning)(&text);
+            }
+        }
+    }
+
+    /// One attempt. `Err(Err(_))` is a transport failure, which may be worth another attempt.
+    async fn attempt(
+        &self,
+        call: &Call,
+        connection: Connection,
+    ) -> Result<(Reply, HeaderMap), Result<Status, (hyper::Error, u64)>> {
+        let Connection {
+            id,
+            mut sender,
+            bearer,
+        } = connection;
+        let request = self.request(call, bearer).map_err(Ok)?;
+        sender.ready().await.map_err(|e| Err((e, id)))?;
+        let response = sender
+            .send_request(request)
+            .await
+            .map_err(|e| Err((e, id)))?;
+        let (parts, body) = response.into_parts();
+        let payload = if call.streaming && parts.status.is_success() {
+            Payload::Stream(body)
+        } else {
+            Payload::Whole(collect(body).await.map_err(Ok)?)
+        };
+        Ok((
+            Reply {
+                status: parts.status,
+                payload,
+            },
+            parts.headers,
+        ))
+    }
+
+    async fn send(&self, call: &Call) -> Result<Reply> {
+        let mut transport_retries = 0;
+        let mut retries_after = 0;
+        loop {
+            let connection = self.connection().await?;
+            let attempt =
+                tokio::time::timeout(self.request_timeout, self.attempt(call, connection));
+            let (reply, headers) = match attempt.await {
+                Ok(Ok(answer)) => answer,
+                Ok(Err(Ok(status))) => return Err(status),
+                Ok(Err(Err((error, id)))) => {
+                    self.discard(id).await;
+                    // A cancelled request never left; anything else may have been acted on.
+                    let repeatable = call.method == Method::GET || error.is_canceled();
+                    if repeatable && transport_retries < MAX_TRANSPORT_RETRIES {
+                        transport_retries += 1;
+                        continue;
+                    }
+                    return Err(unavailable(format_args!(
+                        "{} {}: {error}",
+                        call.method, self.server.authority
+                    )));
+                }
+                Err(_) => {
+                    return Err(Status::timeout(
+                        &format!(
+                            "no response from {} within {:?}",
+                            self.server.authority, self.request_timeout
+                        ),
+                        0,
+                    ));
+                }
+            };
+            self.warn(&headers);
+            if let Some(wait) = retry_after(reply.status, &headers)
+                && retries_after < MAX_RETRY_AFTER
+            {
+                retries_after += 1;
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            return Ok(reply);
+        }
+    }
+
+    /// The body of a successful response; the `Status` of a failed one.
+    async fn exchange(&self, call: &Call) -> Result<(StatusCode, Bytes)> {
+        let reply = self.send(call).await?;
+        let Payload::Whole(body) = reply.payload else {
+            return Err(Status::internal_error("unexpected streaming response"));
+        };
+        if reply.status.is_success() {
+            Ok((reply.status, body))
+        } else {
+            Err(status_from_body(reply.status.as_u16(), &body))
+        }
+    }
+
+    async fn list(
+        &self,
+        scope: &ResourceScope,
+        options: &ListOptions,
+        form: Form,
+    ) -> Result<ObjectList> {
+        let mut target = Target::new(request::collection(&self.server.base_path, scope));
+        selection_params(&mut target, options);
+        let mut call = Call::new(Method::GET, target.finish());
+        call.accept = accept(form);
+        let (_, body) = self.exchange(&call).await?;
+        let list = split_list(&body).map_err(|e| {
+            Status::internal_error(format_args!("the server sent a malformed list: {e}"))
+        })?;
+        // A server that does not know the metadata form answers with full objects.
+        let reduce = form == Form::MetadataList && list.kind != "PartialObjectMetadataList";
+        let items = list
+            .items
+            .into_iter()
+            .map(|bytes| {
+                let item = object(bytes)?;
+                if reduce {
+                    item.metadata_only().map_err(Status::internal_error)
+                } else {
+                    Ok(item)
+                }
+            })
+            .collect::<Result<_>>()?;
+        Ok(ObjectList {
+            resource_version: list.resource_version,
+            continue_token: list.continue_token,
+            remaining_item_count: list.remaining_item_count,
+            items,
+        })
+    }
+
+    async fn open_watch(
+        &self,
+        scope: &ResourceScope,
+        options: &WatchOptions,
+        form: Form,
+        initial_events: bool,
+    ) -> Result<Incoming> {
+        let mut target = Target::new(request::collection(&self.server.base_path, scope));
+        let timeout = jitter(WATCH_TIMEOUT.0, WATCH_TIMEOUT.1).as_secs();
+        target
+            .param("watch", "true")
+            .optional("labelSelector", options.label_selector.as_deref())
+            .optional("fieldSelector", options.field_selector.as_deref())
+            .optional("resourceVersion", options.resource_version.as_deref())
+            .param("timeoutSeconds", &timeout.to_string());
+        if options.allow_bookmarks {
+            target.param("allowWatchBookmarks", "true");
+        }
+        if initial_events {
+            target
+                .param("sendInitialEvents", "true")
+                .param("resourceVersionMatch", "NotOlderThan");
+        }
+        let mut call = Call::new(Method::GET, target.finish());
+        call.accept = accept(form);
+        call.streaming = true;
+        let reply = self.send(&call).await?;
+        match reply.payload {
+            Payload::Stream(body) => Ok(body),
+            Payload::Whole(body) => Err(status_from_body(reply.status.as_u16(), &body)),
+        }
+    }
+
+    async fn watch(
+        &self,
+        scope: &ResourceScope,
+        options: &WatchOptions,
+        form: Form,
+    ) -> Result<WatchStream> {
+        // Without a revision to start from, ask for the current state as a stream that
+        // ends in a bookmark; a server that cannot do that is asked the plain way.
+        let from_nothing = options
+            .resource_version
+            .as_deref()
+            .is_none_or(str::is_empty);
+        let initial_events = from_nothing
+            && options.allow_bookmarks
+            && !self.watch_list_unsupported.load(Ordering::Relaxed);
+        let body = match self.open_watch(scope, options, form, initial_events).await {
+            Err(status) if initial_events && (status.is_invalid() || status.is_bad_request()) => {
+                self.watch_list_unsupported.store(true, Ordering::Relaxed);
+                self.open_watch(scope, options, form, false).await?
+            }
+            other => other?,
+        };
+        Ok(Box::pin(Events::new(body, form == Form::MetadataWatch)))
+    }
+}
+
+impl HttpClient {
+    /// Opens nothing yet; the first request connects.
+    ///
+    /// # Errors
+    /// When the user agent cannot be sent in a header.
+    pub fn new(config: Config) -> Result<Self, Error> {
+        let user_agent = HeaderValue::try_from(config.user_agent)
+            .map_err(|_| Error::Kubeconfig("user agent is not a header value".to_owned()))?;
+        let on_warning = config
+            .on_warning
+            .unwrap_or_else(|| Arc::new(|text| tracing::warn!(warning = text, "API server")));
+        Ok(Self {
+            inner: Arc::new(Inner {
+                server: config.server,
+                trust: config.trust,
+                request_timeout: config.request_timeout,
+                user_agent,
+                on_warning,
+                credentials: Mutex::new(Arc::new(config.credentials)),
+                state: tokio::sync::Mutex::new(State::default()),
+                watch_list_unsupported: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// Replaces the identity. Requests from now on use a new connection; watches on the
+    /// old one last until the server ends them.
+    pub fn set_credentials(&self, credentials: Credentials) {
+        *self
+            .inner
+            .credentials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(credentials);
+    }
+
+    #[must_use]
+    pub fn server(&self) -> &Server {
+        &self.inner.server
+    }
+
+    #[must_use]
+    pub fn trust(&self) -> &TrustBundle {
+        &self.inner.trust
+    }
+}
+
+impl Client for HttpClient {
+    fn get<'a>(&'a self, target: &'a ResourceRef) -> BoxFuture<'a, Result<Object>> {
+        Box::pin(async move {
+            let path = request::object(&self.inner.server.base_path, target);
+            let (_, body) = self.inner.exchange(&Call::new(Method::GET, path)).await?;
+            object(body)
+        })
+    }
+
+    fn list<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a ListOptions,
+    ) -> BoxFuture<'a, Result<ObjectList>> {
+        Box::pin(self.inner.list(scope, options, Form::Full))
+    }
+
+    fn watch<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a WatchOptions,
+    ) -> BoxFuture<'a, Result<WatchStream>> {
+        Box::pin(self.inner.watch(scope, options, Form::Full))
+    }
+
+    fn list_metadata<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a ListOptions,
+    ) -> BoxFuture<'a, Result<ObjectList>> {
+        Box::pin(self.inner.list(scope, options, Form::MetadataList))
+    }
+
+    fn watch_metadata<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        options: &'a WatchOptions,
+    ) -> BoxFuture<'a, Result<WatchStream>> {
+        Box::pin(self.inner.watch(scope, options, Form::MetadataWatch))
+    }
+
+    fn create<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        body: Bytes,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Object>> {
+        Box::pin(async move {
+            let mut target = Target::new(request::collection(&self.inner.server.base_path, scope));
+            write_params(&mut target, options);
+            let call = Call::new(Method::POST, target.finish()).body(JSON, body);
+            let (_, body) = self.inner.exchange(&call).await?;
+            object(body)
+        })
+    }
+
+    fn create_subresource<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        body: Bytes,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Bytes>> {
+        Box::pin(async move {
+            let mut path = Target::new(request::object(&self.inner.server.base_path, target));
+            write_params(&mut path, options);
+            let call = Call::new(Method::POST, path.finish()).body(JSON, body);
+            let (_, body) = self.inner.exchange(&call).await?;
+            Ok(body)
+        })
+    }
+
+    fn update<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        body: Bytes,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Object>> {
+        Box::pin(async move {
+            let mut path = Target::new(request::object(&self.inner.server.base_path, target));
+            write_params(&mut path, options);
+            let call = Call::new(Method::PUT, path.finish()).body(JSON, body);
+            let (_, body) = self.inner.exchange(&call).await?;
+            object(body)
+        })
+    }
+
+    fn patch<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        patch: Patch,
+        options: &'a WriteOptions,
+    ) -> BoxFuture<'a, Result<Object>> {
+        Box::pin(async move {
+            let mut path = Target::new(request::object(&self.inner.server.base_path, target));
+            write_params(&mut path, options);
+            if patch.force && patch.patch_type == PatchType::Apply {
+                path.param("force", "true");
+            }
+            let call = Call::new(Method::PATCH, path.finish())
+                .body(patch.patch_type.content_type(), patch.body);
+            let (_, body) = self.inner.exchange(&call).await?;
+            object(body)
+        })
+    }
+
+    fn delete<'a>(
+        &'a self,
+        target: &'a ResourceRef,
+        options: &'a DeleteOptions,
+    ) -> BoxFuture<'a, Result<Option<Object>>> {
+        Box::pin(async move {
+            let path = request::object(&self.inner.server.base_path, target);
+            let call = Call::new(Method::DELETE, path).body(JSON, delete_body(options));
+            let (code, body) = self.inner.exchange(&call).await?;
+            if is_status(&body) {
+                return Ok(None);
+            }
+            let object = object(body)?;
+            Ok((code == StatusCode::ACCEPTED || survives_delete(&object)).then_some(object))
+        })
+    }
+
+    fn delete_collection<'a>(
+        &'a self,
+        scope: &'a ResourceScope,
+        selection: &'a ListOptions,
+        options: &'a DeleteOptions,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut target = Target::new(request::collection(&self.inner.server.base_path, scope));
+            selection_params(&mut target, selection);
+            let call = Call::new(Method::DELETE, target.finish()).body(JSON, delete_body(options));
+            self.inner.exchange(&call).await?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warning_headers() {
+        assert_eq!(
+            warning_text(r#"299 - "batch/v1beta1 CronJob is deprecated""#).as_deref(),
+            Some("batch/v1beta1 CronJob is deprecated")
+        );
+        assert_eq!(
+            warning_text(r#"299 kube "a \"quoted\" \\ word" "Sat, 01 Jan 2028 00:00:00 GMT""#)
+                .as_deref(),
+            Some(r#"a "quoted" \ word"#)
+        );
+        for other in ["199 - \"x\"", "299 -", "299 - unquoted", "299 - \"open"] {
+            assert_eq!(warning_text(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn failures_without_a_status_body_are_classified_by_code() {
+        let status = status_from_body(404, b"404 page not found\n");
+        assert!(status.is_not_found());
+        assert!(status.message.contains("404 page not found"));
+        assert_eq!(status_from_body(502, b"<html>").reason, Reason::Unknown);
+        // Any JSON object would decode as an empty Status.
+        assert!(status_from_body(409, br#"{"kind":"Pod"}"#).is_conflict());
+
+        let status = status_from_body(
+            409,
+            br#"{"kind":"Status","apiVersion":"v1","status":"Failure","message":"m","reason":"AlreadyExists","code":409}"#,
+        );
+        assert!(status.is_already_exists());
+        assert_eq!(status.message, "m");
+        let status = status_from_body(403, br#"{"kind":"Status","reason":"Forbidden"}"#);
+        assert_eq!(status.code, 403);
+    }
+
+    #[test]
+    fn retry_after_applies_to_throttling_and_server_errors() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(retry_after(StatusCode::TOO_MANY_REQUESTS, &headers), None);
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("3"));
+        let three = Some(Duration::from_secs(3));
+        assert_eq!(retry_after(StatusCode::TOO_MANY_REQUESTS, &headers), three);
+        assert_eq!(
+            retry_after(StatusCode::SERVICE_UNAVAILABLE, &headers),
+            three
+        );
+        assert_eq!(retry_after(StatusCode::CONFLICT, &headers), None);
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("86400"));
+        assert_eq!(
+            retry_after(StatusCode::TOO_MANY_REQUESTS, &headers),
+            Some(MAX_RETRY_AFTER_WAIT)
+        );
+    }
+
+    #[test]
+    fn delete_options_on_the_wire() {
+        assert_eq!(
+            delete_body(&DeleteOptions::default()),
+            r#"{"apiVersion":"v1","kind":"DeleteOptions"}"#
+        );
+        let options = DeleteOptions {
+            grace_period_seconds: Some(0),
+            preconditions: v8s_api::client::Preconditions {
+                uid: Some("u".to_owned()),
+                resource_version: Some("7".to_owned()),
+            },
+            propagation_policy: Some(v8s_api::client::PropagationPolicy::Foreground),
+            dry_run: true,
+        };
+        let body: serde_json::Value = serde_json::from_slice(&delete_body(&options)).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "kind": "DeleteOptions", "apiVersion": "v1", "gracePeriodSeconds": 0,
+                "preconditions": {"uid": "u", "resourceVersion": "7"},
+                "propagationPolicy": "Foreground", "dryRun": ["All"],
+            })
+        );
+    }
+
+    #[test]
+    fn a_deleted_object_survives_only_while_something_holds_it() {
+        let state = |json: &'static str| object(Bytes::from_static(json.as_bytes())).unwrap();
+        assert!(!survives_delete(&state(r#"{"metadata":{"name":"a"}}"#)));
+        assert!(!survives_delete(&state(
+            r#"{"metadata":{"name":"a","deletionTimestamp":"2026-01-01T00:00:00Z","deletionGracePeriodSeconds":0}}"#
+        )));
+        assert!(survives_delete(&state(
+            r#"{"metadata":{"name":"a","deletionTimestamp":"2026-01-01T00:00:00Z","deletionGracePeriodSeconds":30}}"#
+        )));
+        assert!(survives_delete(&state(
+            r#"{"metadata":{"name":"a","deletionTimestamp":"2026-01-01T00:00:00Z","finalizers":["x"]}}"#
+        )));
+    }
+}

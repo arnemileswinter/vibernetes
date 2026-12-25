@@ -1,0 +1,15 @@
+//! The API client of agents: [`v8s_api::client::Client`] over HTTP/2 and TLS 1.3.
+
+mod config;
+mod connection;
+mod http;
+mod kubeconfig;
+mod request;
+mod watch;
+
+pub use self::config::{
+    Config, Credentials, Error, Server, Token, WarningHook, certificates_from_pem,
+    private_key_from_pem,
+};
+pub use self::http::HttpClient;
+pub use self::kubeconfig::load as load_kubeconfig;

@@ -1,0 +1,254 @@
+//! What a client needs to know: where the server is, whom to trust, and who it is.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
+use v8s_crypto::cert::TrustBundle;
+use v8s_crypto::key::PrivateKey;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("server URL {0:?}: {1}")]
+    Server(String, &'static str),
+    #[error("{}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{}: {reason}", path.display())]
+    Invalid { path: PathBuf, reason: String },
+    #[error("kubeconfig: {0}")]
+    Kubeconfig(String),
+    #[error(transparent)]
+    Certificate(#[from] v8s_crypto::cert::CertError),
+    #[error(transparent)]
+    Key(#[from] v8s_crypto::key::KeyError),
+    #[error(transparent)]
+    Tls(#[from] v8s_crypto::tls::TlsError),
+}
+
+/// A bearer token. It is never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl Token {
+    /// # Errors
+    /// When the text cannot be sent in a header.
+    pub fn new(token: impl Into<String>) -> Result<Self, Error> {
+        let token = token.into();
+        if token.is_empty() || !token.bytes().all(|b| (0x21..0x7f).contains(&b)) {
+            return Err(Error::Kubeconfig("token is not a bearer token".to_owned()));
+        }
+        Ok(Self(token))
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(..)")
+    }
+}
+
+/// How the client identifies itself.
+#[derive(Clone)]
+pub enum Credentials {
+    Anonymous,
+    Token(Token),
+    /// Read again every minute, as tokens in files are replaced by whoever issues them.
+    TokenFile(PathBuf),
+    Certificate {
+        chain: Vec<CertificateDer<'static>>,
+        key: Arc<PrivateKey>,
+    },
+    /// PEM files. When they change, the client reconnects with the new certificate.
+    CertificateFiles {
+        certificate: PathBuf,
+        key: PathBuf,
+    },
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Anonymous => f.write_str("Anonymous"),
+            Self::Token(_) => f.write_str("Token(..)"),
+            Self::TokenFile(path) => write!(f, "TokenFile({})", path.display()),
+            Self::Certificate { .. } => f.write_str("Certificate { .. }"),
+            Self::CertificateFiles { certificate, .. } => {
+                write!(f, "CertificateFiles({})", certificate.display())
+            }
+        }
+    }
+}
+
+/// Receives the text of each `Warning` header of a response.
+pub type WarningHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The address of the API server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Server {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    /// `host[:port]` as sent in requests.
+    pub(crate) authority: String,
+    /// Path prefix in front of `/api` and `/apis`, without a trailing slash.
+    pub(crate) base_path: String,
+    pub(crate) tls_name: ServerName<'static>,
+}
+
+impl Server {
+    /// Parses `https://host[:port][/prefix]`. `tls_server_name` replaces the host for
+    /// certificate verification.
+    ///
+    /// # Errors
+    /// When the URL is not an absolute HTTPS URL.
+    pub fn parse(url: &str, tls_server_name: Option<&str>) -> Result<Self, Error> {
+        let bad = |reason| Error::Server(url.to_owned(), reason);
+        let uri: http::Uri = url.parse().map_err(|_| bad("not a URL"))?;
+        if uri.scheme_str() != Some("https") {
+            return Err(bad("only https is supported"));
+        }
+        if uri.query().is_some() {
+            return Err(bad("must not have a query"));
+        }
+        let authority = uri.authority().ok_or_else(|| bad("no host"))?;
+        if authority.as_str().contains('@') {
+            return Err(bad("must not carry credentials"));
+        }
+        let host = authority
+            .host()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned();
+        let tls_name = ServerName::try_from(tls_server_name.unwrap_or(&host).to_owned())
+            .map_err(|_| bad("host is neither a DNS name nor an IP address"))?;
+        Ok(Self {
+            host,
+            port: authority.port_u16().unwrap_or(443),
+            authority: authority.as_str().to_owned(),
+            base_path: uri.path().trim_end_matches('/').to_owned(),
+            tls_name,
+        })
+    }
+}
+
+impl fmt::Display for Server {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "https://{}{}", self.authority, self.base_path)
+    }
+}
+
+pub struct Config {
+    pub server: Server,
+    pub trust: TrustBundle,
+    pub credentials: Credentials,
+    /// Time allowed for one request and its response; for a watch, until the response starts.
+    pub request_timeout: Duration,
+    pub user_agent: String,
+    /// Defaults to logging the warning.
+    pub on_warning: Option<WarningHook>,
+}
+
+impl Config {
+    #[must_use]
+    pub fn new(server: Server, trust: TrustBundle, credentials: Credentials) -> Self {
+        Self {
+            server,
+            trust,
+            credentials,
+            request_timeout: Duration::from_secs(32),
+            user_agent: concat!("vibernetes/", env!("CARGO_PKG_VERSION")).to_owned(),
+            on_warning: None,
+        }
+    }
+}
+
+pub(crate) fn read(path: &Path) -> Result<Vec<u8>, Error> {
+    std::fs::read(path).map_err(|source| Error::Io {
+        path: path.into(),
+        source,
+    })
+}
+
+fn invalid(path: &Path, reason: &str) -> Error {
+    Error::Invalid {
+        path: path.into(),
+        reason: reason.to_owned(),
+    }
+}
+
+/// Reads the certificates of a PEM document; `origin` names it in errors.
+pub fn certificates_from_pem(
+    pem: &[u8],
+    origin: &Path,
+) -> Result<Vec<CertificateDer<'static>>, Error> {
+    let certificates = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid(origin, "not PEM certificates"))?;
+    if certificates.is_empty() {
+        return Err(invalid(origin, "no certificate found"));
+    }
+    Ok(certificates)
+}
+
+/// Reads the one PKCS#8 private key of a PEM document.
+pub fn private_key_from_pem(pem: &[u8], origin: &Path) -> Result<PrivateKey, Error> {
+    let der = PrivatePkcs8KeyDer::from_pem_slice(pem)
+        .map_err(|_| invalid(origin, "not a PEM PKCS#8 private key"))?;
+    Ok(PrivateKey::from_pkcs8(der.secret_pkcs8_der())?)
+}
+
+/// Reads a file holding one token, surrounded by nothing but whitespace.
+pub(crate) fn read_token(path: &Path) -> Result<Token, Error> {
+    let text = String::from_utf8(read(path)?).map_err(|_| invalid(path, "not text"))?;
+    Token::new(text.trim()).map_err(|_| invalid(path, "does not hold a token"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_urls() {
+        let server = Server::parse("https://server:6443", None).unwrap();
+        assert_eq!((server.host.as_str(), server.port), ("server", 6443));
+        assert_eq!(server.authority, "server:6443");
+        assert_eq!(server.base_path, "");
+
+        let server = Server::parse("https://[::1]:6443/k8s/clusters/a/", None).unwrap();
+        assert_eq!((server.host.as_str(), server.port), ("::1", 6443));
+        assert_eq!(server.base_path, "/k8s/clusters/a");
+        assert!(matches!(server.tls_name, ServerName::IpAddress(_)));
+
+        let server = Server::parse("https://10.0.0.1", Some("kubernetes")).unwrap();
+        assert_eq!(server.port, 443);
+        assert_eq!(server.tls_name, ServerName::try_from("kubernetes").unwrap());
+
+        for url in [
+            "http://server:6443",
+            "server:6443",
+            "https://",
+            "https://user:pw@server",
+            "https://server/?x=1",
+        ] {
+            assert!(Server::parse(url, None).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn tokens_are_not_printed_and_must_fit_a_header() {
+        let token = Token::new("abcdef.0123456789abcdef").unwrap();
+        assert_eq!(format!("{token:?}"), "Token(..)");
+        assert!(Token::new("").is_err());
+        assert!(Token::new("a b").is_err());
+        assert!(Token::new("a\nb").is_err());
+    }
+}

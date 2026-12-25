@@ -33,6 +33,27 @@ and addresses. Whole pods it gets only from a list or watch selecting
 ConfigMaps stay limited to the node's own pods. Namespaces and NetworkPolicies
 a compromised node reads in full.
 
+## Identities inside the server
+
+The control loops and the server's own parts call the API in process. Each call is authorized for the identity of its caller like a request over HTTP, and admission sees that identity.
+
+| Who | Identity | Allowed by |
+|---|---|---|
+| Each controller | `system:serviceaccount:kube-system:<controller>`, upstream's names | upstream's `system:controller:<controller>` ClusterRole |
+| Controller manager itself: informers, events, token Secrets | user `system:kube-controller-manager` | upstream's ClusterRole of that name |
+| Scheduler | user `system:kube-scheduler` | upstream's `system:kube-scheduler` and `system:volume-scheduler` |
+| `kubernetes` Service reconciler | user `system:apiserver` | Roles `vibernetes:kubernetes-service` in `default` and `kube-system` |
+| Join token of `--token-file` | user `vibernetes:join-token` | Role `vibernetes:join-token` in `kube-system` |
+| Cluster DNS addon and node settings | user `vibernetes:addons` | ClusterRole and Role `vibernetes:addons` |
+| A server's own node agent | `system:node:<name>` | node authorizer, as any node |
+
+- **Beyond upstream.** Where a controller here uses a verb upstream's role lacks, the rule is in a ClusterRole `vibernetes:controller:<name>`: approving kubelet serving certificates, `patch` on Deployments, `get` on Pods for the workload controllers and pod garbage collection, `patch` on PersistentVolumeClaims for StatefulSets.
+- **Extension API servers.** A controller reaches what they serve through this server's HTTP endpoint with a ten-minute token of its service account, which the controller manager requests and renews. No client certificate is issued for control loops.
+- **Fixed names.** The server parts change only objects of fixed names. The ConfigMaps they keep state in (`vibernetes-control-ports`, `vibernetes-token-file`) are created empty at bootstrap, so none of them may create ConfigMaps. The join token part may create Secrets in `kube-system` and change none; a token Secret that already exists stays as it is.
+- **`system:masters` in process.** Only the API server's own loopback has it, as upstream: the bootstrap that writes the namespaces, the default policy and the ConfigMaps above at each start, the registration and status of APIServices, and the aggregation layer's discovery and availability requests to extension API servers.
+
+All of these roles are objects of the default policy: visible with `kubectl get clusterroles,roles -A`, restored at each start unless annotated `rbac.authorization.kubernetes.io/autoupdate: "false"`.
+
 ## Rotation
 
 Every key, certificate and sealed value names its algorithm and key, and verification accepts sets (see [architecture.md § Cryptography](architecture.md#cryptography)).

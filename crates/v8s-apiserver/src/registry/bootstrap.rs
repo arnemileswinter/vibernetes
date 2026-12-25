@@ -40,6 +40,10 @@ const RETIRED: [(&str, &str); 3] = [
 /// The pre-shared key of the node-to-node mesh, in `kube-system`.
 const MESH_SECRET: &str = "vibernetes-mesh";
 const NAMESPACES: [&str; 4] = ["default", "kube-system", "kube-public", "kube-node-lease"];
+/// ConfigMaps in `kube-system` that parts of the server keep their state in. They are
+/// created empty here, so that those parts need the right to change only these and not to
+/// create ConfigMaps of any name.
+const SERVER_CONFIG_MAPS: [&str; 2] = ["vibernetes-control-ports", "vibernetes-token-file"];
 
 #[derive(Debug, thiserror::Error)]
 #[error("bootstrap of {what}: {status}")]
@@ -66,6 +70,19 @@ impl Registry {
                 .await
                 .map_err(|status| BootstrapError {
                     what: format!("namespace {name}"),
+                    status,
+                })?;
+        }
+        let config_maps = ResourceScope {
+            gvr: GroupVersionResource::from_static("", "v1", "configmaps"),
+            namespace: Some("kube-system".into()),
+        };
+        for name in SERVER_CONFIG_MAPS {
+            let config_map = serde_json::json!({"metadata": {"name": name}});
+            self.ensure(&user, &config_maps, &config_map)
+                .await
+                .map_err(|status| BootstrapError {
+                    what: format!("configmap {name}"),
                     status,
                 })?;
         }

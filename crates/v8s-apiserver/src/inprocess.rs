@@ -556,13 +556,64 @@ mod tests {
         let system = ResourceScope::namespaced(CONFIGMAPS.clone(), "kube-system");
         assert_eq!(
             code(server.get(&system.object("vibernetes-control-ports")).await),
-            404
+            200
         );
         assert_eq!(
             code(server.get(&system.object("kube-root-ca.crt")).await),
             403
         );
+        assert_eq!(
+            code(server.create(&system, config_map("other"), &options).await),
+            403
+        );
         assert_eq!(code(server.list(&secrets, &all).await), 403);
+    }
+
+    #[tokio::test]
+    async fn the_named_parts_of_the_server_write_only_their_objects() {
+        let registry = registry().await;
+        let options = WriteOptions::default();
+        let secrets = GroupVersionResource::from_static("", "v1", "secrets");
+        let secrets = ResourceScope::namespaced(secrets, "kube-system");
+        let config_maps = ResourceScope::namespaced(CONFIGMAPS.clone(), "kube-system");
+        let mesh = secrets.object("vibernetes-mesh");
+        let merge = |patch: Value| Patch::merge(patch.to_string());
+
+        let tokens = InProcess::user(registry.clone(), "vibernetes:join-token");
+        let token = json!({"metadata": {"name": "bootstrap-token-abcdef"}});
+        let created = tokens
+            .create(&secrets, token.to_string().into(), &options)
+            .await;
+        assert_eq!(code(created), 200);
+        assert_eq!(code(tokens.get(&mesh).await), 403);
+        let overwritten = tokens
+            .update(&mesh, token.to_string().into(), &options)
+            .await;
+        assert_eq!(code(overwritten), 403);
+        let seen = config_maps.object("vibernetes-token-file");
+        let noted = tokens
+            .patch(&seen, merge(json!({"data": {"abcdef": "1"}})), &options)
+            .await;
+        assert_eq!(code(noted), 200);
+        let other = config_maps.object("vibernetes-control-ports");
+        let strayed = tokens
+            .patch(&other, merge(json!({"data": {"abcdef": "1"}})), &options)
+            .await;
+        assert_eq!(code(strayed), 403);
+
+        let addons = InProcess::user(registry, "vibernetes:addons");
+        assert_eq!(code(addons.get(&mesh).await), 403);
+        let strayed = addons
+            .patch(&seen, merge(json!({"data": {"x": "1"}})), &options)
+            .await;
+        assert_eq!(code(strayed), 403);
+        let roles =
+            GroupVersionResource::from_static("rbac.authorization.k8s.io", "v1", "clusterroles");
+        let admin = ResourceRef::cluster(roles, "cluster-admin");
+        let widened = addons
+            .patch(&admin, merge(json!({"rules": []})), &options)
+            .await;
+        assert_eq!(code(widened), 403);
     }
 
     #[tokio::test]

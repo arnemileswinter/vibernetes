@@ -33,8 +33,10 @@ pub const POD_NETWORK: &str = include_str!("bootstrap_policy/pod-network.json");
 
 /// What the control loops of this distribution need beyond the upstream policy, as one
 /// list of roles and bindings of both scopes: the rules its controllers use that
-/// upstream's roles for them lack, and the role of the server's reconciler of the
-/// `kubernetes` Service, which acts as the user `system:apiserver`.
+/// upstream's roles for them lack, and the roles of the server's own parts that act under
+/// a name: the reconciler of the `kubernetes` Service (`system:apiserver`), the
+/// provisioning of the join token (`vibernetes:join-token`) and the deployment of the
+/// addons (`vibernetes:addons`).
 pub const CONTROL_LOOPS: &str = include_str!("bootstrap_policy/control-loops.json");
 
 /// Makes the holders of the administrator certificate cluster administrators
@@ -211,16 +213,16 @@ mod tests {
             .keys()
             .filter(|(namespace, _)| namespace.is_empty())
             .count();
-        assert_eq!(cluster_roles, 32 + 41 + 1 + 5);
-        assert_eq!(policy.roles.len() - cluster_roles, 7 + 1 + 2);
-        assert_eq!(policy.cluster_role_bindings.len(), 13 + 41 + 2 + 3 + 1 + 5);
+        assert_eq!(cluster_roles, 32 + 41 + 1 + 6);
+        assert_eq!(policy.roles.len() - cluster_roles, 7 + 1 + 4);
+        assert_eq!(policy.cluster_role_bindings.len(), 13 + 41 + 2 + 3 + 1 + 6);
         assert_eq!(
             policy
                 .role_bindings
                 .values()
                 .map(|bindings| bindings.len())
                 .sum::<usize>(),
-            7 + 1 + 2
+            7 + 1 + 4
         );
         // Every binding refers to a role of the policy.
         let bindings = policy

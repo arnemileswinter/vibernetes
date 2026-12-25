@@ -48,14 +48,13 @@ fn secrets() -> ResourceScope {
     ResourceScope::namespaced(GroupVersionResource::new("", "v1", "secrets"), NAMESPACE)
 }
 
-/// Makes a token nodes can join with from now on, replacing one of the same id. Without
+/// The name and the body of the Secret that makes `token` one nodes can join with. Without
 /// `ttl` it does not expire.
-pub async fn provision(
-    client: &dyn Client,
+fn secret_of(
     token: &JoinToken,
     ttl: Option<Duration>,
     description: &str,
-) -> Result<(), Error> {
+) -> Result<(String, Bytes), Error> {
     let (id, secret) = token.parts();
     let encode = |text: &str| STANDARD.encode(text);
     let mut data = json!({
@@ -85,6 +84,18 @@ pub async fn provision(
         })
         .to_string(),
     );
+    Ok((name, body))
+}
+
+/// Makes a token nodes can join with from now on, replacing one of the same id. Without
+/// `ttl` it does not expire.
+pub async fn provision(
+    client: &dyn Client,
+    token: &JoinToken,
+    ttl: Option<Duration>,
+    description: &str,
+) -> Result<(), Error> {
+    let (name, body) = secret_of(token, ttl, description)?;
     let scope = secrets();
     let options = WriteOptions::default();
     match client.create(&scope, body.clone(), &options).await {
@@ -102,7 +113,9 @@ const SEEN: &str = "vibernetes-token-file";
 
 /// Makes the token of a server's `--token-file` valid for `ttl`, once: the time counts
 /// from the first start that sees the token, in whichever server of the cluster, and a
-/// later start does not extend it. Returns whether this call made it valid.
+/// later start does not extend it. Returns whether this call made it valid. A Secret of
+/// the token's id that is already there stays as it is: the server may add token Secrets,
+/// not change Secrets.
 ///
 /// # Errors
 /// When the API refuses.
@@ -127,9 +140,14 @@ pub async fn provision_once(
     {
         return Ok(false);
     }
-    provision(client, token, Some(ttl), description).await?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let (_, body) = secret_of(token, Some(ttl), description)?;
     let options = WriteOptions::default();
+    let made = match client.create(&secrets(), body, &options).await {
+        Ok(_) => true,
+        Err(status) if status.reason == Reason::AlreadyExists => false,
+        Err(status) => return Err(status.into()),
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     if seen.is_some() {
         let patch = json!({"data": {id: now.to_string()}}).to_string();
         client.patch(&target, Patch::merge(patch), &options).await?;
@@ -144,7 +162,7 @@ pub async fn provision_once(
             .create(&scope, Bytes::from(body.to_string()), &options)
             .await?;
     }
-    Ok(true)
+    Ok(made)
 }
 
 /// A new token: 6 and 16 characters of `[a-z0-9]`, each drawn uniformly.

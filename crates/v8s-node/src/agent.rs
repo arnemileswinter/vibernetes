@@ -15,6 +15,7 @@ use crate::network::PodNetwork;
 use crate::node::{Alerts, Allocatable, Machine, NodeLifecycle, RuntimeHealth};
 use crate::pod::action::TlsConnector;
 use crate::pod::directory::PodDirectory;
+use crate::pod_resources::PodResources;
 use crate::pod::host::PodView;
 use crate::pod::manager::PodManager;
 use crate::pod::probe::ProbeManager;
@@ -265,6 +266,13 @@ impl<R: Runtime> Agent<R> {
         let directory = self.pods;
         let resources = syncer.resources.clone();
         let (placed_runtime, placed_pods) = (self.runtime.clone(), directory.clone());
+        let pod_resources = PodResources {
+            pods: directory.clone(),
+            devices: syncer.devices.clone(),
+            resources: resources.clone(),
+            dra: syncer.dra.clone(),
+        };
+        let root_dir = self.config.root_dir.clone();
         let alerts = self.alerts;
         let stats = Arc::new(StatsProvider::new(
             self.runtime.clone(),
@@ -330,6 +338,7 @@ impl<R: Runtime> Agent<R> {
                 supervision::restarting("resource managers", || {
                     resources.run(&*placed_runtime, &placed_pods)
                 }),
+                supervision::restarting("pod resources API", || pod_resources.run(&root_dir)),
                 supervision::restarting("image garbage collection", || image_gc.clone().run()),
                 supervision::restarting("container garbage collection", || {
                     container_gc.clone().run()

@@ -758,6 +758,16 @@ impl DeviceManager {
     }
 
     /// Every allocation, for the pod resources API.
+    /// The NUMA nodes a device says it is on.
+    pub(crate) fn numa_nodes(&self, resource: &str, id: &str) -> Vec<i64> {
+        let state = self.state();
+        let device = state
+            .resources
+            .get(resource)
+            .and_then(|known| known.devices.get(id));
+        device.map(|device| device.numa_nodes.clone()).unwrap_or_default()
+    }
+
     pub(crate) fn held(&self) -> Vec<Held> {
         self.state()
             .allocations

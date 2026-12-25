@@ -601,6 +601,20 @@ mod tests {
             .await;
         assert_eq!(code(strayed), 403);
 
+        let labels = InProcess::user(registry.clone(), "vibernetes:server-label");
+        let nodes = GroupVersionResource::from_static("", "v1", "nodes");
+        let nodes = ResourceScope::all(nodes);
+        let node = json!({"metadata": {"name": "a"}});
+        let created = labels
+            .create(&nodes, node.to_string().into(), &options)
+            .await;
+        assert_eq!(code(created), 403);
+        let deleted = labels
+            .delete(&nodes.object("a"), &DeleteOptions::default())
+            .await;
+        assert_eq!(code(deleted), 403);
+        assert_eq!(code(labels.get(&mesh).await), 403);
+
         let addons = InProcess::user(registry, "vibernetes:addons");
         assert_eq!(code(addons.get(&mesh).await), 403);
         let strayed = addons

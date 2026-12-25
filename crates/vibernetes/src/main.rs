@@ -22,6 +22,7 @@ mod node;
 mod notify;
 mod private;
 mod server;
+mod server_label;
 mod snapshot;
 mod snapshot_schedule;
 mod store_probe;

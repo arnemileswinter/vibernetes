@@ -62,7 +62,7 @@ use crate::snapshot_schedule::{self, Schedule};
 use crate::store_probe::Probe;
 use crate::{
     address, admission, children, cluster_cidr, cluster_dns, config_file, controllers, exit,
-    logging, manifests, node, private, token,
+    logging, manifests, node, private, server_label, token,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -516,6 +516,17 @@ impl Options {
         })
     }
 
+    /// The name of the node this machine is; `None` when it is none.
+    fn own_node_name(&self) -> Result<Option<String>, Error> {
+        if self.disable_agent {
+            return Ok(None);
+        }
+        match &self.node_name {
+            Some(name) => Ok(Some(name.clone())),
+            None => node::host_name().map(Some),
+        }
+    }
+
     /// The Service ranges, the primary IP family first.
     fn service_cidrs(&self) -> Result<Vec<Cidr>, Error> {
         ranges(
@@ -701,12 +712,8 @@ async fn own_node(
     dns: cluster_dns::Settings,
     now: SystemTime,
 ) -> Result<(), Error> {
-    if options.disable_agent {
+    let Some(node_name) = options.own_node_name()? else {
         return std::future::pending().await;
-    }
-    let node_name = match &options.node_name {
-        Some(name) => name.clone(),
-        None => node::host_name()?,
     };
     let node_ips = if options.node_ips.is_empty() {
         vec![options.advertised()]
@@ -1236,6 +1243,15 @@ async fn run(mut options: Options) -> Result<(), Error> {
     };
 
     let this_node = own_node(&options, &pki, registry.clone(), &cluster_cidrs, dns, now);
+    let labelling = supervise::restartable("server-label", {
+        let client = Arc::new(InProcess::user(registry.clone(), server_label::IDENTITY));
+        let own_node = options.own_node_name()?;
+        let control_plane = match &member {
+            Some(member) => server_label::ControlPlane::Replicated(member.node.clone()),
+            None => server_label::ControlPlane::Alone,
+        };
+        move || server_label::run(client.clone(), own_node.clone(), control_plane.clone())
+    });
 
     // Alone, this server always leads; in a replicated control plane the signal follows
     // the store, and the loops below run on one server at a time.
@@ -1391,6 +1407,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         this_node.await?;
     }
     scraping.abort();
+    labelling.abort();
     backups.abort();
     becoming_ready.abort();
     if let Some(scheduled) = &scheduled_snapshots {
@@ -1603,6 +1620,13 @@ mod tests {
             assert!(options.service_cidrs().is_err(), "{bad}");
         }
         assert!(parse(&["--cluster-cidr=10.42.0.0/16,x"]).is_err());
+    }
+
+    #[test]
+    fn a_server_is_a_node_unless_told_otherwise() {
+        let name = |args: &[&str]| parse(args).unwrap().own_node_name().unwrap();
+        assert_eq!(name(&["--node-name=a"]).as_deref(), Some("a"));
+        assert_eq!(name(&["--node-name=a", "--disable-agent"]), None);
     }
 
     #[test]

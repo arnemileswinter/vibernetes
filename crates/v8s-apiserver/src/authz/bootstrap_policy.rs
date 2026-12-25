@@ -35,8 +35,9 @@ pub const POD_NETWORK: &str = include_str!("bootstrap_policy/pod-network.json");
 /// list of roles and bindings of both scopes: the rules its controllers use that
 /// upstream's roles for them lack, and the roles of the server's own parts that act under
 /// a name: the reconciler of the `kubernetes` Service (`system:apiserver`), the
-/// provisioning of the join token (`vibernetes:join-token`) and the deployment of the
-/// addons (`vibernetes:addons`). The right of every node to read the node settings is
+/// provisioning of the join token (`vibernetes:join-token`), the deployment of the
+/// addons (`vibernetes:addons`) and the labelling of the servers' own nodes
+/// (`vibernetes:server-label`). The right of every node to read the node settings is
 /// here too, so that the part deploying them grants nothing.
 pub const CONTROL_LOOPS: &str = include_str!("bootstrap_policy/control-loops.json");
 

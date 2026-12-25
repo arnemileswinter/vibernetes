@@ -703,6 +703,11 @@ to start with others, `node-role.kubernetes.io/...` among them; set these with
 first time. On a node that exists they are the administrator's, except zone,
 region and instance type, which follow the flags at every start.
 
+A server gives its own node the label `node-role.kubernetes.io/control-plane=true`
+at every start, without a taint, so one that is removed by hand is back after the
+next start; `vibernetes member remove` takes it from the node of the server that
+left.
+
 ## Manifests
 
 The server that leads applies every file `*.yaml`, `*.yml` and `*.json` in

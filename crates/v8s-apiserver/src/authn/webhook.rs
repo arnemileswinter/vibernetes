@@ -20,6 +20,7 @@ use crate::kubeconfig;
 use crate::remote::Remote;
 use crate::settle::Asker;
 
+const API_VERSION: &str = "authentication.k8s.io/v1";
 const MAX_CACHED_ANSWERS: usize = 4096;
 /// Bytes of a user; an answer with a longer one is not kept.
 const MAX_CACHED_BYTES: usize = 16 * 1024;
@@ -30,8 +31,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub struct WebhookTokenConfig<'a> {
     /// The kubeconfig naming the webhook.
     pub kubeconfig: &'a Path,
-    /// `v1` or `v1beta1`.
-    pub version: &'a str,
     /// How long an answer holds, whether it knows the token or not. Zero is not at all.
     pub cache_ttl: Duration,
 }
@@ -40,8 +39,6 @@ pub struct WebhookTokenConfig<'a> {
 pub enum InvalidWebhook {
     #[error(transparent)]
     Config(#[from] ConfigError),
-    #[error("unsupported version {0:?} of TokenReview: supported are v1 and v1beta1")]
-    Version(String),
     #[error(transparent)]
     Random(#[from] RandomError),
 }
@@ -53,7 +50,6 @@ type Key = [u8; 32];
 
 struct Shared {
     remote: Remote,
-    api_version: &'static str,
     /// The audiences the server itself answers to.
     own_audiences: Vec<String>,
     cache_ttl: Duration,
@@ -82,10 +78,10 @@ struct ReviewedUser {
 
 /// Reads the review a webhook returned for a token that has to be good for one of
 /// `wanted`. A webhook that names no audiences vouches for the server's `own`.
-fn answer(body: &[u8], api_version: &str, wanted: &[String], own: &[String]) -> Answer {
+fn answer(body: &[u8], wanted: &[String], own: &[String]) -> Answer {
     let mut review: Value =
         serde_json::from_slice(body).map_err(|_| "the response is not JSON".to_owned())?;
-    for (name, expected) in [("kind", "TokenReview"), ("apiVersion", api_version)] {
+    for (name, expected) in [("kind", "TokenReview"), ("apiVersion", API_VERSION)] {
         if review.get(name).is_some_and(|found| found != expected) {
             return Err(format!("the response is not a {expected}"));
         }
@@ -146,7 +142,7 @@ impl Shared {
                 tracing::error!(%error, "the token authentication webhook failed");
                 "the token authentication webhook failed".to_owned()
             })?;
-        let answer = answer(&response, self.api_version, wanted, &self.own_audiences)?;
+        let answer = answer(&response, wanted, &self.own_audiences)?;
         let known = answer.as_ref();
         if known.is_none_or(|reviewed| size(reviewed) <= MAX_CACHED_BYTES) {
             self.answers.put(key, answer.clone(), self.cache_ttl);
@@ -182,21 +178,15 @@ impl WebhookTokenAuthenticator {
     /// `own_audiences` are those the server itself answers to.
     ///
     /// # Errors
-    /// When the kubeconfig or the version cannot be used.
+    /// When the kubeconfig cannot be used.
     pub fn new(
         config: &WebhookTokenConfig<'_>,
         own_audiences: Vec<String>,
     ) -> Result<Self, InvalidWebhook> {
-        let api_version = match config.version {
-            "v1" => "authentication.k8s.io/v1",
-            "v1beta1" => "authentication.k8s.io/v1beta1",
-            other => return Err(InvalidWebhook::Version(other.to_owned())),
-        };
         let remote = kubeconfig::load(config.kubeconfig)?;
         Ok(Self {
             shared: Arc::new(Shared {
                 remote,
-                api_version,
                 own_audiences,
                 cache_ttl: config.cache_ttl,
                 answers: Expiring::new(MAX_CACHED_ANSWERS),
@@ -219,7 +209,7 @@ impl WebhookTokenAuthenticator {
             let shared = Arc::clone(&self.shared);
             let wanted = wanted.to_vec();
             let body = json!({
-                "apiVersion": shared.api_version,
+                "apiVersion": API_VERSION,
                 "kind": "TokenReview",
                 "metadata": {},
                 "spec": {"token": token, "audiences": wanted},
@@ -282,7 +272,6 @@ mod tests {
         let kubeconfig = server.kubeconfig("/authenticate");
         let config = WebhookTokenConfig {
             kubeconfig: &kubeconfig,
-            version: "v1",
             cache_ttl,
         };
         WebhookTokenAuthenticator::new(&config, strings(&[API])).unwrap()
@@ -298,7 +287,6 @@ mod tests {
             });
             answer(
                 review(&status).to_string().as_bytes(),
-                "authentication.k8s.io/v1",
                 &strings(wanted),
                 &strings(&[API]),
             )
@@ -320,7 +308,6 @@ mod tests {
         let decide = |status: Value| {
             answer(
                 review(&status).to_string().as_bytes(),
-                "authentication.k8s.io/v1",
                 &strings(&[API]),
                 &strings(&[API]),
             )
@@ -349,8 +336,17 @@ mod tests {
         assert!(decide(json!({"authenticated": true})).is_err());
         assert!(decide(json!({"authenticated": "true"})).is_err());
         assert!(decide(Value::Null).is_err());
-        let other = json!({"kind": "Status", "status": {"authenticated": true}}).to_string();
-        assert!(answer(other.as_bytes(), "authentication.k8s.io/v1", &[], &[]).is_err());
+        let good = json!({"authenticated": true, "user": {"username": "a"}});
+        assert!(decide(good.clone()).is_ok());
+        for (field, value) in [
+            ("kind", "Status"),
+            ("apiVersion", "authentication.k8s.io/v1beta1"),
+        ] {
+            let mut other = review(&good);
+            other[field] = value.into();
+            let api = strings(&[API]);
+            assert!(answer(other.to_string().as_bytes(), &api, &api).is_err());
+        }
     }
 
     #[tokio::test]

@@ -15,7 +15,6 @@ fn settings(on_failure: Decision) -> Settings {
         timeout: Duration::from_secs(5),
         authorized_ttl: Duration::from_secs(300),
         unauthorized_ttl: Duration::from_secs(30),
-        version: ReviewVersion::V1,
         on_failure,
         conditions: Vec::new(),
     }
@@ -45,7 +44,7 @@ fn the_review_of_a_resource_request() {
         label_selector: "app in (x,y),!old,tier=web",
         ..resource(&user, "GET", "apps", "deployments")
     };
-    let spec = wire_spec(review_spec(&attributes), ReviewVersion::V1);
+    let spec = wire_spec(review_spec(&attributes));
     assert_eq!(
         spec,
         json!({
@@ -83,14 +82,14 @@ fn empty_fields_and_unreadable_selectors_are_left_out() {
         ..resource(&nobody, "list", "", "pods")
     };
     assert_eq!(
-        wire_spec(review_spec(&attributes), ReviewVersion::V1Beta1),
+        wire_spec(review_spec(&attributes)),
         json!({
             "user": "jane",
-            "group": ["g"],
+            "groups": ["g"],
             "resourceAttributes": {"verb": "list", "resource": "pods"},
         })
     );
-    let spec = wire_spec(review_spec(&path(&nobody, "get", "/x")), ReviewVersion::V1);
+    let spec = wire_spec(review_spec(&path(&nobody, "get", "/x")));
     assert_eq!(
         spec["nonResourceAttributes"],
         json!({"path": "/x", "verb": "get"})
@@ -150,8 +149,7 @@ fn match_conditions_that_do_not_compile() {
 #[test]
 fn answers() {
     let decide = |status: Value| {
-        answer(review(&status).to_string().as_bytes(), ReviewVersion::V1)
-            .map(|answer| answer.decision)
+        answer(review(&status).to_string().as_bytes()).map(|answer| answer.decision)
     };
     assert_eq!(decide(json!({"allowed": true})), Ok(Decision::Allow));
     assert_eq!(decide(json!({"allowed": false})), Ok(Decision::NoOpinion));
@@ -166,13 +164,11 @@ fn answers() {
     assert!(decide(Value::Null).is_err());
 
     for body in ["", "true", r#"{"kind":"Status","status":{"allowed":true}}"#] {
-        assert!(
-            answer(body.as_bytes(), ReviewVersion::V1).is_err(),
-            "{body}"
-        );
+        assert!(answer(body.as_bytes()).is_err(), "{body}");
     }
-    let other = review(&json!({"allowed": true})).to_string();
-    assert!(answer(other.as_bytes(), ReviewVersion::V1Beta1).is_err());
+    let mut other = review(&json!({"allowed": true}));
+    other["apiVersion"] = "authorization.k8s.io/v1beta1".into();
+    assert!(answer(other.to_string().as_bytes()).is_err());
 }
 
 async fn decide(webhook: &WebhookAuthorizer, attributes: &Attributes<'_>) -> Authorization {

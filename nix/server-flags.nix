@@ -56,7 +56,6 @@ let
     ++ flag "audit-log-maxage" cfg.audit.maxAge
     ++ public "authorization-config" cfg.authorizationConfig
     ++ flag "authentication-token-webhook-config-file" cfg.tokenWebhook.configFile
-    ++ flag "authentication-token-webhook-version" cfg.tokenWebhook.version
     ++ flag "authentication-token-webhook-cache-ttl" cfg.tokenWebhook.cacheTtl
     ++ flag "default-not-ready-toleration-seconds" cfg.defaultNotReadyTolerationSeconds
     ++ flag "default-unreachable-toleration-seconds" cfg.defaultUnreachableTolerationSeconds
@@ -100,17 +99,8 @@ in
     tokenWebhook = {
       configFile = unset types.path {
         example = "/run/secrets/token-webhook.kubeconfig";
-        description = "Kubeconfig of a webhook that authenticates bearer tokens. Keep it out of the Nix store.";
+        description = "Kubeconfig of a webhook that answers `v1` TokenReviews for bearer tokens. Keep it out of the Nix store.";
       };
-      version =
-        unset
-          (types.enum [
-            "v1"
-            "v1beta1"
-          ])
-          {
-            description = "The TokenReviews the webhook speaks, `v1beta1` by default.";
-          };
       cacheTtl = unset types.str {
         example = "30s";
         description = "How long its answers hold, `2m` by default.";

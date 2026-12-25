@@ -1321,7 +1321,6 @@ async fn a_request_nobody_can_authenticate_in_time_is_audited() {
     std::fs::write(&kubeconfig, file.to_string()).unwrap();
     let webhook = WebhookTokenConfig {
         kubeconfig: &kubeconfig,
-        version: "v1",
         cache_ttl: Duration::ZERO,
     };
     let webhook = WebhookTokenAuthenticator::new(&webhook, vec!["api".to_owned()]).unwrap();

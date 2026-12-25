@@ -158,8 +158,8 @@ async fn webhook_settings() {
         ("subjectAccessReviewVersion", json!(""), "Required value"),
         (
             "subjectAccessReviewVersion",
-            json!("v2beta1"),
-            "supported values: \"v1\", \"v1beta1\"",
+            json!("v1beta1"),
+            "supported values: \"v1\"",
         ),
         (
             "matchConditionSubjectAccessReviewVersion",

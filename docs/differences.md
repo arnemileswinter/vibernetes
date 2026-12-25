@@ -58,6 +58,9 @@ meets that is not as in a kubeadm cluster:
 - `componentstatuses` (`kubectl get cs`), deprecated upstream, is not served.
 - Admission and conversion webhooks are called with `v1` reviews only:
   `admissionReviewVersions` and `conversionReviewVersions` have to include `v1`.
+- Authentication and authorization webhooks are asked in `v1` only: there is no
+  `--authentication-token-webhook-version` (upstream's default is `v1beta1`),
+  and `subjectAccessReviewVersion` has to be `v1`.
 - `metrics.k8s.io/v1beta1` is served by the API server itself; `kubectl top`
   works without metrics-server.
 - CustomResourceDefinitions, and Services behind webhooks and APIServices, are

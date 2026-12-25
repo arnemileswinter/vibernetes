@@ -36,7 +36,6 @@ pub struct Access {
     oidc: OidcFlags,
     authorization_config: Option<PathBuf>,
     token_webhook: Option<PathBuf>,
-    token_webhook_version: Option<String>,
     token_webhook_cache_ttl: Option<Duration>,
 }
 
@@ -59,10 +58,8 @@ flags for authentication and authorization by other systems:
   --authorization-config=<file>     an AuthorizationConfiguration: the authorizers and
                                     their order, webhooks among them (default: Node, RBAC)
   --authentication-token-webhook-config-file=<file>
-                                    kubeconfig of a webhook that authenticates tokens
-  --authentication-token-webhook-version=<version>
-                                    the TokenReviews it speaks, v1 or v1beta1 (default
-                                    v1beta1)
+                                    kubeconfig of a webhook that authenticates tokens;
+                                    it is sent v1 TokenReviews
   --authentication-token-webhook-cache-ttl=<duration>
                                     how long its answers hold (default 2m)";
 
@@ -82,7 +79,6 @@ impl Access {
         "oidc-required-claim",
         "authorization-config",
         "authentication-token-webhook-config-file",
-        "authentication-token-webhook-version",
         "authentication-token-webhook-cache-ttl",
     ];
 
@@ -108,9 +104,6 @@ impl Access {
             "authorization-config" => self.authorization_config = Some(flag.value()?.into()),
             "authentication-token-webhook-config-file" => {
                 self.token_webhook = Some(flag.value()?.into());
-            }
-            "authentication-token-webhook-version" => {
-                self.token_webhook_version = Some(flag.value()?);
             }
             "authentication-token-webhook-cache-ttl" => {
                 let ttl: time::Duration = flag.parse()?;
@@ -169,7 +162,6 @@ impl Access {
         if let Some(kubeconfig) = &self.token_webhook {
             let config = WebhookTokenConfig {
                 kubeconfig,
-                version: self.token_webhook_version.as_deref().unwrap_or("v1beta1"),
                 cache_ttl: self.token_webhook_cache_ttl.unwrap_or(DEFAULT_CACHE_TTL),
             };
             let webhook = WebhookTokenAuthenticator::new(&config, vec![issuer.to_owned()])?;

@@ -107,7 +107,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `containerLogMaxSize`, `containerLogMaxFiles` | both | `--container-log-max-size`, `--container-log-max-files` |
 | `shutdownGracePeriod`, `shutdownGracePeriodCriticalPods` | both | `--shutdown-grace-period`, `--shutdown-grace-period-critical-pods`, in seconds; the unit's `TimeoutStopSec` follows |
 | `audit.{policyFile,logPath,maxSize,maxBackups,maxAge}` | server | `--audit-policy-file`, `--audit-log-path`, `--audit-log-maxsize`, `--audit-log-maxbackup`, `--audit-log-maxage` |
-| `authorizationConfig`, `tokenWebhook.{configFile,version,cacheTtl}` | server | `--authorization-config`, `--authentication-token-webhook-*` |
+| `authorizationConfig`, `tokenWebhook.{configFile,cacheTtl}` | server | `--authorization-config`, `--authentication-token-webhook-*` |
 | `defaultNotReadyTolerationSeconds`, `defaultUnreachableTolerationSeconds` | server | `--default-not-ready-toleration-seconds`, `--default-unreachable-toleration-seconds` |
 | `manifests`, `disableManifests` | server | objects the cluster is to have, as files or Nix values, in `/etc/vibernetes/manifests`; `--manifests-dir`, `--disable-manifests`. No Secrets: the Nix store is readable by every user |
 | `extraFlags` | both | further flags, appended; `extraArgs` is its former name and still accepted |
@@ -340,7 +340,7 @@ servers, give each the same flags and files.
 | `--authentication-config` | an `AuthenticationConfiguration` (`apiserver.config.k8s.io/v1`): the issuers whose JSON Web Tokens are accepted, with their claim mappings and rules |
 | `--oidc-issuer-url`, `--oidc-client-id` | one OpenID Connect issuer instead of that file; both together |
 | `--oidc-ca-file`, `--oidc-username-claim`, `--oidc-username-prefix`, `--oidc-groups-claim`, `--oidc-groups-prefix`, `--oidc-signing-algs`, `--oidc-required-claim` | details of that issuer, with upstream's defaults |
-| `--authentication-token-webhook-config-file` | a kubeconfig of a webhook that answers TokenReviews; `--authentication-token-webhook-version` (`v1beta1`) and `--authentication-token-webhook-cache-ttl` (`2m`) go with it |
+| `--authentication-token-webhook-config-file` | a kubeconfig of a webhook that answers `v1` TokenReviews; `--authentication-token-webhook-cache-ttl` (`2m`) goes with it |
 | `--authorization-config` | an `AuthorizationConfiguration` (`apiserver.config.k8s.io/v1`): the authorizers and their order; types `Node`, `RBAC`, `Webhook` and `AlwaysDeny` |
 
 ```yaml

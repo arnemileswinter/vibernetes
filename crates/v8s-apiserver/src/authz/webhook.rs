@@ -19,23 +19,8 @@ const MAX_CACHED_ANSWERS: usize = 8192;
 /// of the question: its names, groups and extra fields as well as what it asks for.
 const MAX_CACHED_BYTES: usize = 10_000;
 
+const API_VERSION: &str = "authorization.k8s.io/v1";
 const REQUEST: &str = "request";
-
-/// The version of the reviews a webhook speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReviewVersion {
-    V1,
-    V1Beta1,
-}
-
-impl ReviewVersion {
-    pub fn api_version(self) -> &'static str {
-        match self {
-            Self::V1 => "authorization.k8s.io/v1",
-            Self::V1Beta1 => "authorization.k8s.io/v1beta1",
-        }
-    }
-}
 
 /// `request` of a match condition: a `v1` SubjectAccessReviewSpec.
 static REQUEST_SCHEMA: LazyLock<Option<OwnedSchema>> = LazyLock::new(|| {
@@ -238,8 +223,8 @@ fn is_blank(value: &Value) -> bool {
     }
 }
 
-/// The spec as it is sent: without empty fields, and named as the version names them.
-fn wire_spec(spec: Value, version: ReviewVersion) -> Value {
+/// The spec as it is sent: without empty fields.
+fn wire_spec(spec: Value) -> Value {
     let Value::Object(fields) = spec else {
         return spec;
     };
@@ -253,10 +238,6 @@ fn wire_spec(spec: Value, version: ReviewVersion) -> Value {
         } else if is_blank(&value) {
             continue;
         }
-        let name = match version {
-            ReviewVersion::V1Beta1 if name == "groups" => "group".to_owned(),
-            _ => name,
-        };
         wire.insert(name, value);
     }
     Value::Object(wire)
@@ -273,13 +254,10 @@ struct Answer {
 
 /// Reads the review a webhook returned. An answer that says two things at once is a
 /// refusal, and one that is no answer an error.
-fn answer(body: &[u8], version: ReviewVersion) -> Result<Answer, String> {
+fn answer(body: &[u8]) -> Result<Answer, String> {
     let review: Value =
         serde_json::from_slice(body).map_err(|_| "the response is not JSON".to_owned())?;
-    let expected = [
-        ("kind", "SubjectAccessReview"),
-        ("apiVersion", version.api_version()),
-    ];
+    let expected = [("kind", "SubjectAccessReview"), ("apiVersion", API_VERSION)];
     for (name, expected) in expected {
         match review.get(name) {
             None => {}
@@ -327,7 +305,6 @@ pub(crate) struct Settings {
     /// How long an answer that allows holds, and one that does not. Zero is not at all.
     pub authorized_ttl: Duration,
     pub unauthorized_ttl: Duration,
-    pub version: ReviewVersion,
     /// What a failure means: `Deny` or `NoOpinion`.
     pub on_failure: Decision,
     pub conditions: Vec<MatchCondition>,
@@ -349,10 +326,8 @@ struct Shared {
 
 impl Shared {
     async fn ask(&self, key: String) -> Result<Answer, Unanswered> {
-        let version = self.settings.version;
         let body = format!(
-            r#"{{"apiVersion":"{}","kind":"SubjectAccessReview","metadata":{{}},"spec":{key},"status":{{"allowed":false}}}}"#,
-            version.api_version()
+            r#"{{"apiVersion":"{API_VERSION}","kind":"SubjectAccessReview","metadata":{{}},"spec":{key},"status":{{"allowed":false}}}}"#
         );
         let body = self
             .remote
@@ -362,7 +337,7 @@ impl Shared {
                 CallError::Busy => Unanswered::Busy,
                 error => Unanswered::Failed(error.to_string()),
             })?;
-        let answer = answer(&body, version).map_err(Unanswered::Failed)?;
+        let answer = answer(&body).map_err(Unanswered::Failed)?;
         if key.len() + answer.reason.len() <= MAX_CACHED_BYTES {
             let ttl = match answer.decision {
                 Decision::Allow => self.settings.authorized_ttl,
@@ -415,7 +390,7 @@ impl Authorizer for WebhookAuthorizer {
             Ok(false) => return Authorization::no_opinion(""),
             Err(error) => return self.failed(&error),
         }
-        let key = wire_spec(spec, settings.version).to_string();
+        let key = wire_spec(spec).to_string();
         let answer = self.shared.answers.get(&key).map(Ok).or_else(|| {
             self.asker.ask(&key, || {
                 let (shared, key) = (Arc::clone(&self.shared), key.clone());

@@ -11,7 +11,7 @@ use v8s_api::status::field::{Error, ErrorList, Path as Field};
 use v8s_api::time;
 
 use super::Decision;
-use super::webhook::{MatchCondition, ReviewVersion, Settings, WebhookAuthorizer};
+use super::webhook::{MatchCondition, Settings, WebhookAuthorizer};
 use crate::config_file::{self, Watched};
 use crate::kubeconfig;
 
@@ -213,19 +213,11 @@ fn settings(name: &str, fields: &WebhookFields, field: &Field, errors: &mut Erro
         fields.cache_unauthorized_requests,
     );
     let version_field = field.child("subjectAccessReviewVersion");
-    let version = match fields.subject_access_review_version.as_str() {
-        "v1" => ReviewVersion::V1,
-        "v1beta1" => ReviewVersion::V1Beta1,
-        "" => {
-            errors.push(Error::required(&version_field, ""));
-            ReviewVersion::V1
-        }
-        other => {
-            let known = ["v1", "v1beta1"];
-            errors.push(Error::not_supported(&version_field, other, &known));
-            ReviewVersion::V1
-        }
-    };
+    match fields.subject_access_review_version.as_str() {
+        "v1" => {}
+        "" => errors.push(Error::required(&version_field, "")),
+        other => errors.push(Error::not_supported(&version_field, other, &["v1"])),
+    }
     let condition_field = field.child("matchConditionSubjectAccessReviewVersion");
     let conditioned = fields
         .match_conditions
@@ -269,7 +261,6 @@ fn settings(name: &str, fields: &WebhookFields, field: &Field, errors: &mut Erro
         timeout: timeout.unwrap_or(MAX_TIMEOUT),
         authorized_ttl,
         unauthorized_ttl,
-        version,
         on_failure,
         conditions: conditions(fields, field, errors),
     }

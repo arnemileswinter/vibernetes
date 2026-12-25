@@ -7,6 +7,12 @@
 let
   cfg = config.services.vibernetes;
   cniConfDir = "${cfg.dataDir}/cni/net.d";
+  isIpv6 = lib.hasInfix ":";
+  # One range, or one of each IP family; none leaves the binary's default.
+  onePerFamily =
+    ranges:
+    lib.length ranges <= 1
+    || (lib.length ranges == 2 && isIpv6 (lib.elemAt ranges 0) != isIpv6 (lib.elemAt ranges 1));
   flag = name: value: lib.optional (value != null) "--${name}=${toString value}";
   optionsFlag =
     name: options:
@@ -184,6 +190,21 @@ in
         Address ranges of Services on a server: one, or one of each IP family,
         the primary family first. Empty, the binary's default 10.43.0.0/16
         applies.
+      '';
+    };
+
+    routerAdvertisementsOn = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "eth0" ];
+      description = ''
+        Uplink interfaces on which this host keeps accepting IPv6 router
+        advertisements (accept_ra = 2). A node with an IPv6 pod range forwards
+        IPv6, and a forwarding host otherwise ignores advertisements: one that
+        learns its address or default route from them loses both when they
+        expire. Name the uplink of such a host; leave it empty where IPv6 is
+        configured statically. Named explicitly and never set for all
+        interfaces, since a pod could then advertise routes to its node.
       '';
     };
 
@@ -547,8 +568,16 @@ in
         message = "services.vibernetes.snapshots: an agent has no state to save; snapshots are for role server.";
       }
       {
-        assertion = lib.length cfg.clusterCidr <= 2 && lib.length cfg.serviceCidr <= 2;
-        message = "services.vibernetes: clusterCidr and serviceCidr take one range, or one of each IP family.";
+        assertion = onePerFamily cfg.clusterCidr;
+        message = "services.vibernetes.clusterCidr takes one range, or one IPv4 and one IPv6 range; got: ${toString cfg.clusterCidr}";
+      }
+      {
+        assertion = onePerFamily cfg.serviceCidr;
+        message = "services.vibernetes.serviceCidr takes one range, or one IPv4 and one IPv6 range; got: ${toString cfg.serviceCidr}";
+      }
+      {
+        assertion = cfg.routerAdvertisementsOn == [ ] || lib.any isIpv6 cfg.clusterCidr;
+        message = "services.vibernetes.routerAdvertisementsOn is for a node with an IPv6 pod range: clusterCidr names none.";
       }
       {
         assertion = !(cfg.clusterInit && cfg.join != null);
@@ -612,7 +641,13 @@ in
     boot.kernel.sysctl = {
       "net.ipv4.ip_forward" = 1;
       "vm.overcommit_memory" = 1;
-    };
+    }
+    // lib.listToAttrs (
+      map (interface: {
+        name = "net.ipv6.conf.${interface}.accept_ra";
+        value = 2;
+      }) cfg.routerAdvertisementsOn
+    );
 
     networking.firewall = lib.mkIf cfg.openFirewall (
       {

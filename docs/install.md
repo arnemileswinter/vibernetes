@@ -74,6 +74,7 @@ modules, sets the sysctls, puts `vibernetes` on `PATH` and runs the unit with
 | `tokenFile` | both | `--token-file`; required for an agent; keep it out of the Nix store |
 | `clusterDns` | both | `--cluster-dns` |
 | `clusterCidr` | both | `--cluster-cidr`, a list: one range or one of each IP family |
+| `routerAdvertisementsOn` | both | uplink interfaces that keep accepting IPv6 router advertisements, see [IPv4 and IPv6](#ipv4-and-ipv6) |
 | `serviceCidr` | server | `--service-cluster-ip-range`, a list likewise |
 | `podsReachKubelet` | both | `--allow-pods-to-kubelet`; see [security](security.md#what-pods-reach-on-nodes) |
 | `systemReserved`, `kubeReserved` | both | `--system-reserved`, `--kube-reserved` |
@@ -237,10 +238,14 @@ vibernetes server --node-ip=192.0.2.10,2001:db8::10 \
   address of each family in `--node-ip`.
 - A range cannot be added to a running cluster by changing the flags alone:
   nodes keep the pod ranges they have. Add nodes anew after the change.
-- A host that learns its IPv6 default route from router advertisements stops
-  accepting them once IPv6 forwarding is on, which a node with an IPv6 pod
-  range turns on. Set `net.ipv6.conf.<uplink>.accept_ra=2` or configure the
-  route statically.
+- A node with an IPv6 pod range forwards IPv6, and a forwarding host ignores
+  router advertisements. A host that learns its address or default route from
+  them must keep accepting them on its uplink:
+  `net.ipv6.conf.<uplink>.accept_ra=2`, which the NixOS module sets for the
+  interfaces in `routerAdvertisementsOn`; under systemd-networkd set
+  `IPv6AcceptRA=yes` on the uplink's network instead. Never set it for all
+  interfaces: a pod could then advertise routes to its node. A host with
+  static IPv6 configuration needs nothing.
 
 ## Adding an agent
 

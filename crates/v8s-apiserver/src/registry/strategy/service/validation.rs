@@ -51,6 +51,11 @@ pub(in super::super) fn endpoint_ip(value: &str, path: &Path) -> ErrorList {
     let Some(ip) = parse_ip_sloppy(value) else {
         return Error::invalid(path, value, "must be a valid IP address").into();
     };
+    // An IPv4 address written as IPv6 is judged as the IPv4 address it reaches.
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    };
     let mut errors = ErrorList::new();
     let (loopback, link_local, link_local_multicast) = match ip {
         IpAddr::V4(v4) => (

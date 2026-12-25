@@ -65,7 +65,7 @@ pub struct ProxyConfig {
     pub node_name: String,
     /// The node's primary address of each family to proxy for: one or two addresses.
     pub node_ips: Vec<IpAddr>,
-    /// Empty: every local address except loopback.
+    /// Empty: every local address, IPv4 loopback addresses for the node itself, but not ::1.
     pub node_port_addresses: Vec<NodePortAddresses>,
     /// The dataplane is written at most this often; changes in between are batched.
     pub min_sync_period: Duration,
@@ -108,7 +108,7 @@ pub enum ConfigError {
     MasqueradeBit(u8),
     #[error("the minimum sync period exceeds the sync period")]
     SyncPeriods,
-    #[error("node ports on loopback addresses are not supported")]
+    #[error("node ports cannot be limited to loopback addresses")]
     LoopbackNodePorts,
 }
 

@@ -20,7 +20,8 @@ pub struct Dataplane {
     pub mark: u32,
     /// The node's primary address in this family.
     pub node_ip: Option<IpAddr>,
-    /// Local addresses that accept node ports; `None` for all but loopback.
+    /// Local addresses that accept node ports; `None` for all, though IPv4 loopback addresses
+    /// only for the node itself and the IPv6 one not at all.
     pub node_port_addresses: Option<Vec<Cidr>>,
 }
 
@@ -330,6 +331,21 @@ fn skeleton(dataplane: &Dataplane, state: &State, local: Option<Cidr>) -> Rulese
             vec![Rule::new(vec![Stmt::Jump(masquerading())])],
         ),
     );
+    // What the node sends to 127.0.0.0/8 can go to a pod, given a new source address. The
+    // kernel has no such way out for ::1.
+    let on_loopback =
+        (node_port_addresses.is_none() && family == Family::V4).then(|| Stmt::Daddr {
+            negate: false,
+            net: family.loopback(),
+        });
+    if let Some(loopback) = &on_loopback
+        && let Some(output) = chains.get_mut(&nat_output())
+    {
+        output.rules.push(Rule::new(vec![
+            loopback.clone(),
+            Stmt::DispatchPort(service_nodeports()),
+        ]));
+    }
     chains.insert(
         masquerading(),
         plain(vec![
@@ -377,10 +393,18 @@ fn skeleton(dataplane: &Dataplane, state: &State, local: Option<Cidr>) -> Rulese
         .map_or_else(|| not_loopback.clone(), Stmt::DaddrIn);
     chains.insert(
         nodeport_endpoints_check(),
-        plain(vec![Rule::new(vec![
-            node_port_destination.clone(),
-            Stmt::DispatchPort(no_endpoint_nodeports()),
-        ])]),
+        plain(
+            [node_port_destination.clone()]
+                .into_iter()
+                .chain(on_loopback)
+                .map(|destination| {
+                    Rule::new(vec![
+                        destination,
+                        Stmt::DispatchPort(no_endpoint_nodeports()),
+                    ])
+                })
+                .collect(),
+        ),
     );
     chains.insert(
         firewall_check(),

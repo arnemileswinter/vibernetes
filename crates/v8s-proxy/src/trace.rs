@@ -79,8 +79,8 @@ impl Tracer<'_> {
                 Stmt::SaddrNotIn(nets) => !nets.iter().any(|net| net.contains(src)),
                 // Affinity sets fill at run time; a traced connection is a client's first.
                 Stmt::SaddrInSet(set) => self.table.sets[set].elements.contains(&Key::Addr(src)),
-                Stmt::FibDaddrLocal => self.node_ips.contains(&dst),
-                Stmt::FibSaddrLocal => self.node_ips.contains(&src),
+                Stmt::FibDaddrLocal => dst.is_loopback() || self.node_ips.contains(&dst),
+                Stmt::FibSaddrLocal => src.is_loopback() || self.node_ips.contains(&src),
                 Stmt::L4Proto(protocol) => *protocol == self.protocol,
                 Stmt::Hairpin(set) => {
                     src == dst
@@ -149,7 +149,8 @@ impl Tracer<'_> {
     }
 }
 
-/// What happens to a new connection arriving from outside the host's own processes: where
+/// What happens to a new connection arriving from outside the host's own processes, or from
+/// one of them when `src` is a loopback address: where
 /// it may be sent (endpoints joined by `, `, or `DROP`, `REJECT`, or nothing when the
 /// proxy leaves it alone) and whether its source is masqueraded.
 pub fn trace(
@@ -170,16 +171,29 @@ pub fn trace(
         masqueraded: false,
         outputs: Vec::new(),
     };
-    if tracer.chain(&plan::filter_prerouting_pre_dnat()) {
+    let (pre_dnat, nat, filter) = if src.is_loopback() {
+        (
+            plan::filter_output_pre_dnat(),
+            plan::nat_output(),
+            plan::filter_output(),
+        )
+    } else {
+        (
+            plan::filter_prerouting_pre_dnat(),
+            plan::nat_prerouting(),
+            plan::filter_forward(),
+        )
+    };
+    if tracer.chain(&pre_dnat) {
         return (tracer.outputs.join(", "), tracer.marked);
     }
-    tracer.chain(&plan::nat_prerouting());
+    tracer.chain(&nat);
     // The routing decision and the later hooks see the translated destination.
     if let Some(endpoint) = tracer.outputs.first() {
         tracer.dst = endpoint.parse().expect("an endpoint");
         tracer.dnat = true;
     }
-    if tracer.chain(&plan::filter_forward()) {
+    if tracer.chain(&filter) {
         return (tracer.outputs.join(", "), tracer.marked);
     }
     tracer.chain(&plan::filter_input());

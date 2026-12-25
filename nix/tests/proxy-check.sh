@@ -43,6 +43,7 @@ at() {
 ip netns add $node
 at $node ip link set lo up
 at $node sysctl -qw net.ipv4.ip_forward=1
+at $node sysctl -qw net.ipv4.conf.all.route_localnet=1
 
 # A pod: a namespace on a point-to-point veth. It answers HTTP on 8080 with its name and
 # the address it sees the client at, and UDP on 5353 with its name.
@@ -156,6 +157,7 @@ synced
 expect "cluster IP balances over both pods" "ep1 ep2 " "$(spread pc-ep1 10.96.0.10)"
 expect "cluster IP from the node" "ep1 ep2 " "$(spread $node 10.96.0.10)"
 expect "node port from outside" "ep1 ep2 " "$(spread pc-client $node_ip:30080)"
+expect "node port on loopback, on the node itself" "ep1 ep2 " "$(spread $node 127.0.0.1:30080)"
 expect "node port on another node address" "ep1 ep2 " "$(spread pc-ep1 $gateway:30080)"
 
 expect "a pod reaches itself through its service" "ep1" "$(get pc-ep1 10.96.0.11)"
@@ -174,6 +176,7 @@ case $sticky in "ep1 " | "ep2 ") echo "ok: session affinity pins a client to $st
 
 expect "no endpoints: cluster IP refuses" 7 "$(refusal pc-ep1 10.96.0.14)"
 expect "no endpoints: node port refuses" 7 "$(refusal pc-client $node_ip:30082)"
+expect "no endpoints: node port on loopback refuses" 7 "$(refusal $node 127.0.0.1:30082)"
 expect "wrong port on a cluster IP refuses" 7 "$(refusal pc-ep1 10.96.0.10:81)"
 expect "unallocated cluster IP is dropped" 28 "$(refusal pc-ep1 10.96.0.99)"
 

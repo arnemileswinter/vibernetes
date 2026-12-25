@@ -137,7 +137,7 @@ ValidatingAdmissionWebhook, ResourceQuota.
 | Listeners | API, consensus and kubelet listen on all addresses of both IP families, as upstream's `0.0.0.0` does in effect; `--bind-address` narrows the first two |
 | IP families | one or both, chosen by the ranges given; the `kubernetes` Service and cluster DNS have one address, in the primary family |
 | Pods to node ports | pods reach the kubelet (10250), consensus and WireGuard ports of no node; `--allow-pods-to-kubelet` opens 10250 |
-| Node ports | 30000-32767 (`--service-node-port-range`) |
+| Node ports | 30000-32767 (`--service-node-port-range`) on every address of the node, and on 127.0.0.0/8 for the node itself, TCP and UDP; not on `::1`. Upstream's nftables mode uses the primary addresses unless `--nodeport-addresses` names more, and serves loopback over TCP only |
 | Service proxy | nftables only, table `v8s-proxy`; no iptables or IPVS mode |
 | Pod traffic between nodes | always encrypted (WireGuard, with a preshared key) |
 | NetworkPolicy | enforced without an addon |

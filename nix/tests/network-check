@@ -613,6 +613,7 @@ ask() { on "$(if [ "$1" = host ]; then echo "$4"; else machine_of "$1"; fi)" $wo
   expect_probe "node port from a pod on the other node" "ok xb $gateway_agent" ask xa $ip_agent 30080
   # Under the external traffic policy Cluster every node-port connection is masqueraded,
   # one from a pod of the same node too, as with upstream's proxy.
+  expect_probe "node port on loopback, on the node itself" "ok xb $gateway_agent" ask host 127.0.0.1 30080 agent
   expect_probe "node port from a pod on the pod's node" "ok xb $gateway_agent" ask ya $ip_agent 30080
   expect_probe "a pod reaches itself through its service" "ok xa $gateway_server" ask xa 10.96.0.11 80
   expect_probe "pods still reach each other directly" "1111 1111 1111 1111" matrix TCP 80

@@ -29,6 +29,7 @@ add rule ip v8s-proxy service-endpoints-check ip daddr . meta l4proto . th dport
 add rule ip v8s-proxy filter-forward ct state new jump service-endpoints-check
 add rule ip v8s-proxy filter-forward ct state new jump cluster-ips-check
 add rule ip v8s-proxy nodeport-endpoints-check ip daddr != 127.0.0.0/8 meta l4proto . th dport vmap @no-endpoint-nodeports
+add rule ip v8s-proxy nodeport-endpoints-check ip daddr 127.0.0.0/8 meta l4proto . th dport vmap @no-endpoint-nodeports
 add rule ip v8s-proxy filter-input ct state new jump nodeport-endpoints-check
 add rule ip v8s-proxy filter-input ct state new jump service-endpoints-check
 add rule ip v8s-proxy filter-output ct state new jump service-endpoints-check
@@ -42,6 +43,7 @@ add rule ip v8s-proxy services ip daddr @cluster-ips ip saddr != 10.0.0.0/8 mark
 add rule ip v8s-proxy services ip daddr . meta l4proto . th dport vmap @service-ips
 add rule ip v8s-proxy services fib daddr type local ip daddr != 127.0.0.0/8 meta l4proto . th dport vmap @service-nodeports
 add rule ip v8s-proxy nat-output jump services
+add rule ip v8s-proxy nat-output ip daddr 127.0.0.0/8 meta l4proto . th dport vmap @service-nodeports
 add rule ip v8s-proxy nat-postrouting jump masquerading
 add rule ip v8s-proxy nat-prerouting jump services
 add rule ip v8s-proxy reject-chain reject

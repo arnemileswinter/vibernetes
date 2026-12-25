@@ -443,7 +443,15 @@ fn node_ports_on_listed_networks_and_on_all_addresses() {
                 both,
                 true,
             ),
-            ("loopback", "127.0.0.1", "127.0.0.1", 3001, "", false),
+            ("loopback", "127.0.0.1", "127.0.0.1", 3001, both, true),
+            (
+                "loopback from outside",
+                EXTERNAL_CLIENT,
+                "127.0.0.1",
+                3001,
+                "",
+                false,
+            ),
             (
                 "not local",
                 EXTERNAL_CLIENT,
@@ -463,6 +471,32 @@ fn node_port_without_endpoints_rejects_only_on_node_port_addresses() {
     fixture.flows(&[
         ("primary", EXTERNAL_CLIENT, NODE_IP, 3001, "REJECT", false),
         ("secondary", EXTERNAL_CLIENT, NODE_IP_ALT, 3001, "", false),
+    ]);
+}
+
+#[test]
+fn node_ports_on_loopback_go_by_cluster_policy_and_refuse_without_endpoints() {
+    let (_, slices) = node_port_service();
+    let local = service(
+        "ns1",
+        "svc1",
+        json!({
+            "type": "NodePort",
+            "clusterIP": "172.30.0.41",
+            "externalTrafficPolicy": "Local",
+            "ports": [tcp("p80", 80, 3001)],
+        }),
+        &[],
+    );
+    let mut fixture = Fixture::new().with(std::slice::from_ref(&local), &slices);
+    fixture.dataplane.node_port_addresses = None;
+    let both = "10.180.0.1:80, 10.180.2.1:80";
+    fixture.flows(&[("loopback", "127.0.0.1", "127.0.0.1", 3001, both, true)]);
+
+    let fixture = fixture.with(&[local], &[]);
+    fixture.flows(&[
+        ("loopback", "127.0.0.1", "127.0.0.1", 3001, "REJECT", false),
+        ("another port", "127.0.0.1", "127.0.0.1", 3002, "", false),
     ]);
 }
 

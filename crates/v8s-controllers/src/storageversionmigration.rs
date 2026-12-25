@@ -23,6 +23,9 @@ use crate::framework::{Clock, Context, Error, Informer, Reconciler, update_statu
 pub(crate) const MIGRATIONS: GroupVersionResource =
     GroupVersionResource::from_static("storagemigration.k8s.io", "v1", "storageversionmigrations");
 
+const DEFINITIONS: GroupVersionResource =
+    GroupVersionResource::from_static("apiextensions.k8s.io", "v1", "customresourcedefinitions");
+
 const NAME: &str = "storage-version-migrator-controller";
 const RUNNING: &str = "Running";
 const SUCCEEDED: &str = "Succeeded";
@@ -31,6 +34,8 @@ const RUNNING_REASON: &str = "MigrationRunning";
 const COMPLETED_REASON: &str = "MigrationCompleted";
 const SUCCEEDED_REASON: &str = "StorageVersionMigrationSucceeded";
 const FAILED_REASON: &str = "StorageVersionMigrationFailed";
+/// The condition a CustomResourceDefinition carries while its objects are migrated.
+const STORAGE_MIGRATING: &str = "StorageMigrating";
 const COMPLETED_MESSAGE: &str = "Migration completed";
 /// How long a new migration waits for its resource to show up in discovery, in seconds.
 const DISCOVERY_PATIENCE: i64 = 60;
@@ -40,8 +45,12 @@ const TURN_INTERVAL: Duration = Duration::from_secs(5);
 /// resource version.
 const EMPTY_NAMESPACE: &str = "storage-version-migration-no-such-namespace";
 
+fn list_of(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
 fn conditions(status: &Value) -> &[Value] {
-    status["conditions"].as_array().map_or(&[], Vec::as_slice)
+    list_of(&status["conditions"])
 }
 
 fn is_true(status: &Value, kind: &str) -> bool {
@@ -60,6 +69,8 @@ struct Condition<'a> {
     status: &'a str,
     reason: &'a str,
     message: &'a str,
+    /// The generation of the object the condition was observed at, where that is told.
+    observed_generation: Option<i64>,
 }
 
 /// Sets a condition, moving its transition time only when its status changes. Returns
@@ -80,16 +91,25 @@ fn set_condition(status: &mut Value, wanted: &Condition<'_>, now: &str) -> bool 
             }
             condition["reason"] = wanted.reason.into();
             condition["message"] = wanted.message.into();
-            turned || reworded
+            let observed = wanted.observed_generation;
+            let moved = observed.is_some_and(|at| condition["observedGeneration"] != at);
+            if let Some(at) = observed {
+                condition["observedGeneration"] = at.into();
+            }
+            turned || reworded || moved
         }
         None => {
-            all.push(json!({
+            let mut condition = json!({
                 "type": wanted.kind,
                 "status": wanted.status,
                 "reason": wanted.reason,
                 "message": wanted.message,
                 "lastTransitionTime": now,
-            }));
+            });
+            if let Some(at) = wanted.observed_generation {
+                condition["observedGeneration"] = at.into();
+            }
+            all.push(condition);
             true
         }
     };
@@ -103,6 +123,7 @@ fn running(message: &str) -> Condition<'_> {
         status: "True",
         reason: RUNNING_REASON,
         message,
+        observed_generation: None,
     }
 }
 
@@ -112,6 +133,7 @@ fn failed(message: &str) -> Condition<'_> {
         status: "True",
         reason: FAILED_REASON,
         message,
+        observed_generation: None,
     }
 }
 
@@ -235,6 +257,85 @@ impl StorageVersionMigrationController {
 
     async fn write(&self, object: &Object, status: &Value) -> Result<(), Error> {
         update_status(&*self.client, &MIGRATIONS, object, status).await?;
+        Ok(())
+    }
+
+    /// The CustomResourceDefinition of the resource a migration names, if it has one.
+    async fn definition(&self, migration: &Value) -> Result<Option<Object>, Error> {
+        let (group, resource) = target(migration);
+        let target = ResourceRef::cluster(DEFINITIONS, format!("{resource}.{group}"));
+        match self.client.get(&target).await {
+            Ok(definition) => Ok(Some(definition)),
+            Err(status) if status.is_not_found() => Ok(None),
+            Err(status) => Err(status.into()),
+        }
+    }
+
+    /// Marks the definition of a custom resource as being migrated.
+    async fn start_definition(&self, object: &Object, migration: &Value) -> Result<(), Error> {
+        let Some(definition) = self.definition(migration).await? else {
+            return Ok(());
+        };
+        let mut status = status_of(&definition.decode()?);
+        let message = format!("Migration {} is running", object.meta.name);
+        let migrating = Condition {
+            kind: STORAGE_MIGRATING,
+            status: "True",
+            reason: RUNNING_REASON,
+            message: &message,
+            observed_generation: Some(definition.meta.generation),
+        };
+        if set_condition(&mut status, &migrating, &self.now()) {
+            update_status(&*self.client, &DEFINITIONS, &definition, &status).await?;
+        }
+        Ok(())
+    }
+
+    /// Ends the migration of a custom resource on its definition. After a success the
+    /// definition lists only its storage version as stored, unless it changed while the
+    /// migration ran.
+    async fn finish_definition(&self, migration: &Value, succeeded: bool) -> Result<(), Error> {
+        let Some(definition) = self.definition(migration).await? else {
+            return Ok(());
+        };
+        let decoded: Value = definition.decode()?;
+        let mut status = status_of(&decoded);
+        let generation = definition.meta.generation;
+        let unchanged = conditions(&status).iter().any(|condition| {
+            condition["type"] == STORAGE_MIGRATING && condition["observedGeneration"] == generation
+        });
+        let (reason, message) = match (succeeded, unchanged) {
+            (true, true) => (
+                "MigrationSucceeded",
+                "The migration has succeeded and the stored versions have been updated",
+            ),
+            (true, false) => (
+                "MigrationSucceeded",
+                "The migration has succeeded but the stored versions have not been updated \
+                 due to a generation mismatch",
+            ),
+            (false, _) => ("MigrationFailed", "The migration has failed"),
+        };
+        let done = Condition {
+            kind: STORAGE_MIGRATING,
+            status: "False",
+            reason,
+            message,
+            observed_generation: Some(generation),
+        };
+        let mut changed = set_condition(&mut status, &done, &self.now());
+        let storage = list_of(&decoded["spec"]["versions"])
+            .iter()
+            .find(|version| version["storage"] == true)
+            .and_then(|version| version["name"].as_str());
+        if let Some(storage) = storage.filter(|_| succeeded && unchanged) {
+            let stored = json!([storage]);
+            changed |= status["storedVersions"] != stored;
+            status["storedVersions"] = stored;
+        }
+        if changed {
+            update_status(&*self.client, &DEFINITIONS, &definition, &status).await?;
+        }
         Ok(())
     }
 
@@ -368,6 +469,7 @@ impl StorageVersionMigrationController {
             status: "True",
             reason: SUCCEEDED_REASON,
             message: COMPLETED_MESSAGE,
+            observed_generation: None,
         };
         let succeeded = set_condition(&mut status, &succeeded, &now);
         if progressed || succeeded {
@@ -386,11 +488,14 @@ impl StorageVersionMigrationController {
         if is_terminal(&status) {
             // A finished migration no longer runs; the next one of its resource may.
             if is_true(&status, RUNNING) {
+                self.finish_definition(&migration, is_true(&status, SUCCEEDED))
+                    .await?;
                 let stopped = Condition {
                     kind: RUNNING,
                     status: "False",
                     reason: COMPLETED_REASON,
                     message: COMPLETED_MESSAGE,
+                    observed_generation: Some(object.meta.generation),
                 };
                 set_condition(&mut status, &stopped, &now);
                 self.write(&object, &status).await?;
@@ -402,6 +507,7 @@ impl StorageVersionMigrationController {
                 self.queue.add_after(key.clone(), TURN_INTERVAL);
                 return Ok(());
             }
+            self.start_definition(&object, &migration).await?;
             let message = running_message(None, None);
             set_condition(&mut status, &running(&message), &now);
             return self.write(&object, &status).await;
@@ -447,88 +553,4 @@ impl Reconciler for StorageVersionMigrationController {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn state<'a>(status: &'a str, reason: &'a str, message: &'a str) -> Condition<'a> {
-        Condition {
-            kind: RUNNING,
-            status,
-            reason,
-            message,
-        }
-    }
-
-    #[test]
-    fn the_running_message_tells_the_progress() {
-        assert_eq!(running_message(None, None), "The migration is running");
-        assert_eq!(
-            running_message(Some((2, 5)), None),
-            "The migration is running, 2/5 objects not yet migrated"
-        );
-        assert_eq!(
-            running_message(Some((0, 5)), None),
-            "The migration is running, 5 objects verified migrated"
-        );
-        assert_eq!(
-            running_message(Some((0, 0)), Some("busy")),
-            "The migration is running; transient error: busy"
-        );
-    }
-
-    #[test]
-    fn only_objects_written_before_the_checkpoint_are_candidates() {
-        assert_eq!(written_by("7", "10"), Some(true));
-        assert_eq!(written_by("10", "10"), Some(true));
-        assert_eq!(written_by("11", "10"), Some(false));
-        assert_eq!(written_by("abc", "10"), None);
-    }
-
-    #[test]
-    fn a_condition_moves_its_transition_time_only_with_its_status() {
-        let mut status = json!({});
-        assert!(set_condition(
-            &mut status,
-            &state("True", "A", "first"),
-            "t1"
-        ));
-        assert!(is_true(&status, RUNNING));
-        assert!(!set_condition(
-            &mut status,
-            &state("True", "A", "first"),
-            "t2"
-        ));
-        assert!(set_condition(
-            &mut status,
-            &state("True", "A", "second"),
-            "t2"
-        ));
-        assert_eq!(status["conditions"][0]["lastTransitionTime"], "t1");
-        assert!(set_condition(
-            &mut status,
-            &state("False", "B", "done"),
-            "t3"
-        ));
-        assert_eq!(status["conditions"][0]["lastTransitionTime"], "t3");
-        assert!(!is_true(&status, RUNNING));
-        assert_eq!(conditions(&status).len(), 1);
-    }
-
-    #[test]
-    fn a_finished_migration_is_terminal() {
-        let mut status = json!({});
-        assert!(!is_terminal(&status));
-        set_condition(&mut status, &failed("no"), "t1");
-        assert!(is_terminal(&status));
-    }
-
-    #[test]
-    fn a_migration_names_a_group_and_a_resource() {
-        let migration = json!({"spec": {"resource": {"group": "apps", "resource": "deployments"}}});
-        assert_eq!(target(&migration), ("apps", "deployments"));
-        let gvr = GroupVersionResource::from_static("apps", "v1", "deployments");
-        assert_eq!(api_version(&gvr), "apps/v1");
-        let pods = GroupVersionResource::from_static("", "v1", "pods");
-        assert_eq!(api_version(&pods), "v1");
-    }
-}
+mod tests;

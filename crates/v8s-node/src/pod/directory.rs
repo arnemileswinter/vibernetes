@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use k8s_openapi::api::core::v1::Pod;
 use tokio::sync::Notify;
 
+use crate::slices::spelled;
+
 /// The reason of the `DisruptionTarget` condition of pods the agent terminates.
 pub(crate) const TERMINATION_BY_KUBELET: &str = "TerminationByKubelet";
 
@@ -74,6 +76,11 @@ impl PodDirectory {
     /// Whether the pod has finished; `None` when the node does not know the pod.
     pub(crate) fn is_finished(&self, uid: &str) -> Option<bool> {
         self.lock().get(uid).map(|e| is_terminal(&e.pod))
+    }
+
+    /// Whether the node knows the pod whose uid is spelled like this in slice names.
+    pub(crate) fn has_slice(&self, spelled_uid: &str) -> bool {
+        self.lock().keys().any(|uid| spelled(uid) == spelled_uid)
     }
 
     /// The pods of this node have been listed: a pod that is not here does not exist.

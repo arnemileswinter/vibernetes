@@ -475,6 +475,9 @@ impl<R: Runtime> Worker<R> {
                 if let Err(error) = syncer.volumes.release(pod_uid).await {
                     tracing::debug!(pod = %describe(pod), %error, "releasing volumes failed");
                     wait = RETRY;
+                } else if let Err(error) = syncer.release_slice(pod).await {
+                    tracing::warn!(pod = %describe(pod), %error, "removing the pod's slice failed");
+                    wait = RETRY;
                 }
             }
         }

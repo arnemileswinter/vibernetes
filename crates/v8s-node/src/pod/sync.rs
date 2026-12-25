@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::{Container, LifecycleHandler, ObjectReference, Pod, PodSpec};
+use k8s_openapi::api::core::v1::{
+    Container, LifecycleHandler, ObjectReference, Pod, PodSpec, Volume,
+};
 use k8s_openapi::api::node::v1::RuntimeClass;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -40,7 +42,7 @@ use crate::eviction::Signal;
 use crate::network::{NetworkError, PodNetwork};
 use crate::node::{Allocatable, RuntimeHealth};
 use crate::resource_managers::{NodeReserved, ResourceManagers};
-use crate::slices::Slices;
+use crate::slices::{SliceError, Slices};
 use crate::volume::csi::Sha256;
 use crate::volume::{PodVolumes, VolumeManager, recursive_read_only};
 use crate::{Clock, Config};
@@ -604,8 +606,16 @@ impl<R: Runtime> Syncer<R> {
             }
         }
         let unmounted = crate::metrics::unmount(pod_uid, self.volumes.tear_down(pod_uid)).await;
-        if let Err(error) = unmounted {
-            tracing::warn!(%error, pod = pod_uid, "removing the pod's directory failed");
+        match unmounted {
+            // What does not go now is found again as a slice without a pod.
+            Ok(()) => {
+                if let Err(error) = self.slices.remove_pod(pod_uid).await {
+                    tracing::warn!(%error, pod = pod_uid, "removing the pod's slice failed");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, pod = pod_uid, "removing the pod's directory failed");
+            }
         }
         self.allocations.remove(pod_uid);
         self.user_namespaces.release(pod_uid);
@@ -753,6 +763,21 @@ impl<R: Runtime> Syncer<R> {
             }
         }
         self.limit_pod(pod, cgroup).await
+    }
+
+    /// Removes the slice of a pod whose containers have stopped for good. What the pod
+    /// keeps in memory-backed volumes is accounted there until the volumes are gone.
+    pub(crate) async fn release_slice(&self, pod: &Pod) -> Result<(), SliceError> {
+        let spec = pod.spec.as_ref();
+        let in_memory = |volume: &Volume| {
+            let medium = volume.empty_dir.as_ref().and_then(|v| v.medium.as_deref());
+            medium.is_some_and(|medium| !medium.is_empty())
+        };
+        let volumes = spec.and_then(|spec| spec.volumes.as_ref());
+        if volumes.into_iter().flatten().any(in_memory) {
+            return Ok(());
+        }
+        self.slices.remove_pod(uid(pod)).await
     }
 
     async fn create_sandbox(&self, pod: &Pod, attempt: u32) -> Result<Sandbox, SyncError> {

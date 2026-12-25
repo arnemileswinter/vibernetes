@@ -1,6 +1,6 @@
 //! The pod lifecycle end to end, against the in-memory runtime and API.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1929,6 +1929,78 @@ async fn nothing_runs_in_a_pod_whose_limits_are_not_set() {
         .wait_for("web", "restarted", |p| restarts(p, "a") == 1 && is_ready(p))
         .await;
     assert_eq!(std::fs::read_to_string(&memory_max).unwrap(), "134217728");
+}
+
+/// Waits until the slice is there, or is not.
+async fn wait_for_slice(dir: &Path, there: bool) {
+    for _ in 0..12_000 {
+        if dir.exists() == there {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{} is there: {}", dir.display(), !there);
+}
+
+#[tokio::test(start_paused = true)]
+async fn slices_go_with_their_pods() {
+    let mut cluster = Cluster::start();
+    let one = || json!({"containers": [{"name": "a"}]});
+    let removed = cluster.create_pod("removed", one()).await;
+    let kept = cluster.create_pod("kept", one()).await;
+    for name in ["removed", "kept"] {
+        cluster.wait_for(name, "ready", is_ready).await;
+    }
+    let (removed, kept) = (cgroup_dir(&cluster, &removed), cgroup_dir(&cluster, &kept));
+    assert!(removed.exists());
+    cluster.delete_pod("removed", Some(0)).await;
+    cluster.wait_until_gone("removed").await;
+    wait_for_slice(&removed, false).await;
+
+    // What was left while no agent ran goes; the slices of pods do not.
+    cluster.stop_agent().await;
+    let pods = cluster.config.cgroup_root.join("kubepods.slice");
+    let burstable = pods.join("kubepods-burstable.slice");
+    let orphans = [
+        pods.join("kubepods-podgone_1.slice"),
+        burstable.join("kubepods-burstable-podgone_2.slice"),
+    ];
+    for orphan in &orphans {
+        std::fs::create_dir_all(orphan).unwrap();
+    }
+    cluster.start_agent();
+    for orphan in &orphans {
+        wait_for_slice(orphan, false).await;
+    }
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(kept.exists());
+    assert!(burstable.exists());
+    let stops = cluster.systemd.calls();
+    let stops: Vec<_> = stops.iter().filter(|c| c.starts_with("StopUnit")).collect();
+    assert_eq!(stops.len(), 3, "{stops:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_slice_of_a_completed_pod_goes_before_the_pod() {
+    let cluster = Cluster::start();
+    let spec = |medium: &str| {
+        json!({"restartPolicy": "Never", "containers": [{"name": medium.to_lowercase() + "c"}],
+            "volumes": [{"name": "v", "emptyDir": {"medium": medium}}]})
+    };
+    let on_disk = cluster.create_pod("disk", spec("")).await;
+    let in_memory = cluster.create_pod("memory", spec("Memory")).await;
+    for (name, container) in [("disk", "c"), ("memory", "memoryc")] {
+        cluster.wait_for(name, "ready", is_ready).await;
+        cluster.runtime.exit_container(container, 0);
+        cluster.wait_for_phase(name, "Succeeded").await;
+    }
+    wait_for_slice(&cgroup_dir(&cluster, &on_disk), false).await;
+    // The volume is still accounted to the pod.
+    let in_memory = cgroup_dir(&cluster, &in_memory);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(in_memory.exists());
+    cluster.delete_pod("memory", Some(0)).await;
+    wait_for_slice(&in_memory, false).await;
 }
 
 #[tokio::test(start_paused = true)]

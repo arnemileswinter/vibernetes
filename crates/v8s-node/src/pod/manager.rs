@@ -22,6 +22,7 @@ use v8s_api::ident::{ResourceRef, ResourceScope};
 use super::admission::{NodeFacts, Obstacle, Rejection, admit, asks_for_more};
 use super::allocation::Pending;
 use super::declared_features;
+use super::directory::PodDirectory;
 use super::extra_resources;
 use super::preemption;
 use super::publish;
@@ -35,6 +36,7 @@ use super::worker::{PodUpdate, Shared, Worker};
 use crate::api::{NODES, PODS};
 use crate::cri::Runtime;
 use crate::events::{NORMAL, WARNING, pod_reference};
+use crate::slices::{PodSlice, SliceError, Slices, spelled};
 use crate::supervision;
 
 /// How often the runtime's containers are compared with what the workers know, while
@@ -65,6 +67,8 @@ enum Finished {
     /// The pause after a crash is over: the pod gets a new worker.
     Restart(String),
     Cleanup(String),
+    /// The slices without a pod have been gone through.
+    Swept,
     /// The pods stopped to make room for this critical pod have had their time.
     Room(String),
     Reader,
@@ -99,6 +103,8 @@ pub(crate) struct PodManager<R> {
     workers: HashMap<String, Handle>,
     /// Pods of the runtime that no worker owns and that are being removed.
     cleaning: HashSet<String>,
+    /// Slices of pods nobody knows are being removed.
+    sweeping: bool,
     /// What the runtime held per pod at the last comparison.
     fingerprints: HashMap<String, u64>,
     /// The pods of this node have been listed at least once.
@@ -190,6 +196,7 @@ impl<R: Runtime> PodManager<R> {
             apparmor,
             workers: HashMap::new(),
             cleaning: HashSet::new(),
+            sweeping: false,
             fingerprints: HashMap::new(),
             synced: false,
             restarting: HashMap::new(),
@@ -324,6 +331,7 @@ impl<R: Runtime> PodManager<R> {
                     Ok(Finished::Cleanup(uid)) => {
                         self.cleaning.remove(&uid);
                     }
+                    Ok(Finished::Swept) => self.sweeping = false,
                     // Without its readers the manager would sit on the pods it knows
                     // for ever; whoever runs it starts everything afresh.
                     Ok(Finished::Reader) => {
@@ -916,6 +924,45 @@ impl<R: Runtime> PodManager<R> {
         });
     }
 
+    /// Whether the pod is to get a worker that it does not have at the moment.
+    fn is_awaited(&self, pod_uid: &str) -> bool {
+        self.restarting.contains_key(pod_uid) || self.waiting_for_room.contains_key(pod_uid)
+    }
+
+    /// Has the slices removed that belong neither to a pod the node knows nor to one of
+    /// `seen`, those the runtime or the node's directories hold.
+    fn sweep_slices<'a>(&mut self, seen: impl Iterator<Item = &'a String>) {
+        if !self.synced || self.sweeping {
+            return;
+        }
+        let slices = self.shared.syncer.slices.clone();
+        let mut orphans = slices.of_pods();
+        if orphans.is_empty() {
+            return;
+        }
+        let own = self
+            .workers
+            .keys()
+            .chain(&self.cleaning)
+            .chain(self.restarting.keys())
+            .chain(self.waiting_for_room.keys());
+        let mut known: HashSet<String> = own.map(|uid| spelled(uid)).collect();
+        known.extend(seen.map(|uid| spelled(uid)));
+        orphans.retain(|slice| !known.contains(&slice.uid));
+        if orphans.is_empty() {
+            return;
+        }
+        self.sweeping = true;
+        let pods = self.shared.pods.clone();
+        self.tasks.spawn(async move {
+            let sweep = async move { remove_slices(&slices, &pods, orphans).await };
+            if let Err(error) = supervision::isolated(sweep).await {
+                supervision::crashed("slice removal", "all pods", &error);
+            }
+            Finished::Swept
+        });
+    }
+
     /// Wakes the workers whose containers changed without an event, and removes pods the
     /// runtime or the node's directories still hold although no pod claims them.
     async fn compare_with_runtime(&mut self) {
@@ -949,6 +996,7 @@ impl<R: Runtime> PodManager<R> {
         for uid in on_disk {
             seen.entry(uid).or_default();
         }
+        self.sweep_slices(seen.keys());
         for (uid, mut parts) in seen {
             if let Some(handle) = self.workers.get(&uid) {
                 parts.sort();
@@ -958,7 +1006,7 @@ impl<R: Runtime> PodManager<R> {
                 if self.fingerprints.insert(uid, fingerprint) != Some(fingerprint) {
                     handle.poke.notify_one();
                 }
-            } else if self.synced && self.cleaning.insert(uid.clone()) {
+            } else if self.synced && !self.is_awaited(&uid) && self.cleaning.insert(uid.clone()) {
                 let syncer = syncer.clone();
                 self.tasks.spawn(async move {
                     let orphan = uid.clone();
@@ -968,6 +1016,26 @@ impl<R: Runtime> PodManager<R> {
                     }
                     Finished::Cleanup(uid)
                 });
+            }
+        }
+    }
+}
+
+/// Removes slices without a pod, unless their pod has come meanwhile.
+async fn remove_slices(slices: &Slices, pods: &PodDirectory, orphans: Vec<PodSlice>) {
+    for slice in orphans {
+        if pods.has_slice(&slice.uid) {
+            continue;
+        }
+        let removed = slices.remove(&slice.path);
+        match crate::metrics::cgroup_operation("destroy", removed).await {
+            Ok(()) => tracing::info!(slice = %slice.path.display(), "slice without a pod removed"),
+            Err(error) => {
+                tracing::warn!(slice = %slice.path.display(), %error, "slice without a pod stays");
+                // The others would fare no better.
+                if matches!(error, SliceError::Systemd(_)) {
+                    return;
+                }
             }
         }
     }

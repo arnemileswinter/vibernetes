@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::Config;
 use crate::cri::{GrpcRuntime, Runtime};
 use crate::network::NetworkConfig;
+use crate::slices::Slices;
 use crate::sys;
 
 /// What a teardown did and what it could not do.
@@ -95,7 +96,7 @@ fn remove_mounts(config: &Config, remove_data: bool, report: &mut TeardownReport
 }
 
 /// Removes from this machine what the node agent with these settings put there: the
-/// pods of the runtime at `cri_endpoint`, the mounts below the kubelet directory, the
+/// pods of the runtime at `cri_endpoint`, their slices, the mounts below the kubelet directory, the
 /// tables, interface and files of the pod network and the service proxy. With
 /// `remove_data` also the kubelet directory and the pod logs. To be run with the
 /// agent stopped.
@@ -112,6 +113,8 @@ pub async fn teardown(
             .failures
             .push(format!("reaching the container runtime: {error}")),
     }
+    let slices = Slices::new(config.cgroup_root.clone());
+    report.failures.extend(slices.remove_all().await);
     remove_mounts(config, remove_data, &mut report);
     report
         .failures

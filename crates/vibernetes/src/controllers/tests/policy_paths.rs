@@ -361,8 +361,9 @@ impl Paths<'_> {
     /// is asked about by [`slow_paths`]: a controller that acts as anybody else is found here.
     pub(super) async fn assert_every_account_was_put_to_the_test(&self) {
         // The policy names them, and none of them runs here.
-        const ABSENT: [&str; 4] = [
+        const ABSENT: [&str; 5] = [
             "kube-apiserver-serving-clustertrustbundle-publisher",
+            "kube-dns",
             "route-controller",
             "selinux-warning-controller",
             "service-controller",

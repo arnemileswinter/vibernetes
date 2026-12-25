@@ -39,6 +39,14 @@ pub(super) fn set_up(
             "has mount options, which a directory used in place cannot take",
         ));
     }
+    give_to_group(Path::new(path), security)
+}
+
+/// Gives the files to the pod's `fsGroup`, if it has one.
+pub(super) fn give_to_group(
+    path: &Path,
+    security: Option<&PodSecurityContext>,
+) -> Result<(), VolumeError> {
     let Some(gid) = security
         .and_then(|context| context.fs_group)
         .and_then(|gid| u32::try_from(gid).ok())
@@ -47,13 +55,13 @@ pub(super) fn set_up(
     };
     let on_mismatch =
         security.and_then(|c| c.fs_group_change_policy.as_deref()) == Some("OnRootMismatch");
-    if on_mismatch && sys::group_owns(Path::new(path), gid) {
+    if on_mismatch && sys::group_owns(path, gid) {
         return Ok(());
     }
     if !sys::is_root() {
         return Err(VolumeError::MountUnprivileged);
     }
-    sys::set_group_ownership(Path::new(path), gid, false).map_err(io_error("applying fsGroup"))
+    sys::set_group_ownership(path, gid, false).map_err(io_error("applying fsGroup"))
 }
 
 #[cfg(test)]

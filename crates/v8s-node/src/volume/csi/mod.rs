@@ -381,12 +381,12 @@ struct Paths {
 
 /// One lock per volume, so that staging and unstaging never overlap.
 #[derive(Default)]
-struct Locks {
+pub(super) struct Locks {
     by_volume: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Locks {
-    async fn lock(&self, volume: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(super) async fn lock(&self, volume: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut locks = self
                 .by_volume

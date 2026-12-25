@@ -15,6 +15,7 @@ mod nfs;
 mod pem;
 mod persistent;
 mod pod_certificate;
+mod san;
 pub(crate) mod selinux;
 mod trust_bundle;
 mod usage;
@@ -41,6 +42,7 @@ use self::atomic_writer::{AtomicWriter, FileProjection};
 use self::csi::Csi;
 use self::in_use::VolumesInUse;
 use self::pod_certificate::PodCertificates;
+use self::san::San;
 use self::selinux::SeLinux;
 use self::trust_bundle::TrustBundles;
 #[cfg(test)]
@@ -100,6 +102,8 @@ pub(crate) enum VolumeError {
     Claim(String),
     #[error("{0}")]
     Medium(String),
+    #[error("{0}")]
+    San(#[from] san::SanError),
     #[error("{0}")]
     SeLinux(#[from] selinux::MultipleLabels),
     #[error("mounting needs privileges this agent does not have")]
@@ -200,6 +204,7 @@ pub(crate) struct VolumeManager {
     host_ips: Vec<IpAddr>,
     allocatable: Allocatable,
     csi: Arc<Csi>,
+    san: San,
     selinux: &'static SeLinux,
     in_use: Arc<VolumesInUse>,
     /// By pod uid, service account, audience and requested lifetime.
@@ -401,6 +406,13 @@ impl VolumeManager {
                 sha256,
                 in_use.clone(),
             )),
+            san: San::new(
+                client.clone(),
+                node_name,
+                root_dir.clone(),
+                sha256,
+                in_use.clone(),
+            ),
             selinux: SeLinux::host(),
             in_use,
             trust_bundles: TrustBundles::new(client.clone()),
@@ -993,6 +1005,9 @@ impl VolumeManager {
                 relabel: true,
             });
         }
+        if let Some(mounted) = self.set_up_disk(pod, volume, volumes).await? {
+            return Ok(mounted);
+        }
         if let Some(source) = unsupported_source(volume) {
             return Err(VolumeError::UnsupportedSource(source));
         }
@@ -1162,6 +1177,8 @@ impl VolumeManager {
         if sub_paths.exists() {
             sys::unmount_below(&sub_paths).map_err(io_error("unmounting sub paths"))?;
         }
+        // Before the CSI side, which ends by reporting that the pod uses nothing attached.
+        self.san.tear_down_pod(pod_uid).await?;
         Ok(self.csi.tear_down_pod(pod_uid).await?)
     }
 
@@ -1199,13 +1216,11 @@ fn unsupported_source(volume: &Volume) -> Option<&'static str> {
         ("azureFile", volume.azure_file.is_some()),
         ("cephfs", volume.cephfs.is_some()),
         ("cinder", volume.cinder.is_some()),
-        ("fc", volume.fc.is_some()),
         ("flexVolume", volume.flex_volume.is_some()),
         ("flocker", volume.flocker.is_some()),
         ("gcePersistentDisk", volume.gce_persistent_disk.is_some()),
         ("gitRepo", volume.git_repo.is_some()),
         ("glusterfs", volume.glusterfs.is_some()),
-        ("iscsi", volume.iscsi.is_some()),
         (
             "photonPersistentDisk",
             volume.photon_persistent_disk.is_some(),
@@ -1231,12 +1246,10 @@ fn unsupported_persistent_source(spec: &PersistentVolumeSpec) -> &'static str {
         ("azureFile", spec.azure_file.is_some()),
         ("cephfs", spec.cephfs.is_some()),
         ("cinder", spec.cinder.is_some()),
-        ("fc", spec.fc.is_some()),
         ("flexVolume", spec.flex_volume.is_some()),
         ("flocker", spec.flocker.is_some()),
         ("gcePersistentDisk", spec.gce_persistent_disk.is_some()),
         ("glusterfs", spec.glusterfs.is_some()),
-        ("iscsi", spec.iscsi.is_some()),
         (
             "photonPersistentDisk",
             spec.photon_persistent_disk.is_some(),

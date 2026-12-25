@@ -787,11 +787,15 @@ in
         "network-online.target"
         "containerd.service"
       ];
-      # nft programs the pod network and Services; mount attaches volumes.
+      # nft programs the pod network and Services; mount attaches volumes, and the rest
+      # brings in and formats disks of a storage network.
       path = [
         pkgs.nftables
         pkgs.util-linux
-      ];
+      ]
+      ++ config.system.fsPackages
+      ++ lib.optional config.services.openiscsi.enable config.services.openiscsi.package
+      ++ lib.optional config.services.multipath.enable config.services.multipath.package;
 
       serviceConfig = {
         ExecStart = lib.escapeShellArgs (

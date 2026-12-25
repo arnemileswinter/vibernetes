@@ -318,6 +318,18 @@ impl VolumeManager {
             volumes.meter(volume_name, Some(claim_name), meter);
             return Ok(mounted(target, false));
         }
+        let disk = self
+            .set_up_persistent_disk(pod, &volume, read_only, selinux_label)
+            .await?;
+        if let Some(mounted) = disk {
+            let meter = if block {
+                Meter::Device(mounted.path.clone())
+            } else {
+                Meter::Filesystem(mounted.path.clone())
+            };
+            volumes.meter(volume_name, Some(claim_name), meter);
+            return Ok(mounted);
+        }
         Err(VolumeError::UnsupportedSource(
             super::unsupported_persistent_source(spec),
         ))

@@ -625,11 +625,8 @@ async fn claims_lead_to_the_volumes_they_are_bound_to() {
         json!({"local": {"path": path}, "volumeMode": "Block"}),
     )
     .await;
-    node.bound_claim(
-        "disk",
-        json!({"iscsi": {"targetPortal": "t", "iqn": "i", "lun": 0}}),
-    )
-    .await;
+    node.bound_claim("disk", json!({"cephfs": {"monitors": ["m"]}}))
+        .await;
     let claim = |name: &str| json!([{"name": "v", "persistentVolumeClaim": {"claimName": name}}]);
 
     let pod = node
@@ -668,7 +665,7 @@ async fn claims_lead_to_the_volumes_they_are_bound_to() {
     assert!(error.contains("is not a block device"), "{error}");
     assert_eq!(
         node.claim_error(claim("disk")).await,
-        "this node does not support iscsi volumes"
+        "this node does not support cephfs volumes"
     );
 
     let scope = ResourceScope::namespaced(PERSISTENT_VOLUME_CLAIMS, "default");
@@ -781,8 +778,6 @@ async fn volumes_no_container_uses_are_left_alone() {
 async fn volume_types_without_support_are_named() {
     let node = Node::new();
     let cases = [
-        ("iscsi", json!({"targetPortal": "t", "iqn": "i", "lun": 0})),
-        ("fc", json!({})),
         ("rbd", json!({"monitors": ["m"], "image": "i"})),
         ("cephfs", json!({"monitors": ["m"]})),
         ("gitRepo", json!({"repository": "r"})),

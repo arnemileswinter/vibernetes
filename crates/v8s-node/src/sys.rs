@@ -158,6 +158,14 @@ pub(crate) fn unmount_below(dir: &Path) -> io::Result<()> {
     }
 }
 
+/// Unmounts what is mounted at `path`, and fails while something still uses it.
+pub(crate) fn unmount(path: &Path) -> io::Result<()> {
+    while is_mount_point(path)? {
+        rustix::mount::unmount(path, UnmountFlags::empty())?;
+    }
+    Ok(())
+}
+
 /// Whether something is mounted exactly at `path`.
 pub(crate) fn is_mount_point(path: &Path) -> io::Result<bool> {
     let table = std::fs::read_to_string("/proc/self/mountinfo")?;

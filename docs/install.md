@@ -17,7 +17,7 @@ Every machine, server or agent, runs a node unless the server has
 | What | Detail |
 | --- | --- |
 | Architecture | x86-64 (baseline, no x86-64-v2) or aarch64 |
-| Service manager | systemd. The unit needs `Delegate=true` and `KillMode=process`; the agent has systemd make the slices of pods and asks it whether the machine goes down, as root on `/run/systemd/private` |
+| Service manager | systemd, 253 or newer for all features ([older versions](#systemd-before-253)). The unit needs `Delegate=true` and `KillMode=process`; the agent has systemd make the slices of pods and asks it whether the machine goes down, as root on `/run/systemd/private` |
 | cgroups | cgroup v2 at `/sys/fs/cgroup`, systemd cgroup driver in the runtime (`SystemdCgroup = true`) |
 | Kernel modules | `overlay`, `nf_tables`, `nf_conntrack`, `nf_nat`, `wireguard`, `veth`; for pods with bandwidth annotations also `ifb`, `sch_tbf`, `sch_ingress`, `cls_u32` and `act_mirred`, which the kernel loads on demand |
 | sysctl | `net.ipv4.ip_forward=1`, `vm.overcommit_memory=1` |
@@ -69,6 +69,31 @@ private mount namespace (`ProtectSystem`, `ProtectHome`, `PrivateTmp`,
 containerd must see and sets the setgid bit on volume directories. For a server
 with `--disable-agent`, which does neither, `dist/server-only.conf` adds them.
 What the unit may do is in [security.md § The systemd unit](security.md#the-systemd-unit).
+
+### systemd before 253
+
+Versions before 253 do not know `OpenFile=`, through which the agent gets the
+kernel log. It then opens the log itself, which the kernel refuses where
+`kernel.dmesg_restrict` is 1 and systemd 245 to 251 refuses always. The agent
+logs that, and the node sends no `SystemOOM` events.
+
+Versions 245 to 251 keep a unit with `ProtectClock=yes` from every device but
+the pseudo devices, so from every block device. `iscsi` and `fc` volumes fail there with an event that names the device
+policy, and raw block volumes have no capacity in the statistics. On these
+versions, and only if the node uses `iscsi` or `fc` volumes, allow the agent
+their disks in `/etc/systemd/system/vibernetes.service.d/disks.conf`:
+
+```ini
+[Service]
+DeviceAllow=block-sd rw
+DeviceAllow=block-device-mapper rw
+```
+
+`block-device-mapper` is for disks with several paths; leave it out without
+`multipathd`. systemd looks the names up in `/proc/devices` when the unit
+starts, so `sd_mod` and `dm_mod` have to be loaded by then. From 252 on leave
+the file out: `ProtectClock=` closes no block device there, and any
+`DeviceAllow=` closes all devices it does not name, `/dev/kmsg` among them.
 
 ### NixOS module
 

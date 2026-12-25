@@ -1141,6 +1141,10 @@ in
         TasksMax = "infinity";
         LimitNOFILE = 1048576;
         OOMScoreAdjust = -999;
+        # Only CAP_SYSLOG may open the kernel log, but whoever holds it open may
+        # read it: that is how the agent learns of processes killed for want of
+        # memory.
+        OpenFile = lib.mkIf runsNode "/dev/kmsg:kmsg:read-only,graceful";
         Slice = lib.mkIf cfg.slice.enable "vibernetes.slice";
       }
       // hardening;

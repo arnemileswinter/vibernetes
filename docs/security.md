@@ -438,6 +438,8 @@ these limits:
 | Socket families | Unix, IPv4, IPv6, netlink | the same |
 | Filesystem | the host's | read-only but for the data directory and the snapshot directory; no `/home`, no `/dev` beyond the pseudo devices, own `/tmp` |
 | Kernel settings, cgroups, other processes | reachable | read-only, read-only, hidden |
+| Devices | the host's; before systemd 252 the pseudo devices only ([install.md](install.md#systemd-before-253)) | the pseudo devices |
+| Kernel log | read, through a file that systemd opens; no `CAP_SYSLOG` | hidden |
 | Sockets of containerd, D-Bus and systemd | reachable | hidden |
 
 Both: no new privileges, no new namespaces, no memory both writable and

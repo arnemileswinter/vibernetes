@@ -59,6 +59,7 @@
         # CAP_NET_BIND_SERVICE is number 10.
         for held in ("CapPrm", "CapEff", "CapBnd"):
             assert int(fields[held], 16) == 1 << 10, f"{held} is {fields[held]}"
+        machine.fail(f"ls -l /proc/{pid}/fd | grep /dev/kmsg")
         assert fields["NoNewPrivs"].strip() == "1"
         assert fields["Seccomp"].strip() == "2"
         inside = f"nsenter --target {pid} --mount"

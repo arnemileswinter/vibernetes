@@ -5,6 +5,7 @@ use std::sync::Arc;
 use v8s_api::time::Time;
 
 pub mod cidr;
+pub mod daemonset;
 pub mod deployment;
 pub mod discovery;
 pub mod endpoints;

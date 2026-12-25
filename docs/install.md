@@ -382,7 +382,8 @@ run by default. `--enable-admission-plugins` adds upstream's optional ones,
 `--disable-admission-plugins` takes plugins away. An unknown name, or one in
 both lists, stops the server. The optional ones are `AlwaysPullImages`,
 `ExtendedResourceToleration`, `LimitPodHardAntiAffinityTopology`,
-`NamespaceAutoProvision`, `NamespaceExists`, `AlwaysAdmit` and `AlwaysDeny`.
+`NamespaceAutoProvision`, `NamespaceExists`, `PodNodeSelector`,
+`PodTolerationRestriction`, `AlwaysAdmit` and `AlwaysDeny`.
 
 `--admission-control-config-file` names an `AdmissionConfiguration`, as for
 kube-apiserver. A plugin's configuration stands in it, or in a file named by
@@ -405,6 +406,26 @@ plugins:
       warn: restricted
     exemptions:
       namespaces: [kube-system]
+```
+
+`PodNodeSelector` and `PodTolerationRestriction` take what holds for
+namespaces without the annotations `scheduler.alpha.kubernetes.io/node-selector`,
+`scheduler.alpha.kubernetes.io/defaultTolerations` and
+`scheduler.alpha.kubernetes.io/tolerationsWhitelist`:
+
+```yaml
+- name: PodNodeSelector
+  configuration:
+    podNodeSelectorPluginConfig:
+      clusterDefaultNodeSelector: pool=general
+      team-a: pool=a,arch=arm64    # the labels pods of team-a may select by
+- name: PodTolerationRestriction
+  configuration:
+    apiVersion: podtolerationrestriction.admission.k8s.io/v1alpha1
+    kind: Configuration
+    default: []
+    whitelist:
+    - {key: pool, operator: Exists}
 ```
 
 ### IPv4 and IPv6

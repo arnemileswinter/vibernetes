@@ -444,6 +444,12 @@ impl Status {
         }
     }
 
+    /// An error without a class of its own, as upstream answers one it did not expect.
+    #[must_use]
+    pub fn unclassified(message: impl Into<String>) -> Self {
+        Self::bare(500, Reason::Unknown, message.into())
+    }
+
     #[must_use]
     pub fn internal_error(cause: impl fmt::Display) -> Self {
         let cause = cause.to_string();

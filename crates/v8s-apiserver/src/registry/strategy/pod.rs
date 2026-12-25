@@ -160,7 +160,7 @@ fn compute_qos(pod: &Value) -> &'static str {
     }
 }
 
-fn qos(pod: &Value) -> &str {
+pub(crate) fn qos(pod: &Value) -> &str {
     match string(status(pod), "qosClass") {
         "" => compute_qos(pod),
         class => class,

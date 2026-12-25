@@ -34,8 +34,10 @@ mod node_restriction;
 mod owner_references_permission_enforcement;
 mod persistent_volume_claim_resize;
 mod plugin_configuration;
+mod pod_node_selector;
 mod pod_resize_validator;
 mod pod_security;
+mod pod_toleration_restriction;
 mod pod_topology_labels;
 mod policy;
 mod priority;
@@ -94,9 +96,13 @@ pub use self::node_restriction::NodeRestriction;
 pub use self::owner_references_permission_enforcement::OwnerReferencesPermissionEnforcement;
 pub use self::persistent_volume_claim_resize::PersistentVolumeClaimResize;
 pub use self::plugin_configuration::{AdmissionConfiguration, ConfigurationError};
+pub use self::pod_node_selector::{PodNodeSelector, PodNodeSelectorConfiguration};
 pub use self::pod_resize_validator::PodResizeValidator;
 pub use self::pod_security::{
     Level, LevelVersion, PodSecurity, PodSecurityConfiguration, Policy, Version,
+};
+pub use self::pod_toleration_restriction::{
+    PodTolerationRestriction, PodTolerationRestrictionConfiguration,
 };
 pub use self::pod_topology_labels::PodTopologyLabels;
 pub use self::priority::Priority;
@@ -114,6 +120,8 @@ use crate::authz::{Attributes, Authorization, Authorizer};
 use crate::registry::{ListOptions, Registry, UserInfo};
 use crate::remarks;
 use crate::settle::settled_with;
+
+static NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -251,6 +259,15 @@ impl Request<'_> {
             Err(status) if status.is_not_found() => Ok(None),
             Err(status) => Err(Status::internal_error(status.message)),
         }
+    }
+
+    /// The namespace the request is in.
+    ///
+    /// # Errors
+    /// 404 when it does not exist.
+    pub(super) fn own_namespace(&self) -> Result<Value, Status> {
+        self.get(&NAMESPACES, None, self.namespace)?
+            .ok_or_else(|| Status::not_found(&NAMESPACES.group_resource(), self.namespace))
     }
 
     /// The name of the class marked as default by one of the annotations; of several,

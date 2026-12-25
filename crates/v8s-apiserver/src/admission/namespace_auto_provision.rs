@@ -1,12 +1,10 @@
 use serde_json::json;
-use v8s_api::ident::{GroupVersionResource, ResourceScope};
+use v8s_api::ident::ResourceScope;
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
-use super::{AsyncPlugin, BoxFuture, Operation, Outcome, Request};
+use super::{AsyncPlugin, BoxFuture, NAMESPACES, Operation, Outcome, Request};
 use crate::registry::{WriteOptions, system_user};
-
-static NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
 
 /// Creates the namespace an object is created in, if it is missing.
 pub struct NamespaceAutoProvision;

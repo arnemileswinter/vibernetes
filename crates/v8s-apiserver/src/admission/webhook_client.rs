@@ -150,13 +150,13 @@ impl Endpoint {
         let roots = CertificateDer::pem_slice_iter(&bundle)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("caBundle is not PEM: {e:?}"))?;
-        if roots.is_empty() {
-            // Without a bundle there is nothing to verify the webhook against, and an
-            // unverified webhook is never called.
-            return Err("no caBundle to verify the webhook's certificate against".to_owned());
-        }
-        let trust =
-            TrustBundle::new(roots).map_err(|e| format!("caBundle holds no usable CA: {e}"))?;
+        // Without a bundle the webhook is verified against the authorities the system
+        // trusts; where there are none it is not called.
+        let trust = if roots.is_empty() {
+            TrustBundle::system().map_err(|e| format!("no caBundle: {e}"))?
+        } else {
+            TrustBundle::new(roots).map_err(|e| format!("caBundle holds no usable CA: {e}"))?
+        };
         let mut tls = v8s_crypto::tls::client_config(&trust, None).map_err(|e| e.to_string())?;
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         let server_name = ServerName::try_from(host.clone())

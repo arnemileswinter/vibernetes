@@ -9,6 +9,7 @@ use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     Issuer, KeyPair, KeyUsagePurpose, PublicKeyData, SanType, SerialNumber, SigningKey,
 };
+use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, UnixTime};
 use time::OffsetDateTime;
 use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
@@ -34,6 +35,8 @@ pub enum CertError {
     Generate(#[from] rcgen::Error),
     #[error("system random generator failed")]
     Random,
+    #[error("the system has no trusted certificate authorities")]
+    NoSystemRoots,
     #[error(transparent)]
     Key(#[from] KeyError),
     #[error("certificate does not chain to the trust bundle: {0}")]
@@ -520,6 +523,16 @@ fn serial() -> Result<SerialNumber, CertError> {
     Ok(SerialNumber::from_slice(&serial))
 }
 
+/// Where Linux distributions keep the bundle of authorities the system trusts.
+const SYSTEM_BUNDLES: [&str; 6] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
 /// The authorities trusted for one purpose. A bundle holds several while an
 /// authority is being replaced.
 #[derive(Debug, Clone)]
@@ -536,6 +549,29 @@ impl TrustBundle {
             anchor_from_trusted_cert(root).map_err(|_| CertError::Malformed)?;
         }
         Ok(Self { roots })
+    }
+
+    /// The authorities the system trusts: the first bundle file found, as other TLS
+    /// stacks on Linux find it, or the one `SSL_CERT_FILE` names. Certificates of the
+    /// bundle that cannot be trust anchors are left out.
+    pub fn system() -> Result<Self, CertError> {
+        let named = std::env::var_os("SSL_CERT_FILE").map(std::path::PathBuf::from);
+        let files = named
+            .into_iter()
+            .chain(SYSTEM_BUNDLES.iter().map(std::path::PathBuf::from));
+        for file in files {
+            let Ok(pem) = std::fs::read(&file) else {
+                continue;
+            };
+            let roots: Vec<_> = CertificateDer::pem_slice_iter(&pem)
+                .filter_map(Result::ok)
+                .filter(|root| anchor_from_trusted_cert(root).is_ok())
+                .collect();
+            if !roots.is_empty() {
+                return Ok(Self { roots });
+            }
+        }
+        Err(CertError::NoSystemRoots)
     }
 
     pub fn certificates(&self) -> &[CertificateDer<'static>] {

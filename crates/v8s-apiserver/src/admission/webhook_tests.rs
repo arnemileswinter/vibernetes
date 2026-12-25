@@ -407,7 +407,9 @@ async fn the_failure_policy_decides_about_a_webhook_that_cannot_be_asked() {
                     .unwrap()
                     .remove("caBundle");
             }),
-            "failed calling webhook \"w.example.com\": could not get REST client: no caBundle",
+            // The system's authorities stand in for the bundle. They did not issue
+            // this webhook's certificate; a system without any refuses as well.
+            "failed calling webhook \"w.example.com\": ",
         ),
         (
             "not an AdmissionReview",

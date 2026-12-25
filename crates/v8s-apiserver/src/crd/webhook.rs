@@ -11,6 +11,7 @@ use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{Method, Request, Uri};
 use serde_json::{Value, json};
 use v8s_api::status::Status;
+use v8s_crypto::cert::TrustBundle;
 
 use super::resource::Converter;
 use super::{Converters, types};
@@ -80,10 +81,15 @@ fn build(
     let bundle = STANDARD
         .decode(config.ca_bundle.as_deref().unwrap_or_default())
         .map_err(|e| format!("caBundle: {e}"))?;
-    if bundle.is_empty() {
-        return Err("caBundle is empty: the webhook's certificate cannot be verified".into());
-    }
-    let trust = ServerTrust::from_pem(&bundle).map_err(|e| e.to_string())?;
+    // Without a bundle the webhook is verified against the authorities the system
+    // trusts; where there are none it is not called.
+    let trust = if bundle.is_empty() {
+        TrustBundle::system()
+            .map(ServerTrust::Bundle)
+            .map_err(|e| format!("caBundle is empty: {e}"))?
+    } else {
+        ServerTrust::from_pem(&bundle).map_err(|e| e.to_string())?
+    };
     let (callee, path, server_name) = match (&config.url, &config.service) {
         (Some(url), _) => {
             let uri: Uri = url.parse().map_err(|e| format!("url: {e}"))?;

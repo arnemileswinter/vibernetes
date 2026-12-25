@@ -12,6 +12,7 @@ pub mod endpoints;
 pub mod endpointslice;
 pub mod endpointslice_mirroring;
 pub mod framework;
+pub mod garbagecollector;
 pub mod kubernetes_service;
 pub mod namespace;
 pub mod nodelifecycle;

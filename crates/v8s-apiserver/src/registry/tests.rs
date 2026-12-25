@@ -641,7 +641,7 @@ async fn a_namespace_that_does_not_fit_the_resource_is_refused() {
         f.registry.list(&inside, &everything).err(),
         f.registry.list_served(&inside, &everything).await.err(),
         f.registry.cursor(&inside, &everything).err(),
-        f.registry.watch(&inside, &everything).err(),
+        f.registry.watch(&inside, &everything).await.err(),
         f.registry
             .create(&f.user, &inside, body, &options)
             .await

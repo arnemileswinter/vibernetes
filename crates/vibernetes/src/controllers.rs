@@ -26,7 +26,7 @@ use v8s_apiserver::aggregator::discovery::RemoteVersion;
 use v8s_apiserver::aggregator::proxy::Route;
 use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::pki::Pki;
-use v8s_apiserver::registry::{Catalog, Registry};
+use v8s_apiserver::registry::{Catalog, ClaimFinding, Registry};
 use v8s_apiserver::resource_metrics::{ExtensionApis, ResourceMetrics};
 use v8s_client::{Config as ClientConfig, Credentials, HttpClient, Server, Token};
 use v8s_controllers::cidr::Cidr;
@@ -58,6 +58,7 @@ use v8s_controllers::serviceaccount_token::{
     LegacyTokenClaims, ServiceAccountTokenController, TokenSignError, TokenSigner,
 };
 use v8s_controllers::servicecidr::ServiceCidrController;
+use v8s_controllers::serviceclaims::{Claim, Finding, ServiceClaims, ServiceClaimsController};
 use v8s_controllers::storage;
 use v8s_controllers::storageversionmigration::StorageVersionMigrationController;
 use v8s_controllers::tainteviction::TaintEvictionController;
@@ -862,6 +863,27 @@ impl TokenSigner for SecretTokens {
     }
 }
 
+struct StoredClaims(Registry);
+
+impl ServiceClaims for StoredClaims {
+    fn repair(&self) -> BoxFuture<'_, Result<Vec<Finding>, Status>> {
+        Box::pin(async move {
+            let found = self.0.repair_service_claims().await?;
+            let of = |claim, findings: Vec<ClaimFinding>| {
+                findings.into_iter().map(move |found| Finding {
+                    claim,
+                    object: found.object,
+                    reason: found.reason,
+                    message: found.message,
+                })
+            };
+            Ok(of(Claim::ClusterIp, found.cluster_ips)
+                .chain(of(Claim::NodePort, found.node_ports))
+                .collect())
+        })
+    }
+}
+
 /// How long the loops get to end once they are told to; see [`run`].
 const STOP_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -953,6 +975,7 @@ fn start(
         root_ca_publisher.clone(),
         ServiceAccountController::new(&ctx),
         ServiceCidrController::new(&ctx),
+        ServiceClaimsController::new(&ctx, Arc::new(StoredClaims(registry.clone()))),
         StorageVersionMigrationController::new(&ctx, discovery.clone()),
         TtlAfterFinishedController::new(&ctx),
     ];

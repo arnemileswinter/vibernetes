@@ -3,9 +3,12 @@ use v8s_api::client::DeleteOptions;
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::status::Status;
 use v8s_api::status::field::ErrorList;
-use v8s_store::{Config, Memory, Store};
+use v8s_api::time::Time;
+use v8s_store::{Config, Expect, Memory, Op, Store};
 
+use super::allocation::repair::{ClaimFinding, repair};
 use super::validation::{validate_create, validate_status_update, validate_update};
+use crate::registry::write::encode;
 use crate::registry::{Registry, ServiceNetwork, UserInfo, WriteOptions, system_user};
 
 const SOURCE_RANGES: &str = "service.beta.kubernetes.io/load-balancer-source-ranges";
@@ -1817,4 +1820,382 @@ async fn a_range_that_is_going_away_gives_no_addresses() {
             .message
             .contains("the provided network does not match the current range")
     );
+}
+
+const NOW: i64 = 1_767_225_600;
+
+/// A Service of namespace `bar` as it lies in the store.
+fn stored_service(name: &str, spec: &Value) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": name, "namespace": "bar", "uid": name},
+        "spec": spec,
+    })
+}
+
+fn stored_address(ip: &str, resource: &str, name: &str) -> Value {
+    let family = if ip.contains(':') { "IPv6" } else { "IPv4" };
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "IPAddress",
+        "metadata": {
+            "name": ip,
+            "uid": ip,
+            "creationTimestamp": Time::from_unix(NOW).to_string(),
+            "labels": {
+                "ipaddress.kubernetes.io/ip-family": family,
+                "ipaddress.kubernetes.io/managed-by": "ipallocator.k8s.io",
+            },
+        },
+        "spec": {"parentRef": {"resource": resource, "namespace": "bar", "name": name}},
+    })
+}
+
+fn told(findings: &[ClaimFinding]) -> Vec<String> {
+    findings
+        .iter()
+        .map(|found| format!("{} {}", found.reason, found.message))
+        .collect()
+}
+
+impl Fixture {
+    /// Writes past everything that keeps claims and Services in step.
+    async fn put(&self, gvr: &GroupVersionResource, namespace: Option<&str>, object: &Value) {
+        let name = object["metadata"]["name"].as_str().unwrap();
+        let encoding = encode(object).unwrap();
+        let op = Op::Put {
+            key: self.registry.resource(gvr).unwrap().key(namespace, name),
+            value: encoding.bytes.clone(),
+            revision_at: Some(encoding.rv_offset),
+            expect: Expect::Any,
+            ttl: None,
+        };
+        self.registry.commit(vec![op]).await.unwrap();
+    }
+
+    async fn repaired_ips(&self, later: i64) -> Vec<String> {
+        let now = Time::from_unix(NOW + later);
+        told(&repair(&self.registry, now).await.unwrap().cluster_ips)
+    }
+
+    async fn repaired_ports(&self) -> Vec<String> {
+        let now = Time::from_unix(NOW);
+        told(&repair(&self.registry, now).await.unwrap().node_ports)
+    }
+}
+
+async fn repairable() -> Fixture {
+    fixture_with(ServiceNetwork::new(&["10.0.0.0/16", "2001:db8::/64"], 100..=200).unwrap()).await
+}
+
+struct Repair {
+    name: &'static str,
+    services: &'static [(&'static str, &'static [&'static str])],
+    /// Address, resource and name of what it is for.
+    addresses: &'static [(&'static str, &'static str, &'static str)],
+    later: i64,
+    /// The addresses there afterwards, and the Service each is for.
+    left: &'static [(&'static str, &'static str)],
+    told: &'static [&'static str],
+}
+
+const UNCHANGED: Repair = Repair {
+    name: "",
+    services: &[],
+    addresses: &[],
+    later: 0,
+    left: &[],
+    told: &[],
+};
+
+#[tokio::test]
+async fn cluster_ip_claims_are_repaired_as_upstream() {
+    let cases = [
+        Repair {
+            name: "no changes needed",
+            services: &[("test-svc", &["10.0.1.1", "2001:db8::10"])],
+            addresses: &[
+                ("10.0.1.1", "services", "test-svc"),
+                ("2001:db8::10", "services", "test-svc"),
+            ],
+            left: &[("10.0.1.1", "test-svc"), ("2001:db8::10", "test-svc")],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "create dual stack",
+            services: &[("test-svc", &["10.0.1.1", "2001:db8::10"])],
+            left: &[("10.0.1.1", "test-svc"), ("2001:db8::10", "test-svc")],
+            told: &[
+                "ClusterIPNotAllocated Cluster IP [IPv4]: 10.0.1.1 is not allocated; repairing",
+                "ClusterIPNotAllocated Cluster IP [IPv6]: 2001:db8::10 is not allocated; repairing",
+            ],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "create from a secondary range",
+            services: &[("test-svc", &["192.168.1.1"])],
+            left: &[("192.168.1.1", "test-svc")],
+            told: &[
+                "ClusterIPNotAllocated Cluster IP [IPv4]: 192.168.1.1 is not allocated; repairing",
+            ],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "wrong references",
+            services: &[("test-svc", &["10.0.1.1", "2001:db8::10"])],
+            addresses: &[
+                ("10.0.1.1", "services", "test-svc2"),
+                ("2001:db8::10", "gateways", "test-svc"),
+            ],
+            left: &[("10.0.1.1", "test-svc"), ("2001:db8::10", "test-svc")],
+            told: &[
+                "ClusterIPNotAllocated the ClusterIP [IPv4]: 10.0.1.1 for Service bar/test-svc \
+                 has a wrong reference; repairing",
+                "ClusterIPNotAllocated the ClusterIP [IPv6]: 2001:db8::10 for Service \
+                 bar/test-svc has a wrong reference; repairing",
+            ],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "one IP out of range",
+            services: &[("test-svc", &["192.168.2.1", "2001:db8::10"])],
+            addresses: &[
+                ("192.168.2.1", "services", "test-svc"),
+                ("2001:db8::10", "services", "test-svc"),
+            ],
+            left: &[("192.168.2.1", "test-svc"), ("2001:db8::10", "test-svc")],
+            told: &[
+                "ClusterIPOutOfRange Cluster IP [IPv4]: 192.168.2.1 is not within any configured \
+                 Service CIDR; please recreate service",
+            ],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "orphan within the grace period",
+            addresses: &[("10.0.1.1", "services", "test-svc")],
+            left: &[("10.0.1.1", "test-svc")],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "orphan after the grace period",
+            addresses: &[("10.0.1.1", "services", "test-svc")],
+            later: 70,
+            told: &[
+                "IPAddressNotAllocated IPAddress: 10.0.1.1 for Service bar/test-svc appears to \
+                 have leaked: cleaning up",
+            ],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "network address",
+            services: &[("test-svc", &["10.0.0.0"])],
+            addresses: &[("10.0.0.0", "services", "test-svc")],
+            left: &[("10.0.0.0", "test-svc")],
+            told: &[
+                "ClusterIPOutOfRange Cluster IP [IPv4]: 10.0.0.0 is not within any configured \
+                 Service CIDR; please recreate service",
+            ],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "broadcast address",
+            services: &[("test-svc", &["10.0.255.255"])],
+            addresses: &[("10.0.255.255", "services", "test-svc")],
+            left: &[("10.0.255.255", "test-svc")],
+            told: &[
+                "ClusterIPOutOfRange Cluster IP [IPv4]: 10.0.255.255 is not within any configured \
+                 Service CIDR; please recreate service",
+            ],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "IPv6 subnet address",
+            services: &[("test-svc", &["2001:db8::"])],
+            addresses: &[("2001:db8::", "services", "test-svc")],
+            left: &[("2001:db8::", "test-svc")],
+            told: &[
+                "ClusterIPOutOfRange Cluster IP [IPv6]: 2001:db8:: is not within any configured \
+                 Service CIDR; please recreate service",
+            ],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "last IPv6 address",
+            services: &[("test-svc", &["2001:db8::ffff:ffff:ffff:ffff"])],
+            addresses: &[("2001:db8::ffff:ffff:ffff:ffff", "services", "test-svc")],
+            left: &[("2001:db8::ffff:ffff:ffff:ffff", "test-svc")],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "two addresses for one Service",
+            services: &[("test-svc", &["10.0.1.1"])],
+            addresses: &[
+                ("10.0.1.1", "services", "test-svc"),
+                ("10.0.1.2", "services", "test-svc"),
+            ],
+            left: &[("10.0.1.1", "test-svc")],
+            told: &[
+                "IPAddressWrongReference IPAddress: 10.0.1.2 for Service bar/test-svc has a wrong \
+                 reference; cleaning up",
+            ],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "two Services with one address",
+            services: &[("test-svc", &["10.0.1.1"]), ("test-svc2", &["10.0.1.1"])],
+            addresses: &[("10.0.1.1", "services", "test-svc2")],
+            left: &[("10.0.1.1", "test-svc2")],
+            told: &[
+                "ClusterIPAlreadyAllocated Cluster IP [IPv4]:10.0.1.1 was assigned to multiple \
+                 services; please recreate service",
+            ],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "address for something else",
+            addresses: &[("10.0.1.1", "gateways", "test")],
+            told: &[
+                "IPAddressNotAllocated IPAddress 10.0.1.1 appears to have been modified, not \
+                 referencing a Service &ParentReference{Group:,Resource:gateways,Namespace:bar,\
+                 Name:test,}: cleaning up",
+            ],
+            ..UNCHANGED
+        },
+        Repair {
+            name: "not an address",
+            services: &[("test-svc", &["10.0.1.x"])],
+            told: &[
+                "ClusterIPNotValid Cluster IP 10.0.1.x is not a valid IP; please recreate Service",
+            ],
+            ..UNCHANGED
+        },
+    ];
+    let cidrs = GroupVersionResource::from_static("networking.k8s.io", "v1", "servicecidrs");
+    let custom = json!({"metadata": {"name": "custom"}, "spec": {"cidrs": ["192.168.1.0/24"]}});
+    for case in cases {
+        let f = repairable().await;
+        f.put(&cidrs, None, &custom).await;
+        for (name, ips) in case.services {
+            let service = stored_service(name, &json!({"clusterIP": ips[0], "clusterIPs": ips}));
+            f.put(&SERVICES, Some("bar"), &service).await;
+        }
+        for (ip, resource, name) in case.addresses {
+            let address = stored_address(ip, resource, name);
+            f.put(&IP_ADDRESSES, None, &address).await;
+        }
+        assert_eq!(f.repaired_ips(case.later).await, case.told, "{}", case.name);
+        let addresses = f.registry.resource(&IP_ADDRESSES).unwrap();
+        let count = usize::try_from(f.registry.object_count(&addresses)).unwrap();
+        assert_eq!(count, case.left.len(), "{}", case.name);
+        for (ip, service) in case.left {
+            let address = f.address(ip).unwrap();
+            let parent = json!({"resource": "services", "namespace": "bar", "name": service});
+            assert_eq!(address["spec"]["parentRef"], parent, "{}", case.name);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_claim_is_relabelled_in_place_and_a_foreign_one_left_alone() {
+    let f = repairable().await;
+    let spec = json!({"clusterIP": "10.0.1.1", "clusterIPs": ["10.0.1.1"]});
+    let service = stored_service("test-svc", &spec);
+    f.put(&SERVICES, Some("bar"), &service).await;
+    for ip in ["10.0.1.1", "10.0.1.2"] {
+        let mut address = stored_address(ip, "services", "test-svc");
+        address["metadata"]["labels"] = Value::Null;
+        f.put(&IP_ADDRESSES, None, &address).await;
+    }
+    assert_eq!(f.repaired_ips(70).await, [""; 0]);
+    let held = f.address("10.0.1.1").unwrap();
+    let expected = stored_address("10.0.1.1", "services", "test-svc");
+    assert_eq!(held["metadata"]["labels"], expected["metadata"]["labels"]);
+    assert_eq!(held["metadata"]["uid"], "10.0.1.1");
+    assert!(f.address("10.0.1.2").is_some());
+}
+
+#[tokio::test]
+async fn a_deleted_address_comes_back_and_cannot_be_taken_meanwhile() {
+    let f = fixture().await;
+    let body = service("web", json!({"ports": one_port(), "clusterIP": "10.0.0.9"}));
+    f.create(body).await.unwrap();
+    assert!(
+        told(
+            &f.registry
+                .repair_service_claims()
+                .await
+                .unwrap()
+                .cluster_ips
+        )
+        .is_empty()
+    );
+    let target = ResourceScope::all(IP_ADDRESSES.clone()).object("10.0.0.9");
+    f.registry
+        .delete(&f.user, &target, &DeleteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        told(
+            &f.registry
+                .repair_service_claims()
+                .await
+                .unwrap()
+                .cluster_ips
+        ),
+        ["ClusterIPNotAllocated Cluster IP [IPv4]: 10.0.0.9 is not allocated; repairing"]
+    );
+    let body = service(
+        "thief",
+        json!({"ports": one_port(), "clusterIP": "10.0.0.9"}),
+    );
+    assert!(f.create(body).await.is_err());
+    f.delete("web").await;
+    assert!(f.address("10.0.0.9").is_none());
+}
+
+#[tokio::test]
+async fn node_port_claims_are_repaired_as_upstream() {
+    let f = repairable().await;
+    let services = [
+        ("five", json!({"ports": [{"nodePort": 111}]})),
+        ("four", json!({"ports": [{}]})),
+        ("one", json!({"ports": [{"nodePort": 111}]})),
+        ("six", json!({"healthCheckNodePort": 144})),
+        ("three", json!({"ports": [{"nodePort": 201}]})),
+        (
+            "two",
+            json!({"ports": [{"nodePort": 122}, {"nodePort": 133}]}),
+        ),
+    ];
+    for (name, spec) in &services {
+        let service = stored_service(name, spec);
+        f.put(&SERVICES, Some("bar"), &service).await;
+    }
+    let leaked = Op::Put {
+        key: "/core/servicenodeports/150".into(),
+        value: "bar/gone".into(),
+        revision_at: None,
+        expect: Expect::Absent,
+        ttl: None,
+    };
+    f.registry.commit(vec![leaked]).await.unwrap();
+    let twice = "PortAlreadyAllocated Port 111 was assigned to multiple services; please recreate \
+                 service";
+    let outside = "PortOutOfRange Port 201 is not within the port range 100-200; please recreate \
+                   service";
+    assert_eq!(
+        f.repaired_ports().await,
+        [
+            "PortNotAllocated Port 111 is not allocated; repairing",
+            twice,
+            "PortNotAllocated Port 144 is not allocated; repairing",
+            outside,
+            "PortNotAllocated Port 122 is not allocated; repairing",
+            "PortNotAllocated Port 133 is not allocated; repairing",
+        ]
+    );
+    let held: Vec<i64> = (100..=201).filter(|port| f.port_is_held(*port)).collect();
+    assert_eq!(held, [111, 122, 133, 144]);
+    assert_eq!(f.repaired_ports().await, [twice, outside]);
 }

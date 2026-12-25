@@ -42,7 +42,7 @@ pub use self::list::{Cursor, List, ListOptions, inconsistent_continue};
 pub(crate) use self::objectmeta::{generate_name, new_uid};
 pub use self::resource::{Catalog, ResourceInfo, StorageClass, StrategyRef};
 pub use self::rules::RegistryAuthorizer;
-pub use self::strategy::{InvalidServiceNetwork, ServiceNetwork};
+pub use self::strategy::{ClaimFinding, ClaimFindings, InvalidServiceNetwork, ServiceNetwork};
 pub use self::watch::{Watch, WatchEvent};
 pub use self::write::{WriteOptions, Written};
 use crate::admission::Chain;

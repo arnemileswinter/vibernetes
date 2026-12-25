@@ -13,6 +13,7 @@ use v8s_api::status::field::ErrorList;
 use v8s_api::value::Value;
 
 pub(super) use self::allocation::bootstrap_objects;
+pub use self::allocation::repair::{ClaimFinding, ClaimFindings};
 pub use self::allocation::{InvalidServiceNetwork, ServiceNetwork};
 pub(super) use self::validation::{PROTOCOLS, endpoint_ip};
 use super::access::{self, default_to, remove, set};

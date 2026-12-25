@@ -6,6 +6,8 @@
 //! free address or port collide on the store's check that the key is absent, and the one
 //! that loses picks again.
 
+pub(super) mod repair;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
 

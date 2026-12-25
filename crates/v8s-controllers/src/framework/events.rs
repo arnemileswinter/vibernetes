@@ -17,6 +17,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use v8s_api::client::{Client, Patch, WriteOptions};
 use v8s_api::ident::{ResourceRef, ResourceScope};
+use v8s_api::meta::validation::name_is_dns_subdomain;
 
 use super::resource::EVENTS;
 use super::{Clock, Owner};
@@ -221,7 +222,11 @@ impl EventWriter {
         }
         let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) % 1000;
         let nanos = now.as_nanosecond() / 1000 * 1000 + i128::from(sequence);
-        let name = format!("{}.{nanos:x}", event.regarding.name);
+        let mut name = format!("{}.{nanos:x}", event.regarding.name);
+        // Some objects, such as the IPAddress of an IPv6 address, have names no Event can.
+        if !name_is_dns_subdomain(&name, false).is_empty() {
+            name = format!("{}.{nanos:x}", event.component);
+        }
         let regarding = &event.regarding;
         let body = json!({
             "apiVersion": "v1",

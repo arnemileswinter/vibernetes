@@ -45,8 +45,8 @@ meets that is not as in a kubeadm cluster:
 - `metrics.k8s.io/v1beta1` is served by the API server itself; `kubectl top`
   works without metrics-server.
 - CustomResourceDefinitions work as upstream.
-- Aggregated APIServices are served and proxied. The controllers do not see
-  their resources: namespace deletion, garbage collection and quota skip
+- Aggregated APIServices are served and proxied. As upstream, namespace
+  deletion, garbage collection, quota and PodDisruptionBudgets include the
   objects that an extension API server holds.
 
 ## Not implemented

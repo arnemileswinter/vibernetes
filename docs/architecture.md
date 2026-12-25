@@ -33,7 +33,7 @@ A control plane is one server or an odd number of replicated servers. Replicatio
                   └──────────────────────┘  watch history in RAM
 ```
 
-In-process callers use the same `registry` entry point as HTTP requests, with a system identity. Defaulting, validation and admission therefore hold for every write, whoever makes it. Nothing but the registry writes to the store.
+In-process callers use the same `registry` entry point as HTTP requests, each with an identity of its own that the cluster's policy authorizes: a controller is its service account in `kube-system`, and `docs/security.md` lists the others. Defaulting, validation and admission therefore hold for every write, whoever makes it. Nothing but the registry writes to the store.
 
 ## Crates
 

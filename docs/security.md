@@ -70,6 +70,7 @@ The control loops and the server's own parts call the API in process. Each call 
 | Join token of `--token-file` | user `vibernetes:join-token` | Role `vibernetes:join-token` in `kube-system` |
 | Cluster DNS addon and node settings | user `vibernetes:addons` | ClusterRole and Role `vibernetes:addons`: its workload objects by name, no RBAC objects |
 | A server's own node agent | `system:node:<name>` | node authorizer, as any node |
+| Service proxy and pod network of that node | `system:node-network:<name>` | ClusterRole `vibernetes:node-network`, Roles `vibernetes:mesh-secret` and `vibernetes:control-ports` in `kube-system` |
 
 - **Beyond upstream.** Where a controller here uses a verb upstream's role lacks, the rule is in a ClusterRole `vibernetes:controller:<name>`: approving kubelet serving certificates, `patch` on Deployments, `get` on Pods for the workload controllers and pod garbage collection, `patch` on PersistentVolumeClaims for StatefulSets.
 - **Extension API servers.** A controller reaches what they serve through this server's HTTP endpoint with a ten-minute token of its service account, which the controller manager requests and renews. No client certificate is issued for control loops.

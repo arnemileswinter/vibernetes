@@ -52,7 +52,7 @@ use v8s_store::{Backend, Config, Expect, Forward, Op, Range, Store};
 
 use crate::panics::critical;
 use crate::supervise;
-use crate::{forward, replica};
+use crate::{forward, renewal, replica};
 
 mod newcomer;
 pub mod standing;
@@ -1078,6 +1078,7 @@ impl Member {
         }
         let serving = peers.issue(identity.node, Usage::Server, &addresses, now)?;
         let dialling = peers.issue(identity.node, Usage::Client, &addresses, now)?;
+        let valid = renewal::validity(serving.iter().chain(&dialling))?;
         let listener = v8s_proxy::listen(settings.listen).map_err(|e| {
             format!(
                 "cannot listen for the other servers on {} (--cluster-port): {e}",
@@ -1158,37 +1159,22 @@ impl Member {
 
         // The certificates the servers show each other are this server's to renew; the
         // authority that issues them is in its data directory.
-        let lifetime = Duration::from_secs(CERTIFICATE_DAYS.unsigned_abs() * 86_400);
         let node_id = identity.node;
         let renewing = Arc::new((peers, addresses, certificates));
         tasks.push(supervise::restartable("peer-certificates", move || {
             let renewing = renewing.clone();
             async move {
-            let (peers, addresses, certificates) = &*renewing;
-            let mut wait = lifetime.mul_f64(0.8);
-            loop {
-                tokio::time::sleep(wait).await;
-                let now = SystemTime::now();
-                let renewed = peers
-                    .issue(node_id, Usage::Server, addresses, now)
-                    .and_then(|serving| {
-                        let dialling = peers.issue(node_id, Usage::Client, addresses, now)?;
-                        // Over the same key: the one the configuration pins.
-                        certificates
-                            .renew((serving, &peers.key), (dialling, &peers.key))
-                            .map_err(Error::from)
-                    });
-                wait = match renewed {
-                    Ok(()) => {
-                        info!("certificates for the other control-plane servers renewed");
-                        lifetime.mul_f64(0.8)
-                    }
-                    Err(error) => {
-                        warn!(%error, "renewing the certificates for the other control-plane servers failed");
-                        Duration::from_secs(3600)
-                    }
-                };
-            }
+                let (peers, addresses, certificates) = &*renewing;
+                let what = "certificates for the other control-plane servers";
+                renewal::run(what, valid, renewal::RETRY, |now| {
+                    let serving = peers.issue(node_id, Usage::Server, addresses, now)?;
+                    let dialling = peers.issue(node_id, Usage::Client, addresses, now)?;
+                    let valid = renewal::validity(serving.iter().chain(&dialling))?;
+                    // Over the same key: the one the configuration pins.
+                    certificates.renew((serving, &peers.key), (dialling, &peers.key))?;
+                    Ok(valid)
+                })
+                .await;
             }
         }));
 

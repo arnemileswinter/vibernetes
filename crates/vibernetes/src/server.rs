@@ -29,9 +29,7 @@ use v8s_apiserver::inprocess::InProcess;
 use v8s_apiserver::limits::RequestLimits;
 use v8s_apiserver::metrics::{Authorized, Endpoint, Observed};
 use v8s_apiserver::openapi::OpenApi;
-use v8s_apiserver::pki::{
-    FRONT_PROXY_CLIENT, LEAF_LIFETIME, Pki, PkiConfig, published, supplied, write_private,
-};
+use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, Pki, PkiConfig, published, supplied, write_private};
 use v8s_apiserver::registry::strategy::admissionregistration::set_expression_check;
 use v8s_apiserver::registry::{Registry, ServiceNetwork, Tokens};
 use v8s_apiserver::resource_metrics::{Kubelets, ResourceMetrics};
@@ -52,6 +50,7 @@ use v8s_store::{Backend, Config, Memory, Redb, Store};
 use vibernetes::backup;
 use vibernetes::member::{self, Member};
 use vibernetes::panics::critical;
+use vibernetes::renewal;
 use vibernetes::supervise;
 
 use crate::address::PerFamily;
@@ -61,7 +60,7 @@ use crate::snapshot_schedule::{self, Schedule};
 use crate::store_probe::Probe;
 use crate::{
     address, admission, children, cluster_dns, controllers, logging, manifests, node, private,
-    renewal, token,
+    token,
 };
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -610,30 +609,20 @@ async fn own_node(
     std::fs::create_dir_all(&identity_dir)?;
     let file = identity_dir.join("kubelet-serving.pem");
     let (name, ips) = (node_name.clone(), node_ips.clone());
-    let issue = |now: SystemTime| -> Result<(), Error> {
+    let issue = |now: SystemTime| -> Result<Validity, Error> {
         let serving = pki.issue_node_serving(&name, &ips, now)?;
         let pem = format!("{}{}", serving.certificate_pem(), serving.private_key_pem());
-        Ok(write_private(&file, pem.as_bytes())?)
+        write_private(&file, pem.as_bytes())?;
+        renewal::validity([&serving.certificate])
     };
-    issue(now)?;
+    let first = issue(now)?;
     // The node's API reads the file again when it changes.
-    let renew = async {
-        let mut wait = LEAF_LIFETIME.mul_f64(0.8);
-        loop {
-            tokio::time::sleep(wait).await;
-            wait = match issue(SystemTime::now()) {
-                Ok(()) => {
-                    info!("serving certificate of this server's node renewed");
-                    LEAF_LIFETIME.mul_f64(0.8)
-                }
-                Err(error) => {
-                    warn!(%error, "renewing the serving certificate of this server's node failed");
-                    v8s_client::serving_certificate_not_renewed();
-                    Duration::from_secs(3600)
-                }
-            };
-        }
-    };
+    let renew = renewal::run(
+        "serving certificate of this server's node",
+        first,
+        renewal::RETRY,
+        |now| issue(now).inspect_err(|_| v8s_client::serving_certificate_not_renewed()),
+    );
     let network_client = Arc::new(InProcess::node_network(registry.clone(), &node_name));
     let client = Arc::new(InProcess::node(registry, &node_name));
     info!(node = node_name, "this server is a node");
@@ -813,8 +802,10 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let kubeconfig =
         pki.admin_kubeconfig(&format!("https://127.0.0.1:{}", options.secure_port), now)?;
     write_private(&dir.join("admin.kubeconfig"), kubeconfig.as_bytes())?;
+    let serving = pki.issue_serving(now)?;
+    let certificates_valid = renewal::validity([&serving.certificate])?;
     let tls = Arc::new(Tls::new(
-        &pki.issue_serving(now)?,
+        &serving,
         pki.server_ca().trust(),
         pki.client_ca().trust(),
         pki.front_proxy_ca().trust(),
@@ -1107,12 +1098,20 @@ async fn run(mut options: Options) -> Result<(), Error> {
         let server = format!("https://127.0.0.1:{}", options.secure_port);
         renewal::run(
             "certificates of this server",
-            LEAF_LIFETIME,
+            certificates_valid,
             renewal::RETRY,
             move |now| {
-                tls.rotate(&pki.issue_serving(now)?)?;
-                kubelet_identity.rotate(&pki.issue_kubelet_client(now)?)?;
-                aggregator.rotate(pki.issue_front_proxy_client(now)?);
+                let serving = pki.issue_serving(now)?;
+                let to_nodes = pki.issue_kubelet_client(now)?;
+                let front_proxy = pki.issue_front_proxy_client(now)?;
+                let valid = renewal::validity([
+                    &serving.certificate,
+                    &to_nodes.certificate,
+                    &front_proxy.certificate,
+                ])?;
+                tls.rotate(&serving)?;
+                kubelet_identity.rotate(&to_nodes)?;
+                aggregator.rotate(front_proxy);
                 // The file is the server's own; a copy an operator took ends with the
                 // certificate in it and is taken again from here.
                 write_private(&admin, pki.admin_kubeconfig(&server, now)?.as_bytes())?;
@@ -1124,7 +1123,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
                         "a certificate authority of the cluster expires soon; replace it"
                     );
                 }
-                Ok(())
+                Ok(valid)
             },
         )
     };

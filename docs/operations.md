@@ -205,13 +205,15 @@ Algorithms: ECDSA P-384, TLS 1.3 only.
 | Agent client and serving certificates | at most 90 days | by itself, after 70 to 90 % of the lifetime |
 
 A server renews its own certificates after four fifths of their lifetime and
-logs `renewed`; open connections stay. A failed renewal is logged
+logs `renewed`; open connections stay. It goes by the end written in the
+certificate and the wall clock, looked at every minute, so a host that was
+suspended or whose clock was set renews within a minute of being back. A failed renewal is logged
 (`renewal failed; trying again`) and repeated after an hour.
 
 - A copy of `admin.kubeconfig` ends with the certificate in it, 90 days after
   the server wrote the file. Take a new copy from the server before that.
 - Server-to-server certificates are renewed the same way, after four fifths of
-  their 365 days (`certificates for the other control-plane servers renewed`).
+  their 365 days.
 - A restart issues every certificate of the server anew.
 - An authority with less than 180 days left is logged at start and at every
   renewal: `a certificate authority of the cluster expires soon; replace it`.

@@ -4,5 +4,6 @@ pub mod backup;
 pub mod forward;
 pub mod member;
 pub mod panics;
+pub mod renewal;
 pub mod replica;
 pub mod supervise;

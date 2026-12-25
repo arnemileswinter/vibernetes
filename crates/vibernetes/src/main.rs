@@ -17,7 +17,6 @@ mod members;
 mod node;
 mod notify;
 mod private;
-mod renewal;
 mod server;
 mod snapshot;
 mod snapshot_schedule;

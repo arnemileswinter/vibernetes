@@ -51,6 +51,8 @@ pub enum DecodeError {
     WireType { field: String, wire_type: u8 },
     #[error("proto: messages are nested deeper than {MAX_DEPTH} levels")]
     Depth,
+    #[error("proto: more list and map elements than an input of this size may hold")]
+    Elements,
     #[error("{field}: {message}")]
     Value { field: String, message: String },
     #[error("no kind \"{kind}\" is registered for version \"{api_version}\"")]
@@ -207,5 +209,6 @@ pub fn encode(object: &Value, schema: crate::schema::Schema<'_>) -> Result<Encod
 /// The body is malformed, names no kind in `tables`, or holds a value that
 /// has no JSON form.
 pub fn decode(body: &[u8], tables: &Tables) -> Result<Value, DecodeError> {
-    decode::body(body, tables, 0)
+    let elements = std::cell::Cell::new(decode::element_budget(body.len()));
+    decode::body(body, tables, decode::Bounds::new(&elements))
 }

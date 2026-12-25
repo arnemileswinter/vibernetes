@@ -3,8 +3,11 @@
 //! and so is an unset time or raw value.
 //!
 //! The input is untrusted. Nesting is bounded by [`MAX_DEPTH`], every length
-//! is checked against the remaining input before use, and nothing is
-//! allocated for data that is not there.
+//! is checked against the remaining input before use, nothing is allocated
+//! for data that is not there, and lists and maps hold no more elements than
+//! the size of the input allows.
+
+use std::cell::Cell;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -23,11 +26,50 @@ use crate::time::{MicroTime, Time};
 /// The message is malformed or holds a value that has no JSON form.
 pub fn decode_message(message: &[u8], schema: Schema<'_>) -> Result<Value, DecodeError> {
     let mut object = Map::new();
-    struct_message(message, schema, &mut object, 0)?;
+    let elements = Cell::new(element_budget(message.len()));
+    struct_message(message, schema, &mut object, Bounds::new(&elements))?;
     Ok(Value::Object(object))
 }
 
-pub(super) fn body(body: &[u8], tables: &Tables, depth: usize) -> Result<Value, DecodeError> {
+/// Elements the lists and maps of an input of `len` bytes may hold together: what the
+/// same number of bytes of JSON could spell, and room for a small message that is one
+/// packed list. A value takes many times the room of the byte it can be written in,
+/// so without a bound a packed list grows about thirtyfold when read.
+pub(super) fn element_budget(len: usize) -> usize {
+    len / 2 + SPARE_ELEMENTS
+}
+
+const SPARE_ELEMENTS: usize = 1 << 16;
+
+/// How deep a message is nested, and how many more elements the lists and maps of the
+/// input may hold.
+#[derive(Clone, Copy)]
+pub(super) struct Bounds<'b> {
+    level: usize,
+    elements: &'b Cell<usize>,
+}
+
+impl<'b> Bounds<'b> {
+    pub(super) fn new(elements: &'b Cell<usize>) -> Self {
+        Self { level: 0, elements }
+    }
+
+    fn deeper(self) -> Self {
+        Self {
+            level: self.level + 1,
+            ..self
+        }
+    }
+
+    /// Takes one element from what is left.
+    fn element(self) -> Result<(), DecodeError> {
+        let left = self.elements.get().checked_sub(1);
+        self.elements.set(left.ok_or(DecodeError::Elements)?);
+        Ok(())
+    }
+}
+
+pub(super) fn body(body: &[u8], tables: &Tables, depth: Bounds<'_>) -> Result<Value, DecodeError> {
     let envelope = Envelope::parse(body)?;
     let (group, version) = envelope
         .api_version
@@ -51,7 +93,7 @@ fn struct_message(
     message: &[u8],
     schema: Schema<'_>,
     out: &mut Map<String, Value>,
-    depth: usize,
+    depth: Bounds<'_>,
 ) -> Result<(), DecodeError> {
     if schema.kind() != Kind::Struct {
         return Err(DecodeError::Unsupported(schema.name().to_owned()));
@@ -83,9 +125,9 @@ fn group(
     to: usize,
     level: usize,
     out: &mut Map<String, Value>,
-    depth: usize,
+    depth: Bounds<'_>,
 ) -> Result<(), DecodeError> {
-    if depth > MAX_DEPTH {
+    if depth.level > MAX_DEPTH {
         return Err(DecodeError::Depth);
     }
     // The list or map being collected: its elements usually follow each
@@ -108,7 +150,7 @@ fn group(
         if path.get(level + 1).is_some_and(|next| *next != 0) {
             let end = partition(at, to, |at| fields.path(at)[level] == path[level]);
             let inline = length_delimited(&mut reader, wire_type, fields.get(at))?;
-            group(inline, fields, at, end, level + 1, out, depth + 1)?;
+            group(inline, fields, at, end, level + 1, out, depth.deeper())?;
             continue;
         }
         let field = fields.get(at);
@@ -126,10 +168,10 @@ fn group(
             Kind::Struct => {
                 let message = length_delimited(&mut reader, wire_type, field)?;
                 if let Some(Value::Object(present)) = out.get_mut(field.name()) {
-                    struct_message(message, field.schema(), present, depth + 1)?;
+                    struct_message(message, field.schema(), present, depth.deeper())?;
                 } else {
                     let mut object = Map::new();
-                    struct_message(message, field.schema(), &mut object, depth + 1)?;
+                    struct_message(message, field.schema(), &mut object, depth.deeper())?;
                     out.insert(field.name().to_owned(), Value::Object(object));
                 }
             }
@@ -209,7 +251,7 @@ fn collect(
     wire_type: u8,
     field: Field<'_>,
     collected: &mut Value,
-    depth: usize,
+    depth: Bounds<'_>,
 ) -> Result<(), DecodeError> {
     let schema = field.schema();
     let ty = proto_type(field);
@@ -227,6 +269,7 @@ fn collect(
         }
         Value::Object(entries) => {
             let element = schema.additional().ok_or_else(unsupported)?;
+            depth.element()?;
             let mut entry = Reader::new(length_delimited(reader, wire_type, field)?);
             let mut key = String::new();
             let mut found = None;
@@ -281,7 +324,7 @@ fn unwrap_list(
     element: Schema<'_>,
     ty: ProtoType,
     items: &mut Vec<Value>,
-    depth: usize,
+    depth: Bounds<'_>,
 ) -> Result<(), DecodeError> {
     let mut reader = Reader::new(message);
     while !reader.is_empty() {
@@ -302,7 +345,7 @@ fn repeated(
     element: Schema<'_>,
     ty: ProtoType,
     items: &mut Vec<Value>,
-    depth: usize,
+    depth: Bounds<'_>,
 ) -> Result<(), DecodeError> {
     let scalar = match ty {
         ProtoType::Bool
@@ -318,10 +361,14 @@ fn repeated(
         Some(scalar) if wire_type == LEN => {
             let mut packed = Reader::new(reader.bytes()?);
             while !packed.is_empty() {
+                depth.element()?;
                 items.push(value(&mut packed, scalar, field, element, ty, depth)?);
             }
         }
-        _ => items.push(value(reader, wire_type, field, element, ty, depth)?),
+        _ => {
+            depth.element()?;
+            items.push(value(reader, wire_type, field, element, ty, depth)?);
+        }
     }
     Ok(())
 }
@@ -344,7 +391,7 @@ fn value(
     field: Field<'_>,
     schema: Schema<'_>,
     ty: ProtoType,
-    depth: usize,
+    depth: Bounds<'_>,
 ) -> Result<Value, DecodeError> {
     let expected = match ty {
         ProtoType::Bool
@@ -367,7 +414,7 @@ fn value(
     match schema.kind() {
         Kind::Struct => {
             let mut object = Map::new();
-            struct_message(message, schema, &mut object, depth + 1)?;
+            struct_message(message, schema, &mut object, depth.deeper())?;
             Ok(Value::Object(object))
         }
         Kind::Time => time(message, field),
@@ -467,7 +514,7 @@ fn raw(
     message: &[u8],
     field: Field<'_>,
     schema: Schema<'_>,
-    depth: usize,
+    depth: Bounds<'_>,
 ) -> Result<Value, DecodeError> {
     let mut message = Reader::new(message);
     let mut raw: &[u8] = &[];
@@ -481,7 +528,7 @@ fn raw(
     if raw.is_empty() {
         Ok(Value::Null)
     } else if raw.starts_with(&MAGIC) {
-        body(raw, schema.tables(), depth + 1)
+        body(raw, schema.tables(), depth.deeper())
     } else {
         serde_json::from_slice(raw).map_err(|e| invalid(field, &e))
     }
@@ -491,7 +538,7 @@ fn schema_or_bool(
     message: &[u8],
     field: Field<'_>,
     schema: Schema<'_>,
-    depth: usize,
+    depth: Bounds<'_>,
 ) -> Result<Value, DecodeError> {
     let mut message = Reader::new(message);
     let (mut allows, mut props) = (false, None);
@@ -510,7 +557,7 @@ fn schema_or_array(
     message: &[u8],
     field: Field<'_>,
     schema: Schema<'_>,
-    depth: usize,
+    depth: Bounds<'_>,
 ) -> Result<Value, DecodeError> {
     let mut message = Reader::new(message);
     let (mut props, mut schemas) = (None, Vec::new());
@@ -537,7 +584,7 @@ fn schema_or_string_array(
     message: &[u8],
     field: Field<'_>,
     schema: Schema<'_>,
-    depth: usize,
+    depth: Bounds<'_>,
 ) -> Result<Value, DecodeError> {
     let mut message = Reader::new(message);
     let (mut props, mut properties) = (None, Vec::new());
@@ -561,13 +608,13 @@ fn nested(
     message: &[u8],
     schema: Schema<'_>,
     slot: &mut Option<Map<String, Value>>,
-    depth: usize,
+    depth: Bounds<'_>,
 ) -> Result<(), DecodeError> {
     struct_message(
         message,
         schema,
         slot.get_or_insert_with(Map::new),
-        depth + 2,
+        depth.deeper().deeper(),
     )
 }
 

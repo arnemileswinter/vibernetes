@@ -636,6 +636,33 @@ fn decoder_leaves_out_what_go_leaves_out_of_json() {
 }
 
 #[test]
+fn a_packed_list_cannot_outgrow_its_input() {
+    let pod = kind("", "v1", "Pod");
+    let groups = |count: usize| {
+        let packed = field(4, &vec![1; count]);
+        proto::decode_message(&field(2, &field(14, &packed)), pod)
+    };
+
+    // One byte an element: three million of them would be a hundred megabytes of values.
+    assert_eq!(groups(3 << 20).unwrap_err(), DecodeError::Elements);
+    assert_eq!(groups(1 << 18).unwrap_err(), DecodeError::Elements);
+
+    let read = groups(60_000).unwrap();
+    let read = read["spec"]["securityContext"]["supplementalGroups"]
+        .as_array()
+        .unwrap();
+    assert_eq!(read.len(), 60_000);
+
+    // Written one by one an element is two bytes or more, and as many fit as there are.
+    let single: Vec<u8> = (0..200_000).flat_map(|_| uint(4, 1)).collect();
+    let read = proto::decode_message(&field(2, &field(14, &single)), pod).unwrap();
+    let read = read["spec"]["securityContext"]["supplementalGroups"]
+        .as_array()
+        .unwrap();
+    assert_eq!(read.len(), 200_000);
+}
+
+#[test]
 fn decoder_refuses_malformed_input() {
     let pod = kind("", "v1", "Pod");
     let decode = |message: &[u8]| proto::decode_message(message, pod).unwrap_err();

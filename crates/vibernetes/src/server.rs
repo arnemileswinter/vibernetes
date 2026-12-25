@@ -17,6 +17,8 @@ use v8s_apiserver::authn::{
     BearerToken, BootstrapTokenAuthenticator, Chain, JWKS_PATH, OpenIdMetadata, RequestHeader,
     RequestHeaderConfig, TokenAuthenticator, TokenIssuer, TokenVerifier, X509,
 };
+use v8s_apiserver::crd::CustomResources;
+use v8s_apiserver::crd::webhook::WebhookConverters;
 use v8s_apiserver::discovery::Discovery;
 use v8s_apiserver::egress::{Direct, EndpointResolver};
 use v8s_apiserver::handlers::{Api, Encodings};
@@ -240,9 +242,10 @@ async fn run(options: Options) -> Result<(), Error> {
     });
     let front_proxy = RequestHeaderConfig::new(vec![FRONT_PROXY_CLIENT.to_owned()]);
     let shared = Arc::new(registry.clone());
+    let resolver = Arc::new(EndpointResolver::new(shared.clone()));
     let aggregator = Arc::new(Aggregator::new(
-        shared.clone(),
-        Arc::new(EndpointResolver::new(shared)),
+        shared,
+        resolver.clone(),
         pki.issue_front_proxy_client(now)?,
     ));
     authentication::reconcile(
@@ -250,6 +253,18 @@ async fn run(options: Options) -> Result<(), Error> {
         &AuthenticationInfo::new(&pki, front_proxy.clone()),
     )
     .await?;
+    let custom = Arc::new(
+        CustomResources::new(registry.clone())
+            .with_converters(Arc::new(WebhookConverters::new(resolver)))
+            .on_served_change({
+                let aggregator = aggregator.clone();
+                move || aggregator.served_changed()
+            }),
+    );
+    tokio::spawn({
+        let custom = Arc::clone(&custom);
+        async move { custom.run().await }
+    });
     let api = Arc::new(Api {
         authenticator: Chain::new(vec![
             Box::new(RequestHeader::new(front_proxy.clone())),
@@ -258,8 +273,8 @@ async fn run(options: Options) -> Result<(), Error> {
         ]),
         authorizer: Box::new(registry.authorizer()),
         audit: Some(AuditLog::open(&AuditConfig::new(dir.join("audit.log")))?),
-        discovery: Discovery::builtin(&address.to_string()),
-        openapi: OpenApi::new(),
+        discovery: Discovery::builtin(&address.to_string()).with_custom(Arc::clone(&custom)),
+        openapi: OpenApi::new().with_custom(custom),
         health: HealthChecks::default(),
         aggregator: Some(aggregator.clone()),
         encodings: Encodings::default(),

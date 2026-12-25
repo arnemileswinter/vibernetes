@@ -16,6 +16,7 @@ mod validation;
 pub mod webhook;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use bytes::Bytes;
@@ -70,6 +71,8 @@ pub struct CustomResources {
     served: Mutex<HashMap<String, Served>>,
     converters: Option<Arc<dyn Converters>>,
     published: RwLock<Arc<Published>>,
+    served_changed: Option<Box<dyn Fn() + Send + Sync>>,
+    catalog_touched: AtomicBool,
 }
 
 /// Whether what a definition defines is announced to clients.
@@ -134,6 +137,8 @@ impl CustomResources {
             served: Mutex::default(),
             converters: None,
             published: RwLock::default(),
+            served_changed: None,
+            catalog_touched: AtomicBool::new(false),
         }
     }
 
@@ -190,6 +195,13 @@ impl CustomResources {
     #[must_use]
     pub fn with_converters(mut self, converters: Arc<dyn Converters>) -> Self {
         self.converters = Some(converters);
+        self
+    }
+
+    /// Calls `listener` after a pass that changed what the catalog serves.
+    #[must_use]
+    pub fn on_served_change(mut self, listener: impl Fn() + Send + Sync + 'static) -> Self {
+        self.served_changed = Some(Box::new(listener));
         self
     }
 
@@ -297,6 +309,12 @@ impl CustomResources {
             .unwrap_or_else(PoisonError::into_inner);
         if **current != published {
             *current = Arc::new(published);
+        }
+        drop(current);
+        if self.catalog_touched.swap(false, Ordering::Relaxed)
+            && let Some(listener) = &self.served_changed
+        {
+            listener();
         }
         Ok(())
     }
@@ -482,6 +500,7 @@ impl CustomResources {
                 .catalog()
                 .set_dynamic(&old.resource, Vec::new());
         }
+        self.catalog_touched.store(true, Ordering::Relaxed);
         if !self.registry.catalog().set_dynamic(&resource, versions) {
             tracing::warn!(definition = %name, "custom resource overlaps a built-in resource");
         }
@@ -500,6 +519,7 @@ impl CustomResources {
         served.retain(|name, entry| {
             let keep = present.contains(name);
             if !keep {
+                self.catalog_touched.store(true, Ordering::Relaxed);
                 self.registry
                     .catalog()
                     .set_dynamic(&entry.resource, Vec::new());

@@ -634,23 +634,32 @@ impl<C: Channel> Net<C> {
     ) -> Result<Bytes, CallError> {
         let shared = &self.shared;
         let asked = async {
-            let mut stream = match shared.idle_call(address) {
-                Some(stream) => stream,
-                None => shared
-                    .connect(address, Kind::Call, Some(node))
-                    .await
-                    .map_err(CallError::NotSent)?,
+            // A new connection proves in its handshake that the server is
+            // there. A kept one proves nothing, so its answer gets no more
+            // time than a handshake would: a server that stopped is given
+            // up as quickly either way.
+            let (mut stream, patience) = match shared.idle_call(address) {
+                Some(stream) => (stream, shared.limits.handshake),
+                None => {
+                    let stream = shared
+                        .connect(address, Kind::Call, Some(node))
+                        .await
+                        .map_err(CallError::NotSent)?;
+                    (stream, shared.limits.request)
+                }
             };
             let lost = |e| CallError::Lost(unreachable(address, e));
             write_frame(&mut stream, &question).await.map_err(lost)?;
             stream.flush().await.map_err(lost)?;
-            match read_frame(&mut stream, shared.limits.max_call).await {
-                Ok(frame) => {
+            let answer = read_frame(&mut stream, shared.limits.max_call);
+            match tokio::time::timeout(patience, answer).await {
+                Ok(Ok(frame)) => {
                     shared.keep_call(address, stream);
                     Ok(frame)
                 }
-                Err(FrameError::Wire(e)) => Err(CallError::Lost(e.into())),
-                Err(FrameError::Io(e)) => Err(lost(e)),
+                Ok(Err(FrameError::Wire(e))) => Err(CallError::Lost(e.into())),
+                Ok(Err(FrameError::Io(e))) => Err(lost(e)),
+                Err(_) => Err(CallError::Lost(TransportError::Timeout)),
             }
         };
         tokio::time::timeout(shared.limits.request, asked)

@@ -17,6 +17,7 @@ import random
 import re
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -30,6 +31,16 @@ FAILOVER_BOUND = 12.0
 PAUSE = 9.0
 CONTROLLER_BOUND = 30.0
 SETTLE = 60.0
+
+
+def own_address():
+    """The address of the interface with the default route: servers refuse to form a control plane on loopback."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.connect(("192.0.2.1", 9))
+        return probe.getsockname()[0]
+
+
+HOST = own_address()
 
 
 class Failed(Exception):
@@ -57,7 +68,7 @@ class Cluster:
         log = open(self.log(n), "ab")
         self.procs[n] = subprocess.Popen(
             [self.binary, "server", "--disable-agent", f"--data-dir={self.dir(n)}",
-             "--bind-address=127.0.0.1", f"--secure-port={api}", f"--cluster-port={peer}", *extra],
+             f"--bind-address={HOST}", f"--advertise-address={HOST}", f"--secure-port={api}", f"--cluster-port={peer}", *extra],
             stdout=log, stderr=log)
 
     def running(self, n):
@@ -87,7 +98,7 @@ class Cluster:
         self.ctx[n] = ctx
 
     def connect(self, n, timeout):
-        return http.client.HTTPSConnection("127.0.0.1", self.ports[n][0], context=self.ctx[n], timeout=timeout)
+        return http.client.HTTPSConnection(HOST, self.ports[n][0], context=self.ctx[n], timeout=timeout)
 
     def call(self, n, method, path, body=None, timeout=15):
         conn = self.connect(n, timeout)
@@ -158,7 +169,7 @@ class Cluster:
             seed = next(m for m in (1, 2, 3) if m != n and self.running(m))
             # A token lets one server in: each join asks its seed for a new one.
             self.run("member", "token", f"--data-dir={self.dir(seed)}")
-            self.start(n, [f"--join=127.0.0.1:{self.ports[seed][1]}", f"--join-token-file={self.dir(seed) / 'join-token'}"])
+            self.start(n, [f"--join={HOST}:{self.ports[seed][1]}", f"--join-token-file={self.dir(seed) / 'join-token'}"])
             self.wait(f"server {n}", lambda: (self.dir(n) / "admin.kubeconfig").exists())
             self.credentials(n)
             self.wait(f"server {n}", lambda: self.ready(n))
@@ -561,7 +572,7 @@ def restore(c, w):
     shutil.copytree(keys / "pki", c.dir(1) / "pki")
     os.chmod(c.dir(1) / "pki", 0o700)
     c.run("snapshot", "restore", snapshot, f"--data-dir={c.dir(1)}", "--cluster-init",
-          "--node-ip=127.0.0.1", f"--cluster-port={c.ports[1][1]}")
+          f"--node-ip={HOST}", f"--cluster-port={c.ports[1][1]}")
     c.start(1)
     c.wait("the restored server", lambda: (c.dir(1) / "admin.kubeconfig").exists())
     c.credentials(1)
@@ -589,7 +600,7 @@ def rotate_after_removal(c, w):
     time.sleep(3)
     w.exclude(gone)
     c.signal(gone, signal.SIGKILL)
-    address = f"127.0.0.1:{c.ports[gone][1]}"
+    address = f"{HOST}:{c.ports[gone][1]}"
     identity, _ = c.members(via)[address]
     c.run("member", "remove", identity, f"--data-dir={c.dir(via)}")
     time.sleep(2)
@@ -605,7 +616,7 @@ def rotate_after_removal(c, w):
         c.procs[n].wait()
     # What the removed server still holds: its directory, and the credentials of an administrator.
     stolen = c.root / "stolen"
-    shutil.copytree(c.dir(gone), stolen)
+    shutil.copytree(c.dir(gone), stolen, ignore=shutil.ignore_patterns("control"))
     old_key = c.root / "old-sealing.key"
     shutil.copy2(c.dir(via) / "sealing.key", old_key)
     for n in (1, 2, 3):
@@ -613,7 +624,7 @@ def rotate_after_removal(c, w):
     c.procs.clear()
     began = time.time()
     c.run("snapshot", "restore", snapshot, f"--data-dir={c.dir(1)}", "--new-keys", f"--sealing-key={old_key}",
-          "--cluster-init", "--node-ip=127.0.0.1", f"--cluster-port={c.ports[1][1]}")
+          "--cluster-init", f"--node-ip={HOST}", f"--cluster-port={c.ports[1][1]}")
     c.start(1)
     c.wait("the restored server", lambda: (c.dir(1) / "admin.kubeconfig").exists())
     c.credentials(1)
@@ -638,7 +649,7 @@ def rotate_after_removal(c, w):
         pem.flush()
         old_admin.load_cert_chain(pem.name)
     try:
-        conn = http.client.HTTPSConnection("127.0.0.1", c.ports[1][0], context=old_admin, timeout=5)
+        conn = http.client.HTTPSConnection(HOST, c.ports[1][0], context=old_admin, timeout=5)
         conn.request("GET", "/api/v1/namespaces")
         status = conn.getresponse().status
         conn.close()
@@ -655,7 +666,7 @@ def rotate_after_removal(c, w):
     c.procs[gone].wait()
     kept = c.root / "kept"
     c.dir(gone).rename(kept)
-    shutil.copytree(stolen, c.dir(gone))
+    shutil.copytree(stolen, c.dir(gone), ignore=shutil.ignore_patterns("control"))
     c.start(gone)
     time.sleep(8)
     if identities() != members:
@@ -685,7 +696,7 @@ def member_replace(c, w):
     time.sleep(3)
     w.exclude(gone)
     c.signal(gone, signal.SIGKILL)
-    address = f"127.0.0.1:{c.ports[gone][1]}"
+    address = f"{HOST}:{c.ports[gone][1]}"
     identity, _ = c.members(via)[address]
     # The machine is gone for good: taken out through a follower, replaced by a new server.
     c.run("member", "remove", identity, f"--data-dir={c.dir(via)}")

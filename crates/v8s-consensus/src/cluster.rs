@@ -109,9 +109,13 @@ pub async fn restore<M: StateMachine>(
     fresh(log)?;
     let mut image = machine.sink()?;
     let taken = crate::snapshot::read(input, &mut image)?;
+    // The state is never at the very start of the log: a server that joins
+    // with nothing must be sent the state, not the log from its beginning,
+    // also when the backup is from a store that had no log.
     let meta = SnapshotMeta {
+        index: taken.index.max(1),
+        term: taken.term.max(1),
         membership: Membership::single(identity.node, address),
-        ..taken
     };
     // Same order as a snapshot from a leader: the intent survives a crash
     // between the two stores, and the next start completes the switch.

@@ -110,13 +110,17 @@ fn read(path: &Path) -> Result<Vec<u8>, Error> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
-/// A directory for keys: nobody but the owner enters it.
+/// A directory for keys: nobody but the owner enters it, also where it
+/// was there before with a wider mode.
 pub(crate) fn private_dir(path: &Path) -> Result<(), Error> {
+    let named = |e: std::io::Error| format!("{}: {e}", path.display());
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(path)
-        .map_err(|e| format!("{}: {e}", path.display()).into())
+        .map_err(named)?;
+    let owner_only = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    Ok(std::fs::set_permissions(path, owner_only).map_err(named)?)
 }
 
 /// The authority that signs control-plane servers, and nothing else.

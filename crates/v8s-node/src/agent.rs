@@ -24,6 +24,7 @@ use crate::pod::static_pods::StaticPodCheck;
 use crate::pod::sync::Syncer;
 use crate::pod::worker::Shared;
 use crate::pod_resources::PodResources;
+use crate::pods_api::PodsApi;
 use crate::pods_cgroup::{self, CgroupSetupError, PodsCgroup};
 use crate::shutdown::NodeShutdown;
 use crate::stats::StatsProvider;
@@ -292,6 +293,8 @@ impl<R: Runtime> Agent<R> {
                 served_dra.clone(),
             )
         };
+        let (feed, fed_pods) = (self.pod_view.feed().clone(), directory.clone());
+        let pods_api = || PodsApi::new(feed.clone(), fed_pods.clone());
         let root_dir = self.config.root_dir.clone();
         let alerts = self.alerts;
         let stats = Arc::new(StatsProvider::new(
@@ -359,6 +362,7 @@ impl<R: Runtime> Agent<R> {
                     resources.run(&*placed_runtime, &placed_pods)
                 }),
                 supervision::restarting("pod resources API", || pod_resources().run(&root_dir)),
+                supervision::restarting("pods API", || pods_api().run(&root_dir)),
                 supervision::restarting("image garbage collection", || image_gc.clone().run()),
                 supervision::restarting("container garbage collection", || {
                     container_gc.clone().run()

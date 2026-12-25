@@ -533,7 +533,9 @@ Options behind alpha feature gates upstream (`align-by-socket`,
 
 Device plugins register at `/var/lib/kubelet/device-plugins/kubelet.sock`, and
 the pod resources API is served at
-`/var/lib/kubelet/pod-resources/kubelet.sock`, as with the kubelet.
+`/var/lib/kubelet/pod-resources/kubelet.sock`, as with the kubelet. So is the
+pods API (`v1alpha1`), at `/var/lib/kubelet/pods-api/pods-api.sock`: the pods of
+the node with the status the agent gives them, whether or not a server answers.
 
 ## NetworkPolicy
 

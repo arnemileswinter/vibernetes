@@ -108,7 +108,7 @@ pub(crate) struct Worker<R> {
     failures: HashMap<String, StartFailure>,
     /// The status generated last; before the first, the one found in the API.
     last_status: PodStatus,
-    published: Option<PodStatus>,
+    published: Option<Arc<PodStatus>>,
     /// Why the agent failed the pod, if it did.
     failed: Option<(String, String)>,
     /// Set when another part of the agent ordered the pod to terminate: the grace its
@@ -464,14 +464,19 @@ impl<R: Runtime> Worker<R> {
         );
         self.last_status = status;
         self.startup.generated(&self.last_status);
+        let ended = self.phase == Phase::Terminated;
+        let generated = shared
+            .view
+            .feed()
+            .generated(update.pod(), &self.last_status, ended);
 
         // A mirror pod may have been created anew since the last write.
-        if static_pods::is_static(pod) || self.published.as_ref() != Some(&self.last_status) {
+        if static_pods::is_static(pod) || self.published.as_deref() != Some(&self.last_status) {
             match publish::publish(&*syncer.client, pod, &self.last_status).await {
                 Ok(Published::Written) => {
                     self.startup
                         .published(pod, &self.last_status, syncer.clock.unix_nanos());
-                    self.published = Some(self.last_status.clone());
+                    self.published = Some(generated);
                 }
                 // The removal arrives as an update of its own.
                 Ok(Published::Gone) => {}
@@ -486,7 +491,7 @@ impl<R: Runtime> Worker<R> {
         }
         if self.phase == Phase::Terminated
             && pod.metadata.deletion_timestamp.is_some()
-            && self.published.as_ref() == Some(&self.last_status)
+            && self.published.as_deref() == Some(&self.last_status)
             && !self.delete_requested
         {
             match publish::delete(&*syncer.client, pod).await {

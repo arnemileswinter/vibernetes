@@ -19,6 +19,7 @@ pub mod network;
 pub mod node;
 mod pod;
 mod pod_resources;
+mod pods_api;
 mod pods_cgroup;
 pub mod resolv_conf;
 mod resource_managers;

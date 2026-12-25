@@ -13,6 +13,7 @@ use super::generate::pod_log_dir;
 use super::runtime_pod::{RuntimePod, State, ephemeral_containers, name, namespace, uid};
 use crate::cri::v1::PodSandboxState;
 use crate::kubelet_api::{ContainerInstances, LookupError, PodHost};
+use crate::pods_api::PodFeed;
 
 struct Entry {
     pod: Arc<Pod>,
@@ -23,6 +24,7 @@ struct Entry {
 pub struct PodView {
     pods: Mutex<HashMap<String, Entry>>,
     logs_dir: PathBuf,
+    feed: Arc<PodFeed>,
 }
 
 impl PodView {
@@ -30,7 +32,13 @@ impl PodView {
         Self {
             pods: Mutex::default(),
             logs_dir,
+            feed: Arc::default(),
         }
+    }
+
+    /// The pods as the pods API shows them.
+    pub(crate) fn feed(&self) -> &Arc<PodFeed> {
+        &self.feed
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
@@ -48,6 +56,7 @@ impl PodView {
 
     pub(crate) fn forget(&self, pod_uid: &str) {
         self.lock().remove(pod_uid);
+        self.feed.forget(pod_uid);
     }
 
     fn find<T>(

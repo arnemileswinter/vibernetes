@@ -524,6 +524,7 @@ impl<R: Runtime> PodManager<R> {
         // A pod that never got a worker has nothing left to stop.
         if !self.workers.contains_key(pod_uid) {
             extra_resources::forget(pod_uid);
+            self.shared.view.forget(pod_uid);
         }
         if self.restarting.remove(pod_uid).is_some() {
             self.crashes.remove(pod_uid);
@@ -711,6 +712,7 @@ impl<R: Runtime> PodManager<R> {
 
     async fn dispatch(&mut self, pod: Arc<Pod>) {
         let seen = Instant::now();
+        self.shared.view.feed().know(&pod);
         let pod_uid = uid(&pod).to_owned();
         // A newer version of a pod that waits for a new worker gets that worker now.
         self.restarting.remove(&pod_uid);

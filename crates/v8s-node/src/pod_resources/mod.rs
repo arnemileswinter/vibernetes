@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use k8s_openapi::api::core::v1::{Container, Pod};
+use tokio::net::UnixListener;
 use tonic::{Request, Response, Status};
 use v8s_metrics::{CounterVec, Encoder};
 
@@ -37,9 +38,8 @@ pub(crate) mod proto {
     }
 }
 
-/// The directory of the socket, below the agent's root.
-pub(crate) const DIRECTORY: &str = "pod-resources";
-const SOCKET: &str = "kubelet.sock";
+/// The socket, below the agent's root.
+const SOCKET: &str = "pod-resources/kubelet.sock";
 const BIND_RETRY: Duration = Duration::from_secs(10);
 
 const REQUESTS_PER_SECOND: f64 = 100.0;
@@ -98,14 +98,14 @@ pub(crate) fn collect_metrics(out: &mut Encoder) {
 }
 
 /// How many requests may still be answered at once, and as of when.
-struct Limit(Mutex<(f64, Instant)>);
+pub(crate) struct Limit(Mutex<(f64, Instant)>);
 
 impl Limit {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Mutex::new((BURST, Instant::now())))
     }
 
-    fn take(&self, now: Instant) -> Result<(), Status> {
+    pub(crate) fn take(&self, now: Instant) -> Result<(), Status> {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let (tokens, since) = *state;
         let gained = now.saturating_duration_since(since).as_secs_f64() * REQUESTS_PER_SECOND;
@@ -116,6 +116,19 @@ impl Limit {
         }
         *state = (tokens - 1.0, now);
         Ok(())
+    }
+}
+
+/// Binds the socket of an API of the agent, trying until it works.
+pub(crate) async fn listen(socket: &Path) -> UnixListener {
+    loop {
+        match bind(socket) {
+            Ok(listener) => return listener,
+            Err(error) => {
+                tracing::error!(%error, socket = %socket.display(), "an API of the agent is not served");
+                tokio::time::sleep(BIND_RETRY).await;
+            }
+        }
     }
 }
 
@@ -183,16 +196,7 @@ impl PodResources {
 
     /// Serves the API on its socket below `root`, for good.
     pub(crate) async fn run(self, root: &Path) {
-        let socket = root.join(DIRECTORY).join(SOCKET);
-        let listener = loop {
-            match bind(&socket) {
-                Ok(listener) => break listener,
-                Err(error) => {
-                    tracing::error!(%error, socket = %socket.display(), "the pod resources API is not served");
-                    tokio::time::sleep(BIND_RETRY).await;
-                }
-            }
-        };
+        let listener = listen(&root.join(SOCKET)).await;
         serve(listener, PodResourcesListerServer::new(self)).await;
     }
 

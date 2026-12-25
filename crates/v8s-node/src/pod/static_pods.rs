@@ -19,6 +19,7 @@ use v8s_api::schema::{Tables, prune, prune_nulls};
 
 use super::runtime_pod::{name, namespace, uid};
 use crate::Clock;
+use crate::events::{EventRecorder, WARNING, pod_reference};
 
 /// Where a pod comes from; pods of the API carry none or `api`.
 pub(crate) const CONFIG_SOURCE_ANNOTATION: &str = "kubernetes.io/config.source";
@@ -438,15 +439,38 @@ impl Manifests {
     /// Every pod of the directory, in the order of the file names. Of pods that share a
     /// uid or a name the first one counts.
     pub(crate) fn pods(&self) -> Vec<StaticPod> {
+        self.with_ignored().0
+    }
+
+    /// The pods, and those that do not count because another one has their name.
+    fn with_ignored(&self) -> (Vec<StaticPod>, Vec<StaticPod>) {
         let mut uids = HashSet::new();
         let mut names = HashSet::new();
-        self.files
-            .values()
-            .flat_map(|manifest| &manifest.pods)
-            .filter(|it| uids.insert(uid(&it.pod).to_owned()) && names.insert(key(&it.pod)))
-            .cloned()
-            .collect()
+        let (mut pods, mut ignored) = (Vec::new(), Vec::new());
+        for it in self.files.values().flat_map(|manifest| &manifest.pods) {
+            if names.contains(&key(&it.pod)) {
+                ignored.push(it.clone());
+            } else if uids.insert(uid(&it.pod).to_owned()) {
+                names.insert(key(&it.pod));
+                pods.push(it.clone());
+            }
+        }
+        (pods, ignored)
     }
+}
+
+fn tell_ignored(events: &EventRecorder, pod: &Pod) {
+    let (namespace, name) = key(pod);
+    events.record(
+        &pod_reference(pod, None),
+        WARNING,
+        "FailedValidation",
+        format!(
+            "Error validating pod {name}_{namespace}({}) from {FILE_SOURCE} due to duplicate \
+             pod name {name:?}, ignoring",
+            uid(pod)
+        ),
+    );
 }
 
 /// The kernel's word that something in the directory changed.
@@ -499,6 +523,7 @@ impl Notices {
 pub(crate) async fn watch(
     mut manifests: Manifests,
     clock: Clock,
+    events: EventRecorder,
     updates: mpsc::Sender<Vec<StaticPod>>,
 ) {
     let mut first = true;
@@ -517,8 +542,14 @@ pub(crate) async fn watch(
             return;
         };
         manifests = scanned;
-        if (changed || first) && updates.send(manifests.pods()).await.is_err() {
-            return;
+        if changed || first {
+            let (pods, ignored) = manifests.with_ignored();
+            for it in &ignored {
+                tell_ignored(&events, &it.pod);
+            }
+            if updates.send(pods).await.is_err() {
+                return;
+            }
         }
         first = false;
         let Some(watched) = &mut notices else {
@@ -955,7 +986,10 @@ spec:
         // The same pod under another file name does not run twice.
         std::fs::write(dir.join("web-copy.yaml"), MANIFEST).unwrap();
         assert!(manifests.scan("t3"));
-        assert_eq!(manifests.pods().len(), 1);
+        let (kept, ignored) = manifests.with_ignored();
+        assert_eq!((kept.len(), ignored.len()), (1, 1));
+        assert_eq!(name(&ignored[0].pod), "web-node-1");
+        assert_ne!(uid(&ignored[0].pod), uid(&kept[0].pod));
         std::fs::remove_file(dir.join("web-copy.yaml")).unwrap();
 
         let changed = MANIFEST.replace("web:1.2", "web:1.30");

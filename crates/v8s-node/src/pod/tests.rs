@@ -2904,6 +2904,13 @@ async fn static_pod_runs_from_its_manifest_and_is_mirrored() {
     assert_eq!(hash(&again), hash(&first));
     assert_eq!(restarts(&again, "main"), 0);
 
+    // Another file with a pod of the same name is ignored.
+    std::fs::write(manifests.join("twin.json"), manifest("busybox:1")).unwrap();
+    cluster
+        .wait_for_event("FailedValidation", "from file due to duplicate pod name")
+        .await;
+    std::fs::remove_file(manifests.join("twin.json")).unwrap();
+
     // A changed manifest is another pod: the old one stops, the new one is mirrored.
     std::fs::write(manifests.join("static.json"), manifest("busybox:2")).unwrap();
     let changed = cluster

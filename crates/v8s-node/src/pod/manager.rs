@@ -237,9 +237,9 @@ impl<R: Runtime> PodManager<R> {
         let _no_manifests = match manifests {
             Some((dir, check)) => {
                 let manifests = Manifests::new(dir.clone(), &syncer.config.node_name, check);
-                let clock = syncer.clock;
+                let (clock, events) = (syncer.clock, syncer.events.clone());
                 self.tasks.spawn(async move {
-                    static_pods::watch(manifests, clock, static_sender).await;
+                    static_pods::watch(manifests, clock, events, static_sender).await;
                     Finished::Reader
                 });
                 None

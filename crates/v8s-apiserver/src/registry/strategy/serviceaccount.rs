@@ -16,6 +16,7 @@ use crate::registry::WriteOptions;
 use crate::registry::objectmeta::meta_str;
 use crate::remarks;
 
+const ENFORCE_MOUNTABLE_SECRETS: &str = "kubernetes.io/enforce-mountable-secrets";
 const DEFAULT_EXPIRATION_SECONDS: i64 = 3600;
 const MIN_EXPIRATION_SECONDS: i64 = 600;
 const MAX_EXPIRATION_SECONDS: i64 = 1 << 32;
@@ -193,11 +194,26 @@ fn binding(
     })
 }
 
+/// The annotation asks for a restriction, so it is not left without effect.
+fn validate_annotations(account: &Value) -> ErrorList {
+    let annotations = account.pointer("/metadata/annotations");
+    if annotations.is_none_or(|all| all.get(ENFORCE_MOUNTABLE_SECRETS).is_none()) {
+        return ErrorList::new();
+    }
+    let path = Path::new("metadata").child("annotations");
+    let detail = "not supported; separate secrets by namespace";
+    Error::forbidden(&path.key(ENFORCE_MOUNTABLE_SECRETS), detail).into()
+}
+
 pub struct ServiceAccount;
 
 impl Strategy for ServiceAccount {
     fn generation(&self) -> Generation {
         Generation::Untracked
+    }
+
+    fn validate(&self, _ctx: &Context<'_>, object: &Value) -> ErrorList {
+        validate_annotations(object)
     }
 
     fn columns(&self) -> &'static [Column] {
@@ -349,7 +365,26 @@ fn issue(ctx: &Context<'_>, account: &Value, request: &mut Value) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    use super::super::fixture::{Fixture, causes};
     use super::*;
+
+    #[tokio::test]
+    async fn enforcing_mountable_secrets_is_refused() {
+        let f = Fixture::new("", "serviceaccounts").await;
+        let expected = [
+            "metadata.annotations[kubernetes.io/enforce-mountable-secrets]: Forbidden: not \
+             supported; separate secrets by namespace",
+        ];
+        let mut account = json!({"metadata": {"name": "a"}, "secrets": [{"name": "s"}]});
+        let mut created = f.create(account.clone()).await.unwrap();
+        for object in [&mut account, &mut created] {
+            object["metadata"]["annotations"] = json!({ENFORCE_MOUNTABLE_SECRETS: "true"});
+        }
+        account["metadata"]["name"] = "b".into();
+        assert_eq!(causes(&f.create(account).await.unwrap_err()), expected);
+        let refused = f.update(None, &created).await.unwrap_err();
+        assert_eq!(causes(&refused), expected);
+    }
 
     fn webhook(kind: &str) -> Value {
         json!({

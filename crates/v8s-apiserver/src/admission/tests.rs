@@ -378,16 +378,8 @@ async fn service_account_must_exist_and_keeps_given_values() {
 }
 
 #[tokio::test]
-async fn service_account_limits_mirror_pods_and_mountable_secrets() {
-    let f = service_account_fixture(json!({
-        "metadata": {
-            "name": "default",
-            "annotations": {"kubernetes.io/enforce-mountable-secrets": "true"},
-        },
-        "secrets": [{"name": "allowed"}],
-        "imagePullSecrets": [{"name": "pull"}],
-    }))
-    .await;
+async fn service_account_limits_mirror_pods() {
+    let f = service_account_fixture(json!({"metadata": {"name": "default"}})).await;
     let mirror = |name: &str| {
         let mut body = pod(name);
         body["metadata"]["annotations"] = json!({"kubernetes.io/config.mirror": "x"});
@@ -421,30 +413,6 @@ async fn service_account_limits_mirror_pods_and_mountable_secrets() {
         let refused = f.create(&PODS, Some("default"), body).await.unwrap_err();
         assert!(refused.message.ends_with(reason), "{}", refused.message);
     }
-
-    let mut allowed = pod("a");
-    allowed["spec"]["volumes"] = json!([{"name": "s", "secret": {"secretName": "allowed"}}]);
-    f.create(&PODS, Some("default"), allowed).await.unwrap();
-
-    let mut env = pod("b");
-    env["spec"]["containers"][0]["env"] =
-        json!([{"name": "E", "valueFrom": {"secretKeyRef": {"name": "zzz", "key": "k"}}}]);
-    env["spec"]["volumes"] = json!([{"name": "s", "secret": {"secretName": "other"}}]);
-    let refused = f.create(&PODS, Some("default"), env).await.unwrap_err();
-    assert_eq!(
-        refused.message,
-        "pods \"b\" is forbidden: pod references secrets [\"other\" \"zzz\"] which are not \
-         allowed because service account default does not reference them"
-    );
-
-    let mut pull = pod("c");
-    pull["spec"]["imagePullSecrets"] = json!([{"name": "pull"}, {"name": "foreign"}]);
-    let refused = f.create(&PODS, Some("default"), pull).await.unwrap_err();
-    assert_eq!(
-        refused.message,
-        "pods \"c\" is forbidden: imagePullSecrets[1].name=\"foreign\" is not allowed because \
-         service account default does not reference that imagePullSecret"
-    );
 }
 
 fn priority_class(name: &str, value: i64, default: bool, policy: Option<&str>) -> Value {

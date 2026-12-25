@@ -15,7 +15,6 @@ const DEFAULT_ACCOUNT: &str = "default";
 const VOLUME_PREFIX: &str = "kube-api-access-";
 const MOUNT_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 const MIRROR_ANNOTATION: &str = "kubernetes.io/config.mirror";
-const ENFORCE_MOUNTABLE_SECRETS: &str = "kubernetes.io/enforce-mountable-secrets";
 /// The lifetime asked for the mounted token; the token issuer extends it.
 const TOKEN_EXPIRATION_SECONDS: i64 = 60 * 60 + 7;
 
@@ -125,102 +124,36 @@ fn should_automount(account: &Value, pod: &Value) -> bool {
 
 const CONTAINER_KINDS: [&str; 3] = ["initContainers", "containers", "ephemeralContainers"];
 
-/// Every secret the pod's volumes and containers name, image pull secrets aside.
-fn secret_names(pod: &Value) -> BTreeSet<&str> {
-    const VOLUME_SOURCES: [&str; 10] = [
+/// Whether the pod's volumes, containers or image pulls name a secret.
+fn has_secret_reference(pod: &Value) -> bool {
+    const VOLUME_SOURCES: [&str; 3] = [
         "/secret/secretName",
-        "/azureFile/secretName",
-        "/cephfs/secretRef/name",
-        "/cinder/secretRef/name",
-        "/flexVolume/secretRef/name",
-        "/rbd/secretRef/name",
-        "/scaleIO/secretRef/name",
         "/iscsi/secretRef/name",
-        "/storageos/secretRef/name",
         "/csi/nodePublishSecretRef/name",
     ];
-    let mut names = BTreeSet::new();
-    for volume in list(pod, "/spec/volumes") {
-        names.extend(VOLUME_SOURCES.iter().map(|pointer| text(volume, pointer)));
-        for source in list(volume, "/projected/sources") {
-            names.insert(text(source, "/secret/name"));
-        }
-    }
-    for kind in CONTAINER_KINDS {
-        for container in list(pod, &format!("/spec/{kind}")) {
-            for from in list(container, "/envFrom") {
-                names.insert(text(from, "/secretRef/name"));
-            }
-            for env in list(container, "/env") {
-                names.insert(text(env, "/valueFrom/secretKeyRef/name"));
-            }
-        }
-    }
-    names.remove("");
-    names
-}
-
-fn has_secret_reference(pod: &Value) -> bool {
-    !secret_names(pod).is_empty() || !list(pod, "/spec/imagePullSecrets").is_empty()
-}
-
-fn enforces_mountable_secrets(account: &Value) -> bool {
-    account
-        .pointer("/metadata/annotations")
-        .and_then(|a| a.get(ENFORCE_MOUNTABLE_SECRETS))
-        .and_then(Value::as_str)
-        .is_some_and(|v| matches!(v, "1" | "t" | "T" | "TRUE" | "true" | "True"))
-}
-
-fn check_mountable_secrets(
-    account: &Value,
-    pod: &Value,
-    old: Option<&Value>,
-) -> Result<(), String> {
-    let mountable: BTreeSet<&str> = list(account, "/secrets")
-        .iter()
-        .map(|s| text(s, "/name"))
-        .collect();
-    let mut disallowed: BTreeSet<&str> =
-        secret_names(pod).difference(&mountable).copied().collect();
-    if let Some(old) = old {
-        let before = secret_names(old);
-        disallowed.retain(|name| !before.contains(name));
-    }
-    if disallowed.is_empty() {
-        return Ok(());
-    }
-    let names: Vec<String> = disallowed.iter().map(|n| format!("{n:?}")).collect();
-    Err(format!(
-        "pod references secrets [{}] which are not allowed because service account {} does not \
-         reference them",
-        names.join(" "),
-        text(account, "/metadata/name")
-    ))
-}
-
-fn limit_secret_references(account: &Value, pod: &Value) -> Result<(), String> {
-    check_mountable_secrets(account, pod, None)?;
-    let allowed: BTreeSet<&str> = list(account, "/imagePullSecrets")
-        .iter()
-        .map(|s| text(s, "/name"))
-        .collect();
-    for (index, secret) in list(pod, "/spec/imagePullSecrets").iter().enumerate() {
-        let name = text(secret, "/name");
-        if !allowed.contains(name) {
-            return Err(format!(
-                "imagePullSecrets[{index}].name=\"{name}\" is not allowed because service \
-                 account {} does not reference that imagePullSecret",
-                text(account, "/metadata/name")
-            ));
-        }
-    }
-    Ok(())
+    let named = |value: &Value, pointer: &str| !text(value, pointer).is_empty();
+    let in_volumes = list(pod, "/spec/volumes").iter().any(|volume| {
+        VOLUME_SOURCES.iter().any(|pointer| named(volume, pointer))
+            || list(volume, "/projected/sources")
+                .iter()
+                .any(|source| named(source, "/secret/name"))
+    });
+    let in_containers = CONTAINER_KINDS.iter().any(|kind| {
+        list(pod, &format!("/spec/{kind}")).iter().any(|container| {
+            list(container, "/envFrom")
+                .iter()
+                .any(|from| named(from, "/secretRef/name"))
+                || list(container, "/env")
+                    .iter()
+                    .any(|env| named(env, "/valueFrom/secretKeyRef/name"))
+        })
+    });
+    in_volumes || in_containers || !list(pod, "/spec/imagePullSecrets").is_empty()
 }
 
 fn ignores(request: &Request<'_>, object: &Value) -> bool {
     !request.is_resource("", "pods")
-        || !matches!(request.subresource, "" | "ephemeralcontainers" | "dynamic")
+        || !matches!(request.subresource, "" | "dynamic")
         || !object.is_object()
 }
 
@@ -323,20 +256,7 @@ impl ServiceAccount {
             };
             return Err(request.forbidden(pod, refused));
         }
-        let account = account(request, pod)?;
-        if enforces_mountable_secrets(&account) {
-            limit_secret_references(&account, pod).map_err(|e| request.forbidden(pod, e))?;
-        }
-        Ok(())
-    }
-
-    fn limit_update_secret_references(request: &Request<'_>, pod: &Value) -> Result<(), Status> {
-        let account = account(request, pod)?;
-        if !enforces_mountable_secrets(&account) {
-            return Ok(());
-        }
-        check_mountable_secrets(&account, pod, request.old_object)
-            .map_err(|e| request.forbidden(pod, e))
+        account(request, pod).map(drop)
     }
 
     fn validate_dynamic_update(request: &Request<'_>, pod: &Value) -> Result<(), Status> {
@@ -350,7 +270,6 @@ impl ServiceAccount {
                 .collect()
         };
         let (now, before) = (volumes(pod), volumes(old));
-        let mut added = false;
         for name in now.difference(&before) {
             if name.starts_with(VOLUME_PREFIX) {
                 return Err(request.forbidden(
@@ -361,7 +280,6 @@ impl ServiceAccount {
                     ),
                 ));
             }
-            added = true;
         }
         if before
             .difference(&now)
@@ -374,13 +292,6 @@ impl ServiceAccount {
                      tokens and cannot be removed dynamically"
                 ),
             ));
-        }
-        let before = names(list(old, "/spec/containers"));
-        let new_container = list(pod, "/spec/containers")
-            .iter()
-            .any(|c| !before.contains(text(c, "/name")));
-        if added || new_container {
-            return Self::limit_update_secret_references(request, pod);
         }
         Ok(())
     }
@@ -445,9 +356,6 @@ impl Plugin for ServiceAccount {
         }
         match (request.operation, request.subresource) {
             (Operation::Create, _) => Self::validate_create(request, pod),
-            (Operation::Update, "ephemeralcontainers") => {
-                Self::limit_update_secret_references(request, pod)
-            }
             (Operation::Update, "dynamic") => Self::validate_dynamic_update(request, pod),
             _ => Ok(()),
         }

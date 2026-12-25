@@ -230,6 +230,7 @@ impl<R: Runtime> Agent<R> {
         let health = self.health;
         let (events, write_events) =
             EventRecorder::new(self.client.clone(), self.clock, &self.config.node_name);
+        swap::warn_of_volumes(&self.config, &self.machine, &events);
         let tls: Option<Arc<dyn TlsConnector>> = match ProbeTls::new() {
             Ok(tls) => Some(Arc::new(tls)),
             Err(error) => {

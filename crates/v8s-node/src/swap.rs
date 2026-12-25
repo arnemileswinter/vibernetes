@@ -7,9 +7,11 @@ use std::str::FromStr;
 
 use k8s_openapi::api::core::v1::Pod;
 
-use crate::Config;
+use crate::events::{EventRecorder, WARNING, node_reference};
 use crate::eviction::is_critical;
+use crate::node::Machine;
 use crate::pod::resources::{QosClass, qos_class};
+use crate::{Config, sys};
 
 /// What the pods of a node with swap get of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -93,6 +95,21 @@ pub(crate) fn check(config: &Config, host_root: &Path) -> Result<(), SwapError> 
     }
 }
 
+/// Sends an event when the machine has swap and its kernel cannot keep memory-backed
+/// volumes out of it.
+pub(crate) fn warn_of_volumes(config: &Config, machine: &Machine, events: &EventRecorder) {
+    if machine.swap_bytes == 0 || sys::tmpfs_avoids_swap(&config.root_dir) {
+        return;
+    }
+    events.record(
+        &node_reference(&config.node_name),
+        WARNING,
+        "PossibleMemoryBackedVolumesOnDisk",
+        "The tmpfs noswap option is not supported. Memory-backed volumes (e.g. secrets, \
+         emptyDirs, etc.) might be swapped to disk and should no longer be considered secure.",
+    );
+}
+
 /// The swap the pods of the node share: all of it under `LimitedSwap`, none otherwise.
 pub(crate) fn shared_bytes(config: &Config, machine_swap_bytes: u64) -> u64 {
     match config.swap_behavior {
@@ -134,9 +151,16 @@ pub(crate) fn limit_bytes(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::json;
+    use v8s_api::client::fake::FakeClient;
+    use v8s_api::client::{Client, ListOptions};
+    use v8s_api::ident::ResourceScope;
 
     use super::*;
+    use crate::Clock;
+    use crate::api::EVENTS;
 
     const GI: i64 = 1 << 30;
 
@@ -192,6 +216,36 @@ mod tests {
         config.fail_swap_on = false;
         assert_eq!(check(&config, &root), Ok(()));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn volumes_that_may_be_swapped_out_are_told() {
+        let mut config = Config::new("n1", Vec::new());
+        // Nothing can be mounted there, as with a kernel that lacks the option.
+        config.root_dir = "/nonexistent".into();
+        let mut machine = Machine {
+            cpus: 1,
+            memory_bytes: 1,
+            ephemeral_storage_bytes: 1,
+            machine_id: String::new(),
+            system_uuid: String::new(),
+            boot_id: String::new(),
+            kernel_version: String::new(),
+            os_image: String::new(),
+            hugepages: Vec::new(),
+            swap_bytes: 0,
+        };
+        for (swap_bytes, expected) in [(0, 0), (1 << 30, 1)] {
+            machine.swap_bytes = swap_bytes;
+            let client = Arc::new(FakeClient::new());
+            let (events, task) = EventRecorder::new(client.clone(), Clock::system(), "n1");
+            warn_of_volumes(&config, &machine, &events);
+            drop(events);
+            task.await;
+            let scope = ResourceScope::all(EVENTS);
+            let sent = client.list(&scope, &ListOptions::default()).await;
+            assert_eq!(sent.unwrap().items.len(), expected);
+        }
     }
 
     #[test]

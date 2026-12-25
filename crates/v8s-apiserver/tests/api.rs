@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
+use v8s_apiserver::admission;
 use v8s_apiserver::authn::{
     BearerToken, Chain, OpenIdMetadata, TokenAuthenticator, TokenIssuer, TokenVerifier, X509,
 };
@@ -72,6 +73,9 @@ async fn server_with(config: Config) -> Server {
     let store = Store::open(Box::new(Memory::new()), Registry::store_config(config)).unwrap();
     let registry = Registry::new(store.clone());
     registry.bootstrap().await.unwrap();
+    registry.set_admission(Arc::new(admission::Chain::new(vec![
+        admission::Step::sync(admission::NamespaceLifecycle),
+    ])));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let issuer = "https://kubernetes.default.svc.cluster.local".to_owned();

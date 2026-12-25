@@ -8,6 +8,7 @@ use v8s_api::status::{Reason, Status};
 use v8s_store::{Config, Memory, Store};
 
 use super::*;
+use crate::admission::{NamespaceLifecycle, Step};
 
 static CONFIGMAPS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "configmaps");
 static EVENTS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "events");
@@ -24,6 +25,9 @@ struct Fixture {
 async fn fixture_with(config: Config) -> Fixture {
     let store = Store::open(Box::new(Memory::new()), Registry::store_config(config)).unwrap();
     let registry = Registry::new(store);
+    registry.set_admission(std::sync::Arc::new(Chain::new(vec![Step::sync(
+        NamespaceLifecycle,
+    )])));
     registry.bootstrap().await.unwrap();
     Fixture {
         registry,

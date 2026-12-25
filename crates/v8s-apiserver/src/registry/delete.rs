@@ -16,6 +16,7 @@ use super::objectmeta::{
 use super::strategy::Context;
 use super::write::encode;
 use super::{Registry, UserInfo, now, parse_resource_version, parse_stored, store_error};
+use crate::admission::{Operation, Options, Outcome, Request};
 
 const DELETE_ATTEMPTS: usize = 16;
 
@@ -27,6 +28,10 @@ pub struct Deleted {
     pub pending: bool,
     /// The resource answers a completed delete with the object, not a `Status`.
     pub returns_object: bool,
+    /// One entry per `Warning` header the response should carry.
+    pub warnings: Vec<String>,
+    /// What admission wants recorded with the request's audit event.
+    pub audit_annotations: Vec<(String, String)>,
 }
 
 /// Applies a propagation policy to the garbage collector's finalizers.
@@ -122,6 +127,31 @@ impl Registry {
                 ));
             }
 
+            let mut outcome = Outcome::default();
+            if let Some(chain) = self.admission() {
+                let request = Request {
+                    registry: self,
+                    operation: Operation::Delete,
+                    user,
+                    resource: &info.gvr,
+                    kind: &info.gvk,
+                    subresource: "",
+                    namespace: target
+                        .namespace
+                        .as_deref()
+                        .filter(|_| info.namespaced)
+                        .unwrap_or_default(),
+                    name,
+                    old_object: Some(&object),
+                    options: Options::Delete(options),
+                    dry_run: options.dry_run,
+                };
+                chain
+                    .admit(&request, &mut Value::Null, &mut outcome)
+                    .await?;
+                chain.validate(&request, &Value::Null, &mut outcome).await?;
+            }
+
             let held = strategy.begin_delete(&mut object)?;
             let remaining = gc_finalizers(finalizers(&object), options.propagation_policy);
             let finalized = remaining.is_empty();
@@ -169,6 +199,8 @@ impl Registry {
                 object: encoding.with_revision(revision),
                 pending,
                 returns_object: strategy.returns_deleted_object(),
+                warnings: outcome.warnings,
+                audit_annotations: outcome.audit_annotations,
             };
             let unchanged =
                 pending && encoding.with_revision(current.mod_revision) == current.bytes;

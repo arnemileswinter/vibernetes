@@ -38,6 +38,7 @@ pub use self::resource::{Catalog, ResourceInfo, StorageClass};
 pub use self::rules::RegistryAuthorizer;
 pub use self::watch::{Watch, WatchEvent};
 pub use self::write::{WriteOptions, Written};
+use crate::admission::Chain;
 
 pub use crate::authn::UserInfo;
 use crate::authn::{AUTHENTICATED_GROUP, TokenAuthenticator, TokenIssuer};
@@ -75,6 +76,7 @@ struct Inner {
     rules: rules::Rules,
     node_rules: OnceLock<Vec<PolicyRule>>,
     tokens: OnceLock<Tokens>,
+    admission: OnceLock<Arc<Chain>>,
 }
 
 /// How tokens are checked by TokenReview and issued to service accounts.
@@ -96,6 +98,7 @@ impl Registry {
                 rules: rules::Rules::default(),
                 node_rules: OnceLock::new(),
                 tokens: OnceLock::new(),
+                admission: OnceLock::new(),
             }),
         }
     }
@@ -108,6 +111,16 @@ impl Registry {
         config.volatile_prefixes = catalog.prefixes(StorageClass::Volatile);
         config.sealed_prefixes = catalog.prefixes(StorageClass::Sealed);
         config
+    }
+
+    /// Sets the admission chain every write passes; the first call wins. Without one,
+    /// writes are not admitted at all, so a server must set it before it serves.
+    pub fn set_admission(&self, chain: Arc<Chain>) {
+        let _ = self.inner.admission.set(chain);
+    }
+
+    fn admission(&self) -> Option<&Chain> {
+        self.inner.admission.get().map(AsRef::as_ref)
     }
 
     #[must_use]

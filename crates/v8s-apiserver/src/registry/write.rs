@@ -5,9 +5,11 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use v8s_api::apply::{FieldManager, PathElement, Set, builtin_zero_object};
-use v8s_api::ident::{GroupResource, ResourceRef, ResourceScope};
+use v8s_api::ident::{
+    GroupResource, GroupVersionKind, ResourceRef, ResourceScope, parse_api_version,
+};
 use v8s_api::meta::StoreEncoding;
-use v8s_api::status::{Status, StatusCause};
+use v8s_api::status::Status;
 use v8s_api::value::{Value, to_canonical_bytes};
 use v8s_store::{Expect, Op, TxnError};
 
@@ -17,8 +19,9 @@ use super::resource::ResourceInfo;
 use super::strategy::{Context, Generation, Strategy};
 use super::{
     FieldValidation, Registry, UserInfo, not_served, now, parse_resource_version, parse_stored,
-    store_error, stored_meta,
+    store_error,
 };
+use crate::admission::{Operation, Options, Outcome, Request};
 
 /// Attempts to find a free generated name, as upstream, or to win a claim a strategy makes
 /// along with the object.
@@ -57,6 +60,21 @@ pub struct Written {
     pub created: bool,
     /// One entry per `Warning` header the response should carry.
     pub warnings: Vec<String>,
+    /// What admission wants recorded with the request's audit event.
+    pub audit_annotations: Vec<(String, String)>,
+}
+
+impl WriteOptions {
+    fn admission(&self) -> Options<'_> {
+        Options::Write {
+            field_manager: self.field_manager.as_deref(),
+            field_validation: match self.field_validation {
+                FieldValidation::Ignore => "Ignore",
+                FieldValidation::Warn => "Warn",
+                FieldValidation::Strict => "Strict",
+            },
+        }
+    }
 }
 
 /// What a patch makes of an object.
@@ -273,7 +291,7 @@ impl Registry {
     ) -> Result<Written, Status> {
         let Decoded {
             mut object,
-            warnings,
+            mut warnings,
         } = decoded;
         let strategy = info.strategy;
         let resource = info.group_resource();
@@ -284,33 +302,57 @@ impl Registry {
             subresource: None,
             now: now(),
         };
-        if let Some(result) = strategy.review(&ctx, &mut object) {
-            if info.namespaced {
+        set_namespace(info, &mut object, namespace)?;
+        let prepare = |object: &mut Value| {
+            for key in [
+                "deletionTimestamp",
+                "deletionGracePeriodSeconds",
+                "selfLink",
+            ] {
+                set_meta(object, key, None);
+            }
+            if strategy.generation() != Generation::Untracked {
+                set_meta(object, "generation", Some(1.into()));
+            }
+            strategy.prepare_for_create(&ctx, object);
+        };
+        prepare(&mut object);
+
+        let requested_name = meta_str(&object, "name").to_owned();
+        let request = Request {
+            registry: self,
+            operation: Operation::Create,
+            user,
+            resource: &info.gvr,
+            kind: &info.gvk,
+            subresource: "",
+            namespace: namespace.filter(|_| info.namespaced).unwrap_or_default(),
+            name: &requested_name,
+            old_object: None,
+            options: options.admission(),
+            dry_run: options.dry_run,
+        };
+        let mut outcome = Outcome::default();
+        if let Some(chain) = self.admission() {
+            chain.admit(&request, &mut object, &mut outcome).await?;
+            if outcome.mutated_externally {
                 set_namespace(info, &mut object, namespace)?;
+                prepare(&mut object);
+            }
+        }
+        if let Some(result) = strategy.review(&ctx, &mut object) {
+            if let Some(chain) = self.admission() {
+                chain.validate(&request, &object, &mut outcome).await?;
             }
             result?;
+            warnings.append(&mut outcome.warnings);
             return Ok(Written {
                 object: to_canonical_bytes(&object),
                 created: true,
                 warnings,
+                audit_annotations: outcome.audit_annotations,
             });
         }
-        set_namespace(info, &mut object, namespace)?;
-        if let (true, Some(namespace)) = (info.namespaced, namespace) {
-            self.namespace_accepts_content(&resource, namespace, meta_str(&object, "name"))?;
-        }
-
-        for key in [
-            "deletionTimestamp",
-            "deletionGracePeriodSeconds",
-            "selfLink",
-        ] {
-            set_meta(&mut object, key, None);
-        }
-        if strategy.generation() != Generation::Untracked {
-            set_meta(&mut object, "generation", Some(1.into()));
-        }
-        strategy.prepare_for_create(&ctx, &mut object);
         set_meta(&mut object, "uid", Some(objectmeta::new_uid().into()));
         set_meta(
             &mut object,
@@ -343,6 +385,11 @@ impl Registry {
                 .update(None, object, options.manager(), ctx.now)
                 .object;
         }
+        if let Some(chain) = self.admission() {
+            chain.validate(&request, &object, &mut outcome).await?;
+        }
+        warnings.append(&mut outcome.warnings);
+        let audit_annotations = outcome.audit_annotations;
         if !meta_str(&object, "resourceVersion").is_empty() {
             return Err(Status::bad_request(
                 "resourceVersion should not be set on objects to be created",
@@ -370,6 +417,7 @@ impl Registry {
                     object: uncommitted(stored.clone()),
                     created: true,
                     warnings,
+                    audit_annotations,
                 });
             }
             let encoding = encode(stored)?;
@@ -388,6 +436,7 @@ impl Registry {
                         object: encoding.with_revision(revision),
                         created: true,
                         warnings,
+                        audit_annotations,
                     });
                 }
                 Err(TxnError::Conflict { op: 1.., .. }) => {}
@@ -402,39 +451,6 @@ impl Registry {
         Err(Status::internal_error(
             "the object could not be created: too many concurrent writers",
         ))
-    }
-
-    /// New content needs an existing namespace that is not being deleted.
-    fn namespace_accepts_content(
-        &self,
-        resource: &GroupResource,
-        namespace: &str,
-        name: &str,
-    ) -> Result<(), Status> {
-        let namespaces = GroupResource::new("", "namespaces");
-        let key = format!("/core/namespaces/{namespace}");
-        let Some(stored) = self.store().get(key.as_bytes()) else {
-            return Err(Status::not_found(&namespaces, namespace));
-        };
-        if !stored_meta(&stored.bytes)?.is_deleting() {
-            return Ok(());
-        }
-        let mut status = Status::forbidden(
-            resource,
-            name,
-            format_args!(
-                "unable to create new content in namespace {namespace} because it is being \
-                 terminated"
-            ),
-        );
-        let mut details = status.details.take().unwrap_or_default();
-        details.causes = vec![StatusCause {
-            cause_type: "NamespaceTerminating".to_owned(),
-            message: format!("namespace {namespace} is being terminated"),
-            field: "metadata.namespace".to_owned(),
-        }];
-        status.details = Some(details);
-        Err(status)
     }
 
     /// Replaces the object, or the part of it the subresource in `target` owns, with
@@ -491,7 +507,35 @@ impl Registry {
             subresource: target.subresource.as_deref(),
             now: now(),
         };
-        let body = parse_foreign(body)?;
+        let mut body = parse_foreign(body)?;
+        if let Some(chain) = self.admission() {
+            // The body is a kind of its own (Binding, Eviction) and says which.
+            let kind = match (
+                body.get("apiVersion").and_then(Value::as_str),
+                body.get("kind").and_then(Value::as_str),
+            ) {
+                (Some(api_version), Some(kind)) => parse_api_version(api_version)
+                    .map(|(group, version)| GroupVersionKind::new(group, version, kind))
+                    .unwrap_or_else(|_| info.gvk.clone()),
+                _ => info.gvk.clone(),
+            };
+            let request = Request {
+                registry: self,
+                operation: Operation::Create,
+                user,
+                resource: &info.gvr,
+                kind: &kind,
+                subresource: target.subresource.as_deref().unwrap_or_default(),
+                namespace: target.namespace.as_deref().unwrap_or_default(),
+                name: &target.name,
+                old_object: None,
+                options: options.admission(),
+                dry_run: options.dry_run,
+            };
+            let mut outcome = Outcome::default();
+            chain.admit(&request, &mut body, &mut outcome).await?;
+            chain.validate(&request, &body, &mut outcome).await?;
+        }
         let created = info
             .strategy
             .create_subresource(&ctx, target, body, options)
@@ -625,40 +669,65 @@ impl Registry {
                 ));
             }
 
-            match subresource {
-                None if info.has_status() => {
-                    if let Some(top) = object.as_object_mut() {
-                        match old.get("status") {
-                            Some(status) => top.insert("status".to_owned(), status.clone()),
-                            None => top.remove("status"),
-                        };
+            let prepare = |mut object: Value| -> Result<Value, Status> {
+                match subresource {
+                    None if info.has_status() => {
+                        if let Some(top) = object.as_object_mut() {
+                            match old.get("status") {
+                                Some(status) => top.insert("status".to_owned(), status.clone()),
+                                None => top.remove("status"),
+                            };
+                        }
+                    }
+                    None => {}
+                    Some("status") if info.has_status() => {
+                        keep_only(&mut object, &old, &["metadata", "status"]);
+                    }
+                    Some(other) => {
+                        object = strategy
+                            .update_subresource(other, object, &old)
+                            .ok_or_else(not_served)?;
                     }
                 }
-                None => {}
-                Some("status") if info.has_status() => {
-                    keep_only(&mut object, &old, &["metadata", "status"]);
-                }
-                Some(other) => {
-                    object = strategy
-                        .update_subresource(other, object, &old)
-                        .ok_or_else(not_served)?;
-                }
-            }
 
-            copy_meta(&mut object, &old, "generation");
-            strategy.prepare_for_update(&ctx, &mut object, &old);
-            if meta_str(&object, "uid").is_empty() {
-                copy_meta(&mut object, &old, "uid");
-            }
-            for key in ["creationTimestamp", "deletionTimestamp"] {
-                if metadata(&old).contains_key(key) {
-                    copy_meta(&mut object, &old, key);
+                copy_meta(&mut object, &old, "generation");
+                strategy.prepare_for_update(&ctx, &mut object, &old);
+                if meta_str(&object, "uid").is_empty() {
+                    copy_meta(&mut object, &old, "uid");
+                }
+                for key in ["creationTimestamp", "deletionTimestamp"] {
+                    if metadata(&old).contains_key(key) {
+                        copy_meta(&mut object, &old, key);
+                    }
+                }
+                if !metadata(&object).contains_key("deletionGracePeriodSeconds") {
+                    copy_meta(&mut object, &old, "deletionGracePeriodSeconds");
+                }
+                set_meta(&mut object, "selfLink", None);
+                Ok(object)
+            };
+            let mut object = prepare(object)?;
+
+            let request = Request {
+                registry: self,
+                operation: Operation::Update,
+                user,
+                resource: &info.gvr,
+                kind: &info.gvk,
+                subresource: subresource.unwrap_or_default(),
+                namespace: namespace.filter(|_| info.namespaced).unwrap_or_default(),
+                name,
+                old_object: Some(&old),
+                options: options.admission(),
+                dry_run: options.dry_run,
+            };
+            let mut outcome = Outcome::default();
+            if let Some(chain) = self.admission() {
+                chain.admit(&request, &mut object, &mut outcome).await?;
+                if outcome.mutated_externally {
+                    object = prepare(object)?;
                 }
             }
-            if !metadata(&object).contains_key("deletionGracePeriodSeconds") {
-                copy_meta(&mut object, &old, "deletionGracePeriodSeconds");
-            }
-            set_meta(&mut object, "selfLink", None);
             if strategy.generation() == Generation::Spec
                 && subresource.is_none()
                 && spec_differs(&object, &old)
@@ -679,6 +748,11 @@ impl Registry {
             }
             strategy.admit(&ctx, &object, Some(&old))?;
             strategy.canonicalize(&mut object);
+            if let Some(chain) = self.admission() {
+                chain.validate(&request, &object, &mut outcome).await?;
+            }
+            warnings.append(&mut outcome.warnings);
+            let audit_annotations = outcome.audit_annotations;
 
             // Removing the last finalizer of an object that is waiting to go completes
             // its deletion.
@@ -708,6 +782,7 @@ impl Registry {
                     object: current.bytes,
                     created: false,
                     warnings,
+                    audit_annotations,
                 });
             }
             let encoding = encode(&object)?;
@@ -716,6 +791,7 @@ impl Registry {
                     object: encoding.with_revision(current.mod_revision),
                     created: false,
                     warnings,
+                    audit_annotations,
                 });
             }
             let expect = Expect::ModRevision(current.mod_revision);
@@ -743,6 +819,7 @@ impl Registry {
                         object: encoding.with_revision(revision),
                         created: false,
                         warnings,
+                        audit_annotations,
                     });
                 }
                 Err(TxnError::Conflict { op: 1.., .. }) => {}

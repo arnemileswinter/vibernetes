@@ -1,4 +1,3 @@
-use v8s_api::ident::GroupResource;
 use v8s_api::meta::validation::{ValidateNameFn, name_is_dns_label};
 use v8s_api::status::Status;
 use v8s_api::value::{Map, Value};
@@ -7,8 +6,6 @@ use super::{AGE_COLUMN, Column, Context, Generation, NAME_COLUMN, Strategy};
 
 const FINALIZER: &str = "kubernetes";
 const NAME_LABEL: &str = "kubernetes.io/metadata.name";
-/// Namespaces the cluster cannot do without.
-const IMMORTAL: [&str; 3] = ["default", "kube-system", "kube-public"];
 
 pub struct Namespace;
 
@@ -109,17 +106,6 @@ impl Strategy for Namespace {
     }
 
     fn begin_delete(&self, object: &mut Value) -> Result<bool, Status> {
-        let name = object
-            .pointer("/metadata/name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if IMMORTAL.contains(&name) {
-            return Err(Status::forbidden(
-                &GroupResource::new("", "namespaces"),
-                name,
-                "this namespace may not be deleted",
-            ));
-        }
         let held = spec_finalizers(object)
             .and_then(Value::as_array)
             .is_some_and(|finalizers| !finalizers.is_empty());

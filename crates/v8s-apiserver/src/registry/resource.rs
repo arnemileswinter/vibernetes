@@ -1,10 +1,12 @@
 //! The resources the registry serves and where their objects live in the store.
 
 use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use bytes::Bytes;
 use v8s_api::ident::{GroupKind, GroupResource, GroupVersionKind, GroupVersionResource};
-use v8s_api::schema::{Schema, Tables};
+use v8s_api::schema::{OwnedSchema, Schema, Tables};
 
 use super::strategy::{self, Strategy};
 
@@ -19,20 +21,88 @@ pub enum StorageClass {
     Volatile,
 }
 
+/// Where the schema table of a resource lives: in the static built-in tables, or in a
+/// table built at run time from a CustomResourceDefinition.
+#[derive(Clone)]
+enum SchemaSource {
+    Builtin(Option<Schema<'static>>),
+    Owned(Arc<OwnedSchema>),
+}
+
+/// The behaviour of a resource: one of the built-in strategies, or one built at run time.
+#[derive(Clone)]
+pub enum StrategyRef {
+    Static(&'static dyn Strategy),
+    Shared(Arc<dyn Strategy>),
+}
+
+impl Deref for StrategyRef {
+    type Target = dyn Strategy;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Static(strategy) => *strategy,
+            Self::Shared(strategy) => &**strategy,
+        }
+    }
+}
+
 /// One served resource: its identity, schema, behaviour and storage.
 pub struct ResourceInfo {
     pub gvr: GroupVersionResource,
     pub gvk: GroupVersionKind,
     pub namespaced: bool,
-    pub schema: Option<Schema<'static>>,
-    pub strategy: &'static dyn Strategy,
+    schema: SchemaSource,
+    pub strategy: StrategyRef,
     /// Subresource names from the schema tables (`status`, `scale`, ...).
     pub subresources: Box<[&'static str]>,
     pub verbs: Box<[&'static str]>,
     prefix: Box<str>,
+    list_kind: Option<Box<str>>,
 }
 
 impl ResourceInfo {
+    /// A resource that is not in the built-in tables. All versions of one group and
+    /// resource share their stored objects.
+    #[must_use]
+    pub fn dynamic(
+        gvr: GroupVersionResource,
+        gvk: GroupVersionKind,
+        namespaced: bool,
+        schema: Arc<OwnedSchema>,
+        strategy: Arc<dyn Strategy>,
+        subresources: &[&'static str],
+        verbs: &[&'static str],
+    ) -> Self {
+        let prefix = prefix_of(&gvr.group, &gvr.resource);
+        Self {
+            gvr,
+            gvk,
+            namespaced,
+            schema: SchemaSource::Owned(schema),
+            strategy: StrategyRef::Shared(strategy),
+            subresources: subresources.into(),
+            verbs: verbs.into(),
+            prefix,
+            list_kind: None,
+        }
+    }
+
+    #[must_use]
+    pub fn schema(&self) -> Option<Schema<'_>> {
+        match &self.schema {
+            SchemaSource::Builtin(schema) => *schema,
+            SchemaSource::Owned(schema) => Some(schema.root()),
+        }
+    }
+
+    /// Whether the resource was registered at run time: its schema describes only what
+    /// the definition's author wrote, not type and object metadata.
+    #[must_use]
+    pub fn is_custom(&self) -> bool {
+        matches!(self.schema, SchemaSource::Owned(_))
+    }
+
     #[must_use]
     pub fn group_resource(&self) -> GroupResource {
         self.gvr.group_resource()
@@ -41,6 +111,22 @@ impl ResourceInfo {
     #[must_use]
     pub fn group_kind(&self) -> GroupKind {
         self.gvk.group_kind()
+    }
+
+    /// The kind of a list of this resource's objects.
+    #[must_use]
+    pub fn list_kind(&self) -> String {
+        match &self.list_kind {
+            Some(kind) => kind.to_string(),
+            None => format!("{}List", self.gvk.kind),
+        }
+    }
+
+    /// Names the list kind, where it is not the kind with `List` appended.
+    #[must_use]
+    pub fn with_list_kind(mut self, kind: &str) -> Self {
+        self.list_kind = Some(kind.into());
+        self
     }
 
     #[must_use]
@@ -101,10 +187,11 @@ fn prefix_of(group: &str, resource: &str) -> Box<str> {
     format!("/{group}/{resource}/").into()
 }
 
-/// Every served resource, by group and resource name. All versions of a group share one
-/// stored form, that of the group's preferred version, which is the only one served.
+/// Every served resource. A built-in group serves one version, its preferred one, which
+/// is also the stored form. Resources registered at run time may serve several versions.
 pub struct Catalog {
-    resources: HashMap<GroupResource, ResourceInfo>,
+    builtin: HashMap<GroupResource, Arc<ResourceInfo>>,
+    dynamic: RwLock<HashMap<GroupResource, Vec<Arc<ResourceInfo>>>>,
 }
 
 impl Catalog {
@@ -126,43 +213,86 @@ impl Catalog {
                     ),
                     gvk: GroupVersionKind::new(kind_group, kind_version, kind),
                     namespaced: resource.namespaced(),
-                    schema: resource.schema(),
-                    strategy: strategy::for_resource(group.name(), resource.name()),
+                    schema: SchemaSource::Builtin(resource.schema()),
+                    strategy: StrategyRef::Static(strategy::for_resource(
+                        group.name(),
+                        resource.name(),
+                    )),
                     subresources: resource
                         .subresources()
                         .filter_map(|s| s.name().split_once('/').map(|(_, sub)| sub))
                         .collect(),
                     verbs: resource.verbs().collect(),
                     prefix: prefix_of(group.name(), resource.name()),
+                    list_kind: None,
                 };
-                resources.insert(info.group_resource(), info);
+                resources.insert(info.group_resource(), Arc::new(info));
             }
         }
-        Self { resources }
+        Self {
+            builtin: resources,
+            dynamic: RwLock::default(),
+        }
     }
 
     /// The resource, if it exists and is served at the version asked for.
     #[must_use]
-    pub fn get(&self, gvr: &GroupVersionResource) -> Option<&ResourceInfo> {
-        self.resources
-            .get(&gvr.group_resource())
-            .filter(|info| info.gvr.version == gvr.version)
+    pub fn get(&self, gvr: &GroupVersionResource) -> Option<Arc<ResourceInfo>> {
+        let resource = gvr.group_resource();
+        if let Some(info) = self.builtin.get(&resource) {
+            return (info.gvr.version == gvr.version).then(|| Arc::clone(info));
+        }
+        let dynamic = self.dynamic.read().unwrap_or_else(PoisonError::into_inner);
+        dynamic
+            .get(&resource)?
+            .iter()
+            .find(|info| info.gvr.version == gvr.version)
+            .cloned()
     }
 
     /// The resource at whatever version it is served.
     #[must_use]
-    pub fn served(&self, group: &str, resource: &str) -> Option<&ResourceInfo> {
-        self.resources.get(&GroupResource::new(group, resource))
+    pub fn served(&self, group: &str, resource: &str) -> Option<Arc<ResourceInfo>> {
+        let resource = GroupResource::new(group, resource);
+        if let Some(info) = self.builtin.get(&resource) {
+            return Some(Arc::clone(info));
+        }
+        let dynamic = self.dynamic.read().unwrap_or_else(PoisonError::into_inner);
+        dynamic.get(&resource)?.first().cloned()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &ResourceInfo> {
-        self.resources.values()
+    /// Replaces the served versions of a resource that is not built in. An empty set
+    /// stops serving it. Returns false, and changes nothing, for a built-in resource.
+    pub fn set_dynamic(&self, resource: &GroupResource, versions: Vec<Arc<ResourceInfo>>) -> bool {
+        if self.builtin.contains_key(resource) {
+            return false;
+        }
+        let mut dynamic = self.dynamic.write().unwrap_or_else(PoisonError::into_inner);
+        if versions.is_empty() {
+            dynamic.remove(resource);
+        } else {
+            dynamic.insert(resource.clone(), versions);
+        }
+        true
     }
 
-    /// Store prefixes by class, for the store configuration.
+    /// Every served resource version, as of now.
+    pub fn iter(&self) -> impl Iterator<Item = Arc<ResourceInfo>> {
+        let dynamic = self.dynamic.read().unwrap_or_else(PoisonError::into_inner);
+        let all: Vec<_> = self
+            .builtin
+            .values()
+            .chain(dynamic.values().flatten())
+            .cloned()
+            .collect();
+        all.into_iter()
+    }
+
+    /// Store prefixes of the built-in resources by class, for the store configuration.
     #[must_use]
     pub fn prefixes(&self, class: StorageClass) -> Vec<Bytes> {
-        self.iter()
+        self.builtin
+            .values()
             .filter(|info| info.strategy.storage_class() == class)
             .map(|info| Bytes::copy_from_slice(info.prefix.as_bytes()))
             .collect()

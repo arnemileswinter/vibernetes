@@ -15,7 +15,10 @@ use super::objectmeta::{
 };
 use super::strategy::Context;
 use super::write::encode;
-use super::{Registry, UserInfo, now, parse_resource_version, parse_stored, store_error};
+use super::{
+    Registry, ResourceInfo, UserInfo, convert, now, parse_resource_version, parse_stored,
+    store_error,
+};
 use crate::admission::{Operation, Options, Outcome, Request};
 
 const DELETE_ATTEMPTS: usize = 16;
@@ -71,7 +74,22 @@ impl Registry {
             return Ok(alias.deleted(deleted));
         }
         let info = self.resource(&target.gvr)?;
-        let strategy = info.strategy;
+        let mut deleted = self.delete_stored(&info, user, target, options).await?;
+        if info.strategy.conversion().is_some() {
+            deleted.object = convert::finish_one(&*info.strategy, deleted.object).await?;
+        }
+        Ok(deleted)
+    }
+
+    /// Deletes in the stored version: nothing a delete changes differs between versions.
+    async fn delete_stored(
+        &self,
+        info: &ResourceInfo,
+        user: &UserInfo,
+        target: &ResourceRef,
+        options: &DeleteOptions,
+    ) -> Result<Deleted, Status> {
+        let strategy = &*info.strategy;
         let resource = info.group_resource();
         let name = target.name.as_str();
         if !info.has_verb("delete") || target.subresource.is_some() {

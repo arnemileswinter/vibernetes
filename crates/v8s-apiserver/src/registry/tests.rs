@@ -1296,3 +1296,53 @@ async fn events_of_both_groups_are_the_same_objects() {
         .unwrap();
     assert_eq!(f.registry.get(&target(&core, "e")).unwrap_err().code, 404);
 }
+
+#[tokio::test]
+async fn a_resource_registered_at_run_time_is_served_like_a_built_in_one() {
+    let f = fixture().await;
+    let widgets = GroupVersionResource::new("example.com", "v1", "widgets");
+    let schema = v8s_api::schema::OwnedSchema::from_openapi(&json!({
+        "type": "object",
+        "properties": {"spec": {"type": "object", "properties": {"size": {"type": "integer"}}}},
+    }))
+    .unwrap();
+    let info = ResourceInfo::dynamic(
+        widgets.clone(),
+        v8s_api::ident::GroupVersionKind::new("example.com", "v1", "Widget"),
+        true,
+        Arc::new(schema),
+        Arc::new(strategy::Plain),
+        &[],
+        &["create", "delete", "get", "list", "update", "watch"],
+    );
+    let resource = widgets.group_resource();
+    assert!(
+        f.registry
+            .catalog()
+            .set_dynamic(&resource, vec![Arc::new(info)])
+    );
+    assert!(
+        !f.registry
+            .catalog()
+            .set_dynamic(&CONFIGMAPS.group_resource(), Vec::new())
+    );
+
+    let created = f
+        .create(
+            &widgets,
+            json!({"metadata": {"name": "w"}, "spec": {"size": 1, "unknown": 2}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created["apiVersion"], "example.com/v1");
+    assert_eq!(created["kind"], "Widget");
+    assert_eq!(created["spec"], json!({"size": 1}));
+    assert!(f.registry.get(&target(&widgets, "w")).is_ok());
+    assert!(f.registry.catalog().iter().any(|info| info.gvr == widgets));
+
+    assert!(f.registry.catalog().set_dynamic(&resource, Vec::new()));
+    assert_eq!(
+        f.registry.get(&target(&widgets, "w")).unwrap_err().code,
+        404
+    );
+}

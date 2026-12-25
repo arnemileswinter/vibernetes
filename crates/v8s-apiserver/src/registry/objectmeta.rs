@@ -9,7 +9,6 @@ use v8s_api::value::{Map, Value};
 
 pub(crate) const FINALIZER_ORPHAN: &str = "orphan";
 pub(crate) const FINALIZER_FOREGROUND: &str = "foregroundDeletion";
-const FINALIZER_KUBERNETES: &str = "kubernetes";
 
 const TOTAL_ANNOTATION_SIZE_LIMIT: usize = 256 * 1024;
 const GENERATED_NAME_MAX_BASE: usize = 58;
@@ -121,14 +120,6 @@ fn string_map<'a>(object: &'a Value, key: &str) -> impl Iterator<Item = (&'a str
 fn validate_finalizer(name: &str, path: &Path, errors: &mut ErrorList) {
     for message in is_qualified_name(name) {
         errors.push(Error::invalid(path, name, message));
-    }
-    let standard = [FINALIZER_KUBERNETES, FINALIZER_ORPHAN, FINALIZER_FOREGROUND];
-    if !name.contains('/') && !standard.contains(&name) {
-        errors.push(Error::invalid(
-            path,
-            name,
-            "name is neither a standard finalizer name nor is it fully qualified",
-        ));
     }
 }
 
@@ -362,7 +353,7 @@ mod tests {
         let object = json!({"metadata": {
             "namespace": "Bad",
             "labels": {"a b": "ok", "ok": "not ok"},
-            "finalizers": ["hold", "orphan", "foregroundDeletion"],
+            "finalizers": ["not/a/name", "orphan", "foregroundDeletion"],
             "ownerReferences": [{"apiVersion": "v1", "kind": "", "name": "p", "uid": "u"}],
         }});
         let found = messages(&validate(&object, true, name_is_dns_subdomain));
@@ -376,7 +367,7 @@ mod tests {
         expect("metadata.namespace: Invalid value: \"Bad\"");
         expect("metadata.labels: Invalid value: \"a b\"");
         expect("metadata.labels: Invalid value: \"not ok\"");
-        expect("name is neither a standard finalizer name nor is it fully qualified");
+        expect("metadata.finalizers: Invalid value: \"not/a/name\"");
         expect("cannot be both set");
         expect("metadata.ownerReferences[0].kind: Invalid value: \"\": kind must not be empty");
 

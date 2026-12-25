@@ -10,11 +10,16 @@ use v8s_api::ident::api_version;
 use v8s_api::schema::{Group, GroupVersion, Resource, Tables};
 
 use crate::aggregator::Aggregator;
+use crate::crd::{CustomResources, Published};
 use crate::document::Document;
 use crate::serve::Body;
 
 const JSON: &str = "application/json";
 const AGGREGATED: &str = "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList";
+
+/// What a merged document was made from: the aggregator's generation and the tag of
+/// this server's own document.
+type Stamp = (u64, http::HeaderValue);
 
 pub struct Discovery {
     /// Legacy documents by path: `/api`, `/apis`, `/apis/<group>`, `/api/v1`,
@@ -24,7 +29,21 @@ pub struct Discovery {
     aggregated_groups: Document,
     /// Documents with the groups of extension API servers merged in, by the generation
     /// of the aggregator they were made at.
-    merged: Mutex<HashMap<&'static str, (u64, Arc<Document>)>>,
+    merged: Mutex<HashMap<&'static str, (Stamp, Arc<Document>)>>,
+    /// The `APIGroup` and `APIGroupDiscovery` objects of the built-in groups, to list
+    /// next to those of custom resources.
+    group_list: Vec<Value>,
+    aggregated_group_list: Vec<Value>,
+    custom: Option<Arc<CustomResources>>,
+    custom_documents: Mutex<Option<Arc<CustomDocuments>>>,
+}
+
+/// The documents that differ from the built-in ones while custom resources are served.
+struct CustomDocuments {
+    /// [`Published::hash`] of what these were made from.
+    hash: String,
+    legacy: HashMap<String, Document>,
+    aggregated_groups: Document,
 }
 
 /// Whether a version is served: stable versions only, as upstream does by default.
@@ -231,25 +250,89 @@ impl Discovery {
             aggregated_core: aggregated_list(&aggregated_core),
             aggregated_groups: aggregated_list(&aggregated_groups),
             merged: Mutex::default(),
+            group_list,
+            aggregated_group_list: aggregated_groups,
+            custom: None,
+            custom_documents: Mutex::default(),
         }
     }
 
-    /// The document `make` builds, built again only when the aggregator has changed.
+    /// Lists what `custom` serves next to the built-in resources.
+    #[must_use]
+    pub fn with_custom(mut self, custom: Arc<CustomResources>) -> Self {
+        self.custom = Some(custom);
+        self
+    }
+
+    fn custom_documents(&self) -> Option<Arc<CustomDocuments>> {
+        let published = self.custom.as_ref()?.published();
+        if published.groups.is_empty() {
+            return None;
+        }
+        let mut cached = self
+            .custom_documents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(documents) = cached.as_ref().filter(|d| d.hash == published.hash) {
+            return Some(Arc::clone(documents));
+        }
+        let documents = Arc::new(self.build_custom(&published));
+        *cached = Some(Arc::clone(&documents));
+        Some(documents)
+    }
+
+    /// A group that built-in resources serve keeps its built-in documents.
+    fn build_custom(&self, published: &Published) -> CustomDocuments {
+        let mut legacy = HashMap::new();
+        let mut group_list = self.group_list.clone();
+        let mut aggregated = self.aggregated_group_list.clone();
+        for group in &published.groups {
+            let path = format!("/apis/{}", group.name);
+            if self.legacy.contains_key(&path) {
+                continue;
+            }
+            let mut entry = group.api_group();
+            group_list.push(entry.clone());
+            entry["kind"] = "APIGroup".into();
+            entry["apiVersion"] = "v1".into();
+            legacy.insert(path, document(&entry));
+            for version in &group.versions {
+                if let Some(list) = group.api_resource_list(&version.version) {
+                    let path = format!("/apis/{}/{}", group.name, version.version);
+                    legacy.insert(path, document(&list));
+                }
+            }
+            aggregated.push(group.aggregated());
+        }
+        legacy.insert(
+            "/apis".to_owned(),
+            document(&json!({"kind": "APIGroupList", "apiVersion": "v1", "groups": group_list})),
+        );
+        CustomDocuments {
+            hash: published.hash.clone(),
+            legacy,
+            aggregated_groups: aggregated_list(&aggregated),
+        }
+    }
+
+    /// The document `make` builds from `local`, built again only when the aggregator or
+    /// `local` has changed.
     fn merged(
         &self,
         key: &'static str,
         aggregator: &Aggregator,
+        local: &Document,
         make: impl FnOnce() -> Value,
     ) -> Arc<Document> {
-        let generation = aggregator.generation();
+        let stamp = (aggregator.generation(), local.etag().clone());
         let lock = || self.merged.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((made_at, found)) = lock().get(key)
-            && *made_at == generation
+            && *made_at == stamp
         {
             return found.clone();
         }
         let made = Arc::new(document(&make()));
-        lock().insert(key, (generation, made.clone()));
+        lock().insert(key, (stamp, made.clone()));
         made
     }
 
@@ -267,9 +350,14 @@ impl Discovery {
             .strip_suffix('/')
             .filter(|p| !p.is_empty())
             .unwrap_or(path);
+        let custom = self.custom_documents();
         let aggregated = match path {
             "/api" => Some(&self.aggregated_core),
-            "/apis" => Some(&self.aggregated_groups),
+            "/apis" => Some(
+                custom
+                    .as_ref()
+                    .map_or(&self.aggregated_groups, |c| &c.aggregated_groups),
+            ),
             _ => None,
         };
         let aggregator = aggregator.filter(|_| path == "/apis");
@@ -279,25 +367,33 @@ impl Discovery {
             let Some(aggregator) = aggregator else {
                 return Some(aggregated.respond(request, AGGREGATED));
             };
-            let merged = self.merged("aggregated", aggregator, || {
+            let merged = self.merged("aggregated", aggregator, aggregated, || {
                 let local = serde_json::from_slice(&aggregated.plain()).unwrap_or_default();
                 aggregator.discovery(&local)
             });
             return Some(merged.respond(request, AGGREGATED));
         }
-        let local = self.legacy.get(path)?;
+        let local = custom
+            .as_ref()
+            .and_then(|c| c.legacy.get(path))
+            .or_else(|| self.legacy.get(path))?;
         let Some(aggregator) = aggregator else {
             return Some(local.respond(request, JSON));
         };
-        let merged = self.merged("groups", aggregator, || {
-            let groups = aggregator.api_group_list();
-            let registered = groups.get("groups").and_then(Value::as_array);
-            // Until the server's own groups are registered, its own list is the better one.
-            if registered.is_some_and(|groups| !groups.is_empty()) {
-                groups
-            } else {
-                serde_json::from_slice(&local.plain()).unwrap_or_default()
-            }
+        let merged = self.merged("groups", aggregator, local, || {
+            let mut own: Value = serde_json::from_slice(&local.plain()).unwrap_or_default();
+            let mut list = aggregator.api_group_list();
+            let name = |group: &Value| group["name"].as_str().unwrap_or_default().to_owned();
+            let (Some(registered), Some(own)) =
+                (list["groups"].as_array_mut(), own["groups"].as_array_mut())
+            else {
+                return own;
+            };
+            // A group of this server is listed from the moment it is served, registered
+            // with the aggregator or not yet.
+            let known: Vec<String> = registered.iter().map(name).collect();
+            registered.extend(own.drain(..).filter(|group| !known.contains(&name(group))));
+            list
         });
         Some(merged.respond(request, JSON))
     }

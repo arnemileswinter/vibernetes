@@ -190,7 +190,7 @@ impl Rendering<'_> {
 
     fn list(&self, items: Vec<Bytes>, meta: &ListMeta) -> Result<Response<Body>, Status> {
         let version = self.output.meta_version;
-        let kind = format!("{}List", self.resource.gvk.kind);
+        let kind = self.resource.list_kind();
         let api_version = self.resource.gvk.api_version();
         let value = match self.output.transform {
             Transform::None if self.output.protobuf() => return self.protobuf_list(&items, meta),
@@ -452,25 +452,42 @@ impl Api {
         let kind = (api_version.as_str(), &*resource.gvk.kind);
         let delete_options = ("v1", "DeleteOptions");
         let rendering = Rendering {
-            resource,
+            resource: &resource,
             encodings: &self.encodings,
             output: negotiate::output(
                 &parts.headers,
                 resource.has_verb("get"),
-                resource.schema.is_some(),
+                resource.schema().is_some() && !resource.is_custom(),
             )?,
             include: IncludeObject::parse(query.first("includeObject").as_deref())?,
             pretty: wants_pretty(parts, query),
         };
 
         match verb {
-            "get" if addressed => rendering.object(StatusCode::OK, registry.get(&target())?),
+            "get" if addressed => {
+                let object = registry.get(&target())?;
+                let foreign = resource
+                    .strategy
+                    .foreign_subresources()
+                    .contains(&info.subresource.as_str());
+                let object = if foreign {
+                    object
+                } else {
+                    registry
+                        .served_form(&resource, vec![object])
+                        .await?
+                        .pop()
+                        .unwrap_or_default()
+                };
+                rendering.object(StatusCode::OK, object)
+            }
             "list" => {
                 let options = query.list()?;
                 match registry.list(&scope, &options) {
                     Ok(list) => {
                         let meta = list_meta(&list);
-                        rendering.list(list.items, &meta)
+                        let items = registry.served_form(&resource, list.items).await?;
+                        rendering.list(items, &meta)
                     }
                     Err(status) => {
                         // An expired continue token is answered with one that still works.

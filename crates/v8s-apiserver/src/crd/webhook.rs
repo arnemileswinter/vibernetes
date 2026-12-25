@@ -1,0 +1,486 @@
+//! Conversion webhooks: `ConversionReview` v1 over HTTPS to the URL or Service a
+//! definition names, trusting the authorities of its CA bundle.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use http::header::{ACCEPT, CONTENT_TYPE};
+use http::{Method, Request, Uri};
+use serde_json::{Value, json};
+use v8s_api::status::Status;
+
+use super::resource::Converter;
+use super::{Converters, types};
+use crate::egress::{Client, ServerTrust, ServiceResolver, lookup_host};
+use crate::registry::ConvertFuture;
+use crate::serve::{full, read_body};
+
+/// How long one call may take, connecting included.
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// Bytes of a response that are read; a response converts what one request carried.
+const MAX_RESPONSE: usize = 64 << 20;
+const JSON: &str = "application/json";
+
+/// Makes the converters of definitions, resolving Services through `resolver`.
+pub struct WebhookConverters {
+    resolver: Arc<dyn ServiceResolver>,
+}
+
+impl WebhookConverters {
+    #[must_use]
+    pub fn new(resolver: Arc<dyn ServiceResolver>) -> Self {
+        Self { resolver }
+    }
+}
+
+enum Callee {
+    Url {
+        host: String,
+        port: u16,
+    },
+    Service {
+        namespace: String,
+        name: String,
+        port: u16,
+    },
+}
+
+struct Webhook {
+    definition: String,
+    callee: Callee,
+    path: String,
+    client: Client,
+    resolver: Arc<dyn ServiceResolver>,
+}
+
+/// Answers every conversion with why the webhook cannot be called.
+struct Unusable(String);
+
+impl Converter for Unusable {
+    fn convert<'a>(&'a self, _objects: Vec<Value>, _api_version: &'a str) -> ConvertFuture<'a> {
+        Box::pin(async { Err(Status::internal_error(&self.0)) })
+    }
+}
+
+fn build(
+    definition: &str,
+    conversion: &Value,
+    resolver: &Arc<dyn ServiceResolver>,
+) -> Result<Webhook, String> {
+    let conversion: types::Conversion =
+        serde_json::from_value(conversion.clone()).map_err(|e| e.to_string())?;
+    let webhook = conversion.webhook.unwrap_or_default();
+    if !webhook.conversion_review_versions.iter().any(|v| v == "v1") {
+        return Err("the webhook accepts no ConversionReview version this server sends: v1".into());
+    }
+    let config = webhook.client_config.unwrap_or_default();
+    let bundle = STANDARD
+        .decode(config.ca_bundle.as_deref().unwrap_or_default())
+        .map_err(|e| format!("caBundle: {e}"))?;
+    if bundle.is_empty() {
+        return Err("caBundle is empty: the webhook's certificate cannot be verified".into());
+    }
+    let trust = ServerTrust::from_pem(&bundle).map_err(|e| e.to_string())?;
+    let (callee, path, server_name) = match (&config.url, &config.service) {
+        (Some(url), _) => {
+            let uri: Uri = url.parse().map_err(|e| format!("url: {e}"))?;
+            let host = uri.host().ok_or("url: no host")?.to_owned();
+            let path = uri.path_and_query().map_or("/", |p| p.as_str()).to_owned();
+            let port = uri.port_u16().unwrap_or(443);
+            (
+                Callee::Url {
+                    host: host.clone(),
+                    port,
+                },
+                path,
+                host,
+            )
+        }
+        (None, Some(service)) => {
+            let server_name = format!("{}.{}.svc", service.name, service.namespace);
+            let callee = Callee::Service {
+                namespace: service.namespace.clone(),
+                name: service.name.clone(),
+                port: u16::try_from(service.port.unwrap_or(443))
+                    .map_err(|_| "service.port is not a port".to_owned())?,
+            };
+            let path = service.path.clone().unwrap_or_else(|| "/".to_owned());
+            (callee, path, server_name)
+        }
+        (None, None) => return Err("clientConfig names neither a url nor a service".into()),
+    };
+    let client = Client::new(&trust, None, &server_name).map_err(|e| e.to_string())?;
+    Ok(Webhook {
+        definition: definition.to_owned(),
+        callee,
+        path,
+        client,
+        resolver: Arc::clone(resolver),
+    })
+}
+
+impl Converters for WebhookConverters {
+    fn converter(&self, definition: &str, conversion: &Value) -> Arc<dyn Converter> {
+        match build(definition, conversion, &self.resolver) {
+            Ok(webhook) => Arc::new(webhook),
+            Err(problem) => Arc::new(Unusable(format!(
+                "conversion webhook for {definition} failed: {problem}"
+            ))),
+        }
+    }
+}
+
+impl Webhook {
+    async fn address(&self) -> Result<SocketAddr, String> {
+        match &self.callee {
+            Callee::Url { host, port } => lookup_host(host, *port).await.map_err(|e| e.to_string()),
+            Callee::Service {
+                namespace,
+                name,
+                port,
+            } => self
+                .resolver
+                .resolve(namespace, name, *port)
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    async fn call(&self, objects: Vec<Value>, api_version: &str) -> Result<Vec<Value>, String> {
+        let uid = v8s_crypto::random::uuid().map_err(|e| e.to_string())?;
+        let count = objects.len();
+        let review = json!({
+            "kind": "ConversionReview",
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "request": {"uid": uid, "desiredAPIVersion": api_version, "objects": objects},
+        });
+        let body = serde_json::to_vec(&review).map_err(|e| e.to_string())?;
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(self.path.as_str())
+            .header(CONTENT_TYPE, JSON)
+            .header(ACCEPT, JSON)
+            .body(full(body))
+            .map_err(|e| e.to_string())?;
+        let address = self.address().await?;
+        let response = self
+            .client
+            .send(address, request)
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = response.status();
+        let body = read_body(response.into_body(), MAX_RESPONSE)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!("the server answered {status}"));
+        }
+        let review: Value = serde_json::from_slice(&body)
+            .map_err(|e| format!("the response is not a ConversionReview: {e}"))?;
+        let Some(response) = review.get("response").filter(|r| r.is_object()) else {
+            return Err("the ConversionReview has no response".to_owned());
+        };
+        let answered = response["uid"].as_str().unwrap_or_default();
+        if answered != uid {
+            return Err(format!("expected response.uid={uid:?}, got {answered:?}"));
+        }
+        if response["result"]["status"] != "Success" {
+            let message = response["result"]["message"].as_str().unwrap_or_default();
+            return Err(format!("the webhook reported a failure: {message}"));
+        }
+        let converted = match response.get("convertedObjects") {
+            Some(Value::Array(converted)) => converted.clone(),
+            _ => Vec::new(),
+        };
+        if converted.len() != count {
+            return Err(format!(
+                "expected {count} converted objects, got {}",
+                converted.len()
+            ));
+        }
+        Ok(converted)
+    }
+}
+
+impl Converter for Webhook {
+    fn convert<'a>(&'a self, objects: Vec<Value>, api_version: &'a str) -> ConvertFuture<'a> {
+        Box::pin(async move {
+            let failed = |problem: String| {
+                Status::internal_error(format!(
+                    "conversion webhook for {} failed: {problem}",
+                    self.definition
+                ))
+            };
+            match tokio::time::timeout(TIMEOUT, self.call(objects, api_version)).await {
+                Ok(result) => result.map_err(failed),
+                Err(_) => Err(failed(format!("no answer within {} s", TIMEOUT.as_secs()))),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::net::IpAddr;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use http::Response;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http2;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use rustls::server::{ClientHello, ResolvesServerCert};
+    use rustls::sign::CertifiedKey;
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use v8s_crypto::alg::KeyType;
+    use v8s_crypto::cert::{CertificateAuthority, LeafSpec, TrustBundle, Usage, Validity};
+    use v8s_crypto::key::PrivateKey;
+    use v8s_crypto::tls::{certified_key, server_config};
+
+    use super::*;
+    use crate::egress::ResolveError;
+    use crate::pki::pem_encode;
+    use crate::serve::Body;
+
+    fn validity() -> Validity {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let now = i64::try_from(now.as_secs()).unwrap();
+        Validity {
+            not_before: now - 60,
+            not_after: now + 3600,
+        }
+    }
+
+    fn authority() -> (CertificateAuthority, String) {
+        let (issuer, _) =
+            CertificateAuthority::generate(KeyType::DEFAULT, "webhook-ca", validity()).unwrap();
+        let bundle = STANDARD.encode(pem_encode("CERTIFICATE", issuer.certificate()));
+        (issuer, bundle)
+    }
+
+    #[derive(Debug)]
+    struct Serving(Arc<CertifiedKey>);
+
+    impl ResolvesServerCert for Serving {
+        fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// Answers as the path asks: `/convert` sets the wanted version on every object,
+    /// the other paths break the contract in one way each.
+    fn answer(path: &str, review: &Value) -> Value {
+        let request = &review["request"];
+        let wanted = &request["desiredAPIVersion"];
+        let mut converted: Vec<Value> = request["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned()
+            .map(|mut object| {
+                object["apiVersion"] = wanted.clone();
+                object
+            })
+            .collect();
+        let mut uid = request["uid"].clone();
+        let mut result = json!({"status": "Success"});
+        match path {
+            "/wrong-uid" => uid = "another".into(),
+            "/short" => {
+                converted.pop();
+            }
+            "/failure" => result = json!({"status": "Failure", "message": "no such version"}),
+            _ => {}
+        }
+        json!({
+            "kind": "ConversionReview",
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "response": {"uid": uid, "result": result, "convertedObjects": converted},
+        })
+    }
+
+    type Reviews = Arc<Mutex<Vec<Value>>>;
+
+    /// A webhook whose certificate `issuer` signed, for `name` and the loopback address.
+    async fn serve(issuer: &CertificateAuthority, name: &str) -> (SocketAddr, Reviews) {
+        let spec = LeafSpec {
+            common_name: "webhook",
+            organization: None,
+            usage: Usage::Server,
+            dns_names: &[name.to_owned()],
+            ip_addresses: &[IpAddr::from([127, 0, 0, 1])],
+        };
+        let key = PrivateKey::generate(KeyType::DEFAULT).unwrap();
+        let certificate = issuer.issue(&spec, key.public_key(), validity()).unwrap();
+        let key = certified_key(vec![certificate], &key).unwrap();
+        let clients = TrustBundle::new([issuer.certificate().clone()]).unwrap();
+        let mut config = server_config(&clients, Arc::new(Serving(Arc::new(key)))).unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reviews = Reviews::default();
+        let seen = reviews.clone();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let (acceptor, seen) = (acceptor.clone(), seen.clone());
+                tokio::spawn(async move {
+                    let Ok(stream) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let service = service_fn(move |request: http::Request<Incoming>| {
+                        let seen = seen.clone();
+                        async move {
+                            let path = request.uri().path().to_owned();
+                            let body = read_body(request.into_body(), MAX_RESPONSE).await.unwrap();
+                            let review: Value = serde_json::from_slice(&body).unwrap();
+                            let answer = answer(&path, &review);
+                            seen.lock().unwrap().push(review);
+                            let body: Body = full(serde_json::to_vec(&answer).unwrap());
+                            Ok::<_, Infallible>(Response::new(body))
+                        }
+                    });
+                    let _ = http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        (addr, reviews)
+    }
+
+    struct To(SocketAddr);
+
+    impl ServiceResolver for To {
+        fn resolve(&self, _: &str, _: &str, _: u16) -> Result<SocketAddr, ResolveError> {
+            Ok(self.0)
+        }
+    }
+
+    fn nowhere() -> Arc<dyn ServiceResolver> {
+        Arc::new(To(SocketAddr::from(([127, 0, 0, 1], 1))))
+    }
+
+    fn by_url(addr: SocketAddr, path: &str, bundle: &str) -> Value {
+        json!({"strategy": "Webhook", "webhook": {
+            "clientConfig": {"url": format!("https://{addr}{path}"), "caBundle": bundle},
+            "conversionReviewVersions": ["v1", "v1beta1"],
+        }})
+    }
+
+    fn objects() -> Vec<Value> {
+        vec![
+            json!({"apiVersion": "example.com/v1", "kind": "Gear", "metadata": {"name": "a"}}),
+            json!({"apiVersion": "example.com/v1", "kind": "Gear", "metadata": {"name": "b"}}),
+        ]
+    }
+
+    async fn convert(
+        conversion: &Value,
+        resolver: Arc<dyn ServiceResolver>,
+    ) -> Result<Vec<Value>, Status> {
+        WebhookConverters::new(resolver)
+            .converter("gears.example.com", conversion)
+            .convert(objects(), "example.com/v2")
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_one_review_over_verified_tls() {
+        let (issuer, bundle) = authority();
+        let (addr, reviews) = serve(&issuer, "hook.gears.svc").await;
+        let converted = convert(&by_url(addr, "/convert", &bundle), nowhere())
+            .await
+            .unwrap();
+        assert_eq!(converted.len(), 2);
+        assert!(
+            converted
+                .iter()
+                .all(|o| o["apiVersion"] == "example.com/v2")
+        );
+        assert_eq!(converted[1]["metadata"]["name"], "b");
+
+        let reviews = reviews.lock().unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0]["apiVersion"], "apiextensions.k8s.io/v1");
+        assert_eq!(reviews[0]["kind"], "ConversionReview");
+        assert_eq!(reviews[0]["request"]["desiredAPIVersion"], "example.com/v2");
+        assert_eq!(reviews[0]["request"]["objects"], Value::Array(objects()));
+        assert_eq!(reviews[0]["request"]["uid"].as_str().unwrap().len(), 36);
+    }
+
+    #[tokio::test]
+    async fn a_service_is_called_at_its_endpoint_under_its_cluster_name() {
+        let (issuer, bundle) = authority();
+        let (addr, reviews) = serve(&issuer, "hook.gears.svc").await;
+        let conversion = json!({"strategy": "Webhook", "webhook": {
+            "clientConfig": {
+                "service": {"namespace": "gears", "name": "hook", "path": "/convert"},
+                "caBundle": bundle,
+            },
+            "conversionReviewVersions": ["v1"],
+        }});
+        let converted = convert(&conversion, Arc::new(To(addr))).await.unwrap();
+        assert_eq!(converted.len(), 2);
+        assert_eq!(reviews.lock().unwrap().len(), 1);
+
+        // The certificate has to name the Service.
+        let mut other = conversion.clone();
+        other["webhook"]["clientConfig"]["service"]["name"] = "other".into();
+        let refused = convert(&other, Arc::new(To(addr))).await.unwrap_err();
+        assert_eq!(refused.code, 500);
+        assert_eq!(reviews.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_webhook_that_cannot_be_verified_is_not_called() {
+        let (issuer, _) = authority();
+        let (_, stranger) = authority();
+        let (addr, reviews) = serve(&issuer, "hook.gears.svc").await;
+        for bundle in [stranger.as_str(), "", "bm90IHBlbQ=="] {
+            let refused = convert(&by_url(addr, "/convert", bundle), nowhere())
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, 500, "{bundle}");
+            assert!(
+                refused
+                    .message
+                    .contains("conversion webhook for gears.example.com failed: "),
+                "{}",
+                refused.message
+            );
+        }
+        assert!(reviews.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn answers_that_break_the_contract_are_refused() {
+        let (issuer, bundle) = authority();
+        let (addr, _) = serve(&issuer, "hook.gears.svc").await;
+        for (path, problem) in [
+            ("/wrong-uid", "expected response.uid="),
+            ("/short", "expected 2 converted objects, got 1"),
+            (
+                "/failure",
+                "the webhook reported a failure: no such version",
+            ),
+        ] {
+            let refused = convert(&by_url(addr, path, &bundle), nowhere())
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, 500);
+            assert!(refused.message.contains(problem), "{}", refused.message);
+        }
+
+        let mut old = by_url(addr, "/convert", &bundle);
+        old["webhook"]["conversionReviewVersions"] = json!(["v1beta1"]);
+        let refused = convert(&old, nowhere()).await.unwrap_err();
+        assert!(refused.message.contains("v1"), "{}", refused.message);
+    }
+}

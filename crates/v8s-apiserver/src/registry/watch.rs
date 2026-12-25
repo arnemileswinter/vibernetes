@@ -12,7 +12,7 @@ use v8s_store::{Event, WatchError};
 
 use super::alias::Aliased;
 use super::list::{ListOptions, NOT_OLDER_THAN, Selection, validate};
-use super::{Registry, parse_resource_version};
+use super::{Registry, convert, parse_resource_version};
 
 /// How often an idle watch that asked for bookmarks gets one.
 const BOOKMARK_INTERVAL: Duration = Duration::from_secs(60);
@@ -74,7 +74,7 @@ impl Watch {
 
     async fn next_stored(&mut self) -> Option<WatchEvent> {
         if let Some(object) = self.initial.next() {
-            return Some(WatchEvent::Added(object));
+            return Some(self.served(WatchEvent::Added(object)).await);
         }
         if let Some(revision) = self.initial_end.take() {
             return Some(WatchEvent::Bookmark {
@@ -111,8 +111,26 @@ impl Watch {
                 return None;
             };
             if let Some(event) = self.translate(&event) {
-                return Some(event);
+                return Some(self.served(event).await);
             }
+        }
+    }
+
+    /// The event with its object in the served version.
+    async fn served(&self, event: WatchEvent) -> WatchEvent {
+        let strategy = self.selection.strategy();
+        if strategy.conversion().is_none() {
+            return event;
+        }
+        let (stored, wrap): (_, fn(Bytes) -> WatchEvent) = match event {
+            WatchEvent::Added(bytes) => (bytes, WatchEvent::Added),
+            WatchEvent::Modified(bytes) => (bytes, WatchEvent::Modified),
+            WatchEvent::Deleted(bytes) => (bytes, WatchEvent::Deleted),
+            other => return other,
+        };
+        match convert::finish_one(strategy, stored).await {
+            Ok(bytes) => wrap(bytes),
+            Err(status) => WatchEvent::Error(status),
         }
     }
 
@@ -162,7 +180,7 @@ impl Registry {
         }
         let info = self.resource(&scope.gvr)?;
         validate(options, true)?;
-        let selection = Selection::parse(info, options)?;
+        let selection = Selection::parse(&info, options)?;
         let namespace = scope.namespace.as_deref().filter(|_| info.namespaced);
         let version = options.resource_version.as_deref().unwrap_or_default();
         let watch_list = options.send_initial_events == Some(true)
@@ -181,7 +199,7 @@ impl Registry {
                     ));
                 }
             }
-            let list = self.select(info, namespace, &selection, &ListOptions::default())?;
+            let list = self.select(&info, namespace, &selection, &ListOptions::default())?;
             initial = list.items;
             initial_end = watch_list.then_some(list.revision);
             list.revision

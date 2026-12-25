@@ -1,6 +1,6 @@
 //! From request bytes to the dynamic value the write path works on.
 
-use v8s_api::schema::{StrictError, prune, prune_nulls, strict_errors, validate};
+use v8s_api::schema::{StrictError, prune, prune_metadata, prune_nulls, strict_errors, validate};
 use v8s_api::status::Status;
 use v8s_api::status::field::{ErrorType, Path};
 use v8s_api::value::Value;
@@ -66,28 +66,38 @@ pub(crate) fn decode(
         top.insert("metadata".to_owned(), Value::Object(Default::default()));
     }
 
-    let mut warnings = Vec::new();
+    let custom = info.is_custom();
+    let mut found = Vec::new();
     if validation != FieldValidation::Ignore {
-        let found = strict_errors(info.schema, body)
+        // What a custom resource does not declare is what pruning removes from it.
+        let schema = info.schema().filter(|_| !custom);
+        found = strict_errors(schema, body)
             .map_err(|e| Status::bad_request(format!("json parse error: {e}")))?;
-        if !found.is_empty() {
-            let texts: Vec<String> = found.iter().map(StrictError::to_string).collect();
-            if validation == FieldValidation::Strict {
-                return Err(Status::bad_request(format!(
-                    "{kind} in version {:?} cannot be handled as a {kind}: strict decoding \
-                     error: {}",
-                    info.gvk.version.as_str(),
-                    texts.join(", ")
-                )));
-            }
-            warnings = texts;
+    }
+    if let Some(schema) = info.schema() {
+        prune_nulls(&mut object, Some(schema));
+        let mut unknown = prune(&mut object, schema, custom);
+        if custom {
+            unknown.extend(prune_metadata(&mut object, schema, true));
+            unknown.sort();
+            found.extend(unknown.into_iter().map(StrictError::Unknown));
         }
     }
+    let mut warnings = Vec::new();
+    if validation != FieldValidation::Ignore && !found.is_empty() {
+        let texts: Vec<String> = found.iter().map(StrictError::to_string).collect();
+        if validation == FieldValidation::Strict {
+            return Err(Status::bad_request(format!(
+                "{kind} in version {:?} cannot be handled as a {kind}: strict decoding error: {}",
+                info.gvk.version.as_str(),
+                texts.join(", ")
+            )));
+        }
+        warnings = texts;
+    }
 
-    if let Some(schema) = info.schema {
-        prune_nulls(&mut object, Some(schema));
-        prune(&mut object, schema, false);
-        let wrong: Vec<String> = validate(&object, schema, &Path::new(""), false)
+    if let Some(schema) = info.schema() {
+        let wrong: Vec<String> = validate(&object, schema, &Path::new(""), custom)
             .iter()
             .filter(|e| e.error_type == ErrorType::TypeInvalid)
             .map(ToString::to_string)

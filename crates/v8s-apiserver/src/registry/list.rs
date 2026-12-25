@@ -13,8 +13,9 @@ use v8s_api::value::Value;
 use v8s_store::{Range, RangeError};
 
 use super::resource::ResourceInfo;
+use super::resource::StrategyRef;
 use super::strategy::Strategy;
-use super::{Registry, parse_resource_version};
+use super::{Registry, convert, parse_resource_version};
 
 pub(super) const NOT_OLDER_THAN: &str = "NotOlderThan";
 const EXACT: &str = "Exact";
@@ -58,7 +59,7 @@ pub(super) struct Selection {
     fields: FieldSelector,
     /// A field selector names a field outside the metadata.
     decodes: bool,
-    strategy: &'static dyn Strategy,
+    strategy: StrategyRef,
 }
 
 impl Selection {
@@ -79,7 +80,7 @@ impl Selection {
             if matches!(field, "metadata.name" | "metadata.namespace") {
                 continue;
             }
-            if !info.strategy.selectable_fields().contains(&field) {
+            if !info.strategy.is_selectable(field) {
                 return Err(Status::bad_request(format!(
                     "field label not supported: {field}"
                 )));
@@ -90,8 +91,12 @@ impl Selection {
             labels,
             fields,
             decodes,
-            strategy: info.strategy,
+            strategy: info.strategy.clone(),
         })
+    }
+
+    pub fn strategy(&self) -> &dyn Strategy {
+        &*self.strategy
     }
 
     pub fn is_everything(&self) -> bool {
@@ -303,8 +308,10 @@ impl Registry {
         }
         let info = self.resource(&scope.gvr)?;
         validate(options, false)?;
-        let selection = Selection::parse(info, options)?;
-        self.select(info, scope.namespace.as_deref(), &selection, options)
+        let selection = Selection::parse(&info, options)?;
+        let mut list = self.select(&info, scope.namespace.as_deref(), &selection, options)?;
+        convert::view_all(&*info.strategy, &mut list.items);
+        Ok(list)
     }
 
     pub(super) fn select(

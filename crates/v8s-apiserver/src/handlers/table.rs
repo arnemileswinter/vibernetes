@@ -6,6 +6,7 @@ use v8s_api::status::Status;
 use v8s_api::time::Time;
 
 use crate::registry::ResourceInfo;
+use crate::registry::strategy::CustomColumn;
 
 /// How much of each object a table row carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +134,9 @@ pub(super) fn table(
     meta_version: &str,
     now: Time,
 ) -> Result<Value, Status> {
+    if let Some(columns) = info.strategy.custom_columns() {
+        return custom_table(info, columns, items, meta, include, meta_version);
+    }
     let columns = info.strategy.columns();
     let definitions: Vec<Value> = columns
         .iter()
@@ -169,6 +173,54 @@ pub(super) fn table(
                 _ => own.next().unwrap_or_default(),
             })
             .collect();
+        let mut row = json!({"cells": cells});
+        match include {
+            IncludeObject::None => {}
+            IncludeObject::Metadata => row["object"] = partial(&object, meta_version),
+            IncludeObject::Object => row["object"] = object,
+        }
+        rows.push(row);
+    }
+    Ok(json!({
+        "kind": "Table",
+        "apiVersion": format!("meta.k8s.io/{meta_version}"),
+        "metadata": meta,
+        "columnDefinitions": definitions,
+        "rows": rows,
+    }))
+}
+
+/// A `Table` whose columns are data of the resource's definition.
+fn custom_table(
+    info: &ResourceInfo,
+    columns: &[CustomColumn],
+    items: &[Bytes],
+    meta: &Value,
+    include: IncludeObject,
+    meta_version: &str,
+) -> Result<Value, Status> {
+    let definitions: Vec<Value> = columns
+        .iter()
+        .map(|column| {
+            json!({
+                "name": column.name,
+                "type": column.kind,
+                "format": column.format,
+                "description": column.description,
+                "priority": column.priority,
+            })
+        })
+        .collect();
+    let mut rows = Vec::with_capacity(items.len());
+    for bytes in items {
+        let object = parse(bytes)?;
+        let mut cells = vec![
+            object
+                .pointer("/metadata/name")
+                .cloned()
+                .unwrap_or_default(),
+        ];
+        cells.extend(info.strategy.cells(&object));
         let mut row = json!({"cells": cells});
         match include {
             IncludeObject::None => {}

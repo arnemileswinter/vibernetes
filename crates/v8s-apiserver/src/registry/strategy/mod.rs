@@ -43,6 +43,7 @@ use v8s_api::time::Time;
 use v8s_api::value::Value;
 use v8s_store::Op;
 
+use super::convert::Conversion;
 use super::resource::{ResourceInfo, StorageClass};
 use super::{Registry, UserInfo, WriteOptions};
 
@@ -143,6 +144,16 @@ pub trait Alias: Send + Sync {
     fn as_alias(&self, object: Value) -> Value;
 }
 
+/// A table column that is data of the resource's definition rather than code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomColumn {
+    pub name: String,
+    pub kind: String,
+    pub format: String,
+    pub description: String,
+    pub priority: i32,
+}
+
 pub trait Strategy: Send + Sync + 'static {
     /// Set for a resource that stores nothing of its own; no other method is then asked.
     fn alias(&self) -> Option<&'static dyn Alias> {
@@ -182,6 +193,11 @@ pub trait Strategy: Send + Sync + 'static {
         &[]
     }
 
+    /// Whether a field selector may name `field`.
+    fn is_selectable(&self, field: &str) -> bool {
+        self.selectable_fields().contains(&field)
+    }
+
     /// The value of a selectable field. The default reads the dotted path from the object.
     fn field(&self, object: &Value, name: &str) -> String {
         field_at(object, name)
@@ -193,9 +209,21 @@ pub trait Strategy: Send + Sync + 'static {
         &DEFAULT_COLUMNS
     }
 
+    /// Columns that replace [`Strategy::columns`], the name first. [`Strategy::cells`]
+    /// then provides a cell for every column but the name.
+    fn custom_columns(&self) -> Option<&[CustomColumn]> {
+        None
+    }
+
     /// Cells for the columns between `Name` and `Age`, then for those after `Age`.
     fn cells(&self, _object: &Value) -> Vec<Value> {
         Vec::new()
+    }
+
+    /// How objects get from the version they are stored in to the served one and back.
+    /// `None` for a resource whose objects are stored as they are served.
+    fn conversion(&self) -> Option<&dyn Conversion> {
+        None
     }
 
     /// Sets defaults and drops what a client may not set, before validation.
@@ -324,6 +352,9 @@ pub(super) fn for_resource(group: &str, resource: &str) -> &'static dyn Strategy
         ("", "resourcequotas") => &resourcequota::ResourceQuota,
         ("", "secrets") => &secret::Secret,
         ("", "serviceaccounts") => &serviceaccount::ServiceAccount,
+        ("apiextensions.k8s.io", "customresourcedefinitions") => {
+            &crate::crd::CustomResourceDefinition
+        }
         ("apiregistration.k8s.io", "apiservices") => {
             &crate::aggregator::apiservice::ApiServiceStrategy
         }

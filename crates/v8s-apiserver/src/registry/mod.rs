@@ -5,6 +5,7 @@
 
 mod alias;
 mod bootstrap;
+mod convert;
 mod decode;
 mod delete;
 mod list;
@@ -32,9 +33,10 @@ use v8s_api::value::Value;
 use v8s_store::{Config, Op, Store, TxnError};
 
 pub use self::bootstrap::BootstrapError;
+pub use self::convert::{Conversion, ConvertFuture, Target};
 pub use self::delete::Deleted;
 pub use self::list::{List, ListOptions, inconsistent_continue};
-pub use self::resource::{Catalog, ResourceInfo, StorageClass};
+pub use self::resource::{Catalog, ResourceInfo, StorageClass, StrategyRef};
 pub use self::rules::RegistryAuthorizer;
 pub use self::watch::{Watch, WatchEvent};
 pub use self::write::{WriteOptions, Written};
@@ -136,7 +138,7 @@ impl Registry {
 
     /// # Errors
     /// 404 when the resource does not exist or is not served at that version.
-    pub fn resource(&self, gvr: &GroupVersionResource) -> Result<&ResourceInfo, Status> {
+    pub fn resource(&self, gvr: &GroupVersionResource) -> Result<Arc<ResourceInfo>, Status> {
         self.inner.catalog.get(gvr).ok_or_else(not_served)
     }
 
@@ -171,11 +173,14 @@ impl Registry {
             Some(subresource) if info.strategy.foreign_subresources().contains(&subresource) => {
                 let view = info
                     .strategy
-                    .subresource_view(subresource, &parse_stored(&value.bytes)?)
+                    .subresource_view(
+                        subresource,
+                        &parse_stored(&convert::view(&*info.strategy, value.bytes))?,
+                    )
                     .ok_or_else(not_served)?;
                 Ok(v8s_api::value::to_canonical_bytes(&view))
             }
-            _ => Ok(value.bytes),
+            _ => Ok(convert::view(&*info.strategy, value.bytes)),
         }
     }
 

@@ -100,7 +100,7 @@ impl Rendering {
         let info = self.registry.resource(&self.resource)?;
         let now = crate::registry::now();
         table::table(
-            info,
+            &info,
             std::slice::from_ref(object),
             &json!({}),
             self.include,

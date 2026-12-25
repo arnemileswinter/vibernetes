@@ -18,8 +18,8 @@ use super::objectmeta::{self, copy_meta, finalizers, is_deleting, meta_str, meta
 use super::resource::ResourceInfo;
 use super::strategy::{Context, Generation, Strategy};
 use super::{
-    FieldValidation, Registry, UserInfo, not_served, now, parse_resource_version, parse_stored,
-    store_error,
+    FieldValidation, Registry, UserInfo, convert, not_served, now, parse_resource_version,
+    parse_stored, store_error,
 };
 use crate::admission::{Operation, Options, Outcome, Request};
 
@@ -115,10 +115,10 @@ impl Ownership {
         info: &'a ResourceInfo,
         subresource: Option<&'a str>,
     ) -> FieldManager<'a> {
-        let manager = FieldManager::new(info.schema, &self.api_version, &info.gvk.kind)
+        let manager = FieldManager::new(info.schema(), &self.api_version, &info.gvk.kind)
             .with_subresource(subresource.unwrap_or_default())
             .with_reset_fields(&self.reset);
-        match info.schema {
+        match info.schema().filter(|_| !info.is_custom()) {
             Some(schema) => manager.with_zero_object(builtin_zero_object(schema)),
             None => manager,
         }
@@ -171,6 +171,14 @@ fn foreign_view(
             .subresource_view(subresource, &parse_stored(&written.object)?)
             .ok_or_else(not_served)?;
         written.object = to_canonical_bytes(&view);
+    }
+    Ok(written)
+}
+
+/// The result with its object in the served version.
+async fn served(strategy: &dyn Strategy, mut written: Written) -> Result<Written, Status> {
+    if strategy.conversion().is_some() {
+        written.object = convert::finish_one(strategy, written.object).await?;
     }
     Ok(written)
 }
@@ -268,16 +276,18 @@ impl Registry {
                 "create",
             ));
         }
-        let decoded = decode(info, body, options.field_validation)?;
-        self.create_decoded(
-            info,
-            user,
-            scope.namespace.as_deref(),
-            decoded,
-            false,
-            options,
-        )
-        .await
+        let decoded = decode(&info, body, options.field_validation)?;
+        let written = self
+            .create_decoded(
+                &info,
+                user,
+                scope.namespace.as_deref(),
+                decoded,
+                false,
+                options,
+            )
+            .await?;
+        served(&*info.strategy, written).await
     }
 
     async fn create_decoded(
@@ -293,7 +303,7 @@ impl Registry {
             mut object,
             mut warnings,
         } = decoded;
-        let strategy = info.strategy;
+        let strategy = &*info.strategy;
         let resource = info.group_resource();
         let ctx = Context {
             registry: self,
@@ -420,7 +430,8 @@ impl Registry {
                     audit_annotations,
                 });
             }
-            let encoding = encode(stored)?;
+            let converted = convert::storage(strategy, stored).await?;
+            let encoding = encode(converted.as_ref().unwrap_or(stored))?;
             let put = Op::Put {
                 key,
                 value: encoding.bytes.clone(),
@@ -472,19 +483,20 @@ impl Registry {
         }
         let info = self.resource(&target.gvr)?;
         let subresource = target.subresource.as_deref();
-        let Decoded { object, warnings } = if is_foreign(info.strategy, subresource) {
+        let Decoded { object, warnings } = if is_foreign(&*info.strategy, subresource) {
             Decoded {
                 object: parse_foreign(body)?,
                 warnings: Vec::new(),
             }
         } else {
-            decode(info, body, options.field_validation)?
+            decode(&info, body, options.field_validation)?
         };
         let mut written = self
-            .write(info, user, target, Source::Replace(object), options)
+            .write(&info, user, target, Source::Replace(object), options)
             .await?;
         written.warnings.extend(warnings);
-        foreign_view(info.strategy, subresource, written)
+        let written = served(&*info.strategy, written).await?;
+        foreign_view(&*info.strategy, subresource, written)
     }
 
     /// Creates a subresource of an existing object (`binding`, `eviction`) and returns
@@ -502,7 +514,7 @@ impl Registry {
         let info = self.resource(&target.gvr)?;
         let ctx = Context {
             registry: self,
-            info,
+            info: &info,
             user,
             subresource: target.subresource.as_deref(),
             now: now(),
@@ -558,9 +570,10 @@ impl Registry {
     ) -> Result<Written, Status> {
         let info = self.resource(&target.gvr)?;
         let written = self
-            .write(info, user, target, Source::Transform(transform), options)
+            .write(&info, user, target, Source::Transform(transform), options)
             .await?;
-        foreign_view(info.strategy, target.subresource.as_deref(), written)
+        let written = served(&*info.strategy, written).await?;
+        foreign_view(&*info.strategy, target.subresource.as_deref(), written)
     }
 
     async fn write(
@@ -571,7 +584,7 @@ impl Registry {
         source: Source<'_>,
         options: &WriteOptions,
     ) -> Result<Written, Status> {
-        let strategy = info.strategy;
+        let strategy = &*info.strategy;
         let resource = info.group_resource();
         let name = target.name.as_str();
         let namespace = target.namespace.as_deref();
@@ -621,7 +634,7 @@ impl Registry {
                     _ => Err(Status::not_found(&resource, name)),
                 };
             };
-            let old = parse_stored(&current.bytes)?;
+            let old = convert::served(strategy, &current.bytes).await?;
             let mut warnings = Vec::new();
             let mut managed = false;
             let (mut object, conditional) = match &source {
@@ -785,7 +798,8 @@ impl Registry {
                     audit_annotations,
                 });
             }
-            let encoding = encode(&object)?;
+            let converted = convert::storage(strategy, &object).await?;
+            let encoding = encode(converted.as_ref().unwrap_or(&object))?;
             if options.dry_run {
                 return Ok(Written {
                     object: encoding.with_revision(current.mod_revision),

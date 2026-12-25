@@ -51,6 +51,23 @@ impl Document {
         }
     }
 
+    /// Keeps only the compressed form; for documents that are large and rarely wanted
+    /// uncompressed.
+    #[must_use]
+    pub fn compressed(json: &[u8]) -> Self {
+        Self {
+            gzip: gzip(json).into(),
+            etag: etag_of(json),
+            plain: None,
+        }
+    }
+
+    /// The bytes this document holds on to.
+    #[must_use]
+    pub fn size(&self) -> usize {
+        self.gzip.len() + self.plain.as_ref().map_or(0, Bytes::len)
+    }
+
     /// Wraps content that was compressed at build time. `hash` identifies the content.
     #[must_use]
     pub fn from_gzip(member: &'static [u8], hash: &'static str) -> Self {
@@ -60,6 +77,12 @@ impl Document {
                 .unwrap_or(HeaderValue::from_static("\"0\"")),
             plain: None,
         }
+    }
+
+    /// Identifies the content.
+    #[must_use]
+    pub fn etag(&self) -> &HeaderValue {
+        &self.etag
     }
 
     #[must_use]

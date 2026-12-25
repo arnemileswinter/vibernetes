@@ -28,9 +28,11 @@ impl Registry {
         options: &WriteOptions,
     ) -> Result<Written, Status> {
         let info = self.resource(&target.gvr)?;
-        let patch = patcher(content_type, info.schema.is_some())?;
+        // Custom resources have no patch strategy: upstream refuses the type for them.
+        let schema = info.schema().filter(|_| !info.is_custom());
+        let patch = patcher(content_type, schema.is_some())?;
         let subresource = target.subresource.as_deref();
-        let ownership = Ownership::new(info, subresource);
+        let ownership = Ownership::new(&info, subresource);
         let resource = info.group_resource();
         let (field_manager, now) = (options.field_manager.as_deref(), now());
         let alias = self.aliased(&target.gvr);
@@ -43,13 +45,13 @@ impl Registry {
             let patch_options = PatchOptions {
                 resource: &resource,
                 name: &target.name,
-                fields: &ownership.manager(info, subresource),
+                fields: &ownership.manager(&info, subresource),
                 field_manager: field_manager.unwrap_or_default(),
                 force,
                 now,
                 max_copy_bytes: MAX_COPY_BYTES,
             };
-            let outcome = patch(current, body, info.schema, &patch_options)?;
+            let outcome = patch(current, body, schema, &patch_options)?;
             Ok(Transformed {
                 object: match alias {
                     Some(alias) => alias.as_stored(outcome.object),

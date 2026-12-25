@@ -2,10 +2,14 @@
 //! build script; nothing is decoded or compressed at run time.
 
 use http::header::{ACCEPT, CACHE_CONTROL, EXPIRES};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
 use http::{HeaderMap, HeaderValue, Response};
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 use v8s_api::status::Status;
 
+use crate::crd::{CustomResources, Flavor, Published, document_v3};
 use crate::document::Document;
 use crate::query;
 use crate::serve::Body;
@@ -14,8 +18,57 @@ include!(concat!(env!("OUT_DIR"), "/openapi.rs"));
 
 const JSON: &str = "application/json";
 
+/// The compressed documents of custom resources may take this much memory; beyond it
+/// they are built again when asked for.
+const CUSTOM_CACHE_BYTES: usize = 32 << 20;
+/// A built-in document that names every schema custom resources refer to.
+const SHARED_SCHEMAS_FROM: &str = "apis/apps/v1";
+
 pub struct OpenApi {
     root: Document,
+    custom: Option<Arc<CustomResources>>,
+    cache: Mutex<CustomCache>,
+    shared: OnceLock<Map<String, Value>>,
+}
+
+/// Documents that depend on the served custom resources, each with the hash of what it
+/// was made from.
+#[derive(Default)]
+struct CustomCache {
+    root: Option<(String, Arc<Document>)>,
+    v2: Option<(String, Arc<Document>)>,
+    v3: HashMap<String, (String, Arc<Document>)>,
+}
+
+impl CustomCache {
+    fn size(&self) -> usize {
+        let single = |entry: &Option<(String, Arc<Document>)>| {
+            entry.as_ref().map_or(0, |(_, document)| document.size())
+        };
+        single(&self.root)
+            + single(&self.v2)
+            + self.v3.values().map(|(_, d)| d.size()).sum::<usize>()
+    }
+
+    /// Drops group version documents until the cache fits; `keep` goes last.
+    fn fit(&mut self, keep: &str) {
+        while self.size() > CUSTOM_CACHE_BYTES {
+            let Some(evicted) = self.v3.keys().find(|key| *key != keep).cloned() else {
+                break;
+            };
+            self.v3.remove(&evicted);
+        }
+    }
+}
+
+fn to_document(value: &Value) -> Arc<Document> {
+    Arc::new(Document::compressed(
+        &serde_json::to_vec(value).unwrap_or_default(),
+    ))
+}
+
+fn built_in(path: &str) -> Option<&'static (&'static str, &'static str, &'static [u8])> {
+    V3.iter().find(|(name, _, _)| *name == path)
 }
 
 /// Whether the request accepts JSON: no preference, a wildcard, or JSON named.
@@ -50,7 +103,144 @@ impl OpenApi {
         let root = serde_json::to_vec(&json!({"paths": paths})).unwrap_or_default();
         Self {
             root: Document::new(root),
+            custom: None,
+            cache: Mutex::default(),
+            shared: OnceLock::new(),
         }
+    }
+
+    /// Publishes what `custom` serves next to the built-in resources.
+    #[must_use]
+    pub fn with_custom(mut self, custom: Arc<CustomResources>) -> Self {
+        self.custom = Some(custom);
+        self
+    }
+
+    /// The schemas of the kinds every resource shares: metadata, options, `Status`,
+    /// `Scale`.
+    fn shared(&self) -> &Map<String, Value> {
+        self.shared.get_or_init(|| {
+            let document = built_in(SHARED_SCHEMAS_FROM)
+                .map(|(_, hash, member)| Document::from_gzip(member, hash).plain())
+                .and_then(|json| serde_json::from_slice::<Value>(&json).ok());
+            let schemas = document
+                .and_then(|mut d| d.pointer_mut("/components/schemas").map(Value::take))
+                .and_then(|schemas| match schemas {
+                    Value::Object(schemas) => Some(schemas),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            schemas
+                .into_iter()
+                .filter(|(name, _)| {
+                    name.starts_with("io.k8s.apimachinery.") || name.contains(".autoscaling.v1.")
+                })
+                .collect()
+        })
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, CustomCache> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The index of the group versions, with those of custom resources.
+    fn custom_root(&self, published: &Published) -> Arc<Document> {
+        if let Some((hash, document)) = &self.cache().root
+            && *hash == published.hash
+        {
+            return Arc::clone(document);
+        }
+        let mut paths: Map<_, _> = V3
+            .iter()
+            .map(|(path, hash, _)| {
+                let url = format!("/openapi/v3/{path}?hash={hash}");
+                ((*path).to_owned(), json!({"serverRelativeURL": url}))
+            })
+            .collect();
+        for group in &published.groups {
+            for version in &group.versions {
+                let path = format!("apis/{}/{}", group.name, version.version);
+                if built_in(&path).is_none() {
+                    let url = format!("/openapi/v3/{path}?hash={}", version.hash);
+                    paths.insert(path, json!({"serverRelativeURL": url}));
+                }
+            }
+        }
+        let document = Arc::new(Document::new(
+            serde_json::to_vec(&json!({"paths": paths})).unwrap_or_default(),
+        ));
+        let mut cache = self.cache();
+        cache.v3.retain(|name, _| {
+            published.groups.iter().any(|group| {
+                let served = |v: &crate::crd::PublishedVersion| {
+                    name.strip_prefix("apis/").and_then(|n| n.split_once('/'))
+                        == Some((group.name.as_str(), v.version.as_str()))
+                };
+                group.versions.iter().any(served)
+            })
+        });
+        cache.root = Some((published.hash.clone(), Arc::clone(&document)));
+        drop(cache);
+        document
+    }
+
+    /// The document of a group version that only custom resources serve.
+    fn custom_v3(
+        &self,
+        published: &Published,
+        name: &str,
+    ) -> Option<Result<Arc<Document>, Status>> {
+        let custom = self.custom.as_ref()?;
+        let (group, version) = name.strip_prefix("apis/")?.split_once('/')?;
+        let served = published
+            .group(group)?
+            .versions
+            .iter()
+            .find(|v| v.version == version)?;
+        if let Some((hash, document)) = self.cache().v3.get(name)
+            && *hash == served.hash
+        {
+            return Some(Ok(Arc::clone(document)));
+        }
+        let parts = match custom.openapi(Some((group, version)), Flavor::V3) {
+            Ok(parts) => parts,
+            Err(status) => return Some(Err(status)),
+        };
+        let document = to_document(&document_v3(parts, self.shared()));
+        let mut cache = self.cache();
+        cache.v3.insert(
+            name.to_owned(),
+            (served.hash.clone(), Arc::clone(&document)),
+        );
+        cache.fit(name);
+        Some(Ok(document))
+    }
+
+    /// The v2 document with the paths and definitions of custom resources.
+    fn custom_v2(&self, published: &Published) -> Result<Arc<Document>, Status> {
+        if let Some((hash, document)) = &self.cache().v2
+            && *hash == published.hash
+        {
+            return Ok(Arc::clone(document));
+        }
+        let Some(custom) = &self.custom else {
+            return Err(Status::internal_error("no custom resources"));
+        };
+        let parts = custom.openapi(None, Flavor::V2)?;
+        let mut document: Value = serde_json::from_slice(&Document::from_gzip(V2.1, V2.0).plain())
+            .map_err(Status::internal_error)?;
+        for (key, added) in [("paths", parts.paths), ("definitions", parts.schemas)] {
+            if let Some(Value::Object(existing)) = document.get_mut(key) {
+                for (name, value) in added {
+                    existing.entry(name).or_insert(value);
+                }
+            }
+        }
+        let document = to_document(&document);
+        let mut cache = self.cache();
+        cache.v2 = Some((published.hash.clone(), Arc::clone(&document)));
+        cache.fit("");
+        Ok(document)
     }
 
     /// The answer to a GET below `/openapi/`, or `None` if `path` names no document.
@@ -63,13 +253,33 @@ impl OpenApi {
         query: Option<&str>,
         request: &HeaderMap,
     ) -> Option<Result<Response<Body>, Status>> {
+        let published = self
+            .custom
+            .as_ref()
+            .map(|custom| custom.published())
+            .filter(|published| !published.groups.is_empty());
         let document = match path.trim_end_matches('/') {
-            "/openapi/v2" => Document::from_gzip(V2.1, V2.0),
-            "/openapi/v3" => return Some(Ok(self.root.respond(request, JSON))),
+            "/openapi/v2" => match &published {
+                Some(published) => match self.custom_v2(published) {
+                    Ok(document) => document,
+                    Err(status) => return Some(Err(status)),
+                },
+                None => Arc::new(Document::from_gzip(V2.1, V2.0)),
+            },
+            "/openapi/v3" => {
+                let root = published.as_ref().map(|p| self.custom_root(p));
+                let root = root.as_deref().unwrap_or(&self.root);
+                return Some(Ok(root.respond(request, JSON)));
+            }
             other => {
                 let name = other.strip_prefix("/openapi/v3/")?;
-                let (_, hash, member) = V3.iter().find(|(path, _, _)| *path == name)?;
-                Document::from_gzip(member, hash)
+                match built_in(name) {
+                    Some((_, hash, member)) => Arc::new(Document::from_gzip(member, hash)),
+                    None => match self.custom_v3(published.as_deref()?, name)? {
+                        Ok(document) => document,
+                        Err(status) => return Some(Err(status)),
+                    },
+                }
             }
         };
         if !accepts_json(request) {

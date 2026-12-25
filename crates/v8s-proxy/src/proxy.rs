@@ -1,7 +1,6 @@
 //! The proxy's loop: follow the API, keep the kernel's tables in step.
 
-use std::collections::BTreeMap;
-use std::io;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -238,6 +237,8 @@ struct Proxy {
     status: Arc<Status>,
     client: Arc<dyn Client>,
     node_name: String,
+    /// Refused addresses that already have their Event.
+    reported: BTreeSet<plan::Rejected>,
 }
 
 impl Proxy {
@@ -251,11 +252,9 @@ impl Proxy {
             (Source::Slices, ListWatchEvent::Replace(objects)) => state.replace_slices(objects),
             (Source::Slices, ListWatchEvent::Apply(object)) => state.apply_slice(object),
             (Source::Slices, ListWatchEvent::Delete(object)) => state.delete_slice(object),
-            (Source::Node, ListWatchEvent::Replace(objects)) => state.replace_node(objects),
-            (Source::Node, ListWatchEvent::Apply(object)) => {
-                state.replace_node(std::slice::from_ref(object))
-            }
-            (Source::Node, ListWatchEvent::Delete(_)) => state.replace_node(&[]),
+            (Source::Node, ListWatchEvent::Replace(objects)) => state.replace_nodes(objects),
+            (Source::Node, ListWatchEvent::Apply(object)) => state.apply_node(object),
+            (Source::Node, ListWatchEvent::Delete(object)) => state.delete_node(object),
             (Source::ServiceCidrs, ListWatchEvent::Replace(objects)) => {
                 state.replace_service_cidrs(objects)
             }
@@ -363,6 +362,7 @@ impl Proxy {
         let mut any_full = false;
         let mut health_checks = BTreeMap::new();
         let (mut internal, mut external) = (0, 0);
+        let mut rejected = BTreeSet::new();
         for family in &mut self.families {
             let plan = plan::plan(&family.dataplane, &self.state);
             match Self::sync_family(&mut *self.nft, &self.status, family, &plan).await {
@@ -381,6 +381,7 @@ impl Proxy {
                 endpoints = plan.endpoints,
                 "synced"
             );
+            rejected.extend(plan.rejected.iter().cloned());
             internal += plan.no_local_endpoints_internal;
             external += plan.no_local_endpoints_external;
             for (service, check) in plan.health_checks {
@@ -422,20 +423,33 @@ impl Proxy {
         if ok {
             for (service, port, error) in self.health_checks.sync(&health_checks).await {
                 let node = &self.node_name;
-                Self::report_health_check(&*self.client, node, &service, port, &error).await;
+                let note =
+                    format!("node {node} failed to start the health check on port {port}: {error}");
+                let reason = "FailedToStartServiceHealthcheck";
+                Self::report(&*self.client, node, &service, reason, "Listen", note).await;
             }
+            for refusal in rejected.difference(&self.reported) {
+                let note = format!(
+                    "address {} is not served: it {}",
+                    refusal.address, refusal.reason
+                );
+                let node = &self.node_name;
+                let service = &refusal.service;
+                Self::report(&*self.client, node, service, "AddressRefused", "Sync", note).await;
+            }
+            self.reported = rejected;
         }
         ok
     }
 
-    /// Tells the service's owner, as upstream does, that load balancers get no answer
-    /// from this node.
-    async fn report_health_check(
+    /// Tells the service's owner what this node does not do for it.
+    async fn report(
         client: &dyn Client,
         node: &str,
         service: &ServiceName,
-        port: u16,
-        error: &io::Error,
+        reason: &str,
+        action: &str,
+        note: String,
     ) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -458,9 +472,9 @@ impl Proxy {
                 "name": &*service.name,
             },
             "type": "Warning",
-            "reason": "FailedToStartServiceHealthcheck",
-            "action": "Listen",
-            "note": format!("node {node} failed to start the health check on port {port}: {error}"),
+            "reason": reason,
+            "action": action,
+            "note": note,
             "eventTime": time.to_string(),
             "reportingController": "vibernetes-proxy",
             "reportingInstance": node,
@@ -469,7 +483,7 @@ impl Proxy {
         let body = Bytes::from(event.to_string());
         let created = client.create(&scope, body, &WriteOptions::default()).await;
         if let Err(status) = created {
-            tracing::warn!(?status, "cannot record the health check event");
+            tracing::warn!(?status, reason, "cannot record the event");
         }
     }
 
@@ -541,6 +555,7 @@ pub(crate) async fn run_with(
         status,
         client: Arc::clone(&client),
         node_name: config.node_name.clone(),
+        reported: BTreeSet::new(),
     };
 
     let (sender, mut events) = mpsc::channel(EVENT_BUFFER);
@@ -549,14 +564,10 @@ pub(crate) async fn run_with(
         label_selector: Some(PROXIED.to_owned()),
         ..ListWatchOptions::default()
     };
-    let this_node = ListWatchOptions {
-        field_selector: Some(format!("metadata.name={}", config.node_name)),
-        ..ListWatchOptions::default()
-    };
     let sources = [
         (SERVICES, proxied.clone(), Source::Services),
         (SLICES, proxied, Source::Slices),
-        (NODES, this_node, Source::Node),
+        (NODES, ListWatchOptions::default(), Source::Node),
         (
             SERVICE_CIDRS,
             ListWatchOptions::default(),

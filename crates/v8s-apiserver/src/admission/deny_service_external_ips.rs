@@ -37,6 +37,9 @@ impl Plugin for DenyServiceExternalIPs {
         if external_ips(service).iter().all(|ip| kept.contains(ip)) {
             return Ok(());
         }
-        Err(request.forbidden(service, "Use of external IPs is denied by admission control"))
+        Err(request.forbidden(
+            service,
+            "Use of external IPs is denied by admission control",
+        ))
     }
 }

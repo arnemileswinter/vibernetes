@@ -55,6 +55,8 @@ pub struct Service {
     pub internal_policy_local: bool,
     /// Zero unless the service needs a health check responder.
     pub health_check_node_port: u16,
+    /// Seconds since the epoch; the older of two services keeps a contested address.
+    pub created: i64,
 }
 
 impl Service {
@@ -99,6 +101,8 @@ pub struct Slice {
 pub struct Node {
     pub pod_cidrs: Box<[Cidr]>,
     pub zone: Box<str>,
+    /// `InternalIP` and `ExternalIP` of the node's status.
+    pub addresses: Box<[IpAddr]>,
 }
 
 #[derive(Debug, Default)]
@@ -107,6 +111,8 @@ pub struct State {
     /// Keyed by the slice's own namespace and name.
     pub slices: BTreeMap<ServiceName, Slice>,
     pub node: Node,
+    /// Every node of the cluster by name, this one included.
+    pub nodes: BTreeMap<Box<str>, Node>,
     pub service_cidrs: BTreeMap<Box<str>, Box<[Cidr]>>,
     node_name: Box<str>,
     families: Box<[Family]>,
@@ -247,6 +253,24 @@ struct RawHint<'a> {
 struct RawNode<'a> {
     #[serde(borrow)]
     spec: Option<RawNodeSpec<'a>>,
+    #[serde(borrow)]
+    status: Option<RawNodeStatus<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawNodeStatus<'a> {
+    #[serde(borrow)]
+    addresses: Option<Vec<RawNodeAddress<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawNodeAddress<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    address: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -320,8 +344,8 @@ fn cluster_ips(spec: &RawServiceSpec<'_>) -> Box<[IpAddr]> {
 }
 
 /// `None` for services without a dataplane: headless, ExternalName, or undecodable.
-fn service(bytes: &[u8]) -> Option<Service> {
-    let raw: RawService<'_> = serde_json::from_slice(bytes).ok()?;
+fn service(object: &Object) -> Option<Service> {
+    let raw: RawService<'_> = serde_json::from_slice(&object.bytes).ok()?;
     let spec = raw.spec?;
     let service_type = spec.service_type.as_deref().unwrap_or("ClusterIP");
     let cluster_ip = spec.cluster_ip.as_deref().unwrap_or_default();
@@ -379,6 +403,10 @@ fn service(bytes: &[u8]) -> Option<Service> {
         } else {
             0
         },
+        created: object
+            .meta
+            .creation_timestamp
+            .map_or(i64::MAX, v8s_api::time::Time::unix),
     })
 }
 
@@ -489,8 +517,17 @@ fn node(object: &Object) -> Node {
     if pod_cidrs.is_empty() {
         pod_cidrs = cidrs(spec.pod_cidr.map(|cidr| vec![cidr]));
     }
+    let addresses = raw
+        .status
+        .and_then(|status| status.addresses)
+        .unwrap_or_default()
+        .iter()
+        .filter(|address| matches!(address.kind.as_deref(), Some("InternalIP" | "ExternalIP")))
+        .filter_map(|address| address.address.as_deref()?.parse().ok())
+        .collect();
     Node {
         pod_cidrs,
+        addresses,
         zone: object
             .meta
             .labels
@@ -526,17 +563,13 @@ impl State {
     pub fn replace_services(&mut self, objects: &[Object]) -> bool {
         let items = objects
             .iter()
-            .filter_map(|object| Some((object_name(object), service(&object.bytes)?)))
+            .filter_map(|object| Some((object_name(object), service(object)?)))
             .collect();
         replace(&mut self.services, items)
     }
 
     pub fn apply_service(&mut self, object: &Object) -> bool {
-        upsert(
-            &mut self.services,
-            object_name(object),
-            service(&object.bytes),
-        )
+        upsert(&mut self.services, object_name(object), service(object))
     }
 
     pub fn delete_service(&mut self, object: &Object) -> bool {
@@ -561,11 +594,34 @@ impl State {
     }
 
     /// The watch selects this node alone, so the first object, if any, is it.
-    pub fn replace_node(&mut self, objects: &[Object]) -> bool {
-        let node = objects.first().map(node).unwrap_or_default();
-        let changed = self.node != node;
-        self.node = node;
+    pub fn replace_nodes(&mut self, objects: &[Object]) -> bool {
+        let items = objects
+            .iter()
+            .map(|object| (object.meta.name.clone(), node(object)))
+            .collect();
+        let changed = replace(&mut self.nodes, items);
+        self.own_node();
         changed
+    }
+
+    pub fn apply_node(&mut self, object: &Object) -> bool {
+        let changed = upsert(
+            &mut self.nodes,
+            object.meta.name.clone(),
+            Some(node(object)),
+        );
+        self.own_node();
+        changed
+    }
+
+    pub fn delete_node(&mut self, object: &Object) -> bool {
+        let changed = self.nodes.remove(&object.meta.name).is_some();
+        self.own_node();
+        changed
+    }
+
+    fn own_node(&mut self) {
+        self.node = self.nodes.get(&self.node_name).cloned().unwrap_or_default();
     }
 
     pub fn replace_service_cidrs(&mut self, objects: &[Object]) -> bool {

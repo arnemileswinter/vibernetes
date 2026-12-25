@@ -179,7 +179,7 @@ fn every_path_ends_at_the_table_of_a_fresh_load() {
         if i == 6 {
             fixture
                 .state
-                .replace_node(&[node(&["10.244.0.0/16"], None)]);
+                .replace_nodes(&[node(&["10.244.0.0/16"], None)]);
             fixture.state.replace_service_cidrs(&[]);
         }
         let script = incremental.sync(&fixture);

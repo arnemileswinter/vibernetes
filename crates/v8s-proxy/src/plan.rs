@@ -42,6 +42,94 @@ pub struct Plan {
     pub no_local_endpoints_external: u64,
     pub service_ports: usize,
     pub endpoints: usize,
+    /// External and load balancer addresses the table does not answer for.
+    pub rejected: BTreeSet<Rejected>,
+}
+
+/// An address a service asks for and does not get.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Rejected {
+    pub service: ServiceName,
+    pub address: IpAddr,
+    pub reason: &'static str,
+}
+
+/// Why no service may take `ip` as external or load balancer address: it belongs to the
+/// cluster itself.
+fn reserved(state: &State, ip: IpAddr) -> Option<&'static str> {
+    let within = |nets: &[Cidr]| nets.iter().any(|net| net.contains(ip));
+    if state.service_cidrs.values().any(|nets| within(nets)) {
+        Some("is inside a Service CIDR")
+    } else if state
+        .services
+        .values()
+        .any(|service| service.cluster_ips.contains(&ip))
+    {
+        Some("is the cluster IP of a Service")
+    } else if within(&state.node.pod_cidrs)
+        || state.nodes.values().any(|node| within(&node.pod_cidrs))
+    {
+        Some("is inside a pod CIDR")
+    } else if state
+        .nodes
+        .values()
+        .any(|node| node.addresses.contains(&ip))
+    {
+        Some("is an address of a node")
+    } else if state.slices.iter().any(|(name, slice)| {
+        &*name.namespace == "default"
+            && &*slice.service == "kubernetes"
+            && slice.endpoints.iter().any(|endpoint| endpoint.ip == ip)
+    }) {
+        Some("is an address of the API server")
+    } else {
+        None
+    }
+}
+
+type Frontend = (IpAddr, Protocol, u16);
+
+/// Which service answers for each external or load balancer address and port. Of two
+/// services that ask for the same one, the older wins, then the one that sorts first.
+fn owners<'a>(
+    family: Family,
+    state: &'a State,
+) -> (BTreeMap<Frontend, &'a ServiceName>, BTreeSet<Rejected>) {
+    let mut order: Vec<(&ServiceName, &Service)> = state.services.iter().collect();
+    order.sort_by_key(|(name, service)| (service.created, *name));
+    let mut owners: BTreeMap<Frontend, &ServiceName> = BTreeMap::new();
+    let mut rejected = BTreeSet::new();
+    for (name, service) in order {
+        let addresses = service
+            .external_ips
+            .iter()
+            .chain(service.load_balancer_ips.iter())
+            .copied()
+            .filter(|ip| Family::of(ip) == family);
+        for address in addresses {
+            if let Some(reason) = reserved(state, address) {
+                rejected.insert(Rejected {
+                    service: name.clone(),
+                    address,
+                    reason,
+                });
+                continue;
+            }
+            for port in &service.ports {
+                let owner = *owners
+                    .entry((address, port.protocol, port.port))
+                    .or_insert(name);
+                if owner != name {
+                    rejected.insert(Rejected {
+                        service: name.clone(),
+                        address,
+                        reason: "is taken for the same port by an older Service",
+                    });
+                }
+            }
+        }
+    }
+    (owners, rejected)
 }
 
 // The literals are valid names: every plan uses all of them, so a bad one fails every test.
@@ -340,6 +428,7 @@ fn skeleton(dataplane: &Dataplane, state: &State, local: Option<Cidr>) -> Rulese
 
 struct Builder<'a> {
     dataplane: &'a Dataplane,
+    owners: BTreeMap<Frontend, &'a ServiceName>,
     local: Option<Cidr>,
     zone: &'a str,
     plan: Plan,
@@ -407,6 +496,7 @@ impl Builder<'_> {
     #[expect(clippy::too_many_lines, reason = "one service port, top to bottom")]
     fn service_port(
         &mut self,
+        name: &ServiceName,
         names: &PortNames,
         service: &Service,
         port: &ServicePort,
@@ -415,10 +505,12 @@ impl Builder<'_> {
     ) {
         let family = self.dataplane.family;
         let protocol = port.protocol;
+        let owners = &self.owners;
         let of_family = |ips: &[IpAddr]| -> Vec<IpAddr> {
             ips.iter()
                 .copied()
                 .filter(|ip| Family::of(ip) == family)
+                .filter(|ip| owners.get(&(*ip, protocol, port.port)) == Some(&name))
                 .collect()
         };
         let external_ips = of_family(&service.external_ips);
@@ -680,8 +772,10 @@ pub fn plan(dataplane: &Dataplane, state: &State) -> Plan {
         .iter()
         .copied()
         .find(|net| net.family() == family);
+    let (owners, rejected) = owners(family, state);
     let mut builder = Builder {
         dataplane,
+        owners,
         local,
         zone: &state.node.zone,
         plan: Plan {
@@ -692,6 +786,7 @@ pub fn plan(dataplane: &Dataplane, state: &State) -> Plan {
             no_local_endpoints_external: 0,
             service_ports: 0,
             endpoints: 0,
+            rejected,
         },
     };
 
@@ -738,7 +833,7 @@ pub fn plan(dataplane: &Dataplane, state: &State) -> Plan {
             let endpoints = endpoints::of_port(service_slices, &port.name, port.protocol);
             builder.plan.service_ports += 1;
             builder.plan.endpoints += endpoints.len();
-            builder.service_port(&names, service, port, cluster_ip, &endpoints);
+            builder.service_port(name, &names, service, port, cluster_ip, &endpoints);
         }
     }
     builder.plan

@@ -1023,7 +1023,7 @@ fn masquerading_by_source_destination_and_policy() {
 #[test]
 fn without_a_pod_cidr_nothing_is_known_to_be_local() {
     let mut fixture = Fixture::new();
-    fixture.state.replace_node(&[node(&[], None)]);
+    fixture.state.replace_nodes(&[node(&[], None)]);
     let all1 = "10.180.0.1:80, 10.180.1.1:80";
     let all2 = "10.180.0.2:80, 10.180.1.2:80";
     let local2 = "10.180.0.2:80";
@@ -1131,7 +1131,7 @@ fn hinted(ip: &str, node: &str, zones: &[&str], nodes: &[&str]) -> serde_json::V
 
 fn topology(zone: Option<&str>, endpoints: serde_json::Value) -> Fixture {
     let mut fixture = Fixture::new();
-    fixture.state.replace_node(&[node(&["10.0.0.0/8"], zone)]);
+    fixture.state.replace_nodes(&[node(&["10.0.0.0/8"], zone)]);
     fixture.with(
         &[service(
             "ns1",

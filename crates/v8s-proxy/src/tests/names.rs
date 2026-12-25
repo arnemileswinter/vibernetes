@@ -182,7 +182,7 @@ fn hostile_strings_in_any_field_cannot_reach_the_script() {
         let mut fixture = Fixture::new();
         fixture
             .state
-            .replace_node(&[node(&[hostile], Some(hostile))]);
+            .replace_nodes(&[node(&[hostile], Some(hostile))]);
         fixture
             .state
             .replace_service_cidrs(&[service_cidr("kubernetes", &[hostile])]);

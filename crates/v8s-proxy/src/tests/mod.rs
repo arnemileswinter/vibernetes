@@ -3,6 +3,7 @@
 
 mod flows;
 mod golden;
+mod hijack;
 mod names;
 mod run;
 mod sync;
@@ -135,7 +136,7 @@ impl Fixture {
 
     pub fn family(family: Family) -> Self {
         let mut state = State::new(NODE, &[Family::V4, Family::V6]);
-        state.replace_node(&[node(&["10.0.0.0/8", "fd00:10::/64"], None)]);
+        state.replace_nodes(&[node(&["10.0.0.0/8", "fd00:10::/64"], None)]);
         state.replace_service_cidrs(&[service_cidr(
             "kubernetes",
             &["172.30.0.0/16", "fd00:172:30::/112"],

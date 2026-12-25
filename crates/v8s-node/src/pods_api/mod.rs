@@ -5,6 +5,7 @@
 
 mod feed;
 
+use std::fmt::Display;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12,8 +13,8 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use futures_core::Stream;
-use k8s_openapi::api::core::v1::{Pod, PodStatus};
-use serde_json::Value;
+use k8s_openapi::api::core::v1::Pod;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tonic::{Code, Request, Response, Status};
 use v8s_api::proto::encode_message;
@@ -105,47 +106,53 @@ fn code_of<T>(answer: &Result<T, Status>) -> Code {
     answer.as_ref().map_or_else(Status::code, |_| Code::Ok)
 }
 
-/// The status of a pod the agent has generated none for yet: the API's, but not that the
-/// pod is ready, which nobody has checked since the agent started.
-fn unverified(status: Option<&PodStatus>) -> PodStatus {
-    let mut status = status.cloned().unwrap_or_default();
-    if status.phase.as_deref().unwrap_or_default().is_empty() {
-        status.phase = Some("Pending".to_owned());
+/// Of a pod the agent has generated no status for yet the API's is shown, but not that
+/// the pod is ready, which nobody has checked since the agent started.
+fn unverified(pod: &mut Value) {
+    let status = &mut pod["status"];
+    if !status.is_object() {
+        *status = json!({});
+    }
+    if status["phase"].as_str().unwrap_or_default().is_empty() {
+        status["phase"] = json!("Pending");
     }
     let ready = status
-        .conditions
-        .iter_mut()
+        .get_mut("conditions")
+        .and_then(Value::as_array_mut)
+        .into_iter()
         .flatten()
-        .find(|condition| condition.type_ == "Ready" && condition.status == "True");
+        .find(|condition| condition["type"] == "Ready" && condition["status"] == "True");
     if let Some(ready) = ready {
-        ready.status = "False".to_owned();
-        ready.reason = Some("ContainersNotReady".to_owned());
-        ready.message = Some("Kubelet is initializing pod containers".to_owned());
+        ready["status"] = json!("False");
+        ready["reason"] = json!("ContainersNotReady");
+        ready["message"] = json!("Kubelet is initializing pod containers");
     }
-    status
+}
+
+fn unmarshalled(why: impl Display) -> Status {
+    Status::internal(format!("failed to marshal pod: {why}"))
 }
 
 /// The pod as a protobuf message.
-fn message(pod: &Pod, status: Option<&PodStatus>) -> Result<Vec<u8>, Status> {
-    let failed = |why: String| Status::internal(format!("failed to marshal pod: {why}"));
+fn message(pod: &Value) -> Result<Vec<u8>, Status> {
     let schema = Tables::builtin()
         .kind("", "v1", "Pod")
-        .ok_or_else(|| failed("its type is unknown".to_owned()))?;
-    let mut object = serde_json::to_value(pod).map_err(|error| failed(error.to_string()))?;
-    if let (Some(status), Value::Object(fields)) = (status, &mut object) {
-        let status = serde_json::to_value(status).map_err(|error| failed(error.to_string()))?;
-        fields.insert("status".to_owned(), status);
-    }
+        .ok_or_else(|| unmarshalled("its type is unknown"))?;
     let mut out = Vec::new();
-    encode_message(&object, schema, &mut out).map_err(|error| failed(error.to_string()))?;
+    encode_message(pod, schema, &mut out).map_err(unmarshalled)?;
     Ok(out)
 }
 
 fn shown_message(shown: &Shown) -> Result<Vec<u8>, Status> {
-    match &shown.status {
-        Some(status) => message(&shown.pod, Some(status)),
-        None => message(&shown.pod, Some(&unverified(shown.pod.status.as_ref()))),
+    let mut pod = shown.current().map_err(unmarshalled)?;
+    if shown.status.is_none() {
+        unverified(&mut pod);
     }
+    message(&pod)
+}
+
+fn deleted_message(pod: &Pod) -> Result<Vec<u8>, Status> {
+    message(&serde_json::to_value(pod).map_err(unmarshalled)?)
 }
 
 pub(crate) struct PodsApi {
@@ -276,7 +283,7 @@ impl Stream for Watch {
             match std::task::ready!(self.news.poll_recv(context)) {
                 Some(News::Added(shown)) => event(EventType::Added, shown_message(&shown)),
                 Some(News::Modified(shown)) => event(EventType::Modified, shown_message(&shown)),
-                Some(News::Deleted(pod)) => event(EventType::Deleted, message(&pod, None)),
+                Some(News::Deleted(pod)) => event(EventType::Deleted, deleted_message(&pod)),
                 None => Err(Status::resource_exhausted("watch client channel closed")),
             }
         };

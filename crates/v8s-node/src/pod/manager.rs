@@ -28,7 +28,7 @@ use super::publish;
 use super::resize;
 use super::resources::{QosClass, qos_class};
 use super::runtime_pod::{self, POD_UID_LABEL, describe, name, namespace, uid};
-use super::static_pods::{self, Manifests};
+use super::static_pods::{self, Manifests, StaticPod};
 use super::sync::{ORPHAN_GRACE_SECONDS, Syncer};
 use super::worker::{PodUpdate, Shared, Worker};
 use crate::api::{NODES, PODS};
@@ -104,9 +104,9 @@ pub(crate) struct PodManager<R> {
     /// Critical pods not admitted yet, by uid; bounded by the pods bound to the node.
     waiting_for_room: HashMap<String, WaitingForRoom>,
     /// The static pods by uid, as the manifests describe them.
-    statics: HashMap<String, Arc<Pod>>,
+    statics: HashMap<String, StaticPod>,
     /// Static pods that start once the earlier pod of their name has left the node.
-    waiting_statics: Vec<Arc<Pod>>,
+    waiting_statics: Vec<StaticPod>,
     /// The mirror pods of this node in the API, by namespace and name.
     mirrors: HashMap<(String, String), Arc<Pod>>,
     tasks: JoinSet<Finished>,
@@ -310,10 +310,19 @@ impl<R: Runtime> PodManager<R> {
     }
 
     async fn replace(&mut self, objects: &[Object]) {
-        let (mirrors, mut pods): (Vec<Arc<Pod>>, Vec<Arc<Pod>>) = objects
-            .iter()
-            .filter_map(|o| extra_resources::decode(o).ok().map(Arc::new))
-            .partition(|pod| static_pods::is_mirror(pod));
+        let mut mirrors: Vec<Arc<Pod>> = Vec::new();
+        let mut pods: Vec<Arc<Pod>> = Vec::new();
+        for object in objects {
+            let Ok(pod) = extra_resources::decode(object).map(Arc::new) else {
+                continue;
+            };
+            if static_pods::is_mirror(&pod) {
+                mirrors.push(pod);
+            } else {
+                self.shared.view.feed().know(&pod, &object.bytes);
+                pods.push(pod);
+            }
+        }
         self.mirrors = mirrors
             .into_iter()
             .map(|mirror| (static_pods::key(&mirror), mirror))
@@ -355,14 +364,19 @@ impl<R: Runtime> PodManager<R> {
             Ok(pod) if static_pods::is_mirror(&pod) => {
                 let key = static_pods::key(&pod);
                 // The static pod it shows has a status to write into it.
-                let shown = self.statics.values().find(|p| static_pods::key(p) == key);
-                if let Some(handle) = shown.and_then(|p| self.workers.get(uid(p))) {
+                let mut statics = self.statics.values().map(|it| &it.pod);
+                let shown = statics.find(|pod| static_pods::key(pod) == key);
+                if let Some(handle) = shown.and_then(|pod| self.workers.get(uid(pod))) {
                     handle.poke.notify_one();
                 }
                 self.mirrors.insert(key, Arc::new(pod));
                 self.reconcile_mirrors().await;
             }
-            Ok(pod) => self.dispatch(Arc::new(pod)).await,
+            Ok(pod) => {
+                let pod = Arc::new(pod);
+                self.shared.view.feed().know(&pod, &object.bytes);
+                self.dispatch(pod).await;
+            }
             Err(error) => tracing::warn!(%error, "undecodable pod"),
         }
     }
@@ -411,15 +425,16 @@ impl<R: Runtime> PodManager<R> {
 
     /// Makes `pods` the static pods of the node: those no manifest describes any more
     /// are stopped, new ones start.
-    async fn replace_statics(&mut self, pods: Vec<Arc<Pod>>) {
-        let wanted: HashSet<&str> = pods.iter().map(|pod| uid(pod)).collect();
+    async fn replace_statics(&mut self, pods: Vec<StaticPod>) {
+        let wanted: HashSet<&str> = pods.iter().map(|it| uid(&it.pod)).collect();
         let gone: Vec<String> = self
             .statics
             .keys()
             .filter(|uid| !wanted.contains(uid.as_str()))
             .cloned()
             .collect();
-        self.waiting_statics.retain(|pod| wanted.contains(uid(pod)));
+        self.waiting_statics
+            .retain(|it| wanted.contains(uid(&it.pod)));
         for uid in gone {
             self.statics.remove(&uid);
             self.remove(&uid);
@@ -427,7 +442,7 @@ impl<R: Runtime> PodManager<R> {
         for pod in pods {
             if self
                 .statics
-                .insert(uid(&pod).to_owned(), pod.clone())
+                .insert(uid(&pod.pod).to_owned(), pod.clone())
                 .is_none()
             {
                 self.waiting_statics.push(pod);
@@ -439,15 +454,17 @@ impl<R: Runtime> PodManager<R> {
     /// Starts the static pods whose name no other pod of the node holds any more: a
     /// changed manifest is a new pod, and it follows the old one.
     async fn start_waiting_statics(&mut self) {
-        for pod in std::mem::take(&mut self.waiting_statics) {
-            let key = static_pods::key(&pod);
+        for waiting in std::mem::take(&mut self.waiting_statics) {
+            let pod = &waiting.pod;
+            let key = static_pods::key(pod);
             let held = self.workers.iter().any(|(other, handle)| {
-                other != uid(&pod) && static_pods::key(handle.updates.borrow().pod()) == key
+                other != uid(pod) && static_pods::key(handle.updates.borrow().pod()) == key
             });
             if held {
-                self.waiting_statics.push(pod);
+                self.waiting_statics.push(waiting);
             } else {
-                self.dispatch(pod).await;
+                self.shared.view.feed().know(pod, &waiting.object);
+                self.dispatch(waiting.pod).await;
             }
         }
     }
@@ -461,10 +478,10 @@ impl<R: Runtime> PodManager<R> {
             return;
         }
         let syncer = self.shared.syncer.clone();
-        let statics: HashMap<(String, String), Arc<Pod>> = self
+        let statics: HashMap<(String, String), StaticPod> = self
             .statics
             .values()
-            .map(|pod| (static_pods::key(pod), pod.clone()))
+            .map(|it| (static_pods::key(&it.pod), it.clone()))
             .collect();
         let stale: Vec<Arc<Pod>> = self
             .mirrors
@@ -473,14 +490,14 @@ impl<R: Runtime> PodManager<R> {
                 mirror.metadata.deletion_timestamp.is_some()
                     || statics
                         .get(*key)
-                        .is_none_or(|pod| !static_pods::is_mirror_of(mirror, pod))
+                        .is_none_or(|it| !static_pods::is_mirror_of(mirror, &it.pod))
             })
             .map(|(_, mirror)| mirror.clone())
             .collect();
-        let missing: Vec<Arc<Pod>> = statics
+        let missing: Vec<StaticPod> = statics
             .iter()
             .filter(|(key, _)| !self.mirrors.contains_key(*key))
-            .map(|(_, pod)| pod.clone())
+            .map(|(_, it)| it.clone())
             .collect();
         let work = async {
             for mirror in &stale {
@@ -497,10 +514,11 @@ impl<R: Runtime> PodManager<R> {
             let Ok(node) = syncer.client.get(&target).await else {
                 return;
             };
-            for pod in &missing {
-                let Some(body) = static_pods::mirror(pod, node_name, &node.meta.uid) else {
+            for shown in &missing {
+                let Some(body) = static_pods::mirror(shown, node_name, &node.meta.uid) else {
                     continue;
                 };
+                let pod = &shown.pod;
                 let scope = ResourceScope::namespaced(PODS, namespace(pod));
                 let body = Bytes::from(body.to_string());
                 match syncer
@@ -712,7 +730,6 @@ impl<R: Runtime> PodManager<R> {
 
     async fn dispatch(&mut self, pod: Arc<Pod>) {
         let seen = Instant::now();
-        self.shared.view.feed().know(&pod);
         let pod_uid = uid(&pod).to_owned();
         // A newer version of a pod that waits for a new worker gets that worker now.
         self.restarting.remove(&pod_uid);

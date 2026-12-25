@@ -34,4 +34,6 @@ pub(crate) mod userns;
 pub(crate) mod worker;
 
 #[cfg(test)]
+pub(crate) mod every_field;
+#[cfg(test)]
 pub(crate) mod tests;

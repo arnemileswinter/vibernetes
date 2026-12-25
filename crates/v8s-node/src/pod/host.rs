@@ -85,11 +85,8 @@ fn has_container(pod: &Pod, container: &str) -> bool {
 
 impl PodHost for PodView {
     fn pods(&self) -> Vec<Bytes> {
-        self.lock()
-            .values()
-            .filter_map(|entry| serde_json::to_vec(&*entry.pod).ok())
-            .map(Bytes::from)
-            .collect()
+        let pods = self.feed.list();
+        pods.iter().filter_map(|pod| pod.as_read().ok()).collect()
     }
 
     fn running_pods(&self) -> Vec<Bytes> {
@@ -172,8 +169,12 @@ impl PodHost for PodView {
 
 #[cfg(test)]
 mod tests {
+    use k8s_openapi::api::core::v1::PodStatus;
+    use serde_json::Value;
+
     use super::*;
     use crate::cri::v1;
+    use crate::pod::every_field;
     use crate::pod::runtime_pod::ContainerRecord;
 
     fn record(id: &str, name: &str, restart_count: i32) -> ContainerRecord {
@@ -196,17 +197,60 @@ mod tests {
         }
     }
 
+    fn listed(view: &PodView) -> Vec<Value> {
+        let pods = view.pods();
+        pods.iter()
+            .map(|pod| serde_json::from_slice(pod).unwrap())
+            .collect()
+    }
+
+    /// Makes the pod known to the view, which then hears that it runs.
+    fn run(view: &PodView, object: &Value) {
+        let pod: Arc<Pod> = Arc::new(serde_json::from_value(object.clone()).unwrap());
+        view.feed().know(&pod, object.to_string().as_bytes());
+        let ran = PodStatus {
+            phase: Some("Running".to_owned()),
+            ..PodStatus::default()
+        };
+        view.feed().generated(&pod, &ran, false);
+    }
+
+    #[test]
+    fn no_field_of_a_listed_pod_is_lost() {
+        let view = PodView::new(PathBuf::from("/var/log/pods"));
+        let given = every_field::pod();
+        run(&view, &given);
+        assert_eq!(listed(&view), [given]);
+    }
+
+    #[test]
+    fn a_static_pod_is_listed_with_the_status_the_agent_gives_it() {
+        let view = PodView::new(PathBuf::from("/var/log/pods"));
+        let object = json!({
+            "metadata": {"name": "web", "uid": "u1", "annotations": {
+                "kubernetes.io/config.source": "file",
+            }},
+            "spec": {"containers": [{"name": "app"}], "podNetwork": "Default"},
+        });
+        run(&view, &object);
+        let listed = listed(&view);
+        assert_eq!(listed[0]["status"]["phase"], "Running");
+        assert_eq!(listed[0]["spec"], object["spec"]);
+    }
+
     #[test]
     fn pods_are_found_by_name_with_their_instances_and_logs() {
         let view = PodView::new(PathBuf::from("/var/log/pods"));
-        let pod: Pod = serde_json::from_value(json!({
+        let object = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
             "metadata": {"name": "web", "namespace": "ns", "uid": "u1"},
             "spec": {
                 "containers": [{"name": "app"}, {"name": "idle"}],
                 "initContainers": [{"name": "init"}],
             },
-        }))
-        .unwrap();
+        });
+        let pod: Arc<Pod> = Arc::new(serde_json::from_value(object.clone()).unwrap());
         let runtime = RuntimePod {
             ips: Vec::new(),
             sandboxes: vec![v1::PodSandboxStatus {
@@ -216,7 +260,8 @@ mod tests {
             }],
             containers: vec![record("c2", "app", 1), record("c1", "app", 0)],
         };
-        view.observe(&Arc::new(pod), &runtime);
+        view.feed().know(&pod, object.to_string().as_bytes());
+        view.observe(&pod, &runtime);
 
         assert_eq!(view.pod_uid("ns", "web").as_deref(), Some("u1"));
         let running: Vec<serde_json::Value> = view
@@ -259,9 +304,7 @@ mod tests {
             view.container("ns", "gone", "app"),
             Err(LookupError::NoSuchPod)
         );
-        let listed: serde_json::Value = serde_json::from_slice(&view.pods()[0]).unwrap();
-        assert_eq!(listed["metadata"]["name"], "web");
-        assert_eq!(listed["kind"], "Pod");
+        assert_eq!(listed(&view), [object]);
 
         view.forget("u1");
         assert!(view.pods().is_empty());

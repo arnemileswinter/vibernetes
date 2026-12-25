@@ -8,11 +8,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_core::Stream;
 use inotify::{EventStream, Inotify, WatchMask};
 use k8s_openapi::api::core::v1::{Pod, Toleration};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use v8s_api::schema::{Tables, prune, prune_nulls};
 
 use super::runtime_pod::{name, namespace, uid};
 use crate::Clock;
@@ -29,6 +32,23 @@ const FILE_SOURCE: &str = "file";
 /// Gives a pod the defaults of the API and says what is invalid about it. The node has
 /// no copy of either: whoever starts it hands them in.
 pub type StaticPodCheck = fn(&mut Value) -> Result<(), String>;
+
+/// A pod of a manifest.
+#[derive(Debug, Clone)]
+pub(crate) struct StaticPod {
+    pub pod: Arc<Pod>,
+    /// The same as JSON, with the fields the type of `pod` does not know.
+    pub object: Bytes,
+}
+
+impl StaticPod {
+    fn of(object: &Value) -> serde_json::Result<Self> {
+        Ok(Self {
+            pod: Arc::new(Pod::deserialize(object)?),
+            object: serde_json::to_vec(object)?.into(),
+        })
+    }
+}
 
 /// How often the directory is looked at when changes in it cannot be waited for.
 const CHECK: Duration = Duration::from_secs(5);
@@ -72,9 +92,9 @@ pub(crate) fn key(pod: &Pod) -> (String, String) {
 }
 
 /// The mirror pod to create for `pod`, owned by the node as the API server demands.
-pub(crate) fn mirror(pod: &Pod, node_name: &str, node_uid: &str) -> Option<Value> {
-    let hash = annotation(pod, CONFIG_HASH_ANNOTATION)?;
-    let mut body = serde_json::to_value(pod).ok()?;
+pub(crate) fn mirror(shown: &StaticPod, node_name: &str, node_uid: &str) -> Option<Value> {
+    let hash = annotation(&shown.pod, CONFIG_HASH_ANNOTATION)?;
+    let mut body: Value = serde_json::from_slice(&shown.object).ok()?;
     body["apiVersion"] = json!("v1");
     body["kind"] = json!("Pod");
     body.as_object_mut()?.remove("status");
@@ -194,13 +214,14 @@ fn api_reference(pod: &Value) -> Option<&'static str> {
 }
 
 /// One pod of a manifest as the node runs it: named after the node, bound to it, with
-/// the hash of its manifest as its uid unless the manifest gives one.
+/// the hash of its manifest as its uid unless the manifest gives one. It stays JSON, so
+/// that the checks and the mirror pod get every field the manifest sets.
 fn static_pod(
     mut object: Value,
     path: &Path,
     node_name: &str,
     check: StaticPodCheck,
-) -> Result<Pod, String> {
+) -> Result<Value, String> {
     if object["kind"] != "Pod" || object["apiVersion"] != "v1" {
         return Err("not a v1 Pod".to_owned());
     }
@@ -211,65 +232,67 @@ fn static_pod(
         object.remove("status");
     }
     let canonical = serde_json::to_vec(&object).map_err(|error| error.to_string())?;
-    let mut pod: Pod = serde_json::from_value(object).map_err(|error| error.to_string())?;
-    let given = pod.metadata.name.clone().unwrap_or_default();
+    let schema = Tables::builtin()
+        .kind("", "v1", "Pod")
+        .ok_or("the type of pods is unknown")?;
+    prune_nulls(&mut object, Some(schema));
+    prune(&mut object, schema, false);
+    // Whatever is not shaped like a pod fails here, before its fields are written to.
+    let pod = Pod::deserialize(&object).map_err(|error| error.to_string())?;
+    let given = name(&pod);
     if given.is_empty() {
         return Err("invalid pod: name is needed for the pod".to_owned());
     }
-    if pod.metadata.uid.as_deref().unwrap_or_default().is_empty() {
+    let mut pod_uid = uid(&pod).to_owned();
+    if pod_uid.is_empty() {
         let mut hashed = canonical;
         hashed.extend_from_slice(format!("host:{node_name}file:{}", path.display()).as_bytes());
         let digest = v8s_crypto::digest::sha256(&hashed);
-        let hex: String = digest[..16]
+        pod_uid = digest[..16]
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        pod.metadata.uid = Some(hex);
     }
-    let pod_uid = uid(&pod).to_owned();
-    pod.metadata.name = Some(format!("{given}-{node_name}"));
-    if pod
-        .metadata
-        .namespace
-        .as_deref()
-        .unwrap_or_default()
-        .is_empty()
-    {
-        pod.metadata.namespace = Some("default".to_owned());
+    let metadata = &mut object["metadata"];
+    metadata["name"] = json!(format!("{given}-{node_name}"));
+    if namespace(&pod).is_empty() {
+        metadata["namespace"] = json!("default");
     }
-    let annotations = pod.metadata.annotations.get_or_insert_default();
-    annotations.insert(CONFIG_HASH_ANNOTATION.to_owned(), pod_uid);
-    annotations.insert(CONFIG_SOURCE_ANNOTATION.to_owned(), FILE_SOURCE.to_owned());
-    annotations.remove(CONFIG_MIRROR_ANNOTATION);
-    let spec = pod.spec.get_or_insert_default();
-    spec.node_name = Some(node_name.to_owned());
+    let annotations = &mut metadata["annotations"];
+    annotations[CONFIG_HASH_ANNOTATION] = json!(pod_uid);
+    annotations[CONFIG_SOURCE_ANNOTATION] = json!(FILE_SOURCE);
+    if let Some(annotations) = annotations.as_object_mut() {
+        annotations.remove(CONFIG_MIRROR_ANNOTATION);
+    }
+    metadata["uid"] = json!(pod_uid);
+    let spec = &mut object["spec"];
+    spec["nodeName"] = json!(node_name);
     // Node problems do not evict what the node runs for itself.
-    let tolerations = spec.tolerations.get_or_insert_default();
     let tolerates_all = |toleration: &Toleration| {
         toleration.operator.as_deref() == Some("Exists")
             && toleration.effect.as_deref() == Some("NoExecute")
             && toleration.key.as_deref().unwrap_or_default().is_empty()
             && toleration.toleration_seconds.is_none()
     };
-    if !tolerations.iter().any(tolerates_all) {
-        tolerations.push(Toleration {
-            operator: Some("Exists".to_owned()),
-            effect: Some("NoExecute".to_owned()),
-            ..Toleration::default()
-        });
+    let given = pod.spec.as_ref().and_then(|spec| spec.tolerations.as_ref());
+    if !given.into_iter().flatten().any(tolerates_all) {
+        let toleration = json!({"operator": "Exists", "effect": "NoExecute"});
+        match &mut spec["tolerations"] {
+            Value::Array(tolerations) => tolerations.push(toleration),
+            none => *none = json!([toleration]),
+        }
     }
-    let mut checked = serde_json::to_value(&pod).map_err(|error| error.to_string())?;
-    check(&mut checked).map_err(|problem| format!("invalid pod: {problem}"))?;
-    serde_json::from_value(checked).map_err(|error| error.to_string())
+    check(&mut object).map_err(|problem| format!("invalid pod: {problem}"))?;
+    Ok(object)
 }
 
 /// The pods of one manifest: a Pod, or a PodList of them. YAML or JSON.
-pub(crate) fn decode(
+fn decode(
     text: &[u8],
     path: &Path,
     node_name: &str,
     check: StaticPodCheck,
-) -> Result<Vec<Pod>, String> {
+) -> Result<Vec<Value>, String> {
     let mut object =
         v8s_api::patch::yaml::to_value(text).map_err(|error| format!("not YAML: {error}"))?;
     if object["kind"] != "PodList" {
@@ -298,7 +321,7 @@ struct Signature {
 
 struct Manifest {
     signature: Signature,
-    pods: Vec<Arc<Pod>>,
+    pods: Vec<StaticPod>,
 }
 
 /// The manifest directory as it was read last.
@@ -322,31 +345,30 @@ impl Manifests {
         }
     }
 
-    fn read(&mut self, path: &Path, now: &str) -> Vec<Arc<Pod>> {
+    fn read(&mut self, path: &Path, now: &str) -> Vec<StaticPod> {
         let decoded = std::fs::read(path)
             .map_err(|error| error.to_string())
-            .and_then(|text| decode(&text, path, &self.node_name, self.check));
-        let pods = match decoded {
-            Ok(pods) => pods,
-            Err(error) => {
-                tracing::error!(manifest = %path.display(), %error, "static pod manifest not usable");
-                return Vec::new();
-            }
-        };
-        pods.into_iter()
-            .map(|mut pod| {
-                let seen = self
-                    .seen
-                    .entry(uid(&pod).to_owned())
-                    .or_insert_with(|| now.to_owned())
-                    .clone();
-                pod.metadata
-                    .annotations
-                    .get_or_insert_default()
-                    .insert(CONFIG_SEEN_ANNOTATION.to_owned(), seen);
-                Arc::new(pod)
-            })
-            .collect()
+            .and_then(|text| decode(&text, path, &self.node_name, self.check))
+            .and_then(|objects| {
+                let pods = objects
+                    .into_iter()
+                    .map(|object| self.first_seen(object, now));
+                pods.collect::<serde_json::Result<Vec<_>>>()
+                    .map_err(|error| error.to_string())
+            });
+        decoded.unwrap_or_else(|error| {
+            tracing::error!(manifest = %path.display(), %error, "static pod manifest not usable");
+            Vec::new()
+        })
+    }
+
+    /// The pod, with the time it was first seen, which is `now` if it is new.
+    fn first_seen(&mut self, mut object: Value, now: &str) -> serde_json::Result<StaticPod> {
+        let metadata = &mut object["metadata"];
+        let pod_uid = metadata["uid"].as_str().unwrap_or_default().to_owned();
+        let seen = self.seen.entry(pod_uid).or_insert_with(|| now.to_owned());
+        metadata["annotations"][CONFIG_SEEN_ANNOTATION] = json!(seen);
+        StaticPod::of(&object)
     }
 
     /// Reads what changed in the directory since the last scan; whether anything did.
@@ -403,8 +425,11 @@ impl Manifests {
             changed = true;
         }
         if changed {
-            let living: HashSet<String> =
-                self.pods().iter().map(|pod| uid(pod).to_owned()).collect();
+            let living: HashSet<String> = self
+                .pods()
+                .iter()
+                .map(|it| uid(&it.pod).to_owned())
+                .collect();
             self.seen.retain(|pod_uid, _| living.contains(pod_uid));
         }
         changed
@@ -412,13 +437,13 @@ impl Manifests {
 
     /// Every pod of the directory, in the order of the file names. Of pods that share a
     /// uid or a name the first one counts.
-    pub(crate) fn pods(&self) -> Vec<Arc<Pod>> {
+    pub(crate) fn pods(&self) -> Vec<StaticPod> {
         let mut uids = HashSet::new();
         let mut names = HashSet::new();
         self.files
             .values()
             .flat_map(|manifest| &manifest.pods)
-            .filter(|pod| uids.insert(uid(pod).to_owned()) && names.insert(key(pod)))
+            .filter(|it| uids.insert(uid(&it.pod).to_owned()) && names.insert(key(&it.pod)))
             .cloned()
             .collect()
     }
@@ -474,7 +499,7 @@ impl Notices {
 pub(crate) async fn watch(
     mut manifests: Manifests,
     clock: Clock,
-    updates: mpsc::Sender<Vec<Arc<Pod>>>,
+    updates: mpsc::Sender<Vec<StaticPod>>,
 ) {
     let mut first = true;
     let mut notices = None;
@@ -639,6 +664,7 @@ pub(crate) mod fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pod::every_field;
 
     const MANIFEST: &str = "
 apiVersion: v1
@@ -659,14 +685,20 @@ spec:
     hostPath: {path: /var/lib/web}
 ";
 
-    fn one(text: &str) -> Result<Pod, String> {
-        decode(
-            text.as_bytes(),
-            Path::new("/etc/manifests/web.yaml"),
-            "node-1",
-            fixture::check,
-        )
-        .map(|mut pods| pods.remove(0))
+    fn pods(text: &str, path: &str, node_name: &str) -> Result<Vec<StaticPod>, String> {
+        let objects = decode(text.as_bytes(), Path::new(path), node_name, fixture::check)?;
+        Ok(objects
+            .iter()
+            .map(|object| StaticPod::of(object).unwrap())
+            .collect())
+    }
+
+    fn first(text: &str) -> Result<StaticPod, String> {
+        pods(text, "/etc/manifests/web.yaml", "node-1").map(|mut pods| pods.remove(0))
+    }
+
+    fn one(text: &str) -> Result<Arc<Pod>, String> {
+        first(text).map(|it| it.pod)
     }
 
     #[test]
@@ -708,17 +740,10 @@ spec:
         assert_eq!(uid(&one(MANIFEST).unwrap()), uid(&pod));
         let changed = MANIFEST.replace("web:1.2", "web:1.3");
         assert_ne!(uid(&one(&changed).unwrap()), uid(&pod));
-        let path = Path::new("/etc/manifests/web.yaml");
-        let elsewhere = decode(MANIFEST.as_bytes(), path, "node-2", fixture::check).unwrap();
-        assert_ne!(uid(&elsewhere[0]), uid(&pod));
-        let other_file = decode(
-            MANIFEST.as_bytes(),
-            Path::new("/other.yaml"),
-            "node-1",
-            fixture::check,
-        )
-        .unwrap();
-        assert_ne!(uid(&other_file[0]), uid(&pod));
+        let elsewhere = pods(MANIFEST, "/etc/manifests/web.yaml", "node-2").unwrap();
+        assert_ne!(uid(&elsewhere[0].pod), uid(&pod));
+        let other_file = pods(MANIFEST, "/other.yaml", "node-1").unwrap();
+        assert_ne!(uid(&other_file[0].pod), uid(&pod));
         let given = MANIFEST.replace("name: web\n", "name: web\n  uid: fixed\n");
         assert_eq!(uid(&one(&given).unwrap()), "fixed");
     }
@@ -800,17 +825,12 @@ spec:
             {"metadata": {"name": "a"}, "spec": {"containers": [{"name": "c", "image": "busybox"}]}},
             {"metadata": {"name": "b", "namespace": "kube-system"},
              "spec": {"containers": [{"name": "c", "image": "busybox"}]}}]}"#;
-        let pods = decode(
-            list.as_bytes(),
-            Path::new("/list.json"),
-            "n",
-            fixture::check,
-        )
-        .unwrap();
-        assert_eq!(key(&pods[0]), ("default".to_owned(), "a-n".to_owned()));
-        assert_eq!(key(&pods[1]), ("kube-system".to_owned(), "b-n".to_owned()));
-        assert_ne!(uid(&pods[0]), uid(&pods[1]));
-        let image = pods[0].spec.as_ref().unwrap().containers[0]
+        let pods = pods(list, "/list.json", "n").unwrap();
+        let [a, b] = [&pods[0].pod, &pods[1].pod];
+        assert_eq!(key(a), ("default".to_owned(), "a-n".to_owned()));
+        assert_eq!(key(b), ("kube-system".to_owned(), "b-n".to_owned()));
+        assert_ne!(uid(a), uid(b));
+        let image = a.spec.as_ref().unwrap().containers[0]
             .image_pull_policy
             .as_deref();
         assert_eq!(image, Some("Always"));
@@ -818,15 +838,16 @@ spec:
 
     #[test]
     fn the_mirror_pod_carries_the_hash_and_belongs_to_the_node() {
-        let pod = one(MANIFEST).unwrap();
-        let body = mirror(&pod, "node-1", "node-uid").unwrap();
+        let given = first(MANIFEST).unwrap();
+        let pod = &given.pod;
+        let body = mirror(&given, "node-1", "node-uid").unwrap();
         assert_eq!(body["kind"], "Pod");
         assert_eq!(body["metadata"]["name"], "web-node-1");
         assert!(body["metadata"].get("uid").is_none());
         assert!(body.get("status").is_none());
         assert_eq!(
             body["metadata"]["annotations"][CONFIG_MIRROR_ANNOTATION],
-            uid(&pod)
+            uid(pod)
         );
         assert_eq!(
             body["metadata"]["ownerReferences"],
@@ -837,11 +858,73 @@ spec:
 
         let mut shown: Pod = serde_json::from_value(body).unwrap();
         assert!(is_mirror(&shown));
-        assert!(is_mirror_of(&shown, &pod));
+        assert!(is_mirror_of(&shown, pod));
         let changed = one(&MANIFEST.replace("web:1.2", "web:1.3")).unwrap();
         assert!(!is_mirror_of(&shown, &changed));
         shown.metadata.annotations = None;
-        assert!(!is_mirror_of(&shown, &pod));
+        assert!(!is_mirror_of(&shown, pod));
+    }
+
+    #[test]
+    fn no_field_of_a_manifest_is_lost_in_the_mirror_pod() {
+        let mut given = every_field::pod();
+        given.as_object_mut().unwrap().remove("status");
+        let spec = given["spec"].as_object_mut().unwrap();
+        // What a static pod may not use.
+        for field in [
+            "imagePullSecrets",
+            "resourceClaims",
+            "serviceAccount",
+            "serviceAccountName",
+            "volumes",
+        ] {
+            spec.remove(field).unwrap();
+        }
+        for list in ["containers", "initContainers", "ephemeralContainers"] {
+            let container = spec[list][0].as_object_mut().unwrap();
+            container.remove("env").unwrap();
+            container.remove("envFrom").unwrap();
+        }
+        let path = Path::new("/every.json");
+        let objects = decode(given.to_string().as_bytes(), path, "n", |_| Ok(())).unwrap();
+        let pod = StaticPod::of(&objects[0]).unwrap();
+        let body = mirror(&pod, "n", "node-uid").unwrap();
+
+        given["spec"]["nodeName"] = json!("n");
+        given["spec"]["tolerations"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"operator": "Exists", "effect": "NoExecute"}));
+        assert_eq!(body["spec"], given["spec"]);
+        for (field, value) in given["metadata"].as_object().unwrap() {
+            let shown = &body["metadata"][field];
+            match field.as_str() {
+                "name" => assert_eq!(shown, "a-n"),
+                "uid" | "resourceVersion" => assert!(shown.is_null()),
+                "ownerReferences" => assert_eq!(shown[0]["kind"], "Node"),
+                "annotations" => assert_eq!(shown["a"], "a"),
+                _ => assert_eq!(shown, value, "{field}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_checks_see_what_the_type_of_pods_does_not_know() {
+        let check: StaticPodCheck = |pod| {
+            if pod["spec"]["podNetwork"] == "Isolated" {
+                return Err("spec.podNetwork: Forbidden".to_owned());
+            }
+            Ok(())
+        };
+        let isolated = format!("{MANIFEST}  podNetwork: Isolated\n");
+        let path = Path::new("/web.yaml");
+        assert_eq!(
+            decode(isolated.as_bytes(), path, "n", check).unwrap_err(),
+            "invalid pod: spec.podNetwork: Forbidden"
+        );
+        let unknown = format!("{MANIFEST}  noSuchField: 1\n");
+        let pods = decode(unknown.as_bytes(), path, "n", check).unwrap();
+        assert!(pods[0]["spec"].get("noSuchField").is_none());
     }
 
     fn scratch(test: &str) -> PathBuf {
@@ -865,8 +948,8 @@ spec:
         assert!(manifests.scan("t1"));
         let pods = manifests.pods();
         assert_eq!(pods.len(), 1);
-        assert_eq!(name(&pods[0]), "web-node-1");
-        assert_eq!(annotation(&pods[0], CONFIG_SEEN_ANNOTATION), Some("t1"));
+        assert_eq!(name(&pods[0].pod), "web-node-1");
+        assert_eq!(annotation(&pods[0].pod, CONFIG_SEEN_ANNOTATION), Some("t1"));
         assert!(!manifests.scan("t2"), "nothing changed");
 
         // The same pod under another file name does not run twice.
@@ -880,8 +963,11 @@ spec:
         assert!(manifests.scan("t4"));
         let replaced = manifests.pods();
         assert_eq!(replaced.len(), 1);
-        assert_ne!(uid(&replaced[0]), uid(&pods[0]));
-        assert_eq!(annotation(&replaced[0], CONFIG_SEEN_ANNOTATION), Some("t4"));
+        assert_ne!(uid(&replaced[0].pod), uid(&pods[0].pod));
+        assert_eq!(
+            annotation(&replaced[0].pod, CONFIG_SEEN_ANNOTATION),
+            Some("t4")
+        );
 
         std::fs::remove_file(dir.join("web.yaml")).unwrap();
         assert!(manifests.scan("t5"));

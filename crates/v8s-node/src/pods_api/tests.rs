@@ -1,21 +1,23 @@
 use std::future::poll_fn;
 
-use serde_json::json;
+use k8s_openapi::api::core::v1::PodStatus;
 use v8s_api::proto::decode_message;
 
 use super::*;
+use crate::pod::every_field;
 
-fn pod(name: &str, resource_version: &str) -> Arc<Pod> {
-    Arc::new(
-        serde_json::from_value(json!({
-            "metadata": {
-                "name": name, "namespace": "ns", "uid": name, "resourceVersion": resource_version,
-            },
-            "spec": {"containers": [{"name": "c", "image": "i"}]},
-            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
-        }))
-        .unwrap(),
-    )
+/// The agent reads this version of a pod.
+fn known(api: &PodsApi, name: &str, resource_version: &str) -> Arc<Pod> {
+    let object = json!({
+        "metadata": {
+            "name": name, "namespace": "ns", "uid": name, "resourceVersion": resource_version,
+        },
+        "spec": {"containers": [{"name": "c", "image": "i"}]},
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+    });
+    let pod: Arc<Pod> = Arc::new(serde_json::from_value(object.clone()).unwrap());
+    api.feed.know(&pod, object.to_string().as_bytes());
+    pod
 }
 
 fn status(phase: &str) -> PodStatus {
@@ -64,9 +66,9 @@ async fn nothing_is_said_before_the_pods_are_known() {
 #[tokio::test]
 async fn pods_have_the_status_the_agent_gives_them() {
     let api = api();
-    api.feed.know(&pod("b", "1"));
+    known(&api, "b", "1");
     api.feed
-        .generated(&pod("a", "1"), &status("Running"), false);
+        .generated(&known(&api, "a", "1"), &status("Running"), false);
 
     let listed = api.list_pods(Request::new(v1alpha1::ListPodsRequest {}));
     let listed = listed.await.unwrap().into_inner().pods;
@@ -96,10 +98,35 @@ async fn pods_have_the_status_the_agent_gives_them() {
 }
 
 #[tokio::test]
+async fn no_field_of_a_pod_is_lost() {
+    let api = api();
+    let mut given = every_field::pod();
+    let pod: Arc<Pod> = Arc::new(serde_json::from_value(given.clone()).unwrap());
+    api.feed.know(&pod, given.to_string().as_bytes());
+    // A message says nothing of its own type.
+    let fields = given.as_object_mut().unwrap();
+    fields.remove("apiVersion");
+    fields.remove("kind");
+
+    assert_eq!(decoded(&api.get("a").unwrap().pod), given);
+    let mut watch = watch(&api).await;
+    assert_eq!(told(&mut watch).await, (EventType::Added, given.clone()));
+    assert_eq!(told(&mut watch).await.0, EventType::InitialSyncComplete);
+
+    let status = PodStatus {
+        phase: Some("Running".to_owned()),
+        ..pod.status.clone().unwrap()
+    };
+    api.feed.generated(&pod, &status, false);
+    given["status"]["phase"] = json!("Running");
+    assert_eq!(decoded(&api.list().unwrap().pods[0]), given);
+}
+
+#[tokio::test]
 async fn a_watcher_hears_what_happens_after_the_pods_there_are() {
     let api = api();
     api.feed
-        .generated(&pod("a", "1"), &status("Pending"), false);
+        .generated(&known(&api, "a", "1"), &status("Pending"), false);
     let mut watch = watch(&api).await;
     let (kind, first) = told(&mut watch).await;
     assert_eq!(
@@ -109,15 +136,16 @@ async fn a_watcher_hears_what_happens_after_the_pods_there_are() {
     assert_eq!(told(&mut watch).await.0, EventType::InitialSyncComplete);
 
     api.feed
-        .generated(&pod("a", "2"), &status("Running"), false);
+        .generated(&known(&api, "a", "2"), &status("Running"), false);
     // The same again is no news.
     api.feed
-        .generated(&pod("a", "3"), &status("Running"), false);
+        .generated(&known(&api, "a", "3"), &status("Running"), false);
     api.feed
-        .generated(&pod("b", "1"), &status("Pending"), false);
+        .generated(&known(&api, "b", "1"), &status("Pending"), false);
     api.feed
-        .generated(&pod("a", "4"), &status("Succeeded"), true);
-    api.feed.generated(&pod("a", "5"), &status("Failed"), true);
+        .generated(&known(&api, "a", "4"), &status("Succeeded"), true);
+    api.feed
+        .generated(&known(&api, "a", "5"), &status("Failed"), true);
     api.feed.forget("a");
     api.feed.forget("b");
     let (kind, changed) = told(&mut watch).await;
@@ -143,7 +171,8 @@ async fn a_watcher_that_does_not_keep_up_is_let_go() {
     assert_eq!(told(&mut slow).await.0, EventType::InitialSyncComplete);
     for round in 0..=100 {
         let phase = if round % 2 == 0 { "Pending" } else { "Running" };
-        api.feed.generated(&pod("a", "1"), &status(phase), false);
+        api.feed
+            .generated(&known(&api, "a", "1"), &status(phase), false);
     }
     for _ in 0..100 {
         assert!(next(&mut slow).await.unwrap().is_ok());

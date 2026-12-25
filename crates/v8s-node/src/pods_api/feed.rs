@@ -4,13 +4,16 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use bytes::Bytes;
 use k8s_openapi::api::core::v1::{Pod, PodStatus};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
 use super::DROPPED_EVENTS;
 use crate::pod::runtime_pod::uid;
+use crate::pod::{publish, static_pods};
 
 /// How far a watcher may fall behind before it is let go.
 const WATCHER_BACKLOG: usize = 100;
@@ -19,7 +22,32 @@ const WATCHER_BACKLOG: usize = 100;
 #[derive(Debug, Clone)]
 pub(crate) struct Shown {
     pub pod: Arc<Pod>,
+    /// The JSON the pod was read from. It is what is passed on: `pod` has only the fields
+    /// its type knows.
+    object: Bytes,
     pub status: Option<Arc<PodStatus>>,
+}
+
+impl Shown {
+    /// The pod with the status the agent gives it, as the API has it once that status is
+    /// published.
+    pub(super) fn current(&self) -> serde_json::Result<Value> {
+        let mut object: Map<String, Value> = serde_json::from_slice(&self.object)?;
+        if let Some(status) = &self.status {
+            publish::set_status(&mut object, status)?;
+        }
+        Ok(Value::Object(object))
+    }
+
+    /// The pod as the API has it. A static pod's status is the agent's: its manifest has
+    /// none.
+    pub(crate) fn as_read(&self) -> serde_json::Result<Bytes> {
+        if static_pods::is_static(&self.pod) {
+            serde_json::to_vec(&self.current()?).map(Bytes::from)
+        } else {
+            Ok(self.object.clone())
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -77,14 +105,20 @@ impl PodFeed {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The node has the pod, in this version.
-    pub(crate) fn know(&self, pod: &Arc<Pod>) {
+    /// The node has the pod, in this version, read from `object`.
+    pub(crate) fn know(&self, pod: &Arc<Pod>, object: &[u8]) {
+        // Of its own, since `object` may be a piece of a much larger list.
+        let object = Bytes::copy_from_slice(object);
         let mut state = self.lock();
         match state.pods.get_mut(uid(pod)) {
-            Some(entry) => entry.shown.pod = pod.clone(),
+            Some(entry) => {
+                entry.shown.pod = pod.clone();
+                entry.shown.object = object;
+            }
             None => {
                 let shown = Shown {
                     pod: pod.clone(),
+                    object,
                     status: None,
                 };
                 let entry = Entry {
@@ -98,13 +132,7 @@ impl PodFeed {
 
     /// `status` was generated for the pod, which has `ended` once nothing of it runs or
     /// will run. Returns the copy that is kept.
-    pub(crate) fn generated(
-        &self,
-        pod: &Arc<Pod>,
-        status: &PodStatus,
-        ended: bool,
-    ) -> Arc<PodStatus> {
-        self.know(pod);
+    pub(crate) fn generated(&self, pod: &Pod, status: &PodStatus, ended: bool) -> Arc<PodStatus> {
         let mut state = self.lock();
         let Some(entry) = state.pods.get_mut(uid(pod)) else {
             return Arc::new(status.clone());
@@ -145,7 +173,7 @@ impl PodFeed {
     }
 
     /// All pods, by uid.
-    pub(super) fn list(&self) -> Vec<Shown> {
+    pub(crate) fn list(&self) -> Vec<Shown> {
         let state = self.lock();
         state
             .pods

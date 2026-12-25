@@ -83,6 +83,22 @@ fn merge(current: &mut Map<String, Value>, wanted: Map<String, Value>) {
     current.insert("conditions".to_owned(), Value::Array(conditions));
 }
 
+/// Makes `status` the status of the pod `object`, keeping what other writers put there.
+pub(crate) fn set_status(
+    object: &mut Map<String, Value>,
+    status: &PodStatus,
+) -> serde_json::Result<()> {
+    let wanted: Map<String, Value> =
+        serde_json::to_value(status).and_then(serde_json::from_value)?;
+    let mut merged = match object.remove("status") {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    merge(&mut merged, wanted);
+    object.insert("status".to_owned(), Value::Object(merged));
+    Ok(())
+}
+
 /// Makes `status` the status of `pod` in the API, keeping what other writers put there.
 pub(crate) async fn publish(
     client: &dyn Client,
@@ -90,9 +106,6 @@ pub(crate) async fn publish(
     status: &PodStatus,
 ) -> Result<Published, Status> {
     let target = ResourceScope::namespaced(PODS, namespace(pod)).object(name(pod));
-    let Ok(Value::Object(wanted)) = serde_json::to_value(status) else {
-        return Err(Status::bad_request("encoding pod status"));
-    };
     let mut attempt = 0;
     loop {
         let current = match client.get(&target).await {
@@ -117,16 +130,12 @@ pub(crate) async fn publish(
         if !is_it {
             return Ok(Published::Gone);
         }
-        let mut merged = match object.remove("status") {
-            Some(Value::Object(map)) => map,
-            _ => Map::new(),
-        };
-        let before = merged.clone();
-        merge(&mut merged, wanted.clone());
-        if merged == before {
+        let before = object.get("status").cloned();
+        set_status(&mut object, status)
+            .map_err(|e| Status::bad_request(format!("encoding pod status: {e}")))?;
+        if object.get("status") == before.as_ref() {
             return Ok(Published::Written);
         }
-        object.insert("status".to_owned(), Value::Object(merged));
         let body = serde_json::to_vec(&object)
             .map(Bytes::from)
             .map_err(|e| Status::bad_request(format!("encoding pod: {e}")))?;
@@ -170,6 +179,7 @@ mod tests {
     use v8s_api::client::fake::FakeClient;
 
     use super::*;
+    use crate::pod::every_field;
 
     async fn create_pod(client: &FakeClient) -> Pod {
         let body = json!({"apiVersion": "v1", "kind": "Pod",
@@ -242,6 +252,14 @@ mod tests {
             revision,
             "an unchanged status is not written"
         );
+    }
+
+    #[test]
+    fn no_field_of_a_pod_is_lost_with_a_new_status() {
+        let given = every_field::pod();
+        let mut object = given.as_object().unwrap().clone();
+        set_status(&mut object, &status(given["status"].clone())).unwrap();
+        assert_eq!(Value::Object(object), given);
     }
 
     #[tokio::test]

@@ -53,6 +53,7 @@ use v8s_api::client::DeleteOptions;
 use v8s_api::ident::{
     GroupResource, GroupVersionKind, GroupVersionResource, ResourceRef, ResourceScope,
 };
+use v8s_api::schema::{prune, prune_metadata};
 use v8s_api::status::Status;
 use v8s_api::value::Value;
 
@@ -152,6 +153,25 @@ impl Request<'_> {
     #[must_use]
     pub fn is_resource(&self, group: &str, resource: &str) -> bool {
         self.resource.group == group && self.resource.resource == resource
+    }
+
+    /// Drops from `object` what the schema of its resource does not declare, as decoding
+    /// a request does: a webhook or a policy cannot add such fields either.
+    pub(super) fn prune(&self, object: &mut Value) {
+        let Ok(info) = self.registry.resource(self.resource) else {
+            return;
+        };
+        // The body of a subresource may be of another kind than the resource.
+        if *self.kind != info.gvk {
+            return;
+        }
+        if let Some(schema) = info.schema() {
+            let custom = info.is_custom();
+            drop(prune(object, schema, custom));
+            if custom {
+                drop(prune_metadata(object, schema, true));
+            }
+        }
     }
 
     /// A 403 naming the object as upstream names it: by its name, else its `generateName`.

@@ -153,8 +153,9 @@ impl MutatingAdmissionWebhook {
                 hook.name
             ))));
         }
-        let patched = json_patch::apply(object, &patch, MAX_COPY_BYTES)
+        let mut patched = json_patch::apply(object, &patch, MAX_COPY_BYTES)
             .map_err(|e| Failure::Rejected(Status::internal_error(e)))?;
+        request.prune(&mut patched);
         let changed = patched != *object;
         *object = patched;
         Ok(changed)

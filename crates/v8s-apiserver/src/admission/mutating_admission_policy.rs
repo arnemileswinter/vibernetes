@@ -282,7 +282,8 @@ impl MutatingAdmissionPolicy {
                 let mut changed = false;
                 for param in &params {
                     match Self::mutate(policy, request, inputs, object, param) {
-                        Ok(Some(mutated)) => {
+                        Ok(Some(mut mutated)) => {
+                            request.prune(&mut mutated);
                             changed |= mutated != *object;
                             *object = mutated;
                         }

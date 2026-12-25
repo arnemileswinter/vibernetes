@@ -163,6 +163,8 @@ pub struct PodInfo {
     pub affinity: Option<Box<PodAffinity>>,
     /// The claims the pod mounts, in its own namespace and in the order of its volumes.
     pub claims: Box<[PodClaim]>,
+    /// The names of the ResourceClaims the pod uses, in its own namespace.
+    pub resource_claims: Box<[Box<str>]>,
     /// The volumes of the pod that name a disk outside the cluster.
     pub disks: Box<[Disk]>,
     /// Being deleted because this scheduler evicted it for a more important pod.
@@ -678,6 +680,11 @@ impl Pod {
                 )
             });
         let device_requests = ContainerDeviceRequests::of(spec);
+        let resource_claims: Vec<ResourceClaimRef> = spec
+            .resource_claims
+            .iter()
+            .map(|claim| ResourceClaimRef::new(claim, &pod.status.resource_claim_statuses))
+            .collect();
         Ok(Self {
             info: Arc::new(PodInfo {
                 priority: spec.priority.unwrap_or(0),
@@ -686,6 +693,14 @@ impl Pod {
                 host_ports,
                 affinity,
                 claims,
+                resource_claims: resource_claims
+                    .iter()
+                    .filter_map(|claim| match &claim.source {
+                        ResourceClaimSource::Claim(name)
+                        | ResourceClaimSource::Generated(name) => Some(name.clone()),
+                        ResourceClaimSource::Missing | ResourceClaimSource::Unsupported => None,
+                    })
+                    .collect(),
                 disks,
                 preempted: meta.deletion_timestamp.is_some()
                     && pod
@@ -717,11 +732,7 @@ impl Pod {
                 || !pod.status.extra_node_allocatable_resources.is_empty())
             .then(|| Arc::new(PodShape::of(pod))),
             device_requests,
-            resource_claims: spec
-                .resource_claims
-                .iter()
-                .map(|claim| ResourceClaimRef::new(claim, &pod.status.resource_claim_statuses))
-                .collect(),
+            resource_claims,
             scheduled_condition,
         })
     }

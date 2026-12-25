@@ -232,18 +232,34 @@ fn a_share_of_a_device_takes_its_share_of_the_node() {
 #[test]
 fn a_device_that_stands_for_a_node_resource_is_one_pods() {
     let per_core = json!({"cpu": {"mapping": {"capacityKey": "cores"}}});
-    let shared = allocated(json!({"cores": "1"}), &["default/pod", "default/other"]);
-    assert_eq!(
-        filter(&pod(), &cluster(roomy(), per_core, shared.clone())),
-        (
-            true,
-            vec![
-                "node allocatable resource claim c has a mapped device and cannot be shared \
-                 across pods"
-                    .to_owned()
-            ]
-        )
+    let taken = (
+        true,
+        vec![
+            "node allocatable resource claim c has a mapped device and cannot be shared across \
+             pods"
+                .to_owned(),
+        ],
     );
+    let theirs = allocated(json!({"cores": "1"}), &["default/other"]);
+    assert_eq!(filter(&pod(), &cluster(roomy(), per_core.clone(), theirs)), taken);
+    // Reserved for this pod as well, the claim is taken when another pod of the node
+    // uses it.
+    let shared = allocated(json!({"cores": "1"}), &["default/pod", "default/other"]);
+    let using = |namespace: &str| {
+        let mut spec = json!({"containers": [container("c", json!({}), true)]});
+        spec["resourceClaims"] = json!([{"name": "dev", "resourceClaimName": "c"}]);
+        full_pod(namespace, "other", json!({}), spec, json!({}))
+    };
+    let (other, elsewhere) = (using("default"), using("elsewhere"));
+    let crowded = with_pods(roomy(), &[&other]);
+    assert_eq!(filter(&pod(), &cluster(crowded, per_core.clone(), shared.clone())), taken);
+    let unrelated = with_pods(roomy(), &[&elsewhere]);
+    assert_eq!(
+        filter(&pod(), &cluster(unrelated, per_core.clone(), shared.clone())),
+        (false, vec![])
+    );
+    let mine = allocated(json!({"cores": "1"}), &["default/pod"]);
+    assert_eq!(filter(&pod(), &cluster(roomy(), per_core, mine)), (false, vec![]));
     // Overhead is taken by every pod that uses the device.
     let overhead = json!({"memory": {"overhead": {"perPod": "1Gi"}}});
     let cluster = cluster(roomy(), overhead, shared);

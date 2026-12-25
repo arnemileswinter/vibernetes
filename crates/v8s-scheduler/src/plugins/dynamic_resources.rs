@@ -504,7 +504,7 @@ impl State {
 
     // A claim with a device that stands for a resource of its node is one pod's: the
     // node sets the resource aside for that pod alone.
-    fn unshared(&self) -> Result<(), Rejection> {
+    fn unshared(&self, node: &NodeInfo) -> Result<(), Rejection> {
         for claim in &self.claims {
             let Some(allocation) = &claim.status.allocation else {
                 continue;
@@ -514,7 +514,15 @@ impl State {
                 .filter(|result| result.admin_access != Some(true))
                 .filter_map(|result| self.takes(result))
                 .any(|takes| takes.iter().any(|(_, taken)| taken.mapping.is_some()));
-            if mapped && claim.is_reserved_for_others(&self.pod_uid) {
+            let used_on_node = || {
+                let mut others = node.pods.iter().filter(|other| {
+                    other.meta.uid != self.pod_uid && other.meta.namespace == claim.meta.namespace
+                });
+                others.any(|other| other.resource_claims.contains(&claim.meta.name))
+            };
+            let taken = !claim.status.reserved_for.is_empty()
+                && (!claim.is_reserved_for(&self.pod_uid) || used_on_node());
+            if mapped && taken {
                 return Err(unresolvable(format!(
                     "node allocatable resource claim {} has a mapped device and cannot be \
                      shared across pods",
@@ -650,7 +658,7 @@ impl State {
     /// As [`State::filter`].
     pub fn reserve(&self, node: &NodeInfo) -> Result<Placement, Rejection> {
         let extended = self.extended_claim(node)?;
-        self.unshared()?;
+        self.unshared(node)?;
         if self.unavailable(node).next().is_some() {
             return Err(unresolvable("resourceclaim not available on the node"));
         }

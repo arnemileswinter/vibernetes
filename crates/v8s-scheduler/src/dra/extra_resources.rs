@@ -494,3 +494,288 @@ pub fn lacking(demand: &Resources, node: &NodeInfo) -> Vec<(String, bool)> {
     }
     lacking
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const DRIVER: &str = "cpu.example.com";
+
+    #[expect(clippy::needless_pass_by_value, reason = "literals at every call")]
+    fn shape(spec: Value, status: Value) -> PodShape {
+        let pod: view::Pod =
+            serde_json::from_value(json!({"spec": spec, "status": status})).unwrap();
+        PodShape::of(&pod)
+    }
+
+    /// A container that asks for this much memory and uses these claims, each as
+    /// `name` or `name/request`.
+    fn container(name: &str, memory: &str, claims: &[&str]) -> Value {
+        let claims: Vec<Value> = claims
+            .iter()
+            .map(|claim| match claim.split_once('/') {
+                Some((name, request)) => json!({"name": name, "request": request}),
+                None => json!({"name": claim}),
+            })
+            .collect();
+        json!({"name": name, "resources": {"requests": {"memory": memory}, "claims": claims}})
+    }
+
+    #[expect(clippy::needless_pass_by_value, reason = "literals at every call")]
+    fn result(request: &str, extra: Value) -> api::DeviceRequestAllocationResult {
+        let mut result = json!({
+            "request": request, "driver": DRIVER, "pool": "n1", "device": "dev-0",
+        });
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            result[key] = value.clone();
+        }
+        serde_json::from_value(result).unwrap()
+    }
+
+    fn takes(resources: Value) -> Vec<(Box<str>, api::NodeAllocatableResource)> {
+        let resources: BTreeMap<String, api::NodeAllocatableResource> =
+            serde_json::from_value(resources).unwrap();
+        let named = resources.into_iter();
+        named.map(|(name, taken)| (name.into(), taken)).collect()
+    }
+
+    /// The entries for one claim that the pod calls `dev`, whose devices all take
+    /// `takes`.
+    fn computed(
+        pod: &PodShape,
+        results: &[api::DeviceRequestAllocationResult],
+        takes: &NodeAllocatable,
+    ) -> Result<Value, String> {
+        let used = Use {
+            uid: "uid-c",
+            claim: "default/c",
+            results,
+            users: Users::Naming(&["dev"]),
+        };
+        let entries = entries(pod, &[used], |_| Some(takes))?;
+        Ok(entries.iter().map(Entry::json).collect())
+    }
+
+    fn cpu_and_memory() -> Vec<(Box<str>, api::NodeAllocatableResource)> {
+        takes(json!({
+            "cpu": {"mapping": {"deviceMultiplier": "2"}},
+            "memory": {"overhead": {"perPod": "1Gi", "perContainer": "256Mi"}},
+        }))
+    }
+
+    #[test]
+    fn containers_that_share_a_device_pay_for_it_once() {
+        let pod = shape(
+            json!({"containers": [
+                container("a", "1Gi", &["dev"]),
+                container("b", "1Gi", &["dev"]),
+                container("c", "1Gi", &[]),
+            ]}),
+            json!({}),
+        );
+        let each = json!({"cpu": "2", "memory": "1280Mi"});
+        assert_eq!(
+            computed(&pod, &[result("dev", json!({}))], &cpu_and_memory()).unwrap(),
+            json!([
+                {
+                    "containerName": "",
+                    "requests": {"cpu": "2", "memory": "1536Mi"},
+                    "limits": {"cpu": "2", "memory": "1536Mi"},
+                },
+                {"containerName": "a", "requests": {"memory": "256Mi"}, "limits": each},
+                {"containerName": "b", "requests": {"memory": "256Mi"}, "limits": each},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_device_nobody_names_is_the_pods_alone() {
+        let pod = shape(json!({"containers": [container("a", "1Gi", &[])]}), json!({}));
+        assert_eq!(
+            computed(&pod, &[result("dev", json!({}))], &cpu_and_memory()).unwrap(),
+            json!([{
+                "containerName": "",
+                "requests": {"cpu": "2", "memory": "1Gi"},
+                "limits": {"cpu": "2", "memory": "1Gi"},
+            }])
+        );
+    }
+
+    #[test]
+    fn a_container_that_names_a_request_uses_the_devices_of_that_request() {
+        let pod = shape(
+            json!({"containers": [
+                container("a", "1Gi", &["dev/gpu"]),
+                container("b", "1Gi", &["dev/disk"]),
+            ]}),
+            json!({}),
+        );
+        let overhead = takes(json!({"memory": {"overhead": {"perContainer": "1Gi"}}}));
+        // The device of a subrequest belongs to its main request.
+        let written = computed(&pod, &[result("gpu/large", json!({}))], &overhead).unwrap();
+        assert_eq!(
+            written,
+            json!([
+                {"containerName": "", "requests": {"memory": "1Gi"}, "limits": {"memory": "1Gi"}},
+                {"containerName": "a", "requests": {"memory": "1Gi"}, "limits": {"memory": "1Gi"}},
+            ])
+        );
+    }
+
+    #[test]
+    fn the_claim_for_extended_resources_goes_by_its_mappings() {
+        let pod = shape(
+            json!({"containers": [container("a", "1Gi", &[]), container("b", "1Gi", &[])]}),
+            json!({}),
+        );
+        let overhead = takes(json!({"memory": {"overhead": {"perContainer": "1Gi"}}}));
+        let results = [result("container-1-request-0", json!({}))];
+        let used = Use {
+            uid: "",
+            claim: "<extended-resources>",
+            results: &results,
+            users: Users::Mapped(&[("container-1-request-0", "b"), ("other", "a")]),
+        };
+        let entries = entries(&pod, &[used], |_| Some(overhead.as_slice())).unwrap();
+        let names: Vec<&str> = entries.iter().map(|entry| &*entry.container).collect();
+        assert_eq!(names, ["", "b"]);
+    }
+
+    #[test]
+    fn an_init_container_adds_what_the_pod_does_not_ask_anyway() {
+        let pod = shape(
+            json!({
+                "initContainers": [container("init", "1Gi", &["dev"])],
+                "containers": [container("a", "2Gi", &[])],
+            }),
+            json!({}),
+        );
+        let overhead = takes(json!({"memory": {"overhead": {"perContainer": "2Gi"}}}));
+        let two = json!({"memory": "2Gi"});
+        assert_eq!(
+            computed(&pod, &[result("dev", json!({}))], &overhead).unwrap(),
+            json!([
+                {"containerName": "", "requests": {"memory": "1Gi"}, "limits": two},
+                {"containerName": "init", "requests": two, "limits": two},
+            ])
+        );
+        // A sidecar stays: all of what it takes is on top.
+        let mut sidecar = container("init", "1Gi", &["dev"]);
+        sidecar["restartPolicy"] = json!("Always");
+        let pod = shape(
+            json!({"initContainers": [sidecar], "containers": [container("a", "2Gi", &[])]}),
+            json!({}),
+        );
+        let written = computed(&pod, &[result("dev", json!({}))], &overhead).unwrap();
+        assert_eq!(written[0]["requests"], two);
+    }
+
+    #[test]
+    fn a_mapping_takes_the_share_that_the_allocation_consumes() {
+        let pod = shape(json!({"containers": [container("a", "1Gi", &[])]}), json!({}));
+        let cpu = |mapping: Value, consumed: Value| {
+            let takes = takes(json!({"cpu": {"mapping": mapping}}));
+            let result = result("dev", json!({"consumedCapacity": consumed}));
+            computed(&pod, &[result], &takes).map(|written| written[0]["requests"]["cpu"].clone())
+        };
+        let cores = json!({"capacityKey": "cores", "capacityMultiplier": "250m"});
+        assert_eq!(cpu(cores.clone(), json!({"cores": "8"})).unwrap(), json!("2"));
+        // The key may be spelled with the driver in front, on either side.
+        let qualified = json!({format!("{DRIVER}/cores"): "8"});
+        assert_eq!(cpu(cores.clone(), qualified).unwrap(), json!("2"));
+        let asking = json!({"capacityKey": format!("{DRIVER}/cores")});
+        assert_eq!(cpu(asking, json!({"cores": "3"})).unwrap(), json!("3"));
+        let foreign = json!({"capacityKey": "other.example.com/cores"});
+        assert_eq!(cpu(foreign, json!({"cores": "3"})).unwrap(), Value::Null);
+        assert_eq!(cpu(cores.clone(), json!({"memory": "1Gi"})).unwrap(), Value::Null);
+
+        let negative = cpu(cores.clone(), json!({"cores": "-1"})).unwrap_err();
+        assert!(negative.contains("must not be negative, got -1"), "{negative}");
+        let takes = takes(json!({"cpu": {"mapping": cores}}));
+        let unknown = computed(&pod, &[result("dev", json!({}))], &takes).unwrap_err();
+        assert_eq!(
+            unknown,
+            "claim default/c, device dev-0: ConsumedCapacity is nil, but Capacity key 'cores' \
+             is set in NodeAllocatableResources for resource cpu"
+        );
+    }
+
+    #[test]
+    fn devices_for_administrative_access_take_nothing() {
+        let pod = shape(json!({"containers": [container("a", "1Gi", &["dev"])]}), json!({}));
+        let admin = result("dev", json!({"adminAccess": true}));
+        assert_eq!(computed(&pod, &[admin], &cpu_and_memory()).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn new_entries_count_in_place_of_those_of_the_status() {
+        let recorded = json!({"extraNodeAllocatableResources": [
+            {"containerName": "", "requests": {"cpu": "2", "memory": "1Gi"}},
+            {"containerName": "a", "requests": {"memory": "1Gi"}},
+        ]});
+        let pod = shape(json!({"containers": [container("a", "1Gi", &[])]}), recorded);
+        assert!(pod.has_recorded());
+        // As the pod's requests are worked out: the spec and the pod's entry.
+        let asked = Resources {
+            milli_cpu: 2000,
+            memory: 2 << 30,
+            ..Resources::default()
+        };
+        let none = pod.demand(&asked, &[]);
+        assert_eq!((none.milli_cpu, none.memory), (0, 1 << 30));
+        let entry = |cpu: &str| Entry {
+            container: Box::default(),
+            requests: serde_json::from_value(json!({"cpu": cpu})).unwrap(),
+            limits: ResourceList::new(),
+        };
+        let other = pod.demand(&asked, &[entry("500m")]);
+        assert_eq!((other.milli_cpu, other.memory), (500, 1 << 30));
+    }
+
+    #[test]
+    fn what_the_pod_sets_for_its_containers_bounds_its_devices() {
+        let spec = |cpu: &str, limit: &str| {
+            json!({
+                "resources": {"requests": {"cpu": cpu}, "limits": {"cpu": limit}},
+                "containers": [{"name": "a", "resources": {
+                    "requests": {"cpu": "1"}, "limits": {"cpu": "1"},
+                    "claims": [{"name": "dev"}],
+                }}],
+            })
+        };
+        let entries = |pod: &PodShape| {
+            let takes = takes(json!({"cpu": {"mapping": {"deviceMultiplier": "2"}}}));
+            let results = [result("dev", json!({}))];
+            let used = Use {
+                uid: "uid-c",
+                claim: "default/c",
+                results: &results,
+                users: Users::Naming(&["dev"]),
+            };
+            entries(pod, &[used], |_| Some(takes.as_slice())).unwrap()
+        };
+        let enough = shape(spec("3", "3"), json!({}));
+        assert_eq!(enough.covered(&entries(&enough)), Ok(()));
+        // What the pod sets is what it asks, with the devices in it.
+        let asked = Resources {
+            milli_cpu: 3000,
+            ..Resources::default()
+        };
+        assert_eq!(enough.demand(&asked, &entries(&enough)).milli_cpu, 3000);
+
+        let low_request = shape(spec("2", "3"), json!({}));
+        assert_eq!(
+            low_request.covered(&entries(&low_request)).unwrap_err(),
+            "pod level request for cpu is insufficient to cover the aggregated container and \
+             node-allocatable DRA requests"
+        );
+        let low_limit = shape(spec("3", "2"), json!({}));
+        assert_eq!(
+            low_limit.covered(&entries(&low_limit)).unwrap_err(),
+            "pod level limit for cpu is insufficient to cover the limit and DRA overhead for \
+             container a"
+        );
+    }
+}

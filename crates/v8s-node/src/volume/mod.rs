@@ -931,7 +931,11 @@ impl VolumeManager {
         }
         self.release(pod_uid).await?;
         sys::unmount_below(&dir).map_err(io_error("unmounting the pod's volumes"))?;
-        std::fs::remove_dir_all(dir).map_err(io_error("removing the pod's directory"))
+        // A pod can leave any number of files behind.
+        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir))
+            .await
+            .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+            .map_err(io_error("removing the pod's directory"))
     }
 }
 

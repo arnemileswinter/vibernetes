@@ -1,10 +1,9 @@
 use serde_json::{Value, json};
-use v8s_api::client::ListOptions;
 use v8s_api::client::fake::FakeClient;
+use v8s_api::client::{DeleteOptions, ListOptions, ListWatchEvent};
 
 use super::*;
-
-const NAMESPACES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "namespaces");
+use crate::framework::testing::{FakeClock, Harness};
 
 pub(crate) async fn create(
     client: &FakeClient,
@@ -26,48 +25,56 @@ pub(crate) async fn create(
         .unwrap()
 }
 
-/// Makes the store hold what the API holds, as a reflector would.
-pub(crate) async fn fill(client: &FakeClient, gvr: GroupVersionResource, store: &Store<ObjectKey>) {
-    let list = client
+pub(crate) async fn list(client: &FakeClient, gvr: GroupVersionResource) -> Vec<Object> {
+    client
         .list(&ResourceScope::all(gvr), &ListOptions::default())
         .await
-        .unwrap();
-    store.replace(list.items);
+        .unwrap()
+        .items
+}
+
+/// A context whose informers hold what a test puts into them with [`fill`].
+pub(crate) fn context(client: &Arc<FakeClient>) -> Context {
+    Context::new(client.clone(), Arc::new(FakeClock::new()))
+}
+
+/// Makes the informer hold what the API holds, as its reflector would.
+pub(crate) async fn fill(client: &FakeClient, ctx: &Context, gvr: GroupVersionResource) {
+    let objects = list(client, gvr.clone()).await;
+    ctx.informers
+        .informer(&gvr)
+        .apply(ListWatchEvent::Replace(objects));
 }
 
 struct Fixture {
     client: Arc<FakeClient>,
-    namespaces: Arc<Store<ObjectKey>>,
-    accounts: Arc<Store<ObjectKey>>,
-    controller: ServiceAccountController,
+    ctx: Context,
+    controller: Arc<ServiceAccountController>,
 }
 
 impl Fixture {
     fn new() -> Self {
         let client = Arc::new(FakeClient::new());
-        let namespaces = Arc::new(Store::default());
-        let accounts = Arc::new(Store::default());
-        let controller =
-            ServiceAccountController::new(client.clone(), namespaces.clone(), accounts.clone());
+        let ctx = context(&client);
+        let controller = ServiceAccountController::new(&ctx);
         Self {
             client,
-            namespaces,
-            accounts,
+            ctx,
             controller,
         }
     }
 
     async fn namespace(&self, body: Value) {
         create(&self.client, NAMESPACES, None, &body).await;
-        fill(&self.client, NAMESPACES, &self.namespaces).await;
+        fill(&self.client, &self.ctx, NAMESPACES).await;
     }
 
     async fn account_names(&self, namespace: &str) -> Vec<String> {
-        fill(&self.client, SERVICE_ACCOUNTS, &self.accounts).await;
-        self.accounts
-            .list()
+        fill(&self.client, &self.ctx, SERVICE_ACCOUNTS).await;
+        self.controller
+            .service_accounts
+            .in_namespace(namespace)
             .iter()
-            .filter(|a| &*a.meta.namespace == namespace)
             .map(|a| a.meta.name.to_string())
             .collect()
     }
@@ -78,11 +85,11 @@ async fn an_active_namespace_gets_the_default_account_once() {
     let f = Fixture::new();
     f.namespace(json!({"metadata": {"name": "n"}, "status": {"phase": "Active"}}))
         .await;
-    f.controller.sync("n").await.unwrap();
+    f.controller.ensure("n").await.unwrap();
     assert_eq!(f.account_names("n").await, ["default"]);
 
     let revision = f.client.revision();
-    f.controller.sync("n").await.unwrap();
+    f.controller.ensure("n").await.unwrap();
     assert_eq!(f.client.revision(), revision);
 }
 
@@ -99,7 +106,7 @@ async fn a_deleted_account_is_recreated() {
     )
     .await;
     assert_eq!(f.account_names("n").await, ["other"]);
-    f.controller.sync("n").await.unwrap();
+    f.controller.ensure("n").await.unwrap();
     assert_eq!(f.account_names("n").await, ["default", "other"]);
 }
 
@@ -114,7 +121,7 @@ async fn an_account_the_cache_has_not_seen_is_not_an_error() {
         &json!({"metadata": {"name": "default"}}),
     )
     .await;
-    f.controller.sync("n").await.unwrap();
+    f.controller.ensure("n").await.unwrap();
 }
 
 #[tokio::test]
@@ -122,8 +129,8 @@ async fn terminating_and_unknown_namespaces_get_nothing() {
     let f = Fixture::new();
     f.namespace(json!({"metadata": {"name": "n"}, "status": {"phase": "Terminating"}}))
         .await;
-    f.controller.sync("n").await.unwrap();
-    f.controller.sync("missing").await.unwrap();
+    f.controller.ensure("n").await.unwrap();
+    f.controller.ensure("missing").await.unwrap();
     assert!(f.account_names("n").await.is_empty());
     assert!(f.account_names("missing").await.is_empty());
 }
@@ -138,4 +145,50 @@ fn a_create_refused_for_a_terminating_namespace_is_recognised() {
     .unwrap();
     assert!(namespace_is_terminating(&refused));
     assert!(!namespace_is_terminating(&Status::internal_error("boom")));
+}
+
+#[tokio::test]
+async fn namespaces_and_deleted_default_accounts_are_queued() {
+    let f = Fixture::new();
+    f.namespace(json!({"metadata": {"name": "n"}, "status": {"phase": "Active"}}))
+        .await;
+    f.namespace(json!({"metadata": {"name": "t"}, "status": {"phase": "Terminating"}}))
+        .await;
+    let queue = f.controller.queue();
+    assert_eq!(queue.len(), 1);
+    let key = queue.get().await.unwrap();
+    assert_eq!(key, ObjectKey::new("", "n"));
+    f.controller.sync(&key).await.unwrap();
+    queue.done(&key);
+
+    assert_eq!(f.account_names("n").await, ["default"]);
+    let target = ResourceScope::namespaced(SERVICE_ACCOUNTS, "n").object("default");
+    f.client
+        .delete(&target, &DeleteOptions::default())
+        .await
+        .unwrap();
+    fill(&f.client, &f.ctx, SERVICE_ACCOUNTS).await;
+    assert_eq!(queue.get().await, Some(ObjectKey::new("", "n")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_running_controller_keeps_the_default_account_in_place() {
+    let mut h = Harness::new();
+    h.start(ServiceAccountController::new(&h.ctx));
+    let namespace = json!({"metadata": {"name": "n"}, "status": {"phase": "Active"}});
+    h.create(&NAMESPACES, "", &namespace).await;
+    h.settle().await;
+    let uid = h
+        .try_get(&SERVICE_ACCOUNTS, "n", "default")
+        .await
+        .unwrap()
+        .meta
+        .uid
+        .clone();
+
+    h.delete(&SERVICE_ACCOUNTS, "n", "default").await;
+    h.settle().await;
+    let recreated = h.try_get(&SERVICE_ACCOUNTS, "n", "default").await.unwrap();
+    assert_ne!(recreated.meta.uid, uid);
+    h.stop().await;
 }

@@ -2,18 +2,22 @@
 //! that names an existing ServiceAccount is filled with a signed token, the root CA and the
 //! namespace; one whose account is gone is deleted.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{Secret, ServiceAccount};
-use tokio::sync::watch;
-use v8s_api::client::cache::{ObjectKey, Store};
-use v8s_api::client::{Client, DeleteOptions, Object, Preconditions, WriteOptions};
-use v8s_api::ident::{GroupVersionResource, ResourceRef};
+use tokio::sync::{mpsc, watch};
+use v8s_api::client::cache::{Change, ObjectKey, Store, reflect};
+use v8s_api::client::queue::WorkQueue;
+use v8s_api::client::{
+    Client, DeleteOptions, ListWatch, ListWatchOptions, Object, Preconditions, WriteOptions,
+};
+use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
 use v8s_api::meta;
 use v8s_api::status::Status;
 
+use crate::framework::{Context, Informer, Shutdown};
 use crate::serviceaccount::SERVICE_ACCOUNTS;
 
 pub(crate) const SECRETS: GroupVersionResource =
@@ -140,37 +144,104 @@ fn internal(error: impl std::fmt::Display) -> Status {
     Status::internal_error(error)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Work {
+    Secret(ObjectKey),
+    Account(ObjectKey),
+}
+
 pub struct ServiceAccountTokenController {
     client: Arc<dyn Client>,
-    service_accounts: Arc<Store<ObjectKey>>,
-    /// The Secrets of type [`SECRET_TYPE`].
-    secrets: Arc<Store<ObjectKey>>,
+    service_accounts: Arc<Informer>,
+    /// Only the Secrets of type [`SECRET_TYPE`].
+    secrets: Store<ObjectKey>,
     signer: Arc<dyn TokenSigner>,
     root_ca: watch::Receiver<Arc<str>>,
+    // Holds each token Secret and each ServiceAccount at most once.
+    queue: WorkQueue<Work>,
 }
 
 impl ServiceAccountTokenController {
     #[must_use]
     pub fn new(
-        client: Arc<dyn Client>,
-        service_accounts: Arc<Store<ObjectKey>>,
-        secrets: Arc<Store<ObjectKey>>,
+        ctx: &Context,
         signer: Arc<dyn TokenSigner>,
         root_ca: watch::Receiver<Arc<str>>,
-    ) -> Self {
-        Self {
-            client,
-            service_accounts,
-            secrets,
+    ) -> Arc<Self> {
+        let controller = Arc::new(Self {
+            client: ctx.client.clone(),
+            service_accounts: ctx.informers.informer(&SERVICE_ACCOUNTS),
+            secrets: Store::default(),
             signer,
             root_ca,
+            queue: WorkQueue::default(),
+        });
+        let weak: Weak<Self> = Arc::downgrade(&controller);
+        controller.service_accounts.on_change(move |change| {
+            if let Some(controller) = weak.upgrade()
+                && let Change::Updated { key, .. } | Change::Deleted { key, .. } = change
+            {
+                controller.queue.add(Work::Account(key.clone()));
+            }
+        });
+        controller
+    }
+
+    /// Follows the token Secrets and works off what they and the accounts ask for, until
+    /// shutdown.
+    pub async fn run(self: Arc<Self>, mut shutdown: Shutdown) {
+        // Changes wait here only while the queue's lock is taken.
+        let (changes, mut changed) = mpsc::channel(64);
+        let source = ListWatch::new(
+            self.client.clone(),
+            ResourceScope::all(SECRETS),
+            ListWatchOptions {
+                field_selector: Some(SECRET_FIELD_SELECTOR.to_owned()),
+                ..ListWatchOptions::default()
+            },
+        );
+        let reflecting = reflect(source, &self.secrets, changes);
+        let enqueueing = async {
+            while let Some(change) = changed.recv().await {
+                self.queue.add(Work::Secret(change.key().clone()));
+            }
+        };
+        let mut root_ca = self.root_ca.clone();
+        let republishing = async {
+            while root_ca.changed().await.is_ok() {
+                for secret in self.secrets.list() {
+                    self.queue.add(Work::Secret(ObjectKey::of(&secret)));
+                }
+            }
+        };
+        let working = async {
+            self.service_accounts.wait_synced().await;
+            self.secrets.wait_synced().await;
+            while let Some(work) = self.queue.get().await {
+                let result = match &work {
+                    Work::Secret(key) => self.sync_secret(key).await,
+                    Work::Account(key) => self.sync_service_account(key).await,
+                };
+                match result {
+                    Ok(()) => self.queue.forget(&work),
+                    Err(error) => {
+                        tracing::warn!(?work, %error, "service account token sync failed");
+                        self.queue.add_rate_limited(work.clone());
+                    }
+                }
+                self.queue.done(&work);
+            }
+        };
+        tokio::select! {
+            _ = async { tokio::join!(reflecting, enqueueing, republishing, working) } => {}
+            _ = shutdown.wait_for(|stop| *stop) => {}
         }
     }
 
     /// The account in the cache or, failing that, at the server, if it is the one `uid` names.
     async fn account(&self, key: &ObjectKey, uid: &str) -> Result<Option<Object>, Status> {
         let matches = |account: &Object| uid.is_empty() || *account.meta.uid == *uid;
-        if let Some(account) = self.service_accounts.get(key).filter(matches) {
+        if let Some(account) = self.service_accounts.get_key(key).filter(matches) {
             return Ok(Some(account));
         }
         let target = ResourceRef::namespaced(SERVICE_ACCOUNTS, &*key.namespace, &*key.name);
@@ -198,10 +269,7 @@ impl ServiceAccountTokenController {
     }
 
     /// Fills the token Secret under `key`, or deletes it when its account does not exist.
-    ///
-    /// # Errors
-    /// When a request fails in a way worth retrying, or no token can be signed.
-    pub async fn sync_secret(&self, key: &ObjectKey) -> Result<(), Status> {
+    async fn sync_secret(&self, key: &ObjectKey) -> Result<(), Status> {
         let Some(cached) = self.secrets.get(key) else {
             return self.forget_secret(key).await;
         };
@@ -249,7 +317,7 @@ impl ServiceAccountTokenController {
 
     /// Removes a deleted token Secret from the `secrets` of the accounts that list it.
     async fn forget_secret(&self, key: &ObjectKey) -> Result<(), Status> {
-        for cached in in_namespace(&self.service_accounts, &key.namespace) {
+        for cached in self.service_accounts.in_namespace(&key.namespace) {
             let mut account: ServiceAccount = cached.decode().map_err(internal)?;
             let Some(secrets) = &mut account.secrets else {
                 continue;
@@ -279,11 +347,11 @@ impl ServiceAccountTokenController {
 
     /// Deletes the token Secrets that name the account under `key` but not the account that
     /// exists now.
-    ///
-    /// # Errors
-    /// When a delete fails in a way worth retrying.
-    pub async fn sync_service_account(&self, key: &ObjectKey) -> Result<(), Status> {
-        let current_uid = self.service_accounts.get(key).map(|a| a.meta.uid.clone());
+    async fn sync_service_account(&self, key: &ObjectKey) -> Result<(), Status> {
+        let current_uid = self
+            .service_accounts
+            .get_key(key)
+            .map(|a| a.meta.uid.clone());
         for secret in in_namespace(&self.secrets, &key.namespace) {
             let stale = account_of(&secret).is_some_and(|(name, uid)| {
                 *name == *key.name

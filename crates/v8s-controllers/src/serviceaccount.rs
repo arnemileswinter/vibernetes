@@ -1,14 +1,19 @@
 //! Keeps a `default` ServiceAccount in every active namespace.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use serde::Deserialize;
-use v8s_api::client::cache::{ObjectKey, Store};
-use v8s_api::client::{Client, Object, WriteOptions};
+use v8s_api::client::cache::{Change, ObjectKey};
+use v8s_api::client::queue::WorkQueue;
+use v8s_api::client::{BoxFuture, Client, Object, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::status::Status;
 
+use crate::framework::{Context, Error, Informer, Reconciler};
+
+pub(crate) const NAMESPACES: GroupVersionResource =
+    GroupVersionResource::from_static("", "v1", "namespaces");
 pub(crate) const SERVICE_ACCOUNTS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "serviceaccounts");
 
@@ -49,39 +54,48 @@ pub(crate) fn is_active(namespace: &Object) -> bool {
 
 pub struct ServiceAccountController {
     client: Arc<dyn Client>,
-    namespaces: Arc<Store<ObjectKey>>,
-    service_accounts: Arc<Store<ObjectKey>>,
+    namespaces: Arc<Informer>,
+    service_accounts: Arc<Informer>,
+    /// Keys of namespaces.
+    queue: WorkQueue<ObjectKey>,
 }
 
 impl ServiceAccountController {
     #[must_use]
-    pub fn new(
-        client: Arc<dyn Client>,
-        namespaces: Arc<Store<ObjectKey>>,
-        service_accounts: Arc<Store<ObjectKey>>,
-    ) -> Self {
-        Self {
-            client,
-            namespaces,
-            service_accounts,
-        }
+    pub fn new(ctx: &Context) -> Arc<Self> {
+        let controller = Arc::new(Self {
+            client: ctx.client.clone(),
+            namespaces: ctx.informers.informer(&NAMESPACES),
+            service_accounts: ctx.informers.informer(&SERVICE_ACCOUNTS),
+            queue: WorkQueue::default(),
+        });
+        let weak: Weak<Self> = Arc::downgrade(&controller);
+        controller.namespaces.on_change(move |change| {
+            if let Some(controller) = weak.upgrade()
+                && let Change::Added { key, new } | Change::Updated { key, new, .. } = change
+                && is_active(new)
+            {
+                controller.queue.add(key.clone());
+            }
+        });
+        let weak = Arc::downgrade(&controller);
+        controller.service_accounts.on_change(move |change| {
+            if let Some(controller) = weak.upgrade()
+                && let Change::Deleted { key, .. } = change
+                && &*key.name == NAME
+            {
+                controller.queue.add(ObjectKey::new("", &key.namespace));
+            }
+        });
+        controller
     }
 
     /// Ensures the account exists in the namespace called `name`.
-    ///
-    /// # Errors
-    /// When the create fails for another reason than the account existing or the namespace
-    /// terminating.
-    pub async fn sync(&self, name: &str) -> Result<(), Status> {
-        let Some(namespace) = self.namespaces.get(&ObjectKey::new("", name)) else {
+    async fn ensure(&self, name: &str) -> Result<(), Status> {
+        let Some(namespace) = self.namespaces.get("", name) else {
             return Ok(());
         };
-        if !is_active(&namespace)
-            || self
-                .service_accounts
-                .get(&ObjectKey::new(name, NAME))
-                .is_some()
-        {
+        if !is_active(&namespace) || self.service_accounts.get(name, NAME).is_some() {
             return Ok(());
         }
         let body = serde_json::json!({
@@ -105,6 +119,20 @@ impl ServiceAccountController {
             }
             Err(status) => Err(status),
         }
+    }
+}
+
+impl Reconciler for ServiceAccountController {
+    fn name(&self) -> &'static str {
+        "serviceaccount-controller"
+    }
+
+    fn queue(&self) -> &WorkQueue<ObjectKey> {
+        &self.queue
+    }
+
+    fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move { Ok(self.ensure(&key.name).await?) })
     }
 }
 

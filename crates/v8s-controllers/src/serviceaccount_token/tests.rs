@@ -1,10 +1,10 @@
 use serde_json::{Value, json};
 use v8s_api::client::ListOptions;
 use v8s_api::client::fake::FakeClient;
-use v8s_api::ident::ResourceScope;
 
 use super::*;
-use crate::serviceaccount::tests::{create, fill};
+use crate::framework::testing::Harness;
+use crate::serviceaccount::tests::{context, create, fill};
 
 struct Signer;
 
@@ -30,34 +30,25 @@ impl TokenSigner for Broken {
 
 struct Fixture {
     client: Arc<FakeClient>,
-    accounts: Arc<Store<ObjectKey>>,
-    secrets: Arc<Store<ObjectKey>>,
-    controller: ServiceAccountTokenController,
+    ctx: Context,
+    controller: Arc<ServiceAccountTokenController>,
 }
 
 impl Fixture {
     fn new(signer: Arc<dyn TokenSigner>) -> Self {
         let client = Arc::new(FakeClient::new());
-        let accounts = Arc::new(Store::default());
-        let secrets = Arc::new(Store::default());
+        let ctx = context(&client);
         let (_, root_ca) = watch::channel(Arc::from("ROOT CA"));
-        let controller = ServiceAccountTokenController::new(
-            client.clone(),
-            accounts.clone(),
-            secrets.clone(),
-            signer,
-            root_ca,
-        );
+        let controller = ServiceAccountTokenController::new(&ctx, signer, root_ca);
         Self {
             client,
-            accounts,
-            secrets,
+            ctx,
             controller,
         }
     }
 
     async fn refresh(&self) {
-        fill(&self.client, SERVICE_ACCOUNTS, &self.accounts).await;
+        fill(&self.client, &self.ctx, SERVICE_ACCOUNTS).await;
         let secrets = self
             .client
             .list(
@@ -69,7 +60,7 @@ impl Fixture {
             )
             .await
             .unwrap();
-        self.secrets.replace(secrets.items);
+        self.controller.secrets.replace(secrets.items);
     }
 
     async fn account(&self, name: &str, body: Value) -> String {
@@ -96,7 +87,8 @@ impl Fixture {
 
     async fn secret(&self, name: &str) -> Option<Secret> {
         self.refresh().await;
-        self.secrets
+        self.controller
+            .secrets
             .get(&ObjectKey::new("n", name))
             .map(|s| s.decode().unwrap())
     }
@@ -273,8 +265,9 @@ async fn a_deleted_secret_is_dropped_from_the_accounts_that_list_it() {
     assert_eq!(f.client.revision(), revision + 1);
     f.refresh().await;
     let account: ServiceAccount = f
-        .accounts
-        .get(&ObjectKey::new("n", "builder"))
+        .controller
+        .service_accounts
+        .get("n", "builder")
         .unwrap()
         .decode()
         .unwrap();
@@ -298,4 +291,52 @@ fn nothing_is_missing_from_a_complete_secret() {
     assert!(Missing::of(&secret, "OTHER").ca);
     // Without a root CA to publish the key is left alone.
     assert!(!Missing::of(&secret, "").any());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_running_controller_fills_and_removes_token_secrets() {
+    let h = Harness::new();
+    let (root_ca, receiver) = watch::channel(Arc::from("ROOT CA"));
+    let controller = ServiceAccountTokenController::new(&h.ctx, Arc::new(Signer), receiver);
+    let (stop, stopped) = watch::channel(false);
+    let running = tokio::spawn(controller.run(stopped));
+
+    let account = h
+        .create(
+            &SERVICE_ACCOUNTS,
+            "n",
+            &json!({"metadata": {"name": "builder"}}),
+        )
+        .await;
+    let token_secret = json!({
+        "metadata": {"name": "t", "annotations": {NAME_ANNOTATION: "builder"}},
+        "type": SECRET_TYPE,
+    });
+    h.create(&SECRETS, "n", &token_secret).await;
+    let opaque = json!({
+        "metadata": {"name": "opaque", "annotations": {NAME_ANNOTATION: "nobody"}},
+        "type": "Opaque",
+    });
+    h.create(&SECRETS, "n", &opaque).await;
+    h.settle().await;
+    let secret: Secret = h.get(&SECRETS, "n", "t").await;
+    assert_eq!(
+        text(&secret, "token"),
+        format!("signed:n:builder:{}:t", account.meta.uid)
+    );
+    assert_eq!(text(&secret, "ca.crt"), "ROOT CA");
+
+    root_ca.send_replace(Arc::from("NEW CA"));
+    h.settle().await;
+    let secret: Secret = h.get(&SECRETS, "n", "t").await;
+    assert_eq!(text(&secret, "ca.crt"), "NEW CA");
+
+    h.delete(&SERVICE_ACCOUNTS, "n", "builder").await;
+    h.settle().await;
+    assert!(h.try_get(&SECRETS, "n", "t").await.is_none());
+    assert!(h.try_get(&SECRETS, "n", "opaque").await.is_some());
+
+    stop.send_replace(true);
+    running.await.unwrap();
+    h.stop().await;
 }

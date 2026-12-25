@@ -2,17 +2,19 @@
 //! every namespace and keeps it that way.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use k8s_openapi::api::core::v1::ConfigMap;
-use tokio::sync::watch;
-use v8s_api::client::cache::{ObjectKey, Store};
-use v8s_api::client::{Client, WriteOptions};
+use tokio::sync::{mpsc, watch};
+use v8s_api::client::cache::{Change, ObjectKey, Store, reflect};
+use v8s_api::client::queue::WorkQueue;
+use v8s_api::client::{BoxFuture, Client, ListWatch, ListWatchOptions, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceScope};
 use v8s_api::status::Status;
 
-use crate::serviceaccount::namespace_is_terminating;
+use crate::framework::{Context, Error, Informer, Reconciler, Shutdown};
+use crate::serviceaccount::{NAMESPACES, is_active, namespace_is_terminating};
 
 pub(crate) const CONFIG_MAPS: GroupVersionResource =
     GroupVersionResource::from_static("", "v1", "configmaps");
@@ -54,30 +56,80 @@ fn encode(config_map: &ConfigMap) -> Result<Bytes, Status> {
 
 pub struct RootCaPublisher {
     client: Arc<dyn Client>,
-    config_maps: Arc<Store<ObjectKey>>,
+    namespaces: Arc<Informer>,
+    /// Only the ConfigMaps called [`CONFIG_MAP_NAME`]: one per namespace.
+    config_maps: Store<ObjectKey>,
     /// PEM certificates. A new value is published to every namespace.
     root_ca: watch::Receiver<Arc<str>>,
+    /// Keys of namespaces.
+    queue: WorkQueue<ObjectKey>,
 }
 
 impl RootCaPublisher {
     #[must_use]
-    pub fn new(
-        client: Arc<dyn Client>,
-        config_maps: Arc<Store<ObjectKey>>,
-        root_ca: watch::Receiver<Arc<str>>,
-    ) -> Self {
-        Self {
-            client,
-            config_maps,
+    pub fn new(ctx: &Context, root_ca: watch::Receiver<Arc<str>>) -> Arc<Self> {
+        let publisher = Arc::new(Self {
+            client: ctx.client.clone(),
+            namespaces: ctx.informers.informer(&NAMESPACES),
+            config_maps: Store::default(),
             root_ca,
+            queue: WorkQueue::default(),
+        });
+        let weak: Weak<Self> = Arc::downgrade(&publisher);
+        publisher.namespaces.on_change(move |change| {
+            if let Some(publisher) = weak.upgrade()
+                && let Change::Added { key, new } | Change::Updated { key, new, .. } = change
+                && is_active(new)
+            {
+                publisher.queue.add(key.clone());
+            }
+        });
+        publisher
+    }
+
+    fn on_config_map_change(&self, change: &Change<ObjectKey>) {
+        if let Change::Updated { key, .. } | Change::Deleted { key, .. } = change {
+            self.queue.add(ObjectKey::new("", &key.namespace));
+        }
+    }
+
+    /// Follows the published ConfigMaps and the root CA until shutdown. The workers wait
+    /// for this to have started.
+    pub async fn run(self: Arc<Self>, mut shutdown: Shutdown) {
+        // One undelivered change per namespace is the most a burst of namespace creations
+        // leaves behind between two polls.
+        let (changes, mut changed) = mpsc::channel(64);
+        let source = ListWatch::new(
+            self.client.clone(),
+            ResourceScope::all(CONFIG_MAPS),
+            ListWatchOptions {
+                field_selector: Some(format!("metadata.name={CONFIG_MAP_NAME}")),
+                ..ListWatchOptions::default()
+            },
+        );
+        let reflecting = reflect(source, &self.config_maps, changes);
+        let enqueueing = async {
+            while let Some(change) = changed.recv().await {
+                self.on_config_map_change(&change);
+            }
+        };
+        let mut root_ca = self.root_ca.clone();
+        let republishing = async {
+            while root_ca.changed().await.is_ok() {
+                for namespace in self.namespaces.list() {
+                    self.queue.add(ObjectKey::of(&namespace));
+                }
+            }
+        };
+        tokio::select! {
+            _ = async { tokio::join!(reflecting, enqueueing, republishing) } => {}
+            _ = shutdown.wait_for(|stop| *stop) => {}
         }
     }
 
     /// Creates or corrects the ConfigMap of `namespace`.
-    ///
-    /// # Errors
-    /// When the write fails for another reason than the namespace being gone or terminating.
-    pub async fn sync(&self, namespace: &str) -> Result<(), Status> {
+    async fn publish(&self, namespace: &str) -> Result<(), Status> {
+        self.config_maps.wait_synced().await;
         let root_ca = self.root_ca.borrow().clone();
         let scope = ResourceScope::namespaced(CONFIG_MAPS, namespace);
         let Some(current) = self
@@ -128,6 +180,20 @@ impl RootCaPublisher {
             )
             .await
             .map(drop)
+    }
+}
+
+impl Reconciler for RootCaPublisher {
+    fn name(&self) -> &'static str {
+        "root-ca-certificate-publisher-controller"
+    }
+
+    fn queue(&self) -> &WorkQueue<ObjectKey> {
+        &self.queue
+    }
+
+    fn sync<'a>(&'a self, key: &'a ObjectKey) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move { Ok(self.publish(&key.name).await?) })
     }
 }
 

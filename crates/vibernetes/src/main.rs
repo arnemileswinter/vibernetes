@@ -1,5 +1,6 @@
 //! Vibernetes: a Kubernetes distribution in one binary.
 
+mod controllers;
 mod flags;
 mod server;
 

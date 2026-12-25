@@ -1,4 +1,5 @@
-//! `vibernetes server`: one control plane. Store, registry and API endpoint.
+//! `vibernetes server`: one control plane. Store, registry, API endpoint and, while this
+//! server leads, the control loops.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use std::time::SystemTime;
 
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 use tracing::{info, warn};
 use v8s_apiserver::audit::{AuditConfig, AuditLog};
 use v8s_apiserver::authn::{
@@ -14,7 +16,7 @@ use v8s_apiserver::authn::{
     RequestHeaderConfig, TokenAuthenticator, TokenIssuer, TokenVerifier, X509,
 };
 use v8s_apiserver::discovery::Discovery;
-use v8s_apiserver::handlers::Api;
+use v8s_apiserver::handlers::{Api, Encodings};
 use v8s_apiserver::health::HealthChecks;
 use v8s_apiserver::openapi::OpenApi;
 use v8s_apiserver::pki::{FRONT_PROXY_CLIENT, Pki, PkiConfig, write_private};
@@ -22,10 +24,12 @@ use v8s_apiserver::registry::{Registry, Tokens};
 use v8s_apiserver::sealer::KeyringSealer;
 use v8s_apiserver::serve::{Limits, serve};
 use v8s_apiserver::tls::Tls;
+use v8s_controllers::cidr::{Cidr, CidrError};
 use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_store::{Backend, Config, Memory, Redb, Store};
 
+use crate::controllers;
 use crate::flags::{self, FlagError};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -45,49 +49,8 @@ usage: vibernetes server [flags]
   --cluster-domain=<domain>         DNS domain of the cluster (default cluster.local)
   --ephemeral-store                 keep all state in memory; it is lost on exit";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Cidr {
-    network: IpAddr,
-    prefix: u8,
-}
-
-impl std::str::FromStr for Cidr {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, String> {
-        let (address, prefix) = text.split_once('/').ok_or("expected <address>/<prefix>")?;
-        let address: IpAddr = address.parse().map_err(|_| "invalid address")?;
-        let prefix: u8 = prefix.parse().map_err(|_| "invalid prefix length")?;
-        let network = match address {
-            IpAddr::V4(v4) if prefix <= 32 => {
-                let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
-                IpAddr::V4((u32::from(v4) & mask).into())
-            }
-            IpAddr::V6(v6) if prefix <= 128 => {
-                let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
-                IpAddr::V6((u128::from(v6) & mask).into())
-            }
-            _ => return Err("prefix length out of range".to_owned()),
-        };
-        Ok(Self { network, prefix })
-    }
-}
-
-impl std::fmt::Display for Cidr {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.network, self.prefix)
-    }
-}
-
-impl Cidr {
-    /// The first usable address: the cluster IP of the `kubernetes` Service.
-    fn first(self) -> IpAddr {
-        match self.network {
-            IpAddr::V4(v4) => IpAddr::V4((u32::from(v4) | 1).into()),
-            IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) | 1).into()),
-        }
-    }
-}
+const DEFAULT_SERVICE_CIDR: &str = "10.43.0.0/16";
+const DEFAULT_CLUSTER_CIDR: &str = "10.42.0.0/16";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
@@ -98,8 +61,8 @@ struct Options {
     advertise_address: Option<IpAddr>,
     tls_sans: Vec<String>,
     token_file: Option<PathBuf>,
-    service_cidr: Cidr,
-    cluster_cidr: Cidr,
+    service_cidr: Option<Cidr>,
+    cluster_cidr: Option<Cidr>,
     cluster_domain: String,
     ephemeral_store: bool,
     help: bool,
@@ -115,14 +78,8 @@ impl Options {
             advertise_address: None,
             tls_sans: Vec::new(),
             token_file: None,
-            service_cidr: Cidr {
-                network: Ipv4Addr::new(10, 43, 0, 0).into(),
-                prefix: 16,
-            },
-            cluster_cidr: Cidr {
-                network: Ipv4Addr::new(10, 42, 0, 0).into(),
-                prefix: 16,
-            },
+            service_cidr: None,
+            cluster_cidr: None,
             cluster_domain: "cluster.local".to_owned(),
             ephemeral_store: false,
             help: false,
@@ -136,8 +93,8 @@ impl Options {
                 "advertise-address" => options.advertise_address = Some(flag.parse()?),
                 "tls-san" => options.tls_sans.push(flag.value()?),
                 "token-file" => options.token_file = Some(flag.value()?.into()),
-                "service-cluster-ip-range" => options.service_cidr = flag.parse()?,
-                "cluster-cidr" => options.cluster_cidr = flag.parse()?,
+                "service-cluster-ip-range" => options.service_cidr = Some(flag.parse()?),
+                "cluster-cidr" => options.cluster_cidr = Some(flag.parse()?),
                 "cluster-domain" => options.cluster_domain = flag.value()?,
                 "ephemeral-store" => options.ephemeral_store = flag.switch()?,
                 "help" => options.help = flag.switch()?,
@@ -154,6 +111,16 @@ impl Options {
             .or(self.node_ip)
             .or((!self.bind_address.is_unspecified()).then_some(self.bind_address))
             .unwrap_or(Ipv4Addr::LOCALHOST.into())
+    }
+
+    fn service_cidr(&self) -> Result<Cidr, CidrError> {
+        self.service_cidr
+            .map_or_else(|| DEFAULT_SERVICE_CIDR.parse(), Ok)
+    }
+
+    fn cluster_cidr(&self) -> Result<Cidr, CidrError> {
+        self.cluster_cidr
+            .map_or_else(|| DEFAULT_CLUSTER_CIDR.parse(), Ok)
     }
 }
 
@@ -192,6 +159,12 @@ async fn run(options: Options) -> Result<(), Error> {
         std::fs::metadata(file).map_err(|e| format!("--token-file {}: {e}", file.display()))?;
     }
 
+    let (service_cidr, cluster_cidr) = (options.service_cidr()?, options.cluster_cidr()?);
+    // The first address of the range is the `kubernetes` Service.
+    let service_ip = service_cidr
+        .nth(1)
+        .ok_or("--service-cluster-ip-range holds no address for a Service")?;
+
     let mut dns_names = Vec::new();
     let mut ip_addresses = vec![options.advertised()];
     ip_addresses.extend(options.node_ip);
@@ -206,7 +179,7 @@ async fn run(options: Options) -> Result<(), Error> {
             dir: dir.join("pki"),
             key_type: KeyType::DEFAULT,
             cluster_domain: options.cluster_domain.clone(),
-            service_ip: options.service_cidr.first(),
+            service_ip,
             dns_names,
             ip_addresses,
         },
@@ -273,18 +246,39 @@ async fn run(options: Options) -> Result<(), Error> {
         discovery: Discovery::builtin(&address.to_string()),
         openapi: OpenApi::new(),
         health: HealthChecks::default(),
+        encodings: Encodings::default(),
         openid,
         registry: registry.clone(),
     });
     info!(
         address = %listener.local_addr()?,
-        service_cidr = %options.service_cidr,
-        cluster_cidr = %options.cluster_cidr,
+        %service_cidr,
+        %cluster_cidr,
         "serving the Kubernetes API"
     );
 
-    serve(listener, tls, Limits::default(), api, terminated()).await?;
+    // This server always leads; with replicated control planes the signal follows the
+    // store, and the loops below run on one server at a time.
+    let (leadership, leading) = watch::channel(true);
+    let settings = controllers::Settings {
+        registry,
+        advertise_address: options.advertised(),
+        secure_port: options.secure_port,
+        service_cidr,
+        cluster_cidr,
+        root_ca: pki.cluster_ca().trust_pem().into(),
+    };
+    let mut loops = tokio::spawn(controllers::run(settings, leading));
+    tokio::select! {
+        served = serve(listener, tls, Limits::default(), api, terminated()) => served?,
+        ended = &mut loops => {
+            ended??;
+            return Err("the control loops ended while the server runs".into());
+        }
+    }
     info!("shutting down");
+    drop(leadership);
+    loops.await??;
     store.shutdown().await;
     Ok(())
 }
@@ -320,7 +314,9 @@ mod tests {
         assert_eq!(defaults.bind_address, IpAddr::from(Ipv4Addr::UNSPECIFIED));
         assert_eq!(defaults.data_dir, PathBuf::from("."));
         assert_eq!(defaults.advertised(), IpAddr::from(Ipv4Addr::LOCALHOST));
-        assert_eq!(defaults.service_cidr.first(), IpAddr::from([10, 43, 0, 1]));
+        let service_ip = defaults.service_cidr().unwrap().nth(1);
+        assert_eq!(service_ip, Some(IpAddr::from([10, 43, 0, 1])));
+        assert_eq!(defaults.cluster_cidr().unwrap().to_string(), "10.42.0.0/16");
 
         let harness = parse(&[
             "--node-ip=192.168.1.1",
@@ -336,10 +332,14 @@ mod tests {
     #[test]
     fn address_ranges_are_checked() {
         let options = parse(&["--service-cluster-ip-range=10.96.7.9/12"]).unwrap();
-        assert_eq!(options.service_cidr.to_string(), "10.96.0.0/12");
-        assert_eq!(options.service_cidr.first(), IpAddr::from([10, 96, 0, 1]));
+        let service_cidr = options.service_cidr().unwrap();
+        assert_eq!(service_cidr.to_string(), "10.96.0.0/12");
+        assert_eq!(service_cidr.nth(1), Some(IpAddr::from([10, 96, 0, 1])));
         let v6 = parse(&["--cluster-cidr", "fd00::/64"]).unwrap();
-        assert_eq!(v6.cluster_cidr.first().to_string(), "fd00::1");
+        assert_eq!(
+            v6.cluster_cidr().unwrap().nth(1).unwrap().to_string(),
+            "fd00::1"
+        );
         for bad in ["10.0.0.0", "10.0.0.0/33", "x/8"] {
             assert!(parse(&[&format!("--cluster-cidr={bad}")]).is_err(), "{bad}");
         }

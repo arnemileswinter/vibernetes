@@ -1931,8 +1931,11 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "v8s-api",
  "v8s-apiserver",
+ "v8s-controllers",
  "v8s-crypto",
+ "v8s-scheduler",
  "v8s-store",
 ]
 

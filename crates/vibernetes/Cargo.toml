@@ -11,8 +11,11 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "signal", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+v8s-api = { path = "../v8s-api" }
 v8s-apiserver = { path = "../v8s-apiserver" }
+v8s-controllers = { path = "../v8s-controllers" }
 v8s-crypto = { path = "../v8s-crypto" }
+v8s-scheduler = { path = "../v8s-scheduler" }
 v8s-store = { path = "../v8s-store" }
 
 [lints]

@@ -725,6 +725,11 @@ impl PodNetwork {
     /// Reads the ports the servers name; true when they are known and differ from before.
     /// A cluster that names none has none beyond the defaults.
     async fn read_control_ports(&self, client: &dyn Client) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            port: u16,
+            addresses: Vec<IpAddr>,
+        }
         #[derive(serde::Deserialize, Default)]
         struct ConfigMap {
             #[serde(default)]
@@ -752,8 +757,14 @@ impl PodNetwork {
         let ports: BTreeSet<(IpAddr, u16)> = named
             .data
             .unwrap_or_default()
-            .iter()
-            .filter_map(|(address, port)| Some((address.parse().ok()?, port.parse().ok()?)))
+            .values()
+            .filter_map(|entry| serde_json::from_str::<Entry>(entry).ok())
+            .flat_map(|entry| {
+                entry
+                    .addresses
+                    .into_iter()
+                    .map(move |address| (address, entry.port))
+            })
             .collect();
         let mut known = self.control_ports();
         let changed = known.as_ref() != Some(&ports);

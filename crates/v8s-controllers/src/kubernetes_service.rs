@@ -30,6 +30,10 @@ const SERVICES: GroupVersionResource = GroupVersionResource::from_static("", "v1
 const NAMESPACE: &str = "default";
 const NAME: &str = "kubernetes";
 const PORT_NAME: &str = "https";
+const CONFIG_MAPS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "configmaps");
+/// Where every server names its consensus port and its addresses, under the address it
+/// holds its lease with: nodes close those ports to their pods.
+const CONTROL_PORTS: &str = "vibernetes-control-ports";
 
 /// How often the objects are put right again.
 const INTERVAL: Duration = Duration::from_secs(10);
@@ -46,6 +50,16 @@ pub struct KubernetesServiceConfig {
     pub service_cidr: Cidr,
     /// The port of the Service.
     pub service_port: u16,
+    /// What this server names in the control ports of the cluster, if it takes part.
+    pub control: Option<ControlPorts>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlPorts {
+    /// The port this server speaks to the other servers at.
+    pub port: u16,
+    /// Every address of this server.
+    pub addresses: Vec<IpAddr>,
 }
 
 fn service(config: &KubernetesServiceConfig) -> Option<Value> {
@@ -459,7 +473,54 @@ impl KubernetesService {
                     .await?;
             }
         }
+        if let Some(control) = &self.config.control {
+            self.publish_control_ports(control, &servers).await?;
+        }
         Ok(())
+    }
+
+    /// Keeps this server's entry in the control ports and drops the entries of servers
+    /// that hold no lease any more.
+    async fn publish_control_ports(
+        &self,
+        control: &ControlPorts,
+        servers: &[IpAddr],
+    ) -> Result<(), Status> {
+        let options = WriteOptions::default();
+        let scope = ResourceScope::namespaced(CONFIG_MAPS, LEASE_NAMESPACE);
+        let own = self.config.advertise_address.to_string();
+        let entry = json!({"port": control.port, "addresses": control.addresses}).to_string();
+        let current = match self.client.get(&scope.object(CONTROL_PORTS)).await {
+            Ok(object) => Some(object.decode::<Value>().map_err(Status::internal_error)?),
+            Err(status) if status.is_not_found() => None,
+            Err(status) => return Err(status),
+        };
+        let Some(mut current) = current else {
+            let new = json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": CONTROL_PORTS, "namespace": LEASE_NAMESPACE},
+                "data": {own: entry},
+            });
+            return match self.client.create(&scope, body(&new), &options).await {
+                Ok(_) => Ok(()),
+                // Another server was first; the next round adds this one.
+                Err(status) if status.is_already_exists() => Ok(()),
+                Err(status) => Err(status),
+            };
+        };
+        let mut data = current["data"].as_object().cloned().unwrap_or_default();
+        data.retain(|address, _| servers.iter().any(|server| server.to_string() == *address));
+        data.insert(own, Value::String(entry));
+        if current["data"].as_object() == Some(&data) {
+            return Ok(());
+        }
+        // The update carries the version read, so two servers never undo each other.
+        current["data"] = Value::Object(data);
+        self.client
+            .update(&scope.object(CONTROL_PORTS), body(&current), &options)
+            .await
+            .map(drop)
     }
 }
 

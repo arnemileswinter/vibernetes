@@ -9,6 +9,7 @@ fn config(address: &str, cidr: &str) -> KubernetesServiceConfig {
         secure_port: 6443,
         service_cidr: cidr.parse().unwrap(),
         service_port: 443,
+        control: None,
     }
 }
 
@@ -276,4 +277,38 @@ async fn run_reconciles_at_once_and_every_interval_and_withdraws_on_shutdown() {
     assert_eq!(endpoints["subsets"], json!([]));
     assert!(client.get(&lease_of("192.168.1.10")).await.is_err());
     assert!(controller.get(SERVICES).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_server_names_its_control_port_and_drops_the_entries_of_servers_without_a_lease() {
+    let mut config = config("192.168.1.10", "10.96.0.0/12");
+    config.control = Some(ControlPorts {
+        port: 7444,
+        addresses: vec!["192.168.1.10".parse().unwrap(), "fd00::10".parse().unwrap()],
+    });
+    let f = fixture(config);
+    let scope = ResourceScope::namespaced(CONFIG_MAPS, LEASE_NAMESPACE);
+    let gone = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": CONTROL_PORTS, "namespace": LEASE_NAMESPACE},
+        "data": {"192.168.1.99": r#"{"port":6444,"addresses":["192.168.1.99"]}"#},
+    });
+    f.client
+        .create(&scope, body(&gone), &WriteOptions::default())
+        .await
+        .unwrap();
+
+    f.controller.reconcile().await.unwrap();
+    let object = f.client.get(&scope.object(CONTROL_PORTS)).await.unwrap();
+    let named: Value = object.decode().unwrap();
+    assert_eq!(
+        named["data"],
+        json!({"192.168.1.10": r#"{"addresses":["192.168.1.10","fd00::10"],"port":7444}"#})
+    );
+
+    let before = object.meta.resource_version.clone();
+    f.controller.reconcile().await.unwrap();
+    let again = f.client.get(&scope.object(CONTROL_PORTS)).await.unwrap();
+    assert_eq!(again.meta.resource_version, before);
 }

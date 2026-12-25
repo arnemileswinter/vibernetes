@@ -30,11 +30,12 @@ Requests of the group `vibernetes:cluster-admins` are exempt from API Priority a
 
 The consensus port of a server and the tunnel port of a node are closed to pods
 at the numbers those machines name, not only at the defaults: every server
-writes its consensus port under its addresses into the ConfigMap
-`kube-system/vibernetes-control-ports`, every node its tunnel endpoint into an
+keeps its consensus port and its addresses in the ConfigMap
+`kube-system/vibernetes-control-ports`, every node its tunnel endpoint in an
 annotation of its Node, and each node closes those address and port pairs. A
-node gives no pod a network before it has read them. Entries of servers that
-left stay until removed by hand; they close a port at an address nobody has.
+node gives no pod a network before it has read them. The entry of a server
+goes when its lease in the `kubernetes` Service does: the remaining servers
+remove it.
 
 The node agent's own nftables rules decide this, on every node and for IPv4 and IPv6 alike, whatever the host firewall allows:
 

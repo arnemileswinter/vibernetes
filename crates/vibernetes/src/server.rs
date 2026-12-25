@@ -40,7 +40,9 @@ use v8s_apiserver::streaming::{Streaming, renewable_kubelet_client};
 use v8s_apiserver::tls::Tls;
 use v8s_client::{JoinToken, Server};
 use v8s_controllers::cidr::Cidr;
-use v8s_controllers::kubernetes_service::{KubernetesService, KubernetesServiceConfig};
+use v8s_controllers::kubernetes_service::{
+    ControlPorts, KubernetesService, KubernetesServiceConfig,
+};
 use v8s_crypto::alg::{Aead, KeyType};
 use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_node::{Policies, Reserved};
@@ -893,6 +895,16 @@ async fn run(mut options: Options) -> Result<(), Error> {
             secure_port: options.secure_port,
             service_cidr,
             service_port: controllers::SERVICE_PORT,
+            control: Some(ControlPorts {
+                port: options.cluster_port,
+                addresses: {
+                    let mut addresses = vec![options.advertised()];
+                    addresses.extend(options.node_ips.iter().copied());
+                    addresses.sort_unstable();
+                    addresses.dedup();
+                    addresses
+                },
+            }),
         },
     )
     .leaving_with(leaving.clone())

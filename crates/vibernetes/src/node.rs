@@ -17,7 +17,7 @@ use v8s_crypto::cert::TrustBundle;
 use v8s_node::cri::GrpcRuntime;
 use v8s_node::kubelet_api::{KubeletApi, Settings, Tls};
 use v8s_node::metrics::Endpoints;
-use v8s_node::network::{Cidr, NetworkConfig, PodNetwork};
+use v8s_node::network::{ApiSecret, Cidr, NetworkConfig, PodNetwork};
 use v8s_node::node::Machine;
 use v8s_node::{Agent, Clock, Config, SwapBehavior};
 use v8s_proxy::ProxyConfig;
@@ -149,6 +149,12 @@ pub async fn run(
         network.closed_to_pods = vec![port];
     }
     network.mtu = options.mtu;
+    network.preshared_secret = Some(Arc::new(ApiSecret::new(
+        network_client.clone(),
+        "kube-system",
+        "vibernetes-mesh",
+        "psk",
+    )));
     let network =
         Arc::new(PodNetwork::new(network)?.reading_the_cluster_with(network_client.clone()));
 

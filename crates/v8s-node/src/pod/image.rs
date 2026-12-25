@@ -58,6 +58,7 @@ pub(crate) struct PresentImage {
     pub reference: String,
     pub uid: Option<i64>,
     pub username: String,
+    pub size_bytes: u64,
 }
 
 /// Splits `registry/repository` off an image name, with the defaults of an unqualified name.
@@ -412,6 +413,7 @@ impl<R: Runtime> ImageManager<R> {
                 },
                 uid: i.uid.map(|u| u.value),
                 username: i.username,
+                size_bytes: i.size,
             })),
             Err(error) => Err(ImageError::Inspect {
                 image: image.to_owned(),
@@ -550,6 +552,7 @@ impl<R: Runtime> ImageManager<R> {
         drop(turn);
         let Some(source) = pulled else {
             self.pulled.failed(&image);
+            crate::metrics::image_pulled(uid(pod), waiting_since.elapsed(), None);
             self.backoff.next(&key, Instant::now());
             return Err(fail(
                 ImageError::Pull(format!("Failed to pull image {requested:?}: {failure}")),
@@ -568,6 +571,7 @@ impl<R: Runtime> ImageManager<R> {
                     "Failed",
                 )
             })?;
+        crate::metrics::image_pulled(uid(pod), waiting_since.elapsed(), Some(present.size_bytes));
         self.pulled.pulled(
             &image,
             &present.reference,

@@ -705,10 +705,12 @@ impl VolumeManager {
     pub(crate) async fn set_up(&self, pod: &Pod) -> Result<PodVolumes, (String, VolumeError)> {
         let mut volumes = PodVolumes::default();
         for volume in pod.spec.iter().flat_map(|s| s.volumes.iter().flatten()) {
+            let mount = crate::metrics::Mount::start(pod, volume);
             let mounted = self
                 .set_up_volume(pod, volume, &mut volumes.refresh_in)
-                .await
-                .map_err(|e| (volume.name.clone(), e))?;
+                .await;
+            mount.end(mounted.is_ok());
+            let mounted = mounted.map_err(|e| (volume.name.clone(), e))?;
             volumes.by_name.insert(volume.name.clone(), mounted);
         }
         Ok(volumes)

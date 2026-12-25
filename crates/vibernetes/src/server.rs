@@ -539,6 +539,7 @@ async fn own_node(
                 }
                 Err(error) => {
                     warn!(%error, "renewing the serving certificate of this server's node failed");
+                    v8s_client::serving_certificate_not_renewed();
                     Duration::from_secs(3600)
                 }
             };

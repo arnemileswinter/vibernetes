@@ -14,7 +14,7 @@ use crate::KUBERNETES_VERSION;
 
 type ReadFs = fn(&Fs) -> Option<u64>;
 
-const DEFAULT_BUCKETS: &[f64] = &[
+pub(super) const DEFAULT_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
 /// Operation names are those of the CRI calls, a fixed set.
@@ -23,6 +23,13 @@ const OPERATIONS: usize = 64;
 static POD_WORKER_DURATION: HistogramVec<1> = HistogramVec::new(
     "kubelet_pod_worker_duration_seconds",
     "Duration in seconds to sync a single pod. Broken down by operation type: create, update, or sync",
+    ["operation_type"],
+    8,
+    DEFAULT_BUCKETS,
+);
+static CGROUP_MANAGER_DURATION: HistogramVec<1> = HistogramVec::new(
+    "kubelet_cgroup_manager_duration_seconds",
+    "Duration in seconds for cgroup manager operations. Broken down by method.",
     ["operation_type"],
     4,
     DEFAULT_BUCKETS,
@@ -139,12 +146,23 @@ pub(crate) async fn relist<T>(relist: impl Future<Output = T>) -> T {
     result
 }
 
-/// Measures one pass of a pod's worker.
-pub(crate) async fn pod_worker<T>(sync: impl Future<Output = T>) -> T {
+/// Measures one pass of a pod's worker. `operation` is what called for it: `create`,
+/// `update`, `sync`, `kill` or `terminated`.
+pub(crate) async fn pod_worker<T>(operation: &str, sync: impl Future<Output = T>) -> T {
     let started = Instant::now();
     let result = sync.await;
     POD_WORKER_DURATION
-        .with(&["sync"])
+        .with(&[operation])
+        .observe(started.elapsed().as_secs_f64());
+    result
+}
+
+/// Measures a change of a pod's cgroup: `create` or `update`.
+pub(crate) fn cgroup_operation<T>(operation: &str, change: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = change();
+    CGROUP_MANAGER_DURATION
+        .with(&[operation])
         .observe(started.elapsed().as_secs_f64());
     result
 }
@@ -183,6 +201,10 @@ pub(super) fn write(node_name: &str, counts: Option<RuntimeCounts>, out: &mut En
         }
     }
     out.collect(&POD_WORKER_DURATION);
+    super::pods::write(out);
+    super::volumes::write(out);
+    super::certificates::write(out);
+    out.collect(&CGROUP_MANAGER_DURATION);
     out.collect(&PLEG_RELIST_DURATION);
     out.collect(&PLEG_RELIST_INTERVAL);
     out.collect(&RUNTIME_OPERATIONS);

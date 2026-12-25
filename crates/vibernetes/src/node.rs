@@ -468,6 +468,7 @@ pub async fn run(
     let mut proxy = ProxyConfig::new(options.node_name, options.node_ips);
     proxy.tables = tables;
     metrics.add_shared(proxy.status.clone());
+    metrics.add(v8s_client::collect_metrics);
     kubelet_api.serve_metrics(Arc::new(metrics));
     let (_running, shutdown) = tokio::sync::watch::channel(false);
     let node_shutdown = agent.shutdown();

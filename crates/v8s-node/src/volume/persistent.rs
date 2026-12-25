@@ -196,6 +196,7 @@ impl VolumeManager {
         let Some(spec) = volume.spec.as_ref() else {
             return Err(VolumeError::UnsupportedSource("unknown"));
         };
+        crate::metrics::claim_bound(pod, claim_name, spec);
         let block = spec.volume_mode.as_deref() == Some("Block");
         let mounted = |path: PathBuf| MountedVolume {
             path,

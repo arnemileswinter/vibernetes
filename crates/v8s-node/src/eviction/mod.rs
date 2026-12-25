@@ -63,8 +63,13 @@ fn bytes(value: u64) -> Quantity {
     Quantity::new(i64::try_from(value).unwrap_or(i64::MAX), Format::BinarySI)
 }
 
-/// Why the pod holds more local storage than it may, if it does.
-fn storage_violation(pod: &Pod, stats: &PodStats, dedicated_image_fs: bool) -> Option<String> {
+/// Which limit of local storage the pod exceeds, as metrics name it, and the message
+/// that says so.
+fn storage_violation(
+    pod: &Pod,
+    stats: &PodStats,
+    dedicated_image_fs: bool,
+) -> Option<(&'static str, String)> {
     let spec = pod.spec.as_ref()?;
     for volume in spec.volumes.iter().flatten() {
         let Some(empty_dir) = &volume.empty_dir else {
@@ -84,11 +89,12 @@ fn storage_violation(pod: &Pod, stats: &PodStats, dedicated_image_fs: bool) -> O
             && size.sign() > 0
             && bytes(used) > size
         {
-            return Some(format!(
+            let message = format!(
                 "Usage of EmptyDir volume {:?} exceeds the limit {:?}. ",
                 volume.name,
                 size.to_string()
-            ));
+            );
+            return Some(("emptydirfs.limit", message));
         }
     }
 
@@ -118,9 +124,10 @@ fn storage_violation(pod: &Pod, stats: &PodStats, dedicated_image_fs: bool) -> O
     if let (Some(pod_limit), Some(used)) = (pod_limit, total_used)
         && bytes(used) > pod_limit
     {
-        return Some(format!(
+        let message = format!(
             "Pod ephemeral local storage usage exceeds the total limit of containers {pod_limit}. "
-        ));
+        );
+        return Some(("ephemeralpodfs.limit", message));
     }
 
     for container in &stats.containers {
@@ -144,11 +151,12 @@ fn storage_violation(pod: &Pod, stats: &PodStats, dedicated_image_fs: bool) -> O
             container_limit.add(&extra);
         }
         if bytes(used) > container_limit {
-            return Some(format!(
+            let message = format!(
                 "Container {} exceeded its local ephemeral storage limit {:?}. ",
                 container.name,
                 container_limit.to_string()
-            ));
+            );
+            return Some(("ephemeralcontainerfs.limit", message));
         }
     }
     None
@@ -372,7 +380,7 @@ impl<R: Runtime> EvictionManager<R> {
             let violation = summary
                 .pod(uid(pod))
                 .and_then(|stats| storage_violation(pod, stats, dedicated_image_fs));
-            if let Some(message) = violation {
+            if let Some((limit, message)) = violation {
                 let order = Termination {
                     reason: REASON.to_owned(),
                     message,
@@ -380,6 +388,7 @@ impl<R: Runtime> EvictionManager<R> {
                     disruption: None,
                 };
                 if self.evict(pod, order, BTreeMap::new()) {
+                    crate::metrics::evicted(limit, None);
                     over_limit.push(uid(pod).to_owned());
                 }
             }
@@ -440,6 +449,7 @@ impl<R: Runtime> EvictionManager<R> {
                 grace_seconds,
             };
             if self.evict(pod, order, annotations) {
+                crate::metrics::evicted(to_reclaim.signal.as_str(), Some(now.elapsed()));
                 return vec![uid(pod).to_owned()];
             }
         }

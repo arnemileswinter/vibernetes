@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use k8s_openapi::api::core::v1::Pod;
 use v8s_api::client::BoxFuture;
 use v8s_metrics::{Sample, parse};
 
-use super::kubelet::{pod_worker, relist, runtime_operation};
-use super::probes::{forget, probed};
-use super::{Cgroups, Endpoints, RuntimeCounts, Source};
+use super::kubelet::{cgroup_operation, pod_worker, relist, runtime_operation};
+use super::pods::evicted;
+use super::probes::{forget, probe_took, probed};
+use super::{Cgroups, Endpoints, Mount, RuntimeCounts, Source};
 use crate::cri::v1;
 
 const SUMMARY: &str = r#"{
@@ -130,7 +132,11 @@ async fn observe_everything() {
     assert!(failed.unwrap().is_err());
     relist(async {}).await;
     relist(async {}).await;
-    pod_worker(async {}).await;
+    pod_worker("sync", async {}).await;
+    cgroup_operation("create", || ());
+    evicted("memory.available", Some(Duration::from_secs(2)));
+    let volume = pod().spec.unwrap().volumes.unwrap().remove(0);
+    Mount::start(&pod(), &volume).end(true);
     probed(&pod(), "app", "Readiness", true);
 }
 
@@ -383,6 +389,8 @@ async fn probe_results_are_counted_until_the_pod_leaves() {
     probed(&pod(), "app", "Liveness", true);
     probed(&pod(), "app", "Liveness", false);
     probed(&other, "db", "Startup", true);
+    probe_took(&pod(), "app", "Liveness", Duration::from_millis(20));
+    probe_took(&pod(), "app", "Liveness", Duration::from_secs(20));
     let endpoints = endpoints();
     let text = text(&endpoints, "/metrics/probes").await;
     let samples = samples(&text);
@@ -404,6 +412,16 @@ async fn probe_results_are_counted_until_the_pod_leaves() {
         find(&samples, "prober_probe_total", &labels("failed")).value,
         1.0
     );
+    let took = |le: &'static str| {
+        let labels = [
+            ("container", "app"),
+            ("pod", "web"),
+            ("probe_type", "Liveness"),
+            ("le", le),
+        ];
+        find(&samples, "prober_probe_duration_seconds_bucket", &labels).value
+    };
+    assert_eq!((took("0.01"), took("0.025"), took("+Inf")), (0.0, 1.0, 2.0));
     forget("uid-1");
     let text = self::text(&endpoints, "/metrics/probes").await;
     let samples = self::samples(&text);
@@ -498,5 +516,5 @@ async fn every_family_the_dashboards_read_is_exposed_with_the_upstream_labels() 
         assert_eq!(exposed.get(name), Some(&labels), "{name}");
         checked += 1;
     }
-    assert_eq!(checked, 42);
+    assert_eq!(checked, 48);
 }

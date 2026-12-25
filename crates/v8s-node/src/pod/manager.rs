@@ -583,7 +583,7 @@ impl<R: Runtime> PodManager<R> {
         };
         let admitted = admit(pod, &others, &facts);
         if make_room
-            && admitted.is_err()
+            && let Err(lacking) = &admitted
             && let Some(victims) = preemption::victims(pod, &running, &reserved, &facts)
         {
             let mut grace_seconds = 0;
@@ -592,6 +592,8 @@ impl<R: Runtime> PodManager<R> {
                 grace_seconds = grace_seconds.max(order.grace_seconds);
                 // A pod already told to stop is waited for and not told again.
                 if self.shared.pods.terminate(uid(victim), order) {
+                    let resource = lacking.reason.strip_prefix("OutOf").unwrap_or_default();
+                    crate::metrics::preempted(resource);
                     tracing::info!(
                         pod = uid(victim),
                         critical = uid(pod),
@@ -708,6 +710,7 @@ impl<R: Runtime> PodManager<R> {
     }
 
     async fn dispatch(&mut self, pod: Arc<Pod>) {
+        let seen = Instant::now();
         let pod_uid = uid(&pod).to_owned();
         // A newer version of a pod that waits for a new worker gets that worker now.
         self.restarting.remove(&pod_uid);
@@ -783,7 +786,7 @@ impl<R: Runtime> PodManager<R> {
             self.shared.pods.put(&pod_uid, pod.clone(), &poke);
         }
         let (updates, receiver) = watch::channel(PodUpdate::Present(pod));
-        let worker = Worker::new(self.shared.clone(), receiver, poke.clone(), rejection);
+        let worker = Worker::new(self.shared.clone(), receiver, poke.clone(), rejection, seen);
         let crashed = pod_uid.clone();
         self.tasks.spawn(async move {
             match supervision::isolated(worker.run()).await {

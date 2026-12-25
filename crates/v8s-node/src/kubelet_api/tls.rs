@@ -12,7 +12,7 @@ use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use thiserror::Error;
-use v8s_crypto::cert::TrustBundle;
+use v8s_crypto::cert::{TrustBundle, inspect};
 use v8s_crypto::key::PrivateKey;
 use v8s_crypto::tls::{certified_key, mutual_server_config};
 
@@ -68,6 +68,13 @@ fn load(certificate: &Path, key: &Path) -> Result<Loaded, TlsError> {
     certified
         .keys_match()
         .map_err(|_| TlsError::Key(key.to_owned()))?;
+    if let Some(served) = certified
+        .end_entity_cert()
+        .ok()
+        .and_then(|c| inspect(c).ok())
+    {
+        crate::metrics::serving_certificate(served.not_before, served.not_after);
+    }
     Ok(Loaded {
         key: Arc::new(certified),
         modified,
@@ -166,7 +173,7 @@ impl Tls {
 
 /// The subject of the certificate a client presented in a completed handshake.
 pub(crate) fn peer(chain: Option<&[CertificateDer<'_>]>) -> Option<User> {
-    let info = v8s_crypto::cert::inspect(chain?.first()?).ok()?;
+    let info = inspect(chain?.first()?).ok()?;
     Some(User {
         name: info.common_name?,
         groups: info.organizations,

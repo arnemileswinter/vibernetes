@@ -71,14 +71,14 @@ In-process callers use the same `registry` entry point as HTTP requests, with a 
 | `v8s-consensus` | `v8s-crypto` |
 | `v8s-cel` | `v8s-api` |
 | `v8s-apiserver` | `v8s-api`, `v8s-cel`, `v8s-crypto`, `v8s-metrics`, `v8s-store` |
-| `v8s-client` | `v8s-api`, `v8s-crypto` |
+| `v8s-client` | `v8s-api`, `v8s-crypto`, `v8s-metrics` |
 | `v8s-controllers` | `v8s-api`, `v8s-metrics` |
 | `v8s-scheduler` | `v8s-api`, `v8s-cel`, `v8s-metrics` |
 | `v8s-proxy` | `v8s-api`, `v8s-metrics` |
 | `v8s-node` | `v8s-api`, `v8s-crypto`, `v8s-metrics`, `v8s-proxy` |
 | `vibernetes` | every crate above except `v8s-cel` and `v8s-metrics` |
 
-`v8s-store`, `v8s-crypto` and `v8s-api` depend on no other crate of the tree. `v8s-metrics` is a leaf that the apiserver and the component crates depend on; the three above do not, and report through plain values instead.
+`v8s-store`, `v8s-crypto` and `v8s-api` depend on no other crate of the tree. `v8s-metrics` is a leaf that the apiserver, the client and the component crates depend on; the three above do not, and report through plain values instead.
 
 ## Store
 
@@ -226,7 +226,7 @@ Cluster DNS is CoreDNS, deployed by the server as an ordinary addon behind the `
 
 - A metric is a `static` family in `v8s-metrics`, which wraps `prometheus-client` and is the only crate that names it: the wrapper limits a family to a fixed number of series, the client writes Prometheus text 0.0.4, or OpenMetrics when the scraper asks. Names and labels are upstream's wherever upstream has the metric, and checked against the families kube-prometheus queries; what has no upstream counterpart is named `vibernetes_*`. etcd metrics are not imitated.
 - API server, `/metrics` and `/metrics/slis`, authorized as those non-resource URLs: `apiserver_*`, authentication, authorization and admission, `vibernetes_store_*`, `process_*`, `kubernetes_build_info`, and from the control loops of the same process `workqueue_*`, `scheduler_*` and `leader_election_master_status`.
-- Kubelet API, authorized as `nodes/metrics` and `nodes/stats`: `/metrics` (`kubelet_*`, `kubeproxy_*`), `/metrics/resource`, `/metrics/cadvisor`, `/metrics/probes` and `/stats/summary`.
+- Kubelet API, authorized as `nodes/metrics` and `nodes/stats`: `/metrics` (`kubelet_*`, `volume_manager_*`, `storage_operation_*`, `rest_client_*`, `kubeproxy_*`), `/metrics/resource`, `/metrics/cadvisor`, `/metrics/probes` and `/stats/summary`.
 - `metrics.k8s.io/v1beta1` is served by the API server itself, so `kubectl top` and the HorizontalPodAutoscaler need no metrics-server. Every server reads each kubelet's `/metrics/resource` every 15 s, keeps the last two readings of each container and states rates as metrics-server does. Servers scrape independently: the readings are small, any server answers, and a new leader's autoscaler has rates at once.
 - The HorizontalPodAutoscaler controller reads resource metrics from that store in the process, and custom and external metrics through the aggregated APIs when they are registered.
 

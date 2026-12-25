@@ -196,7 +196,8 @@ impl PodsCgroup {
 
     pub(crate) async fn run(self) {
         loop {
-            if let Err(error) = self.enforce() {
+            let enforced = crate::metrics::cgroup_operation("update", || self.enforce());
+            if let Err(error) = enforced {
                 tracing::warn!(%error, "limits of the pods cgroup not applied");
             }
             tokio::time::sleep(PERIOD).await;

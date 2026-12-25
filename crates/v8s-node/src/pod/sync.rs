@@ -90,6 +90,15 @@ impl Kind {
         };
         format!("spec.{list}{{{name}}}")
     }
+
+    /// The `container_type` of metrics.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Init => "init_container",
+            Self::Regular => "container",
+            Self::Ephemeral => "ephemeral_container",
+        }
+    }
 }
 
 struct StartError {
@@ -590,7 +599,8 @@ impl<R: Runtime> Syncer<R> {
                 }
             }
         }
-        if let Err(error) = self.volumes.tear_down(pod_uid).await {
+        let unmounted = crate::metrics::unmount(pod_uid, self.volumes.tear_down(pod_uid)).await;
+        if let Err(error) = unmounted {
             tracing::warn!(%error, pod = pod_uid, "removing the pod's directory failed");
         }
         self.allocations.remove(pod_uid);
@@ -678,7 +688,13 @@ impl<R: Runtime> Syncer<R> {
     fn limit_pod(&self, pod: &Pod) -> Result<(), SyncError> {
         let cgroup = self.config.cgroup_root.join(pod_cgroup_path(pod));
         let limits = pod_cgroup(pod, self.config.pod_pids_limit);
-        limits.apply(&cgroup).map_err(|error| {
+        let operation = if self.allocations.cgroup(uid(pod)).is_none() {
+            "create"
+        } else {
+            "update"
+        };
+        let applied = crate::metrics::cgroup_operation(operation, || limits.apply(&cgroup));
+        applied.map_err(|error| {
             let reason = format!("setting the limits of {}: {error}", cgroup.display());
             self.events.record(
                 &pod_reference(pod, None),
@@ -970,8 +986,25 @@ impl<R: Runtime> Syncer<R> {
         Ok(images)
     }
 
-    #[expect(clippy::too_many_lines, reason = "one start, step by step")]
+    /// Starts the container unless its back-off forbids it.
     async fn start_container(
+        &self,
+        context: &StartContext<'_>,
+        container: &Container,
+        kind: Kind,
+        target: Option<&str>,
+    ) -> Result<(), StartError> {
+        self.check_backoff(context.pod, container, kind, context.status)?;
+        crate::metrics::container_starting(kind.label());
+        let started = self.start_new(context, container, kind, target).await;
+        if let Err(error) = &started {
+            crate::metrics::container_not_started(kind.label(), &error.failure.reason);
+        }
+        started
+    }
+
+    #[expect(clippy::too_many_lines, reason = "one start, step by step")]
+    async fn start_new(
         &self,
         context: &StartContext<'_>,
         container: &Container,
@@ -984,7 +1017,6 @@ impl<R: Runtime> Syncer<R> {
             status,
             volumes,
         } = *context;
-        self.check_backoff(pod, container, kind, status)?;
         let object = pod_reference(pod, Some(kind.field_path(&container.name)));
         let image = self
             .images
@@ -1376,7 +1408,7 @@ impl<R: Runtime> Syncer<R> {
             return Ok(retry);
         }
         let mut sandbox = if plan.create_sandbox {
-            self.create_sandbox(pod, plan.attempt).await?
+            crate::metrics::pod_started(self.create_sandbox(pod, plan.attempt)).await?
         } else {
             // The agent went down, or failed to stop the sandbox, before its limits were set.
             if self.allocations.cgroup(uid(pod)).is_none() {

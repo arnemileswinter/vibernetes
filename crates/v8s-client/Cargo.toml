@@ -23,6 +23,7 @@ tokio-rustls.workspace = true
 tracing.workspace = true
 v8s-api = { path = "../v8s-api" }
 v8s-crypto = { path = "../v8s-crypto" }
+v8s-metrics = { path = "../v8s-metrics" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }

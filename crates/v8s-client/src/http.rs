@@ -643,6 +643,18 @@ impl Inner {
     }
 
     async fn send(&self, call: &Call) -> Result<Reply> {
+        let started = Instant::now();
+        let sent = self.send_until_answered(call).await;
+        crate::metrics::requested(
+            call.method.as_str(),
+            &self.server.authority,
+            sent.as_ref().ok().map(|reply| reply.status.as_u16()),
+            (!call.streaming).then(|| started.elapsed()),
+        );
+        sent
+    }
+
+    async fn send_until_answered(&self, call: &Call) -> Result<Reply> {
         let mut transport_retries = 0;
         let mut retries_after = 0;
         loop {

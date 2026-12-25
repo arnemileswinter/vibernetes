@@ -360,11 +360,11 @@ impl<R: Runtime> Actuation<'_, R> {
                 ));
             }
         }
-        let written = match part {
+        let written = crate::metrics::cgroup_operation("update", || match part {
             Part::MemoryLimit => merged.write_memory_max(&self.cgroup),
             Part::CpuLimit => merged.write_cpu_max(&self.cgroup),
             Part::CpuRequest => merged.write_cpu_weight(&self.cgroup),
-        };
+        });
         written.map_err(|error| format!("failed to set the pod cgroup's {resource}: {error}"))?;
         self.current = merged;
         self.syncer

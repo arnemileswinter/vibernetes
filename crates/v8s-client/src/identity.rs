@@ -740,6 +740,11 @@ impl Rotation {
                 Err(error) => {
                     failures += 1;
                     tracing::warn!(%error, signer = kind.signer_name(), "no certificate yet");
+                    match kind {
+                        Kind::Client => crate::metrics::client_certificate_not_renewed(),
+                        Kind::Serving => crate::metrics::serving_certificate_not_renewed(),
+                        Kind::Network => {}
+                    }
                     // A refusal is not reconsidered within seconds.
                     let pause = jitter(Duration::from_secs(15), Duration::from_secs(30));
                     tokio::time::sleep(pause * failures.min(10)).await;
@@ -750,6 +755,7 @@ impl Rotation {
 
     async fn client_certificate(&self) {
         let mut current = self.current.clone();
+        crate::metrics::client_certificate(current.not_after);
         tokio::select! {
             () = sleep_until(current.renewal()) => {}
             () = self.superseded(Kind::Client, &current) => {}
@@ -758,6 +764,7 @@ impl Rotation {
             // The old certificate stays in use and on disk until the new one is stored.
             current = self.renew(Kind::Client, Some(current.not_after)).await;
             self.client.set_credentials(current.credentials());
+            crate::metrics::client_certificate(current.not_after);
             tracing::info!("client certificate renewed");
             sleep_until(current.renewal()).await;
         }

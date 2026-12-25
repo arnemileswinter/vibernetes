@@ -4,19 +4,22 @@
 //!
 //! Public surface: [`Endpoints`], which the kubelet API serves, and [`Source`], through
 //! which it reads the node. The rest of the agent reports through the functions of this
-//! module (`runtime_operation`, `relist`, `pod_worker`, `probed`, `probes_forget`).
+//! module, named after what happened.
 //!
 //! The usage figures of `/metrics/resource` and the volumes are those of the stats
 //! summary; `/metrics/cadvisor` reads the cgroups themselves. Nothing is kept from one
 //! scrape to the next.
 
 mod cadvisor;
+mod certificates;
 mod kubelet;
+mod pods;
 mod probes;
 mod resource;
 mod summary;
 #[cfg(test)]
 pub(crate) mod tests;
+mod volumes;
 
 use std::sync::Arc;
 
@@ -27,9 +30,17 @@ use v8s_metrics::{Collect, Encoder, Format};
 
 pub use self::cadvisor::Cgroups;
 pub(crate) use self::cadvisor::Scanner;
-pub(crate) use self::kubelet::{pod_worker, relist, runtime_operation, volume_resize_requested};
-pub(crate) use self::probes::{forget as probes_forget, probed};
+pub(crate) use self::certificates::serving_certificate;
+pub(crate) use self::kubelet::{
+    cgroup_operation, pod_worker, relist, runtime_operation, volume_resize_requested,
+};
+pub(crate) use self::pods::{
+    Startup, container_not_started, container_starting, evicted, image_pulled, pod_started,
+    preempted,
+};
+pub(crate) use self::probes::{forget as probes_forget, probe_took, probed};
 use self::summary::Summary;
+pub(crate) use self::volumes::{Mount, claim_bound, unmount};
 use crate::cri::{Runtime, v1};
 
 /// Pods with a ready sandbox and containers by runtime state.

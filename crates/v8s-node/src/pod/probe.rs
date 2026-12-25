@@ -8,6 +8,7 @@ use std::time::Duration;
 use k8s_openapi::api::core::v1::{Container, Pod, Probe};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
+use tokio::time::Instant;
 
 use super::action::{self, ActionResult, TlsConnector};
 use super::actions::{ProbeOutcome, ProbeView, is_restartable_init};
@@ -293,9 +294,14 @@ impl<R: Runtime> ProbeManager<R> {
                 }
                 continue;
             }
+            let started = Instant::now();
             let result = self.probe_once(&target, timeout).await;
             let container = &target.container.name;
             crate::metrics::probed(&target.pod, container, target.kind.title(), result.success);
+            if result.success {
+                let took = started.elapsed();
+                crate::metrics::probe_took(&target.pod, container, target.kind.title(), took);
+            }
             if last == Some(result.success) {
                 streak += 1;
             } else {

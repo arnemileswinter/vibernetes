@@ -29,9 +29,13 @@ container_pressure_memory_stalled_seconds_total container,id,image,name,namespac
 container_pressure_memory_waiting_seconds_total container,id,image,name,namespace,pod
 
 # provided: /metrics
+kubelet_certificate_manager_server_ttl_seconds
+kubelet_cgroup_manager_duration_seconds operation_type
+kubelet_evictions eviction_signal
 kubelet_node_name node
 kubelet_pleg_relist_duration_seconds
 kubelet_pleg_relist_interval_seconds
+kubelet_pod_start_duration_seconds
 kubelet_pod_worker_duration_seconds operation_type
 kubelet_running_containers container_state
 kubelet_running_pods
@@ -48,19 +52,17 @@ kubernetes_build_info build_date,compiler,git_commit,git_tree_state,git_version,
 process_cpu_seconds_total
 process_resident_memory_bytes
 process_start_time_seconds
+storage_operation_duration_seconds migrated,operation_name,status,volume_plugin
+volume_manager_total_volumes plugin_name,state
 
-# not provided: nothing in the agent reports it yet
+# provided: /metrics, by the client of an agent, whose own tests check it
 #   kubelet_certificate_manager_client_expiration_renew_errors
 #   kubelet_certificate_manager_client_ttl_seconds
-#   kubelet_certificate_manager_server_ttl_seconds
-#   kubelet_cgroup_manager_duration_seconds
-#   kubelet_evictions
-#   kubelet_node_config_error
-#   kubelet_pod_start_duration_seconds
 #   kubelet_server_expiration_renew_errors
-#   kubeproxy_network_programming_duration_seconds
 #   rest_client_request_duration_seconds
 #   rest_client_requests_total
-#   storage_operation_duration_seconds
+
+# not provided: nothing in the agent reports it yet
+#   kubelet_node_config_error
+#   kubeproxy_network_programming_duration_seconds
 #   storage_operation_errors_total
-#   volume_manager_total_volumes

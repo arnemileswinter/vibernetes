@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use k8s_openapi::api::core::v1::{Pod, PodCondition, PodStatus};
 use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 
 use super::actions;
 use super::admission::Rejection;
@@ -22,6 +23,7 @@ use super::sync::{ORPHAN_GRACE_SECONDS, SyncError, Syncer};
 use crate::api;
 use crate::cri::Runtime;
 use crate::events::{WARNING, pod_reference};
+use crate::metrics::Startup;
 use crate::node::Alerts;
 
 /// A pod without news is synced again after this long.
@@ -114,6 +116,7 @@ pub(crate) struct Worker<R> {
     kill_grace: Option<i64>,
     disruption: Option<String>,
     delete_requested: bool,
+    startup: Startup,
 }
 
 impl<R: Runtime> Worker<R> {
@@ -122,8 +125,10 @@ impl<R: Runtime> Worker<R> {
         updates: watch::Receiver<PodUpdate>,
         poke: Arc<Notify>,
         rejection: Option<Rejection>,
+        seen: Instant,
     ) -> Self {
         let last_status = updates.borrow().pod().status.clone().unwrap_or_default();
+        let startup = Startup::new(updates.borrow().pod(), seen);
         Self {
             shared,
             updates,
@@ -140,15 +145,23 @@ impl<R: Runtime> Worker<R> {
             kill_grace: None,
             disruption: None,
             delete_requested: false,
+            startup,
         }
     }
 
     /// Runs until the pod is gone from the API and from the node; returns its uid.
     pub(crate) async fn run(mut self) -> String {
         let pod_uid = uid(self.updates.borrow().pod()).to_owned();
+        let mut cause = "create";
+        self.startup.worker_started();
         'pod: loop {
             let update = self.updates.borrow_and_update().clone();
-            let wait = match crate::metrics::pod_worker(self.step(&update)).await {
+            let operation = match (&update, self.phase) {
+                (_, Phase::Terminated) => "terminated",
+                (PodUpdate::Removed(_), _) => "kill",
+                _ => std::mem::replace(&mut cause, "sync"),
+            };
+            let wait = match crate::metrics::pod_worker(operation, self.step(&update)).await {
                 Next::Done => break,
                 Next::Again => continue,
                 Next::Wait(wait) => wait,
@@ -164,6 +177,7 @@ impl<R: Runtime> Worker<R> {
                         if !calls_for_sync(&update, &self.updates.borrow()) {
                             continue;
                         }
+                        cause = "update";
                     }
                     () = self.poke.notified() => {}
                     () = &mut sleep => {}
@@ -449,11 +463,16 @@ impl<R: Runtime> Worker<R> {
             &api::time(syncer.clock.unix_seconds()),
         );
         self.last_status = status;
+        self.startup.generated(&self.last_status);
 
         // A mirror pod may have been created anew since the last write.
         if static_pods::is_static(pod) || self.published.as_ref() != Some(&self.last_status) {
             match publish::publish(&*syncer.client, pod, &self.last_status).await {
-                Ok(Published::Written) => self.published = Some(self.last_status.clone()),
+                Ok(Published::Written) => {
+                    self.startup
+                        .published(pod, &self.last_status, syncer.clock.unix_nanos());
+                    self.published = Some(self.last_status.clone());
+                }
                 // The removal arrives as an update of its own.
                 Ok(Published::Gone) => {}
                 Err(error) => {

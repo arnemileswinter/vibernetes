@@ -132,7 +132,7 @@ impl Chain {
 }
 
 /// Adds `system:authenticated` unless the identity already says what it is.
-fn mark_authenticated(mut user: UserInfo) -> UserInfo {
+pub(crate) fn mark_authenticated(mut user: UserInfo) -> UserInfo {
     let marked = user.name == ANONYMOUS_USER
         || user
             .groups

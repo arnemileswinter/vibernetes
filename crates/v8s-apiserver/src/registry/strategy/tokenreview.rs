@@ -8,6 +8,7 @@ use v8s_api::value::Value;
 
 use super::selfsubjectreview::user_info;
 use super::{Context, Strategy};
+use crate::authn::mark_authenticated;
 
 pub struct TokenReview;
 
@@ -54,7 +55,7 @@ impl Strategy for TokenReview {
             }),
             Ok(Some(user)) => json!({
                 "authenticated": true,
-                "user": user_info(&user),
+                "user": user_info(&mark_authenticated(user)),
                 "audiences": audiences,
             }),
             Ok(None) => json!({"user": {}}),

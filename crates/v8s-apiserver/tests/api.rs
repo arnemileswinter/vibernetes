@@ -1035,6 +1035,14 @@ async fn service_account_tokens_are_issued_and_accepted() {
         reviewed["status"]["user"]["username"],
         "system:serviceaccount:default:robot"
     );
+    assert_eq!(
+        reviewed["status"]["user"]["groups"],
+        json!([
+            "system:serviceaccounts",
+            "system:serviceaccounts:default",
+            "system:authenticated"
+        ])
+    );
 
     // The token dies with its account.
     assert_eq!(

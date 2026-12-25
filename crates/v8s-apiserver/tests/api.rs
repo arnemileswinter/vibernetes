@@ -23,7 +23,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use v8s_apiserver::admission;
-use v8s_apiserver::audit::{AuditConfig, AuditLog};
+use v8s_apiserver::audit::{AuditConfig, AuditLog, Policy};
 use v8s_apiserver::authn::{
     BearerToken, Chain, JoinAttempts, OpenIdMetadata, TokenAuthenticator, TokenIssuer,
     TokenVerifier, X509,
@@ -72,6 +72,15 @@ async fn server_with(config: Config) -> Server {
 }
 
 async fn server_on(backend: Box<dyn Backend>, config: Config, limits: RequestLimits) -> Server {
+    server_auditing(backend, config, limits, Policy::default()).await
+}
+
+async fn server_auditing(
+    backend: Box<dyn Backend>,
+    config: Config,
+    limits: RequestLimits,
+    policy: Policy,
+) -> Server {
     let dir = TempDir::new();
     let pki = pki(&dir);
     let now = SystemTime::now();
@@ -110,13 +119,17 @@ async fn server_on(backend: Box<dyn Backend>, config: Config, limits: RequestLim
         issuer: TokenIssuer::new(issuer.clone(), pki.service_account_signing_key()),
     });
     let audit = dir.0.join("audit.log");
+    let auditing = AuditConfig {
+        policy,
+        ..AuditConfig::new(audit.clone())
+    };
     let api = Arc::new(Api {
         authenticator: Chain::new(vec![
             Box::new(X509),
             Box::new(BearerToken::new(authenticators())),
         ]),
         authorizer: Box::new(registry.authorizer()),
-        audit: Some(AuditLog::open(&AuditConfig::new(audit.clone())).unwrap()),
+        audit: Some(AuditLog::open(&auditing).unwrap()),
         discovery: Discovery::builtin(&address.to_string()),
         openapi: OpenApi::new(),
         health: HealthChecks::default(),
@@ -731,12 +744,17 @@ async fn a_watch_timeout_beyond_any_deadline_is_clamped() {
 impl Server {
     /// The audit event of the request to `uri`, once the log's writer has written it.
     async fn audited(&self, uri: &str) -> Value {
+        self.audit_event(uri, |_| true).await
+    }
+
+    /// The first audit event of the requests to `uri` that `is_it`.
+    async fn audit_event(&self, uri: &str, is_it: impl Fn(&Value) -> bool) -> Value {
         for _ in 0..200 {
             let written = std::fs::read_to_string(&self.audit).unwrap_or_default();
             let event = written
                 .lines()
                 .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-                .find(|event| event["requestURI"] == uri);
+                .find(|event| event["requestURI"] == uri && is_it(event));
             if let Some(event) = event {
                 return event;
             }
@@ -855,8 +873,8 @@ async fn a_write_the_store_does_not_answer_times_out_and_frees_its_slot() {
             "Timeout: request did not complete within the allotted timeout"
         );
     }
-    let event = server.audited(CONFIGMAPS).await;
-    assert_eq!(event["responseStatus"]["code"], 504);
+    let timed_out = |event: &Value| event["responseStatus"]["code"] == 504;
+    server.audit_event(CONFIGMAPS, timed_out).await;
 
     // Neither write was given up: both are there once the store answers again.
     stall.store(false, Ordering::SeqCst);
@@ -871,6 +889,172 @@ async fn a_write_the_store_does_not_answer_times_out_and_frees_its_slot() {
         }
         assert_eq!(found, StatusCode::OK, "{name}");
     }
+}
+
+/// A server whose audit policy has these rules.
+async fn server_with_audit_rules(rules: &str) -> Server {
+    let text = format!("apiVersion: audit.k8s.io/v1\nkind: Policy\n{rules}");
+    let policy = Policy::parse(text.as_bytes()).unwrap();
+    let backend = Box::new(Memory::new());
+    server_auditing(backend, Config::default(), RequestLimits::default(), policy).await
+}
+
+#[tokio::test]
+async fn the_audit_policy_says_what_is_recorded() {
+    let server = server_with_audit_rules(
+        "omitManagedFields: true\n\
+         rules:\n\
+         - {level: None, verbs: [list]}\n\
+         - {level: Metadata, resources: [{resources: [secrets]}]}\n\
+         - {level: Request, verbs: [delete, patch]}\n\
+         - {level: RequestResponse, omitStages: [RequestReceived]}\n",
+    )
+    .await;
+    let mut client = server.admin().await;
+    client.get(CONFIGMAPS).await;
+    client.create_configmap("a", &json!({})).await;
+    let path = format!("{CONFIGMAPS}/a");
+    client.get(&path).await;
+    let merge = [("content-type", "application/merge-patch+json")];
+    let patch = r#"{"data":{"n":"1"}}"#;
+    client.call(Method::PATCH, &path, &merge, patch).await;
+    let secrets = "/api/v1/namespaces/default/secrets";
+    let secret = json!({"metadata": {"name": "s"}, "stringData": {"password": "hunter2"}});
+    client.post(secrets, &secret).await;
+
+    let created = server.audited(CONFIGMAPS).await;
+    assert_eq!(created["verb"], "create", "the list is not recorded");
+    assert_eq!(created["level"], "RequestResponse");
+    assert_eq!(created["objectRef"]["name"], "a");
+    assert_eq!(created["requestObject"]["data"]["k"], "a");
+    let answer = &created["responseObject"];
+    assert_eq!(answer["metadata"]["name"], "a");
+    assert!(answer["metadata"]["uid"].is_string());
+    assert!(answer["metadata"].get("managedFields").is_none());
+    let annotations = &created["annotations"];
+    assert_eq!(annotations["authorization.k8s.io/decision"], "allow");
+
+    let is = |verb: &'static str, stage: &'static str| {
+        move |event: &Value| event["verb"] == verb && event["stage"] == stage
+    };
+    let read = server
+        .audit_event(&path, is("get", "ResponseComplete"))
+        .await;
+    assert_eq!(read["responseObject"]["data"]["k"], "a");
+    assert!(read.get("requestObject").is_none());
+    let received = server.audit_event(&path, is("patch", "RequestReceived"));
+    let received = received.await;
+    assert!(received.get("responseStatus").is_none());
+    let patched = server.audit_event(&path, is("patch", "ResponseComplete"));
+    let patched = patched.await;
+    assert_eq!(patched["requestObject"], json!({"data": {"n": "1"}}));
+    assert!(patched.get("responseObject").is_none());
+    assert_eq!(patched["auditID"], received["auditID"]);
+
+    let hidden = is("create", "ResponseComplete");
+    let hidden = server.audit_event(secrets, hidden).await;
+    assert_eq!(hidden["objectRef"]["name"], "s");
+    let written = std::fs::read_to_string(&server.audit).unwrap();
+    assert!(!written.contains("hunter2") && !written.contains("aHVudGVyMg"));
+}
+
+#[tokio::test]
+async fn a_protobuf_answer_and_a_large_one_are_recorded_as_what_they_are() {
+    let server = server_with_audit_rules("rules: [{level: RequestResponse}]").await;
+    let mut client = server.admin().await;
+    client.create_configmap("a", &json!({})).await;
+    let path = format!("{CONFIGMAPS}/a");
+    let protobuf = [
+        ("accept", "application/vnd.kubernetes.protobuf"),
+        ("accept-encoding", "gzip"),
+    ];
+    client.call(Method::GET, &path, &protobuf, "").await;
+    let complete = |event: &Value| event["stage"] == "ResponseComplete";
+    let event = server.audit_event(&path, complete).await;
+    assert_eq!(event["responseObject"]["kind"], "ConfigMap");
+    assert_eq!(event["responseObject"]["data"]["k"], "a");
+
+    for name in ["b", "c"] {
+        let object = json!({"metadata": {"name": name}, "data": {"k": "x".repeat(700_000)}});
+        assert_eq!(
+            client.post(CONFIGMAPS, &object).await.status,
+            StatusCode::CREATED
+        );
+    }
+    let listed = format!("{CONFIGMAPS}?limit=100");
+    assert_eq!(client.get(&listed).await.status, StatusCode::OK);
+    let event = server.audit_event(&listed, complete).await;
+    assert!(event.get("responseObject").is_none());
+    assert_eq!(event["annotations"]["audit.k8s.io/truncated"], "true");
+}
+
+#[tokio::test]
+async fn a_watch_is_recorded_when_it_starts_and_when_it_ends() {
+    let server = server_with_audit_rules("rules: [{level: Metadata}]").await;
+    let mut client = server.admin().await;
+    let uri = format!("{CONFIGMAPS}?watch=1&timeoutSeconds=1");
+    client.get(&uri).await;
+    let mut stages = Vec::new();
+    for stage in ["RequestReceived", "ResponseStarted", "ResponseComplete"] {
+        let event = server.audit_event(&uri, |event| event["stage"] == stage);
+        stages.push(event.await["auditID"].clone());
+    }
+    assert!(stages.iter().all(|id| *id == stages[0]), "{stages:?}");
+}
+
+#[tokio::test]
+async fn a_request_keeps_the_audit_id_it_came_with() {
+    let server = server().await;
+    let mut client = server.admin().await;
+    let uri = "/version?marker=given";
+    let given = [("audit-id", "from-a-gateway")];
+    let reply = client.call(Method::GET, uri, &given, "").await;
+    assert_eq!(reply.headers["audit-id"], "from-a-gateway");
+    assert_eq!(server.audited(uri).await["auditID"], "from-a-gateway");
+    let uri = "/version?marker=made";
+    let made = client.get(uri).await.headers["audit-id"].clone();
+    assert_eq!(server.audited(uri).await["auditID"], made.to_str().unwrap());
+}
+
+#[tokio::test]
+async fn a_request_refused_as_one_too_many_is_audited() {
+    let limits = RequestLimits::new(&limits::Config {
+        max_requests_inflight: 1,
+        max_mutating_requests_inflight: 0,
+        request_timeout: Duration::from_millis(400),
+        ..limits::Config::default()
+    });
+    let stall = Arc::new(AtomicBool::new(false));
+    let backend = Stalling {
+        stall: stall.clone(),
+        ..Stalling::default()
+    };
+    let server = server_on(Box::new(backend), Config::default(), limits).await;
+    let grant = json!({
+        "metadata": {"name": "jane"},
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "cluster-admin",
+        },
+        "subjects": [{"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "jane"}],
+    });
+    let bindings = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings";
+    let granted = server.admin().await.post(bindings, &grant).await;
+    assert_eq!(granted.status, StatusCode::CREATED, "{:?}", granted.body);
+    stall.store(true, Ordering::SeqCst);
+    let mut writers = tokio::task::JoinSet::new();
+    for index in 0..4 {
+        let mut client = server.client(Some(("jane", "devs"))).await;
+        writers.spawn(async move {
+            let object = json!({"metadata": {"name": format!("n-{index}")}});
+            client.post(CONFIGMAPS, &object).await.status
+        });
+    }
+    let answers = writers.join_all().await;
+    stall.store(false, Ordering::SeqCst);
+    assert!(answers.contains(&StatusCode::TOO_MANY_REQUESTS));
+    let refused = |event: &Value| event["responseStatus"]["code"] == 429;
+    let event = server.audit_event(CONFIGMAPS, refused).await;
+    assert_eq!(event["user"]["username"], "jane");
 }
 
 #[tokio::test]

@@ -829,7 +829,7 @@ Server, under `--data-dir`:
 | `admin.kubeconfig` | cluster-admin identity, rewritten at every start |
 | `server/manifests/` | manifests the server applies, see [Manifests](#manifests) |
 | `server/manifests.json` | which objects this server created from them |
-| `audit.log` | audit log and up to 3 rotated files of 64 MiB each |
+| `audit.log` | audit log and up to 3 rotated files of 64 MiB each, unless the `--audit-log-*` flags say otherwise |
 | `control/` | sockets `snapshot` and `member` talk to; owner only |
 | `consensus.redb`, `peer/` | replicated control plane only: log, server-to-server authority (`ca.crt`, `ca.key`) and this server's own key for the other servers (`server.key`) |
 | `agent/`, `cni/net.d/`, `network/wireguard.key` | the server's own node, as on an agent |

@@ -14,7 +14,6 @@ use v8s_api::time::Time;
 use v8s_apiserver::admission::DefaultTolerationSeconds;
 use v8s_apiserver::aggregator::Aggregator;
 use v8s_apiserver::aggregator::authentication::{self, AuthenticationInfo};
-use v8s_apiserver::audit::{AuditConfig, AuditLog};
 use v8s_apiserver::authn::{
     BearerToken, BootstrapTokenAuthenticator, Chain, JWKS_PATH, JoinAttempts, OpenIdMetadata,
     RequestHeader, RequestHeaderConfig, TokenAuthenticator, TokenIssuer, TokenVerifier, X509,
@@ -93,6 +92,7 @@ impl std::str::FromStr for NodePorts {
 }
 
 const PLACEMENT: &str = node::RESOURCE_MANAGER_USAGE;
+const AUDITING: &str = audit_log::USAGE;
 
 const USAGE: &str = "\
 usage: vibernetes server [flags]
@@ -272,6 +272,7 @@ struct Options {
     system_reserved: Reserved,
     kube_reserved: Reserved,
     node_flags: NodeFlags,
+    audit: audit_log::Flags,
 }
 
 impl Options {
@@ -332,6 +333,7 @@ impl Options {
             system_reserved: Reserved::default(),
             kube_reserved: Reserved::default(),
             node_flags: NodeFlags::default(),
+            audit: audit_log::Flags::default(),
         };
         config_file::parse(args, defaults, |options, flag| {
             match flag.name() {
@@ -418,6 +420,7 @@ impl Options {
                 name if NodeFlags::FLAGS.contains(&name) => {
                     node::node_flag(&mut options.node_flags, flag)?;
                 }
+                name if audit_log::Flags::NAMES.contains(&name) => options.audit.take(flag)?,
                 name if Policies::FLAGS.contains(&name) => {
                     node::resource_manager_flag(&mut options.resource_managers, flag)?;
                 }
@@ -1005,6 +1008,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
     let (ready_once, first_ready) = watch::channel(false);
     let informer_sync = controllers::InformerSync::new(leading.clone(), first_ready);
     let health = with_informer_sync(health, &informer_sync);
+    let (audit, _written_at_exit) = options.audit.open(dir)?;
     let api = Api {
         authenticator: Chain::new(vec![
             Box::new(RequestHeader::new(front_proxy.clone())),
@@ -1014,7 +1018,7 @@ async fn run(mut options: Options) -> Result<(), Error> {
         .with_anonymous_health_checks(anonymous_health_checks),
         authorizer: Box::new(Authorized(registry.authorizer())),
         join_attempts: JoinAttempts::default(),
-        audit: Some(AuditLog::open(&AuditConfig::new(dir.join("audit.log")))?),
+        audit: Some(audit),
         discovery: Discovery::builtin(&address.to_string()).with_custom(Arc::clone(&custom)),
         openapi: OpenApi::new().with_custom(custom),
         health,
@@ -1262,7 +1266,7 @@ const MAX_WORKERS: usize = 4;
 const MAX_BLOCKING_THREADS: usize = 64;
 
 pub fn usage() -> String {
-    format!("{USAGE}\n{PLACEMENT}")
+    format!("{USAGE}\n{PLACEMENT}{AUDITING}")
 }
 
 pub fn main(args: impl Iterator<Item = String>) -> Result<(), Error> {

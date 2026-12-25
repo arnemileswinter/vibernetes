@@ -1,9 +1,12 @@
-//! The audit log: one JSON line per request, at the metadata level.
+//! The audit log: JSON lines saying who did what to which object and how it ended.
 //!
-//! Events carry who did what to which object and how it ended, never a
-//! request or response body, so no Secret or token content can reach the
-//! log. Recording never blocks a request: events go through a bounded
-//! queue to a writer thread, and what does not fit is dropped and counted.
+//! What is recorded of a request is the [`Policy`]'s to say; without a policy file it is
+//! the metadata of every request and never a body, so no Secret or token content can
+//! reach the log. Recording never blocks a request: events go through a bounded queue to
+//! a writer thread, and what does not fit is dropped and counted.
+
+mod policy;
+mod request;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -11,28 +14,51 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use serde_json::Value;
 use thiserror::Error;
 use v8s_api::time::MicroTime;
 
+pub use self::policy::{Level, Policy, PolicyError};
+pub(crate) use self::request::{Audited, Origin, request_object, request_patch};
 use crate::authn::UserInfo;
-use crate::request_info::RequestInfo;
 
 /// How far a request had got when an event was recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Stage {
+    /// Before anything was done for it.
+    RequestReceived,
     /// The response headers of a long-running request were sent.
     ResponseStarted,
+    /// The response was sent in full, or its client has gone.
     ResponseComplete,
     Panic,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+impl Stage {
+    const ALL: [Self; 4] = [
+        Self::RequestReceived,
+        Self::ResponseStarted,
+        Self::ResponseComplete,
+        Self::Panic,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::RequestReceived => "RequestReceived",
+            Self::ResponseStarted => "ResponseStarted",
+            Self::ResponseComplete => "ResponseComplete",
+            Self::Panic => "Panic",
+        }
+    }
+}
+
+/// The object a request is about, as far as the request says.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectReference {
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -42,9 +68,13 @@ pub struct ObjectReference {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
+    pub uid: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub api_group: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub api_version: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub resource_version: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub subresource: String,
 }
@@ -77,23 +107,28 @@ struct ResponseStatus {
     code: u16,
 }
 
-/// An `audit.k8s.io/v1` Event at the metadata level.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An `audit.k8s.io/v1` Event.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Event<'a> {
+    pub level: Level,
     /// Identifies the request across its events; see [`audit_id`].
     pub audit_id: &'a str,
     pub stage: Stage,
     /// Path and query as received.
     pub request_uri: &'a str,
-    pub request: &'a RequestInfo,
+    pub verb: &'a str,
     /// Who the request came from.
     pub user: &'a UserInfo,
     /// Who it acted as, when that is someone else.
     pub impersonated: Option<&'a UserInfo>,
     pub source_ips: &'a [String],
     pub user_agent: &'a str,
+    /// None for a request that is not about a resource.
+    pub object_ref: Option<&'a ObjectReference>,
     /// The HTTP status code of the response.
     pub response_code: Option<u16>,
+    pub request_object: Option<&'a Value>,
+    pub response_object: Option<&'a Value>,
     pub request_received: SystemTime,
     pub stage_time: SystemTime,
     pub annotations: &'a BTreeMap<String, String>,
@@ -104,7 +139,7 @@ pub struct Event<'a> {
 struct Line<'a> {
     kind: &'static str,
     api_version: &'static str,
-    level: &'static str,
+    level: Level,
     #[serde(rename = "auditID")]
     audit_id: &'a str,
     stage: Stage,
@@ -119,9 +154,13 @@ struct Line<'a> {
     #[serde(skip_serializing_if = "str::is_empty")]
     user_agent: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    object_ref: Option<ObjectReference>,
+    object_ref: Option<&'a ObjectReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_status: Option<ResponseStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_object: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_object: Option<&'a Value>,
     request_received_timestamp: String,
     stage_timestamp: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -140,28 +179,22 @@ fn timestamp(time: SystemTime) -> String {
 impl Event<'_> {
     /// The event as one line of JSON, with the newline.
     fn line(&self) -> Result<Vec<u8>, serde_json::Error> {
-        let request = self.request;
         let line = Line {
             kind: "Event",
             api_version: "audit.k8s.io/v1",
-            level: "Metadata",
+            level: self.level,
             audit_id: self.audit_id,
             stage: self.stage,
             request_uri: self.request_uri,
-            verb: &request.verb,
+            verb: self.verb,
             user: User::of(self.user),
             impersonated_user: self.impersonated.map(User::of),
             source_ips: self.source_ips,
             user_agent: self.user_agent,
-            object_ref: request.is_resource_request.then(|| ObjectReference {
-                resource: request.resource.clone(),
-                namespace: request.namespace.clone(),
-                name: request.name.clone(),
-                api_group: request.api_group.clone(),
-                api_version: request.api_version.clone(),
-                subresource: request.subresource.clone(),
-            }),
+            object_ref: self.object_ref,
             response_status: self.response_code.map(|code| ResponseStatus { code }),
+            request_object: self.request_object,
+            response_object: self.response_object,
             request_received_timestamp: timestamp(self.request_received),
             stage_timestamp: timestamp(self.stage_time),
             annotations: self.annotations,
@@ -187,33 +220,76 @@ pub enum AuditError {
     Random,
 }
 
+/// The path that stands for the standard output.
+const STDOUT: &str = "-";
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditConfig {
+    /// The log file; `-` is the standard output, which is not rotated.
     pub path: PathBuf,
+    pub policy: Policy,
     /// The size from which the file is rotated before the next event.
     pub max_file_bytes: u64,
     /// Rotated files kept, as `<path>.1` (newest) to `<path>.<n>`.
     pub max_backups: u32,
+    /// Days a rotated file is kept at most; `0` for no such bound.
+    pub max_age_days: u32,
     /// Events that may wait for the writer; more are dropped.
     pub queue_capacity: usize,
+    /// Bytes of events that may wait for the writer; more are dropped.
+    pub queue_bytes: usize,
 }
 
 impl AuditConfig {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            policy: Policy::default(),
             max_file_bytes: 64 << 20,
             max_backups: 3,
+            max_age_days: 0,
             queue_capacity: 1024,
+            queue_bytes: 16 << 20,
         }
     }
 }
 
-/// The sending side of the audit log.
+/// The sending side of the audit log. Clones write to the same log.
+#[derive(Clone)]
 pub struct AuditLog {
-    queue: SyncSender<Vec<u8>>,
-    dropped: Arc<AtomicU64>,
-    writer: JoinHandle<()>,
+    queue: SyncSender<Message>,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    policy: Policy,
+    dropped: AtomicU64,
+    /// Bytes of the events that wait for the writer.
+    waiting: AtomicUsize,
+    max_waiting: usize,
+}
+
+enum Message {
+    Event(Vec<u8>),
+    /// Everything sent before this is written once it is answered; nothing is after it.
+    Close(SyncSender<()>),
+}
+
+impl Shared {
+    fn new(config: &AuditConfig) -> Arc<Self> {
+        Arc::new(Self {
+            policy: config.policy.clone(),
+            dropped: AtomicU64::new(0),
+            waiting: AtomicUsize::new(0),
+            max_waiting: config.queue_bytes,
+        })
+    }
+
+    fn lost(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        crate::metrics::audit_event_lost();
+    }
 }
 
 impl AuditLog {
@@ -221,52 +297,72 @@ impl AuditLog {
     pub fn open(config: &AuditConfig) -> Result<Self, AuditError> {
         let file = Rotating::open(config)?;
         let (queue, events) = sync_channel(config.queue_capacity);
-        let dropped = Arc::new(AtomicU64::new(0));
-        let failed = dropped.clone();
-        let writer = std::thread::Builder::new()
+        let shared = Shared::new(config);
+        std::thread::Builder::new()
             .name("audit".to_owned())
-            .spawn(move || write_events(file, &events, &failed))
+            .spawn({
+                let shared = shared.clone();
+                move || write_events(file, events, &shared)
+            })
             .map_err(AuditError::Thread)?;
-        Ok(Self {
-            queue,
-            dropped,
-            writer,
-        })
+        Ok(Self { queue, shared })
+    }
+
+    #[must_use]
+    pub fn policy(&self) -> &Policy {
+        &self.shared.policy
     }
 
     /// Queues an event. Never blocks; an event that cannot be queued is counted as dropped.
     pub fn record(&self, event: &Event<'_>) {
-        let queued = event
-            .line()
-            .ok()
-            .is_some_and(|line| match self.queue.try_send(line) {
-                Ok(()) => true,
-                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
-            });
-        if !queued {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        crate::metrics::audit_event();
+        let Ok(line) = event.line() else {
+            return self.shared.lost();
+        };
+        let size = line.len();
+        let waiting = self.shared.waiting.fetch_add(size, Ordering::Relaxed);
+        // One event is taken whatever its size.
+        let fits = waiting == 0 || waiting.saturating_add(size) <= self.shared.max_waiting;
+        if !fits || self.queue.try_send(Message::Event(line)).is_err() {
+            self.shared.waiting.fetch_sub(size, Ordering::Relaxed);
+            self.shared.lost();
         }
     }
 
     /// Events lost so far: queue full, or the file could not be written.
+    #[must_use]
     pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.shared.dropped.load(Ordering::Relaxed)
     }
 
-    /// Writes out what is queued and stops the writer. Returns the number of dropped events.
-    pub fn close(self) -> u64 {
-        drop(self.queue);
-        // A writer that panicked has lost what was queued; there is nothing left to flush.
-        let _ = self.writer.join();
-        self.dropped.load(Ordering::Relaxed)
+    /// Writes out what is queued and stops the writer, blocking until that is done.
+    /// Events recorded later are dropped. Returns the number of dropped events.
+    pub fn close(&self) -> u64 {
+        let (done, written) = sync_channel(1);
+        if self.queue.send(Message::Close(done)).is_ok() {
+            // A writer that panicked has lost what was queued; nothing is left to wait for.
+            let _ = written.recv();
+        }
+        self.dropped()
     }
 }
 
-fn write_events(mut file: Rotating, events: &Receiver<Vec<u8>>, dropped: &AtomicU64) {
-    while let Ok(line) = events.recv() {
-        if let Err(error) = file.write(&line) {
-            dropped.fetch_add(1, Ordering::Relaxed);
-            tracing::error!(%error, "audit event not written");
+fn write_events(mut file: Rotating, events: Receiver<Message>, shared: &Shared) {
+    while let Ok(message) = events.recv() {
+        match message {
+            Message::Event(line) => {
+                if let Err(error) = file.write(&line) {
+                    shared.lost();
+                    tracing::error!(%error, "audit event not written");
+                }
+                shared.waiting.fetch_sub(line.len(), Ordering::Relaxed);
+            }
+            Message::Close(done) => {
+                events.try_iter().for_each(|_| shared.lost());
+                drop(events);
+                let _ = done.send(());
+                return;
+            }
         }
     }
 }
@@ -274,51 +370,83 @@ fn write_events(mut file: Rotating, events: &Receiver<Vec<u8>>, dropped: &Atomic
 /// The log file with its size, rotated by renaming.
 struct Rotating {
     config: AuditConfig,
-    file: File,
+    /// None for the standard output.
+    file: Option<File>,
     size: u64,
 }
 
 impl Rotating {
     fn open(config: &AuditConfig) -> Result<Self, AuditError> {
-        let (file, size) = open_append(&config.path).map_err(|source| AuditError::Io {
-            path: config.path.clone(),
-            source,
-        })?;
-        Ok(Self {
+        let mut log = Self {
             config: config.clone(),
-            file,
-            size,
-        })
+            file: None,
+            size: 0,
+        };
+        if config.path != Path::new(STDOUT) {
+            let (file, size) = open_append(&config.path).map_err(|source| AuditError::Io {
+                path: config.path.clone(),
+                source,
+            })?;
+            (log.file, log.size) = (Some(file), size);
+            log.remove_expired();
+        }
+        Ok(log)
     }
 
     fn write(&mut self, line: &[u8]) -> io::Result<()> {
-        if self.size > 0 && self.size + line.len() as u64 > self.config.max_file_bytes {
+        if self.file.is_some()
+            && self.size > 0
+            && self.size + line.len() as u64 > self.config.max_file_bytes
+        {
             self.rotate()?;
         }
-        self.file.write_all(line)?;
+        match &mut self.file {
+            Some(file) => file.write_all(line)?,
+            None => io::stdout().lock().write_all(line)?,
+        }
         self.size += line.len() as u64;
         Ok(())
     }
 
+    fn backup(&self, index: u32) -> PathBuf {
+        let mut name = self.config.path.clone().into_os_string();
+        name.push(format!(".{index}"));
+        PathBuf::from(name)
+    }
+
     fn rotate(&mut self) -> io::Result<()> {
-        let backup = |index: u32| {
-            let mut name = self.config.path.clone().into_os_string();
-            name.push(format!(".{index}"));
-            PathBuf::from(name)
-        };
         if self.config.max_backups == 0 {
             fs::remove_file(&self.config.path)?;
         } else {
             for index in (1..self.config.max_backups).rev() {
-                match fs::rename(backup(index), backup(index + 1)) {
+                match fs::rename(self.backup(index), self.backup(index + 1)) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                     _ => {}
                 }
             }
-            fs::rename(&self.config.path, backup(1))?;
+            fs::rename(&self.config.path, self.backup(1))?;
         }
-        (self.file, self.size) = open_append(&self.config.path)?;
+        let (file, size) = open_append(&self.config.path)?;
+        (self.file, self.size) = (Some(file), size);
+        self.remove_expired();
         Ok(())
+    }
+
+    /// Removes the rotated files whose newest event is older than they are to be kept.
+    fn remove_expired(&self) {
+        if self.config.max_age_days == 0 {
+            return;
+        }
+        let limit = DAY * self.config.max_age_days;
+        for index in 1..=self.config.max_backups {
+            let path = self.backup(index);
+            let expired = fs::metadata(&path)
+                .and_then(|file| file.modified())
+                .is_ok_and(|written| written.elapsed().is_ok_and(|age| age > limit));
+            if expired && let Err(error) = fs::remove_file(&path) {
+                tracing::warn!(path = %path.display(), %error, "an old audit log stays");
+            }
+        }
     }
 }
 
@@ -335,11 +463,11 @@ fn open_append(path: &Path) -> io::Result<(File, u64)> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
 
     use http::Method;
 
     use super::*;
+    use crate::request_info::RequestInfo;
 
     struct TempDir(PathBuf);
 
@@ -371,24 +499,46 @@ mod tests {
         }
     }
 
-    fn record(log: &AuditLog, request: &RequestInfo, uri: &str) {
-        log.record(&Event {
+    fn event<'a>(
+        request: &'a RequestInfo,
+        object_ref: Option<&'a ObjectReference>,
+        user: &'a UserInfo,
+        annotations: &'a BTreeMap<String, String>,
+    ) -> Event<'a> {
+        Event {
+            level: Level::Metadata,
             audit_id: "id-1",
             stage: Stage::ResponseComplete,
-            request_uri: uri,
-            request,
-            user: &user(),
+            request_uri: &request.path,
+            verb: &request.verb,
+            user,
             impersonated: None,
+            source_ips: &[],
+            user_agent: "",
+            object_ref,
+            response_code: Some(200),
+            request_object: None,
+            response_object: None,
+            request_received: UNIX_EPOCH,
+            stage_time: UNIX_EPOCH,
+            annotations,
+        }
+    }
+
+    fn record(log: &AuditLog, request: &RequestInfo, uri: &str) {
+        let object_ref = ObjectReference::of(request);
+        let annotations: BTreeMap<String, String> = [(
+            "authorization.k8s.io/decision".to_owned(),
+            "allow".to_owned(),
+        )]
+        .into();
+        log.record(&Event {
+            request_uri: uri,
             source_ips: &["10.0.0.7".to_owned()],
             user_agent: "kubectl/v1.38.0",
-            response_code: Some(200),
             request_received: UNIX_EPOCH + Duration::from_micros(1_700_000_000_123_456),
             stage_time: UNIX_EPOCH + Duration::from_micros(1_700_000_000_223_456),
-            annotations: &[(
-                "authorization.k8s.io/decision".to_owned(),
-                "allow".to_owned(),
-            )]
-            .into(),
+            ..event(request, object_ref.as_ref(), &user(), &annotations)
         });
     }
 
@@ -404,18 +554,8 @@ mod tests {
             ..UserInfo::default()
         };
         log.record(&Event {
-            audit_id: "id-2",
-            stage: Stage::ResponseComplete,
-            request_uri: "/api/v1/pods",
-            request: &request,
-            user: &user(),
             impersonated: Some(&acted_as),
-            source_ips: &[],
-            user_agent: "",
-            response_code: Some(200),
-            request_received: UNIX_EPOCH,
-            stage_time: UNIX_EPOCH,
-            annotations: &BTreeMap::new(),
+            ..event(&request, None, &user(), &BTreeMap::new())
         });
         assert_eq!(log.close(), 0);
 
@@ -482,7 +622,7 @@ mod tests {
         for index in 0..30 {
             record(&log, &request, &format!("/api/v1/pods?n={index:02}"));
             // Let the writer keep up: this test is about rotation, not about dropping.
-            while log.queue.try_send(Vec::new()).is_err() {
+            while log.shared.waiting.load(Ordering::Relaxed) > 0 {
                 std::thread::yield_now();
             }
         }
@@ -517,11 +657,9 @@ mod tests {
         };
         // No writer: nothing drains the queue.
         let (queue, events) = sync_channel(config.queue_capacity);
-        let writer = std::thread::spawn(|| {});
         let log = AuditLog {
             queue,
-            dropped: Arc::new(AtomicU64::new(0)),
-            writer,
+            shared: Shared::new(&config),
         };
         let request = RequestInfo::resolve(&Method::GET, "/api/v1/pods", None).unwrap();
         for _ in 0..10 {
@@ -532,6 +670,61 @@ mod tests {
         drop(events);
         record(&log, &request, "/api/v1/pods");
         assert_eq!(log.close(), 7);
+    }
+
+    #[test]
+    fn waiting_events_are_bounded_in_bytes_and_one_always_fits() {
+        let dir = TempDir::new("bytes");
+        let config = AuditConfig {
+            queue_bytes: 1,
+            ..AuditConfig::new(dir.0.join("audit.log"))
+        };
+        let (queue, events) = sync_channel(config.queue_capacity);
+        let log = AuditLog {
+            queue,
+            shared: Shared::new(&config),
+        };
+        let request = RequestInfo::resolve(&Method::GET, "/api/v1/pods", None).unwrap();
+        for _ in 0..3 {
+            record(&log, &request, "/api/v1/pods");
+        }
+        assert_eq!(log.dropped(), 2);
+        assert_eq!(events.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn what_is_queued_when_the_log_closes_is_written() {
+        let dir = TempDir::new("close");
+        let path = dir.0.join("audit.log");
+        let log = AuditLog::open(&AuditConfig::new(path.clone())).unwrap();
+        let elsewhere = log.clone();
+        let request = RequestInfo::resolve(&Method::GET, "/api/v1/pods", None).unwrap();
+        for _ in 0..200 {
+            record(&elsewhere, &request, "/api/v1/pods");
+        }
+        assert_eq!(log.close(), 0);
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 200);
+        record(&elsewhere, &request, "/api/v1/pods");
+        assert_eq!((elsewhere.dropped(), log.close()), (1, 1));
+    }
+
+    #[test]
+    fn rotated_files_go_when_they_are_too_old() {
+        let dir = TempDir::new("age");
+        let path = dir.0.join("audit.log");
+        let old = dir.0.join("audit.log.2");
+        for name in ["audit.log.1", "audit.log.2"] {
+            fs::write(dir.0.join(name), "{}\n").unwrap();
+        }
+        let long_ago = SystemTime::now() - DAY * 8;
+        let file = File::options().write(true).open(&old).unwrap();
+        file.set_modified(long_ago).unwrap();
+        let config = AuditConfig {
+            max_age_days: 7,
+            ..AuditConfig::new(path)
+        };
+        AuditLog::open(&config).unwrap().close();
+        assert!(!old.exists() && dir.0.join("audit.log.1").exists());
     }
 
     #[test]

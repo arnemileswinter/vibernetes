@@ -99,6 +99,43 @@ pub fn snapshot_failed() {
     SNAPSHOT_FAILURES.get().inc();
 }
 
+static AUDIT_EVENTS: CounterVec<0> = CounterVec::new(
+    "apiserver_audit_event_total",
+    "Counter of audit events generated and sent to the audit backend.",
+    [],
+    1,
+    (),
+);
+static AUDIT_ERRORS: CounterVec<1> = CounterVec::new(
+    "apiserver_audit_error_total",
+    "Counter of audit events that failed to be audited properly. Plugin identifies the plugin affected by the error.",
+    ["plugin"],
+    1,
+    (),
+);
+static AUDIT_LEVELS: CounterVec<1> = CounterVec::new(
+    "apiserver_audit_level_total",
+    "Counter of policy levels for audit events (1 per request).",
+    ["level"],
+    4,
+    (),
+);
+
+/// Counts an event for the audit log.
+pub fn audit_event() {
+    AUDIT_EVENTS.get().inc();
+}
+
+/// Counts an event that did not reach the audit log.
+pub fn audit_event_lost() {
+    AUDIT_ERRORS.with(&["log"]).inc();
+}
+
+/// Counts a request the audit policy gave `level`.
+pub fn audit_level(level: &str) {
+    AUDIT_LEVELS.with(&[level]).inc();
+}
+
 static AUTHORIZATION_ATTEMPTS: CounterVec<1> = CounterVec::new(
     "authorization_attempts_total",
     "Counter of authorization attempts broken down by result. It can be either 'allowed', 'denied', 'no-opinion', 'conditional' or 'error'.",
@@ -178,6 +215,9 @@ static HEALTHCHECKS: CounterVec<3> = CounterVec::new(
 );
 
 static FAMILIES: Group = Group(&[
+    &AUDIT_EVENTS,
+    &AUDIT_ERRORS,
+    &AUDIT_LEVELS,
     &crate::flowcontrol::METRICS,
     &crate::authn::LEGACY_TOKEN_METRICS,
     &request::REQUEST_TOTAL,

@@ -4,6 +4,7 @@ mod address;
 mod admission;
 mod agent;
 mod agent_token;
+mod audit_log;
 mod authority;
 mod certificates;
 mod children;

@@ -147,7 +147,7 @@ ValidatingAdmissionWebhook, ResourceQuota.
 | NetworkPolicy | enforced without an addon |
 | Seccomp | containers without a profile run under the runtime's default profile |
 | Admin identity | user `vibernetes-admin`, group `vibernetes:cluster-admins`, bound by a ClusterRoleBinding; `system:masters` is all-powerful as upstream, but no credential with it is issued |
-| Audit | always on, level Metadata, `<data-dir>/audit.log` |
+| Audit | always on: without `--audit-policy-file` level Metadata for every request, in `<data-dir>/audit.log`, a request that failed authentication included. An object above 1 MiB is left out of its event, which `audit.k8s.io/truncated` says. `--audit-log-maxsize` and `--audit-log-maxbackup` take no `0`. `responseStatus` holds the code alone |
 | Node join | bootstrap token plus CA pin; the pin is `sha384:` of the authority's public key, not kubeadm's `sha256:` |
 | Server certificates | 90 days, renewed by the server itself; `admin.kubeconfig` is rewritten with them ([operations.md](operations.md#certificates)) |
 | Health checks | `ping`, `log`, `etcd` (the store takes writes), `consensus` on a replicated server, and on `/readyz` `etcd-readiness`, `leader`, `informer-sync` and `shutdown`; none per controller or start hook |
@@ -167,7 +167,8 @@ particular there is no equivalent of:
 - `--feature-gates`, `--runtime-config`
 - `--enable-admission-plugins`, `--disable-admission-plugins`,
   `--admission-control-config-file`
-- `--audit-policy-file`, `--audit-log-path`, `--audit-log-maxsize`
+- `--audit-webhook-*`, `--audit-log-mode`, `--audit-log-format` and the audit
+  batching and truncation flags (the policy, path and rotation flags exist)
 - `--etcd-servers` and every other etcd flag
 - `--encryption-provider-config`
 - `--authorization-mode`, `--anonymous-auth`, OIDC and webhook authentication

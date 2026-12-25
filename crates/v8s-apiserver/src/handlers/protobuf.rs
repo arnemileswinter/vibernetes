@@ -163,7 +163,7 @@ impl Encodings {
 ///
 /// # Errors
 /// 400 for a body that is malformed or of an unknown kind.
-pub(super) fn to_json(body: &[u8], default: (&str, &str)) -> Result<Bytes, Status> {
+pub(crate) fn to_json(body: &[u8], default: (&str, &str)) -> Result<Bytes, Status> {
     let refuse = |error: &dyn std::fmt::Display| Status::bad_request(error.to_string());
     let envelope = Envelope::parse(body).map_err(|e| refuse(&e))?;
     let api_version = Some(envelope.api_version).filter(|v| !v.is_empty());

@@ -309,9 +309,16 @@ The join token of control-plane servers is single-use and good for an hour;
   `v8s_scheduler`, `v8s_node`, `v8s_proxy`, `vibernetes`) or a module path
   below one, and covers everything under it; what no part names logs at the
   general level.
-- Audit log: `<data-dir>/audit.log`, one `audit.k8s.io/v1` Event per line at
-  level Metadata, always on. It rotates at 64 MiB and keeps 3 older files, so
-  up to 256 MiB. No flag changes path, size or policy.
+- Audit log: `<data-dir>/audit.log` or `--audit-log-path`, one
+  `audit.k8s.io/v1` Event per line, always on. It rotates at 64 MiB
+  (`--audit-log-maxsize`) and keeps 3 older files (`--audit-log-maxbackup`), so
+  up to 256 MiB, however old they are unless `--audit-log-maxage` says.
+  Without a policy every request is recorded at level Metadata: never a body.
+  `--audit-policy-file` names an `audit.k8s.io/v1` Policy to use instead; it is
+  read at the start. A policy that writes Secrets or tokens to the log is
+  followed and warned about. Events are never waited for: those that do not fit
+  the queue are lost and counted in `apiserver_audit_error_total`. What is queued
+  when the server stops is written first.
 - Container logs are under `/var/log/pods`, rotated at 10 MiB, 5 files per
   container.
 

@@ -14,7 +14,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use http::header::{CONTENT_TYPE, HeaderName, RETRY_AFTER, USER_AGENT, X_CONTENT_TYPE_OPTIONS};
+use http::header::{
+    ACCEPT_ENCODING, CONTENT_TYPE, HeaderName, RETRY_AFTER, USER_AGENT, X_CONTENT_TYPE_OPTIONS,
+};
 use http::request::Parts;
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
@@ -31,10 +33,11 @@ use v8s_api::time::Time;
 use self::negotiate::{JSON, Output, PROTOBUF, Transform, YAML};
 use self::options::Query;
 pub use self::protobuf::Encodings;
+pub(crate) use self::protobuf::to_json as protobuf_to_json;
 use self::table::{IncludeObject, ListMeta};
 use crate::aggregator::Aggregator;
 use crate::aggregator::proxy::{Backend, Requester, Route};
-use crate::audit::{self, AuditLog, Stage};
+use crate::audit::{self, AuditLog, Audited, Origin};
 use crate::authn::{
     Chain, Credentials, JWKS_CONTENT_TYPE, JWKS_PATH, JoinAttempts, OPENID_CONFIGURATION_PATH,
     OpenIdMetadata, UserInfo, is_join,
@@ -425,7 +428,11 @@ impl Rendering<'_> {
 
     /// An object that outlives its delete, for finalizers or a grace period, is the
     /// answer; `accepted` says the client asked in the one way that is told so by code.
-    fn deleted(&self, deleted: Deleted, accepted: bool) -> Result<Response<Body>, Status> {
+    fn deleted(
+        &self,
+        deleted: Deleted,
+        accepted: bool,
+    ) -> Result<Response<Body>, Status> {
         if deleted.pending && accepted {
             return self.object(StatusCode::ACCEPTED, deleted.object);
         }
@@ -499,16 +506,18 @@ async fn read_object(
         return Err(Status::unsupported_media_type(&negotiate::BODIES));
     }
     let body = read(body).await?;
-    match content_type {
-        PROTOBUF => protobuf::to_json(&body, default),
+    let object = match content_type {
+        PROTOBUF => protobuf::to_json(&body, default)?,
         YAML => {
             let object = yaml::to_value(&body).map_err(|e| Status::bad_request(e.to_string()))?;
             serde_json::to_vec(&object)
                 .map(Bytes::from)
-                .map_err(Status::internal_error)
+                .map_err(Status::internal_error)?
         }
-        _ => Ok(body),
-    }
+        _ => body,
+    };
+    audit::request_object(&parts.extensions, &object);
+    Ok(object)
 }
 
 /// The options of a write, with the client's name for the fields it comes to manage.
@@ -761,6 +770,7 @@ impl Api {
                 let content_type = negotiate::content_type(&parts.headers);
                 let force = query.flag("force");
                 let body = read(body).await?;
+                audit::request_patch(&parts.extensions, &body);
                 let written = registry
                     .patch(user, &target(), content_type, &body, force, &options)
                     .await?;
@@ -786,41 +796,6 @@ impl Api {
             }
             _ => Err(method_not_supported()),
         }
-    }
-
-    fn record(
-        &self,
-        parts: &Parts,
-        info: &RequestInfo,
-        actor: Actor<'_>,
-        connection: &ConnectionInfo,
-        received: SystemTime,
-        code: StatusCode,
-    ) {
-        let Some(log) = &self.audit else { return };
-        let Ok(audit_id) = audit::audit_id() else {
-            return;
-        };
-        let stage = if info.verb == "watch" && code.is_success() {
-            Stage::ResponseStarted
-        } else {
-            Stage::ResponseComplete
-        };
-        let agent = parts.headers.get(USER_AGENT).and_then(|a| a.to_str().ok());
-        log.record(&audit::Event {
-            audit_id: &audit_id,
-            stage,
-            request_uri: parts.uri.path_and_query().map_or("", |p| p.as_str()),
-            request: info,
-            user: actor.user,
-            impersonated: actor.impersonated,
-            source_ips: &[connection.remote_addr.ip().to_string()],
-            user_agent: agent.unwrap_or_default(),
-            response_code: Some(code.as_u16()),
-            request_received: received,
-            stage_time: SystemTime::now(),
-            annotations: &remarks::annotations(),
-        });
     }
 }
 
@@ -850,13 +825,20 @@ impl Handler for Api {
 }
 
 impl Api {
+    fn audited(&self, parts: &mut Parts, origin: &Origin<'_>) -> Result<Audited, Status> {
+        Audited::begin(self.audit.as_ref(), parts, origin).map_err(|reason| {
+            tracing::error!(%reason, "a request that cannot be audited is refused");
+            Status::internal_error("failed to create audit event")
+        })
+    }
+
     async fn answer(
         &self,
         request: Request<Incoming>,
         connection: Arc<ConnectionInfo>,
     ) -> Response<Body> {
         let received = SystemTime::now();
-        let (parts, body) = request.into_parts();
+        let (mut parts, body) = request.into_parts();
         let info = match RequestInfo::resolve(&parts.method, parts.uri.path(), parts.uri.query()) {
             Ok(info) => info,
             Err(error_) => return error(&Status::bad_request(error_.to_string())),
@@ -865,35 +847,41 @@ impl Api {
         if let Some(address) = joining
             && let Err(status) = self.join_attempts.begin(address, Instant::now())
         {
-            let nobody = UserInfo::default();
-            let response = error(&status);
-            let (actor, code) = (Actor::only(&nobody), response.status());
-            self.record(&parts, &info, actor, &connection, received, code);
-            return response;
+            let origin = Origin {
+                info: &info,
+                user: &UserInfo::default(),
+                connection: &connection,
+                received,
+            };
+            return match self.audited(&mut parts, &origin) {
+                Ok(audited) => audited.respond(error(&status)),
+                Err(status) => error(&status),
+            };
         }
         let credentials = Credentials {
             peer_certificate: connection.peer_certificate.as_ref(),
             headers: &parts.headers,
             now: received,
         };
-        let user = match self
+        let authenticated = self
             .authenticator
-            .authenticate(&credentials, parts.uri.path())
-        {
+            .authenticate(&credentials, parts.uri.path());
+        let nobody = UserInfo::default();
+        let origin = Origin {
+            info: &info,
+            user: authenticated.as_ref().unwrap_or(&nobody),
+            connection: &connection,
+            received,
+        };
+        let audited = match self.audited(&mut parts, &origin) {
+            Ok(audited) => audited,
+            Err(status) => return error(&status),
+        };
+        let user = match authenticated {
             Ok(user) => user,
             Err(reason) => {
                 tracing::info!(%reason, peer = %connection.remote_addr, "authentication failed");
-                let nobody = UserInfo::default();
-                let code = StatusCode::UNAUTHORIZED;
-                self.record(
-                    &parts,
-                    &info,
-                    Actor::only(&nobody),
-                    &connection,
-                    received,
-                    code,
-                );
-                return error(&Status::unauthorized("Unauthorized"));
+                return audited.respond(error(&Status::unauthorized("Unauthorized")));
             }
         };
         if let Some(address) = joining {
@@ -902,15 +890,12 @@ impl Api {
         let authenticated = user.clone();
         let user = match impersonate::resolve(&*self.authorizer, user, &parts.headers) {
             Ok(user) => user,
-            Err(status) => {
-                let response = error(&status);
-                let (actor, code) = (Actor::only(&authenticated), response.status());
-                self.record(&parts, &info, actor, &connection, received, code);
-                return response;
-            }
+            Err(status) => return audited.respond(error(&status)),
         };
         // The record names who came; who they acted as goes beside it.
-        let impersonator = (user != authenticated).then_some(authenticated);
+        if user != authenticated {
+            audited.impersonates(&user);
+        }
         // Only who is authenticated counts as in flight: nobody else can fill the bounds.
         let flows = self.registry.flow_configuration();
         let work = || {
@@ -923,21 +908,21 @@ impl Api {
             Err(status) => {
                 let mut refused = error(&status);
                 classification.stamp(refused.headers_mut());
-                return refused;
+                return audited.respond(refused);
             }
-        };
-        let actor = match &impersonator {
-            Some(authenticated) => Actor {
-                user: authenticated,
-                impersonated: Some(&user),
-            },
-            None => Actor::only(&user),
         };
 
         let attributes = Attributes::new(&user, &info);
         let authorization = self.authorizer.authorize(&attributes);
+        let decision = if authorization.is_allowed() {
+            "allow"
+        } else {
+            "forbid"
+        };
+        remarks::annotate("authorization.k8s.io/decision", decision);
+        remarks::annotate("authorization.k8s.io/reason", &authorization.reason);
         let remote = self.remote(parts.uri.path());
-        let (parts, result) = if !authorization.is_allowed() {
+        let result = if !authorization.is_allowed() {
             let resource = if info.is_resource_request {
                 GroupResource::new(info.api_group.as_str(), info.resource.as_str())
             } else {
@@ -945,21 +930,19 @@ impl Api {
             };
             let message = forbidden_message(&attributes, &authorization.reason);
             let refused = Status::forbidden(&resource, &info.name, message);
-            (parts, Err(refused))
+            Err(refused)
         } else if let Some((aggregator, backend)) = remote {
-            // The request goes on as it came; what the audit record needs stays here.
-            let (mut kept, ()) = Request::new(()).into_parts();
-            kept.method = parts.method.clone();
-            kept.uri = parts.uri.clone();
-            kept.headers = parts.headers.clone();
+            audited.relays_response();
+            audited.stamp(&mut parts.headers);
             let request = Request::from_parts(parts, body);
             let requester = Requester::from(&user);
             let proxy = aggregator.proxy();
-            let response = proxy.proxy(request, requester, &backend, connection.clone());
+            let held = (connection.clone(), audited.clone());
+            let response = proxy.proxy(request, requester, &backend, held);
             // A backend gets as long to answer, head and body, as the server gives
             // itself; what stays open by design, a watch or an upgraded connection, has
             // no deadline.
-            let result = if limits::is_long_running(&info) {
+            if limits::is_long_running(&info) {
                 Ok(response.await)
             } else {
                 let deadline = tokio::time::Instant::now() + self.limits.request_timeout();
@@ -969,11 +952,13 @@ impl Api {
                     .map_err(|_| {
                         Status::timeout("request did not complete within the allotted timeout", 0)
                     })
-            };
-            (kept, result)
+            }
         } else {
+            if audited.captures_response() {
+                parts.headers.remove(ACCEPT_ENCODING);
+            }
             // What stays open by design reads no body into memory and has no deadline.
-            let result = if limits::is_long_running(&info) {
+            if limits::is_long_running(&info) {
                 self.local(&parts, body, &info, &user, &connection).await
             } else {
                 let work = async {
@@ -1001,8 +986,7 @@ impl Api {
                         result = &mut work => result,
                         () = client_answered(answered.as_ref()) => {
                             drop(in_flight.take());
-                            let late = StatusCode::GATEWAY_TIMEOUT;
-                            self.record(&parts, &info, actor, &connection, received, late);
+                            audited.complete(StatusCode::GATEWAY_TIMEOUT.as_u16());
                             let (method, path) = (&parts.method, parts.uri.path());
                             let pending = tokio::time::timeout(PENDING_WRITE, &mut work);
                             let outcome = match pending.await {
@@ -1025,14 +1009,11 @@ impl Api {
                         }
                     }
                 }
-            };
-            (parts, result)
+            }
         };
         let mut response = result.unwrap_or_else(|status| error(&status));
         classification.stamp(response.headers_mut());
-        let code = response.status();
-        self.record(&parts, &info, actor, &connection, received, code);
-        response
+        audited.respond(response)
     }
 }
 
@@ -1046,22 +1027,6 @@ async fn client_answered(answered: Option<&Answered>) {
     match answered {
         Some(answered) => answered.wait().await,
         None => std::future::pending().await,
-    }
-}
-
-/// Who a request came from and, when that is someone else, who it acted as.
-#[derive(Clone, Copy)]
-struct Actor<'a> {
-    user: &'a UserInfo,
-    impersonated: Option<&'a UserInfo>,
-}
-
-impl<'a> Actor<'a> {
-    fn only(user: &'a UserInfo) -> Self {
-        Self {
-            user,
-            impersonated: None,
-        }
     }
 }
 
@@ -1319,9 +1284,10 @@ impl Api {
         }
         match &self.streaming {
             Some(streaming) if Streaming::serves(info) => {
-                let connection = connection.clone();
+                let audited = parts.extensions.get::<Audited>().cloned();
+                let hold = (connection.clone(), audited);
                 streaming
-                    .connect(parts, body, info, user, &*self.authorizer, connection)
+                    .connect(parts, body, info, user, &*self.authorizer, hold)
                     .await
             }
             _ => self.resource(parts, body, info, user, connection).await,

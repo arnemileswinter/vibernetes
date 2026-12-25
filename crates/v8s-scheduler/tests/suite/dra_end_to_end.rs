@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use v8s_api::client::fake::FakeClient;
 use v8s_api::client::{Client, DeleteOptions, Patch, WriteOptions};
 use v8s_api::ident::{GroupVersionResource, ResourceRef, ResourceScope};
-use v8s_scheduler::{Config, run};
+use v8s_scheduler::{Config, Configuration, Connection, run};
 
 const PODS: GroupVersionResource = GroupVersionResource::from_static("", "v1", "pods");
 const NODES: GroupVersionResource = GroupVersionResource::from_static("", "v1", "nodes");
@@ -37,8 +37,22 @@ impl Cluster {
     /// Nodes `n1` and `n2`, the class `gpu`, and on `n1` the devices `gpu-0`… with
     /// these extra fields.
     async fn start(devices: usize, device: Value) -> Self {
+        Self::configured("", devices, device).await
+    }
+
+    /// As [`Cluster::start`], with the plugins of the only profile set so.
+    async fn configured(plugins: &str, devices: usize, device: Value) -> Self {
+        let file = format!(
+            "apiVersion: kubescheduler.config.k8s.io/v1\nkind: KubeSchedulerConfiguration\n\
+             profiles: [{{plugins: {{{plugins}}}}}]"
+        );
+        let no_extenders = |_: Connection| Err("there are no extenders".to_owned());
+        let config = Config {
+            configuration: Configuration::parse(file.as_bytes(), &no_extenders).unwrap(),
+            ..Config::default()
+        };
         let client: Arc<dyn Client> = Arc::new(FakeClient::new());
-        let scheduler = tokio::spawn(run(Arc::clone(&client), Config::default()));
+        let scheduler = tokio::spawn(run(Arc::clone(&client), config));
         let cluster = Self { client, scheduler };
         for name in ["n1", "n2"] {
             let node = json!({
@@ -202,6 +216,32 @@ async fn a_claim_is_allocated_and_reserved_before_the_pod_is_bound() {
     assert_eq!(cluster.bound("q").await, "n1");
     let claim = cluster.get(CLAIMS, "c").await;
     assert_eq!(claim["status"]["reservedFor"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_the_filter_did_not_look_at_is_not_allocated() {
+    let off = "filter: {disabled: [{name: DynamicResources}]}";
+    let cluster = Cluster::configured(off, 1, json!({})).await;
+    cluster.pod_with_claim("p", "c").await;
+    assert_eq!(
+        cluster.not_scheduled("p", "SchedulerError").await,
+        "running Reserve plugin \"DynamicResources\": claim allocation not found for node"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn claims_nobody_is_to_write_stay_as_they_are() {
+    let off = "preBind: {disabled: [{name: DynamicResources}]}";
+    let cluster = Cluster::configured(off, 1, json!({})).await;
+    cluster.pod_with_claim("p", "c").await;
+    assert_eq!(cluster.bound("p").await, "n1");
+    let claim = cluster.get(CLAIMS, "c").await;
+    assert!(claim["status"]["allocation"].is_null());
+
+    // Its device counts as taken all the same.
+    cluster.pod_with_claim("q", "d").await;
+    let why = cluster.not_scheduled("q", "Unschedulable").await;
+    assert!(why.contains("cannot allocate all claims"), "{why}");
 }
 
 #[tokio::test(start_paused = true)]

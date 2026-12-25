@@ -699,6 +699,29 @@ impl State {
         score
     }
 
+    /// What a pod does to its claims that goes to a node whose devices nobody looked at:
+    /// it uses them as they are.
+    ///
+    /// # Errors
+    /// For a claim that has no devices yet, if they are to be reserved.
+    pub fn reserve_unseen(&self, reserves: bool) -> Result<Placement, Rejection> {
+        let allocated = |claim: &Arc<Claim>| claim.status.allocation.is_some();
+        if reserves && !self.claims.iter().all(allocated) {
+            return Err(unresolvable("claim allocation not found for node"));
+        }
+        Ok(Placement {
+            claims: self
+                .claims
+                .iter()
+                .map(|claim| Reservation {
+                    claim: Arc::clone(claim),
+                    allocation: None,
+                })
+                .collect(),
+            ..Placement::default()
+        })
+    }
+
     /// What placing the pod on the node means for each of its claims.
     ///
     /// # Errors

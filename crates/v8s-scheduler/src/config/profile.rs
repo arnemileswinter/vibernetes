@@ -258,6 +258,10 @@ pub struct Profile {
     pub args: Args,
     pre_filters: Vec<Plugin>,
     post_filters: Vec<Plugin>,
+    reserves: Vec<Plugin>,
+    pre_binds: Vec<Plugin>,
+    /// Whether an extender may turn down or score the nodes that fit.
+    pub(super) extenders_choose: bool,
     pub(crate) holds_gated_pods: bool,
     /// Whether resizes that nodes have put off are looked after.
     pub(crate) evaluates_resizes: bool,
@@ -280,6 +284,9 @@ impl Default for Profile {
             args: Args::default(),
             pre_filters: of(Point::PreFilter),
             post_filters: of(Point::PostFilter),
+            reserves: of(Point::Reserve),
+            pre_binds: of(Point::PreBind),
+            extenders_choose: false,
             holds_gated_pods: true,
             evaluates_resizes: true,
         }
@@ -318,19 +325,19 @@ impl Profile {
             return Err("DefaultBinder is required at bind: no other plugin binds pods".to_owned());
         }
         let (pre_filters, filters) = (of(Point::PreFilter), of(Point::Filter));
-        let (reserve, pre_bind) = (of(Point::Reserve), of(Point::PreBind));
-        // What the filter finds on a node is lost unless it is then reserved and bound.
+        let (reserves, pre_binds) = (of(Point::Reserve), of(Point::PreBind));
+        // Every attempt would fail on a plugin that lacks what it was to find earlier.
         for plugin in [Plugin::VolumeBinding, Plugin::DynamicResources] {
-            let on = filters.contains(&plugin);
-            if [&pre_filters, &reserve, &pre_bind]
-                .iter()
-                .any(|point| point.contains(&plugin) != on)
-            {
+            let later = [&filters, &reserves, &pre_binds];
+            if !pre_filters.contains(&plugin) && later.iter().any(|on| on.contains(&plugin)) {
                 return Err(format!(
-                    "{plugin} must be enabled at all of preFilter, filter, reserve and preBind \
-                     or at none of them"
+                    "{plugin} must be enabled at preFilter to be so at filter, reserve or preBind"
                 ));
             }
+        }
+        if pre_binds.contains(&Plugin::VolumeBinding) && !reserves.contains(&Plugin::VolumeBinding)
+        {
+            return Err("VolumeBinding must be enabled at reserve to be so at preBind".to_owned());
         }
         Ok(Self {
             name: name.into(),
@@ -341,14 +348,27 @@ impl Profile {
             evaluates_resizes: filters.contains(&Plugin::DeferredPodScheduling)
                 && binds.contains(&Plugin::DeferredPodScheduling),
             post_filters: of(Point::PostFilter),
+            extenders_choose: false,
             pre_filters,
             filters,
+            reserves,
+            pre_binds,
         })
     }
 
     /// Whether the plugin may keep a pod off nodes.
     pub(crate) fn judges(&self, plugin: Plugin) -> bool {
         self.pre_filters.contains(&plugin) || self.filters.contains(&plugin)
+    }
+
+    /// Whether the plugin holds what a placed pod takes until it is bound.
+    pub(crate) fn reserves(&self, plugin: Plugin) -> bool {
+        self.reserves.contains(&plugin)
+    }
+
+    /// Whether the plugin writes what a placed pod takes before it is bound.
+    pub(crate) fn prepares(&self, plugin: Plugin) -> bool {
+        self.pre_binds.contains(&plugin)
     }
 
     /// Whether the plugin may help a pod that fits nowhere.
@@ -359,6 +379,9 @@ impl Profile {
     /// How many of `nodes` nodes have to be found fit before the search for more ends.
     #[must_use]
     pub fn nodes_to_find(&self, nodes: usize) -> usize {
+        if self.takes_the_first() {
+            return nodes.min(1);
+        }
         let Some(percentage) = self.percentage_of_nodes_to_score else {
             return nodes;
         };
@@ -374,6 +397,11 @@ impl Profile {
 
     /// Whether what is found may depend on which node the search begins with.
     pub(crate) fn may_stop_early(&self) -> bool {
-        self.percentage_of_nodes_to_score.is_some()
+        self.takes_the_first() || self.percentage_of_nodes_to_score.is_some()
+    }
+
+    // Nobody would choose among several nodes that fit.
+    fn takes_the_first(&self) -> bool {
+        self.scores.is_empty() && !self.extenders_choose
     }
 }

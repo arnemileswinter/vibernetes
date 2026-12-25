@@ -35,9 +35,9 @@ use crate::metrics;
 use crate::model::{
     DEFAULT_SCHEDULER_NAME, NodeInfo, Pod, PodInfo, RESIZE_EVALUATED, selector_or_nothing,
 };
-use crate::plugins::Plugin;
-use crate::plugins::dynamic_resources::{ExtendedClaim, Placement, Reservation};
+use crate::plugins::dynamic_resources::{ExtendedClaim, Placement, Reservation, State};
 use crate::plugins::volume_binding::{self, PodVolumes, Progress};
+use crate::plugins::{Plugin, Rejection};
 use crate::preemption::{Candidate, DisruptionBudget, Outcome, candidates, preempt};
 use crate::queue::{ClusterEvent, History, Queue};
 use crate::view;
@@ -215,6 +215,7 @@ pub async fn run(client: Arc<dyn Client>, config: Config) {
         cache: Cache::default(),
         volumes: Volumes::default(),
         devices: dra::Resources::default(),
+        counted_on: BTreeMap::new(),
         reserved: BTreeMap::new(),
         extra_resources: BTreeMap::new(),
         binding: BTreeMap::new(),
@@ -432,6 +433,35 @@ async fn write_binding(client: &dyn Client, pod: &ObjectMeta, node: &str) -> Res
     }
 }
 
+/// What the pod does to its claims on the node it goes to, by the points at which the
+/// profile looks after devices.
+fn place_claims(devices: &State, profile: &Profile, node: &NodeInfo) -> Result<Placement, String> {
+    let reserves = profile.reserves(Plugin::DynamicResources);
+    let failed = |rejection: Rejection| {
+        let reason = rejection.message();
+        format!("running Reserve plugin \"DynamicResources\": {reason}")
+    };
+    if !profile.filters.contains(&Plugin::DynamicResources) {
+        return devices.reserve_unseen(reserves).map_err(failed);
+    }
+    let placement = devices.reserve(node).map_err(failed)?;
+    if reserves {
+        return Ok(placement);
+    }
+    if placement.extended.is_some() && profile.prepares(Plugin::DynamicResources) {
+        return Err(
+            "running PreBind plugin \"DynamicResources\": the devices for the extended \
+             resources are not reserved"
+                .to_owned(),
+        );
+    }
+    let unseen = devices.reserve_unseen(false).map_err(failed)?;
+    Ok(Placement {
+        extra_resources: placement.extra_resources,
+        ..unseen
+    })
+}
+
 struct Scheduler<'a> {
     client: Arc<dyn Client>,
     pods: &'a Store<ObjectKey>,
@@ -441,6 +471,9 @@ struct Scheduler<'a> {
     cache: Cache,
     volumes: Volumes,
     devices: dra::Resources,
+    /// By pod UID, for pods between placement and binding: the volumes they count on that
+    /// nobody writes down.
+    counted_on: BTreeMap<Box<str>, PodVolumes>,
     /// By pod UID, for pods with claims between placement and binding: each holds a
     /// place in the cache.
     reserved: BTreeMap<Box<str>, Vec<ReservedClaim>>,
@@ -669,6 +702,9 @@ impl Scheduler<'_> {
         // The claims' own controller takes a pod that is gone out of their consumers.
         self.binding.remove(uid);
         self.forget_claims(uid);
+        if let Some(volumes) = self.counted_on.remove(uid) {
+            self.revert(&volumes);
+        }
         let held_room = self.cache.remove_pod(uid).is_some() | self.cache.clear_nomination(uid);
         if held_room {
             self.queue
@@ -919,15 +955,20 @@ impl Scheduler<'_> {
                 };
                 let volumes = cycle
                     .as_ref()
-                    .filter(|_| !all_bound)
+                    .filter(|_| !all_bound && profile.reserves(Plugin::VolumeBinding))
                     .and_then(|cycle| cycle.pod_volumes(node));
-                let placement = cycle
-                    .as_ref()
-                    .and_then(|cycle| cycle.devices())
-                    .and_then(|devices| devices.reserve(node).ok());
+                let devices = cycle.as_ref().and_then(|cycle| cycle.devices());
+                let placement = devices.map(|devices| place_claims(devices, &profile, node));
                 drop(cycle);
                 let node = node.name().to_owned();
-                let mut placement = placement.unwrap_or_default();
+                let mut placement = match placement {
+                    None => Placement::default(),
+                    Some(Ok(placement)) => placement,
+                    Some(Err(message)) => {
+                        self.failed(&pod, &message).await;
+                        return Ok(());
+                    }
+                };
                 let entries = std::mem::take(&mut placement.extra_resources);
                 if let Some(shape) = pod.extra_resources.clone()
                     && (!entries.is_empty() || shape.has_recorded())
@@ -945,7 +986,14 @@ impl Scheduler<'_> {
                 }
                 self.reserve_claims(&pod, placement);
                 match volumes {
-                    Some(volumes) => self.bind_volumes(pod, &node, volumes).await,
+                    Some(volumes) if profile.prepares(Plugin::VolumeBinding) => {
+                        self.bind_volumes(pod, &node, volumes).await;
+                    }
+                    Some(volumes) => {
+                        self.count_on(&volumes, &node);
+                        self.counted_on.insert(pod.meta().uid.clone(), volumes);
+                        self.bind_devices(&pod, &node).await;
+                    }
                     None => self.bind_devices(&pod, &node).await,
                 }
                 Ok(())
@@ -1166,6 +1214,15 @@ impl Scheduler<'_> {
         }
         for provision in &volumes.provisions {
             self.volumes.restore_claim(&provision.claim.key());
+        }
+    }
+
+    fn count_on(&mut self, volumes: &PodVolumes, node: &str) {
+        for binding in &volumes.bindings {
+            self.volumes.assume_binding(&binding.volume, &binding.claim);
+        }
+        for provision in &volumes.provisions {
+            self.volumes.assume_selected_node(&provision.claim, node);
         }
     }
 
@@ -1522,6 +1579,9 @@ impl Scheduler<'_> {
     /// devices stay allocated; the claims' controller frees those nobody uses.
     async fn unreserve_claims(&mut self, pod: &ObjectMeta) {
         self.binding.remove(&pod.uid);
+        if let Some(volumes) = self.counted_on.remove(&pod.uid) {
+            self.revert(&volumes);
+        }
         let written = self.extra_resources.remove(&pod.uid);
         if written.is_some_and(|(_, written)| written)
             && let Err(reason) = self.write_extra_resources(pod, &[]).await
@@ -1728,6 +1788,9 @@ impl Scheduler<'_> {
     /// once or when the devices have met their binding conditions.
     async fn bind_devices(&mut self, pod: &Pod, node: &str) {
         let meta = pod.meta();
+        if !self.profile(pod).prepares(Plugin::DynamicResources) {
+            return self.bind(pod, node);
+        }
         self.cache.assume(node, Arc::clone(&pod.info));
         if let Err(reason) = self.record_extra_resources(pod).await {
             return self.devices_failed(pod, &reason).await;
@@ -1940,9 +2003,7 @@ impl Scheduler<'_> {
         let uid = &*meta.uid;
         match outcome {
             Ok(()) => {
-                // The claims show what was written; nothing is left to remember.
-                self.reserved.remove(uid);
-                self.extra_resources.remove(uid);
+                self.settle(uid);
                 metrics::scheduled(pod.scheduler(), history.as_ref());
                 self.queue.done_scheduled(uid);
                 self.cache.clear_nomination(uid);
@@ -1977,8 +2038,7 @@ impl Scheduler<'_> {
                     .is_some_and(|now| !now.node_name.is_empty());
                 if bound {
                     // Who bound the pod failed to say so. It keeps what it was given.
-                    self.reserved.remove(uid);
-                    self.extra_resources.remove(uid);
+                    self.settle(uid);
                     self.queue.done_scheduled(uid);
                     return;
                 }
@@ -1991,6 +2051,19 @@ impl Scheduler<'_> {
             }
         }
         metrics::pending(&self.queue.counts());
+    }
+
+    // The pod is bound: its claims show what was written. Devices for which no claim was
+    // made are the pod's until it is gone.
+    fn settle(&mut self, uid: &str) {
+        if let Some(mut claims) = self.reserved.remove(uid) {
+            claims.retain(|claim| claim.extended.is_some() && !claim.written);
+            if !claims.is_empty() {
+                self.reserved.insert(uid.into(), claims);
+            }
+        }
+        self.extra_resources.remove(uid);
+        self.counted_on.remove(uid);
     }
 
     /// Gives back what a pod held that was not bound to the node it was placed on.

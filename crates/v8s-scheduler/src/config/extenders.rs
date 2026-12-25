@@ -78,6 +78,13 @@ pub(super) struct ExtenderFile {
     ignorable: bool,
 }
 
+impl ExtenderFile {
+    /// Whether it has a say in which of the nodes that fit is taken.
+    pub(super) fn chooses(&self) -> bool {
+        !self.filter_verb.is_empty() || !self.prioritize_verb.is_empty()
+    }
+}
+
 pub(super) fn validate(extenders: &[ExtenderFile], path: &Path) -> ErrorList {
     let mut errors = ErrorList::new();
     let mut binders = 0;

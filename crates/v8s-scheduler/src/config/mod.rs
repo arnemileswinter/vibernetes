@@ -4,6 +4,7 @@
 mod args;
 mod extenders;
 mod profile;
+mod unused;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use self::extenders::ExtenderFile;
 pub use self::extenders::{Connect, Connection, Tls};
 use self::profile::Plugins;
 pub use self::profile::Profile;
+use self::unused::{ClientConnection, LeaderElection};
 use crate::extender::Extender;
 use crate::model::DEFAULT_SCHEDULER_NAME;
 use crate::queue::{INITIAL_BACKOFF, MAX_BACKOFF};
@@ -47,32 +49,6 @@ pub enum ConfigError {
     Invalid(String),
 }
 
-/// The sections that say how a scheduler process of its own finds its server and its peers.
-/// This one runs in the server that leads, so they are read for their form only.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[expect(dead_code, reason = "read for its form only")]
-struct LeaderElection {
-    leader_elect: Option<bool>,
-    lease_duration: Option<v8s_api::time::Duration>,
-    renew_deadline: Option<v8s_api::time::Duration>,
-    retry_period: Option<v8s_api::time::Duration>,
-    resource_lock: Option<String>,
-    resource_name: Option<String>,
-    resource_namespace: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[expect(dead_code, reason = "read for its form only")]
-struct ClientConnection {
-    kubeconfig: Option<String>,
-    accept_content_types: Option<String>,
-    content_type: Option<String>,
-    qps: Option<f32>,
-    burst: Option<i32>,
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct File {
@@ -81,16 +57,11 @@ struct File {
     #[serde(rename = "kind")]
     _kind: String,
     parallelism: Option<i32>,
-    #[serde(rename = "leaderElection")]
-    _leader_election: Option<LeaderElection>,
-    #[serde(rename = "clientConnection")]
-    _client_connection: Option<ClientConnection>,
-    #[serde(rename = "enableProfiling")]
-    _enable_profiling: Option<bool>,
-    #[serde(rename = "enableContentionProfiling")]
-    _enable_contention_profiling: Option<bool>,
-    #[serde(rename = "delayCacheUntilActive")]
-    _delay_cache_until_active: Option<bool>,
+    leader_election: Option<LeaderElection>,
+    client_connection: Option<ClientConnection>,
+    enable_profiling: Option<bool>,
+    enable_contention_profiling: Option<bool>,
+    delay_cache_until_active: Option<bool>,
     percentage_of_nodes_to_score: Option<i32>,
     percentage_of_placements_to_score: Option<i32>,
     pod_initial_backoff_seconds: Option<i64>,
@@ -169,6 +140,7 @@ impl Configuration {
         }
         let mut errors = file.validate();
         let ignored = extenders::ignored(&file.extenders);
+        let extenders_choose = file.extenders.iter().any(ExtenderFile::chooses);
         let mut profiles = Vec::with_capacity(file.profiles.len());
         for (index, profile) in file.profiles.iter().enumerate() {
             let path = Path::new("profiles").index(index);
@@ -180,10 +152,18 @@ impl Configuration {
             if !ignored.is_empty() {
                 profile.args.fit.ignored.clone_from(&ignored);
             }
+            profile.extenders_choose = extenders_choose;
             profiles.push(Arc::new(profile));
         }
         if let Some(message) = errors.aggregate() {
             return Err(ConfigError::Invalid(message));
+        }
+        let unused = unused::settings(&file);
+        if !unused.is_empty() {
+            tracing::warn!(
+                settings = unused.join(", "),
+                "settings of the scheduler configuration have no effect"
+            );
         }
         Ok(Self {
             profiles,

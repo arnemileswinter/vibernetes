@@ -662,6 +662,45 @@ async fn a_claim_that_waits_is_provisioned_for_the_chosen_node() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn volumes_that_nobody_is_to_write_are_only_counted_on() {
+    let configuration = Configuration::parse(
+        br#"
+apiVersion: kubescheduler.config.k8s.io/v1
+kind: KubeSchedulerConfiguration
+profiles:
+- plugins:
+    preBind:
+      disabled: [{name: VolumeBinding}]
+"#,
+        &|_| Err("there are no extenders".to_owned()),
+    )
+    .unwrap();
+    let cluster = Cluster::configured(Arc::new(FakeClient::new()), configuration);
+    cluster.node("n1", "4").await;
+    cluster.waiting_claim("kubernetes.io/no-provisioner").await;
+    cluster
+        .create(VOLUMES, None, volume("pv-1", "local", json!({})))
+        .await;
+    let other = json!({
+        "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+        "metadata": {"name": "other"},
+        "spec": {
+            "storageClassName": "local",
+            "resources": {"requests": {"storage": "1Gi"}},
+        },
+    });
+    cluster.create(CLAIMS, Some(NS), other).await;
+    cluster.pod("p", mounting("data")).await;
+    assert_eq!(cluster.bound("p").await, "n1");
+    let volume = ResourceRef::cluster(VOLUMES, "pv-1");
+    assert!(cluster.object(&volume).await["spec"]["claimRef"].is_null());
+
+    cluster.pod("q", mounting("other")).await;
+    let why = cluster.unschedulable("q").await;
+    assert!(why.contains("persistent volumes to bind"), "{why}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_provisioning_sends_the_pod_back() {
     let cluster = Cluster::start();
     cluster.node("n1", "4").await;

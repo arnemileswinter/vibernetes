@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use serde_json::json;
+use v8s_api::client::BoxFuture;
 use v8s_scheduler::config::Profile;
 use v8s_scheduler::framework::{Cycle, feasible_nodes, scores};
 use v8s_scheduler::model::Snapshot;
@@ -150,7 +152,11 @@ fn what_cannot_be_is_refused() {
         ),
         (
             &of_profile("  plugins: {reserve: {disabled: [{name: VolumeBinding}]}}"),
-            "VolumeBinding must be enabled at all of",
+            "VolumeBinding must be enabled at reserve to be so at preBind",
+        ),
+        (
+            &of_profile("  plugins: {preFilter: {disabled: [{name: DynamicResources}]}}"),
+            "DynamicResources must be enabled at preFilter to be so at filter",
         ),
         (
             &of_profile("  plugins: {nowhere: {}}"),
@@ -215,6 +221,19 @@ fn what_cannot_be_is_refused() {
     }
     let other = Configuration::parse(b"kind: Pod\napiVersion: v1", &no_endpoint).unwrap_err();
     assert!(matches!(other, ConfigError::Kind { .. }));
+}
+
+#[test]
+fn volumes_and_devices_may_be_left_alone_at_some_points() {
+    for off in [
+        "{filter: {disabled: [{name: VolumeBinding}]}}",
+        "{preBind: {disabled: [{name: VolumeBinding}]}}",
+        "{reserve: {disabled: [{name: DynamicResources}]}}",
+        "{filter: {disabled: [{name: DynamicResources}]}}",
+        "{multiPoint: {disabled: [{name: VolumeBinding}, {name: DynamicResources}]}}",
+    ] {
+        profile(&format!("  plugins: {off}\n"));
+    }
 }
 
 #[test]
@@ -328,6 +347,40 @@ fn added_affinity_holds_for_every_pod_of_the_profile() {
     assert_eq!(
         rejection.message(),
         "node(s) didn't match scheduler-enforced node affinity"
+    );
+}
+
+struct Nowhere;
+
+impl Endpoint for Nowhere {
+    fn call<'a>(&'a self, _: &'a str, _: Bytes) -> BoxFuture<'a, Result<(u16, Bytes), String>> {
+        Box::pin(async { Err("nobody there".to_owned()) })
+    }
+}
+
+#[test]
+fn one_node_is_enough_where_nobody_compares() {
+    let first = "profiles: [{plugins: {score: {disabled: [{name: '*'}]}}}]";
+    let found = |extenders: &str| {
+        let text = format!("{HEAD}{first}\n{extenders}");
+        let connect =
+            |_: Connection| -> Result<Arc<dyn Endpoint>, String> { Ok(Arc::new(Nowhere)) };
+        let configuration = Configuration::parse(text.as_bytes(), &connect).unwrap();
+        let profile = configuration.profile("default-scheduler").unwrap();
+        (profile.nodes_to_find(0), profile.nodes_to_find(5))
+    };
+    assert_eq!(found(""), (0, 1));
+    assert_eq!(
+        found("extenders: [{urlPrefix: 'https://e', bindVerb: bind}]"),
+        (0, 1)
+    );
+    assert_eq!(
+        found("extenders: [{urlPrefix: 'https://e', filterVerb: filter}]"),
+        (0, 5)
+    );
+    assert_eq!(
+        found("extenders: [{urlPrefix: 'https://e', prioritizeVerb: score, weight: 1}]"),
+        (0, 5)
     );
 }
 

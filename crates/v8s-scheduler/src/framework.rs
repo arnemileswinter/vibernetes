@@ -172,10 +172,14 @@ impl<'a> Cycle<'a> {
     }
 
     /// What placing the pod on `node` binds and provisions; `None` for a pod without
-    /// claims and for a node that cannot serve them.
+    /// claims, for a node that cannot serve them and where nobody looks for volumes.
     #[must_use]
     pub fn pod_volumes(&self, node: &NodeInfo) -> Option<PodVolumes> {
-        let claims = self.claims.as_ref()?;
+        let filters = &self.snapshot.profile.filters;
+        let claims = self
+            .claims
+            .as_ref()
+            .filter(|_| filters.contains(&Plugin::VolumeBinding))?;
         volume_binding::filter(claims, node, &self.snapshot.volumes).ok()
     }
 

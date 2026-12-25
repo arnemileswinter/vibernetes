@@ -103,11 +103,13 @@ meets that is not as in a kubeadm cluster:
 - `--scheduler-config` takes the plugins and extension points that upstream's
   default feature gates give; the plugin configuration of one that does not exist
   is refused, not ignored.
-  `DefaultBinder` cannot be off at `bind`, and `VolumeBinding` and
-  `DynamicResources` are on at `preFilter`, `filter`, `reserve` and `preBind`
-  together or not at all. `leaderElection`, `clientConnection`, `parallelism`,
-  `enableProfiling`, `enableContentionProfiling` and `delayCacheUntilActive`
-  are read and have no effect: the scheduler runs inside the leading server.
+  `DefaultBinder` cannot be off at `bind`. Combinations with which every pod
+  would fail are refused at the start: `VolumeBinding` or `DynamicResources`
+  at `filter`, `reserve` or `preBind` without `preFilter`, and `VolumeBinding`
+  at `preBind` without `reserve`. `leaderElection`, `clientConnection`,
+  `parallelism`, `enableProfiling`, `enableContentionProfiling` and
+  `delayCacheUntilActive` have no effect, as the scheduler runs inside the
+  leading server; a warning names those that are not at their defaults.
 - Extenders of `--scheduler-config` are called over TLS 1.3 only, and always
   verified: against `tlsConfig.caFile` or `caData`, else against the authorities
   the system trusts. An `http://` URL and `tlsConfig.insecure` are refused at the

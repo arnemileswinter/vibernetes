@@ -1,5 +1,6 @@
-//! Secrets handed to the process in files: reading them only from where nobody else can,
-//! and telling those that somebody could guess.
+//! Files handed to the process: reading a secret only from where nobody else can, and what
+//! else decides on the process only from where nobody else can change it. And telling the
+//! secrets that somebody could guess.
 
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
@@ -19,8 +20,8 @@ pub enum SecretFileError {
     )]
     Open(PathBuf),
     #[error(
-        "{file}: it belongs to user {owner}; a file with a secret belongs to root or to the user \
-         this runs as: chown {user} {file}",
+        "{file}: it belongs to user {owner}; only what belongs to root or to the user this runs \
+         as is taken: chown {user} {file}",
         file = path.display()
     )]
     Owner {
@@ -36,7 +37,7 @@ pub enum SecretFileError {
     )]
     NixStore(PathBuf),
     #[error(
-        "{path}: group or others can change it, and with it whom this trusts: chmod go-w {path}",
+        "{path}: group or others can change it, and with it what this does: chmod go-w {path}",
         path = .0.display()
     )]
     Writable(PathBuf),
@@ -49,8 +50,20 @@ fn named(path: &Path) -> impl Fn(io::Error) -> SecretFileError {
     }
 }
 
-/// Whether a file of `owner` with this mode is for root and `user` alone.
-fn judge(path: &Path, owner: u32, mode: u32, user: u32) -> Result<(), SecretFileError> {
+/// What others than its owner may do with a file.
+#[derive(Clone, Copy)]
+enum Others {
+    Nothing,
+    Read,
+}
+
+fn judge(
+    path: &Path,
+    owner: u32,
+    mode: u32,
+    user: u32,
+    others: Others,
+) -> Result<(), SecretFileError> {
     if owner != 0 && owner != user {
         return Err(SecretFileError::Owner {
             path: path.into(),
@@ -58,10 +71,15 @@ fn judge(path: &Path, owner: u32, mode: u32, user: u32) -> Result<(), SecretFile
             user,
         });
     }
-    if mode & 0o077 != 0 {
-        return Err(SecretFileError::Open(path.into()));
+    match others {
+        Others::Nothing if mode & 0o077 != 0 => Err(SecretFileError::Open(path.into())),
+        Others::Read if mode & 0o022 != 0 => Err(SecretFileError::Writable(path.into())),
+        Others::Nothing | Others::Read => Ok(()),
     }
-    Ok(())
+}
+
+fn user() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
 fn judge_file(path: &Path, metadata: &Metadata) -> Result<(), SecretFileError> {
@@ -72,8 +90,13 @@ fn judge_file(path: &Path, metadata: &Metadata) -> Result<(), SecretFileError> {
     {
         return Err(SecretFileError::NixStore(path.into()));
     }
-    let user = rustix::process::geteuid().as_raw();
-    judge(path, metadata.uid(), metadata.mode(), user)
+    let (owner, mode) = (metadata.uid(), metadata.mode());
+    judge(path, owner, mode, user(), Others::Nothing)
+}
+
+fn judge_trusted(path: &Path, metadata: &Metadata) -> Result<(), SecretFileError> {
+    let (owner, mode) = (metadata.uid(), metadata.mode());
+    judge(path, owner, mode, user(), Others::Read)
 }
 
 /// Whether the file, or the one a link leads to, belongs to root or to the user this runs
@@ -100,7 +123,7 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, SecretFileError> {
 }
 
 /// Reads a file that has to be as [`read_file`] wants it if `holds_secret` says so of its
-/// contents. Otherwise all may read it, and neither group nor others may change it.
+/// contents, and otherwise as [`read_trusted`] does.
 ///
 /// # Errors
 /// When it is not such a file or cannot be read.
@@ -114,10 +137,29 @@ pub fn read_judged(
     file.read_to_end(&mut contents).map_err(named(path))?;
     if holds_secret(&contents) {
         judge_file(path, &metadata)?;
-    } else if metadata.mode() & 0o022 != 0 {
-        return Err(SecretFileError::Writable(path.into()));
+    } else {
+        judge_trusted(path, &metadata)?;
     }
     Ok(contents)
+}
+
+/// Reads a file without a secret that decides on what this process does or whom it trusts:
+/// all may read it. It belongs to root or to the user this runs as, and neither group nor
+/// others may change it.
+///
+/// # Errors
+/// When it is not such a file or cannot be read.
+pub fn read_trusted(path: &Path) -> Result<Vec<u8>, SecretFileError> {
+    read_judged(path, |_| false)
+}
+
+/// Whether the file or directory, or the one a link leads to, is as [`read_trusted`] wants
+/// it.
+///
+/// # Errors
+/// When it is not or is not there.
+pub fn check_trusted(path: &Path) -> Result<(), SecretFileError> {
+    judge_trusted(path, &path.metadata().map_err(named(path))?)
 }
 
 /// Whether a secret of letters and digits is of the kind people write down: few different
@@ -199,15 +241,26 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_of_another_user_is_refused_and_the_remedy_named() {
+    fn what_another_user_can_reach_is_refused_and_the_remedy_named() {
         let path = Path::new("/etc/keys");
-        for (owner, user) in [(0, 0), (0, 1000), (1000, 1000)] {
-            judge(path, owner, 0o100_600, user).unwrap();
+        let refused = |owner, mode, others| {
+            let error = judge(path, owner, mode, 0, others).unwrap_err();
+            error.to_string()
+        };
+        for others in [Others::Nothing, Others::Read] {
+            for (owner, user) in [(0, 0), (0, 1000), (1000, 1000)] {
+                judge(path, owner, 0o100_600, user, others).unwrap();
+            }
+            let foreign = refused(1001, 0o100_600, others);
+            assert!(foreign.ends_with("chown 0 /etc/keys"), "{foreign}");
         }
-        let foreign = judge(path, 1001, 0o100_600, 0).unwrap_err().to_string();
-        assert!(foreign.ends_with("chown 0 /etc/keys"), "{foreign}");
-        let open = judge(path, 0, 0o100_644, 0).unwrap_err().to_string();
+        let open = refused(0, 0o100_644, Others::Nothing);
         assert!(open.ends_with("chmod 600 /etc/keys"), "{open}");
+        judge(path, 0, 0o100_755, 0, Others::Read).unwrap();
+        for mode in [0o100_664, 0o100_646] {
+            let writable = refused(0, mode, Others::Read);
+            assert!(writable.ends_with("chmod go-w /etc/keys"), "{writable}");
+        }
     }
 
     #[test]

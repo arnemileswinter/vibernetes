@@ -457,9 +457,16 @@ jwt:
   a token, a password or a key itself, and so are the key and token files it
   names: mode 0600 or 0400, of root or of the user the server runs as, and not
   in the Nix store. A kubeconfig that only names files, the authentication and
-  the authorization file may be read by all; the server refuses one that group
-  or others can write. For a link, as secret
-  managers make them, the file it leads to counts.
+  the authorization file may be read by all; the server refuses one that
+  belongs to another user, or that group or others can write. For a link, as
+  secret managers make them, the file it leads to counts.
+- The same two rules hold for every other file with credentials or settings
+  that a flag or a configuration file names. Secret are token, key and
+  `--server-ca-file` files and a scheduler configuration with `keyData`. The
+  rest may be read by all: `--config`, the admission, audit and scheduler
+  configurations, certificate authorities, manifests, and the configuration and
+  programs of image credential providers. `--resolv-conf` is taken from any
+  owner.
 - What tokens and webhooks can and cannot grant is in
   [security.md](security.md#users-and-permissions-from-other-systems).
 
@@ -730,8 +737,8 @@ Notes:
   message then. It does not wait for that answer to run its pods, so a node
   starts while the API server is down. Key and token files, and a kubeconfig
   that holds a key or token itself, are secret: mode 0600 or 0400, of root or of
-  the user the agent runs as. Another kubeconfig may be read by all and written
-  by its owner alone.
+  the user the agent runs as. Another kubeconfig may be read by all, belongs to
+  one of the same two and is written by its owner alone.
 
 ### Machines declared before the cluster exists
 

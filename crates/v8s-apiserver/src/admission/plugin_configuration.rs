@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use thiserror::Error;
 use v8s_api::patch::yaml;
 use v8s_api::value::Value;
+use v8s_crypto::secret::{self, SecretFileError};
 
 const KIND: (&str, &str) = ("apiserver.config.k8s.io/v1", "AdmissionConfiguration");
 /// Plugins whose configuration has no kind, with the key it is found under. A file that
@@ -18,11 +19,8 @@ const UNVERSIONED: [(&str, &str); 2] = [
 
 #[derive(Debug, Error)]
 pub enum ConfigurationError {
-    #[error("unable to read admission control configuration from {path:?}: {source}")]
-    Read {
-        path: PathBuf,
-        source: std::io::Error,
-    },
+    #[error("unable to read admission control configuration from {0}")]
+    Read(#[from] SecretFileError),
     #[error("admission control configuration {path:?}: {reason}")]
     Invalid { path: PathBuf, reason: String },
     #[error("admission plugin {plugin:?}: {reason}")]
@@ -66,10 +64,7 @@ struct Entry {
 }
 
 fn read(path: &Path) -> Result<Value, ConfigurationError> {
-    let text = std::fs::read(path).map_err(|source| ConfigurationError::Read {
-        path: path.into(),
-        source,
-    })?;
+    let text = secret::read_trusted(path)?;
     parse(&text).map_err(|reason| ConfigurationError::Invalid {
         path: path.into(),
         reason,

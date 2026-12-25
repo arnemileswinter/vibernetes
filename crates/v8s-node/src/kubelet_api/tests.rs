@@ -23,7 +23,7 @@ use super::server::{
     KubeletApi, LogQuery, LogQueryError, Peer, Settings, StreamQuery, log_query, port_query,
     stream_query, valid_name,
 };
-use super::tls::Tls;
+use super::tls::{Tls, TlsError};
 use super::token::Authenticator;
 use super::websocket::{self, Incoming};
 use super::{
@@ -1773,6 +1773,10 @@ async fn a_certificate_is_required_unless_tokens_are_taken() {
     let (certificate, key) = issue("node-a", Usage::Server);
     let certificate = pem("tls.crt", "CERTIFICATE", &certificate);
     let key = pem("tls.key", "PRIVATE KEY", key.pkcs8().secret_pkcs8_der());
+    let refused = Tls::new(certificate.clone(), key.clone(), &trust, true);
+    assert!(matches!(refused, Err(TlsError::Read(_))));
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+    std::fs::set_permissions(&key, private).unwrap();
 
     let client = issue("apiserver", Usage::Client);
     for tokens in [false, true] {

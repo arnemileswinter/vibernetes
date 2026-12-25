@@ -262,9 +262,9 @@ impl Config {
 }
 
 pub(crate) fn read(path: &Path) -> Result<Vec<u8>, Error> {
-    std::fs::read(path).map_err(|source| Error::Io {
-        path: path.into(),
-        source,
+    secret::read_trusted(path).map_err(|error| match error {
+        SecretFileError::Io { path, source } => Error::Io { path, source },
+        error => error.into(),
     })
 }
 

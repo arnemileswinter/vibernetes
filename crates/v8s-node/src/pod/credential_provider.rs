@@ -17,6 +17,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 use v8s_api::client::{Client, WriteOptions};
 use v8s_api::ident::ResourceScope;
+use v8s_crypto::secret::{self, SecretFileError};
 
 use super::pulled_images::Source;
 use super::runtime_pod::{name, namespace, uid};
@@ -41,6 +42,8 @@ pub(crate) enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("reading {0}")]
+    File(#[from] SecretFileError),
     #[error("{}: {reason}", path.display())]
     Invalid { path: PathBuf, reason: String },
     #[error("credential provider {name:?} is configured more than once")]
@@ -381,7 +384,7 @@ pub(crate) fn load(path: &Path, bin_dir: &Path) -> Result<Vec<Provider>, ConfigE
     files.sort();
     let mut providers: Vec<Provider> = Vec::new();
     for file in files {
-        let text = std::fs::read(&file).map_err(read_error(&file))?;
+        let text = secret::read_trusted(&file)?;
         let parsed = parse(&text).map_err(|reason| ConfigError::Invalid {
             path: file.clone(),
             reason,
@@ -399,6 +402,8 @@ pub(crate) fn load(path: &Path, bin_dir: &Path) -> Result<Vec<Provider>, ConfigE
                     path: program,
                 });
             }
+            secret::check_trusted(bin_dir)?;
+            secret::check_trusted(&program)?;
             providers.push(provider);
         }
     }

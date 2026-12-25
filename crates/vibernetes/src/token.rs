@@ -17,6 +17,7 @@ use v8s_api::status::Reason;
 use v8s_apiserver::authn::NODE_NAMES_KEY;
 use v8s_client::{HttpClient, JoinToken, TokenNodes, certificates_from_pem, load_kubeconfig};
 use v8s_crypto::cert::CaPin;
+use v8s_crypto::secret;
 
 use crate::Error;
 use crate::exit;
@@ -424,7 +425,7 @@ async fn delete(mut args: impl Iterator<Item = String>) -> Result<(), Error> {
 }
 
 fn pin_of(ca_file: &Path) -> Result<CaPin, Error> {
-    let pem = std::fs::read(ca_file).map_err(|e| format!("{}: {e}", ca_file.display()))?;
+    let pem = secret::read_trusted(ca_file)?;
     let certificates = certificates_from_pem(&pem, ca_file)?;
     let authority = certificates.first().ok_or("no certificate")?;
     Ok(CaPin::of(authority)?)

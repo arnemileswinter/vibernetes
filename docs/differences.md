@@ -41,12 +41,14 @@ meets that is not as in a kubeadm cluster:
     serves everything else and fails the reads of that value. A changed file
     is not taken up if it leaves a stored value unreadable.
   - Two keys of one name and one provider must be the same key.
-- A file with a secret (the EncryptionConfiguration, a kubeconfig that holds a
-  credential itself, a key or token file that one names) is refused if group or
-  others can reach it, if it belongs to another user or if it is in the Nix
-  store. Another kubeconfig and an authentication or authorization configuration
-  are refused if group or others can write them. Upstream reads them whatever
-  their mode.
+- A file with a secret (the EncryptionConfiguration, a kubeconfig or scheduler
+  configuration that holds a credential or key itself, a key or token file that
+  one names) is refused if group or others can reach it, if it belongs to
+  another user or if it is in the Nix store. Every other configuration file, a
+  certificate authority, a manifest of a static pod or of an admission policy
+  and the program of an image credential provider are refused if they belong to
+  another user or if group or others can write them. Upstream takes them
+  whatever their owner and mode.
 
 ## APIs served
 

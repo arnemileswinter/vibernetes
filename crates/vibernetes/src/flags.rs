@@ -21,6 +21,8 @@ pub enum FlagError {
     Incomplete(&'static str),
     #[error("{path}: {reason}")]
     File { path: String, reason: String },
+    #[error("{0}")]
+    Exposed(String),
     #[error("unexpected argument {0:?}")]
     Positional(String),
     #[error("unknown flag --{0}")]

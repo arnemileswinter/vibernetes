@@ -55,10 +55,9 @@ impl ConfigError {
     }
 }
 
-/// Reads a file that holds no secret, which others may read and only its owner may change.
-/// What is judged is the file a link leads to.
+/// Reads a file that holds no secret, which others may read and not change.
 pub(crate) fn read(path: &Path) -> Result<Vec<u8>, ConfigError> {
-    Ok(secret::read_judged(path, |_| false)?)
+    Ok(secret::read_trusted(path)?)
 }
 
 /// Reads a file that holds a secret.

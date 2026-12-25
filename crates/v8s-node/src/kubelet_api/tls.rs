@@ -1,7 +1,6 @@
 //! TLS of the kubelet API: the node's serving certificate, read from files and read
 //! again when they change, and the client certificate that is required or asked for.
 
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::SystemTime;
@@ -14,14 +13,15 @@ use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use thiserror::Error;
 use v8s_crypto::cert::{TrustBundle, inspect};
 use v8s_crypto::key::PrivateKey;
+use v8s_crypto::secret::{self, SecretFileError};
 use v8s_crypto::tls::{certified_key, mutual_server_config, server_config};
 
 use super::auth::User;
 
 #[derive(Debug, Error)]
 pub enum TlsError {
-    #[error("reading {0}: {1}")]
-    Read(PathBuf, io::Error),
+    #[error("reading {0}")]
+    Read(#[from] SecretFileError),
     #[error("{0} does not hold a PEM certificate chain")]
     Certificate(PathBuf),
     #[error("{0} does not hold a PEM PKCS#8 private key")]
@@ -47,19 +47,15 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, TlsError> {
-    std::fs::read(path).map_err(|e| TlsError::Read(path.to_owned(), e))
-}
-
 fn load(certificate: &Path, key: &Path) -> Result<Loaded, TlsError> {
     let modified = (modified(certificate), modified(key));
-    let chain: Vec<_> = CertificateDer::pem_slice_iter(&read(certificate)?)
+    let chain: Vec<_> = CertificateDer::pem_slice_iter(&secret::read_trusted(certificate)?)
         .collect::<Result<_, _>>()
         .map_err(|_| TlsError::Certificate(certificate.to_owned()))?;
     if chain.is_empty() {
         return Err(TlsError::Certificate(certificate.to_owned()));
     }
-    let key_der = PrivatePkcs8KeyDer::from_pem_slice(&read(key)?)
+    let key_der = PrivatePkcs8KeyDer::from_pem_slice(&secret::read_file(key)?)
         .map_err(|_| TlsError::Key(key.to_owned()))?;
     let private = PrivateKey::from_pkcs8(key_der.secret_pkcs8_der())
         .map_err(|_| TlsError::Key(key.to_owned()))?;

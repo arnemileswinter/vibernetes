@@ -7,6 +7,7 @@ use std::vec::IntoIter;
 
 use serde_json::Value;
 use v8s_api::patch::yaml;
+use v8s_crypto::secret::{self, SecretFileError};
 
 use crate::flags::{self, Flag, FlagError};
 
@@ -98,7 +99,10 @@ pub fn parse<T>(
         path: file.display().to_string(),
         reason,
     };
-    let text = std::fs::read(&file).map_err(|error| wrong(error.to_string()))?;
+    let text = secret::read_trusted(&file).map_err(|error| match error {
+        SecretFileError::Io { source, .. } => wrong(source.to_string()),
+        error => FlagError::Exposed(error.to_string()),
+    })?;
     let from_file: Vec<String> = settings(&text)
         .map_err(wrong)?
         .into_iter()

@@ -2,8 +2,7 @@
 //! left out, by the first of its rules that matches. Reads `audit.k8s.io/v1` Policy files.
 
 use std::collections::BTreeMap;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -11,6 +10,7 @@ use thiserror::Error;
 use v8s_api::meta::validation::name_is_dns_subdomain;
 use v8s_api::patch::yaml;
 use v8s_api::status::field::{Error as FieldError, ErrorList, Path as FieldPath};
+use v8s_crypto::secret::{self, SecretFileError};
 
 use super::Stage;
 use crate::authz::Attributes;
@@ -56,8 +56,8 @@ impl Level {
 
 #[derive(Debug, Error)]
 pub enum PolicyError {
-    #[error("audit policy {path}: {source}")]
-    Read { path: PathBuf, source: io::Error },
+    #[error("audit policy {0}")]
+    Read(#[from] SecretFileError),
     #[error("audit policy: {0}")]
     Decode(String),
     #[error(
@@ -235,11 +235,7 @@ impl Policy {
     /// # Errors
     /// The file cannot be read or holds no valid policy.
     pub fn load(path: &Path) -> Result<Self, PolicyError> {
-        let text = std::fs::read(path).map_err(|source| PolicyError::Read {
-            path: path.to_owned(),
-            source,
-        })?;
-        Self::parse(&text)
+        Self::parse(&secret::read_trusted(path)?)
     }
 
     /// Reads a policy from YAML or JSON.

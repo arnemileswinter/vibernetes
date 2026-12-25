@@ -11,6 +11,7 @@ use tracing::{error, info};
 use v8s_api::ident::GroupVersionResource;
 use v8s_api::patch::yaml;
 use v8s_api::value::Value;
+use v8s_crypto::secret;
 
 use crate::registry::Registry;
 use crate::registry::strategy::admissionregistration::MANIFEST_SUFFIX;
@@ -77,9 +78,9 @@ impl Directory {
         paths.sort_unstable();
         paths
             .into_iter()
-            .map(|path| match std::fs::read(&path) {
+            .map(|path| match secret::read_trusted(&path) {
                 Ok(content) => Ok((path, content)),
-                Err(e) => Err(format!("failed to read file {path:?}: {e}")),
+                Err(e) => Err(format!("failed to read file {e}")),
             })
             .collect()
     }

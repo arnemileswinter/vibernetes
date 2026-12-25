@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use v8s_api::schema::{Tables, prune, prune_nulls};
+use v8s_crypto::secret;
 
 use super::runtime_pod::{is_pod_uid, name, namespace, uid};
 use super::security::refuse_profile_annotations;
@@ -317,6 +318,9 @@ struct Signature {
     inode: u64,
     size: u64,
     modified_nanos: i128,
+    /// Both decide on whether the file is taken.
+    owner: u32,
+    mode: u32,
 }
 
 struct Manifest {
@@ -346,7 +350,7 @@ impl Manifests {
     }
 
     fn read(&mut self, path: &Path, now: &str) -> Vec<StaticPod> {
-        let decoded = std::fs::read(path)
+        let decoded = secret::read_trusted(path)
             .map_err(|error| error.to_string())
             .and_then(|text| decode(&text, path, &self.node_name, self.check))
             .and_then(|objects| {
@@ -411,6 +415,8 @@ impl Manifests {
                     inode: metadata.ino(),
                     size: metadata.len(),
                     modified_nanos,
+                    owner: metadata.uid(),
+                    mode: metadata.mode(),
                 },
             );
         }

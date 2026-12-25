@@ -438,6 +438,19 @@ authority. Two clusters never share a standing token: each would take the other'
 A standing server token and a standing node token are separate credentials: neither is accepted for the other, and they do
 not belong in the same place.
 
+## Containers that write to the node's directories
+
+A container with a `hostPath` volume on `/var/lib/kubelet` or `/var/log` can put
+symbolic links there. The node follows none below its own directories when it
+deletes, unmounts, creates or reads logs, and only those links in their place
+that were there when the agent started
+([install.md](install.md#data-directories)). Mount helpers, CSI drivers and
+the container runtime get paths, and the records of CSI and SAN volumes, the
+size of a memory volume and termination messages go by path too, as they do
+upstream. Give such a volume only to workloads you trust with the machine: one
+that runs as root with write access to `/var/lib/kubelet` is as good as root on
+the node.
+
 ## The systemd unit
 
 The NixOS module and `dist/vibernetes.service` run the binary as root with

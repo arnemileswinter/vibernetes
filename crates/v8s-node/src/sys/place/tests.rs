@@ -247,6 +247,121 @@ fn a_root_may_be_a_link() {
     std::fs::remove_dir_all(base).unwrap();
 }
 
+fn allow(dir: &Path, mode: u32) {
+    std::fs::set_permissions(dir, PermissionsExt::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn links_that_were_there_at_the_start_are_followed() {
+    let base = temp("start");
+    let (kubelet, logs, disk) = (base.join("kubelet"), base.join("logs"), base.join("disk"));
+    for dir in [&kubelet, &disk.join("pods/u"), &disk.join("logs")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for dir in ["pods", "logs"] {
+        allow(&disk.join(dir), 0o755);
+    }
+    symlink(disk.join("pods"), kubelet.join("pods")).unwrap();
+    symlink("disk/logs", &logs).unwrap();
+    note_roots(&kubelet, &logs);
+    assert!(is_behind_link(&kubelet.join("pods")) && !is_behind_link(&kubelet));
+
+    fill(&disk.join("pods/u"));
+    place(&kubelet, "pods/u").remove_tree().unwrap();
+    assert!(!disk.join("pods/u").exists());
+    place(&kubelet, "pods/v/volumes").create_dirs().unwrap();
+    assert!(disk.join("pods/v/volumes").is_dir());
+    place(&logs, "ns_p_u").create_dirs().unwrap();
+    assert!(disk.join("logs/ns_p_u").is_dir());
+    pin_inside(&logs, &logs.join("ns_p_u")).unwrap();
+
+    // One further down is refused as ever, and so is one that is made later.
+    fill(&disk.join("other"));
+    symlink(disk.join("other"), disk.join("pods/w")).unwrap();
+    place(&kubelet, "pods/w/inner").remove_tree().unwrap_err();
+    symlink(disk.join("other"), kubelet.join("plugins")).unwrap();
+    place(&kubelet, "plugins/inner").remove_tree().unwrap_err();
+    for dir in [kubelet.join("pods"), logs.clone()] {
+        std::fs::remove_file(&dir).unwrap();
+        symlink(disk.join("other"), &dir).unwrap();
+    }
+    place(&kubelet, "pods/inner").remove_tree().unwrap_err();
+    place(&logs, "inner").remove_tree().unwrap_err();
+    pin_inside(&logs, &logs.join("one")).unwrap_err();
+    assert!(is_complete(&disk.join("other")));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_plain_directory_does_not_become_a_link() {
+    let base = temp("start-plain");
+    let (kubelet, logs) = (base.join("kubelet"), base.join("logs"));
+    // Not there yet, which is made when it is needed, also again.
+    note_roots(&kubelet, &logs);
+    place(&logs, "a/b").create_dirs().unwrap();
+    std::fs::remove_dir_all(&logs).unwrap();
+    place(&logs, "a/b").create_dirs().unwrap();
+
+    std::fs::remove_dir_all(&logs).unwrap();
+    fill(&base.join("other"));
+    symlink("other", &logs).unwrap();
+    place(&logs, "inner").remove_tree().unwrap_err();
+    place(&logs, "a").create_dirs().unwrap_err();
+    assert!(is_complete(&base.join("other")));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_link_to_what_others_can_write_is_refused() {
+    let base = temp("start-open");
+    let kubelet = base.join("kubelet");
+    fill(&base.join("disk/u"));
+    std::fs::create_dir(&kubelet).unwrap();
+    symlink("../disk", kubelet.join("pods")).unwrap();
+    symlink("nowhere", kubelet.join("plugins")).unwrap();
+    for (mode, is_allowed) in [(0o775, false), (0o757, false), (0o750, true)] {
+        allow(&base.join("disk"), mode);
+        note_roots(&kubelet, &base.join("logs"));
+        let opened = place(&kubelet, "pods/u").open_dir();
+        assert_eq!(opened.is_ok(), is_allowed, "{mode:o}");
+    }
+    place(&kubelet, "plugins/x").create_dirs().unwrap_err();
+    assert!(is_complete(&base.join("disk/u")));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_filesystem_that_was_there_at_the_start_is_used() {
+    with_own_mounts(
+        "a_filesystem_that_was_there_at_the_start_is_used",
+        use_a_mounted_directory,
+    );
+}
+
+fn use_a_mounted_directory() {
+    let base = temp("start-mount");
+    let pods = place(&base, "pods");
+    mount_tmpfs(&descriptor_path(&pods.create_dirs().unwrap()), None).unwrap();
+    allow(&pods.path(), 0o755);
+    let volume = place(&base, "pods/u/volumes/v");
+    volume.create_dirs().unwrap_err();
+    note_roots(&base, &base.join("logs"));
+    assert!(!is_behind_link(&pods.path()));
+    mount_tmpfs(&descriptor_path(&volume.create_dirs().unwrap()), None).unwrap();
+    assert!(volume.is_mount_point().unwrap());
+    let pod = place(&base, "pods/u");
+    pod.remove_tree().unwrap_err();
+    pod.unmount_below().unwrap();
+    pod.remove_tree().unwrap();
+    assert!(pods.is_mount_point().unwrap());
+
+    // Without the disk nothing is written to what is below it.
+    pods.unmount().unwrap();
+    volume.create_dirs().unwrap_err();
+    assert_eq!(std::fs::read_dir(pods.path()).unwrap().count(), 0);
+    std::fs::remove_dir_all(base).unwrap();
+}
+
 #[test]
 fn a_file_is_written_in_place_and_not_through_a_link() {
     let base = temp("write");

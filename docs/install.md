@@ -1186,11 +1186,13 @@ Every node, at fixed paths outside the state directory:
 | `/var/log/pods` | container logs |
 | containerd's own directories | images and containers |
 
-The state directory, `/var/lib/kubelet` and `/var/log/pods` may each be a
-symbolic link or a filesystem of their own. What the node makes below the latter
-two may not: a pod does not start when one of these directories, such as
-`/var/lib/kubelet/pods`, is a link or has something else mounted on it, because
-a container that can write there could otherwise lead the node elsewhere.
+The state directory, `/var/lib/kubelet`, `pods` and `plugins` in it, and
+`/var/log/pods` may each be a symbolic link or a filesystem of their own. The
+link and the directory it leads to, or the root of the filesystem, have to
+belong to root, and nobody else may be able to write to that directory. The agent
+looks at this when it starts: restart it after a change, until then no pod
+starts there. Further down the node accepts no link and no mount but its own,
+because a container that can write there could lead it elsewhere.
 
 ## Uninstall
 
@@ -1210,7 +1212,9 @@ a node yet.
 3. `vibernetes uninstall --remove-data` also deletes `/var/lib/kubelet`, the
    logs of pods in `/var/log/pods` and, when nothing failed, the state directory
    (`--data-dir`). A directory that is a filesystem of its own is emptied and
-   stays mounted; other files in `/var/log/pods` stay.
+   stays mounted; other files in `/var/log/pods` stay. Where `pods` or `plugins`
+   in `/var/lib/kubelet` is a link or a filesystem of its own, the volumes are
+   unmounted, as is that filesystem, but the files stay: delete them yourself.
    A directory in which something is still mounted stays as it is, and the error
    names the mount: unmount it first.
 4. Remove the unit files. Remove containerd's images and its configuration if

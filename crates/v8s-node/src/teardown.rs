@@ -98,12 +98,33 @@ fn remove_pod_logs(logs_dir: &Path, report: &mut TeardownReport) {
     let _ = std::fs::remove_dir(logs_dir);
 }
 
+/// Unmounts the volumes of pods and plugins by the names the node gives them: the
+/// directories they are in may be links, and then not all that is there is the node's.
+fn unmount_volumes(root_dir: &Path) -> std::io::Result<()> {
+    let pods = match std::fs::read_dir(root_dir.join("pods")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        pods => Some(pods?),
+    };
+    for pod in pods.into_iter().flatten() {
+        let pod = pod?;
+        let name = pod.file_name();
+        if pod.file_type()?.is_dir() && name.to_str().is_some_and(is_pod_uid) {
+            let pod = Place::new(root_dir, "pods")?.join(name)?;
+            for volumes in ["volume-subpaths", "volumes"] {
+                pod.join(volumes)?.unmount_below()?;
+            }
+        }
+    }
+    Place::new(root_dir, "plugins/kubernetes.io")?.unmount_below()
+}
+
 /// Unmounts what is mounted below the kubelet directory; with `remove_data` the
 /// directory and the pod logs go too, but never while something is still mounted
 /// there: a volume's content is not the node's to delete.
 fn remove_mounts(config: &Config, remove_data: bool, report: &mut TeardownReport) {
     let unmounted = if config.root_dir.exists() {
-        sys::unmount_below_root(&config.root_dir)
+        sys::note_roots(&config.root_dir, &config.pod_logs_dir);
+        unmount_volumes(&config.root_dir).and_then(|()| sys::unmount_below_root(&config.root_dir))
     } else {
         Ok(())
     };
@@ -214,6 +235,26 @@ mod tests {
         assert_eq!(left, ["conf", "some_file"]);
         assert!(elsewhere.join("conf/file").exists());
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn what_a_link_in_the_kubelet_directory_leads_to_stays() {
+        let root = std::env::temp_dir().join(format!("v8s-teardown-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut config = Config::new("n1", Vec::new());
+        config.root_dir = root.join("kubelet");
+        config.pod_logs_dir = root.join("logs");
+        std::fs::create_dir_all(root.join("disk/u/volumes")).unwrap();
+        std::fs::create_dir_all(&config.root_dir).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(root.join("disk"), mode).unwrap();
+        std::os::unix::fs::symlink("../disk", config.root_dir.join("pods")).unwrap();
+
+        let mut report = TeardownReport::default();
+        remove_mounts(&config, true, &mut report);
+        assert_eq!(report, TeardownReport::default());
+        assert!(!config.root_dir.exists() && root.join("disk/u/volumes").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -17,7 +17,14 @@ use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::mount::MountFlags;
 
 pub use self::place::remove_root;
-pub(crate) use self::place::{Place, pin_inside, remove_directories, unmount_below_root};
+pub(crate) use self::place::{
+    Place, is_behind_link, note_roots, pin_inside, remove_directories, unmount_below_root,
+};
+
+/// A directory that is opened to read its entries.
+const LISTED: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
 
 /// The mount option of a tmpfs that is never swapped out.
 const NO_SWAP: &str = "noswap";

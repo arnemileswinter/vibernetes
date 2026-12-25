@@ -24,6 +24,7 @@ use super::allocation::Pending;
 use super::declared_features;
 use super::directory::PodDirectory;
 use super::extra_resources;
+use super::generate::is_pod_dir;
 use super::preemption;
 use super::publish;
 use super::resize::{self, feasibility};
@@ -37,7 +38,7 @@ use crate::api::{NODES, PODS};
 use crate::cri::Runtime;
 use crate::events::{NORMAL, WARNING, pod_reference};
 use crate::slices::{PodSlice, SliceError, Slices, spelled};
-use crate::supervision;
+use crate::{supervision, sys};
 
 /// How often the runtime's containers are compared with what the workers know, while
 /// the runtime's event stream is connected and while it is not.
@@ -991,12 +992,15 @@ impl<R: Runtime> PodManager<R> {
                     .push((container.id, container.state));
             }
         }
-        let on_disk = std::fs::read_dir(syncer.config.root_dir.join("pods"))
+        let pods_dir = syncer.config.root_dir.join("pods");
+        let is_strange = sys::is_behind_link(&pods_dir);
+        let on_disk = std::fs::read_dir(&pods_dir)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| is_pod_uid(name));
+            .filter(|name| is_pod_uid(name))
+            .filter(|name| !is_strange || is_pod_dir(&pods_dir.join(name)));
         for uid in on_disk {
             seen.entry(uid).or_default();
         }

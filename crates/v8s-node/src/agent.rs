@@ -36,7 +36,7 @@ use crate::supervision;
 use crate::swap::{self, SwapError};
 use crate::volume::VolumeUsage;
 use crate::volume::csi::{PluginHandler, Sha256};
-use crate::{Clock, Config};
+use crate::{Clock, Config, sys};
 
 /// The node agent: everything that makes this machine a node of the cluster.
 struct NodeSource<R> {
@@ -98,6 +98,7 @@ impl<R: Runtime> Agent<R> {
         machine: Machine,
         clock: Clock,
     ) -> Self {
+        sys::note_roots(&config.root_dir, &config.pod_logs_dir);
         Self {
             client,
             runtime,

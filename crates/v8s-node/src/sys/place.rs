@@ -1,23 +1,25 @@
 //! What the agent does as root below the directories it is configured with. A container may
 //! be able to write there, through a `hostPath` volume for one, and put a symbolic link in
 //! the place of any name or move any directory at any time. Only the configured directory
-//! itself may be reached through a link. Everything below it is opened from there one
-//! descriptor after the other, a link is never followed, and what changes a name does so in
-//! the directory that is held open, not by its path.
+//! itself, and the few of fixed names in it, may be a link or a filesystem of their own, as
+//! they were when the agent started. Everything below is opened from there one descriptor
+//! after the other, a link is never followed, and what changes a name does so in the
+//! directory that is held open, not by its path.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, CString, OsStr};
 use std::io::{self, Write as _};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{PoisonError, RwLock};
 
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use rustix::mount::UnmountFlags;
 
-use super::{descriptor_path, mount_points_below, mount_table};
+use super::{LISTED, descriptor_path, mount_points_below, mount_table};
 
 /// For what lies in a mount of the agent's own making.
 const ACROSS_MOUNTS: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLINKS);
@@ -26,13 +28,132 @@ const CONFINED: ResolveFlags = ACROSS_MOUNTS.union(ResolveFlags::NO_XDEV);
 const ROOT: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
 const PINNED: OFlags = OFlags::PATH.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
 const PINNED_DIRECTORY: OFlags = PINNED.union(OFlags::DIRECTORY);
-const LISTED: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::CLOEXEC);
 
 /// How many of the directories above the one being emptied are remembered. Below that many
 /// the way back is lost and the walk starts again from the top.
 const LEVELS_KNOWN: usize = 4096;
+
+/// The directories of fixed names in the kubelet directory that places are in.
+const FIXED: [&str; 2] = ["pods", "plugins"];
+
+/// What a directory was when the agent started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Start {
+    /// A plain directory or nothing, and no link or mount from then on.
+    Plain,
+    /// The directory with this identity, behind a link or a mount.
+    Elsewhere {
+        identity: (u64, u64),
+        is_link: bool,
+    },
+    Refused(String),
+}
+
+static STARTS: RwLock<BTreeMap<PathBuf, Start>> = RwLock::new(BTreeMap::new());
+
+/// Finds out where the directories the agent is configured with are, and those of fixed
+/// names in the kubelet directory. A link or a mount counts if it leads to a directory that
+/// belongs to the agent's user and nobody else can write to. From then on none may appear
+/// or change.
+pub(crate) fn note_roots(root_dir: &Path, logs_dir: &Path) {
+    let fixed = FIXED.map(|name| (root_dir.join(name), true));
+    let configured = [root_dir, logs_dir].map(|dir| (dir.to_owned(), false));
+    for (dir, is_fixed) in configured.into_iter().chain(fixed) {
+        let start = start_of(&dir).unwrap_or_else(|error| Start::Refused(error.to_string()));
+        if let Start::Refused(reason) = &start {
+            tracing::error!(dir = %dir.display(), %reason, "no pod can use this directory");
+        }
+        let mut starts = STARTS.write().unwrap_or_else(PoisonError::into_inner);
+        if is_fixed && start == Start::Plain {
+            // Like everything else below the kubelet directory.
+            starts.remove(&dir);
+        } else {
+            starts.insert(dir, start);
+        }
+    }
+}
+
+fn start_of(dir: &Path) -> io::Result<Start> {
+    let (holder, name) = match holder(dir) {
+        Err(error) if is_missing(&error) => return Ok(Start::Plain),
+        holder => holder?,
+    };
+    match rustix::fs::openat2(&holder, name, PINNED_DIRECTORY, Mode::empty(), CONFINED) {
+        Ok(_) | Err(Errno::NOENT) => return Ok(Start::Plain),
+        Err(Errno::XDEV | Errno::LOOP | Errno::NOTDIR) => {}
+        Err(error) => return Err(refused(dir, error)),
+    }
+    let own = rustix::process::geteuid().as_raw();
+    let link = rustix::fs::statat(&holder, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let target = rustix::fs::open(dir, ROOT, Mode::empty()).map_err(|error| refused(dir, error))?;
+    let status = rustix::fs::fstat(&target)?;
+    if link.st_uid != own || status.st_uid != own || status.st_mode & 0o022 != 0 {
+        return Ok(Start::Refused(format!(
+            "{} leads to a directory that belongs to another user or that others can write to",
+            dir.display()
+        )));
+    }
+    Ok(Start::Elsewhere {
+        identity: identity(&target)?,
+        is_link: FileType::from_raw_mode(link.st_mode) == FileType::Symlink,
+    })
+}
+
+/// The directory that `dir` is in, and the name.
+fn holder(dir: &Path) -> io::Result<(OwnedFd, &OsStr)> {
+    let (Some(above), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(invalid(dir));
+    };
+    rustix::fs::open(above, ROOT, Mode::empty())
+        .map(|holder| (holder, name))
+        .map_err(|error| refused(above, error))
+}
+
+fn started(dir: &Path) -> Option<Start> {
+    let starts = STARTS.read().unwrap_or_else(PoisonError::into_inner);
+    starts.get(dir).cloned()
+}
+
+/// Whether the directory was a link when the agent started. A container that could write to
+/// the directory it is in may have made the link before that, so what it leads to need not
+/// be the node's.
+pub(crate) fn is_behind_link(dir: &Path) -> bool {
+    matches!(started(dir), Some(Start::Elsewhere { is_link: true, .. }))
+}
+
+fn open_started(dir: &Path, start: Start) -> io::Result<OwnedFd> {
+    match start {
+        Start::Plain => {
+            let (holder, name) = holder(dir)?;
+            rustix::fs::openat2(&holder, name, PINNED_DIRECTORY, Mode::empty(), CONFINED)
+                .map_err(|error| refused(dir, error))
+        }
+        Start::Elsewhere {
+            identity: known, ..
+        } => {
+            let opened =
+                rustix::fs::open(dir, ROOT, Mode::empty()).map_err(|error| refused(dir, error))?;
+            if identity(&opened)? == known {
+                Ok(opened)
+            } else {
+                Err(io::Error::other(format!(
+                    "{} leads elsewhere than when the agent started",
+                    dir.display()
+                )))
+            }
+        }
+        Start::Refused(reason) => Err(io::Error::new(io::ErrorKind::PermissionDenied, reason)),
+    }
+}
+
+/// Opens a directory the agent is configured with. One that was not looked at when the
+/// agent started may be a link.
+fn open_root(root: &Path) -> io::Result<OwnedFd> {
+    match started(root) {
+        Some(start) => open_started(root, start),
+        None => rustix::fs::open(root, ROOT, Mode::empty()).map_err(|error| refused(root, error)),
+    }
+}
 
 fn os(name: &CStr) -> &OsStr {
     OsStr::from_bytes(name.to_bytes())
@@ -101,11 +222,6 @@ impl Place {
         self.root.join(&self.below)
     }
 
-    fn open_root(&self) -> io::Result<OwnedFd> {
-        rustix::fs::open(&self.root, ROOT, Mode::empty())
-            .map_err(|error| refused(&self.root, error))
-    }
-
     fn split(&self) -> io::Result<(&Path, &OsStr)> {
         match (self.below.parent(), self.below.file_name()) {
             (Some(above), Some(name)) => Ok((above, name)),
@@ -113,29 +229,43 @@ impl Place {
         }
     }
 
+    /// The directory everything is opened from, and the way from there to the one the name
+    /// is in.
+    fn base(&self) -> io::Result<(OwnedFd, &Path)> {
+        let (above, _) = self.split()?;
+        let mut names = above.components();
+        if let Some(first) = names.next() {
+            let dir = self.root.join(first);
+            if let Some(start) = started(&dir) {
+                return Ok((open_started(&dir, start)?, names.as_path()));
+            }
+        }
+        Ok((open_root(&self.root)?, above))
+    }
+
     /// The directory the name is in, and the name.
     fn parent(&self) -> io::Result<(OwnedFd, &OsStr)> {
         let (above, name) = self.split()?;
-        let root = self.open_root()?;
-        if above.as_os_str().is_empty() {
-            return Ok((root, name));
+        let (base, way) = self.base()?;
+        if way.as_os_str().is_empty() {
+            return Ok((base, name));
         }
-        rustix::fs::openat2(&root, above, PINNED_DIRECTORY, Mode::empty(), CONFINED)
+        rustix::fs::openat2(&base, way, PINNED_DIRECTORY, Mode::empty(), CONFINED)
             .map(|parent| (parent, name))
             .map_err(|error| refused(self.root.join(above), error))
     }
 
     /// Like [`Self::parent`], with the directories that are missing made.
     fn made_parent(&self) -> io::Result<(OwnedFd, &OsStr)> {
-        let (above, name) = self.split()?;
-        let mut dir = match self.open_root() {
+        let (_, name) = self.split()?;
+        let (mut dir, way) = match self.base() {
             Err(error) if is_missing(&error) => {
                 std::fs::create_dir_all(&self.root)?;
-                self.open_root()?
+                self.base()?
             }
-            root => root?,
+            base => base?,
         };
-        for component in above.components() {
+        for component in way.components() {
             dir = made_directory(&dir, component.as_os_str())
                 .map_err(|error| refused(self.path(), error))?;
         }
@@ -422,7 +552,8 @@ pub(crate) fn remove_directories(dir: &Path) -> io::Result<()> {
 /// Opens what `path` leads to. It has to lie below `root` once every symbolic link is
 /// followed, and a link put there after that was found out is not followed.
 pub(crate) fn pin_inside(root: &Path, path: &Path) -> io::Result<OwnedFd> {
-    let (root, resolved) = (root.canonicalize()?, path.canonicalize()?);
+    let opened = open_root(root)?;
+    let (root, resolved) = (named(&opened)?, path.canonicalize()?);
     let below = resolved.strip_prefix(&root).map_err(|_| {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -434,8 +565,7 @@ pub(crate) fn pin_inside(root: &Path, path: &Path) -> io::Result<OwnedFd> {
     } else {
         below
     };
-    let root = rustix::fs::open(&root, ROOT, Mode::empty())?;
-    rustix::fs::openat2(&root, below, PINNED, Mode::empty(), ACROSS_MOUNTS)
+    rustix::fs::openat2(&opened, below, PINNED, Mode::empty(), ACROSS_MOUNTS)
         .map_err(|error| refused(path, error))
 }
 
@@ -447,7 +577,7 @@ fn enter(dir: &OwnedFd, name: &CStr) -> rustix::io::Result<OwnedFd> {
     rustix::fs::openat2(dir, name, flags, Mode::empty(), resolve)
 }
 
-fn identity(dir: &OwnedFd) -> io::Result<(u64, u64)> {
+pub(super) fn identity(dir: impl AsFd) -> io::Result<(u64, u64)> {
     let status = rustix::fs::fstat(dir)?;
     Ok((status.st_dev, status.st_ino))
 }

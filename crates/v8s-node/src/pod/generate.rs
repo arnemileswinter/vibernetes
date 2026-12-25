@@ -46,6 +46,30 @@ pub(crate) fn pod_dir(root: &Path, uid: &str) -> io::Result<PathBuf> {
     Ok(root.join("pods").join(uid))
 }
 
+/// What the node makes in the directory of a pod.
+const POD_ENTRIES: [&str; 7] = [
+    "containers",
+    "etc-hosts",
+    "userns",
+    "userns.tmp",
+    "volume-subpaths",
+    "volumeDevices",
+    "volumes",
+];
+
+/// Whether `dir` holds something and nothing but what the node makes for a pod.
+pub(crate) fn is_pod_dir(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut entries = entries.peekable();
+    entries.peek().is_some()
+        && entries.all(|entry| {
+            let name = entry.map(|entry| entry.file_name());
+            name.is_ok_and(|name| POD_ENTRIES.iter().any(|known| name == *known))
+        })
+}
+
 fn protocol(name: Option<&str>) -> v1::Protocol {
     match name {
         Some("UDP") => v1::Protocol::Udp,
@@ -344,6 +368,21 @@ pub(crate) fn container_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_directory_of_a_pod_is_told_from_others() {
+        let base = std::env::temp_dir().join(format!("v8s-pod-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(!is_pod_dir(&base));
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(!is_pod_dir(&base));
+        std::fs::create_dir(base.join("volumes")).unwrap();
+        std::fs::write(base.join("etc-hosts"), "").unwrap();
+        assert!(is_pod_dir(&base));
+        std::fs::write(base.join(".profile"), "").unwrap();
+        assert!(!is_pod_dir(&base));
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn a_pod_has_its_directory_among_those_of_pods_or_none() {

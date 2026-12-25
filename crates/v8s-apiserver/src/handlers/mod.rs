@@ -851,7 +851,10 @@ impl Handler for Api {
             headers: &parts.headers,
             now: received,
         };
-        let user = match self.authenticator.authenticate(&credentials) {
+        let user = match self
+            .authenticator
+            .authenticate(&credentials, parts.uri.path())
+        {
             Ok(user) => user,
             Err(reason) => {
                 tracing::info!(%reason, peer = %connection.remote_addr, "authentication failed");

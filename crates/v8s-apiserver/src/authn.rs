@@ -3,8 +3,8 @@
 //! An [`Authenticator`] looks at the credentials of one kind and answers
 //! with a user, with "not mine" (`Ok(None)`), or with an error when the
 //! credential is of its kind but invalid. A [`Chain`] asks them in order;
-//! a request with no credentials at all is anonymous, a request with an
-//! invalid credential is rejected.
+//! a request with an invalid credential is rejected, and so is one with none
+//! at all, unless it asks for health or version and those are opened.
 
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -63,6 +63,8 @@ pub struct LookupError(pub String);
 /// Why a presented credential was rejected. Never carries the credential.
 #[derive(Debug, Error)]
 pub enum AuthnError {
+    #[error("no credentials")]
+    NoCredentials,
     #[error("invalid bearer token")]
     InvalidBearerToken,
     #[error("client certificate is not issued by the cluster authority")]
@@ -111,20 +113,47 @@ pub trait TokenAuthenticator: Send + Sync {
 /// A user and the audiences their token was found valid for.
 pub type Reviewed = (UserInfo, Vec<String>);
 
-/// Authenticators in order, then the anonymous user.
+/// Authenticators in order. A request without credentials is refused, unless health
+/// checks are open to it.
 pub struct Chain {
     authenticators: Vec<Box<dyn Authenticator>>,
+    anonymous_health_checks: bool,
+}
+
+/// Whether the path is one a load balancer asks to learn if the server is up.
+fn is_health_check(path: &str) -> bool {
+    ["/healthz", "/livez", "/readyz", "/version"]
+        .iter()
+        .any(|open| {
+            path.strip_prefix(open)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
 }
 
 impl Chain {
     pub fn new(authenticators: Vec<Box<dyn Authenticator>>) -> Self {
-        Self { authenticators }
+        Self {
+            authenticators,
+            anonymous_health_checks: false,
+        }
+    }
+
+    /// Lets requests without credentials reach health and version, as the anonymous
+    /// user, and nothing else.
+    #[must_use]
+    pub fn with_anonymous_health_checks(mut self, open: bool) -> Self {
+        self.anonymous_health_checks = open;
+        self
     }
 
     /// The first identity an authenticator establishes, marked as
     /// authenticated. When none does: the first rejection if a credential
-    /// was presented, the anonymous user otherwise.
-    pub fn authenticate(&self, credentials: &Credentials<'_>) -> Result<UserInfo, AuthnError> {
+    /// was presented; otherwise the anonymous user where `path` is open to it.
+    pub fn authenticate(
+        &self,
+        credentials: &Credentials<'_>,
+        path: &str,
+    ) -> Result<UserInfo, AuthnError> {
         let mut rejection = None;
         for authenticator in &self.authenticators {
             match authenticator.authenticate(credentials) {
@@ -137,6 +166,9 @@ impl Chain {
         }
         match rejection {
             Some(error) => Err(error),
+            None if !self.anonymous_health_checks || !is_health_check(path) => {
+                Err(AuthnError::NoCredentials)
+            }
             None => Ok(UserInfo {
                 name: ANONYMOUS_USER.to_owned(),
                 groups: vec![UNAUTHENTICATED_GROUP.to_owned()],
@@ -239,12 +271,17 @@ mod tests {
         }
     }
 
-    fn run(chain: &Chain, headers: &HeaderMap) -> Result<UserInfo, AuthnError> {
-        chain.authenticate(&Credentials {
+    fn run_at(chain: &Chain, headers: &HeaderMap, path: &str) -> Result<UserInfo, AuthnError> {
+        let credentials = Credentials {
             peer_certificate: None,
             headers,
             now: SystemTime::UNIX_EPOCH,
-        })
+        };
+        chain.authenticate(&credentials, path)
+    }
+
+    fn run(chain: &Chain, headers: &HeaderMap) -> Result<UserInfo, AuthnError> {
+        run_at(chain, headers, "/api/v1/pods")
     }
 
     fn chain(results: Vec<Result<Option<&'static str>, ()>>) -> Chain {
@@ -257,14 +294,49 @@ mod tests {
     }
 
     #[test]
-    fn no_credentials_is_anonymous() {
-        let user = run(&chain(vec![Ok(None), Ok(None)]), &HeaderMap::new()).unwrap();
-        assert_eq!(user.name, "system:anonymous");
-        assert_eq!(user.groups, ["system:unauthenticated"]);
-        assert_eq!(
-            run(&chain(vec![]), &HeaderMap::new()).unwrap().name,
-            "system:anonymous"
-        );
+    fn no_credentials_is_nobody() {
+        let none = HeaderMap::new();
+        for path in ["/api/v1/pods", "/healthz", "/version", "/"] {
+            for chain in [chain(vec![Ok(None), Ok(None)]), chain(vec![])] {
+                let result = run_at(&chain, &none, path);
+                assert!(matches!(result, Err(AuthnError::NoCredentials)), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn health_checks_can_be_opened_to_the_anonymous_user_and_nothing_else() {
+        // A credential that is refused is not turned into the anonymous user.
+        let refusing = chain(vec![Err(())]).with_anonymous_health_checks(true);
+        assert!(run_at(&refusing, &HeaderMap::new(), "/healthz").is_err());
+
+        let chain = chain(vec![Ok(None)]).with_anonymous_health_checks(true);
+        let none = HeaderMap::new();
+        for path in [
+            "/healthz",
+            "/healthz/etcd",
+            "/livez",
+            "/readyz",
+            "/readyz/leader",
+            "/version",
+        ] {
+            let user = run_at(&chain, &none, path).unwrap();
+            assert_eq!(user.name, "system:anonymous", "{path}");
+            assert_eq!(user.groups, ["system:unauthenticated"]);
+        }
+        for path in [
+            "/",
+            "/api",
+            "/apis",
+            "/api/v1/pods",
+            "/healthzz",
+            "/versions",
+            "/openid/v1/jwks",
+            "/metrics",
+        ] {
+            let result = run_at(&chain, &none, path);
+            assert!(matches!(result, Err(AuthnError::NoCredentials)), "{path}");
+        }
     }
 
     #[test]

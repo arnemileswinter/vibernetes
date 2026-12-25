@@ -257,6 +257,10 @@ kubectl get --raw=/metrics
 kubectl top nodes
 ```
 
+- A request without a credential is refused with 401, health included. For a
+  load balancer that cannot present one, start the server with
+  `--anonymous-health-checks`: `/healthz`, `/livez`, `/readyz` and `/version`
+  then answer anyone, and nothing else does.
 - API server: `/healthz`, `/livez`, `/readyz`. All three check `ping`, `log`
   and `etcd`; `etcd` is the name upstream tools know and reads from the store.
   `/readyz` also checks `leader` on a replicated server (a leader is known),

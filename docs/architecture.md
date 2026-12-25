@@ -161,7 +161,7 @@ The registry is generic over tables and strategies. Adding a resource means addi
 
 - TLS 1.3 only (rustls; no OpenSSL). ChaCha20-Poly1305 is preferred because target CPUs have no AES acceleration. Key exchange prefers the hybrid X25519MLKEM768, then X25519, then secp384r1. The only plaintext listeners are the health-check node ports of Services.
 - The server creates its own CA hierarchy on first start: cluster CA, front-proxy CA, service-account signing key. Keys are files readable by the service user only. The server's leaf certificates live 90 days; the server issues them at every start and renews them after four fifths of their lifetime while it runs ([operations.md § Certificates](operations.md#certificates)).
-- Authentication: client certificates, bound service-account tokens (with issuer discovery and JWKS), bootstrap tokens, front-proxy headers for aggregation. Anonymous requests reach health and discovery endpoints only.
+- Authentication: client certificates, bound service-account tokens (with issuer discovery and JWKS), bootstrap tokens, front-proxy headers for aggregation. A request without credentials is refused; `--anonymous-health-checks` opens `/healthz`, `/livez`, `/readyz` and `/version` to it and nothing else.
 - Authorization: Node authorizer, then RBAC, deny by default. RBAC escalation and bind checks are enforced.
 - Admission: a fixed chain of the upstream plugins, then admission policies (CEL), webhooks and ResourceQuota; the order is in [differences.md § Admission](differences.md#admission).
 - Nodes join with a short-lived bootstrap token and obtain client and serving certificates through the CertificateSigningRequest API; a node renews both by itself.

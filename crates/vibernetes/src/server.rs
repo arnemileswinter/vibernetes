@@ -119,6 +119,8 @@ usage: vibernetes server [flags]
   --disable-agent                   run the control plane only; this machine is no node
   --advertise-address=<ip>          address clients are told to use (default: --node-ip)
   --tls-san=<name|ip>               further name in the serving certificate; repeatable
+  --anonymous-health-checks         answer /healthz, /livez, /readyz and /version without
+                                    credentials, for a load balancer
   --token-file=<file>               file holding a token nodes can join with for a day
                                     after the first start that sees it: <id>.<secret>
   --service-cluster-ip-range=<cidr> addresses of Services (default 10.43.0.0/16)
@@ -184,6 +186,7 @@ struct Options {
     cluster_dns: Option<IpAddr>,
     coredns_image: String,
     disable_coredns: bool,
+    anonymous_health_checks: bool,
     allow_service_external_ips: bool,
     ephemeral_store: bool,
     max_requests_inflight: usize,
@@ -232,6 +235,7 @@ impl Options {
             cluster_dns: None,
             coredns_image: cluster_dns::DEFAULT_IMAGE.to_owned(),
             disable_coredns: false,
+            anonymous_health_checks: false,
             allow_service_external_ips: false,
             ephemeral_store: false,
             max_requests_inflight: 400,
@@ -288,6 +292,7 @@ impl Options {
                 "cluster-dns" => options.cluster_dns = Some(flag.parse()?),
                 "coredns-image" => options.coredns_image = flag.value()?,
                 "disable-coredns" => options.disable_coredns = flag.switch()?,
+                "anonymous-health-checks" => options.anonymous_health_checks = flag.switch()?,
                 "allow-service-external-ips" => {
                     options.allow_service_external_ips = flag.switch()?;
                 }
@@ -542,6 +547,7 @@ pub(crate) fn store_config_with(keyring: Keyring) -> Config {
 }
 
 async fn run(mut options: Options) -> Result<(), Error> {
+    let anonymous_health_checks = options.anonymous_health_checks;
     let now = SystemTime::now();
     let named = options.advertise_address.or(options.node_ip);
     if named.is_none() && options.bind_address.is_unspecified() {
@@ -787,7 +793,8 @@ async fn run(mut options: Options) -> Result<(), Error> {
             Box::new(RequestHeader::new(front_proxy.clone())),
             Box::new(X509),
             Box::new(BearerToken::new(token_authenticators())),
-        ]),
+        ])
+        .with_anonymous_health_checks(anonymous_health_checks),
         authorizer: Box::new(Authorized(registry.authorizer())),
         audit: Some(AuditLog::open(&AuditConfig::new(dir.join("audit.log")))?),
         discovery: Discovery::builtin(&address.to_string()).with_custom(Arc::clone(&custom)),
@@ -1039,6 +1046,9 @@ mod tests {
             (7, 0)
         );
         assert_eq!(defaults.advertised(), IpAddr::from(Ipv4Addr::LOCALHOST));
+        assert!(!defaults.anonymous_health_checks);
+        let open = parse(&["--anonymous-health-checks"]).unwrap();
+        assert!(open.anonymous_health_checks);
         let service_ip = defaults.service_cidr().unwrap().nth(1);
         assert_eq!(service_ip, Some(IpAddr::from([10, 43, 0, 1])));
         assert_eq!(defaults.cluster_cidr().unwrap().to_string(), "10.42.0.0/16");

@@ -1540,15 +1540,12 @@ async fn rbac_allows_and_denies() {
          group \"\" in the namespace \"default\""
     );
     assert_eq!(denied.json()["details"]["kind"], "configmaps");
-    assert_eq!(
-        anonymous.get(CONFIGMAPS).await.status,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(anonymous.get("/healthz").await.body, "ok");
-    assert_eq!(
-        anonymous.get("/version").await.json()["gitVersion"],
-        "v1.38.0"
-    );
+    for path in [CONFIGMAPS, "/healthz", "/version", "/api"] {
+        let refused = anonymous.get(path).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    assert_eq!(jane.get("/healthz").await.body, "ok");
+    assert_eq!(jane.get("/version").await.json()["gitVersion"], "v1.38.0");
     assert_eq!(jane.get("/api").await.status, StatusCode::OK);
 
     let rbac = "/apis/rbac.authorization.k8s.io/v1/namespaces/default";

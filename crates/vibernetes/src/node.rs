@@ -9,35 +9,19 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
-use v8s_api::client::{BoxFuture, Client};
+use v8s_api::client::Client;
 use v8s_crypto::cert::TrustBundle;
 use v8s_node::cri::GrpcRuntime;
 use v8s_node::kubelet_api::{KubeletApi, Settings, Tls};
-use v8s_node::metrics::{Endpoints, RuntimeCounts, Source};
+use v8s_node::metrics::Endpoints;
 use v8s_node::network::{Cidr, NetworkConfig, PodNetwork};
 use v8s_node::node::Machine;
 use v8s_node::{Agent, Clock, Config};
 use v8s_proxy::ProxyConfig;
 
 use crate::Error;
-
-/// What the metrics endpoints read the node through.
-struct NodeSource(Arc<GrpcRuntime>);
-
-impl Source for NodeSource {
-    fn summary(&self) -> BoxFuture<'_, Result<Bytes, String>> {
-        Box::pin(std::future::ready(Err(
-            "the node has no stats provider".to_owned()
-        )))
-    }
-
-    fn runtime_counts(&self) -> BoxFuture<'_, Option<RuntimeCounts>> {
-        Box::pin(RuntimeCounts::of(&*self.0))
-    }
-}
 
 pub const DEFAULT_CRI_SOCKET: &str = "/run/containerd/containerd.sock";
 pub const DEFAULT_CLUSTER_CIDR: &str = "10.42.0.0/16";
@@ -152,7 +136,7 @@ pub async fn run(client: Arc<dyn Client>, options: Options) -> Result<(), Error>
     )
     .with_pod_network(network)
     .with_sha256(v8s_crypto::digest::sha256);
-    let mut metrics = Endpoints::new(&options.node_name, Arc::new(NodeSource(runtime.clone())));
+    let mut metrics = Endpoints::new(&options.node_name, agent.metrics_source());
     let kubelet_api = KubeletApi::new(agent.pod_view(), runtime, client.clone(), settings);
 
     let proxy = ProxyConfig::new(options.node_name, options.node_ips);

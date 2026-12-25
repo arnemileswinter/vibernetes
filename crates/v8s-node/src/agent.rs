@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use v8s_api::client::Client;
+use bytes::Bytes;
+
+use v8s_api::client::{BoxFuture, Client};
 
 use crate::container_gc::ContainerGc;
 use crate::cri::Runtime;
@@ -8,6 +10,7 @@ use crate::events::EventRecorder;
 use crate::eviction::EvictionManager;
 use crate::image_gc::ImageGc;
 use crate::log_rotation::LogRotator;
+use crate::metrics::{RuntimeCounts, Source};
 use crate::network::PodNetwork;
 use crate::node::{Alerts, Allocatable, Machine, NodeLifecycle, RuntimeHealth};
 use crate::pod::action::TlsConnector;
@@ -26,6 +29,27 @@ use crate::volume::csi::{PluginHandler, Sha256};
 use crate::{Clock, Config};
 
 /// The node agent: everything that makes this machine a node of the cluster.
+struct NodeSource<R> {
+    stats: StatsProvider<R>,
+    pods: Arc<PodDirectory>,
+    runtime: Arc<R>,
+}
+
+impl<R: Runtime> Source for NodeSource<R> {
+    fn summary(&self) -> BoxFuture<'_, Result<Bytes, String>> {
+        Box::pin(async move {
+            let summary = self.stats.summary(&self.pods.active()).await;
+            serde_json::to_vec(&summary)
+                .map(Bytes::from)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    fn runtime_counts(&self) -> BoxFuture<'_, Option<RuntimeCounts>> {
+        Box::pin(RuntimeCounts::of(&*self.runtime))
+    }
+}
+
 pub struct Agent<R> {
     client: Arc<dyn Client>,
     runtime: Arc<R>,
@@ -60,6 +84,21 @@ impl<R: Runtime> Agent<R> {
             pods: Arc::new(PodDirectory::default()),
             alerts: Arc::new(Alerts::default()),
         }
+    }
+
+    /// What the metrics and stats endpoints of the kubelet API read the node through.
+    #[must_use]
+    pub fn metrics_source(&self) -> Arc<dyn Source> {
+        Arc::new(NodeSource {
+            stats: StatsProvider::new(
+                self.runtime.clone(),
+                self.clock,
+                &self.config,
+                &self.machine,
+            ),
+            pods: self.pods.clone(),
+            runtime: self.runtime.clone(),
+        })
     }
 
     /// The pods of this node, for the kubelet API.

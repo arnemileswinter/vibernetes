@@ -29,6 +29,12 @@
           inherit version;
           src = rustSrc;
           cargoLock.lockFile = ./Cargo.lock;
+          # nixpkgs' cargo hook demands a system AWS-LC. Build the source the
+          # crate carries, pinned by Cargo.lock, as cargo does outside nix; it
+          # also links statically, which the musl variant needs.
+          postConfigure = "export AWS_LC_SYS_USE_SYSTEM=0";
+          # Tests run in checks.package, not on every install.
+          doCheck = false;
           meta = {
             description = "Kubernetes distribution in one Rust binary";
             license = lib.licenses.asl20;
@@ -59,7 +65,7 @@
         in
         {
           # Builds the release binary and runs the tests in its checkPhase.
-          inherit package;
+          package = package.overrideAttrs { doCheck = true; };
 
           clippy = package.overrideAttrs (old: {
             pname = "vibernetes-clippy";

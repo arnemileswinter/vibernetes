@@ -655,8 +655,8 @@ pub(crate) mod tests {
     #[test]
     fn lifetimes_are_bounded_by_the_authority() {
         let dir = TempDir::new();
-        let pki = test_pki(&dir);
         let now = SystemTime::now();
+        let pki = Pki::load_or_create(config(&dir), now).unwrap();
         let ca = inspect(pki.cluster_ca().certificate()).unwrap();
         assert_eq!(ca.not_after, unix(now) + 10 * 365 * 86400);
 

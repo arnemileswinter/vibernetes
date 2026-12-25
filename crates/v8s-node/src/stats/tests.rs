@@ -67,6 +67,21 @@ fn fixture(name: &str) -> Fixture {
     }
 }
 
+#[tokio::test]
+async fn memory_set_aside_as_huge_pages_is_not_available() {
+    let mut f = fixture("huge-pages");
+    write(
+        &f.root.join("cgroup/memory.stat"),
+        &format!("anon {}\nfile 0\ninactive_file 0\n", 300 * MIB),
+    );
+    for (huge_pages, available) in [(0, 724), (200, 524), (800, 0)] {
+        f.provider.huge_page_bytes = huge_pages * MIB;
+        let memory = f.provider.summary(&[]).await.node.memory.unwrap();
+        assert_eq!(memory.available_bytes, Some(available * MIB));
+        assert_eq!(memory.working_set_bytes, Some(300 * MIB));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn node_memory_and_cpu_come_from_the_root_cgroup() {
     let f = fixture("node");

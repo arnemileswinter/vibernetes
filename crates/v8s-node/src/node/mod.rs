@@ -215,17 +215,12 @@ impl Allocatable {
             .saturating_add(config.kube_reserved.cpu_millis);
         let eviction = |signal, capacity| config.eviction.hard_reservation(signal, capacity);
         // Memory set aside as huge pages is offered as those pages and not as memory.
-        let hugepages: u64 = machine
-            .hugepages
-            .iter()
-            .map(|(size, pages)| size.saturating_mul(*pages))
-            .fold(0, u64::saturating_add);
         let memory = config
             .system_reserved
             .memory_bytes
             .saturating_add(config.kube_reserved.memory_bytes)
             .saturating_add(eviction(Signal::MemoryAvailable, machine.memory_bytes))
-            .saturating_add(hugepages);
+            .saturating_add(machine.huge_page_bytes());
         let storage = config
             .system_reserved
             .ephemeral_storage_bytes

@@ -476,7 +476,7 @@ kubelet's, on `server` and `agent`, and concern that node only;
 | `--max-pods=<n>` | 110 | pods the node takes; its `/24` of the pod range has 254 addresses |
 | `--pod-max-pids=<n>` | -1 | processes per pod, -1 for no limit |
 | `--allowed-unsafe-sysctls=<name>[,...]` | none | sysctls, or patterns ending in `*`, pods may set although they are not in the safe set |
-| `--eviction-hard=<signal><<value>[,...]` | `memory.available<100Mi`, and 5 % of space and inodes of `nodefs` and `imagefs` | evict at once; given, it replaces all of the defaults |
+| `--eviction-hard=<signal><<value>[,...]` | `memory.available<100Mi`, and 5 % of space and inodes of `nodefs` and `imagefs` | evict at once; given, it replaces all of the defaults. One on `containerfs` is ignored, as with the kubelet: containers have those of the filesystem they are on, `nodefs` or `imagefs` |
 | `--eviction-soft=<signal><<value>[,...]` | none | evict once the signal's `--eviction-soft-grace-period=<signal>=<duration>` is over, which it needs |
 | `--eviction-minimum-reclaim=<signal>=<value>[,...]` | 10 % of the space of `nodefs` and `imagefs` | how much more than the threshold is freed; given, it replaces the defaults |
 | `--eviction-max-pod-grace-period=<seconds>` | 0 | longest a pod evicted by a soft threshold has to stop; negative for as long as it asks for |

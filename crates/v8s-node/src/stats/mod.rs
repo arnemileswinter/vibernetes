@@ -357,6 +357,7 @@ pub(crate) struct StatsProvider<R> {
     clock: Clock,
     node_name: String,
     memory_capacity: u64,
+    huge_page_bytes: u64,
     swap_capacity: u64,
     /// When this agent started.
     started: Time,
@@ -387,6 +388,7 @@ impl<R: Runtime> StatsProvider<R> {
             clock,
             node_name: config.node_name.clone(),
             memory_capacity: machine.memory_bytes,
+            huge_page_bytes: machine.huge_page_bytes(),
             swap_capacity: machine.swap_bytes,
             started: api::time_from_nanos(clock.unix_nanos()),
             cgroup_root: config.cgroup_root.clone(),
@@ -436,6 +438,16 @@ impl<R: Runtime> StatsProvider<R> {
             major_page_faults: Some(memory.major_page_faults),
             psi: psi(dir, "memory"),
         }
+    }
+
+    /// The memory of the node. Huge pages are not part of what a cgroup uses, yet the
+    /// memory set aside for them is not available for anything else.
+    fn node_memory(&self, memory: &Memory) -> MemoryStats {
+        let mut stats = self.memory(&self.cgroup_root, memory);
+        stats.available_bytes = stats
+            .available_bytes
+            .map(|available| available.saturating_sub(self.huge_page_bytes));
+        stats
     }
 
     fn io(&self, dir: &Path) -> Option<IoStats> {
@@ -754,9 +766,7 @@ impl<R: Runtime> StatsProvider<R> {
             system_containers,
             start_time: host::booted(&self.proc).map(api::time),
             cpu: self.cpu("", &self.cgroup_root, &mut keep),
-            memory: root_memory
-                .as_ref()
-                .map(|memory| self.memory(&self.cgroup_root, memory)),
+            memory: root_memory.as_ref().map(|memory| self.node_memory(memory)),
             io: self.io(&self.cgroup_root),
             network: host_network(&self.proc, time.clone()),
             swap: root_memory.and_then(|memory| SwapStats::of(&memory, time.clone())),

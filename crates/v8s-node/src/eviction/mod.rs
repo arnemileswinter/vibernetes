@@ -294,8 +294,14 @@ impl<R: Runtime> EvictionManager<R> {
         image_gc: Arc<ImageGc<R>>,
         container_gc: Arc<ContainerGc<R>>,
     ) -> Self {
+        if config.thresholds.iter().any(|t| t.signal.is_container_fs()) {
+            tracing::warn!(
+                "thresholds on containerfs are ignored: those of the filesystem containers \
+                 are on hold, nodefs or imagefs"
+            );
+        }
         Self {
-            thresholds: config.effective_thresholds(),
+            thresholds: config.effective_thresholds(false),
             config,
             runtime,
             stats,
@@ -332,7 +338,10 @@ impl<R: Runtime> EvictionManager<R> {
     /// whether no threshold is met afterwards.
     async fn reclaim_node_level(&self, signal: Signal, dedicated_image_fs: bool) -> bool {
         let reclaimable = match signal {
-            Signal::ImageFsAvailable | Signal::ImageFsInodesFree => true,
+            Signal::ImageFsAvailable
+            | Signal::ImageFsInodesFree
+            | Signal::ContainerFsAvailable
+            | Signal::ContainerFsInodesFree => true,
             Signal::NodeFsAvailable | Signal::NodeFsInodesFree => !dedicated_image_fs,
             _ => false,
         };
@@ -352,6 +361,9 @@ impl<R: Runtime> EvictionManager<R> {
     async fn synchronize(&mut self) -> Vec<String> {
         if self.dedicated_image_fs.is_none() {
             self.dedicated_image_fs = self.stats.has_dedicated_image_fs().await;
+            self.thresholds = self
+                .config
+                .effective_thresholds(self.dedicated_image_fs.unwrap_or(false));
         }
         let dedicated_image_fs = self.dedicated_image_fs.unwrap_or(false);
         let mut active = self.pods.active();

@@ -437,14 +437,57 @@ fn defaults_and_what_they_reserve() {
     );
     assert_eq!(config.hard_reservation(Signal::NodeFsAvailable, 1000), 50);
     assert_eq!(config.hard_reservation(Signal::PidAvailable, 1000), 0);
-    let effective = config.effective_thresholds();
-    assert_eq!(effective.len(), 6);
+    let effective = config.effective_thresholds(false);
+    assert_eq!(effective.len(), 8);
     assert_eq!(
         effective[5],
         Threshold::hard(
             Signal::AllocatableMemoryAvailable,
             Amount::Absolute(100 * MI)
         )
+    );
+}
+
+#[test]
+fn containers_have_the_thresholds_of_the_filesystem_they_are_on() {
+    let absolute = |signal, value| Threshold::hard(signal, Amount::Absolute(value));
+    let soft = Threshold {
+        grace_period: Duration::from_secs(60),
+        ..absolute(Signal::ImageFsInodesFree, 4)
+    };
+    let config = EvictionConfig {
+        thresholds: vec![
+            absolute(Signal::NodeFsAvailable, 1),
+            absolute(Signal::NodeFsInodesFree, 2),
+            absolute(Signal::ImageFsAvailable, 3),
+            soft,
+            absolute(Signal::ContainerFsAvailable, 5),
+        ],
+        ..EvictionConfig::default()
+    };
+    let of_containers = |dedicated_image_fs| -> Vec<Threshold> {
+        config
+            .effective_thresholds(dedicated_image_fs)
+            .into_iter()
+            .filter(|t| t.signal.is_container_fs())
+            .collect()
+    };
+    assert_eq!(
+        of_containers(false),
+        [
+            absolute(Signal::ContainerFsAvailable, 1),
+            absolute(Signal::ContainerFsInodesFree, 2),
+        ]
+    );
+    assert_eq!(
+        of_containers(true),
+        [
+            absolute(Signal::ContainerFsAvailable, 3),
+            Threshold {
+                signal: Signal::ContainerFsInodesFree,
+                ..soft
+            },
+        ]
     );
 }
 
@@ -470,7 +513,7 @@ fn signals_are_observed_from_the_summary() {
             fs: Some(whole(10, 100, 5, 50)),
             runtime: Some(RuntimeStats {
                 image_fs: Some(whole(20, 200, 6, 60)),
-                container_fs: None,
+                container_fs: Some(whole(30, 300, 7, 70)),
             }),
             rlimit: Some(RlimitStats {
                 time: api::time(0),
@@ -490,6 +533,8 @@ fn signals_are_observed_from_the_summary() {
             (Signal::NodeFsInodesFree, 5, 50),
             (Signal::ImageFsAvailable, 20, 200),
             (Signal::ImageFsInodesFree, 6, 60),
+            (Signal::ContainerFsAvailable, 30, 300),
+            (Signal::ContainerFsInodesFree, 7, 70),
             (Signal::PidAvailable, 750, 1000),
         ])
     );

@@ -24,6 +24,9 @@ pub enum Signal {
     NodeFsInodesFree,
     ImageFsAvailable,
     ImageFsInodesFree,
+    /// Space where containers write. Its threshold is that of the filesystem it is on.
+    ContainerFsAvailable,
+    ContainerFsInodesFree,
     PidAvailable,
 }
 
@@ -37,6 +40,8 @@ impl Signal {
             Self::NodeFsInodesFree => "nodefs.inodesFree",
             Self::ImageFsAvailable => "imagefs.available",
             Self::ImageFsInodesFree => "imagefs.inodesFree",
+            Self::ContainerFsAvailable => "containerfs.available",
+            Self::ContainerFsInodesFree => "containerfs.inodesFree",
             Self::PidAvailable => "pid.available",
         }
     }
@@ -50,6 +55,8 @@ impl Signal {
             Self::NodeFsInodesFree,
             Self::ImageFsAvailable,
             Self::ImageFsInodesFree,
+            Self::ContainerFsAvailable,
+            Self::ContainerFsInodesFree,
             Self::PidAvailable,
         ]
         .into_iter()
@@ -59,8 +66,12 @@ impl Signal {
     pub(crate) fn resource(self) -> Resource {
         match self {
             Self::MemoryAvailable | Self::AllocatableMemoryAvailable => Resource::Memory,
-            Self::NodeFsAvailable | Self::ImageFsAvailable => Resource::EphemeralStorage,
-            Self::NodeFsInodesFree | Self::ImageFsInodesFree => Resource::Inodes,
+            Self::NodeFsAvailable | Self::ImageFsAvailable | Self::ContainerFsAvailable => {
+                Resource::EphemeralStorage
+            }
+            Self::NodeFsInodesFree | Self::ImageFsInodesFree | Self::ContainerFsInodesFree => {
+                Resource::Inodes
+            }
             Self::PidAvailable => Resource::Pids,
         }
     }
@@ -71,6 +82,14 @@ impl Signal {
             Resource::EphemeralStorage | Resource::Inodes => Pressure::Disk,
             Resource::Pids => Pressure::Pid,
         }
+    }
+
+    /// Whether the signal is one of the filesystem containers write to.
+    pub(crate) fn is_container_fs(self) -> bool {
+        matches!(
+            self,
+            Self::ContainerFsAvailable | Self::ContainerFsInodesFree
+        )
     }
 }
 
@@ -223,10 +242,13 @@ impl EvictionConfig {
             .unwrap_or(0)
     }
 
-    /// The thresholds in force: the configured ones, and for each hard threshold on the
-    /// machine's memory the same on the memory of all pods together.
-    pub(crate) fn effective_thresholds(&self) -> Vec<Threshold> {
+    /// The thresholds in force: the configured ones, for each hard threshold on the
+    /// machine's memory the same on the memory of all pods together, and on the
+    /// filesystem containers write to those of the images' filesystem, which the runtime
+    /// keeps both on, or of the node's when images have none of their own.
+    pub(crate) fn effective_thresholds(&self, dedicated_image_fs: bool) -> Vec<Threshold> {
         let mut thresholds = self.thresholds.clone();
+        thresholds.retain(|t| !t.signal.is_container_fs());
         let allocatable = self
             .thresholds
             .iter()
@@ -235,7 +257,20 @@ impl EvictionConfig {
                 signal: Signal::AllocatableMemoryAvailable,
                 ..*t
             });
+        let container_fs = self.thresholds.iter().filter_map(|t| {
+            let signal = match (t.signal, dedicated_image_fs) {
+                (Signal::NodeFsAvailable, false) | (Signal::ImageFsAvailable, true) => {
+                    Signal::ContainerFsAvailable
+                }
+                (Signal::NodeFsInodesFree, false) | (Signal::ImageFsInodesFree, true) => {
+                    Signal::ContainerFsInodesFree
+                }
+                _ => return None,
+            };
+            Some(Threshold { signal, ..*t })
+        });
         thresholds.extend(allocatable);
+        thresholds.extend(container_fs);
         thresholds
     }
 }
@@ -290,6 +325,9 @@ pub(crate) fn observe(summary: &Summary) -> Observations {
     let image_fs = node.runtime.as_ref().and_then(|r| r.image_fs.as_ref());
     put(Signal::ImageFsAvailable, image_fs.and_then(space));
     put(Signal::ImageFsInodesFree, image_fs.and_then(inodes));
+    let container_fs = node.runtime.as_ref().and_then(|r| r.container_fs.as_ref());
+    put(Signal::ContainerFsAvailable, container_fs.and_then(space));
+    put(Signal::ContainerFsInodesFree, container_fs.and_then(inodes));
     put(
         Signal::PidAvailable,
         node.rlimit.as_ref().and_then(|r| {
@@ -570,7 +608,10 @@ impl Ranking {
                 if dedicated_image_fs { node_only } else { all },
                 signal.resource(),
             ),
-            Signal::ImageFsAvailable | Signal::ImageFsInodesFree => Self::Disk(
+            Signal::ImageFsAvailable
+            | Signal::ImageFsInodesFree
+            | Signal::ContainerFsAvailable
+            | Signal::ContainerFsInodesFree => Self::Disk(
                 if dedicated_image_fs { image_only } else { all },
                 signal.resource(),
             ),

@@ -90,6 +90,14 @@ fn pretty_name(os_release: &str) -> Option<String> {
 }
 
 impl Machine {
+    /// Memory set aside as huge pages of any size.
+    pub(crate) fn huge_page_bytes(&self) -> u64 {
+        self.hugepages
+            .iter()
+            .map(|(size, pages)| size.saturating_mul(*pages))
+            .fold(0, u64::saturating_add)
+    }
+
     /// Reads the machine facts below `host_root` (`/` outside tests).
     ///
     /// # Errors

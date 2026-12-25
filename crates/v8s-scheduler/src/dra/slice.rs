@@ -210,6 +210,8 @@ pub struct DeviceExtra {
     pub binds_to_node: bool,
     pub binding_conditions: Option<Box<[Box<str>]>>,
     pub binding_failure_conditions: Box<[Box<str>]>,
+    /// What using the device takes of its node, by resource and sorted by it.
+    pub node_allocatable: Box<[(Box<str>, api::NodeAllocatableResource)]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,6 +382,11 @@ impl Slice {
                     binds_to_node: device.binds_to_node,
                     binding_conditions: device.binding_conditions.as_deref().map(boxed),
                     binding_failure_conditions: boxed(&device.binding_failure_conditions),
+                    node_allocatable: device
+                        .node_allocatable_resources
+                        .into_iter()
+                        .map(|(resource, taken)| (resource.into(), taken))
+                        .collect(),
                 };
                 Device {
                     name: names.get(&device.name),

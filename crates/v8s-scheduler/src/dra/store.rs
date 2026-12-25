@@ -366,6 +366,16 @@ impl Resources {
         state
     }
 
+    /// The slices with devices that take resources of their node.
+    #[must_use]
+    pub fn slices_taking_node_resources(&self) -> Vec<Arc<Slice>> {
+        let takes = |slice: &&Arc<Slice>| {
+            let mut devices = slice.devices.iter();
+            devices.any(|device| !device.extra().node_allocatable.is_empty())
+        };
+        self.slices.values().filter(takes).cloned().collect()
+    }
+
     /// The slices, with the taints that DeviceTaintRules put on their devices.
     #[must_use]
     pub fn slices(&self) -> Vec<Arc<Slice>> {

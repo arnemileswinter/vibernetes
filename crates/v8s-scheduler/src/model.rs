@@ -9,6 +9,7 @@ use v8s_api::meta::{ObjectMeta, StringMap};
 use v8s_api::selector::labels::{LabelSelector, Selector, SelectorError};
 use v8s_api::time::Time;
 
+use crate::dra::extra_resources::PodShape;
 use crate::resources::{PODS, PodRequests, Resources, pod_requests};
 use crate::view;
 use crate::volumes::Volumes;
@@ -590,6 +591,9 @@ pub struct Pod {
     /// What each init container and container, in that order, asks of resources that
     /// devices may stand in for; empty when none asks.
     pub device_requests: Vec<ContainerDeviceRequests>,
+    /// What the node resources that devices take depend on; `None` for a pod that
+    /// neither uses devices nor has such resources in its status.
+    pub extra_resources: Option<Arc<PodShape>>,
     pub scheduled_condition: Option<(Box<str>, Box<str>, Box<str>)>,
 }
 
@@ -673,6 +677,7 @@ impl Pod {
                     c.message.as_str().into(),
                 )
             });
+        let device_requests = ContainerDeviceRequests::of(spec);
         Ok(Self {
             info: Arc::new(PodInfo {
                 priority: spec.priority.unwrap_or(0),
@@ -707,7 +712,11 @@ impl Pod {
                 .map(|g| g.name.as_str().into())
                 .collect(),
             has_resource_claims: !spec.resource_claims.is_empty(),
-            device_requests: ContainerDeviceRequests::of(spec),
+            extra_resources: (!spec.resource_claims.is_empty()
+                || !device_requests.is_empty()
+                || !pod.status.extra_node_allocatable_resources.is_empty())
+            .then(|| Arc::new(PodShape::of(pod))),
+            device_requests,
             resource_claims: spec
                 .resource_claims
                 .iter()

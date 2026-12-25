@@ -102,11 +102,17 @@ pub fn is_scalar_resource_name(name: &str) -> bool {
         || name.starts_with("attachable-volumes-")
 }
 
-fn is_supported_pod_level_resource(name: &str) -> bool {
+pub(crate) fn is_supported_pod_level_resource(name: &str) -> bool {
     name == CPU || name == MEMORY || name.starts_with("hugepages-")
 }
 
-fn add_list(total: &mut ResourceList, list: &ResourceList) {
+/// Whether what a pod sets for all its containers together stands for what they ask
+/// of the resource.
+pub(crate) fn pod_level_overrides(pod_level_requests: &ResourceList, name: &str) -> bool {
+    is_supported_pod_level_resource(name) && pod_level_requests.contains_key(name)
+}
+
+pub(crate) fn add_list(total: &mut ResourceList, list: &ResourceList) {
     for (name, quantity) in list {
         match total.get_mut(name) {
             Some(sum) => sum.add(quantity),
@@ -139,8 +145,51 @@ fn with_defaults(requests: &ResourceList, defaults: &ResourceList) -> ResourceLi
     filled
 }
 
-fn is_restartable_init(container: &view::Container) -> bool {
-    container.restart_policy.as_deref() == Some("Always")
+/// How long a container holds what it asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifetime {
+    /// An init container that ends before the next one starts.
+    Init,
+    /// An init container that runs on beside the containers.
+    Sidecar,
+    Regular,
+}
+
+impl Lifetime {
+    pub(crate) fn of(container: &view::Container, init: bool) -> Self {
+        match (init, container.restart_policy.as_deref()) {
+            (false, _) => Self::Regular,
+            (true, Some("Always")) => Self::Sidecar,
+            (true, _) => Self::Init,
+        }
+    }
+}
+
+/// What a pod needs at its peak of what its containers need, init containers given
+/// in their order. Containers run together and add up. Init containers run one at a
+/// time, on top of the sidecars started before them, so the pod needs the larger of
+/// the two phases.
+pub(crate) fn peak(containers: impl Iterator<Item = (Lifetime, ResourceList)>) -> ResourceList {
+    let mut result = ResourceList::new();
+    let mut restartable = ResourceList::new();
+    let mut init_peak = ResourceList::new();
+    for (lifetime, requests) in containers {
+        match lifetime {
+            Lifetime::Regular => add_list(&mut result, &requests),
+            Lifetime::Sidecar => {
+                add_list(&mut result, &requests);
+                add_list(&mut restartable, &requests);
+                max_list(&mut init_peak, &restartable);
+            }
+            Lifetime::Init => {
+                let mut combined = requests;
+                add_list(&mut combined, &restartable);
+                max_list(&mut init_peak, &combined);
+            }
+        }
+    }
+    max_list(&mut result, &init_peak);
+    result
 }
 
 /// Which of a container's request sources counts.
@@ -169,8 +218,6 @@ fn container_requests<'a>(
     from_status.or((!resize_infeasible).then_some(&container.resources.requests))
 }
 
-// Containers run together and add up. Init containers run one at a time, on top of the
-// restartable ones started before them, so the pod needs the larger of the two phases.
 fn aggregate(
     pod: &view::Pod,
     defaults: Option<&ResourceList>,
@@ -187,29 +234,15 @@ fn aggregate(
             (None, None) => ResourceList::new(),
         }
     };
-    let mut result = ResourceList::new();
-    for container in &pod.spec.containers {
-        add_list(
-            &mut result,
-            &requests_of(container, &pod.status.container_statuses),
-        );
-    }
-    let mut restartable = ResourceList::new();
-    let mut init_peak = ResourceList::new();
-    for container in &pod.spec.init_containers {
-        let requests = requests_of(container, &pod.status.init_container_statuses);
-        if is_restartable_init(container) {
-            add_list(&mut result, &requests);
-            add_list(&mut restartable, &requests);
-            max_list(&mut init_peak, &restartable);
-        } else {
-            let mut combined = requests;
-            add_list(&mut combined, &restartable);
-            max_list(&mut init_peak, &combined);
-        }
-    }
-    max_list(&mut result, &init_peak);
-    result
+    let regular = pod.spec.containers.iter().map(|container| {
+        let statuses = &pod.status.container_statuses;
+        (Lifetime::Regular, requests_of(container, statuses))
+    });
+    let init = pod.spec.init_containers.iter().map(|container| {
+        let statuses = &pod.status.init_container_statuses;
+        (Lifetime::of(container, true), requests_of(container, statuses))
+    });
+    peak(regular.chain(init))
 }
 
 fn resize_infeasible(pod: &view::Pod) -> bool {
@@ -222,13 +255,27 @@ fn resize_infeasible(pod: &view::Pod) -> bool {
 
 fn requests(pod: &view::Pod, defaults: Option<&ResourceList>) -> ResourceList {
     let infeasible = resize_infeasible(pod);
-    let mut total = aggregate(pod, defaults, Source::Allocated, infeasible);
+    // What the pod's status says it uses of the node beyond its spec. The node counts
+    // it into what it actuates, and into nothing else.
+    let extra = pod
+        .status
+        .extra_node_allocatable_resources
+        .iter()
+        .find(|entry| entry.container_name.is_empty());
+    let with_extra = |mut list: ResourceList| {
+        if let Some(extra) = extra {
+            add_list(&mut list, &extra.requests);
+        }
+        list
+    };
+    let mut total = with_extra(aggregate(pod, defaults, Source::Allocated, infeasible));
     max_list(
         &mut total,
         &aggregate(pod, defaults, Source::Actuated, infeasible),
     );
     if !infeasible {
-        max_list(&mut total, &aggregate(pod, defaults, Source::Spec, false));
+        let spec = with_extra(aggregate(pod, defaults, Source::Spec, false));
+        max_list(&mut total, &spec);
     }
     if let Some(pod_level) = &pod.spec.resources {
         for (name, quantity) in &pod_level.requests {

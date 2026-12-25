@@ -107,6 +107,31 @@ pub struct ResourceRequirements {
     pub requests: ResourceList,
     #[serde(deserialize_with = "nullable")]
     pub limits: ResourceList,
+    #[serde(deserialize_with = "nullable")]
+    pub claims: Vec<ContainerClaim>,
+}
+
+/// A claim of the pod that a container uses, all of it or one request.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ContainerClaim {
+    #[serde(deserialize_with = "nullable")]
+    pub name: String,
+    #[serde(deserialize_with = "nullable")]
+    pub request: String,
+}
+
+/// Node resources a pod or one of its containers uses beyond its spec; the entry
+/// without a container name is the pod's.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExtraNodeAllocatableResource {
+    #[serde(deserialize_with = "nullable")]
+    pub container_name: String,
+    #[serde(deserialize_with = "nullable")]
+    pub requests: ResourceList,
+    #[serde(deserialize_with = "nullable")]
+    pub limits: ResourceList,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -320,6 +345,8 @@ pub struct PodStatus {
     pub container_statuses: Vec<ContainerStatus>,
     #[serde(deserialize_with = "nullable")]
     pub init_container_statuses: Vec<ContainerStatus>,
+    #[serde(deserialize_with = "nullable")]
+    pub extra_node_allocatable_resources: Vec<ExtraNodeAllocatableResource>,
 }
 
 #[derive(Debug, Default, Deserialize)]

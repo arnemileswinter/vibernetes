@@ -410,6 +410,33 @@ pub struct Device {
     #[serde(deserialize_with = "nullable")]
     pub binding_failure_conditions: Vec<String>,
     pub allow_multiple_allocations: Option<bool>,
+    #[serde(deserialize_with = "nullable")]
+    pub node_allocatable_resources: BTreeMap<String, NodeAllocatableResource>,
+}
+
+/// What using a device takes of a resource of its node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct NodeAllocatableResource {
+    pub mapping: Option<NodeAllocatableMapping>,
+    pub overhead: Option<NodeAllocatableOverhead>,
+}
+
+/// The device stands for the resource itself: each allocation takes the multiplier,
+/// or what it consumes of the named capacity times the multiplier for that.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NodeAllocatableMapping {
+    pub capacity_key: Option<String>,
+    pub capacity_multiplier: Option<Quantity>,
+    pub device_multiplier: Option<Quantity>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NodeAllocatableOverhead {
+    pub per_pod: Option<Quantity>,
+    pub per_container: Option<Quantity>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

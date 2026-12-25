@@ -4,6 +4,7 @@
 pub mod allocator;
 pub mod api;
 mod capacity;
+pub mod extra_resources;
 pub mod pools;
 mod selector;
 pub mod slice;

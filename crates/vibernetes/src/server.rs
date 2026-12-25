@@ -38,7 +38,7 @@ use v8s_crypto::seal::{Keyring, SealingKey};
 use v8s_store::{Backend, Config, Memory, Redb, Store};
 
 use crate::flags::{self, FlagError};
-use crate::{controllers, token};
+use crate::{admission, controllers, token};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -253,6 +253,7 @@ async fn run(options: Options) -> Result<(), Error> {
         let description = "The token of the server's --token-file.";
         token::provision(&system, token, Some(token::DEFAULT_TTL), description).await?;
     }
+    registry.set_admission(Arc::new(admission::chain(&registry)));
 
     let listener =
         TcpListener::bind(SocketAddr::new(options.bind_address, options.secure_port)).await?;

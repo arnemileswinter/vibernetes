@@ -80,8 +80,8 @@ it holds.
 What is lost: writes the lost servers acknowledged that this server had not received yet. What becomes final: writes at
 the end of this server's log that had not been confirmed by a majority and so were never acknowledged. The new control
 plane has a new id; a server of the old one is refused by it with everything it holds, so an old data directory
-that comes back cannot rejoin or vote. A join token made in the hour before the reset and not used yet stays good until
-its hour is over. No key changes: the lost servers' disks hold the keys every server shares, and
+that comes back cannot rejoin or vote. The first start after the reset ends every join token made before it, and lets no
+server in until that is done. No key changes: the lost servers' disks hold the keys every server shares, and
 when those disks are not in trusted hands the keys are replaced as in
 [security.md § Removing a control-plane server](security.md#removing-a-control-plane-server).
 

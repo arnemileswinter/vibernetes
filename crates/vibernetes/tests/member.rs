@@ -218,6 +218,10 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
     // While it runs, no server is made the only one of a control plane of its own.
     let refused = member::reset(&two.0, true).unwrap_err().to_string();
     assert!(refused.contains("stop it first"), "{refused}");
+    let asked = two.0.clone();
+    let made = tokio::task::spawn_blocking(move || member::ask(&asked, "token"));
+    made.await.unwrap().unwrap();
+    assert_eq!(follower.store.range(tokens()).unwrap().items.len(), 1);
     follower.shutdown().await;
     leader.shutdown().await;
 
@@ -253,6 +257,15 @@ async fn a_server_with_the_token_joins_and_writes_through_the_leader() {
     assert_eq!(status.membership.members.len(), 1);
     holds(&alone.store, "/b", "2").await;
     alone.store.commit(put("/c", "3")).await.unwrap();
+    // Whoever has a server that is gone may have made tokens on it: none is good any more.
+    for _ in 0..200 {
+        if !two.0.join("peer/reset").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!two.0.join("peer/reset").exists());
+    assert!(alone.store.range(tokens()).unwrap().items.is_empty());
     // The server that was the leader comes back with all it holds, and is nobody.
     let back = Settings {
         dir: one.0.clone(),

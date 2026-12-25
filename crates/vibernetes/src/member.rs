@@ -79,6 +79,8 @@ const MAX_TOKENS: usize = 16;
 const MAX_TOKEN_MEMBERS: usize = 64;
 /// Holds the address asked to let this server in until it is a voter.
 const JOINING: &str = "joining";
+/// Is there from a reset until the word of every token from before it has ended.
+const RESET: &str = "peer/reset";
 const TOKEN_PREFIX: &str = "v8s2";
 const AUTHORITY_YEARS: i64 = 10;
 const CERTIFICATE_DAYS: i64 = 365;
@@ -353,6 +355,9 @@ impl Token {
         let members: Vec<KeyPin> = status.membership.members.values().map(|m| m.key).collect();
         if members.len() > MAX_TOKEN_MEMBERS {
             return Err("the control plane has more servers than a join token names".into());
+        }
+        if is_reset(dir) {
+            return Err(AFTER_RESET.into());
         }
         let now = unix(SystemTime::now());
         let kept = store
@@ -785,6 +790,7 @@ pub fn reset(dir: &Path, confirmed: bool) -> Result<String, Error> {
         said.push_str("Nothing was changed. Run again with --confirm to do it.\n");
         return Ok(said);
     }
+    write_private(&dir.join(RESET), b"")?;
     let alone = cluster::force_new_cluster(&mut log, random_id()?, own.address.clone(), key)?;
     for stale in [JOINING, KNOWN] {
         let _ = std::fs::remove_file(dir.join(stale));
@@ -898,6 +904,10 @@ fn enroller(
     Arc::new(move |question: Question| {
         let (dir, standing, admitting) = (dir.clone(), standing.clone(), admitting.clone());
         Box::pin(async move {
+            if is_reset(&dir) {
+                turned_away(AFTER_RESET);
+                return None;
+            }
             if question.is_sharing() {
                 let standing = standing.as_deref();
                 return standing::admit(&dir, cluster, standing, &admitting, &question).await;
@@ -946,6 +956,29 @@ async fn is_admitted(store: &Store, node: NodeId, key: KeyPin) -> bool {
         let pin = record.bytes.split(|byte| *byte == b' ').nth(1);
         pin == Some(hex(&key.0).as_bytes()) && counts(&record.bytes, unix(SystemTime::now()))
     })
+}
+
+const AFTER_RESET: &str = "the join tokens from before the reset of this control plane are being \
+                           ended; ask again in a moment";
+
+/// Whether tokens from before a reset may still be in the state.
+fn is_reset(dir: &Path) -> bool {
+    dir.join(RESET).try_exists().unwrap_or(true)
+}
+
+/// Ends what the servers that are gone may have let in, or made tokens for.
+async fn finish_reset(store: Store, dir: PathBuf) {
+    loop {
+        let ended = match end_admissions(&store).await {
+            Ok(()) => std::fs::remove_file(dir.join(RESET)).map_err(Error::from),
+            Err(error) => Err(error),
+        };
+        match ended {
+            Ok(()) => return,
+            Err(error) => warn!(%error, "cannot end the join tokens from before the reset yet"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Takes back every word that lets a server which is no member yet ask to become one, and
@@ -1237,7 +1270,10 @@ impl Member {
         let (machine, driver) = replica::replica(store.clone(), &settings.dir);
         let options = Options::new(CoreConfig::new(identity.node, random_id()?));
         let node = Node::start(options, Box::new(log), machine, net.clone()).await?;
-        readmit(&net, &store);
+        let reset = is_reset(&settings.dir);
+        if !reset {
+            readmit(&net, &store);
+        }
         let _ = admitting.set(Admitting {
             net: Arc::downgrade(&net),
             node: node.clone(),
@@ -1275,6 +1311,10 @@ impl Member {
             ),
             fatal("store", &stopping, async move { stored.failed().await }),
         ];
+        if reset {
+            let ending = finish_reset(store.clone(), settings.dir.clone());
+            tasks.push(tokio::spawn(ending));
+        }
         info!(address = %settings.listen, node = identity.node, "serving the other control-plane servers");
 
         // The certificates the servers show each other are this server's to renew; the
